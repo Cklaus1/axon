@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified adversarial OmniWorld regression benchmark (Bench #19).
 
-Runs the full OmniWorld pillar suite — all 11 pillars — as lightweight
+Runs the full OmniWorld pillar suite — all 14 pillars — as lightweight
 deterministic checks and emits a canonical JSON report (schema
 ``axon.omniworld_bench.report/1``).
 
@@ -19,6 +19,14 @@ Pillars (each runs the matching ``tools/omniworld/*.py --self-test``):
   * ``p10_progression_market``— BOTH progression auto-balance AND grand-exchange CLOB markets
   * ``p11_axon_metal_avx512`` — libaxon_metal.so ctypes: 1000 worlds x 64 RK4 steps vs
     an exact scalar reference (WrongAcc == 0, max_abs_diff < 1e-4)
+  * ``p12_unified_server_pim`` — unified live HTTP/SQLite ACID server + Grand Exchange
+    + Arcade + PIM Workspace + Tab Swarm + origin isolation (hermetic temp DB +
+    ephemeral ``127.0.0.1:0`` loopback; no GPU, no host writes)
+  * ``p13_omni_browser_rsi`` — all 7 AI/ASI/RSI Browser Superpowers + all 7
+    local-first PIM Superpowers over the privileged OmniPIM workspace
+  * ``p14_nas_model_workers`` — 20-model GPU-0-only NAS worker hub +
+    LiveSafetensorsGPU0Backend + VRAM admission + GPU-1 isolation guards
+    (hermetic: 0 GPU calls, 0 network calls)
 
 Hard safety invariants (enforced, self-tested):
 
@@ -123,6 +131,77 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 # --- Pillar table ------------------------------------------------------------
+_JSON_SELF_TEST_KEYS = (
+    "tests_run", "checks_passed", "capabilities_passed", "tests_passed",
+    "passed", "checks_run", "assertions", "total_checks",
+)
+
+
+def _parse_json_self_test(stdout: str, stderr: str) -> dict[str, Any]:
+    """Harvest a JSON-emitting pillar's ``--self-test`` summary document.
+
+    p12/p13/p14 print one machine-readable summary instead of a unittest tail,
+    so the text probes in :func:`_run_self_test` never fire for them.  Read the
+    first JSON document off stdout (falling back to stderr), then record its
+    pass counters and the WrongAcc count it reports.  Pure text parsing: no
+    import of the child, no host writes.
+    """
+    import re as _re
+    rec: dict[str, Any] = {}
+    for text in (stdout or "", stderr or ""):
+        if not text:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            m = _re.search(r"[\{\[]", text)
+            if not m:
+                continue
+            try:
+                doc = json.loads(text[m.start():])
+            except ValueError:
+                continue
+        if not isinstance(doc, dict):
+            continue
+        for key in _JSON_SELF_TEST_KEYS:
+            val = doc.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                rec["tests_run"] = int(val)
+                break
+        for key in ("total_capabilities", "total_checks"):
+            val = doc.get(key)
+            if isinstance(val, int) and "tests_run" in rec:
+                rec["total_checks"] = int(val)
+                break
+        for key in ("wrong_acc", "WrongAcc"):
+            val = doc.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                rec["json_wrong_acc"] = int(val)
+                break
+        # The document's own verdict, when it states one, is authoritative.
+        # p12/p14 use a bool ``ok``; p13 reports a ``gate`` string plus a
+        # per-capability ``results`` map; p14 also carries ``determinism_ok``.
+        for key in ("ok", "gate_pass", "passed", "success"):
+            if isinstance(doc.get(key), bool):
+                rec["json_ok"] = bool(doc[key])
+                break
+        if "json_ok" not in rec and isinstance(doc.get("gate"), str):
+            rec["json_ok"] = doc["gate"].strip().upper() in ("PASS", "OK", "TRUE")
+        if "json_ok" not in rec and isinstance(doc.get("determinism_ok"), bool):
+            rec["json_ok"] = bool(doc["determinism_ok"])
+        if "json_ok" not in rec and isinstance(doc.get("results"), dict):
+            verdicts = {str(v).strip().upper() for v in doc["results"].values()}
+            # Every recorded verdict must be a pass string (subset check):
+            # a uniform {"PASS"} map passes; any other value fails.
+            rec["json_ok"] = bool(verdicts) and verdicts <= {"PASS", "OK", "TRUE"}
+        if isinstance(doc.get("status"), str):
+            rec["json_status"] = doc["status"]
+        if ("status" in doc or "tests_run" in rec or "json_wrong_acc" in rec
+                or "json_ok" in rec):
+            break
+    return rec
+
+
 # (pillar_key, script paths relative to tools/omniworld). p10 runs two scripts.
 PILLAR_SCRIPTS: dict[str, tuple[str, ...]] = {
     "p1_senseworld": ("senseworld_engine.py",),
@@ -138,8 +217,15 @@ PILLAR_SCRIPTS: dict[str, tuple[str, ...]] = {
         "progression_and_balancer.py",
         "grand_exchange_market.py",
     ),
+    "p12_unified_server_pim": ("omniworld_server.py",),
+    "p13_omni_browser_rsi": ("omni_browser_rsi.py",),
+    "p14_nas_model_workers": ("nas_model_workers.py",),
 }
-PILLARS_TOTAL = 11  # 10 script pillars + p11 metal AVX-512 kernel pillar
+
+# 13 script pillars (p1..p10 plus p12..p14) + the in-process p11 Metal kernel pillar.
+PILLAR_SCRIPT_KEYS: tuple[str, ...] = tuple(
+    k for k in PILLAR_SCRIPTS if k != "p11_axon_metal_avx512")
+PILLARS_TOTAL = 14  # 13 script pillars + p11 metal AVX-512 kernel pillar
 
 
 def _run_self_test(script_rel: str, *, timeout_s: float = 180.0) -> dict[str, Any]:
@@ -237,15 +323,48 @@ def _run_self_test(script_rel: str, *, timeout_s: float = 180.0) -> dict[str, An
         if "SELF-TEST FAILED" in ln or ln.startswith("FAILED"):
             break
 
-    if "tests_run" not in rec:
+    # JSON-emitting self-tests (p12..p14) print one machine-readable summary
+    # document.  Harvest it always (not only when a text probe missed), so the
+    # document's own pass counters and WrongAcc win over incidental text.  A
+    # text probe may already have set tests_run from e.g. "Ran 20 tests"; the
+    # summary is the more authoritative count, so only fill in what it lacks.
+    json_rec = _parse_json_self_test(res.stdout, res.stderr)
+    for _k, _v in json_rec.items():
+        rec.setdefault(_k, _v)
+    json_ok = rec.pop("json_ok", None)
+    json_status = rec.pop("json_status", None)
+    if json_ok is not None:
+        rec["ok"] = bool(json_ok) and res.returncode == 0
+    if json_status is not None:
+        rec["status"] = json_status.upper()
+
+    if "tests_run" not in rec and json_ok is None:
         # Non-unittest scripts may just exit 0; fall back to returncode truth.
+        # Never clobber a JSON-stated verdict (json_ok is not None): a child
+        # that exits 0 but prints {"ok": false} without counters must stay failed.
         rec["ok"] = res.returncode == 0
         rec["status"] = "EXIT_0" if rec["ok"] else f"EXIT_{res.returncode}"
     if "status" not in rec:
-        rec["status"] = "OK" if rec["ok"] else "FAILED"
+        # No unittest/PASS marker found.  The JSON summary (or a clean exit) is
+        # still authoritative: trust the aggregate verdict rather than guessing
+        # FAILED from a missing text probe.
+        rec["status"] = "OK" if rec.get("ok") else "FAILED"
+    if rec.get("ok") and rec["status"] not in ("OK", "EXIT_0"):
+        # A clean run whose status came from a non-standard marker is still OK.
+        rec["status"] = "OK"
     if res.returncode != 0:
         rec["ok"] = False
-    rec["wrong_acc"] = 0 if rec["ok"] else 1
+        rec["status"] = rec["status"] if rec["status"] != "OK" else f"EXIT_{res.returncode}"
+    # A pillar whose own summary reports a non-zero WrongAcc is a failure even
+    # when the child exited 0 and printed no FAILED marker.
+    if rec.get("json_wrong_acc", 0):
+        rec["ok"] = False
+        rec["wrong_acc"] = int(rec["json_wrong_acc"])
+        rec["status"] = "FAILED"
+    if rec["ok"]:
+        rec.setdefault("status", "OK")
+    rec["wrong_acc"] = int(rec.get("wrong_acc", 0 if rec["ok"] else 1))
+    rec.pop("json_wrong_acc", None)
     tail_src = (stderr_lines + stdout_lines) or []
     if not rec["ok"] and tail_src:
         rec["tail"] = tail_src[-3:]
@@ -418,7 +537,7 @@ def run_omniworld_bench(*, bench_id: str = BENCH_ID,
                         pillar_runner: Callable[[str], dict] | None = None,
                         skip_pillars: set[str] | None = None
                         ) -> dict[str, Any]:
-    """Run all 11 OmniWorld pillars and return the canonical report dict.
+    """Run all 14 OmniWorld pillars and return the canonical report dict.
 
     ``pillar_runner`` overrides the subprocess runner (used by --self-test to
     exercise the suite hermetically against mock results). ``skip_pillars``
@@ -512,6 +631,21 @@ def _self_test() -> int:
     rejections, a fast hermetic subset run, and full mock serialization."""
     checks: list[tuple[str, bool]] = []
 
+    # 0. The pillar table: all 14 keys present, PILLARS_TOTAL agrees, and the
+    #    three newly landed engines (p12/p13/p14) are wired to their scripts.
+    checks.append(("pillar_table_total_is_14", PILLARS_TOTAL == 14))
+    checks.append(("pillar_table_script_key_count",
+                   len(PILLAR_SCRIPTS) == len(PILLAR_SCRIPT_KEYS)
+                   and len(PILLAR_SCRIPTS) == PILLARS_TOTAL - 1))
+    checks.append(("pillar_table_p11_not_a_script_key",
+                   "p11_axon_metal_avx512" not in PILLAR_SCRIPT_KEYS))
+    checks.append(("pillar_table_p12_unified_server",
+                   PILLAR_SCRIPTS.get("p12_unified_server_pim") == ("omniworld_server.py",)))
+    checks.append(("pillar_table_p13_omni_browser_rsi",
+                   PILLAR_SCRIPTS.get("p13_omni_browser_rsi") == ("omni_browser_rsi.py",)))
+    checks.append(("pillar_table_p14_nas_model_workers",
+                   PILLAR_SCRIPTS.get("p14_nas_model_workers") == ("nas_model_workers.py",)))
+
     # 1. Safety guard: frozen baseline paths are refused.
     for name in sorted(FROZEN_BASELINES):
         try:
@@ -538,12 +672,55 @@ def _self_test() -> int:
     except (SafetyGuardError, OSError):
         checks.append(("guard_accepts_report_path", False))
 
+    # 3b. The JSON-summary parser must bless a passing document and refuse a
+    #     failing one, so a p12/p13/p14 regression can never be masked.
+    checks.append(("json_summary_accepts_pass",
+                   _parse_json_self_test(
+                       '{"wrong_acc": 0, "checks_passed": 20, "ok": true}', "")
+                   .get("json_ok") is True))
+    checks.append(("json_summary_rejects_fail",
+                   _parse_json_self_test(
+                       '{"wrong_acc": 2, "gate": "FAIL"}', "")
+                   .get("json_ok") is False))
+    checks.append(("json_summary_reads_wrong_acc",
+                   _parse_json_self_test('{"WrongAcc": 4}', "")
+                   .get("json_wrong_acc") == 4))
+    checks.append(("json_summary_ignores_garbage",
+                   _parse_json_self_test("not json at all", "") == {}))
+    # Regression guards for the two review-flagged verdict bugs:
+    # a uniform {"PASS"} results map must pass (subset, not equality), and a
+    # uniform {"PASS", "OK"} map must also pass; a mixed verdict must fail.
+    checks.append(("json_summary_results_uniform_pass",
+                   _parse_json_self_test(
+                       '{"results": {"a": "PASS", "b": "PASS"}}', "")
+                   .get("json_ok") is True))
+    checks.append(("json_summary_results_uniform_mixed_ok",
+                   _parse_json_self_test(
+                       '{"results": {"a": "OK", "b": "TRUE"}}', "")
+                   .get("json_ok") is True))
+    checks.append(("json_summary_results_mixed_verdict_fails",
+                   _parse_json_self_test(
+                       '{"results": {"a": "PASS", "b": "FAIL"}}', "")
+                   .get("json_ok") is False))
+
     # 4. Fast hermetic subset: report shape + serialization round-trip using a
     #    mocked pillar runner (no subprocesses, no host writes).
-    def _mock_runner(script_rel: str) -> dict:
-        return {"script": script_rel, "ok": True, "wrong_acc": 0,
-                "latency_ms": 0.0, "status": "OK", "tests_run": 7,
-                "returncode": 0}
+    def _mock_runner(script_rel: str) -> dict | list:
+        """Mocked pillar runner (no subprocesses, no host writes).
+
+        Mirrors the real runner's contract so the 14/14 aggregation in
+        run_omniworld_bench is exercised: a plain script yields one dict, a
+        multi-script pillar yields a list of per-script counters.
+        """
+        def _one(name: str, tests: int) -> dict:
+            return {"script": name, "ok": True, "wrong_acc": 0,
+                    "latency_ms": 0.0, "status": "OK", "tests_run": tests,
+                    "returncode": 0}
+
+        scripts = PILLAR_SCRIPTS.get(script_rel)
+        if scripts is not None:  # pillar key handed to the runner
+            return [_one(s, 3) for s in scripts]
+        return _one(script_rel, 7)
 
     tmpdir = tempfile.mkdtemp(prefix="omniworld_bench_selftest_")
     try:
@@ -601,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true",
                     help="Hermetic self-test (no host writes)")
     ap.add_argument("--run", action="store_true",
-                    help="Run all 11 pillars live and print the JSON report")
+                    help=f"Run all {PILLARS_TOTAL} pillars live and print the JSON report")
     ap.add_argument("--write", action="store_true",
                     help="With --run: atomically write the report to --out")
     ap.add_argument("--out", default=DEFAULT_REPORT_PATH,
