@@ -698,13 +698,13 @@ def run_spec_decode_benchmark(
                         th_sync = _eagle_sync_hidden(
                             committed_h, d_cached_len, int(sync_inp.shape[1]), eagle_dim, dev
                         )
-                    d_logits, d_kv = drafter.forward_last_logits_kv(
+                    d_logits, d_kv = kv_fast_fn(
                         sync_inp, past_kv=d_kv, teacher_hidden=th_sync
                     )
                     d_cached_len = ids.shape[1]
                 else:
                     d_kv = [(kb, vb, ids.shape[1] - 1) for kb, vb, _ in d_kv]
-                    d_logits, d_kv = drafter.forward_last_logits_kv(ids[:, -1:], past_kv=d_kv)
+                    d_logits, d_kv = kv_fast_fn(ids[:, -1:], past_kv=d_kv)
                     d_cached_len = ids.shape[1]
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
