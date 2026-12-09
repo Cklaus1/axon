@@ -293,6 +293,15 @@ fn f16_to_f32(bits: u16) -> f32 {
 /// Parse a `.safetensors` byte blob: 8-byte LE header length, JSON header, contiguous data.
 /// Converts every tensor to contiguous `Vec<f32>`; only `F32`, `BF16`, `F16` dtypes accepted.
 pub fn parse_safetensors(raw: &[u8]) -> Result<HashMap<String, Tensor>, SmallModelError> {
+    parse_safetensors_needed(raw, false)
+}
+
+/// Like [`parse_safetensors`], but when `skip_lm_head` is set, the (large, unused) `lm_head.weight`
+/// tensor is skipped entirely instead of being decoded — a cold-load win for decision-head models.
+pub fn parse_safetensors_needed(
+    raw: &[u8],
+    skip_lm_head: bool,
+) -> Result<HashMap<String, Tensor>, SmallModelError> {
     if raw.len() < 8 {
         return Err(SmallModelError::Corrupt(
             "truncated safetensors file (missing 8-byte header length)".into(),
@@ -316,6 +325,10 @@ pub fn parse_safetensors(raw: &[u8]) -> Result<HashMap<String, Tensor>, SmallMod
     let mut out = HashMap::with_capacity(obj.len());
     for (name, meta) in obj {
         if name == "__metadata__" {
+            continue;
+        }
+        // Cold-load fast path: the decision-head engine never reads `lm_head.weight`.
+        if skip_lm_head && name == "lm_head.weight" {
             continue;
         }
         let dtype = meta.get("dtype").and_then(|d| d.as_str()).unwrap_or("");
@@ -358,10 +371,31 @@ pub fn parse_safetensors(raw: &[u8]) -> Result<HashMap<String, Tensor>, SmallMod
                         slice.len()
                     )));
                 }
-                slice
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                    .collect::<Vec<f32>>()
+                // Fast path: on little-endian hosts the F32 payload is already in native byte
+                // order, so reinterpret the bytes verbatim instead of per-element LE decoding.
+                #[cfg(target_endian = "little")]
+                {
+                    let n = slice.len() / 4;
+                    let mut data = Vec::<f32>::with_capacity(n);
+                    // SAFETY: `slice.len()` is a multiple of 4 (checked above) and `data` has
+                    // room for `n` f32s; `copy_nonoverlapping` writes exactly `slice.len()` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            slice.as_ptr(),
+                            data.as_mut_ptr() as *mut u8,
+                            slice.len(),
+                        );
+                        data.set_len(n);
+                    }
+                    data
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    slice
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect::<Vec<f32>>()
+                }
             }
             "BF16" => {
                 if slice.len() % 2 != 0 {
@@ -427,12 +461,58 @@ pub struct SmallModelWeights {
 
 #[derive(Clone)]
 pub struct BlockWeights {
-    pub qkv_t: Vec<f32>,         // transposed [C, 3C] for outer-product AVX-512 GEMM
-    pub o_proj_t: Vec<f32>,      // transposed [C, C]
-    pub ve_up_t: Option<Vec<f32>>, // transposed [ve_rank, C]
+    pub qkv: FastWeight,           // [3C, C] row-major, packed/transposed for GEMM
+    pub o_proj: FastWeight,        // [C, C]
+    pub ve_up: Option<FastWeight>, // [C, ve_rank]
     pub ve_lambda: f32,
-    pub fc_t: Vec<f32>,          // transposed [C, 4C]
-    pub proj_t: Vec<f32>,        // transposed [4C, C]
+    pub fc: FastWeight,            // [4C, C]
+    pub proj: FastWeight,          // [C, 4C]
+}
+
+/// Cache-friendly weight layout for the outer-product GEMM kernels.
+///
+/// `Packed32` reorders a row-major `[rows, cols]` (`rows % 32 == 0`) matrix into
+/// `[rows/32, cols, 32]` 32-column slabs, so the AVX-512 kernel streams each slab
+/// contiguously (`+32` floats per `k` step) instead of striding by `cols`.
+/// `Transposed` keeps the classic `[cols, rows]` layout used when packing does not apply.
+#[derive(Clone)]
+pub enum FastWeight {
+    Packed32(Vec<f32>),
+    Transposed(Vec<f32>),
+}
+
+impl FastWeight {
+    /// Build the fastest representation for a row-major `[rows, cols]` weight matrix,
+    /// avoiding `transpose_2d` entirely when the 32-column packing applies.
+    pub fn from_row_major(src: &[f32], rows: usize, cols: usize) -> Self {
+        if rows >= 32 && rows % 32 == 0 {
+            if let Some(packed) = pack_32col(src, rows, cols) {
+                return FastWeight::Packed32(packed);
+            }
+        }
+        FastWeight::Transposed(transpose_2d(src, rows, cols))
+    }
+}
+
+/// Reorder a row-major `[rows, cols]` (`[n, k]`) matrix into `[rows/32, cols, 32]` slabs.
+/// Returns `None` when packing does not apply (`rows < 32`, `rows % 32 != 0`, or `cols == 0`).
+pub fn pack_32col(src: &[f32], rows: usize, cols: usize) -> Option<Vec<f32>> {
+    if rows < 32 || rows % 32 != 0 || cols == 0 {
+        return None;
+    }
+    let mut dst = vec![0.0f32; rows * cols];
+    // Layout: dst[slab * cols * 32 + kk * 32 + lane] = src[(slab*32 + lane) * cols + kk].
+    // The inner 32 is the output-column lane; `cols` is k and runs in full.
+    for slab in 0..rows / 32 {
+        let base_row = slab * 32;
+        let slab_out = slab * cols * 32;
+        for kk in 0..cols {
+            for lane in 0..32 {
+                dst[slab_out + kk * 32 + lane] = src[(base_row + lane) * cols + kk];
+            }
+        }
+    }
+    Some(dst)
 }
 
 fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -510,18 +590,18 @@ pub fn build_weights(
         expects(fc, 4 * c, c, &format!("blocks.{i}.mlp.fc.weight"))?;
         expects(proj, c, 4 * c, &format!("blocks.{i}.mlp.proj.weight"))?;
         let mut bw = BlockWeights {
-            qkv_t: transpose_2d(&qkv.data, 3 * c, c),
-            o_proj_t: transpose_2d(&o.data, c, c),
-            ve_up_t: None,
+            qkv: FastWeight::from_row_major(&qkv.data, 3 * c, c),
+            o_proj: FastWeight::from_row_major(&o.data, c, c),
+            ve_up: None,
             ve_lambda: 0.5,
-            fc_t: transpose_2d(&fc.data, 4 * c, c),
-            proj_t: transpose_2d(&proj.data, c, 4 * c),
+            fc: FastWeight::from_row_major(&fc.data, 4 * c, c),
+            proj: FastWeight::from_row_major(&proj.data, c, 4 * c),
         };
         if cfg.use_value_embeds && cfg.layer_uses_ve(i) {
             let vu = need(tensors, &format!("blocks.{i}.attn.ve_up.weight"))?;
             let vl = need(tensors, &format!("blocks.{i}.attn.ve_lambda"))?;
             expects(vu, c, ve, &format!("blocks.{i}.attn.ve_up.weight"))?;
-            bw.ve_up_t = Some(transpose_2d(&vu.data, c, ve));
+            bw.ve_up = Some(FastWeight::from_row_major(&vu.data, c, ve));
             bw.ve_lambda = vl.data.first().copied().unwrap_or(0.5);
         }
         w.blocks.push(bw);
@@ -652,8 +732,8 @@ pub fn forward_probs(
             xn[tt * c..(tt + 1) * c].copy_from_slice(&x[tt * c..(tt + 1) * c]);
             rms_norm(&mut xn[tt * c..(tt + 1) * c], c);
         }
-        // qkv = xn @ qkv_t -> [T, 3C]
-        linear_transposed_f32(&xn, &bw.qkv_t, 3 * c, c, t_len, &mut qkv);
+        // qkv = xn @ qkv -> [T, 3C]
+        linear_fast_f32(&xn, &bw.qkv, 3 * c, c, t_len, &mut qkv);
         // Split per token into q/k/v, each laid out row-major [T, C].
         for tt in 0..t_len {
             let base = tt * 3 * c;
@@ -664,9 +744,9 @@ pub fn forward_probs(
 
         // Low-rank VE blend into v.
         if cfg.use_value_embeds && cfg.layer_uses_ve(idx) {
-            if let Some(vu_t) = &bw.ve_up_t {
-                // ve_proj = ve_low @ ve_up_t -> [T, C]
-                linear_transposed_f32(&ve_low, vu_t, c, cfg.ve_rank, t_len, &mut ve_proj);
+            if let Some(vu) = &bw.ve_up {
+                // ve_proj = ve_low @ ve_up -> [T, C]
+                linear_fast_f32(&ve_low, vu, c, cfg.ve_rank, t_len, &mut ve_proj);
                 for tt in 0..t_len {
                     rms_norm(&mut ve_proj[tt * c..(tt + 1) * c], c);
                 }
@@ -712,8 +792,8 @@ pub fn forward_probs(
         // Causal SDPA per head; scale = 1/sqrt(head_dim).
         sdpa_causal_f32(&q, &k, &vbuf, t_len, nh, hd, &mut y);
 
-        // attn_out = y @ o_proj_t; x += attn_out
-        linear_transposed_f32(&y, &bw.o_proj_t, c, c, t_len, &mut attn_out);
+        // attn_out = y @ o_proj; x += attn_out
+        linear_fast_f32(&y, &bw.o_proj, c, c, t_len, &mut attn_out);
         for i in 0..t_len * c {
             x[i] += attn_out[i];
         }
@@ -723,8 +803,8 @@ pub fn forward_probs(
             xn[tt * c..(tt + 1) * c].copy_from_slice(&x[tt * c..(tt + 1) * c]);
             rms_norm(&mut xn[tt * c..(tt + 1) * c], c);
         }
-        // h = xn @ fc_t -> [T, 4C]
-        linear_transposed_f32(&xn, &bw.fc_t, 4 * c, c, t_len, &mut h);
+        // h = xn @ fc -> [T, 4C]
+        linear_fast_f32(&xn, &bw.fc, 4 * c, c, t_len, &mut h);
         let inner = 4 * c;
         for i in 0..t_len * inner {
             if cfg.use_relu_squared {
@@ -735,8 +815,8 @@ pub fn forward_probs(
                 h[i] = 0.5 * h[i] * (1.0 + erf_f32(h[i] * std::f32::consts::FRAC_1_SQRT_2));
             }
         }
-        // mlp_out = h @ proj_t -> [T, C]; x += mlp_out
-        linear_transposed_f32(&h, &bw.proj_t, c, inner, t_len, &mut mlp_out);
+        // mlp_out = h @ proj -> [T, C]; x += mlp_out
+        linear_fast_f32(&h, &bw.proj, c, inner, t_len, &mut mlp_out);
         for i in 0..t_len * c {
             x[i] += mlp_out[i];
         }
@@ -1144,6 +1224,326 @@ pub fn linear_transposed_f32(x: &[f32], w_t: &[f32], n: usize, k: usize, m: usiz
             for r in 0..n {
                 or[r] += xv * wr[r];
             }
+        }
+    }
+}
+
+/// Dispatch a matmul against a [`FastWeight`] layout, choosing the packed32 path when the weight
+/// was packed and falling back to the transposed kernel otherwise.
+#[inline]
+pub fn linear_fast_f32(
+    x: &[f32],
+    w: &FastWeight,
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    match w {
+        FastWeight::Packed32(p) => linear_packed32_f32(x, p, n, k, m, out),
+        FastWeight::Transposed(t) => linear_transposed_f32(x, t, n, k, m, out),
+    }
+}
+
+/// Outer-product GEMM over a 32-column-packed weight `[n/32, k, 32]`:
+/// `out[t, r] = sum_kk x[t, kk] * packed[(r/32)*k*32 + kk*32 + (r%32)]`.
+///
+/// The packing keeps each 32-column weight slab contiguous in memory (`+32` floats per `kk` step)
+/// so the AVX-512 kernel streams it from L1 instead of striding by `n`. Large problems (`m` and
+/// `m*k*n` both big enough) are split across up to 4 threads over disjoint row chunks.
+pub fn linear_packed32_f32(
+    x: &[f32],
+    packed: &[f32],
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    assert!(n % 32 == 0, "linear_packed32_f32: n ({n}) must be a multiple of 32");
+    assert!(packed.len() >= n * k, "linear_packed32_f32: packed too small");
+    assert!(x.len() >= m * k, "linear_packed32_f32: x too small");
+    assert!(out.len() >= m * n, "linear_packed32_f32: out too small");
+    if m == 0 || n == 0 {
+        return;
+    }
+    let out = &mut out[..m * n];
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let x = &x[..m * k];
+    let packed = &packed[..n * k];
+
+    // Split large work across up to 4 threads over disjoint output-row chunks. Each thread reads
+    // the shared `packed` weight and writes only its own `out[..]` slice, so there is no sharing.
+    let m_k_n = m.saturating_mul(k).saturating_mul(n);
+    if m >= 48 && m_k_n >= 2_000_000 {
+        // Chunk sizes rounded to multiples of 6 (the AVX-512 token tile); last chunk takes remainder.
+        let mut t0 = 0usize;
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(4);
+        let base = (m + 3) / 4; // aim for ~4 chunks
+        let chunk = ((base + 5) / 6) * 6; // round up to a multiple of 6
+        let chunk = chunk.max(6);
+        while t0 < m {
+            let t1 = (t0 + chunk).min(m);
+            chunks.push((t0, t1));
+            t0 = t1;
+        }
+        if chunks.len() > 1 {
+            // Split `out` into `chunks.len()` contiguous slices via split_at_mut so each thread
+            // owns a disjoint output region; borrows are proven disjoint at the split sites.
+            let mut pieces: Vec<&mut [f32]> = Vec::with_capacity(chunks.len());
+            let mut rest: &mut [f32] = out;
+            for &(a, b) in &chunks {
+                let len = (b - a) * n;
+                let (head, tail) = rest.split_at_mut(len);
+                pieces.push(head);
+                rest = tail;
+            }
+            let last_range = chunks.pop().unwrap();
+            let last_piece = pieces.pop().unwrap();
+            std::thread::scope(|s| {
+                for (&(a, b), piece) in chunks.iter().zip(pieces.into_iter()) {
+                    s.spawn(move || {
+                        linear_packed32_chunk(&x[a * k..b * k], packed, n, k, b - a, piece);
+                    });
+                }
+                linear_packed32_chunk(
+                    &x[last_range.0 * k..last_range.1 * k],
+                    packed,
+                    n,
+                    k,
+                    last_range.1 - last_range.0,
+                    last_piece,
+                );
+            });
+            return;
+        }
+    }
+    linear_packed32_chunk(x, packed, n, k, m, out);
+}
+
+/// Run the packed32 GEMM over exactly `m` tokens (`x.len() == m * k`, `out.len() == m * n`).
+fn linear_packed32_chunk(
+    x: &[f32],
+    packed: &[f32],
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), m * k);
+    debug_assert_eq!(out.len(), m * n);
+    if m == 0 {
+        return;
+    }
+    let xs = x;
+    let os = out;
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            if is_x86_feature_detected!("avx512f") {
+                linear_packed32_avx512(xs, packed, n, k, m, os);
+                return;
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                linear_packed32_avx2(xs, packed, n, k, m, os);
+                return;
+            }
+        }
+    }
+    linear_packed32_scalar(xs, packed, n, k, m, os);
+}
+
+/// Portable (scalar) packed32 outer-product GEMM: `out[t, r] = sum_kk x[t, kk] * packed[slab, kk, lane]`.
+#[inline]
+fn linear_packed32_scalar(
+    x: &[f32],
+    packed: &[f32],
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    out[..m * n].fill(0.0);
+    let nslabs = n / 32;
+    for slab in 0..nslabs {
+        let wslab = &packed[slab * k * 32..(slab + 1) * k * 32];
+        for t in 0..m {
+            let xr = &x[t * k..(t + 1) * k];
+            let or = &mut out[t * n + slab * 32..t * n + (slab + 1) * 32];
+            for kk in 0..k {
+                let xv = xr[kk];
+                let wr = &wslab[kk * 32..(kk + 1) * 32];
+                for lane in 0..32 {
+                    or[lane] += xv * wr[lane];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn linear_packed32_avx512(
+    x: &[f32],
+    packed: &[f32],
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let xp = x.as_ptr();
+    let wp = packed.as_ptr();
+    let op = out.as_mut_ptr();
+    let nslabs = n / 32;
+    // Outer loop over contiguous 32-col weight slabs: each slab is k*32 floats streamed sequentially.
+    for slab in 0..nslabs {
+        let wslab = wp.add(slab * k * 32);
+        let mut t = 0usize;
+        // 6 tokens x 32 cols = 12 ZMM accumulators (6 high + 6 low halves of 2x ZMM each slab).
+        while t + 6 <= m {
+            let mut acc = [_mm512_setzero_ps(); 12];
+            let x0 = xp.add(t * k);
+            let x1 = xp.add((t + 1) * k);
+            let x2 = xp.add((t + 2) * k);
+            let x3 = xp.add((t + 3) * k);
+            let x4 = xp.add((t + 4) * k);
+            let x5 = xp.add((t + 5) * k);
+            for kk in 0..k {
+                let wr = wslab.add(kk * 32);
+                let w0 = _mm512_loadu_ps(wr);
+                let w1 = _mm512_loadu_ps(wr.add(16));
+                let b0 = _mm512_set1_ps(*x0.add(kk));
+                acc[0] = _mm512_fmadd_ps(b0, w0, acc[0]);
+                acc[1] = _mm512_fmadd_ps(b0, w1, acc[1]);
+                let b1 = _mm512_set1_ps(*x1.add(kk));
+                acc[2] = _mm512_fmadd_ps(b1, w0, acc[2]);
+                acc[3] = _mm512_fmadd_ps(b1, w1, acc[3]);
+                let b2 = _mm512_set1_ps(*x2.add(kk));
+                acc[4] = _mm512_fmadd_ps(b2, w0, acc[4]);
+                acc[5] = _mm512_fmadd_ps(b2, w1, acc[5]);
+                let b3 = _mm512_set1_ps(*x3.add(kk));
+                acc[6] = _mm512_fmadd_ps(b3, w0, acc[6]);
+                acc[7] = _mm512_fmadd_ps(b3, w1, acc[7]);
+                let b4 = _mm512_set1_ps(*x4.add(kk));
+                acc[8] = _mm512_fmadd_ps(b4, w0, acc[8]);
+                acc[9] = _mm512_fmadd_ps(b4, w1, acc[9]);
+                let b5 = _mm512_set1_ps(*x5.add(kk));
+                acc[10] = _mm512_fmadd_ps(b5, w0, acc[10]);
+                acc[11] = _mm512_fmadd_ps(b5, w1, acc[11]);
+            }
+            let o = op.add(t * n + slab * 32);
+            _mm512_storeu_ps(o, acc[0]);
+            _mm512_storeu_ps(o.add(16), acc[1]);
+            let o1 = op.add((t + 1) * n + slab * 32);
+            _mm512_storeu_ps(o1, acc[2]);
+            _mm512_storeu_ps(o1.add(16), acc[3]);
+            let o2 = op.add((t + 2) * n + slab * 32);
+            _mm512_storeu_ps(o2, acc[4]);
+            _mm512_storeu_ps(o2.add(16), acc[5]);
+            let o3 = op.add((t + 3) * n + slab * 32);
+            _mm512_storeu_ps(o3, acc[6]);
+            _mm512_storeu_ps(o3.add(16), acc[7]);
+            let o4 = op.add((t + 4) * n + slab * 32);
+            _mm512_storeu_ps(o4, acc[8]);
+            _mm512_storeu_ps(o4.add(16), acc[9]);
+            let o5 = op.add((t + 5) * n + slab * 32);
+            _mm512_storeu_ps(o5, acc[10]);
+            _mm512_storeu_ps(o5.add(16), acc[11]);
+            t += 6;
+        }
+        // Tail: < 6 remaining tokens.
+        while t < m {
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let xr = xp.add(t * k);
+            for kk in 0..k {
+                let wr = wslab.add(kk * 32);
+                let b = _mm512_set1_ps(*xr.add(kk));
+                acc0 = _mm512_fmadd_ps(b, _mm512_loadu_ps(wr), acc0);
+                acc1 = _mm512_fmadd_ps(b, _mm512_loadu_ps(wr.add(16)), acc1);
+            }
+            let o = op.add(t * n + slab * 32);
+            _mm512_storeu_ps(o, acc0);
+            _mm512_storeu_ps(o.add(16), acc1);
+            t += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_packed32_avx2(
+    x: &[f32],
+    packed: &[f32],
+    n: usize,
+    k: usize,
+    m: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let xp = x.as_ptr();
+    let wp = packed.as_ptr();
+    let op = out.as_mut_ptr();
+    let nslabs = n / 32;
+    for slab in 0..nslabs {
+        let wslab = wp.add(slab * k * 32);
+        let mut t = 0usize;
+        while t + 2 <= m {
+            let mut acc = [_mm256_setzero_ps(); 8];
+            let x0 = xp.add(t * k);
+            let x1 = xp.add((t + 1) * k);
+            for kk in 0..k {
+                let wr = wslab.add(kk * 32);
+                let w0 = _mm256_loadu_ps(wr);
+                let w1 = _mm256_loadu_ps(wr.add(8));
+                let w2 = _mm256_loadu_ps(wr.add(16));
+                let w3 = _mm256_loadu_ps(wr.add(24));
+                let b0 = _mm256_set1_ps(*x0.add(kk));
+                acc[0] = _mm256_fmadd_ps(b0, w0, acc[0]);
+                acc[1] = _mm256_fmadd_ps(b0, w1, acc[1]);
+                acc[2] = _mm256_fmadd_ps(b0, w2, acc[2]);
+                acc[3] = _mm256_fmadd_ps(b0, w3, acc[3]);
+                let b1 = _mm256_set1_ps(*x1.add(kk));
+                acc[4] = _mm256_fmadd_ps(b1, w0, acc[4]);
+                acc[5] = _mm256_fmadd_ps(b1, w1, acc[5]);
+                acc[6] = _mm256_fmadd_ps(b1, w2, acc[6]);
+                acc[7] = _mm256_fmadd_ps(b1, w3, acc[7]);
+            }
+            let o = op.add(t * n + slab * 32);
+            _mm256_storeu_ps(o, acc[0]);
+            _mm256_storeu_ps(o.add(8), acc[1]);
+            _mm256_storeu_ps(o.add(16), acc[2]);
+            _mm256_storeu_ps(o.add(24), acc[3]);
+            let o1 = op.add((t + 1) * n + slab * 32);
+            _mm256_storeu_ps(o1, acc[4]);
+            _mm256_storeu_ps(o1.add(8), acc[5]);
+            _mm256_storeu_ps(o1.add(16), acc[6]);
+            _mm256_storeu_ps(o1.add(24), acc[7]);
+            t += 2;
+        }
+        while t < m {
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut acc2 = _mm256_setzero_ps();
+            let mut acc3 = _mm256_setzero_ps();
+            let xr = xp.add(t * k);
+            for kk in 0..k {
+                let wr = wslab.add(kk * 32);
+                let b = _mm256_set1_ps(*xr.add(kk));
+                acc0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(wr), acc0);
+                acc1 = _mm256_fmadd_ps(b, _mm256_loadu_ps(wr.add(8)), acc1);
+                acc2 = _mm256_fmadd_ps(b, _mm256_loadu_ps(wr.add(16)), acc2);
+                acc3 = _mm256_fmadd_ps(b, _mm256_loadu_ps(wr.add(24)), acc3);
+            }
+            let o = op.add(t * n + slab * 32);
+            _mm256_storeu_ps(o, acc0);
+            _mm256_storeu_ps(o.add(8), acc1);
+            _mm256_storeu_ps(o.add(16), acc2);
+            _mm256_storeu_ps(o.add(24), acc3);
+            t += 1;
         }
     }
 }
@@ -1835,10 +2235,14 @@ impl RopeTables {
         let max_pos = cfg.max_seq_len.saturating_sub(1).max(1);
         let mut cos = vec![0.0f32; (max_pos + 1) * half_d];
         let mut sin = vec![0.0f32; (max_pos + 1) * half_d];
+        // Hoist the `half_d` inverse frequencies out of the position loop: `half_d` `powf`
+        // calls instead of `(max_pos + 1) * half_d`.
+        let inv_freqs: Vec<f32> = (0..half_d)
+            .map(|j| 1.0 / cfg.rope_base.powf(j as f64 / half_d as f64) as f32)
+            .collect();
         for pos in 0..=max_pos {
             for j in 0..half_d {
-                let inv_freq = 1.0 / cfg.rope_base.powf(j as f64 / half_d as f64) as f32;
-                let ang = pos as f32 * inv_freq;
+                let ang = pos as f32 * inv_freqs[j];
                 cos[pos * half_d + j] = ang.cos();
                 sin[pos * half_d + j] = ang.sin();
             }
@@ -1948,7 +2352,7 @@ fn load_model_uncached(
     let cfg = SmallModelConfig::parse(&cfg_doc)?;
     let raw = fs::read(st_path)
         .map_err(|e| SmallModelError::Io(format!("{}: {e}", st_path.display())))?;
-    let tensors = parse_safetensors(&raw)?;
+    let tensors = parse_safetensors_needed(&raw, true)?;
     let weights = build_weights(&cfg, &tensors)?;
     let cal = if metrics_path.is_file() {
         let m = read_json(metrics_path)?;
@@ -2206,6 +2610,121 @@ mod tests {
         let sum: f32 = probs[..nc].iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "probs={:?}", &probs[..nc]);
         assert!(probs[..nc].iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    #[test]
+    fn pack_32col_matches_layout() {
+        // 4 slabs x 5 cols, values encode (slab, col, lane) so a layout mistake is obvious.
+        let rows = 128usize;
+        let cols = 5usize;
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| (i as f32) * 0.01 - 3.0)
+            .collect();
+        let packed = pack_32col(&src, rows, cols).expect("packable");
+        assert_eq!(packed.len(), rows * cols);
+        for slab in 0..rows / 32 {
+            for c in 0..cols {
+                for lane in 0..32 {
+                    let expect = src[(slab * 32 + lane) * cols + c];
+                    let got = packed[slab * cols * 32 + c * 32 + lane];
+                    assert_eq!(got, expect, "slab {slab} col {c} lane {lane}");
+                }
+            }
+        }
+        // Not packable: rows < 32, rows % 32 != 0, or cols == 0.
+        assert!(pack_32col(&src, 31, 5).is_none());
+        assert!(pack_32col(&src, 33, 5).is_none());
+        assert!(pack_32col(&src, 128, 0).is_none());
+        // FastWeight routes through the packed path only when packable.
+        let fw = FastWeight::from_row_major(&src, rows, cols);
+        assert!(matches!(fw, FastWeight::Packed32(_)));
+        let fw_odd = FastWeight::from_row_major(&src, 33, cols);
+        assert!(matches!(fw_odd, FastWeight::Transposed(_)));
+    }
+
+    #[test]
+    fn linear_packed32_matches_scalar() {
+        // Shapes with n a multiple of 32; exercise m tails (< 6, 1..5, > 6) and k edges.
+        for (m, k, n) in [
+            (1usize, 32usize, 32usize),
+            (3, 64, 64),
+            (7, 96, 32),
+            (13, 128, 96),
+            (48, 64, 32), // hits the threaded path
+            (97, 33, 64), // odd k and m
+            (256, 128, 512), // large: exercises 4-thread path (m*k*n >> 2M)
+        ] {
+            let x: Vec<f32> = (0..m * k).map(|i| ((i * 37) % 17) as f32 * 0.1 - 0.8).collect();
+            let w: Vec<f32> = (0..n * k).map(|i| ((i * 53) % 13) as f32 * 0.2 - 1.0).collect();
+            let packed = pack_32col(&w, n, k).expect("n multiple of 32 packs");
+
+            let mut out = vec![0.0f32; m * n];
+            linear_packed32_f32(&x, &packed, n, k, m, &mut out);
+
+            // Scalar reference: out[t, r] = sum_kk x[t, kk] * w[r, kk]
+            for t in 0..m {
+                for r in 0..n {
+                    let mut s = 0.0f32;
+                    for i in 0..k {
+                        s += x[t * k + i] * w[r * k + i];
+                    }
+                    assert!(
+                        (out[t * n + r] - s).abs() < 1e-3,
+                        "shape ({m},{k},{n}) ({t},{r}): {} vs {s}",
+                        out[t * n + r]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn safetensors_skip_lm_head() {
+        // lm_head.weight present in the blob but skipped when requested.
+        let vals: Vec<f32> = (0..4).map(|i| i as f32).collect();
+        let raw_vals: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let header = serde_json::json!({
+            "keep": {"dtype": "F32", "shape": [4], "data_offsets": [0, raw_vals.len()]},
+            "lm_head.weight": {"dtype": "F32", "shape": [4], "data_offsets": [0, raw_vals.len()]}
+        });
+        let hb = serde_json::to_vec(&header).unwrap();
+        let mut blob = (hb.len() as u64).to_le_bytes().to_vec();
+        blob.extend_from_slice(&hb);
+        blob.extend_from_slice(&raw_vals);
+
+        let all = parse_safetensors(&blob).unwrap();
+        assert!(all.contains_key("lm_head.weight"));
+        assert!(all.contains_key("keep"));
+
+        let skipped = parse_safetensors_needed(&blob, true).unwrap();
+        assert!(!skipped.contains_key("lm_head.weight"), "lm_head should be skipped");
+        assert!(skipped.contains_key("keep"));
+        assert_eq!(skipped["keep"].data, vals);
+    }
+
+    #[test]
+    fn linear_packed32_oversized_scratch_safe() {
+        // Reusing max_seq_len-sized buffers for smaller m must never touch beyond m*n or OOB.
+        let (m, k, n) = (5usize, 32usize, 64usize);
+        let mut x = vec![99.0f32; (m + 12) * k];
+        for i in 0..m * k {
+            x[i] = ((i * 19) % 11) as f32 * 0.1 - 0.5;
+        }
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 29) % 13) as f32 * 0.1 - 0.6).collect();
+        let packed = pack_32col(&w, n, k).unwrap();
+
+        let sentinel = -777.0f32;
+        let mut out = vec![sentinel; (m + 3) * n];
+        linear_packed32_f32(&x, &packed, n, k, m, &mut out);
+
+        // Verify exact outputs in [0..m*n] and untouched sentinel tail [m*n..].
+        for t in 0..m {
+            for r in 0..n {
+                let s: f32 = (0..k).map(|i| x[t * k + i] * w[r * k + i]).sum();
+                assert!((out[t * n + r] - s).abs() < 1e-4);
+            }
+        }
+        assert!(out[m * n..].iter().all(|&v| v == sentinel));
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {
