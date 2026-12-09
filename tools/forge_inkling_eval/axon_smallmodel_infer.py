@@ -16,6 +16,7 @@ STRICT SAFETY: CPU or GPU 0 ONLY. Unconditionally refuses GPU 1 (`cuda:1` / `cer
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import math
@@ -82,10 +83,62 @@ DEFAULT_TORCH_VENV_PYTHON = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/age
 DEFAULT_UNIX_SOCKET = Path("/run/axon-smallmodel.sock")
 _MODEL_CACHE: dict[tuple[str, str], tuple[str, Any, axon_sm.AxonSmallModelConfig, str]] = {}
 _TOKENIZER_CACHE: dict[str, Any] = {}
+_NATIVE_CFG_CACHE: dict[str, dict[str, Any]] = {}
+_NATIVE_LIB_CANDIDATES: tuple[str, ...] = (
+    "/home/cklaus/projects/axon/target/release/libaxon_metal.so",
+    "/usr/local/lib/libaxon_metal.so",
+)
+_NATIVE_LIB: Any = None
+_NATIVE_LIB_TRIED = False
 
 
 def _torch_available() -> bool:
     return importlib.util.find_spec("torch") is not None
+
+
+def _get_native_smallmodel_lib() -> Any:
+    """Lazily load the zero-PyTorch AVX-512F/AVX2 native small-model engine (`libaxon_metal.so`).
+
+    Returns the bound `ctypes.CDLL` (with `axon_metal_smallmodel_ready() == 1` and the
+    `axon_metal_smallmodel_*` surface bound), or `None` when the library is absent, unloadable,
+    or reports not-ready. Same candidate priority as `metal_rsi_accel.py`.
+    """
+    global _NATIVE_LIB, _NATIVE_LIB_TRIED
+    if _NATIVE_LIB_TRIED:
+        return _NATIVE_LIB
+    _NATIVE_LIB_TRIED = True
+    for path in _NATIVE_LIB_CANDIDATES:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+        except Exception:
+            continue
+        try:
+            lib.axon_metal_smallmodel_ready.restype = ctypes.c_int32
+            lib.axon_metal_smallmodel_ready.argtypes = []
+            if int(lib.axon_metal_smallmodel_ready()) != 1:
+                continue
+
+            lib.axon_metal_smallmodel_clear_cache.restype = ctypes.c_int32
+            lib.axon_metal_smallmodel_clear_cache.argtypes = []
+
+            lib.axon_metal_smallmodel_classify_bytes.restype = ctypes.c_int32
+            lib.axon_metal_smallmodel_classify_bytes.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+        except Exception:
+            continue
+        _NATIVE_LIB = lib
+        return _NATIVE_LIB
+    return None
 
 
 def load_jev_calibration(served_dir: Path = DEFAULT_SERVED_DIR) -> dict[str, Any] | None:
@@ -173,6 +226,13 @@ def _run_via_torch_venv(payload: dict[str, Any], *, timeout_s: float = 8.0) -> d
 def clear_model_cache() -> None:
     _MODEL_CACHE.clear()
     _TOKENIZER_CACHE.clear()
+    _NATIVE_CFG_CACHE.clear()
+    lib = _get_native_smallmodel_lib()
+    if lib is not None:
+        try:
+            lib.axon_metal_smallmodel_clear_cache()
+        except Exception:
+            pass
 
 
 def _resolve_served_model(
@@ -219,6 +279,131 @@ def encode_text_tokens(text: str, cfg: axon_sm.AxonSmallModelConfig, max_tokens:
             pass
     raw = text.encode("utf-8", errors="replace")[:limit]
     return [b % cfg.vocab_size for b in raw]
+
+
+def _native_can_serve(cfg_doc: dict[str, Any]) -> bool:
+    """True when `config.json` describes a model the native AVX-512F/AVX2 engine implements exactly."""
+    try:
+        n_classes = int(cfg_doc.get("num_decision_classes") or 0)
+    except (TypeError, ValueError):
+        return False
+    if n_classes <= 0:
+        return False
+    if cfg_doc.get("tokenizer_path"):
+        return False
+    if bool(cfg_doc.get("use_gated_deltanet")):
+        return False
+    if bool(cfg_doc.get("use_swiglu")):
+        return False
+    try:
+        eagle_dim = int(cfg_doc.get("eagle_hidden_dim") or 0)
+    except (TypeError, ValueError):
+        return False
+    if eagle_dim > 0:
+        return False
+    return True
+
+
+def _try_native_classify_content_decision(
+    model_type: str,
+    text: str,
+    *,
+    served_dir: Path = DEFAULT_SERVED_DIR,
+    max_tokens: int = 256,
+) -> dict[str, Any] | None:
+    """Zero-PyTorch native classification via `libaxon_metal.so` when the served model is a plain
+    decision-head checkpoint. Returns `None` for a clean, transparent fallback to PyTorch.
+    """
+    lib = _get_native_smallmodel_lib()
+    if lib is None:
+        return None
+    link = served_dir / model_type
+    if not link.is_dir():
+        return None
+    try:
+        resolved_path = link.resolve()
+    except OSError:
+        return None
+    cfg_path = resolved_path / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        mtime_ns = cfg_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    cache_key = f"{resolved_path}:{mtime_ns}"
+    cached = _NATIVE_CFG_CACHE.get(cache_key)
+    if cached is not None:
+        cfg_doc = cached
+    else:
+        try:
+            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(cfg_doc, dict):
+            return None
+        if len(_NATIVE_CFG_CACHE) >= 32:
+            for stale in list(_NATIVE_CFG_CACHE)[:-31]:
+                _NATIVE_CFG_CACHE.pop(stale, None)
+        _NATIVE_CFG_CACHE[cache_key] = cfg_doc
+    if not _native_can_serve(cfg_doc):
+        return None
+
+    labels = cfg_doc.get("decision_labels")
+    if isinstance(labels, list) and labels and all(isinstance(x, str) for x in labels):
+        label_list = list(labels)
+    else:
+        label_list = []
+    max_classes = max(len(label_list), int(cfg_doc.get("num_decision_classes") or 0))
+    if max_classes <= 0:
+        return None
+
+    t0 = time.perf_counter()
+    try:
+        mdir_bytes = str(resolved_path).encode("utf-8")
+        text_bytes = text.encode("utf-8", errors="replace")
+        out_probs = (ctypes.c_float * max_classes)()
+        out_nc = ctypes.c_size_t(0)
+        rc = int(
+            lib.axon_metal_smallmodel_classify_bytes(
+                mdir_bytes,
+                len(mdir_bytes),
+                text_bytes,
+                len(text_bytes),
+                int(max_tokens),
+                out_probs,
+                max_classes,
+                ctypes.byref(out_nc),
+            )
+        )
+    except Exception:
+        return None
+    if rc != 0 or int(out_nc.value) == 0:
+        return None
+    n = int(out_nc.value)
+    probs = [float(out_probs[i]) for i in range(n)]
+    best_idx = int(max(range(n), key=lambda i: probs[i]))
+    labels_out = (
+        label_list[:n]
+        + [f"class_{i}" for i in range(len(label_list), n)]
+        if len(label_list) >= n
+        else [f"class_{i}" for i in range(n)]
+    )
+    best_label = labels_out[best_idx] if best_idx < len(labels_out) else f"class_{best_idx}"
+    return {
+        "available": True,
+        "backend": "axon_metal_avx512_native",
+        "mode": "latent_decision_head",
+        "model_type": model_type,
+        "version": resolved_path.name,
+        "decision": best_label,
+        "confidence": round(float(probs[best_idx]), 5),
+        "probs": {
+            labels_out[i] if i < len(labels_out) else f"class_{i}": round(float(p), 5) for i, p in enumerate(probs)
+        },
+        "generated_tokens": 0,
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 def score_text_nll(
@@ -278,6 +463,12 @@ def classify_content_decision(
 ) -> dict[str, Any]:
     """Zero-token JEPA/latent-head classification (skips `lm_head` when `decision_head` is present)."""
     axon_sm.assert_gpu0_only(device)
+    if device == "cpu" and os.environ.get("AXON_SMALLMODEL_DISABLE_NATIVE", "0") != "1":
+        native = _try_native_classify_content_decision(
+            model_type, text, served_dir=served_dir, max_tokens=max_tokens
+        )
+        if native is not None:
+            return native
     t0 = time.perf_counter()
     loaded = _resolve_served_model(model_type, served_dir=served_dir, device=device)
     if loaded is None:
@@ -529,6 +720,25 @@ def decide_cascade(
 ) -> dict[str, Any]:
     """2-stage JEPA -> Jev -> Escalate cascade (0 generated tokens on both fast stages)."""
     axon_sm.assert_gpu0_only(device)
+    if device == "cpu" and os.environ.get("AXON_SMALLMODEL_DISABLE_NATIVE", "0") != "1":
+        native = _try_native_classify_content_decision(
+            model_type, text, served_dir=served_dir, max_tokens=max_tokens
+        )
+        if native is not None:
+            native_conf = float(native["confidence"])
+            native_lbl = str(native["decision"])
+            if candidate_labels:
+                native_lbl = next((l for l in candidate_labels if l.lower() == native_lbl.lower()), native_lbl)
+                native_conf = float(native["probs"].get(native_lbl, native_conf))
+            if native_conf >= jepa_confidence_threshold:
+                native["cascade_stage"] = "stage1_jepa_fast"
+                native["escalate"] = False
+                native["decision"] = native_lbl
+                native["confidence"] = round(native_conf, 5)
+                return native
+            native["cascade_stage"] = "stage3_escalate"
+            native["escalate"] = True
+            return native
     if not _torch_available() and allow_venv_bridge and (served_dir / model_type).exists():
         bridged = _run_via_torch_venv(
             {
@@ -731,6 +941,24 @@ def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
     return f"{header}{sum_str}diff:\n{snippet}"
 
 
+def _annotate_prescreen_native(res: dict[str, Any]) -> dict[str, Any]:
+    """Attach `shadow_risk_tier` to a native `latent_decision_head` result (identical to the PyTorch branch)."""
+    dec = str(res.get("decision", "")).lower()
+    res["shadow_risk_tier"] = (
+        "high_novelty_escalate"
+        if any(k in dec for k in ("high", "escalate", "reject", "changes", "warn"))
+        else "familiar_low_risk"
+    )
+    return res
+
+
+def _annotate_route_native(res: dict[str, Any]) -> dict[str, Any]:
+    """Attach `shadow_route` to a native `latent_decision_head` result (identical to the PyTorch branch)."""
+    dec = str(res.get("decision", "")).lower()
+    res["shadow_route"] = "deep_escalation" if any(k in dec for k in ("deep", "escalate", "neon")) else "fast_local"
+    return res
+
+
 def shadow_prescreen_diff(
     diff_text: str,
     summary: str = "",
@@ -743,6 +971,12 @@ def shadow_prescreen_diff(
     """Shadow diff pre-screener backed by `axon-small-reviewer` JEPA decision head (never blocks verdicts)."""
     axon_sm.assert_gpu0_only(device)
     sample = format_reviewer_diff_features(diff_text, summary)
+    if device == "cpu" and os.environ.get("AXON_SMALLMODEL_DISABLE_NATIVE", "0") != "1":
+        native = _try_native_classify_content_decision(
+            "axon-small-reviewer", sample, served_dir=served_dir, max_tokens=384
+        )
+        if native is not None:
+            return _annotate_prescreen_native(native)
     if not _torch_available() and allow_venv_bridge and (served_dir / "axon-small-reviewer").exists():
         bridged = _run_via_torch_venv(
             {
@@ -783,6 +1017,12 @@ def shadow_route_hint(
 ) -> dict[str, Any]:
     """Shadow route hint backed by `axon-small-router` JEPA/Jev cascade (`fast_local` vs `deep_escalation`)."""
     axon_sm.assert_gpu0_only(device)
+    if device == "cpu" and os.environ.get("AXON_SMALLMODEL_DISABLE_NATIVE", "0") != "1":
+        native = _try_native_classify_content_decision(
+            "axon-small-router", prompt_text[:1024], served_dir=served_dir, max_tokens=128
+        )
+        if native is not None:
+            return _annotate_route_native(native)
     if not _torch_available() and allow_venv_bridge and (served_dir / "axon-small-router").exists():
         bridged = _run_via_torch_venv(
             {
@@ -1144,6 +1384,53 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue(r_cas["available"])
             self.assertEqual(r_cas["cascade_stage"], "stage3_escalate")
             self.assertTrue(r_cas["escalate"])
+
+    def test_native_shadow_parity_with_torch(self) -> None:
+        """Zero-PyTorch AVX-512F/AVX2 native path: parity with PyTorch on served decision-head models."""
+        if _get_native_smallmodel_lib() is None:
+            self.skipTest("libaxon_metal.so (zero-PyTorch smallmodel engine) not available")
+        for mtype in ("axon-small-reviewer", "axon-small-router"):
+            if not (DEFAULT_SERVED_DIR / mtype).is_dir():
+                self.skipTest(f"{mtype} not served in {DEFAULT_SERVED_DIR}")
+
+        diff_text = "+def fast_loop(n):\n+    return n\n"
+        prompt_text = "def fast_loop(n): return n"
+        native_rev = shadow_prescreen_diff(diff_text, "ok")
+        self.assertTrue(native_rev["available"])
+        self.assertIn(native_rev["shadow_risk_tier"], ("high_novelty_escalate", "familiar_low_risk"))
+        native_rt = shadow_route_hint(prompt_text)
+        self.assertTrue(native_rt["available"])
+        self.assertIn(native_rt["shadow_route"], ("fast_local", "deep_escalation"))
+        if not _torch_available():
+            return
+
+        old = os.environ.get("AXON_SMALLMODEL_DISABLE_NATIVE")
+        try:
+            os.environ["AXON_SMALLMODEL_DISABLE_NATIVE"] = "1"
+            torch_rev = shadow_prescreen_diff(diff_text, "ok")
+            torch_rt = shadow_route_hint(prompt_text)
+        finally:
+            if old is None:
+                os.environ.pop("AXON_SMALLMODEL_DISABLE_NATIVE", None)
+            else:
+                os.environ["AXON_SMALLMODEL_DISABLE_NATIVE"] = old
+
+        self.assertTrue(torch_rev["available"])
+        self.assertTrue(torch_rt["available"])
+        self.assertNotEqual(torch_rev.get("backend"), "axon_metal_avx512_native")
+        self.assertNotEqual(torch_rt.get("backend"), "axon_metal_avx512_native")
+        for native, torch_res, key in ((native_rev, torch_rev, "shadow_risk_tier"), (native_rt, torch_rt, "shadow_route")):
+            self.assertEqual(native.get("backend"), "axon_metal_avx512_native")
+            self.assertEqual(native["mode"], "latent_decision_head")
+            self.assertEqual(native["decision"], torch_res["decision"])
+            self.assertEqual(native[key], torch_res[key])
+            self.assertEqual(len(native["probs"]), len(torch_res["probs"]))
+            wrong = sum(1 for lbl, p in native["probs"].items() if abs(p - torch_res["probs"].get(lbl, 0.0)) >= 1e-3)
+            max_abs_diff = max(
+                abs(p - torch_res["probs"].get(lbl, 0.0)) for lbl, p in native["probs"].items()
+            )
+            self.assertEqual(wrong, 0, f"WrongAcc={wrong} for {key}")
+            self.assertLess(max_abs_diff, 1e-3, f"max_abs_diff={max_abs_diff} for {key}")
 
 
 def _handle_rpc_payload(req: dict[str, Any], *, default_served_dir: Path = DEFAULT_SERVED_DIR, default_device: str = "cpu") -> dict[str, Any]:
