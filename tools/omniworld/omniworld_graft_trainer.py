@@ -334,6 +334,109 @@ def _load_trajectory_tensors(
     )
 
 
+def _load_episode_sequences(
+    traj_jsonl: Path,
+    feat_dim: int = 24,
+    n_opcodes: int = 16,
+    sense_dim: int = 8,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Load training episodes (first 80%) as aligned per-episode tensors.
+
+    Returns a list of (x_ep, a_ep, y_ep, sym_ep, sense_ep) where:
+      - x_ep: [T, feat_dim] normalized state features
+      - a_ep: [T] action IDs
+      - y_ep: [T, feat_dim] target next state features
+      - sym_ep: [T] target opcode IDs
+      - sense_ep: [T, sense_dim] target sense vectors
+
+    Uses the same first-80% episode split as _load_val_episodes uses last-20%.
+    """
+    by_ep: dict[str, list[dict[str, Any]]] = {}
+    with open(traj_jsonl, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            ep_id = str(rec.get("episode_id", "ep0"))
+            assert_not_holdout(ep_id)
+            assert_not_holdout(str(rec.get("world_mode", "")))
+            by_ep.setdefault(ep_id, []).append(rec)
+
+    ep_ids = sorted(by_ep.keys())
+    # Training: first 80% of episodes (val uses last 20%)
+    train_end = max(1, int(len(ep_ids) * 0.8))
+    train_ids = ep_ids[:train_end]
+
+    episodes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for ep_id in train_ids:
+        recs = sorted(by_ep[ep_id], key=lambda r: int(r.get("step", 0)))
+        if not recs:
+            continue
+
+        x_list: list[list[float]] = []
+        a_list: list[int] = []
+        y_list: list[list[float]] = []
+        sym_list: list[int] = []
+        sense_list: list[list[float]] = []
+
+        for i in range(len(recs)):
+            cur = recs[i]
+            nxt = recs[i + 1] if (i + 1) < len(recs) else None
+
+            # State vector (x) from current record
+            if "state_vector" in cur:
+                xv = _pad_or_trim(_finite_or_zero(cur["state_vector"]), feat_dim)
+            else:
+                xv = encode_tick_features(cur.get("tick") or {}, feat_dim)
+
+            # Action ID from current record
+            act_str = str(cur.get("action") or "none").lower()
+            act_id = ACTION_TO_ID.get(act_str, 0)
+
+            # Target state vector (y): from cur's embedded transition, or nxt's state
+            # as fallback.  Terminal step uses self-loop (y = x) to keep list lengths
+            # aligned, matching the _load_val_episodes pattern.
+            if nxt is None:
+                yv = xv  # self-loop at terminal step
+            elif "next_tick" in cur and isinstance(cur["next_tick"], dict):
+                yv = encode_tick_features(cur["next_tick"], feat_dim)
+            elif "next_state_vector" in cur:
+                yv = _pad_or_trim(_finite_or_zero(cur["next_state_vector"]), feat_dim)
+            else:
+                yv = _pad_or_trim(_finite_or_zero(nxt["state_vector"]), feat_dim) \
+                    if "state_vector" in nxt else encode_tick_features(nxt.get("tick") or {}, feat_dim)
+
+            # Opcode target from cur's embedded transition (caused by cur's action);
+            # terminal step falls back to cur's own opcode.
+            if isinstance(cur.get("next_tick"), dict):
+                opcode_target = cur["next_tick"].get("sym_state", {}).get("opcode")
+            else:
+                opcode_target = cur.get("opcode")
+            sym_id = _opcode_to_id(opcode_target, n_opcodes)
+
+            # Sense target from cur's delta (perceptual feedback for cur's action)
+            sense_vec = _sense_vec_from_delta_or_tick(cur, sense_dim)
+
+            x_list.append(xv)
+            a_list.append(act_id)
+            y_list.append(yv)
+            sym_list.append(sym_id)
+            sense_list.append(sense_vec)
+
+        if x_list:
+            episodes.append((
+                torch.tensor(x_list, dtype=torch.float32),
+                torch.tensor(a_list, dtype=torch.long),
+                torch.tensor(y_list, dtype=torch.float32),
+                torch.tensor(sym_list, dtype=torch.long),
+                torch.tensor(sense_list, dtype=torch.float32),
+            ))
+
+    if not episodes:
+        raise ValueError(f"No training episodes found in {traj_jsonl}")
+    return episodes
+
+
 def train_rtx5090_small_graft(
     traj_jsonl: Path,
     out_dir: Path,
@@ -345,8 +448,11 @@ def train_rtx5090_small_graft(
     n_layers: int | None = None,
     lr: float | None = None,
     seed: int = 42,
+    rollout_k: int = 4,
+    noise_std: float = 0.05,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics."""
+    rollout_k = max(1, int(rollout_k))
     assert_gpu0_only(device)
     _assert_safe_output(out_dir)
     out_dir = Path(out_dir)
@@ -377,13 +483,16 @@ def train_rtx5090_small_graft(
         if split < n else (x_tr, a_tr, y_tr, sym_tr, sn_tr)
     )
 
-    # Train-split-only per-feature z-score normalization (zero val leakage) so large-range
-    # features (e.g. game score 0..100) do not dominate small-scale position/velocity features
-    # and the bounded 2*tanh(delta/2) velocity clamp operates cleanly in normalized units.
-    feat_mean = x_tr.mean(dim=0)
-    feat_std = x_tr.std(dim=0, unbiased=False).clamp_min(1.0)
-    x_tr_n = (x_tr - feat_mean) / feat_std
-    y_tr_n = (y_tr - feat_mean) / feat_std
+    # Load per-episode sequences for multi-step rollout training (first 80% of episodes)
+    episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim)
+
+    # Train-split-only per-feature z-score normalization from episode_seqs (first 80% of episodes)
+    # to ensure zero validation leakage — feat_mean/feat_std match the training set exactly.
+    x_train_all = torch.cat([ep[0] for ep in episode_seqs], dim=0)  # concat all [T, feat_dim]
+    feat_mean = x_train_all.mean(dim=0)
+    feat_std = x_train_all.std(dim=0, unbiased=False).clamp_min(1.0)
+
+    # Val tensors from _load_trajectory_tensors (last 15% of transitions, held out)
     x_va_n = (x_va - feat_mean) / feat_std
     y_va_n = (y_va - feat_mean) / feat_std
 
@@ -393,19 +502,112 @@ def train_rtx5090_small_graft(
     losses: list[float] = []
     model.train()
     for step in range(n_steps):
-        idx = torch.randint(0, x_tr_n.shape[0], (min(bsz, x_tr_n.shape[0]),))
-        xb = x_tr_n[idx].unsqueeze(1).to(device)
-        ab = a_tr[idx].unsqueeze(1).to(device)
-        yb = y_tr_n[idx].unsqueeze(1).to(device)
-        sb = sym_tr[idx].to(device)
-        snb = sn_tr[idx].unsqueeze(1).to(device)
+        # Sample batch of (episode, start_t) windows for multi-step rollout
+        ep_indices = torch.randint(0, len(episode_seqs), (bsz,))
+
+        # Collect windows from each episode
+        windows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+        for ep_idx_tensor in ep_indices:
+            ep_idx = int(ep_idx_tensor.item())
+            x_ep, a_ep, y_ep, sym_ep, sense_ep = episode_seqs[ep_idx]
+            T_ep = x_ep.shape[0]
+
+            # Choose random start_t, clamp to allow k steps
+            k = min(rollout_k, T_ep)
+            max_start = max(0, T_ep - k)
+            start_t = torch.randint(0, max_start + 1, (1,)).item()
+
+            # Extract window
+            x_window = x_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
+            a_window = a_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
+            y_window = y_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
+            sym_window = sym_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
+            sense_window = sense_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, sense_dim]
+
+            windows.append((x_window, a_window, y_window, sym_window, sense_window, k))
+
+        # Batch across episodes (pad if k varies)
+        max_k = max(w[5] for w in windows)
+        lengths = [w[5] for w in windows]
+        x_batch = torch.zeros(bsz, max_k, fdim, device=device)
+        a_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
+        y_batch = torch.zeros(bsz, max_k, fdim, device=device)
+        sym_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
+        sense_batch = torch.zeros(bsz, max_k, sdim, device=device)
+        valid_mask = torch.zeros(bsz, max_k, dtype=torch.bool, device=device)
+
+        for i, (x_w, a_w, y_w, sym_w, sense_w, k) in enumerate(windows):
+            x_batch[i, :k] = x_w[0]
+            a_batch[i, :k] = a_w[0]
+            y_batch[i, :k] = y_w[0]
+            sym_batch[i, :k] = sym_w[0]
+            sense_batch[i, :k] = sense_w[0]
+            valid_mask[i, :k] = True
+
+        # Normalize features using train stats
+        feat_mean_dev = feat_mean.to(device).view(1, 1, -1)
+        feat_std_dev = feat_std.to(device).view(1, 1, -1)
+        x_batch_n = (x_batch - feat_mean_dev) / feat_std_dev
+        y_batch_n = (y_batch - feat_mean_dev) / feat_std_dev
+
+        # Add Gaussian context noise to initial state (if noise_std > 0)
+        if noise_std > 0:
+            x_batch_n[:, 0:1, :] = x_batch_n[:, 0:1, :] + noise_std * torch.randn_like(x_batch_n[:, 0:1, :])
 
         opt.zero_grad(set_to_none=True)
-        pred_y, sym_lg, sn_pr, _ = model(xb, ab, sense_bypass=False)
-        loss_dyn = F.mse_loss(pred_y, yb)
-        loss_sym = F.cross_entropy(sym_lg[:, 0, :], sb)
-        loss_sense = F.mse_loss(sn_pr, snb)
-        loss = loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
+
+        # Multi-step autoregressive rollout with vectorized masked losses
+        loss_dyn_total = torch.zeros((), device=device)
+        loss_sym_total = torch.zeros((), device=device)
+        loss_sense_total = torch.zeros((), device=device)
+        total_steps = 0
+
+        hs: list[torch.Tensor] | None = None
+        cur = x_batch_n[:, 0:1, :]  # [B, 1, feat_dim]
+
+        for t in range(max_k):
+            # Vectorized action slice: a_batch[:, t] -> [B], model expects [B, 1]
+            a_t = a_batch[:, t:t+1]  # [B, 1]
+
+            # Forward pass (autoregressive: cur fed back)
+            cur, sym_lg, sn_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=False)
+
+            # Vectorized masked losses over [B] for valid steps at position t
+            mask_t = valid_mask[:, t]  # [B]
+            n_valid = int(mask_t.sum().item())
+            if n_valid == 0:
+                continue
+
+            # Dynamics loss: MSE(pred, target) per-sample, masked average
+            y_target = y_batch_n[:, t, :]  # [B, feat_dim]
+            pred_2d = cur[:, 0, :]  # [B, feat_dim]
+            sq_err = (pred_2d - y_target).pow(2).mean(dim=-1)  # [B]
+            loss_dyn_total = loss_dyn_total + (sq_err * mask_t.float()).sum()
+
+            # Symbolic loss: CE per-sample, masked average
+            sym_target = sym_batch[:, t]  # [B]
+            sym_lg_2d = sym_lg[:, 0, :]  # [B, n_opcodes]
+            sym_per = F.cross_entropy(sym_lg_2d, sym_target, reduction="none")  # [B]
+            loss_sym_total = loss_sym_total + (sym_per * mask_t.float()).sum()
+
+            # Sense loss: MSE per-sample, masked average
+            if sn_pr is not None:
+                sense_target = sense_batch[:, t, :]  # [B, sense_dim]
+                sn_pr_2d = sn_pr[:, 0, :]  # [B, sense_dim]
+                sense_err = (sn_pr_2d - sense_target).pow(2).mean(dim=-1)  # [B]
+                loss_sense_total = loss_sense_total + (sense_err * mask_t.float()).sum()
+
+            total_steps += n_valid
+
+        # Average losses over all valid steps
+        if total_steps > 0:
+            loss_dyn = loss_dyn_total / total_steps
+            loss_sym = loss_sym_total / total_steps
+            loss_sense = loss_sense_total / total_steps
+        else:
+            loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
+
+        loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -459,6 +661,8 @@ def train_rtx5090_small_graft(
         "params": sum(p.numel() for p in model.parameters()),
         "transitions_total": n,
         "steps": n_steps,
+        "rollout_k": rollout_k,
+        "noise_std": noise_std,
         "initial_loss": round(losses[0], 5),
         "final_loss": round(losses[-1], 5),
         "val_dyn_mse_1": round(val_dyn_mse, 5),
