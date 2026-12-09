@@ -130,6 +130,27 @@ MUTANT_SPECS: list[dict[str, str]] = [
         "replacement": '        else:\n            return True, ""',
         "check_fn": "_check_edit_three_way_conflict",
     },
+    {
+        "id": "dpo_trainer_disable_gpu1_guard",
+        "file": "axon_lang_metal_dpo_trainer.py",
+        "target": '    if dev not in allowed:',
+        "replacement": '    if False:',
+        "check_fn": "_check_dpo_gpu1_guard",
+    },
+    {
+        "id": "dpo_trainer_disable_nll_drift_gate",
+        "file": "axon_lang_metal_dpo_trainer.py",
+        "target": '    if post["chosen_nll"] > pre["chosen_nll"] + max_nll_drift:',
+        "replacement": '    if False:',
+        "check_fn": "_check_dpo_nll_drift_gate",
+    },
+    {
+        "id": "toolkit_disable_gpu1_audit_guard",
+        "file": "coding_agent_toolkit.py",
+        "target": '                    for pat in FORBIDDEN_GPU1_PATTERNS:',
+        "replacement": '                    for pat in ():',
+        "check_fn": "_check_toolkit_gpu1_audit",
+    },
 ]
 
 
@@ -206,6 +227,24 @@ def _run_verifier_check(check_fn: str, mod: Any) -> bool:
             return not ok_conf
         if check_fn == "_check_calibration_ece":
             return bool(mod.run_calibration_canary()["pass"])
+        if check_fn == "_check_dpo_gpu1_guard":
+            try:
+                mod.assert_gpu0_only("cuda:2")
+                return False  # no ValueError raised -> guard disabled -> mutant survived
+            except ValueError:
+                return True  # clean module raises -> guard works
+        if check_fn == "_check_dpo_nll_drift_gate":
+            ok, _ = mod.should_promote_dpo(
+                {"pref_acc": 0.8, "mean_margin": 0.1, "chosen_nll": 1.0},
+                {"pref_acc": 0.9, "mean_margin": 0.5, "chosen_nll": 2.0},
+            )
+            return not ok
+        if check_fn == "_check_toolkit_gpu1_audit":
+            with tempfile.TemporaryDirectory() as td:
+                bad_file = Path(td) / "bad.py"
+                bad_file.write_text("endpoint = 'http://127.0.0.1:18307/v1'\n")
+                res = mod.GitBisectAndAudit.scan_tree(td)
+                return any(f.get("category") == "gpu1_violation" for f in res.get("findings", []))
     except Exception:
         return False
     return False
