@@ -56,6 +56,12 @@ from omniworld_phase2_harvester import (  # noqa: E402
     _state_encoder_payload,
     harvest_omniworld_dataset,
 )
+from omniworld_fast_ops import (  # noqa: E402
+    FastTrajectoryCache,
+    VectorizedEpisodeBatcher,
+    MuonAdamW,
+    apply_blackwell_fast_path,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -827,6 +833,12 @@ def train_rtx5090_small_graft(
     use_bf16: bool | None = None,
     init_from_ckpt: str | Path | None = None,
     ctrl_loss_weight: float | None = None,
+    optimizer: str = 'adamw',
+    use_fast_cache: bool = True,
+    use_vec_batcher: bool = True,
+    parallel_warmup_frac: float = 0.0,
+    use_compile: bool = False,
+    use_metal_ops: bool = True,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -894,26 +906,41 @@ def train_rtx5090_small_graft(
     torch.manual_seed(seed)
     # Train/val transition pools come from the STRATIFIED per-world episode split:
     # val = last 20% of each world's episodes (>= 1 per world group), train = the rest.
-    x_va, a_va, y_va, sym_va, sn_va = _load_trajectory_tensors(
-        traj_jsonl, fdim, nop, sdim,
-    )
-    x_tr_all, _, y_tr_all, _, _ = _load_trajectory_tensors(
-        traj_jsonl, fdim, nop, sdim, only_train=True,
-    )
+    # When use_fast_cache=True, wrap the JSONL loads in a binary .pt cache keyed by
+    # (file_size, mtime, tag) so repeat runs skip re-parsing (<0.5s on hit).
+    _cache_tag = f'f{fdim}_o{nop}_s{sdim}_w{train_world_filter or "all"}'
+    if use_fast_cache:
+        _cached = FastTrajectoryCache.load_or_build_cache(
+            traj_jsonl,
+            lambda: {
+                'va': _load_trajectory_tensors(traj_jsonl, fdim, nop, sdim),
+                'tr': _load_trajectory_tensors(traj_jsonl, fdim, nop, sdim, only_train=True),
+                'worlds': _load_transition_worlds(traj_jsonl),
+                'episodes': _load_episode_sequences(traj_jsonl, fdim, nop, sdim, world_filter=train_world_filter),
+            },
+            cache_tag=_cache_tag,
+        )
+        x_va, a_va, y_va, sym_va, sn_va = _cached['va']
+        x_tr_all, _, y_tr_all, _, _ = _cached['tr']
+        va_worlds = _cached['worlds']
+        episode_seqs = _cached['episodes']
+    else:
+        x_va, a_va, y_va, sym_va, sn_va = _load_trajectory_tensors(
+            traj_jsonl, fdim, nop, sdim,
+        )
+        x_tr_all, _, y_tr_all, _, _ = _load_trajectory_tensors(
+            traj_jsonl, fdim, nop, sdim, only_train=True,
+        )
+        va_worlds = _load_transition_worlds(traj_jsonl)
+        episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim, world_filter=train_world_filter)
     n = int(x_tr_all.shape[0])
     n_va = int(x_va.shape[0])
     # Train-split-only per-feature z-score normalization (no validation leakage):
     # feat_mean/feat_std are computed over the TRAIN transitions exactly.
     feat_mean = x_tr_all.mean(dim=0)
     feat_std = x_tr_all.std(dim=0, unbiased=False).clamp_min(1.0)
-    # World label per val transition for per-world val metrics (aligned with x_va).
-    va_worlds = _load_transition_worlds(traj_jsonl)
     if len(va_worlds) != n_va:
         raise ValueError("val world labels misaligned with val transitions")
-
-    # Load per-episode sequences for multi-step rollout training (stratified per-world
-    # first 80% of episodes). train_world_filter narrows ONLY this training pool.
-    episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim, world_filter=train_world_filter)
 
     # Train-split-only per-feature z-score normalization from episode_seqs (stratified
     # per-world train pool) to ensure zero validation leakage — feat_mean/feat_std match
@@ -926,6 +953,14 @@ def train_rtx5090_small_graft(
     x_va_n = (x_va - feat_mean) / feat_std
     y_va_n = (y_va - feat_mean) / feat_std
 
+    # Vectorized batcher: pre-stack episodes on device so sampling is ONE tensor gather.
+    _ep_batcher = None
+    if use_vec_batcher and episode_seqs:
+        try:
+            _ep_batcher = VectorizedEpisodeBatcher(episode_seqs, device=device)
+        except Exception:
+            _ep_batcher = None  # graceful fallback to Python loop
+
     model = CereOmniWorldAdapter(
         fdim, dm, nl, dff, nop, sdim, use_adaln_hc4=use_adaln_hc4,
         use_mla=use_mla, use_engram=use_engram,
@@ -937,12 +972,25 @@ def train_rtx5090_small_graft(
         # Partial-shape weight-grafting warm-start from a donor checkpoint BEFORE the
         # optimizer is built (grafted tensors are then trained on like any parameter).
         graft_info = graft_partial_weights(model, init_from_ckpt)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
+    fast_path_info: dict[str, Any] = {}
+    if use_compile:
+        model, fast_path_info = apply_blackwell_fast_path(
+            model, device, use_metal_ops=use_metal_ops, use_compile=use_compile)
+
+    # Optimizer selection: adamw (default) or muon_adamw (Muon on 2-D hidden matrices + AdamW on rest).
+    if optimizer == 'muon_adamw':
+        opt = MuonAdamW(model, lr=lr_val, weight_decay=0.01)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
     losses: list[float] = []
     loss_ctrl_final = 0.0  # diagnostic: loss_ctrl value from the last training step
     model.train()
     ramp = k_end > k_start
+    # Parallel warmup: first N steps use a single parallel forward pass (teacher-forced)
+    # instead of the autoregressive loop. Remaining steps use closed-loop rollout.
+    _warmup_steps = int(n_steps * parallel_warmup_frac) if parallel_warmup_frac > 0.0 else 0
+
     for step in range(n_steps):
         # Bidirectional-horizon curriculum: first half of steps trains the shorter
         # autoregressive rollout (k_start), second half the longer one (k_end) when
@@ -951,47 +999,59 @@ def train_rtx5090_small_graft(
             step_k = k_end
         else:
             step_k = k_start
+
+        # Cosine LR decay for MuonAdamW
+        if optimizer == 'muon_adamw':
+            lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
+            opt.set_lr_scale(lr_scale)
+
         # Sample batch of (episode, start_t) windows for multi-step rollout
-        ep_indices = torch.randint(0, len(episode_seqs), (bsz,))
+        if _ep_batcher is not None:
+            # Vectorized gather: ONE tensor indexing op instead of Python loop
+            fields, valid_mask = _ep_batcher.sample_windows(bsz, step_k)
+            x_batch, a_batch, y_batch, sym_batch, sense_batch = fields
+            max_k = x_batch.shape[1]
+        else:
+            ep_indices = torch.randint(0, len(episode_seqs), (bsz,))
 
-        # Collect windows from each episode
-        windows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
-        for ep_idx_tensor in ep_indices:
-            ep_idx = int(ep_idx_tensor.item())
-            x_ep, a_ep, y_ep, sym_ep, sense_ep = episode_seqs[ep_idx]
-            T_ep = x_ep.shape[0]
+            # Collect windows from each episode
+            windows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+            for ep_idx_tensor in ep_indices:
+                ep_idx = int(ep_idx_tensor.item())
+                x_ep, a_ep, y_ep, sym_ep, sense_ep = episode_seqs[ep_idx]
+                T_ep = x_ep.shape[0]
 
-            # Choose random start_t, clamp to allow k steps
-            k = min(step_k, T_ep)
-            max_start = max(0, T_ep - k)
-            start_t = torch.randint(0, max_start + 1, (1,)).item()
+                # Choose random start_t, clamp to allow k steps
+                k = min(step_k, T_ep)
+                max_start = max(0, T_ep - k)
+                start_t = torch.randint(0, max_start + 1, (1,)).item()
 
-            # Extract window
-            x_window = x_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
-            a_window = a_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
-            y_window = y_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
-            sym_window = sym_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
-            sense_window = sense_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, sense_dim]
+                # Extract window
+                x_window = x_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
+                a_window = a_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
+                y_window = y_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, feat_dim]
+                sym_window = sym_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k]
+                sense_window = sense_ep[start_t:start_t + k].unsqueeze(0).to(device)  # [1, k, sense_dim]
 
-            windows.append((x_window, a_window, y_window, sym_window, sense_window, k))
+                windows.append((x_window, a_window, y_window, sym_window, sense_window, k))
 
-        # Batch across episodes (pad if k varies)
-        max_k = max(w[5] for w in windows)
-        lengths = [w[5] for w in windows]
-        x_batch = torch.zeros(bsz, max_k, fdim, device=device)
-        a_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
-        y_batch = torch.zeros(bsz, max_k, fdim, device=device)
-        sym_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
-        sense_batch = torch.zeros(bsz, max_k, sdim, device=device)
-        valid_mask = torch.zeros(bsz, max_k, dtype=torch.bool, device=device)
+            # Batch across episodes (pad if k varies)
+            max_k = max(w[5] for w in windows)
+            lengths = [w[5] for w in windows]
+            x_batch = torch.zeros(bsz, max_k, fdim, device=device)
+            a_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
+            y_batch = torch.zeros(bsz, max_k, fdim, device=device)
+            sym_batch = torch.zeros(bsz, max_k, dtype=torch.long, device=device)
+            sense_batch = torch.zeros(bsz, max_k, sdim, device=device)
+            valid_mask = torch.zeros(bsz, max_k, dtype=torch.bool, device=device)
 
-        for i, (x_w, a_w, y_w, sym_w, sense_w, k) in enumerate(windows):
-            x_batch[i, :k] = x_w[0]
-            a_batch[i, :k] = a_w[0]
-            y_batch[i, :k] = y_w[0]
-            sym_batch[i, :k] = sym_w[0]
-            sense_batch[i, :k] = sense_w[0]
-            valid_mask[i, :k] = True
+            for i, (x_w, a_w, y_w, sym_w, sense_w, k) in enumerate(windows):
+                x_batch[i, :k] = x_w[0]
+                a_batch[i, :k] = a_w[0]
+                y_batch[i, :k] = y_w[0]
+                sym_batch[i, :k] = sym_w[0]
+                sense_batch[i, :k] = sense_w[0]
+                valid_mask[i, :k] = True
 
         # Normalize features using train stats
         feat_mean_dev = feat_mean.to(device).view(1, 1, -1)
@@ -1004,6 +1064,35 @@ def train_rtx5090_small_graft(
             x_batch_n[:, 0:1, :] = x_batch_n[:, 0:1, :] + noise_std * torch.randn_like(x_batch_n[:, 0:1, :])
 
         opt.zero_grad(set_to_none=True)
+
+        # --- Parallel teacher-forced warmup path ---
+        if step < _warmup_steps:
+            # ONE parallel forward pass over the entire window (teacher-forced).
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else _nullcontext():
+                pred_all, sym_lg_all, sn_pr_all, _ = model(
+                    x_batch_n, a_batch, h_states=None, sense_bypass=False)
+                # pred_all: [B, max_k, feat_dim], sym_lg_all: [B, max_k, n_opcodes]
+                # sn_pr_all: [B, max_k, sense_dim] or None
+                mask_f = valid_mask.float()
+                n_valid = int(mask_f.sum().item())
+                if n_valid > 0:
+                    loss_dyn = ((pred_all - y_batch_n).pow(2).mean(dim=-1) * mask_f).sum() / n_valid
+                    loss_sym = (F.cross_entropy(
+                        sym_lg_all.reshape(-1, sym_lg_all.shape[-1]),
+                        sym_batch.reshape(-1),
+                        reduction="none") * mask_f.reshape(-1)).sum() / n_valid
+                    if sn_pr_all is not None:
+                        loss_sense = ((sn_pr_all - sense_batch).pow(2).mean(dim=-1) * mask_f).sum() / n_valid
+                    else:
+                        loss_sense = torch.zeros((), device=device)
+                else:
+                    loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
+                loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            losses.append(float(loss.detach().item()))
+            continue
 
         # Multi-step autoregressive rollout with vectorized masked losses
         loss_dyn_total = torch.zeros((), device=device)
@@ -1148,15 +1237,18 @@ def train_rtx5090_small_graft(
     if init_from_ckpt:
         ckpt_config["init_from_ckpt"] = str(init_from_ckpt)
         ckpt_config["graft_info"] = graft_info
+    # Unwrap torch.compile's OptimizedModule (state_dict keys would otherwise carry an
+    # `_orig_mod.` prefix that breaks downstream checkpoint loading and grafting).
+    save_model = getattr(model, "_orig_mod", model)
     torch.save({
         "config": ckpt_config,
         "feat_mean": feat_mean.cpu().tolist(),
         "feat_std": feat_std.cpu().tolist(),
-        "state_dict": model.state_dict(),
+        "state_dict": save_model.state_dict(),
         "val_by_world": val_by_world,
     }, str(ckpt_path))
 
-    total_params = sum(p.numel() for p in model.parameters())
+    total_params = sum(p.numel() for p in save_model.parameters())
     metrics = {
         "schema": "axon.omniworld.small_graft_receipt/1",
         "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1191,6 +1283,13 @@ def train_rtx5090_small_graft(
         "wall_s": wall_s,
         "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_dyn_mse_raw, val_sym_acc, val_sense_mse)) else 1,
         "checkpoint_path": str(ckpt_path),
+        "optimizer": optimizer,
+        "parallel_warmup_frac": parallel_warmup_frac,
+        "use_fast_cache": use_fast_cache,
+        "use_vec_batcher": use_vec_batcher and _ep_batcher is not None,
+        "fast_path_info": fast_path_info,
+        "use_compile": use_compile,
+        "use_metal_ops": use_metal_ops,
     }
     (out_dir / "omniworld_small_graft_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
@@ -1977,6 +2076,20 @@ def self_test() -> int:
         print("  [ok] arch-v2 (AdaLN + HC-4): forward+backward finite grads, "
               "Zero-Expert bypass bit-identical (dyn/sym max_diff == 0.0)", flush=True)
 
+        # 8) Fast smoke: muon_adamw optimizer + parallel_warmup_frac=0.5 + use_fast_cache=True
+        #    runs cleanly on CPU with wrong_acc == 0 (all existing checks remain untouched).
+        m_fast = train_rtx5090_small_graft(
+            traj_p, tmp / "fast_ops_smoke", device="cpu", steps=4, batch_size=8,
+            d_model=32, n_layers=1, seed=7,
+            optimizer="muon_adamw", parallel_warmup_frac=0.5, use_fast_cache=True,
+        )
+        assert m_fast["wrong_acc"] == 0, f"fast_ops smoke wrong_acc != 0: {m_fast}"
+        assert m_fast["optimizer"] == "muon_adamw", f"optimizer field wrong: {m_fast['optimizer']}"
+        assert m_fast["parallel_warmup_frac"] == 0.5
+        assert math.isfinite(m_fast["final_loss"]) and math.isfinite(m_fast["initial_loss"])
+        print("  [ok] fast_ops smoke: muon_adamw + parallel_warmup_frac=0.5 + fast_cache, "
+              f"loss {m_fast['initial_loss']:.4f}->{m_fast['final_loss']:.4f}, wrong_acc=0", flush=True)
+
     # --- Ticket 3 (Cere OmniWorld-300M): MLA + engram + partial graft self-test ---------
     with tempfile.TemporaryDirectory(prefix="omniworld_ticket3_self_test_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -2072,7 +2185,7 @@ def self_test() -> int:
         print(f"  [ok] ticket3 (rtx6000_omniworld_300m={n_params_300m:,} params, MLA+Engram+AdaLN+HC-4): "
               f"step-0 identity, finite grads, bypass bit-identical, partial graft={g['grafted_pct']:.1f}%", flush=True)
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M + Phase-5 1B profile + CtrlDelta ctrl_loss_weight", flush=True)
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M + Phase-5 1B profile + CtrlDelta ctrl_loss_weight + fast_ops", flush=True)
     return 0
 
 
@@ -2109,6 +2222,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ctrl-loss-weight", type=float, default=None,
                     help="Override the v3 CtrlDelta controllability regularizer weight "
                          "(default: per profile, 0.0 for all pre-Phase-5 profiles)")
+    ap.add_argument("--optimizer", choices=["adamw", "muon_adamw"], default="adamw",
+                    help="Optimizer: 'adamw' (default) or 'muon_adamw' (Muon 2-D + fused AdamW)")
+    ap.add_argument("--no-fast-cache", action="store_true", default=False,
+                    help="Disable FastTrajectoryCache binary .pt caching of JSONL loads")
+    ap.add_argument("--batch-size", type=int, default=None,
+                    help="Override the profile batch_size (e.g. --batch-size 96 on RTX PRO 6000)")
+    ap.add_argument("--parallel-warmup-frac", type=float, default=0.0,
+                    help="Fraction of initial steps to use parallel teacher-forced warmup (0.0-1.0)")
+    ap.add_argument("--use-compile", action="store_true", default=False,
+                    help="Enable torch.compile on the model (Blackwell fast path)")
+    ap.add_argument("--no-metal-ops", action="store_true", default=False,
+                    help="Disable metalgym metal ops in the Blackwell fast path")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -2141,6 +2266,12 @@ def main(argv: list[str] | None = None) -> int:
             use_bf16=(False if args.no_bf16 else None),
             init_from_ckpt=args.init_from_ckpt,
             ctrl_loss_weight=args.ctrl_loss_weight,
+            optimizer=args.optimizer,
+            use_fast_cache=not args.no_fast_cache,
+            batch_size=args.batch_size,
+            parallel_warmup_frac=args.parallel_warmup_frac,
+            use_compile=args.use_compile,
+            use_metal_ops=not args.no_metal_ops,
         )
     else:
         if args.graft_records is None:
