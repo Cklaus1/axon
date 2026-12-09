@@ -211,16 +211,58 @@ class FactorMoEBlock(nn.Module):
 class OmniWorldDynamicsLayer(nn.Module):
     """Causal selective conv-SSM + GRU recurrent memory + FactorMoEBlock."""
 
-    def __init__(self, d_model: int, d_ff: int):
+    def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False):
         super().__init__()
+        self.use_adaln_hc4 = bool(use_adaln_hc4)
         self.norm1 = nn.LayerNorm(d_model)
         self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model, padding=0)
         self.in_gate = nn.Linear(d_model, d_model)
         self.gru = nn.GRU(d_model, d_model, batch_first=True)
         self.norm2 = nn.LayerNorm(d_model)
         self.moe = FactorMoEBlock(d_model, d_ff)
+        if self.use_adaln_hc4:
+            # Wave 47B WorldModelBench #1: AdaLN action conditioning + 4-stream HC-4
+            # hyper-connections. AdaLN starts zero-initialized so step-0 is exact
+            # identity modulation (shift1, scale1, gate1, shift2, scale2, gate2).
+            self.adaln = nn.Linear(d_model, 6 * d_model)
+            nn.init.zeros_(self.adaln.weight)
+            nn.init.zeros_(self.adaln.bias)
+            # Learnable 4-stream HC-4 mixing (dynamics sub-layer + MoE sub-layer):
+            # a = [4, 4] stream mix matrix, b / in = [4] stream weights.
+            self.hc_a1 = nn.Parameter(torch.eye(4))
+            self.hc_b1 = nn.Parameter(torch.full((4,), 0.25))
+            self.hc_in1 = nn.Parameter(torch.full((4,), 0.25))
+            self.hc_a2 = nn.Parameter(torch.eye(4))
+            self.hc_b2 = nn.Parameter(torch.full((4,), 0.25))
+            self.hc_in2 = nn.Parameter(torch.full((4,), 0.25))
 
-    def forward(self, x: torch.Tensor, h_prev: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        h_prev: torch.Tensor | None = None,
+        cond: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_adaln_hc4:
+            # x: [B, T, 4, D] (4 HC streams), cond: [B, T, D] (action embedding).
+            B, T, S, D = x.shape
+            assert S == 4, f"HC-4 stream axis must be 4, got {S}"
+            u_in = (x * self.hc_in1.view(1, 1, 4, 1)).sum(dim=2)  # [B, T, D]
+            sh1, sc1, g1, sh2, sc2, g2 = self.adaln(cond).chunk(6, dim=-1)
+            u = self.norm1(u_in) * (1.0 + sc1) + sh1
+            uc = self.conv(F.pad(u.transpose(1, 2), (2, 0)))[..., :T].transpose(1, 2)
+            u_gated = F.silu(uc) * torch.sigmoid(self.in_gate(u))
+            g_out, h_next = self.gru(u_gated, h_prev)
+            delta1 = (1.0 + g1) * g_out  # [B, T, D], shared across streams
+            x = torch.einsum("ij,btjd->btid", self.hc_a1, x) \
+                + self.hc_b1.view(1, 1, 4, 1) * delta1.unsqueeze(2)
+            u_in = (x * self.hc_in2.view(1, 1, 4, 1)).sum(dim=2)  # [B, T, D]
+            u2 = self.norm2(u_in) * (1.0 + sc2) + sh2
+            moe_out = self.moe(u2)
+            delta2 = (1.0 + g2) * moe_out
+            x = torch.einsum("ij,btjd->btid", self.hc_a2, x) \
+                + self.hc_b2.view(1, 1, 4, 1) * delta2.unsqueeze(2)
+            return x, h_next
+        # Legacy single-stream path: preserved bit-for-bit.
         B, T, D = x.shape
         u = self.norm1(x)
         uc = self.conv(F.pad(u.transpose(1, 2), (2, 0)))[..., :T].transpose(1, 2)
@@ -235,7 +277,8 @@ class CereOmniWorldAdapter(nn.Module):
     """Unified 3-pillar neural adapter: DynWorld (bounded flow) + SymWorld (opcode) + SenseWorld (bypassable)."""
 
     def __init__(self, feat_dim: int = 24, d_model: int = 256, n_layers: int = 4,
-                 d_ff: int = 512, n_opcodes: int = 16, sense_dim: int = 8):
+                 d_ff: int = 512, n_opcodes: int = 16, sense_dim: int = 8,
+                 use_adaln_hc4: bool = False):
         super().__init__()
         self.feat_dim = feat_dim
         self.d_model = d_model
@@ -243,10 +286,11 @@ class CereOmniWorldAdapter(nn.Module):
         self.d_ff = d_ff
         self.n_opcodes = n_opcodes
         self.sense_dim = sense_dim
+        self.use_adaln_hc4 = bool(use_adaln_hc4)
 
         self.feat_in = nn.Linear(feat_dim, d_model)
         self.act_emb = nn.Embedding(len(ACTION_VOCAB), d_model)
-        self.layers = nn.ModuleList([OmniWorldDynamicsLayer(d_model, d_ff) for _ in range(n_layers)])
+        self.layers = nn.ModuleList([OmniWorldDynamicsLayer(d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4) for _ in range(n_layers)])
         self.norm_out = nn.LayerNorm(d_model)
         self.dyn_head = nn.Linear(d_model, feat_dim)
         self.sym_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, n_opcodes))
@@ -260,12 +304,37 @@ class CereOmniWorldAdapter(nn.Module):
         h_states: list[torch.Tensor] | None = None,
         sense_bypass: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
-        x = self.feat_in(feats) + self.act_emb(actions.clamp(0, len(ACTION_VOCAB) - 1))
-        next_h: list[torch.Tensor] = []
-        for i, layer in enumerate(self.layers):
-            hi = h_states[i] if h_states is not None else None
-            x, hn = layer(x, hi)
-            next_h.append(hn)
+        if self.use_adaln_hc4:
+            # Wave 47B arch-v2: AdaLN action conditioning over 4-stream HC-4 lanes.
+            # Normalize the time axis: feats/actions may be [B, feat_dim] (single step)
+            # or [B, T, feat_dim] / [B, T] (rollout); cond is always [B, T, D].
+            if feats.dim() == 2:
+                feats_t = feats.unsqueeze(1)  # [B, 1, feat_dim]
+            else:
+                feats_t = feats
+            if actions.dim() == 1:
+                acts_t = actions.unsqueeze(1)  # [B, 1]
+            else:
+                acts_t = actions
+            cond = self.act_emb(acts_t.clamp(0, len(ACTION_VOCAB) - 1))  # [B, T, D]
+            x0 = self.feat_in(feats_t) + cond  # [B, T, D]
+            # Expand the time axis into 4 HC streams -> [B, T, 4, D].
+            x = x0.unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
+            next_h: list[torch.Tensor] = []
+            for i, layer in enumerate(self.layers):
+                hi = h_states[i] if h_states is not None else None
+                x, hn = layer(x, hi, cond=cond)
+                next_h.append(hn)
+            x = x.mean(dim=2)  # collapse 4 streams before the output norm
+            x = x.squeeze(1) if feats.dim() == 2 else x  # back to [B, D] for single-step
+        else:
+            # Legacy single-stream path: preserved bit-for-bit.
+            x = self.feat_in(feats) + self.act_emb(actions.clamp(0, len(ACTION_VOCAB) - 1))
+            next_h = []
+            for i, layer in enumerate(self.layers):
+                hi = h_states[i] if h_states is not None else None
+                x, hn = layer(x, hi)
+                next_h.append(hn)
         h = self.norm_out(x)
         # Smooth bounded velocity clamp keeps H=64 rollouts numerically stable
         delta = 2.0 * torch.tanh(self.dyn_head(h) / 2.0)
@@ -586,6 +655,7 @@ def train_rtx5090_small_graft(
     noise_std: float = 0.05,
     profile: str = "rtx5090_small_graft",
     train_world_filter: str | None = None,
+    use_adaln_hc4: bool = False,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -670,7 +740,7 @@ def train_rtx5090_small_graft(
     x_va_n = (x_va - feat_mean) / feat_std
     y_va_n = (y_va - feat_mean) / feat_std
 
-    model = CereOmniWorldAdapter(fdim, dm, nl, dff, nop, sdim).to(device)
+    model = CereOmniWorldAdapter(fdim, dm, nl, dff, nop, sdim, use_adaln_hc4=use_adaln_hc4).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
     losses: list[float] = []
@@ -850,7 +920,7 @@ def train_rtx5090_small_graft(
     ckpt_path = out_dir / "cere_omniworld_adapter.pt"
     torch.save({
         "config": {"feat_dim": fdim, "d_model": dm, "n_layers": nl, "d_ff": dff,
-                   "n_opcodes": nop, "sense_dim": sdim},
+                   "n_opcodes": nop, "sense_dim": sdim, "use_adaln_hc4": bool(use_adaln_hc4)},
         "feat_mean": feat_mean.cpu().tolist(),
         "feat_std": feat_std.cpu().tolist(),
         "state_dict": model.state_dict(),
@@ -872,6 +942,7 @@ def train_rtx5090_small_graft(
         "rollout_k_end": k_end,
         "horizon_ramp": bool(ramp),
         "train_world_filter": train_world_filter,
+        "use_adaln_hc4": bool(use_adaln_hc4),
         "noise_std": noise_std,
         "initial_loss": round(losses[0], 5),
         "final_loss": round(losses[-1], 5),
@@ -1526,7 +1597,51 @@ def self_test() -> int:
                 raise AssertionError("Zero-Expert bypass diverged from the direct sense path")
             print("  [ok] Identity Zero-Expert bypass bit-identical, sense_pred None", flush=True)
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards", flush=True)
+        # 7) Wave 47B arch-v2 (AdaLN action conditioning + 4-stream HC-4): opt-in forward +
+        #    backward on CPU, bit-identical Zero-Expert bypass under sense_bypass=True, and
+        #    finite gradients on the new adaln/hc parameters (adaLN/hc init make step-0 an
+        #    exact identity modulation, so the bypass invariant must still hold exactly).
+        torch.manual_seed(7)
+        z2 = CereOmniWorldAdapter(feat_dim=24, d_model=32, n_layers=1, d_ff=64, use_adaln_hc4=True)
+        z2.train()
+        f2 = torch.randn(2, 24)
+        a2 = torch.randint(0, len(ACTION_VOCAB), (2, 1))  # [B, 1], matches training call sites
+        y2, sl2, sp2, hs2 = z2(f2, a2)
+        assert sp2 is not None and sp2.shape == (2, 8), f"arch-v2 sense head shape wrong: {sp2.shape}"
+        assert sl2.shape == (2, 16) and y2.shape == (2, 24)
+        (y2.square().mean() + sl2.square().mean() + sp2.square().mean()).backward()
+        new_params = [p for n_, p in z2.named_parameters()
+                      if n_.endswith("adaln.weight") or n_.endswith("adaln.bias")
+                      or ".hc_" in n_]
+        assert len(new_params) == 8, f"expected 8 new adaln/hc params per layer (adaln w+b + 6 hc), got {len(new_params)}"
+        no_grads = [n_ for n_, p in z2.named_parameters()
+                    if (n_.endswith("adaln.weight") or n_.endswith("adaln.bias") or ".hc_" in n_)
+                    and p.grad is None]
+        assert not no_grads, f"adaln/hc params without gradients: {no_grads}"
+        bad_grads = [n_ for n_, p in z2.named_parameters()
+                     if (n_.endswith("adaln.weight") or n_.endswith("adaln.bias") or ".hc_" in n_)
+                     and not bool(torch.isfinite(p.grad).all())]
+        assert not bad_grads, f"non-finite gradients on adaln/hc params: {bad_grads}"
+        # Step-0 identity modulation: zero-initialized AdaLN makes all 6 modulations exactly
+        # 0, and the hc matrices start at identity/0.25 (HC-4 default mixing).
+        lay = z2.layers[0]
+        assert bool(torch.equal(lay.adaln.weight, torch.zeros_like(lay.adaln.weight)))
+        assert bool(torch.equal(lay.adaln.bias, torch.zeros_like(lay.adaln.bias)))
+        # Bypass invariant: sense_bypass=True must drop sense_pred and stay bit-identical
+        # to the full path on the arch-v2 model (dyn & sym max_diff == 0.0).
+        z2.eval()
+        with torch.no_grad():
+            y_b, sl_b, sp_b, _ = z2(f2, a2, sense_bypass=True)
+            y_f, sl_f, sp_f, _ = z2(f2, a2, sense_bypass=False)
+        assert sp_b is None, "sense_pred must be None under Zero-Expert bypass (arch-v2)"
+        dyn_diff = float((y_b - y_f).abs().max().item())
+        sym_diff = float((sl_b - sl_f).abs().max().item())
+        assert dyn_diff == 0.0 and sym_diff == 0.0, \
+            f"arch-v2 Zero-Expert bypass not bit-identical: dyn={dyn_diff}, sym={sym_diff}"
+        print("  [ok] arch-v2 (AdaLN + HC-4): forward+backward finite grads, "
+              "Zero-Expert bypass bit-identical (dyn/sym max_diff == 0.0)", flush=True)
+
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4", flush=True)
     return 0
 
 
@@ -1548,6 +1663,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--train-world-filter", type=str, default=None,
                     help="Filter ONLY training episodes to this world (e.g. 'coding_motion'); "
                          "held-out validation stays the FULL split for bidirectional-transfer ablation")
+    ap.add_argument("--arch-v2", action="store_true",
+                    help="Opt in to the Wave 47B WorldModelBench #1 winning architecture "
+                         "(cere_omniworld_v2_evo: AdaLN action conditioning + 4-stream HC-4 "
+                         "hyper-connections); default off keeps the legacy bit-for-bit path")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -1575,6 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
         res = train_rtx5090_small_graft(
             args.trajectories, args.out_dir, device=args.device, steps=args.steps, seed=args.seed,
             profile=args.profile, train_world_filter=args.train_world_filter,
+            use_adaln_hc4=bool(args.arch_v2),
         )
     else:
         if args.graft_records is None:
