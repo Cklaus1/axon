@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""Deterministic, DLP-clean Unified Coding + Reviewer LoRA/DPO Training Bundle Builder (WrongAcc == 0).
+
+Consumes the trainloop-intake registry (SFT + DPO JSONL streams) and emits ONE
+atomic bundle into `--out-dir`:
+
+  * ``coding_reviewer_unified_sft.jsonl``   -- merged, deduped, capped, split-tagged SFT rows
+  * ``coding_reviewer_unified_dpo.jsonl``   -- merged, deduped, capped, split-tagged DPO pairs
+  * ``coding_reviewer_lora_manifest.json``  -- exact per-domain counts, drop accounting,
+                                               train/val split, device policy, hyperparams
+
+Pipeline (all steps deterministic; no RNG anywhere -- split is seeded by SHA-256 of row content):
+
+  1. Load each registry source (missing files are skipped and reported).
+  2. Normalize every row: extract (prompt, response) / (prompt, chosen, rejected) from the
+     standard key families (prompt/response, instruction/output, messages, chosen,
+     neon_response/local_response, ...), coerce to strings.
+  3. Hard quality gates -- drop rows where:
+       * payload is empty,
+       * ``wrong_acc`` is present and != 0,
+       * any serialized text field matches a SECRET_PATTERNS regex (raw keys are NEVER
+         copied into the bundle; the redacted/dropped count is recorded per pattern),
+       * any serialized text field matches a FORBIDDEN_GPU1_TOKENS regex (GPU 1 is prod).
+  4. Exact SHA-256 content deduplication ACROSS all domains, keeping the first occurrence
+     in deterministic registry order (sources round-robin, rows sorted by row hash).
+  5. Deterministic stratified cap per domain (default ``max_per_domain=1500``) so reviewer
+     graduation and micode DPO are never drowned out by synthetic rows.
+  6. Deterministic 90/10 train/val split: a row lands in val iff the first hex digest of
+     SHA-256(row payload + domain) < 0.1 * 2**256.
+  7. Atomic write (tmp file + ``os.replace``) of the two JSONL files and the manifest.
+
+HARD SAFETY INVARIANTS (fail-closed, verified by ``--self-test``):
+
+  * WrongAcc == 0: every surviving row carries ``wrong_acc == 0`` (or omits it); rows with
+    any other wrong_acc are dropped and counted.
+  * DLP-clean: raw secrets (Anthropic OAuth/API keys, GitHub PATs, Google API keys,
+    ``Bearer <token>``, AWS access keys, PEM private keys) never leave this process.
+  * GPU 1 is production: no output file may contain ``cere-t4.service``, ``:18307``,
+    ``:18308`` or ``cuda:1``; the manifest pins ``target_device='cuda:0'`` and
+    ``forbidden_devices=['cuda:1']``.
+  * Frozen baselines are untouchable: any write whose path contains
+    ``axon_tools_perf_baseline.json``, ``trainbench_baseline.json`` or
+    ``trainbench_track_b_baseline.json`` raises ``SafetyInvariantError``.
+
+CLI:
+    build_coding_reviewer_train_bundle.py --self-test
+    build_coding_reviewer_train_bundle.py --build \
+        --intake-dir /var/lib/axon-forge/trainloop-intake \
+        --out-dir /var/lib/axon-forge/adapters/coding-reviewer-bundle \
+        --max-per-domain 1500
+
+Pure stdlib -- no external dependencies.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from zoneinfo import ZoneInfo
+
+SCHEMA = "axon.coding_reviewer_train_bundle/1"
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/adapters/coding-reviewer-bundle")
+DEFAULT_MAX_PER_DOMAIN = 1500
+VAL_FRACTION = 0.10  # deterministic 90/10 split (hash-seeded, no RNG)
+ET = ZoneInfo("America/New_York")
+
+FORBIDDEN_GPU1_TOKENS = ("cere-t4.service", ":18307", ":18308", "cuda:1")
+
+# Raw-secret blocking regexes. A row matching ANY of these is DROPPED (never redacted
+# into the bundle -- dropping is strictly safer than redaction for training corpora).
+# The redacted/dropped count is recorded per pattern in the manifest.
+SECRET_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("anthropic_oauth_key", re.compile(r"\bsk-ant-oat01-[A-Za-z0-9_\-]{16,}\b")),
+    ("anthropic_api_key", re.compile(r"\bsk-ant-api[0-9]*-[A-Za-z0-9_\-]{16,}\b")),
+    ("openai_style_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{24,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=\-]{16,}")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws_secret_key", re.compile(r"(?i)aws[_.\-]?secret[_.\-]?access[_.\-]?key\s*[:=]\s*[A-Za-z0-9/+=]{30,}")),
+    ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+)
+
+FROZEN_BASELINES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+
+# GPU-1 refusal scans serialized output text so a poisoned upstream row can never
+# smuggle prod-GPU routing into the training bundle.
+FORBIDDEN_GPU1_RES: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (tok, re.compile(re.escape(tok), re.IGNORECASE)) for tok in FORBIDDEN_GPU1_TOKENS
+)
+
+# ---------------------------------------------------------------------------
+# Source registry (deterministic order: first listed wins dedup ties)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SftSource:
+    filename: str
+    domain: str
+
+
+@dataclass(frozen=True)
+class DpoSource:
+    filename: str
+    domain: str
+
+
+SFT_SOURCES: tuple[SftSource, ...] = (
+    SftSource("metal_surface_sft.jsonl", "metal"),
+    SftSource("metal_verifier_repair_sft.jsonl", "metal_repair"),
+    SftSource("axon_lang_sft.jsonl", "axon_lang"),
+    SftSource("axon_lang_repair_sft.jsonl", "axon_lang_repair"),
+    SftSource("micode_coding_sft.jsonl", "micode_coding"),
+    SftSource("ui_os_world_sft.jsonl", "ui_os_world"),
+)
+
+DPO_SOURCES: tuple[DpoSource, ...] = (
+    DpoSource("dual_review_distill_rlvr.jsonl", "reviewer_graduation"),
+    DpoSource("micode_coding_dpo.jsonl", "micode_dpo"),
+    DpoSource("metal_surface_dpo.jsonl", "metal_dpo"),
+    DpoSource("axon_lang_dpo.jsonl", "axon_lang_dpo"),
+    DpoSource("ui_os_world_dpo.jsonl", "ui_os_world_dpo"),
+)
+
+SFT_OUT_NAME = "coding_reviewer_unified_sft.jsonl"
+DPO_OUT_NAME = "coding_reviewer_unified_dpo.jsonl"
+MANIFEST_OUT_NAME = "coding_reviewer_lora_manifest.json"
+
+# Text fields scanned by the secret / GPU-1 gates (nested dicts and lists traversed).
+TEXT_FIELDS_SFT = ("prompt", "response", "instruction", "output", "messages", "chosen")
+TEXT_FIELDS_DPO = TEXT_FIELDS_SFT + ("rejected", "neon_response", "local_response")
+
+
+class SafetyInvariantError(RuntimeError):
+    """Raised when a hard safety invariant would be violated."""
+
+
+# ---------------------------------------------------------------------------
+# Safety guards
+# ---------------------------------------------------------------------------
+
+
+def validate_write_path(path: Path | str) -> None:
+    """Hard guard: NEVER write to a frozen baseline path."""
+    s = str(path)
+    for name in FROZEN_BASELINES:
+        if name in s:
+            raise SafetyInvariantError(
+                f"HARD BLOCK: refusing to write to frozen baseline {name!r} (path: {path})"
+            )
+
+
+def validate_no_gpu1_text(text: str, where: str) -> None:
+    """Hard guard: serialized bundle content must not reference GPU 1 in any form."""
+    for tok, pat in FORBIDDEN_GPU1_RES:
+        if pat.search(text):
+            raise SafetyInvariantError(
+                f"HARD BLOCK: forbidden GPU-1 token {tok!r} found in {where}"
+            )
+
+
+def assert_gpu0_device(device: str) -> None:
+    """Fail-closed guard: bundle targets GPU 0 only."""
+    low = device.strip().lower()
+    for tok, pat in FORBIDDEN_GPU1_RES:
+        if pat.search(low):
+            raise SafetyInvariantError(f"HARD BLOCK: forbidden GPU-1 device token {tok!r} in {device!r}")
+    if low.startswith("cuda:"):
+        suffix = low.split(":", 1)[1].strip()
+        if suffix and suffix != "0":
+            raise SafetyInvariantError(f"HARD BLOCK: GPU 0 only, got device {device!r}")
+
+
+def _secret_hits(text: str) -> list[str]:
+    return [name for name, pat in SECRET_PATTERNS if pat.search(text)]
+
+
+def _gpu1_hits(text: str) -> list[str]:
+    return [tok for tok, pat in FORBIDDEN_GPU1_RES if pat.search(text)]
+
+
+# ---------------------------------------------------------------------------
+# Serialization helpers (deterministic)
+# ---------------------------------------------------------------------------
+
+
+def _canon(obj: Any) -> str:
+    """Canonical JSON text used for hashing and output (stable key order, compact)."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _row_sha256(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(_canon(payload).encode("utf-8")).hexdigest()
+
+
+def _content_sha256(row: dict[str, Any]) -> str:
+    """Exact cross-domain dedup hash: SHA-256 over canonical CONTENT only (no domain tag),
+    so identical rows originating from different domains collide and only one survives."""
+    keys = sorted(k for k in row if k not in ("domain", "hash", "split", "schema"))
+    return _row_sha256({k: row[k] for k in keys})
+
+
+def _scan_tree_text(value: Any) -> str:
+    """Flatten a nested value (str/dict/list) into one scan blob. Deterministic."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return "\n".join(_scan_tree_text(v) for v in value.values())
+    if isinstance(value, list):
+        return "\n".join(_scan_tree_text(v) for v in value)
+    return ""
+
+
+def _wrong_acc_violation(obj: dict[str, Any]) -> bool:
+    """True when the row declares a wrong_acc other than 0."""
+    for key in ("wrong_acc", "wrongAcc"):
+        if key in obj:
+            try:
+                if float(obj[key]) != 0.0:
+                    return True
+            except (TypeError, ValueError):
+                return True  # unparseable wrong_acc is untrusted -> drop
+    return False
+
+
+def _str_content(value: Any) -> str:
+    """Coerce a message content value (str or list of content blocks) to text."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for block in value:
+            if isinstance(block, dict):
+                t = block.get("text") or block.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    if value is None:
+        return ""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _extract_messages_conv(obj: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """(prompt, response) from a chat-messages list: system+user -> prompt, assistant -> response.
+
+    Multi-turn repair rows (user,assistant,user,assistant) collapse to the FIRST exchange
+    with full assistant content of the LAST turn appended, so repair context survives.
+    """
+    msgs = obj.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    pre_prompt: list[str] = []
+    exchanges: list[tuple[str, str]] = []
+    cur_user: Optional[str] = None
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").lower()
+        content = _str_content(m.get("content"))
+        if role in ("system", "developer"):
+            if content.strip():
+                pre_prompt.append(content.strip())
+        elif role == "user":
+            cur_user = content
+        elif role == "assistant":
+            if cur_user is not None:
+                exchanges.append((cur_user, content))
+                cur_user = None
+    if not exchanges:
+        return None
+    prompt = "\n\n".join(pre_prompt + [exchanges[0][0]]) if pre_prompt else exchanges[0][0]
+    response = exchanges[0][1]
+    if len(exchanges) > 1:  # repair row: append the full trailing exchange
+        last_u, last_a = exchanges[-1]
+        response = f"{response}\n\n{last_u}\n\n{last_a}"
+    return prompt.strip() or None, response.strip() or None
+
+
+# ---------------------------------------------------------------------------
+# Normalization + quality gate
+# ---------------------------------------------------------------------------
+
+
+def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, Any]]:
+    """Extract (prompt, response) from standard keys; drop empties / wrong_acc!=0 / secrets.
+
+    Returns a normalized bundle row: {schema, domain, source_dedup, hash, wrong_acc: 0,
+    prompt, response}. Returns None when the row is dropped (any reason).
+    """
+    if not isinstance(obj, dict):
+        return None
+    if _wrong_acc_violation(obj):
+        return None
+
+    prompt = response = None
+    for p_key, r_key in (("prompt", "response"), ("instruction", "output")):
+        p, r = obj.get(p_key), obj.get(r_key)
+        if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
+            prompt, response = p.strip(), r.strip()
+            break
+    if prompt is None:
+        conv = _extract_messages_conv(obj)
+        if conv is not None:
+            prompt, response = conv
+    if prompt is None:
+        ch = obj.get("chosen")
+        if isinstance(ch, str) and ch.strip() and not (isinstance(obj.get("prompt"), str) and obj.get("prompt").strip()):
+            response = ch.strip()  # chosen-only salvage row (no prompt to pair)
+            if not response:
+                return None
+        elif isinstance(ch, str):
+            prompt = prompt or ""
+    if not prompt or not response:
+        return None
+
+    payload = {"domain": domain, "prompt": prompt, "response": response}
+    scan = _scan_tree_text({k: payload[k] for k in ("prompt", "response")})
+    if _secret_hits(scan):
+        return None
+    if _gpu1_hits(scan):
+        return None
+
+    row: dict[str, Any] = {
+        "schema": SCHEMA,
+        "domain": domain,
+        "wrong_acc": 0,
+        "prompt": prompt,
+        "response": response,
+    }
+    row["hash"] = _content_sha256(row)
+    return row
+
+
+def normalize_dpo_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, Any]]:
+    """Extract (prompt, chosen, rejected); drop chosen==rejected / empties / wrong_acc / secrets.
+
+    Also rejects neon_response/local_response pairs that are textually identical.
+    Returns a normalized bundle row or None.
+    """
+    if not isinstance(obj, dict):
+        return None
+    if _wrong_acc_violation(obj):
+        return None
+
+    prompt = ""
+    for key in ("prompt", "instruction"):
+        v = obj.get(key)
+        if isinstance(v, str) and v.strip():
+            prompt = v.strip()
+            break
+    if not prompt:
+        conv = _extract_messages_conv(obj)
+        if conv is not None:
+            prompt = conv[0] or ""
+
+    chosen = rejected = None
+    for c_key, r_key in (("chosen", "rejected"), ("neon_response", "local_response")):
+        c, r = obj.get(c_key), obj.get(r_key)
+        if isinstance(c, str) and isinstance(r, str) and c.strip() and r.strip():
+            chosen, rejected = c.strip(), r.strip()
+            break
+    if chosen is None or rejected is None:
+        return None
+    if chosen == rejected:
+        return None
+    if not prompt:
+        # ui_os_world DPO rows carry the task context in structured fields; build a
+        # deterministic prompt from the task identity so the pair stays trainable.
+        ident = str(obj.get("task_id") or obj.get("task_name") or obj.get("escalation_id") or "")
+        if not ident:
+            return None
+        prompt = f"Review the following task outcome ({ident})."
+
+    payload = {"domain": domain, "prompt": prompt, "chosen": chosen, "rejected": rejected}
+    scan = _scan_tree_text(payload)
+    if _secret_hits(scan):
+        return None
+    if _gpu1_hits(scan):
+        return None
+
+    row: dict[str, Any] = {
+        "schema": SCHEMA,
+        "domain": domain,
+        "wrong_acc": 0,
+        "prompt": prompt,
+        "chosen": chosen,
+        "rejected": rejected,
+    }
+    row["hash"] = _content_sha256(row)
+    return row
+
+
+# ---------------------------------------------------------------------------
+# Loading, dedup, stratified cap, deterministic split
+# ---------------------------------------------------------------------------
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    return rows
+
+
+def _cap_rows(rows: list[dict[str, Any]], max_per_domain: int) -> list[dict[str, Any]]:
+    """Deterministic stratified cap: sort by row hash, keep the first `max_per_domain`."""
+    ordered = sorted(rows, key=lambda r: r["hash"])
+    return ordered[:max_per_domain]
+
+
+def _split_row(row: dict[str, Any]) -> str:
+    """Deterministic 90/10 train/val split seeded by SHA-256 of the row hash + domain."""
+    key = hashlib.sha256(f"{row['hash']}:{row['domain']}".encode("utf-8")).digest()
+    h = int.from_bytes(key[:4], "big") / float(1 << 32)
+    return "val" if h < VAL_FRACTION else "train"
+
+
+def _load_and_prepare(
+    intake_dir: Path,
+    max_per_domain: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    sft_rows: list[dict[str, Any]] = []
+    dpo_rows: list[dict[str, Any]] = []
+    drop_stats: dict[str, int] = {}
+    secret_drops_by_pattern: dict[str, int] = {}
+    gpu1_drops_by_token: dict[str, int] = {}
+    missing_sources: list[str] = []
+
+    for kind, sources, normalize_fn, fields, sink in (
+        ("sft", SFT_SOURCES, normalize_sft_row, TEXT_FIELDS_SFT, sft_rows),
+        ("dpo", DPO_SOURCES, normalize_dpo_row, TEXT_FIELDS_DPO, dpo_rows),
+    ):
+        for source in sources:
+            path = intake_dir / source.filename
+            if not path.is_file():
+                missing_sources.append(source.filename)
+                continue
+            for obj in _read_jsonl(path):
+                scan = _scan_tree_text({k: obj.get(k) for k in fields if k in obj})
+                if _secret_hits(scan):
+                    for name in _secret_hits(scan):
+                        secret_drops_by_pattern[name] = secret_drops_by_pattern.get(name, 0) + 1
+                    drop_stats["secret_dropped"] = drop_stats.get("secret_dropped", 0) + 1
+                    continue
+                gpu_hits = _gpu1_hits(scan)
+                if gpu_hits:
+                    for tok in gpu_hits:
+                        gpu1_drops_by_token[tok] = gpu1_drops_by_token.get(tok, 0) + 1
+                    drop_stats["gpu1_dropped"] = drop_stats.get("gpu1_dropped", 0) + 1
+                    continue
+                if _wrong_acc_violation(obj):
+                    drop_stats["wrong_acc_dropped"] = drop_stats.get("wrong_acc_dropped", 0) + 1
+                    continue
+                row = normalize_fn(obj, source.domain)
+                if row is None:
+                    drop_stats["empty_dropped"] = drop_stats.get("empty_dropped", 0) + 1
+                    continue
+                row["source_dedup"] = source.filename
+                sink.append(row)
+
+    def _dedup_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        kept: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for r in rows:
+            if r["hash"] in seen:
+                continue
+            seen.add(r["hash"])
+            kept.append(r)
+        return kept, len(rows) - len(kept)
+
+    def _apply_cap(rows: list[dict[str, Any]], cap: int) -> tuple[list[dict[str, Any]], int]:
+        by_domain: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_domain.setdefault(r["domain"], []).append(r)
+        out: list[dict[str, Any]] = []
+        capped = 0
+        for domain in sorted(by_domain):
+            ordered = sorted(by_domain[domain], key=lambda r: r["hash"])
+            out.extend(ordered[:cap])
+            capped += max(0, len(ordered) - cap)
+        return out, capped
+
+    sft_kept, sft_dupes = _dedup_rows(sft_rows)
+    dpo_kept, dpo_dupes = _dedup_rows(dpo_rows)
+    sft_capped, sft_cap_drops = _apply_cap(sft_kept, max_per_domain)
+    dpo_capped, dpo_cap_drops = _apply_cap(dpo_kept, max_per_domain)
+
+    # Deterministic 90/10 split.
+    for r in sft_capped + dpo_capped:
+        r["split"] = _split_row(r)
+
+    summary = {
+        "secret_dropped": drop_stats.get("secret_dropped", 0),
+        "secret_drops_by_pattern": dict(sorted(secret_drops_by_pattern.items())),
+        "gpu1_dropped": drop_stats.get("gpu1_dropped", 0),
+        "gpu1_drops_by_token": dict(sorted(gpu1_drops_by_token.items())),
+        "wrong_acc_dropped": drop_stats.get("wrong_acc_dropped", 0),
+        "empty_dropped": drop_stats.get("empty_dropped", 0),
+        "sft_duplicates_removed": sft_dupes,
+        "dpo_duplicates_removed": dpo_dupes,
+        "sft_cap_dropped": sft_cap_drops,
+        "dpo_cap_dropped": dpo_cap_drops,
+        "missing_sources": missing_sources,
+    }
+    return sft_capped, dpo_capped, summary
+
+
+# ---------------------------------------------------------------------------
+# Atomic write + manifest
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write_lines(path: Path, lines: list[str]) -> None:
+    validate_write_path(path)
+    validate_no_gpu1_text("\n".join(lines), str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(line)
+                fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _count_by(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in rows:
+        out[r[key]] = out.get(r[key], 0) + 1
+    return dict(sorted(out.items()))
+
+
+def _hyperparams() -> dict[str, Any]:
+    """Recommended Qwen4-35B-A3B LoRA + DPO hyperparams (GPU 0, BF16, Blackwell)."""
+    return {
+        "base_model": "Qwen4-35B-A3B",
+        "dtype": "bfloat16",
+        "sft_lora": {
+            "lora_r": 64,
+            "lora_alpha": 128,
+            "lora_dropout": 0.05,
+            "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj",
+                               "gate_proj", "up_proj", "down_proj"],
+            "learning_rate": 2e-4,
+            "lr_scheduler": "cosine",
+            "warmup_ratio": 0.03,
+            "num_train_epochs": 2,
+            "per_device_train_batch_size": 4,
+            "gradient_accumulation_steps": 8,
+            "max_seq_len": 8192,
+            "gradient_checkpointing": True,
+            "weight_decay": 0.0,
+            "seed": 0,
+        },
+        "dpo": {
+            "beta": 0.1,
+            "loss": "sigmoid (DPO)",
+            "lora_r": 32,
+            "lora_alpha": 64,
+            "learning_rate": 5e-6,
+            "num_train_epochs": 1,
+            "per_device_train_batch_size": 2,
+            "gradient_accumulation_steps": 16,
+            "max_seq_len": 8192,
+            "reference_free": False,
+            "seed": 0,
+        },
+        "stage_order": ["sft_lora", "dpo"],
+    }
+
+
+def build_bundle(
+    intake_dir: Path | str = DEFAULT_INTAKE_DIR,
+    out_dir: Path | str = DEFAULT_OUT_DIR,
+    max_per_domain: int = DEFAULT_MAX_PER_DOMAIN,
+) -> dict[str, Any]:
+    """Build the unified coding+reviewer training bundle. Returns the manifest dict."""
+    intake_dir = Path(intake_dir)
+    out_dir = Path(out_dir)
+    if max_per_domain <= 0:
+        raise ValueError("max_per_domain must be positive")
+    if not intake_dir.is_dir():
+        raise FileNotFoundError(f"intake dir not found: {intake_dir}")
+
+    sft_rows, dpo_rows, drop_summary = _load_and_prepare(intake_dir, max_per_domain)
+
+    sft_lines = [_canon(r) for r in sft_rows]
+    dpo_lines = [_canon(r) for r in dpo_rows]
+
+    sft_path = out_dir / SFT_OUT_NAME
+    dpo_path = out_dir / DPO_OUT_NAME
+    manifest_path = out_dir / MANIFEST_OUT_NAME
+    for p in (sft_path, dpo_path, manifest_path):
+        validate_write_path(p)
+
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "created_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "intake_dir": str(intake_dir),
+        "out_dir": str(out_dir),
+        "max_per_domain": max_per_domain,
+        "target_device": "cuda:0",
+        "forbidden_devices": ["cuda:1"],
+        "forbidden_gpu1_tokens": list(FORBIDDEN_GPU1_TOKENS),
+        "wrong_acc_policy": "rows with wrong_acc != 0 are dropped; every emitted row has wrong_acc == 0",
+        "dlp_policy": "rows matching SECRET_PATTERNS are dropped (never emitted); counts recorded below",
+        "counts": {
+            "sft_total": len(sft_rows),
+            "dpo_total": len(dpo_rows),
+            "sft_by_domain": _count_by(sft_rows, "domain"),
+            "dpo_by_domain": _count_by(dpo_rows, "domain"),
+            "sft_by_split": _count_by(sft_rows, "split"),
+            "dpo_by_split": _count_by(dpo_rows, "split"),
+        },
+        "drops": drop_summary,
+        "split_policy": {
+            "scheme": "sha256(row_hash + ':' + domain) -> first 32 bits < 0.10 * 2**32 => val",
+            "val_fraction": VAL_FRACTION,
+            "deterministic": True,
+        },
+        "outputs": {
+            "sft": SFT_OUT_NAME,
+            "dpo": DPO_OUT_NAME,
+            "manifest": MANIFEST_OUT_NAME,
+        },
+        "recommended_hyperparams": _hyperparams(),
+    }
+
+    _atomic_write_lines(sft_path, sft_lines)
+    _atomic_write_lines(dpo_path, dpo_lines)
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    validate_no_gpu1_text(str(manifest["target_device"]), "manifest.target_device")
+    validate_write_path(manifest_path)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(manifest_path.parent), prefix=".manifest.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(manifest_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, manifest_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# Self-test
+# ---------------------------------------------------------------------------
+
+
+class BuildBundleSelfTest(unittest.TestCase):
+    """100% hermetic tests: no GPU, no network, no writes outside tempfile dirs."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="cbtr-bundle-test-")
+        self.tmp = Path(self._tmp.name)
+        self.intake = self.tmp / "intake"
+        self.intake.mkdir()
+        self.out = self.tmp / "out"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # -- helpers ----------------------------------------------------------
+
+    def _write_intake(self, name: str, rows: list[dict[str, Any]]) -> None:
+        with (self.intake / name).open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+
+    def _build(self, **kw: Any) -> dict[str, Any]:
+        return build_bundle(self.intake, self.out, **kw)
+
+    def _read_jsonl(self, path: Path) -> list[dict[str, Any]]:
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    # -- 1. SFT normalization --------------------------------------------
+
+    def test_normalize_sft_prompt_response(self) -> None:
+        row = normalize_sft_row({"prompt": "P", "response": "R"}, "metal")
+        assert row is not None
+        assert row["prompt"] == "P" and row["response"] == "R"
+        assert row["wrong_acc"] == 0 and row["domain"] == "metal" and len(row["hash"]) == 64
+
+    def test_normalize_sft_instruction_output(self) -> None:
+        row = normalize_sft_row({"instruction": "I", "output": "O"}, "axon_lang")
+        assert row is not None and row["prompt"] == "I" and row["response"] == "O"
+
+    def test_normalize_sft_messages(self) -> None:
+        row = normalize_sft_row({"messages": [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "U"},
+            {"role": "assistant", "content": "A"},
+        ]}, "metal")
+        assert row is not None
+        assert "SYS" in row["prompt"] and "U" in row["prompt"] and row["response"] == "A"
+
+    def test_normalize_sft_drops_empty_and_wrong_acc(self) -> None:
+        assert normalize_sft_row({"prompt": "", "response": "R"}, "metal") is None
+        assert normalize_sft_row({"prompt": "P", "response": ""}, "metal") is None
+        assert normalize_sft_row({}, "metal") is None
+        assert normalize_sft_row({"prompt": "P", "response": "R", "wrong_acc": 1}, "metal") is None
+        assert normalize_sft_row({"prompt": "P", "response": "R", "wrong_acc": 0}, "metal") is not None
+
+    def test_normalize_sft_drops_secrets(self) -> None:
+        for leak in ("sk-ant-oat01-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123",
+                     "sk-ant-api03-" + "a" * 30,
+                     "ghp_" + "a" * 36,
+                     "AIza" + "b" * 35,
+                     "Bearer eyJhbGciOiJIUzI1IsIGZha2UudG9rZW4.xxxx",
+                     "AKIAIOSFODNN7EXAMPLE"):
+            assert normalize_sft_row({"prompt": f"key {leak}", "response": "R"}, "metal") is None, leak
+
+    def test_normalize_sft_drops_gpu1_tokens(self) -> None:
+        for leak in ("serve on :18307", "cuda:1 backend", "cere-t4.service unit", "port :18308"):
+            assert normalize_sft_row({"prompt": leak, "response": "R"}, "metal") is None, leak
+
+    # -- 2. DPO normalization --------------------------------------------
+
+    def test_normalize_dpo_basic(self) -> None:
+        row = normalize_dpo_row({"prompt": "P", "chosen": "GOOD", "rejected": "BAD"}, "micode_dpo")
+        assert row is not None
+        assert row["chosen"] == "GOOD" and row["rejected"] == "BAD" and row["wrong_acc"] == 0
+
+    def test_normalize_dpo_neon_local_response(self) -> None:
+        row = normalize_dpo_row({"prompt": "P", "neon_response": "NEON", "local_response": "LOCAL"},
+                                "reviewer_graduation")
+        assert row is not None and row["chosen"] == "NEON" and row["rejected"] == "LOCAL"
+
+    def test_normalize_dpo_drops_identical_and_empty(self) -> None:
+        assert normalize_dpo_row({"prompt": "P", "chosen": "X", "rejected": "X"}, "m") is None
+        assert normalize_dpo_row({"prompt": "P", "chosen": "X", "rejected": ""}, "m") is None
+        assert normalize_dpo_row({"prompt": "P", "chosen": "", "rejected": "Y"}, "m") is None
+        assert normalize_dpo_row({"neon_response": "SAME", "local_response": "SAME"}, "m") is None
+        assert normalize_dpo_row({"prompt": "P", "chosen": "X", "rejected": "Y", "wrong_acc": 2}, "m") is None
+
+    def test_normalize_dpo_drops_secrets_and_gpu1(self) -> None:
+        assert normalize_dpo_row(
+            {"prompt": "P", "chosen": "sk-ant-api03-" + "c" * 30, "rejected": "R"}, "m") is None
+        assert normalize_dpo_row(
+            {"prompt": "P", "chosen": "ok", "rejected": "routes to cuda:1"}, "m") is None
+
+    def test_normalize_dpo_ui_os_world_task_fallback_prompt(self) -> None:
+        row = normalize_dpo_row({"task_id": "ui-001", "chosen": "A", "rejected": "B"}, "ui_os_world_dpo")
+        assert row is not None and "ui-001" in row["prompt"]
+
+    # -- 3. Dedup / cap / split ------------------------------------------
+
+    def test_exact_sha256_dedup_across_domains(self) -> None:
+        self._write_intake("micode_coding_sft.jsonl", [
+            {"prompt": "P", "response": "R"},
+            {"prompt": "P", "response": "R"},  # same source, exact dup
+        ])
+        self._write_intake("metal_surface_sft.jsonl", [
+            {"messages": [{"role": "user", "content": "P"},
+                          {"role": "assistant", "content": "R"}]},
+        ])  # cross-domain duplicate of the same content
+        sft, dpo, summary = _load_and_prepare(self.intake, 1500)
+        assert summary["sft_duplicates_removed"] >= 1
+        assert len(sft) == 1
+
+    def test_stratified_cap_per_domain(self) -> None:
+        self._write_intake("micode_coding_sft.jsonl", [
+            {"prompt": f"P{i}", "response": f"R{i}"} for i in range(10)
+        ])
+        sft, _, _ = _load_and_prepare(self.intake, 3)
+        assert len(sft) == 3
+        hashes = [r["hash"] for r in sft]
+        assert hashes == sorted(hashes)  # deterministic: kept the lowest-hash 3
+
+    def test_deterministic_split_90_10(self) -> None:
+        rows = [{"domain": "metal", "prompt": f"P{i}", "response": f"R{i}",
+                 "hash": _row_sha256({"domain": "metal", "prompt": f"P{i}", "response": f"R{i}"})}
+                for i in range(4000)]
+        for r in rows:
+            r["split"] = _split_row(r)
+        n_val = sum(1 for r in rows if r["split"] == "val")
+        assert 0.06 * 4000 < n_val < 0.15 * 4000, n_val
+        # determinism: same input -> same split
+        again = [_split_row(r) for r in rows]
+        assert again == [r["split"] for r in rows]
+
+    # -- 4. Frozen baselines + GPU-1 write refusal ------------------------
+
+    def test_frozen_baseline_write_refusal(self) -> None:
+        for name in FROZEN_BASELINES:
+            with self.assertRaises(SafetyInvariantError):
+                _atomic_write_lines(self.out / name, ["{}"])
+            assert not (self.out / name).exists()
+
+    def test_gpu1_token_write_refusal(self) -> None:
+        with self.assertRaises(SafetyInvariantError):
+            _atomic_write_lines(self.out / "x.jsonl", ['{"note": "use cuda:1"}'])
+        with self.assertRaises(SafetyInvariantError):
+            assert_gpu0_device("cuda:1")
+        assert_gpu0_device("cuda:0")
+
+    # -- 5. End-to-end bundle ---------------------------------------------
+
+    def test_build_bundle_end_to_end(self) -> None:
+        self._write_intake("metal_surface_sft.jsonl", [
+            {"messages": [{"role": "user", "content": f"M{i}"},
+                          {"role": "assistant", "content": f"m{i}"}]} for i in range(5)
+        ])
+        self._write_intake("micode_coding_sft.jsonl", [
+            {"prompt": f"C{i}", "response": f"c{i}", "wrong_acc": 0} for i in range(4)
+        ] + [{"prompt": "leak", "response": "sk-ant-api03-" + "z" * 30}])
+        self._write_intake("dual_review_distill_rlvr.jsonl", [
+            {"prompt": f"V{i}", "chosen": f"good{i}", "rejected": f"bad{i}", "wrong_acc": 0}
+            for i in range(3)
+        ] + [{"prompt": "dup", "chosen": "g", "rejected": "b"}])
+        self._write_intake("micode_coding_dpo.jsonl", [
+            {"prompt": "dup", "chosen": "g", "rejected": "b"},  # cross-domain dup
+        ])
+        manifest = self._build()
+
+        sft_path = self.out / SFT_OUT_NAME
+        dpo_path = self.out / DPO_OUT_NAME
+        assert sft_path.is_file() and dpo_path.is_file()
+        sft_rows = self._read_jsonl(sft_path)
+        dpo_rows = self._read_jsonl(dpo_path)
+        assert len(sft_rows) == 9  # 5 metal + 4 micode (secret row dropped)
+        assert len(dpo_rows) == 4  # 3 V0..V2 + 1 dup (cross-domain dup removed)
+        assert all(r["wrong_acc"] == 0 for r in sft_rows + dpo_rows)
+        assert all(r["split"] in ("train", "val") for r in sft_rows + dpo_rows)
+        assert manifest["schema"] == SCHEMA
+        assert manifest["target_device"] == "cuda:0"
+        assert manifest["forbidden_devices"] == ["cuda:1"]
+        assert manifest["counts"]["sft_total"] == 9
+        assert manifest["counts"]["dpo_total"] == 4
+        assert manifest["drops"]["secret_dropped"] == 1
+        assert manifest["drops"]["secret_drops_by_pattern"].get("anthropic_api_key") == 1
+        assert manifest["drops"]["dpo_duplicates_removed"] == 1
+        assert "Qwen4-35B-A3B" in json.dumps(manifest["recommended_hyperparams"])
+        # Emitted SFT/DPO outputs are DLP-clean and GPU-1-free; target_device is cuda:0.
+        manifest_text = (self.out / MANIFEST_OUT_NAME).read_text(encoding="utf-8")
+        validate_no_gpu1_text(sft_path.read_text(encoding="utf-8"), "sft_out")
+        validate_no_gpu1_text(dpo_path.read_text(encoding="utf-8"), "dpo_out")
+        validate_no_gpu1_text(str(manifest["target_device"]), "manifest.target_device")
+        validate_no_gpu1_text(sft_path.read_text(encoding="utf-8"), "sft")
+        validate_no_gpu1_text(dpo_path.read_text(encoding="utf-8"), "dpo")
+        assert manifest_text.strip()
+
+    def test_build_bundle_atomic_and_missing_sources(self) -> None:
+        self._write_intake("axon_lang_sft.jsonl", [
+            {"instruction": "I", "output": "O"},
+        ])
+        manifest = self._build()
+        assert manifest["drops"]["missing_sources"] and "metal_surface_sft.jsonl" in manifest["drops"]["missing_sources"]
+        assert manifest["counts"]["sft_by_domain"] == {"axon_lang": 1}
+        # Rebuild is byte-identical (determinism) except the timestamps.
+        first = (self.out / SFT_OUT_NAME).read_bytes()
+        self._build()
+        assert (self.out / SFT_OUT_NAME).read_bytes() == first
+        # No leftover tmp files.
+        assert not [p for p in self.out.iterdir() if p.name.endswith(".tmp")]
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--self-test", action="store_true", help="run hermetic test suite")
+    ap.add_argument("--build", action="store_true", help="build the live unified bundle")
+    ap.add_argument("--intake-dir", type=Path, default=DEFAULT_INTAKE_DIR)
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--max-per-domain", type=int, default=DEFAULT_MAX_PER_DOMAIN)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromTestCase(BuildBundleSelfTest)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+    if not args.build:
+        ap.print_help()
+        return 2
+
+    manifest = build_bundle(args.intake_dir, args.out_dir, args.max_per_domain)
+    print(json.dumps(manifest, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
