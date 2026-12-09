@@ -54,6 +54,7 @@ DEFAULT_FUSEN_MODEL = "claude-fusen-local"
 DEFAULT_HISTORY_PATH = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
 DEFAULT_SUMMARY_JSON = Path("/var/lib/axon-forge/telemetry/dual_review_summary.json")
+DEFAULT_VERIFY_CACHE = Path("/var/lib/axon-forge/telemetry/dual_review_verify_cache.json")
 HOLDOUT_FORBIDDEN = ("08-delegation-forced", "holdout-b", "split-c")
 GRADUATION_MIN_WINDOW = 30
 GRADUATION_MIN_AGREEMENT = 0.95
@@ -169,6 +170,9 @@ def run_verification_commands(
     verify_cmds: list[str],
     cwd: Path | None = None,
     timeout_s: int = 180,
+    diff_text: str = "",
+    cache_ttl_s: int = 0,
+    cache_path: Path = DEFAULT_VERIFY_CACHE,
 ) -> dict[str, Any]:
     """Run executable verification commands BEFORE the dual-review model calls.
 
@@ -182,8 +186,37 @@ def run_verification_commands(
         low = str(cmd).lower()
         if any(tok in low for tok in _VERIFY_FORBIDDEN):
             raise ValueError(f"Refusing forbidden verify command (mentions cere-t4/:18307/prod-t4/gpu1): {cmd!r}")
+
+    # ── Cache logic ──────────────────────────────────────────────────────────────────────
+    cache_data: dict[str, Any] = {}
+    now = time.time()
+    if cache_ttl_s > 0:
+        try:
+            if cache_path.exists():
+                cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache_data = {}
+
     results: list[dict[str, Any]] = []
+    cache_dirty = False
+
     for cmd in verify_cmds:
+        # Compute cache key
+        cache_key = ""
+        if cache_ttl_s > 0:
+            key_raw = f"{diff_text}\0{cmd}\0{str(cwd or '')}"
+            cache_key = hashlib.sha256(key_raw.encode()).hexdigest()
+
+        # Check cache
+        if cache_key and cache_key in cache_data:
+            entry = cache_data[cache_key]
+            if entry.get("ok") and (now - entry.get("ts", 0)) < cache_ttl_s:
+                results.append({
+                    "cmd": str(cmd), "rc": 0, "ok": True,
+                    "latency_ms": 0.0, "output_tail": "[CACHED]",
+                })
+                continue
+
         t0 = time.perf_counter()
         rc: int | None = None
         output_tail = ""
@@ -217,6 +250,19 @@ def run_verification_commands(
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "output_tail": output_tail,
         })
+
+        # Update cache only for passing commands
+        if cache_key and ok:
+            cache_data[cache_key] = {"ok": True, "ts": now}
+            cache_dirty = True
+
+    if cache_dirty:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(cache_data), encoding="utf-8")
+        except Exception:
+            pass
+
     failed = sum(1 for r in results if not r["ok"])
     return {"ok": failed == 0, "count": len(results), "failed_count": failed, "results": results}
 
@@ -554,6 +600,7 @@ def run_dual_review(
     summary_json_path: Path = DEFAULT_SUMMARY_JSON,
     verify_cmds: list[str] | None = None,
     verify_cwd: Path | None = None,
+    verify_cache_ttl: int = 0,
     local_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     neon_fn: Callable[[str, str], dict[str, Any]] | None = None,
     smallmodel_fn: Callable[[str, str], dict[str, Any] | None] | None = None,
@@ -566,7 +613,7 @@ def run_dual_review(
     # Run verification commands BEFORE reviewers (fail-closed gate)
     verify_report: dict[str, Any] | None = None
     if verify_cmds is not None and len(verify_cmds) > 0:
-        verify_report = run_verification_commands(verify_cmds, cwd=verify_cwd, timeout_s=180)
+        verify_report = run_verification_commands(verify_cmds, cwd=verify_cwd, timeout_s=180, diff_text=diff_text, cache_ttl_s=verify_cache_ttl)
         # Build verification block for summary (append to BOTH reviewers' view)
         _ver_lines: list[str] = ["\n[VERIFICATION BLOCK]"]
         _ver_lines.append(f"VERIFY_OK={str(verify_report['ok']).upper()}")
@@ -956,6 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--verify-cmd", action="append", default=[], help="Verification command to run before reviewers (repeatable)")
     ap.add_argument("--verify-cwd", type=Path, default=None, help="Working directory for verification commands")
+    ap.add_argument("--verify-cache-ttl", type=int, default=0, help="Cache TTL in seconds for verify commands (0=disabled)")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -971,6 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
         neon_effort=args.neon_effort,
         verify_cmds=args.verify_cmd if args.verify_cmd else None,
         verify_cwd=args.verify_cwd,
+        verify_cache_ttl=args.verify_cache_ttl,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))

@@ -52,10 +52,10 @@ class BlackwellFP8Linear(nn.Module):
                                scale_b=sw.to(torch.float32), out_dtype=torch.bfloat16)
         return out.to(x.dtype).reshape(*x.shape[:-1], self.out_features)
 
-    def verify_fp8_parity(self, x: torch.Tensor, rtol: float = 0.15) -> dict[str, Any]:
+    def verify_fp8_parity(self, x: torch.Tensor, rtol: float = 0.05) -> dict[str, Any]:
         ref = F.linear(x, self.weight.float())
         got = self.forward(x) if (x.is_cuda and self._can_fp8(x)) else F.linear(x, self.weight.to(x.dtype))
-        rel = ((got.float() - ref).abs() / ref.abs().clamp_min(1e-8)).mean().item()
+        rel = ((got.float() - ref).norm() / ref.norm().clamp_min(1e-8)).item()
         return {"rel_err": rel, "passed": rel < rtol}
 
 # ── 3. CudaGraphStepRunner ───────────────────────────────────────────────────
