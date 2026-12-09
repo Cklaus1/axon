@@ -174,6 +174,10 @@ class AxonSmallModelConfig:
     # (1 = exact existing behavior; >1 cuts MTP-2 LM-head FLOPs/VRAM by stride-x).
     mtp_stride: int = 1
     use_fp8_linear: bool = False
+    # Use F.layer_norm (no extra weight keys) for hidden residual norms, post-wte norm, final norm, and MTP norm.
+    # Default False keeps all existing checkpoints bit-identical (uses _rms_norm instead).
+    # QK-Norm always uses _rms_norm regardless of this flag.
+    use_layernorm: bool = False
     grad_ckpt: bool = False
 
     def estimated_params(self) -> int:
@@ -235,6 +239,8 @@ class AxonSmallModelConfig:
             feats.append("swiglu")
         if self.use_fp8_linear:
             feats.append("fp8_scaled_mm")
+        if self.use_layernorm:
+            feats.append("layernorm")
         if self.eagle_hidden_dim > 0:
             feats.append(f"eagle_hidden(r={self.eagle_hidden_dim})")
         if self.use_engram:
@@ -300,6 +306,12 @@ def _get_axon_model_class():
         half = x.shape[-1] // 2
         x1, x2 = x[..., :half], x[..., half:]
         return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+    def _norm(x: torch.Tensor, use_ln: bool) -> torch.Tensor:
+        """Parameterless norm: F.layer_norm (no weight keys) when use_ln=True, else _rms_norm."""
+        if use_ln:
+            return F.layer_norm(x, (x.shape[-1],), eps=1e-6)
+        return _rms_norm(x)
 
     class _FP8LinearFn(torch.autograd.Function):
         @staticmethod
@@ -523,6 +535,7 @@ def _get_axon_model_class():
             )
             self.attn = HybridGDNMixer(cfg, layer_idx=layer_idx) if use_gdn else CausalSelfAttn(cfg, has_ve=has_ve)
             self.mlp = MLP(cfg)
+            self._use_ln = cfg.use_layernorm
 
         def forward(
             self,
@@ -534,12 +547,12 @@ def _get_axon_model_class():
             return_kv: bool = False,
         ) -> Any:
             if return_kv:
-                attn_out, new_kv = self.attn(_rms_norm(x), cos, sin, ve_low=ve_low, past_kv=past_kv, return_kv=True)
+                attn_out, new_kv = self.attn(_norm(x, self._use_ln), cos, sin, ve_low=ve_low, past_kv=past_kv, return_kv=True)
                 x = x + attn_out
-                x = x + self.mlp(_rms_norm(x))
+                x = x + self.mlp(_norm(x, self._use_ln))
                 return x, new_kv
-            x = x + self.attn(_rms_norm(x), cos, sin, ve_low=ve_low)
-            x = x + self.mlp(_rms_norm(x))
+            x = x + self.attn(_norm(x, self._use_ln), cos, sin, ve_low=ve_low)
+            x = x + self.mlp(_norm(x, self._use_ln))
             return x
 
     class _EngramNgramMemory(nn.Module):
@@ -639,7 +652,7 @@ def _get_axon_model_class():
             B, T = ids.shape
             if T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
-            x = _rms_norm(self.wte(ids))
+            x = _norm(self.wte(ids), self.cfg.use_layernorm)
             if self.engram is not None:
                 x = self.engram(ids, x)
             if self.eagle_proj is not None and teacher_hidden is not None:
@@ -648,7 +661,7 @@ def _get_axon_model_class():
                         f"teacher_hidden shape {tuple(teacher_hidden.shape)} must be "
                         f"[B={B}, T={T}, eagle_hidden_dim={self.cfg.eagle_hidden_dim}]"
                     )
-                x = x + self.eagle_proj(_rms_norm(teacher_hidden.to(dtype=x.dtype)))
+                x = x + self.eagle_proj(_norm(teacher_hidden.to(dtype=x.dtype), self.cfg.use_layernorm))
             cos = self.rope_cos[:, :, :T, :].to(dtype=x.dtype)
             sin = self.rope_sin[:, :, :T, :].to(dtype=x.dtype)
             ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
@@ -664,7 +677,7 @@ def _get_axon_model_class():
                     x = blk(x, cos, sin, ve_low=ve_in)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            return _rms_norm(x)
+            return _norm(x, self.cfg.use_layernorm)
 
         def forward_decision(self, ids: torch.Tensor) -> torch.Tensor:
             """JEPA/latent-head single-pass decision `[B, num_decision_classes]` (0 tokens, skips `lm_head`)."""
@@ -730,7 +743,7 @@ def _get_axon_model_class():
                 past_len = 0
             if past_len + T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {past_len + T} exceeds max_seq_len={self.rope_cos.shape[2]}")
-            x = _rms_norm(self.wte(ids))
+            x = _norm(self.wte(ids), self.cfg.use_layernorm)
             if self.engram is not None:
                 p_ids = prev_token_ids
                 if (
@@ -750,7 +763,7 @@ def _get_axon_model_class():
                         f"teacher_hidden shape {tuple(teacher_hidden.shape)} must be "
                         f"[B={B}, T={T}, eagle_hidden_dim={self.cfg.eagle_hidden_dim}]"
                     )
-                x = x + self.eagle_proj(_rms_norm(teacher_hidden.to(dtype=x.dtype)))
+                x = x + self.eagle_proj(_norm(teacher_hidden.to(dtype=x.dtype), self.cfg.use_layernorm))
             cos = self.rope_cos[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
             sin = self.rope_sin[:, :, past_len : past_len + T, :].to(dtype=x.dtype)
             ve_low = self.ve_emb(ids) if self.ve_emb is not None else None
@@ -766,7 +779,7 @@ def _get_axon_model_class():
                 new_kv.append(layer_kv)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            h_last = _rms_norm(x)[:, -1:, :]
+            h_last = _norm(x, self.cfg.use_layernorm)[:, -1:, :]
             logits = self.lm_head(h_last)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
@@ -789,7 +802,7 @@ def _get_axon_model_class():
             if self.cfg.use_gated_deltanet:
                 raise RuntimeError("forward_step_static_pos is only supported for pure-attention (non-GDN) models")
             B = tok_id.shape[0]
-            x = _rms_norm(self.wte(tok_id))
+            x = _norm(self.wte(tok_id), self.cfg.use_layernorm)
             cos = self.rope_cos.index_select(2, pos_t).to(dtype=x.dtype)
             sin = self.rope_sin.index_select(2, pos_t).to(dtype=x.dtype)
             ve_low = self.ve_emb(tok_id) if self.ve_emb is not None else None
@@ -804,7 +817,7 @@ def _get_axon_model_class():
                 x, _ = blk(x, cos, sin, ve_low=ve_in, past_kv=past_kv, return_kv=True)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            h_last = _rms_norm(x)[:, -1:, :]
+            h_last = _norm(x, self.cfg.use_layernorm)[:, -1:, :]
             logits = self.lm_head(h_last)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
@@ -860,7 +873,7 @@ def _get_axon_model_class():
                     and x_norm.shape[1] > 1
                 ):
                     stride = max(1, int(self.cfg.mtp_stride))
-                    h_mtp = _rms_norm(x_norm[:, :-1:stride, :] + self.mtp_proj(x_norm[:, :-1:stride, :]))
+                    h_mtp = _norm(x_norm[:, :-1:stride, :] + self.mtp_proj(x_norm[:, :-1:stride, :]), self.cfg.use_layernorm)
                     flat_mx = h_mtp.reshape(-1, h_mtp.shape[-1])
                     flat_my = targets[:, 1::stride].reshape(-1)
                     n_mtok = flat_mx.shape[0]
@@ -1123,6 +1136,7 @@ def train_axon_smallmodel(
     engram_table_size: int = 4096,
     mtp_aux_weight: float = 0.0,
     mtp_stride: int = 1,
+    use_layernorm: bool = False,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1206,6 +1220,7 @@ def train_axon_smallmodel(
         engram_table_size=engram_table_size,
         mtp_aux_weight=mtp_aux_weight,
         mtp_stride=mtp_stride,
+        use_layernorm=use_layernorm,
         **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
@@ -2060,6 +2075,67 @@ class _SelfTest(unittest.TestCase):
         self.assertIsNotNone(m.skip_weights)
         self.assertEqual(len(m.skip_weights), 2)
 
+    def test_layernorm_forward_backward_and_kv_parity_cpu(self) -> None:
+        """use_layernorm=True: forward, backward, and forward_step_static_pos parity within 1e-5."""
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        torch.manual_seed(42)
+        cfg = AxonSmallModelConfig(
+            vocab_size=64, n_layer=4, n_head=4, n_embd=64, max_seq_len=64,
+            tie_embeddings=True, use_layernorm=True,
+        )
+        self.assertTrue(cfg.active_features() and "layernorm" in cfg.active_features())
+
+        M = _get_axon_model_class()
+        m = M(cfg)
+        m.train()
+
+        ids = torch.randint(0, 64, (2, 16))
+        logits, _ = m(ids)
+        self.assertEqual(tuple(logits.shape), (2, 16, 64))
+
+        # Backward
+        loss = logits.float().square().mean()
+        loss.backward()
+        grad = m.wte.weight.grad
+        self.assertIsNotNone(grad)
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(grad.abs().max().item(), 0.0)
+
+        # forward_step_static_pos parity within 1e-5
+        m.eval()
+        with torch.no_grad():
+            # Reference: forward_last_logits on the full sequence
+            ref_logits = m.forward_last_logits(ids)
+
+            cap = ids.shape[1]
+            k_bufs = []
+            v_bufs = []
+            head_dim = cfg.n_embd // cfg.n_head
+            for _ in range(cfg.n_layer):
+                kb = torch.zeros((2, cfg.n_head, cap, head_dim), dtype=torch.float32)
+                vb = torch.zeros((2, cfg.n_head, cap, head_dim), dtype=torch.float32)
+                k_bufs.append(kb)
+                v_bufs.append(vb)
+
+            # Fill all tokens via forward_step_static_pos
+            arange_cap = torch.arange(cap, dtype=torch.long)
+            final_logits = None
+            for i in range(cap):
+                tok = ids[:, i:i+1]
+                pos_t = torch.tensor([i], dtype=torch.long)
+                logits_step = m.forward_step_static_pos(tok, pos_t, k_bufs, v_bufs, arange_cap)
+                final_logits = logits_step
+
+            # Compare final logits with reference
+            self.assertTrue(
+                torch.allclose(final_logits, ref_logits[:, -1:, :], atol=1e-5),
+                f"use_layernorm forward_step_static_pos mismatch: max diff {(final_logits - ref_logits[:, -1:, :]).abs().max().item()}"
+            )
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -2092,6 +2168,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--engram-table-size", type=int, default=4096, help="Engram hash table size")
     ap.add_argument("--mtp-aux-weight", type=float, default=0.0, help="MTP-2 auxiliary training loss weight (0.0 = off)")
     ap.add_argument("--mtp-stride", type=int, default=1, help="Compute the MTP-2 aux head on every stride-th token (1 = exact existing behavior)")
+    ap.add_argument("--layernorm", action="store_true", help="Use F.layer_norm (no extra weight keys) for hidden norms instead of _rms_norm")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -2131,6 +2208,7 @@ def main(argv: list[str] | None = None) -> int:
         engram_table_size=args.engram_table_size,
         mtp_aux_weight=args.mtp_aux_weight,
         mtp_stride=args.mtp_stride,
+        use_layernorm=args.layernorm,
     )
     print(json.dumps(out, indent=2))
     return 0
