@@ -84,6 +84,11 @@ def export_drafter_bundle(
         "tie_word_embeddings": bool(cfg_doc.get("tie_embeddings", False)),
         "cere_hybrid_gdn": bool(cfg_doc.get("use_gated_deltanet", False)),
         "cere_gdn_ratio": int(cfg_doc.get("gdn_ratio", 4)),
+        "eagle_hidden_dim": int(cfg_doc.get("eagle_hidden_dim", 0)),
+        "eagle_enabled": int(cfg_doc.get("eagle_hidden_dim", 0)) > 0,
+        "arch_version": int(cfg_doc.get("arch_version", 1)),
+        "num_hidden_layers": int(cfg_doc["n_layer"]),
+        "hidden_size": int(cfg_doc["n_embd"]),
     })
     (tmp_dir / "config.json").write_text(json.dumps(hf_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     shutil.copy2(weights_src, tmp_dir / weights_src.name)
@@ -107,6 +112,11 @@ def export_drafter_bundle(
         "vocab_size": int(cfg_doc["vocab_size"]),
         "hybrid_gdn": bool(cfg_doc.get("use_gated_deltanet", False)),
         "tokenizer_files": tokenizer_linked,
+        "eagle_hidden_dim": int(cfg_doc.get("eagle_hidden_dim", 0)),
+        "eagle_enabled": int(cfg_doc.get("eagle_hidden_dim", 0)) > 0,
+        "arch_version": int(cfg_doc.get("arch_version", 1)),
+        "num_hidden_layers": int(cfg_doc["n_layer"]),
+        "hidden_size": int(cfg_doc["n_embd"]),
     }
     (tmp_dir / "draft_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -197,7 +207,10 @@ class _SelfTest(unittest.TestCase):
             src.mkdir()
             exp = root / "bundle"
             (src / "config.json").write_text(
-                json.dumps({"vocab_size": 256, "n_layer": 2, "n_head": 2, "n_embd": 64, "max_seq_len": 64}),
+                json.dumps({
+                    "vocab_size": 256, "n_layer": 2, "n_head": 2, "n_embd": 64, "max_seq_len": 64,
+                    "eagle_hidden_dim": 2560,
+                }),
                 encoding="utf-8",
             )
             (src / "model.safetensors").write_bytes(b"FAKE_SAFETENSORS_HEADER")
@@ -207,6 +220,12 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue((exp / "draft_manifest.json").is_file())
             cfg_out = json.loads((exp / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg_out["architectures"], ["AxonSmallDraftForCausalLM"])
+            # EAGLE-717: eagle_hidden_dim=2560 must flip eagle_enabled=True in BOTH bundle artifacts
+            self.assertEqual(cfg_out["eagle_hidden_dim"], 2560)
+            self.assertTrue(cfg_out["eagle_enabled"])
+            manifest_out = json.loads((exp / "draft_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest_out["eagle_hidden_dim"], 2560)
+            self.assertTrue(manifest_out["eagle_enabled"])
 
 
 def main(argv: list[str] | None = None) -> int:
