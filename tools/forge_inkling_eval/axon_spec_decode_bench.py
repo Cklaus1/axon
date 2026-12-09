@@ -370,6 +370,33 @@ def _crop_cache_if_supported(past: Any, cand_len: int, keep_len: int) -> Any:
             return None
     return None
 
+def _draft_top1_prob(logits_1d: Any) -> float:
+    """Compute softmax top-1 probability from a 1D logits tensor (EAGLE-2 confidence gate)."""
+    import torch
+    x = logits_1d.float()
+    return float(torch.exp(x.max() - torch.logsumexp(x, dim=-1)).item())
+
+
+def _should_continue_draft(
+    n_drafted: int,
+    p_top1: float,
+    cur_k: int,
+    cur_k_max: int,
+    stop_prob: float,
+    extend_prob: float,
+) -> bool:
+    """EAGLE-2 confidence-gated dynamic draft depth decision.
+
+    Returns False (stop) when hard-capped at cur_k_max, when n_drafted < cur_k and
+    confidence is below stop_prob, or when n_drafted >= cur_k and confidence is below
+    extend_prob. Returns True (continue) otherwise.
+    """
+    if n_drafted >= cur_k_max:
+        return False
+    if n_drafted < cur_k:
+        return p_top1 >= stop_prob
+    return p_top1 >= extend_prob
+
 
 def run_spec_decode_benchmark(
     *,
@@ -383,6 +410,10 @@ def run_spec_decode_benchmark(
     replay_threshold: int = 6,
     eagle_hidden_dim: int = 0,
     out_json: Path = DEFAULT_OUT_JSON,
+    adaptive_k: bool = False,
+    k_max: int = 10,
+    stop_prob: float = 0.45,
+    extend_prob: float = 0.78,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
     import torch
@@ -422,6 +453,8 @@ def run_spec_decode_benchmark(
     has_last_logits = hasattr(drafter, "forward_last_logits")
     draft_step_fn = drafter.forward_last_logits if has_last_logits else (lambda s: drafter(s, return_logits=True)[0][:, -1:, :])
     compiled_ok = False
+    total_drafted = 0
+    rounds_done = 0
     if compile_drafter and dev.type == "cuda" and hasattr(torch, "compile"):
         try:
             draft_step_fn = torch.compile(draft_step_fn, mode="default", dynamic=True)
@@ -471,10 +504,12 @@ def run_spec_decode_benchmark(
         # aligned 1-to-1 with `ids[:, :L_h]`. Trailing bonus tokens not yet seen by the teacher are zero-padded.
         committed_h: Any = None
         h_ver: Any = None  # final-layer hidden states from the last teacher forward (norm-hook or fallback)
+        nonlocal total_drafted, rounds_done
+        max_round_k = max(k, k_max) if adaptive_k else k
         d_kv = (
             drafter.alloc_static_kv_cache(
                 batch_size=1,
-                max_len=min(dcfg.max_seq_len, target_len + k + 4),
+                max_len=min(dcfg.max_seq_len, target_len + max_round_k + 4),
                 device=dev,
                 dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
             )
@@ -488,6 +523,8 @@ def run_spec_decode_benchmark(
         while ids.shape[1] < target_len:
             rem = target_len - ids.shape[1]
             cur_k = min(k, rem)
+            cur_k_max = min(max_round_k, rem) if adaptive_k else cur_k
+            rounds_done += 1
             drafted_t: list[Any] = []
             drafted_ids: list[int] = []
             if dev.type == "cuda":
@@ -523,22 +560,47 @@ def run_spec_decode_benchmark(
                 dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 drafted_t.append(dt)
                 draft_kv = d_kv
-                for _ in range(cur_k - 1):
-                    d_logits, draft_kv = kv_fast_fn(dt, past_kv=draft_kv)
-                    dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
-                    drafted_t.append(dt)
+                if not adaptive_k:
+                    for _ in range(cur_k - 1):
+                        d_logits, draft_kv = kv_fast_fn(dt, past_kv=draft_kv)
+                        dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                        drafted_t.append(dt)
+                else:
+                    for _ in range(cur_k_max - 1):
+                        if len(drafted_t) >= cur_k_max:
+                            break
+                        p_top1 = _draft_top1_prob(d_logits[0, -1, :])
+                        if not _should_continue_draft(len(drafted_t), p_top1, cur_k, cur_k_max, stop_prob, extend_prob):
+                            break
+                        d_logits, draft_kv = kv_fast_fn(dt, past_kv=draft_kv)
+                        dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                        drafted_t.append(dt)
                 # `d_cached_len` stays at committed length; next round overwrites rejected slots in-place!
             else:
                 d_kv = None
                 d_cached_len = 0
-                d_seq = ids[:, -min(ids.shape[1], max(1, dcfg.max_seq_len - cur_k)) :]
-                for _ in range(cur_k):
-                    d_logits = draft_step_fn(d_seq)
-                    dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
-                    drafted_t.append(dt)
-                    d_seq = torch.cat([d_seq, dt], dim=1)
-                    if d_seq.shape[1] > dcfg.max_seq_len:
-                        d_seq = d_seq[:, -dcfg.max_seq_len :]
+                d_seq = ids[:, -min(ids.shape[1], max(1, dcfg.max_seq_len - cur_k_max)) :]
+                if not adaptive_k:
+                    for _ in range(cur_k):
+                        d_logits = draft_step_fn(d_seq)
+                        dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                        drafted_t.append(dt)
+                        d_seq = torch.cat([d_seq, dt], dim=1)
+                        if d_seq.shape[1] > dcfg.max_seq_len:
+                            d_seq = d_seq[:, -dcfg.max_seq_len :]
+                else:
+                    for _ in range(cur_k_max):
+                        d_logits = draft_step_fn(d_seq)
+                        dt = d_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                        drafted_t.append(dt)
+                        d_seq = torch.cat([d_seq, dt], dim=1)
+                        if d_seq.shape[1] > dcfg.max_seq_len:
+                            d_seq = d_seq[:, -dcfg.max_seq_len :]
+                        if len(drafted_t) >= cur_k_max:
+                            break
+                        p_top1 = _draft_top1_prob(d_logits[0, -1, :])
+                        if not _should_continue_draft(len(drafted_t), p_top1, cur_k, cur_k_max, stop_prob, extend_prob):
+                            break
             # NO per-token `.item()` syncs and NO mid-loop torch.cuda.synchronize(): drafted tokens stay
             # on the GPU; `drafted_ids` is materialized ONCE per round AFTER teacher verify below.
             if dev.type == "cuda":
@@ -577,7 +639,9 @@ def run_spec_decode_benchmark(
                         h_ver = None
                 past = out.past_key_values
                 pred_off = ids.shape[1] - 1 - cached_len
-                t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                n_drafted = len(drafted_t)
+                total_drafted += n_drafted
+                t_preds = out.logits[:, pred_off : pred_off + n_drafted + 1, :].argmax(dim=-1)[0].tolist()
                 kv_used = True
                 used_incremental = True
             else:
@@ -619,7 +683,9 @@ def run_spec_decode_benchmark(
                             h_ver = None
                     past = out.past_key_values
                     pred_off = 0
-                    t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                    n_drafted = len(drafted_t)
+                    total_drafted += n_drafted
+                    t_preds = out.logits[:, : n_drafted + 1, :].argmax(dim=-1)[0].tolist()
                     kv_used = True
                     used_incremental = True
                 else:
@@ -638,7 +704,9 @@ def run_spec_decode_benchmark(
                             h_ver = None
                     past = None
                     pred_off = ids.shape[1] - 1
-                    t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
+                    n_drafted = len(drafted_t)
+                    total_drafted += n_drafted
+                    t_preds = out.logits[:, pred_off : pred_off + n_drafted + 1, :].argmax(dim=-1)[0].tolist()
             target_calls += 1
 
             # Single GPU->CPU sync of the draft round, AFTER teacher verify (never inside the draft loop).
@@ -646,7 +714,7 @@ def run_spec_decode_benchmark(
 
             emitted, accepted = verify_spec_step_exact(drafted_ids, t_preds, rem)
             acc_total += accepted
-            draft_total += cur_k
+            draft_total += n_drafted
             # Update committed teacher hidden states AFTER `accepted` is known (exact 1-to-1 alignment with `ids`).
             if eagle_active and h_ver is not None:
                 if int(h_ver.shape[-1]) == eagle_dim:
@@ -757,6 +825,11 @@ def run_spec_decode_benchmark(
         "draft_acceptance_rate": round(tot_acc / max(tot_draft, 1), 4),
         "draft_ms_per_tok": round((tot_draft_s * 1000.0) / max(tot_draft, 1), 3),
         "peak_vram_mib": peak_vram,
+        "adaptive_k": adaptive_k,
+        "k_max": int(k_max),
+        "stop_prob": float(stop_prob),
+        "extend_prob": float(extend_prob),
+        "mean_drafted_per_round": round(total_drafted / max(rounds_done, 1), 3),
         "rows": rows,
     }
     if report["wrong_acc"] == 0:
@@ -1096,6 +1169,16 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue(_t.equal(lyr.conv_states[0], _t.full((1,), 3.0)))
             self.assertTrue(_t.equal(lyr.conv_states[1], _t.full((1,), 4.0)))
 
+    def test_should_continue_draft(self) -> None:
+        # Hard cap: stop when n_drafted >= k_max
+        self.assertFalse(_should_continue_draft(10, 0.99, 4, 10, 0.45, 0.78))
+        # n_drafted < cur_k: stop when p_top1 < stop_prob
+        self.assertFalse(_should_continue_draft(2, 0.30, 4, 10, 0.45, 0.78))
+        self.assertTrue(_should_continue_draft(2, 0.50, 4, 10, 0.45, 0.78))
+        # n_drafted >= cur_k: extend only when p_top1 >= extend_prob
+        self.assertFalse(_should_continue_draft(4, 0.60, 4, 10, 0.45, 0.78))
+        self.assertTrue(_should_continue_draft(4, 0.80, 4, 10, 0.45, 0.78))
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GPU 0 Speculative Decoding Parity & Throughput Benchmarker")
@@ -1114,6 +1197,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Deferred GatedDeltaNet replay backlog threshold in tokens (>= threshold forces one exact replay teacher forward)",
     )
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
+    ap.add_argument("--adaptive-k", action="store_true", help="Enable EAGLE-2 confidence-gated dynamic draft depth")
+    ap.add_argument("--k-max", type=int, default=10, help="Maximum draft depth when adaptive_k is enabled")
+    ap.add_argument("--stop-prob", type=float, default=0.45, help="Early-stop threshold when uncertain (n_drafted < cur_k)")
+    ap.add_argument("--extend-prob", type=float, default=0.78, help="Extend-beyond-k threshold when highly confident (n_drafted >= cur_k)")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -1129,6 +1216,10 @@ def main(argv: list[str] | None = None) -> int:
         compile_drafter=args.compile_drafter,
         replay_threshold=args.replay_threshold,
         out_json=args.out_json,
+        adaptive_k=args.adaptive_k,
+        k_max=args.k_max,
+        stop_prob=args.stop_prob,
+        extend_prob=args.extend_prob,
     )
     print(json.dumps(rep, indent=2))
     return 0 if rep["wrong_acc"] == 0 else 2
