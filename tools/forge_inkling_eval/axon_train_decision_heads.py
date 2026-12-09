@@ -539,6 +539,30 @@ class _SelfTest(unittest.TestCase):
             labels = {lbl for _, lbl in ex}
             self.assertEqual(labels, {0, 1})
 
+    def test_should_promote_guards_regression(self) -> None:
+        # No incumbent: promote iff new AUC clears the floor
+        self.assertTrue(_should_promote(0.75, None))
+        self.assertFalse(_should_promote(0.69, None))
+        self.assertTrue(_should_promote(0.70, None))
+        # Regression vs incumbent: never promote, even above the floor
+        self.assertFalse(_should_promote(0.75, 0.80))
+        self.assertFalse(_should_promote(0.90, 0.90))  # tie is a regression too
+        # Improvement above floor: promote
+        self.assertTrue(_should_promote(0.81, 0.80))
+        # Improvement but below floor: still refuse
+        self.assertFalse(_should_promote(0.65, 0.60))
+        # Custom floor is honored
+        self.assertTrue(_should_promote(0.55, None, min_auc=0.50))
+        self.assertFalse(_should_promote(0.49, None, min_auc=0.50))
+
+
+def _should_promote(new_auc: float, prev_auc: float | None, min_auc: float = 0.70) -> bool:
+    """Pure promotion guard: a challenger replaces the served champion only when it clears
+    ``min_auc`` AND strictly beats the incumbent (``prev_auc``); ties and regressions are refused."""
+    if new_auc < min_auc:
+        return False
+    return prev_auc is None or new_auc > prev_auc
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train Supervised JEPA Decision Heads for Axon Small Models (GPU 0/CPU)")
@@ -575,9 +599,18 @@ def main(argv: list[str] | None = None) -> int:
             max_seq_len=max_seq_len,
         )
         promoted = False
-        if args.promote and res["val_roc_auc"] >= 0.70:
-            _atomic_swap_symlink(served_link, save_dir)
-            promoted = True
+        if args.promote:
+            prev_auc: float | None = None
+            prev_metrics_path = served_link / "metrics.json"
+            if prev_metrics_path.is_file():
+                try:
+                    prev_auc = float(json.loads(prev_metrics_path.read_text(encoding="utf-8")).get("val_roc_auc"))
+                    res["prev_served_roc_auc"] = prev_auc
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    prev_auc = None
+            if _should_promote(res["val_roc_auc"], prev_auc):
+                _atomic_swap_symlink(served_link, save_dir)
+                promoted = True
         res["promoted"] = promoted
         out["models"][mtype] = res
     print(json.dumps(out, indent=2))
