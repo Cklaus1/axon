@@ -10,6 +10,7 @@ vs AFTER KL distillation.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import shutil
@@ -561,7 +562,7 @@ def distill_drafter_topk_kl(
     if eagle_hidden_dim > 0 and int(getattr(cfg, "eagle_hidden_dim", 0)) != int(eagle_hidden_dim):
         # Preserve ALL loaded pretrained drafter weights while attaching a fresh zero-init `eagle_proj`!
         old_sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if k != "eagle_proj.weight"}
-        cfg.eagle_hidden_dim = int(eagle_hidden_dim)
+        cfg = dataclasses.replace(cfg, eagle_hidden_dim=int(eagle_hidden_dim))
         model = asm.build_axon_smallmodel(cfg)
         model.load_state_dict(old_sd, strict=False)
         if getattr(model, "eagle_proj", None) is not None:

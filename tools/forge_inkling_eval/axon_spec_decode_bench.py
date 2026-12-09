@@ -13,6 +13,7 @@ STRICT SAFETY: GPU 0 ONLY (`cuda:0` or `cpu`). Unconditionally refuses GPU 1 (`c
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -330,7 +331,7 @@ def run_spec_decode_benchmark(
     # (NEVER rebuild/wipe loaded weights!). Optional `eagle_hidden_dim` override preserves loaded weights.
     if eagle_hidden_dim > 0 and int(getattr(dcfg, "eagle_hidden_dim", 0)) != int(eagle_hidden_dim):
         old_sd = {k: v.detach().cpu() for k, v in drafter.state_dict().items() if k != "eagle_proj.weight"}
-        dcfg.eagle_hidden_dim = int(eagle_hidden_dim)
+        dcfg = dataclasses.replace(dcfg, eagle_hidden_dim=int(eagle_hidden_dim))
         drafter = asm.build_axon_smallmodel(dcfg)
         drafter.load_state_dict(old_sd, strict=False)
         if getattr(drafter, "eagle_proj", None) is not None:
