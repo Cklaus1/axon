@@ -377,16 +377,26 @@ def train_rtx5090_small_graft(
         if split < n else (x_tr, a_tr, y_tr, sym_tr, sn_tr)
     )
 
+    # Train-split-only per-feature z-score normalization (zero val leakage) so large-range
+    # features (e.g. game score 0..100) do not dominate small-scale position/velocity features
+    # and the bounded 2*tanh(delta/2) velocity clamp operates cleanly in normalized units.
+    feat_mean = x_tr.mean(dim=0)
+    feat_std = x_tr.std(dim=0, unbiased=False).clamp_min(1.0)
+    x_tr_n = (x_tr - feat_mean) / feat_std
+    y_tr_n = (y_tr - feat_mean) / feat_std
+    x_va_n = (x_va - feat_mean) / feat_std
+    y_va_n = (y_va - feat_mean) / feat_std
+
     model = CereOmniWorldAdapter(fdim, dm, nl, dff, nop, sdim).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
     losses: list[float] = []
     model.train()
     for step in range(n_steps):
-        idx = torch.randint(0, x_tr.shape[0], (min(bsz, x_tr.shape[0]),))
-        xb = x_tr[idx].unsqueeze(1).to(device)
+        idx = torch.randint(0, x_tr_n.shape[0], (min(bsz, x_tr_n.shape[0]),))
+        xb = x_tr_n[idx].unsqueeze(1).to(device)
         ab = a_tr[idx].unsqueeze(1).to(device)
-        yb = y_tr[idx].unsqueeze(1).to(device)
+        yb = y_tr_n[idx].unsqueeze(1).to(device)
         sb = sym_tr[idx].to(device)
         snb = sn_tr[idx].unsqueeze(1).to(device)
 
@@ -407,13 +417,17 @@ def train_rtx5090_small_graft(
 
     model.eval()
     with torch.no_grad():
-        xv = x_va.unsqueeze(1).to(device)
+        fm_dev = feat_mean.to(device).view(1, 1, -1)
+        fs_dev = feat_std.to(device).view(1, 1, -1)
+        xv = x_va_n.unsqueeze(1).to(device)
         av = a_va.unsqueeze(1).to(device)
-        yv = y_va.unsqueeze(1).to(device)
+        yv = y_va_n.unsqueeze(1).to(device)
+        yv_raw = y_va.unsqueeze(1).to(device)
         sv = sym_va.to(device)
         snv = sn_va.unsqueeze(1).to(device)
         py, sl, sp, _ = model(xv, av, sense_bypass=False)
         val_dyn_mse = float(F.mse_loss(py, yv).item())
+        val_dyn_mse_raw = float(F.mse_loss(py * fs_dev + fm_dev, yv_raw).item())
         val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
         val_sense_mse = float(F.mse_loss(sp, snv).item())
 
@@ -432,6 +446,8 @@ def train_rtx5090_small_graft(
     torch.save({
         "config": {"feat_dim": fdim, "d_model": dm, "n_layers": nl, "d_ff": dff,
                    "n_opcodes": nop, "sense_dim": sdim},
+        "feat_mean": feat_mean.cpu().tolist(),
+        "feat_std": feat_std.cpu().tolist(),
         "state_dict": model.state_dict(),
     }, str(ckpt_path))
 
@@ -446,11 +462,12 @@ def train_rtx5090_small_graft(
         "initial_loss": round(losses[0], 5),
         "final_loss": round(losses[-1], 5),
         "val_dyn_mse_1": round(val_dyn_mse, 5),
+        "val_dyn_mse_1_raw": round(val_dyn_mse_raw, 5),
         "val_sym_acc_1": round(val_sym_acc, 4),
         "val_sense_mse_1": round(val_sense_mse, 5),
         "interactive_fps": fps,
         "wall_s": wall_s,
-        "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_sym_acc, val_sense_mse)) else 1,
+        "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_dyn_mse_raw, val_sym_acc, val_sense_mse)) else 1,
         "checkpoint_path": str(ckpt_path),
     }
     (out_dir / "omniworld_small_graft_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -567,16 +584,20 @@ def eval_closed_loop_rollout_and_bypass(
     model = CereOmniWorldAdapter(**cfg).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
+    fdim = int(cfg["feat_dim"])
+    feat_mean = torch.tensor(blob.get("feat_mean", [0.0] * fdim), dtype=torch.float32, device=device).view(1, 1, fdim)
+    feat_std = torch.tensor(blob.get("feat_std", [1.0] * fdim), dtype=torch.float32, device=device).clamp_min(1.0).view(1, 1, fdim)
 
     episodes, x0s, act_seqs, sym_targets, sense_targets, dyn_targets = _load_val_episodes(
         traj_jsonl,
-        feat_dim=int(cfg["feat_dim"]),
+        feat_dim=fdim,
         n_opcodes=int(cfg["n_opcodes"]),
         sense_dim=int(cfg["sense_dim"]),
         max_episodes=int(max_episodes),
     )
 
     dyn_se_by_h: dict[int, float] = {}
+    dyn_se_raw_by_h: dict[int, float] = {}
     dyn_n_by_h: dict[int, int] = {}
     sym_hits_by_h: dict[int, int] = {}
     sym_n_by_h: dict[int, int] = {}
@@ -587,15 +608,18 @@ def eval_closed_loop_rollout_and_bypass(
         for ep_recs, x0_vec, act_ids, sym_t, sense_t, tgt_vecs in zip(
                 episodes, x0s, act_seqs, sym_targets, sense_targets, dyn_targets):
             T = len(act_ids)
-            xs = torch.tensor([[x0_vec]], dtype=torch.float32, device=device)
+            xs = (torch.tensor([[x0_vec]], dtype=torch.float32, device=device) - feat_mean) / feat_std
             hs: list[torch.Tensor] | None = None
             h = 0
             for i in range(T):
                 a_t = torch.tensor([[act_ids[i]]], dtype=torch.long, device=device)
                 pred, sym_lg, sense_pr, hs = model(xs, a_t, h_states=hs, sense_bypass=False)
                 h += 1
-                tgt = torch.tensor([[tgt_vecs[i]]], dtype=torch.float32, device=device)
-                dyn_se = float(((pred - tgt) ** 2).sum().item())
+                tgt_raw = torch.tensor([[tgt_vecs[i]]], dtype=torch.float32, device=device)
+                tgt_n = (tgt_raw - feat_mean) / feat_std
+                pred_raw = pred * feat_std + feat_mean
+                dyn_se = float(((pred - tgt_n) ** 2).sum().item())
+                dyn_se_raw = float(((pred_raw - tgt_raw) ** 2).sum().item())
                 dyn_n = int(pred.numel())
                 sym_hit = int(sym_lg[0, 0].argmax().item()) == int(sym_t[i])
                 sn = torch.tensor(sense_t[i], dtype=torch.float32, device=device)
@@ -603,17 +627,20 @@ def eval_closed_loop_rollout_and_bypass(
                 for hh in HORIZONS:
                     if h == hh:
                         dyn_se_by_h[hh] = dyn_se_by_h.get(hh, 0.0) + dyn_se
+                        dyn_se_raw_by_h[hh] = dyn_se_raw_by_h.get(hh, 0.0) + dyn_se_raw
                         dyn_n_by_h[hh] = dyn_n_by_h.get(hh, 0) + dyn_n
                         sym_hits_by_h[hh] = sym_hits_by_h.get(hh, 0) + int(sym_hit)
                         sym_n_by_h[hh] = sym_n_by_h.get(hh, 0) + 1
                         sense_se_by_h[hh] = sense_se_by_h.get(hh, 0.0) + sense_se
-                xs = pred  # closed-loop feedback of predicted next_feats
+                xs = pred  # closed-loop feedback of predicted normalized next_feats
             if T < max(HORIZONS):
                 # Episode shorter than H=64: the H=64 rollout never reached step 64.
                 rollout_finite_h64 = False
 
     dyn_mse = {h: (dyn_se_by_h[h] / float(dyn_n_by_h[h]) if dyn_n_by_h.get(h) else float("inf"))
                for h in HORIZONS}
+    dyn_mse_raw = {h: (dyn_se_raw_by_h[h] / float(dyn_n_by_h[h]) if dyn_n_by_h.get(h) else float("inf"))
+                   for h in HORIZONS}
     sym_acc = {h: (sym_hits_by_h[h] / float(sym_n_by_h[h]) if sym_n_by_h.get(h) else float("nan"))
                for h in HORIZONS}
     sense_mse = {h: (sense_se_by_h[h] / float(sense_dim * sym_n_by_h[h]) if sym_n_by_h.get(h) else float("nan"))
@@ -624,8 +651,8 @@ def eval_closed_loop_rollout_and_bypass(
     # per-step outputs so the Zero-Expert bit-identity can be verified exactly.
     def _run_bench(sense_bypass: bool) -> tuple[float, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor | None]]:
         # 3D (1, 1, feat_dim) input to match the rollout loop and the zeros fallback.
-        feats = torch.tensor([[x0s[0]]], dtype=torch.float32, device=device) if x0s \
-            else torch.zeros(1, 1, int(cfg["feat_dim"]), device=device)
+        feats = ((torch.tensor([[x0s[0]]], dtype=torch.float32, device=device) - feat_mean) / feat_std) if x0s \
+            else torch.zeros(1, 1, fdim, device=device)
         act = torch.tensor([[act_seqs[0][0] if act_seqs else 0]], dtype=torch.long, device=device)
         dyns: list[torch.Tensor] = []
         sym_outs: list[torch.Tensor] = []
@@ -693,6 +720,8 @@ def eval_closed_loop_rollout_and_bypass(
         "dyn_mse_h4": _r(dyn_mse[4]),
         "dyn_mse_h16": _r(dyn_mse[16]),
         "dyn_mse_h64": _r(dyn_mse[64]),
+        "dyn_mse_h1_raw": _r(dyn_mse_raw[1]),
+        "dyn_mse_h64_raw": _r(dyn_mse_raw[64]),
         "sym_acc_h1": _r(sym_acc[1], 4),
         "sym_acc_h16": _r(sym_acc[16], 4),
         "sense_mse_h1": _r(sense_mse[1]),
@@ -727,11 +756,14 @@ def predict_omniworld_rollout(
     model.load_state_dict(blob["state_dict"])
     model.eval()
 
+    fdim = int(cfg["feat_dim"])
+    feat_mean = torch.tensor(blob.get("feat_mean", [0.0] * fdim), dtype=torch.float32, device=device).view(1, 1, fdim)
+    feat_std = torch.tensor(blob.get("feat_std", [1.0] * fdim), dtype=torch.float32, device=device).clamp_min(1.0).view(1, 1, fdim)
     if isinstance(initial_tick, dict) and "state_vector" in initial_tick:
-        init_vec = _pad_or_trim(initial_tick["state_vector"], cfg["feat_dim"])
+        init_vec = _pad_or_trim(initial_tick["state_vector"], fdim)
     else:
-        init_vec = encode_tick_features(initial_tick, cfg["feat_dim"])
-    cur = torch.tensor([[init_vec]], dtype=torch.float32, device=device)
+        init_vec = encode_tick_features(initial_tick, fdim)
+    cur = (torch.tensor([[init_vec]], dtype=torch.float32, device=device) - feat_mean) / feat_std
     hs = None
     out_steps: list[dict[str, Any]] = []
     with torch.no_grad():
@@ -739,10 +771,11 @@ def predict_omniworld_rollout(
             aid = ACTION_TO_ID.get(str(act or "none").lower(), 0)
             a_t = torch.tensor([[aid]], dtype=torch.long, device=device)
             cur, sym_lg, sense_pr, hs = model(cur, a_t, h_states=hs, sense_bypass=sense_bypass)
+            cur_raw = cur * feat_std + feat_mean
             out_steps.append({
                 "step": step_idx + 1,
                 "action": act,
-                "pred_feat_norm": round(float(cur.norm().item()), 4),
+                "pred_feat_norm": round(float(cur_raw.norm().item()), 4),
                 "pred_opcode_id": int(sym_lg[0, 0].argmax().item()),
                 "sense_bypass_active": bool(sense_bypass),
                 "pred_sense_vec": None if sense_pr is None else [round(float(v), 4) for v in sense_pr[0, 0].tolist()],
@@ -874,6 +907,9 @@ def self_test() -> int:
         )
         assert m["wrong_acc"] == 0, f"Small graft wrong_acc != 0: {m}"
         assert m["final_loss"] < m["initial_loss"], f"Loss did not decrease: {m['initial_loss']} -> {m['final_loss']}"
+        saved_blob = torch.load(m["checkpoint_path"], map_location="cpu", weights_only=False)
+        assert "feat_mean" in saved_blob and "feat_std" in saved_blob and len(saved_blob["feat_mean"]) == 24, \
+            f"Missing feat_mean/feat_std in checkpoint: {list(saved_blob.keys())}"
 
         # 2) Verify predict_omniworld_rollout with Identity Zero-Expert sense_bypass=True and False
         first_rec = json.loads(traj_p.read_text(encoding="utf-8").splitlines()[0])
