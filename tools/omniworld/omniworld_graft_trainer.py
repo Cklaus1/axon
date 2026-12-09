@@ -301,6 +301,18 @@ class MLALatentAttention(nn.Module):
             # Single step: causal attention is a pass-through on the value stream.
             return v
         try:
+            if q.is_cuda:
+                # sm_120 (Blackwell) safety: T > 1 causal attention in fp32 under disabled
+                # autocast so the backward pass never overflows BF16; output is cast back
+                # to q.dtype so the surrounding AMP pipeline is unaffected.
+                with torch.amp.autocast("cuda", enabled=False):
+                    try:
+                        out = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True)
+                    except TypeError:
+                        # torch builds without the is_causal kwarg (legacy torch).
+                        mask = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
+                        out = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), attn_mask=mask)
+                    return out.to(q.dtype)
             return F.scaled_dot_product_attention(q, k, v, is_causal=(T > 1))
         except TypeError:
             # torch builds without the is_causal kwarg (legacy torch): explicit causal mask.
@@ -1103,8 +1115,11 @@ def train_rtx5090_small_graft(
                     loss_dyn = loss_sym = loss_sense = torch.zeros((), device=device)
                 loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if torch.isfinite(loss):
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            # NaN-proof step gate: NaN gradients from backward() must never reach the
+            # weights even when the forward loss was finite; clip_grad_norm_ also
+            # returns inf on non-finite grads, so one guard covers both NaN/inf.
+            if torch.isfinite(loss) and torch.isfinite(grad_norm):
                 opt.step()
                 losses.append(float(loss.detach().item()))
             continue
@@ -1178,8 +1193,10 @@ def train_rtx5090_small_graft(
 
             loss = 1.0 * loss_dyn + 0.35 * loss_sym + 0.25 * loss_sense + loss_ctrl
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        if torch.isfinite(loss):
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        # NaN-proof step gate: same as the parallel warmup path above — never step
+        # non-finite gradients into model weights even when the forward loss is finite.
+        if torch.isfinite(loss) and torch.isfinite(grad_norm):
             opt.step()
             losses.append(float(loss.detach().item()))
         if ctrl_w > 0.0:
