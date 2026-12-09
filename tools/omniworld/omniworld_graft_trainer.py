@@ -103,7 +103,24 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "quant_format": "NVFP4_G16",
         "manifold_warmup_steps": 50,
     },
+    "rtx6000_omniworld_30m": {
+        "target_gpu": "RTX PRO 6000 (96 GB Blackwell sm_120, GPU 0 ONLY)",
+        "d_model": 512,
+        "n_layers": 8,
+        "d_ff": 1024,
+        "feat_dim": 24,
+        "n_opcodes": 16,
+        "sense_dim": 8,
+        "steps": 400,
+        "batch_size": 64,
+        "lr": 1.0e-3,
+        "rollout_k_start": 4,
+        "rollout_k_end": 8,
+    },
 }
+
+# Trainable world-model profiles (rtx6000_qwen4_graft is a plan-only profile).
+TRAINABLE_PROFILES: tuple[str, ...] = ("rtx5090_small_graft", "rtx6000_omniworld_30m")
 
 
 def assert_gpu0_only(device: str) -> None:
@@ -292,13 +309,46 @@ def _pad_or_trim(vec: list[float], dim: int) -> list[float]:
     return clean + [0.0] * (dim - len(clean))
 
 
+# Graft-cluster <-> world-mode aliases so either spelling matches (e.g. `coding`
+# <-> `coding_motion`). Kept explicit to avoid depending on the phase-1 MODES tuple.
+WORLD_CLUSTER_ALIASES: dict[str, str] = {
+    "coding_motion": "coding",
+    "ui_ux_flow": "ui_ux",
+    "blocky_game": "game",
+}
+
+
+def _episode_matches_world(rec: dict[str, Any], world_filter: str) -> bool:
+    wm = str(rec.get("world_mode", "")).strip().lower()
+    wf = str(world_filter).strip().lower()
+    if wm == wf:
+        return True
+    return WORLD_CLUSTER_ALIASES.get(wf, wf) == wm
+
+
+def _world_of_episode(recs: list[dict[str, Any]]) -> str:
+    """Canonical world label for an episode (first record's world_mode, lowercased)."""
+    for r in recs:
+        wm = str(r.get("world_mode", "")).strip().lower()
+        if wm:
+            return wm
+    return "unknown"
+
+
 def _load_trajectory_tensors(
     traj_jsonl: Path,
     feat_dim: int = 24,
     n_opcodes: int = 16,
     sense_dim: int = 8,
+    *,
+    world_filter: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Load `omniworld_trajectories.jsonl` into aligned `(x_t, a_t) -> (x_{t+1}, sym_{t+1}, sense_{t+1})` tensors."""
+    """Load `omniworld_trajectories.jsonl` into aligned `(x_t, a_t) -> (x_{t+1}, sym_{t+1}, sense_{t+1})` tensors.
+
+    When `world_filter` is set, ONLY episodes whose `world_mode` resolves to that world
+    (direct match or via the graft-cluster map, e.g. `coding` -> `coding_motion`) are kept;
+    episode grouping is unchanged otherwise, so the val split stays fully backward compatible.
+    """
     by_ep: dict[str, list[dict[str, Any]]] = {}
     with open(traj_jsonl, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -307,6 +357,8 @@ def _load_trajectory_tensors(
             rec = json.loads(line)
             ep_id = str(rec.get("episode_id", "ep0"))
             assert_not_holdout(ep_id)
+            if world_filter is not None and not _episode_matches_world(rec, world_filter):
+                continue
             by_ep.setdefault(ep_id, []).append(rec)
 
     x_list, a_list, y_list, sym_list, sense_list = [], [], [], [], []
@@ -334,11 +386,30 @@ def _load_trajectory_tensors(
     )
 
 
+def _load_transition_worlds(traj_jsonl: Path) -> list[str]:
+    """World-mode label per transition, aligned 1:1 with `_load_trajectory_tensors` order."""
+    by_ep: dict[str, list[dict[str, Any]]] = {}
+    with open(traj_jsonl, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            by_ep.setdefault(str(rec.get("episode_id", "ep0")), []).append(rec)
+    worlds: list[str] = []
+    for ep_recs in by_ep.values():
+        ep_recs.sort(key=lambda r: int(r.get("step", 0)))
+        wm = str(ep_recs[0].get("world_mode", "")).strip().lower() or "unknown"
+        worlds.extend([wm] * len(ep_recs))
+    return worlds
+
+
 def _load_episode_sequences(
     traj_jsonl: Path,
     feat_dim: int = 24,
     n_opcodes: int = 16,
     sense_dim: int = 8,
+    *,
+    world_filter: str | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Load training episodes (first 80%) as aligned per-episode tensors.
 
@@ -350,6 +421,11 @@ def _load_episode_sequences(
       - sense_ep: [T, sense_dim] target sense vectors
 
     Uses the same first-80% episode split as _load_val_episodes uses last-20%.
+
+    When `world_filter` is set, the first-80% episode pool is filtered to episodes whose
+    `world_mode` resolves to that world BEFORE the split, so the retained validation tail
+    (last 20% of the FULL episode list) is unchanged — training-only world filtering for
+    bidirectional-transfer ablations.
     """
     by_ep: dict[str, list[dict[str, Any]]] = {}
     with open(traj_jsonl, "r", encoding="utf-8") as fh:
@@ -363,9 +439,12 @@ def _load_episode_sequences(
             by_ep.setdefault(ep_id, []).append(rec)
 
     ep_ids = sorted(by_ep.keys())
-    # Training: first 80% of episodes (val uses last 20%)
+    # Training: first 80% of episodes (val uses last 20%); filter by world inside the
+    # train pool only — the held-out val tail is defined over the FULL episode list.
     train_end = max(1, int(len(ep_ids) * 0.8))
     train_ids = ep_ids[:train_end]
+    if world_filter is not None:
+        train_ids = [e for e in train_ids if _episode_matches_world(by_ep[e][0], world_filter)]
 
     episodes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for ep_id in train_ids:
@@ -450,9 +529,17 @@ def train_rtx5090_small_graft(
     seed: int = 42,
     rollout_k: int = 4,
     noise_std: float = 0.05,
+    profile: str = "rtx5090_small_graft",
+    train_world_filter: str | None = None,
 ) -> dict[str, Any]:
-    """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics."""
-    rollout_k = max(1, int(rollout_k))
+    """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
+
+    `profile` selects the hardware profile from `HARDWARE_PROFILES` (either trainable
+    profile); when unset and `rollout_k`/`steps`/etc. are left at defaults, the profile's
+    own `rollout_k_start`/`rollout_k_end`, `steps`, `batch_size`, `lr`, `d_ff` drive training.
+    `train_world_filter` filters ONLY the training episodes to that world; the held-out
+    validation split stays the FULL last-15% of transitions so transfer is measured on all worlds.
+    """
     assert_gpu0_only(device)
     _assert_safe_output(out_dir)
     out_dir = Path(out_dir)
@@ -462,10 +549,28 @@ def train_rtx5090_small_graft(
     if device.startswith("cuda"):
         torch.cuda.set_device(0)
 
-    prof = HARDWARE_PROFILES["rtx5090_small_graft"]
+    if profile not in TRAINABLE_PROFILES:
+        raise ValueError(f"Unknown trainable profile: {profile!r} (expected one of {TRAINABLE_PROFILES})")
+    prof = HARDWARE_PROFILES[profile]
+
+    # Backward compat: an explicit rollout_k override (anything other than the default 4)
+    # pins the horizon for the whole run; otherwise the profile's ramp k_start -> k_end
+    # applies (k_end only takes effect in the second half of steps when k_end > k_start).
+    k_start = int(prof.get("rollout_k_start", rollout_k))
+    k_end = int(prof.get("rollout_k_end", k_start))
+    if k_end < k_start:
+        k_start, k_end = k_end, k_start
+    if profile == "rtx5090_small_graft":
+        # Legacy callers passed rollout_k=4 explicitly; only a non-default value pins it.
+        if int(rollout_k) != 4:
+            k_start = k_end = max(1, int(rollout_k))
+    elif rollout_k is not None and int(rollout_k) != k_start:
+        k_start = k_end = max(1, int(rollout_k))
+    rollout_k = max(1, k_start)
+
     dm = int(d_model or prof["d_model"])
     nl = int(n_layers or prof["n_layers"])
-    dff = dm * 2
+    dff = int(prof.get("d_ff") or dm * 2)
     fdim = int(prof["feat_dim"])
     nop = int(prof["n_opcodes"])
     sdim = int(prof["sense_dim"])
@@ -474,7 +579,9 @@ def train_rtx5090_small_graft(
     lr_val = float(lr or prof["lr"])
 
     torch.manual_seed(seed)
-    x_all, a_all, y_all, sym_all, sense_all = _load_trajectory_tensors(traj_jsonl, fdim, nop, sdim)
+    x_all, a_all, y_all, sym_all, sense_all = _load_trajectory_tensors(
+        traj_jsonl, fdim, nop, sdim,
+    )
     n = x_all.shape[0]
     split = max(1, int(n * 0.85))
     x_tr, a_tr, y_tr, sym_tr, sn_tr = x_all[:split], a_all[:split], y_all[:split], sym_all[:split], sense_all[:split]
@@ -482,9 +589,12 @@ def train_rtx5090_small_graft(
         (x_all[split:], a_all[split:], y_all[split:], sym_all[split:], sense_all[split:])
         if split < n else (x_tr, a_tr, y_tr, sym_tr, sn_tr)
     )
+    # World label per transition for per-world val metrics (aligned with x_all).
+    va_worlds = _load_transition_worlds(traj_jsonl)
 
-    # Load per-episode sequences for multi-step rollout training (first 80% of episodes)
-    episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim)
+    # Load per-episode sequences for multi-step rollout training (first 80% of episodes).
+    # train_world_filter narrows ONLY this training pool.
+    episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim, world_filter=train_world_filter)
 
     # Train-split-only per-feature z-score normalization from episode_seqs (first 80% of episodes)
     # to ensure zero validation leakage — feat_mean/feat_std match the training set exactly.
@@ -501,7 +611,15 @@ def train_rtx5090_small_graft(
     t0 = time.perf_counter()
     losses: list[float] = []
     model.train()
+    ramp = k_end > k_start
     for step in range(n_steps):
+        # Bidirectional-horizon curriculum: first half of steps trains the shorter
+        # autoregressive rollout (k_start), second half the longer one (k_end) when
+        # the profile declares rollout_k_end > rollout_k_start.
+        if ramp and step * 2 >= n_steps:
+            step_k = k_end
+        else:
+            step_k = k_start
         # Sample batch of (episode, start_t) windows for multi-step rollout
         ep_indices = torch.randint(0, len(episode_seqs), (bsz,))
 
@@ -513,7 +631,7 @@ def train_rtx5090_small_graft(
             T_ep = x_ep.shape[0]
 
             # Choose random start_t, clamp to allow k steps
-            k = min(rollout_k, T_ep)
+            k = min(step_k, T_ep)
             max_start = max(0, T_ep - k)
             start_t = torch.randint(0, max_start + 1, (1,)).item()
 
@@ -633,6 +751,30 @@ def train_rtx5090_small_graft(
         val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
         val_sense_mse = float(F.mse_loss(sp, snv).item())
 
+        # Per-world held-out validation metrics (same full val split, bucketed by world).
+        sym_pred = sl[:, 0, :].argmax(dim=-1)
+        val_by_world: dict[str, dict[str, float]] = {}
+        n_va = x_va.shape[0]
+        if len(va_worlds) == n and 0 < split < n:
+            va_local_worlds = va_worlds[split:]
+            assert len(va_local_worlds) == n_va, "val world labels misaligned with val split"
+            for w in sorted(set(va_local_worlds)):
+                idx = [i for i, ww in enumerate(va_local_worlds) if ww == w]
+                if not idx:
+                    continue
+                ii = torch.tensor(idx, device=device)
+                val_by_world[w] = {
+                    "dyn_mse": round(float(F.mse_loss(py.index_select(0, ii), yv.index_select(0, ii)).item()), 5),
+                    "sense_mse": round(float(F.mse_loss(sp.index_select(0, ii), snv.index_select(0, ii)).item()), 5),
+                    "sym_acc": round(float((sym_pred.index_select(0, ii) == sv.index_select(0, ii)).float().mean().item()), 4),
+                }
+        else:
+            val_by_world = {"all": {
+                "dyn_mse": round(val_dyn_mse, 5),
+                "sense_mse": round(val_sense_mse, 5),
+                "sym_acc": round(val_sym_acc, 4),
+            }}
+
         # Interactive 1-step FPS benchmark (B=1)
         s0 = xv[:1]
         a0 = av[:1]
@@ -653,15 +795,21 @@ def train_rtx5090_small_graft(
         "state_dict": model.state_dict(),
     }, str(ckpt_path))
 
+    total_params = sum(p.numel() for p in model.parameters())
     metrics = {
         "schema": "axon.omniworld.small_graft_receipt/1",
         "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "profile": "rtx5090_small_graft",
+        "profile": profile,
         "device": device,
-        "params": sum(p.numel() for p in model.parameters()),
+        "params": total_params,
+        "total_params": total_params,
         "transitions_total": n,
         "steps": n_steps,
         "rollout_k": rollout_k,
+        "rollout_k_start": k_start,
+        "rollout_k_end": k_end,
+        "horizon_ramp": bool(ramp),
+        "train_world_filter": train_world_filter,
         "noise_std": noise_std,
         "initial_loss": round(losses[0], 5),
         "final_loss": round(losses[-1], 5),
@@ -669,6 +817,7 @@ def train_rtx5090_small_graft(
         "val_dyn_mse_1_raw": round(val_dyn_mse_raw, 5),
         "val_sym_acc_1": round(val_sym_acc, 4),
         "val_sense_mse_1": round(val_sense_mse, 5),
+        "val_by_world": val_by_world,
         "interactive_fps": fps,
         "wall_s": wall_s,
         "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_dyn_mse_raw, val_sym_acc, val_sense_mse)) else 1,
@@ -1143,14 +1292,45 @@ def self_test() -> int:
         assert h64["wrong_acc"] == 0, f"H64 rollout wrong_acc != 0: {h64}"
         assert h64["rollout_finite_h64"] is True, f"H64 rollout not finite: {h64}"
         assert h64["bypass_dyn_sym_max_diff"] == 0.0, f"Zero-Expert bypass not bit-identical: {h64}"
-        print(
-            f"  [ok] closed-loop H=64 rollout: dyn_mse_h64={h64['dyn_mse_h64']}, "
-            f"sym_acc_h1={h64['sym_acc_h1']}, speedup={h64['zero_expert_speedup_x']}x, "
-            f"bypass bit-identical={h64['bypass_bit_identical']}",
+        print(f"  [ok] closed-loop H=64 rollout: dyn_mse_h64={h64['dyn_mse_h64']}, "
+              f"sym_acc_h1={h64['sym_acc_h1']}, speedup={h64['zero_expert_speedup_x']}x, "
+              f"bypass bit-identical={h64['bypass_bit_identical']}",
             flush=True,
         )
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + Zero-Expert bypass + H64 closed-loop rollout + guards", flush=True)
+        # 5) Phase-3 profile registration + per-world val metrics + bidirectional-transfer filter.
+        prof30 = HARDWARE_PROFILES.get("rtx6000_omniworld_30m")
+        assert prof30 is not None, "rtx6000_omniworld_30m missing from HARDWARE_PROFILES"
+        assert prof30["d_model"] == 512 and prof30["n_layers"] == 8 and prof30["d_ff"] == 1024
+        assert prof30["steps"] == 400 and prof30["batch_size"] == 64 and prof30["lr"] == 1.0e-3
+        assert prof30["rollout_k_start"] == 4 and prof30["rollout_k_end"] == 8
+        assert "rtx6000_omniworld_30m" in TRAINABLE_PROFILES
+        m30 = train_rtx5090_small_graft(
+            traj_p, tmp / "omniworld_30m", device="cpu", steps=8, batch_size=8,
+            d_model=32, n_layers=1, seed=7,
+            profile="rtx6000_omniworld_30m", train_world_filter="coding_motion",
+        )
+        assert m30["profile"] == "rtx6000_omniworld_30m"
+        assert m30["wrong_acc"] == 0 and m30["total_params"] == m30["params"] > 0
+        assert m30["train_world_filter"] == "coding_motion"
+        assert m30["horizon_ramp"] is True and m30["rollout_k"] == 4 and m30["rollout_k_end"] == 8
+        vbw = m30["val_by_world"]
+        # Hermetic harvest: 6 episodes total, transition split keeps last 81 of 540 ->
+        # the val window falls entirely inside the final (game) episode.
+        assert set(vbw) <= {"coding", "ui_ux", "game"} and vbw, f"val_by_world worlds mismatch: {sorted(vbw)}"
+        assert all(set(v) == {"dyn_mse", "sense_mse", "sym_acc"} for v in vbw.values())
+        # The held-out val split must be identical (same size, same worlds) with and
+        # without the train-world filter — filter affects the training pool only.
+        mfull = train_rtx5090_small_graft(
+            traj_p, tmp / "omniworld_30m_full", device="cpu", steps=8, batch_size=8,
+            d_model=32, n_layers=1, seed=7, profile="rtx6000_omniworld_30m",
+        )
+        assert mfull["train_world_filter"] is None
+        assert mfull["transitions_total"] == m30["transitions_total"]
+        assert set(mfull["val_by_world"]) == set(vbw), "train_world_filter changed the val split composition"
+        print("  [ok] rtx6000_omniworld_30m profile + train_world_filter (val split untouched, val_by_world reported)", flush=True)
+
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards", flush=True)
     return 0
 
 
@@ -1169,6 +1349,9 @@ def main(argv: list[str] | None = None) -> int:
                          "on a trained checkpoint (--ckpt) and emit omniworld_h64_rollout_report.json")
     ap.add_argument("--ckpt", type=Path, default=None,
                     help="Trained CereOmniWorldAdapter checkpoint (.pt) for --eval-rollout-h64")
+    ap.add_argument("--train-world-filter", type=str, default=None,
+                    help="Filter ONLY training episodes to this world (e.g. 'coding_motion'); "
+                         "held-out validation stays the FULL split for bidirectional-transfer ablation")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -1190,10 +1373,13 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         return 0
-    if args.profile == "rtx5090_small_graft":
+    if args.profile in TRAINABLE_PROFILES:
         if args.trajectories is None:
-            raise SystemExit("--trajectories is required for rtx5090_small_graft")
-        res = train_rtx5090_small_graft(args.trajectories, args.out_dir, device=args.device, steps=args.steps, seed=args.seed)
+            raise SystemExit(f"--trajectories is required for {args.profile}")
+        res = train_rtx5090_small_graft(
+            args.trajectories, args.out_dir, device=args.device, steps=args.steps, seed=args.seed,
+            profile=args.profile, train_world_filter=args.train_world_filter,
+        )
     else:
         if args.graft_records is None:
             raise SystemExit("--graft-records is required for rtx6000_qwen4_graft")
