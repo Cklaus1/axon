@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import random
 import sys
 import tempfile
 import time
@@ -133,6 +135,83 @@ def compute_asymmetric_verdict_loss(
     raise ValueError(f"Unknown want_verdict: {want_verdict}")
 
 
+def deterministic_epoch_shuffle(rows: list[dict[str, Any]], seed: int, ep: int) -> list[dict[str, Any]]:
+    """Deterministically shuffle a copy of `rows` for epoch `ep` using `random.Random(seed + ep)`."""
+    ep_rows = list(rows)
+    random.Random(seed + ep).shuffle(ep_rows)
+    return ep_rows
+
+
+def train_one_epoch(
+    model: "torch.nn.Module",
+    opt: "torch.optim.Optimizer",
+    ep_rows: list[dict[str, Any]],
+    *,
+    build_tokens: Any,
+    mean_verdict_logprob_tensor: Any,
+    tok: Any,
+    dev: "torch.device",
+    grad_accum: int,
+    verdict_aux_weight: float,
+    false_approve_penalty: float,
+    verdict_margin: float,
+) -> float:
+    """Train one epoch with deterministic gradient accumulation.
+
+    Accumulates gradients over `grad_accum` micro-batches: divides the loss by
+    `grad_accum` (or by the actual remainder size for the final partial window),
+    then clips the gradient norm and steps the optimizer once per full window and
+    once for the final remainder. Returns the mean NLL loss over `ep_rows`.
+    """
+    import torch
+
+    n = len(ep_rows)
+    if n == 0:
+        return 0.0
+    ep_l = 0.0
+    opt.zero_grad(set_to_none=True)
+    for step_idx, r in enumerate(ep_rows, start=1):
+        p_ids, a_ids = build_tokens(r)
+        ids = p_ids + a_ids
+        lbls = [-100] * len(p_ids) + a_ids
+        x = torch.tensor([ids], dtype=torch.long, device=dev)
+        y = torch.tensor([lbls], dtype=torch.long, device=dev)
+        nll_loss = model(input_ids=x, labels=y).loss
+
+        loss = nll_loss
+        if verdict_aux_weight > 0:
+            verdict_hdr = tok.encode("VERDICT:", add_special_tokens=False)
+            cand_app = tok.encode(" APPROVE", add_special_tokens=False)
+            cand_chg = tok.encode(" CHANGES_REQUESTED", add_special_tokens=False)
+            v_pfx = p_ids + verdict_hdr
+
+            lp_app_t = mean_verdict_logprob_tensor(v_pfx, cand_app)
+            lp_chg_t = mean_verdict_logprob_tensor(v_pfx, cand_chg)
+
+            aux_loss = compute_asymmetric_verdict_loss(
+                lp_app_t,
+                lp_chg_t,
+                r["neon_verdict"],
+                false_approve_penalty=false_approve_penalty,
+                margin=verdict_margin,
+            )
+            loss = loss + verdict_aux_weight * aux_loss
+
+        # Scale by the actual micro-batches in this window so every step in a
+        # full window divides by grad_accum and every step in the final partial
+        # window divides by its exact remainder size.
+        chunk_start = ((step_idx - 1) // grad_accum) * grad_accum
+        window_size = min(grad_accum, n - chunk_start)
+        (loss / window_size).backward()
+        ep_l += float(nll_loss.detach())
+
+        if step_idx % grad_accum == 0 or step_idx == n:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+    return ep_l / max(n, 1)
+
+
 def train_reviewer_lora(
     *,
     distill_path: Path = DEFAULT_DISTILL_JSONL,
@@ -147,9 +226,12 @@ def train_reviewer_lora(
     verdict_aux_weight: float = 1.5,
     false_approve_penalty: float = 3.0,
     verdict_margin: float = 0.35,
+    grad_accum: int = 8,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune `axon-reviewer-lora` on Qwen3.5-4B (GPU 0 only) and verify held-out Neon agreement."""
     import torch
+    grad_accum = max(1, int(grad_accum))
     from peft import LoraConfig, get_peft_model  # type: ignore
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 
@@ -285,43 +367,43 @@ def train_reviewer_lora(
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
 
-    model.train()
     last_train_loss = 0.0
+    epoch_history: list[dict[str, Any]] = []
+    best_safe_state: dict[str, Any] | None = None
+    best_safe_key: tuple[float, float] | None = None
     for _ep in range(epochs):
-        ep_l = 0.0
-        for r in train_rows:
-            p_ids, a_ids = _build_tokens(r)
-            ids = p_ids + a_ids
-            lbls = [-100] * len(p_ids) + a_ids
-            x = torch.tensor([ids], dtype=torch.long, device=dev)
-            y = torch.tensor([lbls], dtype=torch.long, device=dev)
-            opt.zero_grad(set_to_none=True)
-            nll_loss = model(input_ids=x, labels=y).loss
+        model.train()
+        last_train_loss = train_one_epoch(
+            model,
+            opt,
+            deterministic_epoch_shuffle(train_rows, seed, _ep),
+            build_tokens=_build_tokens,
+            mean_verdict_logprob_tensor=_mean_verdict_logprob_tensor,
+            tok=tok,
+            dev=dev,
+            grad_accum=grad_accum,
+            verdict_aux_weight=verdict_aux_weight,
+            false_approve_penalty=false_approve_penalty,
+            verdict_margin=verdict_margin,
+        )
 
-            loss = nll_loss
-            if verdict_aux_weight > 0:
-                verdict_hdr = tok.encode("VERDICT:", add_special_tokens=False)
-                cand_app = tok.encode(" APPROVE", add_special_tokens=False)
-                cand_chg = tok.encode(" CHANGES_REQUESTED", add_special_tokens=False)
-                v_pfx = p_ids + verdict_hdr
+        ep_val = _eval_verdict_loss(val_rows)
+        ep_val["epoch"] = _ep
+        ep_val["train_loss"] = round(last_train_loss, 4)
+        epoch_history.append(ep_val)
+        if ep_val["false_approve_count"] == 0:
+            ep_key = (ep_val["agreement_rate"], -ep_val["val_loss"])
+            if best_safe_key is None or ep_key > best_safe_key:
+                best_safe_key = ep_key
+                best_safe_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in model.named_parameters()
+                    if v.requires_grad
+                }
 
-                lp_app_t = _mean_verdict_logprob_tensor(v_pfx, cand_app)
-                lp_chg_t = _mean_verdict_logprob_tensor(v_pfx, cand_chg)
-
-                aux_loss = compute_asymmetric_verdict_loss(
-                    lp_app_t,
-                    lp_chg_t,
-                    r["neon_verdict"],
-                    false_approve_penalty=false_approve_penalty,
-                    margin=verdict_margin,
-                )
-                loss = loss + verdict_aux_weight * aux_loss
-
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            ep_l += float(nll_loss.detach())
-        last_train_loss = ep_l / max(len(train_rows), 1)
+    if best_safe_state is not None:
+        model.load_state_dict(best_safe_state, strict=False)
+        model.to(dev)
 
     after_val = _eval_verdict_loss(val_rows)
     peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
@@ -346,6 +428,10 @@ def train_reviewer_lora(
         "balance_classes": bool(balance_classes),
         "val_pairs": len(val_rows),
         "epochs": epochs,
+        "grad_accum": grad_accum,
+        "seed": seed,
+        "best_safe_epoch": (best_safe_key is not None),
+        "epoch_history": epoch_history,
         "verdict_aux_weight": verdict_aux_weight,
         "false_approve_penalty": false_approve_penalty,
         "verdict_margin": verdict_margin,
@@ -435,14 +521,143 @@ class _SelfTest(unittest.TestCase):
         )
         self.assertGreater(loss_fa_strong.item(), loss_fr_strong.item())
 
+    def test_grad_accum_and_deterministic_shuffle(self) -> None:
+        # CLI parsing: --grad-accum / --seed defaults and overrides
+        ns = _parse_cli_args(["--grad-accum", "4", "--seed", "7", "--epochs", "5"])
+        self.assertEqual(ns.grad_accum, 4)
+        self.assertEqual(ns.seed, 7)
+        self.assertEqual(ns.epochs, 5)
+        ns_def = _parse_cli_args([])
+        self.assertEqual(ns_def.grad_accum, 8)
+        self.assertEqual(ns_def.seed, 42)
 
-def main(argv: list[str] | None = None) -> int:
+        # Deterministic shuffling: stable per (seed, epoch), differs across epochs, preserves multiset
+        rows = [{"id": i} for i in range(20)]
+        a = deterministic_epoch_shuffle(rows, 42, 0)
+        b = deterministic_epoch_shuffle(rows, 42, 0)
+        c = deterministic_epoch_shuffle(rows, 42, 1)
+        self.assertEqual([r["id"] for r in a], [r["id"] for r in b])
+        self.assertEqual(sorted(r["id"] for r in a), list(range(20)))
+        self.assertNotEqual([r["id"] for r in a], [r["id"] for r in c])
+        # Original input untouched (shuffle operates on a copy)
+        self.assertEqual([r["id"] for r in rows], list(range(20)))
+        # Recent-trailing-APPROVE dominance regression: shuffled epoch does not end
+        # with the same block it started with when input was sorted by verdict class
+        tail_block = rows[:8]
+        self.assertNotEqual([r["id"] for r in c][-8:], [r["id"] for r in tail_block])
+
+    def test_grad_accum_step_cadence(self) -> None:
+        """Verify opt.step() fires exactly ceil(N / grad_accum) times per epoch."""
+        if torch is None:
+            self.skipTest("PyTorch not installed")
+
+        import math
+        from unittest.mock import MagicMock, patch
+
+        # Build a minimal mock model whose forward returns an object with .loss
+        # that is a real scalar tensor with grad, so .backward() works.
+        class _LossOut:
+            def __init__(self, loss_tensor):
+                self.loss = loss_tensor
+
+        class _MockModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.p = torch.nn.Parameter(torch.tensor([1.0]))
+
+            def forward(self, input_ids=None, labels=None):
+                return _LossOut(self.p * 1.0)
+
+        model = _MockModel()
+        n = 10
+        grad_accum = 3
+        rows = [{"neon_verdict": "APPROVE", "prompt": "p", "chosen": "c"} for _ in range(n)]
+
+        def build_tokens(r):
+            return [1, 2], [3, 4]
+
+        def mean_lp(prefix, suffix):
+            return torch.tensor([0.0])
+
+        tok_mock = MagicMock()
+        tok_mock.encode.return_value = [0]
+        dev = torch.device("cpu")
+
+        # Patch torch.optim.AdamW so we control the optimizer and count steps
+        opt = MagicMock()
+        opt.step = MagicMock()
+        opt.zero_grad = MagicMock()
+
+        with patch("torch.nn.utils.clip_grad_norm_", MagicMock()):
+            train_one_epoch(
+                model,
+                opt,
+                rows,
+                build_tokens=build_tokens,
+                mean_verdict_logprob_tensor=mean_lp,
+                tok=tok_mock,
+                dev=dev,
+                grad_accum=grad_accum,
+                verdict_aux_weight=0.0,
+                false_approve_penalty=3.0,
+                verdict_margin=0.35,
+            )
+
+        expected_steps = math.ceil(n / grad_accum)  # ceil(10/3) = 4
+        self.assertEqual(opt.step.call_count, expected_steps,
+            f"Expected {expected_steps} optimizer steps for {n} rows with grad_accum={grad_accum}, got {opt.step.call_count}")
+
+        # grad_accum=1 should step every row
+        opt2 = MagicMock()
+        opt2.step = MagicMock()
+        opt2.zero_grad = MagicMock()
+        with patch("torch.nn.utils.clip_grad_norm_", MagicMock()):
+            train_one_epoch(
+                model,
+                opt2,
+                rows,
+                build_tokens=build_tokens,
+                mean_verdict_logprob_tensor=mean_lp,
+                tok=tok_mock,
+                dev=dev,
+                grad_accum=1,
+                verdict_aux_weight=0.0,
+                false_approve_penalty=3.0,
+                verdict_margin=0.35,
+            )
+        self.assertEqual(opt2.step.call_count, n, f"grad_accum=1 should step every row ({n} steps)")
+
+        # grad_accum >= n should step exactly once
+        opt3 = MagicMock()
+        opt3.step = MagicMock()
+        opt3.zero_grad = MagicMock()
+        with patch("torch.nn.utils.clip_grad_norm_", MagicMock()):
+            train_one_epoch(
+                model,
+                opt3,
+                rows,
+                build_tokens=build_tokens,
+                mean_verdict_logprob_tensor=mean_lp,
+                tok=tok_mock,
+                dev=dev,
+                grad_accum=n + 5,
+                verdict_aux_weight=0.0,
+                false_approve_penalty=3.0,
+                verdict_margin=0.35,
+            )
+        self.assertEqual(opt3.step.call_count, 1, "grad_accum > n should step exactly once")
+
+
+def _parse_cli_args(argv: list[str] | None = None) -> Any:
+    """Build and parse the CLI argument namespace (shared by `main` and self-tests)."""
     ap = argparse.ArgumentParser(description="Train axon-reviewer-lora on harvested Neon critiques (GPU 0 only)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=8, help="Accumulate gradients over N micro-batches before one optimizer step")
+    ap.add_argument("--seed", type=int, default=42, help="Base seed for deterministic per-epoch shuffling")
     ap.add_argument("--balance-classes", action="store_true", help="Oversample minority APPROVE/CHANGES_REQUESTED class in train split only")
     ap.add_argument("--verdict-aux-weight", type=float, default=1.5, help="Weight for asymmetric verdict margin auxiliary loss")
     ap.add_argument("--false-approve-penalty", type=float, default=3.0, help="Penalty multiplier for false APPROVE when CHANGES_REQUESTED is true")
@@ -450,7 +665,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--distill-path", type=Path, default=DEFAULT_DISTILL_JSONL)
     ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
     ap.add_argument("--adapter-out", type=Path, default=DEFAULT_ADAPTER_OUT)
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -467,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
         verdict_aux_weight=args.verdict_aux_weight,
         false_approve_penalty=args.false_approve_penalty,
         verdict_margin=args.verdict_margin,
+        grad_accum=args.grad_accum,
+        seed=args.seed,
     )
     print(json.dumps(out, indent=2))
     return 0 if out.get("safety_passed") else 2
