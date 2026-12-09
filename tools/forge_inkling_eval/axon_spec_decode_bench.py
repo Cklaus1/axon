@@ -333,6 +333,18 @@ def _crop_attention_only(past: Any, tokens_to_remove: int) -> None:
             lyr.crop(-tokens_to_remove)
 
 
+def _crop_native_recurrent_cache(past: Any, tokens_to_remove: int) -> bool:
+    """Call past.crop(-tokens_to_remove) when tokens_to_remove > 0, or past.crop(0) to trim/clear linear history."""
+    if not hasattr(past, "crop"):
+        return False
+    try:
+        arg = -int(tokens_to_remove) if int(tokens_to_remove) > 0 else 0
+        past.crop(arg)
+        return True
+    except Exception:
+        return False
+
+
 def _crop_cache_if_supported(past: Any, cand_len: int, keep_len: int) -> Any:
     """Safely truncate pure-attention HF DynamicCache from `cand_len` back to `keep_len` (never corrupts linear recurrent states)."""
     if past is None:
@@ -414,6 +426,7 @@ def run_spec_decode_benchmark(
     k_max: int = 10,
     stop_prob: float = 0.45,
     extend_prob: float = 0.78,
+    native_recurrent_crop: bool = False,
 ) -> dict[str, Any]:
     """Run live lossless greedy speculative decoding benchmark on GPU 0 and write receipt JSON."""
     import torch
@@ -505,6 +518,7 @@ def run_spec_decode_benchmark(
         committed_h: Any = None
         h_ver: Any = None  # final-layer hidden states from the last teacher forward (norm-hook or fallback)
         nonlocal total_drafted, rounds_done
+        _nr_crop_done = False  # set True in the verify branch when native-recurrent-crop path is active
         max_round_k = max(k, k_max) if adaptive_k else k
         d_kv = (
             drafter.alloc_static_kv_cache(
@@ -520,6 +534,27 @@ def run_spec_decode_benchmark(
         can_d_kv = d_kv is not None
         t0 = time.perf_counter()
         draft_events: list[tuple[Any, Any]] = []
+        if native_recurrent_crop and use_kv_verify and ids.shape[1] < target_len:
+            # One full-prompt prefill on Round 0: captures committed_h with identical prefill to _greedy_baseline.
+            _last_h_nr: list[Any] = [None]
+            with _eagle_final_norm_hook(teacher, _last_h_nr) as _hooked_nr:
+                pref_out_nr = teacher(
+                    input_ids=ids,
+                    use_cache=True,
+                    output_hidden_states=bool(eagle_active) and not _hooked_nr,
+                )
+            target_calls += 1
+            past = pref_out_nr.past_key_values
+            cached_len = ids.shape[1]
+            h_nr = _last_h_nr[0] if (_hooked_nr and _last_h_nr[0] is not None) else (
+                pref_out_nr.hidden_states[-1] if getattr(pref_out_nr, "hidden_states", None) else None
+            )
+            if eagle_active and h_nr is not None:
+                if int(h_nr.shape[-1]) == eagle_dim:
+                    committed_h = h_nr.detach()
+            # Rename to `tok0`: `t0` is the float start timestamp used by the final elapsed-time calculation.
+            tok0 = pref_out_nr.logits[:, -1:, :].argmax(dim=-1)
+            ids = torch.cat([ids, tok0], dim=1)
         while ids.shape[1] < target_len:
             rem = target_len - ids.shape[1]
             cur_k = min(k, rem)
@@ -612,13 +647,20 @@ def run_spec_decode_benchmark(
                 cand = torch.cat([ids] + drafted_t, dim=1)
             linear_snap = None
             used_incremental = False
+            _nr_crop_done = False
             if use_kv_verify and past is not None and cached_len > 0 and cached_len <= ids.shape[1] - 1:
-                # Snapshot tiny GatedDeltaNet recurrent/conv states before verify so rejected drafts roll back bit-exact
-                if _has_linear_attention_layers(past):
-                    # Reuse the pre-allocated snapshot buffer (in-place .copy_(), zero fresh .clone() allocations).
-                    linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
-                    lin_snap_buf = linear_snap
                 verify_inp = cand[:, cached_len:]
+                if native_recurrent_crop and hasattr(past, "activate_past_recording"):
+                    # Native recurrent-state recording path: activate recording, skip manual snapshot,
+                    # crop via past.crop() after verify (zero replay teacher calls).
+                    past.activate_past_recording(recurrent_states_to_keep=int(verify_inp.shape[1]))
+                    _nr_crop_done = True
+                else:
+                    # Snapshot tiny GatedDeltaNet recurrent/conv states before verify so rejected drafts roll back bit-exact
+                    if _has_linear_attention_layers(past):
+                        # Reuse the pre-allocated snapshot buffer (in-place .copy_(), zero fresh .clone() allocations).
+                        linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
+                        lin_snap_buf = linear_snap
                 # Zero-overhead EAGLE hidden capture: hook the teacher's FINAL RMSNorm instead of
                 # `output_hidden_states=True` (which materializes all 32+ intermediate layer tensors
                 # on every verify step). The hook is removed cleanly in the `finally` block; the
@@ -638,6 +680,7 @@ def run_spec_decode_benchmark(
                     else:
                         h_ver = None
                 past = out.past_key_values
+                # Compute acceptance from the PRE-verify `cached_len`/`pred_off` slice FIRST.
                 pred_off = ids.shape[1] - 1 - cached_len
                 n_drafted = len(drafted_t)
                 total_drafted += n_drafted
@@ -728,7 +771,15 @@ def run_spec_decode_benchmark(
             ids = torch.cat([ids, new_t], dim=1)
             if use_kv_verify and past is not None and ids.shape[1] < target_len:
                 keep = new_len - 1
-                if used_incremental and linear_snap is not None:
+                if _nr_crop_done:
+                    # Native-recurrent-crop path: retain `keep = new_len - 1` tokens by removing
+                    # `cand.shape[1] - keep` rejected draft tokens (0 removes trims linear history).
+                    if _crop_native_recurrent_cache(past, int(cand.shape[1]) - keep):
+                        cached_len = keep
+                    else:
+                        past = None
+                        cached_len = 0
+                elif used_incremental and linear_snap is not None:
                     if keep == cand.shape[1]:
                         # All drafted tokens accepted: recurrent + KV cache already exact at `keep`!
                         cached_len = keep
@@ -830,6 +881,7 @@ def run_spec_decode_benchmark(
         "stop_prob": float(stop_prob),
         "extend_prob": float(extend_prob),
         "mean_drafted_per_round": round(total_drafted / max(rounds_done, 1), 3),
+        "native_recurrent_crop": bool(native_recurrent_crop),
         "rows": rows,
     }
     if report["wrong_acc"] == 0:
@@ -1169,6 +1221,24 @@ class _SelfTest(unittest.TestCase):
             self.assertTrue(_t.equal(lyr.conv_states[0], _t.full((1,), 3.0)))
             self.assertTrue(_t.equal(lyr.conv_states[1], _t.full((1,), 4.0)))
 
+    def test_crop_native_recurrent_cache(self) -> None:
+        """_crop_native_recurrent_cache: negative int for >0 removed, 0 for 0 removed (trims linear history)."""
+        class _FakeCache:
+            def __init__(self) -> None:
+                self.calls: list[int] = []
+            def crop(self, n: int) -> None:
+                self.calls.append(n)
+        fc = _FakeCache()
+        self.assertTrue(_crop_native_recurrent_cache(fc, 3))
+        self.assertEqual(fc.calls, [-3])
+        self.assertTrue(_crop_native_recurrent_cache(fc, 0))
+        self.assertEqual(fc.calls, [-3, 0])
+        self.assertFalse(_crop_native_recurrent_cache(object(), 3))
+        class _BadCrop:
+            def crop(self, n: int) -> None:
+                raise RuntimeError("crop failed")
+        self.assertFalse(_crop_native_recurrent_cache(_BadCrop(), 3))
+
     def test_should_continue_draft(self) -> None:
         # Hard cap: stop when n_drafted >= k_max
         self.assertFalse(_should_continue_draft(10, 0.99, 4, 10, 0.45, 0.78))
@@ -1201,6 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--k-max", type=int, default=10, help="Maximum draft depth when adaptive_k is enabled")
     ap.add_argument("--stop-prob", type=float, default=0.45, help="Early-stop threshold when uncertain (n_drafted < cur_k)")
     ap.add_argument("--extend-prob", type=float, default=0.78, help="Extend-beyond-k threshold when highly confident (n_drafted >= cur_k)")
+    ap.add_argument("--native-recurrent-crop", action="store_true", help="Use native Qwen3.5/Hybrid recurrent-state recording + zero-replay crop path")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -1220,6 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
         k_max=args.k_max,
         stop_prob=args.stop_prob,
         extend_prob=args.extend_prob,
+        native_recurrent_crop=args.native_recurrent_crop,
     )
     print(json.dumps(rep, indent=2))
     return 0 if rep["wrong_acc"] == 0 else 2
