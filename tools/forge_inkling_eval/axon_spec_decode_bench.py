@@ -393,6 +393,8 @@ def _capture_static_drafter_graph(
     drafter: Any,
     d_kv: Any,
     dev: Any,
+    *,
+    compile_step: bool = True,
 ) -> dict[str, Any] | None:
     """Capture `drafter.forward_step_static_pos` into a `torch.cuda.CUDAGraph` for ultra-low-latency
     1-token autoregressive drafting. Returns `None` on non-CUDA devices, a drafter without
@@ -416,17 +418,37 @@ def _capture_static_drafter_graph(
         cg_tok = torch.zeros((1, 1), dtype=torch.long, device=dev)
         cg_pos = torch.zeros((1,), dtype=torch.long, device=dev)
         cg_arange = torch.arange(cap, dtype=torch.long, device=dev)
+
+        # Optionally compile the static-step function before warmup / capture.
+        step_fn: Any = drafter.forward_step_static_pos
+        if compile_step and hasattr(torch, 'compile'):
+            try:
+                step_fn = torch.compile(drafter.forward_step_static_pos, mode='default')
+            except Exception:
+                step_fn = drafter.forward_step_static_pos
+
+        # 3 warmup calls on the default stream (settles allocator / compile paths).
+        for _ in range(3):
+            _ = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+        torch.cuda.synchronize(dev)
+
         # Warmup on a side stream (capture-legal: allocator/streams settled before capture starts).
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(s):
             for _ in range(2):
-                _wl = drafter.forward_step_static_pos(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+                _wl = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
         torch.cuda.synchronize(dev)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            cg_logits = drafter.forward_step_static_pos(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
+            cg_logits = step_fn(cg_tok, cg_pos, k_bufs, v_bufs, cg_arange)
             cg_next = cg_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        # Zero k/v buffers so warmup/capture writes don't pollute real prompt KV state.
+        for kb in k_bufs:
+            kb.zero_()
+        for vb in v_bufs:
+            vb.zero_()
     except Exception:
         return None
     return {
@@ -540,6 +562,18 @@ def run_spec_decode_benchmark(
     # Per-prompt CUDA-graph drafter state (captured once per prompt inside `_spec_decode`; None = fallback).
     cg_state: dict[str, Any] = {"active": False}
 
+    # Shared static-KV drafter + CUDA graph captured ONCE before the prompt loop
+    # (capture overhead paid once, not per prompt). None = fallback to per-prompt allocation.
+    shared_d_kv: Any = None
+    shared_cg: dict[str, Any] | None = None
+    if cuda_graph_drafter and dev.type == 'cuda' and hasattr(drafter, 'alloc_static_kv_cache') and not bool(getattr(dcfg, 'use_gated_deltanet', False)):
+        shared_cap = min(dcfg.max_seq_len, 256)
+        shared_d_kv = drafter.alloc_static_kv_cache(
+            batch_size=1, max_len=shared_cap, device=dev,
+            dtype=torch.bfloat16 if dev.type == 'cuda' else torch.float32,
+        )
+        shared_cg = _capture_static_drafter_graph(drafter, shared_d_kv, dev, compile_step=True)
+
     @torch.no_grad()
     def _greedy_baseline(input_ids: Any, n_new: int) -> tuple[Any, float]:
         ids = input_ids.clone()
@@ -574,22 +608,33 @@ def run_spec_decode_benchmark(
         nonlocal total_drafted, rounds_done
         _nr_crop_done = False  # set True in the verify branch when native-recurrent-crop path is active
         max_round_k = max(k, k_max) if adaptive_k else k
-        d_kv = (
-            drafter.alloc_static_kv_cache(
-                batch_size=1,
-                max_len=min(dcfg.max_seq_len, target_len + max_round_k + 4),
-                device=dev,
-                dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
-            )
-            if (hasattr(drafter, "alloc_static_kv_cache") and not bool(getattr(dcfg, "use_gated_deltanet", False)))
-            else None
+        # Reuse shared static-KV buffer + CUDA graph when available (zeroed + cursor reset per prompt);
+        # fall back to per-prompt allocation when the shared cap is too small or conditions unmet.
+        _use_shared = (
+            shared_cg is not None
+            and shared_d_kv is not None
+            and (target_len + max_round_k + 4) <= shared_cg['cap']
         )
+        if _use_shared:
+            for kb, vb, _ in shared_d_kv:
+                kb.zero_()
+                vb.zero_()
+            d_kv = [(kb, vb, 0) for kb, vb, _ in shared_d_kv]
+        else:
+            d_kv = (
+                drafter.alloc_static_kv_cache(
+                    batch_size=1,
+                    max_len=min(dcfg.max_seq_len, target_len + max_round_k + 4),
+                    device=dev,
+                    dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+                )
+                if (hasattr(drafter, "alloc_static_kv_cache") and not bool(getattr(dcfg, "use_gated_deltanet", False)))
+                else None
+            )
         d_cached_len = 0
         can_d_kv = d_kv is not None
-        cg: dict[str, Any] | None = None
-        if cuda_graph_drafter and can_d_kv and d_kv is not None:
-            # Capture `forward_step_static_pos` into a CUDA graph once per prompt; `None` on any
-            # failure safely falls back to the eager/compiled `kv_fast_fn` draft loop below.
+        cg: dict[str, Any] | None = shared_cg if _use_shared else None
+        if cg is None and cuda_graph_drafter and can_d_kv and d_kv is not None:
             cg = _capture_static_drafter_graph(drafter, d_kv, dev)
         t0 = time.perf_counter()
         draft_events: list[tuple[Any, Any]] = []

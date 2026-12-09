@@ -689,8 +689,8 @@ def _get_axon_model_class():
             dt = dtype if dtype is not None else self.wte.weight.dtype
             return [
                 (
-                    torch.empty((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
-                    torch.empty((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
+                    torch.zeros((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
+                    torch.zeros((batch_size, self.cfg.n_head, cap, head_dim), device=dev, dtype=dt),
                     0,
                 )
                 for _ in range(self.cfg.n_layer)
