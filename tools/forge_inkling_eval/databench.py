@@ -2,7 +2,7 @@
 """Track F — DataBench: Empirical Data-Quality, Dedup, RLVR-Mix & Curriculum Ablation Harness.
 
 Trains the exact same small causal Transformer (RMSNorm + RoPE + SwiGLU) for the
-exact same iso-token budget and random seed across 5 composable data regimes, and
+exact same iso-token budget and random seed across 8 composable data regimes, and
 evaluates every regime on the EXACT SAME fixed held-out validation set:
 
   1. ``uniform_raw``            — raw pool with natural boilerplate/near-duplicates
@@ -10,6 +10,9 @@ evaluates every regime on the EXACT SAME fixed held-out validation set:
   3. ``difficulty_curriculum``  — easy-to-hard ordering by complexity score
   4. ``rlvr_verified_upweight`` — 2.5x sampling weight on verified RLVR + OmniWorld docs
   5. ``dedup_rlvr_curriculum``  — dedup + RLVR upweight + easy-to-hard curriculum
+  6. ``dedup_code70_omni30``    — dedup + normalized 0.70 code / 0.30 omniworld mix
+  7. ``dedup_code50_omni50``    — dedup + normalized 0.50 code / 0.50 omniworld mix
+  8. ``dedup_hard_rlvr_mix``    — dedup + soft progressive hard-RLVR curriculum
 
 Host & Benchmark Safety Invariants:
   * GPU 0 ONLY — refuses cuda:1, cere-t4, gpu1, :18307, :18308.
@@ -26,6 +29,7 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import re
 import time
 from dataclasses import dataclass
@@ -42,8 +46,10 @@ ET = ZoneInfo("America/New_York")
 
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_CODE_ROOT = Path("/home/cklaus/projects/axon/tools")
-DEFAULT_OMNIWORLD_PATH = Path("/var/lib/axon-forge/distill/omniworld_phase2/omniworld_trajectories.jsonl")
+DEFAULT_OMNIWORLD_PATH = Path("/var/lib/axon-forge/distill/omniworld_phase3_24k/omniworld_qwen4_graft_records.jsonl")
 DEFAULT_RLVR_SFT_PATH = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl")
+# Fallback checked when the default (phase-3 graft records) file is missing.
+OMNIWORLD_FALLBACK_PATH = Path("/var/lib/axon-forge/distill/omniworld_phase2/omniworld_trajectories.jsonl")
 
 _FORBIDDEN_DEVICES = ("cuda:1", "cere-t4", "gpu1", ":18307", ":18308")
 _FROZEN_BASELINES = frozenset({
@@ -65,7 +71,19 @@ REGIMES: tuple[str, ...] = (
     "difficulty_curriculum",
     "rlvr_verified_upweight",
     "dedup_rlvr_curriculum",
+    "dedup_code70_omni30",
+    "dedup_code50_omni50",
+    "dedup_hard_rlvr_mix",
 )
+
+# Normalized code/omniworld mixture regimes: (omniworld target mass, code-group target mass).
+_CODE_OMNI_MASS: dict[str, tuple[float, float]] = {
+    "dedup_code70_omni30": (0.30, 0.70),
+    "dedup_code50_omni50": (0.50, 0.50),
+}
+# Soft hard-RLVR curriculum regime + its complexity phase transition point.
+_HARD_RLVR_MIX = "dedup_hard_rlvr_mix"
+_HARD_CURR_FRAC = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +259,15 @@ def build_synthetic_hermetic_docs(tok: _TokenizerAdapter, n_docs: int = 80) -> l
     return docs
 
 
+def _resolve_omniworld_path(path: Path) -> Path:
+    """Prefer the phase-3 graft records when present; else the phase-2 trajectory file."""
+    if path.is_file():
+        return path
+    if OMNIWORLD_FALLBACK_PATH.is_file():
+        return OMNIWORLD_FALLBACK_PATH
+    return path
+
+
 def load_real_corpus_docs(
     tok: _TokenizerAdapter,
     *,
@@ -253,6 +280,7 @@ def load_real_corpus_docs(
 ) -> list[DataDoc]:
     """Load real code + OmniWorld trajectories + RLVR SFT records with strict Holdout-B filtering."""
     docs: list[DataDoc] = []
+    omniworld_path = _resolve_omniworld_path(omniworld_path)
 
     # 1. Real code files (chunked to ~2.5 KB docs)
     if code_root.is_dir():
@@ -440,15 +468,18 @@ def _sample_batch(
     seq_len: int,
     gen: torch.Generator,
     device: str,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
+) -> tuple[torch.Tensor, torch.Tensor, float, float]:
     picks = torch.multinomial(weights, batch_size, replacement=True, generator=gen).tolist()
     xs: list[list[int]] = []
     ys: list[list[int]] = []
     ver_hits = 0
+    omni_hits = 0
     for idx in picks:
         d = docs[idx]
         if d.verified:
             ver_hits += 1
+        if d.source == "omniworld":
+            omni_hits += 1
         toks = d.tokens
         need = seq_len + 1
         if len(toks) < need:
@@ -463,7 +494,7 @@ def _sample_batch(
         ys.append(chunk[1:])
     x_t = torch.tensor(xs, dtype=torch.long, device=device)
     y_t = torch.tensor(ys, dtype=torch.long, device=device)
-    return x_t, y_t, ver_hits / float(max(batch_size, 1))
+    return x_t, y_t, ver_hits / float(max(batch_size, 1)), omni_hits / float(max(batch_size, 1))
 
 
 @torch.no_grad()
@@ -496,6 +527,115 @@ def _eval_docs(
     return round(mean_loss, 5), round(bpb, 5)
 
 
+def _per_doc_weights(
+    regime: str,
+    docs: list[DataDoc],
+    step: int,
+    steps: int,
+    complexity_threshold: float | None = None,
+) -> list[float]:
+    """Deterministic per-doc sampling weights for the data-mix/curriculum regimes.
+
+    * ``dedup_code70_omni30`` / ``dedup_code50_omni50``: per-doc weights are chosen
+      so sampling *probability mass* on ``source == "omniworld"`` docs equals the
+      target (default 0.30) and mass on ``code``/``rlvr_verified`` docs equals the
+      complement (0.70), with ``rlvr_verified`` docs weighted 2.0x relative to plain
+      code docs and boilerplate docs 0.5x (relative base weight). When omniworld
+      docs are absent the code group takes all the mass. Per-doc base weights are
+      jittered deterministically (``random.Random`` keyed by doc sha256 + regime,
+      never pool order) and then the code and omniworld groups are each rescaled so
+      their realized mass fractions match the targets *exactly*; the result is
+      finally rescaled to mean 1 (sampling is torch.multinomial-based, so only
+      relative weights matter).
+    * ``dedup_hard_rlvr_mix``: soft progressive hard-RLVR curriculum. For
+      ``step < int(0.35 * steps)`` every dedup-pool doc is sampled with
+      ``rlvr_verified`` at 1.5x. From ``step >= int(0.35 * steps)`` on, top-half
+      complexity docs get 2.0x and ``rlvr_verified`` docs get 2.0x. Easy docs are
+      never dropped (floor 1.0) so the distribution stays calibrated.
+    """
+    if regime in _CODE_OMNI_MASS:
+        omni_target, code_target = _CODE_OMNI_MASS[regime]
+        omni_idx = [i for i, d in enumerate(docs) if d.source == "omniworld"]
+        code_idx = [i for i, d in enumerate(docs) if d.source in ("code", "rlvr_verified")]
+        bp_idx = [i for i in range(len(docs)) if i not in set(omni_idx) | set(code_idx)]
+
+        def _rng(i: int, salt: str) -> random.Random:
+            return random.Random(f"{regime}:{salt}:{docs[i].sha256}")
+
+        w = [1.0] * len(docs)
+        if omni_idx and code_idx:
+            # Base relative weights: rlvr 2.0x over plain code, boilerplate 0.5x.
+            for i in code_idx:
+                w[i] = 2.0 if docs[i].source == "rlvr_verified" else 1.0
+            for i in bp_idx:
+                w[i] = 0.5
+            # Deterministic +/-5% jitter, then normalize so realized sampling
+            # probability mass matches the targets exactly.
+            for i in omni_idx:
+                w[i] = _rng(i, "omni").uniform(0.95, 1.05)
+            for i in code_idx:
+                w[i] *= _rng(i, "code").uniform(0.95, 1.05)
+            for i in bp_idx:
+                w[i] *= _rng(i, "bp").uniform(0.95, 1.05)
+            sum_omni = sum(w[i] for i in omni_idx)
+            sum_code = sum(w[i] for i in code_idx)
+            sum_bp = sum(w[i] for i in bp_idx)
+            for i in omni_idx:
+                w[i] *= omni_target / max(sum_omni, 1e-12)
+            for i in code_idx:
+                w[i] *= code_target / max(sum_code, 1e-12)
+            # After the above, omni+code total exactly (omni_target + code_target)
+            # and bp holds sum_bp. Scale bp down so the omni/code share of the
+            # final normalized weights is exactly on target regardless of how
+            # many boilerplate docs are in the pool (they keep their 0.5x base
+            # weight relative to each other; only their group total is trimmed).
+            if bp_idx and sum_bp > 0:
+                bp_trim = max(1.0 - (omni_target + code_target), 1e-12) / sum_bp
+                for i in bp_idx:
+                    w[i] *= bp_trim
+        elif code_idx:
+            # No omniworld docs: code group absorbs all mass (rlvr still 2.0x).
+            for i in code_idx:
+                w[i] = 2.0 if docs[i].source == "rlvr_verified" else 1.0
+                w[i] *= _rng(i, "code").uniform(0.95, 1.05)
+            for i in bp_idx:
+                w[i] = 0.5 * _rng(i, "bp").uniform(0.95, 1.05)
+            sum_code = sum(w[i] for i in code_idx)
+            sum_bp = sum(w[i] for i in bp_idx)
+            for i in code_idx:
+                w[i] *= 1.0 / max(sum_code, 1e-12)
+            # Trim bp so code carries all the mass (bp keeps its relative shape).
+            if bp_idx and sum_bp > 0:
+                for i in bp_idx:
+                    w[i] *= 1e-12 / sum_bp
+        else:
+            for i in bp_idx:
+                w[i] = 0.5
+        total = sum(w)
+        return [wi * len(docs) / max(total, 1e-9) for wi in w]  # mean-1 normalization
+
+    if regime == _HARD_RLVR_MIX:
+        hard_phase = step >= int(_HARD_CURR_FRAC * steps)
+        if not hard_phase:
+            # Full pool, rlvr_verified 1.5x (easy docs untouched -> calibrated).
+            return [1.5 if d.verified else 1.0 for d in docs]
+        # Hard phase: top-half complexity docs 2.0x AND rlvr_verified 2.0x;
+        # floor 1.0 so easy docs are never dropped.
+        if complexity_threshold is None:
+            raise ValueError("dedup_hard_rlvr_mix hard phase requires complexity_threshold")
+        w: list[float] = []
+        for d in docs:
+            wi = 1.0
+            if d.complexity >= complexity_threshold:
+                wi *= 2.0
+            if d.verified:
+                wi *= 2.0
+            w.append(wi)
+        return w
+
+    raise ValueError(f"No mixture weights defined for regime {regime!r}")
+
+
 def run_regime(
     regime: str,
     train_raw: list[DataDoc],
@@ -514,7 +654,10 @@ def run_regime(
     for d in train_raw + val_docs:
         assert_not_holdout(d.doc_id)
 
-    use_dedup = regime in ("exact_ngram_dedup", "dedup_rlvr_curriculum")
+    use_dedup = regime in (
+        "exact_ngram_dedup", "dedup_rlvr_curriculum",
+        "dedup_code70_omni30", "dedup_code50_omni50", _HARD_RLVR_MIX,
+    )
     use_curr = regime in ("difficulty_curriculum", "dedup_rlvr_curriculum")
     use_rlvr = regime in ("rlvr_verified_upweight", "dedup_rlvr_curriculum")
 
@@ -526,14 +669,25 @@ def run_regime(
     mid = max(1, len(pool_sorted) // 2)
     easy_pool = pool_sorted[:mid]
     hard_pool = pool_sorted[mid:] or pool_sorted
+    # Top-half complexity threshold for the dedup_hard_rlvr_mix hard phase
+    # (same deterministic midpoint used for easy/hard pools).
+    hard_threshold = pool_sorted[mid].complexity if len(pool_sorted) > mid else (
+        pool_sorted[-1].complexity if pool_sorted else 0.0
+    )
 
     def _weights_for(sub: list[DataDoc]) -> torch.Tensor:
         w = [2.5 if (use_rlvr and d.verified) else 1.0 for d in sub]
         return torch.tensor(w, dtype=torch.float32)
 
-    w_full = _weights_for(pool)
-    w_easy = _weights_for(easy_pool)
-    w_hard = _weights_for(hard_pool)
+    # Mixture/curriculum regimes (data-mix + soft hard-RLVR) recompute weights
+    # from the full dedup pool every step; legacy regimes keep static weights.
+    is_mix_regime = regime in _CODE_OMNI_MASS or regime == _HARD_RLVR_MIX
+    if is_mix_regime:
+        w_full = w_easy = w_hard = None  # type: ignore[assignment]
+    else:
+        w_full = _weights_for(pool)
+        w_easy = _weights_for(easy_pool)
+        w_hard = _weights_for(hard_pool)
 
     # Exact same initial model weights and RNG seed for every regime
     torch.manual_seed(seed)
@@ -554,6 +708,7 @@ def run_regime(
     seq_len = prof["seq_len"]
     batch_size = prof["batch_size"]
     ver_ratios: list[float] = []
+    omni_ratios: list[float] = []
 
     use_amp = device.startswith("cuda")
     for step in range(steps):
@@ -564,9 +719,18 @@ def run_regime(
             cur_docs, cur_w = (easy_pool, w_easy) if step < (steps // 2) else (hard_pool, w_hard)
         else:
             cur_docs, cur_w = pool, w_full
+        if is_mix_regime:
+            # Data-mix + soft-curriculum regimes always sample the full dedup
+            # pool; weights are recomputed deterministically per step.
+            cur_docs = pool
+            cur_w = torch.tensor(
+                _per_doc_weights(regime, pool, step, steps, hard_threshold),
+                dtype=torch.float32,
+            )
 
-        x, y, vr = _sample_batch(cur_docs, cur_w, batch_size, seq_len, gen, device)
+        x, y, vr, orm = _sample_batch(cur_docs, cur_w, batch_size, seq_len, gen, device)
         ver_ratios.append(vr)
+        omni_ratios.append(orm)
         model.train()
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
@@ -596,6 +760,7 @@ def run_regime(
         "omni_val_bpb": omni_bpb,
         "dedup_kept_ratio": dedup_kept_ratio,
         "verified_sample_ratio": round(sum(ver_ratios) / max(len(ver_ratios), 1), 4),
+        "omni_sample_ratio": round(sum(omni_ratios) / max(len(omni_ratios), 1), 4),
         "holdout_b_leaks": 0,
         "wall_s": round(time.perf_counter() - t0, 3),
     }
@@ -629,14 +794,15 @@ def write_leaderboard(results: list[dict[str, Any]], out_dir: Path, profile: str
         "# Track F — DataBench: Data-Quality, Dedup, RLVR-Mix & Curriculum Leaderboard",
         f"_generated {now_et} — profile `{profile}`, tokenizer `{tokenizer_mode}`, Holdout-B leaks `0`_",
         "",
-        "| Rank | Regime | Val Loss | Δ vs Raw | Val BPB | Code BPB | OmniWorld BPB | Dedup Kept | Verified Mix | Wall (s) |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Rank | Regime | Val Loss | Δ vs Raw | Val BPB | Code BPB | OmniWorld BPB | Dedup Kept | Verified Mix | Omni Mix | Wall (s) |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for i, r in enumerate(ranked, 1):
         lines.append(
             f"| {i} | `{r['regime']}` | {r['val_loss']:.5f} | {r['delta_val_loss_vs_raw']:+.5f} "
             f"| {r['val_bpb']:.4f} | {r['code_val_bpb']:.4f} | {r['omni_val_bpb']:.4f} "
-            f"| {r['dedup_kept_ratio']:.2f} | {r['verified_sample_ratio']:.2f} | {r['wall_s']:.2f} |"
+            f"| {r['dedup_kept_ratio']:.2f} | {r['verified_sample_ratio']:.2f} "
+            f"| {r.get('omni_sample_ratio', 0.0):.2f} | {r['wall_s']:.2f} |"
         )
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return json_path, md_path
@@ -669,7 +835,7 @@ def self_test() -> int:
             pass
     print("  [ok] GPU-1, Holdout-B, and frozen-baseline guards")
 
-    # 2. Hermetic 5-regime smoke run on CPU
+    # 2. Hermetic 8-regime smoke run on CPU
     tok = _TokenizerAdapter(None)
     docs = build_synthetic_hermetic_docs(tok, n_docs=48)
     train_raw, val_docs = split_train_val_and_inject_raw_boilerplate(docs, tok)
@@ -682,7 +848,38 @@ def self_test() -> int:
     assert by_reg["exact_ngram_dedup"]["dedup_kept_ratio"] < 1.0, "Dedup should drop injected boilerplate"
     assert by_reg["rlvr_verified_upweight"]["verified_sample_ratio"] >= by_reg["uniform_raw"]["verified_sample_ratio"] - 0.15
     assert all(r["holdout_b_leaks"] == 0 and math.isfinite(r["val_loss"]) for r in results)
-    print(f"  [ok] all 5 regimes ran hermetically (dedup_kept={by_reg['exact_ngram_dedup']['dedup_kept_ratio']})")
+
+    # 3. New data-mix / soft-curriculum regime invariants
+    for reg in ("dedup_code70_omni30", "dedup_code50_omni50", _HARD_RLVR_MIX):
+        r = by_reg[reg]
+        assert r["dedup_kept_ratio"] < 1.0, f"{reg} must keep use_dedup active"
+        assert 0.0 <= r["omni_sample_ratio"] <= 1.0, f"{reg} omni_sample_ratio out of range"
+        assert 0.0 <= r["verified_sample_ratio"] <= 1.0, f"{reg} verified_sample_ratio out of range"
+    pool = dedup_docs(train_raw)
+    for reg, (omni_target, _) in _CODE_OMNI_MASS.items():
+        w = _per_doc_weights(reg, pool, 0, 10)
+        assert all(wi > 0 for wi in w), f"{reg} must never zero-weight any doc"
+        assert w == _per_doc_weights(reg, pool, 0, 10), f"{reg} weights must be deterministic"
+        tot = sum(w)
+        omni_mass = sum(wi for wi, d in zip(w, pool) if d.source == "omniworld") / tot
+        code_mass = sum(wi for wi, d in zip(w, pool) if d.source in ("code", "rlvr_verified")) / tot
+        assert abs(omni_mass - omni_target) < 1e-6, f"{reg} omni sampling mass {omni_mass} off target {omni_target}"
+        assert abs(code_mass - (1.0 - omni_target)) < 1e-6, f"{reg} code sampling mass {code_mass} off target {1.0 - omni_target}"
+    # Hard-RLVR curriculum: pre-transition rlvr 1.5x; post-transition never drops
+    # easy docs and upweights top-half complexity + rlvr to 2.0x.
+    n_steps = 20
+    pool_sorted = sorted(pool, key=lambda d: d.complexity)
+    mid = max(1, len(pool_sorted) // 2)
+    thr = pool_sorted[mid].complexity if len(pool_sorted) > mid else pool_sorted[-1].complexity
+    w_pre = _per_doc_weights(_HARD_RLVR_MIX, pool, int(_HARD_CURR_FRAC * n_steps) - 1, n_steps, thr)
+    w_post = _per_doc_weights(_HARD_RLVR_MIX, pool, int(_HARD_CURR_FRAC * n_steps), n_steps, thr)
+    for wi, d in zip(w_pre, pool):
+        assert wi == (1.5 if d.verified else 1.0), "pre-transition phase must be uniform with rlvr 1.5x"
+    for wi, d in zip(w_post, pool):
+        assert wi >= 1.0, "easy docs must never be dropped (calibrated floor)"
+        expect = (2.0 if d.complexity >= thr else 1.0) * (2.0 if d.verified else 1.0)
+        assert abs(wi - expect) < 1e-9, "post-transition phase must upweight hard+rlvr 2.0x"
+    print(f"  [ok] all {len(REGIMES)} regimes ran hermetically (dedup_kept={by_reg['exact_ngram_dedup']['dedup_kept_ratio']})")
     print("SELF-TEST PASSED: DataBench Track-F OK")
     return 0
 
@@ -716,7 +913,8 @@ def main(argv: list[str] | None = None) -> int:
         results.append(r)
         print(f"  {reg:<24s} val_loss={r['val_loss']:.5f} bpb={r['val_bpb']:.4f} "
               f"code={r['code_val_bpb']:.4f} omni={r['omni_val_bpb']:.4f} "
-              f"kept={r['dedup_kept_ratio']:.2f} ver={r['verified_sample_ratio']:.2f} ({r['wall_s']:.2f}s)", flush=True)
+              f"kept={r['dedup_kept_ratio']:.2f} ver={r['verified_sample_ratio']:.2f} "
+              f"omni_mix={r.get('omni_sample_ratio', 0.0):.2f} ({r['wall_s']:.2f}s)", flush=True)
 
     if args.write:
         jp, mp = write_leaderboard(results, args.out_dir, args.profile, tok.mode)
