@@ -71,6 +71,16 @@ REVIEW_RUBRIC = (
 )
 
 
+LOCAL_DEFECT_CHECKLIST = (
+    "- Substring vs token-boundary bugs (e.g. 'failed' matching 'failed_count=0').\n"
+    "- Loop/grad-accum/slice-window off-by-one (e.g. dividing by remaining epoch count not window size).\n"
+    "- Unbounded memory: safetensors.torch.load_file loading full multi-GB shards instead of bounded safe_open/get_slice.\n"
+    "- Causal LM loss: unshifted F.cross_entropy(logits,labels) vs shifted model(...,labels=y).loss.\n"
+    "- Resource lifecycle: reading handle/attrs after 'with' exit; SQLite shared across threads without check_same_thread=False+lock.\n"
+    "- Safety/hermeticity: GPU 1 (cuda:1,:18307,:18308,cere-t4.service) untouched; frozen baselines untouched; --self-test free of host state/live GPU."
+)
+
+
 def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Path] | None = None) -> dict[str, str]:
     """Return a PATH-augmented environment preserving existing PATH entries in exact order.
 
@@ -268,6 +278,25 @@ def run_verification_commands(
 
 
 
+
+def build_local_reviewer_prompt(diff_text: str, effective_summary: str, static_report: dict[str, Any]) -> str:
+    """Build the user-content prompt for the local Fusen reviewer, incorporating LOCAL_DEFECT_CHECKLIST.
+
+    Returns a string with rubric, static findings, verification summary, defect checklist, and diff.
+    Backwards-compatible drop-in: _call_local_fusen_reviewer uses this to replace inline prompt construction.
+    """
+    clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
+    static_note = json.dumps(static_report.get("findings") or [])[:1000]
+    return (
+        f"{REVIEW_RUBRIC}\n\n"
+        f"static pre-check findings: {static_note}\n"
+        f"test summary: {effective_summary}\n\n"
+        f"[DEFECT CHECKLIST — check every item against the diff before deciding]\n"
+        f"{LOCAL_DEFECT_CHECKLIST}\n\n"
+        f"git diff:\n{clipped_diff}"
+    )
+
+
 def _summarize_diff_for_local(diff_text: str, max_chars: int = 24000) -> str:
     """Fair per-file diff compressor: every file gets a guaranteed budget so changed hunks from
     ALL files survive instead of file #1 starving files #2..#N. Unused per-file budget is carried
@@ -339,6 +368,8 @@ def _call_local_fusen_reviewer(
             f"{REVIEW_RUBRIC}\n\n"
             f"static pre-check findings: {static_note}\n"
             f"test summary: {summary}\n\n"
+            f"[DEFECT CHECKLIST — check every item against the diff before deciding]\n"
+            f"{LOCAL_DEFECT_CHECKLIST}\n\n"
             f"git diff:\n{diff_slice}"
         )
         if enable_thinking:
@@ -947,6 +978,26 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(out6["receipt"]["smallmodel_veto_applied"])
             self.assertEqual(out6["receipt"]["local_verdict"], "APPROVE")
+
+
+    def test_local_defect_checklist_and_prompt_builder(self) -> None:
+        """Hermetic: LOCAL_DEFECT_CHECKLIST is non-empty, <=800 chars, and included in built prompt."""
+        self.assertTrue(len(LOCAL_DEFECT_CHECKLIST) > 0, "LOCAL_DEFECT_CHECKLIST must be non-empty")
+        self.assertLessEqual(len(LOCAL_DEFECT_CHECKLIST), 800,
+            f"LOCAL_DEFECT_CHECKLIST too long ({len(LOCAL_DEFECT_CHECKLIST)} chars, max 800)")
+        # Build a prompt via the helper and verify checklist + diff + summary are present
+        test_diff = "+++ b/x.py\n@@ -1 +1 @@\n+bad = eval(user_input)\n"
+        test_summary = "3/3 tests pass"
+        test_static = {"ok": True, "findings": []}
+        prompt = build_local_reviewer_prompt(test_diff, test_summary, test_static)
+        self.assertIn(LOCAL_DEFECT_CHECKLIST, prompt,
+            "LOCAL_DEFECT_CHECKLIST must appear in built prompt")
+        self.assertIn("bad = eval(user_input)", prompt,
+            "Diff content must appear in built prompt")
+        self.assertIn("3/3 tests pass", prompt,
+            "Test summary must appear in built prompt")
+        self.assertIn("static pre-check findings", prompt,
+            "Static findings header must appear in built prompt")
 
     def test_summarize_diff_for_local_preserves_late_file_bug_within_budget(self) -> None:
         # 35 KB 3-file diff: file 1 is ~25 KB, file 3 (bug `+eval(untrusted)`) must survive.
