@@ -400,9 +400,9 @@ class BrowserKnowledgeTKG:
     def __init__(self, db_path: Optional[str] = None):
         if db_path:
             assert_safe_out_dir(db_path)
-        self._tmp_dir = tempfile.mkdtemp(prefix="omni_tkg_")
+        self._tmp_dir = None if db_path else tempfile.mkdtemp(prefix="omni_tkg_")
         self._db_path = db_path or os.path.join(self._tmp_dir, "tkg.db")
-        self._conn = sqlite3.connect(self._db_path)
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
