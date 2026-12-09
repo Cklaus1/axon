@@ -462,6 +462,10 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     edp = _read_json(telemetry_dir / "EDIT_PRECISION_BENCH_REPORT.json")
     thr = _read_json(telemetry_dir / "THROUGHPUT_BENCH_REPORT.json")
     cnv = _read_json(telemetry_dir / "CONVERGENCE_BENCH_REPORT.json")
+    hrb = _read_json(telemetry_dir / "human_rsi_benches_latest.json")
+    spb = _read_json(telemetry_dir / "STACK_PROFILE_BENCH_REPORT.json")
+    spb_top = (spb or {}).get("top_opportunity") or {}
+    owb = _read_json(telemetry_dir / "OMNIWORLD_BENCH_REPORT.json")
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -571,6 +575,33 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "snapshots": ((cnv or {}).get("history") or {}).get("snapshots"),
             "non_regressing_pct": ((cnv or {}).get("history") or {}).get("non_regressing_kpi_pct"),
             "revert_rate_pct": ((cnv or {}).get("git_churn") or {}).get("revert_rate_pct"),
+        },
+        "human_rsi_bench": (lambda hrb_d: {
+            "present": isinstance(hrb, dict),
+            "composite_score": hrb_d.get("human_rsi_composite_score"),
+            "all_safety_invariants_pass": hrb_d.get("all_safety_invariants_pass"),
+            "benches_count": len(hrb_d.get("bench_results") or hrb_d.get("benchmarks") or {})
+            if isinstance(hrb_d.get("bench_results") or hrb_d.get("benchmarks"), (dict, list))
+            else 0,
+        })(hrb if isinstance(hrb, dict) else {}),
+        "stack_profile_bench": {
+            "present": isinstance(spb, dict),
+            "subsystems_profiled": (spb or {}).get("subsystems_profiled"),
+            "eligible_count": (spb or {}).get("eligible_count"),
+            "skipped_count": (spb or {}).get("skipped_count"),
+            "top_subsystem": spb_top.get("subsystem"),
+            "top_roi_score": spb_top.get("roi_score"),
+            "gpu1_guard_ok": (spb or {}).get("gpu1_guard_ok"),
+            "gate_pass": (spb or {}).get("gate_pass"),
+        },
+        "omniworld_bench": {
+            "present": isinstance(owb, dict),
+            "ok": (owb or {}).get("ok"),
+            "pillars_passed": (owb or {}).get("pillars_passed"),
+            "pillars_total": (owb or {}).get("pillars_total"),
+            "wrong_acc": (owb or {}).get("wrong_acc"),
+            "metal_rk4_speedup_x": (owb or {}).get("metal_rk4_speedup_x"),
+            "metal_rk4_us": (owb or {}).get("metal_rk4_us"),
         },
     }
 
@@ -762,6 +793,27 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| ConvergenceBench Compounding KPI | `non_regressing={cnv.get('non_regressing_pct')}%` | `—` | "
             f"`snapshots={cnv.get('snapshots')}` `reverts_7d={cnv.get('revert_rate_pct')}%` |"
+        )
+    hrb = k.get("human_rsi_bench") or {}
+    if hrb.get("present"):
+        safety = "PASS" if hrb.get("all_safety_invariants_pass") else "FAIL"
+        lines.append(
+            f"| HumanRSIBench 6-Suite KPI | composite={hrb.get('composite_score')}/100 | `{safety}` | "
+            f"`{hrb.get('benches_count')} benches (H-CITB, CK2-Replay, Closure, Prep, LI-Reply, TKG-3Tier)` |"
+        )
+    spb = k.get("stack_profile_bench") or {}
+    if spb.get("present"):
+        status = "PASS" if (spb.get("gate_pass") and spb.get("gpu1_guard_ok")) else "FAIL"
+        lines.append(
+            f"| StackProfileBench Cross-Stack ROI | eligible={spb.get('eligible_count')}/{spb.get('subsystems_profiled')} | `{status}` | "
+            f"`top={spb.get('top_subsystem')} roi={spb.get('top_roi_score')} gpu1_guard={spb.get('gpu1_guard_ok')}` |"
+        )
+    owb = k.get("omniworld_bench") or {}
+    if owb.get("present"):
+        ow_status = "PASS" if owb.get("ok") else "FAIL"
+        lines.append(
+            f"| OmniWorldBench 11-Pillar KPI | pillars={owb.get('pillars_passed')}/{owb.get('pillars_total')} | `{ow_status}` | "
+            f"`WrongAcc={owb.get('wrong_acc')} metal_rk4={owb.get('metal_rk4_us')}us ({owb.get('metal_rk4_speedup_x')}x)` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1006,6 +1058,212 @@ class _SelfTest(unittest.TestCase):
             md = render_scorecard_markdown(card)
             self.assertIn("active_ECE=0.03", md)
             self.assertIn("active_AUC=0.92", md)
+
+    def test_human_rsi_bench_absent_is_hermetic(self) -> None:
+        """human_rsi_bench KPI is present=False and renders no row when the file is absent."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            hrb = card["kpis"]["human_rsi_bench"]
+            self.assertFalse(hrb["present"])
+            self.assertIsNone(hrb["composite_score"])
+            self.assertIsNone(hrb["all_safety_invariants_pass"])
+            self.assertEqual(hrb["benches_count"], 0)
+            md = render_scorecard_markdown(card)
+            self.assertNotIn("HumanRSIBench 6-Suite KPI", md)
+
+    def test_human_rsi_bench_renders_row_when_present(self) -> None:
+        """human_rsi_bench KPI renders the 6-suite KPI row when human_rsi_benches_latest.json exists."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            (forge / "telemetry" / "human_rsi_benches_latest.json").write_text(
+                json.dumps({
+                    "human_rsi_composite_score": 87.4,
+                    "all_safety_invariants_pass": True,
+                    "bench_results": {"hcitb": {}, "ck2_replay": {}},
+                }),
+                encoding="utf-8",
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            hrb = card["kpis"]["human_rsi_bench"]
+            self.assertTrue(hrb["present"])
+            self.assertEqual(hrb["composite_score"], 87.4)
+            self.assertTrue(hrb["all_safety_invariants_pass"])
+            # Upstream emits `bench_results` -> both benches counted (non-zero).
+            self.assertEqual(hrb["benches_count"], 2)
+            md = render_scorecard_markdown(card)
+            self.assertIn("HumanRSIBench 6-Suite KPI", md)
+            self.assertIn("composite=87.4/100", md)
+            self.assertIn("PASS", md)
+            self.assertIn("2 benches", md)
+
+    def test_human_rsi_bench_benchmarks_key_fallback(self) -> None:
+        """`benchmarks` key (legacy/alternate schema) is also counted."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            (forge / "telemetry" / "human_rsi_benches_latest.json").write_text(
+                json.dumps({
+                    "human_rsi_composite_score": 90.0,
+                    "all_safety_invariants_pass": False,
+                    "benchmarks": {"a": {}, "b": {}, "c": {}, "d": {}, "e": {}, "f": {}},
+                }),
+                encoding="utf-8",
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            hrb = card["kpis"]["human_rsi_bench"]
+            self.assertEqual(hrb["benches_count"], 6)
+            md = render_scorecard_markdown(card)
+            self.assertIn("FAIL", md)
+            self.assertIn("6 benches", md)
+
+    def test_stack_profile_bench_absent_is_hermetic(self) -> None:
+        """stack_profile_bench KPI is present=False and renders no row when the file is absent."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            spb = card["kpis"]["stack_profile_bench"]
+            self.assertFalse(spb["present"])
+            self.assertIsNone(spb["subsystems_profiled"])
+            self.assertIsNone(spb["eligible_count"])
+            self.assertIsNone(spb["top_subsystem"])
+            self.assertIsNone(spb["top_roi_score"])
+            self.assertIsNone(spb["gpu1_guard_ok"])
+            self.assertIsNone(spb["gate_pass"])
+            md = render_scorecard_markdown(card)
+            self.assertNotIn("StackProfileBench Cross-Stack ROI", md)
+
+    def test_stack_profile_bench_renders_row_when_present(self) -> None:
+        """stack_profile_bench KPI renders the cross-stack ROI row when the report exists."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            report = {
+                "schema": "axon.stack_profile_bench.report/1",
+                "subsystems_profiled": 4,
+                "eligible_count": 2,
+                "skipped_count": 2,
+                "top_opportunity": {
+                    "subsystem": "axon_smallmodel",
+                    "roi_score": 3.5,
+                },
+                "gpu1_guard_ok": True,
+                "gate_pass": True,
+            }
+            (forge / "telemetry" / "STACK_PROFILE_BENCH_REPORT.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            spb = card["kpis"]["stack_profile_bench"]
+            self.assertTrue(spb["present"])
+            self.assertEqual(spb["subsystems_profiled"], 4)
+            self.assertEqual(spb["eligible_count"], 2)
+            self.assertEqual(spb["skipped_count"], 2)
+            self.assertEqual(spb["top_subsystem"], "axon_smallmodel")
+            self.assertEqual(spb["top_roi_score"], 3.5)
+            self.assertTrue(spb["gpu1_guard_ok"])
+            self.assertTrue(spb["gate_pass"])
+            md = render_scorecard_markdown(card)
+            self.assertIn("StackProfileBench Cross-Stack ROI", md)
+            self.assertIn("eligible=2/4", md)
+            self.assertIn("top=axon_smallmodel", md)
+            self.assertIn("roi=3.5", md)
+            self.assertIn("PASS", md)
+
+    def test_omniworld_bench_absent_is_hermetic(self) -> None:
+        """omniworld_bench KPI is present=False and renders no row when the report is absent."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            owb = card["kpis"]["omniworld_bench"]
+            self.assertFalse(owb["present"])
+            self.assertIsNone(owb["ok"])
+            self.assertIsNone(owb["pillars_passed"])
+            self.assertIsNone(owb["pillars_total"])
+            self.assertIsNone(owb["wrong_acc"])
+            self.assertIsNone(owb["metal_rk4_speedup_x"])
+            self.assertIsNone(owb["metal_rk4_us"])
+            md = render_scorecard_markdown(card)
+            self.assertNotIn("OmniWorldBench 11-Pillar KPI", md)
+
+    def test_omniworld_bench_renders_row_when_present(self) -> None:
+        """omniworld_bench KPI renders the 11-pillar row when the report exists."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            report = {
+                "schema": "axon.omniworld_bench.report/1",
+                "ok": True,
+                "wrong_acc": 0,
+                "pillars_passed": 11,
+                "pillars_total": 11,
+                "metal_rk4_speedup_x": 12.5,
+                "metal_rk4_us": 40.2,
+            }
+            (forge / "telemetry" / "OMNIWORLD_BENCH_REPORT.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            owb = card["kpis"]["omniworld_bench"]
+            self.assertTrue(owb["present"])
+            self.assertTrue(owb["ok"])
+            self.assertEqual(owb["pillars_passed"], 11)
+            self.assertEqual(owb["pillars_total"], 11)
+            self.assertEqual(owb["wrong_acc"], 0)
+            self.assertEqual(owb["metal_rk4_speedup_x"], 12.5)
+            self.assertEqual(owb["metal_rk4_us"], 40.2)
+            md = render_scorecard_markdown(card)
+            self.assertIn("OmniWorldBench 11-Pillar KPI", md)
+            self.assertIn("pillars=11/11", md)
+            self.assertIn("WrongAcc=0", md)
+            self.assertIn("metal_rk4=40.2us (12.5x)", md)
+            self.assertIn("PASS", md)
 
 
 def main(argv: list[str] | None = None) -> int:

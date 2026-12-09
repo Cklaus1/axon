@@ -35,11 +35,16 @@ import rsi_north_star_scorecard as scorecard  # noqa: E402
 import rsi_roi_bench  # noqa: E402
 import self_heal_bench  # noqa: E402
 import soak_bench  # noqa: E402
+import stack_profile_bench  # noqa: E402
 import throughput_bench  # noqa: E402
 import verifier_bench  # noqa: E402
 
 DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
 METALBENCH_SCRIPT = HERE.parent / "metalbench" / "metalbench.py"
+HUMAN_RSI_BENCH_SCRIPT = Path(
+    "/var/lib/axon-forge/cere-math-rsi-runtime/tools/cere_intelligence/run_human_rsi_benches.py"
+)
+OMNIWORLD_BENCH_SCRIPT = HERE.parent / "omniworld" / "omniworld_bench.py"
 
 
 def run_all_rsi_benches(
@@ -54,6 +59,7 @@ def run_all_rsi_benches(
     convergence_repo: Path | None = None,
     refresh_scorecard: bool = True,
     check_live_http: bool = True,
+    probe_stack_live: bool = False,
 ) -> dict[str, Any]:
     telemetry_dir = forge_dir / "telemetry"
     telemetry_dir.mkdir(parents=True, exist_ok=True)
@@ -123,7 +129,99 @@ def run_all_rsi_benches(
             repo=convergence_repo if convergence_repo is not None else convergence_bench.DEFAULT_AXON_REPO,
             out_dir=telemetry_dir,
         ),
+        "stack_profile_bench": stack_profile_bench.run_stack_profile_bench(
+            forge_dir=forge_dir,
+            out_dir=telemetry_dir,
+            probe_live=probe_stack_live,
+            emit_tickets=True,
+        ),
     }
+
+    # Bench #17 — Human RSI Benchmarks (6-suite). Only run against the real forge
+    # dir so hermetic temp-dir tests never touch the host Spine DB.
+    if HUMAN_RSI_BENCH_SCRIPT.is_file() and forge_dir.resolve() == DEFAULT_FORGE_DIR.resolve():
+        cmd = [
+            sys.executable,
+            str(HUMAN_RSI_BENCH_SCRIPT),
+            "--out-dir",
+            str(telemetry_dir),
+            "--json",
+        ]
+        h: dict[str, Any] = {}
+        hr_error: str | None = None
+        hr_returncode: int | None = None
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+            hr_returncode = res.returncode
+            if res.returncode == 0 and res.stdout.strip():
+                try:
+                    h = json.loads(res.stdout)
+                except json.JSONDecodeError as exc:
+                    hr_error = f"json_decode_error: {exc}"
+            else:
+                hr_error = (res.stderr or res.stdout or "")[-500:].strip() or f"nonzero_exit_{res.returncode}"
+        except subprocess.TimeoutExpired:
+            hr_error = "timeout_60s"
+        except Exception as exc:  # noqa: BLE001 — record, don't crash the suite
+            hr_error = f"{type(exc).__name__}: {exc}"
+        if not isinstance(h, dict):
+            h = {}
+        # Derive the bench count from the result (upstream emits `bench_results`);
+        # never hardcode it so failures surface honestly in the scorecard.
+        bench_count = len(h.get("bench_results") or h.get("benchmarks") or {})
+        results["human_rsi_bench"] = {
+            "gate_pass": bool(h.get("all_safety_invariants_pass")),
+            "composite_score": h.get("human_rsi_composite_score"),
+            "benches": bench_count,
+            "returncode": hr_returncode,
+            "error": hr_error,
+        }
+
+    # Bench #19 — OmniWorld 11-Pillar Bench. Only run against the real forge dir so
+    # hermetic temp-dir tests never launch the world-model workloads.
+    if OMNIWORLD_BENCH_SCRIPT.is_file() and forge_dir.resolve() == DEFAULT_FORGE_DIR.resolve():
+        ow_cmd = [
+            sys.executable,
+            str(OMNIWORLD_BENCH_SCRIPT),
+            "--run",
+            "--write",
+            "--out",
+            str(telemetry_dir / "OMNIWORLD_BENCH_REPORT.json"),
+        ]
+        ow: dict[str, Any] = {}
+        ow_error: str | None = None
+        ow_returncode: int | None = None
+        try:
+            ow_res = subprocess.run(ow_cmd, capture_output=True, text=True, check=False, timeout=600)
+            ow_returncode = ow_res.returncode
+            ow_report_path = telemetry_dir / "OMNIWORLD_BENCH_REPORT.json"
+            if ow_report_path.is_file():
+                try:
+                    ow = json.loads(ow_report_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    ow_error = f"json_decode_error: {exc}"
+            elif ow_res.returncode == 0 and ow_res.stdout.strip():
+                try:
+                    ow = json.loads(ow_res.stdout)
+                except json.JSONDecodeError as exc:
+                    ow_error = f"json_decode_error: {exc}"
+            else:
+                ow_error = (ow_res.stderr or ow_res.stdout or "")[-500:].strip() or f"nonzero_exit_{ow_res.returncode}"
+        except subprocess.TimeoutExpired:
+            ow_error = "timeout_600s"
+        except Exception as exc:  # noqa: BLE001 — record, don't crash the suite
+            ow_error = f"{type(exc).__name__}: {exc}"
+        if not isinstance(ow, dict):
+            ow = {}
+        results["omniworld_bench"] = {
+            "gate_pass": bool(ow.get("ok")),
+            "pillars_passed": ow.get("pillars_passed"),
+            "pillars_total": ow.get("pillars_total"),
+            "wrong_acc": ow.get("wrong_acc"),
+            "metal_rk4_speedup_x": ow.get("metal_rk4_speedup_x"),
+            "returncode": ow_returncode,
+            "error": ow_error,
+        }
 
     if refresh_scorecard:
         card = scorecard.collect_north_star_scorecard(forge_dir=forge_dir, check_live_http=check_live_http)
@@ -147,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--metalbench-runs", type=int, default=3)
     ap.add_argument("--probe-remote", action="store_true", help="Enable lightweight SSH RTT probes in FleetBench")
     ap.add_argument("--probe-gpu0", action="store_true", help="Enable read-only GPU 0 Fusen stats probe in ThroughputBench")
+    ap.add_argument("--probe-stack-live", action="store_true", help="Enable live stack profiling probes in StackProfileBench")
     ap.add_argument("--no-scorecard", action="store_true")
     ap.add_argument("--no-live-http", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -161,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_gpu0=args.probe_gpu0,
         refresh_scorecard=not args.no_scorecard,
         check_live_http=not args.no_live_http,
+        probe_stack_live=args.probe_stack_live,
     )
     if args.json:
         print(json.dumps(summary, indent=2))
