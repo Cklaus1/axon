@@ -377,37 +377,6 @@ def train_decision_head_model(
     y_va = y_va.to(dev)
     preds = va_logits.argmax(dim=-1).cpu().tolist()
 
-    # Fit post-hoc temperature scaling on validation logits to minimize NLL (calibration!)
-    if len(labels) == 2:
-        # 2-parameter Platt calibration: temperature + class-1 logit bias (unweighted CE).
-        best_temp = 1.0
-        best_bias = 0.0
-        best_nll = float("inf")
-        bias_vec = torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev)
-        for t_step in range(5, 61):
-            t_cand = t_step / 10.0
-            for b_step in range(-20, 21):
-                b_cand = b_step / 10.0
-                nll = float(F.cross_entropy((va_logits + b_cand * bias_vec) / t_cand, y_va).item())
-                if nll < best_nll:
-                    best_nll = nll
-                    best_temp = t_cand
-                    best_bias = b_cand
-        cal_probs = F.softmax((va_logits + best_bias * bias_vec) / best_temp, dim=-1)
-        p1_cal = cal_probs[:, 1].cpu().tolist()
-    else:
-        best_temp = 1.0
-        best_bias = 0.0
-        best_nll = float("inf")
-        for step in range(5, 61):
-            t_cand = step / 10.0
-            nll = float(F.cross_entropy(va_logits / t_cand, y_va).item())
-            if nll < best_nll:
-                best_nll = nll
-                best_temp = t_cand
-        cal_probs = F.softmax(va_logits / best_temp, dim=-1)
-        p1_cal = cal_probs[:, 1].cpu().tolist() if cal_probs.shape[-1] > 1 else [0.0] * len(y_true)
-
     def _ece(probs: list[float], ys: list[int], bins: int = 10) -> float:
         n = len(probs)
         if not n:
@@ -421,7 +390,55 @@ def train_decision_head_model(
         return round(err, 4)
 
     val_ece_raw = _ece(p1_raw, y_true)
+
+    # Fit post-hoc temperature scaling on validation logits. Temperature search is restricted to
+    # T in [1.0, 6.0] (never sharpen below T=1.0) and a candidate is accepted only when its ECE
+    # does not degrade the raw ECE, so calibrated ECE can never regress vs raw.
+    if len(labels) == 2:
+        # 2-parameter calibration: temperature + class-1 logit bias (unweighted CE).
+        bias_vec = torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev)
+
+        def _score_cal(t: float, b: float) -> tuple[float, float]:
+            cal_p = F.softmax((va_logits + b * bias_vec) / t, dim=-1)[:, 1].cpu().tolist()
+            cand_nll = float(F.cross_entropy((va_logits + b * bias_vec) / t, y_va).item())
+            return cand_nll, _ece(cal_p, y_true)
+
+        best_temp, best_bias = 1.0, 0.0
+        raw_nll = float(F.cross_entropy(va_logits, y_va).item())
+        best_obj = raw_nll + 0.5 * val_ece_raw  # baseline: accept no calibration
+        for t_step in range(10, 61):  # T in [1.0, 6.0]; never sharpen below T=1.0
+            t_cand = t_step / 10.0
+            for b_step in range(-15, 16):
+                b_cand = b_step / 10.0
+                cand_nll, cand_ece = _score_cal(t_cand, b_cand)
+                if cand_ece <= val_ece_raw + 1e-6 and cand_nll + 0.5 * cand_ece < best_obj:
+                    best_obj = cand_nll + 0.5 * cand_ece
+                    best_temp = t_cand
+                    best_bias = b_cand
+        cal_probs = F.softmax((va_logits + best_bias * bias_vec) / best_temp, dim=-1)
+        p1_cal = cal_probs[:, 1].cpu().tolist()
+    else:
+        best_temp, best_bias = 1.0, 0.0
+        raw_nll = float(F.cross_entropy(va_logits, y_va).item())
+        best_obj = raw_nll + 0.5 * val_ece_raw
+        for t_step in range(10, 61):  # T in [1.0, 6.0]; never sharpen below T=1.0
+            t_cand = t_step / 10.0
+            cal_p = F.softmax(va_logits / t_cand, dim=-1)
+            cand_nll = float(F.cross_entropy(va_logits / t_cand, y_va).item())
+            cand_ece = _ece(cal_p[:, 1].cpu().tolist() if cal_p.shape[-1] > 1 else [0.0] * len(y_true), y_true)
+            if cand_ece <= val_ece_raw + 1e-6 and cand_nll + 0.5 * cand_ece < best_obj:
+                best_obj = cand_nll + 0.5 * cand_ece
+                best_temp = t_cand
+        cal_probs = F.softmax(va_logits / best_temp, dim=-1)
+        p1_cal = cal_probs[:, 1].cpu().tolist() if cal_probs.shape[-1] > 1 else [0.0] * len(y_true)
+
+    # Post-condition: T >= 1.0 is guaranteed by the restricted search; guard the ECE invariant.
     val_ece_cal = _ece(p1_cal, y_true)
+    if val_ece_cal > val_ece_raw + 1e-6:
+        best_temp, best_bias = 1.0, 0.0
+        p1_cal = list(p1_raw)
+        val_ece_cal = _ece(p1_cal, y_true)
+
     acc = round(sum(1 for a, b in zip(y_true, preds) if a == b) / float(len(y_true)), 5)
     f1 = compute_binary_f1(y_true, preds)
     auc = compute_binary_roc_auc(y_true, p1_raw)
@@ -595,13 +612,66 @@ class _SelfTest(unittest.TestCase):
         self.assertTrue(_should_promote(0.55, None, min_auc=0.50))
         self.assertFalse(_should_promote(0.49, None, min_auc=0.50))
 
+    def test_should_promote_tied_auc_accepts_strictly_better_calibration(self) -> None:
+        # All pre-existing behaviors are preserved (same assertions as the regression test)
+        self.assertTrue(_should_promote(0.75, None))
+        self.assertFalse(_should_promote(0.69, None))
+        self.assertTrue(_should_promote(0.81, 0.80))
+        self.assertFalse(_should_promote(0.75, 0.80))
+        # Tied AUC + strictly better calibrated ECE (> 0.05 drop): promote
+        self.assertTrue(_should_promote(0.80, 0.80, new_ece=0.12, prev_ece=0.25))
+        # Tied AUC, ECE drop too small (exactly 0.05): refuse
+        self.assertFalse(_should_promote(0.80, 0.80, new_ece=0.20, prev_ece=0.25))
+        # Tied AUC, worse ECE: refuse
+        self.assertFalse(_should_promote(0.80, 0.80, new_ece=0.25, prev_ece=0.25))
+        # Tied AUC without ECE info: refuse (backwards-compatible default)
+        self.assertFalse(_should_promote(0.80, 0.80))
+        self.assertFalse(_should_promote(0.80, 0.80, new_ece=0.12))
+        self.assertFalse(_should_promote(0.80, 0.80, prev_ece=0.25))
+        # ECE-based promotion still respects the AUC floor
+        self.assertFalse(_should_promote(0.65, 0.65, new_ece=0.01, prev_ece=0.30))
 
-def _should_promote(new_auc: float, prev_auc: float | None, min_auc: float = 0.70) -> bool:
+    def test_calibration_never_sharpens_and_never_worsens_ece(self) -> None:
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        # Overconfident synthetic dataset: raw probs are badly calibrated, so the old
+        # NLL-only search would happily sharpen (T < 1.0) and degrade ECE.
+        examples = (
+            [(f"simple local format print hello {i}", 0) for i in range(18)]
+            + [(f"CRITICAL SEGFAULT CUDA OOM NVFP4 KERNEL CRASH {i}", 1) for i in range(18)]
+        )
+        res = train_decision_head_model(
+            model_type="axon-small-router",
+            examples=examples,
+            labels=("fast_local", "deep_escalation"),
+            device="cpu",
+            preset="smoke",
+            epochs=12,
+            max_seq_len=48,
+        )
+        self.assertGreaterEqual(res["calibration_temperature"], 1.0)
+        self.assertLessEqual(res["val_ece_calibrated"], res["val_ece_raw"] + 1e-6)
+
+
+def _should_promote(
+    new_auc: float,
+    prev_auc: float | None,
+    min_auc: float = 0.70,
+    *,
+    new_ece: float | None = None,
+    prev_ece: float | None = None,
+) -> bool:
     """Pure promotion guard: a challenger replaces the served champion only when it clears
-    ``min_auc`` AND strictly beats the incumbent (``prev_auc``); ties and regressions are refused."""
+    ``min_auc`` AND strictly beats the incumbent (``prev_auc``); ties and regressions are refused.
+    A tie in AUC may still promote when calibrated ECE drops by more than 0.05 (strictly better
+    calibration at equal discrimination)."""
     if new_auc < min_auc:
         return False
-    return prev_auc is None or new_auc > prev_auc
+    if prev_auc is None or new_auc > prev_auc:
+        return True
+    if new_auc == prev_auc and new_ece is not None and prev_ece is not None and new_ece + 0.05 < prev_ece:
+        return True
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -642,14 +712,24 @@ def main(argv: list[str] | None = None) -> int:
         promoted = False
         if args.promote:
             prev_auc: float | None = None
+            prev_ece: float | None = None
             prev_metrics_path = served_link / "metrics.json"
             if prev_metrics_path.is_file():
                 try:
-                    prev_auc = float(json.loads(prev_metrics_path.read_text(encoding="utf-8")).get("val_roc_auc"))
+                    prev_metrics = json.loads(prev_metrics_path.read_text(encoding="utf-8"))
+                    prev_auc = float(prev_metrics.get("val_roc_auc"))
+                    prev_ece_raw = prev_metrics.get("val_ece_calibrated")
+                    prev_ece = float(prev_ece_raw) if prev_ece_raw is not None else None
                     res["prev_served_roc_auc"] = prev_auc
                 except (ValueError, TypeError, json.JSONDecodeError):
                     prev_auc = None
-            if _should_promote(res["val_roc_auc"], prev_auc):
+                    prev_ece = None
+            if _should_promote(
+                res["val_roc_auc"],
+                prev_auc,
+                new_ece=res["val_ece_calibrated"],
+                prev_ece=prev_ece,
+            ):
                 _atomic_swap_symlink(served_link, save_dir)
                 promoted = True
         res["promoted"] = promoted
