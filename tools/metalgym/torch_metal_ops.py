@@ -354,6 +354,145 @@ _PTX_SM120_SOFTMAX_ROW128_8W = """.version 8.7
 
 _ROW128_KEYS = ("sm120_rmsnorm_row128_8w", "sm120_softmax_row128_8w")
 
+_PTX_SM120_RESIDUAL_RMSNORM_V4 = """.version 8.7
+.target sm_120
+.address_size 64
+
+// Wave-24 Track G: Fused Residual-Add + RMSNorm (sm_120 Blackwell, 128-bit LDG.E.128/STG.E.128).
+// Computes h = x + residual and y = rmsnorm(h, w, eps) in a single kernel launch.
+// Grid: n_rows CTAs; Block: 128 threads (4 warps). Requires dim % 4 == 0 and 16-byte alignment.
+.visible .entry sm120_residual_rmsnorm_v4(
+    .param .u64 x_ptr,
+    .param .u64 r_ptr,
+    .param .u64 w_ptr,
+    .param .u64 h_ptr,
+    .param .u64 y_ptr,
+    .param .u32 dim,
+    .param .f32 eps
+)
+{
+    .shared .align 4 .f32 smem[4];
+    .reg .u32   %r<16>;
+    .reg .u64   %rd<20>;
+    .reg .pred  %p<4>;
+    .reg .f32   %f<20>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [r_ptr];
+    ld.param.u64    %rd3, [w_ptr];
+    ld.param.u64    %rd4, [h_ptr];
+    ld.param.u64    %rd5, [y_ptr];
+    ld.param.u32    %r1, [dim];
+    ld.param.f32    %f14, [eps];
+
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    shr.u32         %r4, %r2, 5;           // warp_id (0..3)
+    and.b32         %r5, %r2, 31;          // lane_id (0..31)
+    shr.u32         %r6, %r1, 2;           // dim4 = dim / 4
+
+    mul.wide.u32    %rd6, %r3, %r1;        // row * dim
+    shl.b64         %rd6, %rd6, 2;         // row * dim * 4 bytes
+    add.u64         %rd7, %rd1, %rd6;      // x_row
+    add.u64         %rd8, %rd2, %rd6;      // r_row
+    add.u64         %rd9, %rd4, %rd6;      // h_row
+    add.u64         %rd10, %rd5, %rd6;     // y_row
+
+    mov.f32         %f9, 0f00000000;
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP1:
+    setp.ge.u32     %p1, %r7, %r6;
+    @%p1 bra        LOOP1_END;
+    mul.wide.u32    %rd11, %r7, 16;        // idx * 16 bytes
+    add.u64         %rd12, %rd7, %rd11;
+    add.u64         %rd13, %rd8, %rd11;
+    add.u64         %rd14, %rd9, %rd11;
+    ld.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd12];
+    ld.global.v4.f32 {%f5, %f6, %f7, %f8}, [%rd13];
+    add.f32         %f1, %f1, %f5;
+    add.f32         %f2, %f2, %f6;
+    add.f32         %f3, %f3, %f7;
+    add.f32         %f4, %f4, %f8;
+    st.global.v4.f32 [%rd14], {%f1, %f2, %f3, %f4};
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    fma.rn.f32      %f9, %f3, %f3, %f9;
+    fma.rn.f32      %f9, %f4, %f4, %f9;
+    add.u32         %r7, %r7, 128;
+    bra             LOOP1;
+LOOP1_END:
+
+    // 5-step warp butterfly reduction
+    shfl.sync.bfly.b32 %f10, %f9, 16, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 8, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+
+    setp.eq.u32     %p2, %r5, 0;
+    mov.u64         %rd17, smem;
+    mul.wide.u32    %rd18, %r4, 4;
+    add.u64         %rd17, %rd17, %rd18;
+    @%p2 st.shared.f32 [%rd17], %f9;
+    bar.sync        0;
+
+    ld.shared.f32   %f10, [smem + 0];
+    ld.shared.f32   %f11, [smem + 4];
+    ld.shared.f32   %f12, [smem + 8];
+    ld.shared.f32   %f13, [smem + 12];
+    add.f32         %f10, %f10, %f11;
+    add.f32         %f12, %f12, %f13;
+    add.f32         %f9, %f10, %f12;
+
+    cvt.rn.f32.u32  %f15, %r1;
+    div.approx.f32  %f9, %f9, %f15;
+    add.f32         %f9, %f9, %f14;
+    rsqrt.approx.f32 %f9, %f9;             // inv_rms
+
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP2:
+    setp.ge.u32     %p3, %r7, %r6;
+    @%p3 bra        LOOP2_END;
+    mul.wide.u32    %rd11, %r7, 16;
+    add.u64         %rd14, %rd9, %rd11;    // &h[row, idx*4]
+    add.u64         %rd15, %rd3, %rd11;    // &w[idx*4]
+    add.u64         %rd16, %rd10, %rd11;   // &y[row, idx*4]
+    ld.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd14];
+    ld.global.v4.f32 {%f5, %f6, %f7, %f8}, [%rd15];
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f3, %f3, %f7;
+    mul.f32         %f4, %f4, %f8;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    mul.f32         %f3, %f3, %f9;
+    mul.f32         %f4, %f4, %f9;
+    st.global.v4.f32 [%rd16], {%f1, %f2, %f3, %f4};
+    add.u32         %r7, %r7, 128;
+    bra             LOOP2;
+LOOP2_END:
+    ret;
+}
+"""
+
+
+def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
+    key = "sm120_residual_rmsnorm_v4"
+    if key in cache._modules:
+        return cache._modules[key][1]
+    if key in _ROW128_LOAD_FAILED:
+        return None
+    try:
+        return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RESIDUAL_RMSNORM_V4)
+    except RuntimeError:
+        _ROW128_LOAD_FAILED.add(key)
+        return None
+
 
 def _row128_fastpath_fn(op: str, cache: _MetalPtxCache) -> ctypes.c_void_p | None:
     """Return the sm_120 row128 8-warp fastpath fn, or None when this GPU cannot run sm_120 PTX.
@@ -379,7 +518,7 @@ def _row128_fastpath_fn(op: str, cache: _MetalPtxCache) -> ctypes.c_void_p | Non
 _ROW128_LOAD_FAILED: set[str] = set()
 
 
-def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
     import torch  # noqa: PLC0415
 
     class _MetalRMSNormFn(torch.autograd.Function):
@@ -957,6 +1096,276 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
                 g = g.to(dtype=ctx.orig_dtype)
             return g, None, None, None, None, None
 
+    class _MetalResidualRMSNormFn(torch.autograd.Function):
+        """Wave-24 Track G: Fused Residual-Add + RMSNorm (sm_120 128-bit PTX + exact autograd backward)."""
+
+        @staticmethod
+        def forward(ctx: Any, x: Any, residual: Any, weight: Any, eps: float) -> tuple[Any, Any]:
+            _assert_gpu0_tensor(x, "x")
+            _assert_gpu0_tensor(residual, "residual")
+            _assert_gpu0_tensor(weight, "weight")
+            if x.shape != residual.shape:
+                raise ValueError(f"metal_residual_rmsnorm requires matching shapes, got {tuple(x.shape)} vs {tuple(residual.shape)}")
+            x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
+            r_c = residual if (residual.dtype == torch.float32 and residual.is_contiguous()) else residual.contiguous().float()
+            w_c = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.contiguous().float()
+            dim = x_c.shape[-1]
+            if w_c.numel() != dim:
+                raise ValueError(f"metal_residual_rmsnorm weight numel ({w_c.numel()}) != last dim ({dim})")
+            if x_c.numel() == 0:
+                ctx.save_for_backward(x_c, w_c)
+                ctx.eps = float(eps)
+                ctx.x_dtype = x.dtype
+                ctx.r_dtype = residual.dtype
+                ctx.w_dtype = weight.dtype
+                return torch.empty_like(x), torch.empty_like(x)
+            rows = x_c.numel() // dim
+            h_c = torch.empty_like(x_c)
+            y_c = torch.empty_like(x_c)
+            cache = _get_cache()
+            stream = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+            xp, rp, wp, hp, yp = x_c.data_ptr(), r_c.data_ptr(), w_c.data_ptr(), h_c.data_ptr(), y_c.data_ptr()
+            fn = _sm120_residual_rmsnorm_fn(cache) if ((dim % 4 == 0) and (((xp | rp | wp | hp | yp) & 15) == 0)) else None
+            if fn is not None:
+                c_x = ctypes.c_uint64(xp)
+                c_r = ctypes.c_uint64(rp)
+                c_w = ctypes.c_uint64(wp)
+                c_h = ctypes.c_uint64(hp)
+                c_y = ctypes.c_uint64(yp)
+                c_dim = ctypes.c_uint32(dim)
+                c_eps = ctypes.c_float(float(eps))
+                cache.launch_1d(
+                    fn,
+                    rows,
+                    128,
+                    stream,
+                    [
+                        ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_r), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_w), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_h), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_y), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                    ],
+                )
+            else:
+                torch.add(x_c, r_c, out=h_c)
+                inv_rms = torch.rsqrt(h_c.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+                y_c = h_c * inv_rms * w_c
+            ctx.save_for_backward(h_c, w_c)
+            ctx.eps = float(eps)
+            ctx.x_dtype = x.dtype
+            ctx.r_dtype = residual.dtype
+            ctx.w_dtype = weight.dtype
+            h_out = h_c if x.dtype == torch.float32 else h_c.to(dtype=x.dtype)
+            y_out = y_c if x.dtype == torch.float32 else y_c.to(dtype=x.dtype)
+            return h_out, y_out
+
+        @staticmethod
+        def backward(ctx: Any, grad_h: Any, grad_y: Any) -> tuple[Any, Any, Any, None]:
+            h_c, w_c = ctx.saved_tensors
+            if h_c.numel() == 0:
+                return (
+                    torch.empty_like(h_c, dtype=ctx.x_dtype),
+                    torch.empty_like(h_c, dtype=ctx.r_dtype),
+                    torch.zeros_like(w_c, dtype=ctx.w_dtype),
+                    None,
+                )
+            dim = h_c.shape[-1]
+            rows = h_c.numel() // dim
+            if grad_y is not None:
+                go = grad_y if (grad_y.dtype == torch.float32 and grad_y.is_contiguous()) else grad_y.contiguous().float()
+                grad_norm_x = torch.empty_like(h_c)
+                grad_w = torch.zeros_like(w_c)
+                cache = _get_cache()
+                fn = cache.get_fn("rmsnorm_bwd_v4")
+                stream = int(torch.cuda.current_stream(h_c.device).cuda_stream)
+                grid_x = min(rows, 256)
+                c_go = ctypes.c_uint64(go.data_ptr())
+                c_h = ctypes.c_uint64(h_c.data_ptr())
+                c_w = ctypes.c_uint64(w_c.data_ptr())
+                c_dx = ctypes.c_uint64(grad_norm_x.data_ptr())
+                c_dw = ctypes.c_uint64(grad_w.data_ptr())
+                c_rows = ctypes.c_uint32(rows)
+                c_dim = ctypes.c_uint32(dim)
+                c_eps = ctypes.c_float(float(ctx.eps))
+                cache.launch_1d(
+                    fn,
+                    grid_x,
+                    128,
+                    stream,
+                    [
+                        ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_h), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_w), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_dx), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_dw), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_rows), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                    ],
+                )
+            else:
+                grad_norm_x = torch.zeros_like(h_c)
+                grad_w = torch.zeros_like(w_c)
+            if grad_h is not None:
+                gh = grad_h if (grad_h.dtype == torch.float32 and grad_h.is_contiguous()) else grad_h.contiguous().float()
+                grad_total = grad_norm_x.add_(gh)
+            else:
+                grad_total = grad_norm_x
+            gx = grad_total if ctx.x_dtype == torch.float32 else grad_total.to(dtype=ctx.x_dtype)
+            gr = grad_total if ctx.r_dtype == torch.float32 else grad_total.to(dtype=ctx.r_dtype)
+            gw = grad_w if ctx.w_dtype == torch.float32 else grad_w.to(dtype=ctx.w_dtype)
+            return gx, gr, gw, None
+
+    class _MetalFusedLinearCrossEntropyFn(torch.autograd.Function):
+        """Wave-24 Track G: Chunked Fused Linear + Online-Softmax Cross-Entropy (zero [N, V] logits HBM buffer!)."""
+
+        @staticmethod
+        def forward(
+            ctx: Any,
+            hidden: Any,
+            weight: Any,
+            targets: Any,
+            ignore_index: int,
+            chunk_size: int,
+            weight_transposed: bool,
+        ) -> Any:
+            _assert_gpu0_tensor(hidden, "hidden")
+            _assert_gpu0_tensor(weight, "weight")
+            _assert_gpu0_tensor(targets, "targets")
+            if hidden.ndim != 2 or weight.ndim != 2 or targets.ndim != 1 or hidden.shape[0] != targets.shape[0]:
+                raise ValueError(
+                    f"metal_fused_linear_cross_entropy shape mismatch: hidden={tuple(hidden.shape)}, "
+                    f"weight={tuple(weight.shape)}, targets={tuple(targets.shape)}"
+                )
+            h_c = hidden.contiguous()
+            w_c = weight.contiguous()
+            t_c = targets if (targets.dtype == torch.int64 and targets.is_contiguous()) else targets.contiguous().to(torch.int64)
+            rows = int(h_c.shape[0])
+            vocab = int(w_c.shape[0] if weight_transposed else w_c.shape[1])
+            csize = max(1, min(int(chunk_size), max(rows, 1)))
+            lse_all = torch.empty(rows, device=h_c.device, dtype=torch.float32)
+            loss_all = torch.empty(rows, device=h_c.device, dtype=torch.float32)
+            valid_count = int((t_c != int(ignore_index)).sum().item())
+            if rows == 0 or vocab == 0 or valid_count == 0:
+                ctx.save_for_backward(h_c, w_c, t_c, lse_all)
+                ctx.ignore_index = int(ignore_index)
+                ctx.chunk_size = csize
+                ctx.weight_transposed = bool(weight_transposed)
+                ctx.valid_count = valid_count
+                ctx.orig_dtype = hidden.dtype
+                return torch.zeros((), device=h_c.device, dtype=torch.float32)
+            cache = _get_cache()
+            stream = int(torch.cuda.current_stream(h_c.device).cuda_stream)
+            c_v = ctypes.c_uint32(vocab)
+            c_ign = ctypes.c_int64(int(ignore_index))
+            for s in range(0, rows, csize):
+                e = min(rows, s + csize)
+                cur = e - s
+                hc = h_c[s:e]
+                logits_c = torch.matmul(hc, w_c.t()) if weight_transposed else torch.matmul(hc, w_c)
+                if logits_c.dtype != torch.float32 or not logits_c.is_contiguous():
+                    logits_c = logits_c.contiguous().float()
+                l_ptr = logits_c.data_ptr()
+                if (vocab % 4 == 0) and ((l_ptr & 15) == 0):
+                    fn = cache.get_fn("cross_entropy_fwd_v4")
+                    block_x = 256
+                else:
+                    fn = cache.get_fn("cross_entropy_fwd")
+                    block_x = 128
+                t_slice = t_c[s:e]
+                loss_slice = loss_all[s:e]
+                lse_slice = lse_all[s:e]
+                c_l = ctypes.c_uint64(l_ptr)
+                c_t = ctypes.c_uint64(t_slice.data_ptr())
+                c_loss = ctypes.c_uint64(loss_slice.data_ptr())
+                c_lse = ctypes.c_uint64(lse_slice.data_ptr())
+                cache.launch_1d(
+                    fn,
+                    cur,
+                    block_x,
+                    stream,
+                    [
+                        ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_t), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_loss), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_lse), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_ign), ctypes.c_void_p),
+                    ],
+                )
+            mean_loss = loss_all.sum() / float(valid_count)
+            ctx.save_for_backward(h_c, w_c, t_c, lse_all)
+            ctx.ignore_index = int(ignore_index)
+            ctx.chunk_size = csize
+            ctx.weight_transposed = bool(weight_transposed)
+            ctx.valid_count = valid_count
+            ctx.orig_dtype = hidden.dtype
+            return mean_loss
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, None, None, None, None]:
+            h_c, w_c, t_c, lse_all = ctx.saved_tensors
+            rows = int(h_c.shape[0])
+            vocab = int(w_c.shape[0] if ctx.weight_transposed else w_c.shape[1])
+            if rows == 0 or vocab == 0 or ctx.valid_count == 0:
+                return torch.zeros_like(h_c), torch.zeros_like(w_c), None, None, None, None
+            csize = ctx.chunk_size
+            grad_hidden = torch.empty_like(h_c)
+            grad_weight = torch.zeros_like(w_c)
+            scale_val = (grad_out.to(dtype=torch.float32) / float(ctx.valid_count)).reshape(1)
+            gl_buf = scale_val.expand(csize).contiguous()
+            dlogits_buf = torch.empty((csize, vocab), device=h_c.device, dtype=torch.float32)
+            cache = _get_cache()
+            stream = int(torch.cuda.current_stream(h_c.device).cuda_stream)
+            c_v = ctypes.c_uint32(vocab)
+            c_ign = ctypes.c_int64(int(ctx.ignore_index))
+            wt = w_c.t() if not ctx.weight_transposed else w_c
+            for s in range(0, rows, csize):
+                e = min(rows, s + csize)
+                cur = e - s
+                hc = h_c[s:e]
+                logits_c = torch.matmul(hc, w_c.t()) if ctx.weight_transposed else torch.matmul(hc, w_c)
+                if logits_c.dtype != torch.float32 or not logits_c.is_contiguous():
+                    logits_c = logits_c.contiguous().float()
+                dl_fp32 = dlogits_buf[:cur]
+                l_ptr, go_ptr = logits_c.data_ptr(), dl_fp32.data_ptr()
+                if (vocab % 4 == 0) and (((l_ptr | go_ptr) & 15) == 0):
+                    fn = cache.get_fn("cross_entropy_bwd_v4")
+                    block_x = 256
+                else:
+                    fn = cache.get_fn("cross_entropy_bwd")
+                    block_x = 128
+                c_l = ctypes.c_uint64(l_ptr)
+                c_t = ctypes.c_uint64(t_c[s:e].data_ptr())
+                c_lse = ctypes.c_uint64(lse_all[s:e].data_ptr())
+                c_gl = ctypes.c_uint64(gl_buf.data_ptr())
+                c_go = ctypes.c_uint64(go_ptr)
+                cache.launch_1d(
+                    fn,
+                    cur,
+                    block_x,
+                    stream,
+                    [
+                        ctypes.cast(ctypes.byref(c_l), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_t), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_lse), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_gl), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_go), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_v), ctypes.c_void_p),
+                        ctypes.cast(ctypes.byref(c_ign), ctypes.c_void_p),
+                    ],
+                )
+                dl = dl_fp32 if h_c.dtype == torch.float32 else dl_fp32.to(dtype=h_c.dtype)
+                torch.matmul(dl, wt, out=grad_hidden[s:e])
+                if ctx.weight_transposed:
+                    grad_weight.addmm_(dl.t(), hc)
+                else:
+                    grad_weight.addmm_(hc.t(), dl)
+            return grad_hidden, grad_weight, None, None, None, None
+
     return (
         _MetalRMSNormFn,
         _MetalRMSNormNoWeightFn,
@@ -965,13 +1374,15 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
         _MetalCrossEntropyFn,
         _MetalRoPEFn,
         _MetalSparseGkdReverseKLFn,
+        _MetalResidualRMSNormFn,
+        _MetalFusedLinearCrossEntropyFn,
     )
 
 
-_OPS_CACHE: tuple[Any, Any, Any, Any, Any, Any, Any] | None = None
+_OPS_CACHE: tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any] | None = None
 
 
-def _ops() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+def _ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
     global _OPS_CACHE
     if _OPS_CACHE is None:
         _OPS_CACHE = _build_autograd_ops()
@@ -1008,6 +1419,24 @@ def metal_cross_entropy(logits: Any, targets: Any, *, ignore_index: int = -100, 
 def metal_rope(x: Any, cos: Any, sin: Any) -> Any:
     """Fused 128-bit v4 Rotary Position Embedding (fwd +sin, bwd -sin)."""
     return _ops()[5].apply(x, cos, sin)
+
+
+def metal_residual_rmsnorm(x: Any, residual: Any, weight: Any, eps: float = 1e-5) -> tuple[Any, Any]:
+    """Fused Blackwell sm_120 Residual-Add + RMSNorm returning (h = x + residual, y = rmsnorm(h, weight, eps))."""
+    return _ops()[7].apply(x, residual, weight, float(eps))
+
+
+def metal_fused_linear_cross_entropy(
+    hidden: Any,
+    weight: Any,
+    targets: Any,
+    *,
+    ignore_index: int = -100,
+    chunk_size: int = 256,
+    weight_transposed: bool = False,
+) -> Any:
+    """Chunked Fused Linear + Online-Softmax Cross-Entropy (zero [N, V] logits HBM buffer!)."""
+    return _ops()[8].apply(hidden, weight, targets, int(ignore_index), int(chunk_size), bool(weight_transposed))
 
 
 def metal_sparse_gkd_reverse_kl(
@@ -2964,16 +3393,16 @@ def bench_transformer_64k_step(
         scores = (q @ k.transpose(-2, -1)) * inv_sqrt_d
         probs = metal_softmax(scores) if use_metal else F.softmax(scores, dim=-1)
         attn = (probs @ v).transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
-        h = x_in + (attn @ params["w_o"])
+        attn_proj = attn @ params["w_o"]
 
         if use_metal:
-            h2 = metal_rmsnorm(h, params["norm2_w"], 1e-5)
+            h, h2 = metal_residual_rmsnorm(x_in, attn_proj, params["norm2_w"], 1e-5)
             ffn = metal_swiglu(h2 @ params["w_gate"], h2 @ params["w_up"]) @ params["w_down"]
-            h = h + ffn
-            hf = metal_rmsnorm(h, params["normf_w"], 1e-5)
+            h, hf = metal_residual_rmsnorm(h, ffn, params["normf_w"], 1e-5)
             logits = (hf @ params["lm_head"]).reshape(batch_size * seq_len, vocab)
             loss = metal_cross_entropy(logits, targets, ignore_index=-100)
         else:
+            h = x_in + attn_proj
             h2 = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * params["norm2_w"]
             ffn = (F.silu(h2 @ params["w_gate"]) * (h2 @ params["w_up"])) @ params["w_down"]
             h = h + ffn
