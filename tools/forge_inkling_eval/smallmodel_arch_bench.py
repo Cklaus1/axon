@@ -301,7 +301,7 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
-    # --- Nemo+ (Nemotron-3 Mamba2-MoE) inspired variations (6) ---
+    # --- Nemo+ (Nemotron-3 Mamba2-MoE) inspired variations (7) ---
     "nemo_hc4_ve_mtp": ArchSpec(
         name="nemo_hc4_ve_mtp", category="inspired_iteration",
         attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
@@ -343,6 +343,15 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    # Preset 36: nemo_zero_mla_768kv + use_engram (DeepSeek-V4 O(1) N-gram hash lookup memory
+    # on top of our #1 scaling-law champion). Distinct toggle signature via use_engram=True.
+    "nemo_zero_mla_engram": ArchSpec(
+        name="nemo_zero_mla_engram", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
     ),
     "nemo_zero_relu2": ArchSpec(
         name="nemo_zero_relu2", category="inspired_iteration",
@@ -2564,7 +2573,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 16 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    # 3) all 36 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    assert len(ARCH_NAMES) == 36, f"expected 36 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -2614,6 +2624,8 @@ def _run_self_test() -> int:
     assert len(evo_rows) == 2 and evo_rep["evaluated"] == 2
     sigs = [ArchSpec(**r["spec"]).toggle_signature() for r in rows[:4] + evo_rows]
     assert len(sigs) == len(set(sigs)), "evolution produced duplicate toggle_signature!"
+    all_sigs = [spec.toggle_signature() for spec in ARCH_PRESETS.values()]
+    assert len(all_sigs) == len(set(all_sigs)), "ARCH_PRESETS contains duplicate toggle signatures!"
 
     # 7) leaderboard generation inside a tempdir (no /var/lib/axon-forge writes)
     with tempfile.TemporaryDirectory() as td:
