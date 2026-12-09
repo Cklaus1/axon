@@ -335,6 +335,51 @@ def _world_of_episode(recs: list[dict[str, Any]]) -> str:
     return "unknown"
 
 
+def _stratified_episode_split(
+    by_ep: dict[str, list[dict[str, Any]]],
+    *,
+    world_filter: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """STRATIFIED train/val episode split.
+
+    Group episodes by their world label (``_world_of_episode``) and, for each world
+    group, take the first 80% (at least 1 episode when the group has >= 2) as train
+    and the last 20% (at least 1 episode when the group has >= 2) as val.
+
+    Returns ``(train_ids, val_ids)``, each ordered by world (then episode id) so
+    downstream tensor ordering is deterministic.
+
+    ``world_filter`` narrows ONLY the train pool: a filter matches an episode via
+    ``_episode_matches_world``, which accepts both short world names ('coding',
+    'ui_ux', 'game') and cluster aliases ('coding_motion'->'coding',
+    'ui_ux_flow'->'ui_ux', 'blocky_game'->'game'). The val tail is always drawn
+    stratified across ALL worlds so transfer ablations are measured on every world.
+    """
+    train_ids: list[str] = []
+    val_ids: list[str] = []
+    by_world: dict[str, list[str]] = {}
+    for ep_id in sorted(by_ep.keys()):
+        w = _world_of_episode(by_ep[ep_id])
+        by_world.setdefault(w, []).append(ep_id)
+    for w in sorted(by_world.keys()):
+        ids = by_world[w]
+        n = len(ids)
+        if n == 1:
+            # Singleton group: keep the episode for val so every world is represented
+            # there; it enters train only when no filter excludes it (single-world runs).
+            only_ep = ids[0]
+            val_ids.append(only_ep)
+            if world_filter is None or _episode_matches_world(by_ep[only_ep][0], world_filter):
+                train_ids.append(only_ep)
+            continue
+        n_train = max(1, int(n * 0.8))
+        train_ids.extend(ids[:n_train])
+        val_ids.extend(ids[n_train:])
+    if world_filter is not None:
+        train_ids = [e for e in train_ids if _episode_matches_world(by_ep[e][0], world_filter)]
+    return train_ids, val_ids
+
+
 def _load_trajectory_tensors(
     traj_jsonl: Path,
     feat_dim: int = 24,
@@ -342,12 +387,17 @@ def _load_trajectory_tensors(
     sense_dim: int = 8,
     *,
     world_filter: str | None = None,
+    only_train: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load `omniworld_trajectories.jsonl` into aligned `(x_t, a_t) -> (x_{t+1}, sym_{t+1}, sense_{t+1})` tensors.
 
-    When `world_filter` is set, ONLY episodes whose `world_mode` resolves to that world
-    (direct match or via the graft-cluster map, e.g. `coding` -> `coding_motion`) are kept;
-    episode grouping is unchanged otherwise, so the val split stays fully backward compatible.
+    The transition set comes from the STRATIFIED per-world episode split
+    (`_stratified_episode_split`): by default the val tail (last 20% per world) is
+    loaded so held-out metrics are stratified across ALL worlds, not a flat slice of
+    the ordered episode list. `only_train=True` loads the train pool instead; when
+    `world_filter` is set the TRAIN side is narrowed to matching episodes (direct
+    match or via the graft-cluster map, e.g. `coding` -> `coding_motion`) while the
+    val tail stays stratified across all worlds.
     """
     by_ep: dict[str, list[dict[str, Any]]] = {}
     with open(traj_jsonl, "r", encoding="utf-8") as fh:
@@ -357,12 +407,13 @@ def _load_trajectory_tensors(
             rec = json.loads(line)
             ep_id = str(rec.get("episode_id", "ep0"))
             assert_not_holdout(ep_id)
-            if world_filter is not None and not _episode_matches_world(rec, world_filter):
-                continue
             by_ep.setdefault(ep_id, []).append(rec)
 
+    train_ids, val_ids = _stratified_episode_split(by_ep, world_filter=world_filter)
+    keep_ids = train_ids if only_train else val_ids
     x_list, a_list, y_list, sym_list, sense_list = [], [], [], [], []
-    for ep_recs in by_ep.values():
+    for ep_id in keep_ids:
+        ep_recs = by_ep[ep_id]
         ep_recs.sort(key=lambda r: int(r.get("step", 0)))
         for i in range(len(ep_recs)):
             cur = ep_recs[i]
@@ -387,7 +438,8 @@ def _load_trajectory_tensors(
 
 
 def _load_transition_worlds(traj_jsonl: Path) -> list[str]:
-    """World-mode label per transition, aligned 1:1 with `_load_trajectory_tensors` order."""
+    """World-mode label per transition, aligned 1:1 with the VAL transitions returned by
+    `_load_trajectory_tensors` (default, stratified per-world val tail ordering)."""
     by_ep: dict[str, list[dict[str, Any]]] = {}
     with open(traj_jsonl, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -395,8 +447,10 @@ def _load_transition_worlds(traj_jsonl: Path) -> list[str]:
                 continue
             rec = json.loads(line)
             by_ep.setdefault(str(rec.get("episode_id", "ep0")), []).append(rec)
+    _, val_ids = _stratified_episode_split(by_ep)
     worlds: list[str] = []
-    for ep_recs in by_ep.values():
+    for ep_id in val_ids:
+        ep_recs = by_ep[ep_id]
         ep_recs.sort(key=lambda r: int(r.get("step", 0)))
         wm = str(ep_recs[0].get("world_mode", "")).strip().lower() or "unknown"
         worlds.extend([wm] * len(ep_recs))
@@ -420,11 +474,13 @@ def _load_episode_sequences(
       - sym_ep: [T] target opcode IDs
       - sense_ep: [T, sense_dim] target sense vectors
 
-    Uses the same first-80% episode split as _load_val_episodes uses last-20%.
+    Uses the same STRATIFIED per-world episode split as `_load_trajectory_tensors`
+    (default): first 80% per world for train, last 20% per world for val.
 
-    When `world_filter` is set, the first-80% episode pool is filtered to episodes whose
-    `world_mode` resolves to that world BEFORE the split, so the retained validation tail
-    (last 20% of the FULL episode list) is unchanged — training-only world filtering for
+    When `world_filter` is set, the train pool is narrowed to episodes whose
+    `world_mode` resolves to that world BEFORE any split (direct match or cluster
+    alias, e.g. `coding_motion` -> `coding`); the retained validation tail is drawn
+    stratified across ALL worlds — training-only world filtering for
     bidirectional-transfer ablations.
     """
     by_ep: dict[str, list[dict[str, Any]]] = {}
@@ -439,12 +495,11 @@ def _load_episode_sequences(
             by_ep.setdefault(ep_id, []).append(rec)
 
     ep_ids = sorted(by_ep.keys())
-    # Training: first 80% of episodes (val uses last 20%); filter by world inside the
-    # train pool only — the held-out val tail is defined over the FULL episode list.
-    train_end = max(1, int(len(ep_ids) * 0.8))
-    train_ids = ep_ids[:train_end]
-    if world_filter is not None:
-        train_ids = [e for e in train_ids if _episode_matches_world(by_ep[e][0], world_filter)]
+    # Training: STRATIFIED per-world first-80% episode split (val = last 20% per world,
+    # loaded separately by `_load_trajectory_tensors`). `world_filter` narrows ONLY the
+    # train pool — the held-out val tail is drawn stratified across ALL worlds, so
+    # transfer ablations are measured on every world.
+    train_ids, _val_ids = _stratified_episode_split(by_ep, world_filter=world_filter)
 
     episodes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for ep_id in train_ids:
@@ -537,8 +592,10 @@ def train_rtx5090_small_graft(
     `profile` selects the hardware profile from `HARDWARE_PROFILES` (either trainable
     profile); when unset and `rollout_k`/`steps`/etc. are left at defaults, the profile's
     own `rollout_k_start`/`rollout_k_end`, `steps`, `batch_size`, `lr`, `d_ff` drive training.
-    `train_world_filter` filters ONLY the training episodes to that world; the held-out
-    validation split stays the FULL last-15% of transitions so transfer is measured on all worlds.
+    `train_world_filter` filters ONLY the training episodes to that world (direct match
+    or cluster alias, e.g. `coding_motion` -> `coding`); the held-out validation split is
+    drawn STRATIFIED per world (last 20% of each world's episodes), so transfer is
+    measured on coding, ui_ux AND game regardless of the filter.
     """
     assert_gpu0_only(device)
     _assert_safe_output(out_dir)
@@ -579,30 +636,37 @@ def train_rtx5090_small_graft(
     lr_val = float(lr or prof["lr"])
 
     torch.manual_seed(seed)
-    x_all, a_all, y_all, sym_all, sense_all = _load_trajectory_tensors(
+    # Train/val transition pools come from the STRATIFIED per-world episode split:
+    # val = last 20% of each world's episodes (>= 1 per world group), train = the rest.
+    x_va, a_va, y_va, sym_va, sn_va = _load_trajectory_tensors(
         traj_jsonl, fdim, nop, sdim,
     )
-    n = x_all.shape[0]
-    split = max(1, int(n * 0.85))
-    x_tr, a_tr, y_tr, sym_tr, sn_tr = x_all[:split], a_all[:split], y_all[:split], sym_all[:split], sense_all[:split]
-    x_va, a_va, y_va, sym_va, sn_va = (
-        (x_all[split:], a_all[split:], y_all[split:], sym_all[split:], sense_all[split:])
-        if split < n else (x_tr, a_tr, y_tr, sym_tr, sn_tr)
+    x_tr_all, _, y_tr_all, _, _ = _load_trajectory_tensors(
+        traj_jsonl, fdim, nop, sdim, only_train=True,
     )
-    # World label per transition for per-world val metrics (aligned with x_all).
+    n = int(x_tr_all.shape[0])
+    n_va = int(x_va.shape[0])
+    # Train-split-only per-feature z-score normalization (no validation leakage):
+    # feat_mean/feat_std are computed over the TRAIN transitions exactly.
+    feat_mean = x_tr_all.mean(dim=0)
+    feat_std = x_tr_all.std(dim=0, unbiased=False).clamp_min(1.0)
+    # World label per val transition for per-world val metrics (aligned with x_va).
     va_worlds = _load_transition_worlds(traj_jsonl)
+    if len(va_worlds) != n_va:
+        raise ValueError("val world labels misaligned with val transitions")
 
-    # Load per-episode sequences for multi-step rollout training (first 80% of episodes).
-    # train_world_filter narrows ONLY this training pool.
+    # Load per-episode sequences for multi-step rollout training (stratified per-world
+    # first 80% of episodes). train_world_filter narrows ONLY this training pool.
     episode_seqs = _load_episode_sequences(traj_jsonl, fdim, nop, sdim, world_filter=train_world_filter)
 
-    # Train-split-only per-feature z-score normalization from episode_seqs (first 80% of episodes)
-    # to ensure zero validation leakage — feat_mean/feat_std match the training set exactly.
+    # Train-split-only per-feature z-score normalization from episode_seqs (stratified
+    # per-world train pool) to ensure zero validation leakage — feat_mean/feat_std match
+    # the training set exactly.
     x_train_all = torch.cat([ep[0] for ep in episode_seqs], dim=0)  # concat all [T, feat_dim]
     feat_mean = x_train_all.mean(dim=0)
     feat_std = x_train_all.std(dim=0, unbiased=False).clamp_min(1.0)
 
-    # Val tensors from _load_trajectory_tensors (last 15% of transitions, held out)
+    # Val tensors from the stratified per-world val tail (held out)
     x_va_n = (x_va - feat_mean) / feat_std
     y_va_n = (y_va - feat_mean) / feat_std
 
@@ -751,15 +815,12 @@ def train_rtx5090_small_graft(
         val_sym_acc = float((sl[:, 0, :].argmax(dim=-1) == sv).float().mean().item())
         val_sense_mse = float(F.mse_loss(sp, snv).item())
 
-        # Per-world held-out validation metrics (same full val split, bucketed by world).
+        # Per-world held-out validation metrics (stratified val tail bucketed by world).
         sym_pred = sl[:, 0, :].argmax(dim=-1)
         val_by_world: dict[str, dict[str, float]] = {}
-        n_va = x_va.shape[0]
-        if len(va_worlds) == n and 0 < split < n:
-            va_local_worlds = va_worlds[split:]
-            assert len(va_local_worlds) == n_va, "val world labels misaligned with val split"
-            for w in sorted(set(va_local_worlds)):
-                idx = [i for i, ww in enumerate(va_local_worlds) if ww == w]
+        if len(va_worlds) == n_va:
+            for w in sorted(set(va_worlds)):
+                idx = [i for i, ww in enumerate(va_worlds) if ww == w]
                 if not idx:
                     continue
                 ii = torch.tensor(idx, device=device)
@@ -768,7 +829,7 @@ def train_rtx5090_small_graft(
                     "sense_mse": round(float(F.mse_loss(sp.index_select(0, ii), snv.index_select(0, ii)).item()), 5),
                     "sym_acc": round(float((sym_pred.index_select(0, ii) == sv.index_select(0, ii)).float().mean().item()), 4),
                 }
-        else:
+        if not val_by_world:
             val_by_world = {"all": {
                 "dyn_mse": round(val_dyn_mse, 5),
                 "sense_mse": round(val_sense_mse, 5),
@@ -793,6 +854,7 @@ def train_rtx5090_small_graft(
         "feat_mean": feat_mean.cpu().tolist(),
         "feat_std": feat_std.cpu().tolist(),
         "state_dict": model.state_dict(),
+        "val_by_world": val_by_world,
     }, str(ckpt_path))
 
     total_params = sum(p.numel() for p in model.parameters())
@@ -845,15 +907,18 @@ def _load_val_episodes(
     sense_dim: int,
     max_episodes: int,
     val_frac: float = 0.2,
-) -> tuple[list[list[dict[str, Any]]], list[list[float]], list[list[int]], list[list[int]], list[list[float]], list[list[float]]]:
-    """Group validation episodes from `traj_jsonl` using the LAST 20% of episodes
-    (same split discipline as `train_rtx5090_small_graft`, whose train split holds the
-    leading 85% of transitions: evaluation reads only the tail of the episode list).
+) -> tuple[list[list[dict[str, Any]]], list[str], list[list[float]], list[list[int]], list[list[int]], list[list[float]], list[list[float]]]:
+    """Group validation episodes from `traj_jsonl` using a STRATIFIED per-world episode
+    split (same discipline as `train_rtx5090_small_graft`): episodes are grouped by their
+    world label and the last `val_frac` (default 20%) of EACH world group — at least 1
+    episode when the group has >= 2 — forms the held-out val tail, so eval covers every
+    world instead of a flat slice of the ordered episode list.
 
-    Returns (episode_records, x0_vecs, action_ids, sym_target_ids, sense_target_vecs,
-    aligned_target_vecs). Per-episode targets mirror `_load_trajectory_tensors` exactly
-    (same target-construction discipline, `assert_not_holdout` checked per record) so eval
-    targets cannot drift from training targets:
+    Returns (episode_records, episode_worlds, x0_vecs, action_ids, sym_target_ids,
+    sense_target_vecs, aligned_target_vecs). Per-episode targets mirror
+    `_load_trajectory_tensors` exactly (same target-construction discipline,
+    `assert_not_holdout` checked per record) so eval targets cannot drift from training
+    targets:
       * sym target: record opcode -> `_opcode_to_id` SHA-256 bucket
       * sense target: `_sense_vec_from_delta_or_tick(rec)` (dual-schema)
       * dyn target: aligned (cur state_vector, action) -> NEXT record state_vector
@@ -869,16 +934,30 @@ def _load_val_episodes(
             assert_not_holdout(str(rec.get("world_mode", "")))
             by_ep.setdefault(ep_id, []).append(rec)
 
-    ep_ids = sorted(by_ep.keys())
-    start = len(ep_ids) - max(1, int(len(ep_ids) * val_frac))
-    ep_ids = ep_ids[start:]
-    if max_episodes and max_episodes > 0:
-        ep_ids = ep_ids[-int(max_episodes):]
-    if not ep_ids:
+    _train_ids, val_ids = _stratified_episode_split(by_ep)
+    if max_episodes and max_episodes > 0 and len(val_ids) > int(max_episodes):
+        # Round-robin across the stratified (world-grouped) order so the cap never
+        # silently drops an entire world.
+        capped: list[str] = []
+        pool: dict[str, list[str]] = {}
+        for e in val_ids:
+            pool.setdefault(_world_of_episode(by_ep[e]), []).append(e)
+        while len(capped) < int(max_episodes):
+            added = False
+            for w in sorted(pool):
+                if pool[w]:
+                    capped.append(pool[w].pop(0))
+                    added = True
+                    if len(capped) >= int(max_episodes):
+                        break
+            if not added:
+                break
+        val_ids = capped
+    if not val_ids:
         raise ValueError(f"No validation episodes found in {traj_jsonl}")
 
-    episodes, x0s, acts, syms, senses, tgts = [], [], [], [], [], []
-    for ep_id in ep_ids:
+    episodes, ep_worlds, x0s, acts, syms, senses, tgts = [], [], [], [], [], [], []
+    for ep_id in val_ids:
         recs = sorted(by_ep[ep_id], key=lambda r: int(r.get("step", 0)))
 
         def _vec(nxt: dict[str, Any]) -> list[float]:
@@ -898,6 +977,7 @@ def _load_val_episodes(
         eps_sense = [_sense_vec_from_delta_or_tick(rec, sense_dim) for rec in recs]
         eps_tgt = [_vec(recs[i + 1] if (i + 1) < len(recs) else recs[i]) for i in range(len(recs))]
         episodes.append(recs)
+        ep_worlds.append(_world_of_episode(recs))
         x0s.append(_pad_or_trim(_finite_or_zero(recs[0]["state_vector"]), feat_dim)
                    if "state_vector" in recs[0]
                    else encode_tick_features(recs[0].get("tick") or {}, feat_dim))
@@ -905,7 +985,7 @@ def _load_val_episodes(
         syms.append(eps_sym)
         senses.append(eps_sense)
         tgts.append(eps_tgt)
-    return episodes, x0s, acts, syms, senses, tgts
+    return episodes, ep_worlds, x0s, acts, syms, senses, tgts
 
 
 def eval_closed_loop_rollout_and_bypass(
@@ -941,7 +1021,7 @@ def eval_closed_loop_rollout_and_bypass(
     feat_mean = torch.tensor(blob.get("feat_mean", [0.0] * fdim), dtype=torch.float32, device=device).view(1, 1, fdim)
     feat_std = torch.tensor(blob.get("feat_std", [1.0] * fdim), dtype=torch.float32, device=device).clamp_min(1.0).view(1, 1, fdim)
 
-    episodes, x0s, act_seqs, sym_targets, sense_targets, dyn_targets = _load_val_episodes(
+    episodes, ep_worlds, x0s, act_seqs, sym_targets, sense_targets, dyn_targets = _load_val_episodes(
         traj_jsonl,
         feat_dim=fdim,
         n_opcodes=int(cfg["n_opcodes"]),
@@ -956,10 +1036,16 @@ def eval_closed_loop_rollout_and_bypass(
     sym_n_by_h: dict[int, int] = {}
     sense_se_by_h: dict[int, float] = {}
     sense_dim = int(cfg["sense_dim"])
+    # Per-world (stratified val tail) rollout accumulators -> `by_world_h64` in the report.
+    dyn_se_by_w_h: dict[str, dict[int, float]] = {}
+    dyn_n_by_w_h: dict[str, dict[int, int]] = {}
+    sym_hits_by_w_h: dict[str, dict[int, int]] = {}
+    sym_n_by_w_h: dict[str, dict[int, int]] = {}
+    sense_se_by_w_h: dict[str, dict[int, float]] = {}
     rollout_finite_h64 = True
     with torch.no_grad():
-        for ep_recs, x0_vec, act_ids, sym_t, sense_t, tgt_vecs in zip(
-                episodes, x0s, act_seqs, sym_targets, sense_targets, dyn_targets):
+        for _ep_i, (ep_world, ep_recs, x0_vec, act_ids, sym_t, sense_t, tgt_vecs) in enumerate(
+                zip(ep_worlds, episodes, x0s, act_seqs, sym_targets, sense_targets, dyn_targets)):
             T = len(act_ids)
             xs = (torch.tensor([[x0_vec]], dtype=torch.float32, device=device) - feat_mean) / feat_std
             hs: list[torch.Tensor] | None = None
@@ -985,6 +1071,16 @@ def eval_closed_loop_rollout_and_bypass(
                         sym_hits_by_h[hh] = sym_hits_by_h.get(hh, 0) + int(sym_hit)
                         sym_n_by_h[hh] = sym_n_by_h.get(hh, 0) + 1
                         sense_se_by_h[hh] = sense_se_by_h.get(hh, 0.0) + sense_se
+                        dyn_se_by_w_h.setdefault(ep_world, {}).setdefault(hh, 0.0)
+                        dyn_se_by_w_h[ep_world][hh] += dyn_se
+                        dyn_n_by_w_h.setdefault(ep_world, {}).setdefault(hh, 0)
+                        dyn_n_by_w_h[ep_world][hh] += dyn_n
+                        sym_hits_by_w_h.setdefault(ep_world, {}).setdefault(hh, 0)
+                        sym_hits_by_w_h[ep_world][hh] += int(sym_hit)
+                        sym_n_by_w_h.setdefault(ep_world, {}).setdefault(hh, 0)
+                        sym_n_by_w_h[ep_world][hh] += 1
+                        sense_se_by_w_h.setdefault(ep_world, {}).setdefault(hh, 0.0)
+                        sense_se_by_w_h[ep_world][hh] += sense_se
                 xs = pred  # closed-loop feedback of predicted normalized next_feats
             if T < max(HORIZONS):
                 # Episode shorter than H=64: the H=64 rollout never reached step 64.
@@ -1060,6 +1156,25 @@ def eval_closed_loop_rollout_and_bypass(
     def _r(v: float, nd: int = 6) -> float | None:
         return round(v, nd) if math.isfinite(v) else None
 
+    # Aggregate the stratified val-tail rollout metrics per world for the report JSON.
+    by_world_h64: dict[str, dict[str, Any]] = {}
+    for w in sorted(set(ep_worlds)):
+        w_dyn_mse = {h: (dyn_se_by_w_h[w][h] / float(dyn_n_by_w_h[w][h]) if dyn_n_by_w_h[w].get(h) else float("inf"))
+                     for h in HORIZONS}
+        w_sym_acc = {h: (sym_hits_by_w_h[w][h] / float(sym_n_by_w_h[w][h]) if sym_n_by_w_h[w].get(h) else float("nan"))
+                     for h in HORIZONS}
+        w_sense_mse = {h: (sense_se_by_w_h[w][h] / float(sense_dim * sym_n_by_w_h[w][h]) if sym_n_by_w_h[w].get(h) else float("nan"))
+                       for h in HORIZONS}
+        by_world_h64[w] = {
+            "val_episodes": sum(1 for ew in ep_worlds if ew == w),
+            "dyn_mse_h1": _r(w_dyn_mse[1]),
+            "dyn_mse_h64": _r(w_dyn_mse[64]),
+            "sym_acc_h1": _r(w_sym_acc[1], 4),
+            "sym_acc_h64": _r(w_sym_acc[64], 4),
+            "sense_mse_h1": _r(w_sense_mse[1]),
+            "sense_mse_h64": _r(w_sense_mse[64]),
+        }
+
     return {
         "schema": "axon.omniworld.h64_rollout_report/1",
         "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1067,7 +1182,9 @@ def eval_closed_loop_rollout_and_bypass(
         "checkpoint_path": str(ckpt_path),
         "trajectories_path": str(traj_jsonl),
         "val_episodes": len(episodes),
+        "val_split": "stratified_per_world_last_frac",
         "val_split_last_frac": 0.2,
+        "by_world_h64": by_world_h64,
         "horizons": list(HORIZONS),
         "dyn_mse_h1": _r(dyn_mse[1]),
         "dyn_mse_h4": _r(dyn_mse[4]),
@@ -1285,7 +1402,8 @@ def self_test() -> int:
         print(f"  [ok] rtx6000_qwen4_graft plan: 16 slots across 3 clusters, {plan['total_records']} records, bridge_ready=True", flush=True)
 
         # 4) Closed-loop H=64 rollout + Identity Zero-Expert bypass eval on the hermetic ckpt.
-        # Last-20%-episode split keeps 1 episode here (6 harvest episodes -> last 1 of 6).
+        # Stratified per-world val split: 3 worlds x 2 episodes -> 2 val episodes
+        # (one per world group).
         h64 = eval_closed_loop_rollout_and_bypass(
             Path(m["checkpoint_path"]), traj_p, device="cpu", max_episodes=2, bench_iters=10,
         )
@@ -1315,8 +1433,8 @@ def self_test() -> int:
         assert m30["train_world_filter"] == "coding_motion"
         assert m30["horizon_ramp"] is True and m30["rollout_k"] == 4 and m30["rollout_k_end"] == 8
         vbw = m30["val_by_world"]
-        # Hermetic harvest: 6 episodes total, transition split keeps last 81 of 540 ->
-        # the val window falls entirely inside the final (game) episode.
+        # Hermetic harvest: 3 worlds x 2 episodes -> stratified per-world split puts
+        # 1 val episode in EACH world group, so val_by_world must report all three.
         assert set(vbw) <= {"coding", "ui_ux", "game"} and vbw, f"val_by_world worlds mismatch: {sorted(vbw)}"
         assert all(set(v) == {"dyn_mse", "sense_mse", "sym_acc"} for v in vbw.values())
         # The held-out val split must be identical (same size, same worlds) with and
@@ -1329,6 +1447,84 @@ def self_test() -> int:
         assert mfull["transitions_total"] == m30["transitions_total"]
         assert set(mfull["val_by_world"]) == set(vbw), "train_world_filter changed the val split composition"
         print("  [ok] rtx6000_omniworld_30m profile + train_world_filter (val split untouched, val_by_world reported)", flush=True)
+
+        # 3) Stratified per-world episode split: the flat "last 20% slice" bug landed
+        # entirely in 'game' (episodes are ordered coding -> ui_ux -> game). Verify the
+        # split helper keeps >= 1 val episode PER WORLD group on a multi-world harvest.
+        by_ep_split: dict[str, list[dict[str, Any]]] = {}
+        harvest_recs = [json.loads(l) for l in traj_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        for rec_j in harvest_recs:
+            by_ep_split.setdefault(str(rec_j.get("episode_id", "ep0")), []).append(rec_j)
+        tr_ids, va_ids = _stratified_episode_split(by_ep_split)
+        va_worlds_seen = {_world_of_episode(by_ep_split[e]) for e in va_ids}
+        if len(va_worlds_seen) != len(set(WORLD_CLUSTER_ALIASES.values())):
+            raise AssertionError(
+                f"stratified split lost world coverage: {sorted(va_worlds_seen)}")
+        tr_ids_f, _va_f = _stratified_episode_split(by_ep_split, world_filter="coding_motion")
+        if not tr_ids_f or any(_world_of_episode(by_ep_split[e]) != "coding" for e in tr_ids_f):
+            raise AssertionError(
+                f"'coding_motion' filter did not match 'coding' episodes cleanly: {tr_ids_f}")
+        for _t in (tr_ids_f, tr_ids):
+            if not _t or not va_ids or set(_t) & set(va_ids):
+                raise AssertionError("train/val episode pools must be disjoint and non-empty")
+        if len(_va_f) != len(va_ids):
+            raise AssertionError("world filter must not change the stratified val tail")
+        print(f"  [ok] stratified per-world split: val worlds={sorted(va_worlds_seen)}; "
+              f"'coding_motion'->'coding' train ids={tr_ids_f}", flush=True)
+
+        # 4) Eval path: the H=64 rollout eval reports per-world metrics from the same
+        # stratified val tail.
+        e_w = eval_closed_loop_rollout_and_bypass(
+            Path(m["checkpoint_path"]), traj_p, device="cpu", max_episodes=6, bench_iters=8)
+        bw = e_w.get("by_world_h64", {})
+        if set(bw) != {"coding", "ui_ux", "game"}:
+            raise AssertionError(f"eval by_world_h64 lost world coverage: {sorted(bw)}")
+        if any((bw.get(w) or {}).get("val_episodes", 0) < 1 for w in ("coding", "ui_ux", "game")):
+            raise AssertionError(f"eval by_world_h64 missing a world group: {bw}")
+        print(f"  [ok] eval by_world_h64 worlds={sorted(bw)}", flush=True)
+
+        # 5) Train path: the rtx6000_30m checkpoints must be clean bundles and their
+        #    val_by_world must report coding, ui_ux AND game (stratified val tail).
+        for mrun in (m30, mfull):
+            bundle = torch.load(mrun["checkpoint_path"], map_location="cpu", weights_only=False)
+            for k in ("state_dict", "config", "feat_mean", "feat_std"):
+                if k not in bundle:
+                    raise AssertionError(f"checkpoint {mrun['checkpoint_path']} missing required field {k}")
+            if (bundle.get("val_by_world") or {}) == {}:
+                raise AssertionError(f"checkpoint {mrun['checkpoint_path']} has no per-world val metrics")
+        # Both runs must cover every world; the coding-only-filtered run keeps the SAME
+        # stratified val coverage (filter touches only the train pool).
+        for mrun in (m30, mfull):
+            b = torch.load(mrun["checkpoint_path"], map_location="cpu", weights_only=False)
+            if set(b["val_by_world"]) != {"coding", "ui_ux", "game"}:
+                raise AssertionError(
+                    f"checkpoint {mrun['checkpoint_path']} val_by_world lost world coverage: {sorted(b['val_by_world'])}")
+        print("  [ok] checkpoints carry per-world val_by_world {coding, ui_ux, game} on both runs", flush=True)
+
+        # 6) Identity Zero-Expert bypass: sense_bypass=True drops the SenseWorld head
+        #    (sense_pred is None) while dyn/sym stay bit-identical to the full path.
+        for mrun in (m, m30):
+            b = torch.load(mrun["checkpoint_path"], map_location="cpu", weights_only=False)
+            cfg = b["config"]
+            z = CereOmniWorldAdapter(
+                feat_dim=int(cfg["feat_dim"]), d_model=int(cfg["d_model"]),
+                n_layers=int(cfg["n_layers"]), d_ff=int(cfg["d_ff"]),
+                n_opcodes=int(cfg["n_opcodes"]), sense_dim=int(cfg["sense_dim"]))
+            z.load_state_dict(b["state_dict"])
+            z.eval()
+            feats = torch.zeros(1, int(cfg["feat_dim"]))
+            act = torch.zeros(1, 1, dtype=torch.long)
+            with torch.no_grad():
+                py_b, sl_b, sp_b, _ = z(feats, act, sense_bypass=True)
+                py_f, sl_f, sp_f, _ = z(feats, act, sense_bypass=False)
+            if sp_b is not None:
+                raise AssertionError("sense_pred must be None under Zero-Expert bypass")
+            if not (bool(torch.isfinite(py_b).all()) and bool(torch.isfinite(sl_b).all())
+                    and bool(torch.isfinite(py_f).all()) and bool(torch.isfinite(sp_f).all())):
+                raise AssertionError("bypass/full forward produced non-finite outputs")
+            if not (bool(torch.equal(py_b, py_f)) and bool(torch.equal(sl_b, sl_f))):
+                raise AssertionError("Zero-Expert bypass diverged from the direct sense path")
+            print("  [ok] Identity Zero-Expert bypass bit-identical, sense_pred None", flush=True)
 
     print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards", flush=True)
     return 0
