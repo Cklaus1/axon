@@ -212,7 +212,7 @@ def train_decision_head_model(
     preset: str = "smoke",
     epochs: int = 12,
     lr: float = 3e-3,
-    max_seq_len: int = 128,
+    max_seq_len: int = 256,
     save_dir: Path | None = None,
     base_ckpt_dir: Path | None = None,
     seed: int = 42,
@@ -310,6 +310,9 @@ def train_decision_head_model(
     opt = torch.optim.AdamW(
         [{"params": head_params, "lr": lr, "weight_decay": 0.05}, {"params": backbone_params, "lr": lr * 0.15, "weight_decay": 0.05}]
     )
+    # Cosine LR decay across epochs: anneals the decision head off small real-diff sets
+    # without overfitting (eta_min = 5% of peak lr).
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
 
     def _eval_unpadded() -> tuple[list[float], list[list[float]], float]:
         """Evaluate all validation items unpadded; returns (per-item p1 probs, all logits, CE loss)."""
@@ -360,6 +363,7 @@ def train_decision_head_model(
         if best_key is None or key > best_key:
             best_key = key
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        sched.step()
 
     if best_state is not None:
         model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
@@ -474,6 +478,42 @@ class _SelfTest(unittest.TestCase):
         self.assertIn("verify=pass", extracted)
         self.assertIn("risk=0", extracted)
 
+    def test_format_reviewer_diff_features_structural_fields(self) -> None:
+        # New-file marker + selftest marker + truncation marker all flip independently.
+        newfile_diff = (
+            "diff --git a/tools/brand_new.py b/tools/brand_new.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/tools/brand_new.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def test_new_thing():\n"
+            "+    assert True\n"
+        )
+        f_new = sm_inf.format_reviewer_diff_features(newfile_diff, "")
+        self.assertIn("newfile=1", f_new)
+        self.assertIn("selftest=1", f_new)
+        self.assertIn("trunc=0", f_new)
+
+        plain_diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-old\n+new\n"
+        f_plain = sm_inf.format_reviewer_diff_features(plain_diff, "")
+        self.assertIn("newfile=0", f_plain)
+        self.assertIn("selftest=0", f_plain)
+        self.assertIn("trunc=0", f_plain)
+
+        truncated_diff = plain_diff + "\n... [DIFF TRUNCATED BY REVIEW PIPELINE] ...\n"
+        f_trunc = sm_inf.format_reviewer_diff_features(truncated_diff, "")
+        self.assertIn("trunc=1", f_trunc)
+
+        # `--self-test` added line also flips selftest=1
+        cli_diff = "diff --git a/run.sh b/run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-old\n+bash run.sh --self-test\n"
+        self.assertIn("selftest=1", sm_inf.format_reviewer_diff_features(cli_diff, ""))
+
+        # Explicit structured verification block must not be misclassified by `"failed"` in `failed_count=0`
+        pass_block = "[VERIFICATION BLOCK]\nVERIFY_OK=TRUE\ncount=1 failed_count=0\n- test: rc=0 ok=True"
+        fail_block = "[VERIFICATION BLOCK]\nVERIFY_OK=FALSE\ncount=1 failed_count=1\n- test: rc=1 ok=False"
+        self.assertIn("verify=pass", sm_inf.format_reviewer_diff_features(plain_diff, pass_block))
+        self.assertIn("verify=fail", sm_inf.format_reviewer_diff_features(plain_diff, fail_block))
+
     def test_roc_auc_and_f1_exact(self) -> None:
         self.assertEqual(compute_binary_roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]), 1.0)
         self.assertEqual(compute_binary_roc_auc([0, 1], [0.5, 0.5]), 0.5)
@@ -568,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train Supervised JEPA Decision Heads for Axon Small Models (GPU 0/CPU)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--max-seq-len", type=int, default=256, help="Context window cap for decision-head training (clamped to the model config's max_seq_len)")
     ap.add_argument("--promote", action="store_true", help="Atomically promote to /var/lib/axon-forge/smallmodel_served if ROC-AUC >= 0.70")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -596,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             save_dir=save_dir,
             base_ckpt_dir=base_dir,
-            max_seq_len=max_seq_len,
+            max_seq_len=args.max_seq_len,
         )
         promoted = False
         if args.promote:

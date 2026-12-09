@@ -21,6 +21,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import signal
 import socket
 import string
@@ -824,6 +825,7 @@ def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
     hunks = 0
     added_lines = 0
     removed_lines = 0
+    added_blob: list[str] = []
 
     for line in diff_text.splitlines():
         if line.startswith("@@ "):
@@ -839,6 +841,7 @@ def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
                 files.add(path)
         elif line.startswith("+") and not line.startswith("+++"):
             added_lines += 1
+            added_blob.append(line)
         elif line.startswith("-") and not line.startswith("---"):
             removed_lines += 1
 
@@ -878,11 +881,20 @@ def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
     # Tests flag
     tests_flag = "1" if any(("test" in p or "_test" in p or "spec" in p) for p in files) else "0"
 
-    # Verification status from summary (robust boolean check)
+    # Verification status from summary (explicit structured tokens BEFORE generic substrings,
+    # so `failed_count=0` is never misclassified by substring `"failed"`!)
     low_sum = summary.lower()
-    if "verify_ok=false" in low_sum or "failed" in low_sum or "fail" in low_sum:
+    if (
+        "verify_ok=false" in low_sum
+        or re.search(r"\bfailed_count=[1-9]\d*\b", low_sum)
+        or re.search(r"\brc=[1-9]\d*\b", low_sum)
+    ):
         verify_status = "fail"
-    elif "verify_ok=true" in low_sum or "pass" in low_sum or "ok" in low_sum:
+    elif "verify_ok=true" in low_sum or "failed_count=0" in low_sum:
+        verify_status = "pass"
+    elif "failed" in low_sum or "fail" in low_sum:
+        verify_status = "fail"
+    elif "pass" in low_sum or "ok" in low_sum:
         verify_status = "pass"
     else:
         verify_status = "unk"
@@ -906,10 +918,20 @@ def format_reviewer_diff_features(diff_text: str, summary: str = "") -> str:
             if any(marker in line for marker in risky_markers):
                 risk_count += 1
 
+    # Structural high-signal flags
+    added_blob_joined = "\n".join(added_blob)
+    newfile_flag = "1" if ("--- /dev/null" in diff_text or "new file mode" in diff_text) else "0"
+    selftest_flag = "1" if any(
+        m in added_blob_joined
+        for m in ("def test_", "--self-test", "#[test]", "unittest.TestCase")
+    ) else "0"
+    trunc_flag = "1" if (diff_bytes > 24000 or "truncated" in diff_text.lower()) else "0"
+
     # Compact structured header (~120 chars)
     header = (
         f"[size={size_bucket} bytes={diff_bytes} files={file_count} add={added_lines} del={removed_lines} "
-        f"hunks={hunks} lang={lang_str} tests={tests_flag} verify={verify_status} risk={risk_count}]\n"
+        f"hunks={hunks} lang={lang_str} tests={tests_flag} verify={verify_status} risk={risk_count} "
+        f"newfile={newfile_flag} selftest={selftest_flag} trunc={trunc_flag}]\n"
     )
 
     # Compact summary (first 240 chars)

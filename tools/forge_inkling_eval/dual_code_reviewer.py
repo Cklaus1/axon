@@ -700,7 +700,7 @@ def run_dual_review(
     if local_res.get("ok") and neon_res.get("ok") and (not agreed or raw_lv != nv):
         harvested = _harvest_disagreement(
             diff_text=diff_text,
-            summary=summary,
+            summary=effective_summary,
             local_res=local_res,
             neon_res=neon_res,
             false_approve=raw_false_approve,
