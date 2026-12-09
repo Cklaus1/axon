@@ -32,15 +32,27 @@ CLI
   --self-test : hermetic, <3s, verifies all five tools; prints JSON with
                 WrongAcc == 0 and ok == true, or FAIL JSON and exit 1.
   --demo      : short human-readable summary across all five tools.
+  All five frontier tools are invokable directly in JSON mode (micode-friendly;
+  mutually exclusive with --self-test/--demo; all results are redact_text()-safe):
+  --goto SYMBOL          : CodeGraphIndex definitions for *symbol*.
+  --refs SYMBOL          : every usage site of *symbol*.
+  --callgraph SYMBOL     : callers + callees of *symbol*.
+  --triage-file PATH     : CrashTriageParser over a crash/traceback/rustc/ASan/perf
+                           log at PATH ('-' reads stdin).
+  --audit DIR            : GitBisectAndAudit.scan_tree; secrets strictly redacted;
+                           exit 0 when clean, 1 when findings exist.
+  --repo DIR             : root for the --goto/--refs/--callgraph queries (default '.').
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
 import datetime as dt
 import difflib
 import hashlib
+import io
 import json
 import os
 import random
@@ -97,6 +109,16 @@ def redact_text(text: str) -> str:
     text = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9\-._~+/]{8,}=*",
                   lambda m: m.group(1) + " ***REDACTED***", text)
     return text
+
+
+def _perf_now_ms() -> float:
+    """Monotonic milliseconds; overridable so self-tests stay deterministic."""
+    return time.perf_counter() * 1000.0
+
+
+def _print_json(payload: Dict[str, Any]) -> None:
+    """Single JSON print path for the CLI: every value is redact_text()-safe."""
+    print(redact_text(json.dumps(payload, indent=2, sort_keys=True)))
 
 
 def _sha256_file(path: Path) -> str:
@@ -1501,6 +1523,20 @@ def run_self_test() -> Dict[str, Any]:
         assert q_ms < 50.0
         checks["CodeGraphIndex"] = "PASS"
 
+        # 1b. CLI dispatch check: --goto emits valid JSON from main() (hermetic, fast).
+        # Deterministic fake clock via unittest.mock.patch on the module function.
+        from unittest.mock import patch
+        with patch.object(sys.modules[__name__], "_perf_now_ms", lambda: 1000.0):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                goto_rc = main(["--goto", "helper_rs", "--repo", str(root)])
+        goto_out = json.loads(buf.getvalue())
+        assert goto_rc == 0 and goto_out["ok"] is True, f"--goto CLI failed: {goto_out}"
+        assert goto_out["symbol"] == "helper_rs", goto_out
+        assert (goto_out["query_ms"] >= 0.0
+                and len(goto_out["definitions"]) == 1
+                and goto_out["definitions"][0]["kind"] == "function"), goto_out
+
     # 2. CoWSandboxRunner (mutation capture, rollback, commit_back, GPU-1 + frozen guards)
     with tempfile.TemporaryDirectory(prefix="tk_cow_") as td:
         ws = Path(td)
@@ -1665,12 +1701,24 @@ def run_self_test() -> Dict[str, Any]:
         assert fake_sk not in json.dumps(audit), "raw secret leaked in scanner output!"
         checks["GitBisectAndAudit"] = "PASS"
 
+        # 5b. CLI dispatch check: --audit over a clean dir emits valid JSON, rc == 0.
+        clean_dir = repo / "audit_clean_cli"
+        clean_dir.mkdir()
+        (clean_dir / "clean.py").write_text("def calc(x):\n    return x * 2\n", encoding="utf-8")
+        buf_audit = io.StringIO()
+        with contextlib.redirect_stdout(buf_audit):
+            audit_rc = main(["--audit", str(clean_dir)])
+        audit_out = json.loads(buf_audit.getvalue())
+        assert audit_rc == 0 and audit_out["ok"] is True, f"--audit CLI failed: {audit_out}"
+        assert audit_out["finding_count"] == 0, audit_out
+        checks["CLIDispatch"] = "PASS"
+
     return {
         "schema": "axon.coding_agent_toolkit/1",
         "ok": True,
         "WrongAcc": 0,
         "tools_passed": len(checks),
-        "total_tools": 5,
+        "total_tools": 5,  # unchanged: the 5 frontier tools (CLIDispatch is an extra check)
         "checks": checks,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
@@ -1685,16 +1733,83 @@ def run_demo() -> int:
     return 0 if res["ok"] else 1
 
 
+# ---------------------------------------------------------------------------
+# JSON-mode dispatch for the five frontier tools (micode-friendly CLI)
+# ---------------------------------------------------------------------------
+
+
+def _query_graph(kind: str, symbol: str, repo: str) -> int:
+    """--goto/--refs/--callgraph: build CodeGraphIndex(repo) and print one JSON."""
+    t0 = _perf_now_ms()
+    idx = CodeGraphIndex(repo).build()
+    if kind == "goto":
+        payload: Dict[str, Any] = {"definitions": idx.goto_definition(symbol)}
+    elif kind == "refs":
+        payload = {"references": idx.find_references(symbol)}
+    else:  # callgraph
+        cg = idx.call_graph(symbol)
+        payload = {"callers": cg["callers"], "callees": cg["callees"]}
+    payload.update({"ok": True, "symbol": symbol,
+                    "query_ms": round(_perf_now_ms() - t0, 3)})
+    _print_json(payload)
+    return 0
+
+
+def _triage_file(path: str) -> int:
+    """--triage-file: parse a crash/traceback/rustc/ASan/perf log as JSON."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            _print_json({"ok": False, "error": f"cannot read {path}: {exc}"})
+            return 2
+    _print_json(CrashTriageParser().parse(text))
+    return 0
+
+
+def _audit_dir(directory: str) -> int:
+    """--audit: scan_tree with strictly redacted findings; 0 clean / 1 findings."""
+    report = GitBisectAndAudit.scan_tree(directory)
+    payload: Dict[str, Any] = {
+        "ok": bool(report["ok"]),
+        "files_scanned": report["files_scanned"],
+        "finding_count": report["finding_count"],
+        "by_category": report["by_category"],
+        "findings": report["findings"],  # snippets already redact_text()-safe
+    }
+    _print_json(payload)
+    return 0 if report["ok"] else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Frontier Coding-Agent Toolkit (5 stdlib tools)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--self-test", action="store_true", help="Run hermetic self-test across all 5 tools")
     g.add_argument("--demo", action="store_true", help="Run demo summary across all 5 tools")
+    g.add_argument("--goto", metavar="SYMBOL", help="JSON: definitions of SYMBOL via CodeGraphIndex")
+    g.add_argument("--refs", metavar="SYMBOL", help="JSON: usage sites of SYMBOL via CodeGraphIndex")
+    g.add_argument("--callgraph", metavar="SYMBOL", help="JSON: callers/callees of SYMBOL via CodeGraphIndex")
+    g.add_argument("--triage-file", metavar="PATH", help="JSON: CrashTriageParser over a log file at PATH ('-' = stdin)")
+    g.add_argument("--audit", metavar="DIR", help="JSON: GitBisectAndAudit.scan_tree over DIR (redacted; exit 1 on findings)")
+    ap.add_argument("--repo", default=".", metavar="DIR",
+                    help="Root directory for --goto/--refs/--callgraph (default: '.'; ignored otherwise)")
     args = ap.parse_args(argv)
     if args.self_test:
         out = run_self_test()
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0 if out["ok"] else 1
+    if args.goto is not None:
+        return _query_graph("goto", args.goto, args.repo)
+    if args.refs is not None:
+        return _query_graph("refs", args.refs, args.repo)
+    if args.callgraph is not None:
+        return _query_graph("callgraph", args.callgraph, args.repo)
+    if args.triage_file is not None:
+        return _triage_file(args.triage_file)
+    if args.audit is not None:
+        return _audit_dir(args.audit)
     return run_demo()
 
 
