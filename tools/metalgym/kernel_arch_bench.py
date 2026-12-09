@@ -913,6 +913,89 @@ def _gen_ptx_silu_v4(spec: KernelSpec) -> str:
 
 
 # ---------------------------------------------------------------------------
+# PTX: Fused RoPE v4  (interleaved pairwise rotary position embeddings, 128-bit)
+# Each thread handles 4 floats = 2 complex pairs (x0,x1) and (x2,x3).
+#   y0 = x0*cos0 - x1*sin0
+#   y1 = x0*sin0 + x1*cos0
+#   y2 = x2*cos1 - x3*sin1
+#   y3 = x2*sin1 + x3*cos1
+# Reads: x (4 floats via LDG.E.128) + cs (4 floats: cos0,sin0,cos1,sin1 via LDG.E.128)
+# Writes: out (4 floats via STG.E.128)
+# ---------------------------------------------------------------------------
+def _gen_ptx_fused_rope_v4(spec: KernelSpec) -> str:
+    if spec.vectorization != 4:
+        raise ValueError(
+            f"fused_rope_v4 requires vectorization=4 (128-bit LDG.E.128/STG.E.128), "
+            f"got vectorization={spec.vectorization}")
+    ch = _cache_str(spec)
+    sh = _store_str(spec)
+
+    return f"""{_ptx_header(spec)}
+.visible .entry fused_rope_v4_kernel(
+    .param .u64 x_ptr,
+    .param .u64 cs_ptr,
+    .param .u64 out_ptr,
+    .param .u32 n_vecs
+)
+{{
+    .reg .u32   %r<10>;
+    .reg .u64   %rd<10>;
+    .reg .pred  %p<2>;
+    .reg .f32   %f<24>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [cs_ptr];
+    ld.param.u64    %rd6, [out_ptr];
+    ld.param.u32    %r1, [n_vecs];
+
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    mov.u32         %r4, %ntid.x;
+    mul.lo.u32      %r5, %r3, %r4;
+    add.u32         %r6, %r5, %r2;
+
+    setp.ge.u32     %p1, %r6, %r1;
+    @%p1 ret;
+
+    // Each vec = 4 floats (16 bytes)
+    mul.wide.u32    %rd3, %r6, 16;
+    add.u64         %rd4, %rd1, %rd3;   // x pointer
+    add.u64         %rd5, %rd2, %rd3;   // cs pointer (cos0,sin0,cos1,sin1)
+    add.u64         %rd7, %rd6, %rd3;   // out pointer
+
+    // Load input vector: x0, x1, x2, x3
+    ld.global{ch}.v4.f32  {{%f1, %f2, %f3, %f4}}, [%rd4];   // LDG.E.128
+
+    // Load cos/sin vector: cos0, sin0, cos1, sin1
+    ld.global{ch}.v4.f32  {{%f5, %f6, %f7, %f8}}, [%rd5];   // LDG.E.128
+
+    // Pair 0: y0 = x0*cos0 - x1*sin0,  y1 = x0*sin0 + x1*cos0
+    // y0 = x0*cos0 + x1*(-sin0)
+    mul.f32         %f9, %f1, %f5;           // x0*cos0
+    neg.f32         %f10, %f6;               // -sin0
+    fma.rn.f32      %f9, %f2, %f10, %f9;     // y0 = x0*cos0 + x1*(-sin0)
+
+    // y1 = x0*sin0 + x1*cos0
+    mul.f32         %f11, %f1, %f6;          // x0*sin0
+    fma.rn.f32      %f11, %f2, %f5, %f11;    // y1 = x0*sin0 + x1*cos0
+
+    // Pair 1: y2 = x2*cos1 - x3*sin1,  y3 = x2*sin1 + x3*cos1
+    // y2 = x2*cos1 + x3*(-sin1)
+    mul.f32         %f12, %f3, %f7;          // x2*cos1
+    neg.f32         %f13, %f8;               // -sin1
+    fma.rn.f32      %f12, %f4, %f13, %f12;   // y2 = x2*cos1 + x3*(-sin1)
+
+    // y3 = x2*sin1 + x3*cos1
+    mul.f32         %f14, %f3, %f8;          // x2*sin1
+    fma.rn.f32      %f14, %f4, %f7, %f14;    // y3 = x2*sin1 + x3*cos1
+
+    st.global{sh}.v4.f32  [%rd7], {{%f9, %f11, %f12, %f14}};   // STG.E.128
+    ret;
+}}
+"""
+
+
+# ---------------------------------------------------------------------------
 # Kernel generator dispatch
 # ---------------------------------------------------------------------------
 _KERNEL_GENERATORS: dict[str, Callable[[KernelSpec], str]] = {
@@ -924,6 +1007,7 @@ _KERNEL_GENERATORS: dict[str, Callable[[KernelSpec], str]] = {
     "swiglu_v4": _gen_ptx_swiglu_v4,
     "fused_softmax_row128": _gen_ptx_fused_softmax_row128,
     "silu_v4": _gen_ptx_silu_v4,
+    "fused_rope_v4": _gen_ptx_fused_rope_v4,
 }
 
 
@@ -1482,6 +1566,75 @@ def verify_silu_v4(cubin_bytes: bytes, spec: KernelSpec, *, n: int = 16_777_216,
     }
 
 
+def verify_fused_rope_v4(cubin_bytes: bytes, spec: KernelSpec, *, n: int = 16_777_216, device: str = "cuda:0") -> dict[str, Any]:
+    assert_gpu0_only(device)
+    torch.cuda.set_device(0)
+
+    n = (n // 4) * 4
+    n_vecs = n // 4
+    # x: n floats, reshaped as (n_vecs, 4) for interleaved pairs
+    x = torch.randn(n, dtype=torch.float32, device=device)
+
+    # Random angles: n//2 floats -> reshape to (n_vecs, 2) pairs
+    theta = torch.randn(n // 2, dtype=torch.float32, device=device)
+    # Build interleaved cs: [cos(theta_0), sin(theta_0), cos(theta_1), sin(theta_1), ...]
+    # Each vec has 2 pairs, so cs has n_vecs * 4 = n elements
+    # theta has n//2 elements = n_vecs * 2 (2 angles per vec)
+    cos_t = torch.cos(theta).reshape(n_vecs, 2)   # (n_vecs, 2)
+    sin_t = torch.sin(theta).reshape(n_vecs, 2)   # (n_vecs, 2)
+    # Interleave: [cos0, sin0, cos1, sin1] per vec
+    cs = torch.stack([cos_t, sin_t], dim=-1).reshape(n_vecs, 4)  # (n_vecs, 4)
+    cs = cs.contiguous().flatten()
+
+    out = torch.zeros(n, dtype=torch.float32, device=device)
+
+    block_size = spec.block_size
+    grid_size = (n_vecs + block_size - 1) // block_size
+
+    timing = launch_cubin_kernel(
+        cubin_bytes, "fused_rope_v4_kernel",
+        grid=(grid_size, 1, 1), block=(block_size, 1, 1),
+        args=[x, cs, out, n_vecs], device=device,
+    )
+
+    # Exact PyTorch pairwise rotation reference
+    # Each vec of 4 floats = 2 complex pairs
+    x_pairs = x.reshape(n_vecs, 2, 2)   # (n_vecs, 2 pairs, 2 elements)
+    cos_pairs = torch.cos(theta).reshape(n_vecs, 2)  # (n_vecs, 2) -> cos for each pair
+    sin_pairs = torch.sin(theta).reshape(n_vecs, 2)  # (n_vecs, 2) -> sin for each pair
+
+    # For pair j in vec i: (x[i,j,0], x[i,j,1]) rotated by (cos[i,j], sin[i,j])
+    # y0 = x0*cos - x1*sin
+    # y1 = x0*sin + x1*cos
+    x0 = x_pairs[:, :, 0]  # (n_vecs, 2)
+    x1 = x_pairs[:, :, 1]  # (n_vecs, 2)
+    expected_0 = x0 * cos_pairs - x1 * sin_pairs
+    expected_1 = x0 * cos_pairs + x1 * sin_pairs  # Actually: x0*sin + x1*cos
+    # Fix: y1 = x0*sin + x1*cos
+    expected_1 = x0 * sin_pairs + x1 * cos_pairs
+
+    expected = torch.stack([expected_0, expected_1], dim=-1).reshape(n_vecs, 4)
+    expected = expected.flatten()
+
+    max_err = (out - expected).abs().max().item()
+    mean_err = (out - expected).abs().mean().item()
+
+    # Honest HBM traffic: read x (n*4) + read cs (n*4) + write out (n*4) = 3*n*4
+    bytes_transferred = 3 * n * 4
+    achieved_gbps = (bytes_transferred / (timing["avg_kernel_ms"] / 1000.0)) / 1e9
+
+    return {
+        "correct": max_err < 1e-4,
+        "wrong_acc": 0 if max_err < 1e-4 else 1,
+        "max_error": max_err,
+        "mean_error": mean_err,
+        "n_elements": n,
+        "achieved_gbps": round(achieved_gbps, 2),
+        "bandwidth_ratio": round(achieved_gbps / _HBM_PEAK_GBPS, 4),
+        **timing,
+    }
+
+
 _VERIFY_FUNCS: dict[str, Callable[..., dict[str, Any]]] = {
     "scale": verify_scale_kernel,
     "fused_rmsnorm_scale": verify_fused_rmsnorm_scale,
@@ -1491,6 +1644,7 @@ _VERIFY_FUNCS: dict[str, Callable[..., dict[str, Any]]] = {
     "swiglu_v4": verify_swiglu_v4,
     "fused_softmax_row128": verify_fused_softmax_row128,
     "silu_v4": verify_silu_v4,
+    "fused_rope_v4": verify_fused_rope_v4,
 }
 
 
@@ -1611,6 +1765,7 @@ _FIXED_VEC4_KERNELS = frozenset({
     "swiglu_v4",
     "fused_softmax_row128",
     "silu_v4",
+    "fused_rope_v4",
 })
 
 
