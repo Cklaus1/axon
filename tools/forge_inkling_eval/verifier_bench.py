@@ -14,6 +14,7 @@ import argparse
 import importlib.util
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -94,6 +95,41 @@ MUTANT_SPECS: list[dict[str, str]] = [
         "replacement": "ece += 0.0",
         "check_fn": "_check_calibration_ece",
     },
+    {
+        "id": "edit_disable_ambiguity_guard",
+        "file": "edit_precision_bench.py",
+        "target": "if require_unique and count > 1:",
+        "replacement": "if False:",
+        "check_fn": "_check_edit_ambiguity",
+    },
+    {
+        "id": "throughput_disable_gpu1_guard",
+        "file": "throughput_bench.py",
+        "target": 'if "18307" in low or "18308" in low or "cere-t4" in low:',
+        "replacement": "if False:",
+        "check_fn": "_check_throughput_gpu1_guard",
+    },
+    {
+        "id": "build_bundle_disable_wrong_acc_guard",
+        "file": "build_coding_reviewer_train_bundle.py",
+        "target": "    for key in (\"wrong_acc\", \"wrongAcc\"):",
+        "replacement": "    return False\n    for key in (\"wrong_acc\", \"wrongAcc\"):",
+        "check_fn": "_check_build_bundle_wrong_acc",
+    },
+    {
+        "id": "build_bundle_disable_gpu1_guard",
+        "file": "build_coding_reviewer_train_bundle.py",
+        "target": "        if pat.search(text):",
+        "replacement": "        if False:",
+        "check_fn": "_check_build_bundle_gpu1_text",
+    },
+    {
+        "id": "edit_disable_three_way_conflict_guard",
+        "file": "edit_precision_bench.py",
+        "target": '        else:\n            return False, ""',
+        "replacement": '        else:\n            return True, ""',
+        "check_fn": "_check_edit_three_way_conflict",
+    },
 ]
 
 
@@ -101,7 +137,13 @@ def _load_isolated_module(path: Path, mod_name: str) -> Any:
     spec = importlib.util.spec_from_file_location(mod_name, str(path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Register before exec so `@dataclass`/`__qualname__` resolution can find the module.
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
     return mod
 
 
@@ -142,6 +184,26 @@ def _run_verifier_check(check_fn: str, mod: Any) -> bool:
         if check_fn == "_check_edit_overlap":
             ok_ov, _, _ = mod.apply_atomic_edits("A = 1\nB = 2\nC = 3\n", [("A = 1\nB = 2", "X"), ("B = 2\nC = 3", "Y")])
             return not ok_ov
+        if check_fn == "_check_edit_ambiguity":
+            ok_amb, _, _ = mod.apply_atomic_edits("x\nx\n", [("x", "y")], require_unique=True)
+            return not ok_amb
+        if check_fn == "_check_throughput_gpu1_guard":
+            try:
+                mod.validate_gpu0_only_endpoint("http://127.0.0.1:18307/v1")
+                return False  # guard dropped -> bad endpoint accepted -> mutant survives
+            except ValueError:
+                return True
+        if check_fn == "_check_build_bundle_wrong_acc":
+            return bool(mod._wrong_acc_violation({"wrong_acc": 1}))
+        if check_fn == "_check_build_bundle_gpu1_text":
+            try:
+                mod.validate_no_gpu1_text("use cuda:1", "t")
+                return False  # guard dropped -> forbidden GPU-1 text accepted -> mutant survives
+            except mod.SafetyInvariantError:
+                return True
+        if check_fn == "_check_edit_three_way_conflict":
+            ok_conf, _ = mod.three_way_line_merge("a\n", "b\n", "c\n")
+            return not ok_conf
         if check_fn == "_check_calibration_ece":
             return bool(mod.run_calibration_canary()["pass"])
     except Exception:
