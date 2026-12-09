@@ -338,6 +338,18 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         mlp_type="moe_8e2_shared", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=4, optimizer="muon_adamw",
     ),
+    "nemo_zero_mla_768kv": ArchSpec(
+        name="nemo_zero_mla_768kv", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
+    "nemo_zero_relu2": ArchSpec(
+        name="nemo_zero_relu2", category="inspired_iteration",
+        attn_type="mamba2_hybrid", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_shared_relu2", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+    ),
 }
 
 ARCH_NAMES = tuple(ARCH_PRESETS.keys())
