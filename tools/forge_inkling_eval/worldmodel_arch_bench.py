@@ -5,7 +5,7 @@ Benchmarks ~5M-30M parameter world-model architectures on a deterministic proced
 dataset.  Mirrors aiworld/neuroworld repos (Oasis, Diamond, Cosmos, V-JEPA, Dreamer, Axon).
 
 Modes:
-  --archs       Benchmark all 8 WORLD_PRESETS ranked by rollout_mse_16.
+  --archs       Benchmark all 10 WORLD_PRESETS ranked by rollout_mse_16.
   --ablate      1-factor toggle ablation of a single preset.
   --evolve      Evolutionary search over toggle space.
   --train-bench Training-algorithm comparison on same backbone.
@@ -121,7 +121,7 @@ class WorldArchSpec:
         )
 
 
-# ── 9 built-in WORLD_PRESETS ──────────────────────────────────────────────────
+# ── 10 built-in WORLD_PRESETS ─────────────────────────────────────────────────
 WORLD_PRESETS: dict[str, WorldArchSpec] = {
     "oasis_dit_df": WorldArchSpec(
         name="oasis_dit_df", category="frontier_baseline",
@@ -187,6 +187,14 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         conditioning="adaln", objective="flow_matching",
         residual_type="hc4", context_noise_aug=True,
         rollout_train_steps=1, optimizer="muon_adamw",
+        use_factor_moe=True,
+    ),
+    "cere_omniworld_jepa_moe": WorldArchSpec(
+        name="cere_omniworld_jepa_moe", category="evolved",
+        state_space="rssm_stochastic", dynamics_backbone="rssm_gdn_hybrid",
+        conditioning="adaln", objective="jepa_ema",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=2, optimizer="muon_adamw",
         use_factor_moe=True,
     ),
 }
@@ -1516,7 +1524,7 @@ def _run_self_test() -> int:
             pass
     print("  [PASS] Forbidden-write guard", flush=True)
 
-    # 3) All 8 presets on CPU smoke (deterministic regime)
+    # 3) All 10 presets on CPU smoke (deterministic regime)
     if not _TORCH:
         print("  [SKIP] torch not available, skipping model tests", flush=True)
         return 0
@@ -1557,7 +1565,7 @@ def _run_self_test() -> int:
         assert r["wrong_acc"] == 0.0, f"{arch_name} stochastic: wrong_acc != 0"
         assert r["latent_collapse_std"] > 0.0, f"{arch_name} stochastic: latent collapse (std == 0)"
         print(f"  [PASS] {arch_name} [sto]: mse1={r['rollout_mse_1']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
-    print("  [PASS] stochastic regime: all 8 presets finite H=1,4,16,64 + non-collapsed std", flush=True)
+    print("  [PASS] stochastic regime: all 10 presets finite H=1,4,16,64 + non-collapsed std", flush=True)
 
     # 3c) Active state_space parameter differences (pixel_grid vs rssm_stochastic vs latent_patch)
     # Verify that each state_space variant instantiates a different encoder.
@@ -1624,7 +1632,7 @@ def _run_self_test() -> int:
     obs_om, acts_om, sym_om, sense_om = generate_dataset(n_trajectories=40, seed=7, regime="omniworld")
     assert sym_om is not None and sym_om.shape == (40, 68), f"Bad sym_om shape: {getattr(sym_om, 'shape', None)}"
     assert sense_om is not None and sense_om.shape == (40, 68, 8), f"Bad sense_om shape: {getattr(sense_om, 'shape', None)}"
-    for arch_name in ("oasis_dit_df", "dreamer_rssm", "cere_omniworld_moe"):
+    for arch_name in ("oasis_dit_df", "dreamer_rssm", "cere_omniworld_moe", "cere_omniworld_jepa_moe"):
         spec = WORLD_PRESETS[arch_name]
         r_om = train_world_model(spec, profile, device, obs_om, acts_om, sym_targets=sym_om, sense_targets=sense_om, seed=7)
         assert r_om["wrong_acc"] == 0.0, f"{arch_name} [omniworld] wrong_acc != 0: {r_om}"
@@ -1634,6 +1642,9 @@ def _run_self_test() -> int:
     m_om = WorldModel(WORLD_PRESETS["cere_omniworld_moe"], d_model=32, n_layers=2, d_ff=64)
     _o_byp, _sym_byp, _sense_byp = m_om.predict_next(obs_om[:4, :1, :], acts_om[:4, 0], sense_active=False)
     assert _sense_byp is None, "Expected None sense_pred when sense_active=False (Identity Zero-Expert bypass)"
+    m_om_j = WorldModel(WORLD_PRESETS["cere_omniworld_jepa_moe"], d_model=32, n_layers=2, d_ff=64)
+    _o_byp_j, _sym_byp_j, _sense_byp_j = m_om_j.predict_next(obs_om[:4, :1, :], acts_om[:4, 0], sense_active=False)
+    assert _sense_byp_j is None, "Expected None sense_pred when sense_active=False (cere_omniworld_jepa_moe Identity Zero-Expert bypass)"
     print("  [PASS] omniworld 3-pillar regime (SymWorld+DynWorld+SenseWorld) + Zero-Expert bypass", flush=True)
 
     # 4) --ablate works
@@ -1648,8 +1659,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 9, f"Expected 9 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (9 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 10, f"Expected 10 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (10 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
