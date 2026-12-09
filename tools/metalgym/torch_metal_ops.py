@@ -783,6 +783,239 @@ EXIT:
 """
 
 
+_PTX_SM120_RESIDUAL_RMSNORM_BF16_V8 = """.version 8.7
+.target sm_120
+.address_size 64
+
+// Native BF16 128-bit Fused Residual-Add + RMSNorm (sm_120 Blackwell, LDG.E.128/STG.E.128, BF16 I/O).
+// Computes h = x + residual and y = rmsnorm(h, w, eps) in a single launch with zero FP32 HBM
+// cast copies: each u32 word holds two packed BF16 values (unpacked to f32 via shl.b32 16 for the
+// low half and and.b32 0xFFFF0000 for the high half), the residual add and sum of squares run in
+// FP32, and results are repacked via cvt.rn.bf16x2.f32. Each thread processes 8 BF16 elements
+// (16 bytes via ld.global.v4.u32). Requires dim % 8 == 0 and 16-byte pointer alignment.
+// Grid: n_rows CTAs; Block: 128 threads (4 warps).
+.visible .entry sm120_residual_rmsnorm_bf16_v8(
+    .param .u64 x_ptr,
+    .param .u64 r_ptr,
+    .param .u64 w_ptr,
+    .param .u64 h_ptr,
+    .param .u64 y_ptr,
+    .param .u32 dim,
+    .param .f32 eps
+)
+{
+    .shared .align 4 .f32 smem[4];
+    .reg .u32   %r<24>;
+    .reg .b32   %b<4>;
+    .reg .u64   %rd<22>;
+    .reg .pred  %p<4>;
+    .reg .f32   %f<20>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [r_ptr];
+    ld.param.u64    %rd3, [w_ptr];
+    ld.param.u64    %rd4, [h_ptr];
+    ld.param.u64    %rd5, [y_ptr];
+    ld.param.u32    %r1, [dim];
+    ld.param.f32    %f19, [eps];
+
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    shr.u32         %r4, %r2, 5;           // warp_id (0..3)
+    and.b32         %r5, %r2, 31;          // lane_id (0..31)
+    shr.u32         %r6, %r1, 3;           // dim8 = dim / 8
+
+    // Row byte offset = row * dim * 2 (BF16 = 2 bytes)
+    mul.wide.u32    %rd6, %r3, %r1;        // row * dim
+    add.u64         %rd7, %rd6, %rd6;      // row * dim * 2 bytes
+    add.u64         %rd8, %rd1, %rd7;      // x_row
+    add.u64         %rd9, %rd2, %rd7;      // r_row
+    add.u64         %rd10, %rd4, %rd7;     // h_row
+    add.u64         %rd11, %rd5, %rd7;     // y_row
+
+    mov.f32         %f9, 0f00000000;       // sum of squares accumulator (FP32)
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP1:
+    setp.ge.u32     %p1, %r7, %r6;
+    @%p1 bra        LOOP1_END;
+    mul.wide.u32    %rd19, %r7, 16;        // idx * 16 bytes
+    add.u64         %rd12, %rd9, %rd19;    // &r[row, idx*8] (loaded into %r10..%r13)
+    add.u64         %rd13, %rd8, %rd19;    // &x[row, idx*8] (loaded into %r14..%r17)
+    add.u64         %rd14, %rd10, %rd19;   // &h[row, idx*8]
+    ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd12];   // r (BF16)
+    ld.global.v4.u32 {%r14, %r15, %r16, %r17}, [%rd13];   // x (BF16)
+
+    // Unpack x + r BF16 pairs to FP32, add in FP32, accumulate h*h, repack h as BF16
+    shl.b32         %r18, %r10, 16;        // x pair 0 lo
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r14, 16;        // r pair 0 lo
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r10, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r14, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    add.f32         %f1, %f1, %f5;         // h0_lo = x + r (FP32)
+    add.f32         %f2, %f2, %f6;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b0, %f2, %f1;       // hi <- f2, lo <- f1
+
+    shl.b32         %r18, %r11, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r15, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r11, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r15, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    add.f32         %f1, %f1, %f5;
+    add.f32         %f2, %f2, %f6;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b1, %f2, %f1;
+
+    shl.b32         %r18, %r12, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r16, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r12, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r16, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    add.f32         %f1, %f1, %f5;
+    add.f32         %f2, %f2, %f6;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b2, %f2, %f1;
+
+    shl.b32         %r18, %r13, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r17, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r13, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r17, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    add.f32         %f1, %f1, %f5;
+    add.f32         %f2, %f2, %f6;
+    fma.rn.f32      %f9, %f1, %f1, %f9;
+    fma.rn.f32      %f9, %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b3, %f2, %f1;
+
+    st.global.v4.b32 [%rd14], {%b0, %b1, %b2, %b3};   // store h = x + r (BF16)
+    add.u32         %r7, %r7, 128;
+    bra             LOOP1;
+LOOP1_END:
+
+    // 5-step warp butterfly reduction
+    shfl.sync.bfly.b32 %f10, %f9, 16, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 8, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+
+    setp.eq.u32     %p2, %r5, 0;
+    mov.u64         %rd17, smem;
+    mul.wide.u32    %rd18, %r4, 4;
+    add.u64         %rd17, %rd17, %rd18;
+    @%p2 st.shared.f32 [%rd17], %f9;
+    bar.sync        0;
+
+    ld.shared.f32   %f10, [smem + 0];
+    ld.shared.f32   %f11, [smem + 4];
+    ld.shared.f32   %f12, [smem + 8];
+    ld.shared.f32   %f13, [smem + 12];
+    add.f32         %f10, %f10, %f11;
+    add.f32         %f12, %f12, %f13;
+    add.f32         %f9, %f10, %f12;
+
+    cvt.rn.f32.u32  %f15, %r1;
+    div.approx.f32  %f9, %f9, %f15;
+    add.f32         %f9, %f9, %f19;
+    rsqrt.approx.f32 %f9, %f9;             // inv_rms = rsqrt(sum_sq / dim + eps)
+
+    mov.u32         %r7, %r2;              // idx = tid
+LOOP2:
+    setp.ge.u32     %p3, %r7, %r6;
+    @%p3 bra        LOOP2_END;
+    mul.wide.u32    %rd19, %r7, 16;        // idx * 16 bytes
+    add.u64         %rd14, %rd10, %rd19;   // &h[row, idx*8]
+    add.u64         %rd15, %rd3, %rd19;    // &w[idx*8] (BF16 weights)
+    add.u64         %rd16, %rd11, %rd19;   // &y[row, idx*8]
+    ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd14];   // h (BF16)
+    ld.global.v4.u32 {%r14, %r15, %r16, %r17}, [%rd15];   // w (BF16)
+
+    // y = h * w * inv_rms in FP32, repack to BF16
+    shl.b32         %r18, %r10, 16;        // h pair 0 lo
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r14, 16;        // w pair 0 lo
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r10, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r14, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b0, %f2, %f1;
+
+    shl.b32         %r18, %r11, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r15, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r11, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r15, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b1, %f2, %f1;
+
+    shl.b32         %r18, %r12, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r16, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r12, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r16, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b2, %f2, %f1;
+
+    shl.b32         %r18, %r13, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r17, 16;
+    mov.b32         %f5, %r18;
+    and.b32         %r18, %r13, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r17, 0xFFFF0000;
+    mov.b32         %f6, %r18;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f1, %f1, %f9;
+    mul.f32         %f2, %f2, %f9;
+    cvt.rn.bf16x2.f32 %b3, %f2, %f1;
+
+    st.global.v4.b32 [%rd16], {%b0, %b1, %b2, %b3};   // store y (BF16)
+    add.u32         %r7, %r7, 128;
+    bra             LOOP2;
+LOOP2_END:
+    ret;
+}
+"""
+
+
 def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
     key = "sm120_residual_rmsnorm_v4"
     if key in cache._modules:
@@ -791,6 +1024,19 @@ def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
         return None
     try:
         return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RESIDUAL_RMSNORM_V4)
+    except RuntimeError:
+        _ROW128_LOAD_FAILED.add(key)
+        return None
+
+
+def _sm120_residual_rmsnorm_bf16_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
+    key = "sm120_residual_rmsnorm_bf16_v8"
+    if key in cache._modules:
+        return cache._modules[key][1]
+    if key in _ROW128_LOAD_FAILED:
+        return None
+    try:
+        return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RESIDUAL_RMSNORM_BF16_V8)
     except RuntimeError:
         _ROW128_LOAD_FAILED.add(key)
         return None
@@ -1507,6 +1753,55 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
             _assert_gpu0_tensor(weight, "weight")
             if x.shape != residual.shape:
                 raise ValueError(f"metal_residual_rmsnorm requires matching shapes, got {tuple(x.shape)} vs {tuple(residual.shape)}")
+            dim = x.shape[-1]
+            if weight.numel() != dim:
+                raise ValueError(f"metal_residual_rmsnorm weight numel ({weight.numel()}) != last dim ({dim})")
+            # Native BF16 fastpath: zero-copy direct device pointers, ZERO FP32 HBM cast copies.
+            if (
+                x.dtype == torch.bfloat16
+                and residual.dtype == torch.bfloat16
+                and weight.dtype == torch.bfloat16
+                and (dim % 8 == 0)
+            ):
+                x_b = x.contiguous()
+                r_b = residual.contiguous()
+                w_b = weight.contiguous()
+                h_b = torch.empty_like(x_b)
+                y_b = torch.empty_like(x_b)
+                rows = x_b.numel() // dim
+                xp, rp, wp, hp, yp = x_b.data_ptr(), r_b.data_ptr(), w_b.data_ptr(), h_b.data_ptr(), y_b.data_ptr()
+                cache = _get_cache()
+                fn = _sm120_residual_rmsnorm_bf16_fn(cache) if (((xp | rp | wp | hp | yp) & 15) == 0) else None
+                if fn is not None:
+                    stream = int(torch.cuda.current_stream(x_b.device).cuda_stream)
+                    c_x = ctypes.c_uint64(xp)
+                    c_r = ctypes.c_uint64(rp)
+                    c_w = ctypes.c_uint64(wp)
+                    c_h = ctypes.c_uint64(hp)
+                    c_y = ctypes.c_uint64(yp)
+                    c_dim = ctypes.c_uint32(dim)
+                    c_eps = ctypes.c_float(float(eps))
+                    cache.launch_1d(
+                        fn,
+                        rows,
+                        128,
+                        stream,
+                        [
+                            ctypes.cast(ctypes.byref(c_x), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_r), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_w), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_h), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_y), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_dim), ctypes.c_void_p),
+                            ctypes.cast(ctypes.byref(c_eps), ctypes.c_void_p),
+                        ],
+                    )
+                    ctx.save_for_backward(h_b, w_b)
+                    ctx.eps = float(eps)
+                    ctx.x_dtype = x.dtype
+                    ctx.r_dtype = residual.dtype
+                    ctx.w_dtype = weight.dtype
+                    return h_b, y_b
             x_c = x if (x.dtype == torch.float32 and x.is_contiguous()) else x.contiguous().float()
             r_c = residual if (residual.dtype == torch.float32 and residual.is_contiguous()) else residual.contiguous().float()
             w_c = weight if (weight.dtype == torch.float32 and weight.is_contiguous()) else weight.contiguous().float()
@@ -1575,17 +1870,20 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
                 )
             dim = h_c.shape[-1]
             rows = h_c.numel() // dim
+            # Upcast saved BF16 activations/weights to float32 so rmsnorm_bwd_v4 gradients stay exact.
+            h_f = h_c if h_c.dtype == torch.float32 else h_c.float()
+            w_f = w_c if w_c.dtype == torch.float32 else w_c.float()
             if grad_y is not None:
                 go = grad_y if (grad_y.dtype == torch.float32 and grad_y.is_contiguous()) else grad_y.contiguous().float()
-                grad_norm_x = torch.empty_like(h_c)
-                grad_w = torch.zeros_like(w_c)
+                grad_norm_x = torch.empty_like(h_f)
+                grad_w = torch.zeros_like(w_f)
                 cache = _get_cache()
                 fn = cache.get_fn("rmsnorm_bwd_v4")
-                stream = int(torch.cuda.current_stream(h_c.device).cuda_stream)
+                stream = int(torch.cuda.current_stream(h_f.device).cuda_stream)
                 grid_x = min(rows, 256)
                 c_go = ctypes.c_uint64(go.data_ptr())
-                c_h = ctypes.c_uint64(h_c.data_ptr())
-                c_w = ctypes.c_uint64(w_c.data_ptr())
+                c_h = ctypes.c_uint64(h_f.data_ptr())
+                c_w = ctypes.c_uint64(w_f.data_ptr())
                 c_dx = ctypes.c_uint64(grad_norm_x.data_ptr())
                 c_dw = ctypes.c_uint64(grad_w.data_ptr())
                 c_rows = ctypes.c_uint32(rows)
@@ -1608,8 +1906,8 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
                     ],
                 )
             else:
-                grad_norm_x = torch.zeros_like(h_c)
-                grad_w = torch.zeros_like(w_c)
+                grad_norm_x = torch.zeros_like(h_f)
+                grad_w = torch.zeros_like(w_f)
             if grad_h is not None:
                 gh = grad_h if (grad_h.dtype == torch.float32 and grad_h.is_contiguous()) else grad_h.contiguous().float()
                 grad_total = grad_norm_x.add_(gh)
@@ -3940,6 +4238,171 @@ def bench_transformer_64k_step(
     }
 
 
+def bench_transformer_64k_step_bf16(
+    *,
+    metal_bin: str | None = None,
+    batch_size: int = 2,
+    seq_len: int = 512,
+    d_model: int = 1024,
+    n_heads: int = 8,
+    d_ff: int = 2816,
+    vocab: int = 65536,
+    iters: int = 10,
+    warmup: int = 3,
+) -> dict[str, Any]:
+    """BF16 End-to-End Pre-RMSNorm Transformer Block + 64K-Vocab LM Head Training Step ABBA Benchmark.
+
+    Compares PyTorch Eager BF16 vs `axon-metal` BF16 hot path on Dev GPU 0:
+      - `metal_rmsnorm_noweight` (native BF16 sm_120) pre-attention norm
+      - `metal_residual_rmsnorm` (native BF16 sm120_residual_rmsnorm_bf16_v8) fused residual+norm
+      - `metal_swiglu` (native BF16 sm_120) FFN activation
+      - `metal_fused_linear_cross_entropy` (chunk_size=256, weight_transposed=False) zero-logits LM head
+      - `MetalAdamW` fused optimizer step
+    Verifies loss parity (<= 5e-2) vs PyTorch Eager BF16 and measures peak VRAM savings and
+    interleaved ABBA forward+backward step speedup.
+    """
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    _get_cache(metal_bin)
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(0)
+    torch.manual_seed(4242)
+
+    dt = torch.bfloat16
+    scale = 0.02
+
+    x_in = torch.randn(batch_size, seq_len, d_model, device=dev, dtype=dt) * 0.5
+    targets = torch.randint(0, vocab, (batch_size * seq_len,), device=dev, dtype=torch.int64)
+    targets[::32] = -100
+
+    def _make_params() -> dict[str, Any]:
+        return {
+            "w_qkv": (torch.randn(d_model, 3 * d_model, device=dev, dtype=dt) * scale).requires_grad_(True),
+            "w_o": (torch.randn(d_model, d_model, device=dev, dtype=dt) * scale).requires_grad_(True),
+            "norm2_w": (torch.ones(d_model, device=dev, dtype=dt)).clone().requires_grad_(True),
+            "w_gate": (torch.randn(d_model, d_ff, device=dev, dtype=dt) * scale).requires_grad_(True),
+            "w_up": (torch.randn(d_model, d_ff, device=dev, dtype=dt) * scale).requires_grad_(True),
+            "w_down": (torch.randn(d_ff, d_model, device=dev, dtype=dt) * scale).requires_grad_(True),
+            "normf_w": (torch.ones(d_model, device=dev, dtype=dt)).clone().requires_grad_(True),
+            "lm_head": (torch.randn(d_model, vocab, device=dev, dtype=dt) * scale).requires_grad_(True),
+        }
+
+    p_ref = _make_params()
+    p_met = {k: v.detach().clone().requires_grad_(True) for k, v in p_ref.items()}
+    opt_ref = torch.optim.AdamW(list(p_ref.values()), lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, fused=False)
+    opt_met = MetalAdamW(list(p_met.values()), lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, metal_bin=metal_bin)
+
+    def _step(params: dict[str, Any], opt: Any, use_metal: bool, do_opt: bool = True) -> Any:
+        opt.zero_grad(set_to_none=True)
+        if use_metal:
+            h1 = metal_rmsnorm_noweight(x_in, 1e-5)
+        else:
+            h1 = x_in * torch.rsqrt(x_in.float().pow(2).mean(dim=-1, keepdim=True) + 1e-5).to(dt)
+        qkv = h1 @ params["w_qkv"]
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(batch_size, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+        # plain eager attention in BF16 (same for both sides; only norm/FFN/loss path differs)
+        k = k.view(batch_size, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+        v = v.view(batch_size, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
+        attn_proj = attn @ params["w_o"]
+
+        if use_metal:
+            h, h2 = metal_residual_rmsnorm(x_in, attn_proj, params["norm2_w"], 1e-5)
+            ffn = metal_swiglu(h2 @ params["w_gate"], h2 @ params["w_up"]) @ params["w_down"]
+            h, hf = metal_residual_rmsnorm(h, ffn, params["normf_w"], 1e-5)
+            loss = metal_fused_linear_cross_entropy(
+                hf.reshape(batch_size * seq_len, d_model),
+                params["lm_head"],
+                targets,
+                ignore_index=-100,
+                chunk_size=256,
+                weight_transposed=False,
+            )
+        else:
+            h = x_in + attn_proj
+            h2 = h * torch.rsqrt(h.float().pow(2).mean(dim=-1, keepdim=True) + 1e-5).to(dt) * params["norm2_w"]
+            ffn = (F.silu(h2 @ params["w_gate"]) * (h2 @ params["w_up"])) @ params["w_down"]
+            h = h + ffn
+            hf = h * torch.rsqrt(h.float().pow(2).mean(dim=-1, keepdim=True) + 1e-5).to(dt) * params["normf_w"]
+            logits = (hf.reshape(batch_size * seq_len, d_model) @ params["lm_head"]).float()
+            loss = F.cross_entropy(logits, targets, ignore_index=-100)
+        loss.backward()
+        if do_opt:
+            opt.step()
+        return loss
+
+    # 1. Loss parity check (BF16 parity budget: 5e-2)
+    torch.cuda.synchronize(dev)
+    loss_ref = _step(p_ref, opt_ref, False, do_opt=False)
+    torch.cuda.synchronize(dev)
+    loss_met = _step(p_met, opt_met, True, do_opt=False)
+    torch.cuda.synchronize(dev)
+    loss_err = float(abs(loss_met.item() - loss_ref.item()))
+    parity_ok = loss_err <= 5e-2
+    opt_met.zero_grad(set_to_none=True)
+    opt_ref.zero_grad(set_to_none=True)
+
+    # 2. Clean apples-to-apples active peak VRAM (fwd + bwd + AdamW.step(), state initialized)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    _ = _step(p_ref, opt_ref, False, do_opt=True)
+    torch.cuda.synchronize(dev)
+    torch_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
+    opt_ref.zero_grad(set_to_none=True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+    _ = _step(p_met, opt_met, True, do_opt=True)
+    torch.cuda.synchronize(dev)
+    metal_peak_mib = round(torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 2)
+    opt_met.zero_grad(set_to_none=True)
+
+    # 3. Interleaved ABBA full training step timing (fwd + bwd + AdamW.step())
+    def _meas_step(use_metal: bool) -> float:
+        params = p_met if use_metal else p_ref
+        opt = opt_met if use_metal else opt_ref
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            _step(params, opt, use_metal, do_opt=True)
+        e.record()
+        torch.cuda.synchronize(dev)
+        return s.elapsed_time(e) / max(1, iters)
+
+    for _ in range(warmup):
+        _step(p_met, opt_met, True, do_opt=True)
+        _step(p_ref, opt_ref, False, do_opt=True)
+    torch.cuda.synchronize(dev)
+    m1 = _meas_step(True)
+    t1 = _meas_step(False)
+    t2 = _meas_step(False)
+    m2 = _meas_step(True)
+    metal_ms = round(0.5 * (m1 + m2), 3)
+    torch_ms = round(0.5 * (t1 + t2), 3)
+    vram_saved_mib = round(torch_peak_mib - metal_peak_mib, 2)
+
+    return {
+        "shape": f"B={batch_size},T={seq_len},D={d_model},H={n_heads},FFN={d_ff},V={vocab}",
+        "dtype": "bfloat16",
+        "tokens_per_step": batch_size * seq_len,
+        "includes_adamw_step": True,
+        "loss_metal": round(float(loss_met.item()), 5),
+        "loss_torch": round(float(loss_ref.item()), 5),
+        "loss_abs_err": float(f"{loss_err:.3e}"),
+        "loss_parity_ok": parity_ok,
+        "metal_bf16_step_ms": metal_ms,
+        "torch_eager_bf16_step_ms": torch_ms,
+        "step_speedup_x": round(torch_ms / max(metal_ms, 1e-6), 3),
+        "metal_bf16_peak_vram_mib": metal_peak_mib,
+        "torch_eager_bf16_peak_vram_mib": torch_peak_mib,
+        "vram_saved_mib": vram_saved_mib,
+        "status": "PASS" if parity_ok else "FAIL",
+    }
+
+
 def bench_qwen4_decode_block(
     *,
     metal_bin: str | None = None,
@@ -4237,6 +4700,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--bench-sm120-row128", action="store_true")
     ap.add_argument("--bench-e2e", action="store_true", help="Run Transformer Block + 64K LM Head fwd+bwd ABBA step benchmark")
+    ap.add_argument("--bench-e2e-bf16", action="store_true", help="Run BF16 Transformer Block + 64K LM Head fwd+bwd ABBA step benchmark (native BF16 metal hot path)")
     ap.add_argument("--bench-qwen4-decode", action="store_true", help="Run Wave-9A mini Qwen4 decode-block 5-kernel benchmark")
     args = ap.parse_args()
     if args.bench_qwen4_decode:
@@ -4245,6 +4709,10 @@ def main() -> int:
         return 0 if rep["status"] == "PASS" else 1
     if args.bench_e2e:
         rep = bench_transformer_64k_step(metal_bin=args.metal_bin)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["status"] == "PASS" else 1
+    if args.bench_e2e_bf16:
+        rep = bench_transformer_64k_step_bf16(metal_bin=args.metal_bin)
         print(json.dumps(rep, indent=2))
         return 0 if rep["status"] == "PASS" else 1
     if args.self_test:
