@@ -648,7 +648,7 @@ def run_spec_decode_benchmark(
             cg = _capture_static_drafter_graph(drafter, d_kv, dev)
         t0 = time.perf_counter()
         draft_events: list[tuple[Any, Any]] = []
-        if native_recurrent_crop and use_kv_verify and ids.shape[1] < target_len:
+        if use_kv_verify and ids.shape[1] < target_len and (native_recurrent_crop or eagle_active):
             # One full-prompt prefill on Round 0: captures committed_h with identical prefill to _greedy_baseline.
             _last_h_nr: list[Any] = [None]
             with _eagle_final_norm_hook(teacher, _last_h_nr) as _hooked_nr:
