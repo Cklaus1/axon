@@ -311,6 +311,8 @@ def run_micode_first(
     verify_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
     review_fn: Callable[[str, str], tuple[bool, str, dict[str, Any]]] | None = None,
     diff_fn: Callable[[Path, list[str] | None], str] | None = None,
+    auto_failfast: bool = True,
+    greenfield_timeout_s: int = 90,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -328,6 +330,15 @@ def run_micode_first(
     reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
     differ = diff_fn or _git_diff_files
 
+    # Classify task and compute effective timeout
+    task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
+    task_class = task_info['task_class']
+    if auto_failfast and task_class == 'greenfield_large':
+        effective_timeout_s = min(timeout_s, greenfield_timeout_s)
+    else:
+        effective_timeout_s = timeout_s
+    failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
+
     attempt_prompt = prompt
     last_diff = ""
     last_error = ""
@@ -340,9 +351,9 @@ def run_micode_first(
     for attempt in range(1, max_attempts + 1):
         attempts_used = attempt
         elapsed = time.monotonic() - t0
-        remaining = max(1, int(timeout_s - elapsed))
-        if elapsed >= timeout_s and attempt > 1:
-            last_error = f"total time budget {timeout_s}s exhausted before attempt {attempt}"
+        remaining = max(1, int(effective_timeout_s - elapsed))
+        if elapsed >= effective_timeout_s and attempt > 1:
+            last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
             break
 
         rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
@@ -358,6 +369,9 @@ def run_micode_first(
         last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
         if rc != 0 and not last_diff.strip():
             last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+            # Failfast: greenfield_large timeout with empty diff -> break immediately
+            if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
+                break
             attempt_prompt = (
                 f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
                 f"Error:\n{last_error}\nFix cleanly and verify."
@@ -437,6 +451,9 @@ def run_micode_first(
             "latency_ms": latency_ms,
             "diff_chars": len(last_diff),
             "sft_written": sft_written,
+            "task_class": task_class,
+            "effective_timeout_s": effective_timeout_s,
+            "failfast_saved_s": failfast_saved_s,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -447,6 +464,9 @@ def run_micode_first(
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
             "receipt_path": str(p["receipts"]),
+            "task_class": task_class,
+            "effective_timeout_s": effective_timeout_s,
+            "failfast_saved_s": failfast_saved_s,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -487,6 +507,9 @@ def run_micode_first(
         "latency_ms": latency_ms,
         "diff_chars": len(last_diff),
         "error_tail": last_error[:500],
+        "task_class": task_class,
+        "effective_timeout_s": effective_timeout_s,
+        "failfast_saved_s": failfast_saved_s,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -498,6 +521,9 @@ def run_micode_first(
         "latency_ms": latency_ms,
         "review_verdict": last_review_verdict,
         "error": last_error[:500],
+        "task_class": task_class,
+        "effective_timeout_s": effective_timeout_s,
+        "failfast_saved_s": failfast_saved_s,
     }
 
 
@@ -636,6 +662,116 @@ def record_escalation(
         "sft_path": str(p["sft"]),
         "receipt_path": str(p["receipts"]),
     }
+
+def classify_micode_task(
+    prompt: str,
+    files: list[str] | None,
+    repo: Path,
+    domain: str,
+    forge_dir: Path = DEFAULT_FORGE_DIR,
+) -> dict[str, Any]:
+    """Classify a micode task as greenfield_large or surgical_edit and recommend timeout/retries."""
+    is_greenfield = False
+
+    # Check if any target file doesn't exist yet (greenfield signal)
+    if files:
+        for rel in files:
+            if not (repo / rel).exists():
+                is_greenfield = True
+                break
+
+    # Check prompt for "create" new script/module or large line counts
+    prompt_lower = prompt.lower().strip()
+    if prompt_lower.startswith("create ") or re.search(r'\bcreate\b', prompt_lower):
+        is_greenfield = True
+    if re.search(r'\b([2-9]\d{2}|\d{4,})\s*lines?\b', prompt):
+        is_greenfield = True
+
+    # Check if domain is in zero_local_domains from RSI receipt
+    is_zero_local_domain = False
+    receipt_path = forge_dir / "telemetry" / "RSI_LOOP_VELOCITY_RECEIPT.json"
+    if receipt_path.is_file():
+        try:
+            receipt_data = json.loads(receipt_path.read_text(encoding="utf-8", errors="replace"))
+            zero_domains = receipt_data.get("zero_local_domains", [])
+            if domain in zero_domains:
+                is_greenfield = True
+                is_zero_local_domain = True
+        except (json.JSONDecodeError, OSError, ValueError):
+            pass  # safely ignore parse errors
+
+    if is_greenfield:
+        return {
+            "task_class": "greenfield_large",
+            "is_zero_local_domain": is_zero_local_domain,
+            "recommended_timeout_s": 90,
+            "recommended_max_attempts": 1,
+        }
+    else:
+        return {
+            "task_class": "surgical_edit",
+            "is_zero_local_domain": is_zero_local_domain,
+            "recommended_timeout_s": 300,
+            "recommended_max_attempts": 2,
+        }
+
+
+def plan_surgical_chunks(prompt: str, target_lines: int = 120) -> list[dict[str, Any]]:
+    """Split multi-requirement prompts into <=3 surgical waves for local resolution."""
+    # Parse numbered requirements: 1. foo, 2. bar, 3. baz, etc.
+    numbered = re.findall(r'^\s*\d+\.\s+(.+?)$', prompt, re.MULTILINE)
+    # Parse bullet lines: - foo, * foo, etc.
+    bullets = re.findall(r'^\s*[-*]\s+(.+?)$', prompt, re.MULTILINE)
+
+    requirements = numbered if numbered else bullets
+
+    if not requirements:
+        # Single requirement - one wave
+        return [{
+            "wave": 1,
+            "description": "All requirements (single-task)",
+            "target_lines": target_lines,
+            "requirements": [prompt.strip()],
+        }]
+
+    if len(requirements) <= 3:
+        # Each requirement gets its own wave
+        waves = []
+        for i, req in enumerate(requirements, 1):
+            waves.append({
+                "wave": i,
+                "description": f"Wave {i}: {req[:80]}",
+                "target_lines": target_lines,
+                "requirements": [req],
+            })
+        return waves[:3]
+
+    # More than 3 requirements: group into 3 waves
+    wave1_reqs = requirements[:len(requirements) // 3 + 1]  # core types/interfaces
+    wave2_reqs = requirements[len(requirements) // 3 + 1:2 * len(requirements) // 3 + 1]  # implementation
+    wave3_reqs = requirements[2 * len(requirements) // 3 + 1:]  # CLI + self-test
+
+    waves = [
+        {
+            "wave": 1,
+            "description": "Core types and interfaces",
+            "target_lines": target_lines,
+            "requirements": wave1_reqs,
+        },
+        {
+            "wave": 2,
+            "description": "Implementation",
+            "target_lines": target_lines,
+            "requirements": wave2_reqs,
+        },
+        {
+            "wave": 3,
+            "description": "CLI wiring and self-test",
+            "target_lines": target_lines,
+            "requirements": wave3_reqs,
+        },
+    ]
+    return waves
 
 
 def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
@@ -795,6 +931,172 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                     forge_dir=forge,
                 )
 
+
+    def test_classify_micode_task_greenfield_vs_surgical(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            forge = Path(td) / "forge"
+            forge.mkdir()
+
+            # Greenfield: file doesn't exist yet
+            result = classify_micode_task(
+                prompt="Fix parser bug",
+                files=["new_file.py"],
+                repo=repo,
+                domain="compiler",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "greenfield_large")
+            self.assertFalse(result["is_zero_local_domain"])
+
+            # Surgical: all files exist
+            (repo / "existing.py").write_text("pass", encoding="utf-8")
+            result = classify_micode_task(
+                prompt="Fix parser bug",
+                files=["existing.py"],
+                repo=repo,
+                domain="compiler",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "surgical_edit")
+
+            # Greenfield: prompt mentions "create"
+            result = classify_micode_task(
+                prompt="Create a new module for tokenization",
+                files=None,
+                repo=repo,
+                domain="compiler",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "greenfield_large")
+
+            # Greenfield: prompt mentions 200+ lines
+            result = classify_micode_task(
+                prompt="Refactor the codebase to add 250 lines of new functionality",
+                files=None,
+                repo=repo,
+                domain="compiler",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "greenfield_large")
+
+            # Zero-local domain detection
+            telemetry_dir = forge / "telemetry"
+            telemetry_dir.mkdir(parents=True)
+            receipt_path = telemetry_dir / "RSI_LOOP_VELOCITY_RECEIPT.json"
+            receipt_path.write_text(
+                json.dumps({"zero_local_domains": ["experimental"]}),
+                encoding="utf-8",
+            )
+            result = classify_micode_task(
+                prompt="Fix something minor",
+                files=["existing.py"],
+                repo=repo,
+                domain="experimental",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "greenfield_large")
+            self.assertTrue(result["is_zero_local_domain"])
+
+            # Malformed JSON safely ignored
+            receipt_path.write_text("{not valid json", encoding="utf-8")
+            result = classify_micode_task(
+                prompt="Fix parser bug",
+                files=["existing.py"],
+                repo=repo,
+                domain="compiler",
+                forge_dir=forge,
+            )
+            self.assertEqual(result["task_class"], "surgical_edit")
+            self.assertFalse(result["is_zero_local_domain"])
+
+    def test_auto_failfast_breaks_after_one_timeout_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            forge = Path(td) / "forge"
+            forge.mkdir()
+            calls = {"n": 0}
+
+            def fake_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                calls["n"] += 1
+                return 124, "", "timed out"  # timeout with no diff
+
+            result = run_micode_first(
+                prompt="Create a large module with 300 lines",  # greenfield_large
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                diff_fn=lambda rp, fl: "",  # empty diff
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+            )
+            # Should break after 1 attempt, not burn 2
+            self.assertEqual(calls["n"], 1)
+            self.assertFalse(result["local_resolved"])
+            self.assertEqual(result["task_class"], "greenfield_large")
+            self.assertEqual(result["effective_timeout_s"], 90)
+            self.assertEqual(result["failfast_saved_s"], 210.0)
+
+            # Without auto_failfast, should try twice
+            calls["n"] = 0
+            result2 = run_micode_first(
+                prompt="Create a large module with 300 lines",
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                diff_fn=lambda rp, fl: "",
+                auto_failfast=False,
+            )
+            self.assertEqual(calls["n"], 2)
+            self.assertFalse(result2["local_resolved"])
+
+    def test_plan_surgical_chunks_structured_waves(self) -> None:
+        # Single requirement
+        waves = plan_surgical_chunks("Fix the parser bug in tier3a.rs")
+        self.assertEqual(len(waves), 1)
+        self.assertEqual(waves[0]["wave"], 1)
+        self.assertIn("single-task", waves[0]["description"].lower())
+
+        # Two numbered requirements
+        prompt = "1. Add tokenizer for Rust\n2. Add parser for expressions"
+        waves = plan_surgical_chunks(prompt, target_lines=100)
+        self.assertEqual(len(waves), 2)
+        self.assertEqual(waves[0]["wave"], 1)
+        self.assertEqual(waves[1]["wave"], 2)
+        self.assertIn("tokenizer", waves[0]["requirements"][0].lower())
+        self.assertIn("parser", waves[1]["requirements"][0].lower())
+
+        # Four requirements -> grouped into 3 waves
+        prompt = """
+1. Define AST types
+2. Implement lexer
+3. Implement parser
+4. Add CLI and tests
+"""
+        waves = plan_surgical_chunks(prompt, target_lines=120)
+        self.assertEqual(len(waves), 3)
+        self.assertEqual(waves[0]["wave"], 1)
+        self.assertEqual(waves[1]["wave"], 2)
+        self.assertEqual(waves[2]["wave"], 3)
+        self.assertEqual(waves[0]["target_lines"], 120)
+        self.assertEqual(waves[1]["target_lines"], 120)
+        self.assertEqual(waves[2]["target_lines"], 120)
+
+        # Bullet-style requirements
+        prompt = "- Add type checker\n- Add error recovery\n- Add REPL"
+        waves = plan_surgical_chunks(prompt, target_lines=80)
+        self.assertEqual(len(waves), 3)
+        self.assertEqual(waves[0]["target_lines"], 80)
+
+
     def test_build_tool_env_preserves_path_order_skips_missing_and_dedups(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -840,6 +1142,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--timeout-s", type=int, default=300)
     p_run.add_argument("--dual-review", action="store_true")
     p_run.add_argument("--model", default=None)
+    p_run.add_argument("--no-auto-failfast", dest="no_auto_failfast", action="store_true",
+                       help="Disable automatic failfast for greenfield_large tasks")
+    p_run.add_argument("--greenfield-timeout-s", type=int, default=90,
+                       help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -852,6 +1158,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--verify-cmd", default="")
     p_rec.add_argument("--verify-ok", action="store_true")
     p_rec.add_argument("--approved", action="store_true")
+
+    p_plan = sub.add_parser("plan-chunks",
+                           help="Split a multi-requirement prompt into surgical waves")
+    p_plan.add_argument("--prompt", required=True)
+    p_plan.add_argument("--target-lines", type=int, default=120)
 
     sub.add_parser("stats", help="Print micode-first win rate and harvested corpus counts")
 
@@ -873,6 +1184,8 @@ def main(argv: list[str] | None = None) -> int:
             dual_review=args.dual_review,
             model=args.model,
             forge_dir=args.forge_dir,
+            auto_failfast=not args.no_auto_failfast,
+            greenfield_timeout_s=args.greenfield_timeout_s,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2
@@ -898,6 +1211,11 @@ def main(argv: list[str] | None = None) -> int:
             forge_dir=args.forge_dir,
         )
         print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "plan-chunks":
+        waves = plan_surgical_chunks(args.prompt, args.target_lines)
+        print(json.dumps(waves, indent=2))
         return 0
 
     if args.cmd == "stats":
