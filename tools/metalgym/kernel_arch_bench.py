@@ -702,6 +702,217 @@ def _gen_ptx_gelu(spec: KernelSpec) -> str:
 
 
 # ---------------------------------------------------------------------------
+# PTX: vectorized online-softmax over rows of dim=128, multi-warp per CTA
+#
+#   out[r, :] = softmax(x[r, :])   with  dim = 128 = 32 lanes * 4 floats
+#
+#  - Exactly the fused_rmsnorm_v2 row layout: warp_id = tid.x >> 5,
+#    lane_id = tid.x & 31, warps_per_cta = ntid.x >> 5,
+#    row = ctaid.x * warps_per_cta + warp_id, early-return when row >= n_rows.
+#  - Each warp owns ONE row; lane l covers floats [4l, 4l+4) via a single
+#    128-bit ld.global{ch}.v4.f32 (LDG.E.128) and writes back via a single
+#    st.global{sh}.v4.f32 (STG.E.128).
+#  - Numerically stable online softmax:
+#      row_max  via max.f32 over the 4 lane floats + 5-step shfl.sync.bfly
+#      e_i      = ex2.approx[.ftz]((x_i - row_max) * log2(e)),
+#                 log2(e) = 1.4426950408889634 = 0x3FB8AA3B (exact f32)
+#      row_sum  via add.f32 over the 4 e_i + 5-step shfl.sync.bfly
+#      out_i    = e_i * rcp.approx[.ftz](row_sum)
+#    Subtracting row_max before exp keeps every exponent <= 0, so no overflow.
+# ---------------------------------------------------------------------------
+def _gen_ptx_fused_softmax_row128(spec: KernelSpec) -> str:
+    if spec.vectorization != 4:
+        raise ValueError(
+            f"fused_softmax_row128 requires vectorization=4 (128-bit LDG.E.128/STG.E.128), "
+            f"got vectorization={spec.vectorization}")
+    if spec.block_size % 32 != 0 or spec.block_size < 32:
+        raise ValueError(
+            f"fused_softmax_row128 needs block_size >= 32 and a multiple of 32 "
+            f"(8 warps/CTA at block=256), got {spec.block_size}")
+    ch = _cache_str(spec)
+    sh = _store_str(spec)
+    ex2_op = "ex2.approx.ftz.f32" if spec.fast_math else "ex2.approx.f32"
+    rcp_op = "rcp.approx.ftz.f32" if spec.fast_math else "rcp.approx.f32"
+
+    return f"""{_ptx_header(spec)}
+.visible .entry fused_softmax_row128_kernel(
+    .param .u64 x_ptr,
+    .param .u64 out_ptr,
+    .param .u32 n_rows
+)
+{{
+    .reg .u32   %r<16>;
+    .reg .u64   %rd<16>;
+    .reg .pred  %p<2>;
+    .reg .f32   %f<24>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [out_ptr];
+    ld.param.u32    %r1, [n_rows];
+
+    // Multi-warp per CTA: warp_id = tid.x >> 5, lane_id = tid.x & 31,
+    // warps_per_cta = ntid.x >> 5, row = ctaid.x * warps_per_cta + warp_id.
+    // Each warp owns ONE row of dim=128; lane l covers floats [4l, 4l+4)
+    // via 128-bit LDG.E.128 / STG.E.128.
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    mov.u32         %r8, %ntid.x;
+    shr.u32         %r4, %r2, 5;                 // warp_id
+    and.b32         %r5, %r2, 31;                // lane_id
+    shr.u32         %r8, %r8, 5;                 // warps_per_cta
+    mul.lo.u32      %r7, %r3, %r8;               // ctaid.x * warps_per_cta
+    add.u32         %r6, %r7, %r4;               // row
+
+    setp.ge.u32     %p1, %r6, %r1;
+    @%p1 ret;
+
+    // byte offset = (row * 128 + lane * 4) * 4
+    mul.wide.u32    %rd3, %r5, 4;                // lane * 4 floats
+    mul.wide.u32    %rd8, %r6, 128;              // row * 128 floats
+    or.b64          %rd9, %rd8, %rd3;            // offset = row*128 + lane*4
+    shl.b64         %rd12, %rd9, 2;              // * 4 bytes
+    add.u64         %rd4, %rd1, %rd12;           // &x[row, lane*4]
+    add.u64         %rd5, %rd2, %rd12;           // &out[row, lane*4]
+
+    ld.global{ch}.v4.f32  {{%f1, %f2, %f3, %f4}}, [%rd4];   // x (LDG.E.128)
+
+    // ---- (a) per-lane max of the 4 floats -------------------------------
+    max.f32         %f5, %f1, %f2;
+    max.f32         %f6, %f3, %f4;
+    max.f32         %f5, %f5, %f6;               // lane_max
+
+    // ---- (b) 5-step butterfly warp max -> every lane holds row_max ------
+    shfl.sync.bfly.b32 %f7, %f5, 16, 31, 0xffffffff;
+    max.f32         %f5, %f5, %f7;
+    shfl.sync.bfly.b32 %f7, %f5, 8, 31, 0xffffffff;
+    max.f32         %f5, %f5, %f7;
+    shfl.sync.bfly.b32 %f7, %f5, 4, 31, 0xffffffff;
+    max.f32         %f5, %f5, %f7;
+    shfl.sync.bfly.b32 %f7, %f5, 2, 31, 0xffffffff;
+    max.f32         %f5, %f5, %f7;
+    shfl.sync.bfly.b32 %f7, %f5, 1, 31, 0xffffffff;
+    max.f32         %f5, %f5, %f7;               // row_max in every lane
+
+    // ---- (c) e_i = ex2((x_i - row_max) * log2(e)), log2(e) = 0f3FB8AA3B --
+    sub.f32         %f1, %f1, %f5;
+    mul.f32         %f1, %f1, 0f3FB8AA3B;
+    {ex2_op} %f1, %f1;
+    sub.f32         %f2, %f2, %f5;
+    mul.f32         %f2, %f2, 0f3FB8AA3B;
+    {ex2_op} %f2, %f2;
+    sub.f32         %f3, %f3, %f5;
+    mul.f32         %f3, %f3, 0f3FB8AA3B;
+    {ex2_op} %f3, %f3;
+    sub.f32         %f4, %f4, %f5;
+    mul.f32         %f4, %f4, 0f3FB8AA3B;
+    {ex2_op} %f4, %f4;
+
+    // ---- (d) per-lane sum, then butterfly add -> row_sum in every lane --
+    add.f32         %f9, %f1, %f2;
+    add.f32         %f9, %f9, %f3;
+    add.f32         %f9, %f9, %f4;               // lane_sum
+    shfl.sync.bfly.b32 %f10, %f9, 16, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 8, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff;
+    add.f32         %f9, %f9, %f10;              // row_sum in every lane
+
+    // ---- (e) normalize and write back ----------------------------------
+    {rcp_op} %f9, %f9;                           // inv_sum
+    mul.f32         %f11, %f1, %f9;
+    mul.f32         %f12, %f2, %f9;
+    mul.f32         %f13, %f3, %f9;
+    mul.f32         %f14, %f4, %f9;
+
+    st.global{sh}.v4.f32  [%rd5], {{%f11, %f12, %f13, %f14}};   // STG.E.128
+    ret;
+}}
+"""
+
+
+# ---------------------------------------------------------------------------
+# PTX: vectorized SiLU  (out[i] = silu(x[i]) = x[i] * sigmoid(x[i]))
+#
+#  - Exact swiglu_v4 128-bit layout: ld.global{ch}.v4.f32 on x (LDG.E.128),
+#    st.global{sh}.v4.f32 on out (STG.E.128); one v4 of floats per thread.
+#  - sigmoid via exp(-x) = ex2(-x * log2(e)), -log2(e) = 0fBFB8AA3B,
+#    + 1.0, then rcp.approx[.ftz].f32, then mul by x.
+# ---------------------------------------------------------------------------
+def _gen_ptx_silu_v4(spec: KernelSpec) -> str:
+    if spec.vectorization != 4:
+        raise ValueError(
+            f"silu_v4 requires vectorization=4 (128-bit LDG.E.128/STG.E.128), "
+            f"got vectorization={spec.vectorization}")
+    ch = _cache_str(spec)
+    sh = _store_str(spec)
+    exp_op = "ex2.approx.ftz.f32" if spec.fast_math else "ex2.approx.f32"
+    rcp_op = "rcp.approx.ftz.f32" if spec.fast_math else "rcp.approx.f32"
+
+    return f"""{_ptx_header(spec)}
+.visible .entry silu_v4_kernel(
+    .param .u64 x_ptr,
+    .param .u64 out_ptr,
+    .param .u32 n_vecs
+)
+{{
+    .reg .u32   %r<10>;
+    .reg .u64   %rd<10>;
+    .reg .pred  %p<2>;
+    .reg .f32   %f<24>;
+
+    ld.param.u64    %rd1, [x_ptr];
+    ld.param.u64    %rd2, [out_ptr];
+    ld.param.u32    %r1, [n_vecs];
+
+    mov.u32         %r2, %tid.x;
+    mov.u32         %r3, %ctaid.x;
+    mov.u32         %r4, %ntid.x;
+    mul.lo.u32      %r5, %r3, %r4;
+    add.u32         %r6, %r5, %r2;
+
+    setp.ge.u32     %p1, %r6, %r1;
+    @%p1 ret;
+
+    mul.wide.u32    %rd3, %r6, 16;
+    add.u64         %rd4, %rd1, %rd3;
+    add.u64         %rd5, %rd2, %rd3;
+
+    ld.global{ch}.v4.f32  {{%f1, %f2, %f3, %f4}}, [%rd4];   // x (LDG.E.128)
+
+    // silu(x) = x / (1 + exp(-x));  exp(-x) = ex2(-x * log2(e)), -log2(e) = 0fBFB8AA3B
+    mul.f32         %f5, %f1, 0fBFB8AA3B;
+    {exp_op} %f5, %f5;
+    add.f32         %f5, %f5, 0f3F800000;        // + 1.0
+    {rcp_op} %f5, %f5;                            // sigmoid(x)
+    mul.f32         %f9, %f1, %f5;                // silu(x)
+    mul.f32         %f10, %f2, 0fBFB8AA3B;
+    {exp_op} %f10, %f10;
+    add.f32         %f10, %f10, 0f3F800000;
+    {rcp_op} %f10, %f10;
+    mul.f32         %f11, %f2, %f10;
+    mul.f32         %f12, %f3, 0fBFB8AA3B;
+    {exp_op} %f12, %f12;
+    add.f32         %f12, %f12, 0f3F800000;
+    {rcp_op} %f12, %f12;
+    mul.f32         %f13, %f3, %f12;
+    mul.f32         %f14, %f4, 0fBFB8AA3B;
+    {exp_op} %f14, %f14;
+    add.f32         %f14, %f14, 0f3F800000;
+    {rcp_op} %f14, %f14;
+    mul.f32         %f15, %f4, %f14;
+
+    st.global{sh}.v4.f32  [%rd5], {{%f9, %f11, %f13, %f15}};   // STG.E.128
+    ret;
+}}
+"""
+
+
+# ---------------------------------------------------------------------------
 # Kernel generator dispatch
 # ---------------------------------------------------------------------------
 _KERNEL_GENERATORS: dict[str, Callable[[KernelSpec], str]] = {
@@ -711,6 +922,8 @@ _KERNEL_GENERATORS: dict[str, Callable[[KernelSpec], str]] = {
     "silu": _gen_ptx_silu,
     "gelu": _gen_ptx_gelu,
     "swiglu_v4": _gen_ptx_swiglu_v4,
+    "fused_softmax_row128": _gen_ptx_fused_softmax_row128,
+    "silu_v4": _gen_ptx_silu_v4,
 }
 
 
@@ -802,7 +1015,7 @@ _SASS_OPCODE_PATTERNS: dict[str, str] = {
     "LDG.E.128": r"LDG\.\s*E?\.?128",
     "LDG.E.64": r"LDG\.\s*E?\.?64",
     "LDG.E": r"LDG\b",
-    "STG.E.128": r"STG\.\s*E?\.?128",
+    "STG.E.128": r"STG\.\s*E?\.(?:\w+\.)*128",
     "STG.E": r"STG\b",
     "FFMA": r"FFMA\b",
     "FMUL": r"FMUL\b",
@@ -1192,6 +1405,83 @@ def verify_swiglu_v4(cubin_bytes: bytes, spec: KernelSpec, *, n: int = 16_777_21
     }
 
 
+def verify_fused_softmax_row128(cubin_bytes: bytes, spec: KernelSpec, *, n_rows: int = 131_072, dim: int = 128, device: str = "cuda:0") -> dict[str, Any]:
+    assert_gpu0_only(device)
+    torch.cuda.set_device(0)
+
+    if dim != 128:
+        raise ValueError(f"fused_softmax_row128 is compiled for dim=128, got dim={dim}")
+
+    x = torch.randn((n_rows, dim), dtype=torch.float32, device=device)
+    out = torch.zeros_like(x)
+
+    block_size = spec.block_size
+    if block_size % 32 != 0 or block_size < 32:
+        raise ValueError(f"fused_softmax_row128 needs block_size >= 32 and a multiple of 32, got {block_size}")
+    rows_per_block = block_size // 32
+    grid_size = (n_rows + rows_per_block - 1) // rows_per_block
+
+    timing = launch_cubin_kernel(
+        cubin_bytes, "fused_softmax_row128_kernel",
+        grid=(grid_size, 1, 1), block=(block_size, 1, 1),
+        args=[x, out, n_rows], device=device,
+    )
+
+    expected = torch.softmax(x, dim=-1)
+    max_err = (out - expected).abs().max().item()
+    # Honest HBM traffic: read x (n_rows*dim*4) + write out (n_rows*dim*4)
+    bytes_transferred = n_rows * dim * 8
+    achieved_gbps = (bytes_transferred / (timing["avg_kernel_ms"] / 1000.0)) / 1e9
+
+    return {
+        "correct": max_err < 1e-4,
+        "wrong_acc": 0 if max_err < 1e-4 else 1,
+        "max_error": max_err,
+        "n_elements": n_rows * dim,
+        "achieved_gbps": round(achieved_gbps, 2),
+        "bandwidth_ratio": round(achieved_gbps / _HBM_PEAK_GBPS, 4),
+        **timing,
+    }
+
+
+def verify_silu_v4(cubin_bytes: bytes, spec: KernelSpec, *, n: int = 16_777_216, device: str = "cuda:0") -> dict[str, Any]:
+    assert_gpu0_only(device)
+    torch.cuda.set_device(0)
+
+    n = (n // 4) * 4
+    x = torch.randn(n, dtype=torch.float32, device=device)
+    out = torch.zeros(n, dtype=torch.float32, device=device)
+
+    n_vecs = n // 4
+    block_size = spec.block_size
+    grid_size = (n_vecs + block_size - 1) // block_size
+
+    timing = launch_cubin_kernel(
+        cubin_bytes, "silu_v4_kernel",
+        grid=(grid_size, 1, 1), block=(block_size, 1, 1),
+        args=[x, out, n_vecs], device=device,
+    )
+
+    expected = torch.nn.functional.silu(x)
+    max_err = (out - expected).abs().max().item()
+    mean_err = (out - expected).abs().mean().item()
+
+    # traffic: read x + write out = 2 * n * 4 bytes
+    bytes_transferred = 2 * n * 4
+    achieved_gbps = (bytes_transferred / (timing["avg_kernel_ms"] / 1000.0)) / 1e9
+
+    return {
+        "correct": max_err < 5e-4,
+        "wrong_acc": 0 if max_err < 5e-4 else 1,
+        "max_error": max_err,
+        "mean_error": mean_err,
+        "n_elements": n,
+        "achieved_gbps": round(achieved_gbps, 2),
+        "bandwidth_ratio": round(achieved_gbps / _HBM_PEAK_GBPS, 4),
+        **timing,
+    }
+
+
 _VERIFY_FUNCS: dict[str, Callable[..., dict[str, Any]]] = {
     "scale": verify_scale_kernel,
     "fused_rmsnorm_scale": verify_fused_rmsnorm_scale,
@@ -1199,6 +1489,8 @@ _VERIFY_FUNCS: dict[str, Callable[..., dict[str, Any]]] = {
     "silu": verify_silu_kernel,
     "gelu": verify_gelu_kernel,
     "swiglu_v4": verify_swiglu_v4,
+    "fused_softmax_row128": verify_fused_softmax_row128,
+    "silu_v4": verify_silu_v4,
 }
 
 
@@ -1314,7 +1606,12 @@ def bench_one(kernel_name: str, spec: KernelSpec, *, device: str = "cuda:0", wri
 # ---------------------------------------------------------------------------
 # Ablation
 # ---------------------------------------------------------------------------
-_FIXED_VEC4_KERNELS = frozenset({"fused_rmsnorm_v2", "swiglu_v4"})
+_FIXED_VEC4_KERNELS = frozenset({
+    "fused_rmsnorm_v2",
+    "swiglu_v4",
+    "fused_softmax_row128",
+    "silu_v4",
+})
 
 
 def run_ablation(kernel_name: str, *, device: str = "cuda:0", write_sass: bool = False, sass_dir: Path | None = None) -> list[dict[str, Any]]:
