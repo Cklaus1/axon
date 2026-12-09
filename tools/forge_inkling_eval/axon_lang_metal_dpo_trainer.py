@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Train `axon-lang-metal-coding-dpo` on Qwen3.5-4B (GPU 0 ONLY!) using SimPO.
+
+Refines `/var/lib/axon-forge/adapters/axon-lang-metal-coding-lora` from
+`/var/lib/axon-forge/adapters/coding-reviewer-bundle/coding_reviewer_unified_dpo.jsonl`
+(rows with `wrong_acc == 0`, non-empty prompt/chosen/rejected, chosen != rejected, deterministic domain-balanced
+train/val split across `axon_lang_dpo` / `metal_dpo` / `micode_dpo`) and runs a preference evaluation (pref_acc, margin, NLL)
+before and after training.
+
+Safety guards (fail-closed):
+  * `assert_gpu0_only(device)` refuses `cuda:1`, `gpu1`, and every GPU other than `cuda:0`/`cpu`.
+  * Frozen baseline filenames (`axon_tools_perf_baseline.json`, `trainbench_baseline.json`,
+    `trainbench_track_b_baseline.json`) are refused in any output path.
+  * Zero raw secrets printed; zero network calls.
+  * `--self-test` is 100% hermetic: no torch/transformers/peft import, no GPU, no network, < 1s.
+
+`--run` executes live GPU-0 training and writes
+`/var/lib/axon-forge/telemetry/AXON_LANG_METAL_DPO_REPORT.json` (configurable via `--report-out`).
+The adapter is saved to `--adapter-out` only when `should_promote_dpo` returns True.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ADAPTER_NAME = "axon-lang-metal-coding-dpo"
+DEFAULT_DPO_JSONL = Path("/var/lib/axon-forge/adapters/coding-reviewer-bundle/coding_reviewer_unified_dpo.jsonl")
+DEFAULT_BASE_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
+DEFAULT_INIT_ADAPTER = Path("/var/lib/axon-forge/adapters/axon-lang-metal-coding-lora")
+DEFAULT_ADAPTER_OUT = Path("/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo")
+DEFAULT_REPORT_OUT = Path("/var/lib/axon-forge/telemetry/AXON_LANG_METAL_DPO_REPORT.json")
+DEFAULT_DOMAINS = ("axon_lang_dpo", "metal_dpo", "micode_dpo")
+
+FORBIDDEN_GPU1_TOKENS = ("gpu1", "gpu-1", ":18307", ":18308", "cere-t4", "prod-t4")
+FROZEN_BASELINE_FILENAMES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+
+# ---------------------------------------------------------------------------
+# Safety guards
+# ---------------------------------------------------------------------------
+def assert_gpu0_only(device: str) -> None:
+    """Fail-closed GPU guard: allows only `cuda:0` (or `cpu`); refuses every other device."""
+    dev = device.strip().lower()
+    if dev in FORBIDDEN_GPU1_TOKENS or any(bad in dev for bad in FORBIDDEN_GPU1_TOKENS):
+        raise ValueError(f"{ADAPTER_NAME} strictly refuses GPU 1 target: {device!r}")
+    allowed = {"cuda:0", "cpu"}
+    if dev not in allowed:
+        raise ValueError(
+            f"{ADAPTER_NAME} strictly allows cuda:0 or cpu only, got {device!r}"
+        )
+
+    if dev == "cuda:0":
+        cvid = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if cvid:
+            parts = [p.strip() for p in cvid.split(",") if p.strip()]
+            if parts != ["0"]:
+                raise ValueError(f"{ADAPTER_NAME} refuses non-GPU-0 CUDA_VISIBLE_DEVICES: {cvid!r}")
+
+
+def assert_output_path_safe(path: Any) -> None:
+    """Refuse frozen-baseline filenames in any output path (case-insensitive substring match)."""
+    low = str(path).lower()
+    for name in FROZEN_BASELINE_FILENAMES:
+        if name in low:
+            raise ValueError(
+                f"Refusing frozen baseline path {str(path)!r}: filename {name!r} is reserved"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Prompt framing
+# ---------------------------------------------------------------------------
+def format_dpo_pair(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Assemble the prompt, chosen, and rejected texts for one DPO pair."""
+    system_text = (
+        "<|im_start|>system\n/no_think\n"
+        "You are an Axon language and @metal compiler expert. Output correct, verified code."
+        "<|im_end|>\n<|im_start|>user\n"
+    )
+    prompt_text = f"{system_text}{row['prompt']}<|im_end|>\n<|im_start|>assistant\n"
+    chosen_text = f"{row['chosen']}<|im_end|>"
+    rejected_text = f"{row['rejected']}<|im_end|>"
+    return prompt_text, chosen_text, rejected_text
+
+
+# ---------------------------------------------------------------------------
+# Data loader
+# ---------------------------------------------------------------------------
+def load_dpo_pairs(
+    jsonl_path: Path | str,
+    *,
+    domains: tuple[str, ...] = DEFAULT_DOMAINS,
+    max_train: int = 800,
+    max_val: int = 240,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read the DPO JSONL, keep `wrong_acc == 0` rows with valid chosen/rejected, and
+
+    deterministically balance the requested domains across `split == "train"` / `"val"`
+    buckets (seeded shuffle inside each bucket), returning `(train_rows, val_rows)`.
+    """
+    path = Path(jsonl_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"DPO corpus missing: {path}")
+    wanted = set(domains)
+    buckets: dict[str, list[dict[str, Any]]] = {"train": [], "val": []}
+    seen_hashes: set[str] = set()
+    with path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if rec.get("split") not in ("train", "val"):
+                continue
+            if rec.get("domain") not in wanted:
+                continue
+            raw_wa = rec.get("wrong_acc")
+            try:
+                wrong_acc = 0 if raw_wa is None else int(raw_wa)
+            except (TypeError, ValueError):
+                continue
+            if wrong_acc != 0:
+                continue
+            prompt = str(rec.get("prompt") or "").strip()
+            chosen = str(rec.get("chosen") or "").strip()
+            rejected = str(rec.get("rejected") or "").strip()
+            if not prompt or not chosen or not rejected:
+                continue
+            if chosen == rejected:
+                continue
+
+            h = str(rec.get("hash") or "").strip()
+            if h:
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+
+            buckets[str(rec["split"])].append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "domain": str(rec["domain"]),
+                    "hash": h,
+                }
+            )
+
+    def deterministic_holdout(rows: list[dict[str, Any]], val_ratio: float = 0.15) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        rng = random.Random(seed)
+        shuffled = list(rows)
+        rng.shuffle(shuffled)
+        n_val = max(1, int(len(shuffled) * val_ratio))
+        val = shuffled[:n_val]
+        train = shuffled[n_val:]
+        return train, val
+
+    train_candidates: list[dict[str, Any]] = []
+    val_candidates: list[dict[str, Any]] = []
+
+    by_dom_buckets = {"train": {}, "val": {}}
+    for split, rows in buckets.items():
+        for r in rows:
+            by_dom_buckets[split].setdefault(r["domain"], []).append(r)
+
+    for dom in domains:
+        train_rows_dom = by_dom_buckets["train"].get(dom, [])
+        val_rows_dom = by_dom_buckets["val"].get(dom, [])
+
+        if val_rows_dom or max_val <= 0 or not train_rows_dom:
+            train_candidates.extend(train_rows_dom)
+            val_candidates.extend(val_rows_dom)
+        else:
+            dom_train, dom_val = deterministic_holdout(train_rows_dom)
+            train_candidates.extend(dom_train)
+            val_candidates.extend(dom_val)
+
+    def balanced_sample(rows: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+        rng = random.Random(seed)
+        by_dom: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_dom.setdefault(r["domain"], []).append(r)
+        for dom in by_dom:
+            rng.shuffle(by_dom[dom])
+
+        # Guarantee minority domains keep all their rows
+        out: list[dict[str, Any]] = []
+        sorted_doms = sorted(by_dom.keys(), key=lambda d: len(by_dom[d]))
+
+        # A domain is a minority if it has fewer rows than the average quota per domain
+        avg_quota = cap // len(domains) if domains else 0
+        small_domains = []
+        for dom in sorted_doms:
+            if len(by_dom[dom]) <= avg_quota:
+                small_domains.append(dom)
+
+        for dom in small_domains:
+            if len(by_dom[dom]) <= cap - len(out):
+                out.extend(by_dom[dom])
+
+        remaining_quota = cap - len(out)
+        idx = {d: 0 for d in by_dom}
+        for dom in small_domains:
+            idx[dom] = len(by_dom[dom])
+
+        active_doms = [d for d in domains if d in by_dom and d not in small_domains]
+
+        while len(out) < cap and active_doms:
+            progressed = False
+            # Round robin across active domains
+            for d in list(active_doms):
+                if idx[d] < len(by_dom[d]):
+                    out.append(by_dom[d][idx[d]])
+                    idx[d] += 1
+                    progressed = True
+                    if len(out) >= cap:
+                        break
+            if not progressed:
+                active_doms = [d for d in active_doms if idx[d] < len(by_dom[d])]
+
+        rng.shuffle(out)
+        return out[:cap]
+
+    train_rows = balanced_sample(train_candidates, max_train)
+    val_rows = balanced_sample(val_candidates, max_val)
+    return train_rows, val_rows
+
+
+# ---------------------------------------------------------------------------
+# SimPO math
+# ---------------------------------------------------------------------------
+def compute_simpo_loss_scalar(
+    mean_logp_chosen: float,
+    mean_logp_rejected: float,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+    sft_weight: float = 0.1,
+) -> dict[str, float]:
+    margin = mean_logp_chosen - mean_logp_rejected
+    scaled = beta * margin - gamma
+
+    if scaled >= 0:
+        simpo_loss = math.log1p(math.exp(-scaled))
+    else:
+        simpo_loss = -scaled + math.log1p(math.exp(scaled))
+
+    nll_chosen = -mean_logp_chosen
+    total_loss = simpo_loss + sft_weight * nll_chosen
+
+    return {
+        "simpo_loss": simpo_loss,
+        "nll_chosen": nll_chosen,
+        "total_loss": total_loss,
+        "margin": margin,
+        "correct": 1.0 if margin > 0.0 else 0.0,
+    }
+
+
+def should_promote_dpo(
+    pre: dict[str, Any],
+    post: dict[str, Any],
+    max_nll_drift: float = 0.25,
+) -> tuple[bool, str]:
+    if post["pref_acc"] < pre["pref_acc"]:
+        return False, "Preference accuracy degraded"
+    if not (post["pref_acc"] > pre["pref_acc"] or post["mean_margin"] > pre["mean_margin"]):
+        return False, "No improvement in accuracy or margin"
+    if post["chosen_nll"] > pre["chosen_nll"] + max_nll_drift:
+        return False, "Chosen NLL drifted too much"
+    return True, "Promotion criteria met"
+
+
+# ---------------------------------------------------------------------------
+# Live training (lazy heavy imports; --self-test never reaches here)
+# ---------------------------------------------------------------------------
+def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
+    """Train `axon-lang-metal-coding-dpo` on GPU 0 and run preference evaluation."""
+    assert_gpu0_only(args.device)
+    assert_output_path_safe(args.adapter_out)
+    assert_output_path_safe(args.report_out)
+
+    # --- lazy heavy imports (hermetic self-test never loads these) ---
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+    from peft import PeftModel  # type: ignore
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+    train_rows, val_rows = load_dpo_pairs(
+        args.dpo_jsonl, domains=args.domains, max_train=args.max_train, max_val=args.max_val, seed=args.seed
+    )
+    if len(train_rows) < 8:
+        raise ValueError(f"Need >= 8 balanced train rows, got {len(train_rows)}")
+    if not val_rows:
+        raise ValueError("Need >= 1 held-out val row for evaluation")
+
+    dev = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+
+    tok = AutoTokenizer.from_pretrained(str(args.base_model), trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    eos_id = tok.eos_token_id if tok.eos_token_id is not None else tok.pad_token_id
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        str(args.base_model),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    base_model.config.use_cache = False
+
+    model = PeftModel.from_pretrained(base_model, str(args.init_adapter), is_trainable=True)
+
+    def _sequence_mean_logp(prompt_text: str, response_text: str) -> tuple[torch.Tensor, int]:
+        prompt_ids = tok.encode(prompt_text, add_special_tokens=False)
+        response_ids = tok.encode(response_text, add_special_tokens=False)
+        if not prompt_ids:
+            prompt_ids = [eos_id]
+        if not response_ids:
+            response_ids = [eos_id]
+
+        # Keep at least min(16, len(response_ids)) response tokens and len(p) + len(resp) <= max_seq_len.
+        min_resp = min(16, len(response_ids))
+        max_p = max(1, args.max_seq_len - min_resp)
+        p = prompt_ids[:max_p]
+        max_resp = max(1, args.max_seq_len - len(p))
+        resp = response_ids[:max_resp]
+
+        ids = p + resp
+        x = torch.tensor([ids], dtype=torch.long, device=dev)
+        logits = model(input_ids=x).logits
+
+        # Shifted log-probs: logits[0, i] predicts ids[i + 1].
+        # Response tokens start at ids[len(p)] -> predicted by logits[0, len(p) - 1 .. len(ids) - 2].
+        log_probs = F.log_softmax(logits[:, :-1, :].float(), dim=-1)
+        targets = x[:, 1:]
+
+        resp_logits = log_probs[0, len(p) - 1 :, :]
+        resp_targets = targets[0, len(p) - 1 :]
+
+        logp_resp = resp_logits.gather(1, resp_targets.unsqueeze(1)).squeeze(1)
+        mean_logp = logp_resp.mean()
+        return mean_logp, len(resp)
+
+    @torch.no_grad()
+    def _evaluate() -> dict[str, Any]:
+        model.eval()
+        margins = []
+        nlls_c = []
+        nlls_r = []
+        corrects = []
+        by_dom: dict[str, dict[str, list[float]]] = {}
+
+        for row in val_rows:
+            dom = row["domain"]
+            p_text, c_text, r_text = format_dpo_pair(row)
+            lp_c, _ = _sequence_mean_logp(p_text, c_text)
+            lp_r, _ = _sequence_mean_logp(p_text, r_text)
+
+            margin = (lp_c - lp_r).item()
+            nll_c = -lp_c.item()
+            nll_r = -lp_r.item()
+            correct = 1.0 if margin > 0 else 0.0
+
+            margins.append(margin)
+            nlls_c.append(nll_c)
+            nlls_r.append(nll_r)
+            corrects.append(correct)
+
+            d = by_dom.setdefault(dom, {"margin": [], "nll_c": [], "correct": []})
+            d["margin"].append(margin)
+            d["nll_c"].append(nll_c)
+            d["correct"].append(correct)
+
+        overall = {
+            "pref_acc": sum(corrects) / len(corrects),
+            "mean_margin": sum(margins) / len(margins),
+            "chosen_nll": sum(nlls_c) / len(nlls_c),
+            "rejected_nll": sum(nlls_r) / len(nlls_r),
+            "count": len(margins),
+        }
+
+        dom_out = {}
+        for dom, data in by_dom.items():
+            dom_out[dom] = {
+                "pref_acc": sum(data["correct"]) / len(data["correct"]),
+                "mean_margin": sum(data["margin"]) / len(data["margin"]),
+                "chosen_nll": sum(data["nll_c"]) / len(data["nll_c"]),
+                "count": len(data["correct"]),
+            }
+        overall["by_domain"] = dom_out
+        return overall
+
+    pre_dpo = _evaluate()
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
+
+    t0 = time.perf_counter()
+    for _epoch in range(args.epochs):
+        rng = random.Random(args.seed + _epoch)
+        order = list(train_rows)
+        rng.shuffle(order)
+        model.train()
+        opt.zero_grad(set_to_none=True)
+
+        n_ord = len(order)
+        for i, row in enumerate(order):
+            p_text, c_text, r_text = format_dpo_pair(row)
+            lp_c, _ = _sequence_mean_logp(p_text, c_text)
+            lp_r, _ = _sequence_mean_logp(p_text, r_text)
+
+            margin = lp_c - lp_r
+            scaled = args.beta * margin - args.gamma
+            simpo_loss = -F.logsigmoid(scaled)
+            nll_c = -lp_c
+            loss = simpo_loss + args.sft_weight * nll_c
+
+            chunk_start = (i // args.grad_accum) * args.grad_accum
+            window_size = min(args.grad_accum, n_ord - chunk_start)
+            (loss / window_size).backward()
+
+            if (i + 1) % args.grad_accum == 0 or i == n_ord - 1:
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+    train_seconds = round(time.perf_counter() - t0, 2)
+
+    post_dpo = _evaluate()
+
+    promote, reason = should_promote_dpo(pre_dpo, post_dpo)
+    adapter_saved = False
+    if promote:
+        assert_output_path_safe(args.adapter_out)
+        args.adapter_out.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(args.adapter_out))
+        adapter_saved = True
+
+    report = {
+        "schema": "axon.axon_lang_metal_dpo/1",
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "adapter_name": ADAPTER_NAME,
+        "pre_dpo": pre_dpo,
+        "post_dpo": post_dpo,
+        "promoted": promote,
+        "adapter_saved": adapter_saved,
+        "reason": reason,
+        "train_seconds": train_seconds,
+        "config": {
+            "dpo_jsonl": str(args.dpo_jsonl),
+            "base_model": str(args.base_model),
+            "init_adapter": str(args.init_adapter),
+            "adapter_out": str(args.adapter_out),
+            "report_out": str(args.report_out),
+            "device": args.device,
+            "domains": list(args.domains),
+            "max_train": args.max_train,
+            "max_val": args.max_val,
+            "epochs": args.epochs,
+            "lr": args.lr,
+            "beta": args.beta,
+            "gamma": args.gamma,
+            "sft_weight": args.sft_weight,
+            "grad_accum": args.grad_accum,
+            "max_seq_len": args.max_seq_len,
+            "seed": args.seed,
+        },
+    }
+
+    assert_output_path_safe(args.report_out)
+    args.report_out.parent.mkdir(parents=True, exist_ok=True)
+    args.report_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Self-test (100% hermetic: no torch/transformers/peft, no GPU, no network)
+# ---------------------------------------------------------------------------
+def _run_self_test() -> dict[str, Any]:
+    import tempfile
+
+    checks: dict[str, bool] = {}
+
+    # 1. GPU guard: refuse every non-cuda:0/cpu device; accept cuda:0/cpu only
+    for bad in ("cuda:1", "gpu1", "cuda:2", "gpu-1", "cuda:01", "cuda:10", "cere-t4"):
+        try:
+            assert_gpu0_only(bad)
+            checks[f"gpu_reject_{bad}"] = False
+        except ValueError:
+            checks[f"gpu_reject_{bad}"] = True
+    for good in ("cuda:0", "cpu"):
+        try:
+            assert_gpu0_only(good)
+            checks[f"gpu_accept_{good}"] = True
+        except ValueError:
+            checks[f"gpu_accept_{good}"] = False
+
+    # CVID guard
+    old_cvid = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+        assert_gpu0_only("cuda:0")
+        checks["gpu_cvid_01_reject"] = False
+    except ValueError:
+        checks["gpu_cvid_01_reject"] = True
+
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+        assert_gpu0_only("cuda:0")
+        checks["gpu_cvid_1_reject"] = False
+    except ValueError:
+        checks["gpu_cvid_1_reject"] = True
+
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        assert_gpu0_only("cuda:0")
+        checks["gpu_cvid_0_accept"] = True
+    except ValueError:
+        checks["gpu_cvid_0_accept"] = False
+    finally:
+        if old_cvid is not None:
+            os.environ["CUDA_VISIBLE_DEVICES"] = old_cvid
+        else:
+            del os.environ["CUDA_VISIBLE_DEVICES"]
+
+    # 2. Frozen baseline path guard
+    frozen_ok = True
+    for name in FROZEN_BASELINE_FILENAMES:
+        try:
+            assert_output_path_safe(f"/var/lib/axon-forge/telemetry/{name}")
+            frozen_ok = False
+        except ValueError:
+            pass
+    try:
+        assert_output_path_safe("/var/lib/axon-forge/telemetry/AXON_LANG_METAL_DPO_REPORT.json")
+    except ValueError:
+        frozen_ok = False
+    checks["frozen_baseline_guard"] = frozen_ok
+
+    # 3. Balanced deterministic load_dpo_pairs on a temp JSONL
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "synthetic_dpo.jsonl"
+        rows: list[dict[str, Any]] = []
+        doms = list(DEFAULT_DOMAINS)
+        for split, n_per in (("train", 9), ("val", 4)):
+            for di, dom in enumerate(doms):
+                for k in range(n_per):
+                    rows.append(
+                        {
+                            "domain": dom,
+                            "hash": f"{split}-{dom}-{k}",
+                            "split": split,
+                            "wrong_acc": 0,
+                            "prompt": f"prompt {dom} {split} {k}",
+                            "chosen": f"fn main() -> i64 {{ {dom}{k} + 1 }}",
+                            "rejected": f"fn main() -> i64 {{ {dom}{k} + 2 }}",
+                        }
+                    )
+        # noise rows that MUST be filtered
+        rows.append({**rows[0], "hash": "bad-wa", "wrong_acc": 1})
+        rows.append({**rows[0], "hash": "bad-empty", "prompt": "  "})
+        rows.append({**rows[0], "hash": "bad-chosen", "chosen": ""})
+        rows.append({**rows[0], "hash": "bad-same", "rejected": rows[0]["chosen"]})
+        rows.append({**rows[0], "hash": "bad-dom", "domain": "micode_coding"})
+        rows.append({**rows[0], "hash": "bad-split", "split": "test"})
+        tmp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        tr1, va1 = load_dpo_pairs(tmp, max_train=24, max_val=16, seed=42)
+        tr2, va2 = load_dpo_pairs(tmp, max_train=24, max_val=16, seed=42)
+        checks["load_deterministic"] = tr1 == tr2 and va1 == va2
+
+        bad_hashes = {"bad-wa", "bad-empty", "bad-chosen", "bad-same", "bad-dom", "bad-split"}
+        checks["load_noise_filtered"] = not any(r.get("hash") in bad_hashes for r in tr1 + va1)
+
+        tr_dom_counts = sorted({r["domain"] for r in tr1})
+        va_dom_counts = sorted({r["domain"] for r in va1})
+        checks["load_domains_present"] = (
+            tr_dom_counts == sorted(doms) and va_dom_counts == sorted(doms)
+        )
+
+        def per_dom(rs: list[dict[str, Any]]) -> dict[str, int]:
+            out: dict[str, int] = {}
+            for r in rs:
+                out[r["domain"]] = out.get(r["domain"], 0) + 1
+            return out
+
+        tr_pd = per_dom(tr1)
+        checks["load_balanced_train"] = max(tr_pd.values()) - min(tr_pd.values()) <= 1
+        va_pd = per_dom(va1)
+        checks["load_balanced_val"] = max(va_pd.values()) - min(va_pd.values()) <= 1
+
+        tr3, va3 = load_dpo_pairs(tmp, max_train=6, max_val=3, seed=7)
+        checks["load_caps_respected"] = len(tr3) == 6 and len(va3) == 3
+
+        # Minority domain guarantee
+        tmp_minority = Path(td) / "synthetic_minority.jsonl"
+        min_rows = []
+        # axon_lang_dpo: 100 rows
+        for i in range(100):
+            min_rows.append({"domain": "axon_lang_dpo", "split": "train", "hash": f"big-{i}", "prompt": f"p{i}", "chosen": f"c{i}", "rejected": f"r{i}"})
+        # micode_dpo: 5 rows
+        for i in range(5):
+            min_rows.append({"domain": "micode_dpo", "split": "train", "hash": f"small-{i}", "prompt": f"p{i}", "chosen": f"c{i}", "rejected": f"r{i}"})
+        tmp_minority.write_text("\n".join(json.dumps(r) for r in min_rows) + "\n", encoding="utf-8")
+
+        # We want to test that small domain is NOT subsampled if cap is large enough,
+        # or if it's a minority it's kept whole.
+        tr_m, _ = load_dpo_pairs(tmp_minority, domains=("axon_lang_dpo", "micode_dpo"), max_train=20, max_val=0, seed=42)
+        m_pd = per_dom(tr_m)
+        checks["minority_domain_kept"] = m_pd.get("micode_dpo") == 5
+
+        tr_other, _ = load_dpo_pairs(tmp, max_train=24, max_val=16, seed=99)
+        checks["load_seed_shuffles"] = tr_other != tr1
+
+    # 4. SimPO numerical stability
+    # Normal case
+    res = compute_simpo_loss_scalar(-1.0, -2.0)
+    checks["simpo_math"] = math.isclose(res["margin"], 1.0) and math.isclose(res["correct"], 1.0)
+
+    # Large margin (scaled >= 0)
+    res_pos = compute_simpo_loss_scalar(1000.0, -1000.0, beta=2.0, gamma=0.5)
+    checks["simpo_stable_large_pos"] = 0.0 <= res_pos["simpo_loss"] < 1e-5
+
+    # Large negative margin (scaled < 0)
+    res_neg = compute_simpo_loss_scalar(-1000.0, 1000.0, beta=2.0, gamma=0.5)
+    # -scaled is ~4000. exp(scaled) is ~0. log1p is ~0.
+    # loss should be ~4000
+    checks["simpo_stable_large_neg"] = res_neg["simpo_loss"] > 1000.0
+
+    # 5. Promotion gate edge cases
+    pre = {"pref_acc": 0.8, "mean_margin": 0.1, "chosen_nll": 2.0}
+
+    # Better acc, better margin, no NLL drift -> Promote
+    post_good = {"pref_acc": 0.9, "mean_margin": 0.2, "chosen_nll": 2.1}
+    checks["promo_good"] = should_promote_dpo(pre, post_good)[0] is True
+
+    # Worse acc -> Refuse
+    post_worse = {"pref_acc": 0.7, "mean_margin": 0.5, "chosen_nll": 1.0}
+    checks["promo_worse_acc"] = should_promote_dpo(pre, post_worse)[0] is False
+
+    # Same acc, better margin -> Promote
+    post_margin = {"pref_acc": 0.8, "mean_margin": 0.2, "chosen_nll": 2.0}
+    checks["promo_better_margin"] = should_promote_dpo(pre, post_margin)[0] is True
+
+    # Same acc, same margin -> Refuse
+    post_same = {"pref_acc": 0.8, "mean_margin": 0.1, "chosen_nll": 2.0}
+    checks["promo_same"] = should_promote_dpo(pre, post_same)[0] is False
+
+    # NLL drift too high -> Refuse
+    post_drift = {"pref_acc": 0.9, "mean_margin": 0.2, "chosen_nll": 2.5}
+    checks["promo_nll_drift"] = should_promote_dpo(pre, post_drift)[0] is False
+
+    # 6. Prompt framing
+    row = {"prompt": "Write a kernel.", "chosen": "good code", "rejected": "bad code"}
+    p_text, c_text, r_text = format_dpo_pair(row)
+    checks["prompt_formatting"] = (
+        p_text.startswith("<|im_start|>system\n")
+        and "Axon language and @metal compiler expert" in p_text
+        and "Write a kernel." in p_text
+        and c_text == "good code<|im_end|>"
+        and r_text == "bad code<|im_end|>"
+    )
+
+    ok = all(checks.values())
+    return {"schema": "axon.axon_lang_metal_dpo/selftest/1", "ok": ok, "checks": checks}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description=f"Train {ADAPTER_NAME} on Qwen3.5-4B (GPU 0 only) using SimPO"
+    )
+    ap.add_argument("--self-test", action="store_true", help="hermetic test suite (no GPU, no network)")
+    ap.add_argument("--run", action="store_true", help="live GPU-0 training")
+    ap.add_argument("--dpo-jsonl", type=Path, default=DEFAULT_DPO_JSONL)
+    ap.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
+    ap.add_argument("--init-adapter", type=Path, default=DEFAULT_INIT_ADAPTER)
+    ap.add_argument("--adapter-out", type=Path, default=DEFAULT_ADAPTER_OUT)
+    ap.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_OUT)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--domains", default=",".join(DEFAULT_DOMAINS))
+    ap.add_argument("--max-train", type=int, default=800)
+    ap.add_argument("--max-val", type=int, default=240)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--beta", type=float, default=2.0)
+    ap.add_argument("--gamma", type=float, default=0.5)
+    ap.add_argument("--sft-weight", type=float, default=0.1)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        out = _run_self_test()
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0 if out["ok"] else 1
+
+    if not args.run:
+        ap.error("Pass --self-test or --run")
+
+    domains = tuple(d.strip() for d in str(args.domains).split(",") if d.strip())
+    args.domains = domains
+
+    report = run_dpo_training(args)
+    summary = {
+        "ok": True,
+        "adapter_saved": report["promoted"],
+        "reason": report["reason"],
+        "pre_dpo": report["pre_dpo"],
+        "post_dpo": report["post_dpo"],
+        "report_out": str(args.report_out),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
