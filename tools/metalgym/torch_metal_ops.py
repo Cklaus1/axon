@@ -638,6 +638,151 @@ LOOP2_END:
 """
 
 
+_PTX_SM120_SWIGLU_BF16_V8 = """.version 8.7
+.target sm_120
+.address_size 64
+
+// Native BF16 128-bit SwiGLU (sm_120 Blackwell, 128-bit LDG.E.128/STG.E.128, BF16 I/O).
+// Computes silu(gate) * up in a single launch: unpacks BF16 pairs into FP32, evaluates
+// SiLU via MUFU.EX2/RCP (ex2.approx.f32 / rcp.approx.f32), multiplies with up, and repacks
+// BF16 via cvt.rn.bf16x2.f32 - ZERO FP32 HBM cast copies.
+// Each thread processes 8 BF16 elements (16 bytes via v4.u32). Requires n % 8 == 0 and
+// 16-byte pointer alignment. Grid: ceil(n8 / 256) CTAs; Block: 256 threads (8 warps).
+.visible .entry sm120_swiglu_bf16_v8(
+    .param .u64 g_ptr,
+    .param .u64 u_ptr,
+    .param .u64 o_ptr,
+    .param .u64 n8
+)
+{
+    .reg .u32   %r<24>;
+    .reg .b32   %b<4>;
+    .reg .u64   %rd<12>;
+    .reg .pred  %p<2>;
+    .reg .f32   %f<10>;
+
+    ld.param.u64    %rd0, [g_ptr];
+    ld.param.u64    %rd1, [u_ptr];
+    ld.param.u64    %rd2, [o_ptr];
+    ld.param.u64    %rd3, [n8];
+
+    mov.u32         %r0, %tid.x;
+    mov.u32         %r1, %ctaid.x;
+    mov.u32         %r2, %ntid.x;
+
+    mul.wide.u32    %rd6, %r1, %r2;           // ctaid.x * ntid.x (64-bit)
+    cvt.u64.u32     %rd7, %r0;
+    add.u64         %rd7, %rd6, %rd7;         // idx = ctaid.x * ntid.x + tid.x
+    setp.ge.u64     %p0, %rd7, %rd3;
+    @%p0 bra        EXIT;
+
+    shl.b64         %rd8, %rd7, 4;            // byte_off = idx << 4 (8 BF16 = 16 bytes)
+    add.u64         %rd9, %rd0, %rd8;         // &gate[idx*8]
+    add.u64         %rd10, %rd1, %rd8;        // &up[idx*8]
+    add.u64         %rd11, %rd2, %rd8;        // &out[idx*8]
+
+    ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd9];
+    ld.global.v4.u32 {%r14, %r15, %r16, %r17}, [%rd10];
+
+    // pair 0: g=%r10, u=%r14 -> %b0 (exact widening: <<16 for lo, &0xFFFF0000 for hi)
+    shl.b32         %r18, %r10, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r14, 16;
+    mov.b32         %f3, %r18;
+    and.b32         %r18, %r10, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r14, 0xFFFF0000;
+    mov.b32         %f4, %r18;
+    mul.f32         %f5, %f1, 0fBFB8AA3B;     // lo_gate * log2(e)
+    ex2.approx.f32  %f5, %f5;
+    add.f32         %f5, %f5, 0f3F800000;     // 1 + exp
+    rcp.approx.f32  %f5, %f5;                 // sigmoid
+    mul.f32         %f1, %f1, %f5;            // silu(gate_lo)
+    mul.f32         %f1, %f1, %f3;            // * up_lo
+    mul.f32         %f6, %f2, 0fBFB8AA3B;
+    ex2.approx.f32  %f6, %f6;
+    add.f32         %f6, %f6, 0f3F800000;
+    rcp.approx.f32  %f6, %f6;
+    mul.f32         %f2, %f2, %f6;            // silu(gate_hi)
+    mul.f32         %f2, %f2, %f4;            // * up_hi
+    cvt.rn.bf16x2.f32 %b0, %f2, %f1;          // hi <- f2, lo <- f1
+
+    // pair 1: g=%r11, u=%r15 -> %b1
+    shl.b32         %r18, %r11, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r15, 16;
+    mov.b32         %f3, %r18;
+    and.b32         %r18, %r11, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r15, 0xFFFF0000;
+    mov.b32         %f4, %r18;
+    mul.f32         %f5, %f1, 0fBFB8AA3B;
+    ex2.approx.f32  %f5, %f5;
+    add.f32         %f5, %f5, 0f3F800000;
+    rcp.approx.f32  %f5, %f5;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f1, %f1, %f3;
+    mul.f32         %f6, %f2, 0fBFB8AA3B;
+    ex2.approx.f32  %f6, %f6;
+    add.f32         %f6, %f6, 0f3F800000;
+    rcp.approx.f32  %f6, %f6;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f2, %f2, %f4;
+    cvt.rn.bf16x2.f32 %b1, %f2, %f1;
+
+    // pair 2: g=%r12, u=%r16 -> %b2
+    shl.b32         %r18, %r12, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r16, 16;
+    mov.b32         %f3, %r18;
+    and.b32         %r18, %r12, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r16, 0xFFFF0000;
+    mov.b32         %f4, %r18;
+    mul.f32         %f5, %f1, 0fBFB8AA3B;
+    ex2.approx.f32  %f5, %f5;
+    add.f32         %f5, %f5, 0f3F800000;
+    rcp.approx.f32  %f5, %f5;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f1, %f1, %f3;
+    mul.f32         %f6, %f2, 0fBFB8AA3B;
+    ex2.approx.f32  %f6, %f6;
+    add.f32         %f6, %f6, 0f3F800000;
+    rcp.approx.f32  %f6, %f6;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f2, %f2, %f4;
+    cvt.rn.bf16x2.f32 %b2, %f2, %f1;
+
+    // pair 3: g=%r13, u=%r17 -> %b3
+    shl.b32         %r18, %r13, 16;
+    mov.b32         %f1, %r18;
+    shl.b32         %r18, %r17, 16;
+    mov.b32         %f3, %r18;
+    and.b32         %r18, %r13, 0xFFFF0000;
+    mov.b32         %f2, %r18;
+    and.b32         %r18, %r17, 0xFFFF0000;
+    mov.b32         %f4, %r18;
+    mul.f32         %f5, %f1, 0fBFB8AA3B;
+    ex2.approx.f32  %f5, %f5;
+    add.f32         %f5, %f5, 0f3F800000;
+    rcp.approx.f32  %f5, %f5;
+    mul.f32         %f1, %f1, %f5;
+    mul.f32         %f1, %f1, %f3;
+    mul.f32         %f6, %f2, 0fBFB8AA3B;
+    ex2.approx.f32  %f6, %f6;
+    add.f32         %f6, %f6, 0f3F800000;
+    rcp.approx.f32  %f6, %f6;
+    mul.f32         %f2, %f2, %f6;
+    mul.f32         %f2, %f2, %f4;
+    cvt.rn.bf16x2.f32 %b3, %f2, %f1;
+
+    st.global.v4.b32 [%rd11], {%b0, %b1, %b2, %b3};
+EXIT:
+    ret;
+}
+"""
+
+
 def _sm120_residual_rmsnorm_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
     key = "sm120_residual_rmsnorm_v4"
     if key in cache._modules:
@@ -659,6 +804,19 @@ def _sm120_rmsnorm_noweight_bf16_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | 
         return None
     try:
         return cache.get_raw_ptx_fn(key, key, _PTX_SM120_RMSNORM_NOWEIGHT_BF16_V8)
+    except RuntimeError:
+        _ROW128_LOAD_FAILED.add(key)
+        return None
+
+
+def _sm120_swiglu_bf16_fn(cache: _MetalPtxCache) -> ctypes.c_void_p | None:
+    key = "sm120_swiglu_bf16_v8"
+    if key in cache._modules:
+        return cache._modules[key][1]
+    if key in _ROW128_LOAD_FAILED:
+        return None
+    try:
+        return cache.get_raw_ptx_fn(key, key, _PTX_SM120_SWIGLU_BF16_V8)
     except RuntimeError:
         _ROW128_LOAD_FAILED.add(key)
         return None
@@ -960,12 +1118,47 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
             _assert_gpu0_tensor(up, "up")
             if gate.shape != up.shape:
                 raise ValueError(f"metal_swiglu requires matching shapes, got gate={tuple(gate.shape)} vs up={tuple(up.shape)}")
+            n = gate.numel()
+            if n == 0:
+                # Save the empty inputs so backward() can unpack them (dual-review fix).
+                ctx.save_for_backward(gate, up)
+                return torch.empty_like(gate)
+
+            # Native BF16 fastpath: zero-copy direct device pointers, avoiding all FP32 HBM cast copies.
+            if gate.dtype == torch.bfloat16 and up.dtype == torch.bfloat16 and (n % 8 == 0):
+                g_b = gate.contiguous()
+                u_b = up.contiguous()
+                o_b = torch.empty_like(g_b)
+                g_p, u_p, o_p = g_b.data_ptr(), u_b.data_ptr(), o_b.data_ptr()
+                if ((g_p | u_p | o_p) & 15) == 0:
+                    cache = _get_cache()
+                    fn = _sm120_swiglu_bf16_fn(cache)
+                    if fn is not None:
+                        stream = int(torch.cuda.current_stream(g_b.device).cuda_stream)
+                        c_g = ctypes.c_uint64(g_p)
+                        c_u = ctypes.c_uint64(u_p)
+                        c_o = ctypes.c_uint64(o_p)
+                        c_n = ctypes.c_uint64(n // 8)
+                        block_x = 256
+                        grid_x = (n // 8 + block_x - 1) // block_x
+                        cache.launch_1d(
+                            fn,
+                            grid_x,
+                            block_x,
+                            stream,
+                            [
+                                ctypes.cast(ctypes.byref(c_g), ctypes.c_void_p),
+                                ctypes.cast(ctypes.byref(c_u), ctypes.c_void_p),
+                                ctypes.cast(ctypes.byref(c_o), ctypes.c_void_p),
+                                ctypes.cast(ctypes.byref(c_n), ctypes.c_void_p),
+                            ],
+                        )
+                        ctx.save_for_backward(g_b, u_b)
+                        return o_b
+
+            # Standard FP32 fallback path (handles all other dtypes, shapes, or alignment).
             g_c = gate.contiguous().float()
             u_c = up.contiguous().float()
-            n = g_c.numel()
-            if n == 0:
-                ctx.save_for_backward(g_c, u_c)
-                return torch.empty_like(gate)
             out = torch.empty_like(g_c)
             cache = _get_cache()
             stream = int(torch.cuda.current_stream(g_c.device).cuda_stream)
@@ -1001,11 +1194,17 @@ def _build_autograd_ops() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
 
         @staticmethod
         def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any]:
-            g_c, u_c = ctx.saved_tensors
-            n = g_c.numel()
+            g_saved, u_saved = ctx.saved_tensors
+            n = g_saved.numel()
             if n == 0:
                 return torch.empty_like(grad_out), torch.empty_like(grad_out)
+
+            # Convert saved tensors to float32 contiguous to guarantee exact gradients and pointer alignment
+            # for the v4 backward kernel, whether they were saved as BF16 or FP32.
+            g_c = g_saved if (g_saved.dtype == torch.float32 and g_saved.is_contiguous()) else g_saved.contiguous().float()
+            u_c = u_saved if (u_saved.dtype == torch.float32 and u_saved.is_contiguous()) else u_saved.contiguous().float()
             go = grad_out if (grad_out.dtype == torch.float32 and grad_out.is_contiguous()) else grad_out.contiguous().float()
+            
             grad_gate = torch.empty_like(g_c)
             grad_up = torch.empty_like(u_c)
             cache = _get_cache()
@@ -2771,6 +2970,40 @@ def self_test(metal_bin: str | None = None) -> dict[str, Any]:
         and torch.allclose(u_m.grad, u_r.grad, atol=1e-4)
     ):
         wrong += 1
+
+    # 3c. Native BF16 SwiGLU fastpath (sm120_swiglu_bf16_v8): fwd + bwd parity vs eager BF16.
+    # Tolerances reflect BF16's 8-bit mantissa (approx rel err ~0.14% at rtol=1e-2, atol=6e-2).
+    if "sm120_swiglu_bf16_v8" in _get_cache()._modules:
+        gb_m = torch.randn(256, 1024, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        ub_m = torch.randn(256, 1024, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        gb_r = gb_m.detach().clone().requires_grad_(True)
+        ub_r = ub_m.detach().clone().requires_grad_(True)
+        ggo_b = torch.randn_like(gb_m)
+        gymb = metal_swiglu(gb_m, ub_m)
+        gymb.backward(ggo_b)
+        gyrb = F.silu(gb_r) * ub_r
+        gyrb.backward(ggo_b)
+        if not (
+            torch.allclose(gymb, gyrb, atol=6e-2, rtol=1e-2)
+            and torch.allclose(gb_m.grad, gb_r.grad, atol=6e-2, rtol=1e-2)
+            and torch.allclose(ub_m.grad, ub_r.grad, atol=6e-2, rtol=1e-2)
+        ):
+            wrong += 1
+
+    # 3d. Empty-tensor SwiGLU: forward returns empty and backward must not raise
+    # (regression guard: n == 0 branch must save_for_backward).
+    ge = torch.empty(0, 1024, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    ue = torch.empty(0, 1024, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    oe = metal_swiglu(ge, ue)
+    if oe.numel() != 0:
+        wrong += 1
+    else:
+        try:
+            oe.sum().backward()
+            if ge.grad is None or ge.grad.numel() != 0:
+                wrong += 1
+        except ValueError:
+            wrong += 1
 
     # 3b. Fused Online Cross-Entropy / GRPO Log-Prob fwd + bwd parity (including ignore_index=-100!)
     ce_l_m = torch.randn(128, 4096, device=dev, dtype=torch.float32, requires_grad=True)
