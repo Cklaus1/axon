@@ -674,6 +674,67 @@ def _record_teacher_hidden_tensor(
     return torch.tensor([rows], dtype=torch.float32, device=device)
 
 
+def _prune_model_layers(model: Any, cfg: Any, target_layers: int) -> tuple[Any, Any]:
+    """Prune a model to `target_layers` blocks, preserving matching-shape weights.
+
+    When ``0 < target_layers < cfg.n_layer``, builds a fresh ``AxonSmallModelConfig``
+    with ``n_layer=target_layers``, instantiates a new model, then copies every
+    matching-shape tensor from the old state dict.  1-D per-layer tensors like
+    ``skip_weights`` whose length differs are sliced to the new length when the old
+    tensor is large enough; otherwise the freshly-initialised value is kept.
+    """
+    import dataclasses as _dc
+    import torch
+
+    if target_layers <= 0 or target_layers >= cfg.n_layer:
+        return model, cfg
+
+    new_cfg = _dc.replace(cfg, n_layer=target_layers)
+    pruned_model = asm.build_axon_smallmodel(new_cfg)
+
+    old_sd = {k: v for k, v in model.state_dict().items()}
+    new_sd = pruned_model.state_dict()
+
+    # Determine which keys to copy
+    # - wte, lm_head, ve_emb, eagle_proj: always copy (same shape regardless of n_layer)
+    # - blocks.{i}.* for i < target_layers: copy if shape matches
+    # - skip_weights: slice if 1-D and old is long enough, otherwise keep fresh init
+    keep_keys = set()
+    for k in old_sd:
+        if k.startswith(("wte.", "lm_head.", "ve_emb.", "eagle_proj.")):
+            keep_keys.add(k)
+        elif k.startswith("blocks.") and not k.startswith("blocks.skip_weights"):
+            # extract block index
+            parts = k.split(".")
+            if parts[0] == "blocks" and parts[1].isdigit():
+                idx = int(parts[1])
+                if idx < target_layers:
+                    keep_keys.add(k)
+        elif k == "skip_weights":
+            pass  # handled specially below
+
+    new_sd_filtered = {k: v for k, v in new_sd.items() if k in keep_keys}
+    copy_sd = {}
+    for k in keep_keys:
+        old_v = old_sd[k]
+        if k in new_sd:
+            new_v = new_sd[k]
+            if old_v.shape == new_v.shape:
+                copy_sd[k] = old_v.clone()
+            # shape mismatch for 2D+ -> leave fresh init
+
+    # Special: skip_weights (1-D per-half gate)
+    if "skip_weights" in old_sd and "skip_weights" in new_sd:
+        old_sw = old_sd["skip_weights"]
+        new_sw = new_sd["skip_weights"]
+        if old_sw.ndim == 1 and new_sw.ndim == 1 and old_sw.numel() >= new_sw.numel():
+            copy_sd["skip_weights"] = old_sw[:new_sw.numel()].clone()
+        # else keep fresh init
+
+    pruned_model.load_state_dict(copy_sd, strict=False)
+    return pruned_model, new_cfg
+
+
 def distill_drafter_topk_kl(
     *,
     base_dir: Path = DEFAULT_BASE_DRAFTER,
@@ -686,6 +747,7 @@ def distill_drafter_topk_kl(
     temperature: float = 1.5,
     promote: bool = False,
     eagle_hidden_dim: int = 0,
+    prune_layers: int = 0,
 ) -> dict[str, Any]:
     """Fine-tune `axon-small-drafter` with sparse top-K teacher KL + CE on GPU 0 and measure before/after acceptance.
 
@@ -726,6 +788,9 @@ def distill_drafter_topk_kl(
         model.load_state_dict(old_sd, strict=False)
         if getattr(model, "eagle_proj", None) is not None:
             torch.nn.init.zeros_(model.eagle_proj.weight)
+        model = model.to(device)
+    if prune_layers > 0:
+        model, cfg = _prune_model_layers(model, cfg, prune_layers)
         model = model.to(device)
     tok_path = Path(cfg.tokenizer_path) if cfg.tokenizer_path else (DEFAULT_BUNDLE_DIR / "tokenizer.json")
     tokenizer = Tokenizer.from_file(str(tok_path))
@@ -1120,6 +1185,62 @@ class _SelfTest(unittest.TestCase):
             # New row 2 (epsilon) -> new id 4
             self.assertTrue(torch.equal(merged_hidden[4], torch.full((7, 4), 5.0)))
 
+    def test_prune_model_layers_cpu(self) -> None:
+        """Verify _prune_model_layers: 8L -> 4L with eagle_hidden_dim=4 on CPU."""
+        import importlib.util
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        # Build an 8L model with eagle_hidden_dim=4
+        cfg8 = asm.AxonSmallModelConfig(
+            vocab_size=256, n_layer=8, n_head=4, n_embd=64, max_seq_len=64,
+            ve_rank=16, chunk_ce_size=64, eagle_hidden_dim=4,
+        )
+        torch.manual_seed(42)
+        model8 = asm.build_axon_smallmodel(cfg8)
+
+        # Snapshot reference tensors before pruning
+        wte_ref = model8.wte.weight.detach().clone()
+        eagle_proj_ref = model8.eagle_proj.weight.detach().clone()
+        blk0_qkv_ref = model8.blocks[0].attn.qkv.weight.detach().clone()
+
+        # Prune to 4 layers
+        pruned, cfg4 = _prune_model_layers(model8, cfg8, target_layers=4)
+
+        # --- structural checks ---
+        self.assertEqual(cfg4.n_layer, 4)
+        self.assertEqual(len(pruned.blocks), 4)
+
+        # --- exact weight preservation ---
+        self.assertTrue(torch.equal(pruned.wte.weight, wte_ref),
+                        "wte.weight must be preserved exactly")
+        self.assertTrue(torch.equal(pruned.eagle_proj.weight, eagle_proj_ref),
+                        "eagle_proj.weight must be preserved exactly")
+        self.assertTrue(torch.equal(pruned.blocks[0].attn.qkv.weight, blk0_qkv_ref),
+                        "blocks[0].attn.qkv.weight must be preserved exactly")
+
+        # --- forward pass on CPU ---
+        seq = torch.randint(0, 256, (1, 16))
+        th = torch.randn(1, 16, 4)
+        with torch.no_grad():
+            logits = pruned.forward_last_logits(seq, teacher_hidden=th)
+        self.assertEqual(logits.shape[0], 1)
+        self.assertEqual(logits.shape[1], 1)  # last-token decode
+        self.assertTrue(torch.isfinite(logits).all().item(),
+                        "forward pass produced finite logits")
+
+        # --- prune with target_layers=0 is a no-op ---
+        same_model, same_cfg = _prune_model_layers(model8, cfg8, target_layers=0)
+        self.assertIs(same_model, model8)
+        self.assertIs(same_cfg, cfg8)
+
+        # --- prune with target_layers >= n_layer is a no-op ---
+        same_model2, same_cfg2 = _prune_model_layers(model8, cfg8, target_layers=8)
+        self.assertIs(same_model2, model8)
+        self.assertIs(same_cfg2, cfg8)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Top-K Teacher KL Distillation for axon-small-drafter (GPU 0 only)")
@@ -1135,6 +1256,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-dir", type=Path, default=DEFAULT_BASE_DRAFTER)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DRAFTER)
     ap.add_argument("--promote", action="store_true", help="Export and atomically promote to smallmodel_served only on strict val improvement")
+    ap.add_argument("--prune-layers", type=int, default=0, help="Prune model to N layers (0 = keep base model layers unchanged; e.g. 2 or 4 for ultra-low-latency drafters)")
     ap.add_argument("--eagle-hidden-dim", type=int, default=0, help="Hidden-State-Conditioned (EAGLE/DFlash) drafter: teacher hidden dim; >0 rebuilds the drafter with a zero-init eagle_proj and feeds harvested teacher_hidden as the conditioning residual (0 = token-only, default)")
     ap.add_argument("--capture-hidden", action="store_true", help="With --harvest-local-teacher: also record teacher last-layer hidden states per completion position")
     ap.add_argument("--prompts-json", type=Path, default=None, help="With --harvest-local-teacher: load prompt strings from a JSON list file (Holdout-B sealed, deduplicated)")
@@ -1167,6 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
             lr=args.lr,
             promote=args.promote,
             eagle_hidden_dim=args.eagle_hidden_dim,
+            prune_layers=args.prune_layers,
         )
     print(json.dumps(out, indent=2))
     return 0
