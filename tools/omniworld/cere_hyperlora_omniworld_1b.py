@@ -282,8 +282,8 @@ def benchmark_on_omniworld_1b(
         p.requires_grad_(False)
     model.eval().to(dev)
 
-    feat_mean = blob["feat_mean"].to(dev).float()
-    feat_std = blob["feat_std"].to(dev).float().clamp_min(1.0)
+    feat_mean = torch.as_tensor(blob['feat_mean'], device=dev, dtype=torch.float32)
+    feat_std = torch.as_tensor(blob['feat_std'], device=dev, dtype=torch.float32).clamp_min(1.0)
     fdim = int(cfg["feat_dim"])
     nop = int(cfg["n_opcodes"])
     sdim = int(cfg["sense_dim"])
@@ -330,6 +330,9 @@ def benchmark_on_omniworld_1b(
     del model
     if dev.type == "cuda":
         torch.cuda.empty_cache()
+
+    if not episodes_feats:
+        raise ValueError("benchmark_on_omniworld_1b: no episodes captured (check trajectory length vs k_ctx)")
 
     rep = _meta_train_and_eval(
         episodes_feats, d_model=dm, out_dim=fdim, device=dev,
