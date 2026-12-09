@@ -170,6 +170,9 @@ class AxonSmallModelConfig:
     use_engram: bool = False
     engram_table_size: int = 4096
     mtp_aux_weight: float = 0.0
+    # Strided MTP-2 subsample: compute the auxiliary MTP-2 head on every `mtp_stride`-th token
+    # (1 = exact existing behavior; >1 cuts MTP-2 LM-head FLOPs/VRAM by stride-x).
+    mtp_stride: int = 1
     use_fp8_linear: bool = False
     grad_ckpt: bool = False
 
@@ -856,9 +859,10 @@ def _get_axon_model_class():
                     and float(self.cfg.mtp_aux_weight) > 0.0
                     and x_norm.shape[1] > 1
                 ):
-                    h_mtp = _rms_norm(x_norm[:, :-1, :] + self.mtp_proj(x_norm[:, :-1, :]))
+                    stride = max(1, int(self.cfg.mtp_stride))
+                    h_mtp = _rms_norm(x_norm[:, :-1:stride, :] + self.mtp_proj(x_norm[:, :-1:stride, :]))
                     flat_mx = h_mtp.reshape(-1, h_mtp.shape[-1])
-                    flat_my = targets[:, 1:].reshape(-1)
+                    flat_my = targets[:, 1::stride].reshape(-1)
                     n_mtok = flat_mx.shape[0]
                     mtp_total = flat_mx.new_zeros((), dtype=torch.float32)
                     for c0 in range(0, n_mtok, chunk):
@@ -1118,6 +1122,7 @@ def train_axon_smallmodel(
     use_engram: bool = False,
     engram_table_size: int = 4096,
     mtp_aux_weight: float = 0.0,
+    mtp_stride: int = 1,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1200,6 +1205,7 @@ def train_axon_smallmodel(
         use_engram=use_engram,
         engram_table_size=engram_table_size,
         mtp_aux_weight=mtp_aux_weight,
+        mtp_stride=mtp_stride,
         **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
@@ -1947,6 +1953,31 @@ class _SelfTest(unittest.TestCase):
             l_kv, _ = m.forward_last_logits_kv(ids1[:, 8:], past_kv=skv)
             self.assertTrue(torch.allclose(l_ref, l_kv, atol=1e-5))
 
+    def test_mtp_stride_forward_backward_cpu(self) -> None:
+        """mtp_stride=N computes the MTP-2 aux head on every N-th token and still trains cleanly (finite loss + mtp_proj grads)."""
+        import torch
+
+        cfg = AxonSmallModelConfig(
+            vocab_size=64,
+            n_layer=2,
+            n_head=2,
+            n_embd=32,
+            max_seq_len=32,
+            mtp_aux_weight=0.25,
+            mtp_stride=4,
+            chunk_ce_size=64,
+        )
+        m = build_axon_smallmodel(cfg)
+        ids = torch.randint(0, 64, (2, 16))
+        tgt = torch.randint(0, 64, (2, 16))
+        m.train()
+        _, loss = m(ids, tgt)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        g = m.mtp_proj.weight.grad
+        self.assertIsNotNone(g)
+        self.assertTrue(torch.isfinite(g).all())
+
     def test_forward_step_static_pos_bit_exactness_cpu(self) -> None:
         """forward_step_static_pos must be bit-exact vs forward_last_logits_kv over a multi-token prefix + 4 single-token decode steps."""
         import importlib.util
@@ -2060,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--engram", action="store_true", help="Enable O(1) Causal Engram N-gram hash memory")
     ap.add_argument("--engram-table-size", type=int, default=4096, help="Engram hash table size")
     ap.add_argument("--mtp-aux-weight", type=float, default=0.0, help="MTP-2 auxiliary training loss weight (0.0 = off)")
+    ap.add_argument("--mtp-stride", type=int, default=1, help="Compute the MTP-2 aux head on every stride-th token (1 = exact existing behavior)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -2098,6 +2130,7 @@ def main(argv: list[str] | None = None) -> int:
         use_engram=args.engram,
         engram_table_size=args.engram_table_size,
         mtp_aux_weight=args.mtp_aux_weight,
+        mtp_stride=args.mtp_stride,
     )
     print(json.dumps(out, indent=2))
     return 0
