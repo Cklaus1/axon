@@ -44,6 +44,38 @@ DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eva
 MAX_DIFF_CHARS = 24000
 MAX_ERROR_CHARS = 4000
 
+# ---------------------------------------------------------------------------
+# Lazy-import from sibling coding_agent_toolkit (graceful fallback)
+# ---------------------------------------------------------------------------
+_TOOLKIT_AVAILABLE = False
+_CrashTriageParser: Any = None
+_CodeGraphIndex: Any = None
+_redact_text: Any = None
+
+def _try_import_toolkit() -> None:
+    """Attempt to import CrashTriageParser, CodeGraphIndex, redact_text from the sibling toolkit.
+
+    Sets module-level flags; never raises.  Zero circular/hard dependency risk.
+    """
+    global _TOOLKIT_AVAILABLE, _CrashTriageParser, _CodeGraphIndex, _redact_text
+    _TOOLKIT_AVAILABLE = False
+    try:
+        _sibling_dir = str(Path(__file__).resolve().parent)
+        if _sibling_dir not in sys.path:
+            sys.path.insert(0, _sibling_dir)
+        from coding_agent_toolkit import CrashTriageParser, CodeGraphIndex, redact_text
+        _CrashTriageParser = CrashTriageParser
+        _CodeGraphIndex = CodeGraphIndex
+        _redact_text = redact_text
+        _TOOLKIT_AVAILABLE = True
+    except ImportError:
+        _TOOLKIT_AVAILABLE = False
+    except Exception:
+        # Catch any other import-time errors to be safe
+        _TOOLKIT_AVAILABLE = False
+
+_try_import_toolkit()
+
 
 def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Path] | None = None) -> dict[str, str]:
     """Return a PATH-augmented environment preserving existing PATH entries in exact order.
@@ -294,6 +326,178 @@ def _default_invoke_micode(
         return 127, "", f"micode failed to launch: {exc}"
 
 
+def _format_verify_triage(
+    verify_out: str,
+    toolkit_available: bool | None = None,
+) -> str:
+    """Format a concise [AUTO-TRIAGE] block from verify output.
+
+    Uses `CrashTriageParser` from `coding_agent_toolkit` when available, with a
+    lightweight Python-traceback fallback. Returns "" if no crash signature is found.
+    """
+    use_tk = _TOOLKIT_AVAILABLE if toolkit_available is None else bool(toolkit_available)
+    if use_tk and _CrashTriageParser is not None:
+        try:
+            parser = _CrashTriageParser()
+            result = parser.parse(verify_out)
+            if result and result.get("tool_kind") != "unknown":
+                rf = result.get("root_frame") or {}
+                f_path = rf.get("file") or "<unknown>"
+                line_no = rf.get("line") or 0
+                sym = rf.get("symbol") or "<unknown>"
+                err_kind = result.get("error_kind") or "error"
+                msg = (result.get("message") or "").strip()[:240]
+                focus = (result.get("suggested_focus") or "").strip()[:240]
+                return (
+                    f"[AUTO-TRIAGE]\n"
+                    f"  Tool: {result.get('language', 'unknown')}/{result.get('tool_kind', 'unknown')}\n"
+                    f"  File: {f_path} (line {line_no}, symbol {sym})\n"
+                    f"  Error: {err_kind}: {msg}\n"
+                    f"  Focus: {focus}"
+                )
+        except Exception:
+            pass  # Fall through to fallback
+
+    lines = verify_out.strip().splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = re.search(r'File "([^"]+)", line (\d+)', lines[i])
+        if m:
+            file_path, line_num = m.group(1), m.group(2)
+            # Exception line is the last non-empty line of the traceback
+            err_line = next((ln.strip() for ln in reversed(lines[i + 1 :]) if ln.strip()), "")
+            return (
+                f"[AUTO-TRIAGE]\n"
+                f"  Tool: python/traceback\n"
+                f"  File: {file_path} (line {line_num})\n"
+                f"  Error: {err_line[:240]}"
+            )
+
+    return ""
+
+
+def _build_symbol_context(
+    repo: Path,
+    files: list[str] | None = None,
+    toolkit_available: bool | None = None,
+    max_symbols: int = 24,
+) -> str:
+    """Build a bounded (<600 char) [SYMBOLS] map for target files in O(len(files))."""
+    if not files:
+        return ""
+    use_tk = _TOOLKIT_AVAILABLE if toolkit_available is None else bool(toolkit_available)
+    repo_res = repo.resolve()
+    valid_files: list[tuple[str, Path]] = []
+    for f in files[:4]:
+        try:
+            fp = (repo_res / f).resolve()
+            fp.relative_to(repo_res)
+            if fp.is_file() and fp.suffix.lower() in {".py", ".rs", ".ts", ".tsx", ".js", ".jsx"}:
+                valid_files.append((f, fp))
+        except (OSError, ValueError):
+            continue
+    if not valid_files:
+        return ""
+
+    if use_tk and _CodeGraphIndex is not None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="mc_sym_") as td:
+                tmp_root = Path(td)
+                for idx_i, (rel, src_p) in enumerate(valid_files):
+                    dst = tmp_root / f"f{idx_i}_{src_p.name}"
+                    dst.write_text(src_p.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                cg = _CodeGraphIndex(tmp_root).build()
+                out_lines: list[str] = []
+                remaining = max_symbols
+                for idx_i, (rel, src_p) in enumerate(valid_files):
+                    key = f"f{idx_i}_{src_p.name}"
+                    finfo = cg.files.get(key)
+                    if not finfo or not finfo.defs or remaining <= 0:
+                        continue
+                    syms = []
+                    for name, dlist in sorted(finfo.defs.items(), key=lambda kv: kv[1][0].line):
+                        if remaining <= 0:
+                            break
+                        d0 = dlist[0]
+                        syms.append(f"{d0.kind} {name}:{d0.line}")
+                        remaining -= 1
+                    if syms:
+                        out_lines.append(f"  {rel}: {', '.join(syms)}")
+                if out_lines:
+                    return ("[SYMBOLS]\n" + "\n".join(out_lines))[:600]
+        except Exception:
+            pass  # Fall through to regex fallback
+
+    symbol_lines: list[str] = []
+    for rel, fp in valid_files[:3]:
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            found = []
+            for lineno, line in enumerate(lines[:120], start=1):
+                m = re.match(r"^(?:pub\s+)?(?:async\s+)?(?:export\s+)?(class|def|fn|struct|enum|trait|function)\s+([A-Za-z_]\w*)", line.strip())
+                if m:
+                    found.append(f"{m.group(1)} {m.group(2)}:{lineno}")
+            if found:
+                symbol_lines.append(f"  {rel}: {', '.join(found[:8])}")
+        except OSError:
+            continue
+    if symbol_lines:
+        return ("[SYMBOLS]\n" + "\n".join(symbol_lines))[:600]
+    return ""
+
+
+_RAW_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("api_sk_token", re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}")),
+    ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{12,}")),
+    ("aws_access_key", re.compile(r"\bAKIA[A-Z0-9]{12,}")),
+    ("private_key_pem", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("hardcoded_bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]{16,}=*")),
+    ("db_url_creds", re.compile(r"(?i)\b(?:postgres|mysql|mongodb|redis)://[^/\s:@]+:[^/\s@]+@")),
+)
+
+
+def _audit_diff_safety(
+    diff_text: str,
+    repo: Path,
+    toolkit_available: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Audit added diff lines for high-precision secret leaks, `.env` edits, or force-push.
+
+    Never echoes raw secret values in returned issue descriptions.
+    Returns `(safe, issues_list)`.
+    """
+    issues: list[str] = []
+    added_lines = [
+        ln[1:] for ln in diff_text.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    # Also scan plain text when caller passes a raw snippet without `+` diff markers
+    scan_text = "\n".join(added_lines) if added_lines else diff_text
+
+    if re.search(r"git\s+push\b[^\n]*--force\b", scan_text, re.IGNORECASE):
+        issues.append("force-push command detected in diff")
+
+    if re.search(r"^\+\+\+\s+(?:b/)?(?:.*/)?\.env(?:\.[^\s/]+)?\s*$", diff_text, re.MULTILINE):
+        issues.append(".env file modification detected")
+
+    matched_rules: set[str] = set()
+    for rule_name, rx in _RAW_SECRET_PATTERNS:
+        if rx.search(scan_text):
+            matched_rules.add(rule_name)
+
+    use_tk = _TOOLKIT_AVAILABLE if toolkit_available is None else bool(toolkit_available)
+    if use_tk and _redact_text is not None:
+        try:
+            if "***REDACTED***" in _redact_text(scan_text):
+                matched_rules.add("toolkit_redacted_secret")
+        except Exception:
+            pass
+
+    if matched_rules:
+        issues.append(f"potential secret detected ({', '.join(sorted(matched_rules))})")
+
+    return (len(issues) == 0), issues
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -339,7 +543,8 @@ def run_micode_first(
         effective_timeout_s = timeout_s
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
 
-    attempt_prompt = prompt
+    symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
+    attempt_prompt = f"{symbol_ctx}\n\n{prompt}" if symbol_ctx else prompt
     last_diff = ""
     last_error = ""
     last_review_verdict = "SKIPPED"
@@ -367,6 +572,19 @@ def run_micode_first(
             target_files = None
 
         last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
+
+        # NEW: Audit diff for safety issues (force push, .env, secrets)
+        if last_diff.strip():
+            safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
+            if not safe:
+                last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
+                # Skip this attempt and retry without the unsafe changes
+                attempt_prompt = (
+                    f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
+                    f"Please fix the issue without introducing these patterns."
+                )
+                continue
+
         if rc != 0 and not last_diff.strip():
             last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
             # Failfast: greenfield_large timeout with empty diff -> break immediately
@@ -380,7 +598,14 @@ def run_micode_first(
 
         verify_ok, verify_out = verifier(verify_cmd, repo)
         if not verify_ok:
-            last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+            # NEW: Format verify triage for structured error reporting
+            triage_block = _format_verify_triage(verify_out, _TOOLKIT_AVAILABLE)
+            if triage_block:
+                # Prepend triage block to error message
+                last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+            else:
+                last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+
             attempt_prompt = (
                 f"{prompt}\n\nPrevious attempt {attempt} failed verification (`{verify_cmd}`):\n"
                 f"{last_error}\nFix the failure cleanly without breaking existing behavior."
@@ -1124,6 +1349,164 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         env2 = _build_tool_env(base_env={"PATH": "/usr/bin:/bin"})
         self.assertFalse(str(extra_missing) in env2["PATH"])
         self.assertTrue(env2["PATH"].startswith("/usr/bin:/bin"))
+
+    def test_format_verify_triage_python_traceback(self) -> None:
+        """Test _format_verify_triage extracts file:line from Python traceback (toolkit + fallback)."""
+        traceback_out = (
+            "Traceback (most recent call last):\n"
+            '  File "parser.py", line 42, in parse_expr\n'
+            "    result = tokenize(input)\n"
+            "ValueError: invalid token at position 15\n"
+        )
+        for use_tk in (False, _TOOLKIT_AVAILABLE):
+            result = _format_verify_triage(traceback_out, toolkit_available=use_tk)
+            self.assertIn("[AUTO-TRIAGE]", result)
+            self.assertIn("parser.py", result)
+            self.assertIn("line 42", result)
+            self.assertIn("ValueError", result)
+
+    def test_format_verify_triage_rustc_error(self) -> None:
+        """Test _format_verify_triage extracts file:line from rustc error via toolkit."""
+        rustc_out = (
+            "error[E0308]: mismatched types\n"
+            "  --> src/main.rs:23:5\n"
+            "   |\n"
+            '23 |     let x: i32 = "hello";\n'
+            "   |                  ^^^^^^^ expected i32, found &str\n"
+        )
+        result = _format_verify_triage(rustc_out, toolkit_available=_TOOLKIT_AVAILABLE)
+        if _TOOLKIT_AVAILABLE:
+            self.assertIn("[AUTO-TRIAGE]", result)
+            self.assertIn("src/main.rs", result)
+            self.assertIn("line 23", result)
+
+    def test_format_verify_triage_empty(self) -> None:
+        """Test _format_verify_triage returns empty string for non-crash output."""
+        result = _format_verify_triage("All tests passed\n3 passed in 0.5s", toolkit_available=_TOOLKIT_AVAILABLE)
+        self.assertEqual(result, "")
+
+    def test_build_symbol_context_python(self) -> None:
+        """Test _build_symbol_context extracts Python class/function symbols via toolkit + fallback."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "test.py").write_text(
+                "class MyClass:\n"
+                "    def method_one(self):\n"
+                "        pass\n\n"
+                "def standalone_func():\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            for use_tk in (False, _TOOLKIT_AVAILABLE):
+                result = _build_symbol_context(repo, ["test.py"], toolkit_available=use_tk)
+                self.assertIn("[SYMBOLS]", result)
+                self.assertIn("MyClass", result)
+                self.assertIn("standalone_func", result)
+
+    def test_build_symbol_context_rust(self) -> None:
+        """Test _build_symbol_context extracts Rust function symbols."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "lib.rs").write_text(
+                "pub fn parse_input() -> i32 { helper_func() }\n"
+                "fn helper_func() -> i32 { 42 }\n",
+                encoding="utf-8",
+            )
+            result = _build_symbol_context(repo, ["lib.rs"], toolkit_available=_TOOLKIT_AVAILABLE)
+            self.assertIn("[SYMBOLS]", result)
+            self.assertIn("parse_input", result)
+
+    def test_build_symbol_context_empty(self) -> None:
+        """Test _build_symbol_context returns empty for files without symbols."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "empty.txt").write_text("just some text\n", encoding="utf-8")
+            self.assertEqual(_build_symbol_context(repo, ["empty.txt"], toolkit_available=_TOOLKIT_AVAILABLE), "")
+
+    def test_build_symbol_context_no_files(self) -> None:
+        """Test _build_symbol_context returns empty when files list is empty."""
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(_build_symbol_context(Path(td), [], toolkit_available=_TOOLKIT_AVAILABLE), "")
+
+    def test_audit_diff_safety_clean(self) -> None:
+        """Test _audit_diff_safety passes for clean diff (including normal token variable names)."""
+        clean_diff = (
+            "+def check_action(confirmation_token=None):\n"
+            "+    return confirmation_token is not None\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            safe, issues = _audit_diff_safety(clean_diff, Path(td), toolkit_available=_TOOLKIT_AVAILABLE)
+            self.assertTrue(safe, f"unexpected false positive: {issues}")
+            self.assertEqual(len(issues), 0)
+
+    def test_audit_diff_safety_force_push(self) -> None:
+        """Test _audit_diff_safety catches force push in diff text."""
+        unsafe_diff = "+git push --force origin main\n"
+        with tempfile.TemporaryDirectory() as td:
+            safe, issues = _audit_diff_safety(unsafe_diff, Path(td), toolkit_available=_TOOLKIT_AVAILABLE)
+            self.assertFalse(safe)
+            self.assertTrue(any("force-push" in issue.lower() for issue in issues))
+
+    def test_audit_diff_safety_env_file(self) -> None:
+        """Test _audit_diff_safety catches .env modifications and DB credential URLs without leaking secrets."""
+        unsafe_diff = (
+            "--- a/.env\n"
+            "+++ b/.env\n"
+            "+DATABASE_URL=postgres://user:supersecret@localhost/db\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            safe, issues = _audit_diff_safety(unsafe_diff, Path(td), toolkit_available=_TOOLKIT_AVAILABLE)
+            self.assertFalse(safe)
+            self.assertTrue(any(".env" in i for i in issues))
+            self.assertNotIn("supersecret", " ".join(issues))
+
+    def test_audit_diff_safety_secret_patterns(self) -> None:
+        """Test _audit_diff_safety catches raw API keys without leaking the raw token."""
+        fake_sk = "sk-" + "1234567890abcdef"
+        unsafe_diff = f"+api_key = '{fake_sk}'\n"
+        with tempfile.TemporaryDirectory() as td:
+            safe, issues = _audit_diff_safety(unsafe_diff, Path(td), toolkit_available=_TOOLKIT_AVAILABLE)
+            self.assertFalse(safe)
+            self.assertTrue(any("secret" in i.lower() for i in issues))
+            self.assertNotIn(fake_sk, " ".join(issues))
+
+    def test_attempt2_receives_auto_triage_on_traceback_failure(self) -> None:
+        """Verify Attempt 2 prompt includes [AUTO-TRIAGE] after Attempt 1 fails with a traceback."""
+        seen_prompts: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            forge.mkdir()
+            calls = {"n": 0}
+
+            def fake_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                seen_prompts.append(pr)
+                calls["n"] += 1
+                return 0, "ok", ""
+
+            def fake_verify(vc: str, rp: Path) -> tuple[bool, str]:
+                if calls["n"] == 1:
+                    return False, 'Traceback (most recent call last):\n  File "mod.py", line 17, in calc\n    return 1/0\nZeroDivisionError: division by zero\n'
+                return True, "ok"
+
+            res = run_micode_first(
+                prompt="Fix divide by zero in mod.py",
+                repo=root,
+                verify_cmd="pytest",
+                domain="test_triage",
+                max_attempts=2,
+                timeout_s=60,
+                dual_review=False,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                verify_fn=fake_verify,
+                diff_fn=lambda rp, fs: "+def calc(): return 0\n",
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("[AUTO-TRIAGE]", seen_prompts[1])
+            self.assertIn("mod.py", seen_prompts[1])
+            self.assertIn("line 17", seen_prompts[1])
 
 
 def main(argv: list[str] | None = None) -> int:
