@@ -406,7 +406,8 @@ def evaluate_speculative_acceptance(
                 pfx_ids = pfx_ids[trim:]
                 full_ids = pfx_ids + comp_ids
             x = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
-            # Hidden-State-Conditioned (EAGLE/DFlash) drafter: token-aligned with left-trim offset `trim`.
+            # Hidden-State-Conditioned (EAGLE/DFlash) drafter: RAW sidecar states shifted by the exact 1-token
+            # EAGLE pairing at read time, honoring the left-trim offset `trim`.
             th_arg = None
             if eagle_active:
                 th_arg = _record_teacher_hidden_tensor(
@@ -416,6 +417,7 @@ def evaluate_speculative_acceptance(
                     trim=trim,
                     hidden_store=hidden_store,
                     device=dev,
+                    eagle_shift=True,
                 )
             t0 = time.perf_counter()
             logits, _ = model(x, return_logits=True, teacher_hidden=th_arg)
@@ -467,11 +469,19 @@ def _record_teacher_hidden(
     seq_len: int,
     hidden_dim: int,
     trim: int = 0,
+    eagle_shift: bool = False,
 ) -> list[list[float]] | None:
     """Token-aligned teacher hidden states `[seq_len, hidden_dim]` from an inline harvest record (or None).
 
     `teacher_hidden[t]` corresponds to `full_ids[t]` (predicting `full_ids[t+1]`). When a long prefix is
     left-trimmed by `trim` tokens, slicing starts at `trim` so alignment with `full_ids` is preserved.
+
+    With `eagle_shift=True`, the exact 1-token EAGLE/DFlash shift is applied at READ time:
+    `h_shifted[t] = h_raw[t + trim - 1]` (zeros for `t + trim - 1 < 0`), so at every completion position
+    `t` predicting `t+1` the drafter receives `(emb(token_t), h_raw[t - 1])` — the pairing that is 100%
+    available for the bonus token during live speculative decoding. Harvest rows stay raw (harvest and
+    consumption can be version-mixed: a new reader can read an old harvest; an old reader would silently
+    ignore the flag, hence the `False` default here).
     """
     th = rec.get("teacher_hidden")
     if not th:
@@ -479,7 +489,19 @@ def _record_teacher_hidden(
     dim = int(rec.get("teacher_hidden_dim") or (len(th[0]) if th else 0))
     if dim <= 0 or dim != hidden_dim:
         return None
-    sliced = [row[:] for row in th[max(0, int(trim)) : max(0, int(trim)) + seq_len]]
+    t0 = max(0, int(trim))
+    if eagle_shift:
+        # Exact 1-token EAGLE shift: `h_shifted[t] = h_raw[t + trim - 1]`, zeros where `t + trim - 1 < 0`.
+        raw = [row[:] for row in th]
+        shifted: list[list[float]] = []
+        for t in range(seq_len):
+            idx = t + t0 - 1
+            if idx >= 0 and idx < len(raw):
+                shifted.append(raw[idx][:])
+            else:
+                shifted.append([0.0] * dim)
+        return shifted[:seq_len]
+    sliced = [row[:] for row in th[t0 : t0 + seq_len]]
     if len(sliced) < seq_len:
         sliced.extend([[0.0] * dim for _ in range(seq_len - len(sliced))])
     return sliced[:seq_len]
@@ -493,23 +515,38 @@ def _record_teacher_hidden_tensor(
     trim: int = 0,
     hidden_store: dict[int, Any] | None = None,
     device: Any = None,
+    eagle_shift: bool = True,
 ) -> Any:
-    """Return `[1, seq_len, hidden_dim]` float32 tensor from compact `.eagle.pt` sidecar OR inline list."""
+    """Return `[1, seq_len, hidden_dim]` float32 tensor from compact `.eagle.pt` sidecar OR inline list.
+
+    `.eagle.pt` sidecar tensors store RAW per-position teacher hidden states, so the exact 1-token EAGLE
+    shift (`h_shifted[t] = h_raw[t - 1]`, zeros at `t == 0`; honors `trim` as `idx = t + trim - 1` with
+    `idx < 0 -> zeros`) defaults to `eagle_shift=True` here.
+    """
     import torch
 
     sid = rec.get("id")
     if hidden_store is not None and sid is not None and int(sid) in hidden_store:
-        h_raw = hidden_store[int(sid)]  # [T_h, H]
+        h_raw = hidden_store[int(sid)]  # [T_h, H] (RAW per-position states)
         if int(h_raw.shape[-1]) != int(hidden_dim):
             return None
         t0 = max(0, int(trim))
-        h_sl = h_raw[t0 : t0 + seq_len].to(dtype=torch.float32)
-        if h_sl.shape[0] < seq_len:
-            pad = torch.zeros((seq_len - h_sl.shape[0], int(hidden_dim)), dtype=torch.float32)
-            h_sl = torch.cat([h_sl, pad], dim=0)
-        t_out = h_sl[:seq_len].unsqueeze(0)
+        if eagle_shift:
+            # Exact 1-token EAGLE shift: `h_shifted[t] = h_raw[t + trim - 1]`, zeros where `t + trim - 1 < 0`.
+            h_sl = torch.zeros((seq_len, int(hidden_dim)), dtype=torch.float32)
+            for t in range(seq_len):
+                idx = t + t0 - 1
+                if 0 <= idx < int(h_raw.shape[0]):
+                    h_sl[t] = h_raw[idx]
+        else:
+            h_sl = h_raw[t0 : t0 + seq_len].to(dtype=torch.float32)
+            if h_sl.shape[0] < seq_len:
+                pad = torch.zeros((seq_len - h_sl.shape[0], int(hidden_dim)), dtype=torch.float32)
+                h_sl = torch.cat([h_sl, pad], dim=0)
+            h_sl = h_sl[:seq_len]
+        t_out = h_sl.unsqueeze(0)
         return t_out.to(device=device) if device is not None else t_out
-    rows = _record_teacher_hidden(rec, seq_len=seq_len, hidden_dim=hidden_dim, trim=trim)
+    rows = _record_teacher_hidden(rec, seq_len=seq_len, hidden_dim=hidden_dim, trim=trim, eagle_shift=eagle_shift)
     if rows is None:
         return None
     return torch.tensor([rows], dtype=torch.float32, device=device)
@@ -616,7 +653,9 @@ def distill_drafter_topk_kl(
                 lp_t = torch.tensor(t_lps, dtype=torch.float32, device=dev) / temperature
                 p_t = F.softmax(lp_t, dim=-1)
                 kl_targets.append((pos, torch.tensor(t_ids, dtype=torch.long, device=dev), p_t))
-        # Teacher hidden conditioning: token-aligned with `full_ids[:-1]` from `.eagle.pt` sidecar or inline list.
+        # Teacher hidden conditioning from `.eagle.pt` sidecar (RAW states) or inline list, with the exact
+        # 1-token EAGLE shift applied at read time (`h_shifted[t] = h_raw[t - 1]`, zeros at t == 0) so every
+        # completion position `t` predicting `t+1` receives `(emb(token_t), h_raw[t - 1])`.
         th_t = (
             _record_teacher_hidden_tensor(
                 rec,
@@ -625,6 +664,7 @@ def distill_drafter_topk_kl(
                 trim=0,
                 hidden_store=hidden_store,
                 device=dev,
+                eagle_shift=True,
             )
             if eagle_active
             else None
@@ -774,6 +814,36 @@ class _SelfTest(unittest.TestCase):
         self.assertIsNone(_record_teacher_hidden(rec, seq_len=4, hidden_dim=3))
         # absent -> None
         self.assertIsNone(_record_teacher_hidden({}, seq_len=4, hidden_dim=2))
+
+        # --- exact 1-token EAGLE shift in `_record_teacher_hidden` (eagle_shift=True, trim=0) ---
+        # h_shifted[t] = h_raw[t - 1]; zeros at t == 0; zero-padded beyond the raw tail.
+        shifted = _record_teacher_hidden(rec, seq_len=4, hidden_dim=2, eagle_shift=True)
+        self.assertEqual(len(shifted), 4)
+        self.assertEqual(shifted[0], [0.0, 0.0])  # t == 0 -> zeros
+        self.assertEqual(shifted[1], [1.0, 2.0])  # h_raw[0]
+        self.assertEqual(shifted[2], [3.0, 4.0])  # h_raw[1]
+        self.assertEqual(shifted[3], [0.0, 0.0])  # idx 3 >= len(raw) -> zeros
+        # trim honored as idx = t + trim - 1 (idx < 0 -> zeros): trim=1 pairs shifted[t] with h_raw[t]
+        shifted_trim = _record_teacher_hidden(rec, seq_len=4, hidden_dim=2, trim=1, eagle_shift=True)
+        self.assertEqual(shifted_trim[0], [1.0, 2.0])  # idx = 0
+        self.assertEqual(shifted_trim[1], [3.0, 4.0])  # idx = 1
+        self.assertEqual(shifted_trim[2], [0.0, 0.0])  # idx = 2 out of range -> zeros
+        # --- exact 1-token EAGLE shift on the `.eagle.pt` sidecar path (eagle_shift=True default) ---
+        store = {7: torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)}
+        t_shift = _record_teacher_hidden_tensor(
+            {"id": 7}, seq_len=4, hidden_dim=2, hidden_store=store, eagle_shift=True
+        )
+        self.assertEqual(tuple(t_shift.shape), (1, 4, 2))
+        self.assertEqual(t_shift[0, 0].tolist(), [0.0, 0.0])  # t == 0 -> zeros
+        self.assertEqual(t_shift[0, 1].tolist(), [1.0, 2.0])  # h_raw[0]
+        self.assertEqual(t_shift[0, 2].tolist(), [3.0, 4.0])  # h_raw[1]
+        self.assertEqual(t_shift[0, 3].tolist(), [0.0, 0.0])  # idx 3 out of range -> zeros
+        t_plain = _record_teacher_hidden_tensor(
+            {"id": 7}, seq_len=4, hidden_dim=2, hidden_store=store, eagle_shift=False
+        )
+        self.assertEqual(t_plain[0, 0].tolist(), [1.0, 2.0])  # unshifted passthrough preserved
+        self.assertEqual(t_plain[0, 1].tolist(), [3.0, 4.0])
+        self.assertEqual(t_plain[0, 2].tolist(), [0.0, 0.0])
 
         # --- Hermetic forward+backward through eagle_proj on CPU ---
         cfg = asm.AxonSmallModelConfig(

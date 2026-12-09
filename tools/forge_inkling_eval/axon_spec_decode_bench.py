@@ -13,6 +13,7 @@ STRICT SAFETY: GPU 0 ONLY (`cuda:0` or `cpu`). Unconditionally refuses GPU 1 (`c
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import sys
@@ -68,6 +69,76 @@ def verify_spec_step_exact(
     if len(emitted) < remaining_budget:
         emitted.append(teacher_pred_ids[k])
     return emitted[:remaining_budget], accepted
+
+
+def _teacher_final_norm_layer(teacher: Any) -> Any:
+    """Resolve the teacher's FINAL RMSNorm layer (`model.norm`) for the zero-overhead EAGLE hidden hook.
+
+    `output_hidden_states=True` materializes all 32+ intermediate teacher layer tensors on every verify
+    step; hooking the final norm instead captures ONLY the last-layer hidden states.
+    """
+    # `register_forward_hook` fires only for actual `nn.Module` children, so also try the teacher's
+    # root final-norm attribute (`teacher.norm`, e.g. LlamaForCausalLM-style models).
+    inner = getattr(teacher, "model", None)
+    if inner is not None:
+        norm = getattr(inner, "norm", None)
+    else:
+        norm = None
+    if norm is None:
+        norm = getattr(teacher, "norm", None)
+    return norm
+
+
+@contextlib.contextmanager
+def _eagle_final_norm_hook(teacher: Any, _last_h: list[Any]):
+    """Zero-overhead final-layer hidden capture: register a 1-line `register_forward_hook` on the teacher's
+    final RMSNorm (capturing ONLY its output into `_last_h[0]`) and remove it cleanly in the `finally` block.
+
+    Falls back to `output_hidden_states=True` (the caller must read `out.hidden_states[-1]`) only when the
+    teacher exposes no `.model.norm`. Never raises: a missing/odd norm just selects the fallback path.
+    """
+    import torch
+
+    if not torch.is_tensor(teacher) and _teacher_final_norm_layer(teacher) is not None:
+        norm = _teacher_final_norm_layer(teacher)
+
+        def _grab_final_norm(_module: Any, _inputs: Any, output: Any) -> Any:
+            _last_h[0] = output.detach()
+            return output
+
+        handle = norm.register_forward_hook(_grab_final_norm)
+        try:
+            yield True
+        finally:
+            handle.remove()
+    else:
+        yield False
+
+
+def _eagle_sync_hidden(
+    committed_h: Any,
+    d_cached_len: int,
+    n_need: int,
+    eagle_dim: int,
+    dev: Any,
+) -> Any:
+    """Build `th_sync` `[1, n_need, eagle_dim]` for the static-KV drafter with the EXACT 1-token EAGLE shift.
+
+    For each synced token position `p` in `range(d_cached_len, d_cached_len + n_need)` use
+    `committed_h[:, p - 1, :]` when `1 <= p <= committed_h.shape[1]` (zeros only at `p == 0` or when
+    `p - 1` is beyond the committed teacher span). For the newly emitted bonus token
+    `p = ids.shape[1] - 1`, `p - 1 = ids.shape[1] - 2 < committed_h.shape[1]` is 100% present during
+    live speculative decoding: ZERO MISSING BONUS-TOKEN HIDDEN STATES.
+    """
+    import torch
+
+    th_sync = torch.zeros((1, n_need, eagle_dim), device=dev, dtype=committed_h.dtype)
+    c_len = int(committed_h.shape[1])
+    for i in range(n_need):
+        p = d_cached_len + i
+        if 1 <= p <= c_len:
+            th_sync[0, i, :] = committed_h[0, p - 1, :]
+    return th_sync
 
 
 def _has_linear_attention_layers(past: Any) -> bool:
@@ -399,6 +470,7 @@ def run_spec_decode_benchmark(
         # Hidden-State-Conditioned (EAGLE/DFlash): committed teacher hidden states `[1, L_h, eagle_dim]`
         # aligned 1-to-1 with `ids[:, :L_h]`. Trailing bonus tokens not yet seen by the teacher are zero-padded.
         committed_h: Any = None
+        h_ver: Any = None  # final-layer hidden states from the last teacher forward (norm-hook or fallback)
         d_kv = (
             drafter.alloc_static_kv_cache(
                 batch_size=1,
@@ -434,16 +506,12 @@ def run_spec_decode_benchmark(
                 if sync_inp.shape[1] > 0:
                     th_sync = None
                     if eagle_active and committed_h is not None and int(committed_h.shape[-1]) == eagle_dim:
-                        n_need = int(sync_inp.shape[1])
-                        avail = max(0, int(committed_h.shape[1]) - d_cached_len)
-                        take = min(n_need, avail)
-                        if take > 0:
-                            th_part = committed_h[:, d_cached_len : d_cached_len + take, :]
-                            if take < n_need:
-                                pad = torch.zeros((1, n_need - take, eagle_dim), device=dev, dtype=th_part.dtype)
-                                th_sync = torch.cat([th_part, pad], dim=1)
-                            else:
-                                th_sync = th_part
+                        # EXACT 1-token EAGLE shift: token position `p` is conditioned on
+                        # `committed_h[:, p - 1, :]` (zeros only at `p == 0`), so the bonus token
+                        # `p = ids.shape[1] - 1` pairs with the fully-committed hidden at `p - 1`.
+                        th_sync = _eagle_sync_hidden(
+                            committed_h, d_cached_len, int(sync_inp.shape[1]), eagle_dim, dev
+                        )
                     d_logits, d_kv = drafter.forward_last_logits_kv(
                         sync_inp, past_kv=d_kv, teacher_hidden=th_sync
                     )
@@ -489,12 +557,24 @@ def run_spec_decode_benchmark(
                     linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
                     lin_snap_buf = linear_snap
                 verify_inp = cand[:, cached_len:]
-                out = teacher(
-                    input_ids=verify_inp,
-                    past_key_values=past,
-                    use_cache=True,
-                    output_hidden_states=eagle_active,
-                )
+                # Zero-overhead EAGLE hidden capture: hook the teacher's FINAL RMSNorm instead of
+                # `output_hidden_states=True` (which materializes all 32+ intermediate layer tensors
+                # on every verify step). The hook is removed cleanly in the `finally` block; the
+                # `output_hidden_states=True` fallback only fires when no `.model.norm` exists.
+                _last_h: list[Any] = [None]
+                with _eagle_final_norm_hook(teacher, _last_h) as _hooked:
+                    out = teacher(
+                        input_ids=verify_inp,
+                        past_key_values=past,
+                        use_cache=True,
+                        output_hidden_states=bool(eagle_active) and not _hooked,
+                    )
+                    if eagle_active and _hooked and _last_h[0] is not None:
+                        h_ver = _last_h[0]
+                    elif eagle_active and getattr(out, "hidden_states", None):
+                        h_ver = out.hidden_states[-1]
+                    else:
+                        h_ver = None
                 past = out.past_key_values
                 pred_off = ids.shape[1] - 1 - cached_len
                 t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
@@ -503,31 +583,59 @@ def run_spec_decode_benchmark(
             else:
                 # Prefill prompt[:-1] cleanly first so `past` holds exact prefix state before speculative verify
                 if use_kv_verify and ids.shape[1] > 1:
-                    pref_out = teacher(input_ids=ids[:, :-1], use_cache=True, output_hidden_states=eagle_active)
+                    _last_h_p: list[Any] = [None]
+                    with _eagle_final_norm_hook(teacher, _last_h_p) as _hooked_p:
+                        pref_out = teacher(
+                            input_ids=ids[:, :-1],
+                            use_cache=True,
+                            output_hidden_states=bool(eagle_active) and not _hooked_p,
+                        )
                     target_calls += 1
                     past = pref_out.past_key_values
                     cached_len = ids.shape[1] - 1
-                    if eagle_active and getattr(pref_out, "hidden_states", None):
-                        h_pref = pref_out.hidden_states[-1]
+                    h_pref = _last_h_p[0] if (_hooked_p and _last_h_p[0] is not None) else (
+                        pref_out.hidden_states[-1] if getattr(pref_out, "hidden_states", None) else None
+                    )
+                    if eagle_active and h_pref is not None:
                         if int(h_pref.shape[-1]) == eagle_dim:
                             committed_h = h_pref.detach()
                     if _has_linear_attention_layers(past):
                         linear_snap = _snapshot_linear_states_into(past, lin_snap_buf)
                         lin_snap_buf = linear_snap
                     verify_inp = cand[:, cached_len:]
-                    out = teacher(
-                        input_ids=verify_inp,
-                        past_key_values=past,
-                        use_cache=True,
-                        output_hidden_states=eagle_active,
-                    )
+                    _last_h: list[Any] = [None]
+                    with _eagle_final_norm_hook(teacher, _last_h) as _hooked:
+                        out = teacher(
+                            input_ids=verify_inp,
+                            past_key_values=past,
+                            use_cache=True,
+                            output_hidden_states=bool(eagle_active) and not _hooked,
+                        )
+                        if eagle_active and _hooked and _last_h[0] is not None:
+                            h_ver = _last_h[0]
+                        elif eagle_active and getattr(out, "hidden_states", None):
+                            h_ver = out.hidden_states[-1]
+                        else:
+                            h_ver = None
                     past = out.past_key_values
                     pred_off = 0
                     t_preds = out.logits[:, : cur_k + 1, :].argmax(dim=-1)[0].tolist()
                     kv_used = True
                     used_incremental = True
                 else:
-                    out = teacher(input_ids=cand, use_cache=False, output_hidden_states=eagle_active)
+                    _last_h: list[Any] = [None]
+                    with _eagle_final_norm_hook(teacher, _last_h) as _hooked:
+                        out = teacher(
+                            input_ids=cand,
+                            use_cache=False,
+                            output_hidden_states=bool(eagle_active) and not _hooked,
+                        )
+                        if eagle_active and _hooked and _last_h[0] is not None:
+                            h_ver = _last_h[0]
+                        elif eagle_active and getattr(out, "hidden_states", None):
+                            h_ver = out.hidden_states[-1]
+                        else:
+                            h_ver = None
                     past = None
                     pred_off = ids.shape[1] - 1
                     t_preds = out.logits[:, pred_off : pred_off + cur_k + 1, :].argmax(dim=-1)[0].tolist()
@@ -540,8 +648,7 @@ def run_spec_decode_benchmark(
             acc_total += accepted
             draft_total += cur_k
             # Update committed teacher hidden states AFTER `accepted` is known (exact 1-to-1 alignment with `ids`).
-            if eagle_active and getattr(out, "hidden_states", None):
-                h_ver = out.hidden_states[-1].detach()
+            if eagle_active and h_ver is not None:
                 if int(h_ver.shape[-1]) == eagle_dim:
                     n_ver_valid = min(int(h_ver.shape[1]), pred_off + accepted + 1)
                     if used_incremental and committed_h is not None and int(committed_h.shape[1]) >= cached_len:
@@ -785,6 +892,70 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(bc.layers[0].recurrent_states.val, 3)
         self.assertEqual(bc.layers[0].conv_states.val, 5)
         self.assertFalse(bc.layers[0].has_previous_state)
+
+    def test_eagle_final_norm_hook_and_shifted_sync(self) -> None:
+        """Zero-overhead final-RMSNorm hidden capture + exact 1-token EAGLE shift for `th_sync`."""
+        import torch
+
+        # --- `_eagle_sync_hidden`: exact 1-token shift (position p pairs with committed_h[:, p-1, :]) ---
+        committed = torch.tensor(
+            [[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]], dtype=torch.float32
+        )  # [1, 4, 2], RAW per-position states
+        # Sync positions p in [0, 4): zeros only at p == 0; p >= 4 pairs with zeros (beyond committed span)
+        th = _eagle_sync_hidden(committed, 0, 6, 2, torch.device("cpu"))
+        self.assertEqual(tuple(th.shape), (1, 6, 2))
+        self.assertEqual(th[0, 0].tolist(), [0.0, 0.0])  # p == 0 -> zeros
+        self.assertEqual(th[0, 1].tolist(), [1.0, 2.0])  # p == 1 -> committed_h[:, 0]
+        self.assertEqual(th[0, 4].tolist(), [7.0, 8.0])  # p == 4 -> committed_h[:, 3]
+        self.assertEqual(th[0, 5].tolist(), [0.0, 0.0])  # p == 5 beyond committed span -> zeros
+        # Mid-stream sync at d_cached_len=3: positions p in [3, 5)
+        th2 = _eagle_sync_hidden(committed, 3, 2, 2, torch.device("cpu"))
+        self.assertEqual(th2[0, 0].tolist(), [5.0, 6.0])  # p == 3 -> committed_h[:, 2]
+        self.assertEqual(th2[0, 1].tolist(), [7.0, 8.0])  # p == 4 -> committed_h[:, 3]
+        # Bonus-token invariant: at p = ids.shape[1] - 1 with committed span covering p - 1, ZERO MISSING
+        # BONUS-TOKEN HIDDEN STATE (no zeros anywhere except the true p == 0 position).
+        th3 = _eagle_sync_hidden(committed, 0, 4, 2, torch.device("cpu"))
+        self.assertTrue(torch.equal(th3[0, 1:], committed[0, :3]))
+
+        # --- `_eagle_final_norm_hook`: captures ONLY the final norm output, hook removed cleanly ---
+        class _FakeNorm(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+                self.lin = torch.nn.Linear(3, 3, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.calls += 1
+                return self.lin(x)
+
+        class _FakeTeacher:
+            def __init__(self, with_norm: bool) -> None:
+                if with_norm:
+                    self.model = type("M", (), {"norm": _FakeNorm()})()
+                else:
+                    self.model = type("M", (), {})()
+
+        ft = _FakeTeacher(True)
+        last_h: list[Any] = [None]
+        with _eagle_final_norm_hook(ft, last_h) as hooked:
+            self.assertTrue(hooked)
+            _ = ft.model.norm(torch.ones(3))
+            self.assertIsNotNone(last_h[0])
+            self.assertEqual(last_h[0].shape, (3,))
+        # Hook removed cleanly in the `finally` block: further forwards do NOT capture.
+        self.assertEqual(ft.model.norm.calls, 1)
+        _ = ft.model.norm(torch.ones(3))
+        self.assertEqual(ft.model.norm.calls, 2)
+        self.assertEqual(last_h[0].shape, (3,))  # unchanged: hook is gone
+        self.assertNotIn("last_h", dir(_eagle_final_norm_hook))
+
+        # Fallback: no `.model.norm` -> caller must use `output_hidden_states=True`.
+        ft_no = _FakeTeacher(False)
+        with _eagle_final_norm_hook(ft_no, last_h) as hooked_no:
+            self.assertFalse(hooked_no)
+        # Bare tensors (torch.compile'd teachers) also take the fallback.
+        with _eagle_final_norm_hook(torch.nn.Linear(2, 2), last_h) as hooked_bare:
+            self.assertFalse(hooked_bare)
 
     def test_replay_threshold_handling(self) -> None:
         # Default threshold is 6 (replacing the old hardcoded >= 4) and is forwarded by main().
