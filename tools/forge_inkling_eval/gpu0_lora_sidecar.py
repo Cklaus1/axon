@@ -38,6 +38,12 @@ DEFAULT_BASE_MODEL = "/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8"
 DEFAULT_REVIEWER_ADAPTER = "/var/lib/axon-forge/adapters/axon-reviewer-lora"
 DEFAULT_CODING_ADAPTER = "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo-v3"
 ADAPTER_FILENAME = "adapter_model.safetensors"
+MAX_REQUEST_BODY_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB
+DEFAULT_ALLOWED_ADAPTER_ROOT: Final[Path] = Path("/var/lib/axon-forge/adapters")
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when a request body exceeds MAX_REQUEST_BODY_BYTES."""
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +85,35 @@ def assert_gpu0_only(device: str, paths: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # Pure Helper Functions (Testable Without GPU)
 # ---------------------------------------------------------------------------
+
+def assert_adapter_path_allowed(candidate: Path, allowed_root: Path) -> Path:
+    """
+    Ensure a candidate adapter path resolves inside the allowed adapter root.
+
+    Also enforces the GPU-1 token isolation guard on the resolved path.
+
+    Args:
+        candidate: Path to check.
+        allowed_root: Root directory that candidate must live inside.
+
+    Returns:
+        The resolved candidate path.
+
+    Raises:
+        ValueError: If candidate is outside allowed_root or GPU-1 isolation violated.
+    """
+    resolved = Path(candidate).resolve()
+    root_resolved = Path(allowed_root).resolve()
+
+    assert_gpu0_only("cuda:0", [str(resolved)])
+
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise ValueError(
+            f"Adapter path {resolved} outside allowed root {root_resolved}"
+        )
+
+    return resolved
+
 
 def sha256_file(path: Path) -> str:
     """
@@ -263,10 +298,12 @@ class Gpu0LoraEngine:
         base_model: str = DEFAULT_BASE_MODEL,
         reviewer_adapter: str = DEFAULT_REVIEWER_ADAPTER,
         coding_adapter: str = DEFAULT_CODING_ADAPTER,
+        allowed_adapter_root: Path = DEFAULT_ALLOWED_ADAPTER_ROOT,
     ) -> None:
         self.base_model_path = base_model
         self.reviewer_adapter_path = reviewer_adapter
         self.coding_adapter_path = coding_adapter
+        self.allowed_adapter_root = allowed_adapter_root
         self.lock = threading.Lock()
         self.tokenizer = None
         self.model = None
@@ -457,7 +494,8 @@ class Gpu0LoraEngine:
                     raise ValueError(f"Adapter {name!r} not found in registry")
                 new_path = Path(self.registry[name]["path"])
 
-            # Always enforce GPU-1 isolation on caller-supplied and registry paths
+            # Enforce allowed adapter root and GPU-1 isolation
+            new_path = assert_adapter_path_allowed(new_path, self.allowed_adapter_root)
             assert_gpu0_only("cuda:0", [str(new_path)])
 
             if not new_path.is_dir():
@@ -557,12 +595,63 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
     def _read_json(self) -> dict[str, Any]:
-        """Read JSON request body."""
-        content_length = int(self.headers.get("Content-Length", 0))
+        """Read JSON request body with size enforcement."""
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            return {}
+        try:
+            content_length = int(raw_cl)
+        except (TypeError, ValueError):
+            raise ValueError("invalid Content-Length")
+
+        if content_length < 0:
+            raise ValueError("invalid Content-Length")
+        if content_length > MAX_REQUEST_BODY_BYTES:
+            raise PayloadTooLargeError(
+                f"request body {content_length} bytes exceeds limit {MAX_REQUEST_BODY_BYTES}"
+            )
         if content_length == 0:
             return {}
+
         body = self.rfile.read(content_length)
         return json.loads(body.decode("utf-8"))
+
+    def _send_metrics(self) -> None:
+        """Send Prometheus text metrics."""
+        health = self.engine.get_health()
+        stats = health.get("stats", {})
+        requests_total = stats.get("requests", 0)
+        reloads_total = stats.get("reloads", 0)
+        median_latency = stats.get("median_latency_ms", 0.0)
+        adapters = health.get("adapters", {})
+
+        lines = [
+            "# HELP axon_lora_sidecar_up GPU-0 LoRA sidecar is up.",
+            "# TYPE axon_lora_sidecar_up gauge",
+            "axon_lora_sidecar_up 1",
+            "# HELP axon_lora_sidecar_requests_total Total chat completion requests.",
+            "# TYPE axon_lora_sidecar_requests_total counter",
+            f"axon_lora_sidecar_requests_total {requests_total}",
+            "# HELP axon_lora_sidecar_reloads_total Total adapter reloads.",
+            "# TYPE axon_lora_sidecar_reloads_total counter",
+            f"axon_lora_sidecar_reloads_total {reloads_total}",
+            "# HELP axon_lora_sidecar_median_latency_ms Median generation latency.",
+            "# TYPE axon_lora_sidecar_median_latency_ms gauge",
+            f"axon_lora_sidecar_median_latency_ms {median_latency}",
+        ]
+
+        for name, meta in adapters.items():
+            present = 1 if meta.get("present") else 0
+            sha = meta.get("adapter_sha256", "")[:12]
+            lines.append(
+                f'axon_lora_sidecar_adapter_loaded{{adapter="{name}",sha256="{sha}"}} {present}'
+            )
+
+        body = "\n".join(lines) + "\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body.encode("utf-8"))
 
     def do_GET(self) -> None:
         """Handle GET requests."""
@@ -584,6 +673,8 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
                 if meta["present"]
             ]
             self._send_json(200, {"object": "list", "data": models})
+        elif parsed.path == "/metrics":
+            self._send_metrics()
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -617,6 +708,8 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, response)
 
+        except PayloadTooLargeError:
+            self._send_json(413, {"error": "payload too large"})
         except ValueError as e:
             self._send_json(400, {"error": str(e)})
         except Exception as e:
@@ -644,6 +737,8 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
 
             self._send_json(200, {"ok": True, "reloaded": reloaded})
 
+        except PayloadTooLargeError:
+            self._send_json(413, {"error": "payload too large"})
         except ValueError as e:
             self._send_json(400, {"error": str(e)})
         except Exception as e:
@@ -925,6 +1020,20 @@ def self_test() -> bool:
             print("[self-test] FAIL: POST /v1/adapters/reload ok != true")
             return False
 
+        # Test GET /metrics
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            print(f"[self-test] FAIL: GET /metrics returned {resp.status}")
+            return False
+        metrics_body = resp.read().decode("utf-8")
+        if "axon_lora_sidecar_up 1" not in metrics_body:
+            print("[self-test] FAIL: GET /metrics missing axon_lora_sidecar_up 1")
+            return False
+        if "axon_lora_sidecar_requests_total" not in metrics_body:
+            print("[self-test] FAIL: GET /metrics missing axon_lora_sidecar_requests_total")
+            return False
+
         conn.close()
         print("[self-test] PASS: HTTP handler round-trip")
 
@@ -933,6 +1042,69 @@ def self_test() -> bool:
         return False
     finally:
         server.shutdown()
+
+    # Test 6: assert_adapter_path_allowed
+    print("[self-test] Testing assert_adapter_path_allowed...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        allowed_root = Path(tmpdir) / "adapters"
+        allowed_root.mkdir()
+        subdir = allowed_root / "my-adapter"
+        subdir.mkdir()
+
+        try:
+            resolved = assert_adapter_path_allowed(subdir, allowed_root)
+            if resolved != subdir.resolve():
+                print("[self-test] FAIL: assert_adapter_path_allowed wrong resolved path")
+                return False
+        except ValueError as e:
+            print(f"[self-test] FAIL: assert_adapter_path_allowed rejected valid subdir: {e}")
+            return False
+
+        escape = allowed_root / ".." / "escape"
+        try:
+            assert_adapter_path_allowed(escape, allowed_root)
+            print("[self-test] FAIL: assert_adapter_path_allowed accepted path traversal")
+            return False
+        except ValueError:
+            pass
+
+        print("[self-test] PASS: assert_adapter_path_allowed")
+
+    # Test 7: PayloadTooLargeError (413)
+    print("[self-test] Testing PayloadTooLargeError...")
+    from http.client import HTTPConnection
+    from http.server import HTTPServer
+
+    class MockHTTPHandlerFor413(Gpu0LoraHTTPRequestHandler):
+        engine = MockEngine()
+
+    server_413 = HTTPServer(("127.0.0.1", 0), MockHTTPHandlerFor413)
+    port_413 = server_413.server_port
+    thread_413 = threading.Thread(target=server_413.serve_forever)
+    thread_413.daemon = True
+    thread_413.start()
+
+    try:
+        conn = HTTPConnection("127.0.0.1", port_413, timeout=2.0)
+        # Send a fake Content-Length > MAX_REQUEST_BODY_BYTES
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=b"{}",
+            headers={"Content-Length": str(MAX_REQUEST_BODY_BYTES + 1)},
+        )
+        resp = conn.getresponse()
+        if resp.status != 413:
+            print(f"[self-test] FAIL: oversized Content-Length returned {resp.status}, expected 413")
+            return False
+        resp.read()
+        conn.close()
+        print("[self-test] PASS: PayloadTooLargeError")
+    except Exception as e:
+        print(f"[self-test] FAIL: PayloadTooLargeError test error: {e}")
+        return False
+    finally:
+        server_413.shutdown()
 
     print("[self-test] All tests passed!")
     return True
@@ -983,6 +1155,12 @@ def main() -> int:
         default=DEFAULT_CODING_ADAPTER,
         help=f"Coding adapter path (default: {DEFAULT_CODING_ADAPTER})",
     )
+    parser.add_argument(
+        "--allowed-adapter-root",
+        type=Path,
+        default=DEFAULT_ALLOWED_ADAPTER_ROOT,
+        help=f"Allowed adapter root directory (default: {DEFAULT_ALLOWED_ADAPTER_ROOT})",
+    )
 
     args = parser.parse_args()
 
@@ -998,6 +1176,7 @@ def main() -> int:
         base_model=args.base_model,
         reviewer_adapter=args.reviewer_adapter,
         coding_adapter=args.coding_adapter,
+        allowed_adapter_root=args.allowed_adapter_root,
     )
     engine.start(device=args.device)
 
