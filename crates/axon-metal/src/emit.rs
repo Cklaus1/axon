@@ -397,19 +397,23 @@ fn mark_op_uses(
     }
 }
 
+/// SysV AMD64 callee-saved GP registers available on demand when caller-saved
+/// `TEMP_GP_POOL` is exhausted (e.g. 2D GEMV / 3D GEMM nested loops).
+const CALLEE_SAVED_GP: [Reg64; 5] = [
+    Reg64::Rbx,
+    Reg64::R12,
+    Reg64::R13,
+    Reg64::R14,
+    Reg64::R15,
+];
+
 fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
-    // Map SSA value ID -> physical GP register (and fused flag comparison / IndexBytes tables)
-    let mut reg_map: HashMap<String, Reg64> = HashMap::new();
-    // Map SSA value ID -> physical XMM register for scalar `f64` values (SysV float args).
-    let mut xmm_map: HashMap<String, u8> = HashMap::new();
-    let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
-    // Map `Cmp` SSA ID -> (pred, lhs_xmm, rhs_xmm) for IEEE-754 NaN-safe float comparisons.
-    let mut fcmp_map: HashMap<String, (CmpOp, u8, u8)> = HashMap::new();
-    let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
+    // SysV AMD64 binds float params in `xmm0..xmm7`, independently of the GP arg regs.
+    let mut init_reg_map: HashMap<String, Reg64> = HashMap::new();
+    let mut init_xmm_map: HashMap<String, u8> = HashMap::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
     let mut used_xmms: Vec<u8> = Vec::new();
 
-    // SysV AMD64 binds float params in `xmm0..xmm7`, independently of the GP arg regs.
     let mut gp_idx = 0usize;
     let mut xmm_idx = 0usize;
     for p in &k.params {
@@ -422,7 +426,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                     });
                 }
                 let x = SYSV_XMM_REGS[xmm_idx];
-                xmm_map.insert(p.name.clone(), x);
+                init_xmm_map.insert(p.name.clone(), x);
                 used_xmms.push(x);
                 xmm_idx += 1;
             }
@@ -440,56 +444,96 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                     });
                 }
                 let r = SYSV_ARG_REGS[gp_idx];
-                reg_map.insert(p.name.clone(), r);
+                init_reg_map.insert(p.name.clone(), r);
                 used_regs.push(r);
                 gp_idx += 1;
             }
         }
     }
 
-    // Build caller-saved scratch register pool strictly disjoint from live arg registers;
-    // fail-closed on register exhaustion (never silently overwrite a live register!).
-    let mut free_regs: Vec<Reg64> = TEMP_GP_POOL
-        .iter()
-        .copied()
-        .filter(|r| !used_regs.contains(r))
-        .collect();
-    let mut reg_owner: Vec<(Reg64, String)> = Vec::new();
-    // All 16 XMM registers are caller-saved under SysV AMD64; only the float-arg ones are
-    // live. Iterate ascending and pop() from the back so xmm8 is allocated first (and
-    // xmm15..xmm8 in descending order) — live float params in xmm0..xmm7 are protected
-    // longest, mirroring the GP pool's pop-from-back ordering.
-    let mut free_xmms: Vec<u8> = (0u8..16u8).filter(|r| !used_xmms.contains(r)).collect();
-    let mut xmm_owner: Vec<(u8, String)> = Vec::new();
-
-    if !k.no_frame {
-        asm.push_r64(Reg64::Rbp);
-        asm.mov_r64_r64(Reg64::Rbp, Reg64::Rsp);
-    }
-
-    let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
-    emit_x86_nodes(
-        &k.body,
-        k.no_frame,
-        asm,
-        &mut reg_map,
-        &mut xmm_map,
-        &mut cmp_map,
-        &mut fcmp_map,
-        &mut index_bytes_map,
-        &mut free_regs,
-        &mut reg_owner,
-        &mut free_xmms,
-        &mut xmm_owner,
-        &outer_pinned,
-    )?;
-
-    // Ensure void / fall-through kernels always emit a clean return epilogue.
-    if !matches!(k.body.last().map(|n| &n.op), Some(MetalOp::Return { .. })) {
-        if !k.no_frame {
-            asm.pop_r64(Reg64::Rbp);
+    // Build GP scratch pool: callee-saved regs at the BOTTOM (index 0..5) and unused
+    // caller-saved `TEMP_GP_POOL` regs on TOP so `free_regs.pop()` always prefers
+    // caller-saved regs and leaf kernels incur zero callee-saved push/pop overhead!
+    let mut init_free_regs: Vec<Reg64> =
+        Vec::with_capacity(CALLEE_SAVED_GP.len() + TEMP_GP_POOL.len());
+    for &r in CALLEE_SAVED_GP.iter().rev() {
+        if !used_regs.contains(&r) {
+            init_free_regs.push(r);
         }
-        asm.ret();
+    }
+    for &r in &TEMP_GP_POOL {
+        if !used_regs.contains(&r) {
+            init_free_regs.push(r);
+        }
+    }
+    // All 16 XMM registers are caller-saved under SysV AMD64; only float-arg ones are live.
+    let init_free_xmms: Vec<u8> = (0u8..16u8).filter(|r| !used_xmms.contains(r)).collect();
+
+    let run_pass = |out_asm: &mut X86Asm,
+                    callee_prologue: &[Reg64],
+                    callee_used: &mut Vec<Reg64>|
+     -> Result<()> {
+        let mut reg_map = init_reg_map.clone();
+        let mut xmm_map = init_xmm_map.clone();
+        let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
+        let mut fcmp_map: HashMap<String, (CmpOp, u8, u8)> = HashMap::new();
+        let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
+        let mut free_regs = init_free_regs.clone();
+        let mut reg_owner: Vec<(Reg64, String)> = Vec::new();
+        let mut free_xmms = init_free_xmms.clone();
+        let mut xmm_owner: Vec<(u8, String)> = Vec::new();
+
+        if !k.no_frame {
+            out_asm.push_r64(Reg64::Rbp);
+            out_asm.mov_r64_r64(Reg64::Rbp, Reg64::Rsp);
+        }
+        for &r in callee_prologue {
+            out_asm.push_r64(r);
+        }
+
+        let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        emit_x86_nodes(
+            &k.body,
+            k.no_frame,
+            out_asm,
+            &mut reg_map,
+            &mut xmm_map,
+            &mut cmp_map,
+            &mut fcmp_map,
+            &mut index_bytes_map,
+            &mut free_regs,
+            &mut reg_owner,
+            &mut free_xmms,
+            &mut xmm_owner,
+            &outer_pinned,
+            callee_prologue,
+            callee_used,
+        )?;
+
+        // Ensure void / fall-through kernels always emit a clean return epilogue.
+        if !matches!(k.body.last().map(|n| &n.op), Some(MetalOp::Return { .. })) {
+            for &r in callee_prologue.iter().rev() {
+                out_asm.pop_r64(r);
+            }
+            if !k.no_frame {
+                out_asm.pop_r64(Reg64::Rbp);
+            }
+            out_asm.ret();
+        }
+        Ok(())
+    };
+
+    // Pass 1: emit into a scratch buffer assuming zero callee-saved pushes.
+    let mut pass1_asm = X86Asm { buf: Vec::new() };
+    let mut callee_used: Vec<Reg64> = Vec::new();
+    run_pass(&mut pass1_asm, &[], &mut callee_used)?;
+
+    if callee_used.is_empty() {
+        asm.buf.extend_from_slice(&pass1_asm.buf);
+    } else {
+        // Pass 2: re-emit directly into `asm` with exact SysV callee-saved prologue/epilogue.
+        let mut pass2_used: Vec<Reg64> = Vec::new();
+        run_pass(asm, &callee_used, &mut pass2_used)?;
     }
     Ok(())
 }
@@ -625,6 +669,8 @@ fn emit_x86_nodes(
     free_xmms: &mut Vec<u8>,
     xmm_owner: &mut Vec<(u8, String)>,
     outer_pinned: &std::collections::HashSet<String>,
+    callee_saved_prologue: &[Reg64],
+    callee_saved_used: &mut Vec<Reg64>,
 ) -> Result<()> {
     // Precompute exact last-use node index for every SSA value in this block so dead scratch
     // registers are safely recycled back into `free_regs` (while outer-live values stay pinned).
@@ -671,8 +717,11 @@ fn emit_x86_nodes(
         let mut alloc_reg = |node_id: &str| -> Result<Reg64> {
             let r = free_regs.pop().ok_or_else(|| MetalError::EmitError {
                 target: "x86_64".into(),
-                msg: format!("x86_64 caller-saved register pool exhausted at node `{node_id}`"),
+                msg: format!("x86_64 register pool exhausted at node `{node_id}`"),
             })?;
+            if CALLEE_SAVED_GP.contains(&r) && !callee_saved_used.contains(&r) {
+                callee_saved_used.push(r);
+            }
             reg_owner.push((r, node_id.to_string()));
             Ok(r)
         };
@@ -1300,6 +1349,8 @@ fn emit_x86_nodes(
                     &mut then_free_x,
                     &mut then_owner_x,
                     &branch_pinned,
+                    callee_saved_prologue,
+                    callee_saved_used,
                 )?;
                 if else_body.is_empty() {
                     let end_pos = asm.pos();
@@ -1335,6 +1386,8 @@ fn emit_x86_nodes(
                         &mut else_free_x,
                         &mut else_owner_x,
                         &branch_pinned,
+                        callee_saved_prologue,
+                        callee_saved_used,
                     )?;
                     let end_pos = asm.pos();
                     asm.patch_rel32(j_end, end_pos);
@@ -1439,6 +1492,8 @@ fn emit_x86_nodes(
                     &mut body_free_x,
                     &mut body_owner_x,
                     &loop_pinned,
+                    callee_saved_prologue,
+                    callee_saved_used,
                 )?;
 
                 // Parallel-safe back-edge updates for GP carries (handles swap cycles like a,b=b,a).
@@ -1539,6 +1594,9 @@ fn emit_x86_nodes(
                             asm.mov_r64_r64(Reg64::Rax, vr);
                         }
                     }
+                }
+                for &r in callee_saved_prologue.iter().rev() {
+                    asm.pop_r64(r);
                 }
                 if !no_frame {
                     asm.pop_r64(Reg64::Rbp);
@@ -8195,5 +8253,275 @@ mod tests {
             carries[0].ty = MetalType::Secret(Box::new(f64_ty));
         }
         assert!(emit_metal_x86_64(&m_sec, None).is_err(), "Secret carry CountedLoop must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_nested_counted_loop_2d_sum_gemv_and_3d_gemm_callee_saved_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. 2D matrix reduction: sum_2d(A, M, N) -> f64 (outer carry mutated inside inner loop!)
+        let f_sum2d = PolyFunction {
+            name: "sum_2d".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("m", PolyType::I64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "total".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "m".into() },
+                    step: None,
+                    body: vec![Stmt::ForRange {
+                        var: "j".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "n".into() },
+                        step: None,
+                        body: vec![Stmt::Assign {
+                            name: "total".into(),
+                            value: Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var { name: "total".into() }),
+                                rhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(Expr::Var { name: "i".into() }),
+                                            rhs: Box::new(Expr::Var { name: "n".into() }),
+                                        }),
+                                        rhs: Box::new(Expr::Var { name: "j".into() }),
+                                    }),
+                                }),
+                            },
+                        }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "total".into() }) },
+            ],
+        };
+
+        // 2. 2D GEMV: y[i] = sum_j A[i*N + j] * x[j]
+        let f_gemv = PolyFunction {
+            name: "gemv_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("y", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("x", PolyType::PtrF64),
+                Param::new("m", PolyType::I64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "m".into() },
+                    step: None,
+                    body: vec![
+                        Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                        Stmt::ForRange {
+                            var: "j".into(),
+                            start: Expr::IntLit { value: 0 },
+                            end: Expr::Var { name: "n".into() },
+                            step: None,
+                            body: vec![Stmt::Assign {
+                                name: "acc".into(),
+                                value: Expr::Call {
+                                    callee: "fma".into(),
+                                    args: vec![
+                                        Expr::Index {
+                                            base: Box::new(Expr::Var { name: "a".into() }),
+                                            index: Box::new(Expr::BinOp {
+                                                op: BinOp::Add,
+                                                lhs: Box::new(Expr::BinOp {
+                                                    op: BinOp::Mul,
+                                                    lhs: Box::new(Expr::Var { name: "i".into() }),
+                                                    rhs: Box::new(Expr::Var { name: "n".into() }),
+                                                }),
+                                                rhs: Box::new(Expr::Var { name: "j".into() }),
+                                            }),
+                                        },
+                                        Expr::Index {
+                                            base: Box::new(Expr::Var { name: "x".into() }),
+                                            index: Box::new(Expr::Var { name: "j".into() }),
+                                        },
+                                        Expr::Var { name: "acc".into() },
+                                    ],
+                                },
+                            }],
+                        },
+                        Stmt::IndexAssign {
+                            array: "y".into(),
+                            index: Expr::Var { name: "i".into() },
+                            value: Expr::Var { name: "acc".into() },
+                        },
+                    ],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "m".into() }) },
+            ],
+        };
+
+        // 3. 3D GEMM: C[i*N + j] = sum_k A[i*K + k] * B[k*N + j]
+        //    6 GP params + 3 nested CountedLoops -> exercises on-demand SysV callee-saved GP regs!
+        let f_gemm = PolyFunction {
+            name: "matmul_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("c", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("m", PolyType::I64),
+                Param::new("n", PolyType::I64),
+                Param::new("k_dim", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "m".into() },
+                    step: None,
+                    body: vec![Stmt::ForRange {
+                        var: "j".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "n".into() },
+                        step: None,
+                        body: vec![
+                            Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::IntLit { value: 0 },
+                                end: Expr::Var { name: "k_dim".into() },
+                                step: None,
+                                body: vec![Stmt::Assign {
+                                    name: "acc".into(),
+                                    value: Expr::Call {
+                                        callee: "fma".into(),
+                                        args: vec![
+                                            Expr::Index {
+                                                base: Box::new(Expr::Var { name: "a".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "k_dim".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "k".into() }),
+                                                }),
+                                            },
+                                            Expr::Index {
+                                                base: Box::new(Expr::Var { name: "b".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "k".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                                }),
+                                            },
+                                            Expr::Var { name: "acc".into() },
+                                        ],
+                                    },
+                                }],
+                            },
+                            Stmt::IndexAssign {
+                                array: "c".into(),
+                                index: Box::new(Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                    }),
+                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                })
+                                .as_ref()
+                                .clone(),
+                                value: Expr::Var { name: "acc".into() },
+                            },
+                        ],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "m".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "m_blas23".into(),
+            functions: vec![f_sum2d, f_gemv, f_gemm],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("2D/3D nested CountedLoops must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+
+        let sum2d_fn: fn(*const f64, i64, i64) -> f64 = unsafe { jit.get_fn("sum_2d").unwrap() };
+        let gemv_fn: fn(*mut f64, *const f64, *const f64, i64, i64) -> i64 = unsafe { jit.get_fn("gemv_f64").unwrap() };
+        let gemm_fn: fn(*mut f64, *const f64, *const f64, i64, i64, i64) -> i64 = unsafe { jit.get_fn("matmul_f64").unwrap() };
+
+        // 2D reduction parity
+        let mat: Vec<f64> = (0..35).map(|i| (i as f64) * 0.5 - 3.0).collect();
+        assert_eq!(sum2d_fn(mat.as_ptr(), 0, 7), 0.0);
+        assert_eq!(sum2d_fn(mat.as_ptr(), 5, 0), 0.0);
+        let want_sum: f64 = mat.iter().copied().sum();
+        assert!((sum2d_fn(mat.as_ptr(), 5, 7) - want_sum).abs() < 1e-12);
+
+        // 2D GEMV parity
+        let x: Vec<f64> = (0..7).map(|j| (j as f64) * 1.25 - 2.0).collect();
+        let mut y = vec![0.0f64; 5];
+        assert_eq!(gemv_fn(y.as_mut_ptr(), mat.as_ptr(), x.as_ptr(), 5, 7), 5);
+        for i in 0..5 {
+            let mut want = 0.0f64;
+            for j in 0..7 {
+                want = mat[i * 7 + j].mul_add(x[j], want);
+            }
+            assert_eq!(y[i].to_bits(), want.to_bits(), "gemv row {i}");
+        }
+
+        // 3D GEMM parity (M=4, N=5, K=6)
+        let (m, n, k_dim) = (4usize, 5usize, 6usize);
+        let a_mat: Vec<f64> = (0..m * k_dim).map(|t| (t as f64) * 0.3 - 1.5).collect();
+        let b_mat: Vec<f64> = (0..k_dim * n).map(|t| (t as f64) * 0.2 + 0.5).collect();
+        let mut c_mat = vec![0.0f64; m * n];
+        assert_eq!(
+            gemm_fn(c_mat.as_mut_ptr(), a_mat.as_ptr(), b_mat.as_ptr(), m as i64, n as i64, k_dim as i64),
+            m as i64
+        );
+        for i in 0..m {
+            for j in 0..n {
+                let mut want = 0.0f64;
+                for k in 0..k_dim {
+                    want = a_mat[i * k_dim + k].mul_add(b_mat[k * n + j], want);
+                }
+                assert_eq!(c_mat[i * n + j].to_bits(), want.to_bits(), "matmul ({i},{j})");
+            }
+        }
     }
 }

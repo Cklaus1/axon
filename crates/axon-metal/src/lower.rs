@@ -1097,12 +1097,14 @@ impl LowerCtx {
         )
     }
 
-    /// Scan a runtime `CountedLoop` body for unsupported control flow (nested loops,
-    /// `break`/`continue`/`return`, or shadowing outer variables / loop induction var)
-    /// and collect all outer variables mutated inside `body` (sorted deterministically).
+    /// Scan a runtime `CountedLoop` body for unsupported control flow (`while`,
+    /// `break`/`continue`/`return`, or shadowing outer variables / active loop
+    /// induction vars) and recursively collect all outer variables mutated inside
+    /// `body` — including mutations inside nested `Stmt::ForRange` and `Stmt::If`
+    /// blocks (sorted deterministically via `BTreeSet`).
     fn scan_counted_loop_body(
         stmts: &[Stmt],
-        loop_var: &str,
+        loop_vars: &mut Vec<String>,
         outer_env: &HashMap<String, (String, MetalType, RegClass)>,
         mutated_outer: &mut BTreeSet<String>,
         target: TargetArch,
@@ -1115,14 +1117,26 @@ impl LowerCtx {
                         "`CountedLoop` body containing `break`/`continue`/`return`",
                     ));
                 }
-                Stmt::ForRange { .. } | Stmt::While { .. } => {
-                    // Nested loops are handled by the depth guard in `lower_stmts`
-                    // (MAX_NESTED_COUNTED_LOOPS); do not reject here so that
-                    // depth <= guard succeeds and depth > guard fails via the
-                    // structured depth check rather than the scanner.
+                Stmt::While { .. } => {
+                    return Err(err_unsupported(
+                        target,
+                        "`while` loop inside `CountedLoop`",
+                    ));
+                }
+                Stmt::ForRange { var: inner_var, body: inner_body, .. } => {
+                    if outer_env.contains_key(inner_var) || loop_vars.iter().any(|v| v == inner_var) {
+                        return Err(err_unsupported(
+                            target,
+                            &format!("nested `ForRange` shadows outer/loop variable `{inner_var}`"),
+                        ));
+                    }
+                    loop_vars.push(inner_var.clone());
+                    let res = Self::scan_counted_loop_body(inner_body, loop_vars, outer_env, mutated_outer, target);
+                    loop_vars.pop();
+                    res?;
                 }
                 Stmt::VarDecl { name, .. } => {
-                    if name == loop_var || outer_env.contains_key(name) {
+                    if outer_env.contains_key(name) || loop_vars.iter().any(|v| v == name) {
                         return Err(err_unsupported(
                             target,
                             &format!("`CountedLoop` body shadows outer/loop variable `{name}`"),
@@ -1130,7 +1144,7 @@ impl LowerCtx {
                     }
                 }
                 Stmt::Assign { name, .. } => {
-                    if name == loop_var {
+                    if loop_vars.iter().any(|v| v == name) {
                         return Err(err_unsupported(
                             target,
                             "`CountedLoop` body reassigns loop induction variable",
@@ -1141,8 +1155,8 @@ impl LowerCtx {
                     }
                 }
                 Stmt::If { then_body, else_body, .. } => {
-                    Self::scan_counted_loop_body(then_body, loop_var, outer_env, mutated_outer, target)?;
-                    Self::scan_counted_loop_body(else_body, loop_var, outer_env, mutated_outer, target)?;
+                    Self::scan_counted_loop_body(then_body, loop_vars, outer_env, mutated_outer, target)?;
+                    Self::scan_counted_loop_body(else_body, loop_vars, outer_env, mutated_outer, target)?;
                 }
                 _ => {}
             }
@@ -1469,7 +1483,14 @@ impl LowerCtx {
                         ));
                     }
                     let mut mutated_outer = BTreeSet::new();
-                    Self::scan_counted_loop_body(body, var, &self.env, &mut mutated_outer, self.target)?;
+                    let mut active_loop_vars = vec![var.clone()];
+                    Self::scan_counted_loop_body(
+                        body,
+                        &mut active_loop_vars,
+                        &self.env,
+                        &mut mutated_outer,
+                        self.target,
+                    )?;
 
                     let env_before = self.env.clone();
                     let iv_id = self.fresh("iv");
