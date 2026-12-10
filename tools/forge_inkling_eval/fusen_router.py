@@ -216,6 +216,30 @@ FUSEN_MODELS = [
         "mode": "local",
     },
     {
+        "id": "cereworld",
+        "display_name": "CereWorld (Local-First)",
+        "description": "CereWorld CereOmniMoE backbone (grafted experts + MTP distillation)",
+        "mode": "local",
+    },
+    {
+        "id": "cereworld-max",
+        "display_name": "CereWorld Max (Deep Architecture)",
+        "description": "CereWorld Max deep architecture lane on CereOmniMoE",
+        "mode": "max",
+    },
+    {
+        "id": "claude-cereworld",
+        "display_name": "CereWorld (Claude Picker)",
+        "description": "Claude Code picker alias for CereWorld",
+        "mode": "local",
+    },
+    {
+        "id": "claude-fusen-cereworld",
+        "display_name": "CereWorld (Fusen Picker)",
+        "description": "Claude Code picker alias for CereWorld local lane",
+        "mode": "local",
+    },
+    {
         "id": "fusen-decision",
         "display_name": "Fusen Decision (1-Token Calibrated)",
         "description": "Jev-style single-forward-pass 1-token calibrated Bool/Choice/Score decision engine on warm GPU 0 (RLCD calibrated)",
@@ -953,12 +977,22 @@ def smallmodel_shadow_route(prompt: str, *, force: bool = False) -> dict[str, An
 
 
 def _parse_fusen_mode_py(model_id: str) -> str:
-    """Map `(claude-)?fusen(-fast|-max|-local)?` or `(claude-)?gemini-*` -> routing mode."""
+    """Map `(claude-)?fusen(-fast|-max|-local)?`, `(claude-)?cereworld-*`, or `(claude-)?gemini-*` -> routing mode."""
     mg = _GEMINI_MODEL_RE.match((model_id or "").strip())
     if mg:
         tier = (mg.group(1) or "pro").lower()
         return f"gemini-{tier}"
-    m = _FUSEN_MODE_RE.match((model_id or "").strip())
+    
+    clean_id = (model_id or "").strip().lower()
+    # CereWorld / CereOmniMoE family explicit resolution
+    if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+        return "local"
+    if clean_id == "cereworld-fast":
+        return "fast"
+    if clean_id == "cereworld-max":
+        return "max"
+
+    m = _FUSEN_MODE_RE.match(clean_id)
     if not m:
         return "auto"
     return (m.group(1) or "auto").lower()
@@ -6257,6 +6291,32 @@ class FusenRouterEngine:
             return {"ok": False, "error": str(exc)[:200], "model_loaded": model is not None}
         return {"ok": True, "model_loaded": model is not None, "inferred_archetype": features.get("archetype"), **decision}
 
+    def cereworld_backbone_status(self) -> dict[str, Any]:
+        """Fast, non-blocking check of the CereWorld/CereOmniMoE backbone assets on disk.
+
+        Pure ``Path.exists()`` filesystem probes -- never touches GPU 1, never blocks on
+        device I/O, and never raises. Used by /health and /v1/fusen/stats to report whether
+        the grafted-experts / MTP heads / bridge config / adapters are materialized.
+        """
+        paths: dict[str, str] = {
+            "graft_experts": "/var/lib/axon-forge/omniworld_qwen4_graft_v1/qwen4_cereworld_graft_experts.pt",
+            "mtp_heads": "/var/lib/axon-forge/qwen4_mtp_distill_v1/qwen4_mtp3_heads.pt",
+            "coder_bridge_config": "/var/lib/axon-forge/telemetry/CEREOMNIMOE_CODER_BRIDGE_CONFIG.json",
+            "coding_dpo_adapter": "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo-v10",
+            "reviewer_lora_adapter": "/var/lib/axon-forge/adapters/axon-reviewer-lora-v3-balanced",
+        }
+        present: dict[str, bool] = {}
+        for key, p_str in paths.items():
+            try:
+                present[key] = Path(p_str).exists()
+            except OSError:
+                present[key] = False
+        return {
+            "present": present,
+            "all_present": all(present.values()),
+            "paths": paths,
+        }
+
     def wave6_status(self) -> dict[str, Any]:
         """Additive Wave 6 status block for /v1/fusen/stats; never raises."""
         path = self._mode_selector_path()
@@ -6774,6 +6834,8 @@ def make_handler(engine: FusenRouterEngine):
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
                         "path_a_cereworld_graft": True,
+                        "cereworld_backbone": engine.cereworld_backbone_status(),
+                        "wave6": engine.wave6_status(),
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
