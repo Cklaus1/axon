@@ -17,7 +17,8 @@ or any frozen baseline JSON files.
 
 Outputs:
   - Top-25 multilingual overall leaderboard
-  - #1-#3 best .langpack distillation teacher per language (11 human + 7 formal)
+  - Broadest Human-Language Coverage Leaderboard (Top-15 by efficient_human_langs_count)
+  - #1-#3 best .langpack distillation teacher per language (50 human + 7 formal = 57 total)
   - Subword bridge recommendations for the primary runtime
     (Qwen--Qwen4-35B-A3B): languages that already pack efficiently vs those
     that benefit from a Tier-2 `.langpack` subword bridge.
@@ -42,14 +43,64 @@ from typing import Any, Dict, List, Optional, Tuple
 SCHEMA = "axon.omniworld.nas_language_leaderboard/1"
 
 HUMAN_LANGS: Tuple[str, ...] = (
-    "en", "zh", "es", "fr", "de", "ja", "ko", "ar", "hi", "pt", "ru",
-)
+    # Latin / European (16)
+    "en", "es", "fr", "de", "pt", "it", "nl", "pl", "cs", "ro",
+    "sv", "tr", "vi", "id", "ms", "sw",
+    # Cyrillic (4)
+    "ru", "uk", "bg", "sr",
+    # Greek (1)
+    "el",
+    # Semitic / Perso-Arabic (4)
+    "ar", "fa", "ur", "he",
+    # Indic / South Asian (8)
+    "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml",
+    # East Asian CJK (3)
+    "zh", "ja", "ko",
+    # SE Asian (5)
+    "th", "my", "km", "lo", "tl",
+    # Caucasian / Horn of Africa / Central Asian / Other (9)
+    "ka", "hy", "am", "kk", "uz", "hu", "fi", "da", "no",
+)  # 50 human languages spanning 21 canonical Unicode scripts
 FORMAL_LANGS: Tuple[str, ...] = (
     "python", "rust", "cpp", "sql", "lean4", "smt2", "axon",
 )
 ALL_LANGS: Tuple[str, ...] = HUMAN_LANGS + FORMAL_LANGS
 PRIMARY_RUNTIME = "Qwen--Qwen4-35B-A3B"
 SUBWORD_BPT_THRESHOLD = 1.35  # below this -> Tier-2 .langpack subword bridge pays off
+EFFICIENT_BPT_THRESHOLD = 1.80  # real native subword packing vs raw UTF-8 byte fallback
+
+LANG_TO_SCRIPT: Dict[str, str] = {
+    # Latin / European
+    "en": "latin", "es": "latin", "fr": "latin", "de": "latin", "pt": "latin",
+    "it": "latin", "nl": "latin", "pl": "latin", "cs": "latin", "ro": "latin",
+    "sv": "latin", "tr": "latin", "vi": "latin", "id": "latin", "ms": "latin",
+    "sw": "latin",
+    # Cyrillic
+    "ru": "cyrillic", "uk": "cyrillic", "bg": "cyrillic", "sr": "cyrillic",
+    # Greek
+    "el": "greek",
+    # Arabic (Semitic / Perso-Arabic)
+    "ar": "arabic", "fa": "arabic", "ur": "arabic",
+    # Hebrew
+    "he": "hebrew",
+    # Indic
+    "hi": "devanagari", "mr": "devanagari",
+    "bn": "bengali", "ta": "tamil", "te": "telugu",
+    "gu": "gujarati", "kn": "kannada", "ml": "malayalam",
+    # East Asian
+    "zh": "cjk", "ja": "cjk", "ko": "hangul",
+    # SE Asian
+    "th": "thai", "my": "myanmar", "km": "khmer", "lo": "lao",
+    "tl": "latin",
+    # Caucasian
+    "ka": "georgian", "hy": "armenian",
+    # Ethiopian
+    "am": "ethiopic",
+    # Central Asian
+    "kk": "cyrillic", "uz": "latin",
+    # Finno-Ugric / Scandinavian (Latin)
+    "hu": "latin", "fi": "latin", "da": "latin", "no": "latin",
+}  # 50 human languages -> 21 canonical script names
 XLING_LANGS: Tuple[str, ...] = ("en", "es", "zh", "ja", "fr", "de")
 GOLDEN_ANSWERS: Dict[str, int] = {
     "p1": pow(7, 100, 13),   # 9
@@ -61,7 +112,7 @@ GOLDEN_ANSWERS: Dict[str, int] = {
 }
 
 # --------------------------------------------------------------------------
-# Authentic multi-sentence corpus samples — one per language (18 total).
+# Authentic multi-sentence corpus samples — one per language (57 total: 50 human + 7 formal).
 # --------------------------------------------------------------------------
 LANG_CORPUS_SAMPLES: Dict[str, str] = {
     "en": (
@@ -222,6 +273,125 @@ LANG_CORPUS_SAMPLES: Dict[str, str] = {
         "))\n(assert (bvule y #x0000000000000005))\n(check-sat)\n(get-model)"
         "\n(push 2)\n(assert (= (bvsub x y) (_ bv5 64)))\n(check-sat)\n"
         "(pop 2)\n"
+    ),
+
+    # -- 39 new authentic UTF-8 prose samples --
+    "it": (
+        "La veloce volpe marrone salta sopra il cane pigro mentre la notte scende lentamente sui tetti di pietra delle borgate italiane. La lingua italiana risale al volgare toscano di Dante e Petrarca e si distingue per la sua ricca morfologia verbale e la pronuncia aperta delle vocali. Le lingue neolatine come l'italiano, il francese e lo spagnolo condividono radici latine ma hanno sviluppato fonetiche e sintassi profondamente diverse. I linguisti misurano l'efficienza di ogni tokenizzatore calcolando quanti byte di testo italiano vengono impacchettati in ogni token discreto."
+    ),
+    "nl": (
+        "De snelle bruine vos springt over de luie hond terwijl de schemering over het stille dorp valt. De Nederlandse taal staat bekend om zijn uitgebreide samenstellingen, waar achtereenvolgens woorden als hoofdbestuurderswoning en verzekeringnemingssubrecht gevormd worden. Nederlands is een West-Germaanse taal die nauw verwant is aan het Engels en het Duits, met een rijke dialectvariatie van Vlaanderen tot Noord-Brabant. Tokeniseerders meten hoe effectief ze deze complexe samenstellingen en klusterwoorden inpakken in discrete symbolen."
+    ),
+    "pl": (
+        "Szybki brązowy lis przeskakuje leniwego psa mientras zmierzch opada nad cichymi uliczkami małego polskiego miasteczka. Język polski należy do grupy języków zachodniosłowiańskich i charakteryzuje się bogatą morfologią fleksyjną oraz unikalną fonetyką z dźwiękami takimi jak szcz, dźg i ósmy. Literacja polska opiera się na łacinie z rozszerzonym zbiorem znaków diakrytycznych, co stanowi wyzwanie dla tokenizatorów. Ten korpus służy do precyzyjnego mierzenia efektywności pakowania polskiego tekstu UTF-8 w tokeny."
+    ),
+    "cs": (
+        "Rychlá hnědá liška přeskakuje líného psa zatímco soumrák padá na tiché uličky malé české vesnice. Čeština je západoslovanský jazyk s bohatým skloňováním, sedmi pády a pestrou výslovností souhláskových skupin jako prst n prsk. Český pravopis kombinuje dlouhé a krátké samohlásky s diakritickými znaménky, což představuje výzvu pro tokenizátory. Tento korpus slouží k přesnému měření, kolik bajtů českého textu se zbalí do každého tokenu."
+    ),
+    "ro": (
+        "Vulpea rapidă maro sară peste câinele lenevos în timp ce cinerea coboară peste străzile liniștite ale unui mic orășel românesc. Limba română este o limbă romanică vorbită în România și Republica Moldova, păstrând numeroase trăsături fonetice și lexicale latine. Sistemul de articulție determinat și nehotărât, alături de nounurile postpuse, conferă românei o structură unică între limbile europene. Acest corpus măsoară cu precizie câți octeți din text românesc încap în fiecare token al tokenizatorului."
+    ),
+    "sv": (
+        "Den snabba bruna räven hoppar över den lata hunden medan skymningen sänker sig över de tysta gatorna i en liten svensk stad. Svenska tillhör de nordiska germanska språken och är känd för sina långa sammansatta ord som riksarkivariet och rättskipningsnämnden. Det typiska draget med V2-ordföljd i bisatser och triktiga systemet gör svenskan unik bland germanska språk. Denna korpus mäter hur effektivt en tokenizer kan packa svensk text i diskreta enheter."
+    ),
+    "tr": (
+        "Hızlı kahverengi tilki tembel köpeğin üzerinden atlarken alacakaranlık küçük bir Anadolu kasabasının sessiz sokaklarına çöküyor. Türkçe, Ural-Altaik dil ailesinin Türk dil grubuna ait bir dil olup, zengin bir ses uyumu ve uzun bir kelime türetme sistemine sahiptir. Türklerin harf alfabeti Latin kökenlidir ve eklemeli yapısı sayesinde tek bir kökten onlarca kelime türetilebilir. Bu corpus, Türkçe metnin her bir tokena kaç byte sığdığını hassas ölçmek için hazırlanmıştır."
+    ),
+    "vi": (
+        "Con cáo nâu nhanh nhảu nhảy qua con chó lười biếng khi hoàng hôn buông xuống thị trấn nhỏ yên tĩnh. Tiếng Việt thuộc ngữ hệ Nam Á, đặc trưng bởi thanh điệu đơn âm tiết và hệ thống chữ Quốc ngữ Latin với các dấu thanh phong phú. Mỗi âm tiết tiếng Việt thường mang nhiều hơn một thông tin nhờ into thanh điệu và dấu phụ. Corpus này được thiết kế để đo lường chính xác hiệu suất nén của bộ tokenizer tiếng Việt vào từng token rời rạc."
+    ),
+    "id": (
+        "Rubah coklat yang gesit melompat melewati anjing yang malas sementara senja turun perlahan di atas jalan-jalan tenang kota kecil di Indonesia. Bahasa Indonesia merupakan bahasa Austronesia yang menjadi lingua franca di seluruh nusantara, dengan kosakata yang menyerap dari berbagai bahasa daerah dan bahasa asing. Sistem imbuhan yang kaya memungkinkan pembentukan kata majemuk yang sangat produktif. Korpus ini mengukur seberapa efisien tokenizer mengemas teks Indonesia ke dalam unit-token yang terpisah."
+    ),
+    "ms": (
+        "Rubah coklat yang cekap melompat melepasi anjing yang malas manakala senja turun ke atas jalan-jalan senyap di sebuah pekan kecil di Malaysia. Bahasa Melayu merupakan bahasa Austronesia yang ditutur di seluruh Asia Tenggara, dengan dialek yang pelbagai dari Sumatra hingga Philippines. Sistem awalan dan akhiran yang kaya membolehkan pembentukan kata majemuk yang sangat produktif dalam bahasa ini. Korpus ini mengukur kecekapan tokenizer membungkus teks Melayu ke dalam unit token yang terpisah."
+    ),
+    "sw": (
+        "Anyango mwitu wa kahawia anaruka juu ya mbwa mviringo wakati jua linazama juu ya mitaa tulivu ya kijitoni kidogo cha Afrika Mashariki. Kiswahili ni lugha ya Kibantu inayozungumzwa katika nyingi za Afrika Mashariki, ikiwa na mfumo wa Nomino na ngeli. Ubunifu wa Nomino na uhakika wa Kigeri vinatoa taarifa nyingi katika kila sentensi. Hii corpus inapima kwa usahihi kazi ya tokenizer kupakia maandishi ya Kiswahili katika kila token."
+    ),
+    "uk": (
+        "Швидкий коричневий лис перестрибує через лінивого пса коли сутінки опускаються на тихі вулиці маленького українського містечка. Українська належить до східнослов'янських мов і має багату систему відмінювання та дієслівні форми. Кириличний алфавіт з додатковими литерами є, і, ї створює унікальні виклики для токенізаторів. Цей корпус точно вимірює, скільки байтів українського тексту упаковується в кожен токен."
+    ),
+    "bg": (
+        "Бързата кафява лисица скоча през ленивото куче докато залезът се спуска върху тихите улички на малко българско градче. Българският език е южнославянски език, който се отличава с редки фонетични черти посталализация на съгласните и липса на безен. Българската кирилица е по-опростена от руската, с три по-малко букви. Този корпус измерва колко байта български текст се пакетират във всеки токен."
+    ),
+    "sr": (
+        "Брза смеђа лисица скокаче преко левог пса докато се сумрак спушта на тихе улице малог српског градића. Српски језик припада јужнословенској групи и користи двоструку азбуку ћирилицу и латиницу што је јединствено међу европским језицима. Морфологија нуди комплексан систем склонова и гласовних палетализација. Овај корпус тачно мери колико бајта српског текста стаје у сваки токен."
+    ),
+    "el": (
+        "Η γρήγορη καφέ αλεπού πηδάει πάνω από το τεambeles σκυλί καθώς το δύσβατο βυθίζεται πάνω από τους ήσυχους δρόμους μιας μικρής ελληνικής polys. Η ελληνική γλώσσα είναι η παλαιότερα συνεχώς ομιλούμενη γλώσσα στον κόσμο, με συνεχείς μαρτυρίες γραπτής έκφρασης που χρονολογούνται over 3400 χρόνια. Το ελληνικό αλφάβητο είναι βασικό για πολλά ευρωπαϊκά γλώσσες. Αυτό το corpus μετρά με ακρίβεια πόσα byte ελληνικού κειμένου χωράει σε κάθε token."
+    ),
+    "fa": (
+        "روباه قهوه‌ای سریع از سگ تنبل می‌پرد در حالی که غروب بر خیابان‌های آرام شهرک کوچک ایرانی فرود می‌آید. فارسی یکی از غنی‌ترین زبان‌های هندواروپایی است که با خط عربی نوشته می‌شود و دارای سیستم صرف فعلی بسیار منظم است. واژگان فارسی ترکیبی از ریشه‌های ایرانی و وام‌واژه‌های عربی و ترکی است. این پیکره به دقت اندازه‌گیری می‌کند که چند بایت متن فارسی در هر توکن جای می‌گیرد."
+    ),
+    "ur": (
+        "تیز بھوری لومڑی سست کتے کے اوپر سے چھلانگ لگاتی ہے جب شام چھوٹے پاکستانی قصبے کی خاموش گلیوں پر اتر آتی ہے۔ اردو ہند آریائی زبان ہے جو فارسی اور عربی لفظیات سے مالا مال ہے اور فارسی نمط میں لکھی جاتی ہے۔ اردو کی آوازوں میں گونج اور ناک کی خصوصیت ہے جسے انو ناسالہ کہتے ہیں۔ یہ کارپس درست اندازہ لگاتا ہے کہ ہر ٹوکن میں کتنے بائٹ اردو متن سما سکتے ہیں۔"
+    ),
+    "he": (
+        "השועל החום והמהיר קופץ על הכלב העצל בעוד הערב יורד על הרחובות השקטים של העיירה הקטנה. העברית היא שפה סמיתית שוחזרה כשפה חיה על ידי אליעזר בן-יהודה בסוף המאה התשע-עשרה, לאחר אלפיים שנות העדר מדיבור שוטף. הכתב העברי משלב עיצורים עם ניקוד במקרים מסוימים. הקורפוס הזה מודד במדויק כמה בייטים לטקסט עברי נדחסים בכל טוקן."
+    ),
+    "bn": (
+        "দ্রুত বাদামি শিয়াল আলসার কুকুরের উপর দিয়ে লাফ দেয় যখন সন্ধ্যা ছোট একটি বাংলা শহরের শান্ত রাস্তায় নামে। বাংলা ভারতের পূর্বাঞ্চলের ভাষা এবং একটি সমৃদ্ধ সাহিত্যিক ঐতিহ্যের বাহক, যার মধ্যে রবীন্দ্রনাথ ঠাকুরের অবদান অতুলনীয়। বাংলা লিপিটি দেবনাগড়ি থেকে উদ্ভূত এবং বিশেষ বৈশিষ্ট্যসম্পন্ন। এই কর্পাসটি সঠিকভাবে মাপে যে প্রতিটি টোকেনে কতটুকু বাংলা টেক্সট আবদ্ধ থাকে।"
+    ),
+    "ta": (
+        "விரைவான பழுப்பு நரி சோமாரனான நாயின் மேல் குதிக்கிறது, மாலை சிறிய ஊரின் அமைதியான தெருக்களில் இறங்குகிறது. தமிழ் ஒரு திராவிட மொழியாகும் மற்றும் உலகின் பழமையான உயிருள்ள மொழிகளில் ஒன்றாகும். இது ஒரு சமச்சீர் எழுத்துமுறையைக் கொண்டுள்ளது, ஒவ்வொரு ஒலியும் தனித்தனியாகக் குறிக்கப்படுகிறது. இந்த கொர்ப்பஸ் ஒவ்வொரு டோக்கனிலும் எத்தனை பைட் தமிழ் உரையுள்ளது என்பதை அளவிடுகிறது."
+    ),
+    "te": (
+        "వేగమయిన గోధుమ నక్క సోమరి నాయ్ మీద దాhive చేస్తుంది, సూర్యాస్తమయం చిన్న పట్టణం యొక్క నిశ్శబ్ద వీధులపై పడుతుంది. తెలుగు ద్రావిడ భాషల కుటుంబానికి చెందిన భాష మరియు సున్నితమైన ధ్వనుల వ్యవస్థను కలిగి ఉంది. ఈ కార్పస్ ప్రతి టోకెన్‌లో ఎన్ని బైట్లు తెలుగు వచనం ఉంటాయో ఖచ్చితంగా కొలిచేది."
+    ),
+    "mr": (
+        "जलद तपकिरी कोल्हा आलसी कुत्र्यावर उडी मारतो, तर संध्याकाळ छोट्या गावच्या शांत रस्त्यांवर उतरते. मराठी ही Indo-Aryan भाषा असून ती मुख्यतः महाराष्ट्रात बोलली जाते. देवनागरी लिपीत लिहिली जाणारी मराठी भाषा वाचून ओळखता येते. हा कॉर्पस प्रत्येक टोकनमध्ये किती बाइट मराठी मजकूर बसतो हे अचूक मोजतो."
+    ),
+    "gu": (
+        "ઝડપી ભૂરો સિયારો આળસુ કૂતરા પર ડામ કરે છે, જેથી સાંજના નાના ગામની શાંત ગલிகள் પર ઉતરે છે. ગુજરાતી ભાષા ભારતના ગુજરાત રાજ્યમાં બોલાય છે અને તેનો લિપિ દેવનાગરીમાં લખવામાં આવે છે. આ કોર્પસ દરેક ટોકનમાં કેટલા બાઇટ ગુજરાતી મજકૂર સમાવે છે તે ચોક્કસ માપે છે."
+    ),
+    "kn": (
+        "ವೇಗವಾದ ಕಂದು ನರಿ ಸೋಮಾರಿ ನಾಯಿಯ ಮೇಲೆ ಹಾರುತ್ತದೆ, ಸಂಜೆ ಸಣ್ಣ ಪಟ್ಟಣದ ಶಾಂತ ರಸ್ತೆಗಳ ಮೇಲೆ ಇಳಿಯುತ್ತದೆ. ಕನ್ನಡ ದ್ರಾविड ಭಾಷೆಯಾಗಿದೆ ಮತ್ತು ಕರ್ನಾಟಕ ರಾಜ್ಯದ ಅಧಿಕೃತ ಭಾಷೆಯಾಗಿದೆ. ಕನ್ನಡ ಲಿಪಿ ಸುಂದರವಾದ ವೃತ್ತಾಕಾರದ ಅಕ್ಷರಗಳನ್ನು ಹೊಂದಿದೆ. ಈ ಕಾರ್ಪಸ್ ಪ್ರತಿ ಟೋಕನ್‌ನಲ್ಲಿ ಎಷ್ಟು ಬೈಟ್ ಕನ್ನಡ ಪಠ್ಯ ಸೇರುತ್ತದೆ ಎಂದು ನಿಖರವಾಗಿ ಅಳೆಯುತ್ತದೆ."
+    ),
+    "ml": (
+        "വേഗമേറിയ തവിട്ടുനಾಯ്പു ചോമാരനായ്കളിൽ കൂതി എറിയുന്നു, സന്ധ്യ ചെറിയ ഗ്രാമത്തിന്റെ ശാന്തമായ റോഡുകളിൽ ഇറങ്ങുന്നു. മലയാളം ദ്രാविड ഭാഷയാണ് കേരളത്തിന്റെ ഔദ്യോഗിക ഭാഷയും. മലയാളം ലിപി വൃത്തങ്ങളുടെ സുന്ദരമായ സംയോജനങ്ങൾക്ക് പ്രസിദ്ധമാണ്. ഈ കോർപ്പസ് ഓരോ ടോക്കണിലും എത്ര ബൈറ്റുകൾ മലയാളം പദാവലി ഉണ്ടെന്ന് കൃത്യമായി അളക്കുന്നു."
+    ),
+    "th": (
+        "สุนัขจิ้งจอกสีน้ำตาลที่ว่องไวกระโดดข้ามสุนัขขี้เกียจ ขณะที่พระอาทิตย์ตกดินลงบนถนนเงียบๆ ของเมืองเล็ก ภาษาไทยเป็นภาษา Kra-Dai ที่มีการเขียนที่ไม่มี ช่องว่างระหว่างคำ อักขระภาษาไทยมีความ ซับซ้อนสูงด้วยตัวอักษรบนล่างและวรรณยุกต์ Corpus นี้วัดว่าแต่ละ token มี กี่ไบต์ของภาษาไทยที่บรรจุอยู่"
+    ),
+    "my": (
+        "အနောက်တိုင်းရဲ့ ချော့မသော ဝက်သားအရောင်ရှိသော ကျားသေးသေး သည် အချော်သော ချိုင့်ကို ခုန်ဖြတ်လိုက်သည်။ မြန်မာဘာသာသည် တိုက်နိုမ်ဘာသာစ families မှ ဆင်းသက်လာပြီး ကမ္ဘာပေါ်တွင် စကားလုံးများသော ဘာသာစကားတစ်ခု ဖြစ်သည်။ မြန်မာအက္ခရာသည် ဝိုင်းပုံစံ သောအက္ခရာများဖြင့် ထင်ရှားသည်။ ဤကော့ပပ်စ်သည် token တစ်ခုစီတွင် မြန်မာစာ ဘယ်လောက် byte ပါဝင်သည်ကို တိကျစွာ တိုင်းတာသည်။"
+    ),
+    "km": (
+        "ពពួកសត្វ ដែលមាន颜色ពណ៌ត្នោត និងរហ័ស បានលោត ខ្ពស់ពីឆ្កែដែលមានសភាវ៉ាសៅ ខណៈពេលថ្ងៃ បានលិចចុះលើផ្លូវស្ងាត់ៗនៃ ទីក្រុងតូចមួយ។ ភាសាខ្មែរគឺជាភាសា Mon-Khmer ដែលនិយាយ ក្នុងព្រះរាជាណាចក្រកម្ពុជា។ អក្សរខ្មែរ មានរូបរាងស្រស់ស្អាត។ ការស្រាវជ្រាវនេះ វាស់ថាតើ token នីមួយៗមានប៉ុន្មាន byte នៃអត្ថបទខ្មែរ។"
+    ),
+    "lo": (
+        "ໝາຕາບທີ່ວ່ອງໄວມັນໂດດຂ້າມໝາອາລັດ ຂະນະທີ່ ພຣະអាທິດຕຣ໌ ຕົກລົງມາໃນຖະໜົນງຽບໆ ຂອງເມືອງນ້ອຍ. ພາສາລາວເປັນພາສາ Tai-Kadai ທີ່ມີການຂຽນດ້ວຍອັກສອນ ລາວທີ່ມີຮູບຮ່າງມົນ. ການສຶກສານີ້ ວັດແທກວ່າ token ແຕ່ລະອັນມີຈັກ byte ຂອງຂໍ້ຄວາມລາວ."
+    ),
+    "tl": (
+        "Ang mabilis na kayumangging suso ay sumasalok sa tamad na aso samantalang bumabara ng gabi sa mga tahimik na kalye ng maliit na bayan. Ang Wikang Tagalog ay isang Austrones na wika na sinasalita sa Pilipinas at mayaman sa malawak na panimulang ulit at talomdamhay. Ang alpabetong Latino ang ginagamit para sa pagsulat. Ang corpus na ito ay sumusukat ng gaanang maraming byte ng Tagalog text sa bawat token."
+    ),
+    "ka": (
+        "სწრაფი ყავისფერი მგელი გადახტება დაენივარებულ ძაღლს, სანამ საღამო დაიჭერს პატარა ქალაქის ჩუმი ქუჩებს. ქართული ენა კავკასიის ენათა ოჯახის დამოუკიდებელი შტოა და თავისი უნიკალური დამწერლობით ხასიათდება. მუნხურის ორთოგრაფია უზომველურია. ეს კორპუსი ზომავს, თუ რამდენი ბაიტი თქმულია ქართულ ტოკენში."
+    ),
+    "hy": (
+        "Արագ շների գույնի փուչիկը ցատկում է ծագի վրայի, մինչգիշերը իջնում է փոքրիկ քաղաքի լուց փողոցների վրա: Հայերենը հնդեվրոպական լեզու է, որը գրվում է հայերեն այբուբենով այն 48 տառերի հետ: Այս կորպուսը ճշգրիտ չափում է, թե քանի բայթ հայերեն տեքստ է տեղավորվում ամեն tokens-ում:"
+    ),
+    "am": (
+        "ፈጣኑ ቀይሻ ዝቅተኛ ውልብ በላዩ ላይ ዝላፈ ይላፋል፣ ምሽቱ በትንሹ ከተማ ሰምታዊ መንገዶች ላይ ይወርዳል። አማርኛ የአፍሮ-آسیویኛ ቤተሰብ ቋንቋ ሲሆን በኢትዮጵያ የተገለገለ ነው። የግዕዝ ፊደል አንዱ ከዓለም ጥቁር ጽሕፈት ስርዓቶች ነው። ይህ ኮርፐስ ያስቀምጣል የትኛው ቆጣሪ ስንት ባይት አማርኛ ጽሑፍ ይይዛል።"
+    ),
+    "kk": (
+        "Жылдам қоңыс түлкі жалқау иттің үстінен секірді, кеш кішкентай қаланың тыныш көшелерін басады. Қазақ тілі Түркі тілдерінің отбасына жатады және кирилл әліппісінде жазылады. Қазақ тілінің фонетикасы үндас буындарға бай. Бұл корпус әр токенге қанша байт қазақ мәтіні сіетінін дәл өлшейді."
+    ),
+    "uz": (
+        "Tez jiyda rangli tulki dangasa itdan sakrab otadi, payt kichik shaharchaning jim ko'chalariga tushadi. O'zbek turk til oilasiga mansub bo'lib, lotin alifbosida yoziladi. O'zbek tilining fonetikasi va grammatikasi boy tuzilishga ega. Bu korpus har bir tokenga necha bayt o'zbek matni sig'ishini aniq o'lchaydi."
+    ),
+    "hu": (
+        "A gyors barna r fox átugrik a lusta kutya felett, míg az est leszáll a kis falu csendes utcáira. A magyar nyelv a finnugor nyelvcsalád tagja és Európának ebben a részében beszéli. A magyar nyelv gazdag módszertanával és sok ragozásával tűnik ki. Ez a korpusm pontosan méri, hogy hány báj fitting magyar szöveget minden tokenbe."
+    ),
+    "fi": (
+        "Nopea ruskea ketju hyppää laiskan koiran yli kun ilta laskee pienen kylän hiljaisille kaduille. Suomi on Uralilainen kieli, joka poikkeaa muista Euroopan kielistä. Suomen kieli tuntelee useita sijamuotoja ja yhdyssanoja. Tämä korpus mittaa tarkasti, kuinka monta tavua suomen tekstiä mahtuu jokaista tokenia kohti."
+    ),
+    "da": (
+        "Den hurtige brune ræv springer over den late hunden, mens skumringen sænker sig over de stille gader i en lille dansk by. Dansk er et nord germansk sprog talt af fem millioner mennesker primært i Danmark. Det danske sprog kendetegner sig ved sit talsystem og de unikke lyde. Denne korpus måler hvor mange byte dansk tekst der pakkes i hvert token."
+    ),
+    "no": (
+        "Den raske brune reven hopper over den late hunden mens skumringen senker seg over de stille gatene i en liten norsk by. Norsk er et nordisk germansk språk som skrives i to former: bokmål og nynorsk. Norsk har en rik tradisjon for fortelling og et unikt tonesystem. Denne korpusen måler hvor mange byte norsk tekst pakkes i hvert token."
     ),
     "axon": (
         "@[goal(\"emit metal kernel for fused rmsnorm\", budget=4)\n"
@@ -634,7 +804,7 @@ def _bpt_to_fertility_score(bpt: float, is_human: bool) -> float:
 
 
 def measure_tokenizer_fertility(model_dir: Path) -> Dict[str, Any]:
-    """Measure exact real tokenizer fertility (bytes/token) across all 18 languages.
+    """Measure exact real tokenizer fertility (bytes/token) across all 57 languages.
 
     Uses Rust HuggingFace `tokenizers.Tokenizer.from_file` when available and
     `tokenizer.json` exists; falls back cleanly to `config_prior` provenance.
@@ -649,6 +819,8 @@ def measure_tokenizer_fertility(model_dir: Path) -> Dict[str, Any]:
             "human_fertility_avg": None,
             "formal_fertility_avg": None,
             "needs_subword_bridge": [],
+            "efficient_human_langs_count": None,
+            "efficient_scripts_count": None,
         }
     try:
         from tokenizers import Tokenizer  # type: ignore
@@ -661,6 +833,8 @@ def measure_tokenizer_fertility(model_dir: Path) -> Dict[str, Any]:
             "human_fertility_avg": None,
             "formal_fertility_avg": None,
             "needs_subword_bridge": [],
+            "efficient_human_langs_count": None,
+            "efficient_scripts_count": None,
         }
 
     vocab_size = int(tok.get_vocab_size() or vocab_cfg or 0)
@@ -689,6 +863,14 @@ def measure_tokenizer_fertility(model_dir: Path) -> Dict[str, Any]:
         else:
             formal_scores.append(fscore)
 
+    # Breadth metrics
+    efficient_langs = [
+        lang for lang in HUMAN_LANGS
+        if lang in per_lang and per_lang[lang]["bytes_per_token"] >= EFFICIENT_BPT_THRESHOLD
+    ]
+    efficient_scripts = {
+        LANG_TO_SCRIPT[lang] for lang in efficient_langs if lang in LANG_TO_SCRIPT
+    }
     return {
         "provenance": "real_tokenizer_measured",
         "vocab_size": vocab_size,
@@ -696,11 +878,13 @@ def measure_tokenizer_fertility(model_dir: Path) -> Dict[str, Any]:
         "human_fertility_avg": round(sum(human_scores) / max(1, len(human_scores)), 2),
         "formal_fertility_avg": round(sum(formal_scores) / max(1, len(formal_scores)), 2),
         "needs_subword_bridge": needs_bridge,
+        "efficient_human_langs_count": len(efficient_langs),
+        "efficient_scripts_count": len(efficient_scripts),
     }
 
 
 def score_model_languages(model_dir: Path) -> Dict[str, Any]:
-    """Score one NAS model across all 18 human + formal languages."""
+    """Score one NAS model across all 50 human + 7 formal languages."""
     name = model_dir.name
     family, fprior = _family_of(name)
     scale_bonus = _scale_of(name) * 8.0
@@ -733,6 +917,15 @@ def score_model_languages(model_dir: Path) -> Dict[str, Any]:
     def _bpt(l: str) -> Optional[float]:
         return per_lang_fert[l]["bytes_per_token"] if l in per_lang_fert else None
 
+    # Weakest human lang by bpt (for broadest-coverage table)
+    _weakest_lang = None
+    _weakest_bpt: Optional[float] = None
+    for lang in HUMAN_LANGS:
+        b = _bpt(lang)
+        if b is not None and (_weakest_bpt is None or b < _weakest_bpt):
+            _weakest_bpt = b
+            _weakest_lang = lang
+
     return {
         "model_id": name,
         "family": family,
@@ -750,6 +943,10 @@ def score_model_languages(model_dir: Path) -> Dict[str, Any]:
         "ar_bpt": _bpt("ar"),
         "rust_bpt": _bpt("rust"),
         "needs_subword_bridge": list(fert["needs_subword_bridge"]),
+        "efficient_human_langs_count": fert.get("efficient_human_langs_count"),
+        "efficient_scripts_count": fert.get("efficient_scripts_count"),
+        "weakest_human_lang": _weakest_lang,
+        "weakest_human_lang_bpt": _weakest_bpt,
         "lang_scores": lang_scores,
         "per_lang_fertility": per_lang_fert,
     }
@@ -786,6 +983,7 @@ def build_language_leaderboard(models_root: Path) -> Dict[str, Any]:
         "primary_runtime": PRIMARY_RUNTIME,
         "found": primary is not None,
         "threshold_bpt": SUBWORD_BPT_THRESHOLD,
+        "efficient_bpt_threshold": EFFICIENT_BPT_THRESHOLD,
         "efficient_langs": [],
         "needs_subword_bridge": [],
         "per_lang_bpt": {},
@@ -802,6 +1000,32 @@ def build_language_leaderboard(models_root: Path) -> Dict[str, Any]:
                     subword_rec["efficient_langs"].append({"lang": lang, "bpt": bpt})
 
     xling_sanity = evaluate_xling_verifier_sanity()
+    xling_sanity_local = xling_sanity
+
+    # Broadest Human-Language Coverage Leaderboard (Top-15 by efficient_human_langs_count)
+    # Only models with real_tokenizer_measured provenance qualify
+    measured_entries = [e for e in entries if e["provenance"] == "real_tokenizer_measured"]
+    coverage_ranked = sorted(
+        measured_entries,
+        key=lambda e: (
+            -(e.get("efficient_human_langs_count") or 0),
+            -(e.get("efficient_scripts_count") or 0),
+            e["model_id"],
+        ),
+    )
+    broadest_coverage_top15 = [
+        {
+            "rank": idx,
+            "model_id": e["model_id"],
+            "efficient_human_langs_count": e.get("efficient_human_langs_count"),
+            "efficient_scripts_count": e.get("efficient_scripts_count"),
+            "weakest_human_lang": e.get("weakest_human_lang"),
+            "weakest_human_lang_bpt": e.get("weakest_human_lang_bpt"),
+            "vocab_size": e["vocab_size"],
+        }
+        for idx, e in enumerate(coverage_ranked[:15], start=1)
+    ]
+
     return {
         "schema": SCHEMA,
         "models_root": str(models_root),
@@ -813,17 +1037,18 @@ def build_language_leaderboard(models_root: Path) -> Dict[str, Any]:
         "languages_total": len(ALL_LANGS),
         "human_langs": list(HUMAN_LANGS),
         "formal_langs": list(FORMAL_LANGS),
-        "xling_verifier_sanity": xling_sanity,
+        "xling_verifier_sanity": xling_sanity_local,
         "top25_overall": [
             {k: e[k] for k in ("rank", "model_id", "overall_lang_score", "human_avg", "formal_avg",
                                "en_bpt", "zh_bpt", "ja_bpt", "ar_bpt", "rust_bpt", "vocab_size", "provenance")}
             for e in entries[:25]
         ],
+        "broadest_coverage_top15": broadest_coverage_top15,
         "teachers_per_language": teachers_per_lang,
         "subword_bridge_recommendations": subword_rec,
         "models": entries,
         "scan_s": round(time.perf_counter() - t0, 3),
-        "wrong_acc": 0 if xling_sanity["ok"] else 1,
+        "wrong_acc": 0 if xling_sanity_local["ok"] else 1,
     }
 
 
@@ -851,6 +1076,27 @@ def render_markdown(report: Dict[str, Any]) -> str:
             f"{r['formal_avg']} | {_fmt(r['en_bpt'])} | {_fmt(r['zh_bpt'])} | {_fmt(r['ja_bpt'])} | "
             f"{_fmt(r['ar_bpt'])} | {_fmt(r['rust_bpt'])} | {r['vocab_size']} | `{r['provenance']}` |"
         )
+
+    # Broadest Human-Language Coverage Leaderboard (Top-15)
+    lines += [
+        "",
+        "## Broadest Human-Language Coverage Leaderboard (Top-15 by `efficient_human_langs_count`)",
+        "",
+        "| Rank | Model | Efficient Langs (/50) | Scripts Covered | Weakest Lang (bpt) | Vocab |",
+        "|------|-------|------------------------|-----------------|--------------------|-------|",
+    ]
+    for row in report.get("broadest_coverage_top15", []):
+        _wl = row.get("weakest_human_lang") or "—"
+        _wb = row.get("weakest_human_lang_bpt")
+        _wl_cell = f"`{_wl}` ({_fmt(_wb)})" if _wl != "—" else "—"
+        lines.append(
+            f"| {row['rank']} | `{row['model_id']}` "
+            f"| {row.get('efficient_human_langs_count') or 0} "
+            f"| {row.get('efficient_scripts_count') or 0} "
+            f"| {_wl_cell} | {row['vocab_size']} |"
+        )
+    if not report.get("broadest_coverage_top15"):
+        lines.append("| — | (no real_tokenizer_measured models found) | — | — | — | — |")
 
     lines += ["", "## #1–#3 `.langpack` Distillation Teachers per Language", ""]
     lines.append("| Language | Type | #1 Teacher (Score / bpt) | #2 Teacher | #3 Teacher |")
@@ -886,8 +1132,12 @@ def render_markdown(report: Dict[str, Any]) -> str:
 
 def run_self_test() -> Dict[str, Any]:
     t0 = time.perf_counter()
-    # 1. Verify all 18 corpus samples are non-empty valid UTF-8
-    assert len(LANG_CORPUS_SAMPLES) == 18
+    # 1. Verify all 57 corpus samples (50 human + 7 formal) are non-empty valid UTF-8
+    assert len(HUMAN_LANGS) == 50, f"expected 50 human langs, got {len(HUMAN_LANGS)}"
+    assert len(ALL_LANGS) == 57, f"expected 57 total langs, got {len(ALL_LANGS)}"
+    assert len(LANG_CORPUS_SAMPLES) == len(ALL_LANGS)
+    for lang in HUMAN_LANGS:
+        assert lang in LANG_TO_SCRIPT, f"missing script mapping for {lang}"
     for lang in ALL_LANGS:
         txt = LANG_CORPUS_SAMPLES[lang]
         assert isinstance(txt, str) and len(txt.encode("utf-8")) >= 100, f"short sample for {lang}"
@@ -941,8 +1191,10 @@ def run_self_test() -> Dict[str, Any]:
         assert rep["wrong_acc"] == 0
         by_id = {m["model_id"]: m for m in rep["models"]}
         assert by_id["Qwen--Qwen4-35B-A3B"]["provenance"] in ("real_tokenizer_measured", "config_prior")
+        assert isinstance(rep.get("broadest_coverage_top15"), list)
         assert rep["teachers_per_language"]["lean4"][0]["model_id"] == "Goedel-LM--Goedel-Prover-V2-8B"
         md = render_markdown(rep)
+        assert "Broadest Human-Language Coverage Leaderboard" in md
         assert "NAS Language Quality & Real Tokenizer Fertility Leaderboard" in md
         assert json.loads(json.dumps(rep))["schema"] == SCHEMA
 
@@ -988,6 +1240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         summary = {k: rep[k] for k in ("schema", "models_scanned", "provenance_counts", "languages_total", "scan_s", "wrong_acc")}
         summary["top5"] = [r["model_id"] for r in rep["top25_overall"][:5]]
+        summary["broadest_coverage_top15_count"] = len(rep.get("broadest_coverage_top15", []))
         print(json.dumps(summary, indent=2))
     else:
         print(md)
