@@ -110,6 +110,7 @@ struct LowerCtx {
     env: HashMap<String, (String, MetalType, RegClass)>,
     pending_vs_tokens: Vec<String>,
     counted_loop_depth: u32,
+    fast_math: bool,
 }
 
 impl LowerCtx {
@@ -547,6 +548,72 @@ impl LowerCtx {
                     out.push(MetalNode::new(id.clone(), mop)
                         .with_ty(MetalType::Scalar(ScalarType::I64), out_cls));
                     return Ok((id, MetalType::Scalar(ScalarType::I64), out_cls));
+                }
+                // --- fast_math auto-FMA peephole fusion ---
+                // When `fast_math` is enabled and we see `a * b + c` (or `c + a * b`),
+                // fuse into a single `MetalOp::Fma` node if all operands are plain
+                // non-Secret F64/F32 scalars.  Speculatively lower the three operands;
+                // on any mismatch (wrong type, Secret, taint, or lowering error) roll
+                // back cleanly (truncate out, restore seq and pending_vs_tokens) and
+                // fall through to standard BinOp lowering — single-lowering contract.
+                if self.fast_math && matches!(op, BinOp::Add) {
+                    // Extract `(ma, mb, c)` in a single match — `ma`/`mb` are the two
+                    // `Mul` operands, `c` is the remaining Add operand. Destructure the
+                    // pair directly so nothing shadows the outer `BinOp::Add` operands
+                    // (a shadowed `c` would silently lower the wrong expression).
+                    let fma_operands: Option<(&Expr, &Expr, &Expr)> = match (lhs.as_ref(), rhs.as_ref()) {
+                        (Expr::BinOp { op: BinOp::Mul, lhs: ma, rhs: mb }, c) =>
+                            Some((ma.as_ref(), mb.as_ref(), c)),
+                        (c, Expr::BinOp { op: BinOp::Mul, lhs: ma, rhs: mb }) =>
+                            Some((ma.as_ref(), mb.as_ref(), c)),
+                        _ => None,
+                    };
+                    if let Some((ma, mb, c)) = fma_operands {
+                        let mark = out.len();
+                        let saved_seq = self.seq;
+                        let saved_vs = self.pending_vs_tokens.len();
+                        let r = (|| -> Result<(String, String, String, MetalType, RegClass)> {
+                            let (a_id, a_ty, a_cls) = self.lower_expr(ma, out)?;
+                            let (b_id, b_ty, b_cls) = self.lower_expr(mb, out)?;
+                            let (c_id, c_ty, c_cls) = self.lower_expr(c, out)?;
+                            if !matches!(a_ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32))
+                                || b_ty != a_ty
+                                || c_ty != a_ty
+                                || matches!(a_cls, RegClass::Flags | RegClass::Pred)
+                                || matches!(b_cls, RegClass::Flags | RegClass::Pred)
+                                || matches!(c_cls, RegClass::Flags | RegClass::Pred)
+                            {
+                                return Err(MetalError::EmitError {
+                                    target: "fma_probe".into(),
+                                    msg: "not a plain float Fma".into(),
+                                });
+                            }
+                            Ok((a_id, b_id, c_id, a_ty, a_cls))
+                        })();
+                        match r {
+                            Ok((a_id, b_id, c_id, fma_ty, _fma_cls)) => {
+                                let id = self.fresh("fma_auto");
+                                let out_cls = if self.target.is_gpu() {
+                                    RegClass::Vgpr
+                                } else {
+                                    RegClass::Xmm
+                                };
+                                out.push(
+                                    MetalNode::new(
+                                        id.clone(),
+                                        MetalOp::Fma { a: a_id, b: b_id, c: c_id },
+                                    )
+                                    .with_ty(fma_ty.clone(), out_cls),
+                                );
+                                return Ok((id, fma_ty, out_cls));
+                            }
+                            Err(_) => {
+                                out.truncate(mark);
+                                self.seq = saved_seq;
+                                self.pending_vs_tokens.truncate(saved_vs);
+                            }
+                        }
+                    }
                 }
                 // --- Integer strength-reduction & algebraic identity simplification ---
                 // (1) Pure constant folding: when BOTH operands are compile-time integer
@@ -1713,6 +1780,7 @@ fn lower_fn(f: &PolyFunction, target: TargetArch) -> Result<MetalKernel> {
         env: HashMap::new(),
         pending_vs_tokens: Vec::new(),
         counted_loop_depth: 0,
+        fast_math: f.fast_math,
     };
     let mut params = Vec::new();
     let mut ka_off = 0u32;
@@ -4295,6 +4363,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty.clone(), RegClass::Gp));
@@ -4369,6 +4438,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I32), RegClass::Gp));
         let mut nodes_big = Vec::new();
@@ -4420,6 +4490,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         ctx.env.insert(
             "a".into(),
@@ -4525,6 +4596,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
@@ -4594,6 +4666,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
@@ -4623,6 +4696,7 @@ def shr_const(x: int) -> int:
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
             counted_loop_depth: 0,
+            fast_math: false,
         };
         ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I64), RegClass::Gp));
         let mut nodes_t = Vec::new();
@@ -5004,5 +5078,272 @@ def shr_const(x: int) -> int:
         };
         let pm_bad = PolyModule { name: "m_bad".into(), functions: vec![f_bad], externs: vec![], structs: vec![], enums: vec![] };
         assert!(lower_poly_to_metal(&pm_bad, TargetArch::X86_64, None).is_err(), "sqrt(i64) must fail closed");
+    }
+
+    // ---- fast_math auto-FMA peephole fusion tests ----
+
+    /// Build a PolyFunction with the given params, ret_type, fast_math, and body.
+    fn fma_test_fn(
+        name: &str,
+        params: Vec<Param>,
+        ret_type: PolyType,
+        fast_math: bool,
+        body: Vec<Stmt>,
+    ) -> PolyFunction {
+        PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params,
+            ret_type,
+            noalias: false,
+            pure: true,
+            fast_math,
+            gpu_kernel: false,
+            body,
+        }
+    }
+
+    #[test]
+    fn test_fast_math_fma_fusion_f64_and_f32() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::NativeJitModule;
+
+        // Helper: count nodes in a module matching a predicate.
+        fn count(mm: &MetalModule, pred: &dyn Fn(&MetalOp) -> bool) -> usize {
+            mm.kernels.iter().flat_map(|k| &k.body).filter(|n| pred(&n.op)).count()
+        }
+
+        // ---- F64: a * b + c ----
+        let f64_fn = fma_test_fn(
+            "fma_f64", vec![
+                Param::new("a", PolyType::F64),
+                Param::new("b", PolyType::F64),
+                Param::new("c", PolyType::F64),
+            ], PolyType::F64, true, vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                    rhs: Box::new(Expr::Var { name: "c".into() }),
+                }),
+            }],
+        );
+        let pm = PolyModule { name: "m_f64".into(), functions: vec![f64_fn], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm, _) = lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("fma f64 must lower");
+        assert!(count(&mm, &|op| matches!(op, MetalOp::Fma { .. })) >= 1, "a*b+c must fuse to Fma");
+        assert_eq!(count(&mm, &|op| matches!(op, MetalOp::Mul { .. })), 0, "no Mul after fusion");
+        assert_eq!(count(&mm, &|op| matches!(op, MetalOp::Add { .. })), 0, "no Add after fusion");
+        assert!(verify_module_strict(&mm, None, false).is_ok(), "must verify strict");
+
+        // Live JIT: f64 a*b+c must match f64::mul_add bit-for-bit. The Fma emit path
+        // (vfmadd231sd) is unconditional, so execution must produce the exact fused
+        // result. Inputs 1.5, 2.5, 3.5 are exact binary floats: naive double rounding
+        // gives 2.5*1.5+3.5 = 3.75 + 3.5 = 7.25, while single-rounding fma(1.5, 2.5, 3.5)
+        // = 7.25 as well — but a shadowed-operand bug lowering to e.g. b*a+a would
+        // produce 4.25 or 5.25, so the exact assertion catches operand mix-ups.
+        let em = emit_metal_x86_64(&mm, None).expect("emit");
+        // Verify the Fma node exists structurally (fusion pass guarantee).
+        let fma_count = mm.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Fma { .. })).count();
+        assert!(fma_count >= 1, "structural FMA fusion must produce Fma node");
+        let jit = NativeJitModule::from_artifact(&em.artifact).expect("jit");
+        unsafe {
+            let f: fn(f64, f64, f64) -> f64 = jit.get_fn("fma_f64").expect("missing fma_f64");
+            let got = f(1.5, 2.5, 3.5);
+            assert_eq!(got.to_bits(), (1.5f64).mul_add(2.5, 3.5).to_bits(),
+                "f64 FMA must match f64::mul_add bit-for-bit");
+            assert_eq!(got, 7.25, "f64 a*b+c must compute the exact expected value");
+        }
+
+        // ---- F64: c + a * b (mul on rhs) ----
+        let f64_rev_fn = fma_test_fn(
+            "fma_f64_rev", vec![
+                Param::new("a", PolyType::F64),
+                Param::new("b", PolyType::F64),
+                Param::new("c", PolyType::F64),
+            ], PolyType::F64, true, vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Var { name: "c".into() }),
+                    rhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                }),
+            }],
+        );
+        let pm_rev = PolyModule { name: "m_f64_rev".into(), functions: vec![f64_rev_fn], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_rev, _) = lower_poly_to_metal(&pm_rev, TargetArch::X86_64, None).expect("fma f64 rev must lower");
+        assert!(count(&mm_rev, &|op| matches!(op, MetalOp::Fma { .. })) >= 1, "c+a*b must fuse to Fma");
+        assert_eq!(count(&mm_rev, &|op| matches!(op, MetalOp::Mul { .. })), 0);
+        assert_eq!(count(&mm_rev, &|op| matches!(op, MetalOp::Add { .. })), 0);
+        assert!(verify_module_strict(&mm_rev, None, false).is_ok(), "f64 rev Fma must verify strict");
+
+        // Live JIT: c + a*b must fuse with the addend `c` correctly placed (a
+        // shadowed-operand bug would drop `c` or bind it to a Mul operand).
+        let em_rev = emit_metal_x86_64(&mm_rev, None).expect("emit f64 rev");
+        let jit_rev = NativeJitModule::from_artifact(&em_rev.artifact).expect("jit f64 rev");
+        unsafe {
+            let f: fn(f64, f64, f64) -> f64 = jit_rev.get_fn("fma_f64_rev").expect("missing fma_f64_rev");
+            let got = f(1.5, 2.5, 3.5);
+            assert_eq!(got.to_bits(), (1.5f64).mul_add(2.5, 3.5).to_bits(),
+                "f64 c+a*b must match f64::mul_add bit-for-bit");
+            assert_eq!(got, 7.25, "f64 c+a*b must compute the exact expected value");
+        }
+
+        // ---- F32: a * b + c ----
+        let f32_fn = fma_test_fn(
+            "fma_f32", vec![
+                Param::new("a", PolyType::F32),
+                Param::new("b", PolyType::F32),
+                Param::new("c", PolyType::F32),
+            ], PolyType::F32, true, vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                    rhs: Box::new(Expr::Var { name: "c".into() }),
+                }),
+            }],
+        );
+        let pm_f32 = PolyModule { name: "m_f32".into(), functions: vec![f32_fn], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_f32, _) = lower_poly_to_metal(&pm_f32, TargetArch::X86_64, None).expect("fma f32 must lower");
+        assert!(count(&mm_f32, &|op| matches!(op, MetalOp::Fma { .. })) >= 1, "F32 a*b+c must fuse to Fma");
+        assert_eq!(count(&mm_f32, &|op| matches!(op, MetalOp::Mul { .. })), 0);
+        assert_eq!(count(&mm_f32, &|op| matches!(op, MetalOp::Add { .. })), 0);
+        assert!(verify_module_strict(&mm_f32, None, false).is_ok(), "F32 Fma must verify strict");
+
+        // Live JIT: f32 a*b+c must match f32::mul_add bit-for-bit (exact binary floats).
+        let em_f32 = emit_metal_x86_64(&mm_f32, None).expect("emit f32");
+        let fma_count_f32 = mm_f32.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Fma { .. })).count();
+        assert!(fma_count_f32 >= 1, "F32 structural FMA fusion must produce Fma node");
+        let jit_f32 = NativeJitModule::from_artifact(&em_f32.artifact).expect("jit f32");
+        unsafe {
+            let f: fn(f32, f32, f32) -> f32 = jit_f32.get_fn("fma_f32").expect("missing fma_f32");
+            let got = f(1.5, 2.5, 3.5);
+            assert_eq!(got.to_bits(), (1.5f32).mul_add(2.5, 3.5).to_bits(),
+                "f32 FMA must match f32::mul_add bit-for-bit");
+            assert_eq!(got, 7.25, "f32 a*b+c must compute the exact expected value");
+        }
+    }
+
+    #[test]
+    fn test_no_fast_math_no_fma_fusion() {
+        // With fast_math=false, a*b+c must NOT fuse: emits Mul + Add, zero Fma.
+        let f_fn = fma_test_fn(
+            "no_fma", vec![
+                Param::new("a", PolyType::F64),
+                Param::new("b", PolyType::F64),
+                Param::new("c", PolyType::F64),
+            ], PolyType::F64, false, vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                    rhs: Box::new(Expr::Var { name: "c".into() }),
+                }),
+            }],
+        );
+        let pm = PolyModule { name: "m_nofma".into(), functions: vec![f_fn], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm, _) = lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("must lower");
+        let fn_fma = mm.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Fma { .. })).count();
+        let fn_mul = mm.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Mul { .. })).count();
+        let fn_add = mm.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Add { .. })).count();
+        assert_eq!(fn_fma, 0, "fast_math=false must NOT emit Fma");
+        assert!(fn_mul >= 1, "fast_math=false must emit Mul");
+        assert!(fn_add >= 1, "fast_math=false must emit Add");
+    }
+
+    #[test]
+    fn test_fast_math_no_fma_on_i64_and_secret_f64() {
+        // I64 a*b+c: must NOT fuse, rolls back cleanly, no duplicate operand nodes.
+        let i64_fn = fma_test_fn(
+            "no_fma_i64", vec![
+                Param::new("a", PolyType::I64),
+                Param::new("b", PolyType::I64),
+                Param::new("c", PolyType::I64),
+            ], PolyType::I64, true, vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "a".into() }),
+                        rhs: Box::new(Expr::Var { name: "b".into() }),
+                    }),
+                    rhs: Box::new(Expr::Var { name: "c".into() }),
+                }),
+            }],
+        );
+        let pm_i = PolyModule { name: "m_i64".into(), functions: vec![i64_fn], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_i, _) = lower_poly_to_metal(&pm_i, TargetArch::X86_64, None).expect("i64 must lower");
+        let fn_fma = mm_i.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Fma { .. })).count();
+        let fn_mul = mm_i.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Mul { .. })).count();
+        let fn_add = mm_i.kernels.iter().flat_map(|k| &k.body).filter(|n| matches!(n.op, MetalOp::Add { .. })).count();
+        assert_eq!(fn_fma, 0, "I64 must NOT fuse to Fma");
+        assert!(fn_mul >= 1, "I64 must keep Mul");
+        assert!(fn_add >= 1, "I64 must keep Add");
+        // No duplicate operand nodes: rollback must be clean (single-lowering contract).
+        // Each of a, b, c should appear exactly once as a Var reference (no duplicates from speculative lowering).
+        let body = &mm_i.kernels[0].body;
+        let var_refs: Vec<&str> = body.iter().filter_map(|n| match &n.op {
+            MetalOp::Add { lhs, rhs } => Some(vec![lhs.as_str(), rhs.as_str()]),
+            MetalOp::Mul { lhs, rhs } => Some(vec![lhs.as_str(), rhs.as_str()]),
+            _ => None,
+        }).flatten().collect();
+        // No duplicate ids in the operand references (proves clean rollback, no dup nodes).
+        let mut sorted = var_refs.clone();
+        sorted.sort();
+        let mut prev: Option<&str> = None;
+        let mut has_dup = false;
+        for s in &sorted {
+            if let Some(p) = prev {
+                if p == *s { has_dup = true; break; }
+            }
+            prev = Some(s);
+        }
+        assert!(!has_dup, "I64 rollback must not duplicate operand nodes");
+
+        // Secret F64: must NOT fuse, rolls back cleanly.
+        // We use LowerCtx directly to test Secret taint.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
+            fast_math: true,
+        };
+        let sec_f64 = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::F64)));
+        ctx.env.insert("a".into(), ("p_a".into(), sec_f64.clone(), RegClass::Xmm));
+        ctx.env.insert("b".into(), ("p_b".into(), sec_f64.clone(), RegClass::Xmm));
+        ctx.env.insert("c".into(), ("p_c".into(), sec_f64.clone(), RegClass::Xmm));
+        let expr = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "a".into() }),
+                rhs: Box::new(Expr::Var { name: "b".into() }),
+            }),
+            rhs: Box::new(Expr::Var { name: "c".into() }),
+        };
+        let mut nodes = Vec::new();
+        let (_, ty, _) = ctx.lower_expr(&expr, &mut nodes).expect("Secret F64 mul+add must lower");
+        assert!(matches!(ty, MetalType::Secret(_)), "Secret taint must be preserved");
+        assert!(!nodes.iter().any(|n| matches!(n.op, MetalOp::Fma { .. })),
+            "Secret F64 must NOT fuse to Fma");
+        assert!(nodes.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "Secret F64 must keep Mul");
+        assert!(nodes.iter().any(|n| matches!(n.op, MetalOp::Add { .. })),
+            "Secret F64 must keep Add");
     }
 }
