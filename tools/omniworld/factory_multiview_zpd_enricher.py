@@ -44,6 +44,8 @@ FACTORY_FILES = (
     "axon_metal_lang_sft.jsonl",
     "repair_trajectories_sft.jsonl",
     "world_asset_towers_sft.jsonl",
+    "coding_adversarial_searchtree_dpo.jsonl",
+    "world_frontier_dynamics_sft.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (
@@ -97,7 +99,7 @@ def _sha256_hex(data: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _extract_prompt(row: dict[str, Any]) -> str:
-    for k in ("prompt", "instruction", "question", "input", "text"):
+    for k in ("prompt", "instruction", "question", "input", "text", "task"):
         v = row.get(k)
         if isinstance(v, str) and v.strip():
             return v.strip()
@@ -114,6 +116,8 @@ def _extract_target(row: dict[str, Any]) -> str:
         v = row.get(k)
         if isinstance(v, str) and v.strip():
             return v.strip()
+        if isinstance(v, dict):
+            return json.dumps(v, ensure_ascii=True)
     sub_diffs = row.get("sub_diffs")
     if isinstance(sub_diffs, list) and sub_diffs:
         joined = "\n".join(str(x) for x in sub_diffs if str(x).strip()).strip()
@@ -312,6 +316,9 @@ def _enrich_row(row: dict[str, Any], source_file: str) -> dict[str, Any] | None:
         "view_c_socratic_critic": view_c,
         "dpo_chosen": chosen,
         "dpo_rejected": rejected,
+        "response": view_a,
+        "chosen": chosen,
+        "rejected": rejected,
         "zpd_tier": zpd_tier,
         "verified": verified,
         "turns": turns,
@@ -407,7 +414,7 @@ def _atomic_write(path: Path, content: str) -> None:
 
 
 def write_master_jsonl(records: list[dict[str, Any]], path: Path) -> None:
-    lines = [json.dumps(r, ensure_ascii=False) for r in records]
+    lines = [json.dumps(r, ensure_ascii=True) for r in records]
     _atomic_write(path, "\n".join(lines) + "\n" if lines else "")
 
 

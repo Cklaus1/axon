@@ -379,7 +379,7 @@ def write_outputs(records: list[dict[str, Any]], receipt: dict[str, Any],
         _assert_safe_path(p)
         p.parent.mkdir(parents=True, exist_ok=True)
     tmp_j = out_jsonl.with_suffix(".jsonl.tmp")
-    tmp_j.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+    tmp_j.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in records) + "\n", encoding="utf-8")
     os.replace(tmp_j, out_jsonl)
     out_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     out_report.write_text(render_report(receipt), encoding="utf-8")
