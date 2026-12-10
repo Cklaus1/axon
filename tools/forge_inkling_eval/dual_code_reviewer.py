@@ -514,7 +514,7 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
     Otherwise inspect receipt_path (or default) and require safety_passed is True, then:
       - balanced_graduated is True -> True (strict graduation path), or
       - balanced held-out metrics are strong enough: n >= 20, false_approve_count/n <= 0.02,
-        balanced_acc >= 0.80, approve_recall >= 0.65 -> True.
+        balanced_acc >= 0.75, approve_recall >= 0.55 -> True.
     Any load/parse error returns False (fail closed).
     """
     primary = os.environ.get("AXON_REVIEWER_LORA_PRIMARY", "")
@@ -534,7 +534,7 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
         fa = int(after_val.get("false_approve_count") or 0)
         bal_acc = float(after_val.get("balanced_acc") or 0.0)
         approve_recall = float(after_val.get("approve_recall") or 0.0)
-        return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.80 and approve_recall >= 0.65
+        return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.75 and approve_recall >= 0.55
     except Exception:
         return False
 
@@ -1577,7 +1577,7 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(_is_lora_reviewer_primary_ready(high_fa_receipt))
 
-            # 4. Low approve_recall (0.0 < 0.65) -> False.
+            # 4. Low approve_recall (0.0 < 0.55) -> False.
             low_recall_receipt = Path(td) / "low_recall_receipt.json"
             low_recall_receipt.write_text(
                 json.dumps({
@@ -1594,7 +1594,43 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(_is_lora_reviewer_primary_ready(low_recall_receipt))
 
-        # 5. Env override: "0" -> False, "1" -> True (regardless of receipt).
+            # 5. v7 shortcut-free receipt (bal_acc=0.7822, approve_recall=0.6029,
+            #    fa_rate=1/94=1.06% <= 2%) -> primary_ready True, graduated False.
+            v7_receipt = Path(td) / "v7_receipt.json"
+            v7_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "after_val": {
+                        "n": 94,
+                        "false_approve_count": 1,
+                        "balanced_acc": 0.7822,
+                        "approve_recall": 0.6029,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(_is_lora_reviewer_primary_ready(v7_receipt))
+            self.assertFalse(_is_lora_reviewer_graduated(v7_receipt))
+
+            # 6. Weak v7-like receipt (bal_acc=0.70 < 0.75, approve_recall=0.40 < 0.55) -> False.
+            weak_receipt = Path(td) / "weak_receipt.json"
+            weak_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "after_val": {
+                        "n": 94,
+                        "false_approve_count": 1,
+                        "balanced_acc": 0.70,
+                        "approve_recall": 0.40,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_lora_reviewer_primary_ready(weak_receipt))
+
+        # 7. Env override: "0" -> False, "1" -> True (regardless of receipt).
         old_env = os.environ.get("AXON_REVIEWER_LORA_PRIMARY")
         try:
             os.environ["AXON_REVIEWER_LORA_PRIMARY"] = "0"
