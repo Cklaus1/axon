@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+from collections import OrderedDict
 import concurrent.futures
 import copy
 import email.parser
@@ -38,6 +39,7 @@ import os
 import re
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -116,6 +118,7 @@ DEFAULT_PORT = 18496
 DEFAULT_GPU0_URL = "http://127.0.0.1:18309"
 DEFAULT_DECISION_URL = "http://127.0.0.1:18495"
 DEFAULT_AGY_BRIDGE_URL = "http://127.0.0.1:18498"
+DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/qwen4.token")
 DEFAULT_MEGAPC_URL = "http://127.0.0.1:18355"
 DEFAULT_MEGAPC_MODEL = "qwen3.5:35b"
@@ -305,9 +308,426 @@ def is_evo_blackout_et(now: datetime | None = None) -> tuple[bool, dict[str, Any
     }
 
 
+_ET_ZONE = ZoneInfo("America/New_York")
+DEFAULT_OAUTH_POOL_DB = Path("/root/.trainloop/oauth-credentials.db")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _fmt_et(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(_ET_ZONE).strftime("%Y-%m-%d %I:%M %p %Z")
+
+
+def read_oauth_pool_quota(
+    db_path: Path | str | None = None,
+    *,
+    now_utc: datetime | None = None,
+    high_5h_pct: float = 85.0,
+    high_7d_pct: float = 90.0,
+) -> dict[str, Any]:
+    """Read-only OAuth pool headroom, usage windows (5h/7d %), and reset timestamps from LoopGate SQLite."""
+    now = now_utc or datetime.now(timezone.utc)
+    env_db = os.environ.get("FUSEN_OAUTH_POOL_DB") or os.environ.get("OAUTH_CREDENTIALS_FILE") or ""
+    if db_path is not None:
+        p = Path(db_path)
+    elif env_db:
+        p = Path(env_db[:-5] + ".db") if env_db.endswith(".json") else Path(env_db)
+    else:
+        p = DEFAULT_OAUTH_POOL_DB
+
+    empty = {
+        "schema": "fusen.oauth.quota/1",
+        "available": False,
+        "ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts_et": _fmt_et(now),
+        "active_accounts": 0,
+        "ready_accounts": 0,
+        "cooling_accounts": 0,
+        "exhausted_accounts": 0,
+        "best_5h_pct": None,
+        "best_7d_pct": None,
+        "max_5h_pct": None,
+        "max_7d_pct": None,
+        "earliest_reset_iso": None,
+        "earliest_reset_et": None,
+        "pressure": "unknown",
+        "recommend_local": False,
+        "accounts": [],
+    }
+    if not p.exists():
+        return empty
+
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT id, state, enabled, cooldown_until, ext FROM accounts WHERE provider = 'anthropic-oauth'"
+        ).fetchall()
+    except Exception:
+        return empty
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    accounts_out: list[dict[str, Any]] = []
+    ready_5h: list[float] = []
+    ready_7d: list[float] = []
+    all_5h: list[float] = []
+    all_7d: list[float] = []
+    reset_candidates: list[datetime] = []
+    constrained_resets: list[datetime] = []
+    ready_cnt = 0
+    cooling_cnt = 0
+    exhausted_cnt = 0
+
+    for acc_id, state, enabled, cd_raw, ext_raw in rows:
+        if not enabled or state not in ("active", "cooling"):
+            continue
+        try:
+            ext = json.loads(ext_raw) if isinstance(ext_raw, str) and ext_raw else {}
+        except Exception:
+            ext = {}
+        if not isinstance(ext, dict) or ext.get("superseded_by"):
+            continue
+        exp_dt = _parse_iso_utc(ext.get("expires_at"))
+        if exp_dt is not None and exp_dt <= now:
+            continue
+        # Skip ancient stale rows (no expires_at and no recent 200 usage poll or recent verification)
+        uw = ext.get("usage_window") if isinstance(ext.get("usage_window"), dict) else {}
+        uw_ok = bool(uw and uw.get("last_poll_status") == 200)
+        uw_dt = _parse_iso_utc(uw.get("last_poll_at") or uw.get("fetched_at")) if uw_ok else None
+        uw_fresh = bool(uw_ok and (uw_dt is None or (now - uw_dt).total_seconds() <= 3600))
+        if exp_dt is None and not uw_fresh:
+            ver_dt = _parse_iso_utc(ext.get("verified_at"))
+            if ver_dt is None or (now - ver_dt).total_seconds() > 8 * 3600:
+                continue
+
+        cd_dt = _parse_iso_utc(cd_raw)
+        is_cooling = bool(state == "cooling" and cd_dt is not None and cd_dt > now)
+        p5 = uw.get("five_hour_pct")
+        p7 = uw.get("seven_day_pct")
+        p5_f = float(p5) if isinstance(p5, (int, float)) and not isinstance(p5, bool) else None
+        p7_f = float(p7) if isinstance(p7, (int, float)) and not isinstance(p7, bool) else None
+        r5_dt = _parse_iso_utc(uw.get("five_hour_reset"))
+        r7_dt = _parse_iso_utc(uw.get("seven_day_reset"))
+
+        is_exhausted = bool((p5_f is not None and p5_f >= 98.0) or (p7_f is not None and p7_f >= 98.0))
+        is_ready = (not is_cooling) and (not is_exhausted)
+        if is_cooling:
+            cooling_cnt += 1
+            if cd_dt is not None:
+                constrained_resets.append(cd_dt)
+        elif is_exhausted:
+            exhausted_cnt += 1
+            if p5_f is not None and p5_f >= 98.0 and r5_dt is not None and r5_dt > now:
+                constrained_resets.append(r5_dt)
+            if p7_f is not None and p7_f >= 98.0 and r7_dt is not None and r7_dt > now:
+                constrained_resets.append(r7_dt)
+        else:
+            ready_cnt += 1
+            ready_5h.append(p5_f if p5_f is not None else 0.0)
+            if p7_f is not None:
+                ready_7d.append(p7_f)
+
+        if p5_f is not None:
+            all_5h.append(p5_f)
+        if p7_f is not None:
+            all_7d.append(p7_f)
+        if r5_dt is not None and r5_dt > now:
+            reset_candidates.append(r5_dt)
+        elif r7_dt is not None and r7_dt > now:
+            reset_candidates.append(r7_dt)
+
+        accounts_out.append({
+            "id": str(acc_id),
+            "state": "cooling" if is_cooling else ("exhausted" if is_exhausted else "ready"),
+            "ready": is_ready,
+            "five_hour_pct": p5_f,
+            "five_hour_reset_iso": r5_dt.isoformat() if r5_dt else None,
+            "five_hour_reset_et": _fmt_et(r5_dt),
+            "seven_day_pct": p7_f,
+            "seven_day_reset_iso": r7_dt.isoformat() if r7_dt else None,
+            "seven_day_reset_et": _fmt_et(r7_dt),
+            "cooldown_until_iso": cd_dt.isoformat() if is_cooling and cd_dt else None,
+            "cooldown_until_et": _fmt_et(cd_dt) if is_cooling and cd_dt else None,
+            "expires_at_iso": exp_dt.isoformat() if exp_dt else None,
+            "expires_at_et": _fmt_et(exp_dt),
+        })
+
+    active_cnt = len(accounts_out)
+    best_5h = min(ready_5h) if ready_5h else (min(all_5h) if all_5h else None)
+    best_7d = min(ready_7d) if ready_7d else (min(all_7d) if all_7d else None)
+    max_5h = max(all_5h) if all_5h else None
+    max_7d = max(all_7d) if all_7d else None
+    earliest_reset = (
+        min(constrained_resets)
+        if (ready_cnt == 0 and constrained_resets)
+        else (min(reset_candidates) if reset_candidates else None)
+    )
+
+    if active_cnt == 0 or ready_cnt == 0:
+        pressure = "exhausted"
+    elif (best_5h is not None and best_5h >= high_5h_pct) or (best_7d is not None and best_7d >= high_7d_pct):
+        pressure = "high"
+    elif (best_5h is not None and best_5h >= 65.0) or (best_7d is not None and best_7d >= 75.0):
+        pressure = "moderate"
+    else:
+        pressure = "healthy"
+
+    return {
+        "schema": "fusen.oauth.quota/1",
+        "available": True,
+        "ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts_et": _fmt_et(now),
+        "active_accounts": active_cnt,
+        "ready_accounts": ready_cnt,
+        "cooling_accounts": cooling_cnt,
+        "exhausted_accounts": exhausted_cnt,
+        "best_5h_pct": round(best_5h, 1) if best_5h is not None else None,
+        "best_7d_pct": round(best_7d, 1) if best_7d is not None else None,
+        "max_5h_pct": round(max_5h, 1) if max_5h is not None else None,
+        "max_7d_pct": round(max_7d, 1) if max_7d is not None else None,
+        "earliest_reset_iso": earliest_reset.isoformat() if earliest_reset else None,
+        "earliest_reset_et": _fmt_et(earliest_reset),
+        "pressure": pressure,
+        "recommend_local": pressure in ("exhausted", "high"),
+        "accounts": accounts_out,
+    }
+
+
+def oauth_quota_to_headers(quota: dict[str, Any] | None) -> dict[str, str]:
+    if not quota or not quota.get("available"):
+        return {}
+    hdrs: dict[str, str] = {
+        "X-Loopgate-OAuth-Pool-Ready": f"{int(quota.get('ready_accounts') or 0)}/{int(quota.get('active_accounts') or 0)}",
+        "X-Loopgate-OAuth-Pressure": str(quota.get("pressure") or "unknown"),
+    }
+    if quota.get("best_5h_pct") is not None:
+        hdrs["X-Loopgate-OAuth-5h-Pct"] = str(quota["best_5h_pct"])
+    if quota.get("best_7d_pct") is not None:
+        hdrs["X-Loopgate-OAuth-7d-Pct"] = str(quota["best_7d_pct"])
+    if quota.get("earliest_reset_iso"):
+        hdrs["X-Loopgate-OAuth-Next-Reset"] = str(quota["earliest_reset_iso"])
+    return hdrs
+
+
 def cere_loop_gear_enabled() -> bool:
     """Gate X-Cere-Loop-Gear behind FUSEN_CERE_LOOP_GEAR_ENABLED=1 (default 0 for Qwen4)."""
     return os.environ.get("FUSEN_CERE_LOOP_GEAR_ENABLED", "0").strip() == "1"
+
+
+_CERED_OPENAI_TOP_KEYS = frozenset({
+    "chat_template_kwargs",
+    "ebnf",
+    "frequency_penalty",
+    "ignore_eos",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "messages",
+    "min_p",
+    "min_tokens",
+    "model",
+    "n",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "regex",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "separate_reasoning",
+    "stop",
+    "stop_token_ids",
+    "stream",
+    "stream_options",
+    "temperature",
+    "thinking_budget",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p",
+    "metadata",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "user",
+})
+
+_CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
+    "system": frozenset({"role", "content", "name"}),
+    "developer": frozenset({"role", "content", "name"}),
+    "user": frozenset({"role", "content", "name"}),
+    "assistant": frozenset({"role", "content", "name", "reasoning_content", "tool_calls"}),
+    "tool": frozenset({"role", "content", "name", "tool_call_id"}),
+}
+
+
+def _flatten_content_parts_to_text(parts: list[Any]) -> str:
+    chunks: list[str] = []
+    for p in parts:
+        if isinstance(p, str):
+            chunks.append(p)
+        elif isinstance(p, dict):
+            if p.get("type") == "text" and isinstance(p.get("text"), str):
+                chunks.append(p["text"])
+            elif isinstance(p.get("text"), str):
+                chunks.append(p["text"])
+    return "".join(chunks)
+
+
+def _sanitize_cered_content_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    clean_parts: list[dict[str, Any]] = []
+    for p in parts:
+        if isinstance(p, str):
+            clean_parts.append({"type": "text", "text": p})
+            continue
+        if not isinstance(p, dict):
+            continue
+        ptype = str(p.get("type") or "").strip()
+        if ptype == "text":
+            clean_parts.append({"type": "text", "text": str(p.get("text") or "")})
+        elif ptype == "image_url" and isinstance(p.get("image_url"), dict):
+            iu = p["image_url"]
+            url_val = iu.get("url")
+            if isinstance(url_val, str) and url_val:
+                clean_iu: dict[str, Any] = {"url": url_val}
+                if iu.get("detail") == "auto":
+                    clean_iu["detail"] = "auto"
+                clean_parts.append({"type": "image_url", "image_url": clean_iu})
+        elif ptype == "file" and isinstance(p.get("file"), dict):
+            clean_parts.append({"type": "file", "file": dict(p["file"])})
+    return clean_parts
+
+
+def _sanitize_cered_openai_messages(messages: Any) -> list[dict[str, Any]]:
+    if not isinstance(messages, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").strip()
+        if role not in _CERED_MSG_KEYS_BY_ROLE:
+            role = "user"
+        allowed = _CERED_MSG_KEYS_BY_ROLE[role]
+        cm: dict[str, Any] = {"role": role}
+        if isinstance(m.get("name"), str) and m["name"]:
+            cm["name"] = m["name"]
+        if role == "tool":
+            cm["tool_call_id"] = str(m.get("tool_call_id") or "")
+        if role == "assistant":
+            rc = m.get("reasoning_content")
+            if not isinstance(rc, str) or not rc:
+                r_alt = m.get("reasoning")
+                if isinstance(r_alt, str) and r_alt:
+                    rc = r_alt
+            if isinstance(rc, str) and rc:
+                cm["reasoning_content"] = rc
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                clean_tcs: list[dict[str, Any]] = []
+                for idx, tc in enumerate(tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    fn_name = str(fn.get("name") or "").strip()
+                    if not fn_name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        args_str = json.dumps(raw_args)
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            parsed = json.loads(raw_args)
+                            args_str = raw_args if isinstance(parsed, dict) else "{}"
+                        except Exception:
+                            args_str = "{}"
+                    else:
+                        args_str = "{}"
+                    clean_tc: dict[str, Any] = {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "type": "function",
+                        "function": {"name": fn_name, "arguments": args_str},
+                    }
+                    if isinstance(tc.get("index"), int) and tc["index"] >= 0:
+                        clean_tc["index"] = tc["index"]
+                    clean_tcs.append(clean_tc)
+                if clean_tcs:
+                    cm["tool_calls"] = clean_tcs
+        content = m.get("content")
+        if role in ("system", "developer", "assistant"):
+            if isinstance(content, list):
+                cm["content"] = _flatten_content_parts_to_text(content)
+            elif content is None:
+                cm["content"] = None if (role == "assistant" and cm.get("tool_calls")) else ""
+            else:
+                cm["content"] = str(content)
+        else:
+            # user / tool: string or clean parts array (no cache_control / unsupported keys)
+            if isinstance(content, list):
+                parts = _sanitize_cered_content_parts(content)
+                if parts and any(p.get("type") != "text" for p in parts):
+                    cm["content"] = parts
+                else:
+                    cm["content"] = _flatten_content_parts_to_text(parts) if parts else ""
+            elif content is None:
+                cm["content"] = ""
+            else:
+                cm["content"] = str(content)
+        # Enforce strict key whitelist per role
+        cm = {k: v for k, v in cm.items() if k in allowed}
+        out.append(cm)
+    return out
+
+
+def _sanitize_cered_openai_tools(tools: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(tools, list) or not tools:
+        return None
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else None
+        if not fn:
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        clean_fn: dict[str, Any] = {"name": name}
+        if isinstance(fn.get("description"), str):
+            clean_fn["description"] = fn["description"]
+        if isinstance(fn.get("parameters"), dict):
+            clean_fn["parameters"] = fn["parameters"]
+        if isinstance(fn.get("strict"), bool):
+            clean_fn["strict"] = fn["strict"]
+        out.append({"type": "function", "function": clean_fn})
+        if len(out) >= 128:
+            break
+    return out if out else None
 
 
 def sanitize_qwen4_payload(
@@ -316,11 +736,95 @@ def sanitize_qwen4_payload(
     target_model: str,
     api_shape: str = "openai",
 ) -> dict[str, Any]:
-    """Strip OpenAI-only fields (`reasoning`, `reasoning_effort`, `store`) that CERE Qwen4 rejects with 400."""
-    payload = {k: v for k, v in body.items() if k not in ("reasoning", "reasoning_effort", "store")}
+    """Sanitize request payload for CERE Qwen4 (`cered` validate.rs strict subset) so 400s never fire on failover."""
+    if api_shape == "openai":
+        payload = {k: v for k, v in body.items() if k in _CERED_OPENAI_TOP_KEYS}
+        if "messages" in payload:
+            payload["messages"] = _sanitize_cered_openai_messages(payload["messages"])
+        if "tools" in payload:
+            clean_tools = _sanitize_cered_openai_tools(payload["tools"])
+            if clean_tools:
+                payload["tools"] = clean_tools
+            else:
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+        if "stream_options" in payload:
+            if payload.get("stream") is True and isinstance(payload["stream_options"], dict):
+                so = {k: v for k, v in payload["stream_options"].items() if k in ("include_usage", "include_obfuscation")}
+                if so:
+                    payload["stream_options"] = so
+                else:
+                    payload.pop("stream_options", None)
+            else:
+                payload.pop("stream_options", None)
+        for tok_k in ("max_tokens", "max_completion_tokens"):
+            if tok_k in payload:
+                val = payload[tok_k]
+                if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                    payload.pop(tok_k, None)
+    else:
+        payload = {k: v for k, v in body.items() if k not in ("reasoning", "reasoning_effort", "store")}
+        if payload.get("max_tokens") is None:
+            payload["max_tokens"] = 4096
+
+        # cered's chat template fails to render (400 template_error) when Anthropic
+        # `output_config.effort` (low/medium/high) is forwarded from claude-code; dropping
+        # it returns HTTP 200 cleanly while preserving non-effort fields (e.g. `format`).
+        # Clean a copy; never mutate caller body.
+        oc = payload.get("output_config")
+        if isinstance(oc, dict):
+            oc_clean = dict(oc)
+            oc_clean.pop("effort", None)
+            if oc_clean:
+                payload["output_config"] = oc_clean
+            else:
+                payload.pop("output_config", None)
+
+        # `cered` rejects deferred tools (claude-code defer_loading) and inline mid-conversation
+        # system/developer messages (chat template_error). Clean a copy; never mutate caller body.
+        tools = payload.get("tools")
+        if isinstance(tools, list):
+            clean_tools: list[Any] = []
+            for t in tools:
+                if isinstance(t, dict):
+                    clean_t = dict(t)
+                    clean_t.pop("defer_loading", None)
+                    clean_tools.append(clean_t)
+                else:
+                    clean_tools.append(t)
+            payload["tools"] = clean_tools
+
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            kept_messages: list[Any] = []
+            inline_system_texts: list[str] = []
+            for m in messages:
+                if isinstance(m, dict) and str(m.get("role") or "").strip().lower() in ("system", "developer"):
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        text = _flatten_content_parts_to_text(content).strip()
+                    elif isinstance(content, str):
+                        text = content.strip()
+                    else:
+                        text = ""
+                    if text:
+                        inline_system_texts.append(text)
+                else:
+                    kept_messages.append(m)
+            if inline_system_texts:
+                existing_sys = payload.get("system")
+                if isinstance(existing_sys, str) and existing_sys.strip():
+                    payload["system"] = existing_sys + "\n" + "\n".join(inline_system_texts)
+                elif isinstance(existing_sys, list):
+                    sys_copy = list(existing_sys)
+                    for text in inline_system_texts:
+                        sys_copy.append({"type": "text", "text": text})
+                    payload["system"] = sys_copy
+                else:
+                    payload["system"] = "\n".join(inline_system_texts)
+            payload["messages"] = kept_messages
+
     payload["model"] = target_model
-    if api_shape == "anthropic" and payload.get("max_tokens") is None:
-        payload["max_tokens"] = 4096
     effort = str(body.get("reasoning_effort") or "").strip().lower()
     if not effort and isinstance(body.get("reasoning"), dict):
         effort = str(body["reasoning"].get("effort") or "").strip().lower()
@@ -634,20 +1138,47 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     Convert Anthropic `/v1/messages` payload (`system` + `messages[]`) into OpenAI `messages[]`,
     faithfully preserving image blocks (`image` -> OpenAI `image_url` data URI), assistant
     `tool_use` blocks -> OpenAI `tool_calls`, and user `tool_result` blocks -> `role: "tool"`.
+    Inline system/developer messages are folded into a single leading system message (index 0)
+    so no `role: "system"` appears after conversation messages (cered chat template requirement).
     """
     out: list[dict[str, Any]] = []
+
+    def _ensure_leading_system(text: str) -> None:
+        text = text.strip()
+        if not text:
+            return
+        if out and out[0].get("role") == "system":
+            existing = str(out[0].get("content") or "").strip()
+            out[0]["content"] = (existing + "\n" + text) if existing else text
+        else:
+            out.insert(0, {"role": "system", "content": text})
+
     sys_p = body.get("system")
-    if isinstance(sys_p, str) and sys_p.strip():
-        out.append({"role": "system", "content": sys_p})
+    if isinstance(sys_p, str):
+        _ensure_leading_system(sys_p)
     elif isinstance(sys_p, list):
         txt = "\n".join(str(b.get("text", "")) for b in sys_p if isinstance(b, dict) and b.get("type") == "text")
-        if txt.strip():
-            out.append({"role": "system", "content": txt})
+        _ensure_leading_system(txt)
+
     for m in body.get("messages") or []:
         if not isinstance(m, dict):
             continue
-        role = str(m.get("role", "user"))
+        role = str(m.get("role", "user")).strip().lower()
         c = m.get("content")
+
+        # claude-code sometimes injects inline system/developer messages mid-conversation;
+        # fold them into the leading system message rather than leaving them in messages[].
+        if role in ("system", "developer"):
+            if isinstance(c, list):
+                parts = [str(b.get("text", "")) for b in c if isinstance(b, dict) and b.get("type") == "text"]
+                txt = "\n".join(p for p in parts if p)
+            elif isinstance(c, str):
+                txt = c
+            else:
+                txt = ""
+            _ensure_leading_system(txt)
+            continue
+
         if isinstance(c, str):
             out.append({"role": role, "content": c})
         elif isinstance(c, list):
@@ -1341,8 +1872,51 @@ _MULTI_WS_RE = re.compile(r"[ \t\r\n]+")
 
 # #821 — deterministic prefix canonicalization (sorted keys + volatile timestamp
 # normalization) for cache-key / prefix views only. Never mutates the input body.
-PREFIX_CANON_STATS: dict[str, int] = {"prefix_canonicalized_count": 0, "prefix_keys_sorted_count": 0}
+PREFIX_CANON_STATS: dict[str, int] = {
+    "prefix_canonicalized_count": 0,
+    "prefix_keys_sorted_count": 0,
+    "body_hash": 0,
+    "tool_order_changed": 0,
+    "semantic_key_changes": 0,
+    "reused_hits": 0,
+    "reused_misses": 0,
+    "evicted": 0,
+}
 _PREFIX_CANON_LOCK = threading.Lock()
+_PREFIX_REUSE_LRU_MAX = 128
+_PREFIX_REUSE_LRU: "collections.OrderedDict[str, bool]" = collections.OrderedDict()
+_PREFIX_REUSE_KEY_TO_BLOBS: "dict[str, str]" = {}
+_PREVIOUS_SEMANTIC_KEY: str = ""
+
+
+def _record_prefix_reuse(semantic_key: str, cache_hit: bool) -> None:
+    """LRU cache tracking for canonical prefix reuse. Evicts oldest when > 128 keys."""
+    global _PREFIX_REUSE_LRU, _PREFIX_REUSE_KEY_TO_BLOBS
+    with _PREFIX_CANON_LOCK:
+        if semantic_key in _PREFIX_REUSE_LRU:
+            _PREFIX_REUSE_LRU.move_to_end(semantic_key)
+            if cache_hit:
+                PREFIX_CANON_STATS["reused_hits"] += 1
+            else:
+                PREFIX_CANON_STATS["reused_misses"] += 1
+        else:
+            PREFIX_CANON_STATS["reused_misses"] += 1
+        _PREFIX_REUSE_LRU[semantic_key] = cache_hit
+        while len(_PREFIX_REUSE_LRU) > _PREFIX_REUSE_LRU_MAX:
+            old_key, _ = _PREFIX_REUSE_LRU.popitem(last=False)
+            _PREFIX_REUSE_KEY_TO_BLOBS.pop(old_key, None)
+            PREFIX_CANON_STATS["evicted"] += 1
+
+
+def _get_prefix_reuse_lru_stats() -> dict[str, Any]:
+    with _PREFIX_CANON_LOCK:
+        return {
+            "size": len(_PREFIX_REUSE_LRU),
+            "max": _PREFIX_REUSE_LRU_MAX,
+            "hits": PREFIX_CANON_STATS["reused_hits"],
+            "misses": PREFIX_CANON_STATS["reused_misses"],
+            "evictions": PREFIX_CANON_STATS["evicted"],
+        }
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
 _VOLATILE_TS_RES = (
     re.compile(r"(?im)^(\s*(?:current\s+(?:time|date(?:\s*/\s*time)?)|today(?:'s date)?|date|now|timestamp)\s*[:=]\s*).+$"),
@@ -1401,24 +1975,117 @@ def _normalize_system_ts(system: Any) -> Any:
     return system
 
 
+def _compute_body_hash(body: dict[str, Any]) -> str:
+    """Compute SHA-256 body hash excluding volatile timestamp fields."""
+    filtered = copy.deepcopy(body)
+    for k in ("timestamp", "ts_utc", "created_at", "ts"):
+        if k in filtered:
+            filtered.pop(k)
+    return hashlib.sha256(json.dumps(filtered, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _compute_semantic_prefix_key(body: dict[str, Any]) -> str:
+    """Compute a stable hash over canonicalized tool name signatures and normalized system block types."""
+    canon = canonicalize_prefix_view(body)
+    tools = canon.get("tools") or []
+    system = canon.get("system") or ""
+    parts: list[str] = []
+    for t in tools:
+        fn_name = None
+        if isinstance(t, dict):
+            if isinstance(t.get("function"), dict):
+                fn_name = t["function"].get("name")
+            elif "name" in t:
+                fn_name = t.get("name")
+            else:
+                fn_name = None
+        parts.append(f"tool:{fn_name}")
+    if isinstance(system, str):
+        sys_type = "str"
+    elif isinstance(system, list):
+        sys_type = "list:" + ",".join(str(type(b).__name__) for b in system)
+    else:
+        sys_type = str(type(system).__name__)
+    parts.append(f"sys:{sys_type}")
+    stable_text = "|".join(parts)
+    return hashlib.sha256(stable_text.encode("utf-8")).hexdigest()
+
+
 def canonicalize_prefix_view(body: dict[str, Any], stats: dict[str, int] | None = None) -> dict[str, Any]:
     """Pure, deterministic cache-key view of a request prefix (tools + system).
 
     Recursively sorts JSON object keys in tool definitions and system blocks and
     normalizes volatile timestamps in the system prompt (outside code fences).
     Messages (user code) are NOT included or modified. Returns
-    ``{"tools": ..., "system": ..., "serialized": str, "key": sha256hex}``.
+    ``{"tools": ..., "system": ..., "serialized": str, "key": sha256hex, "semantic_key": semantic_hash}``.
     """
     tools, n1 = _sort_keys_recursive(copy.deepcopy(body.get("tools") or []))
-    system, n2 = _sort_keys_recursive(copy.deepcopy(body.get("system") or ""))
+    sys_raw = body.get("system") or ""
+    if not sys_raw and isinstance(body.get("messages"), list):
+        # OpenAI /v1/chat/completions: system prompt lives in messages with
+        # role "system" or "developer". Extract leading system/developer
+        # message contents so prefix canonicalization is deterministic.
+        sys_parts: list[str] = []
+        for msg in body["messages"]:
+            if not isinstance(msg, dict):
+                break
+            role = msg.get("role")
+            if role not in ("system", "developer"):
+                break
+            content = msg.get("content")
+            if isinstance(content, str):
+                sys_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        sys_parts.append(part.get("text", ""))
+            elif content is not None:
+                sys_parts.append(str(content))
+        sys_raw = "\n".join(sys_parts) if sys_parts else ""
+    system, n2 = _sort_keys_recursive(copy.deepcopy(sys_raw))
     system = _normalize_system_ts(system)
     serialized = json.dumps({"system": system, "tools": tools}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    key = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    # Compute semantic prefix key
+    parts: list[str] = []
+    for t in tools:
+        fn_name = None
+        if isinstance(t, dict):
+            if isinstance(t.get("function"), dict):
+                fn_name = t["function"].get("name")
+            elif "name" in t:
+                fn_name = t.get("name")
+            else:
+                fn_name = None
+        parts.append(f"tool:{fn_name}")
+    if isinstance(system, str):
+        sys_type = "str"
+    elif isinstance(system, list):
+        sys_type = "list:" + ",".join(str(type(b).__name__) for b in system)
+    else:
+        sys_type = str(type(system).__name__)
+    parts.append(f"sys:{sys_type}")
+    stable_text = "|".join(parts)
+    semantic_key = hashlib.sha256(stable_text.encode("utf-8")).hexdigest()
+
+    # #818 — body hash excluding volatile timestamps
+    body_hash = _compute_body_hash(body)
+
     target = PREFIX_CANON_STATS if stats is None else stats
     with _PREFIX_CANON_LOCK:
         target["prefix_canonicalized_count"] = target.get("prefix_canonicalized_count", 0) + 1
         target["prefix_keys_sorted_count"] = target.get("prefix_keys_sorted_count", 0) + n1 + n2
+        target["body_hash"] = target.get("body_hash", 0) + 1
+
+    # #819 — track semantic key changes vs previous call
+    global _PREVIOUS_SEMANTIC_KEY
+    if _PREVIOUS_SEMANTIC_KEY and _PREVIOUS_SEMANTIC_KEY != semantic_key:
+        target["semantic_key_changes"] = target.get("semantic_key_changes", 0) + 1
+    _PREVIOUS_SEMANTIC_KEY = semantic_key
+
     return {"tools": tools, "system": system, "serialized": serialized,
-            "key": hashlib.sha256(serialized.encode("utf-8")).hexdigest()}
+            "key": key, "semantic_key": semantic_key, "body_hash": body_hash}
 
 
 def _minify_desc_text(desc: str, threshold: int = DEFAULT_SCHEMA_MINIFY_DESC_CHARS) -> str:
@@ -2191,6 +2858,9 @@ def _openai_to_sse(resp_obj: dict[str, Any]) -> bytes:
 
 
 class FusenRouterEngine:
+    # Bounded per-node SSE stream event counters (max 5 events per node)
+    MAX_SSE_EVENTS_PER_NODE = 5
+
     def __init__(
         self,
         gpu0_url: str = DEFAULT_GPU0_URL,
@@ -2236,6 +2906,8 @@ class FusenRouterEngine:
         self._cb_open_until: dict[str, float] = {}
         self._cb_threshold: int = 3
         self._cb_cooldown_s: float = 30.0
+        self._oauth_quota_cache_ts: float = 0.0
+        self._oauth_quota_cache: dict[str, Any] | None = None
         self.stats: dict[str, Any] = {
             "total_requests": 0,
             "tier0_memo_hits": 0,
@@ -2287,10 +2959,23 @@ class FusenRouterEngine:
             "thompson_gpu1_picks": 0,
             "domain_sonnet_bypassed": 0,
             "domain_web_sonnet_allowed": 0,
+            "gpu0_usage_observed_count": 0,
+            "gpu0_usage_total_tokens": 0,
+            "gpu0_usage_cached_tokens": 0,
+            "gpu0_usage_source_counts": {},
+            "gpu0_usage_unexplained": 0,
+            "gpu0_usage_error_counts": {},
+            "gpu0_sse_observation_events": 0,
+            "gpu0_sse_observation_truncated": 0,
+            "gpu0_sse_usage_seen": 0,
+            "gpu0_sse_finish_reason_seen": 0,
+            "gpu0_sse_tool_call_seen": 0,
+            "gpu0_sse_done_seen": 0,
             "prefix_canonicalized_count": 0,
             "prefix_keys_sorted_count": 0,
             "fanout_runs": 0,
             "fanout_total_candidates": 0,
+            "cereworld_graft_calls": 0,
         }
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
@@ -2972,6 +3657,30 @@ class FusenRouterEngine:
             if esc_domain == "web_app_dev":
                 with self._lock:
                     self.stats["domain_web_sonnet_allowed"] += 1
+        # Budget-aware local throttle: when OAuth pool headroom is exhausted or high pressure,
+        # steer auto-mode cloud escalations onto local Qwen4 (`claude-qwen`) instead of slamming 429s.
+        if (
+            not force_claude
+            and os.environ.get("FUSEN_OAUTH_QUOTA_GUARD", "1").strip() == "1"
+            and est_chars < self.qwen_max_chars
+        ):
+            _q = self.get_oauth_quota()
+            if _q.get("available") and _q.get("recommend_local"):
+                with self._lock:
+                    self.stats["oauth_quota_local_steers"] = int(self.stats.get("oauth_quota_local_steers", 0)) + 1
+                return _finalize(
+                    {
+                        "mode": "auto",
+                        "tier": "tier_2_qwen_local",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": True,
+                        "upstream": "loopgate_qwen",
+                        "upstream_model": "claude-qwen",
+                        "fallback_model": "claude-sonnet-5-5",
+                        "reason": f"oauth_quota_{_q.get('pressure')}",
+                    }
+                )
         return _finalize(
             {
                 "mode": "auto",
@@ -3043,6 +3752,11 @@ class FusenRouterEngine:
         ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
         cache_read_t = int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
         if api_shape == "anthropic":
+            # #818/#819/#823 — GPU-0 usage telemetry capture and cache hit accounting
+            usage, usage_src, usage_err = _extract_response_usage_tokens(raw_resp)
+            usage_total = int(usage[0])
+            cache_total = int(usage[1])
+            self._record_gpu0_usage(source=usage_src, total=usage_total, cached=cache_total, error=usage_err)
             out_obj = _build_anthropic_response(
                 requested_model,
                 txt,
@@ -3056,6 +3770,11 @@ class FusenRouterEngine:
             )
             raw = _anthropic_to_sse(out_obj) if is_stream else json.dumps(out_obj).encode("utf-8")
         else:
+            # #818/#819/#823 — GPU-0 usage telemetry capture and cache hit accounting
+            usage, usage_src, usage_err = _extract_response_usage_tokens(raw_resp)
+            usage_total = int(usage[0])
+            cache_total = int(usage[1])
+            self._record_gpu0_usage(source=usage_src, total=usage_total, cached=cache_total, error=usage_err)
             out_obj = _build_openai_response(
                 requested_model,
                 txt,
@@ -3199,6 +3918,12 @@ class FusenRouterEngine:
                 pass
 
         read_fn = getattr(resp, "read1", resp.read)
+        event_counts: dict[str, int] = {"usage": 0, "finish_reason": 0, "tool_call": 0, "done": 0, "other": 0}
+        usage_seen = False
+        finish_reason_seen = False
+        tool_call_seen = False
+        done_seen = False
+        max_events = self.MAX_SSE_EVENTS_PER_NODE
         try:
             first_chunk = read_fn(4096)
         except (TimeoutError, socket.timeout) as exc:
@@ -3212,9 +3937,30 @@ class FusenRouterEngine:
 
         # First chunk arrived cleanly — commit SSE headers and flush immediately!
         stream_writer.send_headers(status, ctype, response_headers, chunked=True)
+        head_buf = bytearray()
+        tail_buf = bytearray()
+        max_sample = 8192
+        total_captured = 0
+        def _capture_sample(b: bytes) -> None:
+            nonlocal total_captured
+            if not b:
+                return
+            total_captured += len(b)
+            if len(head_buf) < max_sample:
+                rem = max_sample - len(head_buf)
+                head_buf.extend(b[:rem])
+            tail_buf.extend(b)
+            if len(tail_buf) > max_sample:
+                del tail_buf[: len(tail_buf) - max_sample]
+        def _finalize_sample() -> bytes:
+            if total_captured <= max_sample:
+                return bytes(head_buf)
+            overlap = max(0, len(head_buf) + len(tail_buf) - total_captured)
+            return bytes(head_buf) + bytes(tail_buf[overlap:])
         try:
             if first_chunk:
                 stream_writer.write_chunk(first_chunk)
+                _capture_sample(first_chunk)
             while first_chunk:
                 try:
                     chunk = read_fn(4096)
@@ -3230,10 +3976,44 @@ class FusenRouterEngine:
                         pass
                     self.http_pool.discard(conn)
                     stream_writer.finish()
-                    return status, ctype, b"", True
+                    return status, ctype, _finalize_sample(), True
                 if not chunk:
                     break
                 stream_writer.write_chunk(chunk)
+                _capture_sample(chunk)
+
+                # Bounded observation of SSE event types
+                if b"\n" in chunk:
+                    lines = chunk.split(b"\n")
+                    for line in lines:
+                        if not line.startswith(b"data: "):
+                            continue
+                        try:
+                            payload = json.loads(line[6:].decode("utf-8", errors="ignore"))
+                        except Exception:
+                            continue
+                        ev_type = str(payload.get("type") or payload.get("event") or "")
+                        ev_type = ev_type.lower()
+                        if "usage" in ev_type or "usage" in payload:
+                            event_counts["usage"] += 1
+                            if event_counts["usage"] <= max_events:
+                                usage_seen = True
+                        elif "finish" in ev_type or "finish_reason" in ev_type:
+                            event_counts["finish_reason"] += 1
+                            if event_counts["finish_reason"] <= max_events:
+                                finish_reason_seen = True
+                        elif "tool" in ev_type or "tool_call" in ev_type:
+                            event_counts["tool_call"] += 1
+                            if event_counts["tool_call"] <= max_events:
+                                tool_call_seen = True
+                        elif "done" in ev_type or "end" in ev_type:
+                            event_counts["done"] += 1
+                            if event_counts["done"] <= max_events:
+                                done_seen = True
+                        else:
+                            event_counts["other"] += 1
+                        if all(v >= max_events for v in event_counts.values()):
+                            break
             stream_writer.finish()
             if resp.will_close:
                 self.http_pool.discard(conn)
@@ -3241,14 +4021,34 @@ class FusenRouterEngine:
                 self.http_pool.release(*origin, conn)
             with self._lock:
                 self.stats["stream_passthrough_count"] += 1
-            return status, ctype, b"", True
+                self.stats["gpu0_sse_observation_events"] += sum(event_counts.values())
+                self.stats["gpu0_sse_observation_truncated"] += 1 if any(v > max_events for v in event_counts.values()) else 0
+                if usage_seen:
+                    self.stats["gpu0_sse_usage_seen"] += 1
+                if finish_reason_seen:
+                    self.stats["gpu0_sse_finish_reason_seen"] += 1
+                if tool_call_seen:
+                    self.stats["gpu0_sse_tool_call_seen"] += 1
+                if done_seen:
+                    self.stats["gpu0_sse_done_seen"] += 1
+            return status, ctype, _finalize_sample(), True
         except Exception:
             self.http_pool.discard(conn)
             try:
                 stream_writer.finish()
             except Exception:
                 pass
-            return status, ctype, b"", True
+            return status, ctype, _finalize_sample(), True
+
+    def get_oauth_quota(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Cached (15s TTL) read-only snapshot of LoopGate's OAuth pool headroom & reset windows."""
+        now_m = time.monotonic()
+        if not force_refresh and self._oauth_quota_cache is not None and (now_m - self._oauth_quota_cache_ts) < 15.0:
+            return self._oauth_quota_cache
+        snap = read_oauth_pool_quota()
+        self._oauth_quota_cache = snap
+        self._oauth_quota_cache_ts = now_m
+        return snap
 
     def _compute_cost_overlay(
         self,
@@ -3259,7 +4059,8 @@ class FusenRouterEngine:
     ) -> dict[str, str]:
         """
         #150: Compute live cost-savings overlay headers (`X-Fusen-Saved-Usd` & `X-Fusen-Tokens-Saved`)
-        comparing the actual tier & preprocessing reductions against frontier Sonnet/Opus baseline.
+        comparing the actual tier & preprocessing reductions against frontier Sonnet/Opus baseline,
+        plus `X-Loopgate-OAuth-*` pool headroom/reset headers for agents & harnesses.
         """
         in_tok = max(1, int(orig_in_tokens))
         pre_tok = max(0, int(preprocess_tokens_saved))
@@ -3280,9 +4081,11 @@ class FusenRouterEngine:
         with self._lock:
             self.stats["total_tokens_saved"] += int(tokens_saved)
             self.total_saved_usd += float(saved_usd)
+        oauth_hdrs = oauth_quota_to_headers(self.get_oauth_quota())
         return {
             "X-Fusen-Saved-Usd": f"{saved_usd:.6f}",
             "X-Fusen-Tokens-Saved": str(int(tokens_saved)),
+            **oauth_hdrs,
         }
 
     def _extract_response_text(self, api_shape: str, raw: bytes) -> str:
@@ -3423,13 +4226,23 @@ class FusenRouterEngine:
         trace_hdrs: dict[str, str],
         stream_writer: Any = None,
         response_headers: dict[str, str] | None = None,
+        semantic_key: str = "",
     ) -> tuple[int, str, bytes, bool]:
         up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen4-35B-A3B", api_shape=api_shape)
+        if api_shape != "anthropic" and bool(up_payload.get("stream", False)):
+            so = up_payload.get("stream_options")
+            if not isinstance(so, dict):
+                up_payload["stream_options"] = {"include_usage": True}
+            else:
+                so.setdefault("include_usage", True)
         up_hdrs = {**trace_hdrs}
         if api_shape == "anthropic":
             up_hdrs["anthropic-version"] = incoming_headers.get("anthropic-version") or "2023-06-01"
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        # #818/#819/#821/#823/#825 — record semantic_key in trace metadata
+        if semantic_key:
+            up_hdrs["X-Fusen-Semantic-Key"] = semantic_key
         with self.load_balancer.track_stream("gpu0_inkling"):
             if stream_writer is not None and bool(clean_body.get("stream", False)):
                 return self._forward_http_stream(
@@ -3448,6 +4261,16 @@ class FusenRouterEngine:
                 up_hdrs,
                 timeout_s=180.0,
             )
+            # #818/#823/#825 — GPU-0 usage telemetry capture and cache hit accounting
+            usage, usage_src, usage_err = _extract_response_usage_tokens(raw)
+            usage_total = int(usage[0])
+            cache_total = int(usage[1])
+            cache_read_t = cache_total
+            if usage_src == "none":
+                usage_total = 0
+                cache_total = 0
+                cache_read_t = 0
+            self._record_gpu0_usage(source=usage_src, total=usage_total, cached=cache_total, error=usage_err)
             return code, ctype, raw, False
 
     def _dispatch_evo(
@@ -4285,7 +5108,19 @@ class FusenRouterEngine:
                     with self._lock:
                         self.stats["tier1_inkling_gpu0"] += 1
                     if already_streamed:
-                        self._record_done(trace_id, requested_model, selected_tier, target_label, t0)
+                        (_s_tot_tok, _s_cached_tok), _s_u_src, _s_u_err = _extract_response_usage_tokens(raw)
+                        _pref_hit = self._check_and_record_prefix_reuse(selected_tier, clean_body)
+                        self._record_done(
+                            trace_id,
+                            requested_model,
+                            selected_tier,
+                            target_label,
+                            t0,
+                            cache_hit=_s_cached_tok > 0,
+                            tokens=_s_tot_tok,
+                            cached_tokens=_s_cached_tok,
+                            prefix_reuse_hit=_pref_hit,
+                        )
                         return code, ctype, b"", {**stream_resp_hdrs, "X-Fusen-Streamed": "1"}
 
                 # #52: Optional post-turn escalation critic (never for fusen-local!)
@@ -4298,7 +5133,8 @@ class FusenRouterEngine:
                     extra_out["X-Fusen-Post-Critic"] = "escalated"
                 else:
                     self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
-                _tot_tok, _cached_tok = _extract_response_usage_tokens(raw)
+                (_tot_tok, _cached_tok), _u_src, _u_err = _extract_response_usage_tokens(raw)
+                _pref_hit = self._check_and_record_prefix_reuse(selected_tier, clean_body)
                 self._record_done(
                     trace_id,
                     requested_model,
@@ -4308,6 +5144,7 @@ class FusenRouterEngine:
                     cache_hit=_cached_tok > 0,
                     tokens=_tot_tok,
                     cached_tokens=_cached_tok,
+                    prefix_reuse_hit=_pref_hit,
                 )
                 cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
                 if local_only_enforced:
@@ -4387,6 +5224,23 @@ class FusenRouterEngine:
             extra_out: dict[str, str] = {**loop_gear_hdrs}
             if local_only_enforced:
                 extra_out["X-Loopgate-Compliance"] = "local_only"
+
+            # #818/#819/#821 — canonical prefix hashing and semantic cache key
+            semantic_key = ""
+            prefix_hit = False
+            cache_hit = False
+            try:
+                canon = canonicalize_prefix_view(clean_body)
+                semantic_key = canon.get("semantic_key", "")
+                if SharedPrefixCache is not None:
+                    prefix_hit = SharedPrefixCache.acquire(clean_body)
+                    cache_hit = SharedPrefixCache._shared_hits.get(semantic_key, 0) > 0
+                    _record_prefix_reuse(semantic_key, cache_hit)
+            except Exception:
+                pass
+            if semantic_key:
+                extra_out["X-Fusen-Semantic-Key"] = semantic_key
+
             # Wave 17: Automatic DLP secret/PII redaction before any non-local cloud dispatch
             if not is_loopgate_qwen and not use_qwen_tee and os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
                 up_payload, dlp_hits = _apply_cloud_dlp_redaction(up_payload)
@@ -4478,7 +5332,8 @@ class FusenRouterEngine:
             else:
                 with self._lock:
                     self.stats["tier3_frontier"] += 1
-            _tot_tok, _cached_tok = _extract_response_usage_tokens(raw)
+            (_tot_tok, _cached_tok), _u_src, _u_err = _extract_response_usage_tokens(raw)
+            _pref_hit = self._check_and_record_prefix_reuse(selected_tier, clean_body)
             self._record_done(
                 trace_id,
                 requested_model,
@@ -4488,6 +5343,7 @@ class FusenRouterEngine:
                 cache_hit=_cached_tok > 0,
                 tokens=_tot_tok,
                 cached_tokens=_cached_tok,
+                prefix_reuse_hit=_pref_hit,
             )
             cost_hdrs = self._compute_cost_overlay(selected_tier, orig_in_tokens, preprocess_tokens_saved)
             return code, ctype, raw, {
@@ -4711,7 +5567,10 @@ class FusenRouterEngine:
                                 **s_hdrs,
                                 **cost_hdrs,
                             }
-                        last_fb_exc = RuntimeError(f"failover candidate {win_mdl} returned HTTP {code}")
+                        err_snip = raw.decode("utf-8", errors="ignore").strip()[:240] if isinstance(raw, (bytes, bytearray)) else ""
+                        if err_snip:
+                            print(f"[fusen-router] failover candidate {win_mdl} HTTP {code}: {err_snip}", file=sys.stderr, flush=True)
+                        last_fb_exc = RuntimeError(f"failover candidate {win_mdl} returned HTTP {code}" + (f": {err_snip}" if err_snip else ""))
                     except Exception as exc:
                         last_fb_exc = exc
                 raise last_fb_exc or RuntimeError("all failover candidates failed")
@@ -4754,6 +5613,34 @@ class FusenRouterEngine:
             return int(status), parsed
         except Exception as exc:
             return 503, {"error": f"fusen-decision backend unavailable at {url}: {exc}"}
+
+    def handle_cereworld_graft_rank(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Path-A CereWorld Graft routing: ranks items via the Graft endpoint with deterministic fail-open fallback."""
+        graft_url = os.environ.get("FUSEN_CEREWORLD_GRAFT_URL", DEFAULT_CEREWORLD_GRAFT_URL)
+        items = body.get("items") or []
+        query = body.get("query") or ""
+        fallback_result: dict[str, Any] = {
+            "backend": "fusen_path_a_local_fallback",
+            "zero_collision_drift": 0.0,
+            "pass_prob": [1.0] * len(items) if isinstance(items, list) else 0.0,
+            "ranked_indices": list(range(len(items))) if isinstance(items, list) else [],
+            "query": query,
+            "schema": "fusen.cereworld_graft_rank/1",
+        }
+        try:
+            req = urllib.request.Request(
+                graft_url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            result = fallback_result
+        with self._lock:
+            self.stats["cereworld_graft_calls"] = int(self.stats.get("cereworld_graft_calls", 0)) + 1
+        return 200, result
 
     def handle_safety_check(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """#56: ~24ms pre-tool shell/SQL/git safety gate using 1-token calibrated `fusen-decision`."""
@@ -5403,6 +6290,44 @@ class FusenRouterEngine:
             "fanout_total_candidates": int(self.stats.get("fanout_total_candidates", 0)),
         }
 
+    def _record_gpu0_usage(self, source: str, total: int, cached: int, error: str | None = None) -> None:
+        with self._lock:
+            self.stats["gpu0_usage_observed_count"] += 1
+            self.stats["gpu0_usage_total_tokens"] += max(0, int(total))
+            self.stats["gpu0_usage_cached_tokens"] += max(0, int(cached))
+            counts = self.stats["gpu0_usage_source_counts"]
+            counts[source] = int(counts.get(source, 0)) + 1
+            if error is not None:
+                counts["error"] = int(counts.get("error", 0)) + 1
+                self.stats["gpu0_usage_unexplained"] += 1
+                err_counts = self.stats["gpu0_usage_error_counts"]
+                err_counts[error] = int(err_counts.get(error, 0)) + 1
+
+    def _check_and_record_prefix_reuse(self, tier: str, clean_body: dict[str, Any]) -> bool:
+        """Track canonicalized system+tools prefix reuse per tier (bounded 512-entry LRU, 1800s TTL)."""
+        try:
+            view = canonicalize_prefix_view(clean_body, stats=self.stats)
+            if len(view.get("serialized") or "") < 64:
+                return False
+            pkey = (tier, str(view["key"]))
+        except Exception:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            lru = getattr(self, "_prefix_seen_lru", None)
+            if lru is None:
+                lru = OrderedDict()
+                self._prefix_seen_lru = lru
+            prev = lru.get(pkey)
+            hit = prev is not None and (now - prev) <= 1800.0
+            lru[pkey] = now
+            lru.move_to_end(pkey)
+            while len(lru) > 512:
+                lru.popitem(last=False)
+            k = "prefix_reuse_hits" if hit else "prefix_reuse_misses"
+            self.stats[k] = int(self.stats.get(k, 0)) + 1
+            return hit
+
     def _record_done(
         self,
         trace_id: str,
@@ -5413,6 +6338,7 @@ class FusenRouterEngine:
         cache_hit: bool = False,
         tokens: int = 0,
         cached_tokens: int = 0,
+        prefix_reuse_hit: bool = False,
     ) -> None:
         dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with self._lock:
@@ -5433,6 +6359,7 @@ class FusenRouterEngine:
                 "tokens": int(tokens),
                 "cached_tokens": int(cached_tokens),
                 "cache_hit": bool(cache_hit),
+                "prefix_reuse_hit": bool(prefix_reuse_hit),
                 "status": "ok",
                 "meta": {"requested_model": requested_model, "target_model": target_model},
             }
@@ -5448,6 +6375,7 @@ class FusenRouterEngine:
                 "tokens": int(tokens),
                 "cached_tokens": int(cached_tokens),
                 "cache_hit": bool(cache_hit),
+                "prefix_reuse_hit": bool(prefix_reuse_hit),
             }
         )
 
@@ -5457,23 +6385,116 @@ _RESP_IN_TOK_RE = re.compile(rb'"(?:prompt_tokens|input_tokens)"\s*:\s*(\d+)')
 _RESP_OUT_TOK_RE = re.compile(rb'"(?:completion_tokens|output_tokens)"\s*:\s*(\d+)')
 
 
-def _extract_response_usage_tokens(raw: bytes | None) -> tuple[int, int]:
-    """Extract `(total_tokens, cached_tokens)` from JSON or SSE upstream responses (zero-throw)."""
+def _extract_response_usage_tokens(raw: bytes | None) -> tuple[tuple[int, int], str, str | None]:
+    """Extract `(total_tokens, cached_tokens)` from JSON or SSE upstream responses (zero-throw).
+
+    Returns (usage_tuple, source, error_string) where source is one of:
+    "top_level", "openai", "anthropic", "gpu0_usage", "none", "error", "malformed",
+    "missing_total", "missing_cached". On error, usage_tuple is (0, 0).
+    """
     if not raw:
-        return 0, 0
-    # Anthropic SSE emits `message_start` (input/cache_read tokens) at head and `message_delta` (output) at tail.
-    chunks = (raw,) if len(raw) <= 24576 else (raw[:8192], raw[-16384:])
-    cached = 0
-    in_t = 0
-    out_t = 0
-    for chunk in chunks:
-        for m in _RESP_CACHED_TOK_RE.finditer(chunk):
+        return (0, 0), "none", None
+    out, cached, src = 0, 0, "none"
+    obj: Any = None
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception:
+        for m in _RESP_IN_TOK_RE.finditer(raw):
+            out += int(m.group(1))
+        for m in _RESP_CACHED_TOK_RE.finditer(raw):
             cached = max(cached, int(m.group(1)))
-        for m in _RESP_IN_TOK_RE.finditer(chunk):
-            in_t = max(in_t, int(m.group(1)))
-        for m in _RESP_OUT_TOK_RE.finditer(chunk):
-            out_t = max(out_t, int(m.group(1)))
-    return in_t + out_t, cached
+        if out > 0:
+            src = "sse_stream"
+        elif cached > 0:
+            src = "sse_stream_cached_only"
+        else:
+            return (0, 0), "error", "json_parse_error_and_regex_fallback_failed"
+        return (out, cached), src, None
+
+    if isinstance(obj, dict):
+        u = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
+        # 1. Check top-level usage first
+        if isinstance(obj.get("usage"), dict):
+            u = obj["usage"]
+            src = "top_level"
+        # 2. OpenAI / vLLM
+        elif isinstance(obj.get("prompt_tokens"), int) or isinstance(obj.get("completion_tokens"), int):
+            u = obj
+            src = "openai"
+        # 3. Anthropic
+        elif isinstance(obj.get("input_tokens"), int) or isinstance(obj.get("output_tokens"), int):
+            u = obj
+            src = "anthropic"
+        # 4. GPU-0 Inkling usage block
+        elif isinstance(obj.get("gpu0_usage"), dict):
+            u = obj["gpu0_usage"]
+            src = "gpu0_usage"
+        else:
+            return (0, 0), "missing_total", "usage_keys_unrecognized"
+
+        total = (
+            u.get("total_tokens")
+            or (int(u.get("prompt_tokens", 0) or 0) + int(u.get("completion_tokens", 0) or 0))
+            or (int(u.get("input_tokens", 0) or 0) + int(u.get("output_tokens", 0) or 0))
+        )
+        if not total and src in ("top_level", "openai", "anthropic", "gpu0_usage"):
+            return (0, 0), "missing_total", "total_not_computable"
+        if total is None:
+            return (0, 0), "missing_total", "total_not_computable"
+        out = int(total)
+
+        # cached tokens extraction
+        det = u.get("prompt_tokens_details")
+        if isinstance(det, dict):
+            cached = int(det.get("cached_tokens") or 0)
+        cache_hit_t = u.get("cache_hit_tokens") or u.get("cache_read_input_tokens")
+        if cache_hit_t is not None:
+            cached = int(cache_hit_t)
+        else:
+            cache_read_in = u.get("cache_read_input_tokens")
+            if cache_read_in is not None:
+                cached = int(cache_read_in)
+            else:
+                cache_read_t = u.get("cached_tokens")
+                if cache_read_t is not None:
+                    cached = int(cache_read_t)
+                else:
+                    cached = 0
+
+        if out > 0:
+            return (out, cached), src, None
+        else:
+            return (0, 0), "missing_total", "total_not_computable"
+    return (0, 0), "error", "invalid_usage_type"
+
+
+def _parse_gpu0_usage_block(raw: bytes | None) -> tuple[dict[str, int], str | None]:
+    """Extract gpu0_usage block from raw JSON bytes. Zero-throw.
+
+    Returns (dict_with_total_and_cached, error_string).
+    If parsing fails or keys are missing, returns ({}, error_string).
+    """
+    if not raw:
+        return {}, "empty_response"
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception:
+        return {}, "json_parse_error"
+    if not isinstance(obj, dict):
+        return {}, "invalid_response_type"
+    usage = obj.get("gpu0_usage")
+    if not isinstance(usage, dict):
+        return {}, "missing_gpu0_usage_block"
+    total = usage.get("total_tokens")
+    cached = usage.get("cached_tokens")
+    if total is None or cached is None:
+        return {}, "missing_usage_keys"
+    try:
+        t = int(total)
+        c = int(cached)
+    except (TypeError, ValueError):
+        return {}, "invalid_usage_types"
+    return {"total_tokens": t, "cached_tokens": c}, None
 
 
 def _safe_header_value(value: Any, max_len: int = 200) -> str:
@@ -5752,6 +6773,7 @@ def make_handler(engine: FusenRouterEngine):
                         "stats": engine.stats,
                         "total_saved_usd": round(engine.total_saved_usd, 6),
                         "http_pool": engine.http_pool.stats(),
+                        "path_a_cereworld_graft": True,
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
@@ -5825,6 +6847,9 @@ def make_handler(engine: FusenRouterEngine):
                 self._send(200, "text/plain; version=0.0.4; charset=utf-8", prom_body.encode("utf-8"))
             elif self.path == "/v1/fusen/fleet":
                 raw = json.dumps(engine.probe_fleet_status(), indent=2).encode("utf-8")
+                self._send(200, "application/json", raw)
+            elif self.path == "/v1/fusen/quota":
+                raw = json.dumps(engine.get_oauth_quota(force_refresh=True), indent=2).encode("utf-8")
                 self._send(200, "application/json", raw)
             elif self.path.startswith("/v1/fusen/tool-canary"):
                 # Self-verify Anthropic<->OpenAI tool schema + tool_calls round-trip translation (`WrongAcc == 0`)
@@ -5998,6 +7023,17 @@ def make_handler(engine: FusenRouterEngine):
                         engine.stats.get("fanout_total_candidates", 0)
                     ) + int(res.get("total_candidates") or 0)
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
+
+            if self.path == "/v1/fusen/cereworld_graft_rank":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code, res = engine.handle_cereworld_graft_rank(body)
+                self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "path_a_cereworld_graft"})
                 return
 
             if self.path in ("/v1/fusen/safety_check", "/v1/fusen/rank_files", "/v1/fusen/triage"):
