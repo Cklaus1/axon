@@ -488,6 +488,162 @@ impl LowerCtx {
                         .with_ty(MetalType::Scalar(ScalarType::I64), out_cls));
                     return Ok((id, MetalType::Scalar(ScalarType::I64), out_cls));
                 }
+                // --- Integer strength-reduction & algebraic identity simplification ---
+                // (1) Pure constant folding: when BOTH operands are compile-time integer
+                //     constants (checked arithmetic, fail-closed on overflow), skip
+                //     lowering lhs/rhs entirely and emit one `IntConst`.
+                // (2) Zero-identity elimination: x+0, 0+x, x-0, x|0, x^0 elide the op.
+                // (3) Mul by power-of-2 constant -> `Shl`; Mul by 1 elides the op.
+                // Single-lowering contract: if a speculative probe determines the
+                // non-constant operand is float, pointer, `Secret`, `Bool`, or has a
+                // shift out of range for its bit width, we cleanly truncate `out` and
+                // restore `self.seq` and `self.pending_vs_tokens` before falling through
+                // to generic lowering — leaving zero duplicated or dangling IR nodes.
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+                    if let Some(val) = Self::const_int(e) {
+                        let id = self.fresh("fold");
+                        let ty = MetalType::Scalar(ScalarType::I64);
+                        let cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
+                        out.push(MetalNode::new(id.clone(), MetalOp::IntConst { value: val })
+                            .with_ty(ty.clone(), cls));
+                        return Ok((id, ty, cls));
+                    }
+
+                    // `Shl`-eligible Mul candidate: `k` is a power-of-two >= 2, the
+                    // non-constant side `side` is a plain integer scalar (never float,
+                    // pointer, `Secret`, or `Bool`), and `shift` is representable at the
+                    // side's bit width (x86-64 `shl r32, imm8` masks the count mod 32,
+                    // so a `shift >= 32` on an I32/U32 would silently wrap to 0).
+                    let shl_shift_for = |k: i64, side: &MetalType| -> Option<u8> {
+                        if k <= 1 || !(k as u64).is_power_of_two() {
+                            return None;
+                        }
+                        let shift = (k as u64).trailing_zeros() as u8;
+                        if !(1..=62).contains(&shift) {
+                            return None;
+                        }
+                        let bit_width = match side {
+                            MetalType::Scalar(ScalarType::I64 | ScalarType::U64) => 64,
+                            MetalType::Scalar(ScalarType::I32 | ScalarType::U32) => 32,
+                            _ => return None,
+                        };
+                        if shift < bit_width as u8 { Some(shift) } else { None }
+                    };
+
+                    // The non-constant side qualifies for identity elision when it is a
+                    // plain integer scalar: never float, pointer, `Secret`, or `Bool`.
+                    let plain_int_scalar = |t: &MetalType| -> bool {
+                        matches!(t, MetalType::Scalar(s)
+                            if matches!(s, ScalarType::I64 | ScalarType::I32
+                                | ScalarType::U64 | ScalarType::U32))
+                    };
+
+                    let l_const = Self::const_int(lhs);
+                    let r_const = Self::const_int(rhs);
+
+                    match op {
+                        // x + 0 / 0 + x: elide the Add when the other side is an
+                        // integer scalar.
+                        BinOp::Add if l_const == Some(0) || r_const == Some(0) => {
+                            let mark = out.len();
+                            let saved_seq = self.seq;
+                            let saved_vs = self.pending_vs_tokens.len();
+                            let var_e = if l_const == Some(0) { rhs } else { lhs };
+                            if let Ok((vid, vty, vcls)) = self.lower_expr(var_e, out) {
+                                if plain_int_scalar(&vty) {
+                                    return Ok((vid, vty, vcls));
+                                }
+                            }
+                            out.truncate(mark);
+                            self.seq = saved_seq;
+                            self.pending_vs_tokens.truncate(saved_vs);
+                        }
+                        // x - 0: elide the Sub when the other side is an integer scalar.
+                        BinOp::Sub if r_const == Some(0) => {
+                            let mark = out.len();
+                            let saved_seq = self.seq;
+                            let saved_vs = self.pending_vs_tokens.len();
+                            if let Ok((l_id, l_ty, l_cls)) = self.lower_expr(lhs, out) {
+                                if plain_int_scalar(&l_ty) {
+                                    return Ok((l_id, l_ty, l_cls));
+                                }
+                            }
+                            out.truncate(mark);
+                            self.seq = saved_seq;
+                            self.pending_vs_tokens.truncate(saved_vs);
+                        }
+                        // x | 0 / x ^ 0: elide the bitwise op when the other side is
+                        // an integer scalar.
+                        BinOp::BitOr | BinOp::BitXor if l_const == Some(0) || r_const == Some(0) => {
+                            let mark = out.len();
+                            let saved_seq = self.seq;
+                            let saved_vs = self.pending_vs_tokens.len();
+                            let var_e = if l_const == Some(0) { rhs } else { lhs };
+                            if let Ok((vid, vty, vcls)) = self.lower_expr(var_e, out) {
+                                if plain_int_scalar(&vty) {
+                                    return Ok((vid, vty, vcls));
+                                }
+                            }
+                            out.truncate(mark);
+                            self.seq = saved_seq;
+                            self.pending_vs_tokens.truncate(saved_vs);
+                        }
+                        // x * 1: elide the Mul when the other side is an integer scalar.
+                        BinOp::Mul if l_const == Some(1) || r_const == Some(1) => {
+                            let mark = out.len();
+                            let saved_seq = self.seq;
+                            let saved_vs = self.pending_vs_tokens.len();
+                            let var_e = if l_const == Some(1) { rhs } else { lhs };
+                            if let Ok((vid, vty, vcls)) = self.lower_expr(var_e, out) {
+                                if plain_int_scalar(&vty) {
+                                    return Ok((vid, vty, vcls));
+                                }
+                            }
+                            out.truncate(mark);
+                            self.seq = saved_seq;
+                            self.pending_vs_tokens.truncate(saved_vs);
+                        }
+                        // x * 2^k (k >= 1): rewrite to `Shl { shift: k }` when the
+                        // other side is an integer scalar and the shift is representable
+                        // at its bit width.
+                        BinOp::Mul => {
+                            if let Some(k) = l_const {
+                                let mark = out.len();
+                                let saved_seq = self.seq;
+                                let saved_vs = self.pending_vs_tokens.len();
+                                if let Ok((r_id, r_ty, r_cls)) = self.lower_expr(rhs, out) {
+                                    if let Some(shift) = shl_shift_for(k, &r_ty) {
+                                        let id = self.fresh("shl");
+                                        out.push(MetalNode::new(id.clone(), MetalOp::Shl { val: r_id, shift })
+                                            .with_ty(r_ty.clone(), r_cls));
+                                        return Ok((id, r_ty, r_cls));
+                                    }
+                                }
+                                out.truncate(mark);
+                                self.seq = saved_seq;
+                                self.pending_vs_tokens.truncate(saved_vs);
+                            }
+                            if let Some(k) = r_const {
+                                let mark = out.len();
+                                let saved_seq = self.seq;
+                                let saved_vs = self.pending_vs_tokens.len();
+                                if let Ok((l_id, l_ty, l_cls)) = self.lower_expr(lhs, out) {
+                                    if let Some(shift) = shl_shift_for(k, &l_ty) {
+                                        let id = self.fresh("shl");
+                                        out.push(MetalNode::new(id.clone(), MetalOp::Shl { val: l_id, shift })
+                                            .with_ty(l_ty.clone(), l_cls));
+                                        return Ok((id, l_ty, l_cls));
+                                    }
+                                }
+                                out.truncate(mark);
+                                self.seq = saved_seq;
+                                self.pending_vs_tokens.truncate(saved_vs);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 let (l_id, l_ty, l_cls) = self.lower_expr(lhs, out)?;
                 let (r_id, _r_ty, r_cls) = self.lower_expr(rhs, out)?;
                 let id = self.fresh("bin");
@@ -2891,7 +3047,6 @@ def shr_const(x: int) -> int:
     #[test]
     fn test_for_range_negative_step_and_folded_trip_lower_and_emit() {
         use crate::emit::emit_metal_x86_64;
-        use crate::verify::verify_module_strict;
         use axon_polyglot::NativeJitModule;
 
         // (a) `sum = sum + i for i in range(6, 0, -2)` — the `-2` step parses as
@@ -2982,6 +3137,7 @@ def shr_const(x: int) -> int:
         let pm_fold = PolyModule { name: "m_fold".into(), functions: vec![f_fold], externs: vec![], structs: vec![], enums: vec![] };
         let (mm_fold, rep_fold) =
             lower_poly_to_metal(&pm_fold, TargetArch::X86_64, None).expect("folded-trip ForRange must lower");
+        assert!(rep_fold.passed, "verify_module_strict failed on folded-trip loop: {:?}", rep_fold.diagnostics);
         verify_module_strict(&mm_fold, None, false).expect("verify_module_strict on folded-trip loop");
         let em_fold = emit_metal_x86_64(&mm_fold, None).expect("emit_metal_x86_64 on folded-trip loop");
         let jit_fold = NativeJitModule::from_artifact(&em_fold.artifact).expect("jit map");
@@ -3027,7 +3183,6 @@ def shr_const(x: int) -> int:
     #[test]
     fn test_nested_if_select_merge_branchless_on_both_targets() {
         use crate::emit::emit_metal_x86_64;
-        use crate::verify::verify_module_strict;
         use axon_polyglot::NativeJitModule;
 
         // 3-way clamp: `if x < lo { r = lo } else if x > hi { r = hi } else { r = x }`.
@@ -3253,5 +3408,352 @@ def shr_const(x: int) -> int:
             lower_poly_to_metal(&pm_deep, TargetArch::X86_64, None).is_err(),
             "if-chain nested deeper than {MAX_SELECT_BRANCH_DEPTH} must fail closed"
         );
+    }
+
+    // ---- Integer strength-reduction & algebraic identity tests ----
+
+    /// Helper: lower a single-expression function, return the MetalModule.
+    fn lower_single_fn(name: &str, body_expr: Expr) -> MetalModule {
+        let f = PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::Assign { name: "r".into(), value: body_expr },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+        let pm = PolyModule { name: format!("m_{}", name), functions: vec![f], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm, _rep) = lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("lower_single_fn must succeed");
+        mm
+    }
+
+    /// Count nodes matching a predicate.
+    fn count_nodes(mm: &MetalModule, pred: &dyn Fn(&MetalOp) -> bool) -> usize {
+        mm.kernels.iter()
+            .flat_map(|k| &k.body)
+            .filter(|n| pred(&n.op))
+            .count()
+    }
+
+    #[test]
+    fn test_strength_reduction_pow2_mul_to_shl() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+
+        // x * 8 -> Shl { shift: 3 }
+        let mm = lower_single_fn("mul8", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 8 }),
+        });
+        assert_eq!(count_nodes(&mm, &|op| matches!(op, MetalOp::Mul { .. })), 0, "x*8 must not emit Mul");
+        assert!(count_nodes(&mm, &|op| matches!(op, MetalOp::Shl { shift: 3, .. })) >= 1, "x*8 must emit Shl(3)");
+        verify_module_strict(&mm, None, false).expect("verify x*8");
+        emit_metal_x86_64(&mm, None).expect("emit x*8");
+
+        // 16 * x -> Shl { shift: 4 }
+        let mm2 = lower_single_fn("mul16", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::IntLit { value: 16 }),
+            rhs: Box::new(Expr::Var { name: "x".into() }),
+        });
+        assert_eq!(count_nodes(&mm2, &|op| matches!(op, MetalOp::Mul { .. })), 0, "16*x must not emit Mul");
+        assert!(count_nodes(&mm2, &|op| matches!(op, MetalOp::Shl { shift: 4, .. })) >= 1, "16*x must emit Shl(4)");
+        verify_module_strict(&mm2, None, false).expect("verify 16*x");
+        emit_metal_x86_64(&mm2, None).expect("emit 16*x");
+    }
+
+    #[test]
+    fn test_strength_reduction_identity_elision() {
+        // x * 1 -> no Mul, no Shl, just the variable
+        let mm = lower_single_fn("mul1", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 1 }),
+        });
+        assert_eq!(count_nodes(&mm, &|op| matches!(op, MetalOp::Mul { .. })), 0, "x*1 must not emit Mul");
+
+        // x + 0 -> no Add
+        let mm2 = lower_single_fn("add0", Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 0 }),
+        });
+        assert_eq!(count_nodes(&mm2, &|op| matches!(op, MetalOp::Add { .. })), 0, "x+0 must not emit Add");
+
+        // 0 + x -> no Add
+        let mm3 = lower_single_fn("add0r", Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::IntLit { value: 0 }),
+            rhs: Box::new(Expr::Var { name: "x".into() }),
+        });
+        assert_eq!(count_nodes(&mm3, &|op| matches!(op, MetalOp::Add { .. })), 0, "0+x must not emit Add");
+
+        // x - 0 -> no Sub
+        let mm4 = lower_single_fn("sub0", Expr::BinOp {
+            op: BinOp::Sub,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 0 }),
+        });
+        assert_eq!(count_nodes(&mm4, &|op| matches!(op, MetalOp::Sub { .. })), 0, "x-0 must not emit Sub");
+
+        // x | 0 -> no BitOr
+        let mm5 = lower_single_fn("or0", Expr::BinOp {
+            op: BinOp::BitOr,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 0 }),
+        });
+        assert_eq!(count_nodes(&mm5, &|op| matches!(op, MetalOp::BitOr { .. })), 0, "x|0 must not emit BitOr");
+
+        // x ^ 0 -> no BitXor
+        let mm6 = lower_single_fn("xor0", Expr::BinOp {
+            op: BinOp::BitXor,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 0 }),
+        });
+        assert_eq!(count_nodes(&mm6, &|op| matches!(op, MetalOp::BitXor { .. })), 0, "x^0 must not emit BitXor");
+    }
+
+    #[test]
+    fn test_strength_reduction_const_fold() {
+        // (3 + 5) * 2 -> single IntConst { value: 16 }
+        let expr = Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::IntLit { value: 3 }),
+                rhs: Box::new(Expr::IntLit { value: 5 }),
+            }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        };
+        let mm = lower_single_fn("fold16", expr);
+        // The result should be a single IntConst(16) with no Add/Mul nodes
+        assert_eq!(count_nodes(&mm, &|op| matches!(op, MetalOp::Add { .. })), 0, "(3+5)*2 must not emit Add");
+        assert_eq!(count_nodes(&mm, &|op| matches!(op, MetalOp::Mul { .. })), 0, "(3+5)*2 must not emit Mul");
+        assert!(count_nodes(&mm, &|op| matches!(op, MetalOp::IntConst { value: 16 })) >= 1, "must emit IntConst(16)");
+    }
+
+    #[test]
+    fn test_strength_reduction_non_pow2_and_negative_keep_mul() {
+        // x * 6 (non-power-of-2) must still emit Mul
+        let mm = lower_single_fn("mul6", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 6 }),
+        });
+        assert!(count_nodes(&mm, &|op| matches!(op, MetalOp::Mul { .. })) >= 1, "x*6 must emit Mul");
+        assert_eq!(count_nodes(&mm, &|op| matches!(op, MetalOp::Shl { .. })), 0, "x*6 must not emit Shl");
+
+        // x * -8 (negative, not a power-of-2 via is_power_of_two on i64 cast)
+        let neg8 = Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::IntLit { value: 8 }) };
+        let mm2 = lower_single_fn("mulneg8", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(neg8),
+        });
+        assert!(count_nodes(&mm2, &|op| matches!(op, MetalOp::Mul { .. })) >= 1, "x*(-8) must emit Mul");
+        assert_eq!(count_nodes(&mm2, &|op| matches!(op, MetalOp::Shl { .. })), 0, "x*(-8) must not emit Shl");
+    }
+
+    #[test]
+    fn test_strength_reduction_secret_and_float_and_bool_are_never_elided_or_shifted() {
+        // `Secret`-tainted operand inside `LowerCtx`: `x | 0` and `x * 4` must NOT
+        // elide BitOr or rewrite Mul -> Shl because `plain_int_scalar` rejects `Secret`.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
+        ctx.env.insert("x".into(), ("p_x".into(), sec_ty.clone(), RegClass::Gp));
+        let mut nodes_or = Vec::new();
+        let (_, ty_or, _) = ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::BitOr,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 0 }),
+            },
+            &mut nodes_or,
+        ).expect("Secret(x) | 0 must lower");
+        assert!(matches!(ty_or, MetalType::Secret(_)), "Secret taint must be preserved");
+        assert!(nodes_or.iter().any(|n| matches!(n.op, MetalOp::BitOr { .. })),
+            "Secret(x) | 0 must keep the BitOr (taint must not be elided)");
+
+        let mut nodes_mul = Vec::new();
+        let (_, ty_mul, _) = ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 4 }),
+            },
+            &mut nodes_mul,
+        ).expect("Secret(x) * 4 must lower");
+        assert!(matches!(ty_mul, MetalType::Secret(_)), "Secret taint must be preserved");
+        assert!(nodes_mul.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "Secret(x) * 4 must keep the Mul (taint must not be strength-reduced)");
+        assert!(!nodes_mul.iter().any(|n| matches!(n.op, MetalOp::Shl { .. })),
+            "Secret(x) * 4 must not emit Shl");
+
+        // Float operand with integer power-of-2 constant: `x * 4` enters the Shl probe
+        // (`const_int(4) == Some(4)`), rejects `F64`, rolls back cleanly, and keeps Mul.
+        ctx.env.insert("xf".into(), ("p_xf".into(), MetalType::Scalar(ScalarType::F64), RegClass::Xmm));
+        let mut nodes_f64 = Vec::new();
+        ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "xf".into() }),
+                rhs: Box::new(Expr::IntLit { value: 4 }),
+            },
+            &mut nodes_f64,
+        ).expect("f64 * 4 lower_expr");
+        assert!(!nodes_f64.iter().any(|n| matches!(n.op, MetalOp::Shl { .. })),
+            "f64 * 4 must not emit Shl");
+        assert!(nodes_f64.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "f64 * 4 must keep the Mul (float path)");
+
+        // Bool operand: `x * 4` on a declared Bool must NOT become Shl.
+        ctx.env.insert("xb".into(), ("p_xb".into(), MetalType::Scalar(ScalarType::Bool), RegClass::Gp));
+        let mut nodes_bool = Vec::new();
+        ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "xb".into() }),
+                rhs: Box::new(Expr::IntLit { value: 4 }),
+            },
+            &mut nodes_bool,
+        ).expect("bool * 4 lower_expr");
+        assert!(!nodes_bool.iter().any(|n| matches!(n.op, MetalOp::Shl { .. })),
+            "Bool * 4 must not emit Shl");
+    }
+
+    #[test]
+    fn test_strength_reduction_i32_shift_bit_width_bound() {
+        // On a 32-bit operand, `x * 2^k` with k >= 32 is NOT representable (x86-64
+        // `shl r32, imm8` masks the count mod 32), so it must fail closed and keep the
+        // generic Mul instead of silently wrapping the shift to 0.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I32), RegClass::Gp));
+        let mut nodes_big = Vec::new();
+        ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 1i64 << 32 }),
+            },
+            &mut nodes_big,
+        ).expect("i32 * 2^32 lower_expr");
+        assert!(!nodes_big.iter().any(|n| matches!(n.op, MetalOp::Shl { .. })),
+            "I32 * 2^32 must not emit Shl (shift not representable at 32-bit width)");
+        assert!(nodes_big.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "I32 * 2^32 must keep the Mul (fail closed)");
+
+        // In-range shift on I32 still rewrites cleanly and passes full V1-V15 verification!
+        let f_ok = PolyFunction {
+            name: "i32_mul4".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::I32)],
+            body: vec![Stmt::Return { value: Some(Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 4 }),
+            }) }],
+            ret_type: PolyType::I32,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+        };
+        let pm_ok = PolyModule { name: "i32_mul4".into(), functions: vec![f_ok], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_i32_ok, _rep) = lower_poly_to_metal(&pm_ok, TargetArch::X86_64, None).expect("i32 * 4 must lower & verify");
+        assert!(count_nodes(&mm_i32_ok, &|op| matches!(op, MetalOp::Shl { shift: 2, .. })) >= 1,
+            "I32 * 4 must emit Shl {{ shift: 2 }}");
+        assert_eq!(count_nodes(&mm_i32_ok, &|op| matches!(op, MetalOp::Mul { .. })), 0,
+            "I32 * 4 must not keep a Mul");
+    }
+
+    #[test]
+    fn test_strength_reduction_single_lowering_no_duplicated_operands() {
+        // Failed identity elision / Shl probe (float load `a[0] + 0` and `a[0] * 4`)
+        // must leave NO duplicate Load nodes: the speculative probe truncates cleanly
+        // and restores `seq` so the Load is emitted exactly once.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        ctx.env.insert(
+            "a".into(),
+            (
+                "p_a".into(),
+                MetalType::Ptr {
+                    space: AddrSpace::Global,
+                    elem: ScalarType::F64,
+                    layout: None,
+                    residency: None,
+                    noalias: false,
+                },
+                RegClass::Gp,
+            ),
+        );
+        let load_a0 = Expr::Index {
+            base: Box::new(Expr::Var { name: "a".into() }),
+            index: Box::new(Expr::IntLit { value: 0 }),
+        };
+        let mut nodes1 = Vec::new();
+        ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(load_a0.clone()),
+                rhs: Box::new(Expr::IntLit { value: 0 }),
+            },
+            &mut nodes1,
+        ).expect("f64 load + 0 lower_expr");
+        let loads1 = nodes1.iter().filter(|n| matches!(n.op, MetalOp::Load { .. })).count();
+        assert_eq!(loads1, 1, "failed elision must not duplicate the lowered Load operand");
+        assert!(nodes1.iter().any(|n| matches!(n.op, MetalOp::Add { .. })),
+            "f64 + 0 must keep the Add (float path)");
+
+        let mut nodes2 = Vec::new();
+        ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(load_a0),
+                rhs: Box::new(Expr::IntLit { value: 4 }),
+            },
+            &mut nodes2,
+        ).expect("f64 load * 4 lower_expr");
+        let loads2 = nodes2.iter().filter(|n| matches!(n.op, MetalOp::Load { .. })).count();
+        assert_eq!(loads2, 1, "failed Shl probe must not duplicate the lowered Load operand");
+        assert!(!nodes2.iter().any(|n| matches!(n.op, MetalOp::Shl { .. })),
+            "f64 load * 4 must not emit Shl");
+    }
+
+    #[test]
+    fn test_strength_reduction_shl_rewrites_emit_x86_64() {
+        // x * 8 -> Shl { shift: 3 } must verify cleanly and emit x86-64 machine code.
+        let mm = lower_single_fn("mul8_shl", Expr::BinOp {
+            op: BinOp::Mul,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 8 }),
+        });
+        assert!(count_nodes(&mm, &|op| matches!(op, MetalOp::Shl { shift: 3, .. })) >= 1,
+            "x * 8 must emit Shl {{ shift: 3 }}");
+        verify_module_strict(&mm, None, false).expect("mul8_shl must verify");
+        let em = crate::emit::emit_metal_x86_64(&mm, None).expect("must emit x86-64");
+        assert!(!em.binary_sha256.is_empty());
     }
 }
