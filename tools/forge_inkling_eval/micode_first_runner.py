@@ -1104,13 +1104,16 @@ def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool
     return True, []
 
 
+
+
 def _greenfield_bounded_hint(task_class: str, prompt: str) -> str:
     """Return a Stage-B greenfield guard hint when appropriate, else empty string."""
     if task_class == 'greenfield_large' and '300-400' not in prompt and 'concise' not in prompt.lower():
         return (
-            '[CEREWORLD STAGE-B GREENFIELD GUARD] '
-            'Keep new module concise (~280-400 LOC), cleanly structured with self-contained helpers, '
-            'no unused bloat, and full CLI/self-test before exiting.'
+            '[CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT] '
+            '1) Write interface + safety-guard skeleton (<=120 LOC) and run py_compile. '
+            '2) Add verified functional blocks (<=150 LOC each) and run py_compile. '
+            '3) Run --self-test before exiting.'
         )
     return ''
 
@@ -1218,6 +1221,111 @@ def _cereworld_prescreen_diff(
     }
 
 
+def _build_ast_impact_cone_hint(repo: Path, files: list[str] | None) -> str:
+    """Return a fast fail-open AST impact-cone hint for edited .py files.
+
+    Scans sibling .py files in each edited .py file's parent directory (read-only,
+    capped at 80 files) using ast.parse to find direct importers of the edited module stem.
+    Returns '[CEREWORLD AST IMPACT CONE] Direct callers of <mod>: <callers>' (or '' if none).
+    Never raises.
+    """
+    if not files:
+        return ''
+
+    caller_sets: dict[str, set[str]] = {}
+    edited_stems: set[str] = set()
+
+    for f in files:
+        if not f.endswith('.py'):
+            continue
+        # Normalize path relative to repo if possible, but use as-is for parent resolution
+        fpath = repo / f
+        if not fpath.is_file():
+            continue
+
+        stem = fpath.stem
+        edited_stems.add(stem)
+        caller_sets[stem] = set()
+
+        # Read parent directory siblings
+        parent = fpath.parent
+        try:
+            siblings = list(parent.glob('*.py'))
+        except Exception:
+            continue
+
+        # Cap at 80 files
+        siblings = siblings[:80]
+
+        for sib in siblings:
+            # Skip the edited file itself
+            if sib.name == fpath.name:
+                continue
+            try:
+                src = sib.read_text(encoding='utf-8', errors='replace')
+                tree = ast.parse(src)
+            except Exception:
+                continue
+
+            # Find imports
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split('.')[0] == stem:
+                            caller_sets[stem].add(sib.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module and node.module.split('.')[0] == stem:
+                        caller_sets[stem].add(sib.name)
+
+    # Build hint blocks
+    hints = []
+    for stem, callers in caller_sets.items():
+        if not callers:
+            continue
+        # Sort callers for deterministic output
+        sorted_callers = sorted(callers)
+        # Format: mod.py caller1.py caller2.py ...
+        hint = f"{stem}.py {' '.join(sorted_callers)}"
+        hints.append(hint)
+
+    if not hints:
+        return ''
+
+    return '[CEREWORLD AST IMPACT CONE] Direct callers of ' + '; '.join(hints)
+
+
+def _cereworld_rank_candidate_diffs(
+    candidates: list[str],
+    repo: Path,
+    target_files: list[str] | None,
+    task_class: str,
+    prompt: str = '',
+    graft_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Score each candidate diff with _cereworld_prescreen_diff and return ranked dicts.
+
+    Returns dicts {index, diff, prescreen} sorted descending by
+    (not prescreen['fast_rejected'], prescreen['pass_prob'], -index).
+    """
+    if not candidates:
+        return []
+
+    scored = []
+    for i, diff in enumerate(candidates):
+        prescreen = _cereworld_prescreen_diff(diff, repo, target_files, task_class, prompt=prompt, graft_url=graft_url)
+        scored.append({
+            'index': i,
+            'diff': diff,
+            'prescreen': prescreen,
+        })
+
+    # Sort descending by (not fast_rejected, pass_prob, -index)
+    # Python's sort is stable, but we use all three keys for explicit control
+    scored.sort(key=lambda x: (not x['prescreen']['fast_rejected'], x['prescreen']['pass_prob'], -x['index']), reverse=True)
+
+    return scored
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -1292,7 +1400,8 @@ def run_micode_first(
             prompt, files, hot_db=coding_tkg_db
         )
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt) if enable_cereworld_prescreen else ''
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint) if b]
+    impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -2992,8 +3101,8 @@ class TestMiCodeFirstRunner(unittest.TestCase):
 
         # --- (a) _greenfield_bounded_hint returns the guard for greenfield_large ---
         hint = _greenfield_bounded_hint('greenfield_large', 'Create a new module')
-        self.assertIn('CEREWORLD STAGE-B GREENFIELD GUARD', hint)
-        self.assertIn('280-400', hint)
+        self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint)
+        self.assertIn('120 LOC', hint)
 
         # --- (b) hint is empty when prompt already mentions concise ---
         self.assertEqual(_greenfield_bounded_hint('greenfield_large', 'Keep it concise'), '')
