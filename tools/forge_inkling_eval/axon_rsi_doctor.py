@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""Axon RSI Full-Stack Healthcheck CLI (Pillar 10 #453 + Pillar 8 #381).
+
+Single-command doctor that aggregates seven pure check functions into a
+structured report.  Every check accepts injectable paths/runners so
+`--self-test` is 100 % hermetic (no host, systemd, GPU, or network calls).
+
+STRICT SAFETY:
+  - `cere-t4.service` (GPU 1) is verified READ-ONLY via `systemctl is-active`.
+    NEVER restart, stop, or send load.
+  - GPU 0 VRAM query uses ONLY `nvidia-smi -i 0`; GPU 1 is never touched.
+  - GPU-1 URL tokens (``18307``, ``18308``, ``cere-t4``, ``cuda:1``) are
+    refused with ``ValueError`` before any socket is opened.
+  - Frozen baselines (``axon_tools_perf_baseline.json``,
+    ``trainbench_baseline.json``, ``trainbench_track_b_baseline.json``)
+    are never written.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA = "axon.rsi_doctor/1"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_GPU1_TOKENS = ("18307", "18308", "cere-t4", "cuda:1")
+
+FROZEN_BASELINE_NAMES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+
+SYSTEMD_SERVICES = (
+    "cere-t4.service",
+    "axon-fusen-router.service",
+    "axon-forge-warm-weightlab.service",
+    "axon-gpu0-lora-sidecar.service",
+)
+
+DEFAULT_REPO_ROOT = Path("/home/cklaus/projects/axon")
+DEFAULT_BASELINES_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_BIN_DIR = Path("/usr/local/bin")
+DEFAULT_METAL_SRC = DEFAULT_REPO_ROOT / "crates" / "axon-metal" / "src"
+
+# Injectable runner type: ``runner(argv, timeout) -> (rc, stdout, stderr)``
+CmdRunner = Callable[[list[str], int], tuple[int, str, str]]
+# Injectable opener type: ``opener(url) -> dict`` (parsed JSON)
+OpenerFn = Callable[[str], dict[str, Any]]
+
+
+def default_cmd_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def default_http_opener(url: str) -> dict[str, Any]:
+    import urllib.request
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(body, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(body).__name__}")
+    return body
+
+
+# ---------------------------------------------------------------------------
+# Check functions — each returns a dict with name/ok/severity/detail
+# ---------------------------------------------------------------------------
+
+def check_systemd_services(
+    services: tuple[str, ...] = SYSTEMD_SERVICES,
+    runner: CmdRunner = default_cmd_runner,
+) -> dict[str, Any]:
+    """Verify each service is ``active`` via read-only ``systemctl is-active``.
+
+    NEVER restarts, stops, or touches any service.  Read-only probe only.
+    """
+    results: list[dict[str, str]] = []
+    all_ok = True
+    for svc in services:
+        rc, out, _err = runner(["systemctl", "is-active", svc], 10)
+        state = out.strip().lower()
+        active = state == "active"
+        results.append({"service": svc, "state": state, "active": active})
+        if not active:
+            all_ok = False
+
+    detail = (
+        "All 4 services active"
+        if all_ok
+        else ", ".join(
+            f"{r['service']}={r['state']}" for r in results if not r["active"]
+        )
+    )
+    return {
+        "name": "systemd_services",
+        "ok": all_ok,
+        "severity": "blocker" if not all_ok else "ok",
+        "detail": detail,
+        "services": results,
+    }
+
+
+def check_frozen_baselines(
+    paths: tuple[Path, ...] = tuple(
+        DEFAULT_BASELINES_DIR / name for name in FROZEN_BASELINE_NAMES
+    ),
+) -> dict[str, Any]:
+    """Verify the 3 frozen baseline files exist, parse as JSON, and report
+    SHA-256 prefix + mtime.  Read-only — never writes."""
+    entries: list[dict[str, Any]] = []
+    all_ok = True
+    for p in paths:
+        entry: dict[str, Any] = {"path": str(p), "exists": p.is_file()}
+        if not p.is_file():
+            entry["error"] = "missing"
+            all_ok = False
+            entries.append(entry)
+            continue
+        try:
+            raw = p.read_bytes()
+            json.loads(raw)
+            entry["valid_json"] = True
+            entry["sha256_prefix"] = hashlib.sha256(raw).hexdigest()[:16]
+            entry["mtime"] = dt.datetime.fromtimestamp(
+                p.stat().st_mtime, tz=dt.timezone.utc
+            ).isoformat()
+        except (json.JSONDecodeError, OSError) as exc:
+            entry["valid_json"] = False
+            entry["error"] = str(exc)[:120]
+            all_ok = False
+        entries.append(entry)
+
+    ok_count = sum(1 for e in entries if e.get("exists") and e.get("valid_json"))
+    detail = (
+        f"{ok_count}/{len(paths)} baselines valid"
+        if all_ok
+        else "; ".join(
+            f"{e['path'].split('/')[-1]}: {e.get('error', 'invalid')}"
+            for e in entries
+            if not (e.get("exists") and e.get("valid_json"))
+        )
+    )
+    return {
+        "name": "frozen_baselines",
+        "ok": all_ok,
+        "severity": "blocker" if not all_ok else "ok",
+        "detail": detail,
+        "baselines": entries,
+    }
+
+
+def check_tmp_diff_clean(tmp_dir: Path = Path("/tmp")) -> dict[str, Any]:
+    """Verify zero stray ``/tmp/*.diff`` files (warning if >0)."""
+    diffs = sorted(tmp_dir.glob("*.diff"))
+    ok = len(diffs) == 0
+    detail = (
+        "No stray .diff files"
+        if ok
+        else f"{len(diffs)} stray .diff file(s): {', '.join(d.name for d in diffs[:5])}"
+    )
+    return {
+        "name": "tmp_diff_clean",
+        "ok": ok,
+        "severity": "warning" if not ok else "ok",
+        "detail": detail,
+        "stray_count": len(diffs),
+        "stray_files": [str(d) for d in diffs[:10]],
+    }
+
+
+def check_binary_freshness(
+    repo_root: Path = DEFAULT_REPO_ROOT,
+    bin_paths: tuple[Path, ...] = (
+        Path("/usr/local/bin/axon-metal"),
+        Path("/usr/local/bin/axon-cc"),
+    ),
+    src_glob: str = "*.rs",
+    metal_src_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compare newest mtime of ``crates/axon-metal/src/*.rs`` against installed
+    binaries.  Warning if binaries are older than source."""
+    src_dir = metal_src_dir or (repo_root / "crates" / "axon-metal" / "src")
+    rs_files = sorted(src_dir.glob(src_glob)) if src_dir.is_dir() else []
+    if not rs_files:
+        return {
+            "name": "binary_freshness",
+            "ok": True,
+            "severity": "ok",
+            "detail": "No axon-metal source files found (skipped)",
+            "stale_binaries": [],
+        }
+
+    newest_src = max(p.stat().st_mtime for p in rs_files)
+    stale: list[dict[str, Any]] = []
+    for bp in bin_paths:
+        if not bp.exists():
+            stale.append({"path": str(bp), "error": "missing"})
+            continue
+        bin_mtime = bp.stat().st_mtime
+        if bin_mtime < newest_src:
+            age_hours = (newest_src - bin_mtime) / 3600.0
+            stale.append({
+                "path": str(bp),
+                "age_hours": round(age_hours, 1),
+                "src_newer_by_hours": round(age_hours, 1),
+            })
+
+    ok = len(stale) == 0
+    detail = (
+        "Binaries up to date"
+        if ok
+        else "; ".join(
+            f"{s['path'].split('/')[-1]} "
+            f"({s.get('src_newer_by_hours', '?')}h stale)"
+            if "src_newer_by_hours" in s
+            else f"{s['path'].split('/')[-1]} ({s.get('error', '?')})"
+            for s in stale
+        )
+    )
+    return {
+        "name": "binary_freshness",
+        "ok": ok,
+        "severity": "warning" if not ok else "ok",
+        "detail": detail,
+        "newest_src_mtime": newest_src,
+        "stale_binaries": stale,
+    }
+
+
+def check_lora_sidecar_health(
+    url: str = "http://127.0.0.1:18499/health",
+    opener: OpenerFn = default_http_opener,
+) -> dict[str, Any]:
+    """Fetch GPU-0 LoRA sidecar ``/health``, verify ``ok==True``,
+    ``device=='cuda:0'``, and list loaded adapter SHA-256 prefixes.
+
+    Refuses GPU-1 URLs (``18307``, ``18308``, ``cere-t4``, ``cuda:1``)
+    with ``ValueError`` before opening any socket.
+    """
+    url_lower = url.lower()
+    for token in FORBIDDEN_GPU1_TOKENS:
+        if token in url_lower:
+            raise ValueError(
+                f"SAFETY BLOCK: refused GPU-1 URL token '{token}' in {url!r}"
+            )
+
+    try:
+        body = opener(url)
+    except Exception as exc:
+        return {
+            "name": "lora_sidecar_health",
+            "ok": False,
+            "severity": "blocker",
+            "detail": f"Unreachable: {str(exc)[:160]}",
+            "url": url,
+        }
+
+    ok_flag = body.get("ok") is True
+    device = str(body.get("device", ""))
+    device_ok = device == "cuda:0"
+    adapters: dict[str, Any] = body.get("adapters", {})
+    adapter_list: list[dict[str, str]] = []
+    if isinstance(adapters, dict):
+        for name, info in sorted(adapters.items()):
+            if isinstance(info, dict):
+                sha = str(info.get("adapter_sha256", ""))
+                adapter_list.append({
+                    "name": name,
+                    "sha256_prefix": sha[:16] if sha else "",
+                    "present": info.get("present", False),
+                })
+
+    all_ok = ok_flag and device_ok
+    parts: list[str] = []
+    if not ok_flag:
+        parts.append(f"ok={body.get('ok')!r}")
+    if not device_ok:
+        parts.append(f"device={device!r}")
+    detail = "healthy" if all_ok else "; ".join(parts)
+
+    return {
+        "name": "lora_sidecar_health",
+        "ok": all_ok,
+        "severity": "blocker" if not all_ok else "ok",
+        "detail": detail,
+        "url": url,
+        "adapters": adapter_list,
+    }
+
+
+def check_gpu0_vram_headroom(
+    min_free_mib: int = 4096,
+    runner: CmdRunner = default_cmd_runner,
+) -> dict[str, Any]:
+    """Query ONLY GPU 0 VRAM via ``nvidia-smi -i 0``.  NEVER touches GPU 1."""
+    argv = [
+        "nvidia-smi", "-i", "0",
+        "--query-gpu=memory.used,memory.free",
+        "--format=csv,noheader,nounits",
+    ]
+    rc, out, err = runner(argv, 10)
+    if rc != 0:
+        return {
+            "name": "gpu0_vram_headroom",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"nvidia-smi failed (rc={rc}): {err.strip()[:120]}",
+            "min_free_mib": min_free_mib,
+        }
+
+    parts = [p.strip() for p in out.strip().split(",")]
+    if len(parts) < 2:
+        return {
+            "name": "gpu0_vram_headroom",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"Unexpected nvidia-smi output: {out.strip()[:120]}",
+            "min_free_mib": min_free_mib,
+        }
+
+    try:
+        used_mib = int(parts[0])
+        free_mib = int(parts[1])
+    except ValueError:
+        return {
+            "name": "gpu0_vram_headroom",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"Cannot parse nvidia-smi values: {out.strip()[:120]}",
+            "min_free_mib": min_free_mib,
+        }
+
+    ok = free_mib >= min_free_mib
+    detail = (
+        f"GPU 0 free={free_mib} MiB (>= {min_free_mib} MiB)"
+        if ok
+        else f"GPU 0 free={free_mib} MiB < {min_free_mib} MiB required"
+    )
+    return {
+        "name": "gpu0_vram_headroom",
+        "ok": ok,
+        "severity": "warning" if not ok else "ok",
+        "detail": detail,
+        "used_mib": used_mib,
+        "free_mib": free_mib,
+        "min_free_mib": min_free_mib,
+    }
+
+
+def check_disk_headroom(
+    paths: tuple[Path, ...] = (Path("/"),),
+    min_free_gb: float = 20.0,
+    disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
+) -> dict[str, Any]:
+    """Verify each path has sufficient free space via ``shutil.disk_usage``."""
+    entries: list[dict[str, Any]] = []
+    all_ok = True
+    for p in paths:
+        try:
+            usage = disk_usage_fn(str(p))
+            free_gb = usage.free / (1024**3)
+            total_gb = usage.total / (1024**3)
+            ok = free_gb >= min_free_gb
+            entries.append({
+                "path": str(p),
+                "free_gb": round(free_gb, 1),
+                "total_gb": round(total_gb, 1),
+                "ok": ok,
+            })
+            if not ok:
+                all_ok = False
+        except OSError as exc:
+            entries.append({"path": str(p), "error": str(exc)[:120], "ok": False})
+            all_ok = False
+
+    detail = (
+        "; ".join(
+            f"{e['path']} free={e['free_gb']} GiB" for e in entries
+        )
+        if all_ok
+        else "; ".join(
+            f"{e['path']} "
+            f"({'low: ' + str(e.get('free_gb', '?')) + ' GiB' if 'free_gb' in e else e.get('error', '?')})"
+            for e in entries
+            if not e["ok"]
+        )
+    )
+    return {
+        "name": "disk_headroom",
+        "ok": all_ok,
+        "severity": "warning" if not all_ok else "ok",
+        "detail": detail,
+        "min_free_gb": min_free_gb,
+        "mounts": entries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Aggregator
+# ---------------------------------------------------------------------------
+
+def run_doctor(
+    *,
+    services: tuple[str, ...] = SYSTEMD_SERVICES,
+    baselines_dir: Path = DEFAULT_BASELINES_DIR,
+    tmp_dir: Path = Path("/tmp"),
+    repo_root: Path = DEFAULT_REPO_ROOT,
+    bin_paths: tuple[Path, ...] = (
+        Path("/usr/local/bin/axon-metal"),
+        Path("/usr/local/bin/axon-cc"),
+    ),
+    sidecar_url: str = "http://127.0.0.1:18499/health",
+    min_free_mib: int = 4096,
+    min_free_gb: float = 20.0,
+    runner: CmdRunner = default_cmd_runner,
+    opener: OpenerFn = default_http_opener,
+    disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
+) -> dict[str, Any]:
+    """Run all checks and return the structured doctor report."""
+    baseline_paths = tuple(baselines_dir / name for name in FROZEN_BASELINE_NAMES)
+
+    checks: list[dict[str, Any]] = []
+    checks.append(check_systemd_services(services, runner))
+    checks.append(check_frozen_baselines(baseline_paths))
+    checks.append(check_tmp_diff_clean(tmp_dir))
+    checks.append(check_binary_freshness(repo_root, bin_paths))
+    checks.append(check_lora_sidecar_health(sidecar_url, opener))
+    checks.append(check_gpu0_vram_headroom(min_free_mib, runner))
+    checks.append(check_disk_headroom((Path("/"),), min_free_gb, disk_usage_fn))
+
+    blockers_failed = sum(1 for c in checks if not c["ok"] and c["severity"] == "blocker")
+    warnings = sum(1 for c in checks if not c["ok"] and c["severity"] == "warning")
+
+    return {
+        "schema": SCHEMA,
+        "ok": blockers_failed == 0,
+        "blockers_failed": blockers_failed,
+        "warnings": warnings,
+        "checks": checks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Renderers
+# ---------------------------------------------------------------------------
+
+def render_table(report: dict[str, Any]) -> str:
+    """Render a human-readable table from the doctor report."""
+    lines: list[str] = []
+    status = "PASS" if report["ok"] else "FAIL"
+    lines.append(f"axon-rsi-doctor  schema={report['schema']}  status={status}")
+    lines.append(
+        f"  blockers_failed={report['blockers_failed']}  "
+        f"warnings={report['warnings']}  "
+        f"checks={len(report['checks'])}"
+    )
+    lines.append("")
+    lines.append(f"  {'STATUS':<8} {'SEVERITY':<10} {'CHECK':<24} DETAIL")
+    lines.append(f"  {'-'*6:<8} {'-'*8:<10} {'-'*22:<24} {'-'*40}")
+    for c in report["checks"]:
+        icon = "OK" if c["ok"] else "FAIL"
+        sev = c["severity"]
+        name = c["name"]
+        detail = c["detail"]
+        lines.append(f"  {icon:<8} {sev:<10} {name:<24} {detail}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Hermetic Self-Test Suite (100% zero host/systemd/GPU calls)
+# ---------------------------------------------------------------------------
+
+class _DoctorSelfTest(unittest.TestCase):
+
+    def _make_ok_runner(self) -> CmdRunner:
+        """Runner that reports all services active and GPU0 with plenty of headroom."""
+        def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            if argv[:2] == ["systemctl", "is-active"]:
+                return (0, "active\n", "")
+            if argv[0] == "nvidia-smi":
+                return (0, "8192, 57344\n", "")  # 8 GiB used, 56 GiB free
+            return (0, "", "")
+        return runner
+
+    def _make_fail_runner(self) -> CmdRunner:
+        """Runner that reports one service inactive and GPU0 low on VRAM."""
+        def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            if argv[:2] == ["systemctl", "is-active"]:
+                if "axon-fusen-router" in argv[2]:
+                    return (3, "inactive\n", "")
+                return (0, "active\n", "")
+            if argv[0] == "nvidia-smi":
+                return (0, "58000, 1024\n", "")  # only 1 GiB free
+            return (0, "", "")
+        return runner
+
+    def _ok_opener(self, url: str) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "device": "cuda:0",
+            "adapters": {
+                "axon-reviewer-lora": {
+                    "adapter_sha256": "a" * 64,
+                    "present": True,
+                },
+            },
+        }
+
+    def _bad_opener(self, url: str) -> dict[str, Any]:
+        return {"ok": False, "device": "cuda:1", "adapters": {}}
+
+    # -- systemd services --------------------------------------------------
+
+    def test_systemd_all_active(self) -> None:
+        result = check_systemd_services(runner=self._make_ok_runner())
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["services"]), 4)
+        for svc in result["services"]:
+            self.assertTrue(svc["active"])
+
+    def test_systemd_one_inactive(self) -> None:
+        result = check_systemd_services(runner=self._make_fail_runner())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "blocker")
+        inactive = [s for s in result["services"] if not s["active"]]
+        self.assertEqual(len(inactive), 1)
+        self.assertIn("axon-fusen-router", inactive[0]["service"])
+
+    # -- frozen baselines ---------------------------------------------------
+
+    def test_frozen_baselines_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            paths = []
+            for name in FROZEN_BASELINE_NAMES:
+                p = base / name
+                p.write_text('{"ok": true}', encoding="utf-8")
+                paths.append(p)
+            result = check_frozen_baselines(tuple(paths))
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(result["baselines"]), 3)
+            for entry in result["baselines"]:
+                self.assertTrue(entry["valid_json"])
+                self.assertGreater(len(entry["sha256_prefix"]), 0)
+                self.assertTrue(entry["mtime"])
+
+    def test_frozen_baselines_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            p = base / "axon_tools_perf_baseline.json"
+            p.write_text('{}', encoding="utf-8")
+            paths = [p, base / "trainbench_baseline.json", base / "trainbench_track_b_baseline.json"]
+            result = check_frozen_baselines(tuple(paths))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["severity"], "blocker")
+            missing = [e for e in result["baselines"] if not e["exists"]]
+            self.assertEqual(len(missing), 2)
+
+    def test_frozen_baselines_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            p = base / "trainbench_baseline.json"
+            p.write_text("NOT JSON", encoding="utf-8")
+            result = check_frozen_baselines((p,))
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["baselines"][0]["valid_json"])
+
+    # -- tmp diff clean -----------------------------------------------------
+
+    def test_tmp_diff_clean_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            result = check_tmp_diff_clean(Path(td))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["stray_count"], 0)
+
+    def test_tmp_diff_clean_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "stray1.diff").write_text("x", encoding="utf-8")
+            (base / "stray2.diff").write_text("y", encoding="utf-8")
+            result = check_tmp_diff_clean(base)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["severity"], "warning")
+            self.assertEqual(result["stray_count"], 2)
+
+    # -- binary freshness ---------------------------------------------------
+
+    def test_binary_freshness_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "crates" / "axon-metal" / "src"
+            src.mkdir(parents=True)
+            rs = src / "kernel.rs"
+            rs.write_text("pub fn f() {}", encoding="utf-8")
+            # Set source mtime to T-3600, binary to T-1800 (binary newer)
+            old_ts = dt.datetime.now().timestamp() - 3600
+            new_ts = dt.datetime.now().timestamp() - 1800
+            os.utime(rs, (old_ts, old_ts))
+            bin1 = base / "axon-metal"
+            bin1.write_text("binary", encoding="utf-8")
+            os.utime(bin1, (new_ts, new_ts))
+            bin2 = base / "axon-cc"
+            bin2.write_text("binary", encoding="utf-8")
+            os.utime(bin2, (new_ts, new_ts))
+            result = check_binary_freshness(
+                repo_root=base,
+                bin_paths=(bin1, bin2),
+                metal_src_dir=src,
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(result["stale_binaries"]), 0)
+
+    def test_binary_freshness_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "crates" / "axon-metal" / "src"
+            src.mkdir(parents=True)
+            rs = src / "kernel.rs"
+            rs.write_text("pub fn f() {}", encoding="utf-8")
+            # Source is very recent; binary is old
+            new_ts = dt.datetime.now().timestamp()
+            old_ts = new_ts - 7200
+            os.utime(rs, (new_ts, new_ts))
+            bin1 = base / "axon-metal"
+            bin1.write_text("binary", encoding="utf-8")
+            os.utime(bin1, (old_ts, old_ts))
+            result = check_binary_freshness(
+                repo_root=base,
+                bin_paths=(bin1,),
+                metal_src_dir=src,
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["severity"], "warning")
+            self.assertEqual(len(result["stale_binaries"]), 1)
+
+    # -- LoRA sidecar health ------------------------------------------------
+
+    def test_sidecar_health_ok(self) -> None:
+        result = check_lora_sidecar_health(opener=self._ok_opener)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["adapters"]), 1)
+        self.assertEqual(result["adapters"][0]["sha256_prefix"], "a" * 16)
+
+    def test_sidecar_health_bad(self) -> None:
+        result = check_lora_sidecar_health(opener=self._bad_opener)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "blocker")
+
+    def test_sidecar_refuses_gpu1_urls(self) -> None:
+        forbidden_urls = [
+            "http://127.0.0.1:18307/health",
+            "http://127.0.0.1:18308/health",
+            "http://cere-t4.local:8080/health",
+            "http://127.0.0.1:8080/health?device=cuda:1",
+        ]
+        for url in forbidden_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    check_lora_sidecar_health(url, opener=self._ok_opener)
+
+    # -- GPU 0 VRAM headroom ------------------------------------------------
+
+    def test_gpu0_vram_ok(self) -> None:
+        result = check_gpu0_vram_headroom(min_free_mib=4096, runner=self._make_ok_runner())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["free_mib"], 57344)
+
+    def test_gpu0_vram_low(self) -> None:
+        result = check_gpu0_vram_headroom(min_free_mib=4096, runner=self._make_fail_runner())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertEqual(result["free_mib"], 1024)
+
+    def test_gpu0_vram_never_queries_gpu1(self) -> None:
+        """The runner must receive `-i 0`, never `-i 1`."""
+        calls: list[list[str]] = []
+        def recording_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            calls.append(argv)
+            return (0, "8192, 57344\n", "")
+        check_gpu0_vram_headroom(runner=recording_runner)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("0", calls[0])
+        self.assertNotIn("1", [a for a in calls[0] if a.isdigit()])
+
+    # -- disk headroom ------------------------------------------------------
+
+    def test_disk_headroom_ok(self) -> None:
+        def fake_usage(path: str) -> Any:
+            return type("Usage", (), {"free": 100 * 1024**3, "total": 500 * 1024**3})()
+        result = check_disk_headroom(min_free_gb=20.0, disk_usage_fn=fake_usage)
+        self.assertTrue(result["ok"])
+
+    def test_disk_headroom_low(self) -> None:
+        def fake_usage(path: str) -> Any:
+            return type("Usage", (), {"free": 5 * 1024**3, "total": 500 * 1024**3})()
+        result = check_disk_headroom(min_free_gb=20.0, disk_usage_fn=fake_usage)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+
+    # -- run_doctor aggregation --------------------------------------------
+
+    def test_run_doctor_all_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Create frozen baselines
+            for name in FROZEN_BASELINE_NAMES:
+                (base / name).write_text('{"ok": true}', encoding="utf-8")
+            baseline_paths = tuple(base / n for n in FROZEN_BASELINE_NAMES)
+
+            # Create source + binary for freshness
+            src = base / "crates" / "axon-metal" / "src"
+            src.mkdir(parents=True)
+            rs = src / "k.rs"
+            rs.write_text("fn f(){}", encoding="utf-8")
+            bin1 = base / "axon-metal"
+            bin1.write_text("b", encoding="utf-8")
+            bin2 = base / "axon-cc"
+            bin2.write_text("b", encoding="utf-8")
+
+            def usage(path: str) -> Any:
+                return type("U", (), {"free": 200 * 1024**3, "total": 1000 * 1024**3})()
+
+            report = run_doctor(
+                baselines_dir=base,
+                tmp_dir=base / "empty_tmp",
+                repo_root=base,
+                bin_paths=(bin1, bin2),
+                sidecar_url="http://127.0.0.1:18499/health",
+                runner=self._make_ok_runner(),
+                opener=self._ok_opener,
+                disk_usage_fn=usage,
+            )
+            self.assertEqual(report["schema"], SCHEMA)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["blockers_failed"], 0)
+            self.assertEqual(report["warnings"], 0)
+            self.assertEqual(len(report["checks"]), 7)
+
+    def test_run_doctor_blocker_propagates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # No baselines created -> missing -> blocker
+            report = run_doctor(
+                baselines_dir=base,
+                tmp_dir=base / "empty_tmp",
+                repo_root=base,
+                bin_paths=(base / "noexist",),
+                runner=self._make_fail_runner(),  # one service inactive
+                opener=self._bad_opener,
+                disk_usage_fn=lambda p: type("U", (), {"free": 200 * 1024**3, "total": 1000 * 1024**3})(),
+            )
+            self.assertFalse(report["ok"])
+            self.assertGreater(report["blockers_failed"], 0)
+
+    # -- renderer -----------------------------------------------------------
+
+    def test_render_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for name in FROZEN_BASELINE_NAMES:
+                (base / name).write_text('{}', encoding="utf-8")
+            report = run_doctor(
+                baselines_dir=base,
+                tmp_dir=base,
+                repo_root=base,
+                bin_paths=(),
+                runner=self._make_ok_runner(),
+                opener=self._ok_opener,
+                disk_usage_fn=lambda p: type("U", (), {"free": 200 * 1024**3, "total": 1000 * 1024**3})(),
+            )
+            text = render_table(report)
+            self.assertIn("axon.rsi_doctor/1", text)
+            self.assertIn("PASS", text)
+            self.assertIn("systemd_services", text)
+            self.assertIn("frozen_baselines", text)
+
+    # -- edge cases ---------------------------------------------------------
+
+    def test_binary_freshness_no_source(self) -> None:
+        """No source files -> skipped, always ok."""
+        with tempfile.TemporaryDirectory() as td:
+            result = check_binary_freshness(
+                repo_root=Path(td),
+                bin_paths=(Path(td) / "fake",),
+                metal_src_dir=Path(td) / "nonexistent",
+            )
+            self.assertTrue(result["ok"])
+
+    def test_gpu0_vram_parse_error(self) -> None:
+        def bad_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            return (0, "notanumber,alsoanumber\n", "")
+        result = check_gpu0_vram_headroom(runner=bad_runner)
+        self.assertFalse(result["ok"])
+        self.assertIn("Cannot parse", result["detail"])
+
+    def test_gpu0_vram_nvidia_smi_failure(self) -> None:
+        def fail_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            return (1, "", "NVIDIA-SMI has failed\n")
+        result = check_gpu0_vram_headroom(runner=fail_runner)
+        self.assertFalse(result["ok"])
+
+
+def _run_self_test() -> None:
+    import os
+    import io
+
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromTestCase(_DoctorSelfTest)
+    runner = unittest.TextTestRunner(
+        stream=io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace"),
+        verbosity=2,
+    )
+    result = runner.run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Axon RSI full-stack healthcheck (Pillar 10 #453 + Pillar 8 #381)",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="Output machine-readable JSON instead of human table",
+    )
+    parser.add_argument(
+        "--self-test", action="store_true",
+        help="Run hermetic self-test suite (zero host/systemd/GPU calls)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        _run_self_test()
+        return 0  # unreachable; _run_self_test calls sys.exit
+
+    report = run_doctor()
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(render_table(report))
+
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
