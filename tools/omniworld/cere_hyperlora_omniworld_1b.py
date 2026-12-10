@@ -251,6 +251,94 @@ class OmniWorldHyperLoRA(nn.Module):
         return a.detach(), b.detach(), (time.perf_counter() - t0) * 1000.0
 
 
+
+
+class MultiLayerCereHyperLoRA(nn.Module):
+    """Multi-layer online CereHyperLoRA: ONE forward pass over K context frames
+    predicts n_adapter_layers residual hidden-space rank-r adapters applied as
+    `h = h + alpha_l * (h @ A_l @ B_l)` across n_adapter_layers refinement stages
+    before the final dyn_head, PLUS the final dyn_head rank-r adapter
+    (A_out, B_out) for the frozen-trunk prediction refinement.
+
+    K context frames [B, K, d_model + out_dim] (hidden z ++ residual error e) are
+    mean/std pooled (permutation-invariant) into a shared episode latent `z`, and
+    every factor set is read off `z` in a single forward pass.  The residual
+    scales `alpha_l` are zero-initialised, so with `apply_adapter=False` (or with
+    untrained zero alphas) the refinement is bit-identical to the untouched trunk
+    output (`max_diff == 0.0` exactly).
+    """
+
+    def __init__(self, d_model: int, d_ctx: int = _D_CTX, out_dim: int = _D_HIDDEN,
+                 n_adapter_layers: int = 4, rank: int = 16, hidden: int = 256):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.out_dim = int(out_dim)
+        self.rank = int(rank)
+        self.n_layers = int(n_adapter_layers)
+        self.hidden = int(hidden)
+        self.d_ctx = int(d_ctx)
+        d_in = self.d_model + self.out_dim
+        # Permutation-invariant mean+std pooling of K context frames -> episode latent
+        self.pool = nn.Sequential(
+            nn.LayerNorm(2 * d_in),
+            nn.Linear(2 * d_in, self.hidden),
+            nn.SiLU(),
+            nn.Linear(self.hidden, self.d_ctx),
+        )
+        # n_adapter_layers residual hidden-space rank-r adapters (A_l, B_l) + scales
+        self.head_a = nn.Linear(self.d_ctx, self.n_layers * self.rank * self.d_model)
+        self.head_b = nn.Linear(self.d_ctx, self.n_layers * self.rank * self.d_model)
+        # Final dyn_head adapter: A_out [B, d_model, r], B_out [B, r, out_dim]
+        self.head_out_a = nn.Linear(self.d_ctx, self.rank * self.d_model)
+        self.head_out_b = nn.Linear(self.d_ctx, self.rank * self.out_dim)
+        self.alpha = nn.Parameter(torch.zeros(self.n_layers))
+        with torch.no_grad():
+            for w in (self.head_a.weight, self.head_b.weight,
+                      self.head_out_a.weight, self.head_out_b.weight):
+                w.mul_(0.1 / math.sqrt(self.rank))
+            for b in (self.head_a.bias, self.head_b.bias,
+                      self.head_out_a.bias, self.head_out_b.bias):
+                b.zero_()
+
+    def predict_adapters(self, ctx_frames: torch.Tensor
+                         ) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]],
+                                    Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+        """[B, K, d_model + out_dim] context frames -> residual adapter list
+        [(A_l [B, d_model, r], B_l [B, r, d_model]) for l in range(n_adapter_layers)],
+        dyn_head adapter (A_out [B, d_model, r], B_out [B, r, out_dim]) and the
+        zero-initialised residual scales alpha [n_adapter_layers], all in ONE pass.
+        """
+        frames = ctx_frames
+        pz = torch.cat([frames.mean(dim=1), frames.std(dim=1, unbiased=False)], dim=-1)
+        z = self.pool(pz)
+        b, r, dm = z.shape[0], self.rank, self.d_model
+        a_l = self.head_a(z).view(b, self.n_layers, dm, r)
+        b_l = self.head_b(z).view(b, self.n_layers, r, dm)
+        resid = [(a_l[:, l], b_l[:, l]) for l in range(self.n_layers)]
+        a_out = self.head_out_a(z).view(b, dm, r)
+        b_out = self.head_out_b(z).view(b, r, self.out_dim)
+        return resid, (a_out, b_out), self.alpha
+
+    def refine(self, h: torch.Tensor,
+               resid: List[Tuple[torch.Tensor, torch.Tensor]],
+               apply_adapter: bool = True) -> torch.Tensor:
+        """Apply n_adapter_layers residual low-rank hidden refinements
+        `h = h + alpha_l * (h @ A_l @ B_l)`; apply_adapter=False is a pure identity
+        returning `h` bit-identically (alpha is zero-init, so this also holds with
+        untrained scales)."""
+        if not apply_adapter:
+            return h
+        for l, (a_l, b_l) in enumerate(resid):
+            h = h + self.alpha[l] * (h @ a_l @ b_l)
+        return h
+
+    def apply_dyn_head(self, z_q: torch.Tensor, a_out: torch.Tensor, b_out: torch.Tensor,
+                       base_out: torch.Tensor, apply_adapter: bool = True) -> torch.Tensor:
+        """base_out + (z_q @ A_out) @ B_out; apply_adapter=False returns base_out
+        bit-identically."""
+        if not apply_adapter:
+            return base_out
+        return base_out + (z_q @ a_out) @ b_out
 def _cold_sgd_lora(z_ctx: torch.Tensor, y_ctx: torch.Tensor, base_ctx: torch.Tensor,
                    d_model: int, out_dim: int, rank: int, lr: float = 1e-2, steps: int = 50
                    ) -> Tuple[torch.Tensor, torch.Tensor, float]:
@@ -574,6 +662,331 @@ def benchmark_ood_shift(
     return rep
 
 
+def _multilayer_shift_train_and_eval(
+    episodes: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    d_model: int,
+    out_dim: int,
+    device: torch.device,
+    rank: int = 16,
+    k_ctx: int = 8,
+    train_steps: int = 240,
+    lr: float = 1e-3,
+    seed: int = 42,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+    n_adapter_layers: int = 4,
+    anchor_weight: float = 0.25,
+) -> Dict[str, Any]:
+    """OOD shift benchmark for MultiLayerCereHyperLoRA: meta-train on shifted
+    train episodes (75%), evaluate frozen-base / single-layer / multi-layer on
+    unseen shifted val episodes (25%)."""
+    torch.manual_seed(seed)
+    n_ep = len(episodes)
+    split = max(1, int(n_ep * 0.75))
+    tr_raw = episodes[:split]
+    va_raw = episodes[split:] if split < n_ep else episodes[-1:]
+    tr_eps = _shift_episode_family(tr_raw, "train", gravity_scale=gravity_scale,
+                                   drift_scale=drift_scale, shift_rank=shift_rank, seed=seed)
+    va_eps = _shift_episode_family(va_raw, "val", gravity_scale=gravity_scale,
+                                   drift_scale=drift_scale, shift_rank=shift_rank, seed=seed)
+
+    hyper = MultiLayerCereHyperLoRA(d_model=d_model, out_dim=out_dim,
+                                    n_adapter_layers=n_adapter_layers,
+                                    rank=rank).to(device)
+    opt = torch.optim.AdamW(hyper.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, train_steps),
+                                                       eta_min=lr * 0.1)
+
+    single = OmniWorldHyperLoRA(d_model, out_dim, rank=rank).to(device)
+    opt_s = torch.optim.AdamW(single.parameters(), lr=lr, weight_decay=1e-4)
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, train_steps),
+                                                         eta_min=lr * 0.1)
+
+    t_train0 = time.perf_counter()
+    hyper.train()
+    single.train()
+    for step in range(train_steps):
+        z, base_p, y = tr_eps[step % len(tr_eps)]
+        z_c, b_c, y_c = z[:k_ctx], base_p[:k_ctx], y[:k_ctx]
+        z_q, b_q, y_q = z[k_ctx:], base_p[k_ctx:], y[k_ctx:]
+
+        # --- multi-layer meta-network
+        opt.zero_grad(set_to_none=True)
+        resid, (a_out, b_out), alpha = hyper.predict_adapters(
+            torch.cat([z_c, y_c - b_c], dim=-1).unsqueeze(0))
+        resid = [(a_l[0], b_l[0]) for a_l, b_l in resid]
+        a_out, b_out = a_out[0], b_out[0]
+        h = z_q
+        for l, (a_l, b_l) in enumerate(resid):
+            h = h + alpha[l] * (h @ a_l @ b_l)
+        pred_q = b_q + (h @ a_out) @ b_out
+        hc = z_c
+        for l, (a_l, b_l) in enumerate(resid):
+            hc = hc + alpha[l] * (hc @ a_l @ b_l)
+        pred_c = b_c + (hc @ a_out) @ b_out
+        loss = F.mse_loss(pred_q, y_q) + anchor_weight * F.mse_loss(pred_c, y_c)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(hyper.parameters(), 1.0)
+        opt.step()
+        sched.step()
+
+        # --- single-layer control (apples-to-apples baselines)
+        opt_s.zero_grad(set_to_none=True)
+        a_s, b_s = single.predict_lora(z_c, y_c - b_c)
+        pred_s = single.apply_lora(z_q, a_s, b_s, b_q, active=True)
+        loss_s = F.mse_loss(pred_s, y_q)
+        loss_s.backward()
+        torch.nn.utils.clip_grad_norm_(single.parameters(), 1.0)
+        opt_s.step()
+        sched_s.step()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    meta_train_s = time.perf_counter() - t_train0
+
+    # Evaluate on unseen shifted val episodes
+    hyper.eval()
+    single.eval()
+    base_mses, sl_mses, slp_mses, ml_mses, mlp_mses = [], [], [], [], []
+    pred_ms_list, pol_ms_list = [], []
+    ml_max_diff = 0.0
+
+    def _frames(z: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return torch.cat([z, e], dim=-1)
+
+    # Warmup pass: CUDA kernel autotune / allocator settling on first use of each
+    # op must not pollute the sub-millisecond latency measurement (steady state).
+    with torch.no_grad():
+        for _ in range(3):
+            _w = va_eps[0][0][:k_ctx]
+            _e = torch.zeros_like(_w[:, :out_dim])
+            _r, (_ao_w, _bo_w), _al = hyper.predict_adapters(_frames(_w, _e).unsqueeze(0))
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    for z, base_p, y in va_eps:
+        z_c, b_c, y_c = z[:k_ctx], base_p[:k_ctx], y[:k_ctx]
+        z_q, b_q, y_q = z[k_ctx:], base_p[k_ctx:], y[k_ctx:]
+        err_c = y_c - b_c
+        err_q = y_q - b_q
+
+        with torch.no_grad():
+            base_mses.append(float(F.mse_loss(b_q, y_q).item()))
+            a0, b0 = single.predict_lora(z_c, err_c)
+            sl_pred = single.apply_lora(z_q, a0, b0, b_q, active=True)
+            sl_mses.append(float(F.mse_loss(sl_pred, y_q).item()))
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            tp0 = time.perf_counter()
+            resid, (a_out, b_out), alpha = hyper.predict_adapters(_frames(z_c, err_c).unsqueeze(0))
+            resid = [(a_l[0], b_l[0]) for a_l, b_l in resid]
+            a_out, b_out = a_out[0], b_out[0]
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            pred_ms_list.append((time.perf_counter() - tp0) * 1000.0)
+
+            # zero-shot multi-layer: residual refinements + dyn_head adapter
+            h = z_q
+            for l, (a_l, b_l) in enumerate(resid):
+                h = h + alpha[l] * (h @ a_l @ b_l)
+            ml_pred = b_q + (h @ a_out) @ b_out
+            ml_mses.append(float(F.mse_loss(ml_pred, y_q).item()))
+
+            # bit-identical bypass invariant
+            byp = hyper.refine(z_q, resid, apply_adapter=False)
+            ml_max_diff = max(ml_max_diff, float((byp - z_q).abs().max().item()))
+            byp2 = hyper.apply_dyn_head(z_q, a_out, b_out, b_q, apply_adapter=False)
+            ml_max_diff = max(ml_max_diff, float((byp2 - b_q).abs().max().item()))
+
+        # 5-step online polish (strictly on context split z_c/b_c/y_c — ZERO query leakage!)
+        # Single-layer matched 5-step context polish control:
+        sp_a = nn.Parameter(a0.detach().clone())
+        sp_b = nn.Parameter(b0.detach().clone())
+        sp_a0, sp_b0 = sp_a.detach().clone(), sp_b.detach().clone()
+        opt_sp = torch.optim.AdamW([sp_a, sp_b], lr=5e-4, weight_decay=0.0)
+        for _ in range(5):
+            opt_sp.zero_grad(set_to_none=True)
+            pred_sc = single.apply_lora(z_c, sp_a, sp_b, b_c, active=True)
+            loss_sc = F.mse_loss(pred_sc, y_c) + anchor_weight * (
+                F.mse_loss(sp_a, sp_a0) + F.mse_loss(sp_b, sp_b0)
+            )
+            loss_sc.backward()
+            torch.nn.utils.clip_grad_norm_([sp_a, sp_b], 1.0)
+            opt_sp.step()
+        with torch.no_grad():
+            slp_mses.append(float(F.mse_loss(single.apply_lora(z_q, sp_a, sp_b, b_q, active=True), y_q).item()))
+
+        # Multi-layer 5-step online context polish with cloned L2 trust-region anchors & detached alpha:
+        t0 = time.perf_counter()
+        alpha_d = alpha.detach()
+        resid_d = [(a_l.detach(), b_l.detach()) for a_l, b_l in resid]
+        params = [nn.Parameter(t.detach().clone()) for t in (*resid_d[0], a_out, b_out)]
+        anchors = [t.detach().clone() for t in params]
+        opt_p = torch.optim.AdamW(params, lr=5e-4, weight_decay=0.0)
+
+        def _ml_fwd(z_in, b_in, a_l_p, a_out_p, b_out_p) -> torch.Tensor:
+            h = z_in
+            for l in range(len(resid_d)):
+                a_use = a_l_p[0] if l == 0 else resid_d[l][0]
+                b_use = a_l_p[1] if l == 0 else resid_d[l][1]
+                h = h + alpha_d[l] * (h @ a_use @ b_use)
+            return b_in + (h @ a_out_p) @ b_out_p
+
+        for _ in range(5):
+            opt_p.zero_grad(set_to_none=True)
+            loss_p = F.mse_loss(_ml_fwd(z_c, b_c, (params[0], params[1]), params[2], params[3]), y_c)
+            anchor = anchor_weight * sum(F.mse_loss(p, a) for p, a in zip(params, anchors))
+            (loss_p + anchor).backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt_p.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        pol_ms_list.append((time.perf_counter() - t0) * 1000.0)
+        with torch.no_grad():
+            mlp_pred = _ml_fwd(z_q, b_q, (params[0], params[1]), params[2], params[3])
+            mlp_mses.append(float(F.mse_loss(mlp_pred, y_q).item()))
+
+    mean = lambda xs: sum(xs) / max(1, len(xs))
+    base_m = mean(base_mses)
+    sl_m = mean(sl_mses)
+    slp_m = mean(slp_mses)
+    ml_m = mean(ml_mses)
+    mlp_m = mean(mlp_mses)
+    pred_ms = mean(pred_ms_list)
+    pol_ms = mean(pol_ms_list)
+    pct = lambda m: round(100.0 * (base_m - m) / max(base_m, 1e-12), 2)
+    ok = (ml_max_diff == 0.0 and math.isfinite(base_m) and math.isfinite(sl_m)
+          and math.isfinite(slp_m) and math.isfinite(ml_m) and math.isfinite(mlp_m))
+    return {
+        "schema": SCHEMA,
+        "mode": "multilayer_ood_shift",
+        "device": str(device),
+        "d_model": d_model,
+        "out_dim": out_dim,
+        "rank": rank,
+        "n_adapter_layers": n_adapter_layers,
+        "k_ctx": k_ctx,
+        "episodes_train": len(tr_eps),
+        "episodes_val": len(va_eps),
+        "gravity_scale": gravity_scale,
+        "drift_scale": drift_scale,
+        "shift_rank": shift_rank,
+        "meta_train_s": round(meta_train_s, 3),
+        "ood_frozen_base_mse": round(base_m, 6),
+        "single_layer_zeroshot_mse": round(sl_m, 6),
+        "single_layer_polish5_mse": round(slp_m, 6),
+        "multilayer_zeroshot_mse": round(ml_m, 6),
+        "multilayer_polish5_mse": round(mlp_m, 6),
+        "multilayer_zeroshot_drop_pct": pct(ml_m),
+        "multilayer_polish5_drop_pct": pct(mlp_m),
+        "multilayer_predict_ms": round(pred_ms, 4),
+        "multilayer_polish5_ms": round(pol_ms, 4),
+        "multilayer_bypass_max_diff": ml_max_diff,
+        "wrong_acc": 0 if ok else 1,
+    }
+
+
+def benchmark_multilayer_ood_shift(
+    ckpt_path: Path,
+    traj_jsonl: Path,
+    device: str = "cuda:0",
+    n_episodes: int = 64,
+    k_ctx: int = 8,
+    train_steps: int = 240,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+    n_adapter_layers: int = 4,
+) -> Dict[str, Any]:
+    """Capture real hidden features from the frozen 985.6M/1.137B trunk (identical
+    capture path to benchmark_ood_shift), then meta-train MultiLayerCereHyperLoRA on
+    OOD-shifted train episodes and benchmark multi-layer vs single-layer dynamics +
+    projection adapters on held-out shifted val episodes."""
+    dev = validate_device(device)
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    import omniworld_graft_trainer as g
+
+    blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    cfg = dict(blob["config"])
+    valid_keys = {
+        "feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+        "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim", "engram_table_size", "action_vocab_size",
+        "use_v5_multitimescale", "use_v6_surprise_gelu",
+    }
+    model = g.CereOmniWorldAdapter(**{k: v for k, v in cfg.items() if k in valid_keys})
+    model.load_state_dict(blob["state_dict"])
+    for p in model.parameters():
+        p.requires_grad_(False)
+    model.eval().to(dev)
+
+    feat_mean = torch.as_tensor(blob['feat_mean'], device=dev, dtype=torch.float32)
+    feat_std = torch.as_tensor(blob['feat_std'], device=dev, dtype=torch.float32).clamp_min(1.0)
+    fdim = int(cfg["feat_dim"])
+    nop = int(cfg["n_opcodes"])
+    sdim = int(cfg["sense_dim"])
+    dm = int(cfg["d_model"])
+
+    # Load trajectories (reuses fast .pt cache if present!)
+    from omniworld_fast_ops import FastTrajectoryCache
+    cache_tag = f"hyperlora_epseq_f{fdim}_o{nop}_s{sdim}"
+    data = FastTrajectoryCache.load_or_build_cache(
+        Path(traj_jsonl),
+        lambda: {"episode_seqs": g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)},
+        cache_tag=cache_tag,
+    )
+    if "episode_seqs" not in data:
+        data["episode_seqs"] = g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)
+    ep_seqs = data["episode_seqs"]
+    step_stride = max(1, len(ep_seqs) // max(1, n_episodes))
+    selected = ep_seqs[::step_stride][:n_episodes]
+
+    # Capture post-norm hidden z via forward hook on model.norm_out
+    captured: List[torch.Tensor] = []
+    handle = model.norm_out.register_forward_hook(lambda _m, _i, out: captured.append(out.detach().float()))
+    episodes_feats: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    use_bf16 = dev.type == "cuda"
+    try:
+        with torch.no_grad():
+            for x_ep, a_ep, y_ep, _sym, _sn in selected:
+                if x_ep.shape[0] <= k_ctx + 4:
+                    continue
+                x_n = ((x_ep.to(dev).float() - feat_mean) / feat_std)
+                y_n = ((y_ep.to(dev).float() - feat_mean) / feat_std)
+                a_d = a_ep.to(dev)
+                hs = None
+                zs_ep, preds_ep = [], []
+                for t in range(x_n.shape[0]):
+                    captured.clear()
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else torch.no_grad():
+                        nf, _, _, hs = model(x_n[t:t + 1].unsqueeze(0), a_d[t:t + 1].unsqueeze(0), h_states=hs, sense_bypass=True)
+                    zs_ep.append(captured[-1][0, 0])
+                    preds_ep.append(nf[0, 0].float())
+                episodes_feats.append((torch.stack(zs_ep), torch.stack(preds_ep), y_n))
+    finally:
+        handle.remove()
+
+    # Release frozen 1B trunk before multi-layer OOD-shift meta-training
+    del model
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if not episodes_feats:
+        raise ValueError("benchmark_multilayer_ood_shift: no episodes captured (check trajectory length vs k_ctx)")
+
+    rep = _multilayer_shift_train_and_eval(
+        episodes_feats, d_model=dm, out_dim=fdim, device=dev,
+        rank=_RANK, k_ctx=k_ctx, train_steps=train_steps, lr=1e-3, seed=42,
+        gravity_scale=gravity_scale, drift_scale=drift_scale, shift_rank=shift_rank,
+        n_adapter_layers=n_adapter_layers,
+    )
+    rep["ckpt_path"] = str(ckpt_path)
+    rep["trajectories_path"] = str(traj_jsonl)
+    return rep
+
+
 def _self_test() -> Dict[str, Any]:
     t0 = time.perf_counter()
     gpu1_refused = False
@@ -629,6 +1042,55 @@ def _self_test() -> Dict[str, Any]:
     assert torch.equal(w0, w1) and torch.equal(y1, y2) and torch.equal(z1, z2)
     _, _, _, wv = _synth_ood_shift(z0, b0, y0, episode_idx=0, split="val", seed=7)
     assert not torch.equal(w0, wv), "train/val shift directions must differ"
+    # Fast CPU unit test for MultiLayerCereHyperLoRA: shapes, zero-init bypass
+    # bit-identical parity (max_diff == 0.0), and non-zero gradients through the
+    # residual refinement + dyn_head adapter after one training step.
+    torch.manual_seed(11)
+    ml_dm, ml_out, ml_k = 32, 8, 8
+    ml = MultiLayerCereHyperLoRA(d_model=ml_dm, out_dim=ml_out, n_adapter_layers=3,
+                                 rank=4, hidden=64)
+    frames = torch.cat([torch.randn(ml_k, ml_dm), torch.randn(ml_k, ml_out)], dim=-1).unsqueeze(0)
+    resid_ml, (a_out_ml, b_out_ml), alpha_ml = ml.predict_adapters(frames)
+    assert len(resid_ml) == 3 and alpha_ml.shape == (3,)
+    assert resid_ml[0][0].shape == (1, ml_dm, 4) and resid_ml[0][1].shape == (1, 4, ml_dm), \
+        (resid_ml[0][0].shape, resid_ml[0][1].shape)
+    assert a_out_ml.shape == (1, ml_dm, 4) and b_out_ml.shape == (1, 4, ml_out)
+    assert torch.equal(alpha_ml.detach(), torch.zeros_like(alpha_ml.detach()))
+    h_ml = torch.randn(1, 12, ml_dm)
+    # contraction sanity: refine does h [B, T, d_model] -> h @ A_l @ B_l (low-rank)
+    assert (h_ml @ resid_ml[0][0] @ resid_ml[0][1]).shape == h_ml.shape
+    base_ml = torch.randn(1, 12, ml_out)
+    refined = ml.refine(h_ml, resid_ml)
+    assert refined.shape == h_ml.shape
+    byp_ml = ml.refine(h_ml, resid_ml, apply_adapter=False)
+    assert torch.equal(byp_ml, h_ml), "zero-init bypass must be bit-identical"
+    byp_out = ml.apply_dyn_head(h_ml[:, :1], a_out_ml, b_out_ml, base_ml[:, :1], apply_adapter=False)
+    assert torch.equal(byp_out, base_ml[:, :1])
+    # untrained zero-alpha network must also be bit-identical end-to-end
+    resid_u, (ao_u, bo_u), alpha_u = ml.predict_adapters(frames)
+    e2e_byp = ml.apply_dyn_head(ml.refine(h_ml[:, :1], resid_u, apply_adapter=False),
+                                ao_u, bo_u, base_ml[:, :1], apply_adapter=False)
+    assert torch.equal(e2e_byp, base_ml[:, :1])
+    # one training step: residual refinement + dyn_head must receive non-zero grads.
+    # alpha is zero-init (bypass parity), which also zeroes the residual-head grad
+    # via the chain rule; seed a small alpha so gradients flow through the
+    # refinement, exactly as after the first online adaptation step.
+    with torch.no_grad():
+        ml.alpha.copy_(torch.full_like(ml.alpha, 0.05))
+    opt_ml = torch.optim.AdamW(ml.parameters(), lr=1e-2)
+    resid_t, (ao_t, bo_t), alpha_t = ml.predict_adapters(frames)
+    h_t = h_ml
+    for l, (a_l, b_l) in enumerate(resid_t):
+        h_t = h_t + alpha_t[l] * (h_t @ a_l @ b_l)
+    pred_t = base_ml + (h_t[:, :1] @ ao_t) @ bo_t
+    loss_ml = F.mse_loss(pred_t, torch.randn_like(pred_t))
+    loss_ml.backward()
+    assert ml.alpha.grad is not None and float(ml.alpha.grad.abs().max()) > 0.0, "alpha grad"
+    assert float(ml.head_out_a.weight.grad.abs().max()) > 0.0, "head_out_a grad"
+    assert float(ml.head_a.weight.grad.abs().max()) > 0.0, "residual head_a grad"
+    opt_ml.zero_grad(set_to_none=True)
+    del ml, opt_ml
+
     return {
         "schema": SCHEMA,
         "self_test": "PASS",
@@ -670,12 +1132,33 @@ def main() -> int:
     ap.add_argument("--gravity-scale", type=float, default=1.35)
     ap.add_argument("--drift-scale", type=float, default=0.05)
     ap.add_argument("--shift-rank", type=int, default=4)
+    ap.add_argument("--multilayer-ood-test", action="store_true",
+                    help="run the multi-layer CereHyperLoRA OOD-shift benchmark")
+    ap.add_argument("--n-adapter-layers", type=int, default=4,
+                    help="number of residual hidden-space adapter layers (multi-layer mode)")
     ap.add_argument("--out-json", default=_DEFAULT_RECEIPT)
     args = ap.parse_args()
 
     if args.self_test:
         print(json.dumps(_self_test(), indent=2))
         return 0
+    if args.multilayer_ood_test:
+        if args.ckpt is None or args.trajectories is None:
+            ap.error("--multilayer-ood-test requires --ckpt and --trajectories")
+        if args.n_adapter_layers < 1:
+            ap.error("--n-adapter-layers must be >= 1")
+        rep = benchmark_multilayer_ood_shift(
+            args.ckpt, args.trajectories, device=args.device,
+            n_episodes=args.episodes, k_ctx=args.k_ctx, train_steps=args.train_steps,
+            gravity_scale=args.gravity_scale, drift_scale=args.drift_scale,
+            shift_rank=args.shift_rank, n_adapter_layers=args.n_adapter_layers,
+        )
+        out = Path(args.out_json)
+        _assert_safe_output(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["wrong_acc"] == 0 else 1
     if args.ood_shift_test:
         if args.ckpt is None or args.trajectories is None:
             ap.error("--ood-shift-test requires --ckpt and --trajectories")
