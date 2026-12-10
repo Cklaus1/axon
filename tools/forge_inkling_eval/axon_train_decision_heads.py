@@ -238,9 +238,11 @@ def load_reviewer_labeled_examples(
             if d.get("approved") is True and d.get("verify_ok") is True:
                 resp = d.get("response")
                 if isinstance(resp, str) and "diff --git" in resp:
+                    verify_cmd = str(d.get("verify_cmd") or "").strip()[:120]
+                    sft_summary = f"[verify_cmd] rc=0 {verify_cmd}".strip() if verify_cmd else "verify_ok=True"
                     sample = sm_inf.format_reviewer_diff_features(
                         resp,
-                        f"verify_ok=True domain={d.get('domain') or ''}",
+                        sft_summary,
                     )
                     if sample not in seen:
                         seen.add(sample)
@@ -870,9 +872,9 @@ class _SelfTest(unittest.TestCase):
             sft = root / "sft.jsonl"
             sft_rows: list[dict[str, Any]] = [
                 # Good: approved + verify_ok + diff --git in response
-                {"approved": True, "verify_ok": True, "domain": "python",
+                {"approved": True, "verify_ok": True, "domain": "python", "verify_cmd": "pytest",
                  "response": "diff --git a/x.py b/x.py\n+good1"},
-                {"approved": True, "verify_ok": True, "domain": "rust",
+                {"approved": True, "verify_ok": True, "domain": "rust", "verify_cmd": "cargo test",
                  "response": "diff --git a/y.rs b/y.rs\n+good2"},
                 # Bad: not approved
                 {"approved": False, "verify_ok": True, "domain": "python",
@@ -893,13 +895,20 @@ class _SelfTest(unittest.TestCase):
                 sft_path=sft,
                 max_sft_approve=160,
             )
-            # Collect the 2 SFT entries by their domain markers
-            sft_entries = [(t, l) for t, l in ex if "domain=python" in t or "domain=rust" in t]
+            # Collect the 2 SFT entries (identified by verify markers, NOT by domain=
+            # shortcut tokens which must never appear in the formatted text)
+            sft_entries = [(t, l) for t, l in ex if "verify=pass" in t or "[verify_cmd] rc=0" in t]
             self.assertEqual(len(sft_entries), 2)
             self.assertTrue(all(l == 0 for _, l in sft_entries))
+            # Assert: SFT-mixed samples must NOT contain the "domain=" shortcut token
+            # (live dual_code_reviewer.py never puts "domain=" in summary)
+            for t, _ in sft_entries:
+                self.assertNotIn("domain=", t,
+                                 "SFT summary must not contain 'domain=' shortcut token")
             # Dedup test: same SFT row twice -> only one copy
             sft_dup = root / "sft_dup.jsonl"
             dup_row = json.dumps({"approved": True, "verify_ok": True, "domain": "python",
+                                   "verify_cmd": "pytest",
                                    "response": "diff --git a/x.py b/x.py\n+good1"})
             sft_dup.write_text(dup_row + "\n" + dup_row + "\n", encoding="utf-8")
             ex2 = load_reviewer_labeled_examples(
@@ -908,12 +917,13 @@ class _SelfTest(unittest.TestCase):
                 sft_path=sft_dup,
                 max_sft_approve=160,
             )
-            sft2 = [(t, l) for t, l in ex2 if "domain=python" in t or "domain=rust" in t]
+            sft2 = [(t, l) for t, l in ex2 if "verify=pass" in t or "[verify_cmd] rc=0" in t]
             self.assertEqual(len(sft2), 1)
             # Cap test: max_sft_approve=1 -> only 1 SFT row
             sft_many = root / "sft_many.jsonl"
             many_rows = [
                 json.dumps({"approved": True, "verify_ok": True, "domain": "python",
+                            "verify_cmd": "pytest",
                             "response": f"diff --git a/f{i}.py b/f{i}.py\n+ok {i}"})
                 for i in range(10)
             ]
@@ -924,7 +934,7 @@ class _SelfTest(unittest.TestCase):
                 sft_path=sft_many,
                 max_sft_approve=1,
             )
-            sft3 = [(t, l) for t, l in ex3 if "domain=" in t]
+            sft3 = [(t, l) for t, l in ex3 if "verify=pass" in t or "[verify_cmd] rc=0" in t]
             self.assertEqual(len(sft3), 1)
 
 
