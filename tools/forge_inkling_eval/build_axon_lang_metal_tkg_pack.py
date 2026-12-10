@@ -393,6 +393,55 @@ AXON_LANG_METAL_ENTRIES: list[tuple[str, str, str, str, str, str]] = [
         "`axon-cc` intercepts `-fPIC`/`-fpic`/`-fPIE`/`-fpie` for pure zero-LLVM leaf/loop ELF64 `.o` emission because `axon-metal` uses only RIP-relative/register-addressed code with zero relocation entries (`readelf -r` empty).",
         "axon://crates/axon-metal/src/bin/axon_cc.rs",
     ),
+    # --- EVEX AVX-512 Authoritative Encodings (6) ---
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "EVEX 4-byte prefix layout (0x62 p0 p1 p2)",
+        "encoding_spec",
+        "EVEX 512-bit ZMM0..15 encoding uses 4-byte prefix `0x62 p0 p1 p2` where `p0 = (!r_hi<<7)|(!x_hi<<6)|(!b_hi<<5)|0x10|(mm&3)`, `p1 = (w<<7)|((~vvvv&15)<<3)|0x04|(pp&3)`, `p2 = 0x48` with `L'L=10` (512-bit) and `V'=1`. CRITICAL: NEVER hardcode `b_hi=true` or `x_hi=false` — always compute `r_hi = reg>=8`, `x_hi = idx>=8`, `b_hi = base_or_rm>=8`.",
+        "axon://crates/axon-metal/src/emit.rs#evex_prefix",
+    ),
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "EVEX compressed disp8*64 memory displacement",
+        "encoding_invariant",
+        "For 512-bit `vmovupd/vmovups` (`mm=1, w=!is_f32, pp=if is_f32 { 0 } else { 1 }, op=0x10 load / 0x11 store`), `disp8=1` encodes `+64` bytes (1 ZMM width), NOT `+1` byte; still use `mod=01 + disp8=0` when `(base & 7) == 5` (`rbp`/`r13`).",
+        "axon://crates/axon-metal/src/emit.rs#evex_disp8x64",
+    ),
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "EVEX vextractf64x4 MR operand order",
+        "encoding_spec",
+        "`vextractf64x4 ymm_dst, zmm_src, 1` (`mm=3, w=true, vvvv=0, pp=1, op=0x1B`) uses MR encoding (`r_hi = src_zmm>=8`, `b_hi = dst_ymm>=8`, `ModRM = 0xC0 | ((src_zmm&7)<<3) | (dst_ymm&7)`, `imm8 = 0x01`), followed by 256-bit `vaddp` (`l_256=true`), then `vextractf128`, then 128-bit `vaddp` (`l_256=false`) and `vzeroupper`.",
+        "axon://crates/axon-metal/src/emit.rs#evex_vextractf64x4",
+    ),
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "EVEX 128-byte runtime pointer-overlap alias guard",
+        "soundness_invariant",
+        "For 2x-unrolled 512-bit ZMM store loops (`stride = 16 F64 / 32 F32 = 128 bytes`), guard every `eff_in != eff_out` with `(u64)(eff_out - eff_in - 1) < 127 || (u64)(eff_in - eff_out - 1) < 127 -> skip_vec` (`cmp r64, 127` fits signed `imm8`).",
+        "axon://crates/axon-metal/src/emit.rs#evex_alias_guard_128",
+    ),
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "EVEX vsqrtpd/ps, vminpd/ps, vmaxpd/ps encodings",
+        "encoding_spec",
+        "512-bit `vsqrtp` (`mm=1, w=!is_f32, vvvv=0, pp=if is_f32 { 0 } else { 1 }, op=0x51`), `vminp` (`op=0x5D`), `vmaxp` (`op=0x5F`); VEX3 256-bit equivalents use the exact same `mmmmm=1, op=0x51/0x5D/0x5F`.",
+        "axon://crates/axon-metal/src/emit.rs#evex_sqrt_min_max",
+    ),
+    (
+        "x86_64_evex_avx512_codegen",
+        "engineering",
+        "host_supports_avx512 runtime feature gate",
+        "runtime_gate",
+        "Always gate EVEX `vxorpd/vxorps` ZMM codegen on BOTH `is_x86_feature_detected!(\"avx512f\") && is_x86_feature_detected!(\"avx512dq\")`, keeping VEX3 AVX2 as automatic fallback.",
+        "axon://crates/axon-metal/src/emit.rs#avx512_feature_gate",
+    ),
     # --- GPU Targets: Blackwell sm_120 & RDNA 3.5 gfx1151 (4) ---
     (
         "gpu_targets",
@@ -464,6 +513,15 @@ INVARIANT_RULES: list[tuple[str, str, str, str, str, str, str]] = [
         "tools/forge_inkling_eval/**/*.py",
         "",
         r"cuda:0|CUDA_VISIBLE_DEVICES",
+    ),
+    (
+        "AXON-METAL-005",
+        "CRITICAL",
+        "AVX-512 EVEX b_hi/x_hi and disp8*64 soundness",
+        "NEVER hardcode `b_hi=true` or `x_hi=false` — always compute `r_hi = reg>=8`, `x_hi = idx>=8`, `b_hi = base_or_rm>=8` dynamically. Also ensure `disp8=1` encodes `+64` bytes (1 ZMM width) for 512-bit EVEX memory operands, not `+1` byte.",
+        "crates/axon-metal/src/emit.rs",
+        "",
+        r"b_hi|x_hi|disp8.*64|ZMM|zmm",
     ),
 ]
 
@@ -703,8 +761,8 @@ def _self_test() -> dict[str, Any]:
 
         summary = build_pack(db_path)
         assert summary["ok"] is True
-        assert summary["entries"] >= 32, f"expected >= 32 entries, got {summary['entries']}"
-        assert summary["invariant_rules"] >= 4
+        assert summary["entries"] >= 42, f"expected >= 42 entries, got {summary['entries']}"
+        assert summary["invariant_rules"] >= 5
 
         conn = sqlite3.connect(str(db_path))
         try:
@@ -724,6 +782,9 @@ def _self_test() -> dict[str, Any]:
             "vbroadcastsd": "0x19",
             "CountedLoop": "LoopCarry",
             "gfx1151": "Wave32",
+            "EVEX": "0x62",
+            "vextractf64x4": "0x1B",
+            "vsqrtpd": "0x51",
         }
         query_hits: dict[str, int] = {}
         for q, expected_sub in required_queries.items():
