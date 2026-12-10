@@ -465,6 +465,21 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
+    # --- Nemo++ v5 evolved presets (canonical real-248K-BPE: rmsnorm + logit_softcap=30.0 + MTP-1 on mamba2_mla/hc4/value-embed) ---
+    "nemo_v5_bpe_mla_mtp1": ArchSpec(
+        name="nemo_v5_bpe_mla_mtp1", category="evolved",
+        attn_type="mamba2_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=False,
+    ),
+    "nemo_v5_bpe_mla_engram_mtp1": ArchSpec(
+        name="nemo_v5_bpe_mla_engram_mtp1", category="evolved",
+        attn_type="mamba2_mla", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
 }
 
 ARCH_NAMES = tuple(ARCH_PRESETS.keys())
@@ -3007,8 +3022,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 50 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 50, f"expected 50 composable presets, got {len(ARCH_NAMES)}"
+    # 3) all 52 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    assert len(ARCH_NAMES) == 52, f"expected 52 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
