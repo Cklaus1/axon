@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,7 @@ ET = ZoneInfo("America/New_York")
 DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
 DEFAULT_MICODE_BIN = Path("/usr/local/bin/micode")
 DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/dual_code_reviewer.py")
+DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.sqlite")
 
 MAX_DIFF_CHARS = 24000
 MAX_ERROR_CHARS = 4000
@@ -127,6 +129,128 @@ def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Pat
 
 def _now_et() -> str:
     return datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+# ---------------------------------------------------------------------------
+# Pack #20: axon_lang_metal TKG (FTS5) context auto-injection
+# ---------------------------------------------------------------------------
+_TKG_TRIGGER_DOMAINS = {"rust_compiler", "axon_metal", "axon_lang", "compiler"}
+_TKG_TRIGGER_FILE_TOKENS = ("axon-metal", "axon-polyglot")
+
+_TKG_COMPILER_TERMS = (
+    "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10",
+    "V11", "V12", "V13", "V14", "V15",
+    "AVX2", "AVX512", "EVEX", "VEX3", "CountedLoop", "vfmadd", "vbroadcast",
+    "vmovupd", "vzeroupper", "sm_120", "gfx1151", "fPIC", "SIB", "rbp", "r13",
+    "MetalOp", "lower", "emit",
+)
+
+_TKG_ENGLISH_STOPWORDS = {
+    "this", "that", "with", "from", "have", "been", "were", "what", "when",
+    "which", "there", "their", "will", "your", "into", "for", "and", "the",
+    "should", "would", "could", "cannot", "does", "not", "are", "you", "all",
+    "can", "out", "how", "why", "use", "used", "using", "fix", "make", "need",
+    "just", "only", "then", "than", "them", "they", "its", "his", "her",
+    "file", "files", "code", "line", "lines", "run", "add", "bug", "test",
+    "tests", "pass", "passes", "error", "errors", "fail", "fails", "failed",
+    "function", "return", "returns", "value", "values", "type", "types",
+    "name", "names", "some", "any", "each", "other", "also", "keep",
+    "must", "may", "way", "ways", "case", "cases", "same", "diff", "diffs",
+    "want", "like", "work", "works", "working", "issue", "issues", "please",
+    "help", "helps", "helped", "good", "bad", "new", "old", "two", "one",
+    "three", "first", "second", "third", "next", "last", "best", "sure",
+    "very", "more", "less", "much", "many", "such", "per", "via",
+}
+
+_TKG_SAFE_TOKEN = re.compile(r"[^A-Za-z0-9_]")
+_TKG_WORD = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _build_axon_metal_tkg_context(
+    prompt: str,
+    files: list[str] | None,
+    domain: str,
+    tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
+    max_hits: int = 3,
+    max_chars: int = 1200,
+) -> tuple[str, int]:
+    """Auto-inject Pack #20 (`axon_lang_metal`) TKG FTS5 context for Rust/Metal prompts.
+
+    Triggers only for compiler-domain tasks or files touching `axon-metal` /
+    `axon-polyglot` / `.ax` / `.metal`.  Fails open: any missing DB or query
+    error returns `("", 0)` so the runner is never blocked by the TKG pack.
+    Returns `(context_text, hit_count)`.
+    """
+    try:
+        # --- Trigger gate -------------------------------------------------
+        triggered = domain.lower() in _TKG_TRIGGER_DOMAINS
+        if not triggered:
+            for f in files or []:
+                fl = f.lower()
+                if (
+                    any(tok in fl for tok in _TKG_TRIGGER_FILE_TOKENS)
+                    or fl.endswith(".ax")
+                    or fl.endswith(".metal")
+                ):
+                    triggered = True
+                    break
+        if not triggered:
+            return ("", 0)
+        if not tkg_db.is_file():
+            return ("", 0)
+
+        # --- Keyword extraction ------------------------------------------
+        raw_tokens = _TKG_WORD.findall(prompt or "")
+        lowered = {t.lower() for t in raw_tokens}
+        keywords: list[str] = []
+        seen_kw: set[str] = set()
+        for term in _TKG_COMPILER_TERMS:
+            if term.lower() in lowered:
+                kw = _TKG_SAFE_TOKEN.sub("", term)
+                if kw and kw.lower() not in seen_kw:
+                    seen_kw.add(kw.lower())
+                    keywords.append(kw)
+                if len(keywords) >= 6:
+                    break
+        for tok in raw_tokens:
+            if len(keywords) >= 6:
+                break
+            if len(tok) < 4 or tok.lower() in _TKG_ENGLISH_STOPWORDS:
+                continue
+            kw = _TKG_SAFE_TOKEN.sub("", tok)
+            if kw and kw.lower() not in seen_kw:
+                seen_kw.add(kw.lower())
+                keywords.append(kw)
+        if not keywords:
+            return ("", 0)
+
+        match_query = " OR ".join(keywords)
+
+        # --- FTS5 query (read-only; always fails open) --------------------
+        conn = sqlite3.connect(f"file:{tkg_db}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT k.subject, k.object FROM claims_fts f "
+                "JOIN knowledge_assets k ON k.rowid = f.rowid "
+                "WHERE claims_fts MATCH ? ORDER BY bm25(claims_fts) LIMIT ?",
+                (match_query, max(1, int(max_hits))),
+            ).fetchall()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if not rows:
+            return ("", 0)
+
+        body_lines = [f"- {str(subject).strip()}: {str(obj).strip()}" for subject, obj in rows]
+        text = "[AXON_LANG_METAL_TKG]\n" + "\n".join(body_lines)
+        if len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "..."
+        return (text, len(rows))
+    except Exception:
+        return ("", 0)
 
 
 def _sha256(*parts: str) -> str:
@@ -621,6 +745,7 @@ def run_micode_first(
     greenfield_timeout_s: int = 90,
     review_grace_s: int = 45,
     merkle_cone_filter: bool = False,
+    tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -655,7 +780,9 @@ def run_micode_first(
     merkle_prefilter_failed = False
 
     symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
-    attempt_prompt = f"{symbol_ctx}\n\n{prompt}" if symbol_ctx else prompt
+    tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx) if b]
+    attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
     last_review_verdict = "SKIPPED"
@@ -835,6 +962,8 @@ def run_micode_first(
             "merkle_impact_cone": merkle_cone,
             "merkle_prefilter_ran": merkle_prefilter_ran,
             "merkle_prefilter_failed": merkle_prefilter_failed,
+            "tkg_pack20_injected": bool(tkg_hits > 0),
+            "tkg_pack20_hits": tkg_hits,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -851,6 +980,8 @@ def run_micode_first(
             "review_grace_applied": review_grace_applied,
             "review_grace_s": review_grace_added_s,
             "merkle_impact_cone": merkle_cone,
+            "tkg_pack20_injected": bool(tkg_hits > 0),
+            "tkg_pack20_hits": tkg_hits,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -899,6 +1030,8 @@ def run_micode_first(
         "merkle_impact_cone": merkle_cone,
         "merkle_prefilter_ran": merkle_prefilter_ran,
         "merkle_prefilter_failed": merkle_prefilter_failed,
+        "tkg_pack20_injected": bool(tkg_hits > 0),
+        "tkg_pack20_hits": tkg_hits,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -916,6 +1049,8 @@ def run_micode_first(
         "review_grace_applied": review_grace_applied,
         "review_grace_s": review_grace_added_s,
         "merkle_impact_cone": merkle_cone,
+        "tkg_pack20_injected": bool(tkg_hits > 0),
+        "tkg_pack20_hits": tkg_hits,
     }
 
 
@@ -1819,6 +1954,100 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertIn("[AUTO-TRIAGE]", seen_prompts[1])
             self.assertIn("mod.py", seen_prompts[1])
             self.assertIn("line 17", seen_prompts[1])
+
+    def test_tkg_pack20_auto_injection(self) -> None:
+        """Pack #20: axon_lang_metal TKG FTS5 context auto-injection (hermetic)."""
+        with tempfile.TemporaryDirectory(prefix="tkg_pack20_") as td:
+            root = Path(td)
+            db_path = root / "axon_lang_metal.sqlite"
+
+            # --- Tiny hermetic TKG DB (never touches /var/lib/axon-forge) ---
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "CREATE TABLE knowledge_assets ("
+                    "rowid INTEGER PRIMARY KEY, subject TEXT NOT NULL, object TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE claims_fts USING fts5("
+                    "subject, object, content='knowledge_assets', content_rowid='rowid', "
+                    "tokenize='unicode61 remove_diacritics 2')"
+                )
+                conn.execute(
+                    "INSERT INTO knowledge_assets (rowid, subject, object) VALUES "
+                    "(1, 'VEX3 vbroadcastsd encoding', 'vbroadcastsd ymm_dst, xmm_src uses VEX3 0F38 0x19 opcode'),"
+                    "(2, 'x86-64 SIB encoding for rbp and r13 base registers', 'emit mod=01 disp8 for (base & 7) == 5')"
+                )
+                conn.execute("INSERT INTO claims_fts (rowid, subject, object) VALUES "
+                             "(1, 'VEX3 vbroadcastsd encoding', 'vbroadcastsd ymm_dst, xmm_src uses VEX3 0F38 0x19 opcode'),"
+                             "(2, 'x86-64 SIB encoding for rbp and r13 base registers', 'emit mod=01 disp8 for (base & 7) == 5')")
+                conn.commit()
+            finally:
+                conn.close()
+
+            # --- 1) Triggered domain injects the TKG context ---------------
+            seen_prompts: list[str] = []
+
+            def capture_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                seen_prompts.append(pr)
+                return 0, "ok", ""
+
+            res = run_micode_first(
+                prompt="Fix vbroadcastsd and rbp SIB encoding in the Metal emitter",
+                repo=root,
+                verify_cmd="pytest -q",
+                domain="rust_compiler",
+                forge_dir=root / "forge",
+                tkg_db=db_path,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/emit.rs b/emit.rs\n+// fixed\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertTrue(res["tkg_pack20_injected"])
+            self.assertGreaterEqual(res["tkg_pack20_hits"], 1)
+            self.assertTrue(seen_prompts, "invoke_fn was never called")
+            self.assertIn("[AXON_LANG_METAL_TKG]", seen_prompts[0])
+
+            # --- 2) Unrelated domain + files must NOT inject ---------------
+            seen_prompts.clear()
+            res2 = run_micode_first(
+                prompt="Refactor the python tooling lint config",
+                repo=root,
+                verify_cmd="pytest -q",
+                domain="python_tooling",
+                files=["setup.cfg"],
+                forge_dir=root / "forge2",
+                tkg_db=db_path,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/setup.cfg b/setup.cfg\n+\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertFalse(res2["tkg_pack20_injected"])
+            self.assertEqual(res2["tkg_pack20_hits"], 0)
+            self.assertTrue(seen_prompts)
+            self.assertNotIn("[AXON_LANG_METAL_TKG]", seen_prompts[0])
+
+            # --- 3) Missing DB path fails open cleanly ---------------------
+            missing_db = root / "does_not_exist.sqlite"
+            self.assertFalse(missing_db.is_file())
+            ctx, hits = _build_axon_metal_tkg_context(
+                "Fix vbroadcastsd and rbp encoding", ["emit.rs"], "rust_compiler", tkg_db=missing_db,
+            )
+            self.assertEqual((ctx, hits), ("", 0))
+
+            # Helper-level checks for the triggered and non-triggered paths
+            ctx3, hits3 = _build_axon_metal_tkg_context(
+                "Fix vbroadcastsd and rbp SIB encoding", None, "compiler", tkg_db=db_path,
+            )
+            self.assertIn("[AXON_LANG_METAL_TKG]", ctx3)
+            self.assertGreaterEqual(hits3, 1)
+            ctx4, hits4 = _build_axon_metal_tkg_context(
+                "Refactor lint config", ["setup.cfg"], "python_tooling", tkg_db=db_path,
+            )
+            self.assertEqual((ctx4, hits4), ("", 0))
 
 
 def main(argv: list[str] | None = None) -> int:
