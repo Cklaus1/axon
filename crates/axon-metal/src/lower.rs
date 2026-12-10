@@ -372,6 +372,21 @@ impl LowerCtx {
                     if l_ty.is_float() {
                         return Err(err_unsupported(self.target, &format!("float shift {op:?}")));
                     }
+                    // Shift-by-0 elision: shifting a plain non-Secret integer scalar by
+                    // zero is the identity, so return the lowered operand directly and
+                    // emit no redundant shift node. `Secret` operands (and any non
+                    // integer-scalar type) keep the shift node so taint and timing are
+                    // preserved.
+                    if shift == 0
+                        && matches!(
+                            l_ty,
+                            MetalType::Scalar(
+                                ScalarType::I64 | ScalarType::I32 | ScalarType::U64 | ScalarType::U32
+                            )
+                        )
+                    {
+                        return Ok((l_id, l_ty, l_cls));
+                    }
                     let id = self.fresh("sh");
                     let mop = match op {
                         BinOp::Shl => MetalOp::Shl { val: l_id, shift },
@@ -588,6 +603,24 @@ impl LowerCtx {
                             self.seq = saved_seq;
                             self.pending_vs_tokens.truncate(saved_vs);
                         }
+                        // x & -1 / -1 & x: elide the BitAnd when the other side is an
+                        // integer scalar (the all-ones mask is the multiplicative/bitwise
+                        // identity). Same single-lowering contract as the arms above:
+                        // speculative probe, clean rollback on float/pointer/Secret/Bool.
+                        BinOp::BitAnd if l_const == Some(-1) || r_const == Some(-1) => {
+                            let mark = out.len();
+                            let saved_seq = self.seq;
+                            let saved_vs = self.pending_vs_tokens.len();
+                            let var_e = if l_const == Some(-1) { rhs } else { lhs };
+                            if let Ok((vid, vty, vcls)) = self.lower_expr(var_e, out) {
+                                if plain_int_scalar(&vty) {
+                                    return Ok((vid, vty, vcls));
+                                }
+                            }
+                            out.truncate(mark);
+                            self.seq = saved_seq;
+                            self.pending_vs_tokens.truncate(saved_vs);
+                        }
                         // x * 1: elide the Mul when the other side is an integer scalar.
                         BinOp::Mul if l_const == Some(1) || r_const == Some(1) => {
                             let mark = out.len();
@@ -690,6 +723,12 @@ impl LowerCtx {
                 Ok((id, mty, fcls))
             }
             Expr::Select { cond, then_expr, else_expr } => {
+                // Constant-boolean fold: when the condition is a compile-time boolean
+                // literal, lower ONLY the selected branch and emit no `MetalOp::Select`
+                // at all (the unselected branch is never lowered).
+                if let Expr::BoolLit { value } = cond.as_ref() {
+                    return self.lower_expr(if *value { then_expr } else { else_expr }, out);
+                }
                 let (c_id, _, c_cls) = self.lower_expr(cond, out)?;
                 let (t_id, t_ty, t_cls) = self.lower_expr(then_expr, out)?;
                 let (e_id, _, e_cls) = self.lower_expr(else_expr, out)?;
@@ -3755,5 +3794,195 @@ def shr_const(x: int) -> int:
         verify_module_strict(&mm, None, false).expect("mul8_shl must verify");
         let em = crate::emit::emit_metal_x86_64(&mm, None).expect("must emit x86-64");
         assert!(!em.binary_sha256.is_empty());
+    }
+
+    // ---- Peephole: shift-by-0 elision ----
+
+    #[test]
+    fn test_peephole_shift_by_zero_elided() {
+        // `x << 0`, `x >> 0`, `x >>> 0` on a plain integer scalar are identities:
+        // they must emit zero shift nodes.
+        let shift_ops = [BinOp::Shl, BinOp::Shr, BinOp::UShr];
+        for (i, sop) in shift_ops.iter().enumerate() {
+            let mm = lower_single_fn(&format!("shz{i}"), Expr::BinOp {
+                op: sop.clone(),
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 0 }),
+            });
+            assert_eq!(
+                count_nodes(&mm, &|op| matches!(op, MetalOp::Shl { .. } | MetalOp::Sar { .. } | MetalOp::Shr { .. })),
+                0,
+                "{sop:?} by 0 must elide the shift node"
+            );
+            verify_module_strict(&mm, None, false)
+                .expect("shift-by-0 elision must verify");
+        }
+
+        // A nonzero shift still emits its node (guard against over-elision).
+        let mm_nz = lower_single_fn("sh_nz", Expr::BinOp {
+            op: BinOp::Shl,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 2 }),
+        });
+        assert!(count_nodes(&mm_nz, &|op| matches!(op, MetalOp::Shl { shift: 2, .. })) >= 1,
+            "x << 2 must still emit Shl");
+    }
+
+    #[test]
+    fn test_peephole_shift_by_zero_keeps_secret_shift() {
+        // `Secret(x) << 0` must retain the shift node so Secret taint/timing is
+        // preserved (never silently declassify or strip the operation).
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
+        ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
+        let mut nodes = Vec::new();
+        let (_, ty, _) = ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::Shl,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::IntLit { value: 0 }),
+            },
+            &mut nodes,
+        ).expect("Secret(x) << 0 must lower");
+        assert!(matches!(ty, MetalType::Secret(_)), "Secret taint must be preserved");
+        assert!(nodes.iter().any(|n| matches!(n.op, MetalOp::Shl { shift: 0, .. })),
+            "Secret(x) << 0 must keep the Shl node (taint/timing preserved)");
+    }
+
+    // ---- Peephole: all-ones mask identity (x & -1) ----
+
+    #[test]
+    fn test_peephole_all_ones_mask_identity() {
+        // `x & -1` and `-1 & x` are identities on plain integer scalars: zero
+        // `BitAnd` nodes must be emitted.
+        for (i, (lhs, rhs)) in [
+            (
+                Box::new(Expr::Var { name: "x".into() }),
+                Box::new(Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::IntLit { value: 1 }) }),
+            ),
+            (
+                Box::new(Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::IntLit { value: 1 }) }),
+                Box::new(Expr::Var { name: "x".into() }),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mm = lower_single_fn(&format!("andm1{i}"), Expr::BinOp {
+                op: BinOp::BitAnd,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            });
+            assert_eq!(
+                count_nodes(&mm, &|op| matches!(op, MetalOp::BitAnd { .. })),
+                0,
+                "x & -1 / -1 & x must elide the BitAnd"
+            );
+            verify_module_strict(&mm, None, false)
+                .expect("all-ones mask identity must verify");
+        }
+
+        // A non-identity mask still emits its node (guard against over-elision).
+        let mm_nz = lower_single_fn("andm1_other", Expr::BinOp {
+            op: BinOp::BitAnd,
+            lhs: Box::new(Expr::Var { name: "x".into() }),
+            rhs: Box::new(Expr::IntLit { value: 15 }),
+        });
+        assert!(count_nodes(&mm_nz, &|op| matches!(op, MetalOp::BitAnd { .. })) >= 1,
+            "x & 15 must still emit BitAnd");
+    }
+
+    #[test]
+    fn test_peephole_all_ones_mask_keeps_secret_mask() {
+        // `Secret(x) & -1` must retain the `BitAnd` node: taint must not be elided.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
+        ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
+        let mut nodes = Vec::new();
+        let (_, ty, _) = ctx.lower_expr(
+            &Expr::BinOp {
+                op: BinOp::BitAnd,
+                lhs: Box::new(Expr::Var { name: "x".into() }),
+                rhs: Box::new(Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::IntLit { value: 1 }) }),
+            },
+            &mut nodes,
+        ).expect("Secret(x) & -1 must lower");
+        assert!(matches!(ty, MetalType::Secret(_)), "Secret taint must be preserved");
+        assert!(nodes.iter().any(|n| matches!(n.op, MetalOp::BitAnd { .. })),
+            "Secret(x) & -1 must keep the BitAnd (taint must not be elided)");
+    }
+
+    // ---- Peephole: constant-boolean Select folding ----
+
+    #[test]
+    fn test_peephole_const_bool_select_folds() {
+        // `Select(BoolLit(true), x + 1, x * 7)` must lower ONLY the then branch:
+        // zero `Select`, zero `Mul`, the `Add` survives.
+        let mut ctx = LowerCtx {
+            target: TargetArch::X86_64,
+            seq: 0,
+            env: HashMap::new(),
+            pending_vs_tokens: Vec::new(),
+        };
+        ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I64), RegClass::Gp));
+        let mut nodes_t = Vec::new();
+        ctx.lower_expr(
+            &Expr::Select {
+                cond: Box::new(Expr::BoolLit { value: true }),
+                then_expr: Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 1 }),
+                }),
+                else_expr: Box::new(Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 7 }),
+                }),
+            },
+            &mut nodes_t,
+        ).expect("Select(true, ...) must lower");
+        assert!(!nodes_t.iter().any(|n| matches!(n.op, MetalOp::Select { .. })),
+            "Select(true, ..) must not emit MetalOp::Select");
+        assert!(!nodes_t.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "Select(true, ..) must not lower the else branch (zero Mul)");
+        assert!(nodes_t.iter().any(|n| matches!(n.op, MetalOp::Add { .. })),
+            "Select(true, ..) must lower the then branch (Add)");
+
+        // `Select(BoolLit(false), x + 1, x * 7)` must lower ONLY the else branch:
+        // zero `Select`, zero `Add`, the `Mul` survives.
+        let mut nodes_f = Vec::new();
+        ctx.lower_expr(
+            &Expr::Select {
+                cond: Box::new(Expr::BoolLit { value: false }),
+                then_expr: Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 1 }),
+                }),
+                else_expr: Box::new(Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var { name: "x".into() }),
+                    rhs: Box::new(Expr::IntLit { value: 7 }),
+                }),
+            },
+            &mut nodes_f,
+        ).expect("Select(false, ...) must lower");
+        assert!(!nodes_f.iter().any(|n| matches!(n.op, MetalOp::Select { .. })),
+            "Select(false, ..) must not emit MetalOp::Select");
+        assert!(!nodes_f.iter().any(|n| matches!(n.op, MetalOp::Add { .. })),
+            "Select(false, ..) must not lower the then branch (zero Add)");
+        assert!(nodes_f.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "Select(false, ..) must lower the else branch (Mul)");
     }
 }
