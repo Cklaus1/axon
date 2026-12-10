@@ -138,6 +138,92 @@ fn get_xmm(xmm_map: &HashMap<String, u8>, id: &str) -> Result<u8> {
     })
 }
 
+/// IEEE-754 NaN-safe float compare branch helper.
+///
+/// Emits `ucomisd lx, rx` and returns the `jcc_rel32_placeholder` patch offsets that
+/// jump to FALSE (the else/skip label) whenever `(lx pred rx)` is false **OR either
+/// operand is NaN** — except for `Ne`, where IEEE-754 mandates `NaN != x` is TRUE.
+///
+/// `ucomisd` flag semantics: ordered-equal sets `ZF=1,PF=0`; unordered (NaN) sets
+/// `ZF=1,PF=1,CF=1`; less-than sets `CF=1,ZF=0`; greater sets `CF=0,ZF=0`.
+/// Like `emit_fcmp_branch_if_false`, but for predicates that also define a TRUE target
+/// (only `Ne` does: `NaN != x` is TRUE, so the `jp` stub must jump past the false-jump).
+///
+/// Returns `(false_patches, true_patch)`; `true_patch` is `None` unless a TRUE jump stub
+/// was emitted. Callers patch `true_patch` to the instruction after the "then" side and
+/// every `false_patch` to the instruction after the select/if merge point.
+fn emit_fcmp_branch(
+    asm: &mut X86Asm,
+    pred: CmpOp,
+    lx: u8,
+    rx: u8,
+) -> Result<(Vec<usize>, Option<usize>)> {
+    match pred {
+        CmpOp::Ne => {
+            // IEEE-754 `NaN != x` is TRUE; `x != x` is FALSE only when ordered-equal.
+            // ucomisd flags: ordered-equal ZF=1,PF=0; unordered(NaN) ZF=1,PF=1,CF=1;
+            // ordered-unequal ZF=0. Correct layout:
+            //   ucomisd lx, rx
+            //   jp   .Ltrue    ; unordered (NaN) -> TRUE-target
+            //   je   .Lfalse   ; ordered-equal   -> FALSE-target
+            //   <fall through TRUE>  ; ordered-unequal -> TRUE
+            asm.ucomisd_xmm(lx, rx);
+            let jp = asm.jcc_rel32_placeholder(0x8A); // jp: NaN -> TRUE
+            let je = asm.jcc_rel32_placeholder(0x84); // je: ordered-equal -> FALSE
+            Ok((vec![je], Some(jp)))
+        }
+        _ => {
+            let false_patches = emit_fcmp_branch_if_false(asm, pred, lx, rx)?;
+            Ok((false_patches, None))
+        }
+    }
+}
+
+fn emit_fcmp_branch_if_false(asm: &mut X86Asm, pred: CmpOp, lx: u8, rx: u8) -> Result<Vec<usize>> {
+    Ok(match pred {
+        CmpOp::TestZero => {
+            return Err(MetalError::EmitError {
+                target: "x86_64".into(),
+                msg: "CmpOp::TestZero is not supported on float operands".into(),
+            });
+        }
+        // Gt: `lx > rx` true iff CF=0 && ZF=0 (`ja`); false on CF=1 || ZF=1 (`jbe`).
+        // On NaN CF=1,ZF=1 -> `jbe` jumps FALSE (correct: NaN > x is false).
+        CmpOp::Gt => {
+            asm.ucomisd_xmm(lx, rx);
+            vec![asm.jcc_rel32_placeholder(0x86)] // jbe
+        }
+        // Ge: `lx >= rx` true iff CF=0 (`jae`); false on CF=1 (`jb`).
+        // On NaN CF=1 -> `jb` jumps FALSE (correct).
+        CmpOp::Ge => {
+            asm.ucomisd_xmm(lx, rx);
+            vec![asm.jcc_rel32_placeholder(0x82)] // jb
+        }
+        // Lt: `lx < rx` == `rx > lx`: compare reversed, same as Gt.
+        CmpOp::Lt => {
+            asm.ucomisd_xmm(rx, lx);
+            vec![asm.jcc_rel32_placeholder(0x86)] // jbe
+        }
+        // Le: `lx <= rx` == `rx >= lx`: compare reversed, same as Ge.
+        CmpOp::Le => {
+            asm.ucomisd_xmm(rx, lx);
+            vec![asm.jcc_rel32_placeholder(0x82)] // jb
+        }
+        // Eq: true iff ZF=1 && PF=0. False on PF=1 (unordered/NaN, `jp`) OR ZF=0 (`jne`).
+        CmpOp::Eq => {
+            asm.ucomisd_xmm(lx, rx);
+            vec![asm.jcc_rel32_placeholder(0x8A), asm.jcc_rel32_placeholder(0x85)] // jp, jne
+        }
+        // Ne is handled by `emit_fcmp_branch` (it needs a TRUE target for NaN).
+        CmpOp::Ne => {
+            return Err(MetalError::EmitError {
+                target: "x86_64".into(),
+                msg: "CmpOp::Ne must go through emit_fcmp_branch (needs TRUE target)".into(),
+            });
+        }
+    })
+}
+
 fn mark_op_uses(
     op: &MetalOp,
     idx: usize,
@@ -304,6 +390,8 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     // Map SSA value ID -> physical XMM register for scalar `f64` values (SysV float args).
     let mut xmm_map: HashMap<String, u8> = HashMap::new();
     let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
+    // Map `Cmp` SSA ID -> (pred, lhs_xmm, rhs_xmm) for IEEE-754 NaN-safe float comparisons.
+    let mut fcmp_map: HashMap<String, (CmpOp, u8, u8)> = HashMap::new();
     let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
     let mut used_xmms: Vec<u8> = Vec::new();
@@ -374,6 +462,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         &mut reg_map,
         &mut xmm_map,
         &mut cmp_map,
+        &mut fcmp_map,
         &mut index_bytes_map,
         &mut free_regs,
         &mut reg_owner,
@@ -400,6 +489,7 @@ fn emit_x86_nodes(
     reg_map: &mut HashMap<String, Reg64>,
     xmm_map: &mut HashMap<String, u8>,
     cmp_map: &mut HashMap<String, (CmpOp, Reg64, Reg64)>,
+    fcmp_map: &mut HashMap<String, (CmpOp, u8, u8)>,
     index_bytes_map: &mut HashMap<String, (Reg64, ScalarType)>,
     free_regs: &mut Vec<Reg64>,
     reg_owner: &mut Vec<(Reg64, String)>,
@@ -745,95 +835,202 @@ fn emit_x86_nodes(
                 }
             }
             MetalOp::Cmp { pred, lhs, rhs } => {
-                let lr = get_reg(reg_map, lhs)?;
-                let rr = get_reg(reg_map, rhs)?;
-                // Flag-only comparison: intentionally NOT inserted into `reg_map` so any
-                // unsupported non-Select/non-If consumer fails cleanly via `get_reg`.
-                cmp_map.insert(node.id.clone(), (*pred, lr, rr));
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
+                    // Float comparison: require BOTH operands bound to XMM (fail closed on
+                    // mixed int/float operands) and record the IEEE-754 NaN-safe branch data.
+                    let lx = get_xmm(xmm_map, lhs)?;
+                    let rx = get_xmm(xmm_map, rhs)?;
+                    fcmp_map.insert(node.id.clone(), (*pred, lx, rx));
+                } else {
+                    let lr = get_reg(reg_map, lhs)?;
+                    let rr = get_reg(reg_map, rhs)?;
+                    // Flag-only comparison: intentionally NOT inserted into `reg_map` so any
+                    // unsupported non-Select/non-If consumer fails cleanly via `get_reg`.
+                    cmp_map.insert(node.id.clone(), (*pred, lr, rr));
+                }
             }
             MetalOp::Select { cond, then_val, else_val } => {
-                let tr = get_reg(reg_map, then_val)?;
-                let er = get_reg(reg_map, else_val)?;
-                // Allocate a fresh register strictly disjoint from `tr`, `er`, `cond`, and cmp operands
-                let dst = alloc_reg(&node.id)?;
-                asm.mov_r64_r64(dst, er);
-                let cmov_cc = if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
-                    match pred {
-                        CmpOp::TestZero => {
-                            asm.test_r64_r64(lr, rr);
-                            0x44u8 // cmove (ZF == 1)
-                        }
-                        CmpOp::Eq => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x44 // cmove
-                        }
-                        CmpOp::Ne => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x45 // cmovne
-                        }
-                        CmpOp::Lt => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x4C // cmovl
-                        }
-                        CmpOp::Le => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x4E // cmovle
-                        }
-                        CmpOp::Gt => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x4F // cmovg
-                        }
-                        CmpOp::Ge => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x4D // cmovge
-                        }
+                if xmm_map.contains_key(then_val) || xmm_map.contains_key(else_val) {
+                    // Case A: F64 result. Require BOTH arms bound to XMM (fail closed on
+                    // mixed int/float select arms).
+                    let tx = get_xmm(xmm_map, then_val)?;
+                    let ex = get_xmm(xmm_map, else_val)?;
+                    let dst = alloc_xmm(&node.id)?;
+                    // Default to `else_val`, then conditionally overwrite with `then_val`.
+                    if dst != ex {
+                        asm.movapd_xmm(dst, ex);
                     }
+                    let mut true_patch = None;
+                    let false_patches = if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
+                        let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                        true_patch = true_p;
+                        patches
+                    } else if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
+                        // Integer-operand Cmp condition feeding a float Select: invert the
+                        // predicate exactly as `MetalOp::If` does for GP comparisons.
+                        let jcc = match pred {
+                            CmpOp::TestZero => {
+                                asm.test_r64_r64(lr, rr);
+                                0x85u8 // jne: false when ZF==0 (TestZero is true when ZF==1)
+                            }
+                            CmpOp::Eq => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x85 // jne
+                            }
+                            CmpOp::Ne => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x84 // je
+                            }
+                            CmpOp::Lt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8D // jge
+                            }
+                            CmpOp::Le => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8F // jg
+                            }
+                            CmpOp::Gt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8E // jle
+                            }
+                            CmpOp::Ge => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8C // jl
+                            }
+                        };
+                        vec![asm.jcc_rel32_placeholder(jcc)]
+                    } else {
+                        let cr = get_reg(reg_map, cond)?;
+                        asm.test_r64_r64(cr, cr);
+                        vec![asm.jcc_rel32_placeholder(0x84)] // je: false when cond == 0
+                    };
+                    // A TRUE-target stub (only `Ne` float conditions produce one) must
+                    // land on the then-move itself, so patch it BEFORE emitting it.
+                    if let Some(p) = true_patch {
+                        asm.patch_rel32(p, asm.pos());
+                    }
+                    // Fall through with the condition TRUE: overwrite with `then_val`.
+                    if dst != tx {
+                        asm.movapd_xmm(dst, tx);
+                    }
+                    let end_pos = asm.pos();
+                    for p in false_patches {
+                        asm.patch_rel32(p, end_pos);
+                    }
+                    xmm_map.insert(node.id.clone(), dst);
+                } else if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
+                    // Case B: GP result values driven by a float comparison condition
+                    // (e.g. `if x < 0.0 { 1 } else { 0 }`).
+                    let tr = get_reg(reg_map, then_val)?;
+                    let er = get_reg(reg_map, else_val)?;
+                    let dst = alloc_reg(&node.id)?;
+                    asm.mov_r64_r64(dst, er);
+                    let (false_patches, true_patch) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                    // A TRUE-target stub (only `Ne`) must land on the then-move itself.
+                    if let Some(p) = true_patch {
+                        asm.patch_rel32(p, asm.pos());
+                    }
+                    asm.mov_r64_r64(dst, tr);
+                    let end_pos = asm.pos();
+                    for p in false_patches {
+                        asm.patch_rel32(p, end_pos);
+                    }
+                    reg_map.insert(node.id.clone(), dst);
                 } else {
-                    let cr = get_reg(reg_map, cond)?;
-                    asm.test_r64_r64(cr, cr);
-                    0x45u8 // cmovne (cond != 0)
-                };
-                asm.cmovcc_r64_r64(cmov_cc, dst, tr);
-                reg_map.insert(node.id.clone(), dst);
+                    // Case C: GP values + GP condition -> branchless `cmovcc` path.
+                    let tr = get_reg(reg_map, then_val)?;
+                    let er = get_reg(reg_map, else_val)?;
+                    // Allocate a fresh register strictly disjoint from `tr`, `er`, `cond`, and cmp operands
+                    let dst = alloc_reg(&node.id)?;
+                    asm.mov_r64_r64(dst, er);
+                    let cmov_cc = if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
+                        match pred {
+                            CmpOp::TestZero => {
+                                asm.test_r64_r64(lr, rr);
+                                0x44u8 // cmove (ZF == 1)
+                            }
+                            CmpOp::Eq => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x44 // cmove
+                            }
+                            CmpOp::Ne => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x45 // cmovne
+                            }
+                            CmpOp::Lt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x4C // cmovl
+                            }
+                            CmpOp::Le => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x4E // cmovle
+                            }
+                            CmpOp::Gt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x4F // cmovg
+                            }
+                            CmpOp::Ge => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x4D // cmovge
+                            }
+                        }
+                    } else {
+                        let cr = get_reg(reg_map, cond)?;
+                        asm.test_r64_r64(cr, cr);
+                        0x45u8 // cmovne (cond != 0)
+                    };
+                    asm.cmovcc_r64_r64(cmov_cc, dst, tr);
+                    reg_map.insert(node.id.clone(), dst);
+                }
             }
             MetalOp::If { cond, then_body, else_body } => {
-                let jcc_false = if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
-                    match pred {
-                        CmpOp::TestZero => {
-                            asm.test_r64_r64(lr, rr);
-                            0x85u8 // jne (false when ZF==0)
-                        }
-                        CmpOp::Eq => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x85 // jne
-                        }
-                        CmpOp::Ne => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x84 // je
-                        }
-                        CmpOp::Lt => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x8D // jge
-                        }
-                        CmpOp::Le => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x8F // jg
-                        }
-                        CmpOp::Gt => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x8E // jle
-                        }
-                        CmpOp::Ge => {
-                            asm.cmp_r64_r64(lr, rr);
-                            0x8C // jl
-                        }
-                    }
+                // For a float condition we need both a FALSE-target (when the predicate
+                // is false / unordered) and, for `Ne`, a TRUE-target (NaN != x is TRUE).
+                // `emit_fcmp_branch` returns `(false_patches, true_patch)`.
+                let mut true_patch = None;
+                let false_patches = if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
+                    let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                    true_patch = true_p;
+                    patches
                 } else {
-                    let cr = get_reg(reg_map, cond)?;
-                    asm.test_r64_r64(cr, cr);
-                    0x84u8 // je (false when cond == 0)
+                    let jcc_false = if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
+                        match pred {
+                            CmpOp::TestZero => {
+                                asm.test_r64_r64(lr, rr);
+                                0x85u8 // jne (false when ZF==0)
+                            }
+                            CmpOp::Eq => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x85 // jne
+                            }
+                            CmpOp::Ne => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x84 // je
+                            }
+                            CmpOp::Lt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8D // jge
+                            }
+                            CmpOp::Le => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8F // jg
+                            }
+                            CmpOp::Gt => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8E // jle
+                            }
+                            CmpOp::Ge => {
+                                asm.cmp_r64_r64(lr, rr);
+                                0x8C // jl
+                            }
+                        }
+                    } else {
+                        let cr = get_reg(reg_map, cond)?;
+                        asm.test_r64_r64(cr, cr);
+                        0x84u8 // je (false when cond == 0)
+                    };
+                    vec![asm.jcc_rel32_placeholder(jcc_false)]
                 };
-                let j_else = asm.jcc_rel32_placeholder(jcc_false);
                 // Pin every outer-owned register while lowering branches so inner recycling
                 // never clobbers a value live after the `If` or in `else_body`.
                 let mut branch_pinned = outer_pinned.clone();
@@ -846,11 +1043,17 @@ fn emit_x86_nodes(
                 let mut then_reg_map = reg_map.clone();
                 let mut then_xmm_map = xmm_map.clone();
                 let mut then_cmp_map = cmp_map.clone();
+                let mut then_fcmp_map = fcmp_map.clone();
                 let mut then_idx_map = index_bytes_map.clone();
                 let mut then_free = free_regs.clone();
                 let mut then_owner = reg_owner.clone();
                 let mut then_free_x = free_xmms.clone();
                 let mut then_owner_x = xmm_owner.clone();
+                // A `true_patch` (produced by `CmpOp::Ne` for unordered/NaN inputs)
+                // lands directly at the start of `then_body`.
+                if let Some(p) = true_patch {
+                    asm.patch_rel32(p, asm.pos());
+                }
                 emit_x86_nodes(
                     then_body,
                     no_frame,
@@ -858,6 +1061,7 @@ fn emit_x86_nodes(
                     &mut then_reg_map,
                     &mut then_xmm_map,
                     &mut then_cmp_map,
+                    &mut then_fcmp_map,
                     &mut then_idx_map,
                     &mut then_free,
                     &mut then_owner,
@@ -867,14 +1071,19 @@ fn emit_x86_nodes(
                 )?;
                 if else_body.is_empty() {
                     let end_pos = asm.pos();
-                    asm.patch_rel32(j_else, end_pos);
+                    for p in false_patches {
+                        asm.patch_rel32(p, end_pos);
+                    }
                 } else {
                     let j_end = asm.jmp_rel32_placeholder();
                     let else_pos = asm.pos();
-                    asm.patch_rel32(j_else, else_pos);
+                    for p in false_patches {
+                        asm.patch_rel32(p, else_pos);
+                    }
                     let mut else_reg_map = reg_map.clone();
                     let mut else_xmm_map = xmm_map.clone();
                     let mut else_cmp_map = cmp_map.clone();
+                    let mut else_fcmp_map = fcmp_map.clone();
                     let mut else_idx_map = index_bytes_map.clone();
                     let mut else_free = free_regs.clone();
                     let mut else_owner = reg_owner.clone();
@@ -887,6 +1096,7 @@ fn emit_x86_nodes(
                         &mut else_reg_map,
                         &mut else_xmm_map,
                         &mut else_cmp_map,
+                        &mut else_fcmp_map,
                         &mut else_idx_map,
                         &mut else_free,
                         &mut else_owner,
@@ -6386,7 +6596,7 @@ mod tests {
         let em = emit_metal_x86_64(&mod_, None).expect("f64 mem kernel emit failed");
         assert!(em.verify_post.passed, "post-emit verify failed: {:?}", em.verify_post.diagnostics);
         let jit = NativeJitModule::from_artifact(&em.artifact).expect("JIT mmap failed");
-        let mut buf = [1.5f64, 2.5, 3.5];
+        let buf = [1.5f64, 2.5, 3.5];
         unsafe {
             let f: fn(*const f64) -> i64 = jit.get_fn("memk").expect("missing memk symbol");
             let rc = f(buf.as_ptr());
@@ -6395,5 +6605,470 @@ mod tests {
         assert_eq!(buf[0], 3.75, "x[0] should be 1.5 * 2.5");
         assert_eq!(buf[1], 2.5, "x[1] untouched");
         assert_eq!(buf[2], 3.5, "x[2] untouched");
+    }
+
+    // ========================================================================
+    // IEEE-754 NaN-safe F64 `Cmp` + `Select` + `If` live-JIT parity tests
+    // ========================================================================
+
+    fn i64_param(name: &str) -> MetalParam {
+        MetalParam {
+            name: name.into(),
+            ty: MetalType::Scalar(ScalarType::I64),
+            class: RegClass::Gp,
+            pin: None,
+        }
+    }
+
+    fn ptr_f64_param(name: &str) -> MetalParam {
+        MetalParam {
+            name: name.into(),
+            ty: MetalType::Ptr {
+                space: AddrSpace::Global,
+                elem: ScalarType::F64,
+                layout: None,
+                residency: None,
+                noalias: false,
+            },
+            class: RegClass::Gp,
+            pin: None,
+        }
+    }
+
+    fn node_with_ty(id: &str, op: MetalOp) -> MetalNode {
+        MetalNode::new(id, op).with_ty(f64_ty(), RegClass::Xmm)
+    }
+
+    fn float_const(id: &str, value: f64) -> MetalNode {
+        node_with_ty(id, MetalOp::FloatConst { value })
+    }
+
+    fn cmp_node(id: &str, pred: CmpOp, lhs: &str, rhs: &str) -> MetalNode {
+        MetalNode::new(id, MetalOp::Cmp {
+            pred,
+            lhs: lhs.into(),
+            rhs: rhs.into(),
+        })
+    }
+
+    fn select_node(id: &str, cond: &str, then_val: &str, else_val: &str) -> MetalNode {
+        MetalNode::new(id, MetalOp::Select {
+            cond: cond.into(),
+            then_val: then_val.into(),
+            else_val: else_val.into(),
+        })
+    }
+
+    fn ret_f64(id: &str, val: &str) -> MetalNode {
+        MetalNode::new(id, MetalOp::Return { value: Some(val.into()) })
+    }
+
+    fn ret_i64(id: &str, val: &str) -> MetalNode {
+        MetalNode::new(id, MetalOp::Return { value: Some(val.into()) })
+    }
+
+    fn i64_kernel(name: &str, params: Vec<MetalParam>, body: Vec<MetalNode>) -> MetalKernel {
+        MetalKernel {
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            ..kernel(name, params, body)
+        }
+    }
+
+    fn jit_artifact(mod_: &MetalModule) -> NativeJitModule {
+        let em = emit_metal_x86_64(mod_, None).expect("x86_64 emit failed");
+        assert!(
+            em.verify_post.passed,
+            "post-emit verify failed: {:?}",
+            em.verify_post.diagnostics
+        );
+        NativeJitModule::from_artifact(&em.artifact).expect("JIT mmap failed")
+    }
+
+    // relu_f64(x) = (x > 0.0) ? x : 0.0 — exercises `Cmp(Gt)` on XMM operands
+    // feeding an F64 `Select`, including the IEEE-754 rule `NaN > 0.0` is FALSE.
+    #[test]
+    fn test_x86_f64_cmp_select_clamp_and_nan_jit_parity() {
+        // relu: p0 > 0.0 -> p0 else 0.0
+        let relu_body = vec![
+            float_const("c0", 0.0),
+            cmp_node("cmp", CmpOp::Gt, "p0", "c0"),
+            node_with_ty("sel", MetalOp::Select {
+                cond: "cmp".into(),
+                then_val: "p0".into(),
+                else_val: "c0".into(),
+            }),
+            ret_f64("ret", "sel"),
+        ];
+        let mut mod_ = MetalModule::new("relu_mod");
+        mod_.kernels.push(kernel("relu", vec![f64_param("p0")], relu_body));
+
+        // gt1: p0 > 1.0 -> 1 else 0 (float compare, GP select arms -> Case B branch)
+        let gt1_body = vec![
+            float_const("c1", 1.0),
+            cmp_node("cmp", CmpOp::Gt, "p0", "c1"),
+            MetalNode::new("one", MetalOp::IntConst { value: 1 }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("sel", MetalOp::Select {
+                cond: "cmp".into(),
+                then_val: "one".into(),
+                else_val: "zero".into(),
+            }),
+            ret_i64("ret", "sel"),
+        ];
+        let mut mod_gt = MetalModule::new("gt1_mod");
+        mod_gt.kernels.push(i64_kernel(
+            "gt1",
+            vec![f64_param("p0")],
+            gt1_body,
+        ));
+
+        // clamp: (p0 < lo) -> lo; (p0 > hi) -> hi; else p0 (nested selects)
+        let clamp_body = vec![
+            float_const("clo", -1.0),
+            float_const("chi", 1.0),
+            cmp_node("cmplt", CmpOp::Lt, "p0", "clo"),
+            node_with_ty("sello", MetalOp::Select {
+                cond: "cmplt".into(),
+                then_val: "clo".into(),
+                else_val: "p0".into(),
+            }),
+            cmp_node("cmpgt", CmpOp::Gt, "sello", "chi"),
+            node_with_ty("selhi", MetalOp::Select {
+                cond: "cmpgt".into(),
+                then_val: "chi".into(),
+                else_val: "sello".into(),
+            }),
+            ret_f64("ret", "selhi"),
+        ];
+        let mut mod_clamp = MetalModule::new("clamp_mod");
+        mod_clamp.kernels.push(kernel(
+            "clamp",
+            vec![f64_param("p0")],
+            clamp_body,
+        ));
+
+        let jit_relu = jit_artifact(&mod_);
+        let jit_gt = jit_artifact(&mod_gt);
+        let jit_clamp = jit_artifact(&mod_clamp);
+
+        unsafe {
+            let relu: fn(f64) -> f64 = jit_relu.get_fn("relu").expect("missing relu symbol");
+            assert_eq!(relu(-2.0), 0.0, "relu(-2) must be 0");
+            assert_eq!(relu(0.0), 0.0, "relu(0) must be 0");
+            assert_eq!(relu(2.5), 2.5, "relu(2.5) must be 2.5");
+            assert_eq!(relu(f64::NAN), 0.0, "NaN > 0.0 is FALSE -> relu(NaN) == 0.0");
+
+            let gt1: fn(f64) -> i64 = jit_gt.get_fn("gt1").expect("missing gt1 symbol");
+            assert_eq!(gt1(2.0), 1, "2.0 > 1.0");
+            assert_eq!(gt1(1.0), 0, "1.0 > 1.0 is false");
+            assert_eq!(gt1(0.0), 0, "0.0 > 1.0 is false");
+            assert_eq!(gt1(f64::NAN), 0, "NaN > 1.0 must be FALSE (unordered)");
+
+            let clamp: fn(f64) -> f64 = jit_clamp.get_fn("clamp").expect("missing clamp symbol");
+            assert_eq!(clamp(-5.0), -1.0, "clamp low side");
+            assert_eq!(clamp(0.5), 0.5, "clamp passthrough");
+            assert_eq!(clamp(5.0), 1.0, "clamp high side");
+            // `NaN != NaN` so use bit-pattern equality for the NaN result.
+            assert_eq!(
+                clamp(f64::NAN).to_bits(),
+                f64::NAN.to_bits(),
+                "clamp(NaN) must return the NaN payload unchanged"
+            );
+        }
+
+        // Dedicated Eq/Ne NaN parity (IEEE-754: NaN == NaN is FALSE, NaN != NaN is TRUE).
+        // eq kernel returns (x == y) as i64; ne kernel returns (x != y) as i64.
+        let eq_body = vec![
+            cmp_node("cmpeq", CmpOp::Eq, "p0", "p1"),
+            MetalNode::new("one", MetalOp::IntConst { value: 1 }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("sel", MetalOp::Select {
+                cond: "cmpeq".into(),
+                then_val: "one".into(),
+                else_val: "zero".into(),
+            }),
+            ret_i64("ret", "sel"),
+        ];
+        let mut mod_eq = MetalModule::new("eq_mod");
+        mod_eq.kernels.push(i64_kernel("eq", vec![f64_param("p0"), f64_param("p1")], eq_body));
+
+        let ne_body = vec![
+            cmp_node("cmpne", CmpOp::Ne, "p0", "p1"),
+            MetalNode::new("one", MetalOp::IntConst { value: 1 }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("sel", MetalOp::Select {
+                cond: "cmpne".into(),
+                then_val: "one".into(),
+                else_val: "zero".into(),
+            }),
+            ret_i64("ret", "sel"),
+        ];
+        let mut mod_ne = MetalModule::new("ne_mod");
+        mod_ne.kernels.push(i64_kernel("ne", vec![f64_param("p0"), f64_param("p1")], ne_body));
+
+        let jit_eq = jit_artifact(&mod_eq);
+        let jit_ne = jit_artifact(&mod_ne);
+        unsafe {
+            let eq: fn(f64, f64) -> i64 = jit_eq.get_fn("eq").expect("missing eq symbol");
+            let ne: fn(f64, f64) -> i64 = jit_ne.get_fn("ne").expect("missing ne symbol");
+            assert_eq!(eq(3.0, 3.0), 1, "3.0 == 3.0");
+            assert_eq!(eq(3.0, 4.0), 0, "3.0 == 4.0 is false");
+            assert_eq!(eq(f64::NAN, f64::NAN), 0, "NaN == NaN is FALSE (unordered)");
+            assert_eq!(ne(3.0, 3.0), 0, "3.0 != 3.0 is false");
+            assert_eq!(ne(3.0, 4.0), 1, "3.0 != 4.0");
+            assert_eq!(ne(f64::NAN, f64::NAN), 1, "NaN != NaN is TRUE (IEEE-754)");
+            assert_eq!(ne(f64::NAN, 1.0), 1, "NaN != 1.0 is TRUE");
+        }
+
+        // Le/Ge/Lt NaN-parity through Case-B selects. NaN must make every
+        // ordered comparison FALSE; boundary 1.0 satisfies <= and >=.
+        for pred in [CmpOp::Le, CmpOp::Ge, CmpOp::Lt] {
+            let body = vec![
+                float_const("c1", 1.0),
+                cmp_node("cmp", pred, "p0", "c1"),
+                MetalNode::new("one", MetalOp::IntConst { value: 1 }),
+                MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+                MetalNode::new("sel", MetalOp::Select {
+                    cond: "cmp".into(),
+                    then_val: "one".into(),
+                    else_val: "zero".into(),
+                }),
+                ret_i64("ret", "sel"),
+            ];
+            let mut mod_p = MetalModule::new("pred_mod");
+            mod_p.kernels.push(i64_kernel("pred", vec![f64_param("p0")], body));
+            let jit_p = jit_artifact(&mod_p);
+            unsafe {
+                let f: fn(f64) -> i64 = jit_p.get_fn("pred").expect("missing pred symbol");
+                let true_for = |v: f64| -> bool {
+                    match pred {
+                        CmpOp::Le => v <= 1.0,
+                        CmpOp::Ge => v >= 1.0,
+                        _ => v < 1.0,
+                    }
+                };
+                assert_eq!(f(0.5), if true_for(0.5) { 1 } else { 0 }, "x=0.5 with {pred:?}");
+                assert_eq!(f(2.0), if true_for(2.0) { 1 } else { 0 }, "x=2.0 with {pred:?}");
+                assert_eq!(f(1.0), if true_for(1.0) { 1 } else { 0 }, "boundary x=1.0 with {pred:?}");
+                assert_eq!(f(f64::NAN), 0, "NaN must make {pred:?} FALSE (unordered)");
+            }
+        }
+    }
+
+    // `MetalOp::If` over an F64 `Cmp` conditionally storing into a `Ptr<F64>` array,
+    // executed live through the JIT: x < 0.0 -> store x, else leave the slot untouched.
+    #[test]
+    fn test_x86_f64_if_store_jit_parity() {
+        let body = vec![
+            MetalNode::new("i0", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("ib", MetalOp::IndexBytes { idx: "i0".into(), elem: ScalarType::F64 }),
+            MetalNode::new("v0", MetalOp::Load {
+                base: "p0".into(),
+                byte_off: "ib".into(),
+                space: AddrSpace::Global,
+                async_op: false,
+                order: MemOrder::Relaxed,
+                scope: MemScope::Device,
+                align_bytes: 8,
+                claim_conflict_free: false,
+            })
+            .with_ty(f64_ty(), RegClass::Xmm),
+            float_const("c0", 0.0),
+            cmp_node("cmp", CmpOp::Lt, "v0", "c0"),
+            MetalNode::new("br", MetalOp::If {
+                cond: "cmp".into(),
+                then_body: vec![MetalNode::new("st", MetalOp::Store {
+                    base: "p0".into(),
+                    byte_off: "ib".into(),
+                    val: "v0".into(),
+                    space: AddrSpace::Global,
+                    order: MemOrder::Relaxed,
+                    scope: MemScope::Device,
+                    align_bytes: 8,
+                    lane_injective: false,
+                })],
+                else_body: vec![MetalNode::new("st2", MetalOp::Store {
+                    base: "p0".into(),
+                    byte_off: "ib".into(),
+                    val: "c0".into(),
+                    space: AddrSpace::Global,
+                    order: MemOrder::Relaxed,
+                    scope: MemScope::Device,
+                    align_bytes: 8,
+                    lane_injective: false,
+                })],
+            }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            ret_i64("ret", "zero"),
+        ];
+        let mut mod_ = MetalModule::new("ifmem_mod");
+        mod_.kernels.push(MetalKernel {
+            name: "ifstore".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![ptr_f64_param("p0")],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body,
+        });
+        let jit = jit_artifact(&mod_);
+        let mut buf = [-3.5f64, 2.5, f64::NAN];
+        unsafe {
+            let f: fn(*mut f64) -> i64 = jit.get_fn("ifstore").expect("missing ifstore symbol");
+            for slot in &mut buf {
+                assert_eq!(f(slot as *mut f64), 0);
+            }
+        }
+        assert_eq!(buf[0], -3.5, "x < 0 -> store x back");
+        assert_eq!(buf[1], 0.0, "x >= 0 -> store 0.0 (else branch)");
+        assert_eq!(buf[2], 0.0, "NaN < 0.0 is FALSE -> else branch stores 0.0");
+    }
+
+    // Empty-else `If` on float `Cmp`: false/NaN must skip `then_body` without overwriting.
+    #[test]
+    fn test_x86_f64_if_no_else_skips_then_on_false_and_nan() {
+        let body = vec![
+            MetalNode::new("i0", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("ib", MetalOp::IndexBytes { idx: "i0".into(), elem: ScalarType::F64 }),
+            MetalNode::new("v0", MetalOp::Load {
+                base: "p0".into(),
+                byte_off: "ib".into(),
+                space: AddrSpace::Global,
+                async_op: false,
+                order: MemOrder::Relaxed,
+                scope: MemScope::Device,
+                align_bytes: 8,
+                claim_conflict_free: false,
+            })
+            .with_ty(f64_ty(), RegClass::Xmm),
+            float_const("c0", 0.0),
+            float_const("c99", 99.0),
+            cmp_node("cmp", CmpOp::Gt, "v0", "c0"),
+            MetalNode::new("br", MetalOp::If {
+                cond: "cmp".into(),
+                then_body: vec![MetalNode::new("st", MetalOp::Store {
+                    base: "p0".into(),
+                    byte_off: "ib".into(),
+                    val: "c99".into(),
+                    space: AddrSpace::Global,
+                    order: MemOrder::Relaxed,
+                    scope: MemScope::Device,
+                    align_bytes: 8,
+                    lane_injective: false,
+                })],
+                else_body: vec![],
+            }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            ret_i64("ret", "zero"),
+        ];
+        let mut mod_ = MetalModule::new("if_no_else_mod");
+        mod_.kernels.push(MetalKernel {
+            name: "if_no_else".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![ptr_f64_param("p0")],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body,
+        });
+        let jit = jit_artifact(&mod_);
+        let mut vals = [5.0f64, -2.0, f64::NAN];
+        unsafe {
+            let f: fn(*mut f64) -> i64 = jit.get_fn("if_no_else").expect("missing if_no_else");
+            for v in &mut vals {
+                assert_eq!(f(v as *mut f64), 0);
+            }
+        }
+        assert_eq!(vals[0], 99.0, "5.0 > 0.0 -> then_body executes");
+        assert_eq!(vals[1], -2.0, "-2.0 > 0.0 is false -> then_body skipped");
+        assert!(vals[2].is_nan(), "NaN > 0.0 is false -> then_body skipped");
+    }
+
+    // `CmpOp::TestZero` on float operands must fail closed with a dedicated message.
+    #[test]
+    fn test_x86_f64_cmp_testzero_failclosed() {
+        let body = vec![
+            float_const("c0", 0.0),
+            cmp_node("cmp", CmpOp::TestZero, "p0", "c0"),
+            MetalNode::new("one", MetalOp::IntConst { value: 1 }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("sel", MetalOp::Select {
+                cond: "cmp".into(),
+                then_val: "one".into(),
+                else_val: "zero".into(),
+            }),
+            ret_i64("ret", "sel"),
+        ];
+        let mut mod_ = MetalModule::new("tz_mod");
+        mod_.kernels.push(i64_kernel("tz", vec![f64_param("p0")], body));
+        let err = emit_metal_x86_64(&mod_, None)
+            .expect_err("TestZero on floats must fail closed");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("TestZero"), "expected TestZero rejection, got: {msg}");
+    }
+
+    // Integer `CmpOp::TestZero` driving an F64 `Select` (verifies `jne` 0x85 polarity).
+    #[test]
+    fn test_x86_f64_select_with_int_testzero_jit_parity() {
+        let body = vec![
+            float_const("c_zero", 10.5),
+            float_const("c_nz", -4.25),
+            cmp_node("tz", CmpOp::TestZero, "flag", "flag"),
+            select_node("sel", "tz", "c_zero", "c_nz").with_ty(f64_ty(), RegClass::Xmm),
+            ret_f64("ret", "sel"),
+        ];
+        let mut mod_ = MetalModule::new("tz_f64_sel");
+        mod_.kernels.push(MetalKernel {
+            name: "tz_sel".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![i64_param("flag")],
+            ret_type: f64_ty(),
+            body,
+        });
+        let jit = jit_artifact(&mod_);
+        unsafe {
+            let f: fn(i64) -> f64 = jit.get_fn("tz_sel").expect("missing tz_sel");
+            assert_eq!(f(0), 10.5, "flag == 0 -> TestZero is true -> then_val (10.5)");
+            assert_eq!(f(1), -4.25, "flag != 0 -> TestZero is false -> else_val (-4.25)");
+            assert_eq!(f(-7), -4.25, "flag != 0 -> TestZero is false -> else_val (-4.25)");
+        }
     }
 }
