@@ -665,6 +665,157 @@ class CandidateOperator(TokenMixerContract):
         y = torch.stack(ys, dim=1)
         return x + 0.5 * self.out_proj(y) + self.ctrl_weight * x
 ''',
+
+    "rankr_nonlinear_engram_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Family 3: Rank-2 nonlinear associative fast-weight memory fused with causal bigram discrete-hash Engram lookup."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_state = max(8, min(20, d_model // max(1, n_heads)))
+        self.proj_kv = nn.Linear(d_model, 5 * self.d_state, bias=False)
+        self.gate_proj = nn.Linear(d_model, 2, bias=True)
+        self.out_proj = nn.Linear(self.d_state, d_model, bias=False)
+        self.engram_slots = 256
+        self.engram_table = nn.Embedding(self.engram_slots, d_model)
+        nn.init.normal_(self.engram_table.weight, std=0.02)
+        self.engram_proj = nn.Linear(d_model, 1, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.decay_bias = 1.4
+        self.rank_gain = 0.45
+        self.engram_scale = 0.25
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2 + 64
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, _ = h.shape
+        q, k1, v1, k2, v2 = self.proj_kv(h).chunk(5, dim=-1)
+        q = F.normalize(F.silu(q), dim=-1)
+        k1 = F.normalize(F.silu(k1), dim=-1)
+        k2 = F.normalize(F.silu(k2), dim=-1)
+        v1 = torch.tanh(v1)
+        v2 = torch.tanh(v2)
+        gates = self.gate_proj(h)
+        S = torch.zeros(B, self.d_state, self.d_state, device=x.device, dtype=x.dtype)
+        ys = []
+        for t in range(T):
+            alpha = torch.sigmoid(gates[:, t, 0:1].unsqueeze(-1) + self.decay_bias)
+            beta = torch.sigmoid(gates[:, t, 1:2].unsqueeze(-1)) * self.rank_gain
+            p1 = torch.tanh(torch.bmm(S, k1[:, t].unsqueeze(-1)).squeeze(-1))
+            p2 = torch.tanh(torch.bmm(S, k2[:, t].unsqueeze(-1)).squeeze(-1))
+            u1 = torch.bmm((v1[:, t] - p1).unsqueeze(-1), k1[:, t].unsqueeze(1))
+            u2 = torch.bmm((v2[:, t] - p2).unsqueeze(-1), k2[:, t].unsqueeze(1))
+            S = alpha * S + beta * 0.5 * (u1 + u2)
+            yt = torch.bmm(S, q[:, t].unsqueeze(-1)).squeeze(-1)
+            ys.append(yt)
+        y = torch.stack(ys, dim=1)
+        # Strictly causal bigram discrete-hash Engram lookup (depends only on t and t-1)
+        sig = (self.engram_proj(h).squeeze(-1) * 16.0).detach().floor().long()
+        sig_prev = F.pad(sig[:, :-1], (1, 0), value=0)
+        idx = (sig * 31 + sig_prev * 17).abs() % self.engram_slots
+        eng = self.engram_table(idx)
+        return x + 0.5 * self.out_proj(y) + self.engram_scale * eng
+''',
+
+    "adaln_coconut_crosspoll_llm_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Family 4: World-to-LLM cross-pollination — strictly causal EMA AdaLN + 2-step Coconut latent refinement + depthwise causal conv."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.dw_conv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, bias=False)
+        self.adaln_mod = nn.Linear(d_model, 2 * d_model, bias=True)
+        nn.init.zeros_(self.adaln_mod.weight)
+        nn.init.zeros_(self.adaln_mod.bias)
+        self.coconut_fc1 = nn.Linear(d_model, d_model, bias=False)
+        self.coconut_fc2 = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(self.coconut_fc2.weight, std=0.02)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.adaln_gain = 0.50
+        self.latent_steps = 2
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, D = h.shape
+        # Strictly causal prefix running mean (cumsum / arange) for AdaLN regime conditioning
+        denom = torch.arange(1, T + 1, device=x.device, dtype=h.dtype).view(1, T, 1)
+        ctx_ema = torch.cumsum(h, dim=1) / denom
+        scale, shift = self.adaln_mod(ctx_ema).chunk(2, dim=-1)
+        h_mod = h * (1.0 + self.adaln_gain * torch.tanh(scale)) + self.adaln_gain * shift
+        # Strictly causal depthwise short-conv (left pad by kernel_size - 1 = 3)
+        c_in = F.pad(h_mod.transpose(1, 2), (3, 0))
+        h_mix = F.silu(self.dw_conv(c_in).transpose(1, 2))
+        # Coconut continuous latent refinement steps (token-wise, zero future leak)
+        z = h_mix
+        for _ in range(self.latent_steps):
+            z = z + self.coconut_fc2(F.silu(self.coconut_fc1(z)))
+        return x + 0.5 * self.out_proj(z)
+''',
+
+    "multitimescale_hier_mla_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Family 5: Multi-timescale hierarchical EMA state (fast 1-tick + slow 16-tick) + low-rank causal MLA readout."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.kv_dim = max(8, min(32, d_model // 4))
+        self.norm = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, self.kv_dim, bias=False)
+        self.kv_down = nn.Linear(d_model, self.kv_dim, bias=False)
+        self.v_up = nn.Linear(self.kv_dim, d_model, bias=False)
+        self.mix_gate = nn.Linear(d_model, 3, bias=True)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.decay_fast = 0.55
+        self.decay_slow = 0.9375
+        self.mla_temp = 1.0
+
+    def kv_bytes_per_token(self) -> int:
+        return self.kv_dim * 2 + self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, D = h.shape
+        # Dual-timescale strictly causal EMA states (fast 1-tick & slow 16-tick)
+        sf = torch.zeros(B, D, device=x.device, dtype=h.dtype)
+        ss = torch.zeros(B, D, device=x.device, dtype=h.dtype)
+        fast_list, slow_list = [], []
+        for t in range(T):
+            ht = h[:, t]
+            sf = self.decay_fast * sf + (1.0 - self.decay_fast) * ht
+            ss = self.decay_slow * ss + (1.0 - self.decay_slow) * ht
+            fast_list.append(sf)
+            slow_list.append(ss)
+        h_fast = torch.stack(fast_list, dim=1)
+        h_slow = torch.stack(slow_list, dim=1)
+        # Low-rank compressed strictly causal MLA attention
+        q = F.normalize(self.q_proj(h), dim=-1)
+        c = self.kv_down(h)
+        k = F.normalize(c, dim=-1)
+        scale = (self.kv_dim ** -0.5) * self.mla_temp
+        scores = torch.bmm(q, k.transpose(1, 2)) * scale
+        causal_mask = torch.triu(torch.ones(T, T, device=x.device, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(causal_mask.unsqueeze(0), -1e4)
+        attn = F.softmax(scores, dim=-1)
+        h_mla = self.v_up(torch.bmm(attn, c))
+        w = F.softmax(self.mix_gate(h), dim=-1)
+        fused = w[:, :, 0:1] * h_fast + w[:, :, 1:2] * h_slow + w[:, :, 2:3] * h_mla
+        return x + 0.5 * self.out_proj(F.silu(fused))
+''',
 }
 
 
@@ -688,6 +839,14 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("ctrl_stronger", "self.ctrl_weight = 0.10", "self.ctrl_weight = 0.15"),
     ("resid_boost", "return x + 0.5 *", "return x + 0.7 *"),
     ("resid_damp", "return x + 0.5 *", "return x + 0.35 *"),
+    ("rank_gain_up", "self.rank_gain = 0.45", "self.rank_gain = 0.75"),
+    ("rank_nonlin_silu", "torch.tanh(torch.bmm(S,", "F.silu(torch.bmm(S,"),
+    ("adaln_stronger", "self.adaln_gain = 0.50", "self.adaln_gain = 0.85"),
+    ("coconut_deeper", "self.latent_steps = 2", "self.latent_steps = 3"),
+    ("coconut_shallow", "self.latent_steps = 2", "self.latent_steps = 1"),
+    ("hier_slow_longer", "self.decay_slow = 0.9375", "self.decay_slow = 0.96875"),
+    ("hier_fast_sharper", "self.decay_fast = 0.55", "self.decay_fast = 0.35"),
+    ("mla_temp_sharp", "self.mla_temp = 1.0", "self.mla_temp = 1.6"),
 ]
 
 
