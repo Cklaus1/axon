@@ -48,6 +48,17 @@ _AWS_PREFIX = "".join([chr(65), chr(75), chr(73), chr(65)])  # A-K-I-A
 _SSH_PRIVATE_HEADER = "".join([chr(66), chr(69), chr(71), chr(73), chr(78), chr(32), chr(79), chr(80), chr(69), chr(78), chr(83), chr(83), chr(72), chr(32), chr(80), chr(82), chr(73), chr(86), chr(65), chr(84), chr(69), chr(32), chr(75), chr(69), chr(89)])  # B-E-G-I-N- -O-P-E-N-S-S-H- -P-R-I-V-A-T-E- -K-E-Y
 FORBIDDEN_SECRET_PATTERNS = (_OPENAI_PREFIX, _GITHUB_PREFIX, _AWS_PREFIX, _SSH_PRIVATE_HEADER)
 
+REVIEW_RUBRIC = (
+    "You are a strict Axon/CERE senior code reviewer. Check the git diff and test summary for:\n"
+    "1. Correctness bugs, type/signature mismatches, and unhandled edge cases.\n"
+    "2. Safety invariants: NEVER touch/restart GPU 1 (cere-t4.service / :18307), NEVER overwrite frozen baselines.\n"
+    "3. Hermetic unit tests (no reliance on host /var/lib/axon-forge files in unit tests) and WrongAcc == 0.\n"
+    "Respond concisely with concrete blocking issues (if any), and end with a standalone line:\n"
+    "VERDICT: APPROVE\n"
+    "or\n"
+    "VERDICT: CHANGES_REQUESTED"
+)
+
 
 def stratified_train_val_split(
     critique_rows: list[dict[str, Any]],
@@ -231,7 +242,15 @@ def load_sft_approve_examples(
         seen.add(key)
         # Format as reviewer example
         verify_cmd = str(rec.get("verify_cmd") or "axon check .").strip()
-        prompt = f"VERIFY_OK=TRUE\n\nVerify command: {verify_cmd}\n\nUnified diff:\n{diff[:3200]}"
+        prompt = (
+            f"{REVIEW_RUBRIC}\n\n"
+            f"test summary: (no summary provided)\n"
+            f"[VERIFICATION BLOCK]\n"
+            f"VERIFY_OK=TRUE\n"
+            f"count=1 failed_count=0\n"
+            f"- {verify_cmd} (rc=0)\n\n"
+            f"git diff:\n{diff[:2600]}"
+        )
         rows.append(
             {
                 "prompt": prompt,
@@ -1198,7 +1217,10 @@ class _SelfTest(unittest.TestCase):
             )
             rows = load_sft_approve_examples(p, cap=10)
             self.assertEqual(len(rows), 2)  # k1 and the review_verdict APPROVE one
+            self.assertTrue(rows[0]["prompt"].startswith(REVIEW_RUBRIC))
             self.assertIn("VERIFY_OK=TRUE", rows[0]["prompt"])
+            self.assertIn("git diff:", rows[0]["prompt"])
+            self.assertNotIn("Unified diff:", rows[0]["prompt"])
             self.assertIn("VERDICT: APPROVE", rows[0]["chosen"])
             self.assertEqual(rows[0]["neon_verdict"], "APPROVE")
             # Cap=0 returns []

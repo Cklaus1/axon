@@ -566,12 +566,10 @@ def _call_local_fusen_reviewer(
         eff_lora_endpoint = os.environ.get("AXON_REVIEWER_LORA_ENDPOINT", DEFAULT_LORA_SIDECAR_ENDPOINT).strip()
     if eff_lora_endpoint:
         _assert_not_gpu1_endpoint(eff_lora_endpoint, "GPU-0 LoRA reviewer sidecar")
+        static_line = f"\nstatic pre-check findings: {static_note}" if (static_report.get("findings")) else ""
         lora_user = (
             f"{REVIEW_RUBRIC}\n\n"
-            f"static pre-check findings: {static_note}\n"
-            f"test summary: {summary}\n\n"
-            f"[DEFECT CHECKLIST — check every item against the diff before deciding]\n"
-            f"{LOCAL_DEFECT_CHECKLIST}\n\n"
+            f"test summary: {summary}{static_line}\n\n"
             f"git diff:\n{_summarize_diff_for_local(diff_text, max_chars=16000)}"
         )
         lora_payload: dict[str, Any] = {
