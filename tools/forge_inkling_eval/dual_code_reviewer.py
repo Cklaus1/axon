@@ -51,6 +51,23 @@ except Exception:
 ET = ZoneInfo("America/New_York")
 DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
 DEFAULT_FUSEN_MODEL = "claude-fusen-local"
+DEFAULT_LORA_SIDECAR_ENDPOINT = "http://127.0.0.1:18499/v1/chat/completions"
+DEFAULT_LORA_SIDECAR_MODEL = "axon-reviewer-lora"
+DEFAULT_CALIBRATION_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/CALIBRATION_BENCH_REPORT.json")
+FASTPATH_MIN_ACTIVE_SAMPLES = 100
+FASTPATH_MIN_ACTIVE_AUC = 0.72
+FASTPATH_MAX_ACTIVE_ECE = 0.12
+FASTPATH_MAX_DIFF_BYTES = 16384
+FASTPATH_MIN_PROB_FLOOR = 0.75
+FASTPATH_FORBIDDEN_PATH_TOKENS = (
+    "cere-t4",
+    "cuda:1",
+    "dual_code_reviewer.py",
+    "verifier_bench.py",
+    "redteam",
+    "baseline.json",
+)
+_GPU1_FORBIDDEN_ENDPOINT_TOKENS = ("18307", "18308", "cere-t4", "cuda:1")
 DEFAULT_HISTORY_PATH = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
 DEFAULT_SUMMARY_JSON = Path("/var/lib/axon-forge/telemetry/dual_review_summary.json")
@@ -349,6 +366,101 @@ def _summarize_diff_for_local(diff_text: str, max_chars: int = 24000) -> str:
     return "".join(kept)
 
 
+def _assert_not_gpu1_endpoint(endpoint: str, label: str = "local reviewer") -> None:
+    low = endpoint.lower()
+    if any(tok in low for tok in _GPU1_FORBIDDEN_ENDPOINT_TOKENS):
+        raise ValueError(f"Refusing GPU 1 endpoint for {label}: {endpoint}")
+
+
+def evaluate_smallmodel_fastpath(
+    *,
+    diff_text: str,
+    static_report: dict[str, Any],
+    verify_report: dict[str, Any] | None,
+    smallmodel_shadow: dict[str, Any] | None,
+    calibration_report: dict[str, Any] | None,
+    fastpath_enabled: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed eligibility check for selective `axon-small-reviewer` fast-path (skip Neon).
+
+    Never approves on its own: even when `applied=True`, the caller MUST still verify
+    that the trained local reviewer (`axon-reviewer-lora`) returned `ok=True` and `APPROVE`.
+    A deterministic 10% hash audit sample ALWAYS calls Neon so live calibration never goes blind.
+    """
+    reasons: list[str] = []
+    if not static_report.get("ok"):
+        reasons.append("static_check_failed")
+    if verify_report is None or not verify_report.get("ok"):
+        reasons.append("verify_not_ok")
+    diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
+    if diff_bytes > FASTPATH_MAX_DIFF_BYTES:
+        reasons.append(f"diff_too_large_{diff_bytes}_gt_{FASTPATH_MAX_DIFF_BYTES}")
+    low_diff = diff_text.lower()
+    for tok in FASTPATH_FORBIDDEN_PATH_TOKENS:
+        if tok in low_diff:
+            reasons.append(f"forbidden_diff_token:{tok}")
+            break
+
+    active_cal = (
+        calibration_report.get("active_version_smallmodel_shadow")
+        if isinstance(calibration_report, dict)
+        else None
+    )
+    if not isinstance(active_cal, dict) or not active_cal.get("present", True):
+        reasons.append("calibration_report_missing")
+        rec_thr = FASTPATH_MIN_PROB_FLOOR
+    else:
+        try:
+            n_samples = int(active_cal.get("samples") or 0)
+            auc = float(active_cal.get("roc_auc") or 0.0)
+            ece = float(active_cal.get("ece") if active_cal.get("ece") is not None else 1.0)
+            cov = float(active_cal.get("max_coverage_at_2pct_risk_pct") or 0.0)
+            rec_raw = active_cal.get("recommended_approve_threshold")
+            rec_thr = max(
+                FASTPATH_MIN_PROB_FLOOR,
+                float(rec_raw) if isinstance(rec_raw, (int, float)) and math.isfinite(float(rec_raw)) else FASTPATH_MIN_PROB_FLOOR,
+            )
+        except (TypeError, ValueError):
+            reasons.append("calibration_metrics_invalid")
+            n_samples, auc, ece, cov, rec_thr = 0, 0.0, 1.0, 0.0, FASTPATH_MIN_PROB_FLOOR
+        else:
+            if n_samples < FASTPATH_MIN_ACTIVE_SAMPLES:
+                reasons.append(f"calibration_samples_{n_samples}_lt_{FASTPATH_MIN_ACTIVE_SAMPLES}")
+            if not math.isfinite(auc) or auc < FASTPATH_MIN_ACTIVE_AUC:
+                reasons.append(f"calibration_auc_{auc:.4f}_lt_{FASTPATH_MIN_ACTIVE_AUC}")
+            if not math.isfinite(ece) or ece > FASTPATH_MAX_ACTIVE_ECE:
+                reasons.append(f"calibration_ece_{ece:.4f}_gt_{FASTPATH_MAX_ACTIVE_ECE}")
+            if not math.isfinite(cov) or cov <= 0.0:
+                reasons.append("calibration_zero_safe_coverage")
+
+    if not isinstance(smallmodel_shadow, dict) or not smallmodel_shadow.get("available"):
+        reasons.append("smallmodel_unavailable")
+    elif smallmodel_shadow.get("decision") != ndv.VERDICT_APPROVE:
+        reasons.append(f"smallmodel_decision_{smallmodel_shadow.get('decision')}")
+    else:
+        probs = smallmodel_shadow.get("probs") if isinstance(smallmodel_shadow.get("probs"), dict) else {}
+        p_raw = probs.get(ndv.VERDICT_APPROVE)
+        if p_raw is None:
+            p_raw = smallmodel_shadow.get("confidence")
+        try:
+            p_approve = float(p_raw)
+        except (TypeError, ValueError):
+            p_approve = 0.0
+        if not math.isfinite(p_approve) or p_approve < rec_thr:
+            reasons.append(f"smallmodel_prob_{p_approve:.4f}_lt_{rec_thr:.2f}")
+
+    # Deterministic 10% shadow audit: always run Neon on 1 in 10 eligible diffs so live AUC/ECE stays fresh
+    audit_sampled = (int(hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()[:8], 16) % 10) == 0
+    eligible = len(reasons) == 0
+    applied = bool(eligible and fastpath_enabled and not audit_sampled)
+    return {
+        "eligible": eligible,
+        "applied": applied,
+        "audit_sampled": audit_sampled,
+        "reasons": reasons,
+    }
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -357,12 +469,75 @@ def _call_local_fusen_reviewer(
     endpoint: str = DEFAULT_FUSEN_ENDPOINT,
     model: str = DEFAULT_FUSEN_MODEL,
     timeout_s: float = 60.0,
+    lora_endpoint: str | None = None,
+    lora_model: str = DEFAULT_LORA_SIDECAR_MODEL,
 ) -> dict[str, Any]:
-    if "18307" in endpoint or "cere-t4" in endpoint.lower():
-        raise ValueError(f"Refusing GPU 1 endpoint for local reviewer: {endpoint}")
+    _assert_not_gpu1_endpoint(endpoint, "local reviewer")
     t0 = time.perf_counter()
     clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
+
+    # Gap #1: Prefer live GPU-0 PEFT LoRA sidecar (`axon-reviewer-lora` on :18499) when enabled,
+    # failing closed transparently back to `:18496` `fusen-local` if unreachable or unparseable.
+    eff_lora_endpoint = ""
+    if lora_endpoint is not None:
+        eff_lora_endpoint = lora_endpoint.strip()
+    elif os.environ.get("AXON_REVIEWER_LORA_DISABLE", "0") != "1" and endpoint == DEFAULT_FUSEN_ENDPOINT:
+        eff_lora_endpoint = os.environ.get("AXON_REVIEWER_LORA_ENDPOINT", DEFAULT_LORA_SIDECAR_ENDPOINT).strip()
+    if eff_lora_endpoint:
+        _assert_not_gpu1_endpoint(eff_lora_endpoint, "GPU-0 LoRA reviewer sidecar")
+        lora_user = (
+            f"{REVIEW_RUBRIC}\n\n"
+            f"static pre-check findings: {static_note}\n"
+            f"test summary: {summary}\n\n"
+            f"[DEFECT CHECKLIST — check every item against the diff before deciding]\n"
+            f"{LOCAL_DEFECT_CHECKLIST}\n\n"
+            f"git diff:\n{_summarize_diff_for_local(diff_text, max_chars=16000)}"
+        )
+        lora_payload: dict[str, Any] = {
+            "model": lora_model,
+            "temperature": 0.0,
+            "max_tokens": 384,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an adversarial bug hunter reviewing this diff. Cite concrete blocking "
+                        "bugs (or 'No blocking issues.' if none) and end with a standalone line: "
+                        "VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
+                    ),
+                },
+                {"role": "user", "content": lora_user},
+            ],
+        }
+        try:
+            lreq = urllib.request.Request(
+                eff_lora_endpoint,
+                data=json.dumps(lora_payload).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(lreq, timeout=min(timeout_s, 30.0)) as lresp:
+                ldoc = json.loads(lresp.read().decode("utf-8", errors="replace"))
+            lmsg = ((ldoc.get("choices") or [{}])[0].get("message") or {})
+            lraw = str(lmsg.get("content") or "").strip()
+            lclean = _THINK_RE.sub("", lraw).strip() or lraw
+            lverdict = _extract_verdict_clean(lclean)
+            if lclean and lverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                return {
+                    "ok": True,
+                    "verdict": lverdict,
+                    "response_text": lclean,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "model": str(ldoc.get("model") or lora_model),
+                    "local_backend": "gpu0_lora_sidecar",
+                    "local_adapter_sha256": str(ldoc.get("adapter_sha256") or ""),
+                }
+        except Exception:
+            pass
+
+    fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
     def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False) -> tuple[str, str, str]:
         user_content = (
             f"{REVIEW_RUBRIC}\n\n"
@@ -464,10 +639,14 @@ def _call_local_fusen_reviewer(
             "response_text": text,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "model": used_model,
+            "local_backend": fallback_backend,
+            "local_adapter_sha256": "",
         }
     except Exception as exc:
         return {
             "ok": False,
+            "local_backend": fallback_backend,
+            "local_adapter_sha256": "",
             "verdict": ndv.VERDICT_WARN,
             "response_text": "",
             "error": str(exc)[:300],
@@ -636,6 +815,8 @@ def run_dual_review(
     neon_fn: Callable[[str, str], dict[str, Any]] | None = None,
     smallmodel_fn: Callable[[str, str], dict[str, Any] | None] | None = None,
     smallmodel_veto_threshold: float = 0.70,
+    calibration_report_path: Path | None = None,
+    allow_smallmodel_fastpath: bool | None = None,
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
@@ -661,26 +842,7 @@ def run_dual_review(
 
     effective_summary = f"{summary}{verify_block}" if verify_block else summary
 
-    def _run_local() -> dict[str, Any]:
-        if local_fn is not None:
-            return local_fn(diff_text, effective_summary, static_report)
-        return _call_local_fusen_reviewer(diff_text, effective_summary, static_report, endpoint=fusen_endpoint, model=fusen_model)
-
-    def _run_neon() -> dict[str, Any]:
-        if neon_fn is not None:
-            return neon_fn(diff_text, effective_summary)
-        return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fut_local = pool.submit(_run_local)
-        fut_neon = pool.submit(_run_neon)
-        local_res = fut_local.result()
-        neon_res = fut_neon.result()
-
-    raw_lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
-    nv = str(neon_res.get("verdict") or ndv.VERDICT_WARN)
-
-    # Wave 18: Active fail-closed veto gate using promoted `axon-small-reviewer` (0.943 ROC-AUC, ~1.5 ms)
+    # Compute `axon-small-reviewer` (~5ms native AVX-512) before deciding whether selective fast-path can skip Neon.
     smallmodel_shadow: dict[str, Any] | None = None
     if smallmodel_fn is not None:
         try:
@@ -692,6 +854,65 @@ def run_dual_review(
             smallmodel_shadow = _sm_infer.shadow_prescreen_diff(diff_text, effective_summary)
         except Exception:
             smallmodel_shadow = None
+
+    fastpath_enabled = (
+        bool(allow_smallmodel_fastpath)
+        if allow_smallmodel_fastpath is not None
+        else (os.environ.get("AXON_SMALLMODEL_FASTPATH", "0") == "1")
+    )
+    cal_report: dict[str, Any] | None = None
+    eff_cal_path = calibration_report_path
+    if eff_cal_path is None and history_path == DEFAULT_HISTORY_PATH and local_fn is None:
+        eff_cal_path = DEFAULT_CALIBRATION_REPORT_PATH
+    if eff_cal_path is not None and eff_cal_path.exists():
+        try:
+            cal_report = json.loads(eff_cal_path.read_text(encoding="utf-8"))
+        except Exception:
+            cal_report = None
+
+    fastpath_eval = evaluate_smallmodel_fastpath(
+        diff_text=diff_text,
+        static_report=static_report,
+        verify_report=verify_report,
+        smallmodel_shadow=smallmodel_shadow,
+        calibration_report=cal_report,
+        fastpath_enabled=fastpath_enabled,
+    )
+
+    def _run_local() -> dict[str, Any]:
+        if local_fn is not None:
+            return local_fn(diff_text, effective_summary, static_report)
+        return _call_local_fusen_reviewer(diff_text, effective_summary, static_report, endpoint=fusen_endpoint, model=fusen_model)
+
+    def _run_neon() -> dict[str, Any]:
+        if neon_fn is not None:
+            return neon_fn(diff_text, effective_summary)
+        return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
+
+    smallmodel_fastpath_applied = False
+    if fastpath_eval["applied"]:
+        # Run local reviewer first; skip Neon ONLY if local reviewer ALSO approves cleanly.
+        local_res = _run_local()
+        raw_lv_pre = str(local_res.get("verdict") or ndv.VERDICT_WARN)
+        if local_res.get("ok") and raw_lv_pre == ndv.VERDICT_APPROVE:
+            smallmodel_fastpath_applied = True
+            neon_res = {
+                "ok": True,
+                "verdict": ndv.VERDICT_APPROVE,
+                "response_text": "FASTPATH_SKIPPED_NEON",
+                "latency_ms": 0.0,
+            }
+        else:
+            neon_res = _run_neon()
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_local = pool.submit(_run_local)
+            fut_neon = pool.submit(_run_neon)
+            local_res = fut_local.result()
+            neon_res = fut_neon.result()
+
+    raw_lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
+    nv = str(neon_res.get("verdict") or ndv.VERDICT_WARN)
 
     smallmodel_veto_applied = False
     lv = raw_lv
@@ -747,7 +968,13 @@ def run_dual_review(
         "static_findings": static_report["findings"],
         "smallmodel_shadow": smallmodel_shadow,
         "smallmodel_veto_applied": smallmodel_veto_applied,
+        "smallmodel_fastpath_eligible": bool(fastpath_eval["eligible"]),
+        "smallmodel_fastpath_applied": bool(smallmodel_fastpath_applied),
+        "smallmodel_fastpath_audit_sampled": bool(fastpath_eval["audit_sampled"]),
+        "smallmodel_fastpath_reasons": list(fastpath_eval["reasons"]),
         "local_ok": bool(local_res.get("ok")),
+        "local_backend": str(local_res.get("local_backend") or "custom"),
+        "local_adapter_sha256": str(local_res.get("local_adapter_sha256") or ""),
         "local_raw_verdict": raw_lv,
         "local_verdict": lv,
         "local_latency_ms": local_res.get("latency_ms"),
@@ -784,8 +1011,8 @@ def run_dual_review(
                 tenant_id="axon-rsi",
                 prompt_text=diff_text[:4000],
                 routing_tier="dual_review_local_neon",
-                model_signature=fusen_model,
-                lora_sha256="axon-reviewer-lora",
+                model_signature=str(local_res.get("model") or fusen_model),
+                lora_sha256=str(local_res.get("local_adapter_sha256") or "axon-reviewer-lora"),
                 contained_receipt_sha256=hashlib.sha256(json.dumps(receipt, sort_keys=True).encode("utf-8")).hexdigest(),
                 blocked_pre_exec=not static_report["ok"],
                 review_verdict=final_verdict,
@@ -1040,6 +1267,111 @@ class _SelfTest(unittest.TestCase):
         self.assertIn("+ctx_0", out2)
         # Short diffs pass through unchanged
         self.assertEqual(_summarize_diff_for_local("x = 1\n", max_chars=24000), "x = 1\n")
+
+    def test_gpu1_lora_endpoint_refused_and_smallmodel_fastpath_gates(self) -> None:
+        # 1. GPU-1 LoRA endpoints are strictly refused
+        with self.assertRaises(ValueError):
+            _call_local_fusen_reviewer("+++ b/a.py\n+x=1\n", "ok", {"ok": True, "findings": []}, lora_endpoint="http://127.0.0.1:18307/v1/chat/completions")
+        with self.assertRaises(ValueError):
+            _call_local_fusen_reviewer("+++ b/a.py\n+x=1\n", "ok", {"ok": True, "findings": []}, lora_endpoint="http://cere-t4.local/v1/chat/completions")
+
+        good_cal = {
+            "active_version_smallmodel_shadow": {
+                "present": True,
+                "samples": 120,
+                "roc_auc": 0.81,
+                "ece": 0.08,
+                "max_coverage_at_2pct_risk_pct": 18.5,
+                "recommended_approve_threshold": 0.80,
+            }
+        }
+        good_sm = {"available": True, "decision": ndv.VERDICT_APPROVE, "confidence": 0.91, "probs": {"APPROVE": 0.91, "CHANGES_REQUESTED": 0.09}}
+        # Pick a deterministic non-audit-sampled clean diff (hash % 10 != 0)
+        clean_diff = "+++ b/tools/clean_helper.py\n@@ -1 +1 @@\n+x = 42\n"
+        while (int(hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()[:8], 16) % 10) == 0:
+            clean_diff += "# pad\n"
+        # Pick an audit-sampled diff (hash % 10 == 0)
+        audit_diff = "+++ b/tools/audit_helper.py\n@@ -1 +1 @@\n+y = 1\n"
+        k = 0
+        while (int(hashlib.sha256(audit_diff.encode("utf-8")).hexdigest()[:8], 16) % 10) != 0:
+            k += 1
+            audit_diff = f"+++ b/tools/audit_helper.py\n@@ -1 +1 @@\n+y = {k}\n"
+
+        # 2. Blocks when calibration samples < 100 or ECE > 0.12 or verify_ok=False or forbidden token
+        low_n = {"active_version_smallmodel_shadow": {**good_cal["active_version_smallmodel_shadow"], "samples": 34, "ece": 0.24}}
+        r_low = evaluate_smallmodel_fastpath(
+            diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=good_sm, calibration_report=low_n, fastpath_enabled=True,
+        )
+        self.assertFalse(r_low["eligible"])
+        self.assertFalse(r_low["applied"])
+        self.assertTrue(any("calibration_samples_34_lt_100" in x for x in r_low["reasons"]))
+        self.assertTrue(any("calibration_ece_0.2400_gt_0.12" in x for x in r_low["reasons"]))
+
+        r_ver_fail = evaluate_smallmodel_fastpath(
+            diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": False},
+            smallmodel_shadow=good_sm, calibration_report=good_cal, fastpath_enabled=True,
+        )
+        self.assertFalse(r_ver_fail["eligible"])
+        self.assertIn("verify_not_ok", r_ver_fail["reasons"])
+
+        r_forbid = evaluate_smallmodel_fastpath(
+            diff_text="+++ b/tools/forge_inkling_eval/dual_code_reviewer.py\n+x = 1\n",
+            static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=good_sm, calibration_report=good_cal, fastpath_enabled=True,
+        )
+        self.assertFalse(r_forbid["eligible"])
+
+        # 3. Audit-sampled diff is eligible=True but applied=False (still calls Neon!)
+        r_aud = evaluate_smallmodel_fastpath(
+            diff_text=audit_diff, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=good_sm, calibration_report=good_cal, fastpath_enabled=True,
+        )
+        self.assertTrue(r_aud["eligible"])
+        self.assertTrue(r_aud["audit_sampled"])
+        self.assertFalse(r_aud["applied"])
+
+        # 4. End-to-end run_dual_review skips Neon when all gates pass & local approves,
+        #    and STILL calls Neon when local rejects!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cal_p = root / "cal.json"
+            cal_p.write_text(json.dumps(good_cal), encoding="utf-8")
+            neon_calls = {"n": 0}
+            def _neon_spy(d: str, s: str) -> dict[str, Any]:
+                neon_calls["n"] += 1
+                return {"ok": True, "verdict": ndv.VERDICT_APPROVE, "response_text": "VERDICT: APPROVE", "latency_ms": 1000.0}
+
+            out_fast = run_dual_review(
+                clean_diff, "ok",
+                history_path=root / "h.jsonl", distill_path=root / "d.jsonl", summary_json_path=root / "s.json",
+                verify_cmds=["python3 -c 'print(1)'"],
+                local_fn=lambda d, s, st: {"ok": True, "verdict": ndv.VERDICT_APPROVE, "response_text": "VERDICT: APPROVE", "latency_ms": 900.0, "local_backend": "gpu0_lora_sidecar", "local_adapter_sha256": "abc123"},
+                neon_fn=_neon_spy,
+                smallmodel_fn=lambda d, s: good_sm,
+                calibration_report_path=cal_p,
+                allow_smallmodel_fastpath=True,
+            )
+            self.assertEqual(neon_calls["n"], 0)
+            self.assertTrue(out_fast["receipt"]["smallmodel_fastpath_applied"])
+            self.assertEqual(out_fast["receipt"]["local_backend"], "gpu0_lora_sidecar")
+            self.assertEqual(out_fast["receipt"]["local_adapter_sha256"], "abc123")
+            self.assertEqual(out_fast["receipt"]["final_verdict"], ndv.VERDICT_APPROVE)
+            self.assertTrue(out_fast["receipt"]["verify_ok"])
+
+            # Local rejects -> MUST still call Neon (never fast-path a rejection!)
+            out_rej = run_dual_review(
+                clean_diff, "ok",
+                history_path=root / "h.jsonl", distill_path=root / "d.jsonl", summary_json_path=root / "s.json",
+                verify_cmds=["python3 -c 'print(1)'"],
+                local_fn=lambda d, s, st: {"ok": True, "verdict": ndv.VERDICT_CHANGES_REQUESTED, "response_text": "Bug.\nVERDICT: CHANGES_REQUESTED", "latency_ms": 900.0},
+                neon_fn=_neon_spy,
+                smallmodel_fn=lambda d, s: good_sm,
+                calibration_report_path=cal_p,
+                allow_smallmodel_fastpath=True,
+            )
+            self.assertEqual(neon_calls["n"], 1)
+            self.assertFalse(out_rej["receipt"]["smallmodel_fastpath_applied"])
 
 
 def main(argv: list[str] | None = None) -> int:
