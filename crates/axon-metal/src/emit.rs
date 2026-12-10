@@ -1059,6 +1059,28 @@ fn emit_vex3_vadds(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool) {
     asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
 }
 
+/// Emit `vsqrtps/vsqrtpd` (VEX3 256-bit). `is_f32` selects `pp=0` (ps) vs `pp=1` (pd).
+fn emit_vex3_vsqrtp(asm: &mut X86Asm, dst: u8, src: u8, is_f32: bool) {
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    emit_vex3(asm, dst >= 8, false, src >= 8, 1, false, 0, true, pp, 0x51);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+}
+
+/// Emit 256-bit `vminpd/ps` (0x5D) or `vmaxpd/ps` (0x5F) via VEX3.
+fn emit_vex3_vbinp_op(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool, op: u8) {
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    emit_vex3(asm, dst >= 8, false, b >= 8, 1, false, a, true, pp, op);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `vsqrtps/vsqrtpd` (EVEX 512-bit). `is_f32` selects `pp=0` (ps) vs `pp=1` (pd).
+fn emit_evex_vsqrtp(asm: &mut X86Asm, dst: u8, src: u8, is_f32: bool) {
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    emit_evex(asm, dst >= 8, false, src >= 8, 1, !is_f32, 0, pp, 0x51);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+}
+
+
 /// Check if the host CPU supports AVX-512F and AVX-512DQ.
 fn host_supports_avx512() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -1480,6 +1502,9 @@ enum Avx2ElemOp {
     Add,
     Sub,
     Mul,
+    Sqrt,
+    Min,
+    Max,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1490,6 +1515,7 @@ struct Avx2Elemwise {
     off_b: Option<Reg64>,
     alpha_xmm: Option<u8>,
     alpha_on_lhs: bool,
+    alpha_zero: bool,
     base_out: Reg64,
     off_out: Option<Reg64>,
     op: Avx2ElemOp,
@@ -1509,6 +1535,8 @@ fn detect_avx2_unit_stride_elemwise(
     reg_map: &HashMap<String, Reg64>,
     xmm_map: &HashMap<String, u8>,
     xmm_f32: &std::collections::HashSet<String>,
+    outer_fconsts: &HashMap<&str, u64>,
+    fast_math: bool,
 ) -> Option<Avx2Elemwise> {
     if step != 1 || !carries.is_empty() {
         return None;
@@ -1519,7 +1547,11 @@ fn detect_avx2_unit_stride_elemwise(
     let mut load_info: HashMap<&str, (Reg64, Option<Reg64>, ScalarType, &str, Option<&str>)> =
         HashMap::new();
     let mut binop_node: Option<(&str, Avx2ElemOp, &str, &str)> = None;
+    let mut sqrt_node: Option<(&str, &str)> = None;
+    let mut cmp_node: Option<(&str, CmpOp, &str, &str)> = None;
+    let mut select_node: Option<(&str, &str, &str, &str)> = None;
     let mut store_node: Option<(&str, Reg64, &str, &str)> = None;
+    let mut float_zero_nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
     for node in body {
         if node.out_token.is_some() {
@@ -1544,23 +1576,48 @@ fn detect_avx2_unit_stride_elemwise(
                     }
                     iv_plus_off.insert(node.id.as_str(), off_r);
                 } else {
-                    if binop_node.is_some() {
+                    if binop_node.is_some() || sqrt_node.is_some() || cmp_node.is_some() || select_node.is_some() {
                         return None;
                     }
                     binop_node = Some((node.id.as_str(), Avx2ElemOp::Add, lhs.as_str(), rhs.as_str()));
                 }
             }
             MetalOp::Sub { lhs, rhs } => {
-                if binop_node.is_some() {
+                if binop_node.is_some() || sqrt_node.is_some() || cmp_node.is_some() || select_node.is_some() {
                     return None;
                 }
                 binop_node = Some((node.id.as_str(), Avx2ElemOp::Sub, lhs.as_str(), rhs.as_str()));
             }
             MetalOp::Mul { lhs, rhs } => {
-                if binop_node.is_some() {
+                if binop_node.is_some() || sqrt_node.is_some() || cmp_node.is_some() || select_node.is_some() {
                     return None;
                 }
                 binop_node = Some((node.id.as_str(), Avx2ElemOp::Mul, lhs.as_str(), rhs.as_str()));
+            }
+            MetalOp::Sqrt { val } => {
+                if binop_node.is_some() || sqrt_node.is_some() || cmp_node.is_some() || select_node.is_some() {
+                    return None;
+                }
+                sqrt_node = Some((node.id.as_str(), val.as_str()));
+            }
+            MetalOp::Cmp { pred, lhs, rhs } => {
+                if binop_node.is_some() || sqrt_node.is_some() || cmp_node.is_some() {
+                    return None;
+                }
+                cmp_node = Some((node.id.as_str(), *pred, lhs.as_str(), rhs.as_str()));
+            }
+            MetalOp::Select { cond, then_val, else_val } => {
+                if binop_node.is_some() || sqrt_node.is_some() || select_node.is_some() {
+                    return None;
+                }
+                select_node = Some((node.id.as_str(), cond.as_str(), then_val.as_str(), else_val.as_str()));
+            }
+            MetalOp::FloatConst { value } => {
+                if value.to_bits() == 0 {
+                    float_zero_nodes.insert(node.id.as_str());
+                } else {
+                    return None;
+                }
             }
             MetalOp::IndexBytes { idx, elem }
                 if matches!(elem, ScalarType::F32 | ScalarType::F64) =>
@@ -1594,22 +1651,217 @@ fn detect_avx2_unit_stride_elemwise(
         }
     }
 
-    let (binop_id, elem_op, lhs_id, rhs_id) = binop_node?;
-    let (store_id, store_base_r, store_off_id, store_val_id) = store_node?;
-    if store_val_id != binop_id {
-        return None;
-    }
-
+    let &(store_id, store_base_r, store_off_id, store_val_id) = store_node.as_ref()?;
     let &(store_elem, store_off_node, store_off_r) = unit_idx_info.get(store_off_id)?;
     let is_f32 = matches!(store_elem, ScalarType::F32);
 
     let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    used.insert(binop_id);
     used.insert(store_id);
     used.insert(store_off_id);
     if let Some(n) = store_off_node {
         used.insert(n);
     }
+
+    // === Sqrt path: out[i] = sqrt(a[i]) ===
+    if let Some((sqrt_id, val_id)) = sqrt_node {
+        if store_val_id != sqrt_id {
+            return None;
+        }
+        let (ba, oa, elem_a, idx_a, off_na) = *load_info.get(val_id)?;
+        if elem_a != store_elem {
+            return None;
+        }
+        used.insert(val_id);
+        used.insert(sqrt_id);
+        used.insert(idx_a);
+        if let Some(n) = off_na {
+            used.insert(n);
+        }
+        if used.len() != body.len() {
+            return None;
+        }
+        return Some(Avx2Elemwise {
+            base_a: ba,
+            off_a: oa,
+            base_b: None,
+            off_b: None,
+            alpha_xmm: None,
+            alpha_on_lhs: false,
+            alpha_zero: false,
+            base_out: store_base_r,
+            off_out: store_off_r,
+            op: Avx2ElemOp::Sqrt,
+            is_f32,
+        });
+    }
+
+    // === Min/Max path (fast_math only): out[i] = min/max(a[i], b[i]) or min/max(a[i], scalar/0.0) ===
+    if fast_math {
+        if let (Some((cmp_id, pred, lhs_cmp, rhs_cmp)), Some((select_id, cond_id, then_val, else_val))) =
+            (cmp_node, select_node)
+        {
+            if cond_id != cmp_id || store_val_id != select_id {
+                return None;
+            }
+            let same_operand = |u: &str, v: &str| -> bool {
+                if u == v {
+                    return true;
+                }
+                if float_zero_nodes.contains(u) && float_zero_nodes.contains(v) {
+                    return true;
+                }
+                if let (Some(&bu), Some(&bv)) = (outer_fconsts.get(u), outer_fconsts.get(v)) {
+                    if bu == bv {
+                        return true;
+                    }
+                }
+                if (float_zero_nodes.contains(u) && outer_fconsts.get(v) == Some(&0))
+                    || (float_zero_nodes.contains(v) && outer_fconsts.get(u) == Some(&0))
+                {
+                    return true;
+                }
+                if let (Some(&(b1, o1, e1, _, _)), Some(&(b2, o2, e2, _, _))) =
+                    (load_info.get(u), load_info.get(v))
+                {
+                    return b1 == b2 && o1 == o2 && e1 == e2;
+                }
+                false
+            };
+            let direct = same_operand(then_val, lhs_cmp) && same_operand(else_val, rhs_cmp);
+            let swapped = same_operand(then_val, rhs_cmp) && same_operand(else_val, lhs_cmp);
+            let elem_op = match pred {
+                CmpOp::Lt | CmpOp::Le if direct => Avx2ElemOp::Min,
+                CmpOp::Gt | CmpOp::Ge if swapped => Avx2ElemOp::Min,
+                CmpOp::Gt | CmpOp::Ge if direct => Avx2ElemOp::Max,
+                CmpOp::Lt | CmpOp::Le if swapped => Avx2ElemOp::Max,
+                _ => return None,
+            };
+
+            used.insert(cmp_id);
+            used.insert(select_id);
+            let mut mark_body_operand = |id: &'static str| { let _ = id; };
+            let _ = &mut mark_body_operand;
+            for id in [lhs_cmp, rhs_cmp, then_val, else_val] {
+                if let Some(&(_, _, _, idx_id, off_n)) = load_info.get(id) {
+                    used.insert(id);
+                    used.insert(idx_id);
+                    if let Some(n) = off_n {
+                        used.insert(n);
+                    }
+                } else if float_zero_nodes.contains(id) {
+                    used.insert(id);
+                }
+            }
+
+            let all_accounted = body
+                .iter()
+                .all(|n| used.contains(n.id.as_str()) || matches!(n.op, MetalOp::FloatConst { .. }));
+
+            if let (Some(&(ba, oa, elem_a, _, _)), Some(&(bb, ob, elem_b, _, _))) =
+                (load_info.get(lhs_cmp), load_info.get(rhs_cmp))
+            {
+                if elem_a != store_elem || elem_b != store_elem || !all_accounted {
+                    return None;
+                }
+                return Some(Avx2Elemwise {
+                    base_a: ba,
+                    off_a: oa,
+                    base_b: Some(bb),
+                    off_b: ob,
+                    alpha_xmm: None,
+                    alpha_on_lhs: false,
+                    alpha_zero: false,
+                    base_out: store_base_r,
+                    off_out: store_off_r,
+                    op: elem_op,
+                    is_f32,
+                });
+            }
+            if let (Some(&(ba, oa, elem_a, _, _)), Some(&ax)) =
+                (load_info.get(lhs_cmp), xmm_map.get(rhs_cmp))
+            {
+                if elem_a != store_elem || xmm_f32.contains(rhs_cmp) != is_f32 || !all_accounted {
+                    return None;
+                }
+                return Some(Avx2Elemwise {
+                    base_a: ba,
+                    off_a: oa,
+                    base_b: None,
+                    off_b: None,
+                    alpha_xmm: Some(ax),
+                    alpha_on_lhs: false,
+                    alpha_zero: false,
+                    base_out: store_base_r,
+                    off_out: store_off_r,
+                    op: elem_op,
+                    is_f32,
+                });
+            }
+            if let (Some(&ax), Some(&(ba, oa, elem_a, _, _))) =
+                (xmm_map.get(lhs_cmp), load_info.get(rhs_cmp))
+            {
+                if elem_a != store_elem || xmm_f32.contains(lhs_cmp) != is_f32 || !all_accounted {
+                    return None;
+                }
+                return Some(Avx2Elemwise {
+                    base_a: ba,
+                    off_a: oa,
+                    base_b: None,
+                    off_b: None,
+                    alpha_xmm: Some(ax),
+                    alpha_on_lhs: true,
+                    alpha_zero: false,
+                    base_out: store_base_r,
+                    off_out: store_off_r,
+                    op: elem_op,
+                    is_f32,
+                });
+            }
+            if let Some(&(ba, oa, elem_a, _, _)) = load_info.get(lhs_cmp) {
+                if float_zero_nodes.contains(rhs_cmp) && elem_a == store_elem && all_accounted {
+                    return Some(Avx2Elemwise {
+                        base_a: ba,
+                        off_a: oa,
+                        base_b: None,
+                        off_b: None,
+                        alpha_xmm: None,
+                        alpha_on_lhs: false,
+                        alpha_zero: true,
+                        base_out: store_base_r,
+                        off_out: store_off_r,
+                        op: elem_op,
+                        is_f32,
+                    });
+                }
+            }
+            if let Some(&(ba, oa, elem_a, _, _)) = load_info.get(rhs_cmp) {
+                if float_zero_nodes.contains(lhs_cmp) && elem_a == store_elem && all_accounted {
+                    return Some(Avx2Elemwise {
+                        base_a: ba,
+                        off_a: oa,
+                        base_b: None,
+                        off_b: None,
+                        alpha_xmm: None,
+                        alpha_on_lhs: true,
+                        alpha_zero: true,
+                        base_out: store_base_r,
+                        off_out: store_off_r,
+                        op: elem_op,
+                        is_f32,
+                    });
+                }
+            }
+            return None;
+        }
+    }
+
+    // === Binary Add/Sub/Mul path ===
+    let (binop_id, elem_op, lhs_id, rhs_id) = binop_node?;
+    if store_val_id != binop_id {
+        return None;
+    }
+
+    used.insert(binop_id);
 
     let (base_a, off_a, base_b, off_b, alpha_xmm, alpha_on_lhs) =
         if let (Some(&(ba, oa, elem_a, idx_a, off_na)), Some(&(bb, ob, elem_b, idx_b, off_nb))) =
@@ -1668,6 +1920,7 @@ fn detect_avx2_unit_stride_elemwise(
         off_b,
         alpha_xmm,
         alpha_on_lhs,
+        alpha_zero: false,
         base_out: store_base_r,
         off_out: store_off_r,
         op: elem_op,
@@ -3121,7 +3374,35 @@ fn emit_x86_nodes(
                             .copied()
                             .filter(|&x| x != axpy.alpha_xmm)
                             .collect();
-                        if body_free.len() >= need_gps && avail_x.len() >= 5 {
+                        // If deeply nested (e.g. 3-loop 2D DGEMM/SGEMM `ikj`), borrow outer-only GP
+                        // registers not read inside this vector pre-loop and save/restore via push/pop.
+                        let mut scratch_pool: Vec<Reg64> = body_free.clone();
+                        let mut pushed_extras: Vec<Reg64> = Vec::new();
+                        if scratch_pool.len() < need_gps {
+                            let protected = [
+                                Some(iv_r),
+                                Some(end_r),
+                                Some(axpy.base_y),
+                                Some(axpy.base_x),
+                                axpy.off_y,
+                                axpy.off_x,
+                            ];
+                            const ALL_GP_SCRATCH: [Reg64; 14] = [
+                                Reg64::Rax, Reg64::Rcx, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi,
+                                Reg64::R8, Reg64::R9, Reg64::R10, Reg64::R11,
+                                Reg64::Rbx, Reg64::R12, Reg64::R13, Reg64::R14, Reg64::R15,
+                            ];
+                            for r in ALL_GP_SCRATCH {
+                                if scratch_pool.len() >= need_gps {
+                                    break;
+                                }
+                                if !scratch_pool.contains(&r) && !protected.contains(&Some(r)) {
+                                    scratch_pool.push(r);
+                                    pushed_extras.push(r);
+                                }
+                            }
+                        }
+                        if scratch_pool.len() >= need_gps && avail_x.len() >= 5 {
                             let is_f32 = axpy.is_f32;
                             let use_avx512 = host_supports_avx512();
                             let vec_stride: i32 = if use_avx512 {
@@ -3132,15 +3413,21 @@ fn emit_x86_nodes(
                                 8
                             };
                             let scale_bits: u8 = if is_f32 { 2 } else { 3 };
-                            let mut next_gp_idx = body_free.len();
+                            let mut next_gp_idx = scratch_pool.len();
                             let mut borrow_gp = || -> Reg64 {
                                 next_gp_idx -= 1;
-                                let r = body_free[next_gp_idx];
-                                if CALLEE_SAVED_GP.contains(&r) && !callee_saved_used.contains(&r) {
+                                let r = scratch_pool[next_gp_idx];
+                                if !pushed_extras.contains(&r)
+                                    && CALLEE_SAVED_GP.contains(&r)
+                                    && !callee_saved_used.contains(&r)
+                                {
                                     callee_saved_used.push(r);
                                 }
                                 r
                             };
+                            for &r in &pushed_extras {
+                                asm.push_r64(r);
+                            }
                             let lim_r = borrow_gp();
                             let tmp_r = borrow_gp();
                             let (eff_y, off_setup_y) = match axpy.off_y {
@@ -3237,10 +3524,31 @@ fn emit_x86_nodes(
                             for j in alias_skips {
                                 asm.patch_rel32(j, skip_pos);
                             }
+                            for &r in pushed_extras.iter().rev() {
+                                asm.pop_r64(r);
+                            }
                         }
-                    } else if let Some(e) = detect_avx2_unit_stride_elemwise(
-                        iv_id, end, *step, carries, body, reg_map, xmm_map, xmm_f32,
-                    ) {
+                    } else if let Some(e) = {
+                        let outer_fconsts: HashMap<&str, u64> = nodes
+                            .iter()
+                            .filter_map(|n| match &n.op {
+                                MetalOp::FloatConst { value } => Some((n.id.as_str(), value.to_bits())),
+                                _ => None,
+                            })
+                            .collect();
+                        detect_avx2_unit_stride_elemwise(
+                            iv_id,
+                            end,
+                            *step,
+                            carries,
+                            body,
+                            reg_map,
+                            xmm_map,
+                            xmm_f32,
+                            &outer_fconsts,
+                            fast_math,
+                        )
+                    } {
                         // Alias-safe AVX2 2x-unrolled elementwise pre-loop (`out[i] = a[i] op b[i]` or scale).
                         let need_gps = 2
                             + usize::from(e.off_a.is_some())
@@ -3347,6 +3655,13 @@ fn emit_x86_nodes(
                                 } else {
                                     emit_vex3_vbroadcast(asm, valpha, ax, is_f32);
                                 }
+                            } else if e.alpha_zero {
+                                let valpha = avail_x[nx - 3];
+                                if use_avx512 {
+                                    emit_evex_vxor_zmm_self(asm, valpha, is_f32);
+                                } else {
+                                    emit_vex3_vxor_ymm_self(asm, valpha, is_f32);
+                                }
                             }
 
                             asm.mov_r64_r64(lim_r, end_r);
@@ -3369,6 +3684,9 @@ fn emit_x86_nodes(
                                         Avx2ElemOp::Add => 0x58u8,
                                         Avx2ElemOp::Sub => 0x5C,
                                         Avx2ElemOp::Mul => 0x59,
+                                        Avx2ElemOp::Sqrt => 0x51,
+                                        Avx2ElemOp::Min => 0x5D,
+                                        Avx2ElemOp::Max => 0x5F,
                                     };
                                     emit_evex_vbinp(asm, va0, va0, vb0, is_f32, evex_op);
                                     emit_evex_vbinp(asm, va1, va1, vb1, is_f32, evex_op);
@@ -3378,6 +3696,9 @@ fn emit_x86_nodes(
                                         Avx2ElemOp::Add => 0x58u8,
                                         Avx2ElemOp::Sub => 0x5C,
                                         Avx2ElemOp::Mul => 0x59,
+                                        Avx2ElemOp::Sqrt => 0x51,
+                                        Avx2ElemOp::Min => 0x5D,
+                                        Avx2ElemOp::Max => 0x5F,
                                     };
                                     match e.op {
                                         Avx2ElemOp::Add => {
@@ -3396,6 +3717,18 @@ fn emit_x86_nodes(
                                         Avx2ElemOp::Mul => {
                                             emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
                                             emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
+                                        }
+                                        Avx2ElemOp::Min => {
+                                            emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
+                                            emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
+                                        }
+                                        Avx2ElemOp::Max => {
+                                            emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
+                                            emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
+                                        }
+                                        Avx2ElemOp::Sqrt => {
+                                            emit_evex_vsqrtp(asm, va0, va0, is_f32);
+                                            emit_evex_vsqrtp(asm, va1, va1, is_f32);
                                         }
                                     }
                                 }
@@ -3424,6 +3757,18 @@ fn emit_x86_nodes(
                                             emit_vex3_vmulp(asm, va0, va0, vb0, true, is_f32);
                                             emit_vex3_vmulp(asm, va1, va1, vb1, true, is_f32);
                                         }
+                                        Avx2ElemOp::Min => {
+                                            emit_vex3_vbinp_op(asm, va0, va0, vb0, is_f32, 0x5D);
+                                            emit_vex3_vbinp_op(asm, va1, va1, vb1, is_f32, 0x5D);
+                                        }
+                                        Avx2ElemOp::Max => {
+                                            emit_vex3_vbinp_op(asm, va0, va0, vb0, is_f32, 0x5F);
+                                            emit_vex3_vbinp_op(asm, va1, va1, vb1, is_f32, 0x5F);
+                                        }
+                                        Avx2ElemOp::Sqrt => {
+                                            emit_vex3_vsqrtp(asm, va0, va0, is_f32);
+                                            emit_vex3_vsqrtp(asm, va1, va1, is_f32);
+                                        }
                                     }
                                 } else {
                                     let valpha = avail_x[nx - 3];
@@ -3444,6 +3789,18 @@ fn emit_x86_nodes(
                                         Avx2ElemOp::Mul => {
                                             emit_vex3_vmulp(asm, va0, va0, valpha, true, is_f32);
                                             emit_vex3_vmulp(asm, va1, va1, valpha, true, is_f32);
+                                        }
+                                        Avx2ElemOp::Min => {
+                                            emit_vex3_vbinp_op(asm, va0, va0, valpha, is_f32, 0x5D);
+                                            emit_vex3_vbinp_op(asm, va1, va1, valpha, is_f32, 0x5D);
+                                        }
+                                        Avx2ElemOp::Max => {
+                                            emit_vex3_vbinp_op(asm, va0, va0, valpha, is_f32, 0x5F);
+                                            emit_vex3_vbinp_op(asm, va1, va1, valpha, is_f32, 0x5F);
+                                        }
+                                        Avx2ElemOp::Sqrt => {
+                                            emit_vex3_vsqrtp(asm, va0, va0, is_f32);
+                                            emit_vex3_vsqrtp(asm, va1, va1, is_f32);
                                         }
                                     }
                                 }
@@ -12772,6 +13129,384 @@ mod tests {
                 f_daxpy(buf.as_mut_ptr().add(off), buf.as_ptr(), 2.0, 64);
             }
             assert_eq!(buf, ref_buf, "daxpy_evex overlap off={off} ({}B) must match scalar bit-for-bit", off * 8);
+        }
+    }
+
+    #[test]
+    fn test_x86_avx512_vsqrt_relu_minmax_and_dgemm_ikj_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. vec_sqrt_f64: out[i] = sqrt(a[i]) (strict IEEE-754: fast_math = false!)
+        let vec_sqrt_f64 = PolyFunction {
+            name: "vec_sqrt_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![Stmt::IndexAssign {
+                    array: "out".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::Call {
+                        callee: "sqrt".into(),
+                        args: vec![Expr::Index {
+                            base: Box::new(Expr::Var { name: "a".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        }],
+                    },
+                }],
+            }],
+        };
+
+        // 2. vec_relu_f32: out[i] = a[i] > 0.0f ? a[i] : 0.0f (fast_math = true)
+        let vec_relu_f32 = PolyFunction {
+            name: "vec_relu_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF32),
+                Param::new("a", PolyType::PtrF32),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "v".into(),
+                        ty: Some(PolyType::F32),
+                        init: Expr::Index {
+                            base: Box::new(Expr::Var { name: "a".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    },
+                    Stmt::VarDecl {
+                        name: "res".into(),
+                        ty: Some(PolyType::F32),
+                        init: Expr::FloatLit { value: 0.0 },
+                    },
+                    Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var { name: "v".into() }),
+                            rhs: Box::new(Expr::FloatLit { value: 0.0 }),
+                        },
+                        then_body: vec![Stmt::Assign {
+                            name: "res".into(),
+                            value: Expr::Var { name: "v".into() },
+                        }],
+                        else_body: vec![Stmt::Assign {
+                            name: "res".into(),
+                            value: Expr::FloatLit { value: 0.0 },
+                        }],
+                    },
+                    Stmt::IndexAssign {
+                        array: "out".into(),
+                        index: Expr::Var { name: "i".into() },
+                        value: Expr::Var { name: "res".into() },
+                    },
+                ],
+            }],
+        };
+
+        // 3. vec_min_f64: out[i] = a[i] < b[i] ? a[i] : b[i] (fast_math = true)
+        let vec_min_f64 = PolyFunction {
+            name: "vec_min_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "va".into(),
+                        ty: Some(PolyType::F64),
+                        init: Expr::Index {
+                            base: Box::new(Expr::Var { name: "a".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    },
+                    Stmt::VarDecl {
+                        name: "vb".into(),
+                        ty: Some(PolyType::F64),
+                        init: Expr::Index {
+                            base: Box::new(Expr::Var { name: "b".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    },
+                    Stmt::VarDecl {
+                        name: "m".into(),
+                        ty: Some(PolyType::F64),
+                        init: Expr::FloatLit { value: 0.0 },
+                    },
+                    Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr::Var { name: "va".into() }),
+                            rhs: Box::new(Expr::Var { name: "vb".into() }),
+                        },
+                        then_body: vec![Stmt::Assign {
+                            name: "m".into(),
+                            value: Expr::Var { name: "va".into() },
+                        }],
+                        else_body: vec![Stmt::Assign {
+                            name: "m".into(),
+                            value: Expr::Var { name: "vb".into() },
+                        }],
+                    },
+                    Stmt::IndexAssign {
+                        array: "out".into(),
+                        index: Expr::Var { name: "i".into() },
+                        value: Expr::Var { name: "m".into() },
+                    },
+                ],
+            }],
+        };
+
+        // 4. dgemm_ikj_evex: C[i*N + j] += A[i*K + k] * B[k*N + j] (outer broadcast + EVEX FMA!)
+        let dgemm_ikj = PolyFunction {
+            name: "dgemm_ikj_evex".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("c", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("m", PolyType::I32),
+                Param::new("k", PolyType::I32),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "m".into() },
+                step: None,
+                body: vec![
+                    Stmt::VarDecl {
+                        name: "c_row".into(),
+                        ty: Some(PolyType::I64),
+                        init: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Var { name: "i".into() }),
+                            rhs: Box::new(Expr::Var { name: "n".into() }),
+                        },
+                    },
+                    Stmt::VarDecl {
+                        name: "a_row".into(),
+                        ty: Some(PolyType::I64),
+                        init: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Var { name: "i".into() }),
+                            rhs: Box::new(Expr::Var { name: "k".into() }),
+                        },
+                    },
+                    Stmt::ForRange {
+                        var: "kk".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "k".into() },
+                        step: None,
+                        body: vec![
+                            Stmt::VarDecl {
+                                name: "aik".into(),
+                                ty: Some(PolyType::F64),
+                                init: Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::Var { name: "a_row".into() }),
+                                        rhs: Box::new(Expr::Var { name: "kk".into() }),
+                                    }),
+                                },
+                            },
+                            Stmt::VarDecl {
+                                name: "b_row".into(),
+                                ty: Some(PolyType::I64),
+                                init: Expr::BinOp {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(Expr::Var { name: "kk".into() }),
+                                    rhs: Box::new(Expr::Var { name: "n".into() }),
+                                },
+                            },
+                            Stmt::ForRange {
+                                var: "j".into(),
+                                start: Expr::IntLit { value: 0 },
+                                end: Expr::Var { name: "n".into() },
+                                step: None,
+                                body: vec![Stmt::IndexAssign {
+                                    array: "c".into(),
+                                    index: Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::Var { name: "c_row".into() }),
+                                        rhs: Box::new(Expr::Var { name: "j".into() }),
+                                    },
+                                    value: Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(Expr::Var { name: "aik".into() }),
+                                            rhs: Box::new(Expr::Index {
+                                                base: Box::new(Expr::Var { name: "b".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::Var { name: "b_row".into() }),
+                                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                                }),
+                                            }),
+                                        }),
+                                        rhs: Box::new(Expr::Index {
+                                            base: Box::new(Expr::Var { name: "c".into() }),
+                                            index: Box::new(Expr::BinOp {
+                                                op: BinOp::Add,
+                                                lhs: Box::new(Expr::Var { name: "c_row".into() }),
+                                                rhs: Box::new(Expr::Var { name: "j".into() }),
+                                            }),
+                                        }),
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                ],
+            }],
+        };
+
+        let pm = PolyModule {
+            name: "evex_sqrt_relu_min_gemm".into(),
+            functions: vec![vec_sqrt_f64, vec_relu_f32, vec_min_f64, dgemm_ikj],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("evex_sqrt_relu_min_gemm must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let art = emit_metal_x86_64(&mm, None).expect("emit x86_64");
+        let slice_of = |name: &str| -> &[u8] {
+            let off = *art.artifact.symbols.get(name).unwrap();
+            let end = art
+                .artifact
+                .symbols
+                .values()
+                .copied()
+                .filter(|&o| o > off)
+                .min()
+                .unwrap_or(art.artifact.code.len());
+            &art.artifact.code[off..end]
+        };
+        let has_vec_op = |code: &[u8], op: u8| {
+            code.windows(4)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x01 && (w[2] & 0x04) != 0 && w[3] == op)
+                || code
+                    .windows(5)
+                    .any(|w| w[0] == 0x62 && (w[1] & 0x03) == 0x01 && (w[3] & 0x60) == 0x40 && w[4] == op)
+        };
+        let has_vfmadd = |code: &[u8]| {
+            code.windows(4)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && w[3] == 0xB8)
+                || code
+                    .windows(5)
+                    .any(|w| w[0] == 0x62 && (w[1] & 0x03) == 0x02 && w[4] == 0xB8)
+        };
+
+        assert!(has_vec_op(slice_of("vec_sqrt_f64"), 0x51), "vec_sqrt_f64 must emit vsqrtpd");
+        assert!(has_vec_op(slice_of("vec_relu_f32"), 0x5F), "vec_relu_f32 must emit vmaxps");
+        assert!(has_vec_op(slice_of("vec_min_f64"), 0x5D), "vec_min_f64 must emit vminpd");
+        assert!(has_vfmadd(slice_of("dgemm_ikj_evex")), "dgemm_ikj_evex must emit vectorized vfmadd231pd");
+
+        let jit = jit_artifact(&mm);
+        let f_sqrt: fn(*mut f64, *const f64, i32) = unsafe { jit.get_fn("vec_sqrt_f64").unwrap() };
+        let f_relu: fn(*mut f32, *const f32, i32) = unsafe { jit.get_fn("vec_relu_f32").unwrap() };
+        let f_min: fn(*mut f64, *const f64, *const f64, i32) = unsafe { jit.get_fn("vec_min_f64").unwrap() };
+        let f_gemm: fn(*mut f64, *const f64, *const f64, i32, i32, i32) =
+            unsafe { jit.get_fn("dgemm_ikj_evex").unwrap() };
+
+        for n in [0i32, 1, 7, 15, 16, 17, 31, 32, 33, 65] {
+            let nu = n as usize;
+            let a64: Vec<f64> = (0..nu).map(|i| (i as f64) * 1.25 + 0.25).collect();
+            let b64: Vec<f64> = (0..nu).map(|i| ((nu - i) as f64) * 0.75 + 0.5).collect();
+            let mut out64 = vec![-999.0f64; nu];
+            f_sqrt(out64.as_mut_ptr(), a64.as_ptr(), n);
+            for i in 0..nu {
+                assert_eq!(out64[i].to_bits(), a64[i].sqrt().to_bits(), "sqrt n={n} i={i}");
+            }
+            f_min(out64.as_mut_ptr(), a64.as_ptr(), b64.as_ptr(), n);
+            for i in 0..nu {
+                let want = if a64[i] < b64[i] { a64[i] } else { b64[i] };
+                assert_eq!(out64[i].to_bits(), want.to_bits(), "min n={n} i={i}");
+            }
+            let a32: Vec<f32> = (0..nu).map(|i| (i as f32) - (nu as f32) * 0.5).collect();
+            let mut out32 = vec![-999.0f32; nu];
+            f_relu(out32.as_mut_ptr(), a32.as_ptr(), n);
+            for i in 0..nu {
+                let want = if a32[i] > 0.0f32 { a32[i] } else { 0.0f32 };
+                assert_eq!(out32[i].to_bits(), want.to_bits(), "relu n={n} i={i}");
+            }
+        }
+
+        // Overlapping alias check for vec_sqrt_f64: out = &buf[1..], a = &buf[0..]
+        let mut sbuf: Vec<f64> = (0..80).map(|i| (i as f64) * 2.0 + 4.0).collect();
+        let mut sref = sbuf.clone();
+        for i in 0..64 {
+            sref[i + 1] = sref[i].sqrt();
+        }
+        unsafe {
+            f_sqrt(sbuf.as_mut_ptr().add(1), sbuf.as_ptr(), 64);
+        }
+        assert_eq!(sbuf, sref, "vec_sqrt_f64 overlap must match scalar bit-for-bit");
+
+        // 2D DGEMM parity (M=8, K=12, N=35 exercises 512-bit ZMM + scalar tail)
+        let (m, k, n) = (8usize, 12usize, 35usize);
+        let a: Vec<f64> = (0..m * k).map(|i| ((i % 17) as f64) * 0.25 - 1.5).collect();
+        let b: Vec<f64> = (0..k * n).map(|i| ((i % 23) as f64) * 0.125 + 0.5).collect();
+        let mut c = vec![0.5f64; m * n];
+        let mut c_ref = c.clone();
+        for i in 0..m {
+            for kk in 0..k {
+                let aik = a[i * k + kk];
+                for j in 0..n {
+                    c_ref[i * n + j] = aik.mul_add(b[kk * n + j], c_ref[i * n + j]);
+                }
+            }
+        }
+        f_gemm(c.as_mut_ptr(), a.as_ptr(), b.as_ptr(), m as i32, k as i32, n as i32);
+        for idx in 0..m * n {
+            assert!((c[idx] - c_ref[idx]).abs() <= 1e-10, "dgemm_ikj idx={idx}: got={} want={}", c[idx], c_ref[idx]);
         }
     }
 }
