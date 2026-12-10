@@ -24,6 +24,14 @@ use crate::verify::{verify_module_strict, VerifyReport};
 /// closed (no runtime-loop lowering in this path).
 pub const MAX_FOR_RANGE_UNROLL: usize = 64;
 
+/// Maximum nesting depth for runtime-bound `CountedLoop` lowering on x86-64.
+/// The x86-64 emitter uses `rbx, r12..r15` (4 callee-saved registers) for the
+/// loop iv and carries, and the `TEMP_GP_POOL` scratch registers are shared
+/// with nested bodies. Beyond this depth the pool is exhausted and the emitter
+/// fails closed. GPUs are unaffected: the depth guard only applies to the
+/// x86-64 structured-loop path.
+const MAX_NESTED_COUNTED_LOOPS: u32 = 4;
+
 /// Maximum nesting depth for the recursive constant-integer expression folder
 /// (`const_int_depth`). Bounds worst-case recursion on deeply nested literal
 /// arithmetic; expressions past the budget fail closed (return `None`).
@@ -101,6 +109,7 @@ struct LowerCtx {
     seq: u32,
     env: HashMap<String, (String, MetalType, RegClass)>,
     pending_vs_tokens: Vec<String>,
+    counted_loop_depth: u32,
 }
 
 impl LowerCtx {
@@ -1107,10 +1116,10 @@ impl LowerCtx {
                     ));
                 }
                 Stmt::ForRange { .. } | Stmt::While { .. } => {
-                    return Err(err_unsupported(
-                        target,
-                        "nested loop inside `CountedLoop`",
-                    ));
+                    // Nested loops are handled by the depth guard in `lower_stmts`
+                    // (MAX_NESTED_COUNTED_LOOPS); do not reject here so that
+                    // depth <= guard succeeds and depth > guard fails via the
+                    // structured depth check rather than the scanner.
                 }
                 Stmt::VarDecl { name, .. } => {
                     if name == loop_var || outer_env.contains_key(name) {
@@ -1429,6 +1438,12 @@ impl LowerCtx {
 
                     // Runtime-bound or >MAX_FOR_RANGE_UNROLL counted loop on x86_64:
                     // lower to structured SSA `MetalOp::CountedLoop` with explicit carries.
+                    if self.counted_loop_depth >= MAX_NESTED_COUNTED_LOOPS {
+                        return Err(err_unsupported(
+                            self.target,
+                            "nested `CountedLoop` depth exceeds `MAX_NESTED_COUNTED_LOOPS` (x86-64 callee-saved register pool exhausted)",
+                        ));
+                    }
                     if self.target != TargetArch::X86_64 {
                         return Err(err_unsupported(
                             self.target,
@@ -1481,7 +1496,9 @@ impl LowerCtx {
                         self.env.insert(vname.clone(), (phi_id.clone(), ty.clone(), *cls));
                     }
                     let mut loop_body = Vec::new();
+                    self.counted_loop_depth += 1;
                     let body_res = self.lower_stmts(body, &mut loop_body);
+                    self.counted_loop_depth -= 1;
                     let env_after_body = std::mem::replace(&mut self.env, env_before);
                     body_res?;
                     if !self.pending_vs_tokens.is_empty() {
@@ -1559,6 +1576,7 @@ fn lower_fn(f: &PolyFunction, target: TargetArch) -> Result<MetalKernel> {
         seq: 0,
         env: HashMap::new(),
         pending_vs_tokens: Vec::new(),
+        counted_loop_depth: 0,
     };
     let mut params = Vec::new();
     let mut ka_off = 0u32;
@@ -3621,6 +3639,77 @@ def shr_const(x: int) -> int:
     }
 
     #[test]
+    fn test_nested_counted_loop_depth_guard_fails_closed() {
+        // The x86-64 emitter uses callee-saved registers (rbx, r12..r15) for the
+        // loop iv and carries. Beyond MAX_NESTED_COUNTED_LOOPS the TEMP_GP_POOL
+        // scratch registers are exhausted and the emitter fails closed.
+        //
+        // 4 nested dynamic ForRange loops (each with a variable bound) produce
+        // 4 nested CountedLoop nodes. This must lower successfully.
+        let f_4 = PolyFunction {
+            name: "nested4".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange { var: "i".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                    Stmt::ForRange { var: "j".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                        Stmt::ForRange { var: "k".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                            Stmt::ForRange { var: "l".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                                Stmt::Assign { name: "s".into(), value: Expr::Var { name: "s".into() } },
+                            ]},
+                        ]},
+                    ]},
+                ]},
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        let pm_4 = PolyModule { name: "m_n4".into(), functions: vec![f_4], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_4, _) = lower_poly_to_metal(&pm_4, TargetArch::X86_64, None)
+            .expect("4 nested dynamic ForRange loops must lower (depth == MAX_NESTED_COUNTED_LOOPS)");
+        // Confirm the CountedLoop nodes are present.
+        let has_loop = mm_4.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. }));
+        assert!(has_loop, "expected at least one CountedLoop in the 4-deep body");
+
+        // 5 nested dynamic ForRange loops exceed the depth guard and must fail closed.
+        let f_5 = PolyFunction {
+            name: "nested5".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange { var: "i".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                    Stmt::ForRange { var: "j".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                        Stmt::ForRange { var: "k".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                            Stmt::ForRange { var: "l".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                                Stmt::ForRange { var: "m".into(), start: Expr::IntLit { value: 0 }, end: Expr::Var { name: "n".into() }, step: None, body: vec![
+                                    Stmt::Assign { name: "s".into(), value: Expr::Var { name: "s".into() } },
+                                ]},
+                            ]},
+                        ]},
+                    ]},
+                ]},
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        let pm_5 = PolyModule { name: "m_n5".into(), functions: vec![f_5], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(
+            lower_poly_to_metal(&pm_5, TargetArch::X86_64, None).is_err(),
+            "5 nested dynamic ForRange loops must fail closed (depth > MAX_NESTED_COUNTED_LOOPS)"
+        );
+    }
+
+    #[test]
     fn test_nested_if_select_merge_branchless_on_both_targets() {
         use crate::emit::emit_metal_x86_64;
         use axon_polyglot::NativeJitModule;
@@ -4011,6 +4100,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty.clone(), RegClass::Gp));
@@ -4084,6 +4174,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I32), RegClass::Gp));
         let mut nodes_big = Vec::new();
@@ -4134,6 +4225,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         ctx.env.insert(
             "a".into(),
@@ -4238,6 +4330,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
@@ -4306,6 +4399,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         let sec_ty = MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64)));
         ctx.env.insert("x".into(), ("p_x".into(), sec_ty, RegClass::Gp));
@@ -4334,6 +4428,7 @@ def shr_const(x: int) -> int:
             seq: 0,
             env: HashMap::new(),
             pending_vs_tokens: Vec::new(),
+            counted_loop_depth: 0,
         };
         ctx.env.insert("x".into(), ("p_x".into(), MetalType::Scalar(ScalarType::I64), RegClass::Gp));
         let mut nodes_t = Vec::new();

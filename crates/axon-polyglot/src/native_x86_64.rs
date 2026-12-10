@@ -1574,6 +1574,27 @@ impl X86Asm {
         self.emit(&[rex, 0x0F, 0xAF, modrm]);
     }
 
+    /// `idiv src` — signed 64-bit divide (REX.W). Dividend is `RAX:RDX`,
+    /// quotient lands in `RAX`, remainder in `RDX`. Truncates toward zero;
+    /// the remainder carries the dividend's sign (C/LLVM `srem` semantics).
+    /// Raises #DE on divisor zero or on `i64::MIN / -1` overflow.
+    pub fn idiv_r64(&mut self, src: Reg64) {
+        let s = src as u8;
+        let rex = 0x48 | ((s >> 3) & 1); // REX.W | REX.R (extends to R8..R15)
+        let modrm = 0xC0 | ((s & 7) << 3); // reg field must be 0 (reserved)
+        self.emit(&[rex, 0xF7, modrm]);
+    }
+
+    /// `div src` — unsigned 64-bit divide (REX.W). Dividend is `RAX:RDX`,
+    /// quotient lands in `RAX`, remainder in `RDX`. Raises #DE on divisor zero
+    /// or on a quotient that does not fit in 64 bits.
+    pub fn div_r64(&mut self, src: Reg64) {
+        let s = src as u8;
+        let rex = 0x48 | ((s >> 3) & 1); // REX.W | REX.R (extends to R8..R15)
+        let modrm = 0xC0 | ((s & 7) << 3); // reg field must be 0 (reserved)
+        self.emit(&[rex, 0xF7, modrm]);
+    }
+
     /// `imul dst, src, imm32` (uses 8-bit form `0x6B` when `imm` fits in `i8`, else `0x69`).
     pub fn imul_r64_r64_imm32(&mut self, dst: Reg64, src: Reg64, imm: i32) {
         let d = dst as u8;
