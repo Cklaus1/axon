@@ -95,7 +95,47 @@ def three_way_line_merge(base: str, ours: str, theirs: str) -> tuple[bool, str]:
             return True, theirs
         if theirs == base:
             return True, ours
-        return False, ""
+        # diff3-style variable-length disjoint hunk merge
+        sm_o = difflib.SequenceMatcher(None, b_lines, o_lines)
+        sm_t = difflib.SequenceMatcher(None, b_lines, t_lines)
+        o_hunks: list[tuple[int, int, list[str]]] = []
+        t_hunks: list[tuple[int, int, list[str]]] = []
+        for tag, i1, i2, j1, j2 in sm_o.get_opcodes():
+            if tag != "equal":
+                o_hunks.append((i1, i2, o_lines[j1:j2]))
+        for tag, i1, i2, j1, j2 in sm_t.get_opcodes():
+            if tag != "equal":
+                t_hunks.append((i1, i2, t_lines[j1:j2]))
+        # Check for overlapping hunks between ours and theirs
+        for a1, a2, rep_a in o_hunks:
+            for b1, b2, rep_b in t_hunks:
+                if not (a2 < b1 or b2 < a1):
+                    # Overlapping or touching — check if identical edit
+                    if a1 == b1 and a2 == b2 and rep_a == rep_b:
+                        continue  # deduplicate identical edit
+                    return False, ""
+        # Merge all disjoint hunks in base-index order (deduplicating identical edits so they are emitted only once)
+        all_hunks: list[tuple[int, int, list[str]]] = []
+        seen_hunks: set[tuple[int, int, tuple[str, ...]]] = set()
+        for a1, a2, rep_a in o_hunks:
+            key = (a1, a2, tuple(rep_a))
+            if key not in seen_hunks:
+                seen_hunks.add(key)
+                all_hunks.append((a1, a2, rep_a))
+        for b1, b2, rep_b in t_hunks:
+            key = (b1, b2, tuple(rep_b))
+            if key not in seen_hunks:
+                seen_hunks.add(key)
+                all_hunks.append((b1, b2, rep_b))
+        all_hunks.sort(key=lambda h: h[0])
+        out: list[str] = []
+        cursor = 0
+        for h_start, h_end, h_rep in all_hunks:
+            out.extend(b_lines[cursor:h_start])
+            out.extend(h_rep)
+            cursor = h_end
+        out.extend(b_lines[cursor:])
+        return True, "".join(out)
     merged: list[str] = []
     for b, o, t in zip(b_lines, o_lines, t_lines):
         if o == t:
@@ -297,6 +337,147 @@ def run_edit_precision_corpus() -> dict[str, Any]:
             "passed": uni_ok and (not ok_empty) and out_empty == uni_src and reason_empty == "empty_target_0",
         }
     )
+
+    # 6. Case 15: three_way_disjoint_variable_length_inserts
+    twn_base = (
+        "fn compute(x: i32) -> i32 {\n"
+        "    let y = x * 2;\n"
+        "    y + 1\n"
+        "}\n"
+    )
+    # ours inserts 2 header lines at the top
+    twn_ours = (
+        "// Header line 1\n"
+        "// Header line 2\n"
+        "fn compute(x: i32) -> i32 {\n"
+        "    let y = x * 2;\n"
+        "    y + 1\n"
+        "}\n"
+    )
+    # theirs appends 2 footer lines at the bottom
+    twn_theirs = (
+        "fn compute(x: i32) -> i32 {\n"
+        "    let y = x * 2;\n"
+        "    y + 1\n"
+        "}\n"
+        "// Footer line 1\n"
+        "// Footer line 2\n"
+    )
+    twn_ok, twn_out = three_way_line_merge(twn_base, twn_ours, twn_theirs)
+    twn_both = (
+        twn_ok
+        and "// Header line 1\n" in twn_out
+        and "// Header line 2\n" in twn_out
+        and "// Footer line 1\n" in twn_out
+        and "// Footer line 2\n" in twn_out
+    )
+    # conflicting variable-length edits on the same hunk must fail closed
+    # Use genuinely variable-length edit (replace 1 line with 2) so it hits the diff3 branch, not the zip branch
+    twn_conflict_ok, twn_conflict_out = three_way_line_merge(
+        twn_base,
+        "fn compute(x: i32) -> i32 {\n    let y = x * 3;\n    let z = y + 1;\n    y + 1\n}\n",
+        "fn compute(x: i32) -> i32 {\n    let y = x * 4;\n    y + 1\n}\n",
+    )
+    twn_conflict_fail = (not twn_conflict_ok) and twn_conflict_out == ""
+
+    # identical-hunk + disjoint-hunk merge: both sides insert identical header lines at top (must emit exactly once),
+    # while theirs also adds a disjoint footer line -> merged output has single copy of header + footer
+    twn_ident_ok, twn_ident_out = three_way_line_merge(
+        twn_base,
+        "// shared\n" + twn_base,
+        "// shared\n" + twn_base + "// footer\n",
+    )
+    twn_ident_pass = (
+        twn_ident_ok
+        and twn_ident_out.count("// shared\n") == 1
+        and "// footer\n" in twn_ident_out
+        and twn_ident_out == "// shared\n" + twn_base + "// footer\n"
+    )
+    cases.append({"case": "three_way_disjoint_variable_length_inserts", "passed": twn_both and twn_conflict_fail and twn_ident_pass})
+
+    # 7. Case 16: rust_generic_lifetime_multi_hunk_atomic
+    rust_generic_src = (
+        "fn select_ref<'a, T: Copy>(a: &'a T, b: &'a T) -> &'a T {\n"
+        "    if *a > *b {\n"
+        "        a\n"
+        "    } else {\n"
+        "        b\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn main() {\n"
+        "    let x = select_ref(&5, &10);\n"
+        "    println!(\"{}\", x);\n"
+        "}\n"
+    )
+    ok_rg, out_rg, _ = apply_atomic_edits(
+        rust_generic_src,
+        [
+            ("fn select_ref<'a, T: Copy>(a: &'a T, b: &'a T) -> &'a T {",
+             "fn select_ref<'a, T: Copy + Ord>(a: &'a T, b: &'a T) -> &'a T {"),
+            ("    if *a > *b {", "    if a.cmp(b) == std::cmp::Ordering::Greater {"),
+            ("    let x = select_ref(&5, &10);", "    let x = select_ref(&10, &5);"),
+        ],
+    )
+    rg_lifetime_intact = ok_rg and out_rg.count("'a") == rust_generic_src.count("'a")
+    rg_paths_intact = ok_rg and out_rg.count("::") >= rust_generic_src.count("::")
+    rg_churn = compute_changed_lines(rust_generic_src, out_rg)
+    cases.append({
+        "case": "rust_generic_lifetime_multi_hunk_atomic",
+        "passed": ok_rg and rg_lifetime_intact and rg_paths_intact and rg_churn <= 6,
+        "changed_lines": rg_churn,
+    })
+
+    # 8. Case 17: typescript_generic_anchored_disambiguation
+    ts_generic_src = (
+        "function first<T>(input: T): T {\n"
+        "  let result = transform(input);\n"
+        "  return result;\n"
+        "}\n"
+        "\n"
+        "function second<T>(input: T): T {\n"
+        "  let result = transform(input);\n"
+        "  return result;\n"
+        "}\n"
+    )
+    # bare edit fails closed (ambiguous)
+    ok_tsbare, out_tsbare, reason_tsbare = apply_atomic_edits(
+        ts_generic_src,
+        [("  return result;", "  return result ?? fallback;")],
+        require_unique=True,
+    )
+    tsbare_rejected = (not ok_tsbare) and out_tsbare == ts_generic_src and "ambiguous_target_0_matches_2" in reason_tsbare
+    # anchored edit modifies ONLY the second function
+    second_fn_idx = ts_generic_src.index("function second<T>")
+    ok_tsanch, out_tsanch, _ = apply_atomic_edits(
+        ts_generic_src,
+        [("  return result;", "  return result ?? fallback;", second_fn_idx)],
+    )
+    tsanch_ok = (
+        ok_tsanch
+        and out_tsanch.count("return result ?? fallback;") == 1
+        and "function first<T>(input: T): T {\n  let result = transform(input);\n  return result;" in out_tsanch
+        and "function second<T>(input: T): T {\n  let result = transform(input);\n  return result ?? fallback;" in out_tsanch
+    )
+    cases.append({"case": "typescript_generic_anchored_disambiguation", "passed": tsbare_rejected and tsanch_ok})
+
+    # 9. Case 18: adjacent_zero_gap_edits_succeed_overlap_fails
+    adj_src = "AAAABBBB\n"
+    # Two directly abutting spans (start2 == end1): succeed
+    ok_adj, out_adj, _ = apply_atomic_edits(
+        adj_src,
+        [("AAAA", "XXXX"), ("BBBB", "YYYY")],
+    )
+    adj_ok = ok_adj and out_adj == "XXXXYYYY\n"
+    # 1-char overlap: fails closed with zero partial mutation
+    # "AAAB" at 0..4 and "ABBB" at 2..6 overlap at 2..4
+    ovr_src = "AAABBBB\n"
+    ok_adjov, out_adjov, reason_adjov = apply_atomic_edits(
+        ovr_src,
+        [("AAAB", "XAAA"), ("ABBB", "AAAB")],
+    )
+    adjov_fail = (not ok_adjov) and out_adjov == ovr_src and reason_adjov == "overlapping_edits"
+    cases.append({"case": "adjacent_zero_gap_edits_succeed_overlap_fails", "passed": adj_ok and adjov_fail})
 
     passed = sum(1 for c in cases if c["passed"])
     rate = round((passed / len(cases)) * 100.0, 2) if cases else 100.0
