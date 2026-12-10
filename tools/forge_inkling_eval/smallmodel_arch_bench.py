@@ -113,7 +113,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
                   "mamba2_mla", "mamba2_gdn_gqa", "gdn_mla", "mamba2_gdn_mla",
                   "parallel_mamba2_gqa", "parallel_gdn_mla",
                   "parallel_mamba2_mla", "parallel_mamba2_swa_mla",
-                  "adaln_coconut_mla", "falcon_parallel_coconut_mla",
+                  "adaln_coconut_mla", "falcon_parallel_coconut_mla", "falcon_parallel_tkg_coconut_mla",
                   "ttt_muon_fastweight_mla", "dynamic_coconut_router_mla",
                   "cotrained_tkg_engram_router", "sm120_tile128_falcon_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
@@ -573,6 +573,20 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
     "cere_v6_zero_moe_coconut_mla_engram": ArchSpec(
         name="cere_v6_zero_moe_coconut_mla_engram", category="inspired_iteration",
         attn_type="falcon_parallel_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v7_5_falcon_tkg_dense_mla_engram": ArchSpec(
+        name="cere_v7_5_falcon_tkg_dense_mla_engram", category="inspired_iteration",
+        attn_type="falcon_parallel_tkg_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v7_5_falcon_tkg_zero_moe_mla_engram": ArchSpec(
+        name="cere_v7_5_falcon_tkg_zero_moe_mla_engram", category="inspired_iteration",
+        attn_type="falcon_parallel_tkg_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
@@ -1354,11 +1368,12 @@ class ComposableBlock(_MODULE_BASE):
                 self.mixer_kind = "adaln_coconut"
                 self._adaln_coconut = True
                 self.adaln_coconut = AdaLNCoconutBlock(cfg.n_embd, latent_steps=2)
-        elif spec.attn_type == "falcon_parallel_coconut_mla":
+        elif spec.attn_type in ("falcon_parallel_coconut_mla", "falcon_parallel_tkg_coconut_mla"):
             # Identical mixer routing to parallel_mamba2_swa_mla (Mamba2 + global MLA on
             # layer_idx % 4 == 3 or last, else Mamba2 + local SWA) so KV cache stays EXACTLY
             # 768 B/tok at frontier-50m. Additionally attaches the Wave-7A ShallowGELUCoconut
             # surprise gate as a residual refinement on the parallel delta.
+            # v7.5: falcon_parallel_tkg_coconut_mla also attaches CoTrainedTKGMemoryRouter.
             import torch
             import torch.nn as nn
             self.mamba2 = Mamba2SSMBlock(cfg)
@@ -1374,6 +1389,8 @@ class ComposableBlock(_MODULE_BASE):
                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head,
                                                 n_kv_heads=max(1, gqa_kv // 2),
                                                 use_qk_norm=spec.qk_norm, use_rope=rope)
+                if spec.attn_type == "falcon_parallel_tkg_coconut_mla":
+                    self.tkg_router = CoTrainedTKGMemoryRouter(cfg.n_embd)
             self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
             self.alpha_attn = nn.Parameter(torch.tensor(0.5))
             self.coco_refine = ShallowGELUCoconutSurpriseGate(cfg.n_embd)
@@ -1474,6 +1491,8 @@ class ComposableBlock(_MODULE_BASE):
             base_delta = self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.attn(h1, window=self.window, ve_embed=ve_embed)
             if self.coco_refine is not None:
                 base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
+            if self.tkg_router is not None:
+                base_delta = base_delta + self.tkg_router(h1)
             x = x + base_delta
         elif self.mixer_kind == "parallel_gdn_mla" and self.gdn is not None and self.mla is not None:
             x = x + self.alpha_ssm * self.gdn(h1) + self.alpha_attn * self.mla(h1)
