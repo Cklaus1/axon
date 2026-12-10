@@ -151,6 +151,20 @@ MUTANT_SPECS: list[dict[str, str]] = [
         "replacement": '                    for pat in ():',
         "check_fn": "_check_toolkit_gpu1_audit",
     },
+    {
+        "id": "metal_accel_disable_ewa_clamp_guard",
+        "file": "../omniworld/metal_accel.py",
+        "target": "            out[i] = min(0.99, max(0.0, raw))",
+        "replacement": "            out[i] = raw",
+        "check_fn": "_check_metal_accel_ewa_clamp",
+    },
+    {
+        "id": "metal_accel_disable_rk4_len_guard",
+        "file": "../omniworld/metal_accel.py",
+        "target": "    if len(omega) != n or len(torque) != n:",
+        "replacement": "    if False:",
+        "check_fn": "_check_metal_accel_rk4_len_guard",
+    },
 ]
 
 
@@ -245,6 +259,15 @@ def _run_verifier_check(check_fn: str, mod: Any) -> bool:
                 bad_file.write_text("endpoint = 'http://127.0.0.1:18307/v1'\n")
                 res = mod.GitBisectAndAudit.scan_tree(td)
                 return any(f.get("category") == "gpu1_violation" for f in res.get("findings", []))
+        if check_fn == "_check_metal_accel_ewa_clamp":
+            vals, _ = mod.ewa_splat_alpha_batch([0.0], [0.0], [1.0], [0.0], [1.0], [1.0], use_metal=False)
+            return len(vals) == 1 and vals[0] <= 0.99 + 1e-9
+        if check_fn == "_check_metal_accel_rk4_len_guard":
+            try:
+                mod.rk4_pendulum_batch([0.1, 0.2], [0.1], [0.0, 0.0], use_metal=False)
+                return False
+            except ValueError:
+                return True
     except Exception:
         return False
     return False
@@ -269,7 +292,8 @@ def run_mutation_suite(source_dir: Path = HERE, mutants: list[dict[str, str]] | 
                 continue
 
             # 1) Verify clean unmutated copy passes verifier
-            clean_p = tmp / f"clean_{idx}_{m['file']}"
+            safe_name = m['file'].replace('/', '_').replace('..', '_')
+            clean_p = tmp / f"clean_{idx}_{safe_name}"
             shutil.copy2(src, clean_p)
             clean_mod = _load_isolated_module(clean_p, f"_vb_clean_{idx}")
             base_ok = _run_verifier_check(m["check_fn"], clean_mod)
@@ -278,7 +302,7 @@ def run_mutation_suite(source_dir: Path = HERE, mutants: list[dict[str, str]] | 
 
             # 2) Verify mutated copy is KILLED (verifier returns False)
             mut_text = orig_text.replace(m["target"], m["replacement"], 1)
-            mut_p = tmp / f"mut_{idx}_{m['file']}"
+            mut_p = tmp / f"mut_{idx}_{safe_name}"
             mut_p.write_text(mut_text, encoding="utf-8")
             mut_mod = _load_isolated_module(mut_p, f"_vb_mut_{idx}")
             mut_ok = _run_verifier_check(m["check_fn"], mut_mod)
