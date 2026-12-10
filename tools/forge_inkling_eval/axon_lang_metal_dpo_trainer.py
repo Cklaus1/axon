@@ -80,6 +80,95 @@ def assert_output_path_safe(path: Any) -> None:
 # ---------------------------------------------------------------------------
 # Prompt framing
 # ---------------------------------------------------------------------------
+def budget_dpo_pair_ids(
+    prompt_ids: list[int],
+    chosen_ids: list[int],
+    rejected_ids: list[int],
+    max_seq_len: int,
+    *,
+    eos_id: int = 0,
+    max_prompt_frac: float = 0.45,
+) -> tuple[list[int], list[int], list[int]]:
+    """Truncate a (prompt, chosen, rejected) token triple to fit ``max_seq_len``.
+
+    Preserves the prompt tail (chat template markers) and, when responses are
+    too long, aligns the window on the divergence point so both chosen and
+    rejected slices remain comparable instead of falling back to prefixes.
+    """
+    p = list(prompt_ids) or [eos_id]
+    c = list(chosen_ids) or [eos_id]
+    r = list(rejected_ids) or [eos_id]
+
+    if len(p) + max(len(c), len(r)) <= max_seq_len:
+        return p, c, r
+
+    # Reserve at least the max_prompt_frac share of the budget for the response;
+    # this is a floor, never a ceiling, so long prompts cannot starve responses
+    # below max(16, max_seq_len * (1 - max_prompt_frac)) tokens.
+    min_resp_budget = max(16, int(max_seq_len * (1.0 - max_prompt_frac)))
+    max_p = max(1, max_seq_len - min_resp_budget)
+
+    # The head+tail prompt keeps the trailing chat-template markers, so a long
+    # prompt alone never needs to shrink the responses: truncate the prompt and
+    # leave the responses untouched (capped by the available budget only when
+    # they genuinely overflow it).
+    if len(p) > max_p:
+        head = max_p // 2
+        tail = max_p - head
+        if tail == 0:
+            p = p[:max_p]
+        else:
+            p = p[:head] + p[-tail:]
+        if len(p) + max(len(c), len(r)) <= max_seq_len:
+            return p, c, r
+
+    avail_resp = max(1, max_seq_len - len(p))
+
+    if len(c) > avail_resp or len(r) > avail_resp:
+        # Responses overflow the remaining budget: window around the divergence
+        # point so both chosen and rejected slices cover the differing region.
+        limit = min(len(c), len(r))
+        div = limit
+        for i in range(limit):
+            if c[i] != r[i]:
+                div = i
+                break
+        ctx = min(64, avail_resp // 8)
+        win_start = max(0, div - ctx)
+        win_start = min(win_start, max(0, limit - 1))
+        c_out = c[win_start : win_start + avail_resp]
+        r_out = r[win_start : win_start + avail_resp]
+        # Fallbacks should never trigger, but guarantee non-empty slices.
+        if not c_out:
+            c_out = c[:avail_resp] or [eos_id]
+        if not r_out:
+            r_out = r[:avail_resp] or [eos_id]
+    else:
+        c_out = c[:avail_resp] or [eos_id]
+        r_out = r[:avail_resp] or [eos_id]
+
+    if not p:
+        p = [eos_id]
+    if not c_out:
+        c_out = [eos_id]
+    if not r_out:
+        r_out = [eos_id]
+
+    # Keep prompt+each response within budget; shrink prompt first, then responses.
+    while len(p) + len(c_out) > max_seq_len:
+        if len(p) > 1:
+            p = p[:-1]
+        else:
+            c_out = c_out[:-1] or [eos_id]
+    while len(p) + len(r_out) > max_seq_len:
+        if len(p) > 1:
+            p = p[:-1]
+        else:
+            r_out = r_out[:-1] or [eos_id]
+
+    return p, c_out, r_out
+
+
 def format_dpo_pair(row: dict[str, Any]) -> tuple[str, str, str]:
     """Assemble the prompt, chosen, and rejected texts for one DPO pair."""
     system_text = (
@@ -344,21 +433,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
 
     model = PeftModel.from_pretrained(base_model, str(args.init_adapter), is_trainable=True)
 
-    def _sequence_mean_logp(prompt_text: str, response_text: str) -> tuple[torch.Tensor, int]:
-        prompt_ids = tok.encode(prompt_text, add_special_tokens=False)
-        response_ids = tok.encode(response_text, add_special_tokens=False)
-        if not prompt_ids:
-            prompt_ids = [eos_id]
-        if not response_ids:
-            response_ids = [eos_id]
-
-        # Keep at least min(16, len(response_ids)) response tokens and len(p) + len(resp) <= max_seq_len.
-        min_resp = min(16, len(response_ids))
-        max_p = max(1, args.max_seq_len - min_resp)
-        p = prompt_ids[:max_p]
-        max_resp = max(1, args.max_seq_len - len(p))
-        resp = response_ids[:max_resp]
-
+    def _sequence_mean_logp_ids(p: list[int], resp: list[int]) -> tuple[torch.Tensor, int]:
         ids = p + resp
         x = torch.tensor([ids], dtype=torch.long, device=dev)
         logits = model(input_ids=x).logits
@@ -375,6 +450,19 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
         mean_logp = logp_resp.mean()
         return mean_logp, len(resp)
 
+    def _pair_mean_logps(
+        p_text: str, c_text: str, r_text: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prompt_ids = tok.encode(p_text, add_special_tokens=False)
+        chosen_ids = tok.encode(c_text, add_special_tokens=False)
+        rejected_ids = tok.encode(r_text, add_special_tokens=False)
+        p, c, r = budget_dpo_pair_ids(
+            prompt_ids, chosen_ids, rejected_ids, args.max_seq_len, eos_id=eos_id
+        )
+        lp_c, _ = _sequence_mean_logp_ids(p, c)
+        lp_r, _ = _sequence_mean_logp_ids(p, r)
+        return lp_c, lp_r
+
     @torch.no_grad()
     def _evaluate() -> dict[str, Any]:
         model.eval()
@@ -387,8 +475,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
         for row in val_rows:
             dom = row["domain"]
             p_text, c_text, r_text = format_dpo_pair(row)
-            lp_c, _ = _sequence_mean_logp(p_text, c_text)
-            lp_r, _ = _sequence_mean_logp(p_text, r_text)
+            lp_c, lp_r = _pair_mean_logps(p_text, c_text, r_text)
 
             margin = (lp_c - lp_r).item()
             nll_c = -lp_c.item()
@@ -440,8 +527,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
         n_ord = len(order)
         for i, row in enumerate(order):
             p_text, c_text, r_text = format_dpo_pair(row)
-            lp_c, _ = _sequence_mean_logp(p_text, c_text)
-            lp_r, _ = _sequence_mean_logp(p_text, r_text)
+            lp_c, lp_r = _pair_mean_logps(p_text, c_text, r_text)
 
             margin = lp_c - lp_r
             scaled = args.beta * margin - args.gamma
@@ -743,7 +829,42 @@ def _run_self_test() -> dict[str, Any]:
         and r_text == "bad code<|im_end|>"
     )
 
-    # 7. Gradient checkpointing CLI flag (hermetic: no torch/GPU imports)
+    # 7. budget_dpo_pair_ids: budgeting and divergence preservation
+    short_p = [1, 2, 3]
+    short_c = [4, 5]
+    short_r = [4, 6]
+    bp, bc, br = budget_dpo_pair_ids(short_p, short_c, short_r, 128, eos_id=0)
+    checks["budget_short_untouched"] = bp == short_p and bc == short_c and br == short_r
+
+    max_seq_len = 100
+    long_prompt = list(range(200))
+    long_c = list(range(100, 140))
+    long_r = list(range(150, 190))
+    lp, lc, lr = budget_dpo_pair_ids(long_prompt, long_c, long_r, max_seq_len, eos_id=0)
+    # Long-prompt budgeting: head+tail truncation keeps first/last prompt tokens
+    # (the chat-template markers) and reserves >= (1 - max_prompt_frac) of the
+    # budget for responses; responses that fit are left untouched.
+    resp_floor = int(max_seq_len * (1.0 - 0.45))
+    checks["budget_long_prompt"] = (
+        lp[0] == long_prompt[0]
+        and lp[-1] == long_prompt[-1]
+        and len(lp) <= max_seq_len - resp_floor
+        and len(lp) + max(len(lc), len(lr)) <= max_seq_len
+        and max(len(lc), len(lr)) <= max(len(long_c), len(long_r))
+        and lc == long_c and lr == long_r
+    )
+
+    prefix = [7] * 500
+    div_c = prefix + [9] * 40
+    div_r = prefix + [8] * 40
+    dp, dc, dr = budget_dpo_pair_ids([1] * 10, div_c, div_r, 256, eos_id=0)
+    checks["budget_divergence"] = (
+        dc != dr
+        and len(dp) + len(dc) <= 256
+        and len(dp) + len(dr) <= 256
+    )
+
+    # 8. Gradient checkpointing CLI flag (hermetic: no torch/GPU imports)
     gc_ap = argparse.ArgumentParser()
     gc_ap.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     gc_default = gc_ap.parse_args([])
