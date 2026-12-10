@@ -65,6 +65,15 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             required_align_bytes: 1,
         },
+        (TargetArch::X86_64, MetalOp::Sqrt { .. }) => MetalOpSpec {
+            target,
+            mnemonic: "sqrtsd",
+            max_scalar_bus_reads: 1,
+            align_regs: 1,
+            ct_safe: false,
+            latency_cycles: 14,
+            required_align_bytes: 1,
+        },
         (TargetArch::X86_64, MetalOp::IntToFloat { .. }) => MetalOpSpec {
             target,
             mnemonic: "cvtsi2sd",

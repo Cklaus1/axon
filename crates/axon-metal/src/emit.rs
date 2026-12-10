@@ -278,6 +278,7 @@ fn mark_op_uses(
         | MetalOp::VMov { val }
         | MetalOp::WarpReduce { val, .. }
         | MetalOp::Rsqrt { val }
+        | MetalOp::Sqrt { val }
         | MetalOp::Exp2 { val }
         | MetalOp::IntToFloat { val }
         | MetalOp::FloatToInt { val }
@@ -548,6 +549,33 @@ fn emit_x86_cvttsd2si(asm: &mut X86Asm, dst_r64: Reg64, src_xmm: u8) {
     asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x2C, modrm]);
 }
 
+/// Emit single-instruction zero-aliasing `sqrtsd dst_xmm, src_xmm` (`F64 -> F64`).
+fn emit_x86_sqrtsd(asm: &mut X86Asm, dst_xmm: u8, src_xmm: u8) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7);
+    if dst_xmm >= 8 || src_xmm >= 8 {
+        let rex = 0x40 | if dst_xmm >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x51, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF2, 0x0F, 0x51, modrm]);
+    }
+}
+
+/// Emit single-rounding FMA3 `vfmadd231sd dst_xmm, a_xmm, b_xmm` (`dst = a * b + dst`, 128-bit VEX).
+fn emit_x86_vfmadd231sd(asm: &mut X86Asm, dst_xmm: u8, a_xmm: u8, b_xmm: u8) {
+    assert!(
+        dst_xmm < 16 && a_xmm < 16 && b_xmm < 16,
+        "xmm register index out of range: ({dst_xmm}, {a_xmm}, {b_xmm})"
+    );
+    let vex1 = (if dst_xmm < 8 { 0x80 } else { 0 })
+        | 0x40
+        | (if b_xmm < 8 { 0x20 } else { 0 })
+        | 0x02;
+    let vex2 = 0x80 | (((!a_xmm) & 0x0F) << 3) | 0x01;
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (b_xmm & 7);
+    asm.buf.extend_from_slice(&[0xC4, vex1, vex2, 0xB9, modrm]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_x86_nodes(
     nodes: &[MetalNode],
@@ -797,6 +825,41 @@ fn emit_x86_nodes(
                 let dst = alloc_reg(&node.id)?;
                 emit_x86_cvttsd2si(asm, dst, sx);
                 reg_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::Sqrt { val } => {
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`Sqrt` only supports plain Scalar(F64), got {ty:?}"),
+                        });
+                    }
+                }
+                let sx = get_xmm(xmm_map, val)?;
+                let dst = alloc_xmm(&node.id)?;
+                emit_x86_sqrtsd(asm, dst, sx);
+                xmm_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::Fma { a, b, c } => {
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`Fma` only supports plain Scalar(F64), got {ty:?}"),
+                        });
+                    }
+                }
+                let ax = get_xmm(xmm_map, a)?;
+                let bx = get_xmm(xmm_map, b)?;
+                let cx = get_xmm(xmm_map, c)?;
+                // `alloc_xmm` only pops dead/free XMMs (`last_use < idx`), so `dst` is
+                // disjoint from live `ax`, `bx`, and `cx`.
+                let dst = alloc_xmm(&node.id)?;
+                if dst != cx {
+                    asm.movapd_xmm(dst, cx);
+                }
+                emit_x86_vfmadd231sd(asm, dst, ax, bx);
+                xmm_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitAnd { lhs, rhs } => {
                 let lr = get_reg(reg_map, lhs)?;
@@ -7484,5 +7547,173 @@ mod tests {
         let mut m_sec = m.clone();
         m_sec.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
         assert!(emit_metal_x86_64(&m_sec, None).is_err(), "Secret IntToFloat must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_sqrt_fma_and_min_max_live_jit_and_fail_closed() {
+        use crate::ir::{MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch};
+        use crate::verify::verify_module;
+        use axon_polyglot::{Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        let f64_ty = MetalType::Scalar(ScalarType::F64);
+        let f32_ty = MetalType::Scalar(ScalarType::F32);
+
+        // 1. Live JIT FMA single-rounding exactness + Sqrt IEEE-754 parity.
+        let mut m = MetalModule::new("sqrt_fma_live");
+        m.kernels.push(MetalKernel {
+            name: "fma_only".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "b".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "c".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+            ],
+            ret_type: f64_ty.clone(),
+            body: vec![
+                MetalNode::new("r", MetalOp::Fma { a: "a".into(), b: "b".into(), c: "c".into() })
+                    .with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("ret", MetalOp::Return { value: Some("r".into()) })
+                    .with_ty(f64_ty.clone(), RegClass::Xmm),
+            ],
+        });
+        m.kernels.push(MetalKernel {
+            name: "sqrt_only".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "x".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+            ],
+            ret_type: f64_ty.clone(),
+            body: vec![
+                MetalNode::new("r", MetalOp::Sqrt { val: "x".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("ret", MetalOp::Return { value: Some("r".into()) })
+                    .with_ty(f64_ty.clone(), RegClass::Xmm),
+            ],
+        });
+        assert!(verify_module(&m, None, false).passed);
+        let jit = jit_artifact(&m);
+        let f_fma: fn(f64, f64, f64) -> f64 = unsafe { jit.get_fn("fma_only").expect("missing fma_only") };
+        let f_sqrt: fn(f64) -> f64 = unsafe { jit.get_fn("sqrt_only").expect("missing sqrt_only") };
+
+        // Single-rounding FMA proof: (1 + 2^-52)*(1 + 2^-52) - 1 has exact low bit 2^-104
+        // that naive `a*b + c` loses, while hardware `vfmadd231sd` matches `f64::mul_add` bit-for-bit!
+        let eps = f64::EPSILON; // 2^-52
+        let one_p = 1.0 + eps;
+        for (a, b, c) in [
+            (one_p, one_p, -1.0),
+            (1.0 + 2.0 * eps, 1.0 - 2.0 * eps, -1.0),
+            (3.0, 4.0, 5.0),
+            (-2.5, 6.25, 1.125),
+        ] {
+            assert_eq!(f_fma(a, b, c).to_bits(), a.mul_add(b, c).to_bits(), "FMA bit parity failed for ({a},{b},{c})");
+        }
+        // Verify Sqrt IEEE-754 bit parity (0.0, -0.0, 2.0, 9.0, +Inf, negative -> NaN, NaN -> NaN)
+        for x in [0.0f64, -0.0, 1.0, 2.0, 9.0, 1e12, f64::INFINITY] {
+            assert_eq!(f_sqrt(x).to_bits(), x.sqrt().to_bits(), "Sqrt bit parity failed for {x}");
+        }
+        assert!(f_sqrt(-1.0).is_nan());
+        assert!(f_sqrt(f64::NAN).is_nan());
+
+        // 2. End-to-end PolyIR lowering + JIT for hypot(x, y) = sqrt(fma(x, x, y*y)) and clamp_i64(a, lo, hi).
+        let f_hypot = PolyFunction {
+            name: "hypot2".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::F64), Param::new("y", PolyType::F64)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "sqrt".into(),
+                    args: vec![Expr::Call {
+                        callee: "fma".into(),
+                        args: vec![
+                            Expr::Var { name: "x".into() },
+                            Expr::Var { name: "x".into() },
+                            Expr::BinOp {
+                                op: axon_polyglot::BinOp::Mul,
+                                lhs: Box::new(Expr::Var { name: "y".into() }),
+                                rhs: Box::new(Expr::Var { name: "y".into() }),
+                            },
+                        ],
+                    }],
+                }),
+            }],
+        };
+        let f_clamp = PolyFunction {
+            name: "clamp_i64".into(),
+            source_lang: SourceLang::Python,
+            params: vec![
+                Param::new("a", PolyType::I64),
+                Param::new("lo", PolyType::I64),
+                Param::new("hi", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "min".into(),
+                    args: vec![
+                        Expr::Call {
+                            callee: "max".into(),
+                            args: vec![Expr::Var { name: "a".into() }, Expr::Var { name: "lo".into() }],
+                        },
+                        Expr::Var { name: "hi".into() },
+                    ],
+                }),
+            }],
+        };
+        let pm = PolyModule { name: "m_e2e".into(), functions: vec![f_hypot, f_clamp], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_e2e, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("lower failed");
+        assert!(verify_module(&mm_e2e, None, false).passed);
+        let jit_e2e = jit_artifact(&mm_e2e);
+        let fh: fn(f64, f64) -> f64 = unsafe { jit_e2e.get_fn("hypot2").unwrap() };
+        let fc: fn(i64, i64, i64) -> i64 = unsafe { jit_e2e.get_fn("clamp_i64").unwrap() };
+        assert_eq!(fh(3.0, 4.0), 5.0);
+        assert_eq!(fh(5.0, 12.0), 13.0);
+        assert_eq!(fc(-10, 0, 100), 0);
+        assert_eq!(fc(42, 0, 100), 42);
+        assert_eq!(fc(500, 0, 100), 100);
+
+        // 3. Fail-closed checks: F32 and Secret outputs must fail closed.
+        let mut m_bad_sqrt = m.clone();
+        m_bad_sqrt.kernels[1].body[0].ty = Some(f32_ty.clone());
+        assert!(emit_metal_x86_64(&m_bad_sqrt, None).is_err(), "F32 Sqrt must fail closed");
+
+        let mut m_bad_fma = m.clone();
+        m_bad_fma.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
+        assert!(emit_metal_x86_64(&m_bad_fma, None).is_err(), "Secret Fma must fail closed");
     }
 }

@@ -317,7 +317,8 @@ fn collect_used_ids(op: &MetalOp, out: &mut std::collections::HashSet<String>) {
         | MetalOp::ReadFirstLane { val }
         | MetalOp::VMov { val }
         | MetalOp::IntToFloat { val }
-        | MetalOp::FloatToInt { val } => {
+        | MetalOp::FloatToInt { val }
+        | MetalOp::Sqrt { val } => {
             out.insert(val.clone());
         }
         MetalOp::Load { base, byte_off, .. } => {

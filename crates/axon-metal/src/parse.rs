@@ -977,6 +977,7 @@ impl Parser {
                 val: args[0].clone(),
             },
             "rsqrt" if args.len() == 1 => MetalOp::Rsqrt { val: args[0].clone() },
+            "sqrt" if args.len() == 1 => MetalOp::Sqrt { val: args[0].clone() },
             "exp2" if args.len() == 1 => MetalOp::Exp2 { val: args[0].clone() },
             "int_to_float" if args.len() == 1 => MetalOp::IntToFloat { val: args[0].clone() },
             "float_to_int" if args.len() == 1 => MetalOp::FloatToInt { val: args[0].clone() },

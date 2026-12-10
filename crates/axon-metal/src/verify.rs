@@ -630,6 +630,36 @@ fn verify_block(
             MetalOp::WarpReduce { val, .. } | MetalOp::Rsqrt { val } | MetalOp::Exp2 { val } => {
                 let _ = record_use(val, env, diags);
             }
+            MetalOp::Sqrt { val } => {
+                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "Sqrt requires Scalar(F64) operand, got {:?}",
+                                ty.strip_secret()
+                            ),
+                        );
+                    }
+                }
+                if let Some(out_ty) = &node.ty {
+                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "Sqrt output must be Scalar(F64), got {:?}",
+                                out_ty.strip_secret()
+                            ),
+                        );
+                    }
+                }
+            }
             MetalOp::IntToFloat { val } => {
                 if let Some((ty, _, _)) = record_use(val, env, diags) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
@@ -1511,12 +1541,12 @@ fn verify_block(
 
         // Register output value + WAW check + pin check + token binding
         let out_ty = node.ty.clone().unwrap_or_else(|| match &node.op {
-            MetalOp::IntToFloat { .. } => MetalType::Scalar(ScalarType::F64),
+            MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } => MetalType::Scalar(ScalarType::F64),
             _ => MetalType::Scalar(ScalarType::I64),
         });
         let out_cls = node.class.unwrap_or(if k.target.is_gpu() {
             RegClass::Vgpr
-        } else if matches!(node.op, MetalOp::IntToFloat { .. }) {
+        } else if matches!(node.op, MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. }) {
             RegClass::Xmm
         } else {
             RegClass::Gp

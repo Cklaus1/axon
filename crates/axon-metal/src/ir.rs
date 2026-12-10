@@ -330,6 +330,8 @@ pub enum MetalOp {
     WarpReduce { kind: ReduceKind, val: String },
     /// Fast hardware reciprocal square root (`rsqrt.approx.f32` / `v_rsq_f32`).
     Rsqrt { val: String },
+    /// IEEE-754 f64 square root (`sqrtsd`).
+    Sqrt { val: String },
     /// Fast hardware base-2 exponential (`ex2.approx.f32` / `v_exp_f32`).
     Exp2 { val: String },
     /// Signed 64-bit integer to IEEE-754 f64 conversion (`cvtsi2sd`).

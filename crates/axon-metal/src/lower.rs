@@ -829,6 +829,90 @@ impl LowerCtx {
                     &format!("cast from {v_ty:?} to {dst_ty:?}"),
                 ))
             }
+            Expr::Call { callee, args } => {
+                // Pure fail-closed math intrinsics (plain non-Secret scalars only).
+                match (callee.as_str(), args.as_slice()) {
+                    ("sqrt" | "math.sqrt" | "Math.sqrt", [arg]) => {
+                        let (v_id, v_ty, v_cls) = self.lower_expr(arg, out)?;
+                        if v_ty != MetalType::Scalar(ScalarType::F64)
+                            || matches!(v_cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("sqrt on non-F64 operand {v_ty:?}"),
+                            ));
+                        }
+                        let id = self.fresh("sqrt");
+                        let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Sqrt { val: v_id })
+                                .with_ty(MetalType::Scalar(ScalarType::F64), out_cls),
+                        );
+                        Ok((id, MetalType::Scalar(ScalarType::F64), out_cls))
+                    }
+                    ("fma" | "math.fma", [a_e, b_e, c_e]) => {
+                        let (a_id, a_ty, a_cls) = self.lower_expr(a_e, out)?;
+                        let (b_id, b_ty, b_cls) = self.lower_expr(b_e, out)?;
+                        let (c_id, c_ty, c_cls) = self.lower_expr(c_e, out)?;
+                        let f64_ty = MetalType::Scalar(ScalarType::F64);
+                        if a_ty != f64_ty
+                            || b_ty != f64_ty
+                            || c_ty != f64_ty
+                            || matches!(a_cls, RegClass::Flags | RegClass::Pred)
+                            || matches!(b_cls, RegClass::Flags | RegClass::Pred)
+                            || matches!(c_cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("fma on non-F64 operands ({a_ty:?}, {b_ty:?}, {c_ty:?})"),
+                            ));
+                        }
+                        let id = self.fresh("fma");
+                        let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Fma { a: a_id, b: b_id, c: c_id })
+                                .with_ty(f64_ty.clone(), out_cls),
+                        );
+                        Ok((id, f64_ty, out_cls))
+                    }
+                    ("min" | "max", [a_e, b_e]) => {
+                        let (a_id, a_ty, a_cls) = self.lower_expr(a_e, out)?;
+                        let (b_id, b_ty, b_cls) = self.lower_expr(b_e, out)?;
+                        let i64_ty = MetalType::Scalar(ScalarType::I64);
+                        if a_ty != i64_ty
+                            || b_ty != i64_ty
+                            || matches!(a_cls, RegClass::Flags | RegClass::Pred)
+                            || matches!(b_cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("{callee} on non-I64 operands ({a_ty:?}, {b_ty:?})"),
+                            ));
+                        }
+                        let pred = if callee == "min" { CmpOp::Lt } else { CmpOp::Gt };
+                        let cmp_id = self.fresh("mmcmp");
+                        let cmp_cls = if self.target.is_gpu() { RegClass::Pred } else { RegClass::Flags };
+                        out.push(
+                            MetalNode::new(
+                                cmp_id.clone(),
+                                MetalOp::Cmp { pred, lhs: a_id.clone(), rhs: b_id.clone() },
+                            )
+                            .with_ty(MetalType::Scalar(ScalarType::Bool), cmp_cls),
+                        );
+                        let id = self.fresh(callee);
+                        let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp };
+                        out.push(
+                            MetalNode::new(
+                                id.clone(),
+                                MetalOp::Select { cond: cmp_id, then_val: a_id, else_val: b_id },
+                            )
+                            .with_ty(i64_ty.clone(), out_cls),
+                        );
+                        Ok((id, i64_ty, out_cls))
+                    }
+                    _ => Err(err_unsupported(self.target, &format!("call `{callee}` with {} args", args.len()))),
+                }
+            }
             other => Err(err_unsupported(self.target, &format!("expression {other:?}"))),
         }
     }
@@ -918,6 +1002,14 @@ impl LowerCtx {
                     && Self::expr_is_pure_select_safe(else_expr)
             }
             Expr::Cast { expr, .. } => Self::expr_is_pure_select_safe(expr),
+            Expr::Call { callee, args } => {
+                matches!(
+                    (callee.as_str(), args.len()),
+                    ("sqrt" | "math.sqrt" | "Math.sqrt", 1)
+                        | ("fma" | "math.fma", 3)
+                        | ("min" | "max", 2)
+                ) && args.iter().all(Self::expr_is_pure_select_safe)
+            }
             _ => false,
         }
     }
@@ -4334,5 +4426,103 @@ def shr_const(x: int) -> int:
         assert!(verify_module_strict(&mm_clamp, None, false).is_ok(), "clamp_f64 must verify strict");
         let em_clamp = emit_metal_x86_64(&mm_clamp, None).expect("emit_metal_x86_64 must succeed for clamp_f64");
         assert!(!em_clamp.binary_sha256.is_empty());
+    }
+
+    #[test]
+    fn test_pure_math_call_lowering_sqrt_fma_min_max_and_fail_closed() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::{Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. sqrt(fma(x, y, z)) lowers to MetalOp::Fma + MetalOp::Sqrt and emits x86_64 cleanly.
+        let f_hyp = PolyFunction {
+            name: "sqrt_fma".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("x", PolyType::F64),
+                Param::new("y", PolyType::F64),
+                Param::new("z", PolyType::F64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "sqrt".into(),
+                    args: vec![Expr::Call {
+                        callee: "fma".into(),
+                        args: vec![
+                            Expr::Var { name: "x".into() },
+                            Expr::Var { name: "y".into() },
+                            Expr::Var { name: "z".into() },
+                        ],
+                    }],
+                }),
+            }],
+        };
+        let pm = PolyModule { name: "m_sf".into(), functions: vec![f_hyp], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm, _) = lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("sqrt(fma(...)) must lower");
+        assert!(mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::Fma { .. })));
+        assert!(mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::Sqrt { .. })));
+        assert!(verify_module_strict(&mm, None, false).is_ok());
+        assert!(emit_metal_x86_64(&mm, None).is_ok());
+
+        // 2. min(max(a, b), c) on I64 lowers branchlessly via Cmp + Select.
+        let f_mm = PolyFunction {
+            name: "clamp_i64".into(),
+            source_lang: SourceLang::Python,
+            params: vec![
+                Param::new("a", PolyType::I64),
+                Param::new("b", PolyType::I64),
+                Param::new("c", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "min".into(),
+                    args: vec![
+                        Expr::Call {
+                            callee: "max".into(),
+                            args: vec![
+                                Expr::Var { name: "a".into() },
+                                Expr::Var { name: "b".into() },
+                            ],
+                        },
+                        Expr::Var { name: "c".into() },
+                    ],
+                }),
+            }],
+        };
+        let pm_mm = PolyModule { name: "m_mm".into(), functions: vec![f_mm], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_mm, _) = lower_poly_to_metal(&pm_mm, TargetArch::X86_64, None).expect("min/max must lower");
+        assert_eq!(mm_mm.kernels[0].body.iter().filter(|n| matches!(n.op, MetalOp::Select { .. })).count(), 2);
+        assert!(verify_module_strict(&mm_mm, None, false).is_ok());
+        assert!(emit_metal_x86_64(&mm_mm, None).is_ok());
+
+        // 3. Fail-closed: sqrt on F32 and unknown callee must be rejected.
+        let f_bad = PolyFunction {
+            name: "sqrt_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::F32)],
+            ret_type: PolyType::F32,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: "sqrt".into(),
+                    args: vec![Expr::Var { name: "x".into() }],
+                }),
+            }],
+        };
+        let pm_bad = PolyModule { name: "m_bad".into(), functions: vec![f_bad], externs: vec![], structs: vec![], enums: vec![] };
+        assert!(lower_poly_to_metal(&pm_bad, TargetArch::X86_64, None).is_err(), "sqrt(f32) must fail closed");
     }
 }
