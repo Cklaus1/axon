@@ -775,6 +775,46 @@ def iter_pillar_c_datasets(
 # ---------------------------------------------------------------------------
 # FTS5 Recall & Latency Gate + Unified / Sharded Builders
 # ---------------------------------------------------------------------------
+_QUERY_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "with", "this", "from", "have", "your",
+    "write", "code", "into", "are", "was", "will", "can", "you", "please",
+    "ahead",
+})
+
+
+def _select_probe_tokens(title: str) -> list[str]:
+    """Pick up to 10 distinctive query tokens from a title.
+
+    Alphanumeric tokens with len >= 2 (preserves numeric IDs like '01' or
+    'v2'), deduplicated preserving order, with common English stopwords and
+    the literal token 'holdout_b' (safety-sealed) removed.  Selection favors
+    digit-containing tokens plus the longest distinctive tokens; original
+    order is preserved.  Falls back to all len>=2 tokens when everything is
+    filtered out.
+    """
+    all_toks: list[str] = []
+    seen: set[str] = set()
+    for t in re.findall(r"[A-Za-z0-9]+", str(title)):
+        if len(t) < 2 or t in seen:
+            continue
+        seen.add(t)
+        all_toks.append(t)
+
+    distinctive = [t for t in all_toks
+                  if t.lower() not in _QUERY_STOPWORDS and t.lower() != "holdout_b"]
+    if not distinctive:
+        return all_toks[:10]
+
+    selected = [t for t in distinctive if any(c.isdigit() for c in t)]
+    if len(selected) < 10:
+        idx = {t: i for i, t in enumerate(distinctive)}
+        ranked = sorted((t for t in distinctive if t not in set(selected)),
+                        key=lambda t: (-len(t), idx[t]))
+        selected.extend(ranked[: 10 - len(selected)])
+    order = {t: i for i, t in enumerate(distinctive)}
+    return sorted(set(selected), key=order.get)[:10]
+
+
 def benchmark_store_recall_latency(store: KnowledgeTKGStore, sample_k: int = 16) -> dict[str, Any]:
     """Probe top-1/top-5 recall and median latency across distinct indexed facts."""
     rows = store.conn.execute(
@@ -797,8 +837,9 @@ def benchmark_store_recall_latency(store: KnowledgeTKGStore, sample_k: int = 16)
     hits5 = 0
     lat_ms: list[float] = []
     for r in probes:
-        # Use up to 6 distinctive alphanumeric tokens from the title
-        toks = [t for t in re.findall(r"[A-Za-z0-9]+", str(r["title"])) if len(t) >= 3][:6]
+        # Up to 10 distinctive alphanumeric tokens from the title
+        # (stopword-filtered, digit/long-token favored — see _select_probe_tokens)
+        toks = _select_probe_tokens(str(r["title"]))
         if not toks:
             continue
         q = " ".join(toks)

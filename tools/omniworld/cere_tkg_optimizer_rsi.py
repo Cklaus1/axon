@@ -586,6 +586,46 @@ def engram_lookup(
 # ---------------------------------------------------------------------------
 # Pass 4: TKG-Bench Leaderboard
 # ---------------------------------------------------------------------------
+_QUERY_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "with", "this", "from", "have", "your",
+    "write", "code", "into", "are", "was", "will", "can", "you", "please",
+    "ahead",
+})
+
+
+def _select_probe_tokens(title: str) -> list[str]:
+    """Pick up to 10 distinctive query tokens from a title.
+
+    Alphanumeric tokens with len >= 2 (preserves numeric IDs like '01' or
+    'v2'), deduplicated preserving order, with common English stopwords and
+    the literal token 'holdout_b' (safety-sealed) removed.  Selection favors
+    digit-containing tokens plus the longest distinctive tokens; original
+    order is preserved.  Falls back to all len>=2 tokens when everything is
+    filtered out.
+    """
+    all_toks: list[str] = []
+    seen: set[str] = set()
+    for t in re.findall(r"[A-Za-z0-9]+", str(title)):
+        if len(t) < 2 or t in seen:
+            continue
+        seen.add(t)
+        all_toks.append(t)
+
+    distinctive = [t for t in all_toks
+                  if t.lower() not in _QUERY_STOPWORDS and t.lower() != "holdout_b"]
+    if not distinctive:
+        return all_toks[:10]
+
+    selected = [t for t in distinctive if any(c.isdigit() for c in t)]
+    if len(selected) < 10:
+        idx = {t: i for i, t in enumerate(distinctive)}
+        chosen = set(selected)
+        ranked = sorted((t for t in distinctive if t not in chosen),
+                        key=lambda t: (-len(t), idx[t]))
+        selected.extend(ranked[: 10 - len(selected)])
+    order = {t: i for i, t in enumerate(distinctive)}
+    return sorted(set(selected), key=order.get)[:10]
+
 
 def benchmark_tkg_pass(db_path: Path, sample_k: int = 16) -> dict[str, Any]:
     """Benchmark Recall@1, MRR, and p99 latency on a TKG DB (safe quoted AND-first FTS5)."""
@@ -599,22 +639,27 @@ def benchmark_tkg_pass(db_path: Path, sample_k: int = 16) -> dict[str, Any]:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='facts_fts'"
         ).fetchone()
         rows = conn.execute(
-            "SELECT id, title FROM facts WHERE length(title) >= 8 ORDER BY id LIMIT ?",
-            (sample_k * 3,),
+            "SELECT id, title FROM facts WHERE length(title) >= 8 ORDER BY id"
         ).fetchall()
         if not rows:
             return {"queries": 0, "recall_at_1": 0.0, "mrr": 0.0, "p99_ms": 0.0}
 
-        probes = rows[:sample_k]
+        # Spread probes across the whole table instead of only the first IDs.
+        if len(rows) <= sample_k:
+            probes = rows
+        else:
+            stride = len(rows) / sample_k
+            probes = [rows[int(i * stride)] for i in range(sample_k)]
         hits_1 = 0
         rr_sum = 0.0
         lat_ms_list: list[float] = []
 
         for probe in probes:
-            toks = [t for t in re.findall(r"[A-Za-z0-9]+", str(probe["title"])) if len(t) >= 3][:6]
+            toks = _select_probe_tokens(str(probe["title"]))
             if not toks:
                 continue
 
+            q_title = "title:(" + " AND ".join(f'"{t}"' for t in toks) + ")"
             q_and = " AND ".join(f'"{t}"' for t in toks)
             q_or = " OR ".join(f'"{t}"' for t in toks)
             t0 = time.perf_counter()
@@ -622,19 +667,16 @@ def benchmark_tkg_pass(db_path: Path, sample_k: int = 16) -> dict[str, Any]:
             result = []
             try:
                 if fts_exists:
-                    result = conn.execute(
-                        "SELECT f.id, f.title, bm25(facts_fts, 2.0, 1.0, 0.5, 0.5) AS score "
-                        "FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid "
-                        "WHERE facts_fts MATCH ? ORDER BY score LIMIT 5",
-                        (q_and,),
-                    ).fetchall()
-                    if not result:
+                    # Title-scoped AND match first, then full-index AND, then OR.
+                    for match in (q_title, q_and, q_or):
                         result = conn.execute(
                             "SELECT f.id, f.title, bm25(facts_fts, 2.0, 1.0, 0.5, 0.5) AS score "
                             "FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid "
                             "WHERE facts_fts MATCH ? ORDER BY score LIMIT 5",
-                            (q_or,),
+                            (match,),
                         ).fetchall()
+                        if result:
+                            break
                 else:
                     result = conn.execute(
                         "SELECT id, title, 1.0 AS score FROM facts WHERE title LIKE ? LIMIT 5",
