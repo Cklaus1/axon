@@ -381,12 +381,15 @@ class OmniWorldDynamicsLayer(nn.Module):
     def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False,
                  use_mla: bool = False, mla_kv_dim: int = 192,
                  use_v5_multitimescale: bool = False,
-                 use_v6_surprise_gelu: bool = False):
+                 use_v6_surprise_gelu: bool = False,
+                 use_persistent_slow_state: bool = False):
         super().__init__()
         self.use_adaln_hc4 = bool(use_adaln_hc4)
         self.use_mla = bool(use_mla)
         self.use_v5_multitimescale = bool(use_v5_multitimescale)
         self.use_v6_surprise_gelu = bool(use_v6_surprise_gelu)
+        self.use_persistent_slow_state = bool(use_persistent_slow_state)
+        self._persistent_slow_state: torch.Tensor | None = None
         if self.use_mla:
             # nemo_zero MLA: low-rank KV latent causal attention with a zero-init output
             # gate (smooth residual identity at step 0). Placed on every 4th layer.
@@ -434,12 +437,19 @@ class OmniWorldDynamicsLayer(nn.Module):
             self.hc_b2 = nn.Parameter(torch.full((4,), 0.25))
             self.hc_in2 = nn.Parameter(torch.full((4,), 0.25))
 
+    def reset_slow_state(self) -> None:
+        self._persistent_slow_state = None
+
     def forward(
         self,
         x: torch.Tensor,
-        h_prev: torch.Tensor | None = None,
+        h_prev: torch.Tensor | tuple[torch.Tensor, torch.Tensor | None] | None = None,
         cond: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]]:
+        if isinstance(h_prev, tuple):
+            h_gru_in, s_prev = h_prev
+        else:
+            h_gru_in, s_prev = h_prev, None
         if self.use_adaln_hc4:
             # x: [B, T, 4, D] (4 HC streams), cond: [B, T, D] (action embedding).
             B, T, S, D = x.shape
@@ -454,7 +464,9 @@ class OmniWorldDynamicsLayer(nn.Module):
             else:
                 _gru_ctx = _nullcontext()
             with _gru_ctx:
-                g_out_f32, h_next_f32 = self.gru(u_gated.float(), h_prev.float() if h_prev is not None else None)
+                g_out_f32, h_next_f32 = self.gru(
+                    u_gated.float(), h_gru_in.float() if h_gru_in is not None else None
+                )
             g_out = g_out_f32.to(u_gated.dtype)
             h_next = h_next_f32.to(u_gated.dtype)
             delta1 = (1.0 + g1) * g_out  # [B, T, D], shared across streams
@@ -462,18 +474,32 @@ class OmniWorldDynamicsLayer(nn.Module):
                 # MLA delta on the collapsed stream (zero output gate -> step-0 identity);
                 # broadcast back onto the 4 HC streams as a residual delta.
                 delta1 = delta1 + self.mla(x.mean(dim=2))  # [B, T, D]
+            s_next: torch.Tensor | None = None
             if self.use_v5_multitimescale:
                 # Wave-3B #1: strictly causal slow-timescale EMA over delta1 in float32.
                 # alpha = 0.25 * sigmoid(gate) -> [B, T, 1]; loop t=0..T-1 building ema_seq.
                 # v5_gamma zero-init -> tanh(0)=0 -> exact 0.0000 identity contribution.
                 _delta_f32 = delta1.float()  # [B, T, D]
                 alpha = 0.25 * torch.sigmoid(self.v5_slow_gate(_delta_f32))  # [B, T, 1]
-                s = torch.zeros_like(_delta_f32[:, 0, :])  # [B, D]
+                if (self.use_persistent_slow_state
+                        and s_prev is not None
+                        and s_prev.shape == (_delta_f32.shape[0], _delta_f32.shape[2])):
+                    # Pure functional state carry via h_states tuple: immune to interleaved
+                    # counterfactual branches (e.g. ctrl_w > 0) or sense_bypass passes.
+                    s = s_prev.to(device=_delta_f32.device, dtype=torch.float32)
+                else:
+                    s = torch.zeros_like(_delta_f32[:, 0, :])  # [B, D]
                 ema_list: list[torch.Tensor] = []
                 for t in range(T):
                     s = (1.0 - alpha[:, t, :]) * s + alpha[:, t, :] * _delta_f32[:, t, :]
                     ema_list.append(s)
                 ema_seq = torch.stack(ema_list, dim=1)  # [B, T, D]
+                if self.use_persistent_slow_state:
+                    # Always detached: no autograd graph is ever retained across calls.
+                    s_next = s.detach()
+                    self._persistent_slow_state = s_next
+                else:
+                    self._persistent_slow_state = None
                 delta1 = delta1 + torch.tanh(self.v5_gamma) * self.v5_slow_proj(ema_seq.to(delta1.dtype))
             if self.use_v6_surprise_gelu:
                 # Phase-10 opt-in: 1-step shallow GELU Coconut MLP + token-wise
@@ -492,6 +518,8 @@ class OmniWorldDynamicsLayer(nn.Module):
             delta2 = (1.0 + g2) * moe_out
             x = torch.einsum("ij,btjd->btid", self.hc_a2, x) \
                 + self.hc_b2.view(1, 1, 4, 1) * delta2.unsqueeze(2)
+            if self.use_persistent_slow_state and self.use_v5_multitimescale:
+                return x, (h_next, s_next)
             return x, h_next
         # Legacy single-stream path: preserved bit-for-bit.
         B, T, D = x.shape
@@ -503,7 +531,9 @@ class OmniWorldDynamicsLayer(nn.Module):
         else:
             _gru_ctx = _nullcontext()
         with _gru_ctx:
-            g_out_f32, h_next_f32 = self.gru(u_gated.float(), h_prev.float() if h_prev is not None else None)
+            g_out_f32, h_next_f32 = self.gru(
+                u_gated.float(), h_gru_in.float() if h_gru_in is not None else None
+            )
         g_out = g_out_f32.to(u_gated.dtype)
         h_next = h_next_f32.to(u_gated.dtype)
         x = x + g_out
@@ -521,7 +551,8 @@ class CereOmniWorldAdapter(nn.Module):
                  mla_kv_dim: int = 192, engram_table_size: int = 4096,
                  action_vocab_size: int | None = None,
                  use_v5_multitimescale: bool = False,
-                 use_v6_surprise_gelu: bool = False):
+                 use_v6_surprise_gelu: bool = False,
+                 use_persistent_slow_state: bool = False):
         super().__init__()
         self.feat_dim = feat_dim
         self.d_model = d_model
@@ -534,6 +565,7 @@ class CereOmniWorldAdapter(nn.Module):
         self.use_engram = bool(use_engram)
         self.use_v5_multitimescale = bool(use_v5_multitimescale)
         self.use_v6_surprise_gelu = bool(use_v6_surprise_gelu)
+        self.use_persistent_slow_state = bool(use_persistent_slow_state)
         self.mla_kv_dim = int(mla_kv_dim)
         self.engram_table_size = int(engram_table_size)
         # Action vocabulary size the embedding was built for. Defaults to the CURRENT
@@ -549,7 +581,8 @@ class CereOmniWorldAdapter(nn.Module):
                 d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4,
                 use_mla=self.use_mla and ((i + 1) % 4 == 0), mla_kv_dim=self.mla_kv_dim,
                 use_v5_multitimescale=self.use_v5_multitimescale,
-                use_v6_surprise_gelu=self.use_v6_surprise_gelu)
+                use_v6_surprise_gelu=self.use_v6_surprise_gelu,
+                use_persistent_slow_state=self.use_persistent_slow_state)
             for i in range(n_layers)
         ])
         # O(1) hashed (prev_action, action) bigram engram added to the AdaLN conditioning
@@ -560,6 +593,10 @@ class CereOmniWorldAdapter(nn.Module):
         self.sym_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, n_opcodes))
         self.sense_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, sense_dim))
 
+    def reset_slow_states(self) -> None:
+        for layer in self.layers:
+            layer.reset_slow_state()
+
     def forward(
         self,
         feats: torch.Tensor,
@@ -568,6 +605,9 @@ class CereOmniWorldAdapter(nn.Module):
         h_states: list[torch.Tensor] | None = None,
         sense_bypass: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+        if h_states is None and self.use_persistent_slow_state:
+            # New episode: start every layer's slow-timescale EMA from a clean zero state.
+            self.reset_slow_states()
         if self.use_adaln_hc4:
             # Wave 47B arch-v2: AdaLN action conditioning over 4-stream HC-4 lanes.
             # Normalize the time axis: feats/actions may be [B, feat_dim] (single step)
@@ -944,6 +984,7 @@ def train_rtx5090_small_graft(
     use_nvfp4_ste: bool = False,
     use_v5_multitimescale: bool = False,
     use_v6_surprise_gelu: bool = False,
+    use_persistent_slow_state: bool = False,
     lr_scale: float = 1.0,
     rollout_k_end: int | None = None,
 ) -> dict[str, Any]:
@@ -1084,6 +1125,7 @@ def train_rtx5090_small_graft(
         action_vocab_size=len(ACTION_VOCAB),
         use_v5_multitimescale=use_v5_multitimescale,
         use_v6_surprise_gelu=use_v6_surprise_gelu,
+        use_persistent_slow_state=use_persistent_slow_state,
     ).to(device)
     # Optional NVFP4 STE swap for the output dynamics projection head: replaces the
     # FP Linear dyn_head with the Blackwell NVFP4 E2M1 RHT+STE quantized layer.
@@ -1400,6 +1442,7 @@ def train_rtx5090_small_graft(
         "use_bf16": bool(use_bf16),
         "use_v5_multitimescale": bool(use_v5_multitimescale),
         "use_v6_surprise_gelu": bool(use_v6_surprise_gelu),
+        "use_persistent_slow_state": bool(use_persistent_slow_state),
         "action_vocab": list(ACTION_VOCAB), "action_vocab_size": len(ACTION_VOCAB),
     }
     if init_from_ckpt:
@@ -1444,6 +1487,7 @@ def train_rtx5090_small_graft(
         "use_bf16": bool(use_bf16),
         "use_v5_multitimescale": bool(use_v5_multitimescale),
         "use_v6_surprise_gelu": bool(use_v6_surprise_gelu),
+        "use_persistent_slow_state": bool(use_persistent_slow_state),
         "lr_scale": float(lr_scale),
         "ctrl_loss_weight": ctrl_w,
         "loss_ctrl_final": round(loss_ctrl_final, 5) if ctrl_w > 0.0 else 0.0,
@@ -1623,6 +1667,7 @@ def eval_closed_loop_rollout_and_bypass(
     device: str = "cuda:0",
     max_episodes: int = 12,
     bench_iters: int = 200,
+    force_persistent_slow_state: bool | None = None,
 ) -> dict[str, Any]:
     """Closed-loop autoregressive multi-horizon (H=1,4,16,64) rollout + Identity Zero-Expert
     (`sense_bypass=True` vs `False`) speedup evaluator over a trained adapter checkpoint.
@@ -1642,6 +1687,8 @@ def eval_closed_loop_rollout_and_bypass(
     ckpt_path, traj_jsonl = Path(ckpt_path), Path(traj_jsonl)
     blob = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     cfg = dict(blob["config"])
+    if force_persistent_slow_state is not None:
+        cfg["use_persistent_slow_state"] = bool(force_persistent_slow_state)
     if "action_vocab_size" not in cfg and "act_emb.weight" in blob["state_dict"]:
         cfg["action_vocab_size"] = int(blob["state_dict"]["act_emb.weight"].shape[0])
     # The bundle config carries provenance keys (init_from_ckpt / graft_info / action_vocab)
@@ -1650,7 +1697,7 @@ def eval_closed_loop_rollout_and_bypass(
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
                  "engram_table_size", "action_vocab_size", "use_v5_multitimescale",
-                 "use_v6_surprise_gelu")
+                 "use_v6_surprise_gelu", "use_persistent_slow_state")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -1845,6 +1892,7 @@ def eval_closed_loop_rollout_and_bypass(
         "bypass_dyn_sym_max_diff": _r(max(dyn_max_diff, sym_max_diff), 9),
         "bypass_bit_identical": bypass_bit_identical,
         "bench_iters": int(bench_iters),
+        "use_persistent_slow_state": bool(cfg.get("use_persistent_slow_state", False)),
         "wrong_acc": wrong_acc,
     }
 def predict_omniworld_rollout(
@@ -1865,7 +1913,7 @@ def predict_omniworld_rollout(
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
                  "engram_table_size", "action_vocab_size", "use_v5_multitimescale",
-                 "use_v6_surprise_gelu")
+                 "use_v6_surprise_gelu", "use_persistent_slow_state")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -2384,7 +2432,69 @@ def self_test() -> int:
         print(f"  [ok] ticket3 (rtx6000_omniworld_300m={n_params_300m:,} params, MLA+Engram+AdaLN+HC-4): "
               f"step-0 identity, finite grads, bypass bit-identical, partial graft={g['grafted_pct']:.1f}%", flush=True)
 
-    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M + Phase-5 1B profile + CtrlDelta ctrl_loss_weight + fast_ops", flush=True)
+        # Persistent slow-timescale EMA state: compare SAME weights + SAME inputs with
+        # persistent slow state ON vs OFF across 4 autoregressive T=1 ticks (step 0 identical,
+        # steps 1..3 diverge cleanly via functional h_states carry), plus interleaved
+        # sense_bypass bit-identity (0.0 diff) and counterfactual isolation.
+        torch.manual_seed(11)
+        zp = CereOmniWorldAdapter(
+            feat_dim=24, d_model=32, n_layers=2, d_ff=64,
+            use_adaln_hc4=True, use_v5_multitimescale=True,
+            use_persistent_slow_state=True,
+        )
+        z_off = CereOmniWorldAdapter(
+            feat_dim=24, d_model=32, n_layers=2, d_ff=64,
+            use_adaln_hc4=True, use_v5_multitimescale=True,
+            use_persistent_slow_state=False,
+        )
+        for layer in zp.layers:
+            layer.v5_gamma.data.fill_(0.5)  # non-zero gate so the EMA actually contributes
+        z_off.load_state_dict(zp.state_dict())
+        zp.eval()
+        z_off.eval()
+        _x0 = torch.randn(2, 1, 24)
+        _a_seq = torch.randint(0, len(ACTION_VOCAB), (2, 4))
+        with torch.no_grad():
+            hp_on: list[Any] | None = None
+            hp_off: list[Any] | None = None
+            xp_on, xp_off = _x0.clone(), _x0.clone()
+            ys_on: list[torch.Tensor] = []
+            ys_off: list[torch.Tensor] = []
+            for t in range(4):
+                at = _a_seq[:, t:t+1]
+                xp_on, _, _, hp_on = zp(xp_on, at, h_states=hp_on, sense_bypass=False)
+                # Inject a counterfactual h_states=None branch mid-rollout (like ctrl_w > 0)
+                # to prove functional h_states carry is immune to external resets.
+                zp(_x0, (at + 1) % len(ACTION_VOCAB), h_states=None, sense_bypass=True)
+                xp_off, _, _, hp_off = z_off(xp_off, at, h_states=hp_off, sense_bypass=False)
+                ys_on.append(xp_on.clone())
+                ys_off.append(xp_off.clone())
+        _diffs = [float((a - b).abs().max().item()) for a, b in zip(ys_on, ys_off)]
+        assert _diffs[0] == 0.0, f"step-0 must match bit-identically, got {_diffs[0]}"
+        assert any(d > 1e-6 for d in _diffs[1:]), \
+            f"persistent slow state must change T=1 ticks 1..3 vs reset-per-tick: diffs={_diffs}"
+        assert zp.layers[0]._persistent_slow_state is not None and \
+            not zp.layers[0]._persistent_slow_state.requires_grad, \
+            "persistent slow state must be stored detached"
+        zp.reset_slow_states()
+        for layer in zp.layers:
+            assert layer._persistent_slow_state is None, "reset_slow_state must clear the state"
+        # Interleaved sense_bypass bit-identity across 4 ticks on the SAME model instance
+        with torch.no_grad():
+            hs_f: list[Any] | None = None
+            hs_b: list[Any] | None = None
+            xf, xb = _x0.clone(), _x0.clone()
+            for t in range(4):
+                at = _a_seq[:, t:t+1]
+                xf, slf, _, hs_f = zp(xf, at, h_states=hs_f, sense_bypass=False)
+                xb, slb, spb, hs_b = zp(xb, at, h_states=hs_b, sense_bypass=True)
+                assert spb is None and float((xf - xb).abs().max().item()) == 0.0 and \
+                    float((slf - slb).abs().max().item()) == 0.0, \
+                    "interleaved sense_bypass diff must stay exactly 0.0 with persistent slow state"
+        print(f"  [ok] persistent slow state: step0=0.0, ticks1..3 diffs={[round(d, 6) for d in _diffs[1:]]}, "
+              f"interleaved bypass diff=0.0, counterfactual-isolated", flush=True)
+
+    print("SELF-TEST PASS: rtx5090_small_graft + rtx6000_qwen4_graft + rtx6000_omniworld_30m + Zero-Expert bypass + H64 closed-loop rollout + guards + arch-v2 AdaLN/HC-4 + ticket3 MLA/engram/300M + Phase-5 1B profile + CtrlDelta ctrl_loss_weight + persistent slow state + fast_ops", flush=True)
     return 0
 
 
@@ -2434,6 +2544,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Opt-in Phase-10: Wave-3/6 token-wise surprise gate + 1-step shallow "
                          "GELU Coconut residual on delta1 in the AdaLN/HC-4 dynamics layer "
                          "(requires --arch-v2; zero-init v6_gamma -> step-0 identity)")
+    ap.add_argument("--use-persistent-slow-state", action="store_true", default=False,
+                    help="Persist the v5 slow-timescale EMA state across T=1 autoregressive "
+                         "rollout ticks (zero new parameters; forces the flag on in eval when set)")
     ap.add_argument("--lr-scale", type=float, default=1.0,
                     help="Multiply the resolved lr before building the optimizer (default 1.0)")
     ap.add_argument("--rollout-k-end", type=int, default=None,
@@ -2464,6 +2577,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--trajectories is required for --eval-rollout-h64")
         report = eval_closed_loop_rollout_and_bypass(
             args.ckpt, args.trajectories, device=args.device,
+            force_persistent_slow_state=(True if args.use_persistent_slow_state else None),
         )
         out_dir = Path(args.out_dir)
         _assert_safe_output(out_dir / "omniworld_h64_rollout_report.json")
@@ -2492,6 +2606,7 @@ def main(argv: list[str] | None = None) -> int:
             use_nvfp4_ste=args.nvfp4_ste,
             use_v5_multitimescale=args.use_v5_multitimescale,
             use_v6_surprise_gelu=args.use_v6_surprise_gelu,
+            use_persistent_slow_state=args.use_persistent_slow_state,
             lr_scale=args.lr_scale,
             rollout_k_end=args.rollout_k_end,
         )
