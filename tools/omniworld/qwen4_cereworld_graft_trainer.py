@@ -164,6 +164,7 @@ class Qwen4CereWorldGraftMoE(nn.Module):
         )
         # Rank-4 CereHyperLoRA OOD adapter + regime gain on dynamics head (sub-ms online update).
         self.ood_scale = nn.Parameter(torch.zeros(1))
+        self.ood_h_gain = nn.Parameter(torch.zeros(1))
         self.ood_A = nn.Parameter(torch.randn(rank, d_latent) * 0.02)
         self.ood_B = nn.Parameter(torch.zeros(d_hidden, rank))
 
@@ -187,6 +188,8 @@ class Qwen4CereWorldGraftMoE(nn.Module):
         if ood:
             delta_n = delta_n * (1.0 + self.ood_scale) + (z_state @ self.ood_A.t()) @ self.ood_B.t()
         delta = delta_n * rms
+        if ood:
+            delta = delta + self.ood_h_gain * h
         h_next = h + delta
         return delta, h_next, z
 
@@ -338,7 +341,7 @@ def train(traces, device: str, steps: int, seed: int = SEED,
     batch_sz = min(256, N_pairs)
 
     trainable = [p for n_, p in model.named_parameters()
-                 if p.requires_grad and n_ not in ("ood_scale", "ood_A", "ood_B")]
+                 if p.requires_grad and n_ not in ("ood_scale", "ood_h_gain", "ood_A", "ood_B")]
     opt = torch.optim.AdamW(trainable, lr=1.5e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
     g_tr = torch.Generator(device="cpu").manual_seed(seed)
@@ -383,7 +386,7 @@ def train(traces, device: str, steps: int, seed: int = SEED,
     ood_norm = ood_y.pow(2).mean().detach().clamp(min=1e-6)
     model.eval()
     ood_opt = torch.optim.AdamW([
-        {"params": [model.ood_scale], "lr": 1.2e-1, "weight_decay": 0.0},
+        {"params": [model.ood_scale, model.ood_h_gain], "lr": 1.2e-1, "weight_decay": 0.0},
         {"params": [model.ood_A, model.ood_B], "lr": 5e-3, "weight_decay": 5e-2},
     ])
     if device == "cuda:0":
