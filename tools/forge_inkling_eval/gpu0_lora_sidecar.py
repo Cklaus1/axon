@@ -36,7 +36,7 @@ FORBIDDEN_GPU1_TOKENS: Final[tuple[str, ...]] = (
 
 DEFAULT_BASE_MODEL = "/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8"
 DEFAULT_REVIEWER_ADAPTER = "/var/lib/axon-forge/adapters/axon-reviewer-lora"
-DEFAULT_CODING_ADAPTER = "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo-v3"
+DEFAULT_CODING_ADAPTER = "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo-v6"
 ADAPTER_FILENAME = "adapter_model.safetensors"
 MAX_REQUEST_BODY_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_ALLOWED_ADAPTER_ROOT: Final[Path] = Path("/var/lib/axon-forge/adapters")

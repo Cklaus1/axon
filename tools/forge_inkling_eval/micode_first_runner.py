@@ -35,6 +35,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
+import urllib.request
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -42,6 +43,7 @@ DEFAULT_FORGE_DIR = Path("/var/lib/axon-forge")
 DEFAULT_MICODE_BIN = Path("/usr/local/bin/micode")
 DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/dual_code_reviewer.py")
 DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.sqlite")
+DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
 
 MAX_DIFF_CHARS = 24000
 MAX_ERROR_CHARS = 4000
@@ -251,6 +253,84 @@ def _build_axon_metal_tkg_context(
         return (text, len(rows))
     except Exception:
         return ("", 0)
+
+
+def _consult_coding_dpo_sidecar(
+    prompt: str,
+    files: list[str] | None,
+    domain: str,
+    sidecar_url: str | None = DEFAULT_CODING_DPO_SIDECAR_URL,
+    timeout_s: float = 8.0,
+    max_chars: int = 800,
+    opener: Callable[..., Any] | None = None,
+) -> tuple[str, float]:
+    """Consult the GPU-0 DPO v6 coding sidecar (`:18499`) for `.ax`/`@metal` idioms.
+
+    Triggers ONLY for `axon_metal`/`axon_lang` domains or files ending in
+    `.ax`/`.metal`. Strictly refuses GPU-1 endpoints (`:18307`, `:18308`,
+    `cere-t4`, `gpu1`) with `ValueError`. Fails open cleanly: any
+    network/timeout/JSON error returns `("", latency_ms)` so the runner is
+    never blocked by the sidecar. Returns `(hint_text, latency_ms)`.
+    """
+    t0 = time.monotonic()
+    if not sidecar_url:
+        return ("", 0.0)
+
+    # Fail-closed guard: never route to GPU-1 serving endpoints
+    url_lower = sidecar_url.lower()
+    for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
+        if forbidden in url_lower:
+            raise ValueError(f"refusing GPU-1 sidecar URL containing {forbidden!r}: {sidecar_url}")
+
+    # Trigger gate: only .ax / @metal work
+    triggered = domain.lower() in {"axon_metal", "axon_lang"}
+    if not triggered:
+        for f in files or []:
+            if f.lower().endswith(".ax") or f.lower().endswith(".metal"):
+                triggered = True
+                break
+    if not triggered:
+        return ("", 0.0)
+
+    payload = {
+        "model": "axon-lang-metal-coding-dpo",
+        "max_tokens": 200,
+        "temperature": 0.0,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise Axon `.ax` / `@metal` coding assistant. "
+                    "Answer with 3-5 short bullets of the most relevant Axon idioms "
+                    "or pitfalls for the task. No prose, no code blocks."
+                ),
+            },
+            {"role": "user", "content": prompt[:4000]},
+        ],
+    }
+    req = urllib.request.Request(
+        sidecar_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    do_open = opener or urllib.request.urlopen
+    try:
+        with do_open(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+        body = json.loads(raw)
+        choices = body.get("choices") or []
+        text = ""
+        if choices:
+            msg = choices[0].get("message") or {}
+            text = str(msg.get("content") or "").strip()
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if not text:
+            return ("", latency_ms)
+        return (f"[AXON_CODING_DPO_HINT]\n{text[:max_chars]}", latency_ms)
+    except Exception:
+        # Fail open: any network/timeout/JSON error must never block the runner
+        return ("", round((time.monotonic() - t0) * 1000.0, 2))
 
 
 def _sha256(*parts: str) -> str:
@@ -746,6 +826,7 @@ def run_micode_first(
     review_grace_s: int = 45,
     merkle_cone_filter: bool = False,
     tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
+    dpo_sidecar_url: str | None = DEFAULT_CODING_DPO_SIDECAR_URL,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -781,7 +862,8 @@ def run_micode_first(
 
     symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx) if b]
+    dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -964,6 +1046,8 @@ def run_micode_first(
             "merkle_prefilter_failed": merkle_prefilter_failed,
             "tkg_pack20_injected": bool(tkg_hits > 0),
             "tkg_pack20_hits": tkg_hits,
+            "dpo_sidecar_consulted": bool(dpo_hint),
+            "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -982,6 +1066,8 @@ def run_micode_first(
             "merkle_impact_cone": merkle_cone,
             "tkg_pack20_injected": bool(tkg_hits > 0),
             "tkg_pack20_hits": tkg_hits,
+            "dpo_sidecar_consulted": bool(dpo_hint),
+            "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1032,6 +1118,8 @@ def run_micode_first(
         "merkle_prefilter_failed": merkle_prefilter_failed,
         "tkg_pack20_injected": bool(tkg_hits > 0),
         "tkg_pack20_hits": tkg_hits,
+        "dpo_sidecar_consulted": bool(dpo_hint),
+        "dpo_sidecar_latency_ms": round(dpo_ms, 2),
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -1051,6 +1139,8 @@ def run_micode_first(
         "merkle_impact_cone": merkle_cone,
         "tkg_pack20_injected": bool(tkg_hits > 0),
         "tkg_pack20_hits": tkg_hits,
+        "dpo_sidecar_consulted": bool(dpo_hint),
+        "dpo_sidecar_latency_ms": round(dpo_ms, 2),
     }
 
 
@@ -2048,6 +2138,149 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 "Refactor lint config", ["setup.cfg"], "python_tooling", tkg_db=db_path,
             )
             self.assertEqual((ctx4, hits4), ("", 0))
+
+    def test_coding_dpo_sidecar_hint_injection_hermetic(self) -> None:
+        # (a) .ax/.metal or domain=axon_metal consults and injects the hint
+        seen_prompts: list[str] = []
+
+        def fake_opener(req: Any, timeout: float = 8.0) -> Any:
+            class _Resp:
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *a: Any) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return json.dumps({
+                        "choices": [{"message": {"content": "- use @[verify]\n- borrow with &[T]"}}]
+                    }).encode("utf-8")
+
+            return _Resp()
+
+        # run_micode_first doesn't expose an opener parameter, so patch the
+        # urllib.request.urlopen symbol the helper resolves at call time.
+        import unittest.mock as _mock
+
+        with _mock.patch("urllib.request.urlopen", side_effect=fake_opener):
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                forge = Path(td) / "forge"
+
+                def capture_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                    seen_prompts.append(pr)
+                    return 0, "ok", ""
+
+                res = run_micode_first(
+                    prompt="Add a Metal kernel wrapper for the axon interp",
+                    repo=repo,
+                    verify_cmd="pytest -q",
+                    domain="compiler",
+                    files=["emit.metal"],
+                    forge_dir=forge,
+                    invoke_fn=capture_invoke,
+                    diff_fn=lambda rp, fl: "diff --git a/emit.metal b/emit.metal\n+// fixed\n",
+                    verify_fn=lambda vc, rp: (True, "ok"),
+                    review_fn=lambda df, vc: (True, "APPROVE", {}),
+                )
+                self.assertTrue(res["local_resolved"])
+                self.assertTrue(res["dpo_sidecar_consulted"])
+                self.assertGreater(res["dpo_sidecar_latency_ms"], 0.0)
+                self.assertTrue(seen_prompts, "invoke_fn was never called")
+                self.assertIn("[AXON_CODING_DPO_HINT]", seen_prompts[0])
+
+            # domain=axon_metal triggers without .ax/.metal files
+            seen_prompts.clear()
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                res2 = run_micode_first(
+                    prompt="Review the axon metal lowering pass",
+                    repo=repo,
+                    verify_cmd="pytest -q",
+                    domain="axon_metal",
+                    forge_dir=Path(td) / "forge2",
+                    invoke_fn=lambda pr, rp, to: (seen_prompts.append(pr), (0, "", ""))[1],
+                    diff_fn=lambda rp, fl: "diff --git a/lower.rs b/lower.rs\n+// fixed\n",
+                    verify_fn=lambda vc, rp: (True, "ok"),
+                    review_fn=lambda df, vc: (True, "APPROVE", {}),
+                )
+                self.assertTrue(res2["local_resolved"])
+                self.assertTrue(res2["dpo_sidecar_consulted"])
+                self.assertTrue(seen_prompts)
+                self.assertIn("[AXON_CODING_DPO_HINT]", seen_prompts[0])
+
+            # (b) domain=python_tooling skips cleanly (no consultation, no injection)
+            seen_prompts.clear()
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                res3 = run_micode_first(
+                    prompt="Refactor the python tooling lint config",
+                    repo=repo,
+                    verify_cmd="pytest -q",
+                    domain="python_tooling",
+                    files=["setup.cfg"],
+                    forge_dir=Path(td) / "forge3",
+                    invoke_fn=lambda pr, rp, to: (seen_prompts.append(pr), (0, "", ""))[1],
+                    diff_fn=lambda rp, fl: "diff --git a/setup.cfg b/setup.cfg\n+\n",
+                    verify_fn=lambda vc, rp: (True, "ok"),
+                    review_fn=lambda df, vc: (True, "APPROVE", {}),
+                )
+                self.assertTrue(res3["local_resolved"])
+                self.assertFalse(res3["dpo_sidecar_consulted"])
+                self.assertEqual(res3["dpo_sidecar_latency_ms"], 0.0)
+                self.assertTrue(seen_prompts)
+                self.assertNotIn("[AXON_CODING_DPO_HINT]", seen_prompts[0])
+
+        # (c) GPU-1 URL must raise ValueError (fail-closed guard)
+        for bad_url in ("http://127.0.0.1:18307/v1/chat/completions",
+                        "http://cere-t4:18308/v1/chat/completions",
+                        "http://gpu1.local:9999/v1/chat/completions"):
+            with self.assertRaises(ValueError):
+                _consult_coding_dpo_sidecar(
+                    "Fix .ax kernel", ["emit.metal"], "compiler", sidecar_url=bad_url,
+                )
+
+        # (d) Network error fails open cleanly (hermetic: opener raises immediately)
+        def failing_opener(req: Any, timeout: float = 8.0) -> Any:
+            raise OSError("connection refused")
+
+        hint, lat = _consult_coding_dpo_sidecar(
+            "Fix .ax kernel", ["emit.metal"], "compiler",
+            sidecar_url=DEFAULT_CODING_DPO_SIDECAR_URL, opener=failing_opener,
+        )
+        self.assertEqual(hint, "")
+        self.assertGreaterEqual(lat, 0.0)
+
+        # Non-empty content path: hint is capped and prefixed
+        def good_opener(req: Any, timeout: float = 8.0) -> Any:
+            class _Resp:
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *a: Any) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return json.dumps({"choices": [{"message": {"content": "x" * 2000}}]}).encode("utf-8")
+
+            return _Resp()
+
+        hint2, lat2 = _consult_coding_dpo_sidecar(
+            "Fix .ax kernel", ["emit.metal"], "compiler",
+            sidecar_url=DEFAULT_CODING_DPO_SIDECAR_URL, opener=good_opener,
+        )
+        self.assertTrue(hint2.startswith("[AXON_CODING_DPO_HINT]\n"))
+        self.assertLessEqual(len(hint2), len("[AXON_CODING_DPO_HINT]\n") + 800)
+        self.assertGreaterEqual(lat2, 0.0)
+
+        # sidecar_url=None skips entirely
+        hint3, lat3 = _consult_coding_dpo_sidecar(
+            "Fix .ax kernel", ["emit.metal"], "compiler", sidecar_url=None,
+        )
+        self.assertEqual((hint3, lat3), ("", 0.0))
 
 
 def main(argv: list[str] | None = None) -> int:
