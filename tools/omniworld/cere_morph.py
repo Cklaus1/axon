@@ -127,18 +127,32 @@ def compute_rep_alignment_loss(
     h_target: torch.Tensor,
     h_guide: torch.Tensor,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Combined representational alignment loss: MSE + (1 - Cosine) + (1 - Linear CKA)."""
+    """Combined representational alignment loss.
+
+    When widths match: MSE + (1 - Cosine) + (1 - Linear CKA).
+    When widths differ (e.g. HF teacher → student): pure CKA loss.
+    """
     ht = h_target.float()
     hg = h_guide.detach().float()
-    mse = F.mse_loss(ht, hg)
-    cos = F.cosine_similarity(ht.reshape(-1, ht.shape[-1]), hg.reshape(-1, hg.shape[-1]), dim=-1).mean()
-    cka = linear_cka(ht, hg)
-    loss = mse + (1.0 - cos) + (1.0 - cka)
-    return loss, {
-        "mse": round(float(mse.detach()), 6),
-        "cosine": round(float(cos.detach()), 6),
-        "cka": round(float(cka.detach()), 6),
-    }
+
+    if ht.shape[-1] == hg.shape[-1]:
+        mse = F.mse_loss(ht, hg)
+        cos = F.cosine_similarity(ht.reshape(-1, ht.shape[-1]), hg.reshape(-1, hg.shape[-1]), dim=-1).mean()
+        cka = linear_cka(ht, hg)
+        loss = mse + (1.0 - cos) + (1.0 - cka)
+        return loss, {
+            "mse": round(float(mse.detach()), 6),
+            "cosine": round(float(cos.detach()), 6),
+            "cka": round(float(cka.detach()), 6),
+        }
+    else:
+        cka = linear_cka(ht, hg)
+        loss = 1.0 - cka
+        return loss, {
+            "mse": 0.0,
+            "cosine": 0.0,
+            "cka": round(float(cka.detach()), 6),
+        }
 
 
 def _autocast_ctx(device: str):
@@ -370,6 +384,351 @@ def cere_morph_progressive(
     trace["total_wall_s"] = round(time.perf_counter() - t_start, 3)
     trace["final_val_loss"] = round(float(final_val), 5)
     return working_model, trace
+
+
+# ----------------------------------------------------------------------------------
+# HF Pretrained Teacher CereMorph (7B-8B -> Compact Student)
+# ----------------------------------------------------------------------------------
+def run_hf_teacher_morph(
+    *,
+    hf_teacher_path: Path,
+    target_arch: str,
+    profile_name: str,
+    device: str = "cpu",
+    repo_root: Path = DEFAULT_AXON_REPO,
+    n_train_batches: int = 16,
+    n_val_batches: int = 4,
+    batch_size: int = 2,
+    seq_len: int = 128,
+    steps_per_layer: int = 12,
+    polish_steps: int = 24,
+    lr: float = 3e-3,
+    seed: int = 42,
+    out_md: Path = DEFAULT_OUT_MD,
+    out_json: Path = DEFAULT_OUT_JSON,
+    write: bool = False,
+) -> dict[str, Any]:
+    """Convert a real HF 7B-8B teacher into compact student via progressive CereMorph."""
+    assert_gpu0_only_safe(device)
+    assert_not_holdout_b(hf_teacher_path)
+    _check_forbidden_write(out_md)
+    _check_forbidden_write(out_json)
+
+    import gc
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if target_arch not in ARCH_PRESETS:
+        raise ValueError(f"unknown target arch {target_arch!r}; valid: {list(ARCH_PRESETS)}")
+    if profile_name not in PROFILES:
+        raise ValueError(f"unknown profile: {profile_name!r}")
+
+    base_cfg = PROFILES[profile_name]
+    if device.startswith("cuda"):
+        torch.cuda.set_device(0)
+        torch.cuda.manual_seed_all(seed)
+    torch.manual_seed(seed)
+
+    t_start = time.perf_counter()
+
+    # Load HF teacher
+    print(f"Loading HF teacher: {hf_teacher_path}")
+    tokenizer = AutoTokenizer.from_pretrained(str(hf_teacher_path), local_files_only=True)
+    teacher = AutoModelForCausalLM.from_pretrained(
+        str(hf_teacher_path),
+        torch_dtype=torch.bfloat16 if device.startswith("cuda") else torch.float32,
+        local_files_only=True,
+    ).to(device).eval()
+
+    config = teacher.config
+    n_teacher_layers = config.num_hidden_layers
+    teacher_vocab_size = config.vocab_size or (config.text_config.vocab_size if hasattr(config, "text_config") else 50257)
+    n_kv_heads = config.num_key_value_heads or config.num_attention_heads
+    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
+
+    # Analytical BF16 KV cache bytes/tok
+    teacher_kv_bytes = 4 * n_teacher_layers * n_kv_heads * head_dim
+
+    # Read corpus and tokenize
+    print("Loading and tokenizing corpus...")
+    raw_bytes = load_corpus(repo_root, max_bytes=2_000_000)
+    tokens = tokenizer.encode(raw_bytes.decode("utf-8", errors="ignore"))
+    t = torch.tensor(tokens, dtype=torch.long)
+    n_full = (len(t) // (seq_len + 1)) * (seq_len + 1)
+    t = t[:n_full].view(-1, seq_len + 1)
+    if t.shape[0] < 2:
+        raise ValueError("corpus too small for requested seq_len")
+
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(t.shape[0], generator=g)
+    t = t[perm]
+
+    n_total = len(t)
+    n_train_slots = n_train_batches * batch_size
+    n_val_slots = n_val_batches * batch_size
+
+    if n_total < n_train_slots + n_val_slots:
+        raise ValueError(f"corpus has {n_total} rows, need {n_train_slots + n_val_slots} for train+val")
+
+    train_rows = t[:n_train_slots]
+    val_rows = t[n_train_slots:n_train_slots + n_val_slots]
+
+    train_batches = [train_rows[i:i + batch_size] for i in range(0, n_train_slots, batch_size)]
+    val_batches = [val_rows[i:i + batch_size] for i in range(0, n_val_slots, batch_size)]
+    train_batches = [b.to(device) for b in train_batches]
+    val_batches = [b.to(device) for b in val_batches]
+
+    # Extract teacher hidden states and logits
+    print(f"Extracting teacher features ({len(train_batches)} train, {len(val_batches)} val)... ")
+    n_planks = base_cfg.n_layer  # student plank count (must match len(target_model.blocks) later)
+    teacher_idx = [max(1, round((i + 1) * n_teacher_layers / n_planks)) for i in range(n_planks)]
+
+    with torch.no_grad():
+        # Teacher val loss (exact CE)
+        teacher_val_loss = 0.0
+        for b in val_batches:
+            inp, tgt = b[:, :-1], b[:, 1:]
+            out = teacher(inp)
+            ce = F.cross_entropy(out.logits.float().reshape(-1, teacher_vocab_size), tgt.reshape(-1))
+            teacher_val_loss += float(ce) * inp.shape[0]
+        teacher_val_loss /= max(1, sum(b.shape[0] for b in val_batches))
+
+        # Teacher hidden states + top-K logits per train batch
+        teacher_hiddens: list[list[torch.Tensor]] = []  # [batch][layer_idx] -> [B, T, d_t]
+        teacher_topk_ids: list[torch.Tensor] = []  # [batch] -> [B, T, K] int32
+        teacher_topk_vals: list[torch.Tensor] = []  # [batch] -> [B, T, K] float16
+
+        K = 32  # top-K
+        for b in train_batches:
+            inp = b[:, :-1]
+            out = teacher(inp, output_hidden_states=True)
+            batch_hiddens = []
+            for li in teacher_idx:
+                hs = out.hidden_states[li].detach().cpu().half()  # [B, T, d_t] fp16 on CPU
+                batch_hiddens.append(hs)
+            teacher_hiddens.append(batch_hiddens)
+
+            # Top-K logits (all positions, stored as full [B, T, K] tensors on CPU)
+            topk_vals, topk_ids = out.logits.float().topk(K, dim=-1)  # [B, T, K]
+            teacher_topk_ids.append(topk_ids.cpu().to(torch.int32))
+            teacher_topk_vals.append(topk_vals.cpu().half())
+
+    # Free teacher from VRAM BEFORE student training
+    del teacher
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+    print("Teacher freed, building student...")
+
+    # Build student config and model
+    cfg_student = dataclasses.replace(
+        base_cfg,
+        vocab_size=int(teacher_vocab_size),
+        seq_len=seq_len,
+        batch_size=batch_size,
+    )
+    target_model = SmallArchModel(cfg_student, target_arch, use_cuda=device.startswith("cuda")).to(device)
+    student_kv_bytes = target_model.kv_bytes_per_tok()
+    kv_compression_x = round(teacher_kv_bytes / max(1, student_kv_bytes), 2)
+
+    # Progressive plank-by-plank CereMorph
+    print(f"Progressive CereMorph ({len(target_model.blocks)} planks × {steps_per_layer} steps)... ")
+    n_planks = len(target_model.blocks)
+    total_morph_steps = n_planks * steps_per_layer + polish_steps
+
+    trace: dict[str, Any] = {
+        "target_arch": target_arch,
+        "n_planks": n_planks,
+        "planks": [],
+    }
+
+    for i in range(n_planks):
+        # Unfreeze: wte, lm_head, ln_final, engram (if present), ve_embeds (if present), blocks.0..i
+        root_list: list[str] = ["wte", "lm_head", "ln_final"]
+        if hasattr(target_model, "engram") and target_model.engram is not None:
+            root_list.append("engram")
+        if hasattr(target_model, "ve_embeds") and target_model.ve_embeds is not None:
+            root_list.append("ve_embeds")
+        root_list.extend([f"blocks.{j}" for j in range(i + 1)])
+
+        trainable = _set_trainable(target_model, tuple(root_list))
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        target_model.train()
+
+        last_rep: dict[str, float] = {"mse": 0.0, "cosine": 0.0, "cka": 0.0}
+        for step in range(steps_per_layer):
+            batch_idx = (i * steps_per_layer + step) % len(train_batches)
+            b = train_batches[batch_idx]
+            inp, tgt = b[:, :-1], b[:, 1:]
+
+            opt.zero_grad(set_to_none=True)
+            with _autocast_ctx(device):
+                # Forward student and capture hidden state at blocks[i]
+                out_s, h_student = _forward_capturing_block(target_model, inp, i)
+
+                # Teacher hidden at this plank (already on CPU fp16)
+                teacher_hs = teacher_hiddens[batch_idx][i]  # [B, T, d_t] on CPU
+                h_teacher = teacher_hs.to(device)
+
+                # Cross-width CKA loss
+                rep_loss, last_rep = compute_rep_alignment_loss(h_student, h_teacher)
+
+                # Sparse top-K KL loss
+                teacher_topk_ids_b = teacher_topk_ids[batch_idx].to(device, dtype=torch.long)  # [B, T, K] int64 for gather
+                teacher_topk_vals_b = teacher_topk_vals[batch_idx].to(device)  # [B, T, K]
+
+                # Gather student logits at teacher top-K indices
+                student_logits_at_topk = out_s["logits"].gather(-1, teacher_topk_ids_b)  # [B, T, K]
+
+                sparse_kl = F.kl_div(
+                    F.log_softmax(student_logits_at_topk.float().reshape(-1, K), dim=-1),
+                    F.softmax(teacher_topk_vals_b.float().reshape(-1, K), dim=-1),
+                    reduction="batchmean",
+                )
+
+                # Ground-truth CE
+                ce = F.cross_entropy(
+                    out_s["logits"].float().reshape(-1, cfg_student.vocab_size), tgt.reshape(-1)
+                )
+
+                loss = 0.4 * rep_loss + 0.4 * sparse_kl + 0.2 * ce
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                opt.step()
+
+        target_model.eval()
+        plank_val, _ = _evaluate(target_model, val_batches, device, False)
+        trace["planks"].append({
+            "plank": i,
+            "cka": last_rep["cka"],
+            "mse": last_rep["mse"],
+            "cosine": last_rep["cosine"],
+            "working_val_loss": round(float(plank_val), 5),
+            "trainable_params": sum(p.numel() for p in trainable),
+        })
+
+    # Joint sparse-KL + CE polish
+    print(f"Polishing ({polish_steps} steps)... ")
+    for p in target_model.parameters():
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(target_model.parameters(), lr=lr * 0.5, weight_decay=0.05)
+    target_model.train()
+
+    for step in range(polish_steps):
+        batch_idx = step % len(train_batches)
+        b = train_batches[batch_idx]
+        inp, tgt = b[:, :-1], b[:, 1:]
+
+        opt.zero_grad(set_to_none=True)
+        with _autocast_ctx(device):
+            out_s = target_model(inp)
+
+            # Sparse-KL
+            teacher_topk_ids_b = teacher_topk_ids[batch_idx].to(device, dtype=torch.long)
+            teacher_topk_vals_b = teacher_topk_vals[batch_idx].to(device)
+            student_logits_at_topk = out_s["logits"].gather(-1, teacher_topk_ids_b)
+            K = teacher_topk_ids_b.shape[-1]
+            sparse_kl = F.kl_div(
+                F.log_softmax(student_logits_at_topk.float().reshape(-1, K), dim=-1),
+                F.softmax(teacher_topk_vals_b.float().reshape(-1, K), dim=-1),
+                reduction="batchmean",
+            )
+
+            # CE
+            ce = F.cross_entropy(
+                out_s["logits"].float().reshape(-1, cfg_student.vocab_size), tgt.reshape(-1)
+            )
+
+            loss = 0.5 * sparse_kl + 0.5 * ce
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(target_model.parameters(), 1.0)
+            opt.step()
+
+    # Final evaluation
+    target_model.eval()
+    ceremorph_val_loss, _ = _evaluate(target_model, val_batches, device, target_model.use_mtp)
+    mean_layer_cka = round(sum(p["cka"] for p in trace["planks"]) / max(1, len(trace["planks"])), 5)
+
+    # Train iso-budget from-scratch baseline
+    print(f"Training from-scratch baseline ({total_morph_steps} steps)... ")
+    torch.manual_seed(seed + 1)
+    scratch_model = SmallArchModel(cfg_student, target_arch, use_cuda=device.startswith("cuda")).to(device)
+    scratch_wall = _train_model_standard(
+        scratch_model, train_batches, steps=total_morph_steps, device=device, lr=lr
+    )
+    scratch_val, _ = _evaluate(scratch_model, val_batches, device, scratch_model.use_mtp)
+
+    # Build receipt
+    ceremorph_wall = round(time.perf_counter() - t_start, 3)
+    bpt = max(1e-6, len(raw_bytes) / max(1, len(tokens)))
+    to_bpb = lambda vl: round(float(vl) / (math.log(2.0) * bpt), 5)
+
+    methods = [
+        {
+            "method": "hf_teacher",
+            "arch": str(hf_teacher_path.name),
+            "val_loss": round(float(teacher_val_loss), 5),
+            "val_bpb": to_bpb(teacher_val_loss),
+            "kv_bytes_per_tok": teacher_kv_bytes,
+            "decode_ms": 0.0,
+            "mean_layer_cka": 1.0,
+            "wall_s": 0.0,
+        },
+        {
+            "method": "ceremorph_student",
+            "arch": target_arch,
+            "val_loss": round(float(ceremorph_val_loss), 5),
+            "val_bpb": to_bpb(ceremorph_val_loss),
+            "kv_bytes_per_tok": student_kv_bytes,
+            "decode_ms": round(_decode_ms_per_tok(target_model, device, steps=8), 3),
+            "mean_layer_cka": mean_layer_cka,
+            "wall_s": ceremorph_wall,
+        },
+        {
+            "method": "from_scratch",
+            "arch": target_arch,
+            "val_loss": round(float(scratch_val), 5),
+            "val_bpb": to_bpb(scratch_val),
+            "kv_bytes_per_tok": student_kv_bytes,
+            "decode_ms": round(_decode_ms_per_tok(scratch_model, device, steps=8), 3),
+            "mean_layer_cka": None,
+            "wall_s": scratch_wall,
+        },
+    ]
+
+    wrong_acc = 0
+    if kv_compression_x < 8.0:
+        wrong_acc += 1
+    if not all(math.isfinite(m["val_loss"]) for m in methods):
+        wrong_acc += 1
+    if mean_layer_cka <= 0.0:
+        wrong_acc += 1
+
+    receipt: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "generated_et": _now_et(),
+        "profile": profile_name,
+        "device": device,
+        "corpus_mode": "hf_teacher_tokenize",
+        "vocab_size": cfg_student.vocab_size,
+        "n_layer": cfg_student.n_layer,
+        "guide_arch": str(hf_teacher_path.name),
+        "target_arch": target_arch,
+        "steps_per_layer": steps_per_layer,
+        "polish_steps": polish_steps,
+        "total_morph_steps": total_morph_steps,
+        "guide_kv_b_tok": teacher_kv_bytes,
+        "target_kv_b_tok": student_kv_bytes,
+        "kv_compression_x": kv_compression_x,
+        "ceremorph_vs_scratch_loss_delta": round(float(ceremorph_val_loss - scratch_val), 5),
+        "ceremorph_vs_distill_loss_delta": None,
+        "methods": methods,
+        "morph_trace": trace,
+        "wrong_acc": wrong_acc,
+    }
+
+    if write:
+        render_morph_leaderboard(receipt, out_md, out_json)
+    return receipt
 
 
 # ----------------------------------------------------------------------------------
@@ -640,6 +999,19 @@ def run_self_test() -> dict[str, Any]:
     if a.grad is None or float(a.grad.abs().sum()) <= 0.0:
         wrong_acc += 1
 
+    # 4b. Cross-width CKA (HF teacher → student scenario)
+    torch.manual_seed(1)
+    h_target = torch.randn(2, 8, 16, requires_grad=True)
+    h_guide = torch.randn(2, 8, 64)
+    loss_cross, info_cross = compute_rep_alignment_loss(h_target, h_guide)
+    if not math.isfinite(float(loss_cross.detach())) or not math.isfinite(info_cross["cka"]):
+        wrong_acc += 1
+    if info_cross["mse"] != 0.0 or info_cross["cosine"] != 0.0:
+        wrong_acc += 1
+    loss_cross.backward()
+    if h_target.grad is None or float(h_target.grad.abs().sum()) <= 0.0:
+        wrong_acc += 1
+
     # 5. Full 4-layer hermetic CPU smoke morph: llama3_dense_gqa -> falcon_h1_parallel_mamba2_swa_mla_engram
     with tempfile.TemporaryDirectory(prefix="ceremorph_test_") as tmp:
         tmp_path = Path(tmp)
@@ -708,6 +1080,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-md", type=Path, default=DEFAULT_OUT_MD)
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
+    ap.add_argument("--hf-teacher-path", type=Path, default=None, help="HF pretrained teacher directory (7B-8B)")
+    ap.add_argument("--hf-train-batches", type=int, default=16)
+    ap.add_argument("--hf-seq-len", type=int, default=128)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -716,6 +1091,29 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["wrong_acc"] == 0 else 1
+
+    if args.hf_teacher_path is not None:
+        rec = run_hf_teacher_morph(
+            hf_teacher_path=args.hf_teacher_path,
+            target_arch=args.target_arch,
+            profile_name=args.profile,
+            device=args.device,
+            repo_root=args.repo_root,
+            n_train_batches=args.hf_train_batches,
+            seq_len=args.hf_seq_len,
+            steps_per_layer=args.steps_per_layer,
+            polish_steps=args.polish_steps,
+            lr=args.lr,
+            seed=args.seed,
+            out_md=args.out_md,
+            out_json=args.out_json,
+            write=args.write,
+        )
+        if args.json:
+            print(json.dumps(rec, indent=2))
+        else:
+            print(f"CereMorph HF teacher -> {rec['target_arch']} complete (WrongAcc == {rec['wrong_acc']})")
+        return 0 if rec["wrong_acc"] == 0 else 1
 
     rec = run_morph_comparison(
         guide_arch=args.guide_arch,
