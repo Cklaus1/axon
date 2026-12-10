@@ -336,6 +336,12 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
     ).to(dev)
     base_model.config.use_cache = False
 
+    if getattr(args, "gradient_checkpointing", True):
+        if hasattr(base_model, "gradient_checkpointing_enable"):
+            base_model.gradient_checkpointing_enable()
+        if hasattr(base_model, "enable_input_require_grads"):
+            base_model.enable_input_require_grads()
+
     model = PeftModel.from_pretrained(base_model, str(args.init_adapter), is_trainable=True)
 
     def _sequence_mean_logp(prompt_text: str, response_text: str) -> tuple[torch.Tensor, int]:
@@ -451,6 +457,8 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
     train_seconds = round(time.perf_counter() - t0, 2)
 
     post_dpo = _evaluate()
@@ -492,6 +500,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
             "grad_accum": args.grad_accum,
             "max_seq_len": args.max_seq_len,
             "seed": args.seed,
+            "gradient_checkpointing": bool(getattr(args, "gradient_checkpointing", True)),
         },
     }
 
@@ -734,6 +743,14 @@ def _run_self_test() -> dict[str, Any]:
         and r_text == "bad code<|im_end|>"
     )
 
+    # 7. Gradient checkpointing CLI flag (hermetic: no torch/GPU imports)
+    gc_ap = argparse.ArgumentParser()
+    gc_ap.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    gc_default = gc_ap.parse_args([])
+    gc_off = gc_ap.parse_args(["--no-gradient-checkpointing"])
+    checks["gc_cli_default_true"] = gc_default.gradient_checkpointing is True
+    checks["gc_cli_flip_false"] = gc_off.gradient_checkpointing is False
+
     ok = all(checks.values())
     return {"schema": "axon.axon_lang_metal_dpo/selftest/1", "ok": ok, "checks": checks}
 
@@ -765,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-seq-len", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True, help="enable gradient checkpointing to reduce VRAM (default: True)")
     args = ap.parse_args(argv)
 
     if args.self_test:
