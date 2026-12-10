@@ -221,7 +221,7 @@ class SharedImportHeapDaemon:
             bufsize=1,
         )
         # Preload immutable shared import heap once into resident solver state
-        init_block = "(set-option :print-success false)\n"
+        init_block = "(set-option :print-success false)\n(set-option :timeout 5000)\n"
         if self.prelude_canonical:
             init_block += self.prelude_canonical + "\n"
         init_block += f'(echo "{_SENTINEL}")\n'
@@ -583,7 +583,7 @@ def verify_smt_jsonl(
                     continue
                 total_rows += 1
                 row = json.loads(line)
-                blob = str(row.get("response") or row.get("completion") or row.get("solution") or "")
+                blob = str(row.get("response") or row.get("completion") or row.get("solution") or row.get("teacher_solution") or "")
                 smt = _extract_smt2_block(blob)
                 if not smt:
                     continue
