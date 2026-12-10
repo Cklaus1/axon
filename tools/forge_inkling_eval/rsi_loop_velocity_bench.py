@@ -205,6 +205,10 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("elastic_matryoshka_omnimoe", "ELASTIC_MATRYOSHKA_OMNIMOE_RECEIPT.json", _generic_receipt),
     ("polyglot_hot_kernels", "POLYGLOT_HOT_KERNELS_RECEIPT.json", _polyglot_shim),
     ("polyglot_roofline_gpu0", "POLYGLOT_ROOFLINE_GPU0_RECEIPT.json", _generic_receipt),
+    ("subtle_bug_review_factory", "SUBTLE_BUG_REVIEW_FACTORY_RECEIPT.json", _generic_receipt),
+    ("multifile_swe_factory", "MULTIFILE_SWE_FACTORY_RECEIPT.json", _generic_receipt),
+    ("deep_reasoning_factory", "DEEP_REASONING_FACTORY_RECEIPT.json", _generic_receipt),
+    ("multimodal_nas_factory", "MULTIMODAL_NAS_FACTORY_RECEIPT.json", _generic_receipt),
 ]
 
 

@@ -41,7 +41,9 @@ STATUS_PATH = TELEMETRY_DIR / "OMNIWORLD_FRONTIER_DAEMON_STATUS.md"
 LEGACY_FILES = ("RSI_FLYWHEEL_STATE.json", "ARCHEVOLVE_MAP_ELITES.json",
                 "OMNIDATABENCH_LEADERBOARD.json")
 INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
-                "local_distill_dpo.jsonl")
+                "local_distill_dpo.jsonl",
+                "subtle_bug_review_dpo.jsonl", "multifile_swe_decomp_sft.jsonl",
+                "deep_reasoning_compact_sft.jsonl", "multimodal_crossmodal_sft.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -63,6 +65,8 @@ FRONTIER_LOOPS: dict[int, str] = {
     37: "os_browser_agent_rsi", 38: "av_generative_world_rsi",
     39: "fleet_distributed_rsi", 40: "legal_compliance_rsi",
     41: "cere_omni_moe_unified_rsi",
+    44: "subtle_bug_review_factory", 45: "multifile_swe_decomposition_factory",
+    46: "deep_reasoning_nas_factory", 47: "multimodal_nas_factory",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 
