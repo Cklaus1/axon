@@ -138,6 +138,17 @@ def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
     return (lat if (lat is not None and lat > 0) else 1.0), float(ok), 1.0
 
 
+def _polyglot_shim(doc: dict) -> tuple[float | None, float, float]:
+    total = 0.0
+    for v in (doc.get("kernels") or {}).values():
+        if isinstance(v, dict) and isinstance(v.get("axon_wall_s"), (int, float)):
+            total += float(v["axon_wall_s"])
+    if total <= 0:
+        total = _lat(doc, "wall_s", "wall_ms") or 1.0
+    ok = (doc.get("wrong_acc") == 0 and bool(doc.get("all_passed", True)))
+    return (total, float(ok), 1.0)
+
+
 SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("rsi_flywheel", "RSI_FLYWHEEL_STATE.json", _flywheel),
     ("archevolve_elites", "ARCHEVOLVE_MAP_ELITES.json", _elites),
@@ -165,6 +176,11 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("cereworld_multimodal_encoder", "CEREWORLD_MULTIMODAL_ENCODER_RECEIPT.json", _generic_receipt),
     ("cereworld_v7_flow_episodic", "CEREWORLD_V7_FLOW_EPISODIC_RECEIPT.json", _generic_receipt),
     ("lean4_zero_english_distiller", "LEAN4_ZERO_ENGLISH_DISTILL_RECEIPT.json", _generic_receipt),
+    ("cereworld_playable_proto", "CEREWORLD_PLAYABLE_PROTO_RECEIPT.json", _generic_receipt),
+    ("axon_polyglot_shim", "AXON_POLYGLOT_SHIM_RECEIPT.json", _polyglot_shim),
+    ("coding_frontier_rsi", "CODING_FRONTIER_RSI_RECEIPT.json", _generic_receipt),
+    ("fusen_cereworld_unified", "FUSEN_CEREWORLD_UNIFIED_RECEIPT.json", _generic_receipt),
+    ("compiler_world_surrogate", "COMPILER_WORLD_SURROGATE_RECEIPT.json", _generic_receipt),
 ]
 
 
