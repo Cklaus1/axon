@@ -517,6 +517,7 @@ def run_micode_first(
     diff_fn: Callable[[Path, list[str] | None], str] | None = None,
     auto_failfast: bool = True,
     greenfield_timeout_s: int = 90,
+    review_grace_s: int = 45,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -525,6 +526,7 @@ def run_micode_first(
         raise ValueError("max_attempts must be >= 1")
     if timeout_s < 1:
         raise ValueError("timeout_s must be >= 1")
+    review_grace_s = max(0, int(review_grace_s))
 
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
@@ -542,6 +544,9 @@ def run_micode_first(
     else:
         effective_timeout_s = timeout_s
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
+
+    review_grace_applied = False
+    review_grace_added_s = 0
 
     symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
     attempt_prompt = f"{symbol_ctx}\n\n{prompt}" if symbol_ctx else prompt
@@ -631,6 +636,19 @@ def run_micode_first(
                     f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
                     f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
                 )
+                if (
+                    attempt == 1
+                    and auto_failfast
+                    and task_class == 'greenfield_large'
+                    and not review_grace_applied
+                    and effective_timeout_s < timeout_s
+                    and review_grace_s > 0
+                ):
+                    new_eff = min(timeout_s, effective_timeout_s + review_grace_s)
+                    review_grace_added_s = new_eff - effective_timeout_s
+                    effective_timeout_s = new_eff
+                    review_grace_applied = review_grace_added_s > 0
+                    failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
                 continue
         else:
             review_ok = True
@@ -679,6 +697,8 @@ def run_micode_first(
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
             "failfast_saved_s": failfast_saved_s,
+            "review_grace_applied": review_grace_applied,
+            "review_grace_s": review_grace_added_s,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -692,6 +712,8 @@ def run_micode_first(
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
             "failfast_saved_s": failfast_saved_s,
+            "review_grace_applied": review_grace_applied,
+            "review_grace_s": review_grace_added_s,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -735,6 +757,8 @@ def run_micode_first(
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
+        "review_grace_applied": review_grace_applied,
+        "review_grace_s": review_grace_added_s,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -749,6 +773,8 @@ def run_micode_first(
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
+        "review_grace_applied": review_grace_applied,
+        "review_grace_s": review_grace_added_s,
     }
 
 
@@ -1283,6 +1309,151 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertEqual(calls["n"], 2)
             self.assertFalse(result2["local_resolved"])
 
+    def test_review_grace_extends_greenfield_timeout_after_dual_review_failure(self) -> None:
+        """Pillar 2 #51: greenfield_large + verify pass + Dual Review fail on Attempt 1
+        extends the effective timeout by review_grace_s so Attempt 2 can apply the feedback;
+        verify failures and rc=124 empty-diff timeouts must NOT get review grace."""
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+
+            # --- Positive case: Attempt 1 passes verify but fails Dual Review -> grace ---
+            calls = {"n": 0}
+            seen_timeouts: list[int] = []
+
+            def fake_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                calls["n"] += 1
+                seen_timeouts.append(to)
+                return 0, "ok", ""
+
+            diff = "diff --git a/mod.py b/mod.py\n+def f():\n+    return 42\n"
+            review_calls = {"n": 0}
+
+            def fake_review(df: str, vc: str) -> tuple[bool, str, dict[str, Any]]:
+                review_calls["n"] += 1
+                if review_calls["n"] == 1:
+                    return False, "REQUEST_CHANGES", {"local_response": "missing bounds check"}
+                return True, "APPROVE", {"receipt": {"final_verdict": "APPROVE"}}
+
+            res = run_micode_first(
+                prompt="Create a large new module for tokenization with 300 lines",
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=fake_review,
+                diff_fn=lambda rp, fl: diff,
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+                review_grace_s=45,
+            )
+            self.assertEqual(res["task_class"], "greenfield_large")
+            self.assertTrue(res["review_grace_applied"])
+            self.assertEqual(res["review_grace_s"], 45)
+            self.assertEqual(res["effective_timeout_s"], 135)
+            self.assertEqual(res["failfast_saved_s"], 165.0)
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(calls["n"], 2)
+            # Attempt 1 got the capped greenfield budget; Attempt 2 got the grace-extended one
+            self.assertLessEqual(seen_timeouts[0], 90)
+            self.assertGreater(seen_timeouts[1], 90)
+            # Receipt row carries the grace fields
+            receipts = _load_jsonl(forge / "telemetry" / "micode_first_receipts.jsonl")
+            self.assertEqual(len(receipts), 1)
+            self.assertTrue(receipts[0]["review_grace_applied"])
+            self.assertEqual(receipts[0]["review_grace_s"], 45)
+            self.assertEqual(receipts[0]["effective_timeout_s"], 135)
+
+            # --- Negative case A: Attempt 1 fails verification -> no review grace ---
+            calls["n"] = 0
+            seen_timeouts.clear()
+            res2 = run_micode_first(
+                prompt="Create a large new module for tokenization with 300 lines",
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                verify_fn=lambda vc, rp: (False, "assertion failed"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+                diff_fn=lambda rp, fl: diff,
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+                review_grace_s=45,
+            )
+            self.assertFalse(res2["review_grace_applied"])
+            self.assertEqual(res2["review_grace_s"], 0)
+            self.assertEqual(res2["effective_timeout_s"], 90)
+            self.assertFalse(res2["local_resolved"])
+
+            # --- Negative case B: rc=124 timeout with empty diff -> failfast, no grace ---
+            calls["n"] = 0
+            seen_timeouts.clear()
+
+            def fake_timeout_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                calls["n"] += 1
+                seen_timeouts.append(to)
+                return 124, "", "timed out"
+
+            res3 = run_micode_first(
+                prompt="Create a large new module for tokenization with 300 lines",
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_timeout_invoke,
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+                diff_fn=lambda rp, fl: "",  # empty diff
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+                review_grace_s=45,
+            )
+            self.assertFalse(res3["review_grace_applied"])
+            self.assertEqual(res3["review_grace_s"], 0)
+            self.assertEqual(res3["effective_timeout_s"], 90)
+            self.assertEqual(calls["n"], 1)  # failfast broke after one attempt
+            self.assertFalse(res3["local_resolved"])
+
+            # --- Negative case C: rc=1 with empty diff -> no grace (verify never ran) ---
+            calls["n"] = 0
+            seen_timeouts.clear()
+
+            def fake_rc1_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                calls["n"] += 1
+                seen_timeouts.append(to)
+                return 1, "", "some error"
+
+            res4 = run_micode_first(
+                prompt="Create a large new module for tokenization with 300 lines",
+                repo=repo,
+                verify_cmd="pytest",
+                domain="compiler",
+                timeout_s=300,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_rc1_invoke,
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+                diff_fn=lambda rp, fl: "",  # empty diff
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+                review_grace_s=45,
+            )
+            self.assertFalse(res4["review_grace_applied"])
+            self.assertEqual(res4["review_grace_s"], 0)
+            self.assertEqual(res4["effective_timeout_s"], 90)
+            self.assertFalse(res4["local_resolved"])
+
     def test_plan_surgical_chunks_structured_waves(self) -> None:
         # Single requirement
         waves = plan_surgical_chunks("Fix the parser bug in tier3a.rs")
@@ -1529,6 +1700,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="Disable automatic failfast for greenfield_large tasks")
     p_run.add_argument("--greenfield-timeout-s", type=int, default=90,
                        help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
+    p_run.add_argument("--review-grace-s", type=int, default=45,
+                       help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -1569,6 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
             forge_dir=args.forge_dir,
             auto_failfast=not args.no_auto_failfast,
             greenfield_timeout_s=args.greenfield_timeout_s,
+            review_grace_s=args.review_grace_s,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2
