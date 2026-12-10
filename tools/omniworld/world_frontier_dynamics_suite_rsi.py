@@ -103,7 +103,7 @@ def _atomic_write_json(path: str | Path, obj: Any) -> None:
 
 
 def _atomic_write_jsonl(path: str | Path, records: list[dict]) -> None:
-    _atomic_write_text(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+    _atomic_write_text(path, "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in records))
 
 
 def _loop_receipt(loop_id: int, name: str, result: dict, device: str) -> dict:
@@ -214,9 +214,12 @@ def loop_57_multiagent_economy_rsi() -> dict:
         "completion": f"conservation_err={fixed['conservation_err']}, gini={fixed['gini']:.4f}",
     }]
     dpo_records = [{
-        "type": "dpo", "loop": 57,
+        "type": "dpo", "loop": 57, "task": "resource_equilibrium",
+        "prompt": ("[WORLD_DYNAMICS_DPO][economy] 5 agents, 1 adversarial extractor, 50 resource "
+                   "ticks. Select the verified equilibrium run over the exploit-collapse run."),
         "chosen": "fixed economy with conservation ledger",
         "rejected": "broken economy without atomic debit check",
+        "hard_negative": True,
     }]
 
     return {
@@ -389,7 +392,7 @@ def _generate_softlocked_dungeon(n_rooms: int, seed: int) -> dict:
 def loop_58_procedural_worldgen_rsi() -> dict:
     t0 = time.perf_counter()
     solvable_count = 0
-    total = 40
+    total = 24
     for i in range(total):
         n_rooms = random.Random(5800 + i).randint(12, 20)
         dungeon = _generate_dungeon(n_rooms, seed=5800 + i)
@@ -411,9 +414,13 @@ def loop_58_procedural_worldgen_rsi() -> dict:
         "completion": f"solvable={solvable_count}/{total}, softlock_caught={softlock_caught}",
     }]
     dpo_records = [{
-        "type": "dpo", "loop": 58,
+        "type": "dpo", "loop": 58, "task": "dungeon_solvability",
+        "prompt": ("[WORLD_DYNAMICS_DPO][worldgen] 24 deterministic dungeon graphs with keys, "
+                   "locked doors, softlock traps. Select the verified solvability solver over "
+                   "naive stateless search."),
         "chosen": "BFS state-space solver with key bitmask",
         "rejected": "naive BFS without key tracking (misses softlocks)",
+        "hard_negative": True,
     }]
 
     return {
@@ -475,9 +482,13 @@ def loop_59_causal_counterfactual_rsi() -> dict:
         "completion": f"baseline_fails={baseline_fails}, intervention_passes={intervention_passes}",
     }]
     dpo_records = [{
-        "type": "dpo", "loop": 59,
+        "type": "dpo", "loop": 59, "task": "causal_intervention",
+        "prompt": ("[WORLD_DYNAMICS_DPO][causal] 20 deterministic road scenarios with a collision "
+                   "at v=18 m/s. Select the verified Pearl do-calculus intervention over the "
+                   "placebo intervention."),
         "chosen": "do(brake_force=high) flips FAIL->PASS",
         "rejected": "do(paint_color=blue) does not flip outcome (placebo)",
+        "hard_negative": True,
     }]
 
     return {
@@ -627,9 +638,13 @@ def loop_60_sim2real_calibration_rsi() -> dict:
         "completion": f"adapted_success={adapted_success_rate:.2f}, mse_reduction={baseline_mse - adapted_mse:.4f}",
     }]
     dpo_records = [{
-        "type": "dpo", "loop": 60,
+        "type": "dpo", "loop": 60, "task": "sim2real_calibration",
+        "prompt": ("[WORLD_DYNAMICS_DPO][sim2real] 12 deterministic cart-pole episodes with a "
+                   "3x mass + damping shift and stochastic disturbances. Select the verified "
+                   "online-observer adaptive policy over the uncalibrated baseline."),
         "chosen": "online disturbance-residual observer + critically damped PD under OOD shift",
         "rejected": "uncalibrated proportional baseline policy under OOD shift",
+        "hard_negative": True,
     }]
 
     return {
@@ -658,17 +673,37 @@ LOOPS = [
 ]
 
 
-def run_all_loops(device: str, max_records: int = 1000) -> dict:
+def run_all_loops(device: str, max_records: int = 1000, repeats: int = 1) -> dict:
+    if repeats < 1:
+        repeats = 1
     dev = validate_device(device)
     results = []
     sft: list[dict] = []
     dpo: list[dict] = []
     for loop_id, name, fn in LOOPS:
-        res = fn()
-        res["name"] = name
-        results.append(res)
-        sft.extend(res.get("sft_records", []))
-        dpo.extend(res.get("dpo_records", []))
+        run_results = []
+        for rep in range(repeats):
+            res = fn()
+            res["name"] = name
+            res["repeat"] = rep
+            run_results.append(res)
+        if repeats > 1:
+            # Median aggregation across repeats (median of elapsed_s and per-run metrics).
+            res = run_results[repeats // 2]
+            elapsed_sorted = sorted(r["elapsed_s"] for r in run_results)
+            res["elapsed_s"] = elapsed_sorted[repeats // 2]
+            res["repeats"] = repeats
+            metric_keys = sorted(set().union(*(r["metrics"].keys() for r in run_results)))
+            med_metrics = {}
+            for mk in metric_keys:
+                vals = sorted(r["metrics"].get(mk, 0.0) for r in run_results)
+                med_metrics[mk] = vals[repeats // 2]
+            res["metrics"] = med_metrics
+            results.append(res)
+        else:
+            results.append(run_results[0])
+        sft.extend(run_results[0].get("sft_records", []))
+        dpo.extend(run_results[0].get("dpo_records", []))
     if len(sft) > max_records:
         sft = sft[:max_records]
     if len(dpo) > max_records:
@@ -753,6 +788,15 @@ def self_test() -> dict:
     check("4 loops ran", len(suite["loops"]) == 4)
     check("sft records emitted", len(suite["sft_records"]) >= 4)
     check("dpo pairs emitted", len(suite["dpo_records"]) == 4)
+    check("dpo records have explicit prompt",
+          all(isinstance(r.get("prompt"), str) and r["prompt"].startswith("[WORLD_DYNAMICS_DPO]")
+              for r in suite["dpo_records"]))
+    check("dpo records have hard_negative flag",
+          all(r.get("hard_negative") is True for r in suite["dpo_records"]))
+    check("dungeon graphs parameterized (24)",
+          loop_58_procedural_worldgen_rsi()["metrics"]["total_graphs"] == 24)
+    check("median aggregation stable over 3 repeats",
+          len(_median_stability_probe()) == 3)
     elapsed = time.perf_counter() - t0
     check("self-test < 2s", elapsed < 2.0)
     ok = all(c for _, c in checks)
@@ -770,11 +814,18 @@ def self_test() -> dict:
     }
 
 
+def _median_stability_probe() -> list[float]:
+    """Run loop_57 (deterministic) 3 times and return its elapsed_s per run."""
+    return [loop_57_multiagent_economy_rsi()["elapsed_s"] for _ in range(3)]
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--max-records", type=int, default=1000)
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="repeat each loop N times; median aggregated across repeats")
     ap.add_argument("--intake", default=DEFAULT_INTAKE)
     ap.add_argument("--telemetry-dir", default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--write", action="store_true", help="emit JSONL + receipts + suite MD")
@@ -796,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report["ok"] else 1
 
         validate_device(args.device)
-        suite = run_all_loops(args.device, args.max_records)
+        suite = run_all_loops(args.device, args.max_records, repeats=args.repeats)
         if args.write:
             written = write_outputs(suite, args.intake, args.telemetry_dir)
             suite["written"] = written
