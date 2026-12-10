@@ -181,6 +181,56 @@ def _normalize(v: tuple[float, float, float]) -> tuple[float, float, float]:
     return (v[0] / n, v[1] / n, v[2] / n)
 
 
+def _radix2_fft(buf: list[complex], *, inverse: bool = False,
+                scale_inverse: bool = False) -> list[complex]:
+    """Pure-Python iterative Cooley-Tukey Radix-2 FFT, ``O(N log N)``, zero
+    external dependencies.
+
+    ``len(buf)`` must be non-empty and a power of two (``ValueError``
+    otherwise).  A copy of ``buf`` is bit-reversal-permuted in place, then
+    butterflies run for sizes ``2, 4, ..., n`` with ``w = exp(sign * 2j*pi /
+    size)`` and ``sign = +1`` for ``inverse`` (else ``-1``).
+
+    The inverse transform is UNNORMALIZED (``sum_k X[k] * exp(+2j*pi*k*m/N)``)
+    by default — ``gcc_phat_azimuth`` needs exactly that scale so one inverse
+    FFT reproduces its original ``Re sum_k phat[k] * exp(+2j*pi*k*lag/N)``
+    lag-sum verbatim.  Pass ``scale_inverse=True`` to divide the inverse
+    result by ``N`` (textbook normalized IDFT).
+    """
+    n = len(buf)
+    if n == 0 or (n & (n - 1)) != 0:
+        raise ValueError("radix-2 FFT requires a non-empty power-of-2 buffer")
+    a = list(buf)
+    # Bit-reversal permutation.
+    bits = n.bit_length() - 1
+    for i in range(n):
+        j = 0
+        x = i
+        for _ in range(bits):
+            j = (j << 1) | (x & 1)
+            x >>= 1
+        if j > i:
+            a[i], a[j] = a[j], a[i]
+    # Iterative butterfly stages.
+    sign = 1.0 if inverse else -1.0
+    size = 2
+    while size <= n:
+        half = size // 2
+        w_step = cmath.exp(sign * 2.0j * math.pi / size)
+        for i in range(0, n, size):
+            w = 1.0 + 0.0j
+            for j in range(half):
+                u = a[i + j]
+                v = a[i + j + half] * w
+                a[i + j] = u + v
+                a[i + j + half] = u - v
+                w *= w_step
+        size *= 2
+    if inverse and scale_inverse:
+        a = [v / n for v in a]
+    return a
+
+
 class LcgRng:
     """Tiny deterministic LCG (no ``random`` module): reproducible demos."""
 
@@ -802,30 +852,28 @@ def _mel_to_hz(m: float) -> float:
 
 def mel_filterbank_energy(samples: list[float], sample_rate: int = 16000,
                           n_mels: int = 16) -> list[float]:
-    """Pure-Python Mel log-energies: DFT magnitude spectrum -> triangular
+    """Pure-Python Mel log-energies: FFT magnitude spectrum -> triangular
     Mel filterbank -> log(1 + energy).
 
-    No FFT library: a direct O(N^2) DFT over a zero-padded 512-point frame
-    window is exact and fast enough for the 16-band receipt.  Returns one
-    log-energy per Mel band.
+    No FFT library: an exact iterative Radix-2 Cooley-Tukey FFT
+    (``_radix2_fft``, O(N log N)) over the zero-padded 512-point Hann window
+    replaces the old O(N^2) direct DFT with identical magnitudes (the old
+    ``re + i*im`` accumulation is the complex conjugate of the FFT bin, and
+    ``|z| == |conj(z)|``).  Returns one log-energy per Mel band.
     """
     if n_mels < 2 or sample_rate <= 0 or len(samples) == 0:
         raise ValueError("n_mels>=2, sample_rate>0 and non-empty samples required")
     n_fft = 512
-    # Magnitude spectrum of one windowed frame (Hann).
+    # Magnitude spectrum of one windowed frame (Hann): one exact FFT of the
+    # windowed zero-padded frame; n_fft is a power of two, so no padding here.
     frame = samples[:n_fft]
     n = len(frame)
-    mags: list[float] = []
-    for k in range(n_fft // 2 + 1):
-        re = 0.0
-        im = 0.0
-        w = -2.0 * math.pi * k / n_fft
-        for i in range(n):
-            win = 0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, n - 1))
-            ang = w * i
-            re += frame[i] * win * math.cos(ang)
-            im -= frame[i] * win * math.sin(ang)
-        mags.append(math.sqrt(re * re + im * im))
+    buf: list[complex] = [0j] * n_fft
+    for i in range(n):
+        win = 0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, n - 1))
+        buf[i] = complex(frame[i] * win, 0.0)
+    spec = _radix2_fft(buf)
+    mags = [abs(spec[k]) for k in range(n_fft // 2 + 1)]
     # Triangular Mel filters spaced uniformly in Mel space (converted back to Hz).
     nyq = sample_rate / 2.0
     m_lo = _hz_to_mel(0.0)
@@ -853,13 +901,18 @@ def mel_filterbank_energy(samples: list[float], sample_rate: int = 16000,
 def gcc_phat_azimuth(left: list[float], right: list[float],
                      sample_rate: int = 16000, ear_sep: float = 0.18,
                      speed_of_sound: float = 343.0) -> dict:
-    """GCC-PHAT cross-correlation azimuth estimator (pure Python, cmath DFT).
+    """GCC-PHAT cross-correlation azimuth estimator (pure Python, cmath FFT).
 
     Computes the generalized cross-correlation with phase transform
     (Knapp & Carter): ``R[t] = sum_f S_lr(f) / |S_lr(f)| * exp(2 pi i f t)``
     over a lag grid, then takes the peak lag.  The ITD converts to azimuth
     via the same Woodworth relation used by the spatializer, inverted:
     ``sin(theta) = (dL - dR) / ear_sep`` with ``d = lag_samples / sr * c``.
+
+    The lag grid is evaluated with ONE unnormalized inverse Radix-2 FFT of the
+    zero-padded PHAT spectrum (``_radix2_fft``), so the whole estimator is
+    O(n_fft log n_fft); the peak values match the old O(max_lag * n_fft)
+    direct lag-sum verbatim.
 
     Sign convention: azimuth positive to the RIGHT of the listener, negative
     to the left — matching ``spatialize_3d_stereo``.  Returns
@@ -877,19 +930,14 @@ def gcc_phat_azimuth(left: list[float], right: list[float],
     while n_fft < 4 * n:
         n_fft *= 2
 
-    # Forward DFTs over one-sided bins, computed with cmath (exact, O(N^2);
-    # n is a few thousand samples in practice, so this stays cheap).
-    def _dft(x: list[float]) -> list[complex]:
-        out: list[complex] = []
-        for k in range(n_fft // 2 + 1):
-            acc = 0.0 + 0.0j
-            for i in range(n):
-                acc += x[i] * cmath.exp(-2.0j * math.pi * k * i / n_fft)
-            out.append(acc)
-        return out
+    # Forward DFTs over one-sided bins, computed with the exact O(N log N)
+    # Radix-2 FFT (n_fft >= 4n is always a power of two by construction).
+    def _fft_padded(x: list[float]) -> list[complex]:
+        padded = [complex(v, 0.0) for v in x[:n]] + [0j] * (n_fft - n)
+        return _radix2_fft(padded)[: n_fft // 2 + 1]
 
-    L = _dft(left)
-    R = _dft(right)
+    L = _fft_padded(left)
+    R = _fft_padded(right)
     # GCC-PHAT spectrum: cross-power normalized to unit magnitude.
     phat: list[complex] = []
     for k in range(len(L)):
@@ -900,15 +948,17 @@ def gcc_phat_azimuth(left: list[float], right: list[float],
     # Peak lag search.  R[lag] = Re sum_k phat[k] exp(2 pi i k lag / n_fft)
     # is the (circular) cross-correlation of L against a RIGHT-shifted copy:
     # when the RIGHT ear carries the longer path (source on the left) the
-    # peak lands at lag = +d; source on the right peaks at lag = -d.
+    # peak lands at lag = +d; source on the right peaks at lag = -d.  The
+    # one-sided phat is zero-padded back to n_fft and transformed with a
+    # single unnormalized inverse FFT; corr[lag % n_fft].real is then exactly
+    # the old per-lag sum (the k > n_fft//2 bins carry zero weight), with
+    # negative lags reading the standard circular-wrap bins.
     max_lag = int(math.ceil(ear_sep / speed_of_sound * sample_rate)) + 8
+    phat_full = phat + [0j] * (n_fft - len(phat))
+    corr = _radix2_fft(phat_full, inverse=True)
     vals: dict[int, float] = {}
     for lag in range(-max_lag, max_lag + 1):
-        acc = 0.0
-        for k in range(len(phat)):
-            ang = 2.0 * math.pi * k * lag / n_fft
-            acc += phat[k].real * math.cos(ang) - phat[k].imag * math.sin(ang)
-        vals[lag] = acc
+        vals[lag] = corr[lag % n_fft].real
     best_lag = max(vals, key=lambda l: vals[l])
     best_val = vals[best_lag]
 
@@ -1622,6 +1672,30 @@ class _SelfTest(unittest.TestCase):
         self.assertTrue(res["gbuffer_all_pass"])
         self.assertEqual(res["wrong_acc"], 0)
         self.assertTrue(res["kalman_glitch_rejected"])
+
+    def test_7_radix2_fft_matches_naive_dft(self) -> None:
+        # 64-point mixed signal (DC + slow tone + tone near Nyquist + noise-ish
+        # harmonics): forward FFT must match a direct O(N^2) DFT to < 1e-9,
+        # and the unnormalized inverse must round-trip X * N exactly.
+        n = 64
+        sig = [0.5 + 1.2 * math.cos(2.0 * math.pi * 3 * t / n)
+               + 0.4 * math.sin(2.0 * math.pi * 30 * t / n + 0.7)
+               for t in range(n)]
+        buf = [complex(v, 0.0) for v in sig]
+        got = _radix2_fft(buf)
+        for m in range(n):
+            want = 0.0 + 0.0j
+            for i in range(n):
+                want += buf[i] * cmath.exp(-2.0j * math.pi * i * m / n)
+            self.assertLess(abs(got[m] - want), 1e-9)
+        rt = _radix2_fft(got, inverse=True)
+        for m in range(n):
+            self.assertLess(abs(rt[m] - n * buf[m]), 1e-8)
+        # Non-power-of-2 / empty buffers are refused.
+        with self.assertRaises(ValueError):
+            _radix2_fft([1j, 2j, 3j])
+        with self.assertRaises(ValueError):
+            _radix2_fft([])
 
 
 def main(argv: list[str] | None = None) -> int:
