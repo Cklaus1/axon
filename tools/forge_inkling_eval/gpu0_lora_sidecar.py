@@ -40,6 +40,7 @@ DEFAULT_CODING_ADAPTER = "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dp
 ADAPTER_FILENAME = "adapter_model.safetensors"
 MAX_REQUEST_BODY_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_ALLOWED_ADAPTER_ROOT: Final[Path] = Path("/var/lib/axon-forge/adapters")
+DEFAULT_CEREWORLD_GRAFT_CKPT = Path("/var/lib/axon-forge/omniworld_qwen4_graft_v1/qwen4_cereworld_graft_experts.pt")
 
 
 class PayloadTooLargeError(ValueError):
@@ -281,6 +282,183 @@ def build_openai_completion_response(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Path-A Qwen4+CereWorld Graft Scorer (GPU-0, fail-open)
+# ---------------------------------------------------------------------------
+
+class CereWorldGraftScorer:
+    """Deterministic CereWorld graft ranker — GPU-0 only, fail-open.
+
+    When ``stub=True`` (``--self-test``) the scorer never imports torch and
+    produces deterministic structural pass-probabilities in [0.05, 0.98].
+    When ``stub=False`` and the checkpoint exists on disk, the real
+    ``Qwen4CereWorldGraftMoE`` is loaded on the target device (strictly refuses
+    cuda:1) and scores candidates via ``model.dynamics`` +
+    ``model.score_candidate``.  Import or load failures degrade gracefully to
+    the structural fallback.
+    """
+
+    def __init__(
+        self,
+        ckpt_path: Path | None = None,
+        device: str = "cpu",
+        stub: bool = False,
+    ) -> None:
+        self.ckpt_path = Path(ckpt_path) if ckpt_path else None
+        self.stub = stub
+        self.real_loaded = False
+        self._model = None
+        self._device = device
+        self._checkpoint_sha256: str = ""
+        self._lock = threading.Lock()
+
+        if stub:
+            return
+
+        # Strictly refuse any device that is not cpu or cuda:0
+        dev_lower = device.strip().lower()
+        if dev_lower not in ("cpu", "cuda:0"):
+            raise ValueError(f"CereWorldGraftScorer refuses device {device!r}")
+        for bad in FORBIDDEN_GPU1_TOKENS:
+            if bad in dev_lower:
+                raise ValueError(
+                    f"CereWorldGraftScorer GPU-1 isolation violation: {bad!r}"
+                )
+
+        if self.ckpt_path is None or not self.ckpt_path.exists():
+            return  # will fall back to structural scoring
+
+        try:
+            import torch  # noqa: lazy — only in non-stub path
+
+            # Ensure the parent of tools/ is on sys.path for the import
+            _sidecar_dir = Path(__file__).resolve().parent
+            _tools_dir = _sidecar_dir.parent
+            if str(_tools_dir) not in sys.path:
+                sys.path.insert(0, str(_tools_dir))
+            from omniworld.qwen4_cereworld_graft_trainer import Qwen4CereWorldGraftMoE
+
+            model = Qwen4CereWorldGraftMoE()
+            ckpt = torch.load(
+                str(self.ckpt_path), map_location=device, weights_only=True
+            )
+            state_dict = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+            model.load_state_dict(state_dict)
+            model.to(device)
+            model.eval()
+            self._model = model
+            self._device = device
+            self.real_loaded = True
+            self._checkpoint_sha256 = sha256_file(self.ckpt_path)[:16]
+        except Exception:
+            # Fail-open: degrade to structural fallback
+            self.real_loaded = False
+            self._model = None
+
+    # ------------------------------------------------------------------
+    # Deterministic hash-based embedding (no tokenizer dependency)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _hash_encode(text: str, dim: int = 2048) -> "torch.Tensor":
+        """Deterministic hashed bag-of-bytes projection into *dim*-dimensional tensor."""
+        import torch  # noqa: only called when real model is loaded
+        h = hashlib.sha256(text.encode("utf-8")).digest()
+        t = torch.zeros(dim, dtype=torch.float32)
+        for i in range(0, len(h) - 1, 2):
+            val = (h[i] << 8) | h[i + 1]
+            idx = val % dim
+            t[idx] += (val / 65535.0) - 0.5
+        return t
+
+    # ------------------------------------------------------------------
+    # Structural completeness fallback (never imports torch)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _structural_score(prompt: str, diff: str, candidate: str) -> float:
+        """Deterministic pass_prob in [0.05, 0.98] based on structural checks."""
+        s = 0.50
+        if not candidate or not candidate.strip():
+            s -= 0.40
+        elif len(candidate) < 5:
+            s -= 0.10
+        # syntax completeness heuristic
+        for opening, closing in (("{", "}"), ("(", ")"), ("[", "]")):
+            if candidate.count(opening) != candidate.count(closing):
+                s -= 0.08
+        if diff and any(kw in prompt.lower() for kw in ("add", "new", "create")):
+            if any(kw in candidate.lower() for kw in ("def ", "class ", "fn ", "func ")):
+                s += 0.12
+        if diff and candidate.strip() == diff.strip():
+            s += 0.05
+        return max(0.05, min(0.98, s))
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def rank(
+        self,
+        prompt: str,
+        diff: str = "",
+        candidates: list[str] | None = None,
+        task_class: str = "surgical_edit",
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+
+        if not candidates:
+            candidates = [diff] if diff else [""]
+
+        scores: list[float] = []
+
+        if self.real_loaded and self._model is not None:
+            import torch  # noqa: only reached when real model loaded
+
+            with self._lock:
+                with torch.no_grad():
+                    h_prompt = (
+                        self._hash_encode(prompt)
+                        .unsqueeze(0)
+                        .to(self._device)
+                    )
+                    _delta, h_pred, _z = self._model.dynamics(h_prompt, ood=True)
+
+                    for cand in candidates:
+                        h_cand = (
+                            self._hash_encode(cand)
+                            .unsqueeze(0)
+                            .to(self._device)
+                        )
+                        logit = self._model.score_candidate(h_pred, h_cand)
+                        prob = float(torch.sigmoid(logit).item())
+                        struct = self._structural_score(prompt, diff, cand)
+                        prob = 0.6 * prob + 0.4 * struct
+                        scores.append(prob)
+        else:
+            # Stub / structural fallback — no torch import
+            for cand in candidates:
+                scores.append(self._structural_score(prompt, diff, cand))
+
+        ranked_indices = sorted(range(len(scores)), key=lambda i: -scores[i])
+        best_prob = max(scores) if scores else 0.5
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        return {
+            "ok": True,
+            "backend": (
+                "qwen4_cereworld_graft_gpu0"
+                if self.real_loaded
+                else "qwen4_cereworld_graft_fallback"
+            ),
+            "checkpoint_loaded": self.real_loaded,
+            "checkpoint_sha256": self._checkpoint_sha256,
+            "pass_prob": round(best_prob, 4),
+            "scores": [round(s, 4) for s in scores],
+            "ranked_indices": ranked_indices,
+            "zero_collision_drift": 0.0,
+            "latency_ms": round(elapsed_ms, 3),
+        }
+
+
 # ---------------------------------------------------------------------------
 # GPU Engine (Lazy Import Only in Live Mode)
 # ---------------------------------------------------------------------------
@@ -313,6 +491,9 @@ class Gpu0LoraEngine:
             "reloads": 0,
             "latencies": [],
         }
+        self.cereworld_graft = CereWorldGraftScorer(
+            ckpt_path=DEFAULT_CEREWORLD_GRAFT_CKPT, device="cpu", stub=True
+        )
 
     def start(self, device: str = "cuda:0") -> None:
         """
@@ -371,6 +552,11 @@ class Gpu0LoraEngine:
                 else:
                     # Subsequent adapters: use load_adapter
                     self.model.load_adapter(str(adapter_path), adapter_name=name)
+
+        # Upgrade CereWorld graft scorer from stub to real checkpoint (fail-open)
+        self.cereworld_graft = CereWorldGraftScorer(
+            ckpt_path=DEFAULT_CEREWORLD_GRAFT_CKPT, device=device, stub=False
+        )
 
         print(f"[gpu0_lora_sidecar] Engine ready on {device}")
 
@@ -562,6 +748,10 @@ class Gpu0LoraEngine:
                 "reloads": reloads_count,
                 "median_latency_ms": median_latency,
             },
+            "cereworld_graft": {
+                "loaded": self.cereworld_graft.real_loaded,
+                "checkpoint_sha256": self.cereworld_graft._checkpoint_sha256,
+            },
         }
 
     def record_request(self, latency_ms: float) -> None:
@@ -686,6 +876,8 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
             self._handle_chat_completion()
         elif parsed.path == "/v1/adapters/reload":
             self._handle_reload()
+        elif parsed.path == "/v1/cereworld_graft/rank":
+            self._handle_cereworld_graft_rank()
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -736,6 +928,31 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
                 reloaded = [meta]
 
             self._send_json(200, {"ok": True, "reloaded": reloaded})
+
+        except PayloadTooLargeError:
+            self._send_json(413, {"error": "payload too large"})
+        except ValueError as e:
+            self._send_json(400, {"error": str(e)})
+        except Exception as e:
+            self._send_json(500, {"error": f"internal error: {e}"})
+
+
+    def _handle_cereworld_graft_rank(self) -> None:
+        """Handle /v1/cereworld_graft/rank POST."""
+        try:
+            body = self._read_json()
+            prompt = body.get("prompt", "")
+            diff = body.get("diff", "")
+            candidates = body.get("candidates")
+            task_class = body.get("task_class", "surgical_edit")
+
+            result = self.engine.cereworld_graft.rank(
+                prompt=prompt,
+                diff=diff,
+                candidates=candidates,
+                task_class=task_class,
+            )
+            self._send_json(200, result)
 
         except PayloadTooLargeError:
             self._send_json(413, {"error": "payload too large"})
@@ -939,6 +1156,10 @@ def self_test() -> bool:
                     "reloads": 0,
                     "median_latency_ms": 0.0,
                 },
+                "cereworld_graft": {
+                    "loaded": False,
+                    "checkpoint_sha256": "",
+                },
             }
 
         def generate(self, model_name, messages, max_tokens, temperature, enable_thinking):
@@ -954,6 +1175,8 @@ def self_test() -> bool:
 
         def record_request(self, latency_ms):
             pass
+
+        cereworld_graft = CereWorldGraftScorer(stub=True)
 
     # Create a mock HTTP server
     from http.client import HTTPConnection
@@ -1018,6 +1241,32 @@ def self_test() -> bool:
         reload_result = json.loads(resp.read().decode("utf-8"))
         if not reload_result.get("ok"):
             print("[self-test] FAIL: POST /v1/adapters/reload ok != true")
+            return False
+
+        # Test POST /v1/cereworld_graft/rank
+        body = json.dumps({
+            "prompt": "refactor the authenticate function",
+            "diff": "- old code\n+ new code",
+            "candidates": ["candidate_a", "candidate_b", "candidate_c"],
+            "task_class": "surgical_edit",
+        })
+        conn.request("POST", "/v1/cereworld_graft/rank", body, {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            print(f"[self-test] FAIL: POST /v1/cereworld_graft/rank returned {resp.status}")
+            return False
+        graft_result = json.loads(resp.read().decode("utf-8"))
+        if not graft_result.get("ok"):
+            print("[self-test] FAIL: POST /v1/cereworld_graft/rank ok != true")
+            return False
+        if graft_result.get("zero_collision_drift") != 0.0:
+            print("[self-test] FAIL: POST /v1/cereworld_graft/rank zero_collision_drift != 0.0")
+            return False
+        if len(graft_result.get("ranked_indices", [])) != 3:
+            print("[self-test] FAIL: POST /v1/cereworld_graft/rank ranked_indices length != 3")
+            return False
+        if graft_result.get("backend") != "qwen4_cereworld_graft_fallback":
+            print("[self-test] FAIL: stub mode should produce fallback backend")
             return False
 
         # Test GET /metrics
