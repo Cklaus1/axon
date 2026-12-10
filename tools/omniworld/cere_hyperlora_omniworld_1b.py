@@ -112,17 +112,29 @@ class OmniWorldHyperLoRA(nn.Module):
         return base_out + (z @ a.T) @ b.T
 
     def polish_lora(self, z_ctx: torch.Tensor, y_ctx: torch.Tensor, base_ctx: torch.Tensor,
-                    a0: torch.Tensor, b0: torch.Tensor, lr: float = 3e-3, steps: int = 5
+                    a0: torch.Tensor, b0: torch.Tensor, lr: float = 3e-3, steps: int = 5,
+                    anchor_weight: float = 0.25, max_norm: float = 1.0
                     ) -> Tuple[torch.Tensor, torch.Tensor, float]:
-        """Refine predicted (A0, B0) for `steps` AdamW iterations on the K context transitions."""
+        """Refine predicted (A0, B0) for `steps` AdamW iterations on the K context transitions.
+
+        Trust-region L2 anchor (anchor_weight) penalises drift from the predicted
+        factors, preventing overfitting on small k_ctx contexts.  Gradient clipping
+        (max_norm) bounds per-step update magnitude for stable OOD adaptation.
+        """
         t0 = time.perf_counter()
         a = nn.Parameter(a0.detach().clone())
         b = nn.Parameter(b0.detach().clone())
+        a_anchor = a0.detach()
+        b_anchor = b0.detach()
         opt = torch.optim.AdamW([a, b], lr=lr, weight_decay=0.0)
         for _ in range(steps):
             opt.zero_grad(set_to_none=True)
             loss = F.mse_loss(self.apply_lora(z_ctx, a, b, base_ctx), y_ctx)
-            loss.backward()
+            # Trust-region L2 anchor: keep polished factors close to predictions
+            anchor_loss = anchor_weight * (F.mse_loss(a, a_anchor) + F.mse_loss(b, b_anchor))
+            total_loss = loss + anchor_loss
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_([a, b], max_norm)
             opt.step()
         if a0.device.type == "cuda":
             torch.cuda.synchronize()
@@ -211,7 +223,7 @@ def _meta_train_and_eval(
             byp = hyper.apply_lora(z_q, a0, b0, b_q, active=False)
             ood_max_diff = max(ood_max_diff, float((byp - b_q).abs().max().item()))
 
-        ap, bp, p_ms = hyper.polish_lora(z_c, y_c, b_c, a0, b0, lr=3e-3, steps=5)
+        ap, bp, p_ms = hyper.polish_lora(z_c, y_c, b_c, a0, b0, lr=5e-4, steps=5)
         pol_ms_list.append(p_ms)
         with torch.no_grad():
             pol_mses.append(float(F.mse_loss(hyper.apply_lora(z_q, ap, bp, b_q, active=True), y_q).item()))
