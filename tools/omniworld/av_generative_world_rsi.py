@@ -277,6 +277,47 @@ def eval_bargein_latency(pipeline: str, seed: int) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Native @axon_polyglot AV DSP kernel accelerator (fail-open)
+# ---------------------------------------------------------------------------
+
+def _run_polyglot_av_kernel() -> dict[str, Any]:
+    """Wire the native ``av_signal_dsp_phase_kernel`` (fail-open, never raises).
+
+    Imports the ``@axon_polyglot`` beat-grid phase kernel from
+    ``polyglot_hot_kernels.py`` (same directory, added to ``sys.path`` if needed),
+    invokes it on a fixed probe, and differentially verifies the native result
+    against the pure-CPython ``__wrapped__`` reference (``abs_diff <= 1e-9``).
+
+    Returns a small receipt describing the accelerator state. Any import, compile,
+    or verification failure is reported (``enabled: False``) rather than raised, so
+    an unavailable native kernel can never regress the RSI loop or --self-test.
+    """
+    try:
+        _here = Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        from polyglot_hot_kernels import av_signal_dsp_phase_kernel  # noqa: PLC0415
+
+        ref_fn = getattr(av_signal_dsp_phase_kernel, "__wrapped__", None)
+        if ref_fn is None:
+            return {"enabled": False, "reason": "kernel has no __wrapped__ reference"}
+
+        args = (128.0, 16000.0, 0.004, 2000)
+        val = av_signal_dsp_phase_kernel(*args)
+        ref = ref_fn(*args)
+        diff = abs(val - ref)
+        meta = getattr(av_signal_dsp_phase_kernel, "axon_meta", {}) or {}
+        return {
+            "enabled": diff <= 1e-9,
+            "status": meta.get("status"),
+            "abs_diff": diff,
+            "value": round(val, 6),
+        }
+    except Exception as exc:  # fail-open: unavailability is data, not fatal
+        return {"enabled": False, "reason": f"unavailable: {exc}"}
+
+
+# ---------------------------------------------------------------------------
 # Bench driver + gates
 # ---------------------------------------------------------------------------
 
@@ -460,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "loop": LOOP_ID, "generated_utc": _now_iso(),
         "device": dev, "bench": bench, "nas": audit_nas_datasets(),
+        "polyglot_accel": _run_polyglot_av_kernel(),
         "wall_s": bench["wall_s"], "wrong_acc": bench["wrong_acc"],
     }
     receipt["sha256"] = hashlib.sha256(

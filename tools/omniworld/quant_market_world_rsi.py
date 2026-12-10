@@ -279,6 +279,44 @@ def run_quant_market_bench(seed: int = SEED) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Native @axon_polyglot kernel acceleration (fail-open)
+# ---------------------------------------------------------------------------
+def _run_polyglot_quant_kernel() -> dict[str, Any]:
+    """Run the native quant_walkforward_ema_kernel from polyglot_hot_kernels.
+
+    Fail-open: returns {'enabled': False, ...} if the kernel is unavailable or
+    diverges from the pure-Python reference by more than 1e-9.
+    """
+    try:
+        _here = Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        from polyglot_hot_kernels import quant_walkforward_ema_kernel
+    except Exception:
+        return {'enabled': False, 'status': 'unavailable'}
+
+    args = (100.0, 0.0005, 0.012, 0.25, 0.05, 2.0, 2000)
+    try:
+        val = quant_walkforward_ema_kernel(*args)
+        ref_fn = getattr(quant_walkforward_ema_kernel, '__wrapped__', None)
+        if ref_fn is None:
+            return {'enabled': False, 'status': 'no_reference'}
+        ref = ref_fn(*args)
+        diff = abs(val - ref)
+        if not (math.isfinite(val) and math.isfinite(ref) and math.isfinite(diff)) or diff > 1e-9:
+            return {'enabled': False, 'status': 'diverged', 'abs_diff': diff}
+        meta = getattr(quant_walkforward_ema_kernel, 'axon_meta', {})
+        return {
+            'enabled': True,
+            'status': meta.get('status', 'unknown'),
+            'abs_diff': diff,
+            'value': round(val, 6),
+        }
+    except Exception:
+        return {'enabled': False, 'status': 'runtime_error'}
+
+
 def audit_nas_finance_datasets() -> list[dict[str, Any]]:
     out = []
     for ds in NAS_FINANCE_DATASETS:
@@ -419,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "loop": LOOP_ID, "generated_utc": _now_iso(), "device": dev,
         "bench": bench, "nas_audit": audit_nas_finance_datasets(), "wrong_acc": bench["wrong_acc"],
+        "polyglot_accel": _run_polyglot_quant_kernel(),
     }
     receipt["sha256"] = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode("utf-8")).hexdigest()
 

@@ -145,8 +145,10 @@ def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
 def _polyglot_shim(doc: dict) -> tuple[float | None, float, float]:
     total = 0.0
     for v in (doc.get("kernels") or {}).values():
-        if isinstance(v, dict) and isinstance(v.get("axon_wall_s"), (int, float)):
-            total += float(v["axon_wall_s"])
+        if isinstance(v, dict):
+            lat = v.get("axon_wall_s") or v.get("native_wall_s")
+            if isinstance(lat, (int, float)) and not isinstance(lat, bool):
+                total += float(lat)
     if total <= 0:
         total = _lat(doc, "wall_s", "wall_ms") or 1.0
     ok = (doc.get("wrong_acc") == 0 and bool(doc.get("all_passed", True)))
@@ -201,6 +203,7 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("omniworld_frontier_daemon", "OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json", _generic_receipt),
     ("qwen4_cereworld_graft", "QWEN4_CEREWORLD_GRAFT_RECEIPT.json", _generic_receipt),
     ("elastic_matryoshka_omnimoe", "ELASTIC_MATRYOSHKA_OMNIMOE_RECEIPT.json", _generic_receipt),
+    ("polyglot_hot_kernels", "POLYGLOT_HOT_KERNELS_RECEIPT.json", _polyglot_shim),
 ]
 
 

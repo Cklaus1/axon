@@ -90,6 +90,34 @@ def _now_iso() -> str:
 
 
 # ---------------------------------------------------------------------------
+# 0. Optional native @axon_polyglot kernel acceleration (fail-open)
+# ---------------------------------------------------------------------------
+def _run_polyglot_robotics_kernel() -> dict[str, Any]:
+    """Verify the native robotics_pd_contact_rollout_kernel against the
+    pure-Python reference. Fail-open: never raises, returns enabled=False."""
+    try:
+        here = Path(__file__).resolve().parent
+        if str(here) not in sys.path:
+            sys.path.insert(0, str(here))
+        from polyglot_hot_kernels import robotics_pd_contact_rollout_kernel
+
+        args = (0.06, 0.0, 28.0, 11.0, 0.65, 0.45, 0.02, 2000)
+        val = float(robotics_pd_contact_rollout_kernel(*args))
+        ref = getattr(robotics_pd_contact_rollout_kernel, "__wrapped__", None)
+        if ref is None:
+            return {"enabled": False, "reason": "no __wrapped__ reference"}
+        exp = float(ref(*args))
+        diff = abs(val - exp)
+        meta = getattr(robotics_pd_contact_rollout_kernel, "meta", {})
+        if diff > 1e-9:
+            return {"enabled": False, "reason": f"abs_diff {diff} > 1e-9", "abs_diff": diff}
+        return {"enabled": True, "status": meta.get("status"),
+                "abs_diff": diff, "value": round(val, 6)}
+    except Exception as exc:  # fail-open: acceleration is optional
+        return {"enabled": False, "reason": str(exc)}
+
+
+# ---------------------------------------------------------------------------
 # 1. Deterministic contact-physics simulator (2D PushT + 3D peg-in-hole)
 # ---------------------------------------------------------------------------
 def _simulate_episode(policy: str, ep: int) -> dict[str, Any]:
@@ -368,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "loop": LOOP_ID, "generated_utc": _now_iso(),
         "device": dev, "bench": bench, "nas_audit": audit_nas_datasets(),
+        "polyglot_accel": _run_polyglot_robotics_kernel(),
         "wall_s": bench["wall_s"], "wrong_acc": bench["wrong_acc"],
     }
     receipt["sha256"] = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode("utf-8")).hexdigest()

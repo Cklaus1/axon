@@ -58,6 +58,32 @@ MC_STEPS = 600
 DOCK_SEED = 34
 
 
+def _run_polyglot_bio_kernel() -> dict[str, Any]:
+    """Wire the native @axon_polyglot kernel bio_lj_harmonic_energy_kernel
+    from polyglot_hot_kernels.py. Fail-open: any import/exec failure
+    disables the accel without breaking --self-test or existing gates."""
+    try:
+        _here = Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        from polyglot_hot_kernels import bio_lj_harmonic_energy_kernel
+    except Exception as exc:  # noqa: BLE001 - fail-open
+        return {"enabled": False, "status": f"unavailable: {exc}", "abs_diff": None, "value": None}
+    try:
+        kernel_args = (BOND_R0, LJ_SIGMA, LJ_EPSILON, BOND_K, 2000)
+        val = bio_lj_harmonic_energy_kernel(*kernel_args)
+        ref = bio_lj_harmonic_energy_kernel.__wrapped__(*kernel_args)
+        diff = abs(float(val) - float(ref))
+        meta = getattr(bio_lj_harmonic_energy_kernel, "axon_meta", {})
+        if diff > 1e-9:
+            return {"enabled": False, "status": "diff_mismatch",
+                    "abs_diff": diff, "value": round(float(val), 6)}
+        return {"enabled": True, "status": meta.get("status"),
+                "abs_diff": diff, "value": round(float(val), 6)}
+    except Exception as exc:  # noqa: BLE001 - fail-open
+        return {"enabled": False, "status": f"unavailable: {exc}", "abs_diff": None, "value": None}
+
+
 class SafetyError(RuntimeError):
     """Raised on GPU isolation, Holdout-B, or frozen-baseline violations."""
 
@@ -683,6 +709,7 @@ def run_biochem_bench(device: str = "cpu", seed: int = DOCK_SEED) -> dict[str, A
         "gates": gates,
         "all_pass": all(gates.values()),
         "wrong_acc": wrong_acc,
+        "polyglot_accel": _run_polyglot_bio_kernel(),
         "wall_s": round(time.perf_counter() - t0, 4),
     }
 
@@ -830,6 +857,7 @@ def main(argv: list[str] | None = None) -> int:
         "bench": bench,
         "wall_s": bench["wall_s"],
         "wrong_acc": bench["wrong_acc"],
+        "polyglot_accel": _run_polyglot_bio_kernel(),
     }
     receipt["sha256"] = hashlib.sha256(
         json.dumps(receipt, sort_keys=True).encode("utf-8")
