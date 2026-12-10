@@ -982,6 +982,12 @@ impl Parser {
             "int_to_float" if args.len() == 1 => MetalOp::IntToFloat { val: args[0].clone() },
             "float_to_int" if args.len() == 1 => MetalOp::FloatToInt { val: args[0].clone() },
             "float_to_float" if args.len() == 1 => MetalOp::FloatToFloat { val: args[0].clone() },
+            "floor" if args.len() == 1 => MetalOp::Round { mode: crate::ir::RoundMode::Floor, val: args[0].clone() },
+            "ceil" if args.len() == 1 => MetalOp::Round { mode: crate::ir::RoundMode::Ceil, val: args[0].clone() },
+            "trunc" if args.len() == 1 => MetalOp::Round { mode: crate::ir::RoundMode::Trunc, val: args[0].clone() },
+            "round_nearest" if args.len() == 1 => MetalOp::Round { mode: crate::ir::RoundMode::Nearest, val: args[0].clone() },
+            "fabs" if args.len() == 1 => MetalOp::Abs { val: args[0].clone() },
+            "sext" if args.len() == 1 => MetalOp::SignExtend { val: args[0].clone() },
             _ => MetalOp::Call { callee: head.to_string(), args },
         };
 

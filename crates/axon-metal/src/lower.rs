@@ -14,7 +14,7 @@ use axon_polyglot::{BinOp, Expr, PolyFunction, PolyModule, PolyType, Stmt, Unary
 use crate::error::{MetalError, Result};
 use crate::ir::{
     AddrSpace, CmpOp, LoopCarry, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode,
-    MetalOp, MetalParam, MetalType, PinSpec, RegClass, ScalarType, TargetArch, TokenKind,
+    MetalOp, MetalParam, MetalType, PinSpec, RegClass, RoundMode, ScalarType, TargetArch, TokenKind,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -792,7 +792,7 @@ impl LowerCtx {
                 // When one operand is a plain FloatLit and the other is `Scalar(F32)`,
                 // emit the literal as `Scalar(F32)` so C expressions like `x < 0.0f` or
                 // `2.0f * x` stay single-precision end-to-end without V2 type mismatch.
-                let (l_id, l_ty, l_cls, r_id, _r_ty, r_cls) = if let Some(lfv) = Self::const_float_lit(lhs) {
+                let (mut l_id, mut l_ty, mut l_cls, mut r_id, mut r_ty, mut r_cls) = if let Some(lfv) = Self::const_float_lit(lhs) {
                     let (r_id, r_ty, r_cls) = self.lower_expr(rhs, out)?;
                     let l_ty = if r_ty == MetalType::Scalar(ScalarType::F32) {
                         MetalType::Scalar(ScalarType::F32)
@@ -821,6 +821,32 @@ impl LowerCtx {
                         (l_id, l_ty, l_cls, r_id, r_ty, r_cls)
                     }
                 };
+                // Promote plain non-Secret I32 <-> I64 mixed arithmetic/comparisons via
+                // explicit `MetalOp::SignExtend` (e.g. `i * K + k` where `i` is a CountedLoop
+                // I64 induction variable and `K` is an `int` I32 C parameter), keeping V2 strict!
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+                ) {
+                    let i64_ty = MetalType::Scalar(ScalarType::I64);
+                    let i32_ty = MetalType::Scalar(ScalarType::I32);
+                    if l_ty == i64_ty && r_ty == i32_ty && !matches!(r_cls, RegClass::Flags | RegClass::Pred) {
+                        let sid = self.fresh("sext");
+                        let scls = if self.target.is_gpu() { r_cls } else { RegClass::Gp };
+                        out.push(MetalNode::new(sid.clone(), MetalOp::SignExtend { val: r_id }).with_ty(i64_ty.clone(), scls));
+                        r_id = sid;
+                        r_ty = i64_ty;
+                        r_cls = scls;
+                    } else if l_ty == i32_ty && r_ty == i64_ty && !matches!(l_cls, RegClass::Flags | RegClass::Pred) {
+                        let sid = self.fresh("sext");
+                        let scls = if self.target.is_gpu() { l_cls } else { RegClass::Gp };
+                        out.push(MetalNode::new(sid.clone(), MetalOp::SignExtend { val: l_id }).with_ty(i64_ty.clone(), scls));
+                        l_id = sid;
+                        l_ty = i64_ty;
+                        l_cls = scls;
+                    }
+                }
+                let _ = &r_ty;
                 let id = self.fresh("bin");
                 let out_cls = if self.target.is_gpu() {
                     if l_cls == RegClass::Vgpr || r_cls == RegClass::Vgpr {
@@ -978,6 +1004,15 @@ impl LowerCtx {
                             );
                             return Ok((id, MetalType::Scalar(ScalarType::F32), out_cls));
                         }
+                        (MetalType::Scalar(ScalarType::I32), MetalType::Scalar(ScalarType::I64)) => {
+                            let id = self.fresh("sext");
+                            let out_cls = if self.target.is_gpu() { v_cls } else { RegClass::Gp };
+                            out.push(
+                                MetalNode::new(id.clone(), MetalOp::SignExtend { val: v_id })
+                                    .with_ty(MetalType::Scalar(ScalarType::I64), out_cls),
+                            );
+                            return Ok((id, MetalType::Scalar(ScalarType::I64), out_cls));
+                        }
                         _ => {}
                     }
                 }
@@ -1004,6 +1039,54 @@ impl LowerCtx {
                         let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
                         out.push(
                             MetalNode::new(id.clone(), MetalOp::Sqrt { val: v_id })
+                                .with_ty(v_ty.clone(), out_cls),
+                        );
+                        Ok((id, v_ty, out_cls))
+                    }
+                    (
+                        "floor" | "floorf" | "math.floor" | "Math.floor"
+                        | "ceil" | "ceilf" | "math.ceil" | "Math.ceil"
+                        | "trunc" | "truncf" | "math.trunc" | "Math.trunc",
+                        [arg],
+                    ) => {
+                        let (v_id, v_ty, v_cls) = self.lower_expr(arg, out)?;
+                        if !matches!(v_ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32))
+                            || matches!(v_cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("{callee} on non-F64/F32 operand {v_ty:?}"),
+                            ));
+                        }
+                        let mode = if callee.contains("floor") {
+                            RoundMode::Floor
+                        } else if callee.contains("ceil") {
+                            RoundMode::Ceil
+                        } else {
+                            RoundMode::Trunc
+                        };
+                        let id = self.fresh("rnd");
+                        let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Round { mode, val: v_id })
+                                .with_ty(v_ty.clone(), out_cls),
+                        );
+                        Ok((id, v_ty, out_cls))
+                    }
+                    ("fabs" | "fabsf" | "Math.abs", [arg]) => {
+                        let (v_id, v_ty, v_cls) = self.lower_expr(arg, out)?;
+                        if !matches!(v_ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32))
+                            || matches!(v_cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("{callee} on non-F64/F32 operand {v_ty:?}"),
+                            ));
+                        }
+                        let id = self.fresh("fabs");
+                        let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
+                        out.push(
+                            MetalNode::new(id.clone(), MetalOp::Abs { val: v_id })
                                 .with_ty(v_ty.clone(), out_cls),
                         );
                         Ok((id, v_ty, out_cls))
@@ -1164,6 +1247,10 @@ impl LowerCtx {
                 matches!(
                     (callee.as_str(), args.len()),
                     ("sqrt" | "sqrtf" | "math.sqrt" | "Math.sqrt", 1)
+                        | ("floor" | "floorf" | "math.floor" | "Math.floor", 1)
+                        | ("ceil" | "ceilf" | "math.ceil" | "Math.ceil", 1)
+                        | ("trunc" | "truncf" | "math.trunc" | "Math.trunc", 1)
+                        | ("fabs" | "fabsf" | "Math.abs", 1)
                         | ("fma" | "fmaf" | "math.fma", 3)
                         | ("min" | "max", 2)
                 ) && args.iter().all(Self::expr_is_pure_select_safe)
@@ -3582,8 +3669,8 @@ def shr_const(x: int) -> int:
         assert!(verify_module(&mm_iu, None, false).passed, "verify_module must pass for same-width int cast");
         assert!(emit_metal_x86_64(&mm_iu, None).is_ok(), "emit_metal_x86_64 must succeed for same-width int cast");
 
-        // 1b. Widening int cast (i32 -> i64) must fail closed — width change is
-        //     a value conversion, not a reinterpretation, and must never pass.
+        // 1b. Widening signed int cast (i32 -> i64) now lowers cleanly via SignExtend;
+        //     narrowing cast (i64 -> i32) must still fail closed.
         let f_widen = PolyFunction {
             name: "i32_as_i64".into(),
             source_lang: SourceLang::Rust,
@@ -3601,9 +3688,32 @@ def shr_const(x: int) -> int:
             }],
         };
         let pm_widen = PolyModule { name: "m_widen".into(), functions: vec![f_widen], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_widen, _) = lower_poly_to_metal(&pm_widen, TargetArch::X86_64, None)
+            .expect("i32 as i64 widening cast must lower via SignExtend");
+        assert!(mm_widen.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::SignExtend { .. })));
+        assert!(verify_module(&mm_widen, None, false).passed);
+        assert!(emit_metal_x86_64(&mm_widen, None).is_ok());
+
+        let f_narrow = PolyFunction {
+            name: "i64_as_i32".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::I32,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                    target: PolyType::I32,
+                }),
+            }],
+        };
+        let pm_narrow = PolyModule { name: "m_narrow".into(), functions: vec![f_narrow], externs: vec![], structs: vec![], enums: vec![] };
         assert!(
-            lower_poly_to_metal(&pm_widen, TargetArch::X86_64, None).is_err(),
-            "i32 as i64 widening cast must fail closed"
+            lower_poly_to_metal(&pm_narrow, TargetArch::X86_64, None).is_err(),
+            "i64 as i32 narrowing cast must fail closed"
         );
 
         // 2. Mixed float/int negated comparison must fail closed on BOTH sides:

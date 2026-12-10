@@ -295,6 +295,16 @@ pub enum CmpOp {
     TestZero,
 }
 
+/// IEEE-754 scalar rounding mode for `MetalOp::Round` (SSE4.1 `roundsd`/`roundss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundMode {
+    Floor,
+    Ceil,
+    Trunc,
+    Nearest,
+}
+
 /// Explicit SSA loop-carried variable descriptor for `MetalOp::CountedLoop`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoopCarry {
@@ -353,6 +363,12 @@ pub enum MetalOp {
     FloatToInt { val: String },
     /// Native IEEE-754 f32<->f64 conversion (`cvtss2sd` / `cvtsd2ss`).
     FloatToFloat { val: String },
+    /// IEEE-754 scalar rounding (`roundsd` / `roundss`: floor, ceil, trunc, nearest).
+    Round { mode: RoundMode, val: String },
+    /// IEEE-754 bit-exact floating-point absolute value (clears sign bit).
+    Abs { val: String },
+    /// Signed 32-bit to 64-bit integer sign extension (`movsxd`).
+    SignExtend { val: String },
     /// 128-bit vectorized load (`ld.global.v4.f32`, requires 16-byte alignment in V5).
     LoadVec4 {
         base: String,

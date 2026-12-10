@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{MetalError, Result};
 use crate::ir::{
     AddrSpace, CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, ReduceKind,
-    ScalarType, TargetArch,
+    RoundMode, ScalarType, TargetArch,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -329,6 +329,9 @@ fn mark_op_uses(
         | MetalOp::IntToFloat { val }
         | MetalOp::FloatToInt { val }
         | MetalOp::FloatToFloat { val }
+        | MetalOp::Round { val, .. }
+        | MetalOp::Abs { val }
+        | MetalOp::SignExtend { val }
         | MetalOp::ViewCoherent { src: val, .. }
         | MetalOp::TransferDma { src: val, .. }
         | MetalOp::Return { value: Some(val) } => mark(val),
@@ -441,6 +444,58 @@ fn mark_op_uses(
                 mark_op_uses(&n.op, idx, body_prefix, last_use);
             }
         }
+    }
+}
+
+/// Sign-extend low 32 bits of GP register `src` into full 64-bit `dst` (`movsxd dst, src32`).
+fn emit_x86_movsxd(asm: &mut X86Asm, dst: Reg64, src: Reg64) {
+    let d = dst as u8;
+    let s = src as u8;
+    let rex = 0x48 | if d >= 8 { 0x04 } else { 0 } | if s >= 8 { 0x01 } else { 0 };
+    let modrm = 0xC0 | ((d & 7) << 3) | (s & 7);
+    asm.buf.extend_from_slice(&[rex, 0x63, modrm]);
+}
+
+/// Emit SSE4.1 `roundsd`/`roundss dst_xmm, src_xmm, imm8` (`Floor`/`Ceil`/`Trunc`/`Nearest`, inexact masked).
+fn emit_x86_round_fp(asm: &mut X86Asm, is_f32: bool, mode: RoundMode, dst_xmm: u8, src_xmm: u8) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    let imm8: u8 = match mode {
+        RoundMode::Nearest => 0x08,
+        RoundMode::Floor => 0x09,
+        RoundMode::Ceil => 0x0A,
+        RoundMode::Trunc => 0x0B,
+    };
+    let opcode: u8 = if is_f32 { 0x0A } else { 0x0B };
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7);
+    if dst_xmm >= 8 || src_xmm >= 8 {
+        let rex = 0x40 | if dst_xmm >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[0x66, rex, 0x0F, 0x3A, opcode, modrm, imm8]);
+    } else {
+        asm.buf.extend_from_slice(&[0x66, 0x0F, 0x3A, opcode, modrm, imm8]);
+    }
+}
+
+/// Emit IEEE-754 bit-exact `fabs` (F64) or `fabsf` (F32) by clearing the sign bit via `Rax`
+/// (`movq rax, src_xmm; shl/shr 1; movq dst_xmm, rax`), saving/restoring `Rax` if live.
+fn emit_x86_abs_fp(asm: &mut X86Asm, is_f32: bool, dst_xmm: u8, src_xmm: u8, rax_live: bool) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    if rax_live {
+        asm.push_r64(Reg64::Rax);
+    }
+    // `movq rax, src_xmm`: 66 REX.W(+R) 0F 7E /r (reg = src_xmm, rm = rax=0)
+    let rex_r = 0x48 | if src_xmm >= 8 { 0x04 } else { 0 };
+    let modrm = 0xC0 | ((src_xmm & 7) << 3);
+    asm.buf.extend_from_slice(&[0x66, rex_r, 0x0F, 0x7E, modrm]);
+    if is_f32 {
+        // Clear bit 31 (and zero upper 32 bits): `shl eax, 1; shr eax, 1`
+        asm.buf.extend_from_slice(&[0xD1, 0xE0, 0xD1, 0xE8]);
+    } else {
+        // Clear bit 63: `shl rax, 1; shr rax, 1`
+        asm.buf.extend_from_slice(&[0x48, 0xD1, 0xE0, 0x48, 0xD1, 0xE8]);
+    }
+    asm.movq_xmm_rax(dst_xmm);
+    if rax_live {
+        asm.pop_r64(Reg64::Rax);
     }
 }
 
@@ -1176,6 +1231,73 @@ fn emit_x86_nodes(
                     xmm_f32.remove(&node.id);
                 }
                 xmm_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::Round { mode, val } => {
+                let is_f32 = xmm_f32.contains(val);
+                if let Some(ty) = &node.ty {
+                    let expected = if is_f32 {
+                        MetalType::Scalar(ScalarType::F32)
+                    } else {
+                        MetalType::Scalar(ScalarType::F64)
+                    };
+                    if *ty != expected {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`Round` type mismatch: expected plain {expected:?}, got {ty:?}"),
+                        });
+                    }
+                }
+                let sx = get_xmm(xmm_map, val)?;
+                let dst = alloc_xmm(&node.id)?;
+                emit_x86_round_fp(asm, is_f32, *mode, dst, sx);
+                if is_f32 {
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    xmm_f32.remove(&node.id);
+                }
+                xmm_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::Abs { val } => {
+                let is_f32 = xmm_f32.contains(val);
+                if let Some(ty) = &node.ty {
+                    let expected = if is_f32 {
+                        MetalType::Scalar(ScalarType::F32)
+                    } else {
+                        MetalType::Scalar(ScalarType::F64)
+                    };
+                    if *ty != expected {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`Abs` type mismatch: expected plain {expected:?}, got {ty:?}"),
+                        });
+                    }
+                }
+                let sx = get_xmm(xmm_map, val)?;
+                let dst = alloc_xmm(&node.id)?;
+                let rax_live = reg_map.values().any(|r| *r == Reg64::Rax)
+                    || reg_owner.iter().any(|(r, _)| *r == Reg64::Rax)
+                    || !free_regs.contains(&Reg64::Rax);
+                emit_x86_abs_fp(asm, is_f32, dst, sx, rax_live);
+                if is_f32 {
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    xmm_f32.remove(&node.id);
+                }
+                xmm_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::SignExtend { val } => {
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::I64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`SignExtend` only supports plain Scalar(I64) output, got {ty:?}"),
+                        });
+                    }
+                }
+                let sr = get_reg(reg_map, val)?;
+                let dst = alloc_reg(&node.id)?;
+                emit_x86_movsxd(asm, dst, sr);
+                reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Fma { a, b, c } => {
                 let ax = get_xmm(xmm_map, a)?;
@@ -9338,5 +9460,184 @@ mod tests {
         assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_pos8).to_bits(), want.to_bits());
         assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_neg3).to_bits(), 0.0f64.to_bits());
         assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_zero).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn test_x86_64_round_abs_sign_extend_and_sgemm_int_n_live_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        let mk_unary_fp = |name: &str, callee: &str, pt: PolyType| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", pt)],
+            ret_type: pt,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Call {
+                    callee: callee.into(),
+                    args: vec![Expr::Var { name: "x".into() }],
+                }),
+            }],
+        };
+
+        // Idiomatic 3D sgemm with `int M, N, K` (tests SignExtend promotion on `i * K + k` + fast_math auto-FMA!)
+        let f_sgemm_i32 = PolyFunction {
+            name: "sgemm_int_n".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("c", PolyType::PtrF32),
+                Param::new("a", PolyType::PtrF32),
+                Param::new("b", PolyType::PtrF32),
+                Param::new("m", PolyType::I32),
+                Param::new("n", PolyType::I32),
+                Param::new("k_dim", PolyType::I32),
+            ],
+            ret_type: PolyType::I32,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "m".into() },
+                    step: None,
+                    body: vec![Stmt::ForRange {
+                        var: "j".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "n".into() },
+                        step: None,
+                        body: vec![
+                            Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F32), init: Expr::FloatLit { value: 0.0 } },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::IntLit { value: 0 },
+                                end: Expr::Var { name: "k_dim".into() },
+                                step: None,
+                                body: vec![Stmt::Assign {
+                                    name: "acc".into(),
+                                    value: Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::Var { name: "acc".into() }),
+                                        rhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(Expr::Index {
+                                                base: Box::new(Expr::Var { name: "a".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "k_dim".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "k".into() }),
+                                                }),
+                                            }),
+                                            rhs: Box::new(Expr::Index {
+                                                base: Box::new(Expr::Var { name: "b".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "k".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                                }),
+                                            }),
+                                        }),
+                                    },
+                                }],
+                            },
+                            Stmt::IndexAssign {
+                                array: "c".into(),
+                                index: Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                    }),
+                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                },
+                                value: Expr::Var { name: "acc".into() },
+                            },
+                        ],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "m".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "m_rnd_abs_sext".into(),
+            functions: vec![
+                mk_unary_fp("fl64", "floor", PolyType::F64),
+                mk_unary_fp("ce64", "ceil", PolyType::F64),
+                mk_unary_fp("tr64", "trunc", PolyType::F64),
+                mk_unary_fp("ab64", "fabs", PolyType::F64),
+                mk_unary_fp("fl32", "floorf", PolyType::F32),
+                mk_unary_fp("ce32", "ceilf", PolyType::F32),
+                mk_unary_fp("tr32", "truncf", PolyType::F32),
+                mk_unary_fp("ab32", "fabsf", PolyType::F32),
+                f_sgemm_i32,
+            ],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("round/abs/sgemm_int_n must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+
+        let fl64: fn(f64) -> f64 = unsafe { jit.get_fn("fl64").unwrap() };
+        let ce64: fn(f64) -> f64 = unsafe { jit.get_fn("ce64").unwrap() };
+        let tr64: fn(f64) -> f64 = unsafe { jit.get_fn("tr64").unwrap() };
+        let ab64: fn(f64) -> f64 = unsafe { jit.get_fn("ab64").unwrap() };
+        let fl32: fn(f32) -> f32 = unsafe { jit.get_fn("fl32").unwrap() };
+        let ce32: fn(f32) -> f32 = unsafe { jit.get_fn("ce32").unwrap() };
+        let tr32: fn(f32) -> f32 = unsafe { jit.get_fn("tr32").unwrap() };
+        let ab32: fn(f32) -> f32 = unsafe { jit.get_fn("ab32").unwrap() };
+        let sgemm_fn: fn(*mut f32, *const f32, *const f32, i32, i32, i32) -> i32 =
+            unsafe { jit.get_fn("sgemm_int_n").unwrap() };
+
+        for x in [-3.7f64, -2.0, -0.5, -0.0, 0.0, 0.5, 2.0, 3.7, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(fl64(x).to_bits(), x.floor().to_bits(), "floor({x})");
+            assert_eq!(ce64(x).to_bits(), x.ceil().to_bits(), "ceil({x})");
+            assert_eq!(tr64(x).to_bits(), x.trunc().to_bits(), "trunc({x})");
+            assert_eq!(ab64(x).to_bits(), x.abs().to_bits(), "fabs({x})");
+        }
+        assert!(fl64(f64::NAN).is_nan() && ab64(-f64::NAN).is_nan() && !ab64(-f64::NAN).is_sign_negative());
+
+        for x in [-3.7f32, -2.0, -0.5, -0.0, 0.0, 0.5, 2.0, 3.7, f32::NEG_INFINITY, f32::INFINITY] {
+            assert_eq!(fl32(x).to_bits(), x.floor().to_bits(), "floorf({x})");
+            assert_eq!(ce32(x).to_bits(), x.ceil().to_bits(), "ceilf({x})");
+            assert_eq!(tr32(x).to_bits(), x.trunc().to_bits(), "truncf({x})");
+            assert_eq!(ab32(x).to_bits(), x.abs().to_bits(), "fabsf({x})");
+        }
+        assert!(ab32(-f32::NAN).is_nan() && !ab32(-f32::NAN).is_sign_negative());
+
+        // 3D sgemm_int_n bit-exact parity (M=4, N=5, K=6)
+        let (m, n, k_dim) = (4usize, 5usize, 6usize);
+        let a_m: Vec<f32> = (0..m * k_dim).map(|t| (t as f32) * 0.25 - 1.0).collect();
+        let b_m: Vec<f32> = (0..k_dim * n).map(|t| (t as f32) * 0.2 + 0.5).collect();
+        let mut c_m = vec![0.0f32; m * n];
+        assert_eq!(sgemm_fn(c_m.as_mut_ptr(), a_m.as_ptr(), b_m.as_ptr(), m as i32, n as i32, k_dim as i32), m as i32);
+        for i in 0..m {
+            for j in 0..n {
+                let mut want = 0.0f32;
+                for k in 0..k_dim {
+                    want = a_m[i * k_dim + k].mul_add(b_m[k * n + j], want);
+                }
+                assert_eq!(c_m[i * n + j].to_bits(), want.to_bits(), "sgemm_int_n({i},{j})");
+            }
+        }
     }
 }

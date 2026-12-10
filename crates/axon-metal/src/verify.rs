@@ -765,6 +765,75 @@ fn verify_block(
                     }
                 }
             }
+            MetalOp::Round { val, .. } | MetalOp::Abs { val } => {
+                let mut in_scalar: Option<ScalarType> = None;
+                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                    match ty.strip_secret() {
+                        MetalType::Scalar(s @ (ScalarType::F64 | ScalarType::F32)) => {
+                            in_scalar = Some(*s);
+                        }
+                        other => {
+                            push_diag(
+                                diags,
+                                RuleId::V2,
+                                &k.name,
+                                &node.id,
+                                format!("Round/Abs requires Scalar(F64|F32) operand, got {other:?}"),
+                            );
+                        }
+                    }
+                }
+                if let Some(out_ty) = &node.ty {
+                    match out_ty.strip_secret() {
+                        MetalType::Scalar(os @ (ScalarType::F64 | ScalarType::F32)) => {
+                            if let Some(is) = in_scalar {
+                                if is != *os {
+                                    push_diag(
+                                        diags,
+                                        RuleId::V2,
+                                        &k.name,
+                                        &node.id,
+                                        format!("Round/Abs precision mismatch: input {is:?} vs output {os:?}"),
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            push_diag(
+                                diags,
+                                RuleId::V2,
+                                &k.name,
+                                &node.id,
+                                format!("Round/Abs output must be Scalar(F64|F32), got {other:?}"),
+                            );
+                        }
+                    }
+                }
+            }
+            MetalOp::SignExtend { val } => {
+                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I32)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!("SignExtend requires Scalar(I32) operand, got {:?}", ty.strip_secret()),
+                        );
+                    }
+                }
+                if let Some(out_ty) = &node.ty {
+                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!("SignExtend output must be Scalar(I64), got {:?}", out_ty.strip_secret()),
+                        );
+                    }
+                }
+            }
             MetalOp::LoadVec4 { base, byte_off, align_bytes, async_op, .. } => {
                 let _ = record_use(base, env, diags);
                 let _ = record_use(byte_off, env, diags);
@@ -1762,12 +1831,23 @@ fn verify_block(
 
         // Register output value + WAW check + pin check + token binding
         let out_ty = node.ty.clone().unwrap_or_else(|| match &node.op {
-            MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } | MetalOp::FloatToFloat { .. } => MetalType::Scalar(ScalarType::F64),
+            MetalOp::IntToFloat { .. }
+            | MetalOp::Sqrt { .. }
+            | MetalOp::FloatToFloat { .. }
+            | MetalOp::Round { .. }
+            | MetalOp::Abs { .. } => MetalType::Scalar(ScalarType::F64),
             _ => MetalType::Scalar(ScalarType::I64),
         });
         let out_cls = node.class.unwrap_or(if k.target.is_gpu() {
             RegClass::Vgpr
-        } else if matches!(node.op, MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } | MetalOp::FloatToFloat { .. }) {
+        } else if matches!(
+            node.op,
+            MetalOp::IntToFloat { .. }
+                | MetalOp::Sqrt { .. }
+                | MetalOp::FloatToFloat { .. }
+                | MetalOp::Round { .. }
+                | MetalOp::Abs { .. }
+        ) {
             RegClass::Xmm
         } else {
             RegClass::Gp
