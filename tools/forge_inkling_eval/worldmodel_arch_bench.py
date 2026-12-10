@@ -246,6 +246,30 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=2, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
     ),
+    "cere_omniworld_v5_multitimescale_hier_mla": WorldArchSpec(
+        name="cere_omniworld_v5_multitimescale_hier_mla", category="evolved",
+        state_space="latent_patch", dynamics_backbone="multitimescale_hier_gdn_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v5_surprise_coconut_gru_mla": WorldArchSpec(
+        name="cere_omniworld_v5_surprise_coconut_gru_mla", category="evolved",
+        state_space="latent_patch", dynamics_backbone="surprise_coconut_gdn_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v5_falcon_parallel_gru_mla": WorldArchSpec(
+        name="cere_omniworld_v5_falcon_parallel_gru_mla", category="evolved",
+        state_space="latent_patch", dynamics_backbone="falcon_parallel_gru_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
 }
 
 WORLD_PRESET_NAMES: tuple[str, ...] = tuple(WORLD_PRESETS.keys())
@@ -815,6 +839,118 @@ if _TORCH:
             delta = 2.0 * torch.tanh(delta / 2.0)
             return x + delta
 
+    class MultiTimescaleHierGDNMLA(nn.Module):
+        """GRU_GDN_MLA_Engam wrapped with a strictly causal slow-timescale EMA anchor:
+        alpha_t = 0.25 * sigmoid(slow_gate(base_t)), s_t = (1-alpha_t)*s_{t-1} + alpha_t*base_t,
+        fused via slow_proj(s) * tanh(gamma) + bounded 2*tanh(delta/2) residual."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.slow_gate = nn.Linear(d_model, 1)
+            nn.init.zeros_(self.slow_gate.bias)
+            self.slow_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.slow_proj.weight, std=0.02)
+            nn.init.zeros_(self.slow_proj.bias)
+            self.gamma = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal slow-timescale EMA anchor (zero future leak)
+            alpha = 0.25 * torch.sigmoid(self.slow_gate(base))  # [B, T, 1]
+            s = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+            ema_out = []
+            for t in range(T):
+                a_t = alpha[:, t, :]
+                s = (1.0 - a_t) * s + a_t * base[:, t, :]
+                ema_out.append(s)
+            ema_out = torch.stack(ema_out, dim=1)  # [B, T, D]
+
+            fused = base + torch.tanh(self.gamma) * self.slow_proj(ema_out)
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
+
+    class SurpriseCoconutGDNMLA(nn.Module):
+        """GRU_GDN_MLA_Engam wrapped with BOTH strictly causal prefix-mean AdaLN +
+        1-step Coconut latent MLP AND strictly causal surprise gate sigmoid(norm(err)) * err_proj(err),
+        fused via zero-init gamma + bounded 2*tanh(delta/2)."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            # Strictly causal prefix-mean AdaLN
+            self.adaln = nn.Linear(d_model, 2 * d_model)
+            nn.init.zeros_(self.adaln.weight)
+            nn.init.zeros_(self.adaln.bias)
+            # 1-step Coconut latent MLP
+            self.coconut_fc1 = nn.Linear(d_model, d_ff)
+            self.coconut_fc2 = nn.Linear(d_ff, d_model)
+            nn.init.normal_(self.coconut_fc2.weight, std=0.02)
+            nn.init.zeros_(self.coconut_fc2.bias)
+            # Strictly causal surprise gate
+            self.surprise_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.surprise_proj.weight, std=0.02)
+            nn.init.zeros_(self.surprise_proj.bias)
+            self.gamma = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal prefix-mean AdaLN (no future leakage)
+            counts = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+            prefix = (torch.cumsum(x.float(), dim=1) / counts).to(x.dtype)
+            scale, shift = self.adaln(prefix).chunk(2, dim=-1)
+            x_mod = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+
+            # 1-step Coconut latent MLP refinement (token-wise, strictly causal)
+            z = F.silu(self.coconut_fc2(F.silu(self.coconut_fc1(x_mod))))
+
+            # Strictly causal surprise gate: sigmoid(norm(err)) * proj(err)
+            err = base - x
+            surprise = torch.sigmoid(err.norm(dim=-1, keepdim=True)) * self.surprise_proj(err)
+
+            fused = base + torch.tanh(self.gamma) * (z + surprise)
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
+
+    class FalconParallelGRUMLABlock(nn.Module):
+        """GRU_GDN_MLA_Engam wrapped with a strictly causal parallel selective diagonal SSM branch:
+        left-padded depthwise Conv1d k=4 + sigmoid decay scan s_t = a_t * s_{t-1} + (1-a_t) * u_t,
+        gated by zero-init gamma + bounded 2*tanh(delta/2)."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.dwconv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, padding=0)
+            self.decay_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.decay_proj.weight, std=0.02)
+            nn.init.zeros_(self.decay_proj.bias)
+            self.gamma = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal parallel selective diagonal SSM branch
+            conv_out = self.dwconv(F.pad(x.transpose(1, 2), (3, 0)))[..., :T].transpose(1, 2)
+            a_t = torch.sigmoid(self.decay_proj(conv_out))  # [B, T, D]
+            u_t = conv_out
+
+            # Strictly causal scan: s_t = a_t * s_{t-1} + (1 - a_t) * u_t
+            s = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+            ssm_out = []
+            for t in range(T):
+                s = a_t[:, t, :] * s + (1.0 - a_t[:, t, :]) * u_t[:, t, :]
+                ssm_out.append(s)
+            ssm_out = torch.stack(ssm_out, dim=1)  # [B, T, D]
+
+            fused = base + torch.tanh(self.gamma) * ssm_out
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
+
     class HC4Residual(nn.Module):
         """HC4: 4-way hyper-connection residual."""
         def __init__(self, d_model: int, n_streams: int = 4):
@@ -932,6 +1068,15 @@ if _TORCH:
                 elif spec.dynamics_backbone == "surprise_gdn_mla":
                     self.layers.append(SurpriseGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
                     self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "multitimescale_hier_gdn_mla":
+                    self.layers.append(MultiTimescaleHierGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "surprise_coconut_gdn_mla":
+                    self.layers.append(SurpriseCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "falcon_parallel_gru_mla":
+                    self.layers.append(FalconParallelGRUMLABlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
@@ -973,7 +1118,8 @@ if _TORCH:
             self._uses_moe = (
                 spec.use_factor_moe
                 and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid", "gru_rssm_moe", "gru_gdn_mla_engram",
-                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla")
+                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla",
+                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla")
             )
 
             # Noise schedule embedding for diffusion / flow / EDM objectives
@@ -1054,7 +1200,8 @@ if _TORCH:
             else:
                 nxt = raw
             if self.spec.dynamics_backbone in ("rssm_gdn_hybrid", "gru_gdn_mla_engram",
-                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla"):
+                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla",
+                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla"):
                 delta = nxt - last_obs
                 delta = 2.0 * torch.tanh(delta / 2.0)
                 nxt = last_obs + delta
@@ -1524,7 +1671,8 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
     all_toggles = {
         "state_space":       ["latent_patch", "pixel_grid", "rssm_stochastic"],
         "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid",
-                               "gru_rssm_moe", "gru_gdn_mla_engram", "adaln_coconut_gdn_mla", "surprise_gdn_mla"],
+                               "gru_rssm_moe", "gru_gdn_mla_engram", "adaln_coconut_gdn_mla", "surprise_gdn_mla",
+                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla"],
         "conditioning":      ["adaln",        "film",       "cross_attn"],
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
@@ -1943,8 +2091,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 14, f"Expected 14 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (14 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 19, f"Expected 19 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (19 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
