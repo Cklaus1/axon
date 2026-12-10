@@ -45,6 +45,7 @@ DEFAULT_MICODE_BIN = Path("/usr/local/bin/micode")
 DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/dual_code_reviewer.py")
 DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.sqlite")
 DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
+DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
 DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
 DEFAULT_CODING_SUPER_ENGRAM = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/engram_hot.json")
 
@@ -1119,10 +1120,16 @@ def _cereworld_prescreen_diff(
     repo: Path,
     target_files: list[str] | None,
     task_class: str,
+    prompt: str = '',
+    graft_url: str | None = None,
 ) -> dict[str, Any]:
     """Stage-B CereWorld speculative pre-screen: AST-check target .py files for syntax completeness.
 
-    Returns a dict with keys: ast_ok, syntax_error, pass_prob, prescreen_ms, fast_rejected.
+    When ast_ok is True, graft_url is truthy, and diff_text is non-empty, consults
+    the live GPU-0 Path-A Qwen4+CereWorld Graft scorer via HTTP POST (fail-open,
+    timeout 0.5s).  Returns a dict with keys: ast_ok, syntax_error, pass_prob,
+    prescreen_ms, fast_rejected, graft_backend, graft_pass_prob, graft_ms,
+    graft_zero_collision_drift.
     Never raises.
     """
     t0 = time.perf_counter()
@@ -1145,6 +1152,44 @@ def _cereworld_prescreen_diff(
             # Non-syntax errors (e.g. encoding) are not treated as AST failures
             pass
 
+    # --- Graft scorer consultation (strictly additive, fail-open) ---
+    graft_backend = 'local_ast_heuristic'
+    graft_pass_prob: float | None = None
+    graft_ms = 0.0
+    graft_zero_collision_drift = 0.0
+
+    if ast_ok and graft_url and diff_text.strip():
+        try:
+            payload = json.dumps({
+                'prompt': prompt[:2000],
+                'diff': diff_text[:8000],
+                'task_class': task_class,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                graft_url,
+                data=payload,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            graft_t0 = time.perf_counter()
+            with urllib.request.urlopen(req, timeout=0.5) as resp:
+                body = resp.read().decode('utf-8', errors='replace')
+                graft_elapsed_ms = (time.perf_counter() - graft_t0) * 1000.0
+                data = json.loads(body)
+                if data.get('ok') and isinstance(data.get('pass_prob'), (int, float)):
+                    graft_backend = data.get('backend', 'unknown')
+                    graft_pass_prob = float(data['pass_prob'])
+                    graft_ms = float(data.get('latency_ms', graft_elapsed_ms))
+                    graft_zero_collision_drift = float(data.get('zero_collision_drift', 0.0))
+                else:
+                    graft_backend = 'local_ast_heuristic'
+                    graft_ms = 0.0
+        except Exception:
+            # Fail-open: any network/timeout/JSON error falls back to local heuristic
+            graft_backend = 'local_ast_heuristic'
+            graft_pass_prob = None
+            graft_ms = 0.0
+
     # Deterministic speculative pass_prob in [0.05, 0.98]
     if not diff_text.strip():
         pass_prob = 0.10
@@ -1155,6 +1200,10 @@ def _cereworld_prescreen_diff(
         if task_class == 'greenfield_large' and len(diff_text) > 22000:
             pass_prob -= 0.25
 
+    # Blend graft scorer pass_prob if available
+    if graft_pass_prob is not None:
+        pass_prob = round(float(graft_pass_prob), 4)
+
     ms = (time.perf_counter() - t0) * 1000.0
     return {
         'ast_ok': ast_ok,
@@ -1162,6 +1211,10 @@ def _cereworld_prescreen_diff(
         'pass_prob': round(pass_prob, 4),
         'prescreen_ms': round(ms, 3),
         'fast_rejected': (not ast_ok),
+        'graft_backend': graft_backend,
+        'graft_pass_prob': graft_pass_prob,
+        'graft_ms': round(graft_ms, 3),
+        'graft_zero_collision_drift': round(graft_zero_collision_drift, 6),
     }
 
 
@@ -1191,6 +1244,7 @@ def run_micode_first(
     coding_tkg_db: Path | None = None,
     enable_coding_super_tkg: bool = True,
     enable_cereworld_prescreen: bool = True,
+    cereworld_graft_url: str | None = None,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -1243,6 +1297,8 @@ def run_micode_first(
     last_diff = ""
     last_error = ""
     cereworld_prescreen: dict[str, Any] | None = None
+    # Compute active graft URL: explicit kwarg wins, otherwise default for host forge_dir
+    active_graft_url = cereworld_graft_url if cereworld_graft_url is not None else (DEFAULT_CEREWORLD_GRAFT_URL if forge_dir == DEFAULT_FORGE_DIR else None)
     last_review_verdict = "SKIPPED"
     last_review_feedback = ""
     verify_ok = False
@@ -1294,7 +1350,7 @@ def run_micode_first(
 
             # Stage-B CereWorld AST pre-screen: fast-reject broken syntax before expensive verify
             if enable_cereworld_prescreen and last_diff.strip():
-                cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class)
+                cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
                 if cereworld_prescreen['fast_rejected']:
                     last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
                     attempt_prompt = (
@@ -3023,6 +3079,8 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             # cereworld_prescreen is recorded in the return dict
             self.assertIn('cereworld_prescreen', res)
             self.assertIsNotNone(res['cereworld_prescreen'])
+            # In hermetic mode (custom forge_dir), graft_backend must be local_ast_heuristic
+            self.assertEqual(res['cereworld_prescreen']['graft_backend'], 'local_ast_heuristic')
             # On the failed path, verify may or may not have been called depending on
             # whether attempt 2 produced the same broken diff; but the key invariant is
             # that the pre-screen fired. Check the receipt.
@@ -3058,6 +3116,8 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertTrue(cp['ast_ok'])
             self.assertFalse(cp['fast_rejected'])
             self.assertGreater(cp['prescreen_ms'], 0.0)
+            self.assertIn('graft_backend', cp)
+            self.assertEqual(cp['graft_backend'], 'local_ast_heuristic')
 
 
 def main(argv: list[str] | None = None) -> int:
