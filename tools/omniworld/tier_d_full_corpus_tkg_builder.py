@@ -87,9 +87,9 @@ CODING_DATASET_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 # Finance/legal/audio keywords
-FINANCE_PATTERN = re.compile(r"finance|financial|banking|trading", re.IGNORECASE)
-LEGAL_PATTERN = re.compile(r"legal|law|contract|regulation", re.IGNORECASE)
-AUDIO_PATTERN = re.compile(r"audio|speech|acoustic|music", re.IGNORECASE)
+FINANCE_PATTERN = re.compile(r"fnspid|sujet|cryptocoin|cryptolm|stocks|market|finance|financial|banking|trading", re.IGNORECASE)
+LEGAL_PATTERN = re.compile(r"cuad|lex_glue|bitext|sales|deal_or_no|legal|law|contract|regulation", re.IGNORECASE)
+AUDIO_PATTERN = re.compile(r"midicaps|mind2web|wave-ui|chartqa|audio|speech|acoustic|music", re.IGNORECASE)
 
 # Datasets to skip entirely (binary/numeric robot/OS data)
 SKIP_DATASET_RE = re.compile(r"gifteval|os-atlas|expresso|aloha|pusht", re.IGNORECASE)
@@ -286,51 +286,125 @@ class TKGStore:
 # ---------------------------------------------------------------------------
 # Legacy TKG ingestion (Pillar 1)
 # ---------------------------------------------------------------------------
+def _open_legacy_ro(path: Path) -> sqlite3.Connection:
+    """Open a legacy SQLite DB read-only (URI), never raising 'database is locked' on NFS."""
+    return sqlite3.connect(f'file:{path}?mode=ro&immutable=1', uri=True)
+
+
+def _legacy_text_columns(cur: Any, table: str) -> List[str]:
+    """Return text-ish column names for a legacy table, preferring known semantic names."""
+    try:
+        rows = cur.execute(f"PRAGMA table_info({table})").fetchall()
+    except Exception:
+        return []
+    cols = [str(r[1]) for r in rows if r[1] is not None]
+    preferred = [
+        "title", "name", "content", "summary", "body", "text",
+        "domain", "topic", "source_name", "fact_sha", "description",
+    ]
+    ordered = [c for c in preferred if c.lower() in [x.lower() for x in cols]]
+    others = [c for c in cols if c.lower() not in [x.lower() for x in ordered]]
+    return ordered + others
+
+
+def _row_to_text(row: Tuple[Any, ...], columns: Sequence[str]) -> Tuple[str, str]:
+    """Pick (title, body) from a row using column names; fall back to positional."""
+    vals = ["" if v is None else str(v) for v in row]
+    colmap = {c.lower(): i for i, c in enumerate(columns)}
+
+    def pick(names: Sequence[str]) -> str:
+        for n in names:
+            i = colmap.get(n.lower())
+            if i is not None and 0 <= i < len(vals) and vals[i]:
+                return vals[i]
+        return ""
+
+    title = pick(["title", "name", "headline", "summary", "question", "prompt"])
+    body = pick(["body", "content", "text", "answer", "solution", "description"])
+    if not body:
+        body = pick(["title", "name", "summary"])
+    if not title:
+        title = vals[0] if vals else ""
+    if not body:
+        body = vals[1] if len(vals) > 1 else vals[0] if vals else ""
+    return title[:200], body[:4000]
+
+
 def ingest_legacy_tkgs(
     legacy_paths: Sequence[Path],
     coding_store: TKGStore,
     general_store: TKGStore,
     max_rows: int = 0,
 ) -> Dict[str, int]:
-    """Read knowledge_assets / facts / tkg_sync_edges from legacy sqlite files."""
+    """Read knowledge_assets / facts / tkg_sync_edges from legacy sqlite files.
+
+    Opens each file read-only via URI (``mode=ro&immutable=1``) so NFS never
+    raises 'database is locked'.  Handles three legacy table shapes:
+    ``facts`` (the canonical TKG schema), ``knowledge_assets`` (asset rows),
+    and ``tkg_sync_edges`` (coding-state sync edges from coding_state_and_sync.sqlite).
+    The mock ``facts`` schema used by --self-test keeps working unchanged.
+    """
     counts: Dict[str, int] = {"coding": 0, "general": 0}
     for path in legacy_paths:
         if not path.exists():
             continue
         refuse_forbidden_gpu(str(path))
-        conn = sqlite3.connect(str(path))
+        conn: Optional[sqlite3.Connection] = None
         try:
-            # Try to read from facts table if it exists
-            cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='facts'")
-            if cur.fetchone() is None:
-                continue
-            limit = max_rows if max_rows > 0 else 9223372036854775807  # uncapped
-            cur = conn.execute("SELECT id, fact_sha, domain, source_kind, source_name, title, body, metadata_json, authority FROM facts LIMIT ?", (limit,))
+            conn = _open_legacy_ro(path)
+            cur = conn.cursor()
+            tables = {
+                str(r[0]).lower()
+                for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
             is_coding = "coding" in path.name.lower() or "dark_knowledge_tech" in path.name.lower()
             store = coding_store if is_coding else general_store
-            for row in cur:
-                if is_holdout_b(str(row)):
-                    continue
-                if is_forbidden_gpu(str(row)):
-                    continue
-                fact = Fact(
-                    id=store.next_id(),
-                    fact_sha=row[1] if row[1] else "",
-                    domain=row[2] if row[2] else "",
-                    source_kind=row[3] if row[3] else "legacy",
-                    source_name=row[4] if row[4] else path.name,
-                    title=row[5] if row[5] else "",
-                    body=row[6] if row[6] else "",
-                    metadata_json=row[7] if row[7] else "{}",
-                    authority=AUTHORITY_LEGACY,
-                )
-                store.add_fact(fact)
-                counts["coding" if is_coding else "general"] += 1
+            domain_default = "coding" if is_coding else "general"
+            limit = max_rows if max_rows > 0 else 9223372036854775807  # uncapped
+
+            def ingest_table(table: str, kind: str) -> int:
+                if table not in tables:
+                    return 0
+                columns = _legacy_text_columns(cur, table)
+                sel = ", ".join(f'"{c}"' for c in columns) if columns else "*"
+                emitted = 0
+                row_cur = cur.execute(f"SELECT {sel} FROM {table} LIMIT ?", (limit,))
+                for row in row_cur:
+                    if is_holdout_b(str(row)):
+                        continue
+                    if is_forbidden_gpu(str(row)):
+                        continue
+                    title, body = _row_to_text(row, columns)
+                    if not title and not body:
+                        continue
+                    sha = hashlib.sha256(f"{kind}:{title}:{body}".encode("utf-8", errors="replace")).hexdigest()
+                    meta = json.dumps({"legacy_table": table, "path": str(path)})
+                    fact = Fact(
+                        id=store.next_id(),
+                        fact_sha=sha,
+                        domain=domain_default,
+                        source_kind=kind,
+                        source_name=path.name,
+                        title=title,
+                        body=body,
+                        metadata_json=meta,
+                        authority=AUTHORITY_LEGACY,
+                    )
+                    store.add_fact(fact)
+                    emitted += 1
+                return emitted
+
+            got = 0
+            got += ingest_table("facts", "legacy")
+            got += ingest_table("knowledge_assets", "legacy_asset")
+            got += ingest_table("tkg_sync_edges", "legacy_sync_edge")
+            counts["coding" if is_coding else "general"] += got
             store._flush_batch()
         except Exception as e:
             print(f"Warning: failed to ingest legacy {path}: {e}", file=sys.stderr)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
     return counts
 
 
@@ -403,30 +477,120 @@ def route_dataset_to_shard(dataset_name: str) -> Optional[str]:
     return None
 
 
+# Clean human-readable field preference for NAS datasets
+TITLE_KEYS = ("title", "question", "prompt", "problem", "name", "instruction", "headline")
+BODY_KEYS = ("answer", "solution", "response", "code", "text", "article", "content", "body")
+
+
+def _dataset_dir_name(path: Path) -> str:
+    """Derive the HF dataset name: walk parents for a component containing '--'
+    (e.g. 'finance--fns_pids'); fallback to the file's own stem."""
+    for parent in path.parents:
+        if "--" in parent.name:
+            return parent.name
+    return path.name
+
+
+def _extract_fields(obj: Dict[str, Any]) -> Tuple[str, str]:
+    """Extract clean human-readable (title, body) from a record, preferring
+    semantic keys before falling back to compact json.dumps of the record."""
+    def norm(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (dict, list)):
+            try:
+                return json.dumps(value, ensure_ascii=False)[:4000]
+            except Exception:
+                return str(value)[:4000]
+        return str(value)
+
+    lower_map = {str(k).lower(): v for k, v in obj.items()}
+    title = ""
+    for key in TITLE_KEYS:
+        title = norm(lower_map.get(key))
+        if title:
+            break
+    body = ""
+    for key in BODY_KEYS:
+        body = norm(lower_map.get(key))
+        if body:
+            break
+    if not body and not title:
+        try:
+            body = json.dumps(obj, ensure_ascii=False, default=str)[:4000]
+        except Exception:
+            body = str(obj)[:4000]
+    if not title:
+        title = body[:200]
+    return title[:200], body[:4000]
+
+
 def ingest_nas_datasets(
     dataset_paths: Sequence[Path],
     stores: Dict[str, TKGStore],
     max_rows: int = 0,
 ) -> Dict[str, int]:
-    """Stream JSONL, CSV, and Parquet shards from NAS datasets."""
+    """Stream JSONL, CSV, and Parquet shards from NAS datasets.
+
+    ``max_rows`` is enforced PER dataset_name (the HF dataset directory), not
+    per individual parquet/jsonl/csv file, so multi-shard datasets are handled
+    as a single unit.
+    """
     counts: Dict[str, int] = {name: 0 for name in stores}
+    emitted_per_dataset: Dict[str, int] = {}
     for path in dataset_paths:
         if not path.exists():
             continue
         refuse_forbidden_gpu(str(path))
-        # Determine dataset name from path
-        dataset_name = path.name
+        # Determine dataset name from the parent HF dataset directory
+        dataset_name = _dataset_dir_name(path)
         shard_name = route_dataset_to_shard(dataset_name)
         if shard_name is None or shard_name not in stores:
             continue
         store = stores[shard_name]
+        already = emitted_per_dataset.get(dataset_name, 0)
+        if max_rows > 0 and already >= max_rows:
+            continue
+        remaining = (max_rows - already) if max_rows > 0 else 0  # 0 == uncapped
+        domain = shard_name.replace("_tier_d", "").replace("tkg_", "").replace("_super_v1", "")
         suffix = path.suffix.lower()
+
+        def emit(obj: Dict[str, Any]) -> bool:
+            """Emit one record; returns False when the per-dataset cap is hit."""
+            nonlocal already
+            title, body = _extract_fields(obj)
+            if not title and not body:
+                return True
+            text = f"{title}\n{body}" if body else title
+            if is_holdout_b(text):
+                return True
+            if is_forbidden_gpu(text):
+                return True
+            fact = Fact(
+                id=store.next_id(),
+                fact_sha=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
+                domain=domain,
+                source_kind="nas_dataset",
+                source_name=dataset_name,
+                title=title,
+                body=body,
+                metadata_json=json.dumps({"path": str(path)}),
+                authority=AUTHORITY_NAS,
+            )
+            store.add_fact(fact)
+            counts[shard_name] += 1
+            already += 1
+            emitted_per_dataset[dataset_name] = already
+            if max_rows > 0 and already >= max_rows:
+                return False
+            return True
+
         try:
             if suffix == ".jsonl" or suffix == ".json":
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    for i, line in enumerate(f):
-                        if max_rows > 0 and i >= max_rows:
-                            break
+                    for line in f:
                         line = line.strip()
                         if not line:
                             continue
@@ -438,72 +602,24 @@ def ingest_nas_datasets(
                             obj = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        text = json.dumps(obj)[:4000]
-                        fact = Fact(
-                            id=store.next_id(),
-                            fact_sha=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
-                            domain=shard_name.replace("_tier_d", "").replace("tkg_", "").replace("_super_v1", ""),
-                            source_kind="nas_dataset",
-                            source_name=dataset_name,
-                            title=dataset_name,
-                            body=text,
-                            metadata_json=json.dumps({"path": str(path)}),
-                            authority=AUTHORITY_NAS,
-                        )
-                        store.add_fact(fact)
-                        counts[shard_name] += 1
+                        if not isinstance(obj, dict):
+                            obj = {"value": obj}
+                        if not emit(obj):
+                            break
             elif suffix == ".csv":
                 with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
                     reader = csv.DictReader(f)
-                    for i, row in enumerate(reader):
-                        if max_rows > 0 and i >= max_rows:
+                    for row in reader:
+                        if not emit(row):
                             break
-                        text = json.dumps(row)[:4000]
-                        if is_holdout_b(text):
-                            continue
-                        if is_forbidden_gpu(text):
-                            continue
-                        fact = Fact(
-                            id=store.next_id(),
-                            fact_sha=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
-                            domain=shard_name.replace("_tier_d", "").replace("tkg_", "").replace("_super_v1", ""),
-                            source_kind="nas_dataset",
-                            source_name=dataset_name,
-                            title=dataset_name,
-                            body=text,
-                            metadata_json=json.dumps({"path": str(path)}),
-                            authority=AUTHORITY_NAS,
-                        )
-                        store.add_fact(fact)
-                        counts[shard_name] += 1
             elif suffix == ".parquet" and HAS_PYARROW:
                 pf = pq.ParquetFile(str(path))
-                row_count = 0
                 for batch in pf.iter_batches(batch_size=2048):
-                    if max_rows > 0 and row_count >= max_rows:
-                        break
                     for rec in batch.to_pylist():
-                        if max_rows > 0 and row_count >= max_rows:
+                        if not emit(rec):
                             break
-                        text = json.dumps(rec, default=str)[:4000]
-                        if is_holdout_b(text):
-                            continue
-                        if is_forbidden_gpu(text):
-                            continue
-                        fact = Fact(
-                            id=store.next_id(),
-                            fact_sha=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
-                            domain=shard_name.replace("_tier_d", "").replace("tkg_", "").replace("_super_v1", ""),
-                            source_kind="nas_dataset",
-                            source_name=dataset_name,
-                            title=dataset_name,
-                            body=text,
-                            metadata_json=json.dumps({"path": str(path)}),
-                            authority=AUTHORITY_NAS,
-                        )
-                        store.add_fact(fact)
-                        counts[shard_name] += 1
-                        row_count += 1
+                    if max_rows > 0 and already >= max_rows:
+                        break
             # else: skip unsupported formats
         except Exception as e:
             print(f"Warning: failed to ingest dataset {path}: {e}", file=sys.stderr)
@@ -746,6 +862,52 @@ def run_self_test(json_output: bool = False) -> int:
 
 
 # ---------------------------------------------------------------------------
+# NAS scanning helpers (used by run_build)
+# ---------------------------------------------------------------------------
+DEFAULT_NAS_LEGACY_DIR = Path("/mnt/nas/Models/cere-intelligence-library/knowledge_graph")
+DEFAULT_NAS_DATASETS_DIR = Path("/mnt/nas/Models/hf-datasets")
+LEGACY_SQLITE_EXCLUDE = {"nas_unified_knowledge_tkg_v1.sqlite"}
+
+
+def scan_legacy_sqlites(legacy_dir: Path) -> List[Path]:
+    """List legacy TKG sqlite files directly under legacy_dir, excluding the
+    unified TKG and anything under tier_c/tier_d subdirectories."""
+    if not legacy_dir.is_dir():
+        return []
+    results: List[Path] = []
+    for entry in sorted(legacy_dir.iterdir()):
+        if not entry.is_file():
+            continue  # skips tier_c/ and tier_d/ directories entirely
+        if entry.name in LEGACY_SQLITE_EXCLUDE:
+            continue
+        if not entry.name.lower().endswith(".sqlite"):
+            continue
+        results.append(entry)
+    return results
+
+
+def scan_nas_datasets(datasets_dir: Path) -> List[Path]:
+    """Recursively collect .parquet/.jsonl/.json/.csv files under datasets_dir,
+    skipping SKIP_DATASET_RE directories and .cache/.git directories."""
+    results: List[Path] = []
+    if not datasets_dir.is_dir():
+        return []
+    extensions = {".parquet", ".jsonl", ".json", ".csv"}
+    for root, dirs, files in os.walk(datasets_dir):
+        # Prune skipped / hidden dirs in place
+        dirs[:] = [
+            d for d in dirs
+            if d not in (".cache", ".git", ".hfc_cache") and not SKIP_DATASET_RE.search(d)
+        ]
+        root_path = Path(root)
+        for fname in sorted(files):
+            fpath = root_path / fname
+            if fpath.suffix.lower() in extensions:
+                results.append(fpath)
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Main build
 # ---------------------------------------------------------------------------
 def run_build(
@@ -753,8 +915,15 @@ def run_build(
     max_rows: int = 0,
     write: bool = False,
     json_output: bool = False,
+    legacy_dir: Optional[Path] = None,
+    datasets_dir: Optional[Path] = None,
 ) -> int:
-    """Main build: ingest all pillars and emit manifest."""
+    """Main build: ingest all pillars and emit manifest.
+
+    ``legacy_dir`` defaults to the NAS knowledge_graph directory and
+    ``datasets_dir`` defaults to the NAS HF datasets directory; both are
+    scanned for real inputs (no empty placeholder lists).
+    """
     if not write:
         print("Write not enabled; use --write to perform writes.", file=sys.stderr)
         return 1
@@ -767,14 +936,16 @@ def run_build(
     out_dir.mkdir(parents=True, exist_ok=True)
     exit_code = 0
     results: Dict[str, Any] = {"build": "tier_d_tkg", "out_dir": str(out_dir), "steps": []}
+    legacy_scan_dir = legacy_dir if legacy_dir is not None else DEFAULT_NAS_LEGACY_DIR
+    datasets_scan_dir = datasets_dir if datasets_dir is not None else DEFAULT_NAS_DATASETS_DIR
 
     try:
-        # Define legacy paths (mock for now; in production these would be NAS paths)
-        legacy_paths: List[Path] = []  # Placeholder: would be populated from NAS
-        # For this build, we assume legacy paths are provided elsewhere or mocked
-        # In a real run, you'd scan NAS for repo_ai_cere.sqlite, etc.
+        # Pillar 1: Legacy TKGs — scan NAS knowledge_graph for *.sqlite
+        legacy_paths = scan_legacy_sqlites(legacy_scan_dir)
+        results["steps"].append(
+            f"Legacy scan {legacy_scan_dir}: {len(legacy_paths)} sqlite file(s)"
+        )
 
-        # Pillar 1: Legacy TKGs
         coding_store = TKGStore(out_dir / f"{CODING_SUPER_SHARD}.sqlite", CODING_SUPER_SHARD)
         coding_store.open()
         general_store = TKGStore(out_dir / f"{GENERAL_SHARD}.sqlite", GENERAL_SHARD)
@@ -790,9 +961,11 @@ def run_build(
         micode_count = ingest_micode_lessons(micode_paths, coding_store, max_rows=max_rows)
         results["steps"].append(f"Micode ingestion: {micode_count} facts")
 
-        # Pillar 3: NAS datasets
-        # Placeholder: in production, scan NAS for ~297GB of datasets
-        nas_paths: List[Path] = []  # Would be populated from NAS scan
+        # Pillar 3: NAS datasets — scan NAS hf-datasets for data files
+        nas_paths = scan_nas_datasets(datasets_scan_dir)
+        results["steps"].append(
+            f"NAS dataset scan {datasets_scan_dir}: {len(nas_paths)} data file(s)"
+        )
         stores: Dict[str, TKGStore] = {
             CODING_SUPER_SHARD: coding_store,
             GENERAL_SHARD: general_store,
@@ -864,6 +1037,8 @@ def main() -> None:
     parser.add_argument("--self-test", action="store_true", help="Run hermetic self-test")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_NAS_TIER_D, help="Output directory (default: NAS)")
     parser.add_argument("--max-rows-per-dataset", type=int, default=0, help="Max rows per dataset (0 = uncapped, default)")
+    parser.add_argument("--legacy-dir", type=Path, default=None, help="Legacy TKG directory (default: NAS knowledge_graph)")
+    parser.add_argument("--datasets-dir", type=Path, default=None, help="HF datasets directory (default: NAS hf-datasets)")
     parser.add_argument("--write", action="store_true", help="Perform writes")
     parser.add_argument("--json", action="store_true", help="Machine-readable output")
     args = parser.parse_args()
@@ -871,7 +1046,14 @@ def main() -> None:
     if args.self_test:
         sys.exit(run_self_test(json_output=args.json))
     else:
-        sys.exit(run_build(out_dir=args.out_dir, max_rows=args.max_rows_per_dataset, write=args.write, json_output=args.json))
+        sys.exit(run_build(
+            out_dir=args.out_dir,
+            max_rows=args.max_rows_per_dataset,
+            write=args.write,
+            json_output=args.json,
+            legacy_dir=args.legacy_dir,
+            datasets_dir=args.datasets_dir,
+        ))
 
 
 if __name__ == "__main__":
