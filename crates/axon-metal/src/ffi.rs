@@ -17,6 +17,7 @@ use axon_polyglot::{compile_module_to_x86_64, parse_python, NativeJitModule};
 use crate::parse::parse_metal_source;
 use crate::rsi_kernels::{unpack_q4_0_blocks, SPEC_DECODE_ACCEPT_METAL_SRC};
 use crate::sandbox::{SandboxPolicy, VerifiedSandbox};
+use crate::unified_abi::AxonVal;
 
 const AVX2_DOT_PY: &str = "\
 def metal_avx2_dot(a: list[float], b: list[float], n: int) -> float:
@@ -592,4 +593,71 @@ pub unsafe extern "C" fn axon_metal_world_ewa_splat_batch_f32(
     let opacity = std::slice::from_raw_parts(opacity, n);
     let out_alpha = std::slice::from_raw_parts_mut(out_alpha, n);
     crate::world_kernels::ewa_splat_batch_f32(dx, dy, inv00, inv01, inv11, opacity, out_alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Perf Engine #8 — Zero-Copy Unified Value ABI FFI entrypoints.
+//
+// `AxonVal` is `#[repr(transparent)]` over `u64`, so raw `u64` buffers handed in by
+// the VM/JIT/native callers are reinterpreted as `AxonVal` slices with ZERO copy or
+// marshaling. All entrypoints are panic-safe (catch_unwind) and fail closed.
+// ---------------------------------------------------------------------------
+
+/// Box an `f64` into the unified 64-bit value word. Returns the raw word (NaNs are
+/// canonicalized), so C callers can treat the result as an opaque `uint64_t`.
+#[no_mangle]
+pub extern "C" fn axon_val_from_f64(v: f64) -> u64 {
+    let r = std::panic::catch_unwind(|| AxonVal::from_f64(v).0);
+    r.unwrap_or_else(|_| AxonVal::from_f64(f64::NAN).0)
+}
+
+/// Box a signed i48 into the unified word. Returns the raw word, or `u64::MAX`
+/// (which is itself a canonical NaN, never a valid variant tag) on out-of-range input.
+#[no_mangle]
+pub extern "C" fn axon_val_from_i48(v: i64) -> u64 {
+    let r = std::panic::catch_unwind(|| match AxonVal::from_i48(v) {
+        Some(x) => x.0,
+        None => u64::MAX,
+    });
+    r.unwrap_or(u64::MAX)
+}
+
+/// Zero-allocation unified numeric add: `a + b` as raw words. The result is the raw
+/// word; `u64::MAX` signals overflow / non-numeric operands (fail closed).
+#[no_mangle]
+pub extern "C" fn axon_val_add_numeric(a: u64, b: u64) -> u64 {
+    let r = std::panic::catch_unwind(|| match AxonVal(a).add_numeric(AxonVal(b)) {
+        Some(x) => x.0,
+        None => u64::MAX,
+    });
+    r.unwrap_or(u64::MAX)
+}
+
+/// Zero-copy dot product over two raw `u64` buffers reinterpreted as `AxonVal`
+/// slices — no copy, no marshaling. Returns the dot product, or `f64::NAN` when the
+/// inputs are invalid or any element is non-numeric.
+///
+/// # Safety
+/// `a` and `b` must each point to at least `n` valid `u64` elements when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn axon_val_dot_zero_copy(a: *const u64, b: *const u64, n: usize) -> f64 {
+    let r = std::panic::catch_unwind(|| {
+        if n == 0 {
+            return 0.0;
+        }
+        if n > (isize::MAX as usize) / std::mem::size_of::<AxonVal>() {
+            return f64::NAN;
+        }
+        if a.is_null() || b.is_null() {
+            return f64::NAN;
+        }
+        // Zero copy: AxonVal is repr(transparent) u64, same size/align — a u64 slice
+        // reinterpreted as &[AxonVal] aliases the caller's buffer verbatim.
+        let av: &[AxonVal] =
+            std::slice::from_raw_parts(a as *const AxonVal, n);
+        let bv: &[AxonVal] =
+            std::slice::from_raw_parts(b as *const AxonVal, n);
+        AxonVal::dot_f64_zero_copy(av, bv).unwrap_or(f64::NAN)
+    });
+    r.unwrap_or(f64::NAN)
 }

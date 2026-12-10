@@ -23,6 +23,7 @@ pub mod schedule;
 pub mod spec;
 pub mod smallmodel_infer;
 pub mod std_tile;
+pub mod unified_abi;
 pub mod verify;
 pub mod world_kernels;
 
@@ -47,6 +48,7 @@ pub use rsi_kernels::{run_rsi_kernels_bench, unpack_q4_0_blocks, RsiKernelBenchE
 pub use sandbox::{SandboxPolicy, VerifiedSandbox};
 pub use schedule::{apply_schedule_and_verify, parametric_fuzz_lengths, ScheduleDirective, ScheduledArtifact};
 pub use spec::{lower_memory_model, select_op_spec, MetalOpSpec};
+pub use unified_abi::AxonVal;
 pub use verify::{verify_module, verify_module_strict, RuleId, VerifyDiagnostic, VerifyReport};
 
 #[cfg(test)]
