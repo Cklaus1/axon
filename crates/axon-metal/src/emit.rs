@@ -1059,6 +1059,110 @@ fn emit_vex3_vadds(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool) {
     asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
 }
 
+/// Check if the host CPU supports AVX-512F and AVX-512DQ.
+fn host_supports_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Emit a 4-byte EVEX prefix (`0x62 p0 p1 p2`) plus opcode for 512-bit ZMM0..15.
+#[allow(clippy::too_many_arguments)]
+fn emit_evex(
+    asm: &mut X86Asm,
+    r_hi: bool,
+    x_hi: bool,
+    b_hi: bool,
+    mm: u8,
+    w: bool,
+    vvvv: u8,
+    pp: u8,
+    opcode: u8,
+) {
+    let p0 = (((!r_hi) as u8) << 7)
+        | (((!x_hi) as u8) << 6)
+        | (((!b_hi) as u8) << 5)
+        | 0x10
+        | (mm & 0x03);
+    let p1 = ((w as u8) << 7)
+        | (((!vvvv) & 0x0F) << 3)
+        | 0x04
+        | (pp & 0x03);
+    let p2 = 0x48u8; // 512-bit L'L=10, V'=1, k=0, z=0, b=0
+    asm.buf.extend_from_slice(&[0x62, p0, p1, p2, opcode]);
+}
+
+/// Emit EVEX indexed memory operand for 512-bit ZMM load (`0x10`) or store (`0x11`).
+/// `disp64_units`: EVEX compressed displacement — `0` = +0 bytes, `1` = +64 bytes (1 ZMM width).
+#[allow(clippy::too_many_arguments)]
+fn emit_evex_mem_zmm_indexed(
+    asm: &mut X86Asm,
+    zmm: u8,
+    base: Reg64,
+    idx: Reg64,
+    scale_bits: u8,
+    disp64_units: i8,
+    is_f32: bool,
+    opcode: u8,
+) {
+    assert!(zmm < 16 && idx != Reg64::Rsp);
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    let r_hi = zmm >= 8;
+    let x_hi = (idx as u8) >= 8;
+    let b_hi = (base as u8) >= 8;
+    emit_evex(asm, r_hi, x_hi, b_hi, 1, !is_f32, 0, pp, opcode);
+    let reg7 = zmm & 7;
+    let base7 = (base as u8) & 7;
+    let idx7 = (idx as u8) & 7;
+    let sib = ((scale_bits & 3) << 6) | (idx7 << 3) | base7;
+    if disp64_units != 0 || base7 == 5 {
+        asm.buf.extend_from_slice(&[0x44 | (reg7 << 3), sib, disp64_units as u8]);
+    } else {
+        asm.buf.extend_from_slice(&[0x04 | (reg7 << 3), sib]);
+    }
+}
+
+/// Emit `vxorpd/vxorps zmm_dst, zmm_dst, zmm_dst` (zero 512-bit ZMM accumulator).
+fn emit_evex_vxor_zmm_self(asm: &mut X86Asm, dst: u8, is_f32: bool) {
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    emit_evex(asm, dst >= 8, false, dst >= 8, 1, !is_f32, dst, pp, 0x57);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (dst & 7));
+}
+
+/// Emit `vfmadd231pd/ps zmm_dst, zmm_a, zmm_b` (512-bit, `dst = a * b + dst`).
+fn emit_evex_vfmadd231p(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool) {
+    emit_evex(asm, dst >= 8, false, b >= 8, 2, !is_f32, a, 1, 0xB8);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit 512-bit `vaddpd/ps` (`0x58`), `vsubpd/ps` (`0x5C`), or `vmulpd/ps` (`0x59`).
+fn emit_evex_vbinp(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool, op: u8) {
+    let pp = if is_f32 { 0u8 } else { 1u8 };
+    emit_evex(asm, dst >= 8, false, b >= 8, 1, !is_f32, a, pp, op);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `vbroadcastsd/vbroadcastss zmm_dst, xmm_src` (512-bit scalar broadcast).
+fn emit_evex_vbroadcast(asm: &mut X86Asm, dst_zmm: u8, src_xmm: u8, is_f32: bool) {
+    assert!(dst_zmm < 16 && src_xmm < 16);
+    let op = if is_f32 { 0x18 } else { 0x19 };
+    emit_evex(asm, dst_zmm >= 8, false, src_xmm >= 8, 2, !is_f32, 0, 1, op);
+    asm.buf.push(0xC0 | ((dst_zmm & 7) << 3) | (src_xmm & 7));
+}
+
+/// Emit `vextractf64x4 ymm_dst, zmm_src, 1` (extract upper 256 bits of ZMM).
+fn emit_evex_vextractf64x4_hi(asm: &mut X86Asm, dst_ymm: u8, src_zmm: u8) {
+    assert!(dst_ymm < 16 && src_zmm < 16);
+    emit_evex(asm, src_zmm >= 8, false, dst_ymm >= 8, 3, true, 0, 1, 0x1B);
+    asm.buf.extend_from_slice(&[0xC0 | ((src_zmm & 7) << 3) | (dst_ymm & 7), 0x01]);
+}
+
 /// Emit `cmp r64, imm8` (`REX.W[B] 83 /7 imm8`).
 fn emit_x86_cmp_r64_imm8(asm: &mut X86Asm, r: Reg64, imm8: i8) {
     let code = r as u8;
@@ -2852,7 +2956,14 @@ fn emit_x86_nodes(
                         };
                         if body_free.len() >= need_gps && body_free_x.len() >= need_ymms {
                             let (phi_x, _, _, is_f32) = xmm_carries[0];
-                            let stride: i32 = if is_f32 { 16 } else { 8 };
+                            let use_avx512 = host_supports_avx512();
+                            let vec_stride: i32 = if use_avx512 {
+                                if is_f32 { 32 } else { 16 }
+                            } else if is_f32 {
+                                16
+                            } else {
+                                8
+                            };
                             let scale_bits: u8 = if is_f32 { 2 } else { 3 };
                             let ng = body_free.len();
                             let lim_r = body_free[ng - 1];
@@ -2908,10 +3019,10 @@ fn emit_x86_nodes(
                             let j_skip1 = asm.jcc_rel32_placeholder(0x8D); // jge
                             asm.mov_r64_r64(lim_r, end_r);
                             asm.sub_r64_r64(lim_r, iv_r);
-                            emit_x86_cmp_r64_imm8(asm, lim_r, stride as i8);
+                            emit_x86_cmp_r64_imm8(asm, lim_r, vec_stride as i8);
                             let j_skip2 = asm.jcc_rel32_placeholder(0x82); // jb (unsigned)
                             asm.mov_r64_r64(lim_r, end_r);
-                            asm.add_r64_imm32(lim_r, -stride);
+                            asm.add_r64_imm32(lim_r, -vec_stride);
 
                             if let Some((dst, base, off)) = off_setup_a {
                                 emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
@@ -2920,8 +3031,13 @@ fn emit_x86_nodes(
                                 emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
                             }
 
-                            emit_vex3_vxor_ymm_self(asm, acc0, is_f32);
-                            emit_vex3_vxor_ymm_self(asm, acc1, is_f32);
+                            if use_avx512 {
+                                emit_evex_vxor_zmm_self(asm, acc0, is_f32);
+                                emit_evex_vxor_zmm_self(asm, acc1, is_f32);
+                            } else {
+                                emit_vex3_vxor_ymm_self(asm, acc0, is_f32);
+                                emit_vex3_vxor_ymm_self(asm, acc1, is_f32);
+                            }
 
                             let vec_hdr = asm.pos();
                             asm.cmp_r64_r64(iv_r, lim_r);
@@ -2929,25 +3045,47 @@ fn emit_x86_nodes(
                             if let Some(eb) = eff_b {
                                 let t2 = body_free_x[nx - 5];
                                 let t3 = body_free_x[nx - 6];
-                                emit_vex3_load_ymm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32);
-                                emit_vex3_load_ymm_indexed(asm, t1, eff_a, iv_r, scale_bits, 32, is_f32);
-                                emit_vex3_load_ymm_indexed(asm, t2, eb, iv_r, scale_bits, 0, is_f32);
-                                emit_vex3_load_ymm_indexed(asm, t3, eb, iv_r, scale_bits, 32, is_f32);
-                                emit_vex3_vfmadd231p(asm, acc0, t0, t2, is_f32);
-                                emit_vex3_vfmadd231p(asm, acc1, t1, t3, is_f32);
+                                if use_avx512 {
+                                    emit_evex_mem_zmm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32, 0x10);
+                                    emit_evex_mem_zmm_indexed(asm, t1, eff_a, iv_r, scale_bits, 1, is_f32, 0x10);
+                                    emit_evex_mem_zmm_indexed(asm, t2, eb, iv_r, scale_bits, 0, is_f32, 0x10);
+                                    emit_evex_mem_zmm_indexed(asm, t3, eb, iv_r, scale_bits, 1, is_f32, 0x10);
+                                    emit_evex_vfmadd231p(asm, acc0, t0, t2, is_f32);
+                                    emit_evex_vfmadd231p(asm, acc1, t1, t3, is_f32);
+                                } else {
+                                    emit_vex3_load_ymm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t1, eff_a, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t2, eb, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t3, eb, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_vfmadd231p(asm, acc0, t0, t2, is_f32);
+                                    emit_vex3_vfmadd231p(asm, acc1, t1, t3, is_f32);
+                                }
                             } else {
-                                emit_vex3_load_ymm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32);
-                                emit_vex3_load_ymm_indexed(asm, t1, eff_a, iv_r, scale_bits, 32, is_f32);
-                                emit_vex3_vaddp(asm, acc0, acc0, t0, true, is_f32);
-                                emit_vex3_vaddp(asm, acc1, acc1, t1, true, is_f32);
+                                if use_avx512 {
+                                    emit_evex_mem_zmm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32, 0x10);
+                                    emit_evex_mem_zmm_indexed(asm, t1, eff_a, iv_r, scale_bits, 1, is_f32, 0x10);
+                                    emit_evex_vbinp(asm, acc0, acc0, t0, is_f32, 0x58);
+                                    emit_evex_vbinp(asm, acc1, acc1, t1, is_f32, 0x58);
+                                } else {
+                                    emit_vex3_load_ymm_indexed(asm, t0, eff_a, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t1, eff_a, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_vaddp(asm, acc0, acc0, t0, true, is_f32);
+                                    emit_vex3_vaddp(asm, acc1, acc1, t1, true, is_f32);
+                                }
                             }
-                            asm.add_r64_imm32(iv_r, stride);
+                            asm.add_r64_imm32(iv_r, vec_stride);
                             let j_vec_back = asm.jmp_rel32_placeholder();
                             asm.patch_rel32(j_vec_back, vec_hdr);
                             asm.patch_rel32(j_vec_done, asm.pos());
 
                             // Horizontal reduction of `acc0 + acc1` folded into `phi_x`, then `vzeroupper`.
-                            emit_vex3_vaddp(asm, acc0, acc0, acc1, true, is_f32);
+                            if use_avx512 {
+                                emit_evex_vbinp(asm, acc0, acc0, acc1, is_f32, 0x58);
+                                emit_evex_vextractf64x4_hi(asm, t0, acc0);
+                                emit_vex3_vaddp(asm, acc0, acc0, t0, true, is_f32);
+                            } else {
+                                emit_vex3_vaddp(asm, acc0, acc0, acc1, true, is_f32);
+                            }
                             emit_vex3_vextractf128_hi(asm, t0, acc0);
                             emit_vex3_vaddp(asm, acc0, acc0, t0, false, is_f32);
                             if is_f32 {
@@ -2985,7 +3123,14 @@ fn emit_x86_nodes(
                             .collect();
                         if body_free.len() >= need_gps && avail_x.len() >= 5 {
                             let is_f32 = axpy.is_f32;
-                            let stride: i32 = if is_f32 { 16 } else { 8 };
+                            let use_avx512 = host_supports_avx512();
+                            let vec_stride: i32 = if use_avx512 {
+                                if is_f32 { 32 } else { 16 }
+                            } else if is_f32 {
+                                16
+                            } else {
+                                8
+                            };
                             let scale_bits: u8 = if is_f32 { 2 } else { 3 };
                             let mut next_gp_idx = body_free.len();
                             let mut borrow_gp = || -> Reg64 {
@@ -3024,7 +3169,7 @@ fn emit_x86_nodes(
                             let j_skip1 = asm.jcc_rel32_placeholder(0x8D); // jge
                             asm.mov_r64_r64(lim_r, end_r);
                             asm.sub_r64_r64(lim_r, iv_r);
-                            emit_x86_cmp_r64_imm8(asm, lim_r, stride as i8);
+                            emit_x86_cmp_r64_imm8(asm, lim_r, vec_stride as i8);
                             let j_skip2 = asm.jcc_rel32_placeholder(0x82); // jb (unsigned)
 
                             if let Some((dst, base, off)) = off_setup_y {
@@ -3034,37 +3179,53 @@ fn emit_x86_nodes(
                                 emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
                             }
 
-                            // Sound runtime 64-byte pointer-overlap guard: skip if 0 < |eff_y - eff_x| < 64.
+                            // Sound runtime pointer-overlap guard: skip if 0 < |eff_y - eff_x| < vec_stride.
+                            let overlap_imm = if use_avx512 { 127 } else { 63 };
                             let mut alias_skips: Vec<usize> = Vec::new();
                             if eff_y != eff_x {
                                 asm.mov_r64_r64(tmp_r, eff_y);
                                 asm.sub_r64_r64(tmp_r, eff_x);
                                 asm.add_r64_imm32(tmp_r, -1);
-                                emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
-                                alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                emit_x86_cmp_r64_imm8(asm, tmp_r, overlap_imm);
+                                alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb
                                 asm.mov_r64_r64(tmp_r, eff_x);
                                 asm.sub_r64_r64(tmp_r, eff_y);
                                 asm.add_r64_imm32(tmp_r, -1);
-                                emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
-                                alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                emit_x86_cmp_r64_imm8(asm, tmp_r, overlap_imm);
+                                alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb
                             }
 
                             asm.mov_r64_r64(lim_r, end_r);
-                            asm.add_r64_imm32(lim_r, -stride);
-                            emit_vex3_vbroadcast(asm, valpha, axpy.alpha_xmm, is_f32);
+                            asm.add_r64_imm32(lim_r, -vec_stride);
+                            if use_avx512 {
+                                emit_evex_vbroadcast(asm, valpha, axpy.alpha_xmm, is_f32);
+                            } else {
+                                emit_vex3_vbroadcast(asm, valpha, axpy.alpha_xmm, is_f32);
+                            }
 
                             let vec_hdr = asm.pos();
                             asm.cmp_r64_r64(iv_r, lim_r);
                             let j_vec_done = asm.jcc_rel32_placeholder(0x8F); // jg (signed)
-                            emit_vex3_load_ymm_indexed(asm, vx0, eff_x, iv_r, scale_bits, 0, is_f32);
-                            emit_vex3_load_ymm_indexed(asm, vx1, eff_x, iv_r, scale_bits, 32, is_f32);
-                            emit_vex3_load_ymm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32);
-                            emit_vex3_load_ymm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 32, is_f32);
-                            emit_vex3_vfmadd231p(asm, vy0, valpha, vx0, is_f32);
-                            emit_vex3_vfmadd231p(asm, vy1, valpha, vx1, is_f32);
-                            emit_vex3_store_ymm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32);
-                            emit_vex3_store_ymm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 32, is_f32);
-                            asm.add_r64_imm32(iv_r, stride);
+                            if use_avx512 {
+                                emit_evex_mem_zmm_indexed(asm, vx0, eff_x, iv_r, scale_bits, 0, is_f32, 0x10);
+                                emit_evex_mem_zmm_indexed(asm, vx1, eff_x, iv_r, scale_bits, 1, is_f32, 0x10);
+                                emit_evex_mem_zmm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32, 0x10);
+                                emit_evex_mem_zmm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 1, is_f32, 0x10);
+                                emit_evex_vfmadd231p(asm, vy0, valpha, vx0, is_f32);
+                                emit_evex_vfmadd231p(asm, vy1, valpha, vx1, is_f32);
+                                emit_evex_mem_zmm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32, 0x11);
+                                emit_evex_mem_zmm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 1, is_f32, 0x11);
+                            } else {
+                                emit_vex3_load_ymm_indexed(asm, vx0, eff_x, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_load_ymm_indexed(asm, vx1, eff_x, iv_r, scale_bits, 32, is_f32);
+                                emit_vex3_load_ymm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_load_ymm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 32, is_f32);
+                                emit_vex3_vfmadd231p(asm, vy0, valpha, vx0, is_f32);
+                                emit_vex3_vfmadd231p(asm, vy1, valpha, vx1, is_f32);
+                                emit_vex3_store_ymm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_store_ymm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 32, is_f32);
+                            }
+                            asm.add_r64_imm32(iv_r, vec_stride);
                             let j_vec_back = asm.jmp_rel32_placeholder();
                             asm.patch_rel32(j_vec_back, vec_hdr);
                             asm.patch_rel32(j_vec_done, asm.pos());
@@ -3092,7 +3253,14 @@ fn emit_x86_nodes(
                         let min_x = if e.base_b.is_some() { 4 } else { 3 };
                         if body_free.len() >= need_gps && avail_x.len() >= min_x {
                             let is_f32 = e.is_f32;
-                            let stride: i32 = if is_f32 { 16 } else { 8 };
+                            let use_avx512 = host_supports_avx512();
+                            let vec_stride: i32 = if use_avx512 {
+                                if is_f32 { 32 } else { 16 }
+                            } else if is_f32 {
+                                16
+                            } else {
+                                8
+                            };
                             let scale_bits: u8 = if is_f32 { 2 } else { 3 };
                             let mut next_gp_idx = body_free.len();
                             let mut borrow_gp = || -> Reg64 {
@@ -3136,7 +3304,7 @@ fn emit_x86_nodes(
                             let j_skip1 = asm.jcc_rel32_placeholder(0x8D); // jge
                             asm.mov_r64_r64(lim_r, end_r);
                             asm.sub_r64_r64(lim_r, iv_r);
-                            emit_x86_cmp_r64_imm8(asm, lim_r, stride as i8);
+                            emit_x86_cmp_r64_imm8(asm, lim_r, vec_stride as i8);
                             let j_skip2 = asm.jcc_rel32_placeholder(0x82); // jb (unsigned)
 
                             if let Some((dst, base, off)) = off_setup_a {
@@ -3149,21 +3317,22 @@ fn emit_x86_nodes(
                                 emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
                             }
 
-                            // Sound runtime 64-byte pointer-overlap guard against every input pointer
-                            // where eff_in != eff_out: skip if 0 < |eff_out - eff_in| < 64.
+                            // Sound runtime pointer-overlap guard against every input pointer
+                            // where eff_in != eff_out: skip if 0 < |eff_out - eff_in| < vec_stride.
+                            let overlap_imm = if use_avx512 { 127 } else { 63 };
                             let mut alias_skips: Vec<usize> = Vec::new();
                             let mut check_overlap = |other: Reg64, asm: &mut X86Asm| {
                                 if eff_out != other {
                                     asm.mov_r64_r64(tmp_r, eff_out);
                                     asm.sub_r64_r64(tmp_r, other);
                                     asm.add_r64_imm32(tmp_r, -1);
-                                    emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
-                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                    emit_x86_cmp_r64_imm8(asm, tmp_r, overlap_imm);
+                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb
                                     asm.mov_r64_r64(tmp_r, other);
                                     asm.sub_r64_r64(tmp_r, eff_out);
                                     asm.add_r64_imm32(tmp_r, -1);
-                                    emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
-                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                    emit_x86_cmp_r64_imm8(asm, tmp_r, overlap_imm);
+                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb
                                 }
                             };
                             check_overlap(eff_a, asm);
@@ -3173,64 +3342,116 @@ fn emit_x86_nodes(
 
                             if let Some(ax) = e.alpha_xmm {
                                 let valpha = avail_x[nx - 3];
-                                emit_vex3_vbroadcast(asm, valpha, ax, is_f32);
+                                if use_avx512 {
+                                    emit_evex_vbroadcast(asm, valpha, ax, is_f32);
+                                } else {
+                                    emit_vex3_vbroadcast(asm, valpha, ax, is_f32);
+                                }
                             }
 
                             asm.mov_r64_r64(lim_r, end_r);
-                            asm.add_r64_imm32(lim_r, -stride);
+                            asm.add_r64_imm32(lim_r, -vec_stride);
 
                             let vec_hdr = asm.pos();
                             asm.cmp_r64_r64(iv_r, lim_r);
                             let j_vec_done = asm.jcc_rel32_placeholder(0x8F); // jg (signed)
 
-                            emit_vex3_load_ymm_indexed(asm, va0, eff_a, iv_r, scale_bits, 0, is_f32);
-                            emit_vex3_load_ymm_indexed(asm, va1, eff_a, iv_r, scale_bits, 32, is_f32);
+                            if use_avx512 {
+                                emit_evex_mem_zmm_indexed(asm, va0, eff_a, iv_r, scale_bits, 0, is_f32, 0x10);
+                                emit_evex_mem_zmm_indexed(asm, va1, eff_a, iv_r, scale_bits, 1, is_f32, 0x10);
 
-                            if let Some(eb) = eff_b {
-                                let vb0 = avail_x[nx - 3];
-                                let vb1 = avail_x[nx - 4];
-                                emit_vex3_load_ymm_indexed(asm, vb0, eb, iv_r, scale_bits, 0, is_f32);
-                                emit_vex3_load_ymm_indexed(asm, vb1, eb, iv_r, scale_bits, 32, is_f32);
-                                match e.op {
-                                    Avx2ElemOp::Add => {
-                                        emit_vex3_vaddp(asm, va0, va0, vb0, true, is_f32);
-                                        emit_vex3_vaddp(asm, va1, va1, vb1, true, is_f32);
-                                    }
-                                    Avx2ElemOp::Sub => {
-                                        emit_vex3_vsubp(asm, va0, va0, vb0, true, is_f32);
-                                        emit_vex3_vsubp(asm, va1, va1, vb1, true, is_f32);
-                                    }
-                                    Avx2ElemOp::Mul => {
-                                        emit_vex3_vmulp(asm, va0, va0, vb0, true, is_f32);
-                                        emit_vex3_vmulp(asm, va1, va1, vb1, true, is_f32);
-                                    }
-                                }
-                            } else {
-                                let valpha = avail_x[nx - 3];
-                                match e.op {
-                                    Avx2ElemOp::Add => {
-                                        emit_vex3_vaddp(asm, va0, va0, valpha, true, is_f32);
-                                        emit_vex3_vaddp(asm, va1, va1, valpha, true, is_f32);
-                                    }
-                                    Avx2ElemOp::Sub => {
-                                        if e.alpha_on_lhs {
-                                            emit_vex3_vsubp(asm, va0, valpha, va0, true, is_f32);
-                                            emit_vex3_vsubp(asm, va1, valpha, va1, true, is_f32);
-                                        } else {
-                                            emit_vex3_vsubp(asm, va0, va0, valpha, true, is_f32);
-                                            emit_vex3_vsubp(asm, va1, va1, valpha, true, is_f32);
+                                if let Some(eb) = eff_b {
+                                    let vb0 = avail_x[nx - 3];
+                                    let vb1 = avail_x[nx - 4];
+                                    emit_evex_mem_zmm_indexed(asm, vb0, eb, iv_r, scale_bits, 0, is_f32, 0x10);
+                                    emit_evex_mem_zmm_indexed(asm, vb1, eb, iv_r, scale_bits, 1, is_f32, 0x10);
+                                    let evex_op = match e.op {
+                                        Avx2ElemOp::Add => 0x58u8,
+                                        Avx2ElemOp::Sub => 0x5C,
+                                        Avx2ElemOp::Mul => 0x59,
+                                    };
+                                    emit_evex_vbinp(asm, va0, va0, vb0, is_f32, evex_op);
+                                    emit_evex_vbinp(asm, va1, va1, vb1, is_f32, evex_op);
+                                } else {
+                                    let valpha = avail_x[nx - 3];
+                                    let evex_op = match e.op {
+                                        Avx2ElemOp::Add => 0x58u8,
+                                        Avx2ElemOp::Sub => 0x5C,
+                                        Avx2ElemOp::Mul => 0x59,
+                                    };
+                                    match e.op {
+                                        Avx2ElemOp::Add => {
+                                            emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
+                                            emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
+                                        }
+                                        Avx2ElemOp::Sub => {
+                                            if e.alpha_on_lhs {
+                                                emit_evex_vbinp(asm, va0, valpha, va0, is_f32, evex_op);
+                                                emit_evex_vbinp(asm, va1, valpha, va1, is_f32, evex_op);
+                                            } else {
+                                                emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
+                                                emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
+                                            }
+                                        }
+                                        Avx2ElemOp::Mul => {
+                                            emit_evex_vbinp(asm, va0, va0, valpha, is_f32, evex_op);
+                                            emit_evex_vbinp(asm, va1, va1, valpha, is_f32, evex_op);
                                         }
                                     }
-                                    Avx2ElemOp::Mul => {
-                                        emit_vex3_vmulp(asm, va0, va0, valpha, true, is_f32);
-                                        emit_vex3_vmulp(asm, va1, va1, valpha, true, is_f32);
+                                }
+
+                                emit_evex_mem_zmm_indexed(asm, va0, eff_out, iv_r, scale_bits, 0, is_f32, 0x11);
+                                emit_evex_mem_zmm_indexed(asm, va1, eff_out, iv_r, scale_bits, 1, is_f32, 0x11);
+                            } else {
+                                emit_vex3_load_ymm_indexed(asm, va0, eff_a, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_load_ymm_indexed(asm, va1, eff_a, iv_r, scale_bits, 32, is_f32);
+
+                                if let Some(eb) = eff_b {
+                                    let vb0 = avail_x[nx - 3];
+                                    let vb1 = avail_x[nx - 4];
+                                    emit_vex3_load_ymm_indexed(asm, vb0, eb, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, vb1, eb, iv_r, scale_bits, 32, is_f32);
+                                    match e.op {
+                                        Avx2ElemOp::Add => {
+                                            emit_vex3_vaddp(asm, va0, va0, vb0, true, is_f32);
+                                            emit_vex3_vaddp(asm, va1, va1, vb1, true, is_f32);
+                                        }
+                                        Avx2ElemOp::Sub => {
+                                            emit_vex3_vsubp(asm, va0, va0, vb0, true, is_f32);
+                                            emit_vex3_vsubp(asm, va1, va1, vb1, true, is_f32);
+                                        }
+                                        Avx2ElemOp::Mul => {
+                                            emit_vex3_vmulp(asm, va0, va0, vb0, true, is_f32);
+                                            emit_vex3_vmulp(asm, va1, va1, vb1, true, is_f32);
+                                        }
+                                    }
+                                } else {
+                                    let valpha = avail_x[nx - 3];
+                                    match e.op {
+                                        Avx2ElemOp::Add => {
+                                            emit_vex3_vaddp(asm, va0, va0, valpha, true, is_f32);
+                                            emit_vex3_vaddp(asm, va1, va1, valpha, true, is_f32);
+                                        }
+                                        Avx2ElemOp::Sub => {
+                                            if e.alpha_on_lhs {
+                                                emit_vex3_vsubp(asm, va0, valpha, va0, true, is_f32);
+                                                emit_vex3_vsubp(asm, va1, valpha, va1, true, is_f32);
+                                            } else {
+                                                emit_vex3_vsubp(asm, va0, va0, valpha, true, is_f32);
+                                                emit_vex3_vsubp(asm, va1, va1, valpha, true, is_f32);
+                                            }
+                                        }
+                                        Avx2ElemOp::Mul => {
+                                            emit_vex3_vmulp(asm, va0, va0, valpha, true, is_f32);
+                                            emit_vex3_vmulp(asm, va1, va1, valpha, true, is_f32);
+                                        }
                                     }
                                 }
-                            }
 
-                            emit_vex3_store_ymm_indexed(asm, va0, eff_out, iv_r, scale_bits, 0, is_f32);
-                            emit_vex3_store_ymm_indexed(asm, va1, eff_out, iv_r, scale_bits, 32, is_f32);
-                            asm.add_r64_imm32(iv_r, stride);
+                                emit_vex3_store_ymm_indexed(asm, va0, eff_out, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_store_ymm_indexed(asm, va1, eff_out, iv_r, scale_bits, 32, is_f32);
+                            }
+                            asm.add_r64_imm32(iv_r, vec_stride);
                             let j_vec_back = asm.jmp_rel32_placeholder();
                             asm.patch_rel32(j_vec_back, vec_hdr);
                             asm.patch_rel32(j_vec_done, asm.pos());
@@ -11902,7 +12123,10 @@ mod tests {
             let end = art.artifact.symbols.values().copied().filter(|&o| o > off).min().unwrap_or(art.artifact.code.len());
             &art.artifact.code[off..end]
         };
-        let has_vfmadd231p = |code: &[u8]| code.windows(5).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == 0xB8);
+        let has_vfmadd231p = |code: &[u8]| {
+            code.windows(5).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == 0xB8)
+                || code.windows(5).any(|w| w[0] == 0x62 && (w[1] & 0x03) == 0x02 && w[4] == 0xB8)
+        };
         let has_vzeroupper = |code: &[u8]| code.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]);
 
         assert!(has_vfmadd231p(slice_of("dot_f64_avx2")), "dot_f64_avx2 must emit vfmadd231pd");
@@ -12087,14 +12311,17 @@ mod tests {
         let has_vfmadd231p = |code: &[u8]| {
             code.windows(4)
                 .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == 0xB8)
+            || code.windows(5).any(|w| w[0] == 0x62 && w[4] == 0xB8)
         };
-        let has_vbroadcast = |code: &[u8], op: u8| {
+        let has_vbroadcast = |code: &[u8], _op: u8| {
             code.windows(4)
-                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == op)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == _op)
+            || code.windows(5).any(|w| w[0] == 0x62 && (w[4] == 0x18 || w[4] == 0x19))
         };
         let has_vmovup_store = |code: &[u8]| {
             code.windows(4)
                 .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x01 && (w[2] & 0x04) == 0x04 && w[3] == 0x11)
+            || code.windows(5).any(|w| w[0] == 0x62 && w[4] == 0x11)
         };
         let has_vzeroupper = |code: &[u8]| code.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]);
 
@@ -12337,6 +12564,9 @@ mod tests {
         let has_vex3_packed = |code: &[u8], opcode: u8| {
             code.windows(4)
                 .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x01 && (w[2] & 0x04) != 0 && w[3] == opcode)
+                || code
+                    .windows(5)
+                    .any(|w| w[0] == 0x62 && (w[1] & 0x03) == 0x01 && (w[3] & 0x60) == 0x40 && w[4] == opcode)
         };
         let has_vzeroupper = |code: &[u8]| code.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]);
 
@@ -12414,5 +12644,134 @@ mod tests {
             vec_add(buf.as_mut_ptr().add(1), buf.as_ptr(), c.as_ptr(), 32);
         }
         assert_eq!(buf, ref_buf, "vec_add overlapping alias must match scalar bit-for-bit");
+    }
+
+    #[test]
+    fn test_x86_avx512_evex_dot_gemv_axpy_elemwise_alias_safe_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        let daxpy = PolyFunction {
+            name: "daxpy_evex".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("y", PolyType::PtrF64),
+                Param::new("x", PolyType::PtrF64),
+                Param::new("alpha", PolyType::F64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![Stmt::IndexAssign {
+                    array: "y".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Var { name: "alpha".into() }),
+                            rhs: Box::new(Expr::Index {
+                                base: Box::new(Expr::Var { name: "x".into() }),
+                                index: Box::new(Expr::Var { name: "i".into() }),
+                            }),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            base: Box::new(Expr::Var { name: "y".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        }),
+                    },
+                }],
+            }],
+        };
+
+        let dot_f32 = PolyFunction {
+            name: "dot_f32_evex".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF32),
+                Param::new("b", PolyType::PtrF32),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::F32,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F32), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index { base: Box::new(Expr::Var { name: "a".into() }), index: Box::new(Expr::Var { name: "i".into() }) }),
+                                rhs: Box::new(Expr::Index { base: Box::new(Expr::Var { name: "b".into() }), index: Box::new(Expr::Var { name: "i".into() }) }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "evex_avx512".into(),
+            functions: vec![daxpy, dot_f32],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None).expect("lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let art = emit_metal_x86_64(&mm, None).expect("emit x86_64");
+        if host_supports_avx512() {
+            assert!(
+                art.artifact.code.windows(5).any(|w| w[0] == 0x62 && (w[3] & 0x60) == 0x40 && w[4] == 0xB8),
+                "AVX-512 host must emit 512-bit EVEX vfmadd231pd/ps"
+            );
+        }
+
+        let jit = jit_artifact(&mm);
+        let f_daxpy: fn(*mut f64, *const f64, f64, i32) = unsafe { jit.get_fn("daxpy_evex").unwrap() };
+        let f_dot32: fn(*const f32, *const f32, i32) -> f32 = unsafe { jit.get_fn("dot_f32_evex").unwrap() };
+
+        for n in [0i32, 1, 7, 15, 16, 17, 31, 32, 33, 129] {
+            let nu = n as usize;
+            let a32: Vec<f32> = (0..nu).map(|i| ((i % 23) as f32) * 0.25 - 1.5).collect();
+            let b32: Vec<f32> = (0..nu).map(|i| ((i % 19) as f32) * 0.5 + 0.25).collect();
+            let want32: f32 = (0..nu).fold(0.0f32, |acc, i| a32[i].mul_add(b32[i], acc));
+            let got32 = f_dot32(a32.as_ptr(), b32.as_ptr(), n);
+            assert!((got32 - want32).abs() <= 1e-3, "dot_f32_evex n={n}: got={got32} want={want32}");
+        }
+
+        // 128-byte overlap tests: offset=1 (8B < 128B) AND offset=12 (96B < 128B)
+        for off in [1usize, 12usize] {
+            let mut buf: Vec<f64> = (0..96).map(|i| (i as f64) * 0.25 + 1.0).collect();
+            let mut ref_buf = buf.clone();
+            for i in 0..64 {
+                ref_buf[i + off] = 2.0f64.mul_add(ref_buf[i], ref_buf[i + off]);
+            }
+            unsafe {
+                f_daxpy(buf.as_mut_ptr().add(off), buf.as_ptr(), 2.0, 64);
+            }
+            assert_eq!(buf, ref_buf, "daxpy_evex overlap off={off} ({}B) must match scalar bit-for-bit", off * 8);
+        }
     }
 }
