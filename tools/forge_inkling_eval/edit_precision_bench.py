@@ -479,6 +479,116 @@ def run_edit_precision_corpus() -> dict[str, Any]:
     adjov_fail = (not ok_adjov) and out_adjov == ovr_src and reason_adjov == "overlapping_edits"
     cases.append({"case": "adjacent_zero_gap_edits_succeed_overlap_fails", "passed": adj_ok and adjov_fail})
 
+    # 10. Case 19: rust_match_arm_multi_hunk_preservation
+    rust_match_src = (
+        "fn classify(op: MetalOp) -> i64 {\n"
+        "    match op {\n"
+        "        MetalOp::Add(a, b) => {\n"
+        "            a + b\n"
+        "        }\n"
+        "        MetalOp::Fma(a, b, c) => {\n"
+        "            a * b + c\n"
+        "        }\n"
+        "        MetalOp::SignExtend(x) => {\n"
+        "            x as i64\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    # 2-hunk atomic edit: (1) add guard to SignExtend, (2) insert Abs arm after SignExtend body
+    e1t = "MetalOp::SignExtend(x) => {"
+    e1r = "MetalOp::SignExtend(x) if x != 0 => {"
+    e2t = "            x as i64\n        }\n    }\n}"
+    e2r = "            x as i64\n        }\n        MetalOp::Abs(x) => {\n            x.abs()\n        }\n    }\n}"
+    ok_rs19, out_rs19, _ = apply_atomic_edits(rust_match_src, [(e1t, e1r), (e2t, e2r)])
+    rs19_add_intact = ok_rs19 and "MetalOp::Add(a, b) => {\n            a + b\n        }" in out_rs19
+    rs19_fma_intact = ok_rs19 and "MetalOp::Fma(a, b, c) => {\n            a * b + c\n        }" in out_rs19
+    rs19_se_guarded = ok_rs19 and "MetalOp::SignExtend(x) if x != 0 => {" in out_rs19
+    rs19_abs_added = ok_rs19 and "MetalOp::Abs(x) => {\n            x.abs()\n        }" in out_rs19
+    rs19_braces = ok_rs19 and out_rs19.count("{") == out_rs19.count("}")
+    rs19_churn = compute_changed_lines(rust_match_src, out_rs19) if ok_rs19 else 999
+    # Ambiguous duplicate arm edit fails closed with zero partial mutation
+    ok_rs19_amb, out_rs19_amb, _ = apply_atomic_edits(
+        rust_match_src, [("        MetalOp::", "        MetalOp2::")], require_unique=True
+    )
+    rs19_amb_fail = (not ok_rs19_amb) and out_rs19_amb == rust_match_src
+    cases.append({
+        "case": "rust_match_arm_multi_hunk_preservation",
+        "passed": rs19_add_intact and rs19_fma_intact and rs19_se_guarded and rs19_abs_added and rs19_braces and rs19_churn <= 6 and rs19_amb_fail,
+        "changed_lines": rs19_churn,
+    })
+
+    # 11. Case 20: c_macro_guard_three_way_merge_and_conflict
+    c_base = (
+        "#ifndef KERNEL_HELPERS_H\n"
+        "#define KERNEL_HELPERS_H\n"
+        "\n"
+        "static inline int base_val(void) {\n"
+        "    return 42;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_one(int x) {\n"
+        "    return x + 1;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_two(int x) {\n"
+        "    return x * 2;\n"
+        "}\n"
+        "\n"
+        "#endif\n"
+    )
+    # Branch A: updates helper_one only
+    c_ours = (
+        "#ifndef KERNEL_HELPERS_H\n"
+        "#define KERNEL_HELPERS_H\n"
+        "\n"
+        "static inline int base_val(void) {\n"
+        "    return 42;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_one(int x) {\n"
+        "    return x + 10;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_two(int x) {\n"
+        "    return x * 2;\n"
+        "}\n"
+        "\n"
+        "#endif\n"
+    )
+    # Branch B: updates helper_two only
+    c_theirs = (
+        "#ifndef KERNEL_HELPERS_H\n"
+        "#define KERNEL_HELPERS_H\n"
+        "\n"
+        "static inline int base_val(void) {\n"
+        "    return 42;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_one(int x) {\n"
+        "    return x + 1;\n"
+        "}\n"
+        "\n"
+        "static inline int helper_two(int x) {\n"
+        "    return x * 20;\n"
+        "}\n"
+        "\n"
+        "#endif\n"
+    )
+    # Disjoint edits: both updates applied, guard and base_val preserved
+    m_ok20, m_out20 = three_way_line_merge(c_base, c_ours, c_theirs)
+    c20_guard = "#ifndef KERNEL_HELPERS_H" in m_out20 and "#endif" in m_out20
+    c20_h1 = "return x + 10;" in m_out20
+    c20_h2 = "return x * 20;" in m_out20
+    c20_base_intact = "return 42;" in m_out20
+    c20_disjoint = m_ok20 and c20_guard and c20_h1 and c20_h2 and c20_base_intact
+    # Conflict: both branches change base_val differently -> fails closed
+    c_ours_cf = c_base.replace("return 42;", "return 100;")
+    c_theirs_cf = c_base.replace("return 42;", "return 200;")
+    c_ok20, c_out20 = three_way_line_merge(c_base, c_ours_cf, c_theirs_cf)
+    c20_conflict_fail = (not c_ok20) and c_out20 == ""
+    cases.append({"case": "c_macro_guard_three_way_merge_and_conflict", "passed": c20_disjoint and c20_conflict_fail})
+
     passed = sum(1 for c in cases if c["passed"])
     rate = round((passed / len(cases)) * 100.0, 2) if cases else 100.0
     return {
