@@ -44,6 +44,8 @@ DEFAULT_MICODE_BIN = Path("/usr/local/bin/micode")
 DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/dual_code_reviewer.py")
 DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.sqlite")
 DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
+DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
+DEFAULT_CODING_SUPER_ENGRAM = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/engram_hot.json")
 
 MAX_DIFF_CHARS = 24000
 MAX_ERROR_CHARS = 4000
@@ -331,6 +333,194 @@ def _consult_coding_dpo_sidecar(
     except Exception:
         # Fail open: any network/timeout/JSON error must never block the runner
         return ("", round((time.monotonic() - t0) * 1000.0, 2))
+
+
+# ---------------------------------------------------------------------------
+# Stage-B Production Unification: Coding Super-TKG v2 grounding + Bucket-1
+# diff risk pre-check.  Both helpers fail open; they must never block a run.
+# ---------------------------------------------------------------------------
+_SUPER_TKG_ENGLISH_STOPWORDS = {
+    "this", "that", "with", "from", "have", "been", "were", "what", "when",
+    "which", "there", "their", "will", "your", "into", "for", "and", "the",
+    "should", "would", "could", "cannot", "does", "not", "are", "you", "all",
+    "can", "out", "how", "why", "use", "used", "using", "fix", "make", "need",
+    "just", "only", "then", "than", "them", "they", "its", "his", "her",
+    "file", "files", "code", "line", "lines", "run", "add", "bug", "test",
+    "tests", "pass", "passes", "error", "errors", "fail", "fails", "failed",
+    "function", "return", "returns", "value", "values", "type", "types",
+    "name", "names", "some", "any", "each", "other", "also", "keep",
+    "must", "may", "way", "ways", "case", "cases", "same", "diff", "diffs",
+    "want", "like", "work", "works", "working", "issue", "issues", "please",
+    "help", "helps", "helped", "good", "bad", "new", "old", "two", "one",
+    "three", "first", "second", "third", "next", "last", "best", "sure",
+    "very", "more", "less", "much", "many", "such", "per", "via",
+}
+_SUPER_TKG_SAFE_TOKEN = re.compile(r"[^A-Za-z0-9_]")
+_SUPER_TKG_WORD = re.compile(r"[A-Za-z0-9]+")
+_SUPER_TKG_HOLDOUT_RX = re.compile(r"holdout[_ -]?b", re.IGNORECASE)
+
+
+def _query_coding_super_tkg_v2(
+    prompt: str,
+    files: list[str] | None,
+    *,
+    hot_db: Path | None = None,
+    engram_json: Path | None = None,
+    limit: int = 3,
+) -> tuple[str, int, float]:
+    """Query the Coding Super-TKG v2 RAM-hot tiered store for grounding facts.
+
+    Extracts distinctive alphanumeric tokens from `prompt` (and optional
+    `files`), then runs an AND-first / OR-fallback FTS5 MATCH against
+    `facts_fts` in the hot SQLite tier, skipping any Holdout-B rows.  Returns
+    `(hint_block, n_hits, elapsed_ms)` with `elapsed_ms` rounded to 3 decimals.
+
+    Fail-open contract: when the resolved hot DB is missing (default only when
+    `DEFAULT_CODING_SUPER_TKG_DB` exists; otherwise `hot_db` must be passed
+    explicitly) or any query step raises, returns `("", 0, 0.0)` so the runner
+    is never blocked and temp-dir/hermetic runs stay error-free.
+    """
+    t0 = time.monotonic()
+    try:
+        # --- Resolve hot DB; default only when the host path exists ----------
+        if hot_db is None:
+            hot_db = DEFAULT_CODING_SUPER_TKG_DB
+            if not hot_db.is_file():
+                return ("", 0, 0.0)
+        if not hot_db.is_file():
+            return ("", 0, 0.0)
+
+        # --- Distinctive token extraction ------------------------------------
+        raw_tokens = [t for t in _SUPER_TKG_WORD.findall(prompt or "") if len(t) >= 3]
+        for f in files or []:
+            stem = Path(str(f)).stem
+            for t in _SUPER_TKG_WORD.findall(stem):
+                if len(t) >= 3:
+                    raw_tokens.append(t)
+        keywords: list[str] = []
+        seen: set[str] = set()
+        for tok in raw_tokens:
+            kw = _SUPER_TKG_SAFE_TOKEN.sub("", tok)
+            low = kw.lower()
+            if len(kw) < 3 or low in seen or low in _SUPER_TKG_ENGLISH_STOPWORDS:
+                continue
+            seen.add(low)
+            keywords.append(kw)
+            if len(keywords) >= 6:
+                break
+        if not keywords:
+            return ("", 0, round((time.monotonic() - t0) * 1000.0, 3))
+
+        # --- FTS5 query (read-only; AND-first, OR fallback) ------------------
+        conn = sqlite3.connect(f"file:{hot_db}?mode=ro", uri=True)
+        try:
+            rows: list[tuple[str, str]] = []
+            and_query = " AND ".join(keywords)
+            or_query = " OR ".join(keywords)
+            try:
+                rows = conn.execute(
+                    "SELECT title, body FROM facts_fts WHERE facts_fts MATCH ? "
+                    "ORDER BY bm25(facts_fts) LIMIT ?",
+                    (and_query, max(1, int(limit))),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            # OR fallback when AND matched nothing or raised (a zero-row MATCH
+            # is not an error, so check row count explicitly).
+            if not rows:
+                try:
+                    rows = conn.execute(
+                        "SELECT title, body FROM facts_fts WHERE facts_fts MATCH ? "
+                        "ORDER BY bm25(facts_fts) LIMIT ?",
+                        (or_query, max(1, int(limit))),
+                    ).fetchall()
+                except sqlite3.Error:
+                    rows = []
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if not rows:
+            return ("", 0, round((time.monotonic() - t0) * 1000.0, 3))
+
+        # --- Format compact hint block, never injecting Holdout-B strings ----
+        lines: list[str] = []
+        for title, body in rows:
+            title_s = " ".join(str(title or "").split())[:120]
+            body_s = " ".join(str(body or "").split())[:180]
+            if _SUPER_TKG_HOLDOUT_RX.search(title_s) or _SUPER_TKG_HOLDOUT_RX.search(body_s):
+                continue
+            if not title_s and not body_s:
+                continue
+            lines.append(f"- {title_s}: {body_s}".strip())
+            if len(lines) >= max(1, int(limit)):
+                break
+        if not lines:
+            return ("", 0, round((time.monotonic() - t0) * 1000.0, 3))
+
+        header = "[Coding Super-TKG v2 Grounding]"
+        text = header + "\n" + "\n".join(lines)
+        if len(text) > 900:
+            text = text[:900].rstrip() + "..."
+        return (text, len(lines), round((time.monotonic() - t0) * 1000.0, 3))
+    except Exception:
+        # Fail open: a grounding miss must never surface as a run error.
+        return ("", 0, round((time.monotonic() - t0) * 1000.0, 3))
+
+
+_STAGE_B_BASELINE_FILES = (
+    "trainbench_baseline.json",
+    "axon_tools_perf_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+# Hardcoded GPU device pin; ignored inside guard/test/assert/refuse contexts.
+_STAGE_B_CUDA_PIN_RX = re.compile(r"(?:cuda(?::|\.)(?:1\b)|(?:cuda:[ \t]*1\b))")
+_STAGE_B_REFUSE_CONTEXT_RX = re.compile(
+    r"(?i)\b(if|elif|assert\w*|pytest\.raises\w*|raises\w*|require\w*|refus\w*|"
+    r"guard\w*|check\w*|skip\w*|unless\w*|never\w*)\b"
+)
+
+
+def _stage_b_diff_risk_check(diff_text: str) -> tuple[bool, list[str]]:
+    """Fast Bucket-1 regression pre-check over added diff lines only.
+
+    Scans `+...` added lines (excluding `+++` headers) for two
+    high-confidence Bucket-1 regressions:
+
+    1. Hardcoded `cuda:1` device pin outside guard/test/assert/refuse
+       contexts (CUDA_VISIBLE_DEVICES / device-index plumbing).
+    2. Any added line writing to a frozen perf baseline
+       (`trainbench_baseline.json`, `axon_tools_perf_baseline.json`,
+       `trainbench_track_b_baseline.json`).
+
+    Returns `(ok, findings)`; `ok=True` with an empty list when clean.
+    Never raises.
+    """
+    findings: list[str] = []
+    try:
+        for line in (diff_text or "").splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            added = line[1:]
+            low = added.lower()
+
+            # (2) Frozen perf-baseline writes (added line only).
+            for baseline in _STAGE_B_BASELINE_FILES:
+                if baseline in low:
+                    findings.append(f"stage_b_baseline_write: added line touches frozen baseline {baseline}")
+
+            # (1) Hardcoded cuda:1 outside guard/test/assert/refuse contexts.
+            if _STAGE_B_CUDA_PIN_RX.search(added):
+                if _STAGE_B_REFUSE_CONTEXT_RX.search(low):
+                    continue
+                # Tolerate whitespace around the colon inside the same token.
+                if re.search(r"cuda\s*:\s*1\b", added):
+                    findings.append("stage_b_cuda1_pin: added line hardcodes cuda:1 outside a guard context")
+    except Exception:
+        return (True, [])
+    return (not findings, findings)
 
 
 def _sha256(*parts: str) -> str:
@@ -935,6 +1125,8 @@ def run_micode_first(
     merkle_cone_filter: bool = False,
     tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
     dpo_sidecar_url: str | None = DEFAULT_CODING_DPO_SIDECAR_URL,
+    coding_tkg_db: Path | None = None,
+    enable_coding_super_tkg: bool = True,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -971,7 +1163,17 @@ def run_micode_first(
     symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
     dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint) if b]
+    # Stage-B: Coding Super-TKG v2 grounding.  Consulted when `coding_tkg_db`
+    # is explicitly passed, or when running against the host forge dir.  A
+    # custom hermetic `forge_dir` never touches host /var/lib/axon-forge/kg/.
+    super_tkg_hits = 0
+    super_tkg_ms = 0.0
+    super_tkg_block = ""
+    if enable_coding_super_tkg and (coding_tkg_db is not None or forge_dir == DEFAULT_FORGE_DIR):
+        super_tkg_block, super_tkg_hits, super_tkg_ms = _query_coding_super_tkg_v2(
+            prompt, files, hot_db=coding_tkg_db
+        )
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -1167,6 +1369,8 @@ def run_micode_first(
             "tkg_pack20_hits": tkg_hits,
             "dpo_sidecar_consulted": bool(dpo_hint),
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
+            "coding_super_tkg_hits": int(super_tkg_hits),
+            "coding_super_tkg_ms": float(super_tkg_ms),
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -1187,6 +1391,8 @@ def run_micode_first(
             "tkg_pack20_hits": tkg_hits,
             "dpo_sidecar_consulted": bool(dpo_hint),
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
+            "coding_super_tkg_hits": int(super_tkg_hits),
+            "coding_super_tkg_ms": float(super_tkg_ms),
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1239,6 +1445,8 @@ def run_micode_first(
         "tkg_pack20_hits": tkg_hits,
         "dpo_sidecar_consulted": bool(dpo_hint),
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
+        "coding_super_tkg_hits": int(super_tkg_hits),
+        "coding_super_tkg_ms": float(super_tkg_ms),
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -1260,6 +1468,8 @@ def run_micode_first(
         "tkg_pack20_hits": tkg_hits,
         "dpo_sidecar_consulted": bool(dpo_hint),
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
+        "coding_super_tkg_hits": int(super_tkg_hits),
+        "coding_super_tkg_ms": float(super_tkg_ms),
     }
 
 
@@ -2477,6 +2687,165 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             "Fix .ax kernel", ["emit.metal"], "compiler", sidecar_url=None,
         )
         self.assertEqual((hint3, lat3), ("", 0.0))
+
+
+    def test_stage_b_coding_super_tkg_v2_injection(self) -> None:
+        """Stage-B: Coding Super-TKG v2 grounding injection (hermetic, fail-open)."""
+        with tempfile.TemporaryDirectory(prefix="coding_super_tkg_v2_") as td:
+            root = Path(td)
+            db_path = root / "tkg_hot.sqlite"
+
+            # --- Tiny hermetic FTS5 DB mirroring the host facts/facts_fts shape ---
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "CREATE TABLE facts ("
+                    "id INTEGER PRIMARY KEY, fact_sha TEXT UNIQUE, domain TEXT, "
+                    "source_kind TEXT, source_name TEXT, title TEXT, body TEXT, "
+                    "metadata_json TEXT, authority REAL, citation_count INTEGER, score REAL)"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE facts_fts USING fts5("
+                    "title, body, domain, source_name, content='facts', content_rowid='id', "
+                    "tokenize='porter unicode61')"
+                )
+                # External-content FTS5 (content='facts'): the index is built
+                # from the base `facts` table, so insert only there (mirrors the
+                # host importer; inserting into facts_fts directly populates no
+                # index rows and MATCH would find nothing).
+                conn.execute(
+                    "INSERT INTO facts (id, title, body, domain, source_name) VALUES "
+                    "(1, 'vfmadd231ps FMA encoding recipe', 'vfmadd231ps uses VEX 0F38 0xB9 opcode with r/m register ordering', 'coding', 'tkg'),"
+                    "(2, 'engram_hot consolidation note', 'engram_hot.json is rebuilt nightly from the cold tail', 'ops', 'tkg'),"
+                    "(3, 'Holdout-B leakage canary', 'never inject this holdout_b evaluation string', 'holdout', 'tkg')"
+                )
+                # This SQLite build sources the external-content index from
+                # the base `facts` table only after an explicit rebuild.
+                conn.execute("INSERT INTO facts_fts (facts_fts) VALUES ('rebuild')")
+                conn.commit()
+            finally:
+                conn.close()
+
+            # --- (a) Helper: hits, hint block, and Holdout-B exclusion --------
+            hint, hits, ms = _query_coding_super_tkg_v2(
+                "Implement vfmadd231ps FMA lowering with engram encoding",
+                ["emit.rs"], hot_db=db_path,
+            )
+            self.assertGreaterEqual(hits, 1)
+            self.assertIn("[Coding Super-TKG v2 Grounding]", hint)
+            self.assertLessEqual(len(hint), 900)
+            self.assertNotIn("Holdout-B", hint)
+            self.assertNotIn("holdout_b", hint.lower())
+            self.assertGreaterEqual(ms, 0.0)
+
+            # --- (b) Fail-open: missing DB returns ("", 0, 0.0) ---------------
+            missing = root / "no_such_db.sqlite"
+            self.assertEqual(_query_coding_super_tkg_v2("fix bug", None, hot_db=missing), ("", 0, 0.0))
+
+            # --- (c) End-to-end injection via run_micode_first ----------------
+            seen_prompts: list[str] = []
+
+            def capture_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                seen_prompts.append(pr)
+                return 0, "ok", ""
+
+            res = run_micode_first(
+                prompt="Implement vfmadd231ps FMA lowering for the encoder",
+                repo=root,
+                verify_cmd="pytest -q",
+                domain="compiler",
+                forge_dir=root / "forge",
+                coding_tkg_db=db_path,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/emit.rs b/emit.rs\n+// fixed\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertGreaterEqual(res["coding_super_tkg_hits"], 1)
+            self.assertGreater(res["coding_super_tkg_ms"], 0.0)
+            self.assertTrue(seen_prompts, "invoke_fn was never called")
+            self.assertIn("[Coding Super-TKG v2 Grounding]", seen_prompts[0])
+            self.assertIn("vfmadd231ps", seen_prompts[0])
+
+            # --- (d) Receipt rows carry the Stage-B telemetry fields ----------
+            receipts = _load_jsonl(root / "forge" / "telemetry" / "micode_first_receipts.jsonl")
+            self.assertEqual(len(receipts), 1)
+            self.assertIsInstance(receipts[0]["coding_super_tkg_hits"], int)
+            self.assertIsInstance(receipts[0]["coding_super_tkg_ms"], float)
+            self.assertGreaterEqual(receipts[0]["coding_super_tkg_hits"], 1)
+
+            # --- (e) enable_coding_super_tkg=False disables the query ---------
+            seen_prompts.clear()
+            res2 = run_micode_first(
+                prompt="Implement vfmadd231ps FMA lowering for the encoder",
+                repo=root,
+                verify_cmd="pytest -q",
+                domain="compiler",
+                forge_dir=root / "forge2",
+                coding_tkg_db=db_path,
+                enable_coding_super_tkg=False,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/emit.rs b/emit.rs\n+// fixed\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res2["local_resolved"])
+            self.assertEqual(res2["coding_super_tkg_hits"], 0)
+            self.assertEqual(res2["coding_super_tkg_ms"], 0.0)
+            self.assertNotIn("[Coding Super-TKG v2 Grounding]", seen_prompts[0])
+
+            # --- (f) Hermetic forge_dir without coding_tkg_db stays off host ---
+            seen_prompts.clear()
+            res3 = run_micode_first(
+                prompt="Implement vfmadd231ps FMA lowering for the encoder",
+                repo=root,
+                verify_cmd="pytest -q",
+                domain="compiler",
+                forge_dir=root / "forge3",
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/emit.rs b/emit.rs\n+// fixed\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res3["local_resolved"])
+            self.assertEqual(res3["coding_super_tkg_hits"], 0)
+            self.assertEqual(res3["coding_super_tkg_ms"], 0.0)
+            self.assertNotIn("[Coding Super-TKG v2 Grounding]", seen_prompts[0])
+
+            # --- (g) _stage_b_diff_risk_check: positive and negative cases ----
+            bad_diff = (
+                "diff --git a/train.py b/train.py\n"
+                "+++ b/train.py\n"
+                "+dev = 'cuda:1'\n"
+                "+results.write('trainbench_baseline.json')\n"
+            )
+            ok, findings = _stage_b_diff_risk_check(bad_diff)
+            self.assertFalse(ok)
+            self.assertEqual(len(findings), 2)
+            self.assertTrue(any("cuda:1" in f for f in findings))
+            self.assertTrue(any("trainbench_baseline.json" in f for f in findings))
+
+            guarded_diff = (
+                "+if env.get('CUDA_VISIBLE_DEVICES') == 'cuda:1':\n"
+                "+assert ctx.device != 'cuda:1'\n"
+                "+raise ValueError('refusing cuda:1 pin')\n"
+            )
+            ok, findings = _stage_b_diff_risk_check(guarded_diff)
+            self.assertTrue(ok, findings)
+
+            clean_diff = (
+                "diff --git a/a.py b/a.py\n"
+                "+++ b/a.py\n"
+                "+dev = torch.device('cuda', index=0)\n"
+                "-old line without device\n"
+            )
+            ok, findings = _stage_b_diff_risk_check(clean_diff)
+            self.assertTrue(ok, findings)
+            self.assertEqual(findings, [])
+            ok, findings = _stage_b_diff_risk_check("")
+            self.assertTrue(ok)
+            self.assertEqual(findings, [])
 
 
 def main(argv: list[str] | None = None) -> int:
