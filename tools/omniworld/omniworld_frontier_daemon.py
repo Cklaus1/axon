@@ -81,6 +81,7 @@ FRONTIER_LOOPS: dict[int, str] = {
     48: "axon_metal_language_factory", 49: "repair_trajectory_factory",
     50: "world_asset_towers_graft_rsi", 51: "factory_multiview_zpd_enricher",
     52: "coding_frontier_adversarial_suite_rsi", 57: "world_frontier_dynamics_suite_rsi",
+    61: "omniworld_prm_asset_runtime",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

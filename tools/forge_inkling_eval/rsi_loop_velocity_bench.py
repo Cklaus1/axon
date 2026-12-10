@@ -222,6 +222,7 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("procedural_worldgen_rsi", "PROCEDURAL_WORLDGEN_RSI_RECEIPT.json", _generic_receipt),
     ("causal_counterfactual_rsi", "CAUSAL_COUNTERFACTUAL_RSI_RECEIPT.json", _generic_receipt),
     ("sim2real_calibration_rsi", "SIM2REAL_CALIBRATION_RSI_RECEIPT.json", _generic_receipt),
+    ("omniworld_prm_asset_runtime", "OMNIWORLD_PRM_ASSET_RUNTIME_RECEIPT.json", _generic_receipt),
 ]
 
 
