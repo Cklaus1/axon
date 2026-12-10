@@ -691,14 +691,14 @@ fn verify_block(
                     }
                 }
                 if let Some(out_ty) = &node.ty {
-                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
+                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         push_diag(
                             diags,
                             RuleId::V2,
                             &k.name,
                             &node.id,
                             format!(
-                                "IntToFloat output must be Scalar(F64), got {:?}",
+                                "IntToFloat output must be Scalar(F64|F32), got {:?}",
                                 out_ty.strip_secret()
                             ),
                         );
@@ -707,14 +707,14 @@ fn verify_block(
             }
             MetalOp::FloatToInt { val } => {
                 if let Some((ty, _, _)) = record_use(val, env, diags) {
-                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         push_diag(
                             diags,
                             RuleId::V2,
                             &k.name,
                             &node.id,
                             format!(
-                                "FloatToInt requires Scalar(F64) operand, got {:?}",
+                                "FloatToInt requires Scalar(F64|F32) operand, got {:?}",
                                 ty.strip_secret()
                             ),
                         );
@@ -729,6 +729,36 @@ fn verify_block(
                             &node.id,
                             format!(
                                 "FloatToInt output must be Scalar(I64), got {:?}",
+                                out_ty.strip_secret()
+                            ),
+                        );
+                    }
+                }
+            }
+            MetalOp::FloatToFloat { val } => {
+                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "FloatToFloat requires Scalar(F64|F32) operand, got {:?}",
+                                ty.strip_secret()
+                            ),
+                        );
+                    }
+                }
+                if let Some(out_ty) = &node.ty {
+                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "FloatToFloat output must be Scalar(F64|F32), got {:?}",
                                 out_ty.strip_secret()
                             ),
                         );
@@ -1732,12 +1762,12 @@ fn verify_block(
 
         // Register output value + WAW check + pin check + token binding
         let out_ty = node.ty.clone().unwrap_or_else(|| match &node.op {
-            MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } => MetalType::Scalar(ScalarType::F64),
+            MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } | MetalOp::FloatToFloat { .. } => MetalType::Scalar(ScalarType::F64),
             _ => MetalType::Scalar(ScalarType::I64),
         });
         let out_cls = node.class.unwrap_or(if k.target.is_gpu() {
             RegClass::Vgpr
-        } else if matches!(node.op, MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. }) {
+        } else if matches!(node.op, MetalOp::IntToFloat { .. } | MetalOp::Sqrt { .. } | MetalOp::FloatToFloat { .. }) {
             RegClass::Xmm
         } else {
             RegClass::Gp

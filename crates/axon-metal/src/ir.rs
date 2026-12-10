@@ -351,6 +351,8 @@ pub enum MetalOp {
     IntToFloat { val: String },
     /// IEEE-754 f64 to signed 64-bit integer truncation toward zero (`cvttsd2si`).
     FloatToInt { val: String },
+    /// Native IEEE-754 f32<->f64 conversion (`cvtss2sd` / `cvtsd2ss`).
+    FloatToFloat { val: String },
     /// 128-bit vectorized load (`ld.global.v4.f32`, requires 16-byte alignment in V5).
     LoadVec4 {
         base: String,

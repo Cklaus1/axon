@@ -328,6 +328,7 @@ fn mark_op_uses(
         | MetalOp::Exp2 { val }
         | MetalOp::IntToFloat { val }
         | MetalOp::FloatToInt { val }
+        | MetalOp::FloatToFloat { val }
         | MetalOp::ViewCoherent { src: val, .. }
         | MetalOp::TransferDma { src: val, .. }
         | MetalOp::Return { value: Some(val) } => mark(val),
@@ -653,6 +654,48 @@ fn emit_x86_cvttsd2si(asm: &mut X86Asm, dst_r64: Reg64, src_xmm: u8) {
     let rex = 0x48 | if d >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
     let modrm = 0xC0 | ((d & 7) << 3) | (src_xmm & 7);
     asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x2C, modrm]);
+}
+
+/// Emit single-instruction zero-aliasing `cvtss2sd dst_xmm, src_xmm` (`F32 -> F64`).
+fn emit_x86_cvtss2sd(asm: &mut X86Asm, dst_xmm: u8, src_xmm: u8) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7);
+    if dst_xmm >= 8 || src_xmm >= 8 {
+        let rex = 0x40 | if dst_xmm >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[0xF3, rex, 0x0F, 0x5A, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF3, 0x0F, 0x5A, modrm]);
+    }
+}
+
+/// Emit single-instruction zero-aliasing `cvtsd2ss dst_xmm, src_xmm` (`F64 -> F32`).
+fn emit_x86_cvtsd2ss(asm: &mut X86Asm, dst_xmm: u8, src_xmm: u8) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7);
+    if dst_xmm >= 8 || src_xmm >= 8 {
+        let rex = 0x40 | if dst_xmm >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x5A, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF2, 0x0F, 0x5A, modrm]);
+    }
+}
+
+/// Emit single-instruction zero-aliasing `cvtsi2ss dst_xmm, src_r64` (`I64 -> F32`).
+fn emit_x86_cvtsi2ss(asm: &mut X86Asm, dst_xmm: u8, src_r64: Reg64) {
+    assert!(dst_xmm < 16, "xmm register index out of range: {dst_xmm}");
+    let s = src_r64 as u8;
+    let rex = 0x48 | if dst_xmm >= 8 { 0x04 } else { 0 } | if s >= 8 { 0x01 } else { 0 };
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (s & 7);
+    asm.buf.extend_from_slice(&[0xF3, rex, 0x0F, 0x2A, modrm]);
+}
+
+/// Emit single-instruction zero-aliasing `cvttss2si dst_r64, src_xmm` (`F32 -> I64`, truncate toward zero).
+fn emit_x86_cvttss2si(asm: &mut X86Asm, dst_r64: Reg64, src_xmm: u8) {
+    assert!(src_xmm < 16, "xmm register index out of range: {src_xmm}");
+    let d = dst_r64 as u8;
+    let rex = 0x48 | if d >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+    let modrm = 0xC0 | ((d & 7) << 3) | (src_xmm & 7);
+    asm.buf.extend_from_slice(&[0xF3, rex, 0x0F, 0x2C, modrm]);
 }
 
 /// Emit single-instruction zero-aliasing `sqrtsd dst_xmm, src_xmm` (`F64 -> F64`).
@@ -1002,17 +1045,24 @@ fn emit_x86_nodes(
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::IntToFloat { val } => {
+                let is_f32_out = matches!(&node.ty, Some(MetalType::Scalar(ScalarType::F32)));
                 if let Some(ty) = &node.ty {
-                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         return Err(MetalError::EmitError {
                             target: "x86_64".into(),
-                            msg: format!("`IntToFloat` only supports plain Scalar(F64), got {ty:?}"),
+                            msg: format!("`IntToFloat` only supports plain Scalar(F64|F32), got {ty:?}"),
                         });
                     }
                 }
                 let sr = get_reg(reg_map, val)?;
                 let dst = alloc_xmm(&node.id)?;
-                emit_x86_cvtsi2sd(asm, dst, sr);
+                if is_f32_out {
+                    emit_x86_cvtsi2ss(asm, dst, sr);
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    emit_x86_cvtsi2sd(asm, dst, sr);
+                    xmm_f32.remove(&node.id);
+                }
                 xmm_map.insert(node.id.clone(), dst);
             }
             MetalOp::FloatToInt { val } => {
@@ -1024,16 +1074,47 @@ fn emit_x86_nodes(
                         });
                     }
                 }
-                if xmm_f32.contains(val) {
-                    return Err(MetalError::EmitError {
-                        target: "x86_64".into(),
-                        msg: format!("`FloatToInt` requires F64 operand, got F32 `{val}`"),
-                    });
-                }
                 let sx = get_xmm(xmm_map, val)?;
                 let dst = alloc_reg(&node.id)?;
-                emit_x86_cvttsd2si(asm, dst, sx);
+                if xmm_f32.contains(val) {
+                    emit_x86_cvttss2si(asm, dst, sx);
+                } else {
+                    emit_x86_cvttsd2si(asm, dst, sx);
+                }
                 reg_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::FloatToFloat { val } => {
+                // Require node.ty to be plain Scalar(F64|F32) if present.
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`FloatToFloat` only supports plain Scalar(F64|F32), got {ty:?}"),
+                        });
+                    }
+                }
+                let src_f32 = xmm_f32.contains(val);
+                let dst = alloc_xmm(&node.id)?;
+                let sx = get_xmm(xmm_map, val)?;
+                let dest_is_f32 = matches!(&node.ty, Some(MetalType::Scalar(ScalarType::F32)));
+                if src_f32 && !dest_is_f32 {
+                    // F32 -> F64: cvtss2sd
+                    emit_x86_cvtss2sd(asm, dst, sx);
+                    xmm_f32.remove(&node.id);
+                } else if !src_f32 && dest_is_f32 {
+                    // F64 -> F32: cvtsd2ss
+                    emit_x86_cvtsd2ss(asm, dst, sx);
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    // Same precision: just move (no format change)
+                    asm.movapd_xmm(dst, sx);
+                    if src_f32 {
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        xmm_f32.remove(&node.id);
+                    }
+                }
+                xmm_map.insert(node.id.clone(), dst);
             }
             MetalOp::Sqrt { val } => {
                 let is_f32 = xmm_f32.contains(val);
@@ -7945,7 +8026,6 @@ mod tests {
 
         let i64_ty = MetalType::Scalar(ScalarType::I64);
         let f64_ty = MetalType::Scalar(ScalarType::F64);
-        let f32_ty = MetalType::Scalar(ScalarType::F32);
         let i32_ty = MetalType::Scalar(ScalarType::I32);
 
         // 1. Live JIT: f(i64 a, f64 b) -> i64 = (i64)(((f64)a * 1.5) + b)
@@ -8055,11 +8135,12 @@ mod tests {
         assert_eq!(fh(10, 1, 2, 3, -5, 12, 0.4, 0.5), 10 + ((-5 + 12) as f64 + 0.9) as i64);
         assert_eq!(fh(-3, 0, 0, 0, -20, 4, -2.7, -0.2), -3 + ((-20 + 4) as f64 - 2.9) as i64);
 
-        // 3. Fail-closed checks: F32 output on IntToFloat, I32 output on FloatToInt,
+        // 3. Fail-closed checks: F16 output on IntToFloat, I32 output on FloatToInt,
         //    and Secret-wrapped output on IntToFloat must all be rejected by emit_metal_x86_64.
+        let f16_ty = MetalType::Scalar(ScalarType::F16);
         let mut m_f32 = m.clone();
-        m_f32.kernels[0].body[0].ty = Some(f32_ty);
-        assert!(emit_metal_x86_64(&m_f32, None).is_err(), "F32 IntToFloat must fail closed");
+        m_f32.kernels[0].body[0].ty = Some(f16_ty);
+        assert!(emit_metal_x86_64(&m_f32, None).is_err(), "F16 IntToFloat must fail closed");
 
         let mut m_i32 = m.clone();
         m_i32.kernels[0].body[4].ty = Some(i32_ty);
@@ -8068,6 +8149,129 @@ mod tests {
         let mut m_sec = m.clone();
         m_sec.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
         assert!(emit_metal_x86_64(&m_sec, None).is_err(), "Secret IntToFloat must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_float_to_float_mixed_precision_dot_and_round_trip_jit() {
+        use crate::ir::{MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch};
+        use crate::verify::verify_module;
+
+        let f32_ty = MetalType::Scalar(ScalarType::F32);
+        let f64_ty = MetalType::Scalar(ScalarType::F64);
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+
+        // 1. Mixed-precision fp32->fp64-accum->fp32 dot product:
+        //    dot(a[0]*b[0] + a[1]*b[1]) using f32 inputs, f64 accumulation, f32 result.
+        //    Kernel: dot_f32(a0: f32, a1: f32, b0: f32, b1: f32) -> f32
+        let mut m_dot = MetalModule::new("dot_f32_acc_f64");
+        m_dot.kernels.push(MetalKernel {
+            name: "dot_f32_acc_f64".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a0".into(), ty: f32_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "a1".into(), ty: f32_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "b0".into(), ty: f32_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "b1".into(), ty: f32_ty.clone(), class: RegClass::Xmm, pin: None },
+            ],
+            ret_type: f32_ty.clone(),
+            body: vec![
+                // Promote f32 inputs to f64 for accumulation
+                MetalNode::new("a0_64", MetalOp::FloatToFloat { val: "a0".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("a1_64", MetalOp::FloatToFloat { val: "a1".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("b0_64", MetalOp::FloatToFloat { val: "b0".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("b1_64", MetalOp::FloatToFloat { val: "b1".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                // a0_64 * b0_64
+                MetalNode::new("p0", MetalOp::Mul { lhs: "a0_64".into(), rhs: "b0_64".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                // a1_64 * b1_64
+                MetalNode::new("p1", MetalOp::Mul { lhs: "a1_64".into(), rhs: "b1_64".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                // sum = p0 + p1
+                MetalNode::new("sum", MetalOp::Add { lhs: "p0".into(), rhs: "p1".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                // Narrow back to f32
+                MetalNode::new("result", MetalOp::FloatToFloat { val: "sum".into() }).with_ty(f32_ty.clone(), RegClass::Xmm),
+                MetalNode::new("ret", MetalOp::Return { value: Some("result".into()) }).with_ty(f32_ty.clone(), RegClass::Xmm),
+            ],
+        });
+        let vr = verify_module(&m_dot, None, false);
+        assert!(vr.passed, "verify_module for dot_f32_acc_f64 failed: {:?}", vr.diagnostics);
+        let jit_dot = jit_artifact(&m_dot);
+        let fdot: fn(f32, f32, f32, f32) -> f32 = unsafe { jit_dot.get_fn("dot_f32_acc_f64").expect("missing dot_f32_acc_f64") };
+        for (a0, a1, b0, b1) in [
+            (1.5f32, 2.5f32, 3.0f32, 4.0f32),
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            (-1.0f32, 2.0f32, 3.0f32, -4.0f32),
+            (0.1f32, 0.2f32, 0.3f32, 0.4f32),
+        ] {
+            let expected = ((a0 as f64) * (b0 as f64) + (a1 as f64) * (b1 as f64)) as f32;
+            let got = fdot(a0, a1, b0, b1);
+            assert_eq!(got.to_bits(), expected.to_bits(), "dot_f32_acc_f64({a0},{a1},{b0},{b1}) mismatch: got {got}, expected {expected}");
+        }
+
+        // 2. i64 -> f32 -> f64 -> f32 -> i64 round-trip bit parity:
+        //    Kernel: roundtrip(v: i64) -> i64
+        //    IntToFloat(F32) then FloatToFloat(F64) then FloatToFloat(F32) then FloatToInt(I64)
+        let mut m_rt = MetalModule::new("rt_i64_f32_f64");
+        m_rt.kernels.push(MetalKernel {
+            name: "roundtrip".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "v".into(), ty: i64_ty.clone(), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: i64_ty.clone(),
+            body: vec![
+                // i64 -> f32
+                MetalNode::new("i2f32", MetalOp::IntToFloat { val: "v".into() }).with_ty(f32_ty.clone(), RegClass::Xmm),
+                // f32 -> f64
+                MetalNode::new("f322f64", MetalOp::FloatToFloat { val: "i2f32".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                // f64 -> f32
+                MetalNode::new("f642f32", MetalOp::FloatToFloat { val: "f322f64".into() }).with_ty(f32_ty.clone(), RegClass::Xmm),
+                // f32 -> i64
+                MetalNode::new("f2i64", MetalOp::FloatToInt { val: "f642f32".into() }).with_ty(i64_ty.clone(), RegClass::Gp),
+                MetalNode::new("ret", MetalOp::Return { value: Some("f2i64".into()) }).with_ty(i64_ty.clone(), RegClass::Gp),
+            ],
+        });
+        let vr = verify_module(&m_rt, None, false);
+        assert!(vr.passed, "verify_module for roundtrip failed: {:?}", vr.diagnostics);
+        let jit_rt = jit_artifact(&m_rt);
+        let frt: fn(i64) -> i64 = unsafe { jit_rt.get_fn("roundtrip").expect("missing roundtrip") };
+        // Small values that fit exactly in f32 (24-bit mantissa): should round-trip perfectly
+        for v in [0i64, 1, -1, 16_777_215, -16_777_215, 100, -100, 12345] {
+            assert_eq!(frt(v), v, "roundtrip({v}) should be identity for small values");
+        }
+        // Values that exceed f32 precision will lose low bits, but the round-trip
+        // through f32->f64->f32 is lossless (no extra precision lost). Just verify it
+        // doesn't panic and returns a deterministic result.
+        let big = 1_000_000_000i64;
+        let r1 = frt(big);
+        let r2 = frt(big);
+        assert_eq!(r1, r2, "roundtrip must be deterministic");
     }
 
     #[test]

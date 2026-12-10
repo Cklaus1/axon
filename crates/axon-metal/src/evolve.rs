@@ -318,6 +318,7 @@ fn collect_used_ids(op: &MetalOp, out: &mut std::collections::HashSet<String>) {
         | MetalOp::VMov { val }
         | MetalOp::IntToFloat { val }
         | MetalOp::FloatToInt { val }
+        | MetalOp::FloatToFloat { val }
         | MetalOp::Sqrt { val } => {
             out.insert(val.clone());
         }
