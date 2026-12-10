@@ -1813,6 +1813,10 @@ impl LowerCtx {
                         carries.push(LoopCarry { phi_id, init_id, next_id, ty });
                     }
 
+                    // Bottom-up pure-node LICM: hoist non-trapping, loop-invariant arithmetic
+                    // and `SignExtend` out of `loop_body` into the loop preheader (`out`).
+                    Self::hoist_loop_invariants(&iv_id, &carries, &mut loop_body, out);
+
                     let lid = self.fresh("cloop");
                     out.push(
                         MetalNode::new(
@@ -1837,7 +1841,175 @@ impl LowerCtx {
         Ok(())
     }
 
-    /// Fail closed if any variable binding changed while inside an `If` body. The
+/// Collect every SSA id defined inside `nodes` (including nested `CountedLoop` IVs and carries).
+fn collect_defined_ids(nodes: &[MetalNode], out: &mut std::collections::HashSet<String>) {
+    for n in nodes {
+        out.insert(n.id.clone());
+        match &n.op {
+            MetalOp::If { then_body, else_body, .. } => {
+                Self::collect_defined_ids(then_body, out);
+                Self::collect_defined_ids(else_body, out);
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                Self::collect_defined_ids(body, out);
+                Self::collect_defined_ids(else_body, out);
+            }
+            MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                Self::collect_defined_ids(body, out);
+            }
+            MetalOp::CountedLoop { iv_id, carries, body, .. } => {
+                out.insert(iv_id.clone());
+                for c in carries {
+                    out.insert(c.phi_id.clone());
+                }
+                Self::collect_defined_ids(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hoist pure, non-trapping, loop-invariant nodes out of `loop_body` into `preheader`.
+///
+/// Safety invariants:
+/// - NEVER hoists `IndexBytes` (0 instructions; `emit.rs` `mark_op_uses` scans same-block prefix).
+/// - NEVER hoists `IntConst` / `FloatConst` (avoids pinning constant regs across nested loops).
+/// - NEVER hoists memory, branch, flag, async/token, or unproven integer `Div`/`Rem` ops
+///   (preheader executes unconditionally even on 0-trip loops).
+/// - Caps hoisted GP/XMM counts per loop level to prevent register-pool exhaustion.
+fn hoist_loop_invariants(
+    iv_id: &str,
+    carries: &[LoopCarry],
+    loop_body: &mut Vec<MetalNode>,
+    preheader: &mut Vec<MetalNode>,
+) {
+    const MAX_GP_HOISTS: usize = 3;
+    const MAX_SEXT_HOISTS: usize = 4;
+    const MAX_XMM_HOISTS: usize = 4;
+
+    let mut loop_defined: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop_defined.insert(iv_id.to_string());
+    for c in carries {
+        loop_defined.insert(c.phi_id.clone());
+    }
+
+    let mut gp_hoists = 0usize;
+    let mut sext_hoists = 0usize;
+    let mut xmm_hoists = 0usize;
+
+    let orig = std::mem::take(loop_body);
+    let mut kept = Vec::with_capacity(orig.len());
+
+    for node in orig {
+        let mut can_hoist = node.out_token.is_none() && !loop_defined.contains(&node.id);
+        let mut is_sext = false;
+        let is_xmm = matches!(
+            node.class,
+            Some(RegClass::Xmm)
+        ) || matches!(
+            node.ty.as_ref().map(|t| t.strip_secret()),
+            Some(MetalType::Scalar(ScalarType::F64 | ScalarType::F32))
+        );
+
+        if can_hoist {
+            let is_fp_div = matches!(
+                node.ty.as_ref().map(|t| t.strip_secret()),
+                Some(MetalType::Scalar(ScalarType::F64 | ScalarType::F32))
+            );
+            can_hoist = match &node.op {
+                MetalOp::Add { lhs, rhs }
+                | MetalOp::Sub { lhs, rhs }
+                | MetalOp::Mul { lhs, rhs }
+                | MetalOp::BitAnd { lhs, rhs }
+                | MetalOp::BitOr { lhs, rhs }
+                | MetalOp::BitXor { lhs, rhs } => {
+                    !loop_defined.contains(lhs) && !loop_defined.contains(rhs)
+                }
+                MetalOp::Div { lhs, rhs, proven_safe } => {
+                    (*proven_safe || is_fp_div)
+                        && !loop_defined.contains(lhs)
+                        && !loop_defined.contains(rhs)
+                }
+                MetalOp::Rem { lhs, rhs, proven_safe } => {
+                    *proven_safe
+                        && !loop_defined.contains(lhs)
+                        && !loop_defined.contains(rhs)
+                }
+                MetalOp::Fma { a, b, c } => {
+                    !loop_defined.contains(a)
+                        && !loop_defined.contains(b)
+                        && !loop_defined.contains(c)
+                }
+                MetalOp::SignExtend { val } => {
+                    is_sext = true;
+                    !loop_defined.contains(val)
+                }
+                MetalOp::Sar { val, .. }
+                | MetalOp::Shl { val, .. }
+                | MetalOp::Shr { val, .. }
+                | MetalOp::LeaAffine { base: val, .. }
+                | MetalOp::IntToFloat { val }
+                | MetalOp::FloatToInt { val }
+                | MetalOp::FloatToFloat { val }
+                | MetalOp::Sqrt { val }
+                | MetalOp::Round { val, .. }
+                | MetalOp::Abs { val } => !loop_defined.contains(val),
+                // Never hoist IntConst, FloatConst, IndexBytes, VMov, Declassify, Load, Store,
+                // Cmp, Select, branches, loops, calls, async/sync ops, etc.
+                _ => false,
+            };
+        }
+
+        if can_hoist {
+            let within_budget = if is_sext {
+                sext_hoists < MAX_SEXT_HOISTS
+            } else if is_xmm {
+                xmm_hoists < MAX_XMM_HOISTS
+            } else {
+                gp_hoists < MAX_GP_HOISTS
+            };
+            if within_budget {
+                if is_sext {
+                    sext_hoists += 1;
+                } else if is_xmm {
+                    xmm_hoists += 1;
+                } else {
+                    gp_hoists += 1;
+                }
+                preheader.push(node);
+                continue;
+            }
+        }
+
+        loop_defined.insert(node.id.clone());
+        match &node.op {
+            MetalOp::If { then_body, else_body, .. } => {
+                Self::collect_defined_ids(then_body, &mut loop_defined);
+                Self::collect_defined_ids(else_body, &mut loop_defined);
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                Self::collect_defined_ids(body, &mut loop_defined);
+                Self::collect_defined_ids(else_body, &mut loop_defined);
+            }
+            MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                Self::collect_defined_ids(body, &mut loop_defined);
+            }
+            MetalOp::CountedLoop { iv_id: inner_iv, carries: inner_carries, body: inner_body, .. } => {
+                loop_defined.insert(inner_iv.clone());
+                for c in inner_carries {
+                    loop_defined.insert(c.phi_id.clone());
+                }
+                Self::collect_defined_ids(inner_body, &mut loop_defined);
+            }
+            _ => {}
+        }
+        kept.push(node);
+    }
+
+    *loop_body = kept;
+}
+
+/// Fail closed if any variable binding changed while inside an `If` body. The
     /// lowering emits no phi nodes for variables mutated across `If` branches, so any
     /// such mutation would silently miscompile. Only `Return` and `If` are allowed
     /// inside branches, so this check is cheap and airtight.
@@ -5455,5 +5627,161 @@ def shr_const(x: int) -> int:
             "Secret F64 must keep Mul");
         assert!(nodes.iter().any(|n| matches!(n.op, MetalOp::Add { .. })),
             "Secret F64 must keep Add");
+    }
+
+    #[test]
+    fn test_counted_loop_licm_hoists_sgemm_invariants() {
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+        // 3D sgemm with `int M, N, K`: `i * K` and `SignExtend(K)`/`SignExtend(N)` must be
+        // hoisted out of the innermost `k` loop while `IndexBytes` and `Load` stay inside.
+        let sgemm = PolyFunction {
+            name: "sgemm_licm".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("C", PolyType::PtrF32),
+                Param::new("A", PolyType::PtrF32),
+                Param::new("B", PolyType::PtrF32),
+                Param::new("M", PolyType::I32),
+                Param::new("N", PolyType::I32),
+                Param::new("K", PolyType::I32),
+            ],
+            ret_type: PolyType::I32,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "M".into() },
+                    step: None,
+                    body: vec![Stmt::ForRange {
+                        var: "j".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "N".into() },
+                        step: None,
+                        body: vec![
+                            Stmt::VarDecl {
+                                name: "acc".into(),
+                                ty: Some(PolyType::F32),
+                                init: Expr::FloatLit { value: 0.0 },
+                            },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::IntLit { value: 0 },
+                                end: Expr::Var { name: "K".into() },
+                                step: None,
+                                body: vec![Stmt::Assign {
+                                    name: "acc".into(),
+                                    value: Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::Var { name: "acc".into() }),
+                                        rhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(Expr::Index {
+                                                base: Box::new(Expr::Var { name: "A".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "K".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "k".into() }),
+                                                }),
+                                            }),
+                                            rhs: Box::new(Expr::Index {
+                                                base: Box::new(Expr::Var { name: "B".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "k".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "N".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                                }),
+                                            }),
+                                        }),
+                                    },
+                                }],
+                            },
+                            Stmt::IndexAssign {
+                                array: "C".into(),
+                                index: Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                        rhs: Box::new(Expr::Var { name: "N".into() }),
+                                    }),
+                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                },
+                                value: Expr::Var { name: "acc".into() },
+                            },
+                        ],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "M".into() }) },
+            ],
+        };
+        let pm = PolyModule {
+            name: "sgemm_licm".into(),
+            functions: vec![sgemm],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("sgemm_licm must lower");
+
+        // Walk to innermost `k` CountedLoop body.
+        let i_body = mm.kernels[0]
+            .body
+            .iter()
+            .find_map(|n| match &n.op {
+                MetalOp::CountedLoop { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("outer i loop");
+        let j_body = i_body
+            .iter()
+            .find_map(|n| match &n.op {
+                MetalOp::CountedLoop { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("middle j loop");
+        let k_body = j_body
+            .iter()
+            .find_map(|n| match &n.op {
+                MetalOp::CountedLoop { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("inner k loop");
+
+        assert!(
+            !k_body.iter().any(|n| matches!(n.op, MetalOp::SignExtend { .. })),
+            "LICM must hoist all SignExtend nodes out of innermost k loop: {k_body:?}"
+        );
+        // Only `k * N` Mul should remain inside `k_body` (`i * K` hoisted out of both k and j).
+        let k_muls = k_body.iter().filter(|n| matches!(n.op, MetalOp::Mul { .. })).count();
+        assert_eq!(k_muls, 1, "only k*N Mul should remain in k_body, got {k_muls}");
+        // `IndexBytes` must stay inside `k_body` alongside its `Load`s.
+        let k_idx_bytes = k_body
+            .iter()
+            .filter(|n| matches!(n.op, MetalOp::IndexBytes { .. }))
+            .count();
+        assert_eq!(k_idx_bytes, 2, "IndexBytes must never be hoisted out of k_body");
+        // `i * K` Mul must have cascaded all the way into `i_body` (outside `j` loop)!
+        assert!(
+            i_body.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
+            "i * K should hoist out of j loop into i_body"
+        );
+        // `SignExtend(K)` and `SignExtend(N)` must have cascaded out of `i` loop into kernel preheader!
+        assert!(
+            mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::SignExtend { .. })),
+            "SignExtend(K/N) must hoist to kernel preheader"
+        );
     }
 }

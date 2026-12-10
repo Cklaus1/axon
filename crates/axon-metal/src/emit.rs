@@ -447,6 +447,55 @@ fn mark_op_uses(
     }
 }
 
+/// Return true if `target_id` is referenced by any node in `body[start_idx..]`.
+fn suffix_uses_id(body: &[MetalNode], start_idx: usize, target_id: &str) -> bool {
+    let mut uses = HashMap::new();
+    for i in start_idx..body.len() {
+        mark_op_uses(&body[i].op, i, &body[..i], &mut uses);
+        if uses.contains_key(target_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return true if any node in `nodes` (recursively) aliases `target_id` via `VMov` or `Declassify`.
+fn nodes_alias_id(nodes: &[MetalNode], target_id: &str) -> bool {
+    let mut aliases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    aliases.insert(target_id);
+    fn scan<'a>(nodes: &'a [MetalNode], aliases: &mut std::collections::HashSet<&'a str>) -> bool {
+        for n in nodes {
+            match &n.op {
+                MetalOp::VMov { val } | MetalOp::Declassify { val }
+                    if aliases.contains(val.as_str()) =>
+                {
+                    return true;
+                }
+                MetalOp::If { then_body, else_body, .. } => {
+                    if scan(then_body, aliases) || scan(else_body, aliases) {
+                        return true;
+                    }
+                }
+                MetalOp::Mask { body, else_body, .. } => {
+                    if scan(body, aliases) || scan(else_body, aliases) {
+                        return true;
+                    }
+                }
+                MetalOp::Loop { body, .. }
+                | MetalOp::CountedLoop { body, .. }
+                | MetalOp::WhileMask { body, .. } => {
+                    if scan(body, aliases) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    scan(nodes, &mut aliases)
+}
+
 /// Sign-extend low 32 bits of GP register `src` into full 64-bit `dst` (`movsxd dst, src32`).
 fn emit_x86_movsxd(asm: &mut X86Asm, dst: Reg64, src: Reg64) {
     let d = dst as u8;
@@ -539,6 +588,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     let mut used_xmms: Vec<u8> = Vec::new();
     let mut i32_gp_params: Vec<Reg64> = Vec::new();
     let mut u32_gp_params: Vec<Reg64> = Vec::new();
+    let mut canonical_i32_params: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut gp_idx = 0usize;
     let mut xmm_idx = 0usize;
@@ -575,7 +625,12 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 let r = SYSV_ARG_REGS[gp_idx];
                 init_reg_map.insert(p.name.clone(), r);
                 match p.ty.strip_secret() {
-                    MetalType::Scalar(ScalarType::I32) => i32_gp_params.push(r),
+                    MetalType::Scalar(ScalarType::I32) => {
+                        i32_gp_params.push(r);
+                        if matches!(p.ty, MetalType::Scalar(ScalarType::I32)) {
+                            canonical_i32_params.insert(p.name.clone());
+                        }
+                    }
                     MetalType::Scalar(ScalarType::U32) => u32_gp_params.push(r),
                     _ => {}
                 }
@@ -634,6 +689,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         }
 
         let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_inplace: HashMap<String, u8> = HashMap::new();
         emit_x86_nodes(
             &k.body,
             k.no_frame,
@@ -649,6 +705,8 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
             &mut free_xmms,
             &mut xmm_owner,
             &outer_pinned,
+            &canonical_i32_params,
+            &empty_inplace,
             callee_prologue,
             callee_used,
         )?;
@@ -855,6 +913,8 @@ fn emit_x86_nodes(
     free_xmms: &mut Vec<u8>,
     xmm_owner: &mut Vec<(u8, String)>,
     outer_pinned: &std::collections::HashSet<String>,
+    canonical_i32_params: &std::collections::HashSet<String>,
+    inplace_fma_targets: &HashMap<String, u8>,
     callee_saved_prologue: &[Reg64],
     callee_saved_used: &mut Vec<Reg64>,
 ) -> Result<()> {
@@ -1295,9 +1355,15 @@ fn emit_x86_nodes(
                     }
                 }
                 let sr = get_reg(reg_map, val)?;
-                let dst = alloc_reg(&node.id)?;
-                emit_x86_movsxd(asm, dst, sr);
-                reg_map.insert(node.id.clone(), dst);
+                if canonical_i32_params.contains(val) {
+                    // SysV AMD64 I32 params are already sign-extended to 64 bits in the prologue
+                    // and live in immutable parameter registers: zero-cost alias!
+                    reg_map.insert(node.id.clone(), sr);
+                } else {
+                    let dst = alloc_reg(&node.id)?;
+                    emit_x86_movsxd(asm, dst, sr);
+                    reg_map.insert(node.id.clone(), dst);
+                }
             }
             MetalOp::Fma { a, b, c } => {
                 let ax = get_xmm(xmm_map, a)?;
@@ -1325,12 +1391,26 @@ fn emit_x86_nodes(
                         });
                     }
                 }
-                // `alloc_xmm` only pops dead/free XMMs (`last_use < idx`), so `dst` is
-                // disjoint from live `ax`, `bx`, and `cx`.
-                let dst = alloc_xmm(&node.id)?;
-                if dst != cx {
-                    asm.movapd_xmm(dst, cx);
-                }
+                // If this Fma is proven safe for in-place accumulation into a CountedLoop
+                // carry register (`c == phi_id`, `phi_id` dead after this node, no aliases),
+                // write directly into `target_x` with zero `movapd` and zero scratch XMM alloc.
+                let dst = if let Some(&target_x) = inplace_fma_targets.get(&node.id) {
+                    if target_x == cx && target_x != ax && target_x != bx {
+                        target_x
+                    } else {
+                        let d = alloc_xmm(&node.id)?;
+                        if d != cx {
+                            asm.movapd_xmm(d, cx);
+                        }
+                        d
+                    }
+                } else {
+                    let d = alloc_xmm(&node.id)?;
+                    if d != cx {
+                        asm.movapd_xmm(d, cx);
+                    }
+                    d
+                };
                 if af32 {
                     emit_x86_vfmadd231ss(asm, dst, ax, bx);
                     xmm_f32.insert(node.id.clone());
@@ -1774,6 +1854,7 @@ fn emit_x86_nodes(
                 if let Some(p) = true_patch {
                     asm.patch_rel32(p, asm.pos());
                 }
+                let empty_inplace: HashMap<String, u8> = HashMap::new();
                 emit_x86_nodes(
                     then_body,
                     no_frame,
@@ -1789,6 +1870,8 @@ fn emit_x86_nodes(
                     &mut then_free_x,
                     &mut then_owner_x,
                     &branch_pinned,
+                    canonical_i32_params,
+                    &empty_inplace,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
@@ -1828,6 +1911,8 @@ fn emit_x86_nodes(
                         &mut else_free_x,
                         &mut else_owner_x,
                         &branch_pinned,
+                        canonical_i32_params,
+                        &empty_inplace,
                         callee_saved_prologue,
                         callee_saved_used,
                     )?;
@@ -1856,7 +1941,7 @@ fn emit_x86_nodes(
                 // Allocate dedicated register per carry and initialize from outer `init_id`
                 // BEFORE the header check so 0-trip loops preserve initial values cleanly.
                 let mut gp_carries: Vec<(Reg64, String)> = Vec::new();
-                let mut xmm_carries: Vec<(u8, String, bool)> = Vec::new();
+                let mut xmm_carries: Vec<(u8, String, String, bool)> = Vec::new();
                 for c in carries {
                     match &c.ty {
                         MetalType::Scalar(ScalarType::I64) => {
@@ -1890,7 +1975,7 @@ fn emit_x86_nodes(
                             } else {
                                 xmm_f32.remove(&c.phi_id);
                             }
-                            xmm_carries.push((phi_x, c.next_id.clone(), want_f32));
+                            xmm_carries.push((phi_x, c.phi_id.clone(), c.next_id.clone(), want_f32));
                         }
                         other => {
                             return Err(MetalError::EmitError {
@@ -1909,19 +1994,67 @@ fn emit_x86_nodes(
                 asm.cmp_r64_r64(iv_r, end_r);
                 let j_exit = asm.jcc_rel32_placeholder(if *step > 0 { 0x8D } else { 0x8E });
 
-                // Pin every outer-owned register + `iv_id` + `end` + all carry `phi_id`s so
+                // Pin every outer-live register + `iv_id` + `end` + all carry `phi_id`s so
                 // body scratch recycling never clobbers loop-live state across iterations.
+                // Registers owned ONLY by pre-loop `start` / `init_id` values that are dead
+                // inside `body` and dead after this `CountedLoop` are immediately recycled into
+                // `body_free` / `body_free_x`, reclaiming up to 1 GP/XMM reg per nesting level!
                 let mut loop_pinned = outer_pinned.clone();
                 loop_pinned.insert(iv_id.clone());
                 loop_pinned.insert(end.clone());
-                for (_, owner) in reg_owner.iter() {
-                    loop_pinned.insert(owner.clone());
-                }
-                for (_, owner) in xmm_owner.iter() {
-                    loop_pinned.insert(owner.clone());
-                }
                 for c in carries {
                     loop_pinned.insert(c.phi_id.clone());
+                }
+
+                let mut body_free = free_regs.clone();
+                let mut body_owner: Vec<(Reg64, String)> = Vec::with_capacity(reg_owner.len());
+                for (r, owner) in reg_owner.iter() {
+                    let is_preloop_init =
+                        owner == start || carries.iter().any(|c| c.init_id == *owner);
+                    let live_after = outer_pinned.contains(owner)
+                        || last_use.get(owner).copied().unwrap_or(0) > idx;
+                    let live_in_loop = loop_pinned.contains(owner)
+                        || suffix_uses_id(body, 0, owner);
+                    let aliased_live = is_preloop_init
+                        && reg_map.iter().any(|(k, &rk)| {
+                            rk == *r
+                                && k != owner
+                                && (outer_pinned.contains(k)
+                                    || loop_pinned.contains(k)
+                                    || last_use.get(k).copied().unwrap_or(0) > idx
+                                    || suffix_uses_id(body, 0, k))
+                        });
+                    if !is_preloop_init || live_after || live_in_loop || aliased_live {
+                        loop_pinned.insert(owner.clone());
+                        body_owner.push((*r, owner.clone()));
+                    } else if !body_free.contains(r) {
+                        body_free.push(*r);
+                    }
+                }
+
+                let mut body_free_x = free_xmms.clone();
+                let mut body_owner_x: Vec<(u8, String)> = Vec::with_capacity(xmm_owner.len());
+                for (x, owner) in xmm_owner.iter() {
+                    let is_preloop_init = carries.iter().any(|c| c.init_id == *owner);
+                    let live_after = outer_pinned.contains(owner)
+                        || last_use.get(owner).copied().unwrap_or(0) > idx;
+                    let live_in_loop = loop_pinned.contains(owner)
+                        || suffix_uses_id(body, 0, owner);
+                    let aliased_live = is_preloop_init
+                        && xmm_map.iter().any(|(k, &xk)| {
+                            xk == *x
+                                && k != owner
+                                && (outer_pinned.contains(k)
+                                    || loop_pinned.contains(k)
+                                    || last_use.get(k).copied().unwrap_or(0) > idx
+                                    || suffix_uses_id(body, 0, k))
+                        });
+                    if !is_preloop_init || live_after || live_in_loop || aliased_live {
+                        loop_pinned.insert(owner.clone());
+                        body_owner_x.push((*x, owner.clone()));
+                    } else if !body_free_x.contains(x) {
+                        body_free_x.push(*x);
+                    }
                 }
 
                 let mut body_reg_map = reg_map.clone();
@@ -1931,10 +2064,33 @@ fn emit_x86_nodes(
                 let mut body_cmp_map = cmp_map.clone();
                 let mut body_fcmp_map = fcmp_map.clone();
                 let mut body_idx_map = index_bytes_map.clone();
-                let mut body_free = free_regs.clone();
-                let mut body_owner = reg_owner.clone();
-                let mut body_free_x = free_xmms.clone();
-                let mut body_owner_x = xmm_owner.clone();
+
+                // Detect top-level `Fma { a, b, c }` carry accumulators safe for in-place
+                // emission directly into `phi_x` (eliminating both pre-FMA and back-edge `movapd`).
+                let mut inplace_fma_targets: HashMap<String, u8> = HashMap::new();
+                for (phi_x, phi_id, next_id, _) in &xmm_carries {
+                    let shared_with_other = carries.iter().any(|other| {
+                        other.phi_id != *phi_id
+                            && (other.next_id == *phi_id || other.next_id == *next_id)
+                    });
+                    if shared_with_other {
+                        continue;
+                    }
+                    if let Some((fma_idx, fma_node)) =
+                        body.iter().enumerate().find(|(_, n)| n.id == *next_id)
+                    {
+                        if let MetalOp::Fma { a, b, c } = &fma_node.op {
+                            if c == phi_id
+                                && a != phi_id
+                                && b != phi_id
+                                && !nodes_alias_id(&body[..fma_idx], phi_id)
+                                && !suffix_uses_id(body, fma_idx + 1, phi_id)
+                            {
+                                inplace_fma_targets.insert(next_id.clone(), *phi_x);
+                            }
+                        }
+                    }
+                }
 
                 emit_x86_nodes(
                     body,
@@ -1951,6 +2107,8 @@ fn emit_x86_nodes(
                     &mut body_free_x,
                     &mut body_owner_x,
                     &loop_pinned,
+                    canonical_i32_params,
+                    &inplace_fma_targets,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
@@ -1988,7 +2146,7 @@ fn emit_x86_nodes(
 
                 // Parallel-safe back-edge updates for XMM carries.
                 if xmm_carries.len() == 1 {
-                    let (phi_x, ref next_id, want_f32) = xmm_carries[0];
+                    let (phi_x, _, ref next_id, want_f32) = xmm_carries[0];
                     if body_xmm_f32.contains(next_id) != want_f32 {
                         return Err(MetalError::EmitError {
                             target: "x86_64".into(),
@@ -2001,7 +2159,7 @@ fn emit_x86_nodes(
                     }
                 } else if xmm_carries.len() > 1 {
                     let mut next_xmms = Vec::with_capacity(xmm_carries.len());
-                    for (_, next_id, want_f32) in &xmm_carries {
+                    for (_, _, next_id, want_f32) in &xmm_carries {
                         if body_xmm_f32.contains(next_id) != *want_f32 {
                             return Err(MetalError::EmitError {
                                 target: "x86_64".into(),
@@ -2011,10 +2169,10 @@ fn emit_x86_nodes(
                         next_xmms.push(get_xmm(&body_xmm_map, next_id)?);
                     }
                     let any_alias = next_xmms.iter().enumerate().any(|(i, nx)| {
-                        xmm_carries.iter().enumerate().any(|(j, (px, _, _))| i != j && px == nx)
+                        xmm_carries.iter().enumerate().any(|(j, (px, _, _, _))| i != j && px == nx)
                     });
                     if !any_alias {
-                        for ((phi_x, _, _), next_x) in xmm_carries.iter().zip(next_xmms.iter()) {
+                        for ((phi_x, _, _, _), next_x) in xmm_carries.iter().zip(next_xmms.iter()) {
                             if phi_x != next_x {
                                 asm.movapd_xmm(*phi_x, *next_x);
                             }
@@ -2023,7 +2181,7 @@ fn emit_x86_nodes(
                         for next_x in &next_xmms {
                             emit_x86_push_xmm64(asm, *next_x);
                         }
-                        for (phi_x, _, _) in xmm_carries.iter().rev() {
+                        for (phi_x, _, _, _) in xmm_carries.iter().rev() {
                             emit_x86_pop_xmm64(asm, *phi_x);
                         }
                     }
@@ -9639,5 +9797,194 @@ mod tests {
                 assert_eq!(c_m[i * n + j].to_bits(), want.to_bits(), "sgemm_int_n({i},{j})");
             }
         }
+    }
+
+    #[test]
+    fn test_x86_counted_loop_inplace_fma_and_licm() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+        // 1. Dynamic dot_f64_inplace(a, b, n) -> f64: must accumulate via `vfmadd231sd`
+        //    directly into the carry XMM register with ZERO `movapd` inside the loop!
+        let dot_fn = PolyFunction {
+            name: "dot_f64_inplace".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl {
+                    name: "acc".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::FloatLit { value: 0.0 },
+                },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                                rhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "b".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+
+        // 2. Multi-carry swap guard: `prev = acc; acc = fma(a[i], b[i], acc)` where `prev`'s
+        //    carry reads old `acc` (`phi_acc`) AFTER or via back-edge — in-place FMA MUST be
+        //    disabled so `prev` receives the previous iteration's `acc`!
+        let swap_guard_fn = PolyFunction {
+            name: "fma_carry_prev_guard".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl {
+                    name: "acc".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::FloatLit { value: 1.0 },
+                },
+                Stmt::VarDecl {
+                    name: "prev".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::FloatLit { value: 0.0 },
+                },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![
+                        Stmt::VarDecl {
+                            name: "next_acc".into(),
+                            ty: Some(PolyType::F64),
+                            init: Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var { name: "acc".into() }),
+                                rhs: Box::new(Expr::BinOp {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(Expr::Index {
+                                        base: Box::new(Expr::Var { name: "a".into() }),
+                                        index: Box::new(Expr::Var { name: "i".into() }),
+                                    }),
+                                    rhs: Box::new(Expr::Index {
+                                        base: Box::new(Expr::Var { name: "b".into() }),
+                                        index: Box::new(Expr::Var { name: "i".into() }),
+                                    }),
+                                }),
+                            },
+                        },
+                        Stmt::Assign {
+                            name: "prev".into(),
+                            value: Expr::Var { name: "acc".into() },
+                        },
+                        Stmt::Assign {
+                            name: "acc".into(),
+                            value: Expr::Var { name: "next_acc".into() },
+                        },
+                    ],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "prev".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "inplace_fma".into(),
+            functions: vec![dot_fn, swap_guard_fn],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("inplace_fma module must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let art = emit_metal_x86_64(&mm, None).expect("emit x86_64");
+        let dot_off = *art.artifact.symbols.get("dot_f64_inplace").unwrap();
+        let dot_end = art
+            .artifact
+            .symbols
+            .values()
+            .copied()
+            .filter(|&o| o > dot_off)
+            .min()
+            .unwrap_or(art.artifact.code.len());
+        let dot_code = &art.artifact.code[dot_off..dot_end];
+        // Verify `vfmadd231sd` (VEX 3-byte `c4 .. b9`) is emitted.
+        let fma_pos = dot_code
+            .windows(5)
+            .position(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x83) == 0x81 && w[3] == 0xB9)
+            .expect("dot_f64_inplace must emit vfmadd231sd");
+        // Verify there is NO `movapd` (`66 0f 28` or `66 4x 0f 28`) anywhere inside the 16-byte
+        // window immediately before or after `vfmadd231sd` (in-place accumulation eliminated both!).
+        let win_lo = fma_pos.saturating_sub(10);
+        let win_hi = (fma_pos + 12).min(dot_code.len());
+        let win = &dot_code[win_lo..win_hi];
+        let has_movapd_around_fma = win.windows(3).any(|w| w == [0x66, 0x0F, 0x28])
+            || win.windows(4).any(|w| w[0] == 0x66 && (w[1] & 0xF0) == 0x40 && w[2] == 0x0F && w[3] == 0x28);
+        assert!(
+            !has_movapd_around_fma,
+            "in-place carry FMA must eliminate movapd before and after vfmadd231sd"
+        );
+
+        let jit = jit_artifact(&mm);
+        let dot_jit: fn(*const f64, *const f64, i32) -> f64 =
+            unsafe { jit.get_fn("dot_f64_inplace").unwrap() };
+        let swap_jit: fn(*const f64, *const f64, i64) -> f64 =
+            unsafe { jit.get_fn("fma_carry_prev_guard").unwrap() };
+
+        let a: Vec<f64> = (0..128).map(|i| (i as f64) * 0.125 - 3.0).collect();
+        let b: Vec<f64> = (0..128).map(|i| (i as f64) * 0.25 + 1.5).collect();
+        let mut want_dot = 0.0f64;
+        for i in 0..128 {
+            want_dot = a[i].mul_add(b[i], want_dot);
+        }
+        assert_eq!(dot_jit(a.as_ptr(), b.as_ptr(), 128).to_bits(), want_dot.to_bits());
+        assert_eq!(dot_jit(a.as_ptr(), b.as_ptr(), 0).to_bits(), 0.0f64.to_bits());
+
+        // Check multi-carry guard: `prev` must equal `acc` from iteration n-2 (NOT iteration n-1)!
+        let mut acc = 1.0f64;
+        let mut prev = 0.0f64;
+        for i in 0..16 {
+            let next_acc = a[i].mul_add(b[i], acc);
+            prev = acc;
+            acc = next_acc;
+        }
+        assert_eq!(
+            swap_jit(a.as_ptr(), b.as_ptr(), 16).to_bits(),
+            prev.to_bits(),
+            "multi-carry swap guard must preserve old phi_acc for `prev`"
+        );
     }
 }
