@@ -330,6 +330,7 @@ def compute_balanced_graduated(
 def sweep_calibrated_verdict_threshold(
     scored: list[tuple[float, str]],
     max_false_approve_rate: float = 0.02,
+    min_tau: float | None = None,
 ) -> dict[str, Any]:
     """Sweep candidate verdict thresholds on a calibration slice to find the best ``tau``.
 
@@ -341,6 +342,10 @@ def sweep_calibrated_verdict_threshold(
     with ``fa_rate <= max_false_approve_rate``, pick the one maximizing
     ``(approve_reached_grad, approve_recall, balanced_acc, -fa_rate, -abs(tau))``
     (fallback ``tau = 0.0`` if none qualify).
+
+    When *min_tau* is not ``None``, candidates with ``tau < min_tau`` are skipped
+    (except ``0.0``, which is always kept) so the calibration cannot drift into
+    unsafe territory on small slices.
     """
     n = len(scored)
     eps = 1e-6
@@ -357,6 +362,9 @@ def sweep_calibrated_verdict_threshold(
     best_result: dict[str, Any] | None = None
 
     for tau in sorted_candidates:
+        if min_tau is not None and tau < min_tau and tau != 0.0:
+            continue  # candidate below the min_tau floor (0.0 is always kept)
+
         false_approve_count = 0
         total_approve = 0
         true_approve = 0
@@ -764,6 +772,7 @@ def train_reviewer_lora(
 
     before_val = _eval_verdict_loss(val_rows)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.1)
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
 
@@ -790,7 +799,9 @@ def train_reviewer_lora(
         ep_val = _eval_verdict_loss(val_rows)
         ep_val["epoch"] = _ep
         ep_val["train_loss"] = round(last_train_loss, 4)
+        ep_val["lr"] = round(float(opt.param_groups[0]["lr"]), 8)
         epoch_history.append(ep_val)
+        sched.step()
 
         ep_fa_rate = ep_val["false_approve_count"] / max(ep_val["n"], 1)
         if ep_fa_rate <= 0.02:  # Accept up to 2% false approve rate
@@ -825,7 +836,12 @@ def train_reviewer_lora(
         _, calib_scored = _eval_verdict_loss(calib_rows, tau=0.0, return_scored=True)
 
     if calib_scored:
-        calib_res = sweep_calibrated_verdict_threshold(calib_scored, max_false_approve_rate=0.02)
+        if len(calib_scored) < 100:
+            calib_res = sweep_calibrated_verdict_threshold(
+                calib_scored, max_false_approve_rate=0.0, min_tau=-0.6
+            )
+        else:
+            calib_res = sweep_calibrated_verdict_threshold(calib_scored, max_false_approve_rate=0.02)
         verdict_threshold_tau = float(calib_res["tau"])
 
     # Evaluate at calibrated tau on the SAME already-scored val_rows margins
@@ -1371,6 +1387,60 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(result3["approve_recall"], 0.0)  # 0/2
         self.assertEqual(result3["reject_recall"], 1.0)   # 2/2
         self.assertEqual(result3["false_approve_count"], 0)
+
+    def test_sweep_calibrated_verdict_threshold_min_tau(self) -> None:
+        """Hermetic: min_tau floor and zero-FA strictness enforced together.
+
+        With max_false_approve_rate=0.0 and min_tau=-0.6, the sweep must:
+        1. Refuse any candidate with tau < -0.6 (except 0.0).
+        2. Refuse any candidate with false_approve_count > 0.
+        3. Still find a safe tau in [-0.6, 0.0] when one exists.
+
+        Fixture: 6 APPROVE rows (margins 0.5, 0.3, -0.15, -0.25, -0.5, -0.55) and
+        6 CR rows (margins -0.65, -0.7, -0.75, -0.8, -0.85, -0.9).  At tau=0.0,
+        approve_recall = 0.3333 (2/6) and fa_rate = 0.0.  A tau in (-0.65, -0.55)
+        lifts approve_recall to 0.6667 (4/6) at 0 FA.  Without the min_tau floor
+        the sweep could drift below -0.6; the floor prevents that.
+        """
+        scored: list[tuple[float, str]] = [
+            (0.5, "APPROVE"), (0.3, "APPROVE"), (-0.15, "APPROVE"),
+            (-0.25, "APPROVE"), (-0.5, "APPROVE"), (-0.55, "APPROVE"),
+            (-0.65, "CHANGES_REQUESTED"), (-0.7, "CHANGES_REQUESTED"),
+            (-0.75, "CHANGES_REQUESTED"), (-0.8, "CHANGES_REQUESTED"),
+            (-0.85, "CHANGES_REQUESTED"), (-0.9, "CHANGES_REQUESTED"),
+        ]
+
+        # Baseline at tau=0.0: approve_recall = 2/6 = 0.3333, 0 false approves.
+        baseline = score_verdict_margins(scored, tau=0.0)
+        self.assertEqual(baseline["approve_recall"], 0.3333)
+        self.assertEqual(baseline["false_approve_count"], 0)
+
+        # With strict zero-FA and min_tau=-0.6, the sweep should find tau in
+        # [-0.6, 0.0] with 0 false approves and better recall than 0.0.
+        result = sweep_calibrated_verdict_threshold(
+            scored, max_false_approve_rate=0.0, min_tau=-0.6
+        )
+        # The chosen tau must be within the allowed floor.
+        self.assertGreaterEqual(result["tau"], -0.6,
+            f"tau {result['tau']} should be >= -0.6 (min_tau floor)")
+        self.assertLessEqual(result["tau"], 0.0,
+            f"tau {result['tau']} should be <= 0.0")
+        # Strict zero false-approve enforcement.
+        self.assertEqual(result["false_approve_count"], 0,
+            "max_false_approve_rate=0.0 should enforce zero false approves")
+        # Should find a tau that improves recall over the 0.0 baseline.
+        self.assertGreater(result["approve_recall"], 0.3333,
+            "Sweep should find tau that improves recall over 0.0 baseline")
+
+        # Verify that without the min_tau floor, the sweep finds an equally safe
+        # or better result (0 FA, same or lower tau).
+        result_no_floor = sweep_calibrated_verdict_threshold(
+            scored, max_false_approve_rate=0.0
+        )
+        self.assertEqual(result_no_floor["false_approve_count"], 0,
+            "Zero-FA constraint should still hold without floor")
+        self.assertLessEqual(result_no_floor["tau"], result["tau"],
+            "Without min_tau floor, sweep tau should be <= floored result")
 
 
 def _parse_cli_args(argv: list[str] | None = None) -> Any:
