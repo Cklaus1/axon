@@ -43,7 +43,10 @@ LEGACY_FILES = ("RSI_FLYWHEEL_STATE.json", "ARCHEVOLVE_MAP_ELITES.json",
 INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "local_distill_dpo.jsonl",
                 "subtle_bug_review_dpo.jsonl", "multifile_swe_decomp_sft.jsonl",
-                "deep_reasoning_compact_sft.jsonl", "multimodal_crossmodal_sft.jsonl")
+                "deep_reasoning_compact_sft.jsonl", "multimodal_crossmodal_sft.jsonl",
+                "axon_metal_lang_sft.jsonl", "repair_trajectories_sft.jsonl",
+                "world_asset_towers_sft.jsonl", "omniworld_multiview_zpd_master.jsonl",
+                "coding_adversarial_searchtree_dpo.jsonl", "world_frontier_dynamics_sft.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -67,6 +70,9 @@ FRONTIER_LOOPS: dict[int, str] = {
     41: "cere_omni_moe_unified_rsi",
     44: "subtle_bug_review_factory", 45: "multifile_swe_decomposition_factory",
     46: "deep_reasoning_nas_factory", 47: "multimodal_nas_factory",
+    48: "axon_metal_language_factory", 49: "repair_trajectory_factory",
+    50: "world_asset_towers_graft_rsi", 51: "factory_multiview_zpd_enricher",
+    52: "coding_frontier_adversarial_suite_rsi", 57: "world_frontier_dynamics_suite_rsi",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 

@@ -209,6 +209,19 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("multifile_swe_factory", "MULTIFILE_SWE_FACTORY_RECEIPT.json", _generic_receipt),
     ("deep_reasoning_factory", "DEEP_REASONING_FACTORY_RECEIPT.json", _generic_receipt),
     ("multimodal_nas_factory", "MULTIMODAL_NAS_FACTORY_RECEIPT.json", _generic_receipt),
+    ("axon_metal_language_factory", "AXON_METAL_LANG_FACTORY_RECEIPT.json", _generic_receipt),
+    ("repair_trajectory_factory", "REPAIR_TRAJECTORY_FACTORY_RECEIPT.json", _generic_receipt),
+    ("world_asset_towers_graft", "WORLD_ASSET_TOWERS_GRAFT_RECEIPT.json", _generic_receipt),
+    ("factory_multiview_zpd", "FACTORY_MULTIVIEW_ZPD_RECEIPT.json", _generic_receipt),
+    ("concurrency_race_rsi", "CONCURRENCY_RACE_RSI_RECEIPT.json", _generic_receipt),
+    ("perf_complexity_rsi", "PERF_COMPLEXITY_RSI_RECEIPT.json", _generic_receipt),
+    ("property_test_synth_rsi", "PROPERTY_TEST_SYNTH_RSI_RECEIPT.json", _generic_receipt),
+    ("cross_lang_ffi_rsi", "CROSS_LANG_FFI_RSI_RECEIPT.json", _generic_receipt),
+    ("search_tree_backtrack_factory", "SEARCH_TREE_BACKTRACK_FACTORY_RECEIPT.json", _generic_receipt),
+    ("multiagent_economy_rsi", "MULTIAGENT_ECONOMY_RSI_RECEIPT.json", _generic_receipt),
+    ("procedural_worldgen_rsi", "PROCEDURAL_WORLDGEN_RSI_RECEIPT.json", _generic_receipt),
+    ("causal_counterfactual_rsi", "CAUSAL_COUNTERFACTUAL_RSI_RECEIPT.json", _generic_receipt),
+    ("sim2real_calibration_rsi", "SIM2REAL_CALIBRATION_RSI_RECEIPT.json", _generic_receipt),
 ]
 
 

@@ -328,7 +328,7 @@ def _git_commit_record(repo: Path, cur: dict[str, Any], max_loc: int,
     """Build one record from a numstat-parsed commit; returns (rec, kept)."""
     stats["commits_seen"] += 0
     files = cur["files"]
-    if not 2 <= len(files) <= 12:
+    if not 2 <= len(files) <= 30:
         return None, False
     body: list[str] = []
     try:
