@@ -127,6 +127,11 @@ def _atlas(doc: dict) -> tuple[float | None, float, float]:
     return _lat(doc, "scan_s", "wall_ms") or 1.0, float(caps > 0), 1.0
 
 
+def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
+    return _lat(doc, "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s") or 1.0, \
+        float(doc.get("wrong_acc", 1) == 0), 1.0
+
+
 SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("rsi_flywheel", "RSI_FLYWHEEL_STATE.json", _flywheel),
     ("archevolve_elites", "ARCHEVOLVE_MAP_ELITES.json", _elites),
@@ -137,6 +142,10 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("eagle_distill", "qwen4_2048_eagle_distill_live.json", _eagle),
     ("omnipack_knowledge", "OMNIPACK_KNOWLEDGE_RSI_LEADERBOARD.md", _omnipack),
     ("frontier_capability_atlas", "FRONTIER_CAPABILITY_ATLAS.json", _atlas),
+    ("stage_b_llm_bridge", "OMNIWORLD_LLM_BRIDGE_RECEIPT.json", _generic_receipt),
+    ("omnipack_world_v2", "omnipack_world_v2/OMNIPACK_WORLD_V2_RECEIPT.json", _generic_receipt),
+    ("ceremorph", "CEREMORPH_BENCH_RECEIPT.json", _generic_receipt),
+    ("nas_live_refusal", "NAS_LIVE_REFUSAL_RECEIPT.json", _generic_receipt),
 ]
 
 
@@ -358,7 +367,7 @@ def run_self_test() -> dict:
         assert card["micode"]["failfast_saved_s"] == 0.5, card["micode"]
         assert card["micode"]["timeout_escalation_waste_s"] == 250.0, card["micode"]
         eff = [r["efficiency_score"] for r in card["loops"]]
-        assert len(card["loops"]) == 9 and eff == sorted(eff, reverse=True)
+        assert len(card["loops"]) == len(SOURCES) and eff == sorted(eff, reverse=True)
         assert any(b["loop_id"] == "eagle_distill" for b in card["velocity_bottlenecks_top5"])
         assert any(r["status"] == "MISSING" for r in card["loops"])
         md = render_markdown(card)
@@ -384,6 +393,8 @@ def main() -> int:
     ap.add_argument("--write", action="store_true", help="emit leaderboard .md + velocity receipt .json")
     ap.add_argument("--telemetry-dir", default=str(DEFAULT_TELEMETRY_DIR))
     ap.add_argument("--device", default="cpu", help="must be 'cpu' (any GPU target refused)")
+    ap.add_argument("--json", action="store_true",
+                    help="emit JSON to stdout (already the default for --self-test / --run)")
     args = ap.parse_args()
     if args.self_test:
         print(json.dumps(run_self_test(), indent=2))
