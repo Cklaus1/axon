@@ -254,6 +254,8 @@ class SharedImportHeapDaemon:
             s = ln.strip()
             if s in ("(exit)", "(reset)", "(reset-assertions)"):
                 continue
+            if s.startswith("(set-logic ") and s.endswith(")"):
+                continue
             safe_lines.append(ln)
         body = "\n".join(safe_lines)
         if "(check-sat)" not in body:
@@ -685,6 +687,13 @@ def run_self_test() -> dict[str, Any]:
     (assert sorry)
     (check-sat)
     """
+    thm_set_logic = """
+    (set-logic QF_BV)
+    (declare-const x (_ BitVec 32))
+    (assert (= x (_ bv0 32)))
+    (assert (not (= x (_ bv0 32))))
+    (check-sat)
+    """
 
     with tempfile.TemporaryDirectory(prefix="cere_formal_verifier_test_") as tmp:
         cache_db = Path(tmp) / "admission.sqlite"
@@ -710,6 +719,11 @@ def run_self_test() -> dict[str, Any]:
             assert c2["admission_digest"] == c1["admission_digest"]
             assert c2["telemetry"]["cache_hit"] is True and c2["passed"] is True
             assert verify_certificate(c2) is True
+
+            # 2b. (set-logic QF_BV) inside warm daemon — stripped, resolves UNSAT cleanly
+            c_sl = v.verify_declaration("thm_set_logic_bv", thm_set_logic, expected_verdict="UNSAT")
+            assert c_sl["passed"] is True and c_sl["wrong_acc"] == 0
+            assert verify_certificate(c_sl) is True
 
             # 3. Tamper detection on certificate
             tampered = dict(c1)
@@ -738,6 +752,7 @@ def run_self_test() -> dict[str, Any]:
         "cache_hit_ms": round(hit_ms, 3),
         "cold_vs_cache_speedup_x": round(cold_ms / max(hit_ms, 1e-4), 1),
         "comment_invariant_cache_hit": True,
+        "set_logic_stripped": True,
         "tamper_detected": True,
         "banned_axiom_rejected": True,
         "wrong_acc": 0,
