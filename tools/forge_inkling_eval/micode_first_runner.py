@@ -33,7 +33,7 @@ import unittest
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -48,6 +48,8 @@ MAX_ERROR_CHARS = 4000
 # Lazy-import from sibling coding_agent_toolkit (graceful fallback)
 # ---------------------------------------------------------------------------
 _TOOLKIT_AVAILABLE = False
+_MERKLE_AVAILABLE = False
+_merkle_decl_verifier: Any = None
 _CrashTriageParser: Any = None
 _CodeGraphIndex: Any = None
 _redact_text: Any = None
@@ -74,7 +76,26 @@ def _try_import_toolkit() -> None:
         # Catch any other import-time errors to be safe
         _TOOLKIT_AVAILABLE = False
 
+def _try_import_merkle() -> None:
+    """Attempt to import the sibling merkle_decl_verifier (Perf Engine #4). Never raises."""
+    global _MERKLE_AVAILABLE, _merkle_decl_verifier
+    _MERKLE_AVAILABLE = False
+    _merkle_decl_verifier = None
+    try:
+        _sibling_dir = str(Path(__file__).resolve().parent)
+        if _sibling_dir not in sys.path:
+            sys.path.insert(0, _sibling_dir)
+        import merkle_decl_verifier as _mdv
+        _merkle_decl_verifier = _mdv
+        _MERKLE_AVAILABLE = True
+    except ImportError:
+        _MERKLE_AVAILABLE = False
+    except Exception:
+        # Catch any other import-time errors to be safe
+        _MERKLE_AVAILABLE = False
+
 _try_import_toolkit()
+_try_import_merkle()
 
 
 def _build_tool_env(base_env: dict[str, str] | None = None, extra_dirs: list[Path] | None = None) -> dict[str, str]:
@@ -224,6 +245,87 @@ def _git_diff_files(repo: Path, files: list[str] | None = None) -> str:
         if ucp.returncode in (0, 1) and ucp.stdout:
             parts.append(ucp.stdout)
     return "\n".join(parts)
+
+
+def _compute_merkle_impact_cone(repo: Path, files: Sequence[str] | None) -> dict[str, Any] | None:
+    """Aggregate declaration-granular Merkle impact cones for changed .py files.
+
+    Lazily uses `merkle_decl_verifier.diff_files` (Perf Engine #4); returns None
+    gracefully when unavailable. Paths containing 'holdout_b'/'holdout-b' are
+    skipped (Holdout-B sealing guard) and never analyzed. A per-file failure is
+    skipped, never fatal.
+    """
+    if not _MERKLE_AVAILABLE or _merkle_decl_verifier is None or not files:
+        return None
+    try:
+        files_analyzed = 0
+        total_decls = 0
+        changed_decls_count = 0
+        impact_cone_size = 0
+        skip_ratio_sum = 0.0
+        impacted_tests: set[str] = set()
+        per_file: list[dict[str, Any]] = []
+        for rel in files:
+            rel_str = str(rel)
+            low = rel_str.lower()
+            if "holdout_b" in low or "holdout-b" in low:
+                continue  # sealed Holdout-B data: never analyzed
+            if not rel_str.lower().endswith(".py"):
+                continue
+            try:
+                cp = subprocess.run(
+                    ["git", "show", f"HEAD:{rel_str}"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    timeout=30,
+                )
+                if cp.returncode == 0:
+                    before_src = cp.stdout.decode("utf-8", errors="replace")
+                else:
+                    before_src = ""  # new file: no HEAD version
+                try:
+                    after_src = (repo / rel_str).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    after_src = ""
+                if not before_src and not after_src:
+                    continue
+                d = _merkle_decl_verifier.diff_files(
+                    before_src,
+                    after_src,
+                    before_label=f"HEAD:{rel_str}",
+                    after_label=rel_str,
+                )
+            except Exception:
+                continue  # per-file failure is skipped, never fatal
+            files_analyzed += 1
+            total_decls += int(d.get("total_decls_after") or 0)
+            ch = d.get("changed_decls") or {}
+            n_changed = len(ch.get("added") or []) + len(ch.get("removed") or []) + len(ch.get("modified") or [])
+            changed_decls_count += n_changed
+            impact_cone_size += int(d.get("impact_cone_size") or 0)
+            skip_ratio_sum += float(d.get("skip_ratio_pct") or 0.0)
+            impacted_tests.update(d.get("impacted_tests") or [])
+            per_file.append({
+                "file": rel_str,
+                "changed_decls": n_changed,
+                "impact_cone_size": int(d.get("impact_cone_size") or 0),
+                "impacted_tests": sorted(d.get("impacted_tests") or []),
+                "skip_ratio_pct": d.get("skip_ratio_pct"),
+            })
+        if files_analyzed == 0:
+            return None
+        return {
+            "files_analyzed": files_analyzed,
+            "total_decls": total_decls,
+            "changed_decls_count": changed_decls_count,
+            "impact_cone_size": impact_cone_size,
+            "impacted_tests": sorted(impacted_tests),
+            "skip_ratio_pct": round(skip_ratio_sum / files_analyzed, 2),
+            "comment_only": bool(changed_decls_count == 0),
+            "per_file": per_file,
+        }
+    except Exception:
+        return None
 
 
 def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[bool, str]:
@@ -518,6 +620,7 @@ def run_micode_first(
     auto_failfast: bool = True,
     greenfield_timeout_s: int = 90,
     review_grace_s: int = 45,
+    merkle_cone_filter: bool = False,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -547,6 +650,9 @@ def run_micode_first(
 
     review_grace_applied = False
     review_grace_added_s = 0
+    merkle_cone: dict[str, Any] | None = None
+    merkle_prefilter_ran = False
+    merkle_prefilter_failed = False
 
     symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
     attempt_prompt = f"{symbol_ctx}\n\n{prompt}" if symbol_ctx else prompt
@@ -600,6 +706,33 @@ def run_micode_first(
                 f"Error:\n{last_error}\nFix cleanly and verify."
             )
             continue
+
+        # Perf Engine #4: declaration-granular Merkle impact cone for Python edits
+        merkle_cone = _compute_merkle_impact_cone(repo, files)
+
+        # Lightweight fail-early pre-check: targeted impacted tests before full verify
+        merkle_prefilter_ran = False
+        merkle_prefilter_failed = False
+        if (
+            merkle_cone_filter
+            and "pytest" in verify_cmd
+            and merkle_cone
+            and merkle_cone.get("impacted_tests")
+            and float(merkle_cone.get("skip_ratio_pct") or 0.0) >= 20.0
+        ):
+            pre_cmd = verify_cmd + " -k \"" + " or ".join(merkle_cone["impacted_tests"]) + "\""
+            merkle_prefilter_ran = True
+            pf_ok, pf_out = verifier(pre_cmd, repo)
+            if not pf_ok:
+                merkle_prefilter_failed = True
+                last_error = (
+                    f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
+                )[:MAX_ERROR_CHARS]
+                attempt_prompt = (
+                    f"{prompt}\n\nPrevious attempt {attempt} failed the Merkle impact-cone pre-check:\n"
+                    f"{last_error}\nFix the failure cleanly without breaking existing behavior."
+                )
+                continue
 
         verify_ok, verify_out = verifier(verify_cmd, repo)
         if not verify_ok:
@@ -699,6 +832,9 @@ def run_micode_first(
             "failfast_saved_s": failfast_saved_s,
             "review_grace_applied": review_grace_applied,
             "review_grace_s": review_grace_added_s,
+            "merkle_impact_cone": merkle_cone,
+            "merkle_prefilter_ran": merkle_prefilter_ran,
+            "merkle_prefilter_failed": merkle_prefilter_failed,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -714,6 +850,7 @@ def run_micode_first(
             "failfast_saved_s": failfast_saved_s,
             "review_grace_applied": review_grace_applied,
             "review_grace_s": review_grace_added_s,
+            "merkle_impact_cone": merkle_cone,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -759,6 +896,9 @@ def run_micode_first(
         "failfast_saved_s": failfast_saved_s,
         "review_grace_applied": review_grace_applied,
         "review_grace_s": review_grace_added_s,
+        "merkle_impact_cone": merkle_cone,
+        "merkle_prefilter_ran": merkle_prefilter_ran,
+        "merkle_prefilter_failed": merkle_prefilter_failed,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -775,6 +915,7 @@ def run_micode_first(
         "failfast_saved_s": failfast_saved_s,
         "review_grace_applied": review_grace_applied,
         "review_grace_s": review_grace_added_s,
+        "merkle_impact_cone": merkle_cone,
     }
 
 
@@ -1702,6 +1843,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
     p_run.add_argument("--review-grace-s", type=int, default=45,
                        help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
+    p_run.add_argument("--merkle-cone-filter", dest="merkle_cone_filter", action="store_true",
+                       help="Pre-check impacted pytest tests via Merkle impact cone before full verify (fail-early)")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -1743,6 +1886,7 @@ def main(argv: list[str] | None = None) -> int:
             auto_failfast=not args.no_auto_failfast,
             greenfield_timeout_s=args.greenfield_timeout_s,
             review_grace_s=args.review_grace_s,
+            merkle_cone_filter=args.merkle_cone_filter,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2
