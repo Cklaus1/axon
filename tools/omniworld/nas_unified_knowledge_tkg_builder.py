@@ -345,10 +345,28 @@ class KnowledgeTKGStore:
 
     # -- search --------------------------------------------------------------
     def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """bm25-ranked FTS5 search; returns dict rows (id, title, domain, ...)."""
-        match = _fts_match_query(query)
+        """bm25-ranked FTS5 search; returns dict rows (id, title, domain, ...).
+
+        Uses AND-first matching so multi-token queries narrow aggressively;
+        falls back to OR when the AND query returns 0 rows (e.g. when one of
+        the tokens is rare or absent from the corpus).
+        """
+        match_and = _fts_match_query(query, op="AND")
+        if match_and is not None:
+            rows = self._run_search(match_and, limit)
+            if rows:
+                return rows
+            # AND returned 0 rows — fall back to OR.
+            match_or = _fts_match_query(query, op="OR")
+            if match_or is not None and match_or != match_and:
+                return self._run_search(match_or, limit)
+            return []
+        match = _fts_match_query(query, op="OR")
         if match is None:
             return []
+        return self._run_search(match, limit)
+
+    def _run_search(self, match: str, limit: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT f.id, f.fact_sha, f.domain, f.source_kind, f.source_name, "
             " f.title, f.body, f.metadata_json, bm25(facts_fts, 2.0, 1.0, 0.5, 0.5) AS score "
@@ -358,8 +376,12 @@ class KnowledgeTKGStore:
         return [dict(r) for r in rows]
 
 
-def _fts_match_query(text: str) -> Optional[str]:
-    """Turn arbitrary text into a safe FTS5 MATCH expression (quoted phrases)."""
+def _fts_match_query(text: str, *, op: str = "AND") -> Optional[str]:
+    """Turn arbitrary text into a safe FTS5 MATCH expression (quoted phrases).
+
+    ``op`` selects the join operator between phrases: ``"AND"`` (default) or
+    ``"OR"``.  Backward-compatible: callers that pass only ``text`` get AND.
+    """
     phrases: list[str] = []
     for chunk in str(text or "").split():
         toks = re.findall(r"[^\W_]+", chunk)
@@ -367,7 +389,9 @@ def _fts_match_query(text: str) -> Optional[str]:
             phrases.append('"' + " ".join(toks) + '"')
     if not phrases:
         return None
-    return " OR ".join(phrases)
+    if len(phrases) == 1:
+        return phrases[0]
+    return (" AND " if op.upper() == "AND" else " OR ").join(phrases)
 
 
 
@@ -783,9 +807,17 @@ def benchmark_store_recall_latency(store: KnowledgeTKGStore, sample_k: int = 16)
         lat_ms.append((time.perf_counter() - t0) * 1000.0)
         ids = [int(x["id"]) for x in res]
         target_id = int(r["id"])
-        if ids and ids[0] == target_id:
+        target_title = str(r["title"]).strip().lower()
+        # Count a hit if either the id matches OR any returned row shares the
+        # exact normalized title (matters when a large real dataset contains
+        # multiple rows with identical titles).
+        hit1 = any(int(x["id"]) == target_id or str(x["title"]).strip().lower() == target_title
+                   for x in res[:1])
+        hit5 = any(int(x["id"]) == target_id or str(x["title"]).strip().lower() == target_title
+                   for x in res)
+        if hit1:
             hits1 += 1
-        if target_id in ids:
+        if hit5:
             hits5 += 1
 
     n_q = len(lat_ms)
