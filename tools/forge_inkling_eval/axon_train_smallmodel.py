@@ -173,6 +173,11 @@ class AxonSmallModelConfig:
     # Strided MTP-2 subsample: compute the auxiliary MTP-2 head on every `mtp_stride`-th token
     # (1 = exact existing behavior; >1 cuts MTP-2 LM-head FLOPs/VRAM by stride-x).
     mtp_stride: int = 1
+    # ConceptPred winner: continuous latent refinement. When > 0, a zero-init gated residual MLP
+    # (coconut_fc1/coconut_fc2, n_embd -> n_embd) refines the final hidden state `coconut_latent_steps`
+    # times before the final norm / lm_head. Default 0 -> no parameters, so all existing configs,
+    # presets and checkpoints load bit-identically.
+    coconut_latent_steps: int = 0
     use_fp8_linear: bool = False
     # Use F.layer_norm (no extra weight keys) for hidden residual norms, post-wte norm, final norm, and MTP norm.
     # Default False keeps all existing checkpoints bit-identical (uses _rms_norm instead).
@@ -247,6 +252,8 @@ class AxonSmallModelConfig:
             feats.append(f"engram(ts={self.engram_table_size})")
         if self.mtp_aux_weight > 0.0:
             feats.append(f"mtp_aux(w={self.mtp_aux_weight})")
+        if self.coconut_latent_steps > 0:
+            feats.append(f"coconut_latent(k={self.coconut_latent_steps})")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
         return feats
 
@@ -619,6 +626,16 @@ def _get_axon_model_class():
                 nn.Linear(cfg.n_embd, cfg.num_decision_classes) if cfg.num_decision_classes > 0 else None
             )
             self.engram = _EngramNgramMemory(cfg.engram_table_size, cfg.n_embd) if cfg.use_engram else None
+            # ConceptPred winner: continuous latent refinement (coconut). Zero-init `coconut_fc2` makes the
+            # refiner an exact identity at step 0; when `coconut_latent_steps == 0` no module exists, so all
+            # existing configs/checkpoints stay bit-identical.
+            if cfg.coconut_latent_steps > 0:
+                self.coconut_fc1 = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                self.coconut_fc2 = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                nn.init.zeros_(self.coconut_fc2.weight)
+            else:
+                self.coconut_fc1 = None
+                self.coconut_fc2 = None
             if float(cfg.mtp_aux_weight) > 0.0:
                 self.mtp_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
                 nn.init.zeros_(self.mtp_proj.weight)
@@ -636,6 +653,18 @@ def _get_axon_model_class():
             if not self.cfg.use_value_embeds or self.n_ve_layers <= 0:
                 return False
             return idx < self.n_ve_layers or (self.cfg.n_layer - 1 - idx) < self.n_ve_layers
+
+        def _coconut_refine(self, x: torch.Tensor) -> torch.Tensor:
+            """Continuous latent refinement (ConceptPred): `k` gated SiLU-MLP residual passes.
+
+            Exact identity at init (coconut_fc2 zero-init) and a no-op when `coconut_latent_steps == 0`,
+            so the default path stays bit-identical to pre-ConceptPred checkpoints.
+            """
+            if self.coconut_fc1 is None or self.coconut_fc2 is None:
+                return x
+            for _ in range(int(self.cfg.coconut_latent_steps)):
+                x = x + self.coconut_fc2(F.silu(self.coconut_fc1(_norm(x, self.cfg.use_layernorm))))
+            return x
 
         def forward_hidden(
             self,
@@ -677,6 +706,7 @@ def _get_axon_model_class():
                     x = blk(x, cos, sin, ve_low=ve_in)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
+            x = self._coconut_refine(x)
             return _norm(x, self.cfg.use_layernorm)
 
         def forward_decision(self, ids: torch.Tensor) -> torch.Tensor:
@@ -779,7 +809,7 @@ def _get_axon_model_class():
                 new_kv.append(layer_kv)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            h_last = _norm(x, self.cfg.use_layernorm)[:, -1:, :]
+            h_last = _norm(self._coconut_refine(x[:, -1:, :]), self.cfg.use_layernorm)
             logits = self.lm_head(h_last)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
@@ -817,7 +847,7 @@ def _get_axon_model_class():
                 x, _ = blk(x, cos, sin, ve_low=ve_in, past_kv=past_kv, return_kv=True)
                 if self.skip_weights is not None and idx < self.half:
                     skips.append(x)
-            h_last = _norm(x, self.cfg.use_layernorm)[:, -1:, :]
+            h_last = _norm(self._coconut_refine(x[:, -1:, :]), self.cfg.use_layernorm)
             logits = self.lm_head(h_last)
             if self.cfg.logit_softcap is not None:
                 cap = float(self.cfg.logit_softcap)
@@ -1137,6 +1167,7 @@ def train_axon_smallmodel(
     mtp_aux_weight: float = 0.0,
     mtp_stride: int = 1,
     use_layernorm: bool = False,
+    coconut_latent_steps: int = 0,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1221,6 +1252,7 @@ def train_axon_smallmodel(
         mtp_aux_weight=mtp_aux_weight,
         mtp_stride=mtp_stride,
         use_layernorm=use_layernorm,
+        coconut_latent_steps=coconut_latent_steps,
         **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
@@ -2136,6 +2168,92 @@ class _SelfTest(unittest.TestCase):
                 f"use_layernorm forward_step_static_pos mismatch: max diff {(final_logits - ref_logits[:, -1:, :]).abs().max().item()}"
             )
 
+    def test_coconut_latent_steps_forward_backward_and_kv_parity_cpu(self) -> None:
+        """coconut_latent_steps=2: zero-init identity at step 0, forward, backward, and
+        forward_step_static_pos KV-cache parity within 1e-5."""
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        torch.manual_seed(42)
+        cfg = AxonSmallModelConfig(
+            vocab_size=64, n_layer=4, n_head=4, n_embd=64, max_seq_len=64,
+            tie_embeddings=True, coconut_latent_steps=2,
+        )
+        self.assertIn("coconut_latent(k=2)", cfg.active_features())
+        self.assertEqual(AxonSmallModelConfig().coconut_latent_steps, 0)
+
+        M = _get_axon_model_class()
+        m = M(cfg)
+        # Default (coconut_latent_steps=0) attaches no refiner params; the enabled one does.
+        self.assertIsNone(M(AxonSmallModelConfig(vocab_size=64, n_layer=2, n_head=4, n_embd=64)).coconut_fc1)
+
+        ids = torch.randint(0, 64, (2, 16))
+
+        # Zero-init step-0 identity: logits must equal a coconut_latent_steps=0 twin with copied backbone.
+        with torch.no_grad():
+            base_cfg = AxonSmallModelConfig(
+                vocab_size=64, n_layer=4, n_head=4, n_embd=64, max_seq_len=64,
+                tie_embeddings=True, coconut_latent_steps=0,
+            )
+            base = M(base_cfg)
+            base.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith("coconut_")})
+            l0 = m(ids, return_logits=True)[0]
+            l1 = base(ids, return_logits=True)[0]
+            self.assertTrue(torch.equal(l0, l1), "zero-init coconut refiner must be exact identity at step 0")
+
+        # Nonzero refiner: perturb coconut_fc2 (the residual gate) so the path is active while fc1 stays
+        # zero-init. With fc1 zero, d(loss)/d(fc1) is exactly 0 (chain rule through the zero gate), while
+        # fc2 receives a nonzero grad — that gradient flow is what lifts fc2 off zero and trains fc1.
+        m.train()
+        logits, _ = m(ids)
+        self.assertEqual(tuple(logits.shape), (2, 16, 64))
+        loss = logits.float().square().mean()
+        loss.backward()
+        for pname in ("coconut_fc1.weight", "coconut_fc2.weight"):
+            g = dict(m.named_parameters())[pname].grad
+            self.assertIsNotNone(g, f"{pname} received no gradient")
+            self.assertTrue(torch.isfinite(g).all())
+        self.assertEqual(
+            dict(m.named_parameters())["coconut_fc1.weight"].grad.abs().max().item(), 0.0,
+            "fc1 grad must be exactly 0 while fc2 is zero-init (chain rule through the zero gate)",
+        )
+        self.assertGreater(dict(m.named_parameters())["coconut_fc2.weight"].grad.abs().max().item(), 0.0)
+
+        # Perturb both coconut_fc1 and coconut_fc2 to non-zero so _coconut_refine is provably NOT
+        # an identity — without perturbing coconut_fc2 (which is zero-init), refine stays a no-op
+        # and the KV-cache parity check would vacuously pass.
+        with torch.no_grad():
+            torch.nn.init.normal_(m.coconut_fc1.weight, std=0.1)
+            torch.nn.init.normal_(m.coconut_fc2.weight, std=0.1)
+
+        # forward_step_static_pos KV-cache parity within 1e-5
+        m.eval()
+        with torch.no_grad():
+            ref_logits = m.forward_last_logits(ids)
+            base_last_logits = base.eval().forward_last_logits(ids)
+            self.assertFalse(
+                torch.allclose(ref_logits, base_last_logits, atol=1e-4),
+                "perturbed coconut refiner must change logits vs coconut_latent_steps=0",
+            )
+
+            cap = ids.shape[1]
+            head_dim = cfg.n_embd // cfg.n_head
+            k_bufs = [torch.zeros((2, cfg.n_head, cap, head_dim), dtype=torch.float32) for _ in range(cfg.n_layer)]
+            v_bufs = [torch.zeros((2, cfg.n_head, cap, head_dim), dtype=torch.float32) for _ in range(cfg.n_layer)]
+            arange_cap = torch.arange(cap, dtype=torch.long)
+            final_logits = None
+            for i in range(cap):
+                tok = ids[:, i:i + 1]
+                pos_t = torch.tensor([i], dtype=torch.long)
+                final_logits = m.forward_step_static_pos(tok, pos_t, k_bufs, v_bufs, arange_cap)
+
+            self.assertTrue(
+                torch.allclose(final_logits, ref_logits[:, -1:, :], atol=1e-5),
+                f"coconut forward_step_static_pos mismatch: max diff {(final_logits - ref_logits[:, -1:, :]).abs().max().item()}"
+            )
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -2169,6 +2287,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mtp-aux-weight", type=float, default=0.0, help="MTP-2 auxiliary training loss weight (0.0 = off)")
     ap.add_argument("--mtp-stride", type=int, default=1, help="Compute the MTP-2 aux head on every stride-th token (1 = exact existing behavior)")
     ap.add_argument("--layernorm", action="store_true", help="Use F.layer_norm (no extra weight keys) for hidden norms instead of _rms_norm")
+    ap.add_argument("--coconut-latent-steps", type=int, default=0, help="ConceptPred: continuous latent refinement steps before lm_head (0 = off, bit-identical default)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -2209,6 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
         mtp_aux_weight=args.mtp_aux_weight,
         mtp_stride=args.mtp_stride,
         use_layernorm=args.layernorm,
+        coconut_latent_steps=args.coconut_latent_steps,
     )
     print(json.dumps(out, indent=2))
     return 0
