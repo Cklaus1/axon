@@ -270,6 +270,14 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=4, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
     ),
+    "cere_omniworld_v6_hier_surprise_shallow_gelu": WorldArchSpec(
+        name="cere_omniworld_v6_hier_surprise_shallow_gelu", category="evolved",
+        state_space="latent_patch", dynamics_backbone="hier_surprise_shallow_gelu_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
 }
 
 WORLD_PRESET_NAMES: tuple[str, ...] = tuple(WORLD_PRESETS.keys())
@@ -916,6 +924,70 @@ if _TORCH:
             delta = 2.0 * torch.tanh(delta / 2.0)
             return x + delta
 
+    class HierSurpriseShallowGELUMLA(nn.Module):
+        """Wave-3 fusion: GRU_GDN_MLA_Engam wrapped with strictly causal slow-timescale
+        EMA anchor + prefix-mean AdaLN + 1-step shallow GELU Coconut MLP + surprise gate,
+        fused via two zero-init vector gates (gamma_slow, gamma_fast) + bounded
+        2*tanh(delta/2).  GELU is the Wave-3A-2 ArchEvolve-Code #1 activation discovery."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            # Strictly causal slow-timescale EMA anchor
+            self.slow_gate = nn.Linear(d_model, 1)
+            nn.init.zeros_(self.slow_gate.bias)
+            self.slow_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.slow_proj.weight, std=0.02)
+            nn.init.zeros_(self.slow_proj.bias)
+            # Strictly causal prefix-mean AdaLN
+            self.adaln = nn.Linear(d_model, 2 * d_model)
+            nn.init.zeros_(self.adaln.weight)
+            nn.init.zeros_(self.adaln.bias)
+            # 1-step shallow GELU Coconut latent MLP
+            self.coconut_fc1 = nn.Linear(d_model, d_ff)
+            self.coconut_fc2 = nn.Linear(d_ff, d_model)
+            nn.init.normal_(self.coconut_fc2.weight, std=0.02)
+            nn.init.zeros_(self.coconut_fc2.bias)
+            # Strictly causal surprise gate
+            self.surprise_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.surprise_proj.weight, std=0.02)
+            nn.init.zeros_(self.surprise_proj.bias)
+            # Two zero-init learnable fusion gates
+            self.gamma_slow = nn.Parameter(torch.zeros(d_model))
+            self.gamma_fast = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal slow-timescale EMA anchor (zero future leak)
+            alpha = 0.25 * torch.sigmoid(self.slow_gate(base))  # [B, T, 1]
+            s = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+            ema_out = []
+            for t in range(T):
+                a_t = alpha[:, t, :]
+                s = (1.0 - a_t) * s + a_t * base[:, t, :]
+                ema_out.append(s)
+            ema_out = torch.stack(ema_out, dim=1)  # [B, T, D]
+
+            # Strictly causal prefix-mean AdaLN (no future leakage)
+            counts = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+            prefix = (torch.cumsum(x.float(), dim=1) / counts).to(x.dtype)
+            scale, shift = self.adaln(prefix).chunk(2, dim=-1)
+            x_mod = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+
+            # 1-step shallow GELU Coconut latent MLP (token-wise, strictly causal)
+            z = F.gelu(self.coconut_fc2(F.gelu(self.coconut_fc1(x_mod))))
+
+            # Strictly causal surprise gate: sigmoid(norm(err)) * proj(err)
+            err = base - x
+            surprise = torch.sigmoid(err.norm(dim=-1, keepdim=True)) * self.surprise_proj(err)
+
+            # Fuse slow + fast branches via two zero-init learnable gates
+            fused = base + torch.tanh(self.gamma_slow) * self.slow_proj(ema_out) \
+                      + torch.tanh(self.gamma_fast) * (z + surprise)
+            delta = 2.0 * torch.tanh((fused - x) / 2.0)
+            return x + delta
+
     class FalconParallelGRUMLABlock(nn.Module):
         """GRU_GDN_MLA_Engam wrapped with a strictly causal parallel selective diagonal SSM branch:
         left-padded depthwise Conv1d k=4 + sigmoid decay scan s_t = a_t * s_{t-1} + (1-a_t) * u_t,
@@ -1077,6 +1149,9 @@ if _TORCH:
                 elif spec.dynamics_backbone == "falcon_parallel_gru_mla":
                     self.layers.append(FalconParallelGRUMLABlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
                     self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "hier_surprise_shallow_gelu_mla":
+                    self.layers.append(HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
@@ -1119,7 +1194,8 @@ if _TORCH:
                 spec.use_factor_moe
                 and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid", "gru_rssm_moe", "gru_gdn_mla_engram",
                                                "adaln_coconut_gdn_mla", "surprise_gdn_mla",
-                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla")
+                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
+                                               "hier_surprise_shallow_gelu_mla")
             )
 
             # Noise schedule embedding for diffusion / flow / EDM objectives
@@ -1201,7 +1277,8 @@ if _TORCH:
                 nxt = raw
             if self.spec.dynamics_backbone in ("rssm_gdn_hybrid", "gru_gdn_mla_engram",
                                                "adaln_coconut_gdn_mla", "surprise_gdn_mla",
-                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla"):
+                                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
+                                               "hier_surprise_shallow_gelu_mla"):
                 delta = nxt - last_obs
                 delta = 2.0 * torch.tanh(delta / 2.0)
                 nxt = last_obs + delta
@@ -1672,7 +1749,8 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
         "state_space":       ["latent_patch", "pixel_grid", "rssm_stochastic"],
         "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid",
                                "gru_rssm_moe", "gru_gdn_mla_engram", "adaln_coconut_gdn_mla", "surprise_gdn_mla",
-                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla"],
+                               "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
+                               "hier_surprise_shallow_gelu_mla"],
         "conditioning":      ["adaln",        "film",       "cross_attn"],
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
@@ -2091,8 +2169,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 19, f"Expected 19 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (19 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 20, f"Expected 20 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (20 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
