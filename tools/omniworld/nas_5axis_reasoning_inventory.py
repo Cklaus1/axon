@@ -336,28 +336,46 @@ def _estimate_active_params_b(cfg: Dict[str, Any], total_b: float, moe: bool, ex
 
 
 def _classify_modality(cfg: Dict[str, Any], tok_blob: str, name: str, readme: str) -> str:
-    hay = (name + "\n" + tok_blob + "\n" + readme).lower()
+    """Classify modality from high-signal metadata only (name, model_type, architectures).
+    Never search free-form README/tokenizer blobs for noisy substrings."""
+    nlow = str(name or "").lower()
     mt = str(cfg.get("model_type") or "").lower()
     arch = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
-    # reward / PRM models
-    if "processreward" in arch or "prm" in name.lower() or mt in ("process_reward", "prm"):
+
+    # a) reward / PRM models
+    if "prm" in nlow or "reward" in nlow or "processreward" in arch or mt in ("process_reward", "prm"):
         return "reward_prm"
-    # embedding / reranker
-    if any(k in hay for k in ("embedding", "reranker", "sentence-transformer", "st-", "cross-encoder")) \
-            or "forembedding" in arch or "forranking" in arch or mt in ("embedding", "sentence-transformers"):
+
+    # b) embedding / reranker
+    if any(k in nlow for k in ("embedding", "reranker", "bge-", "e5-", "gte-", "minilm",
+                                 "cross-encoder", "sentence-transformer", "cryptobert", "finbert",
+                                 "legal-bert", "roberta", "deberta", "tabpfn", "chronos")) \
+            or any(k in arch for k in ("forembedding", "forranking", "forsequenceclassification",
+                                         "formaskedlm")):
         return "embedding_reranker"
-    # audio / speech
-    if any(k in hay for k in ("audio", "speech", "sensevoice", "whisper", "ace-step", "music", "voice", "tts", "asr")) \
-            or "audio" in mt or "forconditional" in arch and "audio" in hay:
+
+    # c) audio / speech
+    if any(k in nlow for k in ("audio", "speech", "sensevoice", "whisper", "wav2vec", "ace-step",
+                                 "music", "voice", "tts", "asr", "kokoro", "mimi", "encodec",
+                                 "hubert", "orpheus", "parler")) \
+            or "audio" in mt or "whisper" in mt or "wav2vec" in mt:
         return "audio_speech"
-    # world / video / 3D
-    if any(k in hay for k in ("world", "video", "3d", "gsplat", "gaussian", "sora", "diffusion", "text-to-video", "image-generation")) \
-            or "diffusion" in mt or mt in ("stable-diffusion", "wan", "cogvideox"):
+
+    # d) world / video / 3D
+    if any(k in nlow for k in ("wan2", "cogvideo", "cosmos", "hunyuan3d", "trellis", "triposr",
+                                 "depth-anything", "gsplat", "openvla", "lerobot", "pi0",
+                                 "newton", "diffusion", "flux", "sdxl", "video", "sam2",
+                                 "dino", "siglip")) \
+            or mt in ("stable-diffusion", "wan", "cogvideox", "depth_anything"):
         return "world_video_3d"
-    # VLM / GUI agents
-    if any(k in hay for k in ("vlm", "vision", "image", "gui", "os-atlas", "ui-tars", "screenshot", "tars", "multimodal", "omni")) \
-            or any(k in mt for k in ("vlm", "vision", "llava", "qwen-vl", "internvl")) or "image" in arch.lower():
+
+    # e) VLM / GUI agents
+    if any(k in nlow for k in ("ui-tars", "os-atlas", "omniparser", "olmocr", "smolvlm", "llava",
+                                 "qwen-vl", "qwen2-vl", "qwen2.5-vl", "internvl", "omni", "vl-")) \
+            or any(k in mt for k in ("vlm", "llava", "qwen2_vl", "qwen2_5_vl", "internvl", "smolvlm")):
         return "vlm_gui"
+
+    # f) default text LLM
     return "llm_text"
 
 
@@ -414,7 +432,8 @@ def extract_genome(model_dir: Path, profiles_dir: Path, genome_by_dir: Dict[str,
     est_total_b = _estimate_params_b(tcfg, total_bytes)
     est_active_b = _estimate_active_params_b(tcfg, est_total_b, moe, experts)
     has_think, has_tool = _has_control_tokens(tok_cfg, tok_blob)
-    modality = _classify_modality(tcfg, tok_blob, model_dir.name, readme)
+    # IMPORTANT: pass top-level cfg (not tcfg) so architectures is always visible
+    modality = _classify_modality(cfg, tok_blob, model_dir.name, readme)
     weight_gib = round(total_bytes / (1024.0 ** 3), 3) if total_bytes > 0 else 0.0
     # BF16 footprint ≈ weight bytes; fits a single 96 GiB RTX PRO 6000 with headroom.
     fits_rtx6000 = bool(0 < weight_gib <= 40.0) if modality in ("llm_text", "reward_prm", "vlm_gui", "embedding_reranker") \
@@ -453,7 +472,8 @@ def _axis_prior(genome: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     mod = genome.get("modality", "llm_text")
     mt = (genome.get("model_type") or "").lower()
     arch = (genome.get("arch") or "").lower()
-    hay = (genome.get("model_id", "") + "\n" + arch + "\n" + mt).lower()
+    model_id = (genome.get("model_id") or "").lower()
+    hay = (model_id + "\n" + arch + "\n" + mt).lower()
     think = bool(genome.get("has_think_tokens"))
     tool = bool(genome.get("has_tool_tokens"))
 
@@ -485,9 +505,37 @@ def _axis_prior(genome: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
                 boost += 7.0
         base[axis] += min(boost, 24.0)
 
+    # --- parameter-scale prior for reasoning / VLM / reward models
+    if mod in ("llm_text", "vlm_gui", "reward_prm"):
+        total_b = float(genome.get("est_total_params_b") or 0.0)
+        scale_bonus = min(22.0, math.log1p(max(0.0, total_b)) * 4.5)
+        for a in AXES:
+            base[a] += scale_bonus
+
+        max_pos = int(genome.get("max_position_embeddings") or 0)
+        if max_pos >= 65536:
+            base["synthesis_long_horizon"] += 6.0
+        elif max_pos >= 32768:
+            base["synthesis_long_horizon"] += 3.0
+
+    # --- frontier reasoning family boosts (model_id only)
+    if any(k in model_id for k in ("qwen4", "qwen3.8", "qwen3-", "deepseek-r1", "deepseek-v",
+                                     "mimo", "minimax", "kimi", "olmo-3", "nemotron", "glm-4")):
+        base["synthesis_long_horizon"] += 10.0
+        base["systems_code"] += 8.0
+        base["formal_deductive"] += 6.0
+
+    if any(k in model_id for k in ("prover", "goedel", "deepseek-prover", "lean")):
+        base["formal_deductive"] += 28.0
+
+    if any(k in model_id for k in ("fino1", "finance", "saul", "legal", "foundation-sec",
+                                     "cyber", "decompile")):
+        base["adversarial_security"] += 20.0
+
+    if any(k in model_id for k in ("xlam", "ui-tars", "os-atlas", "gui", "agent", "omni")):
+        base["causal_world_gui"] += 24.0
+
     # --- specific, high-signal model-family bumps
-    if any(k in hay for k in ("prover", "goedel", "deepseek-prover", "lean", "autoformali", "prufn")):
-        base["formal_deductive"] += 20.0
     if "prm" in hay or "processreward" in hay:
         base["formal_deductive"] += 10.0
     if any(k in hay for k in ("math", "orm", "olympiad")):
