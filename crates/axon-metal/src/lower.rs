@@ -299,6 +299,26 @@ impl LowerCtx {
                 }
 
                 let (v_id, v_ty, v_cls) = self.lower_expr(inner, out)?;
+                // F64 `UnaryOp::Neg` (non-Secret): `-0.0 - x` is IEEE-754 exact for
+                // `-x` across finite inputs (including `+0.0 -> -0.0` and
+                // `-0.0 -> +0.0`, and `NaN -> NaN`), so lower it directly into the
+                // IEEE-754 NaN-safe F64 XMM backend (`FloatConst(-0.0)` + `Sub`).
+                if matches!(op, UnaryOp::Neg)
+                    && matches!(v_ty, MetalType::Scalar(ScalarType::F64))
+                {
+                    let neg_zero_id = self.fresh("fzc");
+                    let neg_zero_cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Xmm };
+                    out.push(
+                        MetalNode::new(neg_zero_id.clone(), MetalOp::FloatConst { value: -0.0 })
+                            .with_ty(v_ty.clone(), neg_zero_cls),
+                    );
+                    let id = self.fresh("fneg");
+                    out.push(
+                        MetalNode::new(id.clone(), MetalOp::Sub { lhs: neg_zero_id, rhs: v_id })
+                            .with_ty(v_ty.clone(), v_cls),
+                    );
+                    return Ok((id, v_ty, v_cls));
+                }
                 if v_ty.is_float() || matches!(v_ty.strip_secret(), MetalType::Ptr { .. }) {
                     return Err(err_unsupported(
                         self.target,
@@ -861,7 +881,7 @@ impl LowerCtx {
     /// or calls — safe to evaluate speculatively for branchless `MetalOp::Select` merge.
     fn expr_is_pure_select_safe(e: &Expr) -> bool {
         match e {
-            Expr::IntLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => true,
+            Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => true,
             Expr::UnaryOp { expr, .. } => Self::expr_is_pure_select_safe(expr),
             Expr::BinOp { lhs, rhs, .. } => {
                 Self::expr_is_pure_select_safe(lhs) && Self::expr_is_pure_select_safe(rhs)
@@ -927,8 +947,14 @@ impl LowerCtx {
         })
     }
 
-    /// Integer scalar types cleanly supported by branchless `MetalOp::Select`
-    /// (`CMOVcc` / `SEL` / `v_cndmask`) across all three targets.
+    /// Scalar types cleanly supported by branchless `MetalOp::Select`
+    /// (`CMOVcc` / `SEL` / `v_cndmask` / `v_blendpd`) across all three targets.
+    /// `F64` selects go through the IEEE-754 NaN-safe F64 XMM `Select` path
+    /// (`movapd` + `comisd`-patched branch); `F32` stays excluded because the
+    /// x86_64 emitter is F64-only. `Secret`-wrapped types are checked via
+    /// `strip_secret`, mirroring the pre-existing integer policy (integer
+    /// `Secret` types were already mergeable here); the per-branch
+    /// `nodes_are_speculation_safe` scan keeps V9 speculation safety intact.
     fn is_select_mergeable_ty(ty: &MetalType) -> bool {
         matches!(
             ty.strip_secret(),
@@ -938,6 +964,7 @@ impl LowerCtx {
                     | ScalarType::U64
                     | ScalarType::U32
                     | ScalarType::Bool
+                    | ScalarType::F64
             )
         )
     }
@@ -1889,7 +1916,8 @@ def shr_const(x: int) -> int:
             "variable-shift UShr must fail closed"
         );
 
-        // Float UnaryOp::Neg must fail closed
+        // Float UnaryOp::Neg: F64 now lowers directly into the IEEE-754 NaN-safe
+        // F64 XMM backend (`FloatConst(-0.0)` + `Sub`); F32 still fails closed.
         let flt_neg = PolyFunction {
             name: "flt_neg".into(),
             source_lang: axon_polyglot::SourceLang::Python,
@@ -1913,9 +1941,47 @@ def shr_const(x: int) -> int:
             structs: vec![],
             enums: vec![],
         };
+        let (mm_flt_neg, _) = lower_poly_to_metal(&flt_neg_mod, TargetArch::X86_64, None)
+            .expect("F64 UnaryOp::Neg must lower");
         assert!(
-            lower_poly_to_metal(&flt_neg_mod, TargetArch::X86_64, None).is_err(),
-            "float UnaryOp::Neg must fail closed"
+            mm_flt_neg.kernels[0].body.iter().any(|n| matches!(
+                &n.op,
+                MetalOp::Sub { .. }
+            )),
+            "F64 UnaryOp::Neg must lower to FloatConst(-0.0) + Sub"
+        );
+        assert!(
+            crate::verify::verify_module_strict(&mm_flt_neg, None, false).is_ok(),
+            "verify_module_strict must pass on F64 Neg lowering"
+        );
+
+        // F32 UnaryOp::Neg must still fail closed (x86_64 emitter is F64-only).
+        let f32_neg = PolyFunction {
+            name: "f32_neg".into(),
+            source_lang: axon_polyglot::SourceLang::Python,
+            params: vec![axon_polyglot::Param::new("x", PolyType::F32)],
+            ret_type: PolyType::F32,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                }),
+            }],
+        };
+        let f32_neg_mod = PolyModule {
+            name: "f32_neg_mod".into(),
+            functions: vec![f32_neg],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        assert!(
+            lower_poly_to_metal(&f32_neg_mod, TargetArch::X86_64, None).is_err(),
+            "F32 UnaryOp::Neg must fail closed"
         );
     }
 
@@ -3984,5 +4050,215 @@ def shr_const(x: int) -> int:
             "Select(false, ..) must not lower the then branch (zero Add)");
         assert!(nodes_f.iter().any(|n| matches!(n.op, MetalOp::Mul { .. })),
             "Select(false, ..) must lower the else branch (Mul)");
+    }
+
+    #[test]
+    fn test_f64_unary_neg_lowers_and_emits_x86_64() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::{Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+
+        // `fn neg_f64(x: f64) -> f64 { return -x; }` -> FloatConst(-0.0) + Sub
+        let f_neg = PolyFunction {
+            name: "neg_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::F64)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                }),
+            }],
+        };
+        let m_neg = PolyModule {
+            name: "m_neg_f64".into(),
+            functions: vec![f_neg],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm_neg, _) = lower_poly_to_metal(&m_neg, TargetArch::X86_64, None)
+            .expect("F64 UnaryOp::Neg must lower");
+        // Must lower to exactly FloatConst(-0.0) + Sub, with the const in Xmm.
+        let fc: Vec<f64> = mm_neg.kernels[0].body.iter().filter_map(|n| match &n.op {
+            MetalOp::FloatConst { value } => Some(*value),
+            _ => None,
+        }).collect();
+        assert_eq!(fc, vec![-0.0], "F64 Neg must emit exactly one FloatConst(-0.0)");
+        let sub_node = mm_neg.kernels[0].body.iter().find(|n| matches!(n.op, MetalOp::Sub { .. }));
+        assert!(sub_node.is_some(), "F64 Neg must emit a Sub");
+        assert!(matches!(
+            sub_node.unwrap().ty,
+            Some(MetalType::Scalar(ScalarType::F64))
+        ), "the Sub must keep F64 type");
+        let fc_node = mm_neg.kernels[0].body.iter().find(|n| matches!(n.op, MetalOp::FloatConst { .. })).unwrap();
+        assert!(matches!(fc_node.class, Some(RegClass::Xmm)), "FloatConst(-0.0) must live in Xmm on x86_64");
+        // IEEE-754 NaN-safe verification + direct x86_64 machine-code emit.
+        assert!(verify_module_strict(&mm_neg, None, false).is_ok(), "F64 Neg module must verify strict");
+        let em = emit_metal_x86_64(&mm_neg, None).expect("emit_metal_x86_64 must succeed for F64 Neg");
+        assert!(!em.binary_sha256.is_empty());
+
+        // `UnaryOp::Not` / `UnaryOp::BitNot` on F64 must still fail closed.
+        for op in [UnaryOp::Not, UnaryOp::BitNot] {
+            let f_bad = PolyFunction {
+                name: "bad_f64_unary".into(),
+                source_lang: SourceLang::C,
+                params: vec![Param::new("x", PolyType::F64)],
+                ret_type: PolyType::I64,
+                noalias: false,
+                pure: true,
+                fast_math: false,
+                gpu_kernel: false,
+                body: vec![Stmt::Return {
+                    value: Some(Expr::unary(op, Expr::Var { name: "x".into() })),
+                }],
+            };
+            let m_bad = PolyModule {
+                name: "m_bad_f64_unary".into(),
+                functions: vec![f_bad],
+                externs: vec![],
+                structs: vec![],
+                enums: vec![],
+            };
+            assert!(
+                lower_poly_to_metal(&m_bad, TargetArch::X86_64, None).is_err(),
+                "{op:?} on F64 must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_f64_abs_and_clamp_select_merge_lower_and_emit_x86_64() {
+        use crate::emit::emit_metal_x86_64;
+        use crate::verify::verify_module_strict;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, UnaryOp};
+
+        // 1. `abs_f64(x)`: `if x < 0.0 { r = -x; } else { r = x; }` -> branchless Select.
+        let f_abs = PolyFunction {
+            name: "abs_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::F64)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::FloatLit { value: 0.0 }),
+                    },
+                    then_body: vec![Stmt::Assign {
+                        name: "r".into(),
+                        value: Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(Expr::Var { name: "x".into() }),
+                        },
+                    }],
+                    else_body: vec![Stmt::Assign {
+                        name: "r".into(),
+                        value: Expr::Var { name: "x".into() },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+        let m_abs = PolyModule {
+            name: "m_abs_f64".into(),
+            functions: vec![f_abs],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm_abs, _) = lower_poly_to_metal(&m_abs, TargetArch::X86_64, None)
+            .expect("abs_f64 must lower via F64 Select merge");
+        let body = &mm_abs.kernels[0].body;
+        assert!(body.iter().any(|n| matches!(n.op, MetalOp::Select { .. })),
+            "abs_f64 must merge into a branchless MetalOp::Select");
+        assert!(!body.iter().any(|n| matches!(n.op, MetalOp::If { .. } | MetalOp::Mask { .. })),
+            "abs_f64 Select merge must emit zero MetalOp::If/Mask");
+        assert!(verify_module_strict(&mm_abs, None, false).is_ok(), "abs_f64 must verify strict");
+        let em_abs = emit_metal_x86_64(&mm_abs, None).expect("emit_metal_x86_64 must succeed for abs_f64");
+        assert!(!em_abs.binary_sha256.is_empty());
+
+        // 2. 3-way `clamp_f64(x, lo, hi)`:
+        //    `if x < lo { r = lo; } else if x > hi { r = hi; } else { r = x; }`
+        //    -> nested pure Select merge (depth-1 inner If), zero If/Mask.
+        let f_clamp = PolyFunction {
+            name: "clamp_f64".into(),
+            source_lang: SourceLang::Python,
+            params: vec![
+                Param::new("x", PolyType::F64),
+                Param::new("lo", PolyType::F64),
+                Param::new("hi", PolyType::F64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "r".into(), ty: Some(PolyType::F64), init: Expr::Var { name: "x".into() } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::Var { name: "lo".into() }),
+                    },
+                    then_body: vec![Stmt::Assign {
+                        name: "r".into(),
+                        value: Expr::Var { name: "lo".into() },
+                    }],
+                    else_body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var { name: "x".into() }),
+                            rhs: Box::new(Expr::Var { name: "hi".into() }),
+                        },
+                        then_body: vec![Stmt::Assign {
+                            name: "r".into(),
+                            value: Expr::Var { name: "hi".into() },
+                        }],
+                        else_body: vec![Stmt::Assign {
+                            name: "r".into(),
+                            value: Expr::Var { name: "x".into() },
+                        }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "r".into() }) },
+            ],
+        };
+        let m_clamp = PolyModule {
+            name: "m_clamp_f64".into(),
+            functions: vec![f_clamp],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm_clamp, _) = lower_poly_to_metal(&m_clamp, TargetArch::X86_64, None)
+            .expect("clamp_f64 must lower via nested F64 Select merge");
+        let body = &mm_clamp.kernels[0].body;
+        let sel_count = body.iter().filter(|n| matches!(n.op, MetalOp::Select { .. })).count();
+        assert_eq!(sel_count, 2, "clamp_f64 must lower to exactly 2 Select merges (outer + inner)");
+        assert!(!body.iter().any(|n| matches!(n.op, MetalOp::If { .. } | MetalOp::Mask { .. })),
+            "clamp_f64 Select merge must emit zero MetalOp::If/Mask");
+        // Every Select arm must be F64-typed (no silent int/float downgrade).
+        for n in body {
+            if matches!(n.op, MetalOp::Select { .. }) {
+                assert!(matches!(n.ty, Some(MetalType::Scalar(ScalarType::F64))),
+                    "clamp_f64 Select arms must be F64-typed");
+            }
+        }
+        assert!(verify_module_strict(&mm_clamp, None, false).is_ok(), "clamp_f64 must verify strict");
+        let em_clamp = emit_metal_x86_64(&mm_clamp, None).expect("emit_metal_x86_64 must succeed for clamp_f64");
+        assert!(!em_clamp.binary_sha256.is_empty());
     }
 }
