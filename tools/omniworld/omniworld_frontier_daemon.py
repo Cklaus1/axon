@@ -12,7 +12,13 @@ Single deterministic cycle (systemd-timer safe), CPU/GPU-0-safe ONLY:
   3. Synth & DPO/SFT intake monitor: counts fresh verified pairs in the
      trainloop-intake jsonl files and flags retrain when new pairs since the
      last checkpoint >= threshold. Read-only; never touches GPU 1.
-  4. Emits OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json + _STATUS.md.
+  4. Idle-GPU-0 auto-retrain gate (--auto-retrain): when intake flags retrain,
+     the cooldown has elapsed, and GPU 0 is idle (nvidia-smi util/free-VRAM
+     check) with cere-t4.service active (GPU-1 production healthy), records a
+     planned GPU-0 micro-retrain; only with --auto-retrain AND --execute-loops
+     does it actually launch the trainer asynchronously on GPU 0. Default is
+     dry-run planning; never touches GPU 1.
+  5. Emits OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json + _STATUS.md.
 
 HARD GPU-1 ISOLATION: validate_device refuses cuda:1/gpu1/cere-t4/:18307/:18308;
 this daemon never triggers GPU-1 distillation or :18307/:18308 traffic.
@@ -20,6 +26,8 @@ this daemon never triggers GPU-1 distillation or :18307/:18308 traffic.
 from __future__ import annotations
 
 import argparse
+import calendar
+import fcntl
 import json
 import math
 import os
@@ -75,6 +83,13 @@ FRONTIER_LOOPS: dict[int, str] = {
     52: "coding_frontier_adversarial_suite_rsi", 57: "world_frontier_dynamics_suite_rsi",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
+CERE_T4_SERVICE = "cere-t4.service"
+RETRAIN_COOLDOWN_S = 3600
+GPU0_MIN_FREE_MIB = 18000
+GPU0_MAX_UTIL_PCT = 20
+RETRAIN_LOCK_NAME = ".auto_retrain.lock"
+DPO_TRAINER_SCRIPT = LOOP_SCRIPTS_DIR.parent / "forge_inkling_eval" / \
+    "axon_lang_metal_dpo_trainer.py"
 
 
 class SafetyRefused(RuntimeError):
@@ -260,15 +275,162 @@ def job_intake_monitor(intake_dir: Path, state: dict[str, Any],
             "threshold": threshold, "retrain_flagged": flagged}
 
 
+def check_gpu0_idle_and_gpu1_safe(min_free_mib: int = GPU0_MIN_FREE_MIB,
+                                  max_gpu0_util: int = GPU0_MAX_UTIL_PCT,
+                                  timeout_s: float = 5.0) -> dict[str, Any]:
+    """Read-only GPU-0 idle / GPU-1 production-health gate. NEVER touches GPU 1.
+
+    Queries ``nvidia-smi --query-gpu=index,utilization.gpu,memory.free`` for all
+    GPUs (read-only; GPU 1 is only observed, never targeted) and
+    ``systemctl is-active cere-t4.service``. Refuses (ready=False) whenever
+    cere-t4.service is not active, GPU 0 utilization exceeds max_gpu0_util, or
+    GPU 0 free VRAM is below min_free_mib. Missing binaries / errors degrade
+    gracefully to ready=False with a reason; never raises.
+    """
+    result: dict[str, Any] = {"ready": False, "gpu0_util_pct": None,
+                              "gpu0_free_mib": None, "cere_t4_active": None,
+                              "reason": ""}
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed read-only query
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        result["reason"] = f"nvidia-smi unavailable: {exc}"
+        return result
+    if proc.returncode != 0 or not proc.stdout.strip():
+        result["reason"] = (f"nvidia-smi rc={proc.returncode}: "
+                            f"{proc.stderr.strip() or 'no output'}")
+        return result
+    gpu0: tuple[int, int] | None = None
+    for line in proc.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            idx = int(parts[0])
+            util = int(float(parts[1]))
+            free = int(float(parts[2]))
+        except ValueError:
+            continue
+        if idx == 0:
+            gpu0 = (util, free)
+            break
+    if gpu0 is None:
+        result["reason"] = "nvidia-smi output has no GPU index 0"
+        return result
+    result["gpu0_util_pct"], result["gpu0_free_mib"] = gpu0
+    try:
+        svc = subprocess.run(  # noqa: S603 - fixed read-only query
+            ["systemctl", "is-active", CERE_T4_SERVICE],
+            capture_output=True, text=True, timeout=timeout_s, check=False)
+        svc_state = svc.stdout.strip() or svc.stderr.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError) as exc:
+        result["reason"] = f"systemctl unavailable: {exc}"
+        return result
+    result["cere_t4_active"] = svc_state == "active"
+    if not result["cere_t4_active"]:
+        result["reason"] = f"{CERE_T4_SERVICE} not active (state={svc_state!r})"
+        return result
+    if gpu0[0] > max_gpu0_util:
+        result["reason"] = (f"GPU 0 busy: util={gpu0[0]}% > {max_gpu0_util}%")
+        return result
+    if gpu0[1] < min_free_mib:
+        result["reason"] = (f"GPU 0 low VRAM: free={gpu0[1]} MiB < {min_free_mib} MiB")
+        return result
+    result["ready"] = True
+    return result
+
+
+def job_auto_retrain(intake: dict[str, Any], state: dict[str, Any],
+                     auto_retrain: bool, cooldown_s: int = RETRAIN_COOLDOWN_S,
+                     dry_run: bool = True,
+                     lock_path: Path | None = None) -> dict[str, Any]:
+    """Idle-GPU-0 auto-retrain gate: plan (default) or launch a GPU-0 micro-retrain.
+
+    Fires only when intake["retrain_flagged"] is True, the cooldown since
+    state["last_retrain_utc"] has elapsed, and check_gpu0_idle_and_gpu1_safe()
+    passes. The planned command is always GPU-0-only
+    (CUDA_VISIBLE_DEVICES=0 axon_lang_metal_dpo_trainer.py --run --device cuda:0)
+    under a non-blocking fcntl lockfile. With auto_retrain and not dry_run the
+    trainer is launched asynchronously via subprocess.Popen and pid/timestamp
+    recorded in state["last_retrain_utc"]; otherwise nothing is launched.
+    """
+    lock_path = lock_path or (TELEMETRY_DIR / RETRAIN_LOCK_NAME)
+    out: dict[str, Any] = {"attempted": False, "triggered": False, "launched": False,
+                           "pid": None, "command": None, "reason": "",
+                           "dry_run": dry_run}
+    if not intake.get("retrain_flagged"):
+        out["reason"] = "retrain not flagged by intake monitor"
+        return out
+    out["attempted"] = True
+    last = state.get("last_retrain_utc")
+    if isinstance(last, str) and last:
+        try:
+            last_ts = calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ"))
+            elapsed = time.time() - last_ts
+            if elapsed < cooldown_s:
+                out["reason"] = (f"cooldown active: {int(elapsed)}s < {cooldown_s}s "
+                                 f"since {last}")
+                return out
+        except ValueError:
+            pass  # unparseable timestamp: treat cooldown as elapsed
+    gate = check_gpu0_idle_and_gpu1_safe()
+    out["gate"] = gate
+    if not gate["ready"]:
+        out["reason"] = f"GPU gate refused: {gate['reason']}"
+        return out
+    cmd = [sys.executable, str(DPO_TRAINER_SCRIPT), "--run", "--device", "cuda:0"]
+    out["command"] = " ".join(cmd)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+", encoding="utf-8")
+    except OSError as exc:
+        out["reason"] = f"lockfile unavailable: {exc}"
+        return out
+    with lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            out["reason"] = "another auto-retrain holds the lockfile"
+            return out
+        out["triggered"] = True
+        if auto_retrain and not dry_run:
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="0")
+            try:
+                proc = subprocess.Popen(  # noqa: S603 - fixed local trainer path
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=env, cwd=str(DPO_TRAINER_SCRIPT.parent),
+                    pass_fds=(lock_fh.fileno(),))
+            except OSError as exc:
+                out["reason"] = f"launch failed: {exc}"
+                return out
+            lock_fh.seek(0)
+            lock_fh.truncate()
+            lock_fh.write(f"{proc.pid}\n")
+            lock_fh.flush()
+            out["launched"] = True
+            out["pid"] = proc.pid
+            state["last_retrain_utc"] = _now_utc()
+        else:
+            out["reason"] = out["reason"] or "dry-run: planned only, not launched"
+    return out
+
+
 def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
               threshold: int, telemetry_dir: Path, intake_dir: Path,
-              state_path: Path) -> dict[str, Any]:
+              state_path: Path, auto_retrain: bool = False) -> dict[str, Any]:
     device = validate_device(device)
     t0 = time.perf_counter()
     state = _load_state(state_path)
     legacy = job_legacy_latency_stamp(telemetry_dir, write)
     ucb = job_ucb_scheduler(state, execute_loops, top_k)
     intake = job_intake_monitor(intake_dir, state, threshold)
+    # Auto-retrain gate: dry-run planning by default; real launch only with
+    # --auto-retrain AND --execute-loops AND --write so cooldown persists (never touches GPU 1).
+    retrain = job_auto_retrain(intake, state, auto_retrain,
+                               dry_run=not (auto_retrain and execute_loops and write),
+                               lock_path=telemetry_dir / RETRAIN_LOCK_NAME)
     if write:
         # Advance checkpoint ONLY when retrain threshold is crossed so gradual
         # arrivals across periodic timer cycles accumulate properly.
@@ -286,6 +448,9 @@ def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
         "intake_counts": intake["intake_counts"],
         "new_pairs_since_checkpoint": intake["new_pairs_since_checkpoint"],
         "retrain_flagged": intake["retrain_flagged"],
+        "auto_retrain": {k: retrain[k] for k in
+                         ("attempted", "triggered", "launched", "pid", "reason",
+                          "dry_run") if k in retrain},
     }
     return receipt
 
@@ -299,8 +464,16 @@ def render_status_md(receipt: dict[str, Any]) -> str:
         f"- legacy_stamped: {', '.join(receipt['legacy_stamped']) or '(none)'}",
         f"- retrain_flagged: {receipt['retrain_flagged']} "
         f"(new_pairs={receipt['new_pairs_since_checkpoint']})", "",
-        "## Intake counts", "",
+        "## Auto-retrain gate", "",
     ]
+    ar = receipt.get("auto_retrain", {})
+    lines += [
+        f"- attempted: {ar.get('attempted', False)}",
+        f"- triggered: {ar.get('triggered', False)}",
+        f"- launched: {ar.get('launched', False)} (dry_run={ar.get('dry_run', True)})",
+        f"- reason: {ar.get('reason', '') or '(none)'}",
+    ]
+    lines += ["", "## Intake counts", ""]
     lines += [f"- {k}: {v}" for k, v in receipt["intake_counts"].items()]
     lines += ["", "## UCB schedule (top by ucb)", ""]
     top = sorted(receipt["ucb_schedule"], key=lambda s: -s["ucb"])[:10]
@@ -363,6 +536,104 @@ def _self_test() -> unittest.TestResult:
                 self.assertTrue(all(not s["backed_off"] for s in r["ucb_schedule"]))
                 md = render_status_md(r)
                 self.assertIn("WrongAcc: 0", md)
+                self.assertIn("## Auto-retrain gate", md)
+
+        def test_gpu_gate_parsing_mocked(self):
+            # Mocked nvidia-smi/systemctl: zero real host queries, GPU 0/1 untouched.
+            class _Proc:
+                def __init__(self, rc, out, err=""):
+                    self.returncode, self.stdout, self.stderr = rc, out, err
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "nvidia-smi":
+                    return _Proc(0, "0, 10, 20000\n1, 90, 100\n")
+                if cmd[0] == "systemctl":
+                    return _Proc(0, "active\n")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            orig = subprocess.run
+            subprocess.run = fake_run
+            try:
+                gate = check_gpu0_idle_and_gpu1_safe()
+                self.assertTrue(gate["ready"])
+                self.assertEqual(gate["gpu0_util_pct"], 10)
+                self.assertEqual(gate["gpu0_free_mib"], 20000)
+                self.assertTrue(gate["cere_t4_active"])
+                # GPU 0 util above the cap -> refuse.
+                subprocess.run = lambda cmd, **kw: (
+                    _Proc(0, "0, 55, 20000\n") if cmd[0] == "nvidia-smi"
+                    else _Proc(0, "active\n"))
+                self.assertFalse(check_gpu0_idle_and_gpu1_safe()["ready"])
+                # GPU 0 free VRAM below the floor -> refuse.
+                subprocess.run = lambda cmd, **kw: (
+                    _Proc(0, "0, 5, 1000\n") if cmd[0] == "nvidia-smi"
+                    else _Proc(0, "active\n"))
+                self.assertFalse(check_gpu0_idle_and_gpu1_safe()["ready"])
+                # cere-t4.service not active -> refuse even when GPU 0 idle.
+                subprocess.run = lambda cmd, **kw: (
+                    _Proc(0, "0, 5, 20000\n") if cmd[0] == "nvidia-smi"
+                    else _Proc(0, "inactive\n"))
+                self.assertFalse(check_gpu0_idle_and_gpu1_safe()["ready"])
+                # Missing binary -> graceful ready=False, never raises.
+                def boom(cmd, **kw):
+                    raise FileNotFoundError("nvidia-smi")
+                subprocess.run = boom
+                gate = check_gpu0_idle_and_gpu1_safe()
+                self.assertFalse(gate["ready"])
+                self.assertIn("unavailable", gate["reason"])
+            finally:
+                subprocess.run = orig
+
+        def test_auto_retrain_cooldown_and_gate_refusal(self):
+            # Hermetic: mocked gate + temp lockfile; GPU 0 and GPU 1 untouched.
+            with tempfile.TemporaryDirectory() as td:
+                lock = Path(td) / ".auto_retrain.lock"
+                intake = {"retrain_flagged": True}
+                state: dict[str, Any] = {}
+                orig = globals()["check_gpu0_idle_and_gpu1_safe"]
+                try:
+                    # Gate refuses -> no launch, no state mutation.
+                    globals()["check_gpu0_idle_and_gpu1_safe"] = lambda *a, **kw: {
+                        "ready": False, "reason": "mocked refusal"}
+                    r = job_auto_retrain(intake, state, True, cooldown_s=0,
+                                         dry_run=False, lock_path=lock)
+                    self.assertFalse(r["triggered"])
+                    self.assertFalse(r["launched"])
+                    self.assertIn("mocked refusal", r["reason"])
+                    self.assertNotIn("last_retrain_utc", state)
+                    # Gate ready but cooldown active -> refusal before the gate.
+                    globals()["check_gpu0_idle_and_gpu1_safe"] = lambda *a, **kw: {
+                        "ready": True, "reason": ""}
+                    state["last_retrain_utc"] = _now_utc()
+                    r = job_auto_retrain(intake, state, True, cooldown_s=3600,
+                                         dry_run=False, lock_path=lock)
+                    self.assertFalse(r["triggered"])
+                    self.assertIn("cooldown", r["reason"])
+                    # Cooldown elapsed + gate ready + dry-run -> planned only.
+                    state.pop("last_retrain_utc")
+                    r = job_auto_retrain(intake, state, True, cooldown_s=0,
+                                         dry_run=True, lock_path=lock)
+                    self.assertTrue(r["triggered"])
+                    self.assertFalse(r["launched"])
+                    self.assertIsNone(r["pid"])
+                    self.assertIn("axon_lang_metal_dpo_trainer.py", r["command"])
+                    self.assertIn("--run", r["command"])
+                    self.assertIn("--device", r["command"])
+                    self.assertIn("cuda:0", r["command"])
+                    self.assertNotIn("cuda:1", r["command"])
+                    self.assertNotIn("last_retrain_utc", state)
+                    # auto_retrain=False -> never launches even when not dry-run.
+                    r = job_auto_retrain(intake, state, False, cooldown_s=0,
+                                         dry_run=False, lock_path=lock)
+                    self.assertFalse(r["launched"])
+                    self.assertNotIn("last_retrain_utc", state)
+                    # Not flagged -> gate never consulted.
+                    r = job_auto_retrain({"retrain_flagged": False}, state,
+                                         True, cooldown_s=0, dry_run=False,
+                                         lock_path=lock)
+                    self.assertFalse(r["attempted"])
+                finally:
+                    globals()["check_gpu0_idle_and_gpu1_safe"] = orig
 
         def test_backoff_and_refusals(self):
             with tempfile.TemporaryDirectory() as td:
@@ -397,6 +668,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="run selected top-K loops via safe subprocess (CPU only)")
     ap.add_argument("--top-k", type=int, default=3)
     ap.add_argument("--intake-threshold", type=int, default=25)
+    ap.add_argument("--auto-retrain", action="store_true",
+                    help="enable idle-GPU-0 auto-retrain gate (dry-run planning "
+                         "by default; real launch also needs --execute-loops)")
     ap.add_argument("--json", action="store_true", help="emit JSON receipt")
     args = ap.parse_args(argv)
 
@@ -414,7 +688,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         receipt = run_cycle(args.device, args.write, args.execute_loops,
                             args.top_k, args.intake_threshold,
-                            TELEMETRY_DIR, INTAKE_DIR, STATE_PATH)
+                            TELEMETRY_DIR, INTAKE_DIR, STATE_PATH,
+                            auto_retrain=args.auto_retrain)
     except SafetyRefused as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
