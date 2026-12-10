@@ -101,7 +101,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
     "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2",
-                 "moe_8e2_shared_clamped", "moe_8e2_zero_id"),
+                 "moe_8e2_shared_clamped", "moe_8e2_zero_id", "moe_8e2_zero_id_tied_loop"),
     "residual_type": ("standard", "unet_skip", "hc4", "mhc4"),
     "value_embed": (False, True),
     "logit_softcap": (None, 30.0),
@@ -507,6 +507,13 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="adaln_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "mimimo_expert_tied_nemo_mla_engram": ArchSpec(
+        name="mimimo_expert_tied_nemo_mla_engram", category="inspired_iteration",
+        attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id_tied_loop", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=2, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
 }
@@ -1257,9 +1264,10 @@ class ComposableBlock(_MODULE_BASE):
             # DeepSeek-V4 style: clamped SwiGLU pre-activations + always-active shared expert.
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True,
                                       activation="swiglu", clamp_limit=10.0)
-        elif spec.mlp_type == "moe_8e2_zero_id":
+        elif spec.mlp_type in ("moe_8e2_zero_id", "moe_8e2_zero_id_tied_loop"):
             # LongCat-2.5 style: 16 fine-grained experts, 1 zero-identity expert, top-2 routed
             # (only 15 effective routed experts per token) + always-active shared expert.
+            # _tied_loop variant additionally ties Pass-2 expert weights to Pass-1 (see SmallArchModel).
             self.moe = FineGrainedMoE(cfg, n_experts=16, top_k=2, use_shared=True, activation="swiglu",
                                       n_zero_experts=1)
         elif spec.mlp_type == "moe_8e2":
@@ -1543,6 +1551,7 @@ class SmallArchModel(_MODULE_BASE):
 
         self.blocks = nn.ModuleList()
         self.loop_blocks = nn.ModuleList()
+        self.loop_blocks_pass2 = nn.ModuleList()
         self.post_blocks = nn.ModuleList()
         self.concept_backbone: ConceptPatchBackbone | None = None
         self._build_blocks()
@@ -1635,6 +1644,21 @@ class SmallArchModel(_MODULE_BASE):
             for i in range(n):
                 self.blocks.append(ComposableBlock(cfg, spec, i, n, use_cuda=self.use_cuda))
 
+        if self.use_loop and spec.mlp_type == "moe_8e2_zero_id_tied_loop" and len(self.loop_blocks) > 0:
+            # Xiaomi MiMiMo (arXiv:2612.13385) Expert-Tied MoE Looping: build a Pass-2 mirror of
+            # every loop block at the exact same layer_idx and tie ONLY the heavy routed MoE
+            # expert weights (_w1/_w2/_w3), keeping Pass-2 router, norms, and mixers independent.
+            n_pre_base = len(self.blocks)
+            for idx, p1 in enumerate(self.loop_blocks):
+                p2 = ComposableBlock(cfg, spec, n_pre_base + idx, n, use_cuda=self.use_cuda)
+                assert p2.moe is not None and p1.moe is not None, (
+                    "moe_8e2_zero_id_tied_loop requires MoE in loop blocks")
+                p2.moe._w1 = p1.moe._w1
+                p2.moe._w2 = p1.moe._w2
+                if hasattr(p1.moe, "_w3"):
+                    p2.moe._w3 = p1.moe._w3
+                self.loop_blocks_pass2.append(p2)
+
     def _ve_for_layer(self, layer_idx: int, ids: Any) -> Any:
         if self.ve_embeds is None:
             return None
@@ -1711,7 +1735,10 @@ class SmallArchModel(_MODULE_BASE):
             for loop_i in range(self.spec.loop_passes):
                 h_in = self.loop_norms[loop_i](h)
                 h_step = h_in
-                for lblk in self.loop_blocks:
+                active_loop_blocks = (self.loop_blocks_pass2
+                                      if (loop_i >= 1 and len(self.loop_blocks_pass2) == len(self.loop_blocks))
+                                      else self.loop_blocks)
+                for lblk in active_loop_blocks:
                     h_step = lblk(h_step)
                 h = h + self.loop_alpha.to(h.dtype) * (h_step - h_in)
             x = h
@@ -3137,7 +3164,7 @@ def _run_self_test() -> int:
             pass
 
     # 3) all 53 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 56, f"expected 56 composable presets, got {len(ARCH_NAMES)}"
+    assert len(ARCH_NAMES) == 57, f"expected 57 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
