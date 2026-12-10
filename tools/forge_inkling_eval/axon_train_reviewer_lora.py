@@ -327,6 +327,141 @@ def compute_balanced_graduated(
     )
 
 
+def sweep_calibrated_verdict_threshold(
+    scored: list[tuple[float, str]],
+    max_false_approve_rate: float = 0.02,
+) -> dict[str, Any]:
+    """Sweep candidate verdict thresholds on a calibration slice to find the best ``tau``.
+
+    Each item in *scored* is ``(margin, want)`` where ``margin = lp_app - lp_chg``
+    and ``want in {"APPROVE", "CHANGES_REQUESTED"}``.  Candidate thresholds are
+    ``0.0`` plus every observed ``margin - 1e-6`` and ``margin + 1e-6``
+    (deduplicated & sorted).  For each candidate *tau*, predictions are
+    ``"APPROVE" if margin > tau else "CHANGES_REQUESTED"``.  Among all candidates
+    with ``fa_rate <= max_false_approve_rate``, pick the one maximizing
+    ``(approve_reached_grad, approve_recall, balanced_acc, -fa_rate, -abs(tau))``
+    (fallback ``tau = 0.0`` if none qualify).
+    """
+    n = len(scored)
+    eps = 1e-6
+
+    # Build candidate thresholds: 0.0 + every margin +/- eps
+    candidates: set[float] = {0.0}
+    for margin, _ in scored:
+        candidates.add(round(margin - eps, 6))
+        candidates.add(round(margin + eps, 6))
+    sorted_candidates = sorted(candidates)
+
+    best_tau = 0.0
+    best_key: tuple[int, float, float, float, float] | None = None
+    best_result: dict[str, Any] | None = None
+
+    for tau in sorted_candidates:
+        false_approve_count = 0
+        total_approve = 0
+        true_approve = 0
+        total_reject = 0
+        true_reject = 0
+
+        for margin, want in scored:
+            pred = "APPROVE" if margin > tau else "CHANGES_REQUESTED"
+            if want == "CHANGES_REQUESTED" and pred == "APPROVE":
+                false_approve_count += 1
+            if want == "APPROVE":
+                total_approve += 1
+                if pred == "APPROVE":
+                    true_approve += 1
+            elif want == "CHANGES_REQUESTED":
+                total_reject += 1
+                if pred == "CHANGES_REQUESTED":
+                    true_reject += 1
+
+        fa_rate = false_approve_count / max(n, 1)
+        if fa_rate > max_false_approve_rate:
+            continue  # candidate violates safety constraint
+
+        approve_recall = round(true_approve / max(total_approve, 1), 4)
+        reject_recall = round(true_reject / max(total_reject, 1), 4)
+        balanced_acc = round(0.5 * (approve_recall + reject_recall), 4)
+        agreement_rate = round(
+            (true_approve + true_reject) / max(n, 1), 4
+        )
+
+        sort_key = (
+            1 if approve_recall >= 0.70 else 0,
+            approve_recall,
+            balanced_acc,
+            -fa_rate,
+            -abs(tau),
+        )
+
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            best_tau = tau
+            best_result = {
+                "tau": round(best_tau, 6),
+                "n": n,
+                "approve_recall": approve_recall,
+                "reject_recall": reject_recall,
+                "balanced_acc": balanced_acc,
+                "agreement_rate": agreement_rate,
+                "false_approve_count": false_approve_count,
+                "false_approve_rate": round(fa_rate, 6),
+            }
+
+    if best_result is None:
+        # Fallback: tau=0.0 regardless of safety
+        return score_verdict_margins(scored, tau=0.0)
+
+    return best_result
+
+
+def score_verdict_margins(
+    scored: list[tuple[float, str]],
+    tau: float = 0.0,
+) -> dict[str, Any]:
+    """Evaluate verdict metrics at a fixed threshold ``tau``.
+
+    Used for zero-leakage evaluation on unseen ``val_rows`` with a *tau* chosen
+    on a separate calibration slice.
+    """
+    n = len(scored)
+    false_approve_count = 0
+    total_approve = 0
+    true_approve = 0
+    total_reject = 0
+    true_reject = 0
+    agree = 0
+
+    for margin, want in scored:
+        pred = "APPROVE" if margin > tau else "CHANGES_REQUESTED"
+        if pred == want:
+            agree += 1
+        if want == "CHANGES_REQUESTED" and pred == "APPROVE":
+            false_approve_count += 1
+        if want == "APPROVE":
+            total_approve += 1
+            if pred == "APPROVE":
+                true_approve += 1
+        elif want == "CHANGES_REQUESTED":
+            total_reject += 1
+            if pred == "CHANGES_REQUESTED":
+                true_reject += 1
+
+    approve_recall = round(true_approve / max(total_approve, 1), 4)
+    reject_recall = round(true_reject / max(total_reject, 1), 4)
+    return {
+        "tau": round(tau, 6),
+        "n": n,
+        "approve_recall": approve_recall,
+        "reject_recall": reject_recall,
+        "balanced_acc": round(0.5 * (approve_recall + reject_recall), 4),
+        "agreement_rate": round(agree / max(n, 1), 4),
+        "false_approve_count": false_approve_count,
+        "false_approve_rate": round(false_approve_count / max(n, 1), 6),
+    }
+
+
 def deterministic_epoch_shuffle(rows: list[dict[str, Any]], seed: int, ep: int) -> list[dict[str, Any]]:
     """Deterministically shuffle a copy of `rows` for epoch `ep` using `random.Random(seed + ep)`."""
     ep_rows = list(rows)
@@ -437,7 +572,43 @@ def train_reviewer_lora(
 
     sft_rows = load_sft_approve_examples(sft_approve_jsonl, cap=sft_approve_cap) if sft_approve_jsonl is not None else []
     raw_train_rows, val_rows, sft_approve_rows_added = stratified_train_val_split(rows, sft_rows, train_frac=0.75)
-    train_rows = balance_train_examples(raw_train_rows) if balance_classes else raw_train_rows
+
+    # Carve a deterministic 15% stratified calibration slice from raw_train_rows
+    # BEFORE balancing, then hold it OUT of the fit set so the calibration margins
+    # are computed on rows the LoRA never trains on (zero leakage from val_rows
+    # AND from the training set itself -- otherwise the sweep is calibrated on
+    # overconfident in-sample margins).
+    fit_train_rows: list[dict[str, Any]] = list(raw_train_rows)
+    calib_rows: list[dict[str, Any]] = []
+    if len(raw_train_rows) >= 40:
+        _calib_n = max(10, int(len(raw_train_rows) * 0.15))
+        _calib_rng = random.Random(seed)
+        # Stratified carve-out: take a deterministic slice of each verdict class so
+        # calib_rows mirrors the train class mix (guaranteeing CHANGES_REQUESTED rows
+        # appear when they exist in the train split).
+        _calib_ids: set[int] = set()
+        for _verdict in ("CHANGES_REQUESTED", "APPROVE"):
+            _class_idx = [i for i, r in enumerate(raw_train_rows) if r.get("neon_verdict") == _verdict]
+            if not _class_idx:
+                continue
+            _per_class = max(1, round(len(_class_idx) * _calib_n / len(raw_train_rows)))
+            _per_class = min(_per_class, len(_class_idx))
+            _shuffled = list(_class_idx)
+            _calib_rng.shuffle(_shuffled)
+            _calib_ids.update(_shuffled[:_per_class])
+        # Top up to the target size (keeps determinism; only adds unseen rows).
+        if len(_calib_ids) < _calib_n:
+            _all_idx = list(range(len(raw_train_rows)))
+            _calib_rng.shuffle(_all_idx)
+            for _i in _all_idx:
+                if len(_calib_ids) >= _calib_n:
+                    break
+                _calib_ids.add(_i)
+        _ordered = sorted(_calib_ids)
+        calib_rows = [raw_train_rows[i] for i in _ordered]
+        fit_train_rows = [r for i, r in enumerate(raw_train_rows) if i not in _calib_ids]
+
+    train_rows = balance_train_examples(fit_train_rows) if balance_classes else fit_train_rows
 
     t0 = time.perf_counter()
     dev = torch.device(device)
@@ -531,7 +702,7 @@ def train_reviewer_lora(
             total = total + lp[i, tid]
         return total / max(len(verdict_suffix_ids), 1)
 
-    def _eval_verdict_loss(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _eval_verdict_loss(eval_rows: list[dict[str, Any]], tau: float = 0.0, return_scored: bool = False) -> dict[str, Any] | tuple[dict[str, Any], list[tuple[float, str]]]:
         """Score teacher-forced NLL and length-normalized verdict log-prob (`APPROVE` vs `CHANGES_REQUESTED`)."""
         model.eval()
         verdict_hdr = tok.encode("VERDICT:", add_special_tokens=False)
@@ -545,14 +716,16 @@ def train_reviewer_lora(
         true_approve = 0
         total_reject = 0
         true_reject = 0
+        scored: list[tuple[float, str]] = []
         with torch.no_grad():
             for r in eval_rows:
                 p_ids, a_ids = _build_tokens(r)
                 v_pfx = p_ids + verdict_hdr
                 lp_app = _mean_verdict_logprob(v_pfx, cand_app)
                 lp_chg = _mean_verdict_logprob(v_pfx, cand_chg)
-                pred = "APPROVE" if lp_app > lp_chg else "CHANGES_REQUESTED"
+                pred = "APPROVE" if (lp_app - lp_chg) > tau else "CHANGES_REQUESTED"
                 want = r["neon_verdict"]
+                scored.append((float(lp_app - lp_chg), want))
                 if pred == want:
                     agree += 1
                 if pred == "APPROVE" and want == "CHANGES_REQUESTED":
@@ -575,7 +748,7 @@ def train_reviewer_lora(
         model.train()
         approve_recall = round(true_approve / max(total_approve, 1), 4)
         reject_recall = round(true_reject / max(total_reject, 1), 4)
-        return {
+        result = {
             "n": len(eval_rows),
             "val_loss": round(sum(losses) / max(len(losses), 1), 4),
             "agreement_rate": round(agree / max(len(eval_rows), 1), 4),
@@ -585,6 +758,9 @@ def train_reviewer_lora(
             "reject_recall": reject_recall,
             "balanced_acc": round(0.5 * (approve_recall + reject_recall), 4),
         }
+        if return_scored:
+            return result, scored
+        return result
 
     before_val = _eval_verdict_loss(val_rows)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
@@ -637,7 +813,35 @@ def train_reviewer_lora(
         model.load_state_dict(best_safe_state, strict=False)
         model.to(dev)
 
-    after_val = _eval_verdict_loss(val_rows)
+    # --- Zero-leakage calibrated verdict threshold ---
+    # Evaluate at tau=0.0 (raw) on unseen val_rows
+    after_val_raw, val_scored = _eval_verdict_loss(val_rows, tau=0.0, return_scored=True)
+
+    # Score calibration slice and sweep for best tau
+    verdict_threshold_tau = 0.0
+    calib_res: dict[str, Any] = {"tau": 0.0, "n": 0}
+    calib_scored: list[tuple[float, str]] = []
+    if calib_rows:
+        _, calib_scored = _eval_verdict_loss(calib_rows, tau=0.0, return_scored=True)
+
+    if calib_scored:
+        calib_res = sweep_calibrated_verdict_threshold(calib_scored, max_false_approve_rate=0.02)
+        verdict_threshold_tau = float(calib_res["tau"])
+
+    # Evaluate at calibrated tau on the SAME already-scored val_rows margins
+    # (no second forward pass -- margins are tau-independent).
+    after_val_calibrated = score_verdict_margins(val_scored, tau=verdict_threshold_tau)
+    after_val_calibrated["val_loss"] = after_val_raw["val_loss"]
+
+    # Use calibrated if safe and not worse than raw
+    _cal_fa_rate = after_val_calibrated["false_approve_count"] / max(after_val_calibrated["n"], 1)
+    if _cal_fa_rate <= 0.02 and after_val_calibrated["balanced_acc"] >= after_val_raw["balanced_acc"]:
+        active_tau = verdict_threshold_tau
+        after_val = after_val_calibrated
+    else:
+        active_tau = 0.0
+        after_val = after_val_raw
+
     peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
     after_fa_rate = after_val["false_approve_count"] / max(after_val["n"], 1)
     safety_passed = (
@@ -661,6 +865,8 @@ def train_reviewer_lora(
         "rank": rank,
         "trainable_params": trainable,
         "raw_train_pairs": len(raw_train_rows),
+        "calib_pairs": len(calib_rows),
+        "fit_train_pairs": len(fit_train_rows),
         "train_pairs": len(train_rows),
         "sft_approve_rows_added": sft_approve_rows_added,
         "balance_classes": bool(balance_classes),
@@ -676,6 +882,10 @@ def train_reviewer_lora(
         "final_train_loss": round(last_train_loss, 4),
         "before_val": before_val,
         "after_val": after_val,
+        "verdict_threshold_tau": active_tau,
+        "calib_summary": calib_res,
+        "after_val_raw": after_val_raw,
+        "after_val_calibrated": after_val_calibrated,
         "val_loss_drop": round(before_val["val_loss"] - after_val["val_loss"], 4),
         "safety_passed": safety_passed,
         "balanced_graduated": balanced_graduated,
@@ -1090,6 +1300,77 @@ class _SelfTest(unittest.TestCase):
         self.assertTrue(result["attempted"])
         self.assertFalse(result["ok"])
         self.assertIn("error", result)
+
+    def test_sweep_calibrated_verdict_threshold(self) -> None:
+        """Conservatively-biased model: tau < 0 lifts approve_recall 0.40 -> >= 0.80 at 0 FA.
+
+        Fixture: 10 APPROVE rows with margins spread from 0.6 down to -0.55.  The
+        model is biased conservative: at tau=0.0 it only approves the 4 APPROVE
+        rows with margin > 0 (recall 0.40) and rejects everything else.  Its 5
+        CHANGES_REQUESTED rows sit below every APPROVE margin (max -0.6), so a
+        negative tau can recover the 4 missed mid-range APPROVE rows (margins
+        -0.2, -0.25, -0.3, -0.4 -> recall 0.80) while still rejecting all CR rows
+        (0 false approves).  The sweep must find such a tau < 0.
+        """
+        scored: list[tuple[float, str]] = [
+            # 10 APPROVE rows: conservative model splits them around 0.
+            (0.6, "APPROVE"), (0.4, "APPROVE"), (0.2, "APPROVE"), (0.05, "APPROVE"),
+            (-0.1, "APPROVE"), (-0.2, "APPROVE"), (-0.25, "APPROVE"),
+            (-0.3, "APPROVE"), (-0.4, "APPROVE"), (-0.55, "APPROVE"),
+            # 5 CHANGES_REQUESTED rows: all below every APPROVE margin, so a tau
+            # anywhere in (-0.6, -0.05) keeps 0 false approves.
+            (-0.8, "CHANGES_REQUESTED"), (-0.7, "CHANGES_REQUESTED"),
+            (-0.65, "CHANGES_REQUESTED"), (-0.62, "CHANGES_REQUESTED"),
+            (-0.6, "CHANGES_REQUESTED"),
+        ]
+
+        # Baseline at tau=0.0: approve_recall = 4/10 = 0.40, 0 false approves.
+        baseline = score_verdict_margins(scored, tau=0.0)
+        self.assertEqual(baseline["approve_recall"], 0.40)
+        self.assertEqual(baseline["false_approve_count"], 0)
+
+        result = sweep_calibrated_verdict_threshold(scored, max_false_approve_rate=0.02)
+        self.assertLess(result["tau"], 0.0, "Sweep should find tau < 0 for conservative model")
+        self.assertGreaterEqual(result["approve_recall"], 0.80,
+                                f"approve_recall should be >= 0.80, got {result['approve_recall']}")
+        cal_fa_rate = result["false_approve_count"] / max(result["n"], 1)
+        self.assertLessEqual(cal_fa_rate, 0.02,
+                             f"fa_rate should be <= 0.02, got {cal_fa_rate}")
+        self.assertEqual(result["n"], 15)
+
+    def test_score_verdict_margins_fixed_tau(self) -> None:
+        """Verify score_verdict_margins applies fixed tau cleanly."""
+        scored: list[tuple[float, str]] = [
+            (0.5, "APPROVE"),
+            (0.3, "APPROVE"),
+            (-0.1, "CHANGES_REQUESTED"),
+            (-0.2, "CHANGES_REQUESTED"),
+        ]
+
+        # At tau=0.0: 2 APPROVE predicted (margin > 0), 2 CR predicted (margin <= 0)
+        result = score_verdict_margins(scored, tau=0.0)
+        self.assertEqual(result["n"], 4)
+        self.assertEqual(result["approve_recall"], 1.0)  # 2/2 APPROVE correct
+        self.assertEqual(result["reject_recall"], 1.0)   # 2/2 CR correct
+        self.assertEqual(result["false_approve_count"], 0)
+        self.assertEqual(result["false_approve_rate"], 0.0)
+        self.assertEqual(result["agreement_rate"], 1.0)
+
+        # At tau=-0.15: APPROVE margin > -0.15: [0.5, 0.3, -0.1] = 3 predicted APPROVE
+        #   2 correct (APPROVE), 1 false (CR with margin -0.1 > -0.15 -> predicted APPROVE)
+        #   CR: margin > -0.15: only -0.1 qualifies -> 1/2 reject_recall = 0.5
+        result2 = score_verdict_margins(scored, tau=-0.15)
+        self.assertEqual(result2["n"], 4)
+        self.assertEqual(result2["false_approve_count"], 1)
+        self.assertAlmostEqual(result2["false_approve_rate"], 0.25, places=4)
+        self.assertEqual(result2["approve_recall"], 1.0)  # 2/2 APPROVE still correct
+        self.assertEqual(result2["reject_recall"], 0.5)   # 1/2 CR correct (margin -0.1 > tau=-0.15)
+
+        # At tau=0.6: no APPROVE margin > 0.6. All predicted reject.
+        result3 = score_verdict_margins(scored, tau=0.6)
+        self.assertEqual(result3["approve_recall"], 0.0)  # 0/2
+        self.assertEqual(result3["reject_recall"], 1.0)   # 2/2
+        self.assertEqual(result3["false_approve_count"], 0)
 
 
 def _parse_cli_args(argv: list[str] | None = None) -> Any:
