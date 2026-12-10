@@ -43,6 +43,20 @@ except Exception:  # pragma: no cover - torch always present at runtime
     nn = None
     _MODULE_BASE = object
 
+
+class _ForwardResult(dict):
+    """Dict returned by SmallArchModel.forward that also supports positional indexing.
+
+    String keys ("logits", "loss", "mtp_logits", "mtp_loss") keep working exactly as before,
+    while ``result[0]`` returns the logits tensor for callers that treat forward as a tuple.
+    """
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self["logits"] if key == 0 else tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
 ET = ZoneInfo("America/New_York")
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
@@ -98,7 +112,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
                   "mamba2_mla", "mamba2_gdn_gqa", "gdn_mla", "mamba2_gdn_mla",
                   "parallel_mamba2_gqa", "parallel_gdn_mla",
                   "parallel_mamba2_mla", "parallel_mamba2_swa_mla",
-                  "adaln_coconut_mla"),
+                  "adaln_coconut_mla", "falcon_parallel_coconut_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
@@ -544,6 +558,20 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         attn_type="parallel_mamba2_swa_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id_tied_loop", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=2, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v6_falcon_coconut_mla_engram": ArchSpec(
+        name="cere_v6_falcon_coconut_mla_engram", category="inspired_iteration",
+        attn_type="falcon_parallel_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v6_zero_moe_coconut_mla_engram": ArchSpec(
+        name="cere_v6_zero_moe_coconut_mla_engram", category="inspired_iteration",
+        attn_type="falcon_parallel_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
 }
@@ -1108,6 +1136,8 @@ class ComposableBlock(_MODULE_BASE):
         self.alpha_attn: Any | None = None
         self.adaln_coconut: Any | None = None
         self._adaln_coconut: bool = False
+        self.coco_refine: Any | None = None
+        self.coco_gamma: Any | None = None
 
         # "rope_nope" (Amazon Ergo / SmolLM3 hybrid): RoPE on local/recurrent layers, NoPE on global ones.
         use_rope = (spec.pos_emb == "rope")
@@ -1288,6 +1318,30 @@ class ComposableBlock(_MODULE_BASE):
                 self.mixer_kind = "adaln_coconut"
                 self._adaln_coconut = True
                 self.adaln_coconut = AdaLNCoconutBlock(cfg.n_embd, latent_steps=2)
+        elif spec.attn_type == "falcon_parallel_coconut_mla":
+            # Identical mixer routing to parallel_mamba2_swa_mla (Mamba2 + global MLA on
+            # layer_idx % 4 == 3 or last, else Mamba2 + local SWA) so KV cache stays EXACTLY
+            # 768 B/tok at frontier-50m. Additionally attaches the Wave-7A ShallowGELUCoconut
+            # surprise gate as a residual refinement on the parallel delta.
+            import torch
+            import torch.nn as nn
+            self.mamba2 = Mamba2SSMBlock(cfg)
+            is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_mla:
+                self.mixer_kind = "parallel_mamba2_mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "parallel_mamba2_gqa"
+                self.window = min(256, max(16, cfg.seq_len // 2))
+                rope = use_rope or use_rope_nope
+                self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head,
+                                                n_kv_heads=max(1, gqa_kv // 2),
+                                                use_qk_norm=spec.qk_norm, use_rope=rope)
+            self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
+            self.alpha_attn = nn.Parameter(torch.tensor(0.5))
+            self.coco_refine = ShallowGELUCoconutSurpriseGate(cfg.n_embd)
+            self.coco_gamma = nn.Parameter(torch.zeros(cfg.n_embd))
         elif spec.attn_type == "swa":
             self.mixer_kind = "swa"
             w = min(256, max(16, cfg.seq_len // 2))
@@ -1347,13 +1401,20 @@ class ComposableBlock(_MODULE_BASE):
             self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
 
     def forward(self, x: Any, ve_embed: Any = None) -> Any:
+        import torch
         h1 = self.ln1(x)
         if self.mixer_kind == "parallel_mamba2_gqa" and self.mamba2 is not None and self.attn is not None:
-            x = x + self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.attn(h1, window=self.window, ve_embed=ve_embed)
+            base_delta = self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.attn(h1, window=self.window, ve_embed=ve_embed)
+            if self.coco_refine is not None:
+                base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
+            x = x + base_delta
         elif self.mixer_kind == "parallel_gdn_mla" and self.gdn is not None and self.mla is not None:
             x = x + self.alpha_ssm * self.gdn(h1) + self.alpha_attn * self.mla(h1)
         elif self.mixer_kind == "parallel_mamba2_mla" and self.mamba2 is not None and self.mla is not None:
-            x = x + self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.mla(h1)
+            base_delta = self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.mla(h1)
+            if self.coco_refine is not None:
+                base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
+            x = x + base_delta
         elif self._adaln_coconut and self.adaln_coconut is not None:
             x = x + self.adaln_coconut(h1)
         elif self.gdn is not None:
@@ -1477,6 +1538,36 @@ class AdaLNCoconutBlock(_MODULE_BASE):
         for _ in range(self.latent_steps):
             z = z + self.coconut_fc2(F.silu(self.coconut_fc1(z)))
         return self.proj(z)
+
+
+class ShallowGELUCoconutSurpriseGate(_MODULE_BASE):
+    """Wave-7A ArchEvolve-Code LLM #1 (World->LLM Cross-Pollination):
+    strictly causal prefix-mean AdaLN + 1-step shallow GELU Coconut latent MLP + surprise gate.
+    Zero KV cache bytes (O(1) state)."""
+
+    def __init__(self, n_embd: int):
+        super().__init__()
+        import torch.nn as nn
+        self.adaln_mod = nn.Linear(n_embd, 2 * n_embd)
+        nn.init.zeros_(self.adaln_mod.weight)
+        nn.init.zeros_(self.adaln_mod.bias)
+        self.coconut_fc1 = nn.Linear(n_embd, n_embd, bias=False)
+        self.coconut_fc2 = nn.Linear(n_embd, n_embd, bias=False)
+        nn.init.normal_(self.coconut_fc2.weight, std=0.02)
+        self.surprise_proj = nn.Linear(n_embd, n_embd, bias=False)
+        nn.init.normal_(self.surprise_proj.weight, std=0.02)
+
+    def forward(self, x: Any, base_delta: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        T = x.shape[1]
+        idx = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+        prefix_mean = (torch.cumsum(x.float(), dim=1) / idx).to(x.dtype)
+        scale, shift = self.adaln_mod(prefix_mean).chunk(2, dim=-1)
+        h = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        z = F.gelu(self.coconut_fc2(F.gelu(self.coconut_fc1(h))))
+        surp = torch.sigmoid(torch.linalg.vector_norm(base_delta.float(), dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype) * self.surprise_proj(base_delta)
+        return z + surp
 
 
 class EngramNgramMemory(_MODULE_BASE):
@@ -1835,7 +1926,7 @@ class SmallArchModel(_MODULE_BASE):
                 mtp_logits.reshape(-1, mtp_logits.shape[-1]), tgt2.reshape(-1),
                 reduction="none").view(B, T)
             out["mtp_loss"] = (mtp_loss * valid).sum() / valid.sum().clamp(min=1)
-        return out
+        return _ForwardResult(out)
 
     def count_params(self) -> tuple[int, int, int, int]:
         """Return (total_params, active_params, non_emb_params, active_non_emb_params)."""
@@ -1856,6 +1947,10 @@ class SmallArchModel(_MODULE_BASE):
         non_emb = total - emb_params
         active_non_emb = active - emb_params
         return total, active, non_emb, active_non_emb
+
+    def kv_bytes_per_tok(self) -> int:
+        """Alias for analytical_kv_bytes_per_tok: exact BF16 KV cache bytes per token at long context."""
+        return self.analytical_kv_bytes_per_tok()
 
     def analytical_kv_bytes_per_tok(self) -> int:
         """Exact analytical BF16 KV cache bytes per token at long context (100K+ regime)."""
@@ -3230,7 +3325,7 @@ def _run_self_test() -> int:
             pass
 
     # 3) all presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 61, f"expected 61 composable presets, got {len(ARCH_NAMES)}"
+    assert len(ARCH_NAMES) == 63, f"expected 63 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
