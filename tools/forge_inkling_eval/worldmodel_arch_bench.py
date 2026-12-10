@@ -230,6 +230,22 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=2, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
     ),
+    "cere_omniworld_v4_adaln_coconut_gdn": WorldArchSpec(
+        name="cere_omniworld_v4_adaln_coconut_gdn", category="evolved",
+        state_space="latent_patch", dynamics_backbone="adaln_coconut_gdn_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=2, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v4_surprise_gdn": WorldArchSpec(
+        name="cere_omniworld_v4_surprise_gdn", category="evolved",
+        state_space="latent_patch", dynamics_backbone="surprise_gdn_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=2, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
 }
 
 WORLD_PRESET_NAMES: tuple[str, ...] = tuple(WORLD_PRESETS.keys())
@@ -730,6 +746,75 @@ if _TORCH:
             delta = 2.0 * torch.tanh(delta / 2.0)
             return x + delta
 
+    class AdaLNCoconutGDNMLA(nn.Module):
+        """ArchEvolve-Code discovery: GRU_GDN_MLA_Engam wrapped with strictly causal
+        prefix-mean AdaLN modulation + left-padded causal depthwise conv (k=4) and a
+        2-step Coconut continuous-latent MLP refinement, fused via bounded delta."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            # Strictly causal prefix-mean AdaLN: cumsum(x)/arange(1..T) -> zero-init Linear(D, 2D)
+            self.adaln = nn.Linear(d_model, 2 * d_model)
+            nn.init.zeros_(self.adaln.weight)
+            nn.init.zeros_(self.adaln.bias)
+            # Left-padded depthwise causal conv (k=4, pad=(3,0)): step t sees only t-3..t
+            self.dwconv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, padding=0)
+            # 2-step Coconut continuous latent refinement (token-wise, zero future leak)
+            self.fc1 = nn.Linear(d_model, d_ff)
+            self.fc2 = nn.Linear(d_ff, d_model)
+            nn.init.normal_(self.fc2.weight, std=0.02)
+            nn.init.zeros_(self.fc2.bias)
+            # Zero-init gamma gives exact step-0 identity while non-zero fc2 ensures live grad on step 1
+            self.gamma = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal prefix-mean modulation (no future leakage)
+            counts = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+            prefix = (torch.cumsum(x.float(), dim=1) / counts).to(x.dtype)
+            scale, shift = self.adaln(prefix).chunk(2, dim=-1)
+            x_mod = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+
+            # Left-padded causal depthwise conv over the modulated stream
+            conv_out = self.dwconv(F.pad(x_mod.transpose(1, 2), (3, 0)))[..., :T].transpose(1, 2)
+
+            # Token-wise 2-step Coconut continuous latent refinement (strictly causal)
+            z = F.silu(conv_out)
+            for _ in range(2):
+                z = z + self.fc2(F.silu(self.fc1(z)))
+
+            fused = base + torch.tanh(self.gamma) * z
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
+
+    class SurpriseGDNMLA(nn.Module):
+        """ArchEvolve-Code discovery: GRU_GDN_MLA_Engam wrapped with a strictly causal
+        prediction-error surprise-gated residual correction, fused via bounded delta."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            # Small non-zero err_proj + zero-init gamma: exact step-0 identity with live step-1 grad
+            self.err_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.err_proj.weight, std=0.02)
+            nn.init.zeros_(self.err_proj.bias)
+            self.gamma = nn.Parameter(torch.zeros(d_model))
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+
+            # Strictly causal prediction-error surprise gate: surprise_t from (base - x)
+            err = base - x
+            surprise = torch.tanh(err.norm(dim=-1, keepdim=True)) * self.err_proj(err)
+
+            fused = base + torch.tanh(self.gamma) * surprise
+            delta = fused - x
+            delta = 2.0 * torch.tanh(delta / 2.0)
+            return x + delta
+
     class HC4Residual(nn.Module):
         """HC4: 4-way hyper-connection residual."""
         def __init__(self, d_model: int, n_streams: int = 4):
@@ -841,6 +926,12 @@ if _TORCH:
                 elif spec.dynamics_backbone == "gru_gdn_mla_engram":
                     self.layers.append(GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
                     self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "adaln_coconut_gdn_mla":
+                    self.layers.append(AdaLNCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "surprise_gdn_mla":
+                    self.layers.append(SurpriseGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
@@ -881,7 +972,8 @@ if _TORCH:
             self._uses_gru_rssm = getattr(self, "_uses_gru_rssm", False)
             self._uses_moe = (
                 spec.use_factor_moe
-                and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid", "gru_rssm_moe", "gru_gdn_mla_engram")
+                and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid", "gru_rssm_moe", "gru_gdn_mla_engram",
+                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla")
             )
 
             # Noise schedule embedding for diffusion / flow / EDM objectives
@@ -961,7 +1053,8 @@ if _TORCH:
                 nxt = last_obs + raw
             else:
                 nxt = raw
-            if self.spec.dynamics_backbone in ("rssm_gdn_hybrid", "gru_gdn_mla_engram"):
+            if self.spec.dynamics_backbone in ("rssm_gdn_hybrid", "gru_gdn_mla_engram",
+                                               "adaln_coconut_gdn_mla", "surprise_gdn_mla"):
                 delta = nxt - last_obs
                 delta = 2.0 * torch.tanh(delta / 2.0)
                 nxt = last_obs + delta
@@ -1430,7 +1523,8 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
 
     all_toggles = {
         "state_space":       ["latent_patch", "pixel_grid", "rssm_stochastic"],
-        "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid"],
+        "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid",
+                               "gru_rssm_moe", "gru_gdn_mla_engram", "adaln_coconut_gdn_mla", "surprise_gdn_mla"],
         "conditioning":      ["adaln",        "film",       "cross_attn"],
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
