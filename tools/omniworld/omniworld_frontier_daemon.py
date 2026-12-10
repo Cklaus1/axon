@@ -67,7 +67,13 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "ops_incident_sim_dpo.jsonl",
                 "scene3d_physics_sft.jsonl",
                 "shader_sdf_world_sft.jsonl",
-                "nav3d_interaction_sft.jsonl")
+                "nav3d_interaction_sft.jsonl",
+                "pharma_dosing_safety_dpo.jsonl",
+                "clinical_triage_epistemic_dpo.jsonl",
+                "biomarker_wearable_sim_sft.jsonl",
+                "genomics_admet_sft.jsonl",
+                "multios_universal_ui_sft.jsonl",
+                "omnisurface_ai_ui_dpo.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -101,6 +107,8 @@ FRONTIER_LOOPS: dict[int, str] = {
     66: "greenfield_taste_os_factories",
     69: "coding_sim_world_factories",
     72: "world3d_sim_factories",
+    75: "health_medical_world_factories",
+    79: "omnisurface_multios_ui_factories",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

@@ -59,6 +59,12 @@ FACTORY_FILES = (
     "scene3d_physics_sft.jsonl",
     "shader_sdf_world_sft.jsonl",
     "nav3d_interaction_sft.jsonl",
+    "pharma_dosing_safety_dpo.jsonl",
+    "clinical_triage_epistemic_dpo.jsonl",
+    "biomarker_wearable_sim_sft.jsonl",
+    "genomics_admet_sft.jsonl",
+    "multios_universal_ui_sft.jsonl",
+    "omnisurface_ai_ui_dpo.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (

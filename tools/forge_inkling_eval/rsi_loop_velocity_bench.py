@@ -236,6 +236,12 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("scene3d_physics_factory", "SCENE3D_PHYSICS_FACTORY_RECEIPT.json", _generic_receipt),
     ("shader_sdf_world_factory", "SHADER_SDF_WORLD_FACTORY_RECEIPT.json", _generic_receipt),
     ("nav3d_interaction_factory", "NAV3D_INTERACTION_FACTORY_RECEIPT.json", _generic_receipt),
+    ("pharma_dosing_safety_factory", "PHARMA_DOSING_SAFETY_FACTORY_RECEIPT.json", _generic_receipt),
+    ("clinical_triage_epistemic_factory", "CLINICAL_TRIAGE_EPISTEMIC_FACTORY_RECEIPT.json", _generic_receipt),
+    ("biomarker_wearable_sim_factory", "BIOMARKER_WEARABLE_SIM_FACTORY_RECEIPT.json", _generic_receipt),
+    ("genomics_admet_factory", "GENOMICS_ADMET_FACTORY_RECEIPT.json", _generic_receipt),
+    ("multios_universal_ui_factory", "MULTIOS_UNIVERSAL_UI_FACTORY_RECEIPT.json", _generic_receipt),
+    ("omnisurface_ai_ui_factory", "OMNISURFACE_AI_UI_FACTORY_RECEIPT.json", _generic_receipt),
 ]
 
 
