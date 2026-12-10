@@ -77,6 +77,7 @@ FACTORY_FILES = (
     "flora_biome_weather_sft.jsonl",
     "architecture_props_sft.jsonl",
     "pbr_materials_vfx_sft.jsonl",
+    "cereworld_engine_arch_sft.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (

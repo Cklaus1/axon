@@ -256,6 +256,7 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("flora_biome_weather_factory", "FLORA_BIOME_WEATHER_FACTORY_RECEIPT.json", _generic_receipt),
     ("architecture_props_factory", "ARCHITECTURE_PROPS_FACTORY_RECEIPT.json", _generic_receipt),
     ("pbr_materials_vfx_factory", "PBR_MATERIALS_VFX_FACTORY_RECEIPT.json", _generic_receipt),
+    ("cereworld_engine_arch_rsi", "CEREWORLD_ENGINE_ARCH_RECEIPT.json", _generic_receipt),
 ]
 
 
