@@ -481,6 +481,53 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     Ok(())
 }
 
+/// Zero-aliasing signed 64-bit `Div`/`Rem` lowering for x86_64 (`cqo; idiv qword ptr [rsp]`).
+///
+/// Pushing the divisor `rr` onto the stack and dividing by `[rsp]` eliminates all register
+/// aliasing (even when `lr == Rdx` and `rr == Rax`, or `dst == Rax`/`Rdx`). Any live `Rax`
+/// or `Rdx` (not owned by `dst`) is saved/restored around `cqo; idiv` in exact LIFO order.
+///
+/// Fail-closed contract: caller must verify `proven_safe == true` (non-zero, non-`-1`
+/// constant divisor or equivalent proof guaranteeing no `#DE` trap) and `ScalarType::I64`.
+fn emit_x86_i64_div_rem(
+    asm: &mut X86Asm,
+    dst: Reg64,
+    lr: Reg64,
+    rr: Reg64,
+    is_rem: bool,
+    free_regs: &[Reg64],
+) {
+    let save_rax = dst != Reg64::Rax && !free_regs.contains(&Reg64::Rax);
+    let save_rdx = dst != Reg64::Rdx && !free_regs.contains(&Reg64::Rdx);
+
+    if save_rax {
+        asm.push_r64(Reg64::Rax);
+    }
+    if save_rdx {
+        asm.push_r64(Reg64::Rdx);
+    }
+    // Keep divisor on the stack so `mov rax, lr` and `cqo` (which overwrites `rdx`)
+    // can never clobber `rr` regardless of which GP register holds `lr` or `rr`.
+    asm.push_r64(rr);
+    if lr != Reg64::Rax {
+        asm.mov_r64_r64(Reg64::Rax, lr);
+    }
+    asm.buf.extend_from_slice(&[0x48, 0x99]); // cqo (RAX -> RDX:RAX)
+    asm.buf.extend_from_slice(&[0x48, 0xF7, 0x3C, 0x24]); // idiv qword ptr [rsp]
+    asm.buf.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+
+    let res_reg = if is_rem { Reg64::Rdx } else { Reg64::Rax };
+    if dst != res_reg {
+        asm.mov_r64_r64(dst, res_reg);
+    }
+    if save_rdx {
+        asm.pop_r64(Reg64::Rdx);
+    }
+    if save_rax {
+        asm.pop_r64(Reg64::Rax);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_x86_nodes(
     nodes: &[MetalNode],
@@ -644,7 +691,7 @@ fn emit_x86_nodes(
                     reg_map.insert(node.id.clone(), dst);
                 }
             }
-            MetalOp::Div { lhs, rhs, .. } => {
+            MetalOp::Div { lhs, rhs, proven_safe } => {
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
@@ -655,13 +702,53 @@ fn emit_x86_nodes(
                     asm.divsd_xmm(dst, rx);
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
-                    // Integer `Div` has no dedicated lowering arm here: fail closed exactly
-                    // as the catch-all "not yet supported" error did before.
+                    if !proven_safe {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: "unproven integer `Div` refused by direct metal x86_64 emitter".into(),
+                        });
+                    }
+                    if let Some(ty) = &node.ty {
+                        if !matches!(ty, MetalType::Scalar(ScalarType::I64)) {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!("integer `Div` only supports plain Scalar(I64), got {ty:?}"),
+                            });
+                        }
+                    }
+                    let lr = get_reg(reg_map, lhs)?;
+                    let rr = get_reg(reg_map, rhs)?;
+                    let dst = alloc_reg(&node.id)?;
+                    emit_x86_i64_div_rem(asm, dst, lr, rr, false, free_regs);
+                    reg_map.insert(node.id.clone(), dst);
+                }
+            }
+            MetalOp::Rem { lhs, rhs, proven_safe } => {
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
                     return Err(MetalError::EmitError {
                         target: "x86_64".into(),
-                        msg: "op `Div` not yet supported in direct metal x86_64 emitter".into(),
+                        msg: "float `Rem` not supported in direct metal x86_64 emitter".into(),
                     });
                 }
+                if !proven_safe {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "unproven integer `Rem` refused by direct metal x86_64 emitter".into(),
+                    });
+                }
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::I64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("integer `Rem` only supports plain Scalar(I64), got {ty:?}"),
+                        });
+                    }
+                }
+                let lr = get_reg(reg_map, lhs)?;
+                let rr = get_reg(reg_map, rhs)?;
+                let dst = alloc_reg(&node.id)?;
+                emit_x86_i64_div_rem(asm, dst, lr, rr, true, free_regs);
+                reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitAnd { lhs, rhs } => {
                 let lr = get_reg(reg_map, lhs)?;
@@ -7070,5 +7157,151 @@ mod tests {
             assert_eq!(f(1), -4.25, "flag != 0 -> TestZero is false -> else_val (-4.25)");
             assert_eq!(f(-7), -4.25, "flag != 0 -> TestZero is false -> else_val (-4.25)");
         }
+    }
+
+    #[test]
+    fn test_x86_i64_div_rem_signed_jit_parity() {
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let body = vec![
+            MetalNode::new("c3", MetalOp::IntConst { value: 3 }).with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("c7", MetalOp::IntConst { value: 7 }).with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("cn5", MetalOp::IntConst { value: -5 }).with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("c100", MetalOp::IntConst { value: 100 }).with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("q1", MetalOp::Div { lhs: "a".into(), rhs: "c3".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("r1", MetalOp::Rem { lhs: "b".into(), rhs: "c7".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("q2", MetalOp::Div { lhs: "a".into(), rhs: "cn5".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("r2", MetalOp::Rem { lhs: "a".into(), rhs: "cn5".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("s1", MetalOp::Add { lhs: "q1".into(), rhs: "r1".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("t2", MetalOp::Mul { lhs: "q2".into(), rhs: "c100".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("s2", MetalOp::Add { lhs: "s1".into(), rhs: "t2".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("out", MetalOp::Add { lhs: "s2".into(), rhs: "r2".into() })
+                .with_ty(i64_ty, RegClass::Gp),
+            ret_i64("ret", "out"),
+        ];
+        let mut mod_ = MetalModule::new("i64_div_rem_mod");
+        mod_.kernels.push(i64_kernel("divrem", vec![i64_param("a"), i64_param("b")], body));
+        let jit = jit_artifact(&mod_);
+        unsafe {
+            let f: fn(i64, i64) -> i64 = jit.get_fn("divrem").expect("missing divrem");
+            for a in [-1_000_003i64, -17, -5, -1, 0, 1, 5, 17, 1_000_003] {
+                for b in [-99i64, -7, -1, 0, 1, 7, 99] {
+                    let expected = (a / 3) + (b % 7) + (a / -5) * 100 + (a % -5);
+                    assert_eq!(f(a, b), expected, "mismatch for a={a}, b={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_x86_i64_div_rem_preserves_live_rax_and_rdx() {
+        // 3 GP params: a=rdi, b=rsi, c=rdx (live Rdx!). Plus a live IntConst that
+        // lands in Rax (last element of TEMP_GP_POOL popped in order; with 3 args
+        // Rax is the first scratch register allocated after Rdi/Rsi/Rdx).
+        // Also divide c (Rdx!) by live_rax (Rax!) to stress the worst-case aliasing!
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let body = vec![
+            MetalNode::new("live_c", MetalOp::IntConst { value: 3 }).with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("q", MetalOp::Div { lhs: "c".into(), rhs: "live_c".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("r", MetalOp::Rem { lhs: "a".into(), rhs: "live_c".into(), proven_safe: true })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("s1", MetalOp::Add { lhs: "q".into(), rhs: "r".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("s2", MetalOp::Add { lhs: "s1".into(), rhs: "c".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("s3", MetalOp::Add { lhs: "s2".into(), rhs: "b".into() })
+                .with_ty(i64_ty.clone(), RegClass::Gp),
+            MetalNode::new("out", MetalOp::Add { lhs: "s3".into(), rhs: "live_c".into() })
+                .with_ty(i64_ty, RegClass::Gp),
+            ret_i64("ret", "out"),
+        ];
+        let mut mod_ = MetalModule::new("i64_div_alias_mod");
+        mod_.kernels.push(i64_kernel(
+            "div_alias",
+            vec![i64_param("a"), i64_param("b"), i64_param("c")],
+            body,
+        ));
+        let jit = jit_artifact(&mod_);
+        unsafe {
+            let f: fn(i64, i64, i64) -> i64 = jit.get_fn("div_alias").expect("missing div_alias");
+            for (a, b, c) in [(-25, 100, -14), (0, 7, 0), (42, -13, 31), (999, 555, -777)] {
+                let expected = (c / 3) + (a % 3) + c + b + 3;
+                assert_eq!(f(a, b, c), expected, "aliasing mismatch for ({a},{b},{c})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_x86_i64_div_rem_unproven_and_u64_failclosed() {
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let u64_ty = MetalType::Scalar(ScalarType::U64);
+
+        // Unproven Div fails closed.
+        let mut m1 = MetalModule::new("unproven_div");
+        m1.kernels.push(i64_kernel(
+            "ud",
+            vec![i64_param("a"), i64_param("b")],
+            vec![
+                MetalNode::new("q", MetalOp::Div { lhs: "a".into(), rhs: "b".into(), proven_safe: false })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+                ret_i64("ret", "q"),
+            ],
+        ));
+        assert!(emit_metal_x86_64(&m1, None).is_err(), "unproven Div must fail closed");
+
+        // Unproven Rem fails closed.
+        let mut m2 = MetalModule::new("unproven_rem");
+        m2.kernels.push(i64_kernel(
+            "ur",
+            vec![i64_param("a"), i64_param("b")],
+            vec![
+                MetalNode::new("r", MetalOp::Rem { lhs: "a".into(), rhs: "b".into(), proven_safe: false })
+                    .with_ty(i64_ty, RegClass::Gp),
+                ret_i64("ret", "r"),
+            ],
+        ));
+        assert!(emit_metal_x86_64(&m2, None).is_err(), "unproven Rem must fail closed");
+
+        // U64 Div fails closed (idiv is signed 64-bit only).
+        let u64_param = |name: &str| MetalParam {
+            name: name.into(),
+            ty: u64_ty.clone(),
+            class: RegClass::Gp,
+            pin: None,
+        };
+        let mut m3 = MetalModule::new("u64_div");
+        m3.kernels.push(MetalKernel {
+            name: "u64d".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![u64_param("a"), u64_param("b")],
+            ret_type: u64_ty.clone(),
+            body: vec![
+                MetalNode::new("q", MetalOp::Div { lhs: "a".into(), rhs: "b".into(), proven_safe: true })
+                    .with_ty(u64_ty, RegClass::Gp),
+                ret_i64("ret", "q"),
+            ],
+        });
+        assert!(emit_metal_x86_64(&m3, None).is_err(), "U64 Div must fail closed");
     }
 }
