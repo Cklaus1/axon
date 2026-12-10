@@ -131,6 +131,36 @@ def _slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
 
 
+def _resolve_bucket1_status(ticket: dict[str, Any], omniworld_dir: Path) -> tuple[str, str]:
+    """Check real on-disk compiled-oracle files to determine ticket closure status.
+
+    Returns (status, compiled_oracle_name) where status is 'COMPILED' or 'OPEN'.
+    """
+    consumer = ticket.get("target_consumer", "")
+    actionable = (ticket.get("actionable_ticket") or "").lower()
+
+    if consumer == "tkg_oracle" and (
+        (omniworld_dir / "cere_decode_mask_and_router_oracle.py").is_file()
+        and (omniworld_dir / "cere_formal_proof_verifier.py").is_file()
+        and (omniworld_dir / "cere_tkg_optimizer_rsi.py").is_file()
+    ):
+        return (
+            "COMPILED",
+            "cere_decode_mask_and_router_oracle.py + cere_formal_proof_verifier.py + cere_tkg_optimizer_rsi.py",
+        )
+
+    if "entropy gate" in actionable and (omniworld_dir / "cere_decode_mask_and_router_oracle.py").is_file():
+        return ("COMPILED", "cere_decode_mask_and_router_oracle.py")
+
+    if "swa mask" in actionable and (omniworld_dir / "cere_decode_mask_and_router_oracle.py").is_file():
+        return ("COMPILED", "cere_decode_mask_and_router_oracle.py")
+
+    if "codec boundary" in actionable and (omniworld_dir / "cere_codec_boundary_oracle.py").is_file():
+        return ("COMPILED", "cere_codec_boundary_oracle.py")
+
+    return ("OPEN", "")
+
+
 def _load_config(model_dir: Path) -> dict[str, Any] | None:
     cfg_path = model_dir / "config.json"
     if not cfg_path.is_file():
@@ -586,6 +616,17 @@ def scan_forest(models_root: Path, profiles_dir: Path, kg_dir: Path,
     _prio = {"tkg_oracle": 0, "micode": 1, "cered": 2, "omniworld": 3}
     bucket1_tickets.sort(key=lambda c: (_prio.get(c.get("target_consumer", ""), 9), c["model"]))
 
+    # Resolve compiled-oracle status for every Bucket-1 ticket
+    _omniworld_dir = Path(__file__).resolve().parent
+    for ticket in bucket1_tickets:
+        status, oracle = _resolve_bucket1_status(ticket, _omniworld_dir)
+        ticket["status"] = status
+        ticket["compiled_oracle"] = oracle
+
+    bucket1_compiled_count = sum(1 for t in bucket1_tickets if t["status"] == "COMPILED")
+    bucket1_open_count = sum(1 for t in bucket1_tickets if t["status"] == "OPEN")
+    bucket1_closure_pct = round(100.0 * bucket1_compiled_count / max(1, len(bucket1_tickets)), 2)
+
     atlas = {
         "schema": SCHEMA,
         "generated_at_et": _now_et(),
@@ -602,6 +643,9 @@ def scan_forest(models_root: Path, profiles_dir: Path, kg_dir: Path,
             "total_capabilities": len(all_caps),
             "bucket1_ticket_count": len(bucket1_tickets),
             "tkg_oracle_count": sum(1 for o in tkg_oracles if o["kind"] == "sqlite_tkg_oracle"),
+            "bucket1_compiled_count": bucket1_compiled_count,
+            "bucket1_open_count": bucket1_open_count,
+            "bucket1_closure_pct": bucket1_closure_pct,
         },
         "models": model_entries,
         "extra_root_datasets": extra_entries,
@@ -632,6 +676,9 @@ def render_atlas_md(atlas: dict[str, Any]) -> str:
         f"- total capabilities: **{s['total_capabilities']}**  "
         f"Bucket 1 tickets: **{s['bucket1_ticket_count']}**  "
         f"TKG sqlite oracles: **{s['tkg_oracle_count']}**",
+        f"- Bucket 1 compiled: **{s.get('bucket1_compiled_count', 0)}**  "
+        f"open: **{s.get('bucket1_open_count', 0)}**  "
+        f"closure: **{s.get('bucket1_closure_pct', 0.0)}%**",
         "",
         "### Domain breakdown",
         "",
@@ -654,11 +701,11 @@ def render_atlas_md(atlas: dict[str, Any]) -> str:
         "",
         "## Bucket 1 — Compile-to-Code Deterministic Tickets (priority order)",
         "",
-        "| # | Model | Consumer | Ticket |",
-        "|---|-------|----------|--------|",
+        "| # | Model | Consumer | Ticket | Status |",
+        "|---|-------|----------|--------|--------|",
     ]
     for i, c in enumerate(atlas["bucket1_tickets"], 1):
-        lines.append(f"| {i} | {c['model']} | {c.get('target_consumer', '?')} | {c.get('actionable_ticket', '?')} |")
+        lines.append(f"| {i} | {c['model']} | {c.get('target_consumer', '?')} | {c.get('actionable_ticket', '?')} | {c.get('status', 'OPEN')} |")
 
     lines += [
         "",
@@ -863,6 +910,13 @@ def _run_self_test() -> int:
         for t in atlas["bucket1_tickets"]:
             assert t.get("target_consumer") in BUCKET1_TARGET_CONSUMERS, f"bad consumer: {t}"
             assert t.get("actionable_ticket"), f"ticket missing: {t}"
+            assert t.get("status") in ("COMPILED", "OPEN"), f"bad status: {t}"
+            assert isinstance(t.get("compiled_oracle"), str), f"missing compiled_oracle: {t}"
+        # bucket1 summary fields present
+        assert "bucket1_compiled_count" in s, "missing bucket1_compiled_count"
+        assert "bucket1_open_count" in s, "missing bucket1_open_count"
+        assert "bucket1_closure_pct" in s, "missing bucket1_closure_pct"
+        assert s["bucket1_compiled_count"] + s["bucket1_open_count"] == s["bucket1_ticket_count"]
         # bucket3 reuse strategies are valid
         for m in atlas["models"]:
             for c in m["capabilities"]:
