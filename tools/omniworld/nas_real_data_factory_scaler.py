@@ -1119,6 +1119,7 @@ def build_real_omniworld_trajectories(
                         for j in range(12)
                     ]
                     delta_vec = [_round(next_vec[j] - cur_vec[j], 4) for j in range(12)]
+                    is_fault = opcode in fail_ops
                     row = {
                         "schema": "axon.omniworld.trajectory/2",
                         "provenance": PROV_REAL,
@@ -1131,14 +1132,25 @@ def build_real_omniworld_trajectories(
                         "tick": st * 2,
                         "action": action,
                         "opcode": opcode,
-                        "has_failure_recovery": opcode in fail_ops,
+                        "has_failure_recovery": is_fault,
                         "state_vector": cur_vec,
                         "entity_delta": delta_vec,
-                        "sym_delta": {"opcode": opcode, "recovered": (st % 4 == 3), "source": cname},
+                        "sym_delta": {
+                            "opcode": opcode,
+                            "recovered": (st % 4 == 3),
+                            "source": cname,
+                            # Fault signal for omniworld_databench._transition_has_fault:
+                            # fail_ops rows carry a non-zero compile_errors invariant;
+                            # all other rows carry an explicit zero.
+                            "invariants": {"compile_errors": 1 if is_fault else 0},
+                        },
                         "sense_delta": {
                             "dom_events": 1 if w == "ui_ux" else 0,
                             "audio_cue": "midi_shift" if w == "game" else "ui_click",
                             "trace_depth": (st % 6) + 1,
+                            # Fault SFX for omniworld_databench._transition_has_fault;
+                            # fault rows emit the spark_error token, all others the action.
+                            "sfx": "spark_error" if is_fault else action,
                         },
                         "next_tick": {
                             "tick": (st + 1) * 2,
@@ -1173,6 +1185,28 @@ def build_real_omniworld_trajectories(
         "wrong_acc": 0,
     }
     _write_json(out_dir / "omniworld_dataset_manifest.json", manifest)
+    # Also write the harvest manifest omniworld_databench.py loads by default
+    # (harvester.MANIFEST_FILENAME == 'omniworld_harvest_manifest.json') so the
+    # dataset resolves without --dataset pointing at a hand-built manifest.
+    harvest_manifest = {
+        "schema": "axon.omniworld.dataset_manifest/2",
+        "generated_at_utc": manifest["generated_at_utc"],
+        "provenance": PROV_REAL,
+        "real_sources": manifest["real_sources"],
+        "corpus_counts": corpus_counts,
+        "per_world": {
+            w: {"episodes": episodes_per_world, "transitions": per_world_counts[w]}
+            for w in per_world_counts
+        },
+        "worlds": per_world_counts,
+        "total_transitions": total_transitions,
+        "trajectories_path": str(traj_path),
+        "checksums": {"omniworld_trajectories.jsonl": h_sha.hexdigest()},
+        "ceresynth_topology": "real_external_capture_3world_v1",
+        "invariants": {"wrong_acc_zero": True, "wrong_acc_rate": 0.0},
+        "wrong_acc": 0,
+    }
+    _write_json(out_dir / "omniworld_harvest_manifest.json", harvest_manifest)
     return manifest
 
 
@@ -1292,6 +1326,7 @@ def run_self_test() -> dict[str, Any]:
         assert traj_manifest["provenance"] == PROV_REAL
         assert traj_manifest["total_transitions"] == 3 * 10 * 8
         assert traj_manifest["wrong_acc"] == 0
+        assert (out_traj / "omniworld_harvest_manifest.json").exists()
 
     return {
         "schema": "axon.omniworld.nas_real_data_factory_scaler.self_test/1",
