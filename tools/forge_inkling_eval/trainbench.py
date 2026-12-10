@@ -678,6 +678,31 @@ def run_track_b_scratch_benchmark(
         mtp_aux_weight=0.25,
         mtp_stride=4,
     )
+    axon_small_gdn_v3 = axon_sm.train_axon_smallmodel(
+        preset=profile,
+        device=device,
+        steps=steps,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        n_layer=n_layer,
+        n_head=n_head,
+        n_embd=n_embd,
+        vocab_size=vocab_size,
+        seed=seed,
+        raw_bytes=raw,
+        repo_root=repo_root,
+        peer_name="axon-train-smallmodel-gdn-v3",
+        use_gated_deltanet=True,
+        gdn_ratio=4,
+        use_swiglu=True,
+        use_zero_init_out=True,
+        use_engram=True,
+        engram_table_size=4096,
+        muon_lr=0.005,
+        mtp_aux_weight=0.25,
+        mtp_stride=4,
+        use_layernorm=True,
+    )
     val_gain = round(vanilla["final_val_loss"] - speedrun["final_val_loss"], 5)
     val_gain_mod = round(modern["final_val_loss"] - speedrun["final_val_loss"], 5)
     axon_gain_van = round(vanilla["final_val_loss"] - axon_small["final_val_loss"], 5)
@@ -695,6 +720,7 @@ def run_track_b_scratch_benchmark(
         "speedrun": speedrun,
         "axon_smallmodel": axon_small,
         "axon_smallmodel_gdn": axon_small_gdn,
+        "axon_smallmodel_gdn_v3": axon_small_gdn_v3,
         "speedrun_val_loss_gain": val_gain,
         "speedrun_val_loss_gain_vs_modern": val_gain_mod,
         "speedrun_wins_quality": bool(speedrun["final_val_loss"] < vanilla["final_val_loss"]),
@@ -859,6 +885,7 @@ def render_trainbench_markdown(report: dict[str, Any]) -> str:
         s = tb.get("speedrun") or {}
         a = tb.get("axon_smallmodel") or {}
         g = tb.get("axon_smallmodel_gdn") or {}
+        g3 = tb.get("axon_smallmodel_gdn_v3") or {}
 
         def _ttt(row: dict[str, Any]) -> str:
             val = row.get("time_to_target_val_loss_s")
@@ -886,6 +913,10 @@ def render_trainbench_markdown(report: dict[str, Any]) -> str:
         if g:
             lines.append(
                 f"| **`axon-train-smallmodel-gdn` (CERE 3:1 GDN + SwiGLU)** | **`{g.get('params', '—')}`** | **`{g.get('tokens_per_s')} / {g.get('peak_tokens_per_s', g.get('tokens_per_s'))}`** | **`{g.get('mfu_pct', 0.0)}%`** | **`{g.get('initial_val_loss')} -> {g.get('final_val_loss')}`** | **`{g.get('val_bpb')}`** | {_ttt(g)} | **`{g.get('peak_vram_mib', 0.0)} MiB`** | `{g.get('wall_s')}s` |"
+            )
+        if g3:
+            lines.append(
+                f"| **`axon-train-smallmodel-gdn-v3` (CERE 3:1 GDN + SwiGLU + Nemo++ LayerNorm)** | **`{g3.get('params', '—')}`** | **`{g3.get('tokens_per_s')} / {g3.get('peak_tokens_per_s', g3.get('tokens_per_s'))}`** | **`{g3.get('mfu_pct', 0.0)}%`** | **`{g3.get('initial_val_loss')} -> {g3.get('final_val_loss')}`** | **`{g3.get('val_bpb')}`** | {_ttt(g3)} | **`{g3.get('peak_vram_mib', 0.0)} MiB`** | `{g3.get('wall_s')}s` |"
             )
         lines.extend([
             "",
