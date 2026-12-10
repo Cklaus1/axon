@@ -609,9 +609,9 @@ def _get_axon_model_class():
             scale, shift = self.adaln_mod(prefix).chunk(2, dim=-1)
             h = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
 
-            # Differentiable cumulative survival weights across 3 latent refinement steps
-            p_halt = torch.sigmoid(self.router(h))  # [B, T, 3]
-            survive = torch.cumprod(1.0 - p_halt, dim=-1)  # [B, T, 3]
+            # Differentiable cumulative survival weights across 3 latent refinement steps (FP32 cumprod for BF16 backward safety)
+            p_halt = torch.sigmoid(self.router(h).float())  # [B, T, 3] FP32
+            survive = torch.cumprod(1.0 - p_halt, dim=-1)   # [B, T, 3] FP32
             step_weights = (
                 torch.ones_like(p_halt[..., 0]),
                 survive[..., 0],
@@ -658,25 +658,26 @@ def _get_axon_model_class():
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             B, T, _C = x.shape
             e = F.gelu(x)
-            k = F.normalize(self.k_proj(e).float(), dim=-1, eps=1e-6)  # [B, T, d_fast]
-            v = self.v_proj(e).float()                                  # [B, T, d_fast]
-            q = self.q_proj(e).float()                                  # [B, T, d_fast]
-            eta = 0.25 * torch.sigmoid(self.eta_proj(e).float())        # [B, T, d_fast]
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                e_f32 = e.float()
+                k = F.normalize(F.linear(e_f32, self.k_proj.weight.float()), dim=-1, eps=1e-6)
+                v = F.linear(e_f32, self.v_proj.weight.float())
+                q = F.linear(e_f32, self.q_proj.weight.float())
+                eta = 0.25 * torch.sigmoid(F.linear(e_f32, self.eta_proj.weight.float()))
 
-            S = x.new_zeros((B, self.d_fast, self.d_fast), dtype=torch.float32)
-            outputs = []
-            for t in range(T):
-                # Strictly causal fast-weight update: S_t depends only on tokens 0..t
-                S = 0.9 * S + eta[:, t, :].unsqueeze(-1) * (
-                    v[:, t, :].unsqueeze(-1) * k[:, t, :].unsqueeze(-2)
-                )
-                if (t + 1) % 8 == 0:
-                    S = self._orthogonalize_fast_weight(S)
-                y_t = torch.bmm(S, q[:, t, :].unsqueeze(-1)).squeeze(-1)  # [B, d_fast]
-                outputs.append(y_t)
-
-            y = torch.stack(outputs, dim=1).to(x.dtype)  # [B, T, d_fast]
-            return torch.tanh(self.residual_scale).to(x.dtype) * self.out_proj(y)
+                S = x.new_zeros((B, self.d_fast, self.d_fast), dtype=torch.float32)
+                outputs = []
+                for t in range(T):
+                    # Strictly causal fast-weight update: S_t depends only on tokens 0..t
+                    S = 0.9 * S + eta[:, t, :].unsqueeze(-1) * (
+                        v[:, t, :].unsqueeze(-1) * k[:, t, :].unsqueeze(-2)
+                    )
+                    if (t + 1) % 8 == 0:
+                        S = self._orthogonalize_fast_weight(S)
+                    y_t = torch.bmm(S, q[:, t, :].unsqueeze(-1)).squeeze(-1)  # [B, d_fast]
+                    outputs.append(y_t)
+                y = torch.stack(outputs, dim=1)
+            return torch.tanh(self.residual_scale).to(x.dtype) * self.out_proj(y.to(x.dtype))
 
     class Block(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool, layer_idx: int) -> None:
