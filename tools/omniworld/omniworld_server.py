@@ -1166,7 +1166,10 @@ def run_self_test() -> int:
         rt = OmniWorldRuntime(db_path)
         srv = make_http_server(rt, host="127.0.0.1", port=0)
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        # poll_interval=0.05: shutdown() must not wait up to the default 0.5s
+        # select() timeout before the server loop notices the stop request.
+        th = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         th.start()
         base = f"http://127.0.0.1:{port}"
         try:

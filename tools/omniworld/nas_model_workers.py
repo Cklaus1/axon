@@ -540,14 +540,6 @@ class LiveSafetensorsGPU0Backend:
 
         NEVER loads multi-tens-of-GB weights that could OOM live GPU-0.
         """
-        torch, safe_open, import_err = self._check_torch_safetensors()
-        if import_err is not None:
-            return {
-                "mode": "live_safetensors_unavailable",
-                "fallback_reason": f"torch/safetensors not available: {import_err}",
-                "ok": True,
-            }
-
         # Find safetensors files in the model directory (bounded nested scan)
         st_files = _find_safetensors_files(model_dir)
         if not st_files:
@@ -591,6 +583,17 @@ class LiveSafetensorsGPU0Backend:
             return {
                 "mode": "live_safetensors_no_tensors",
                 "fallback_reason": "no tensors found in safetensors header",
+                "ok": True,
+            }
+
+        # Only pay the ~843ms torch/safetensors import once pure-stdlib file
+        # discovery AND header parsing both succeeded and a non-metadata
+        # tensor exists — empty/corrupt/missing probes degrade without it.
+        torch, safe_open, import_err = self._check_torch_safetensors()
+        if import_err is not None:
+            return {
+                "mode": "live_safetensors_unavailable",
+                "fallback_reason": f"torch/safetensors not available: {import_err}",
                 "ok": True,
             }
 
