@@ -103,6 +103,7 @@ def load_dpo_pairs(
     max_train: int = 800,
     max_val: int = 240,
     seed: int = 42,
+    minority_upsample: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read the DPO JSONL, keep `wrong_acc == 0` rows with valid chosen/rejected, and
 
@@ -188,7 +189,11 @@ def load_dpo_pairs(
             train_candidates.extend(dom_train)
             val_candidates.extend(dom_val)
 
-    def balanced_sample(rows: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    def balanced_sample(
+        rows: list[dict[str, Any]],
+        cap: int,
+        upsample_factor: int = 1,
+    ) -> list[dict[str, Any]]:
         rng = random.Random(seed)
         by_dom: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -196,31 +201,34 @@ def load_dpo_pairs(
         for dom in by_dom:
             rng.shuffle(by_dom[dom])
 
-        # Guarantee minority domains keep all their rows
         out: list[dict[str, Any]] = []
         sorted_doms = sorted(by_dom.keys(), key=lambda d: len(by_dom[d]))
 
-        # A domain is a minority if it has fewer rows than the average quota per domain
         avg_quota = cap // len(domains) if domains else 0
-        small_domains = []
-        for dom in sorted_doms:
-            if len(by_dom[dom]) <= avg_quota:
-                small_domains.append(dom)
+        small_domains = [d for d in sorted_doms if len(by_dom[d]) <= avg_quota]
 
+        # Minority domains: keep all rows; optionally upsample in train split only
         for dom in small_domains:
-            if len(by_dom[dom]) <= cap - len(out):
-                out.extend(by_dom[dom])
+            available = by_dom[dom]
+            if upsample_factor > 1:
+                target = min(avg_quota, len(available) * upsample_factor, cap - len(out))
+            else:
+                target = min(len(available), cap - len(out))
+            if target > 0:
+                if len(available) >= target:
+                    out.extend(available[:target])
+                else:
+                    # Tile the rows to reach `target` (repeat copies)
+                    tiled = list(available)
+                    while len(tiled) < target:
+                        tiled.append(available[len(tiled) % len(available)])
+                    out.extend(tiled[:target])
 
-        remaining_quota = cap - len(out)
-        idx = {d: 0 for d in by_dom}
-        for dom in small_domains:
-            idx[dom] = len(by_dom[dom])
-
+        idx = {d: len(by_dom[d]) if d in small_domains else 0 for d in by_dom}
         active_doms = [d for d in domains if d in by_dom and d not in small_domains]
 
         while len(out) < cap and active_doms:
             progressed = False
-            # Round robin across active domains
             for d in list(active_doms):
                 if idx[d] < len(by_dom[d]):
                     out.append(by_dom[d][idx[d]])
@@ -234,8 +242,9 @@ def load_dpo_pairs(
         rng.shuffle(out)
         return out[:cap]
 
-    train_rows = balanced_sample(train_candidates, max_train)
-    val_rows = balanced_sample(val_candidates, max_val)
+    upsample = max(1, int(minority_upsample))
+    train_rows = balanced_sample(train_candidates, max_train, upsample_factor=upsample)
+    val_rows = balanced_sample(val_candidates, max_val, upsample_factor=1)
     return train_rows, val_rows
 
 
@@ -299,7 +308,12 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 
     train_rows, val_rows = load_dpo_pairs(
-        args.dpo_jsonl, domains=args.domains, max_train=args.max_train, max_val=args.max_val, seed=args.seed
+        args.dpo_jsonl,
+        domains=args.domains,
+        max_train=args.max_train,
+        max_val=args.max_val,
+        seed=args.seed,
+        minority_upsample=args.minority_upsample,
     )
     if len(train_rows) < 8:
         raise ValueError(f"Need >= 8 balanced train rows, got {len(train_rows)}")
@@ -469,6 +483,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
             "domains": list(args.domains),
             "max_train": args.max_train,
             "max_val": args.max_val,
+            "minority_upsample": args.minority_upsample,
             "epochs": args.epochs,
             "lr": args.lr,
             "beta": args.beta,
@@ -622,6 +637,51 @@ def _run_self_test() -> dict[str, Any]:
         m_pd = per_dom(tr_m)
         checks["minority_domain_kept"] = m_pd.get("micode_dpo") == 5
 
+        # minority_upsample: train-only repetition, val never duplicated
+        tmp_upsample = Path(td) / "synthetic_upsample.jsonl"
+        up_rows = []
+        # axon_lang_dpo: 100 train + 4 val (mirrors real corpus layout)
+        for i in range(100):
+            up_rows.append({
+                "domain": "axon_lang_dpo", "split": "train", "hash": f"big-tr-{i}",
+                "wrong_acc": 0, "prompt": f"p{i}", "chosen": f"c{i}", "rejected": f"r{i}",
+            })
+        for i in range(4):
+            up_rows.append({
+                "domain": "axon_lang_dpo", "split": "val", "hash": f"big-va-{i}",
+                "wrong_acc": 0, "prompt": f"vp{i}", "chosen": f"vc{i}", "rejected": f"vr{i}",
+            })
+        # micode_dpo: 5 train + 4 val (mirrors real corpus layout)
+        for i in range(5):
+            up_rows.append({
+                "domain": "micode_dpo", "split": "train", "hash": f"small-tr-{i}",
+                "wrong_acc": 0, "prompt": f"sp{i}", "chosen": f"sc{i}", "rejected": f"sr{i}",
+            })
+        for i in range(4):
+            up_rows.append({
+                "domain": "micode_dpo", "split": "val", "hash": f"small-va-{i}",
+                "wrong_acc": 0, "prompt": f"svp{i}", "chosen": f"svc{i}", "rejected": f"svr{i}",
+            })
+        tmp_upsample.write_text("\n".join(json.dumps(r) for r in up_rows) + "\n", encoding="utf-8")
+
+        tr_up, va_up = load_dpo_pairs(
+            tmp_upsample,
+            domains=("axon_lang_dpo", "micode_dpo"),
+            max_train=30,
+            max_val=4,
+            minority_upsample=3,
+            seed=42,
+        )
+        up_train_counts = per_dom(tr_up)
+        # min(avg_quota=15, 5*3=15) == 15 for micode_dpo; total train len == 30
+        # Val is never upsampled: no duplicate hashes, count unchanged by upsample setting
+        val_hashes = [r.get("hash") for r in va_up if r.get("hash")]
+        checks["minority_upsample_train_only"] = (
+            up_train_counts.get("micode_dpo") == 15
+            and len(tr_up) == 30
+            and len(val_hashes) == len(set(val_hashes))  # no duplicates in val
+        )
+
         tr_other, _ = load_dpo_pairs(tmp, max_train=24, max_val=16, seed=99)
         checks["load_seed_shuffles"] = tr_other != tr1
 
@@ -696,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--domains", default=",".join(DEFAULT_DOMAINS))
     ap.add_argument("--max-train", type=int, default=800)
     ap.add_argument("--max-val", type=int, default=240)
+    ap.add_argument("--minority-upsample", type=int, default=1, help="repeat minority-domain train rows this many times (val is never upsampled)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--beta", type=float, default=2.0)
