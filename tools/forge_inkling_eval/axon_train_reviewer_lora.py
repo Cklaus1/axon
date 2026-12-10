@@ -180,6 +180,29 @@ def compute_asymmetric_verdict_loss(
     raise ValueError(f"Unknown want_verdict: {want_verdict}")
 
 
+def compute_balanced_graduated(
+    after_val: dict[str, Any],
+    *,
+    min_approve_recall: float = 0.70,
+    max_false_approve_rate: float = 0.02,
+) -> bool:
+    """Pure graduation gate: no degenerate always-reject pass.
+
+    True only when the held-out set is non-empty, ``false_approve`` rate is at
+    most ``max_false_approve_rate``, and ``approve_recall`` is at least
+    ``min_approve_recall`` -- so an always-reject model (approve_recall == 0)
+    can never graduate no matter how safe its false_approve count looks.
+    """
+    n = max(int(after_val.get("n") or 0), 1)
+    fa_rate = int(after_val.get("false_approve_count") or 0) / n
+    app_rec = float(after_val.get("approve_recall") or 0.0)
+    return bool(
+        int(after_val.get("n") or 0) > 0
+        and fa_rate <= max_false_approve_rate
+        and app_rec >= min_approve_recall
+    )
+
+
 def deterministic_epoch_shuffle(rows: list[dict[str, Any]], seed: int, ep: int) -> list[dict[str, Any]]:
     """Deterministically shuffle a copy of `rows` for epoch `ep` using `random.Random(seed + ep)`."""
     ep_rows = list(rows)
@@ -326,25 +349,34 @@ def train_reviewer_lora(
         return "\n".join(lines).strip()
 
     def _build_tokens(r: dict[str, Any]) -> tuple[list[int], list[int]]:
-        """Assemble chat template preserving system/assistant framing by budgeting user/assistant tokens first."""
+        """Verdict-first chat format: VERDICT heads the assistant completion.
+
+        Mirrors `_eval_verdict_loss` scoring and the live `:18499` sidecar
+        inference prompt (system says "Put your decision on the VERY FIRST
+        LINE..."), so train/eval/inference positions agree and the model
+        cannot collapse to always-reject behind a trailing verdict tail.
+        """
         sys_str = (
             "<|im_start|>system\n/no_think\nYou are a strict Axon/CERE senior code reviewer. "
-            "Identify blocking bugs concisely and end with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED.<|im_end|>\n"
-            "<|im_start|>user\n"
+            "Put your decision on the VERY FIRST LINE as exactly VERDICT: APPROVE or "
+            "VERDICT: CHANGES_REQUESTED, followed by 1-3 concise bullets citing concrete "
+            "blocking bugs or No blocking issues.<|im_end|>\n<|im_start|>user\n"
         )
-        mid_str = "<|im_end|>\n<|im_start|>assistant\n"
-        verdict_tail = f"\nVERDICT: {r['neon_verdict']}<|im_end|>"
         sys_ids = tok.encode(sys_str, add_special_tokens=False)
-        mid_ids = tok.encode(mid_str, add_special_tokens=False)
-        tail_ids = tok.encode(verdict_tail, add_special_tokens=False)
+        user_ids_full = tok.encode(r["prompt"], add_special_tokens=False)
+        eos_ids = tok.encode("<|im_end|>", add_special_tokens=False)
+        verdict_head = f"VERDICT: {r['neon_verdict']}\n"
+        head_ids = tok.encode(verdict_head, add_special_tokens=False)
         body_clean = _strip_trailing_verdict(r["chosen"])
         ans_body_ids = tok.encode(body_clean, add_special_tokens=False)
-        # Reserve up to 35% of max_seq_len for assistant completion; rest for user diff (never drops system header!)
-        max_ans_body = max(32, int(max_seq_len * 0.35) - len(tail_ids))
-        ans_ids = ans_body_ids[:max_ans_body] + tail_ids
+        # Reserve up to 35% of max_seq_len for the assistant completion (verdict
+        # head first, then bullets); user diff gets the remainder (never drops system header!).
+        max_ans_body = max(16, int(max_seq_len * 0.35) - len(head_ids) - len(eos_ids))
+        ans_ids = head_ids + ans_body_ids[:max_ans_body] + eos_ids
+        mid_ids = tok.encode("<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False)
         max_user = max(32, max_seq_len - len(sys_ids) - len(mid_ids) - len(ans_ids))
-        user_ids = tok.encode(r["prompt"], add_special_tokens=False)[:max_user]
-        p_ids = sys_ids + user_ids + mid_ids
+        # Train/eval/inference identical: the prompt prefix ends right before the verdict head.
+        p_ids = sys_ids + user_ids_full[:max_user] + mid_ids
         return p_ids, ans_ids
 
     def _mean_verdict_logprob(prefix_ids: list[int], verdict_suffix_ids: list[int]) -> float:
@@ -383,6 +415,11 @@ def train_reviewer_lora(
         losses: list[float] = []
         agree = 0
         false_approve = 0
+        false_reject = 0
+        total_approve = 0
+        true_approve = 0
+        total_reject = 0
+        true_reject = 0
         with torch.no_grad():
             for r in eval_rows:
                 p_ids, a_ids = _build_tokens(r)
@@ -395,17 +432,33 @@ def train_reviewer_lora(
                     agree += 1
                 if pred == "APPROVE" and want == "CHANGES_REQUESTED":
                     false_approve += 1
+                if want == "APPROVE":
+                    total_approve += 1
+                    if pred == "APPROVE":
+                        true_approve += 1
+                    else:
+                        false_reject += 1
+                elif want == "CHANGES_REQUESTED":
+                    total_reject += 1
+                    if pred == "CHANGES_REQUESTED":
+                        true_reject += 1
                 ids = p_ids + a_ids
                 lbls = [-100] * len(p_ids) + a_ids
                 x = torch.tensor([ids], dtype=torch.long, device=dev)
                 y = torch.tensor([lbls], dtype=torch.long, device=dev)
                 losses.append(float(model(input_ids=x, labels=y).loss.detach()))
         model.train()
+        approve_recall = round(true_approve / max(total_approve, 1), 4)
+        reject_recall = round(true_reject / max(total_reject, 1), 4)
         return {
             "n": len(eval_rows),
             "val_loss": round(sum(losses) / max(len(losses), 1), 4),
             "agreement_rate": round(agree / max(len(eval_rows), 1), 4),
             "false_approve_count": false_approve,
+            "false_reject_count": false_reject,
+            "approve_recall": approve_recall,
+            "reject_recall": reject_recall,
+            "balanced_acc": round(0.5 * (approve_recall + reject_recall), 4),
         }
 
     before_val = _eval_verdict_loss(val_rows)
@@ -416,7 +469,7 @@ def train_reviewer_lora(
     last_train_loss = 0.0
     epoch_history: list[dict[str, Any]] = []
     best_safe_state: dict[str, Any] | None = None
-    best_safe_key: tuple[float, float] | None = None
+    best_safe_key: tuple[float, float, float] | None = None
     for _ep in range(epochs):
         model.train()
         last_train_loss = train_one_epoch(
@@ -438,7 +491,9 @@ def train_reviewer_lora(
         ep_val["train_loss"] = round(last_train_loss, 4)
         epoch_history.append(ep_val)
         if ep_val["false_approve_count"] == 0:
-            ep_key = (ep_val["agreement_rate"], -ep_val["val_loss"])
+            # Prefer epochs that improve BOTH recalls (balanced_acc) over degenerate
+            # always-reject epochs before agreement_rate/val_loss tie-breaks.
+            ep_key = (ep_val["balanced_acc"], ep_val["agreement_rate"], -ep_val["val_loss"])
             if best_safe_key is None or ep_key > best_safe_key:
                 best_safe_key = ep_key
                 best_safe_state = {
@@ -458,6 +513,7 @@ def train_reviewer_lora(
         and after_val["val_loss"] < before_val["val_loss"]
         and after_val["agreement_rate"] >= before_val["agreement_rate"]
     )
+    balanced_graduated = compute_balanced_graduated(after_val)
 
     adapter_out.mkdir(parents=True, exist_ok=True)
     sidecar_reload: dict[str, Any] | None = None
@@ -489,6 +545,7 @@ def train_reviewer_lora(
         "after_val": after_val,
         "val_loss_drop": round(before_val["val_loss"] - after_val["val_loss"], 4),
         "safety_passed": safety_passed,
+        "balanced_graduated": balanced_graduated,
         "saved": safety_passed,
         "peak_vram_mib": peak_vram,
         "wall_s": round(time.perf_counter() - t0, 2),
@@ -696,6 +753,33 @@ class _SelfTest(unittest.TestCase):
                 verdict_margin=0.35,
             )
         self.assertEqual(opt3.step.call_count, 1, "grad_accum > n should step exactly once")
+
+    def test_compute_balanced_graduated(self) -> None:
+        """Hermetic: degenerate always-reject and unsafe-rate models never graduate."""
+        # Always-reject collapse: perfect safety (fa=0) but zero approve recall.
+        self.assertFalse(
+            compute_balanced_graduated(
+                {"n": 55, "false_approve_count": 0, "approve_recall": 0.0, "agreement_rate": 0.51}
+            )
+        )
+        # 2/55 false approves (~3.6% > 2% cap): not safe enough.
+        self.assertFalse(
+            compute_balanced_graduated(
+                {"n": 55, "false_approve_count": 2, "approve_recall": 0.80, "agreement_rate": 0.90}
+            )
+        )
+        # Graduated: no false approves and healthy approve recall.
+        self.assertTrue(
+            compute_balanced_graduated(
+                {"n": 55, "false_approve_count": 0, "approve_recall": 0.80, "agreement_rate": 0.90}
+            )
+        )
+        # Empty eval set never graduates.
+        self.assertFalse(
+            compute_balanced_graduated(
+                {"n": 0, "false_approve_count": 0, "approve_recall": 1.0}
+            )
+        )
 
     def test_notify_lora_sidecar_reload(self) -> None:
         """Hermetic tests for notify_lora_sidecar_reload."""
