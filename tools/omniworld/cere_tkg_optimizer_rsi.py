@@ -832,6 +832,45 @@ def _write_hot_sqlite(hot_db_path: Path, hot_facts: list[dict[str, Any]]) -> int
     return int(hot_db_path.stat().st_size)
 
 
+
+def _engram_keys(text: str) -> list[tuple[str, int]]:
+    """Return (bucket_key, weight) pairs for an O(1) Engram index.
+
+    Bigrams ``b:{tok}_{tok}`` with weight 2 give phrase-level signal.
+    Unigrams ``u:{tok}`` with weight 1 cover single-token titles (tickers,
+    entity IDs) that produce zero bigram keys.  A token qualifies for a
+    unigram key when ``len(tok) >= 3`` or it contains a digit; if no token
+    in *text* qualifies, all tokens qualify so single-token titles always
+    produce valid Engram buckets.
+    """
+    tokens = re.findall(r"\w+", str(text or "").lower())
+    keys: list[tuple[str, int]] = []
+    # Bigrams: weight 2 (existing behaviour)
+    for i in range(len(tokens) - 1):
+        bigram = f"b:{tokens[i]}_{tokens[i+1]}"
+        bucket = str(
+            int.from_bytes(
+                hashlib.blake2b(bigram.encode("utf-8"), digest_size=8).digest(), "big"
+            )
+            % ENGRAM_NUM_BUCKETS
+        )
+        keys.append((bucket, 2))
+    # Unigrams: weight 1 - tokens with len>=3 or containing a digit
+    qualifying = [t for t in tokens if len(t) >= 3 or any(c.isdigit() for c in t)]
+    if not qualifying:
+        qualifying = tokens  # fallback: all tokens so single-token titles work
+    for tok in qualifying:
+        uni = f"u:{tok}"
+        bucket = str(
+            int.from_bytes(
+                hashlib.blake2b(uni.encode("utf-8"), digest_size=8).digest(), "big"
+            )
+            % ENGRAM_NUM_BUCKETS
+        )
+        keys.append((bucket, 1))
+    return keys
+
+
 def tier_hot_cold_engram(
     input_db: Path,
     output_dir: Path,
@@ -882,23 +921,19 @@ def tier_hot_cold_engram(
         hot_size = _write_hot_sqlite(hot_db_path, hot_facts)
 
     # Build O(1) Engram index using the EXACT reassigned hot_db sequential IDs (1..len(hot_facts))
+    # Index title keys first (rare/exact title buckets never get crowded out by
+    # body text), then body[:256] keys, deduplicating buckets per fact.
     engram_index: dict[str, list[int]] = {}
     for hot_id, f in enumerate(hot_facts, start=1):
-        text = f"{f['title']} {str(f['body'] or '')[:256]}"
-        tokens = re.findall(r"\w+", text.lower())
         seen_buckets: set[str] = set()
-        for i in range(len(tokens) - 1):
-            bigram = f"{tokens[i]}_{tokens[i+1]}"
-            bucket_key = str(
-                int.from_bytes(hashlib.blake2b(bigram.encode("utf-8"), digest_size=8).digest(), "big")
-                % ENGRAM_NUM_BUCKETS
-            )
-            if bucket_key in seen_buckets:
-                continue
-            seen_buckets.add(bucket_key)
-            bucket_list = engram_index.setdefault(bucket_key, [])
-            if len(bucket_list) < ENGRAM_MAX_IDS_PER_BUCKET:
-                bucket_list.append(hot_id)
+        for text in (str(f["title"] or ""), str(f["body"] or "")[:256]):
+            for bucket_key, _w in _engram_keys(text):
+                if bucket_key in seen_buckets:
+                    continue
+                seen_buckets.add(bucket_key)
+                bucket_list = engram_index.setdefault(bucket_key, [])
+                if len(bucket_list) < ENGRAM_MAX_IDS_PER_BUCKET:
+                    bucket_list.append(hot_id)
 
     engram_path = output_dir / "engram_hot.json"
     engram_path.write_text(json.dumps(engram_index, separators=(",", ":"), sort_keys=True), encoding="utf-8")
@@ -947,16 +982,10 @@ def engram_lookup(
             return []
         engram_index = json.loads(engram_source.read_text(encoding="utf-8"))
 
-    tokens = re.findall(r"\w+", str(query_text or "").lower())
     votes: dict[int, int] = {}
-    for i in range(len(tokens) - 1):
-        bigram = f"{tokens[i]}_{tokens[i+1]}"
-        bucket_key = str(
-            int.from_bytes(hashlib.blake2b(bigram.encode("utf-8"), digest_size=8).digest(), "big")
-            % ENGRAM_NUM_BUCKETS
-        )
+    for bucket_key, w in _engram_keys(str(query_text or "")):
         for fid in engram_index.get(bucket_key, ()):
-            votes[fid] = votes.get(fid, 0) + 1
+            votes[fid] = votes.get(fid, 0) + w
 
     ranked = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))
     return [fid for fid, _ in ranked[:limit]]
