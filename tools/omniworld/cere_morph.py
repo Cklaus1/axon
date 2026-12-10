@@ -752,10 +752,12 @@ def render_morph_leaderboard(receipt: dict[str, Any], out_md: Path, out_json: Pa
             f"| `{row['method']}` | `{row['arch']}` | {row['val_loss']:.4f} | {row['val_bpb']:.4f} | "
             f"{row['kv_bytes_per_tok']:,} | {row['decode_ms']:.2f} | {cka_str} | {row['wall_s']:.2f} |"
         )
+    _delta_scratch = receipt.get("ceremorph_vs_scratch_loss_delta")
+    _delta_distill = receipt.get("ceremorph_vs_distill_loss_delta")
     md.extend([
         "",
-        f"- **CereMorph vs From-Scratch Delta:** `{receipt['ceremorph_vs_scratch_loss_delta']:+.4f}` loss",
-        f"- **CereMorph vs E2E-Distill Delta:** `{receipt['ceremorph_vs_distill_loss_delta']:+.4f}` loss",
+        f"- **CereMorph vs From-Scratch Delta:** `{_delta_scratch:+.4f}` loss" if _delta_scratch is not None else "- **CereMorph vs From-Scratch Delta:** `N/A` loss",
+        f"- **CereMorph vs E2E-Distill Delta:** `{_delta_distill:+.4f}` loss" if _delta_distill is not None else "- **CereMorph vs E2E-Distill Delta:** `N/A` loss",
         "",
     ])
     _atomic_write_text(out_md, "\n".join(md))
