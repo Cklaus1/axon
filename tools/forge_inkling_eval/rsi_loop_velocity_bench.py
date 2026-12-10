@@ -264,6 +264,13 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("long_horizon_physics_consistency_rsi", "LONG_HORIZON_PHYSICS_CONSISTENCY_RECEIPT.json", _generic_receipt),
     ("epistemic_ece_selective_routing_rsi", "EPISTEMIC_ECE_ROUTING_RECEIPT.json", _generic_receipt),
     ("kv_bandwidth_wall_breaker_rsi", "KV_BANDWIDTH_WALL_RECEIPT.json", _generic_receipt),
+    ("raw_stream_law_discovery_rsi", "RAW_STREAM_LAW_DISCOVERY_RECEIPT.json", _generic_receipt),
+    ("multiagent_mechanism_consensus_rsi", "MULTIAGENT_MECHANISM_CONSENSUS_RECEIPT.json", _generic_receipt),
+    ("anti_goodhart_adversarial_verifier_rsi", "ANTI_GOODHART_VERIFIER_RECEIPT.json", _generic_receipt),
+    ("fewshot_5shot_meta_consolidation_rsi", "FEWSHOT_5SHOT_META_RECEIPT.json", _generic_receipt),
+    ("sensorimotor_120hz_fullduplex_rsi", "SENSORIMOTOR_120HZ_DUPLEX_RECEIPT.json", _generic_receipt),
+    ("surgical_rome_fact_editing_rsi", "SURGICAL_ROME_EDITING_RECEIPT.json", _generic_receipt),
+    ("open_ended_spec_originality_rsi", "OPEN_ENDED_ORIGINALITY_RECEIPT.json", _generic_receipt),
 ]
 
 

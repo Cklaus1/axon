@@ -87,7 +87,8 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "architecture_props_sft.jsonl",
                 "pbr_materials_vfx_sft.jsonl",
                 "cereworld_engine_arch_sft.jsonl",
-                "frontier_7_hard_problems_dpo.jsonl")
+                "frontier_7_hard_problems_dpo.jsonl",
+                "frontier_wave2_grand_challenges_dpo.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -129,6 +130,7 @@ FRONTIER_LOOPS: dict[int, str] = {
     91: "world_objects_physics_factories",
     101: "cereworld_engine_arch_rsi",
     102: "frontier_7_hard_problems_rsi",
+    109: "frontier_wave2_grand_challenges_rsi",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"
