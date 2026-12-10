@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
-    AddrSpace, CmpOp, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, ReduceKind,
-    RoundMode, ScalarType, TargetArch,
+    AddrSpace, CmpOp, LoopCarry, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType,
+    ReduceKind, RoundMode, ScalarType, TargetArch,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -719,6 +719,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
             &canonical_i32_params,
             &empty_inplace,
             &empty_gp_inplace,
+            k.fast_math,
             callee_prologue,
             callee_used,
         )?;
@@ -885,6 +886,196 @@ fn emit_x86_vfmadd231sd(asm: &mut X86Asm, dst_xmm: u8, a_xmm: u8, b_xmm: u8) {
     asm.buf.extend_from_slice(&[0xC4, vex1, vex2, 0xB9, modrm]);
 }
 
+/// Emit a 3-byte VEX prefix (`0xC4 B1 B2`) plus `opcode` covering all 16 YMM/XMM and GP regs.
+#[allow(clippy::too_many_arguments)]
+fn emit_vex3(
+    asm: &mut X86Asm,
+    r_hi: bool,
+    x_hi: bool,
+    b_hi: bool,
+    mmmmm: u8,
+    w: bool,
+    vvvv: u8,
+    l: bool,
+    pp: u8,
+    opcode: u8,
+) {
+    let b1 = (((!r_hi) as u8 & 1) << 7)
+        | (((!x_hi) as u8 & 1) << 6)
+        | (((!b_hi) as u8 & 1) << 5)
+        | (mmmmm & 0x1F);
+    let b2 = ((w as u8) << 7)
+        | (((!vvvv) & 0x0F) << 3)
+        | ((l as u8) << 2)
+        | (pp & 0x03);
+    asm.buf.extend_from_slice(&[0xC4, b1, b2, opcode]);
+}
+
+/// Emit `vmovupd/vmovups ymm_dst, [base + idx*scale + disp8]` (256-bit unaligned indexed load).
+/// Always uses `mod=01 + disp8` when `disp8 != 0 || (base & 7) == 5` so `rbp`/`r13` never misfire.
+fn emit_vex3_load_ymm_indexed(
+    asm: &mut X86Asm,
+    dst_ymm: u8,
+    base: Reg64,
+    idx: Reg64,
+    scale_bits: u8,
+    disp8: i8,
+    is_f32: bool,
+) {
+    assert!(dst_ymm < 16 && idx != Reg64::Rsp);
+    let pp = if is_f32 { 0 } else { 1 };
+    let r_hi = dst_ymm >= 8;
+    let x_hi = (idx as u8) >= 8;
+    let b_hi = (base as u8) >= 8;
+    emit_vex3(asm, r_hi, x_hi, b_hi, 1, false, 0, true, pp, 0x10);
+    let reg7 = dst_ymm & 7;
+    let base7 = (base as u8) & 7;
+    let idx7 = (idx as u8) & 7;
+    let sib = ((scale_bits & 3) << 6) | (idx7 << 3) | base7;
+    if disp8 != 0 || base7 == 5 {
+        asm.buf.extend_from_slice(&[0x44 | (reg7 << 3), sib, disp8 as u8]);
+    } else {
+        asm.buf.extend_from_slice(&[0x04 | (reg7 << 3), sib]);
+    }
+}
+
+/// Emit `vxorpd/vxorps ymm_dst, ymm_dst, ymm_dst` (zero 256-bit YMM accumulator).
+fn emit_vex3_vxor_ymm_self(asm: &mut X86Asm, dst: u8, is_f32: bool) {
+    let pp = if is_f32 { 0 } else { 1 };
+    emit_vex3(asm, dst >= 8, false, dst >= 8, 1, false, dst, true, pp, 0x57);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (dst & 7));
+}
+
+/// Emit `vfmadd231pd/ps ymm_dst, ymm_a, ymm_b` (`dst = a * b + dst`, 256-bit).
+fn emit_vex3_vfmadd231p(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool) {
+    emit_vex3(asm, dst >= 8, false, b >= 8, 2, !is_f32, a, true, 1, 0xB8);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `vaddpd/vaddps` (`l_256 = true` for YMM, `false` for XMM).
+fn emit_vex3_vaddp(asm: &mut X86Asm, dst: u8, a: u8, b: u8, l_256: bool, is_f32: bool) {
+    let pp = if is_f32 { 0 } else { 1 };
+    emit_vex3(asm, dst >= 8, false, b >= 8, 1, false, a, l_256, pp, 0x58);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `vextractf128 xmm_dst, ymm_src, 1`.
+fn emit_vex3_vextractf128_hi(asm: &mut X86Asm, dst_xmm: u8, src_ymm: u8) {
+    emit_vex3(asm, src_ymm >= 8, false, dst_xmm >= 8, 3, false, 0, true, 1, 0x19);
+    asm.buf.extend_from_slice(&[0xC0 | ((src_ymm & 7) << 3) | (dst_xmm & 7), 0x01]);
+}
+
+/// Emit `vunpckhpd xmm_dst, xmm_a, xmm_a` (high 64-bit double to low lane).
+fn emit_vex3_vunpckhpd(asm: &mut X86Asm, dst: u8, a: u8) {
+    emit_vex3(asm, dst >= 8, false, a >= 8, 1, false, a, false, 1, 0x15);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (a & 7));
+}
+
+/// Emit `vmovhlps xmm_dst, xmm_a, xmm_a` (upper 2 f32 lanes to lower 2 lanes).
+fn emit_vex3_vmovhlps(asm: &mut X86Asm, dst: u8, a: u8) {
+    emit_vex3(asm, dst >= 8, false, a >= 8, 1, false, a, false, 0, 0x12);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (a & 7));
+}
+
+/// Emit `vshufps xmm_dst, xmm_a, xmm_a, imm8`.
+fn emit_vex3_vshufps(asm: &mut X86Asm, dst: u8, a: u8, imm8: u8) {
+    emit_vex3(asm, dst >= 8, false, a >= 8, 1, false, a, false, 0, 0xC6);
+    asm.buf.extend_from_slice(&[0xC0 | ((dst & 7) << 3) | (a & 7), imm8]);
+}
+
+/// Emit scalar `vaddsd/vaddss xmm_dst, xmm_a, xmm_b`.
+fn emit_vex3_vadds(asm: &mut X86Asm, dst: u8, a: u8, b: u8, is_f32: bool) {
+    let pp = if is_f32 { 2 } else { 3 };
+    emit_vex3(asm, dst >= 8, false, b >= 8, 1, false, a, false, pp, 0x58);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `cmp r64, imm8` (`REX.W[B] 83 /7 imm8`).
+fn emit_x86_cmp_r64_imm8(asm: &mut X86Asm, r: Reg64, imm8: i8) {
+    let code = r as u8;
+    let rex = 0x48 | if code >= 8 { 0x01 } else { 0 };
+    asm.buf.extend_from_slice(&[rex, 0x83, 0xF8 | (code & 7), imm8 as u8]);
+}
+
+#[derive(Clone, Debug)]
+enum Avx2Reduction {
+    Dot { base_a: Reg64, base_b: Reg64 },
+    Sum { base_a: Reg64 },
+}
+
+/// Recognize pure unit-stride (`step == 1`) float dot-product or vector-sum `CountedLoop`
+/// bodies eligible for fast-math AVX2 2x-unrolled pre-loop vectorization.
+fn detect_avx2_unit_stride_reduction(
+    iv_id: &str,
+    end: &str,
+    step: i64,
+    carries: &[LoopCarry],
+    body: &[MetalNode],
+    reg_map: &HashMap<String, Reg64>,
+) -> Option<Avx2Reduction> {
+    if step != 1 || carries.len() != 1 {
+        return None;
+    }
+    let carry = &carries[0];
+    let elem = match &carry.ty {
+        MetalType::Scalar(ScalarType::F64) => ScalarType::F64,
+        MetalType::Scalar(ScalarType::F32) => ScalarType::F32,
+        _ => return None,
+    };
+
+    // Map IndexBytes node IDs that directly index by `iv_id` with exact element type.
+    let mut unit_idx_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut load_bases: HashMap<&str, Reg64> = HashMap::new();
+    let mut acc_op: Option<&MetalOp> = None;
+
+    for node in body {
+        if node.out_token.is_some() {
+            return None;
+        }
+        match &node.op {
+            MetalOp::IndexBytes { idx, elem: e } if idx == iv_id && *e == elem => {
+                unit_idx_ids.insert(node.id.as_str());
+            }
+            MetalOp::Load { base, byte_off, async_op, .. }
+                if !*async_op
+                    && unit_idx_ids.contains(byte_off.as_str())
+                    && base != iv_id
+                    && base != end =>
+            {
+                let base_r = *reg_map.get(base)?;
+                load_bases.insert(node.id.as_str(), base_r);
+            }
+            MetalOp::Fma { .. } | MetalOp::Add { .. } if node.id == carry.next_id => {
+                if acc_op.is_some() {
+                    return None;
+                }
+                acc_op = Some(&node.op);
+            }
+            _ => return None,
+        }
+    }
+
+    match acc_op? {
+        MetalOp::Fma { a, b, c } if body.len() == 5 && *c == carry.phi_id => {
+            let base_a = *load_bases.get(a.as_str())?;
+            let base_b = *load_bases.get(b.as_str())?;
+            Some(Avx2Reduction::Dot { base_a, base_b })
+        }
+        MetalOp::Add { lhs, rhs } if body.len() == 3 => {
+            if *lhs == carry.phi_id {
+                let base_a = *load_bases.get(rhs.as_str())?;
+                Some(Avx2Reduction::Sum { base_a })
+            } else if *rhs == carry.phi_id {
+                let base_a = *load_bases.get(lhs.as_str())?;
+                Some(Avx2Reduction::Sum { base_a })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Push low 64-bit IEEE-754 double from `xmm` onto the stack (`sub rsp, 8; movsd [rsp], xmm`).
 fn emit_x86_push_xmm64(asm: &mut X86Asm, xmm: u8) {
     assert!(xmm < 16, "xmm register index out of range: {xmm}");
@@ -928,6 +1119,7 @@ fn emit_x86_nodes(
     canonical_i32_params: &std::collections::HashSet<String>,
     inplace_xmm_targets: &HashMap<String, u8>,
     inplace_gp_targets: &HashMap<String, Reg64>,
+    fast_math: bool,
     callee_saved_prologue: &[Reg64],
     callee_saved_used: &mut Vec<Reg64>,
 ) -> Result<()> {
@@ -1964,6 +2156,7 @@ fn emit_x86_nodes(
                     canonical_i32_params,
                     &empty_inplace,
                     &empty_gp_inplace,
+                    fast_math,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
@@ -2006,6 +2199,7 @@ fn emit_x86_nodes(
                         canonical_i32_params,
                         &empty_inplace,
                         &empty_gp_inplace,
+                        fast_math,
                         callee_saved_prologue,
                         callee_saved_used,
                     )?;
@@ -2082,11 +2276,6 @@ fn emit_x86_nodes(
                     }
                 }
 
-                // Loop header: exit immediately if iv >= end (step > 0) or iv <= end (step < 0).
-                let hdr_pos = asm.pos();
-                asm.cmp_r64_r64(iv_r, end_r);
-                let j_exit = asm.jcc_rel32_placeholder(if *step > 0 { 0x8D } else { 0x8E });
-
                 // Pin every outer-live register + `iv_id` + `end` + all carry `phi_id`s so
                 // body scratch recycling never clobbers loop-live state across iterations.
                 // Registers owned ONLY by pre-loop `start` / `init_id` values that are dead
@@ -2149,6 +2338,100 @@ fn emit_x86_nodes(
                         body_free_x.push(*x);
                     }
                 }
+
+                // Fast-math AVX2 2x-unrolled vector pre-loop for contiguous unit-stride float
+                // dot-product (8 F64 or 16 F32/iter) and vector-sum reductions. Strictly gated
+                // on `fast_math == true`; falls straight through to the existing scalar `hdr_pos`
+                // loop for any remaining `0..stride-1` tail elements (and skips cleanly on n < stride).
+                if fast_math && xmm_carries.len() == 1 {
+                    if let Some(red) = detect_avx2_unit_stride_reduction(
+                        iv_id, end, *step, carries, body, reg_map,
+                    ) {
+                        let need_ymms = match red {
+                            Avx2Reduction::Dot { .. } => 6usize,
+                            Avx2Reduction::Sum { .. } => 4usize,
+                        };
+                        if !body_free.is_empty() && body_free_x.len() >= need_ymms {
+                            let (phi_x, _, _, is_f32) = xmm_carries[0];
+                            let stride: i32 = if is_f32 { 16 } else { 8 };
+                            let scale_bits: u8 = if is_f32 { 2 } else { 3 };
+                            let lim_r = body_free[body_free.len() - 1];
+                            if CALLEE_SAVED_GP.contains(&lim_r) && !callee_saved_used.contains(&lim_r) {
+                                callee_saved_used.push(lim_r);
+                            }
+                            let nx = body_free_x.len();
+                            let acc0 = body_free_x[nx - 1];
+                            let acc1 = body_free_x[nx - 2];
+                            let t0 = body_free_x[nx - 3];
+                            let t1 = body_free_x[nx - 4];
+
+                            // Overflow-safe trip guard: if iv >= end or (u64)(end - iv) < stride, skip to scalar tail.
+                            asm.cmp_r64_r64(iv_r, end_r);
+                            let j_skip1 = asm.jcc_rel32_placeholder(0x8D); // jge
+                            asm.mov_r64_r64(lim_r, end_r);
+                            asm.sub_r64_r64(lim_r, iv_r);
+                            emit_x86_cmp_r64_imm8(asm, lim_r, stride as i8);
+                            let j_skip2 = asm.jcc_rel32_placeholder(0x82); // jb (unsigned)
+                            asm.mov_r64_r64(lim_r, end_r);
+                            asm.add_r64_imm32(lim_r, -stride);
+
+                            emit_vex3_vxor_ymm_self(asm, acc0, is_f32);
+                            emit_vex3_vxor_ymm_self(asm, acc1, is_f32);
+
+                            let vec_hdr = asm.pos();
+                            asm.cmp_r64_r64(iv_r, lim_r);
+                            let j_vec_done = asm.jcc_rel32_placeholder(0x8F); // jg (signed)
+                            match red {
+                                Avx2Reduction::Dot { base_a, base_b, .. } => {
+                                    let t2 = body_free_x[nx - 5];
+                                    let t3 = body_free_x[nx - 6];
+                                    emit_vex3_load_ymm_indexed(asm, t0, base_a, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t1, base_a, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t2, base_b, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t3, base_b, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_vfmadd231p(asm, acc0, t0, t2, is_f32);
+                                    emit_vex3_vfmadd231p(asm, acc1, t1, t3, is_f32);
+                                }
+                                Avx2Reduction::Sum { base_a, .. } => {
+                                    emit_vex3_load_ymm_indexed(asm, t0, base_a, iv_r, scale_bits, 0, is_f32);
+                                    emit_vex3_load_ymm_indexed(asm, t1, base_a, iv_r, scale_bits, 32, is_f32);
+                                    emit_vex3_vaddp(asm, acc0, acc0, t0, true, is_f32);
+                                    emit_vex3_vaddp(asm, acc1, acc1, t1, true, is_f32);
+                                }
+                            }
+                            asm.add_r64_imm32(iv_r, stride);
+                            let j_vec_back = asm.jmp_rel32_placeholder();
+                            asm.patch_rel32(j_vec_back, vec_hdr);
+                            asm.patch_rel32(j_vec_done, asm.pos());
+
+                            // Horizontal reduction of `acc0 + acc1` folded into `phi_x`, then `vzeroupper`.
+                            emit_vex3_vaddp(asm, acc0, acc0, acc1, true, is_f32);
+                            emit_vex3_vextractf128_hi(asm, t0, acc0);
+                            emit_vex3_vaddp(asm, acc0, acc0, t0, false, is_f32);
+                            if is_f32 {
+                                emit_vex3_vmovhlps(asm, t0, acc0);
+                                emit_vex3_vaddp(asm, acc0, acc0, t0, false, true);
+                                emit_vex3_vshufps(asm, t0, acc0, 1);
+                                emit_vex3_vadds(asm, acc0, acc0, t0, true);
+                                emit_vex3_vadds(asm, phi_x, phi_x, acc0, true);
+                            } else {
+                                emit_vex3_vunpckhpd(asm, t0, acc0);
+                                emit_vex3_vadds(asm, acc0, acc0, t0, false);
+                                emit_vex3_vadds(asm, phi_x, phi_x, acc0, false);
+                            }
+                            asm.vzeroupper();
+
+                            let skip_pos = asm.pos();
+                            asm.patch_rel32(j_skip1, skip_pos);
+                            asm.patch_rel32(j_skip2, skip_pos);
+                        }
+                    }
+                }
+
+                // Loop header: exit immediately if iv >= end (step > 0) or iv <= end (step < 0).
+                let hdr_pos = asm.pos();
+                asm.cmp_r64_r64(iv_r, end_r);
+                let j_exit = asm.jcc_rel32_placeholder(if *step > 0 { 0x8D } else { 0x8E });
 
                 let mut body_reg_map = reg_map.clone();
                 body_reg_map.insert(iv_id.clone(), iv_r);
@@ -2232,6 +2515,7 @@ fn emit_x86_nodes(
                     canonical_i32_params,
                     &inplace_xmm_targets,
                     &inplace_gp_targets,
+                    fast_math,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
@@ -10704,6 +10988,134 @@ mod tests {
         }
         for n in [0i32, 1, 5, 100] {
             assert_eq!(cgp_jit(n), (0..n as i64).sum::<i64>(), "comm_add_s_i64({n})");
+        }
+    }
+
+    #[test]
+    fn test_x86_avx2_vectorized_dot_and_sum_f64_f32_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        let mk_dot = |name: &str, ptr_ty: PolyType, f_ty: PolyType, init_val: f64, fm: bool| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", ptr_ty),
+                Param::new("b", ptr_ty),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: f_ty,
+            noalias: false,
+            pure: false,
+            fast_math: fm,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(f_ty), init: Expr::FloatLit { value: init_val } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index { base: Box::new(Expr::Var { name: "a".into() }), index: Box::new(Expr::Var { name: "i".into() }) }),
+                                rhs: Box::new(Expr::Index { base: Box::new(Expr::Var { name: "b".into() }), index: Box::new(Expr::Var { name: "i".into() }) }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let sum_f64 = PolyFunction {
+            name: "sum_f64_avx2".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("a", PolyType::PtrF64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 1.5 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::Index { base: Box::new(Expr::Var { name: "a".into() }), index: Box::new(Expr::Var { name: "i".into() }) }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "avx2_red".into(),
+            functions: vec![
+                mk_dot("dot_f64_avx2", PolyType::PtrF64, PolyType::F64, 1.5, true),
+                mk_dot("dot_f32_avx2", PolyType::PtrF32, PolyType::F32, 0.25, true),
+                mk_dot("dot_f64_strict_no_avx2", PolyType::PtrF64, PolyType::F64, 0.0, false),
+                sum_f64,
+            ],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("avx2_red must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let art = emit_metal_x86_64(&mm, None).expect("emit x86_64");
+        let slice_of = |name: &str| -> &[u8] {
+            let off = *art.artifact.symbols.get(name).unwrap();
+            let end = art.artifact.symbols.values().copied().filter(|&o| o > off).min().unwrap_or(art.artifact.code.len());
+            &art.artifact.code[off..end]
+        };
+        let has_vfmadd231p = |code: &[u8]| code.windows(5).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x07) == 0x05 && w[3] == 0xB8);
+        let has_vzeroupper = |code: &[u8]| code.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]);
+
+        assert!(has_vfmadd231p(slice_of("dot_f64_avx2")), "dot_f64_avx2 must emit vfmadd231pd");
+        assert!(has_vzeroupper(slice_of("dot_f64_avx2")), "dot_f64_avx2 must emit vzeroupper");
+        assert!(has_vfmadd231p(slice_of("dot_f32_avx2")), "dot_f32_avx2 must emit vfmadd231ps");
+        assert!(has_vzeroupper(slice_of("sum_f64_avx2")), "sum_f64_avx2 must emit vzeroupper");
+        assert!(!has_vfmadd231p(slice_of("dot_f64_strict_no_avx2")), "strict IEEE-754 dot must NOT vectorize");
+
+        let jit = jit_artifact(&mm);
+        let d64: fn(*const f64, *const f64, i32) -> f64 = unsafe { jit.get_fn("dot_f64_avx2").unwrap() };
+        let d32: fn(*const f32, *const f32, i32) -> f32 = unsafe { jit.get_fn("dot_f32_avx2").unwrap() };
+        let s64: fn(*const f64, i32) -> f64 = unsafe { jit.get_fn("sum_f64_avx2").unwrap() };
+
+        let a64: Vec<f64> = (0..1000).map(|i| ((i % 97) as f64) * 0.125 - 3.0).collect();
+        let b64: Vec<f64> = (0..1000).map(|i| ((i % 89) as f64) * 0.25 + 1.5).collect();
+        let a32: Vec<f32> = (0..1000).map(|i| ((i % 53) as f32) * 0.25 - 2.0).collect();
+        let b32: Vec<f32> = (0..1000).map(|i| ((i % 47) as f32) * 0.5 + 0.5).collect();
+
+        for n in [-5i32, 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 128, 1000] {
+            let cnt = n.max(0) as usize;
+            let want_d64: f64 = (0..cnt).fold(1.5f64, |acc, i| a64[i].mul_add(b64[i], acc));
+            let got_d64 = d64(a64.as_ptr(), b64.as_ptr(), n);
+            assert!((got_d64 - want_d64).abs() <= 1e-11, "dot_f64_avx2 n={n}: got={got_d64} want={want_d64}");
+
+            let want_d32: f32 = (0..cnt).fold(0.25f32, |acc, i| a32[i].mul_add(b32[i], acc));
+            let got_d32 = d32(a32.as_ptr(), b32.as_ptr(), n);
+            assert!((got_d32 - want_d32).abs() <= 1e-3, "dot_f32_avx2 n={n}: got={got_d32} want={want_d32}");
+
+            let want_s64: f64 = (0..cnt).fold(1.5f64, |acc, i| acc + a64[i]);
+            let got_s64 = s64(a64.as_ptr(), n);
+            assert!((got_s64 - want_s64).abs() <= 1e-11, "sum_f64_avx2 n={n}: got={got_s64} want={want_s64}");
         }
     }
 }
