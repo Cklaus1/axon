@@ -225,6 +225,17 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("omniworld_prm_asset_runtime", "OMNIWORLD_PRM_ASSET_RUNTIME_RECEIPT.json", _generic_receipt),
     ("qwen4_mtp_distill_gpu0", "QWEN4_MTP_DISTILL_RECEIPT.json", _generic_receipt),
     ("reliability_99_search_breaker", "RELIABILITY_99_SEARCH_BREAKER_RECEIPT.json", _generic_receipt),
+    ("long_horizon_trajectory_factory", "LONG_HORIZON_TRAJECTORY_FACTORY_RECEIPT.json", _generic_receipt),
+    ("perceptual_tensor_factory", "PERCEPTUAL_TENSOR_FACTORY_RECEIPT.json", _generic_receipt),
+    ("greenfield_arch_factory", "GREENFIELD_ARCH_FACTORY_RECEIPT.json", _generic_receipt),
+    ("taste_ambiguity_reward_factory", "TASTE_AMBIGUITY_REWARD_FACTORY_RECEIPT.json", _generic_receipt),
+    ("fullscreen_os_vision_factory", "FULLSCREEN_OS_VISION_FACTORY_RECEIPT.json", _generic_receipt),
+    ("exec_state_world_factory", "EXEC_STATE_WORLD_FACTORY_RECEIPT.json", _generic_receipt),
+    ("regression_impact_factory", "REGRESSION_IMPACT_FACTORY_RECEIPT.json", _generic_receipt),
+    ("ops_incident_sim_factory", "OPS_INCIDENT_SIM_FACTORY_RECEIPT.json", _generic_receipt),
+    ("scene3d_physics_factory", "SCENE3D_PHYSICS_FACTORY_RECEIPT.json", _generic_receipt),
+    ("shader_sdf_world_factory", "SHADER_SDF_WORLD_FACTORY_RECEIPT.json", _generic_receipt),
+    ("nav3d_interaction_factory", "NAV3D_INTERACTION_FACTORY_RECEIPT.json", _generic_receipt),
 ]
 
 

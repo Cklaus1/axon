@@ -55,7 +55,19 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "axon_metal_lang_sft.jsonl", "repair_trajectories_sft.jsonl",
                 "world_asset_towers_sft.jsonl", "omniworld_multiview_zpd_master.jsonl",
                 "coding_adversarial_searchtree_dpo.jsonl", "world_frontier_dynamics_sft.jsonl",
-                "reliability_99_breaker_dpo.jsonl")
+                "reliability_99_breaker_dpo.jsonl",
+                "long_horizon_multiturn_sft.jsonl",
+                "failure_recovery_dpo.jsonl",
+                "perceptual_tensor_grounding_sft.jsonl",
+                "greenfield_arch_sft.jsonl",
+                "taste_ambiguity_reward_dpo.jsonl",
+                "fullscreen_os_vision_sft.jsonl",
+                "exec_state_world_sft.jsonl",
+                "regression_impact_sft.jsonl",
+                "ops_incident_sim_dpo.jsonl",
+                "scene3d_physics_sft.jsonl",
+                "shader_sdf_world_sft.jsonl",
+                "nav3d_interaction_sft.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -84,6 +96,11 @@ FRONTIER_LOOPS: dict[int, str] = {
     52: "coding_frontier_adversarial_suite_rsi", 57: "world_frontier_dynamics_suite_rsi",
     61: "omniworld_prm_asset_runtime",
     62: "qwen4_mtp_distill_gpu0", 63: "reliability_99_search_breaker_rsi",
+    64: "long_horizon_trajectory_factory",
+    65: "perceptual_tensor_latent_factory",
+    66: "greenfield_taste_os_factories",
+    69: "coding_sim_world_factories",
+    72: "world3d_sim_factories",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

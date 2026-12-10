@@ -46,6 +46,19 @@ FACTORY_FILES = (
     "world_asset_towers_sft.jsonl",
     "coding_adversarial_searchtree_dpo.jsonl",
     "world_frontier_dynamics_sft.jsonl",
+    "reliability_99_breaker_dpo.jsonl",
+    "long_horizon_multiturn_sft.jsonl",
+    "failure_recovery_dpo.jsonl",
+    "perceptual_tensor_grounding_sft.jsonl",
+    "greenfield_arch_sft.jsonl",
+    "taste_ambiguity_reward_dpo.jsonl",
+    "fullscreen_os_vision_sft.jsonl",
+    "exec_state_world_sft.jsonl",
+    "regression_impact_sft.jsonl",
+    "ops_incident_sim_dpo.jsonl",
+    "scene3d_physics_sft.jsonl",
+    "shader_sdf_world_sft.jsonl",
+    "nav3d_interaction_sft.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (
