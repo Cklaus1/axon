@@ -278,6 +278,30 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=4, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
     ),
+    "cere_omniworld_v7_persistent_multitimescale": WorldArchSpec(
+        name="cere_omniworld_v7_persistent_multitimescale", category="evolved",
+        state_space="latent_patch", dynamics_backbone="persistent_multitimescale_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v7_jepa_patch_world": WorldArchSpec(
+        name="cere_omniworld_v7_jepa_patch_world", category="evolved",
+        state_space="latent_patch", dynamics_backbone="jepa_patch_world_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v7_distributional_flow": WorldArchSpec(
+        name="cere_omniworld_v7_distributional_flow", category="evolved",
+        state_space="latent_patch", dynamics_backbone="distributional_flow_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
 }
 
 WORLD_PRESET_NAMES: tuple[str, ...] = tuple(WORLD_PRESETS.keys())
@@ -988,6 +1012,121 @@ if _TORCH:
             delta = 2.0 * torch.tanh((fused - x) / 2.0)
             return x + delta
 
+    class PersistentMultiTimescaleWorldBlock(nn.Module):
+        """v7 frontier: persistent slow-timescale state carried across autoregressive ticks.
+        Zero future leak; full causal scan when T>1, persistent EMA buffer when T=1."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.alpha_persist = nn.Parameter(torch.zeros(d_model))
+            self.gamma_persist = nn.Parameter(torch.zeros(d_model))
+            self.register_buffer("_persistent_slow_state", torch.zeros(1, d_model))
+
+        def reset_persistent_state(self) -> None:
+            with torch.no_grad():
+                d = self._persistent_slow_state.shape[-1]
+                self._persistent_slow_state = torch.zeros(
+                    1, d, device=self._persistent_slow_state.device, dtype=self._persistent_slow_state.dtype
+                )
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+            alpha = torch.sigmoid(self.alpha_persist)
+            if T == 1:
+                if self._persistent_slow_state.shape[0] != B or self._persistent_slow_state.device != x.device:
+                    self._persistent_slow_state = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+                s_prev = self._persistent_slow_state.detach().to(device=x.device, dtype=x.dtype)
+                s_cur = (1.0 - alpha) * s_prev + alpha * base[:, 0, :]
+                with torch.no_grad():
+                    self._persistent_slow_state = s_cur.detach().clone()
+                slow_out = s_cur.unsqueeze(1)
+            else:
+                # Full causal scan from zeros when T > 1 (no persistent state carryover)
+                s = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+                ema_steps: list[torch.Tensor] = []
+                for t in range(T):
+                    s = (1.0 - alpha) * s + alpha * base[:, t, :]
+                    ema_steps.append(s)
+                slow_out = torch.stack(ema_steps, dim=1)
+            fused = base + torch.tanh(self.gamma_persist) * slow_out
+            delta = 2.0 * torch.tanh((fused - x) / 2.0)
+            return x + delta
+
+    class JEPAPatchLatentWorldBlock(nn.Module):
+        """v7 frontier: hierarchical 2-scale patch encoder + stop-gradient EMA latent
+        consistency projection. Strictly causal via left-padded causal AvgPool1d."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.fine_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.fine_proj.weight, std=0.02)
+            nn.init.zeros_(self.fine_proj.bias)
+            self.coarse_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.coarse_proj.weight, std=0.02)
+            nn.init.zeros_(self.coarse_proj.bias)
+            self.cross_scale_fuse = nn.Linear(2 * d_model, d_model)
+            nn.init.normal_(self.cross_scale_fuse.weight, std=0.02)
+            nn.init.zeros_(self.cross_scale_fuse.bias)
+            self.jepa_pred = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.jepa_pred.weight, std=0.02)
+            nn.init.zeros_(self.jepa_pred.bias)
+            self.gamma_jepa = nn.Parameter(torch.zeros(d_model))
+            self.jepa_aux_loss: torch.Tensor | None = None
+
+        def _causal_avg_pool_k2(self, x: torch.Tensor) -> torch.Tensor:
+            # Strictly causal left-padded k=2 average pool: out[0]=x[0], out[t]=0.5*(x[t-1]+x[t])
+            xp = F.pad(x.transpose(1, 2), (1, 0), mode="replicate")
+            return F.avg_pool1d(xp, kernel_size=2, stride=1).transpose(1, 2)
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            base = self.core(x, cond)
+            fine = self.fine_proj(x)
+            coarse = self.coarse_proj(self._causal_avg_pool_k2(x))
+            cross = self.cross_scale_fuse(torch.cat([fine, coarse], dim=-1))
+            # EMA latent consistency (stop-gradient target)
+            target = base.detach()
+            pred = self.jepa_pred(cross)
+            if self.training:
+                self.jepa_aux_loss = F.mse_loss(pred, target)
+            else:
+                self.jepa_aux_loss = None
+            fused = base + torch.tanh(self.gamma_jepa) * (cross + pred)
+            delta = 2.0 * torch.tanh((fused - x) / 2.0)
+            return x + delta
+
+    class DistributionalFlowWorldBlock(nn.Module):
+        """v7 frontier: calibrated uncertainty/distributional latent refinement head.
+        Predicts (mu_delta, log_std); deterministic mean in eval, reparameterized in train."""
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+            super().__init__()
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.dist_head = nn.Linear(d_model, 2 * d_model)
+            nn.init.normal_(self.dist_head.weight, std=0.02)
+            nn.init.zeros_(self.dist_head.bias)
+            self.gamma_dist = nn.Parameter(torch.zeros(d_model))
+            self.dist_aux_loss: torch.Tensor | None = None
+
+        def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            base = self.core(x, cond)
+            dist = self.dist_head(base)
+            mu_delta, log_std = dist.chunk(2, dim=-1)
+            log_std = log_std.clamp(-4.0, 1.5)
+            if self.training:
+                eps = torch.randn_like(mu_delta)
+                residual = mu_delta + 0.05 * torch.exp(log_std) * eps
+                # Calibrated Gaussian heteroscedastic NLL using sigma = exp(log_std):
+                # 0.5 * (mu^2 / sigma^2 + log(sigma^2)) = 0.5 * (mu^2 * exp(-2*log_std) + 2*log_std)
+                nll = 0.5 * (mu_delta.pow(2) * torch.exp(-2.0 * log_std) + 2.0 * log_std)
+                self.dist_aux_loss = nll.mean()
+            else:
+                self.dist_aux_loss = None
+                residual = mu_delta
+            fused = base + torch.tanh(self.gamma_dist) * residual
+            delta = 2.0 * torch.tanh((fused - x) / 2.0)
+            return x + delta
+
     class FalconParallelGRUMLABlock(nn.Module):
         """GRU_GDN_MLA_Engam wrapped with a strictly causal parallel selective diagonal SSM branch:
         left-padded depthwise Conv1d k=4 + sigmoid decay scan s_t = a_t * s_{t-1} + (1-a_t) * u_t,
@@ -1152,6 +1291,15 @@ if _TORCH:
                 elif spec.dynamics_backbone == "hier_surprise_shallow_gelu_mla":
                     self.layers.append(HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
                     self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "persistent_multitimescale_mla":
+                    self.layers.append(PersistentMultiTimescaleWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "jepa_patch_world_mla":
+                    self.layers.append(JEPAPatchLatentWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
+                elif spec.dynamics_backbone == "distributional_flow_mla":
+                    self.layers.append(DistributionalFlowWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self._uses_gru_rssm = True
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
@@ -1195,7 +1343,8 @@ if _TORCH:
                 and spec.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid", "gru_rssm_moe", "gru_gdn_mla_engram",
                                                "adaln_coconut_gdn_mla", "surprise_gdn_mla",
                                                "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
-                                               "hier_surprise_shallow_gelu_mla")
+                                               "hier_surprise_shallow_gelu_mla", "persistent_multitimescale_mla",
+                                               "jepa_patch_world_mla", "distributional_flow_mla")
             )
 
             # Noise schedule embedding for diffusion / flow / EDM objectives
@@ -1264,6 +1413,24 @@ if _TORCH:
             sense_pred = self.sense_head(h) if sense_active else None
             return self.out_head(h), sym_logits, sense_pred
 
+        def reset_states(self) -> None:
+            """Reset persistent per-episode state buffers across all dynamics layers."""
+            for layer in self.layers:
+                if hasattr(layer, "reset_persistent_state"):
+                    layer.reset_persistent_state()
+
+        def pop_aux_loss(self) -> torch.Tensor | None:
+            """Collect and clear differentiable auxiliary losses (JEPA / distributional NLL) to avoid graph retention."""
+            total: torch.Tensor | None = None
+            for layer in self.layers:
+                for attr in ("jepa_aux_loss", "dist_aux_loss"):
+                    val = getattr(layer, attr, None)
+                    if isinstance(val, torch.Tensor):
+                        total = val if total is None else (total + val)
+                    if hasattr(layer, attr):
+                        setattr(layer, attr, None)
+            return total
+
         def predict_next(self, obs: torch.Tensor, action: torch.Tensor,
                          sense_active: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
             """Single-step closed-loop prediction. Returns (next_obs [B,1,obs_dim], sym_logits [B,1,8], sense_pred [B,1,8]|None)."""
@@ -1278,7 +1445,8 @@ if _TORCH:
             if self.spec.dynamics_backbone in ("rssm_gdn_hybrid", "gru_gdn_mla_engram",
                                                "adaln_coconut_gdn_mla", "surprise_gdn_mla",
                                                "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
-                                               "hier_surprise_shallow_gelu_mla"):
+                                               "hier_surprise_shallow_gelu_mla", "persistent_multitimescale_mla",
+                                               "jepa_patch_world_mla", "distributional_flow_mla"):
                 delta = nxt - last_obs
                 delta = 2.0 * torch.tanh(delta / 2.0)
                 nxt = last_obs + delta
@@ -1470,6 +1638,10 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
             sense_loss = F.mse_loss(_sense_pred, sense_targets_next)
             loss = loss + 0.25 * sense_loss
 
+        aux_v7 = model.pop_aux_loss()
+        if aux_v7 is not None:
+            loss = loss + 0.05 * aux_v7
+
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -1495,6 +1667,7 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         sense_cos_16: float | None = None
         eval_sense_active = sense_targets is not None
         for horizon in (1, 4, 16, 64):
+            model.reset_states()
             n_eval = min(32, eval_obs.shape[0])
             state = eval_obs[:n_eval, :1, :]  # [B_eval, 1, obs_dim] (batched!)
             sym_preds = []  # collect sym_logits [B, 1, 8] per step
@@ -1544,17 +1717,21 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         act_true = eval_acts[:n_ctrl, 0]
         act_wrong = (act_true + 1) % N_ACTIONS
         target_next = eval_obs[:n_ctrl, 1:2, :]
+        model.reset_states()
         _pred_correct, _, _ = model.predict_next(s0, act_true, sense_active=False)
+        model.reset_states()
         _pred_wrong, _, _ = model.predict_next(s0, act_wrong, sense_active=False)
         mse_correct = float(F.mse_loss(_pred_correct, target_next).item())
         mse_wrong = float(F.mse_loss(_pred_wrong, target_next).item())
         action_controllability_delta = mse_wrong - mse_correct
 
         # Latent collapse std (batched B=8 verifies multi-batch predict_next too!)
+        model.reset_states()
         sample_out, _, _ = model.predict_next(eval_obs[:min(8, eval_obs.shape[0]), :1, :], eval_acts[:min(8, eval_obs.shape[0]), 0], sense_active=eval_sense_active)
         latent_collapse_std = float(sample_out.std().item())
 
         # Interactive FPS (1-step closed-loop latency on B=1)
+        model.reset_states()
         s_fps = eval_obs[:1, :1, :]
         a_fps = eval_acts[:1, 0]
         for _ in range(4):
@@ -1563,6 +1740,7 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
             torch.cuda.synchronize()
         n_fps_steps = 50
         fps_start = time.perf_counter()
+        model.reset_states()
         s_fps = eval_obs[:1, :1, :]
         for t_step in range(n_fps_steps):
             a_fps = eval_acts[:1, t_step % eval_acts.shape[1]]
@@ -1750,7 +1928,8 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
         "dynamics_backbone": ["dit_causal",   "unet_conv",  "gdn_3to1_dit", "gru_rssm", "rssm_gdn_hybrid",
                                "gru_rssm_moe", "gru_gdn_mla_engram", "adaln_coconut_gdn_mla", "surprise_gdn_mla",
                                "multitimescale_hier_gdn_mla", "surprise_coconut_gdn_mla", "falcon_parallel_gru_mla",
-                               "hier_surprise_shallow_gelu_mla"],
+                               "hier_surprise_shallow_gelu_mla", "persistent_multitimescale_mla",
+                               "jepa_patch_world_mla", "distributional_flow_mla"],
         "conditioning":      ["adaln",        "film",       "cross_attn"],
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
@@ -2169,8 +2348,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 20, f"Expected 20 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (20 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 23, f"Expected 23 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (23 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
