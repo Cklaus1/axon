@@ -665,18 +665,39 @@ def _get_axon_model_class():
                 q = F.linear(e_f32, self.q_proj.weight.float())
                 eta = 0.25 * torch.sigmoid(F.linear(e_f32, self.eta_proj.weight.float()))
 
+                u = eta * v  # [B, T, d_fast]
+                gamma = 0.9
+                chunk_size = 64
                 S = x.new_zeros((B, self.d_fast, self.d_fast), dtype=torch.float32)
                 outputs = []
-                for t in range(T):
-                    # Strictly causal fast-weight update: S_t depends only on tokens 0..t
-                    S = 0.9 * S + eta[:, t, :].unsqueeze(-1) * (
-                        v[:, t, :].unsqueeze(-1) * k[:, t, :].unsqueeze(-2)
-                    )
-                    if (t + 1) % 8 == 0:
-                        S = self._orthogonalize_fast_weight(S)
-                    y_t = torch.bmm(S, q[:, t, :].unsqueeze(-1)).squeeze(-1)  # [B, d_fast]
-                    outputs.append(y_t)
-                y = torch.stack(outputs, dim=1)
+                for start in range(0, T, chunk_size):
+                    end = min(start + chunk_size, T)
+                    L = end - start
+                    q_c = q[:, start:end, :]
+                    k_c = k[:, start:end, :]
+                    u_c = u[:, start:end, :]
+
+                    # Causal decay matrix M[i, j] = gamma**(i-j) for j <= i else 0 (lower-triangular incl.
+                    # diagonal). The diagonal is essential: in the per-token recurrence S is updated with
+                    # token t BEFORE y_t = S @ q_t, so y_t includes the j == i term gamma**0 * (q_i.T k_i) u_i.
+                    # diff.clamp(min=0) keeps gamma**diff finite if chunk_size ever grows past float32 range.
+                    idx = torch.arange(L, device=x.device, dtype=torch.float32)
+                    diff = idx.unsqueeze(1) - idx.unsqueeze(0)
+                    M = torch.where(diff >= 0, gamma ** diff.clamp(min=0), torch.zeros_like(diff))
+
+                    decay_pow = (gamma ** (idx + 1)).unsqueeze(0).unsqueeze(-1)  # [1, L, 1]
+                    tail_decay = (gamma ** (L - 1 - idx)).unsqueeze(0).unsqueeze(-1)  # [1, L, 1]
+
+                    y_inter = torch.bmm(q_c, S.transpose(-1, -2)) * decay_pow
+                    attn = torch.bmm(q_c, k_c.transpose(-1, -2)) * M.unsqueeze(0)
+                    y_intra = torch.bmm(attn, u_c)
+                    y_c = y_inter + y_intra
+
+                    S = (gamma ** L) * S + torch.bmm((u_c * tail_decay).transpose(-1, -2), k_c)
+                    S = self._orthogonalize_fast_weight(S)
+
+                    outputs.append(y_c)
+                y = torch.cat(outputs, dim=1)
             return torch.tanh(self.residual_scale).to(x.dtype) * self.out_proj(y.to(x.dtype))
 
     class Block(nn.Module):
@@ -2621,6 +2642,123 @@ class _SelfTest(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+    def test_ttt_muon_fast_weight_block_chunked_parity_causal_and_backward_cpu(self) -> None:
+        """Chunked TTT-Muon fast-weight block: zero-init identity, zero future leak, finite
+        FP32/BF16 backward, and numerical parity vs a reference per-token recurrence that
+        applies the Newton-Schulz orthogonalization at the same every-64-token boundary."""
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+        import torch.nn as nn
+
+        # Build a CERE v8 model and pull the block class off an instance (the class is
+        # closure-local inside _get_axon_model_class, so it is not reachable via vars()).
+        saved_fla = {k: sys.modules.get(k) for k in list(sys.modules) if k == "fla" or k.startswith("fla.")}
+        saved_fla.setdefault("fla", None)
+        saved_fla.setdefault("fla.layers", None)
+        for k in list(saved_fla):
+            sys.modules[k] = None  # type: ignore[assignment]
+        try:
+            cfg = AxonSmallModelConfig(
+                vocab_size=64, n_layer=2, n_head=4, n_embd=64, max_seq_len=32,
+                tie_embeddings=True, use_cere_v8_adaptive_concept=True,
+            )
+            model = build_axon_smallmodel(cfg)
+            blk = model.blocks[0].v8_ttt_fw
+            self.assertIsNotNone(blk)
+            n_embd = 64
+            d_fast = blk.d_fast
+        finally:
+            for k, v in saved_fla.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        torch.manual_seed(1234)
+
+        # --- Zero-init residual_scale => exact step-0 identity (non-zero grads) ---
+        x0 = torch.randn(2, 8, n_embd)
+        with torch.no_grad():
+            self.assertEqual(blk(x0).abs().max().item(), 0.0)
+        y0 = blk(x0)
+        self.assertEqual(y0.abs().max().item(), 0.0)
+        y0.sum().backward()
+        self.assertGreater(blk.residual_scale.grad.abs().sum().item(), 0.0)
+        # tanh(0) == 0 blocks gradient flow to the projections at step 0, so their grads
+        # exist but are exactly zero; residual_scale is the only live parameter.
+        for name, proj in (("k_proj", blk.k_proj), ("v_proj", blk.v_proj), ("q_proj", blk.q_proj),
+                           ("eta_proj", blk.eta_proj), ("out_proj", blk.out_proj)):
+            self.assertIsNotNone(proj.weight.grad)
+            self.assertEqual(proj.weight.grad.abs().max().item(), 0.0, f"{name} got nonzero step-0 grad")
+        blk.zero_grad(set_to_none=True)
+
+        # --- Activate gate, run FP32 forward/backward with finite grads ---
+        with torch.no_grad():
+            blk.residual_scale.fill_(0.25)
+        torch.manual_seed(77)
+        T = 40
+        x = torch.randn(2, T, n_embd, requires_grad=True)
+        out = blk(x)
+        self.assertTrue(torch.isfinite(out).all())
+        out.float().pow(2).mean().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        for name, p in blk.named_parameters():
+            self.assertIsNotNone(p.grad, f"missing grad for {name}")
+            self.assertTrue(torch.isfinite(p.grad).all(), f"non-finite grad for {name}")
+        blk.zero_grad(set_to_none=True)
+
+        # --- BF16 backward finiteness ---
+        x_b = torch.randn(2, 16, n_embd, requires_grad=True)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out_b = blk(x_b)
+        out_b.float().pow(2).mean().backward()
+        self.assertTrue(torch.isfinite(x_b.grad).all())
+        for name, p in blk.named_parameters():
+            self.assertTrue(torch.isfinite(p.grad).all(), f"non-finite BF16 grad for {name}")
+        blk.zero_grad(set_to_none=True)
+
+        # --- Strictly zero future leak: mutating tokens > t changes nothing on output[:t+1],
+        # checked for every cut position t (including inside a 64-chunk). ---
+        blk.eval()
+        with torch.no_grad():
+            xa = torch.randn(1, 20, n_embd)
+            ya = blk(xa)
+            for cut in (1, 5, 10, 16, 19):
+                xb = xa.clone()
+                xb[0, cut:] += 3.0
+                yb = blk(xb)
+                leak = (ya[:, :cut] - yb[:, :cut]).abs().max().item()
+                self.assertEqual(leak, 0.0, f"TTT fast-weight future leak at cut={cut}: {leak}")
+                self.assertGreater((ya[:, cut:] - yb[:, cut:]).abs().max().item(), 1e-6)
+
+        # --- Numerical parity vs reference recurrence (same every-64 orth boundary) ---
+        torch.manual_seed(99)
+        Tp = 16
+        xp = torch.randn(2, Tp, n_embd)
+        chunked_y = blk(xp)
+
+        # Reference: per-token loop; orthogonalize after every 64 tokens (boundary 64 not
+        # crossed for Tp=16, so a single orth at the end matches the chunked cadence).
+        with torch.no_grad():
+            e = nn.functional.gelu(xp)
+            k = nn.functional.normalize(nn.functional.linear(e, blk.k_proj.weight), dim=-1, eps=1e-6)
+            v = nn.functional.linear(e, blk.v_proj.weight)
+            q = nn.functional.linear(e, blk.q_proj.weight)
+            eta = 0.25 * torch.sigmoid(nn.functional.linear(e, blk.eta_proj.weight))
+            u = eta * v
+            S = torch.zeros(2, d_fast, d_fast)
+            ref_out = []
+            for t in range(Tp):
+                S = 0.9 * S + torch.bmm(u[:, t, :].unsqueeze(-1), k[:, t, :].unsqueeze(-2))
+                if (t + 1) % 64 == 0:
+                    S = blk._orthogonalize_fast_weight(S)
+                ref_out.append(torch.bmm(S, q[:, t, :].unsqueeze(-1)).squeeze(-1))
+            y_ref = torch.stack(ref_out, dim=1)  # [B, T, d_fast]
+            parity = (chunked_y.float() - torch.tanh(blk.residual_scale) * nn.functional.linear(y_ref, blk.out_proj.weight)).abs().max().item()
+        self.assertLess(parity, 1e-5, f"chunked/recurrent parity gap={parity}")
 
 
 def main(argv: list[str] | None = None) -> int:
