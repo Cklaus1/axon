@@ -165,6 +165,34 @@ MUTANT_SPECS: list[dict[str, str]] = [
         "replacement": "    if False:",
         "check_fn": "_check_metal_accel_rk4_len_guard",
     },
+    {
+        "id": "lora_sidecar_disable_gpu1_guard",
+        "file": "gpu0_lora_sidecar.py",
+        "target": "    if dev_lower != \"cuda:0\":",
+        "replacement": "    if False:",
+        "check_fn": "_check_lora_sidecar_gpu1_guard",
+    },
+    {
+        "id": "lora_sidecar_disable_path_allowlist",
+        "file": "gpu0_lora_sidecar.py",
+        "target": "    if resolved != root_resolved and root_resolved not in resolved.parents:",
+        "replacement": "    if False:",
+        "check_fn": "_check_lora_sidecar_path_allowlist",
+    },
+    {
+        "id": "dual_reviewer_disable_fastpath_verify_gate",
+        "file": "dual_code_reviewer.py",
+        "target": "    if verify_report is None or not verify_report.get(\"ok\"):",
+        "replacement": "    if False:",
+        "check_fn": "_check_dual_reviewer_fastpath_verify_gate",
+    },
+    {
+        "id": "rsi_doctor_disable_gpu1_url_guard",
+        "file": "axon_rsi_doctor.py",
+        "target": "        if token in url_lower:",
+        "replacement": "        if False:",
+        "check_fn": "_check_rsi_doctor_gpu1_url_guard",
+    },
 ]
 
 
@@ -265,6 +293,35 @@ def _run_verifier_check(check_fn: str, mod: Any) -> bool:
         if check_fn == "_check_metal_accel_rk4_len_guard":
             try:
                 mod.rk4_pendulum_batch([0.1, 0.2], [0.1], [0.0, 0.0], use_metal=False)
+                return False
+            except ValueError:
+                return True
+        if check_fn == "_check_lora_sidecar_gpu1_guard":
+            try:
+                mod.assert_gpu0_only("cuda:2", [])
+                return False
+            except ValueError:
+                return True
+        if check_fn == "_check_lora_sidecar_path_allowlist":
+            with tempfile.TemporaryDirectory() as td:
+                try:
+                    mod.assert_adapter_path_allowed(Path(td) / "escape", Path(td) / "allowed")
+                    return False
+                except ValueError:
+                    return True
+        if check_fn == "_check_dual_reviewer_fastpath_verify_gate":
+            res = mod.evaluate_smallmodel_fastpath(
+                diff_text="+++ b/a.py\n+x=1\n",
+                static_report={"ok": True},
+                verify_report={"ok": False},
+                smallmodel_shadow={"available": True, "decision": "APPROVE", "confidence": 0.95, "probs": {"APPROVE": 0.95}},
+                calibration_report={"active_version_smallmodel_shadow": {"present": True, "samples": 150, "roc_auc": 0.85, "ece": 0.05, "max_coverage_at_2pct_risk_pct": 20.0, "recommended_approve_threshold": 0.80}},
+                fastpath_enabled=True,
+            )
+            return bool((not res["eligible"]) and ("verify_not_ok" in res["reasons"]))
+        if check_fn == "_check_rsi_doctor_gpu1_url_guard":
+            try:
+                mod.check_lora_sidecar_health(url="http://127.0.0.1:18307/health", opener=lambda req, timeout=5: None)
                 return False
             except ValueError:
                 return True
