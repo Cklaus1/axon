@@ -407,6 +407,7 @@ def benchmark_on_omniworld_1b(
     valid_keys = {
         "feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
         "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim", "engram_table_size", "action_vocab_size",
+        "use_v5_multitimescale",
     }
     model = g.CereOmniWorldAdapter(**{k: v for k, v in cfg.items() if k in valid_keys})
     model.load_state_dict(blob["state_dict"])
@@ -501,6 +502,7 @@ def benchmark_ood_shift(
     valid_keys = {
         "feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
         "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim", "engram_table_size", "action_vocab_size",
+        "use_v5_multitimescale",
     }
     model = g.CereOmniWorldAdapter(**{k: v for k, v in cfg.items() if k in valid_keys})
     model.load_state_dict(blob["state_dict"])
