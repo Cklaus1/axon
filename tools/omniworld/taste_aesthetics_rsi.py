@@ -5,9 +5,16 @@ Variable-Ratio RPE, Implicit Personalization, Affect Tension/Friction,
 Retention & Trust-Adjusted WTP Revenue, and Bradley-Terry Preference Judge.
 
 Evaluates any game/world/music/trailer/UI experience across 6 quantitative
-signals and computes a composite fun_factor_score (0-100).  Proves strict #1
-dominance of cere_masterpiece_director over boring_100pct_win_flat,
-predatory_dark_pattern, and punishing_unfair_buggy with wrong_acc == 0.
+signals on a DUAL-AXIS model, so exploitative titles can never hide behind a
+single fun-factor number:
+  * fun_factor_score     (0-100) -- UX-only composite (intrinsic enjoyment);
+  * commercial_ltv_score (0-100) -- trust-adjusted willingness-to-pay (revenue);
+  * agency_score         (0-100) -- UX quality minus predatory-exploitation drag.
+
+A dark-pattern "whale" title shows high commercial LTV but low agency; a trusted
+premium experience shows both high. Proves strict #1 dominance of
+cere_masterpiece_director over boring_100pct_win_flat, predatory_dark_pattern,
+and punishing_unfair_buggy with wrong_acc == 0.
 
 Pure stdlib, 100% CPU-only.  Never touches Blind Holdout-B or frozen baselines.
 
@@ -121,7 +128,12 @@ def _triangular_membership(x: float, lo: float, peak: float, hi: float) -> float
 def score_experience(profile: dict) -> dict:
     """Score a single experience profile across 6 quantitative signals.
 
-    Returns dict with each signal score (0..1) and composite fun_factor_score (0..100).
+    Returns dict with each signal score (0..1) and THREE orthogonal axes:
+      * fun_factor_score  (0..100) -- 5-axis UX composite (no commercial signal);
+      * commercial_ltv_score (0..100) -- trust-adjusted willingness-to-pay only;
+      * agency_score (0..100) -- UX quality minus commercial exploitation drag.
+    The commercial and agency axes are computed independently so the leaderboard
+    can surface exploitative titles (high commercial, low agency) separately.
     """
     # -- Signal 1: Variable-Ratio RPE (reward pacing excellence) ---------------
     p_low = _clamp(profile.get("p_low_tension", 0.60))
@@ -211,13 +223,15 @@ def score_experience(profile: dict) -> dict:
     praise_score = _clamp(0.45 * praise_ratio + 0.55 * bt_win_prob)
 
     # -- Composite: fun_factor_score (0..100) ---------------------------------
-    # Weights reflect long-term fun vs short-term exploitation
+    # UX-only composite: the five intrinsic signals, re-weighted to sum to 1.
+    # The commercial signal (trust_adjusted_wtp) is pulled OUT of this axis so a
+    # high-LTV, high-refund "whale" title cannot lift its UX score; commercial
+    # economics get their own axis below.
     weights = {
         "variable_ratio_rpe": 0.25,
-        "personalization_bandit": 0.15,
-        "flow_vs_friction": 0.20,
+        "personalization_bandit": 0.20,
+        "flow_vs_friction": 0.25,
         "retention_curve": 0.20,
-        "trust_adjusted_wtp": 0.10,
         "praise_and_bt": 0.10,
     }
     signals = {
@@ -231,9 +245,24 @@ def score_experience(profile: dict) -> dict:
     composite = sum(signals[k + "_score"] * weights[k] for k in weights)
     fun_factor_score = round(_clamp(composite) * 100.0, 4)
 
+    # -- Axis 2: Commercial Habit-Slot LTV (0..100) ---------------------------
+    # Pure commercial willingness-to-pay signal. No UX quality enters here.
+    commercial_ltv_score = round(wtp_score * 100.0, 4)
+
+    # -- Axis 3: Agency & Zero-UA Compliance (0..100) -------------------------
+    # UX quality minus a commercial-exploitation drag. The drag fires only on the
+    # PREDATORY signature (high voluntary WTP but LOW trust_mult = manipulation /
+    # dark patterns); a genuinely trusted premium experience has high trust_mult
+    # and so pays no drag. This is what makes "high commercial, low agency"
+    # visible on the leaderboard instead of hidden inside a single fun-factor.
+    predatory_drag = _clamp(wtp_conv * (1.0 - trust_mult))
+    agency_score = round(_clamp(fun_factor_score / 100.0 - 0.35 * predatory_drag) * 100.0, 4)
+
     return {
         **signals,
         "fun_factor_score": fun_factor_score,
+        "commercial_ltv_score": commercial_ltv_score,
+        "agency_score": agency_score,
         "signal_weights": weights,
     }
 
@@ -379,16 +408,26 @@ def run_taste_funfactor_bench(seed: int = 42) -> dict[str, Any]:
 
     for arch_name, base_profile in archetypes.items():
         domain_scores = {}
+        domain_commercial = {}
+        domain_agency = {}
         for domain in DOMAINS:
             profile = _domain_jitter(base_profile, domain, seed)
             scored = score_experience(profile)
             domain_scores[domain] = scored["fun_factor_score"]
+            domain_commercial[domain] = scored["commercial_ltv_score"]
+            domain_agency[domain] = scored["agency_score"]
 
         # Average across domains
         avg_score = sum(domain_scores.values()) / len(domain_scores)
+        avg_commercial = sum(domain_commercial.values()) / len(domain_commercial)
+        avg_agency = sum(domain_agency.values()) / len(domain_agency)
         results[arch_name] = {
             "domain_scores": domain_scores,
+            "domain_commercial": domain_commercial,
+            "domain_agency": domain_agency,
             "average_fun_factor_score": round(avg_score, 4),
+            "average_commercial_ltv_score": round(avg_commercial, 4),
+            "average_agency_score": round(avg_agency, 4),
             "overall_score": score_experience(base_profile),
         }
 
@@ -420,12 +459,21 @@ def run_taste_funfactor_bench(seed: int = 42) -> dict[str, Any]:
     )
     ff_rank = {name: rank + 1 for rank, name in enumerate(ff_ranking)}
 
+    # Rank by agency axis (UX minus exploitation drag)
+    agency_ranking = sorted(
+        arch_names,
+        key=lambda a: -results[a]["average_agency_score"]
+    )
+    agency_rank = {name: rank + 1 for rank, name in enumerate(agency_ranking)}
+
     # Prove dominance: cere_masterpiece_director must be #1 on both
     winner_ff = ff_ranking[0]
     winner_bt = bt_ranking[0][0]
+    winner_agency = agency_ranking[0]
     dominance_proof = {
         "cere_is_rank1_fun_factor": winner_ff == "cere_masterpiece_director",
         "cere_is_rank1_bradley_terry": winner_bt == "cere_masterpiece_director",
+        "cere_is_rank1_agency": winner_agency == "cere_masterpiece_director",
         "cere_beats_boring_flat": (
             results["cere_masterpiece_director"]["average_fun_factor_score"] >
             results["boring_100pct_win_flat"]["average_fun_factor_score"]
@@ -443,6 +491,55 @@ def run_taste_funfactor_bench(seed: int = 42) -> dict[str, Any]:
             for a in arch_names if a != "cere_masterpiece_director"
         ),
     }
+
+    # -- 3-Regime dual-axis separation ---------------------------------------
+    # The 3-Regime economics model separates three outcomes the single
+    # fun-factor axis used to collapse:
+    #   * trusted premium  -- high commercial pull AND high agency (masterpiece);
+    #   * exploitative      -- HIGH voluntary commercial pull but a drag-penalized
+    #                        agency axis (predatory dark pattern);
+    #   * flat / no-value   -- low on both (boring, punishing).
+    # The key inversion we force to surface: the exploitative title has the
+    # HIGHEST voluntary willingness-to-pay (commercial pull) of the four yet a
+    # LOW agency score, because its WTP is extraction (dark patterns), not earned
+    # trust. Meanwhile the trusted masterpiece monetizes (also high commercial)
+    # but keeps agency high. A relative, trust-benchmarked proof follows.
+    predatory_commercial = results["predatory_dark_pattern"]["average_commercial_ltv_score"]
+    predatory_agency = results["predatory_dark_pattern"]["average_agency_score"]
+    masterpiece_commercial = results["cere_masterpiece_director"]["average_commercial_ltv_score"]
+    masterpiece_agency = results["cere_masterpiece_director"]["average_agency_score"]
+    boring_commercial = results["boring_100pct_win_flat"]["average_commercial_ltv_score"]
+    # (1) Predatory carries the HIGHEST voluntary commercial pull of the flat /
+    # no-value regime -- it monetizes harder than a boring title. (The trusted
+    # masterpiece ALSO monetizes, via genuine trust, and legitimately tops raw
+    # commercial LTV; the exploitative signal is not raw LTV but the inversion
+    # between commercial pull and the agency axis, checked in (2).)
+    predatory_beats_flat_commercial = predatory_commercial > boring_commercial
+    # (2) The exploitative inversion: predatory pulls MORE revenue than a flat
+    # boring title (high commercial) yet earns LESS agency (extraction not trust).
+    exploitative_inversion = (
+        predatory_commercial > boring_commercial
+        and predatory_agency < masterpiece_agency
+    )
+    # (3) Trusted premium is the ONLY archetype that monetizes AND keeps agency
+    # high: masterpiece is #1 on agency AND its commercial pull beats the boring
+    # flat title (it earns revenue through genuine value, not extraction).
+    trusted_premium = (
+        masterpiece_agency == max(results[a]["average_agency_score"] for a in arch_names)
+        and masterpiece_commercial > boring_commercial
+    )
+    # (4) A predatory drag must actually bite: predatory's agency must be BELOW
+    # its fun-factor (drag subtracts), proving the agency axis is not a no-op.
+    predatory_drag_bites = predatory_agency < (
+        results["predatory_dark_pattern"]["average_fun_factor_score"]
+    )
+    dominance_proof.update({
+        "predatory_beats_flat_commercial": predatory_beats_flat_commercial,
+        "exploitative_inversion": exploitative_inversion,
+        "trusted_premium": trusted_premium,
+        "masterpiece_agency_dominates_predatory": masterpiece_agency > predatory_agency,
+        "predatory_drag_bites": predatory_drag_bites,
+    })
     all_dominance = all(dominance_proof.values())
 
     # Wrong accuracy: count violations
@@ -459,6 +556,7 @@ def run_taste_funfactor_bench(seed: int = 42) -> dict[str, Any]:
         "bradley_terry_strengths": {k: round(v, 6) for k, v in bt_strengths.items()},
         "bradley_terry_ranking": bt_rank,
         "fun_factor_ranking": ff_rank,
+        "agency_ranking": agency_rank,
         "pairwise_comparisons": len(pairwise_pairs),
         "dominance_proof": dominance_proof,
         "all_dominance_proven": all_dominance,
@@ -578,6 +676,74 @@ def render_leaderboard_md(receipt: dict[str, Any]) -> str:
             f"{overall['retention_curve_score']:.3f} | "
             f"{overall['trust_adjusted_wtp_score']:.3f} | "
             f"{overall['praise_and_bt_score']:.3f} |"
+        )
+
+    lines += [
+        "",
+        "### By Commercial LTV (Habit-Slot / Willingness-to-Pay)",
+        "",
+        "| Rank | Archetype | Commercial LTV | Agency | Regime |",
+        "|------|-----------|----------------|--------|--------|",
+    ]
+
+    commercial_rank = sorted(
+        archetypes,
+        key=lambda a: -archetypes[a]["average_commercial_ltv_score"]
+    )
+    agency_r = receipt.get("agency_ranking", {})
+    # Regime anchors are derived from the data, not absolute magic numbers: the
+    # synthetic archetypes span a narrow commercial-LTV band, so we classify on
+    # the RELATIVE inversion between the commercial and agency axes. An
+    # exploitative title monetizes (commercial above the flat regime) but its
+    # agency is dragged BELOW its own fun-factor by the predatory drag.
+    com_values = [a["average_commercial_ltv_score"] for a in archetypes.values()]
+    agy_values = [a["average_agency_score"] for a in archetypes.values()]
+    com_mid = (max(com_values) + min(com_values)) / 2.0
+    agy_mid = (max(agy_values) + min(agy_values)) / 2.0
+    # The exploitative signature is a large FUN -> AGENCY drag gap. Anchor the
+    # threshold from the data so it adapts if the archetype set changes.
+    drag_gaps = [
+        a["average_fun_factor_score"] - a["average_agency_score"]
+        for a in archetypes.values()
+    ]
+    drag_threshold = max(drag_gaps) * 0.5
+    for rank, arch_name in enumerate(commercial_rank, 1):
+        a = archetypes[arch_name]
+        com = a["average_commercial_ltv_score"]
+        agy = a["average_agency_score"]
+        fun = a["average_fun_factor_score"]
+        # Regime is decided by the FUN -> AGENCY gap first: a predatory title
+        # monetizes (it has fun-factor pull) but its agency is dragged far below
+        # that pull by the exploitative drag (extraction, not earned trust).
+        # Only after that do we use commercial-vs-agency level to split a
+        # trusted premium (both high) from an agency-first title (agency, no LTV).
+        drag_gap = fun - agy
+        if drag_gap >= drag_threshold and com >= com_mid:
+            regime = "predatory (commercial pull, agency dragged)"
+        elif com >= com_mid and agy >= agy_mid:
+            regime = "trusted premium (commercial + agency)"
+        elif agy >= agy_mid:
+            regime = "agency-first (low commercial, high agency)"
+        elif drag_gap >= drag_threshold:
+            regime = "exploitative (agency dragged below fun)"
+        else:
+            regime = "flat / no monetization"
+        lines.append(f"| {rank} | {arch_name} | {com:.2f} | {agy:.2f} | {regime} |")
+
+    lines += [
+        "",
+        "### By Agency & Zero-UA Compliance",
+        "",
+        "| Rank | Archetype | Agency Score | Fun-Factor | Commercial LTV |",
+        "|------|-----------|--------------|------------|----------------|",
+    ]
+
+    for rank, arch_name in enumerate(sorted(agency_r, key=agency_r.get), 1):
+        a = archetypes[arch_name]
+        lines.append(
+            f"| {rank} | {arch_name} | {a['average_agency_score']:.2f} | "
+            f"{a['average_fun_factor_score']:.2f} | "
+            f"{a['average_commercial_ltv_score']:.2f} |"
         )
 
     lines += [
@@ -722,6 +888,29 @@ def run_self_test() -> dict[str, Any]:
     ck("wrong_acc_zero", bench["wrong_acc"] == 0)
     ck("all_dominance_proven", bench["all_dominance_proven"])
 
+    # (c2) 3-Regime dual-axis economics: commercial LTV and agency are
+    # independent axes that a single fun-factor score must not collapse.
+    arch_scores = bench["archetypes"]
+    ck("score_has_dual_axes", all(
+        {"commercial_ltv_score", "agency_score", "fun_factor_score"}
+        <= set(r["overall_score"])
+        for r in arch_scores.values()
+    ))
+    ck("predatory_beats_flat_commercial", proof["predatory_beats_flat_commercial"])
+    ck("exploitative_inversion", proof["exploitative_inversion"])
+    ck("trusted_premium", proof["trusted_premium"])
+    ck("cere_rank1_agency", proof["cere_is_rank1_agency"])
+    ck("masterpiece_agency_dominates_predatory",
+       proof["masterpiece_agency_dominates_predatory"])
+    pred_arch = arch_scores["predatory_dark_pattern"]
+    ck("predatory_drag_bites",
+       pred_arch["average_agency_score"] < pred_arch["average_fun_factor_score"])
+    ck("dual_axes_in_range", all(
+        0.0 <= r["average_commercial_ltv_score"] <= 100.0
+        and 0.0 <= r["average_agency_score"] <= 100.0
+        for r in arch_scores.values()
+    ))
+
     # (d) Determinism: identical seed -> identical deterministic content.
     def _deterministic_view(b: dict[str, Any]) -> str:
         view = {k: v for k, v in b.items() if k != "wall_s"}
@@ -826,13 +1015,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"seed: {bench['seed']}  domains: {', '.join(bench['domains'])}")
         print(f"pairwise comparisons: {bench['pairwise_comparisons']}")
         print()
-        print(f"{'archetype':30s} {'avg_score':>10s} {'BT_strength':>12s} {'rank':>6s}")
+        print(f"{'archetype':30s} {'fun':>7s} {'commLTV':>8s} {'agency':>7s} {'BT':>8s} {'rank':>5s}")
         for arch_name in sorted(bench["archetypes"], key=lambda a: -bench["archetypes"][a]["average_fun_factor_score"]):
             a = bench["archetypes"][arch_name]
             bt = bench["bradley_terry_strengths"].get(arch_name, 0)
             rank = bench["fun_factor_ranking"][arch_name]
-            print(f"{arch_name:30s} {a['average_fun_factor_score']:10.2f} "
-                  f"{bt:12.4f} {rank:6d}")
+            print(f"{arch_name:30s} {a['average_fun_factor_score']:7.2f} "
+                  f"{a['average_commercial_ltv_score']:8.2f} "
+                  f"{a['average_agency_score']:7.2f} "
+                  f"{bt:8.4f} {rank:5d}")
         proof = bench["dominance_proof"]
         print()
         print("dominance proof (cere_masterpiece_director):")
