@@ -88,14 +88,51 @@ def stratified_train_val_split(
             seen.add(digest)
             clean_sft.append(r)
 
-    c_split = max(3, min(len(clean_critique) - 1, int(len(clean_critique) * train_frac))) if len(clean_critique) >= 4 else len(clean_critique)
-    train_out = list(clean_critique[:c_split])
-    val_out = list(clean_critique[c_split:])
+    # Stratified split to prevent chronological covariate shift (e.g. [VERIFICATION BLOCK]).
+    if len(clean_critique) < 4:
+        train_out = list(clean_critique)
+        val_out: list[dict[str, Any]] = []
+    else:
+        strata: dict[tuple[str, bool], list[dict[str, Any]]] = {}
+        for r in clean_critique:
+            key = (str(r.get("neon_verdict") or ""), "[VERIFICATION BLOCK]" in str(r.get("prompt") or ""))
+            strata.setdefault(key, []).append(r)
+
+        def _split_key(r: dict[str, Any]) -> str:
+            return hashlib.sha256(("split:" + str(r.get("prompt") or "")).encode("utf-8")).hexdigest()
+
+        train_out = []
+        val_out = []
+        val_nonempty = False
+        for key in sorted(strata.keys()):
+            g = strata[key]
+            g_sorted = sorted(g, key=_split_key)
+            if len(g) == 1:
+                # Size-1 stratum: put in train
+                train_out.extend(g_sorted)
+            else:
+                t_count = max(1, int(len(g) * train_frac))
+                if t_count >= len(g):
+                    train_out.extend(g_sorted)
+                else:
+                    train_out.extend(g_sorted[:t_count])
+                    val_out.extend(g_sorted[t_count:])
+                    val_nonempty = True
+
+        if not val_nonempty:
+            # Fallback: deterministic hash-sorted chronological split
+            all_sorted = sorted(clean_critique, key=_split_key)
+            c_split = max(3, min(len(all_sorted) - 1, int(len(all_sorted) * train_frac)))
+            train_out = list(all_sorted[:c_split])
+            val_out = list(all_sorted[c_split:])
 
     if clean_sft:
-        s_split = max(1, int(len(clean_sft) * train_frac))
-        train_out.extend(clean_sft[:s_split])
-        val_out.extend(clean_sft[s_split:])
+        def _sft_key(r: dict[str, Any]) -> str:
+            return hashlib.sha256(("split:" + str(r.get("prompt") or "")).encode("utf-8")).hexdigest()
+        clean_sft_sorted = sorted(clean_sft, key=_sft_key)
+        s_split = max(1, int(len(clean_sft_sorted) * train_frac))
+        train_out.extend(clean_sft_sorted[:s_split])
+        val_out.extend(clean_sft_sorted[s_split:])
 
     return train_out, val_out, len(clean_sft)
 
@@ -1463,6 +1500,35 @@ class _SelfTest(unittest.TestCase):
             "Zero-FA constraint should still hold without floor")
         self.assertLessEqual(result_no_floor["tau"], result["tau"],
             "Without min_tau floor, sweep tau should be <= floored result")
+
+    def test_stratified_split_balances_verification_block_strata(self) -> None:
+        """Simulate chronological covariate shift: both train and val receive [VERIFICATION BLOCK] CHANGES_REQUESTED rows."""
+        # Chronological drift: first 20 CHANGES_REQUESTED without [VERIFICATION BLOCK], last 12 with [VERIFICATION BLOCK]
+        critique = []
+        for i in range(20):
+            critique.append({
+                "prompt": f"early_diff_{i}",
+                "neon_verdict": "CHANGES_REQUESTED",
+            })
+        for i in range(12):
+            critique.append({
+                "prompt": f"[VERIFICATION BLOCK]\nlate_diff_{i}",
+                "neon_verdict": "CHANGES_REQUESTED",
+            })
+
+        train_out, val_out, _ = stratified_train_val_split(critique, [])
+
+        # Both train and val must receive [VERIFICATION BLOCK] CHANGES_REQUESTED rows
+        train_vb = sum(1 for r in train_out if "[VERIFICATION BLOCK]" in str(r.get("prompt") or "") and r.get("neon_verdict") == "CHANGES_REQUESTED")
+        val_vb = sum(1 for r in val_out if "[VERIFICATION BLOCK]" in str(r.get("prompt") or "") and r.get("neon_verdict") == "CHANGES_REQUESTED")
+
+        self.assertGreaterEqual(train_vb, 6, "train must receive at least 6 [VERIFICATION BLOCK] CHANGES_REQUESTED rows")
+        self.assertGreaterEqual(val_vb, 2, "val must receive at least 2 [VERIFICATION BLOCK] CHANGES_REQUESTED rows")
+
+        # Zero prompt overlap between train and val
+        train_prompts = {r["prompt"] for r in train_out}
+        val_prompts = {r["prompt"] for r in val_out}
+        self.assertEqual(len(train_prompts & val_prompts), 0, "train and val must have zero prompt overlap")
 
 
 def _parse_cli_args(argv: list[str] | None = None) -> Any:
