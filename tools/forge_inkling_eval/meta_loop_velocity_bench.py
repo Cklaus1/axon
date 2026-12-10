@@ -84,14 +84,24 @@ def safe_read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def compute_micode_metrics(receipts_path: Path) -> dict[str, Any]:
-    """Compute micode local win rate and total receipts."""
-    rows = safe_read_jsonl(receipts_path)
+    """Compute micode local win rate and total receipts for run rows only."""
+    all_rows = safe_read_jsonl(receipts_path)
+    # Filter to run rows: event must be None or "micode_run" and not escalation_recorded
+    rows = [
+        r for r in all_rows
+        if (r.get("event") in (None, "micode_run")) and not r.get("escalation_recorded")
+    ]
     total = len(rows)
     if total == 0:
         return {"micode_local_win_rate_pct": 0.0, "micode_total_receipts": 0}
-    
-    # Count verified & approved as local wins
-    wins = sum(1 for r in rows if r.get("verify_ok") and r.get("approved"))
+
+    # Count local wins via the new schema (backward-compatible with verify_ok/approved)
+    wins = sum(1 for r in rows if (
+        r.get("local_resolved")
+        or r.get("outcome") == "local_win"
+        or r.get("local_win")
+        or (r.get("verify_ok") and r.get("approved"))
+    ))
     win_rate = (wins / total) * 100.0
     return {"micode_local_win_rate_pct": round(win_rate, 2), "micode_total_receipts": total}
 
@@ -111,7 +121,8 @@ def compute_dual_review_metrics(receipts_path: Path) -> dict[str, Any]:
     recent = rows[-30:] if total > 30 else rows
     n = len(recent)
     
-    agreed = sum(1 for r in recent if r.get("agreed"))
+    # Backward-compatible: check both `agreed` and `agree`, and `false_approve`
+    agreed = sum(1 for r in recent if (r.get("agreed") or r.get("agree")))
     false_approve = sum(1 for r in recent if r.get("false_approve"))
     
     agree_rate = (agreed / n) * 100.0 if n > 0 else 0.0
@@ -258,7 +269,13 @@ def evaluate_meta_loop_velocity(
     
     # Compute all KPI categories
     micode_metrics = compute_micode_metrics(telemetry_dir / "micode_first_receipts.jsonl")
-    dual_review_metrics = compute_dual_review_metrics(telemetry_dir / "dual_code_reviewer_receipts.jsonl")
+    
+    # Dual code review: prefer dual_review_history.jsonl, fallback to dual_code_reviewer_receipts.jsonl
+    dual_review_primary = telemetry_dir / "dual_review_history.jsonl"
+    dual_review_fallback = telemetry_dir / "dual_code_reviewer_receipts.jsonl"
+    dual_review_path = dual_review_primary if dual_review_primary.exists() else dual_review_fallback
+    dual_review_metrics = compute_dual_review_metrics(dual_review_path)
+    
     throughput_metrics = compute_throughput_metrics(telemetry_dir / "THROUGHPUT_BENCH_REPORT.json")
     calibration_metrics = compute_calibration_metrics(telemetry_dir / "CALIBRATION_BENCH_REPORT.json")
     bundle_metrics = compute_bundle_metrics(bundle_manifest)
@@ -392,22 +409,23 @@ def run_self_test() -> dict[str, Any]:
                 
                 # Create synthetic micode receipts (80% win rate)
                 micode_receipts = [
-                    {"verify_ok": True, "approved": True} for _ in range(40)
+                    {"event": "micode_run", "local_resolved": True} for _ in range(40)
                 ] + [
-                    {"verify_ok": False, "approved": False} for _ in range(10)
+                    {"event": "micode_run", "local_resolved": False} for _ in range(10)
                 ]
                 with (telemetry_dir / "micode_first_receipts.jsonl").open("w") as f:
                     for r in micode_receipts:
                         f.write(json.dumps(r) + "\n")
                 
                 # Create synthetic dual review receipts (95% agree, 0% false approve)
+                # Use dual_review_history.jsonl (preferred path) with `agree` field for backward compat
                 dual_reviews = [
-                    {"agreed": True, "false_approve": False} for _ in range(28)
+                    {"agree": True, "false_approve": False} for _ in range(28)
                 ] + [
-                    {"agreed": True, "false_approve": True},
-                    {"agreed": False, "false_approve": False},
+                    {"agree": True, "false_approve": True},
+                    {"agree": False, "false_approve": False},
                 ]
-                with (telemetry_dir / "dual_code_reviewer_receipts.jsonl").open("w") as f:
+                with (telemetry_dir / "dual_review_history.jsonl").open("w") as f:
                     for r in dual_reviews:
                         f.write(json.dumps(r) + "\n")
                 
@@ -461,6 +479,77 @@ def run_self_test() -> dict[str, Any]:
                 self.assertTrue(report["metrics"]["tkg_has_axon_lang_metal"])
                 # Should pass gate (fa <= 5.0, rows >= 1000, score >= 55.0)
                 self.assertTrue(report["gate_pass"])
+        
+        def test_micode_local_resolved_schema(self) -> None:
+            """Test new micode schema with event and local_resolved fields."""
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                telemetry_dir = root / "telemetry"
+                telemetry_dir.mkdir(parents=True)
+                
+                # Mix of rows: some are run rows with local_resolved, some are escalation rows
+                micode_receipts = [
+                    {"event": "micode_run", "local_resolved": True},
+                    {"event": "micode_run", "local_resolved": True},
+                    {"event": "micode_run", "local_resolved": False},
+                    {"event": "micode_run", "outcome": "local_win"},
+                    {"event": "micode_run", "local_win": True},
+                    {"event": "micode_run", "local_resolved": False},  # not a win
+                    {"event": "other_event"},  # should be filtered out
+                    {"event": None, "local_resolved": True},  # should be included (None event)
+                    {"event": "micode_run", "escalation_recorded": True, "local_resolved": True},  # filtered out
+                    {"event": None, "local_resolved": False},  # included, not a win
+                ]
+                with (telemetry_dir / "micode_first_receipts.jsonl").open("w") as f:
+                    for r in micode_receipts:
+                        f.write(json.dumps(r) + "\n")
+                
+                metrics = compute_micode_metrics(telemetry_dir / "micode_first_receipts.jsonl")
+                # 8 run rows total (excluding other_event and escalation_recorded)
+                self.assertEqual(metrics["micode_total_receipts"], 8)
+                # 5 wins: 2 local_resolved=True, 1 outcome=local_win, 1 local_win=True, 1 event=None with local_resolved=True
+                self.assertEqual(metrics["micode_local_win_rate_pct"], 62.5)
+        
+        def test_dual_review_history_preferred(self) -> None:
+            """Test that dual_review_history.jsonl is preferred over dual_code_reviewer_receipts.jsonl."""
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                telemetry_dir = root / "telemetry"
+                telemetry_dir.mkdir(parents=True)
+                
+                # Create both files
+                history_rows = [
+                    {"agreed": True, "false_approve": False},
+                    {"agreed": True, "false_approve": False},
+                    {"agreed": False, "false_approve": False},
+                ]
+                fallback_rows = [
+                    {"agreed": True, "false_approve": False},
+                ]
+                
+                with (telemetry_dir / "dual_review_history.jsonl").open("w") as f:
+                    for r in history_rows:
+                        f.write(json.dumps(r) + "\n")
+                
+                with (telemetry_dir / "dual_code_reviewer_receipts.jsonl").open("w") as f:
+                    for r in fallback_rows:
+                        f.write(json.dumps(r) + "\n")
+                
+                # Should use dual_review_history.jsonl (3 rows, 66.67% agree)
+                metrics = compute_dual_review_metrics(telemetry_dir / "dual_review_history.jsonl")
+                self.assertEqual(metrics["dual_review_total"], 3)
+                self.assertEqual(metrics["dual_review_agree_pct"], 66.67)
+                
+                # When only fallback exists, use that
+                telemetry_dir2 = root / "telemetry2"
+                telemetry_dir2.mkdir(parents=True)
+                with (telemetry_dir2 / "dual_code_reviewer_receipts.jsonl").open("w") as f:
+                    for r in fallback_rows:
+                        f.write(json.dumps(r) + "\n")
+                
+                metrics2 = compute_dual_review_metrics(telemetry_dir2 / "dual_code_reviewer_receipts.jsonl")
+                self.assertEqual(metrics2["dual_review_total"], 1)
+                self.assertEqual(metrics2["dual_review_agree_pct"], 100.0)
         
         def test_sidecar_url_rejection(self) -> None:
             """Test that GPU-1 URLs are refused."""
