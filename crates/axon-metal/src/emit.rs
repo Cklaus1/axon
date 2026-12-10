@@ -1014,6 +1014,20 @@ fn emit_vex3_vaddp(asm: &mut X86Asm, dst: u8, a: u8, b: u8, l_256: bool, is_f32:
     asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
 }
 
+/// Emit `vsubpd/vsubps` (`l_256 = true` for YMM, `false` for XMM).
+fn emit_vex3_vsubp(asm: &mut X86Asm, dst: u8, a: u8, b: u8, l_256: bool, is_f32: bool) {
+    let pp = if is_f32 { 0 } else { 1 };
+    emit_vex3(asm, dst >= 8, false, b >= 8, 1, false, a, l_256, pp, 0x5C);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
+/// Emit `vmulpd/vmulps` (`l_256 = true` for YMM, `false` for XMM).
+fn emit_vex3_vmulp(asm: &mut X86Asm, dst: u8, a: u8, b: u8, l_256: bool, is_f32: bool) {
+    let pp = if is_f32 { 0 } else { 1 };
+    emit_vex3(asm, dst >= 8, false, b >= 8, 1, false, a, l_256, pp, 0x59);
+    asm.buf.push(0xC0 | ((dst & 7) << 3) | (b & 7));
+}
+
 /// Emit `vextractf128 xmm_dst, ymm_src, 1`.
 fn emit_vex3_vextractf128_hi(asm: &mut X86Asm, dst_xmm: u8, src_ymm: u8) {
     emit_vex3(asm, src_ymm >= 8, false, dst_xmm >= 8, 3, false, 0, true, 1, 0x19);
@@ -1353,6 +1367,206 @@ fn detect_avx2_unit_stride_axpy(
         base_x,
         off_x,
         alpha_xmm,
+        is_f32,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Avx2ElemOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Avx2Elemwise {
+    base_a: Reg64,
+    off_a: Option<Reg64>,
+    base_b: Option<Reg64>,
+    off_b: Option<Reg64>,
+    alpha_xmm: Option<u8>,
+    alpha_on_lhs: bool,
+    base_out: Reg64,
+    off_out: Option<Reg64>,
+    op: Avx2ElemOp,
+    is_f32: bool,
+}
+
+/// Recognize pure 0-carry unit-stride elementwise float vector binary / scale loops
+/// (`out[i] = a[i] op b[i]` or `out[i] = alpha op a[i]` / `a[i] op alpha` for `Add`/`Sub`/`Mul`)
+/// eligible for alias-safe AVX2 2x-unrolled pre-loop vectorization.
+#[allow(clippy::too_many_arguments)]
+fn detect_avx2_unit_stride_elemwise(
+    iv_id: &str,
+    end: &str,
+    step: i64,
+    carries: &[LoopCarry],
+    body: &[MetalNode],
+    reg_map: &HashMap<String, Reg64>,
+    xmm_map: &HashMap<String, u8>,
+    xmm_f32: &std::collections::HashSet<String>,
+) -> Option<Avx2Elemwise> {
+    if step != 1 || !carries.is_empty() {
+        return None;
+    }
+
+    let mut iv_plus_off: HashMap<&str, Reg64> = HashMap::new();
+    let mut unit_idx_info: HashMap<&str, (ScalarType, Option<&str>, Option<Reg64>)> = HashMap::new();
+    let mut load_info: HashMap<&str, (Reg64, Option<Reg64>, ScalarType, &str, Option<&str>)> =
+        HashMap::new();
+    let mut binop_node: Option<(&str, Avx2ElemOp, &str, &str)> = None;
+    let mut store_node: Option<(&str, Reg64, &str, &str)> = None;
+
+    for node in body {
+        if node.out_token.is_some() {
+            return None;
+        }
+        match &node.op {
+            MetalOp::Add { lhs, rhs } => {
+                let maybe_off = if lhs == iv_id {
+                    Some(rhs.as_str())
+                } else if rhs == iv_id {
+                    Some(lhs.as_str())
+                } else {
+                    None
+                };
+                if let Some(off_id) = maybe_off {
+                    if off_id == iv_id || off_id == end {
+                        return None;
+                    }
+                    let off_r = *reg_map.get(off_id)?;
+                    if off_r == Reg64::Rsp {
+                        return None;
+                    }
+                    iv_plus_off.insert(node.id.as_str(), off_r);
+                } else {
+                    if binop_node.is_some() {
+                        return None;
+                    }
+                    binop_node = Some((node.id.as_str(), Avx2ElemOp::Add, lhs.as_str(), rhs.as_str()));
+                }
+            }
+            MetalOp::Sub { lhs, rhs } => {
+                if binop_node.is_some() {
+                    return None;
+                }
+                binop_node = Some((node.id.as_str(), Avx2ElemOp::Sub, lhs.as_str(), rhs.as_str()));
+            }
+            MetalOp::Mul { lhs, rhs } => {
+                if binop_node.is_some() {
+                    return None;
+                }
+                binop_node = Some((node.id.as_str(), Avx2ElemOp::Mul, lhs.as_str(), rhs.as_str()));
+            }
+            MetalOp::IndexBytes { idx, elem }
+                if matches!(elem, ScalarType::F32 | ScalarType::F64) =>
+            {
+                if idx == iv_id {
+                    unit_idx_info.insert(node.id.as_str(), (*elem, None, None));
+                } else if let Some(&off_r) = iv_plus_off.get(idx.as_str()) {
+                    unit_idx_info.insert(node.id.as_str(), (*elem, Some(idx.as_str()), Some(off_r)));
+                } else {
+                    return None;
+                }
+            }
+            MetalOp::Load { base, byte_off, async_op, .. }
+                if !*async_op && base != iv_id && base != end =>
+            {
+                let &(elem, off_node_id, off_r) = unit_idx_info.get(byte_off.as_str())?;
+                let base_r = *reg_map.get(base)?;
+                load_info.insert(
+                    node.id.as_str(),
+                    (base_r, off_r, elem, byte_off.as_str(), off_node_id),
+                );
+            }
+            MetalOp::Store { base, byte_off, val, .. } if base != iv_id && base != end => {
+                if store_node.is_some() {
+                    return None;
+                }
+                let base_r = *reg_map.get(base)?;
+                store_node = Some((node.id.as_str(), base_r, byte_off.as_str(), val.as_str()));
+            }
+            _ => return None,
+        }
+    }
+
+    let (binop_id, elem_op, lhs_id, rhs_id) = binop_node?;
+    let (store_id, store_base_r, store_off_id, store_val_id) = store_node?;
+    if store_val_id != binop_id {
+        return None;
+    }
+
+    let &(store_elem, store_off_node, store_off_r) = unit_idx_info.get(store_off_id)?;
+    let is_f32 = matches!(store_elem, ScalarType::F32);
+
+    let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    used.insert(binop_id);
+    used.insert(store_id);
+    used.insert(store_off_id);
+    if let Some(n) = store_off_node {
+        used.insert(n);
+    }
+
+    let (base_a, off_a, base_b, off_b, alpha_xmm, alpha_on_lhs) =
+        if let (Some(&(ba, oa, elem_a, idx_a, off_na)), Some(&(bb, ob, elem_b, idx_b, off_nb))) =
+            (load_info.get(lhs_id), load_info.get(rhs_id))
+        {
+            if elem_a != store_elem || elem_b != store_elem {
+                return None;
+            }
+            used.insert(lhs_id);
+            used.insert(idx_a);
+            if let Some(n) = off_na {
+                used.insert(n);
+            }
+            used.insert(rhs_id);
+            used.insert(idx_b);
+            if let Some(n) = off_nb {
+                used.insert(n);
+            }
+            (ba, oa, Some(bb), ob, None, false)
+        } else if let (Some(&(ba, oa, elem_a, idx_a, off_na)), Some(&ax)) =
+            (load_info.get(lhs_id), xmm_map.get(rhs_id))
+        {
+            if elem_a != store_elem || xmm_f32.contains(rhs_id) != is_f32 {
+                return None;
+            }
+            used.insert(lhs_id);
+            used.insert(idx_a);
+            if let Some(n) = off_na {
+                used.insert(n);
+            }
+            (ba, oa, None, None, Some(ax), false)
+        } else if let (Some(&ax), Some(&(ba, oa, elem_a, idx_a, off_na))) =
+            (xmm_map.get(lhs_id), load_info.get(rhs_id))
+        {
+            if elem_a != store_elem || xmm_f32.contains(lhs_id) != is_f32 {
+                return None;
+            }
+            used.insert(rhs_id);
+            used.insert(idx_a);
+            if let Some(n) = off_na {
+                used.insert(n);
+            }
+            (ba, oa, None, None, Some(ax), true)
+        } else {
+            return None;
+        };
+
+    if used.len() != body.len() {
+        return None;
+    }
+
+    Some(Avx2Elemwise {
+        base_a,
+        off_a,
+        base_b,
+        off_b,
+        alpha_xmm,
+        alpha_on_lhs,
+        base_out: store_base_r,
+        off_out: store_off_r,
+        op: elem_op,
         is_f32,
     })
 }
@@ -2850,6 +3064,172 @@ fn emit_x86_nodes(
                             emit_vex3_vfmadd231p(asm, vy1, valpha, vx1, is_f32);
                             emit_vex3_store_ymm_indexed(asm, vy0, eff_y, iv_r, scale_bits, 0, is_f32);
                             emit_vex3_store_ymm_indexed(asm, vy1, eff_y, iv_r, scale_bits, 32, is_f32);
+                            asm.add_r64_imm32(iv_r, stride);
+                            let j_vec_back = asm.jmp_rel32_placeholder();
+                            asm.patch_rel32(j_vec_back, vec_hdr);
+                            asm.patch_rel32(j_vec_done, asm.pos());
+                            asm.vzeroupper();
+
+                            let skip_pos = asm.pos();
+                            asm.patch_rel32(j_skip1, skip_pos);
+                            asm.patch_rel32(j_skip2, skip_pos);
+                            for j in alias_skips {
+                                asm.patch_rel32(j, skip_pos);
+                            }
+                        }
+                    } else if let Some(e) = detect_avx2_unit_stride_elemwise(
+                        iv_id, end, *step, carries, body, reg_map, xmm_map, xmm_f32,
+                    ) {
+                        // Alias-safe AVX2 2x-unrolled elementwise pre-loop (`out[i] = a[i] op b[i]` or scale).
+                        let need_gps = 2
+                            + usize::from(e.off_a.is_some())
+                            + usize::from(e.off_b.is_some())
+                            + usize::from(e.off_out.is_some());
+                        let avail_x: Vec<u8> = match e.alpha_xmm {
+                            None => body_free_x.clone(),
+                            Some(ax) => body_free_x.iter().copied().filter(|&x| x != ax).collect(),
+                        };
+                        let min_x = if e.base_b.is_some() { 4 } else { 3 };
+                        if body_free.len() >= need_gps && avail_x.len() >= min_x {
+                            let is_f32 = e.is_f32;
+                            let stride: i32 = if is_f32 { 16 } else { 8 };
+                            let scale_bits: u8 = if is_f32 { 2 } else { 3 };
+                            let mut next_gp_idx = body_free.len();
+                            let mut borrow_gp = || -> Reg64 {
+                                next_gp_idx -= 1;
+                                let r = body_free[next_gp_idx];
+                                if CALLEE_SAVED_GP.contains(&r) && !callee_saved_used.contains(&r) {
+                                    callee_saved_used.push(r);
+                                }
+                                r
+                            };
+                            let lim_r = borrow_gp();
+                            let tmp_r = borrow_gp();
+                            let (eff_a, off_setup_a) = match e.off_a {
+                                Some(o) => {
+                                    let r = borrow_gp();
+                                    (r, Some((r, e.base_a, o)))
+                                }
+                                None => (e.base_a, None),
+                            };
+                            let (eff_out, off_setup_out) = match e.off_out {
+                                Some(o) => {
+                                    let r = borrow_gp();
+                                    (r, Some((r, e.base_out, o)))
+                                }
+                                None => (e.base_out, None),
+                            };
+                            let (eff_b, off_setup_b) = match (e.base_b, e.off_b) {
+                                (Some(bb), Some(o)) => {
+                                    let r = borrow_gp();
+                                    (Some(r), Some((r, bb, o)))
+                                }
+                                (Some(bb), None) => (Some(bb), None),
+                                (None, _) => (None, None),
+                            };
+                            let nx = avail_x.len();
+                            let va0 = avail_x[nx - 1];
+                            let va1 = avail_x[nx - 2];
+
+                            // Overflow-safe trip guard: if iv >= end or (u64)(end - iv) < stride, skip.
+                            asm.cmp_r64_r64(iv_r, end_r);
+                            let j_skip1 = asm.jcc_rel32_placeholder(0x8D); // jge
+                            asm.mov_r64_r64(lim_r, end_r);
+                            asm.sub_r64_r64(lim_r, iv_r);
+                            emit_x86_cmp_r64_imm8(asm, lim_r, stride as i8);
+                            let j_skip2 = asm.jcc_rel32_placeholder(0x82); // jb (unsigned)
+
+                            if let Some((dst, base, off)) = off_setup_a {
+                                emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
+                            }
+                            if let Some((dst, base, off)) = off_setup_out {
+                                emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
+                            }
+                            if let Some((dst, base, off)) = off_setup_b {
+                                emit_x86_lea_indexed(asm, dst, base, off, scale_bits);
+                            }
+
+                            // Sound runtime 64-byte pointer-overlap guard against every input pointer
+                            // where eff_in != eff_out: skip if 0 < |eff_out - eff_in| < 64.
+                            let mut alias_skips: Vec<usize> = Vec::new();
+                            let mut check_overlap = |other: Reg64, asm: &mut X86Asm| {
+                                if eff_out != other {
+                                    asm.mov_r64_r64(tmp_r, eff_out);
+                                    asm.sub_r64_r64(tmp_r, other);
+                                    asm.add_r64_imm32(tmp_r, -1);
+                                    emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
+                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                    asm.mov_r64_r64(tmp_r, other);
+                                    asm.sub_r64_r64(tmp_r, eff_out);
+                                    asm.add_r64_imm32(tmp_r, -1);
+                                    emit_x86_cmp_r64_imm8(asm, tmp_r, 63);
+                                    alias_skips.push(asm.jcc_rel32_placeholder(0x82)); // jb: 1..=63
+                                }
+                            };
+                            check_overlap(eff_a, asm);
+                            if let Some(eb) = eff_b {
+                                check_overlap(eb, asm);
+                            }
+
+                            if let Some(ax) = e.alpha_xmm {
+                                let valpha = avail_x[nx - 3];
+                                emit_vex3_vbroadcast(asm, valpha, ax, is_f32);
+                            }
+
+                            asm.mov_r64_r64(lim_r, end_r);
+                            asm.add_r64_imm32(lim_r, -stride);
+
+                            let vec_hdr = asm.pos();
+                            asm.cmp_r64_r64(iv_r, lim_r);
+                            let j_vec_done = asm.jcc_rel32_placeholder(0x8F); // jg (signed)
+
+                            emit_vex3_load_ymm_indexed(asm, va0, eff_a, iv_r, scale_bits, 0, is_f32);
+                            emit_vex3_load_ymm_indexed(asm, va1, eff_a, iv_r, scale_bits, 32, is_f32);
+
+                            if let Some(eb) = eff_b {
+                                let vb0 = avail_x[nx - 3];
+                                let vb1 = avail_x[nx - 4];
+                                emit_vex3_load_ymm_indexed(asm, vb0, eb, iv_r, scale_bits, 0, is_f32);
+                                emit_vex3_load_ymm_indexed(asm, vb1, eb, iv_r, scale_bits, 32, is_f32);
+                                match e.op {
+                                    Avx2ElemOp::Add => {
+                                        emit_vex3_vaddp(asm, va0, va0, vb0, true, is_f32);
+                                        emit_vex3_vaddp(asm, va1, va1, vb1, true, is_f32);
+                                    }
+                                    Avx2ElemOp::Sub => {
+                                        emit_vex3_vsubp(asm, va0, va0, vb0, true, is_f32);
+                                        emit_vex3_vsubp(asm, va1, va1, vb1, true, is_f32);
+                                    }
+                                    Avx2ElemOp::Mul => {
+                                        emit_vex3_vmulp(asm, va0, va0, vb0, true, is_f32);
+                                        emit_vex3_vmulp(asm, va1, va1, vb1, true, is_f32);
+                                    }
+                                }
+                            } else {
+                                let valpha = avail_x[nx - 3];
+                                match e.op {
+                                    Avx2ElemOp::Add => {
+                                        emit_vex3_vaddp(asm, va0, va0, valpha, true, is_f32);
+                                        emit_vex3_vaddp(asm, va1, va1, valpha, true, is_f32);
+                                    }
+                                    Avx2ElemOp::Sub => {
+                                        if e.alpha_on_lhs {
+                                            emit_vex3_vsubp(asm, va0, valpha, va0, true, is_f32);
+                                            emit_vex3_vsubp(asm, va1, valpha, va1, true, is_f32);
+                                        } else {
+                                            emit_vex3_vsubp(asm, va0, va0, valpha, true, is_f32);
+                                            emit_vex3_vsubp(asm, va1, va1, valpha, true, is_f32);
+                                        }
+                                    }
+                                    Avx2ElemOp::Mul => {
+                                        emit_vex3_vmulp(asm, va0, va0, valpha, true, is_f32);
+                                        emit_vex3_vmulp(asm, va1, va1, valpha, true, is_f32);
+                                    }
+                                }
+                            }
+
+                            emit_vex3_store_ymm_indexed(asm, va0, eff_out, iv_r, scale_bits, 0, is_f32);
+                            emit_vex3_store_ymm_indexed(asm, va1, eff_out, iv_r, scale_bits, 32, is_f32);
                             asm.add_r64_imm32(iv_r, stride);
                             let j_vec_back = asm.jmp_rel32_placeholder();
                             asm.patch_rel32(j_vec_back, vec_hdr);
@@ -11795,5 +12175,244 @@ mod tests {
         let ref_self: Vec<f64> = buf_self.iter().map(|&v| 3.0f64.mul_add(v, v)).collect();
         daxpy(buf_self.as_mut_ptr(), buf_self.as_ptr(), 3.0, 33);
         assert_eq!(buf_self, ref_self, "daxpy self-alias (y == x) must match scalar bit-for-bit");
+    }
+
+    #[test]
+    fn test_x86_avx2_elemwise_vec_add_sub_mul_scale_alias_safe_jit() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // out[i] = a[i] op b[i] for f64
+        let mk_binop = |name: &str, op: BinOp| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![Stmt::IndexAssign {
+                    array: "out".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::BinOp {
+                        op,
+                        lhs: Box::new(Expr::Index {
+                            base: Box::new(Expr::Var { name: "a".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            base: Box::new(Expr::Var { name: "b".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        }),
+                    },
+                }],
+            }],
+        };
+
+        // out[i] = alpha * a[i] for f32
+        let mk_scale_f32 = PolyFunction {
+            name: "vec_scale_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF32),
+                Param::new("a", PolyType::PtrF32),
+                Param::new("alpha", PolyType::F32),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![Stmt::IndexAssign {
+                    array: "out".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var { name: "alpha".into() }),
+                        rhs: Box::new(Expr::Index {
+                            base: Box::new(Expr::Var { name: "a".into() }),
+                            index: Box::new(Expr::Var { name: "i".into() }),
+                        }),
+                    },
+                }],
+            }],
+        };
+
+        // out[i] = alpha - a[i] and out[i] = a[i] - alpha for f64 (tests non-commutative scalar Sub both sides)
+        let mk_scalar_sub_f64 = |name: &str, alpha_lhs: bool| PolyFunction {
+            name: name.into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("out", PolyType::PtrF64),
+                Param::new("a", PolyType::PtrF64),
+                Param::new("alpha", PolyType::F64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::Void,
+            noalias: false,
+            pure: false,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![Stmt::ForRange {
+                var: "i".into(),
+                start: Expr::IntLit { value: 0 },
+                end: Expr::Var { name: "n".into() },
+                step: None,
+                body: vec![Stmt::IndexAssign {
+                    array: "out".into(),
+                    index: Expr::Var { name: "i".into() },
+                    value: Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(if alpha_lhs {
+                            Expr::Var { name: "alpha".into() }
+                        } else {
+                            Expr::Index {
+                                base: Box::new(Expr::Var { name: "a".into() }),
+                                index: Box::new(Expr::Var { name: "i".into() }),
+                            }
+                        }),
+                        rhs: Box::new(if alpha_lhs {
+                            Expr::Index {
+                                base: Box::new(Expr::Var { name: "a".into() }),
+                                index: Box::new(Expr::Var { name: "i".into() }),
+                            }
+                        } else {
+                            Expr::Var { name: "alpha".into() }
+                        }),
+                    },
+                }],
+            }],
+        };
+
+        let pm = PolyModule {
+            name: "avx2_elemwise".into(),
+            functions: vec![
+                mk_binop("vec_add_f64", BinOp::Add),
+                mk_binop("vec_sub_f64", BinOp::Sub),
+                mk_binop("vec_mul_f64", BinOp::Mul),
+                mk_scale_f32,
+                mk_scalar_sub_f64("vec_sub_alpha_lhs_f64", true),
+                mk_scalar_sub_f64("vec_sub_alpha_rhs_f64", false),
+            ],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("avx2_elemwise must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let art = emit_metal_x86_64(&mm, None).expect("emit x86_64");
+        let slice_of = |name: &str| -> &[u8] {
+            let off = *art.artifact.symbols.get(name).unwrap();
+            let end = art
+                .artifact
+                .symbols
+                .values()
+                .copied()
+                .filter(|&o| o > off)
+                .min()
+                .unwrap_or(art.artifact.code.len());
+            &art.artifact.code[off..end]
+        };
+
+        let has_vex3_packed = |code: &[u8], opcode: u8| {
+            code.windows(4)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x01 && (w[2] & 0x04) != 0 && w[3] == opcode)
+        };
+        let has_vzeroupper = |code: &[u8]| code.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]);
+
+        assert!(has_vex3_packed(slice_of("vec_add_f64"), 0x58), "vec_add_f64 must emit vaddpd");
+        assert!(has_vzeroupper(slice_of("vec_add_f64")), "vec_add_f64 must emit vzeroupper");
+        assert!(has_vex3_packed(slice_of("vec_sub_f64"), 0x5C), "vec_sub_f64 must emit vsubpd");
+        assert!(has_vex3_packed(slice_of("vec_mul_f64"), 0x59), "vec_mul_f64 must emit vmulpd");
+        assert!(has_vex3_packed(slice_of("vec_scale_f32"), 0x59), "vec_scale_f32 must emit vmulps");
+        assert!(has_vex3_packed(slice_of("vec_sub_alpha_lhs_f64"), 0x5C), "alpha - a[i] must emit vsubpd");
+        assert!(has_vex3_packed(slice_of("vec_sub_alpha_rhs_f64"), 0x5C), "a[i] - alpha must emit vsubpd");
+
+        let jit = jit_artifact(&mm);
+        let vec_add: fn(*mut f64, *const f64, *const f64, i32) =
+            unsafe { jit.get_fn("vec_add_f64").unwrap() };
+        let vec_sub: fn(*mut f64, *const f64, *const f64, i32) =
+            unsafe { jit.get_fn("vec_sub_f64").unwrap() };
+        let vec_mul: fn(*mut f64, *const f64, *const f64, i32) =
+            unsafe { jit.get_fn("vec_mul_f64").unwrap() };
+        let vec_scale: fn(*mut f32, *const f32, f32, i32) =
+            unsafe { jit.get_fn("vec_scale_f32").unwrap() };
+        let vec_sub_lhs: fn(*mut f64, *const f64, f64, i32) =
+            unsafe { jit.get_fn("vec_sub_alpha_lhs_f64").unwrap() };
+        let vec_sub_rhs: fn(*mut f64, *const f64, f64, i32) =
+            unsafe { jit.get_fn("vec_sub_alpha_rhs_f64").unwrap() };
+
+        for n in [0i32, 1, 7, 8, 9, 16, 17, 65] {
+            let nu = n as usize;
+            let a: Vec<f64> = (0..nu).map(|i| (i as f64) * 0.25 - 1.0).collect();
+            let b: Vec<f64> = (0..nu).map(|i| (i as f64) * 0.5 + 0.3).collect();
+            let mut out = vec![-999.0f64; nu];
+
+            vec_add(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), n);
+            for i in 0..nu {
+                assert_eq!(out[i].to_bits(), (a[i] + b[i]).to_bits(), "vec_add n={n} i={i}");
+            }
+
+            vec_sub(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), n);
+            for i in 0..nu {
+                assert_eq!(out[i].to_bits(), (a[i] - b[i]).to_bits(), "vec_sub n={n} i={i}");
+            }
+
+            vec_mul(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), n);
+            for i in 0..nu {
+                assert_eq!(out[i].to_bits(), (a[i] * b[i]).to_bits(), "vec_mul n={n} i={i}");
+            }
+
+            vec_sub_lhs(out.as_mut_ptr(), a.as_ptr(), 10.0, n);
+            for i in 0..nu {
+                assert_eq!(out[i].to_bits(), (10.0 - a[i]).to_bits(), "alpha-a n={n} i={i}");
+            }
+
+            vec_sub_rhs(out.as_mut_ptr(), a.as_ptr(), 10.0, n);
+            for i in 0..nu {
+                assert_eq!(out[i].to_bits(), (a[i] - 10.0).to_bits(), "a-alpha n={n} i={i}");
+            }
+
+            let a32: Vec<f32> = (0..nu).map(|i| (i as f32) * 0.25 - 1.0).collect();
+            let mut out32 = vec![-999.0f32; nu];
+            let alpha: f32 = 2.5;
+            vec_scale(out32.as_mut_ptr(), a32.as_ptr(), alpha, n);
+            for i in 0..nu {
+                assert_eq!(out32[i].to_bits(), (alpha * a32[i]).to_bits(), "vec_scale n={n} i={i}");
+            }
+        }
+
+        // Overlapping alias test: vec_add_f64(&mut buf[1..], &buf[0..], &c[0..], 32)
+        // Sequential recurrence: buf[i+1] = buf[i] + c[i], must fall back to scalar bit-for-bit.
+        let mut buf: Vec<f64> = (0..40).map(|i| (i as f64) * 0.5 + 1.0).collect();
+        let c: Vec<f64> = (0..32).map(|i| (i as f64) * 0.25 - 2.0).collect();
+        let mut ref_buf = buf.clone();
+        for i in 0..32 {
+            ref_buf[i + 1] = ref_buf[i] + c[i];
+        }
+        unsafe {
+            vec_add(buf.as_mut_ptr().add(1), buf.as_ptr(), c.as_ptr(), 32);
+        }
+        assert_eq!(buf, ref_buf, "vec_add overlapping alias must match scalar bit-for-bit");
     }
 }
