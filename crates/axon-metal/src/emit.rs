@@ -152,34 +152,88 @@ fn get_xmm(xmm_map: &HashMap<String, u8>, id: &str) -> Result<u8> {
 /// Returns `(false_patches, true_patch)`; `true_patch` is `None` unless a TRUE jump stub
 /// was emitted. Callers patch `true_patch` to the instruction after the "then" side and
 /// every `false_patch` to the instruction after the select/if merge point.
+/// Emit SSE2 single-precision scalar op (`F3 [REX] 0F <opcode> /r`):
+/// `addss=0x58`, `subss=0x5C`, `mulss=0x59`, `divss=0x5E`, `sqrtss=0x51`.
+fn emit_x86_sse_ss(asm: &mut X86Asm, opcode: u8, dst_xmm: u8, src_xmm: u8) {
+    assert!(dst_xmm < 16 && src_xmm < 16, "xmm register index out of range: ({dst_xmm}, {src_xmm})");
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7);
+    if dst_xmm >= 8 || src_xmm >= 8 {
+        let rex = 0x40 | if dst_xmm >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[0xF3, rex, 0x0F, opcode, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF3, 0x0F, opcode, modrm]);
+    }
+}
+
+/// Emit SSE single-precision unordered compare `ucomiss lhs_xmm, rhs_xmm` (`[REX] 0F 2E /r`).
+fn emit_x86_ucomiss(asm: &mut X86Asm, lhs_xmm: u8, rhs_xmm: u8) {
+    assert!(lhs_xmm < 16 && rhs_xmm < 16, "xmm register index out of range: ({lhs_xmm}, {rhs_xmm})");
+    let modrm = 0xC0 | ((lhs_xmm & 7) << 3) | (rhs_xmm & 7);
+    if lhs_xmm >= 8 || rhs_xmm >= 8 {
+        let rex = 0x40 | if lhs_xmm >= 8 { 0x04 } else { 0 } | if rhs_xmm >= 8 { 0x01 } else { 0 };
+        asm.buf.extend_from_slice(&[rex, 0x0F, 0x2E, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0x0F, 0x2E, modrm]);
+    }
+}
+
+/// Emit single-rounding FMA3 `vfmadd231ss dst_xmm, a_xmm, b_xmm` (`VEX.LIG.66.0F38.W0 B9 /r`).
+fn emit_x86_vfmadd231ss(asm: &mut X86Asm, dst_xmm: u8, a_xmm: u8, b_xmm: u8) {
+    assert!(
+        dst_xmm < 16 && a_xmm < 16 && b_xmm < 16,
+        "xmm register index out of range: ({dst_xmm}, {a_xmm}, {b_xmm})"
+    );
+    let vex1 = (if dst_xmm < 8 { 0x80 } else { 0 })
+        | 0x40
+        | (if b_xmm < 8 { 0x20 } else { 0 })
+        | 0x02;
+    let vex2 = (((!a_xmm) & 0x0F) << 3) | 0x01; // W=0, L=0, pp=66
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (b_xmm & 7);
+    asm.buf.extend_from_slice(&[0xC4, vex1, vex2, 0xB9, modrm]);
+}
+
 fn emit_fcmp_branch(
     asm: &mut X86Asm,
     pred: CmpOp,
     lx: u8,
     rx: u8,
+    is_f32: bool,
 ) -> Result<(Vec<usize>, Option<usize>)> {
+    let cmp_fp = |a: &mut X86Asm, l: u8, r: u8| {
+        if is_f32 {
+            emit_x86_ucomiss(a, l, r);
+        } else {
+            a.ucomisd_xmm(l, r);
+        }
+    };
     match pred {
         CmpOp::Ne => {
-            // IEEE-754 `NaN != x` is TRUE; `x != x` is FALSE only when ordered-equal.
-            // ucomisd flags: ordered-equal ZF=1,PF=0; unordered(NaN) ZF=1,PF=1,CF=1;
-            // ordered-unequal ZF=0. Correct layout:
-            //   ucomisd lx, rx
-            //   jp   .Ltrue    ; unordered (NaN) -> TRUE-target
-            //   je   .Lfalse   ; ordered-equal   -> FALSE-target
-            //   <fall through TRUE>  ; ordered-unequal -> TRUE
-            asm.ucomisd_xmm(lx, rx);
+            cmp_fp(asm, lx, rx);
             let jp = asm.jcc_rel32_placeholder(0x8A); // jp: NaN -> TRUE
             let je = asm.jcc_rel32_placeholder(0x84); // je: ordered-equal -> FALSE
             Ok((vec![je], Some(jp)))
         }
         _ => {
-            let false_patches = emit_fcmp_branch_if_false(asm, pred, lx, rx)?;
+            let false_patches = emit_fcmp_branch_if_false(asm, pred, lx, rx, is_f32)?;
             Ok((false_patches, None))
         }
     }
 }
 
-fn emit_fcmp_branch_if_false(asm: &mut X86Asm, pred: CmpOp, lx: u8, rx: u8) -> Result<Vec<usize>> {
+fn emit_fcmp_branch_if_false(
+    asm: &mut X86Asm,
+    pred: CmpOp,
+    lx: u8,
+    rx: u8,
+    is_f32: bool,
+) -> Result<Vec<usize>> {
+    let cmp_fp = |a: &mut X86Asm, l: u8, r: u8| {
+        if is_f32 {
+            emit_x86_ucomiss(a, l, r);
+        } else {
+            a.ucomisd_xmm(l, r);
+        }
+    };
     Ok(match pred {
         CmpOp::TestZero => {
             return Err(MetalError::EmitError {
@@ -187,34 +241,26 @@ fn emit_fcmp_branch_if_false(asm: &mut X86Asm, pred: CmpOp, lx: u8, rx: u8) -> R
                 msg: "CmpOp::TestZero is not supported on float operands".into(),
             });
         }
-        // Gt: `lx > rx` true iff CF=0 && ZF=0 (`ja`); false on CF=1 || ZF=1 (`jbe`).
-        // On NaN CF=1,ZF=1 -> `jbe` jumps FALSE (correct: NaN > x is false).
         CmpOp::Gt => {
-            asm.ucomisd_xmm(lx, rx);
+            cmp_fp(asm, lx, rx);
             vec![asm.jcc_rel32_placeholder(0x86)] // jbe
         }
-        // Ge: `lx >= rx` true iff CF=0 (`jae`); false on CF=1 (`jb`).
-        // On NaN CF=1 -> `jb` jumps FALSE (correct).
         CmpOp::Ge => {
-            asm.ucomisd_xmm(lx, rx);
+            cmp_fp(asm, lx, rx);
             vec![asm.jcc_rel32_placeholder(0x82)] // jb
         }
-        // Lt: `lx < rx` == `rx > lx`: compare reversed, same as Gt.
         CmpOp::Lt => {
-            asm.ucomisd_xmm(rx, lx);
+            cmp_fp(asm, rx, lx);
             vec![asm.jcc_rel32_placeholder(0x86)] // jbe
         }
-        // Le: `lx <= rx` == `rx >= lx`: compare reversed, same as Ge.
         CmpOp::Le => {
-            asm.ucomisd_xmm(rx, lx);
+            cmp_fp(asm, rx, lx);
             vec![asm.jcc_rel32_placeholder(0x82)] // jb
         }
-        // Eq: true iff ZF=1 && PF=0. False on PF=1 (unordered/NaN, `jp`) OR ZF=0 (`jne`).
         CmpOp::Eq => {
-            asm.ucomisd_xmm(lx, rx);
+            cmp_fp(asm, lx, rx);
             vec![asm.jcc_rel32_placeholder(0x8A), asm.jcc_rel32_placeholder(0x85)] // jp, jne
         }
-        // Ne is handled by `emit_fcmp_branch` (it needs a TRUE target for NaN).
         CmpOp::Ne => {
             return Err(MetalError::EmitError {
                 target: "x86_64".into(),
@@ -411,6 +457,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     // SysV AMD64 binds float params in `xmm0..xmm7`, independently of the GP arg regs.
     let mut init_reg_map: HashMap<String, Reg64> = HashMap::new();
     let mut init_xmm_map: HashMap<String, u8> = HashMap::new();
+    let mut init_xmm_f32: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
     let mut used_xmms: Vec<u8> = Vec::new();
 
@@ -418,7 +465,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     let mut xmm_idx = 0usize;
     for p in &k.params {
         match p.ty.strip_secret() {
-            MetalType::Scalar(ScalarType::F64) => {
+            MetalType::Scalar(ScalarType::F64 | ScalarType::F32) => {
                 if xmm_idx >= SYSV_XMM_REGS.len() {
                     return Err(MetalError::EmitError {
                         target: "x86_64".into(),
@@ -427,13 +474,16 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 }
                 let x = SYSV_XMM_REGS[xmm_idx];
                 init_xmm_map.insert(p.name.clone(), x);
+                if matches!(p.ty.strip_secret(), MetalType::Scalar(ScalarType::F32)) {
+                    init_xmm_f32.insert(p.name.clone());
+                }
                 used_xmms.push(x);
                 xmm_idx += 1;
             }
-            MetalType::Scalar(ScalarType::F32) => {
+            t if t.is_float() => {
                 return Err(MetalError::EmitError {
                     target: "x86_64".into(),
-                    msg: "F32 param not yet supported in direct metal x86_64 emitter".into(),
+                    msg: format!("narrow float param {:?} not yet supported in direct metal x86_64 emitter", p.ty),
                 });
             }
             _ => {
@@ -475,8 +525,9 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
      -> Result<()> {
         let mut reg_map = init_reg_map.clone();
         let mut xmm_map = init_xmm_map.clone();
+        let mut xmm_f32 = init_xmm_f32.clone();
         let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
-        let mut fcmp_map: HashMap<String, (CmpOp, u8, u8)> = HashMap::new();
+        let mut fcmp_map: HashMap<String, (CmpOp, u8, u8, bool)> = HashMap::new();
         let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
         let mut free_regs = init_free_regs.clone();
         let mut reg_owner: Vec<(Reg64, String)> = Vec::new();
@@ -498,6 +549,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
             out_asm,
             &mut reg_map,
             &mut xmm_map,
+            &mut xmm_f32,
             &mut cmp_map,
             &mut fcmp_map,
             &mut index_bytes_map,
@@ -661,8 +713,9 @@ fn emit_x86_nodes(
     asm: &mut X86Asm,
     reg_map: &mut HashMap<String, Reg64>,
     xmm_map: &mut HashMap<String, u8>,
+    xmm_f32: &mut std::collections::HashSet<String>,
     cmp_map: &mut HashMap<String, (CmpOp, Reg64, Reg64)>,
-    fcmp_map: &mut HashMap<String, (CmpOp, u8, u8)>,
+    fcmp_map: &mut HashMap<String, (CmpOp, u8, u8, bool)>,
     index_bytes_map: &mut HashMap<String, (Reg64, ScalarType)>,
     free_regs: &mut Vec<Reg64>,
     reg_owner: &mut Vec<(Reg64, String)>,
@@ -740,13 +793,16 @@ fn emit_x86_nodes(
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::FloatConst { value } => {
-                // Fail closed on F32: this path only carries scalar f64 bit patterns.
-                if let Some(MetalType::Scalar(ScalarType::F32)) = node.ty.as_ref().map(|t| t.strip_secret()) {
-                    return Err(MetalError::EmitError {
-                        target: "x86_64".into(),
-                        msg: "F32 float const not yet supported in direct metal x86_64 emitter".into(),
-                    });
-                }
+                let is_f32 = match &node.ty {
+                    None | Some(MetalType::Scalar(ScalarType::F64)) => false,
+                    Some(MetalType::Scalar(ScalarType::F32)) => true,
+                    Some(other) => {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("unsupported FloatConst type {other:?} in direct metal x86_64 emitter"),
+                        });
+                    }
+                };
                 let dst = alloc_xmm(&node.id)?;
                 // 100% preserve a live `Rax` (push/pop) so mixing GP and float values
                 // never silently clobbers a register another live SSA value owns.
@@ -756,24 +812,46 @@ fn emit_x86_nodes(
                 if rax_live {
                     asm.push_r64(Reg64::Rax);
                 }
-                asm.mov_r64_imm64(Reg64::Rax, value.to_bits());
+                let bits: u64 = if is_f32 {
+                    (*value as f32).to_bits() as u64
+                } else {
+                    value.to_bits()
+                };
+                asm.mov_r64_imm64(Reg64::Rax, bits);
                 asm.movq_xmm_rax(dst);
                 if rax_live {
                     asm.pop_r64(Reg64::Rax);
                 }
                 xmm_map.insert(node.id.clone(), dst);
+                if is_f32 {
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    xmm_f32.remove(&node.id);
+                }
             }
             MetalOp::Add { lhs, rhs } => {
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
-                    // Require BOTH operands in `xmm_map` so mixed int/float fails closed.
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
-                    // `alloc_xmm` only pops dead/free XMMs, so `dst` is disjoint from live lx/rx.
+                    let lf32 = xmm_f32.contains(lhs);
+                    let rf32 = xmm_f32.contains(rhs);
+                    if lf32 != rf32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 operands in Add `{}`", node.id),
+                        });
+                    }
                     let dst = alloc_xmm(&node.id)?;
                     if dst != lx {
                         asm.movapd_xmm(dst, lx);
                     }
-                    asm.addsd_xmm(dst, rx);
+                    if lf32 {
+                        emit_x86_sse_ss(asm, 0x58, dst, rx);
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        asm.addsd_xmm(dst, rx);
+                        xmm_f32.remove(&node.id);
+                    }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
@@ -788,11 +866,25 @@ fn emit_x86_nodes(
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
+                    let lf32 = xmm_f32.contains(lhs);
+                    let rf32 = xmm_f32.contains(rhs);
+                    if lf32 != rf32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 operands in Sub `{}`", node.id),
+                        });
+                    }
                     let dst = alloc_xmm(&node.id)?;
                     if dst != lx {
                         asm.movapd_xmm(dst, lx);
                     }
-                    asm.subsd_xmm(dst, rx);
+                    if lf32 {
+                        emit_x86_sse_ss(asm, 0x5C, dst, rx);
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        asm.subsd_xmm(dst, rx);
+                        xmm_f32.remove(&node.id);
+                    }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
@@ -807,11 +899,25 @@ fn emit_x86_nodes(
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
+                    let lf32 = xmm_f32.contains(lhs);
+                    let rf32 = xmm_f32.contains(rhs);
+                    if lf32 != rf32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 operands in Mul `{}`", node.id),
+                        });
+                    }
                     let dst = alloc_xmm(&node.id)?;
                     if dst != lx {
                         asm.movapd_xmm(dst, lx);
                     }
-                    asm.mulsd_xmm(dst, rx);
+                    if lf32 {
+                        emit_x86_sse_ss(asm, 0x59, dst, rx);
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        asm.mulsd_xmm(dst, rx);
+                        xmm_f32.remove(&node.id);
+                    }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
@@ -826,11 +932,25 @@ fn emit_x86_nodes(
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
+                    let lf32 = xmm_f32.contains(lhs);
+                    let rf32 = xmm_f32.contains(rhs);
+                    if lf32 != rf32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 operands in Div `{}`", node.id),
+                        });
+                    }
                     let dst = alloc_xmm(&node.id)?;
                     if dst != lx {
                         asm.movapd_xmm(dst, lx);
                     }
-                    asm.divsd_xmm(dst, rx);
+                    if lf32 {
+                        emit_x86_sse_ss(asm, 0x5E, dst, rx);
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        asm.divsd_xmm(dst, rx);
+                        xmm_f32.remove(&node.id);
+                    }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     if !proven_safe {
@@ -904,44 +1024,82 @@ fn emit_x86_nodes(
                         });
                     }
                 }
+                if xmm_f32.contains(val) {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: format!("`FloatToInt` requires F64 operand, got F32 `{val}`"),
+                    });
+                }
                 let sx = get_xmm(xmm_map, val)?;
                 let dst = alloc_reg(&node.id)?;
                 emit_x86_cvttsd2si(asm, dst, sx);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Sqrt { val } => {
+                let is_f32 = xmm_f32.contains(val);
                 if let Some(ty) = &node.ty {
-                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
+                    let expected = if is_f32 {
+                        MetalType::Scalar(ScalarType::F32)
+                    } else {
+                        MetalType::Scalar(ScalarType::F64)
+                    };
+                    if *ty != expected {
                         return Err(MetalError::EmitError {
                             target: "x86_64".into(),
-                            msg: format!("`Sqrt` only supports plain Scalar(F64), got {ty:?}"),
+                            msg: format!("`Sqrt` type mismatch: expected plain {expected:?}, got {ty:?}"),
                         });
                     }
                 }
                 let sx = get_xmm(xmm_map, val)?;
                 let dst = alloc_xmm(&node.id)?;
-                emit_x86_sqrtsd(asm, dst, sx);
+                if is_f32 {
+                    emit_x86_sse_ss(asm, 0x51, dst, sx);
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    emit_x86_sqrtsd(asm, dst, sx);
+                    xmm_f32.remove(&node.id);
+                }
                 xmm_map.insert(node.id.clone(), dst);
             }
             MetalOp::Fma { a, b, c } => {
-                if let Some(ty) = &node.ty {
-                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
-                        return Err(MetalError::EmitError {
-                            target: "x86_64".into(),
-                            msg: format!("`Fma` only supports plain Scalar(F64), got {ty:?}"),
-                        });
-                    }
-                }
                 let ax = get_xmm(xmm_map, a)?;
                 let bx = get_xmm(xmm_map, b)?;
                 let cx = get_xmm(xmm_map, c)?;
+                let af32 = xmm_f32.contains(a);
+                let bf32 = xmm_f32.contains(b);
+                let cf32 = xmm_f32.contains(c);
+                if af32 != bf32 || af32 != cf32 {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: format!("mixed F32/F64 operands in Fma `{}`", node.id),
+                    });
+                }
+                if let Some(ty) = &node.ty {
+                    let expected = if af32 {
+                        MetalType::Scalar(ScalarType::F32)
+                    } else {
+                        MetalType::Scalar(ScalarType::F64)
+                    };
+                    if *ty != expected {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`Fma` type mismatch: expected plain {expected:?}, got {ty:?}"),
+                        });
+                    }
+                }
                 // `alloc_xmm` only pops dead/free XMMs (`last_use < idx`), so `dst` is
                 // disjoint from live `ax`, `bx`, and `cx`.
                 let dst = alloc_xmm(&node.id)?;
                 if dst != cx {
                     asm.movapd_xmm(dst, cx);
                 }
-                emit_x86_vfmadd231sd(asm, dst, ax, bx);
+                if af32 {
+                    emit_x86_vfmadd231ss(asm, dst, ax, bx);
+                    xmm_f32.insert(node.id.clone());
+                } else {
+                    emit_x86_vfmadd231sd(asm, dst, ax, bx);
+                    xmm_f32.remove(&node.id);
+                }
                 xmm_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitAnd { lhs, rhs } => {
@@ -1048,11 +1206,17 @@ fn emit_x86_nodes(
                         });
                     }
                 }
-                // f64 loads live entirely in XMM: never allocate (and never touch) a GP scratch
+                // f64/f32 loads live entirely in XMM: never allocate (and never touch) a GP scratch
                 // reg for them, so the GP/XMM pools stay strictly disjoint.
-                if matches!(elem, ScalarType::F64) {
+                if matches!(elem, ScalarType::F64 | ScalarType::F32) {
                     let dx = alloc_xmm(&node.id)?;
-                    asm.load_indexed_f64(dx, br, ir);
+                    if elem == ScalarType::F32 {
+                        asm.load_indexed_f32(dx, br, ir);
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        asm.load_indexed_f64(dx, br, ir);
+                        xmm_f32.remove(&node.id);
+                    }
                     xmm_map.insert(node.id.clone(), dx);
                 } else {
                     let dst = alloc_reg(&node.id)?;
@@ -1092,8 +1256,24 @@ fn emit_x86_nodes(
                 // don't fail looking for a GP binding that intentionally never exists.
                 match elem {
                     ScalarType::F64 => {
+                        if xmm_f32.contains(val) {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!("cannot Store F32 value `{val}` into PtrF64"),
+                            });
+                        }
                         let vx = get_xmm(xmm_map, val)?;
                         asm.store_indexed_f64(br, ir, vx);
+                    }
+                    ScalarType::F32 => {
+                        if !xmm_f32.contains(val) {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!("cannot Store F64 value `{val}` into PtrF32"),
+                            });
+                        }
+                        let vx = get_xmm(xmm_map, val)?;
+                        asm.store_indexed_f32(br, ir, vx);
                     }
                     ScalarType::I64 | ScalarType::U64 => {
                         let vr = get_reg(reg_map, val)?;
@@ -1117,11 +1297,19 @@ fn emit_x86_nodes(
             }
             MetalOp::Cmp { pred, lhs, rhs } => {
                 if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
-                    // Float comparison: require BOTH operands bound to XMM (fail closed on
-                    // mixed int/float operands) and record the IEEE-754 NaN-safe branch data.
+                    // Float comparison: require BOTH operands bound to XMM with matching
+                    // precision (fail closed on mixed int/float or F32/F64 operands).
                     let lx = get_xmm(xmm_map, lhs)?;
                     let rx = get_xmm(xmm_map, rhs)?;
-                    fcmp_map.insert(node.id.clone(), (*pred, lx, rx));
+                    let lf32 = xmm_f32.contains(lhs);
+                    let rf32 = xmm_f32.contains(rhs);
+                    if lf32 != rf32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 operands in Cmp `{}`", node.id),
+                        });
+                    }
+                    fcmp_map.insert(node.id.clone(), (*pred, lx, rx, lf32));
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
                     let rr = get_reg(reg_map, rhs)?;
@@ -1132,18 +1320,25 @@ fn emit_x86_nodes(
             }
             MetalOp::Select { cond, then_val, else_val } => {
                 if xmm_map.contains_key(then_val) || xmm_map.contains_key(else_val) {
-                    // Case A: F64 result. Require BOTH arms bound to XMM (fail closed on
-                    // mixed int/float select arms).
+                    // Case A: F64/F32 result. Require BOTH arms bound to XMM with matching precision.
                     let tx = get_xmm(xmm_map, then_val)?;
                     let ex = get_xmm(xmm_map, else_val)?;
+                    let tf32 = xmm_f32.contains(then_val);
+                    let ef32 = xmm_f32.contains(else_val);
+                    if tf32 != ef32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("mixed F32/F64 arms in Select `{}`", node.id),
+                        });
+                    }
                     let dst = alloc_xmm(&node.id)?;
                     // Default to `else_val`, then conditionally overwrite with `then_val`.
                     if dst != ex {
                         asm.movapd_xmm(dst, ex);
                     }
                     let mut true_patch = None;
-                    let false_patches = if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
-                        let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                    let false_patches = if let Some(&(pred, lx, rx, is_f32)) = fcmp_map.get(cond) {
+                        let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx, is_f32)?;
                         true_patch = true_p;
                         patches
                     } else if let Some(&(pred, lr, rr)) = cmp_map.get(cond) {
@@ -1199,14 +1394,19 @@ fn emit_x86_nodes(
                         asm.patch_rel32(p, end_pos);
                     }
                     xmm_map.insert(node.id.clone(), dst);
-                } else if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
+                    if tf32 {
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        xmm_f32.remove(&node.id);
+                    }
+                } else if let Some(&(pred, lx, rx, is_f32)) = fcmp_map.get(cond) {
                     // Case B: GP result values driven by a float comparison condition
                     // (e.g. `if x < 0.0 { 1 } else { 0 }`).
                     let tr = get_reg(reg_map, then_val)?;
                     let er = get_reg(reg_map, else_val)?;
                     let dst = alloc_reg(&node.id)?;
                     asm.mov_r64_r64(dst, er);
-                    let (false_patches, true_patch) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                    let (false_patches, true_patch) = emit_fcmp_branch(asm, pred, lx, rx, is_f32)?;
                     // A TRUE-target stub (only `Ne`) must land on the then-move itself.
                     if let Some(p) = true_patch {
                         asm.patch_rel32(p, asm.pos());
@@ -1269,8 +1469,8 @@ fn emit_x86_nodes(
                 // is false / unordered) and, for `Ne`, a TRUE-target (NaN != x is TRUE).
                 // `emit_fcmp_branch` returns `(false_patches, true_patch)`.
                 let mut true_patch = None;
-                let false_patches = if let Some(&(pred, lx, rx)) = fcmp_map.get(cond) {
-                    let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx)?;
+                let false_patches = if let Some(&(pred, lx, rx, is_f32)) = fcmp_map.get(cond) {
+                    let (patches, true_p) = emit_fcmp_branch(asm, pred, lx, rx, is_f32)?;
                     true_patch = true_p;
                     patches
                 } else {
@@ -1323,6 +1523,7 @@ fn emit_x86_nodes(
                 }
                 let mut then_reg_map = reg_map.clone();
                 let mut then_xmm_map = xmm_map.clone();
+                let mut then_xmm_f32 = xmm_f32.clone();
                 let mut then_cmp_map = cmp_map.clone();
                 let mut then_fcmp_map = fcmp_map.clone();
                 let mut then_idx_map = index_bytes_map.clone();
@@ -1341,6 +1542,7 @@ fn emit_x86_nodes(
                     asm,
                     &mut then_reg_map,
                     &mut then_xmm_map,
+                    &mut then_xmm_f32,
                     &mut then_cmp_map,
                     &mut then_fcmp_map,
                     &mut then_idx_map,
@@ -1365,6 +1567,7 @@ fn emit_x86_nodes(
                     }
                     let mut else_reg_map = reg_map.clone();
                     let mut else_xmm_map = xmm_map.clone();
+                    let mut else_xmm_f32 = xmm_f32.clone();
                     let mut else_cmp_map = cmp_map.clone();
                     let mut else_fcmp_map = fcmp_map.clone();
                     let mut else_idx_map = index_bytes_map.clone();
@@ -1378,6 +1581,7 @@ fn emit_x86_nodes(
                         asm,
                         &mut else_reg_map,
                         &mut else_xmm_map,
+                        &mut else_xmm_f32,
                         &mut else_cmp_map,
                         &mut else_fcmp_map,
                         &mut else_idx_map,
@@ -1414,7 +1618,7 @@ fn emit_x86_nodes(
                 // Allocate dedicated register per carry and initialize from outer `init_id`
                 // BEFORE the header check so 0-trip loops preserve initial values cleanly.
                 let mut gp_carries: Vec<(Reg64, String)> = Vec::new();
-                let mut xmm_carries: Vec<(u8, String)> = Vec::new();
+                let mut xmm_carries: Vec<(u8, String, bool)> = Vec::new();
                 for c in carries {
                     match &c.ty {
                         MetalType::Scalar(ScalarType::I64) => {
@@ -1426,20 +1630,35 @@ fn emit_x86_nodes(
                             reg_map.insert(c.phi_id.clone(), phi_r);
                             gp_carries.push((phi_r, c.next_id.clone()));
                         }
-                        MetalType::Scalar(ScalarType::F64) => {
+                        MetalType::Scalar(ScalarType::F64 | ScalarType::F32) => {
+                            let want_f32 = matches!(c.ty, MetalType::Scalar(ScalarType::F32));
+                            if xmm_f32.contains(&c.init_id) != want_f32 {
+                                return Err(MetalError::EmitError {
+                                    target: "x86_64".into(),
+                                    msg: format!(
+                                        "CountedLoop carry `{}` init `{}` precision mismatch",
+                                        c.phi_id, c.init_id
+                                    ),
+                                });
+                            }
                             let init_x = get_xmm(xmm_map, &c.init_id)?;
                             let phi_x = alloc_xmm(&c.phi_id)?;
                             if phi_x != init_x {
                                 asm.movapd_xmm(phi_x, init_x);
                             }
                             xmm_map.insert(c.phi_id.clone(), phi_x);
-                            xmm_carries.push((phi_x, c.next_id.clone()));
+                            if want_f32 {
+                                xmm_f32.insert(c.phi_id.clone());
+                            } else {
+                                xmm_f32.remove(&c.phi_id);
+                            }
+                            xmm_carries.push((phi_x, c.next_id.clone(), want_f32));
                         }
                         other => {
                             return Err(MetalError::EmitError {
                                 target: "x86_64".into(),
                                 msg: format!(
-                                    "CountedLoop carry `{}` only supports plain Scalar(I64|F64), got {other:?}",
+                                    "CountedLoop carry `{}` only supports plain Scalar(I64|F64|F32), got {other:?}",
                                     c.phi_id
                                 ),
                             });
@@ -1470,6 +1689,7 @@ fn emit_x86_nodes(
                 let mut body_reg_map = reg_map.clone();
                 body_reg_map.insert(iv_id.clone(), iv_r);
                 let mut body_xmm_map = xmm_map.clone();
+                let mut body_xmm_f32 = xmm_f32.clone();
                 let mut body_cmp_map = cmp_map.clone();
                 let mut body_fcmp_map = fcmp_map.clone();
                 let mut body_idx_map = index_bytes_map.clone();
@@ -1484,6 +1704,7 @@ fn emit_x86_nodes(
                     asm,
                     &mut body_reg_map,
                     &mut body_xmm_map,
+                    &mut body_xmm_f32,
                     &mut body_cmp_map,
                     &mut body_fcmp_map,
                     &mut body_idx_map,
@@ -1529,21 +1750,33 @@ fn emit_x86_nodes(
 
                 // Parallel-safe back-edge updates for XMM carries.
                 if xmm_carries.len() == 1 {
-                    let (phi_x, ref next_id) = xmm_carries[0];
+                    let (phi_x, ref next_id, want_f32) = xmm_carries[0];
+                    if body_xmm_f32.contains(next_id) != want_f32 {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("CountedLoop carry next `{next_id}` precision mismatch"),
+                        });
+                    }
                     let next_x = get_xmm(&body_xmm_map, next_id)?;
                     if phi_x != next_x {
                         asm.movapd_xmm(phi_x, next_x);
                     }
                 } else if xmm_carries.len() > 1 {
                     let mut next_xmms = Vec::with_capacity(xmm_carries.len());
-                    for (_, next_id) in &xmm_carries {
+                    for (_, next_id, want_f32) in &xmm_carries {
+                        if body_xmm_f32.contains(next_id) != *want_f32 {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!("CountedLoop carry next `{next_id}` precision mismatch"),
+                            });
+                        }
                         next_xmms.push(get_xmm(&body_xmm_map, next_id)?);
                     }
                     let any_alias = next_xmms.iter().enumerate().any(|(i, nx)| {
-                        xmm_carries.iter().enumerate().any(|(j, (px, _))| i != j && px == nx)
+                        xmm_carries.iter().enumerate().any(|(j, (px, _, _))| i != j && px == nx)
                     });
                     if !any_alias {
-                        for ((phi_x, _), next_x) in xmm_carries.iter().zip(next_xmms.iter()) {
+                        for ((phi_x, _, _), next_x) in xmm_carries.iter().zip(next_xmms.iter()) {
                             if phi_x != next_x {
                                 asm.movapd_xmm(*phi_x, *next_x);
                             }
@@ -1552,7 +1785,7 @@ fn emit_x86_nodes(
                         for next_x in &next_xmms {
                             emit_x86_push_xmm64(asm, *next_x);
                         }
-                        for (phi_x, _) in xmm_carries.iter().rev() {
+                        for (phi_x, _, _) in xmm_carries.iter().rev() {
                             emit_x86_pop_xmm64(asm, *phi_x);
                         }
                     }
@@ -1573,6 +1806,11 @@ fn emit_x86_nodes(
             MetalOp::VMov { val } | MetalOp::Declassify { val } => {
                 if let Some(&vx) = xmm_map.get(val) {
                     xmm_map.insert(node.id.clone(), vx);
+                    if xmm_f32.contains(val) {
+                        xmm_f32.insert(node.id.clone());
+                    } else {
+                        xmm_f32.remove(&node.id);
+                    }
                 } else {
                     let sr = get_reg(reg_map, val)?;
                     reg_map.insert(node.id.clone(), sr);
@@ -6925,8 +7163,9 @@ mod tests {
     // F32 params fail closed with a dedicated message (never mis-allocated to GP regs).
     #[test]
     fn f32_param_failclosed() {
-        let mut mod_ = MetalModule::new("f32mod");
-        let mut k = kernel(
+        // F32 params are now natively supported in zero-LLVM x86_64; F16 params still fail closed.
+        let mut mod_ok = MetalModule::new("f32mod");
+        let mut k_ok = kernel(
             "f32k",
             vec![MetalParam {
                 name: "x".into(),
@@ -6936,11 +7175,26 @@ mod tests {
             }],
             vec![MetalNode::new("ret", MetalOp::Return { value: Some("x".into()) })],
         );
-        k.ret_type = MetalType::Scalar(ScalarType::F32);
-        mod_.kernels.push(k);
-        let err = emit_metal_x86_64(&mod_, None).expect_err("F32 param must fail closed");
-        let msg = format!("{err:?}");
-        assert!(msg.contains("F32"), "unexpected error: {msg}");
+        k_ok.ret_type = MetalType::Scalar(ScalarType::F32);
+        mod_ok.kernels.push(k_ok);
+        let jit = jit_artifact(&mod_ok);
+        let f: fn(f32) -> f32 = unsafe { jit.get_fn("f32k").unwrap() };
+        assert_eq!(f(3.25f32).to_bits(), 3.25f32.to_bits());
+
+        let mut mod_f16 = MetalModule::new("f16mod");
+        let mut k_f16 = kernel(
+            "f16k",
+            vec![MetalParam {
+                name: "x".into(),
+                ty: MetalType::Scalar(ScalarType::F16),
+                class: RegClass::Xmm,
+                pin: None,
+            }],
+            vec![MetalNode::new("ret", MetalOp::Return { value: Some("x".into()) })],
+        );
+        k_f16.ret_type = MetalType::Scalar(ScalarType::F16);
+        mod_f16.kernels.push(k_f16);
+        assert!(emit_metal_x86_64(&mod_f16, None).is_err(), "F16 param must fail closed");
     }
 
     // Exhaust the XMM scratch pool fail-closed: 8 float params bind xmm0..xmm7 (live)
@@ -7974,10 +8228,10 @@ mod tests {
         assert_eq!(fc(42, 0, 100), 42);
         assert_eq!(fc(500, 0, 100), 100);
 
-        // 3. Fail-closed checks: F32 and Secret outputs must fail closed.
+        // 3. Fail-closed checks: precision mismatch (F32 output on F64 Sqrt input) and Secret Fma must fail closed.
         let mut m_bad_sqrt = m.clone();
         m_bad_sqrt.kernels[1].body[0].ty = Some(f32_ty.clone());
-        assert!(emit_metal_x86_64(&m_bad_sqrt, None).is_err(), "F32 Sqrt must fail closed");
+        assert!(emit_metal_x86_64(&m_bad_sqrt, None).is_err(), "F32 output on F64 Sqrt must fail closed");
 
         let mut m_bad_fma = m.clone();
         m_bad_fma.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
@@ -8523,5 +8777,245 @@ mod tests {
                 assert_eq!(c_mat[i * n + j].to_bits(), want.to_bits(), "matmul ({i},{j})");
             }
         }
+    }
+
+    #[test]
+    fn test_x86_64_f32_saxpy_sgemm_sqrt_fma_relu_and_fail_closed() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. saxpy_f32(y, x, alpha, n) -> i64 using F32 FMA (`vfmadd231ss`) + load/store_indexed_f32
+        let f_saxpy = PolyFunction {
+            name: "saxpy_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("y", PolyType::PtrF32),
+                Param::new("x", PolyType::PtrF32),
+                Param::new("alpha", PolyType::F32),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::IndexAssign {
+                        array: "y".into(),
+                        index: Expr::Var { name: "i".into() },
+                        value: Expr::Call {
+                            callee: "fmaf".into(),
+                            args: vec![
+                                Expr::Var { name: "alpha".into() },
+                                Expr::Index { base: Box::new(Expr::Var { name: "x".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                                Expr::Index { base: Box::new(Expr::Var { name: "y".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                            ],
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "n".into() }) },
+            ],
+        };
+
+        // 2. sgemm_f32(C, A, B, M, N, K) -> i64 (3D F32 matmul with F32 CountedLoop carry + callee-saved GP pool!)
+        let f_sgemm = PolyFunction {
+            name: "sgemm_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("c", PolyType::PtrF32),
+                Param::new("a", PolyType::PtrF32),
+                Param::new("b", PolyType::PtrF32),
+                Param::new("m", PolyType::I64),
+                Param::new("n", PolyType::I64),
+                Param::new("k_dim", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "m".into() },
+                    step: None,
+                    body: vec![Stmt::ForRange {
+                        var: "j".into(),
+                        start: Expr::IntLit { value: 0 },
+                        end: Expr::Var { name: "n".into() },
+                        step: None,
+                        body: vec![
+                            Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F32), init: Expr::FloatLit { value: 0.0 } },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::IntLit { value: 0 },
+                                end: Expr::Var { name: "k_dim".into() },
+                                step: None,
+                                body: vec![Stmt::Assign {
+                                    name: "acc".into(),
+                                    value: Expr::Call {
+                                        callee: "fmaf".into(),
+                                        args: vec![
+                                            Expr::Index {
+                                                base: Box::new(Expr::Var { name: "a".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "k_dim".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "k".into() }),
+                                                }),
+                                            },
+                                            Expr::Index {
+                                                base: Box::new(Expr::Var { name: "b".into() }),
+                                                index: Box::new(Expr::BinOp {
+                                                    op: BinOp::Add,
+                                                    lhs: Box::new(Expr::BinOp {
+                                                        op: BinOp::Mul,
+                                                        lhs: Box::new(Expr::Var { name: "k".into() }),
+                                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                                    }),
+                                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                                }),
+                                            },
+                                            Expr::Var { name: "acc".into() },
+                                        ],
+                                    },
+                                }],
+                            },
+                            Stmt::IndexAssign {
+                                array: "c".into(),
+                                index: Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Var { name: "i".into() }),
+                                        rhs: Box::new(Expr::Var { name: "n".into() }),
+                                    }),
+                                    rhs: Box::new(Expr::Var { name: "j".into() }),
+                                },
+                                value: Expr::Var { name: "acc".into() },
+                            },
+                        ],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "m".into() }) },
+            ],
+        };
+
+        // 3. hypot_relu_f32(x, y): tests sqrtf + fmaf + ucomiss Select merge + NaN handling
+        let f_hr = PolyFunction {
+            name: "hypot_relu_f32".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("x", PolyType::F32), Param::new("y", PolyType::F32)],
+            ret_type: PolyType::F32,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "rx".into(), ty: Some(PolyType::F32), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var { name: "x".into() }),
+                        rhs: Box::new(Expr::FloatLit { value: 0.0 }),
+                    },
+                    then_body: vec![Stmt::Assign { name: "rx".into(), value: Expr::Var { name: "x".into() } }],
+                    else_body: vec![Stmt::Assign { name: "rx".into(), value: Expr::FloatLit { value: 0.0 } }],
+                },
+                Stmt::Return {
+                    value: Some(Expr::Call {
+                        callee: "sqrtf".into(),
+                        args: vec![Expr::Call {
+                            callee: "fmaf".into(),
+                            args: vec![
+                                Expr::Var { name: "rx".into() },
+                                Expr::Var { name: "rx".into() },
+                                Expr::BinOp {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(Expr::Var { name: "y".into() }),
+                                    rhs: Box::new(Expr::Var { name: "y".into() }),
+                                },
+                            ],
+                        }],
+                    }),
+                },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "m_f32".into(),
+            functions: vec![f_saxpy, f_sgemm, f_hr],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("F32 kernels must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+
+        let saxpy_fn: fn(*mut f32, *const f32, f32, i64) -> i64 = unsafe { jit.get_fn("saxpy_f32").unwrap() };
+        let sgemm_fn: fn(*mut f32, *const f32, *const f32, i64, i64, i64) -> i64 = unsafe { jit.get_fn("sgemm_f32").unwrap() };
+        let hr_fn: fn(f32, f32) -> f32 = unsafe { jit.get_fn("hypot_relu_f32").unwrap() };
+
+        // saxpy_f32 exact single-rounding FMA bit parity
+        let x: Vec<f32> = (0..128).map(|i| (i as f32) * 0.125 - 4.0).collect();
+        let mut y: Vec<f32> = (0..128).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        let y0 = y.clone();
+        assert_eq!(saxpy_fn(y.as_mut_ptr(), x.as_ptr(), 1.75f32, 128), 128);
+        for i in 0..128 {
+            let want = 1.75f32.mul_add(x[i], y0[i]);
+            assert_eq!(y[i].to_bits(), want.to_bits(), "saxpy_f32[{i}]");
+        }
+
+        // sgemm_f32 exact bit parity
+        let (m, n, k_dim) = (4usize, 5usize, 6usize);
+        let a_m: Vec<f32> = (0..m * k_dim).map(|t| (t as f32) * 0.3 - 1.5).collect();
+        let b_m: Vec<f32> = (0..k_dim * n).map(|t| (t as f32) * 0.2 + 0.5).collect();
+        let mut c_m = vec![0.0f32; m * n];
+        assert_eq!(sgemm_fn(c_m.as_mut_ptr(), a_m.as_ptr(), b_m.as_ptr(), m as i64, n as i64, k_dim as i64), m as i64);
+        for i in 0..m {
+            for j in 0..n {
+                let mut want = 0.0f32;
+                for k in 0..k_dim {
+                    want = a_m[i * k_dim + k].mul_add(b_m[k * n + j], want);
+                }
+                assert_eq!(c_m[i * n + j].to_bits(), want.to_bits(), "sgemm_f32({i},{j})");
+            }
+        }
+
+        // hypot_relu_f32 bit parity (including negative x -> 0, NaN -> 0)
+        assert_eq!(hr_fn(3.0f32, 4.0f32).to_bits(), 5.0f32.to_bits());
+        assert_eq!(hr_fn(-3.0f32, 4.0f32).to_bits(), 4.0f32.to_bits());
+        assert_eq!(hr_fn(f32::NAN, 4.0f32).to_bits(), 4.0f32.to_bits());
+
+        // Fail-closed: mixed F32 + F64 Add must be rejected by emit_metal_x86_64!
+        let mut m_mix = MetalModule::new("mix_f32_f64");
+        let mut k_mix = kernel(
+            "mix",
+            vec![
+                MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "b".into(), ty: MetalType::Scalar(ScalarType::F64), class: RegClass::Xmm, pin: None },
+            ],
+            vec![
+                MetalNode::new("s", MetalOp::Add { lhs: "a".into(), rhs: "b".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+                MetalNode::new("ret", MetalOp::Return { value: Some("s".into()) }),
+            ],
+        );
+        k_mix.ret_type = MetalType::Scalar(ScalarType::F64);
+        m_mix.kernels.push(k_mix);
+        assert!(emit_metal_x86_64(&m_mix, None).is_err(), "mixed F32+F64 Add must fail closed");
     }
 }

@@ -631,32 +631,47 @@ fn verify_block(
                 let _ = record_use(val, env, diags);
             }
             MetalOp::Sqrt { val } => {
+                let mut in_scalar: Option<ScalarType> = None;
                 if let Some((ty, _, _)) = record_use(val, env, diags) {
-                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
-                        push_diag(
-                            diags,
-                            RuleId::V2,
-                            &k.name,
-                            &node.id,
-                            format!(
-                                "Sqrt requires Scalar(F64) operand, got {:?}",
-                                ty.strip_secret()
-                            ),
-                        );
+                    match ty.strip_secret() {
+                        MetalType::Scalar(s @ (ScalarType::F64 | ScalarType::F32)) => {
+                            in_scalar = Some(*s);
+                        }
+                        other => {
+                            push_diag(
+                                diags,
+                                RuleId::V2,
+                                &k.name,
+                                &node.id,
+                                format!("Sqrt requires Scalar(F64|F32) operand, got {other:?}"),
+                            );
+                        }
                     }
                 }
                 if let Some(out_ty) = &node.ty {
-                    if !matches!(out_ty.strip_secret(), MetalType::Scalar(ScalarType::F64)) {
-                        push_diag(
-                            diags,
-                            RuleId::V2,
-                            &k.name,
-                            &node.id,
-                            format!(
-                                "Sqrt output must be Scalar(F64), got {:?}",
-                                out_ty.strip_secret()
-                            ),
-                        );
+                    match out_ty.strip_secret() {
+                        MetalType::Scalar(os @ (ScalarType::F64 | ScalarType::F32)) => {
+                            if let Some(is) = in_scalar {
+                                if is != *os {
+                                    push_diag(
+                                        diags,
+                                        RuleId::V2,
+                                        &k.name,
+                                        &node.id,
+                                        format!("Sqrt precision mismatch: input {is:?} vs output {os:?}"),
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            push_diag(
+                                diags,
+                                RuleId::V2,
+                                &k.name,
+                                &node.id,
+                                format!("Sqrt output must be Scalar(F64|F32), got {other:?}"),
+                            );
+                        }
                     }
                 }
             }
@@ -1396,13 +1411,13 @@ fn verify_block(
                 let iv_cls = if k.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp };
                 l_env.vals.insert(iv_id.clone(), (MetalType::Scalar(ScalarType::I64), iv_cls, false));
                 for c in carries {
-                    if !matches!(c.ty, MetalType::Scalar(ScalarType::I64 | ScalarType::F64)) {
+                    if !matches!(c.ty, MetalType::Scalar(ScalarType::I64 | ScalarType::F64 | ScalarType::F32)) {
                         push_diag(
                             diags,
                             RuleId::V2,
                             &k.name,
                             &node.id,
-                            format!("CountedLoop carry `{}` must be plain Scalar(I64|F64), got {:?}", c.phi_id, c.ty),
+                            format!("CountedLoop carry `{}` must be plain Scalar(I64|F64|F32), got {:?}", c.phi_id, c.ty),
                         );
                     }
                     if let Some((ity, _, isec)) = record_use(&c.init_id, env, diags) {
@@ -1433,7 +1448,7 @@ fn verify_block(
                     }
                     let cls = if k.target.is_gpu() {
                         RegClass::Vgpr
-                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64)) {
+                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         RegClass::Xmm
                     } else {
                         RegClass::Gp
@@ -1503,7 +1518,7 @@ fn verify_block(
                     }
                     let cls = if k.target.is_gpu() {
                         RegClass::Vgpr
-                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64)) {
+                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         RegClass::Xmm
                     } else {
                         RegClass::Gp
