@@ -61,6 +61,12 @@ def _flywheel(doc: dict) -> tuple[float | None, float, float]:
     st = doc.get("loop_states") or {}
     ev = sum(float(s.get("total_evals", 0)) for s in st.values() if isinstance(s, dict))
     wi = sum(float(s.get("total_wins", 0)) for s in st.values() if isinstance(s, dict))
+    if wi == 0 and ev == 0:
+        for key in ("completed_waves", "waves_completed", "total_cycles"):
+            v = _num(doc.get(key))
+            if v is not None:
+                ev = wi = float(v)
+                break
     return _lat(doc, "cycle_latency_s", "wall_ms"), wi, ev
 
 
@@ -109,7 +115,15 @@ def _omnipack(doc: Any) -> tuple[float | None, float, float]:
 
 def _atlas(doc: dict) -> tuple[float | None, float, float]:
     s = doc.get("summary") or doc
-    caps = float(s.get("capabilities_total", s.get("models_total", 0)) or 0)
+    caps = _num(s.get("capabilities_total"))
+    if caps is None:
+        caps = _num(s.get("total_capabilities"))
+    if caps is None:
+        caps = _num(s.get("models_total"))
+    if caps is None:
+        caps = _num(s.get("total_models"))
+    if caps is None:
+        caps = float(len(doc.get("bucket1_tickets") or []))
     return _lat(doc, "scan_s", "wall_ms") or 1.0, float(caps > 0), 1.0
 
 
