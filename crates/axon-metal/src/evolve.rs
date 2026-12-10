@@ -356,6 +356,17 @@ fn collect_used_ids(op: &MetalOp, out: &mut std::collections::HashSet<String>) {
                 collect_used_ids(&n.op, out);
             }
         }
+        MetalOp::CountedLoop { start, end, carries, body, .. } => {
+            out.insert(start.clone());
+            out.insert(end.clone());
+            for c in carries {
+                out.insert(c.init_id.clone());
+                out.insert(c.next_id.clone());
+            }
+            for n in body {
+                collect_used_ids(&n.op, out);
+            }
+        }
         _ => {}
     }
 }

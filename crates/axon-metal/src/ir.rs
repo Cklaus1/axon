@@ -295,6 +295,19 @@ pub enum CmpOp {
     TestZero,
 }
 
+/// Explicit SSA loop-carried variable descriptor for `MetalOp::CountedLoop`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopCarry {
+    /// SSA name bound inside the loop body (and after loop exit) holding the carried value.
+    pub phi_id: String,
+    /// Outer SSA name supplying the initial value before iteration 0.
+    pub init_id: String,
+    /// SSA name evaluated at the end of each iteration and moved back into `phi_id`.
+    pub next_id: String,
+    /// Scalar type (`Scalar(I64)` or `Scalar(F64)`, non-Secret).
+    pub ty: MetalType,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetalOp {
@@ -435,6 +448,17 @@ pub enum MetalOp {
         cond: String,
         #[serde(default)]
         iter_tokens: Vec<String>,
+        body: Vec<MetalNode>,
+    },
+    /// Structured runtime-bound counted loop (`for iv in start..end step step`) with
+    /// explicit SSA loop-carried accumulators (`carries`).
+    CountedLoop {
+        iv_id: String,
+        start: String,
+        end: String,
+        step: i64,
+        #[serde(default)]
+        carries: Vec<LoopCarry>,
         body: Vec<MetalNode>,
     },
     /// Divergent SIMT EXEC-mask loop (`s_and_saveexec` / break mask).

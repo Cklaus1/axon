@@ -7,14 +7,14 @@
 //! caller (e.g. `axon-metal build-obj`) can fall back to
 //! `axon_polyglot::compile_module_to_x86_64` instead of silently miscompiling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axon_polyglot::{BinOp, Expr, PolyFunction, PolyModule, PolyType, Stmt, UnaryOp};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
-    AddrSpace, CmpOp, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp,
-    MetalParam, MetalType, PinSpec, RegClass, ScalarType, TargetArch, TokenKind,
+    AddrSpace, CmpOp, LoopCarry, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode,
+    MetalOp, MetalParam, MetalType, PinSpec, RegClass, ScalarType, TargetArch, TokenKind,
 };
 use crate::machine::MachineFile;
 use crate::verify::{verify_module_strict, VerifyReport};
@@ -1057,6 +1057,7 @@ impl LowerCtx {
             | MetalOp::If { .. }
             | MetalOp::Mask { .. }
             | MetalOp::Loop { .. }
+            | MetalOp::CountedLoop { .. }
             | MetalOp::WhileMask { .. }
             | MetalOp::Break
             | MetalOp::Continue => false,
@@ -1085,6 +1086,59 @@ impl LowerCtx {
                     | ScalarType::F64
             )
         )
+    }
+
+    /// Scan a runtime `CountedLoop` body for unsupported control flow (nested loops,
+    /// `break`/`continue`/`return`, or shadowing outer variables / loop induction var)
+    /// and collect all outer variables mutated inside `body` (sorted deterministically).
+    fn scan_counted_loop_body(
+        stmts: &[Stmt],
+        loop_var: &str,
+        outer_env: &HashMap<String, (String, MetalType, RegClass)>,
+        mutated_outer: &mut BTreeSet<String>,
+        target: TargetArch,
+    ) -> Result<()> {
+        for s in stmts {
+            match s {
+                Stmt::Break | Stmt::Continue | Stmt::Return { .. } => {
+                    return Err(err_unsupported(
+                        target,
+                        "`CountedLoop` body containing `break`/`continue`/`return`",
+                    ));
+                }
+                Stmt::ForRange { .. } | Stmt::While { .. } => {
+                    return Err(err_unsupported(
+                        target,
+                        "nested loop inside `CountedLoop`",
+                    ));
+                }
+                Stmt::VarDecl { name, .. } => {
+                    if name == loop_var || outer_env.contains_key(name) {
+                        return Err(err_unsupported(
+                            target,
+                            &format!("`CountedLoop` body shadows outer/loop variable `{name}`"),
+                        ));
+                    }
+                }
+                Stmt::Assign { name, .. } => {
+                    if name == loop_var {
+                        return Err(err_unsupported(
+                            target,
+                            "`CountedLoop` body reassigns loop induction variable",
+                        ));
+                    }
+                    if outer_env.contains_key(name) {
+                        mutated_outer.insert(name.clone());
+                    }
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    Self::scan_counted_loop_body(then_body, loop_var, outer_env, mutated_outer, target)?;
+                    Self::scan_counted_loop_body(else_body, loop_var, outer_env, mutated_outer, target)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Recursively scan a statement tree for `Stmt::Break` / `Stmt::Continue`.
@@ -1298,16 +1352,6 @@ impl LowerCtx {
                     out.push(MetalNode::new(self.fresh("ret"), MetalOp::Return { value: rv }));
                 }
                 Stmt::ForRange { var, start, end, step, body } => {
-                    // Compile-time SSA unrolling of constant-bound range loops.
-                    // Both bounds and the step must be integer literals; anything
-                    // dynamic fails closed so the caller falls back to the runtime
-                    // polyglot backend instead of silently miscompiling.
-                    let Some(start_val) = Self::const_int(start) else {
-                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-constant start bound"));
-                    };
-                    let Some(end_val) = Self::const_int(end) else {
-                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-constant end bound"));
-                    };
                     let step_val = match step {
                         Some(e) => {
                             let s = Self::const_int(e).ok_or_else(|| {
@@ -1320,57 +1364,163 @@ impl LowerCtx {
                         }
                         None => 1i64,
                     };
-                    // `start`/`end`/`step` are literals, so the trip count is exact and
-                    // static. Compute it in `i128` first: extreme `i64` bounds (e.g.
-                    // `start = i64::MIN`, `step = i64::MIN`) would overflow/panic the
-                    // `i64` arithmetic (or wrap in release, bypassing the unroll cap).
-                    // Reject mismatched direction and >MAX_FOR_RANGE_UNROLL cases per
-                    // the fail-closed contract.
-                    let (s128, e128, st128) = (start_val as i128, end_val as i128, step_val as i128);
-                    let trip_count = if st128 > 0 {
-                        if s128 >= e128 {
-                            return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-positive trip count (start >= end, step > 0)"));
+                    // Fast path: compile-time SSA unrolling for small constant-bound range loops
+                    // (trip_count <= MAX_FOR_RANGE_UNROLL = 64).
+                    let const_bounds = match (Self::const_int(start), Self::const_int(end)) {
+                        (Some(sv), Some(ev)) => {
+                            let (s128, e128, st128) = (sv as i128, ev as i128, step_val as i128);
+                            let tc = if st128 > 0 {
+                                if s128 >= e128 {
+                                    Some((sv, st128, 0i128))
+                                } else {
+                                    Some((sv, st128, ((e128 - s128) + st128 - 1) / st128))
+                                }
+                            } else if s128 <= e128 {
+                                Some((sv, st128, 0i128))
+                            } else {
+                                Some((sv, st128, ((s128 - e128) + (-st128) - 1) / (-st128)))
+                            };
+                            tc
                         }
-                        ((e128 - s128) + st128 - 1) / st128
-                    } else {
-                        if s128 <= e128 {
-                            return Err(err_unsupported(self.target, "`Stmt::ForRange` with non-positive trip count (start <= end, step < 0)"));
+                        _ => None,
+                    };
+                    if let Some((start_val, st128, trip_count)) = const_bounds {
+                        if trip_count == 0 {
+                            return Err(err_unsupported(
+                                self.target,
+                                if st128 > 0 {
+                                    "`Stmt::ForRange` with non-positive trip count (start >= end, step > 0)"
+                                } else {
+                                    "`Stmt::ForRange` with non-positive trip count (start <= end, step < 0)"
+                                },
+                            ));
                         }
-                        ((s128 - e128) + (-st128) - 1) / (-st128)
-                    };
-                    if trip_count > MAX_FOR_RANGE_UNROLL as i128 {
-                        return Err(err_unsupported(self.target, "`Stmt::ForRange` with trip count exceeding MAX_FOR_RANGE_UNROLL"));
+                        if trip_count <= MAX_FOR_RANGE_UNROLL as i128 {
+                            if Self::contains_break_continue(body) {
+                                return Err(err_unsupported(
+                                    self.target,
+                                    "`Stmt::ForRange` body containing `break`/`continue` (unrolling cannot honor them)",
+                                ));
+                            }
+                            let prior_outer = self.env.get(var).cloned();
+                            let var_ty = MetalType::Scalar(ScalarType::I64);
+                            let mut cur = start_val as i128;
+                            for _ in 0..trip_count {
+                                let val = i64::try_from(cur).map_err(|_| {
+                                    err_unsupported(self.target, "`Stmt::ForRange` loop var out of i64 range")
+                                })?;
+                                let id = self.fresh("forvar");
+                                let cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
+                                out.push(
+                                    MetalNode::new(id.clone(), MetalOp::IntConst { value: val })
+                                        .with_ty(var_ty.clone(), cls),
+                                );
+                                self.env.insert(var.clone(), (id, var_ty.clone(), cls));
+                                self.lower_stmts(body, out)?;
+                                cur += st128;
+                            }
+                            match prior_outer {
+                                Some(info) => self.env.insert(var.clone(), info),
+                                None => self.env.remove(var),
+                            };
+                            continue;
+                        }
                     }
-                    if Self::contains_break_continue(body) {
-                        return Err(err_unsupported(self.target, "`Stmt::ForRange` body containing `break`/`continue` (unrolling cannot honor them)"));
+
+                    // Runtime-bound or >MAX_FOR_RANGE_UNROLL counted loop on x86_64:
+                    // lower to structured SSA `MetalOp::CountedLoop` with explicit carries.
+                    if self.target != TargetArch::X86_64 {
+                        return Err(err_unsupported(
+                            self.target,
+                            "`Stmt::ForRange` with dynamic bounds or trip count > MAX_FOR_RANGE_UNROLL on non-x86_64 target",
+                        ));
                     }
-                    // Snapshot any prior outer binding of `var` so we can restore it
-                    // after the loop (loop-local SSA, no leakage into the outer scope).
-                    let prior_outer = self.env.get(var).cloned();
-                    let var_ty = MetalType::Scalar(ScalarType::I64);
-                    // Advance the loop variable iteratively in i128 to avoid the
-                    // `start + iter*step` overflow traps that extreme bounds (e.g.
-                    // start = i64::MIN, step = i64::MAX) trigger in i64 arithmetic.
-                    // Each iteration's value is in [i64::MIN, i64::MAX], so casting
-                    // back to i64 is lossless.
-                    let mut cur = s128;
-                    for _ in 0..trip_count {
-                        let val = i64::try_from(cur)
-                            .map_err(|_| err_unsupported(self.target, "`Stmt::ForRange` loop var out of i64 range"))?;
-                        let id = self.fresh("forvar");
-                        let cls = if self.target.is_gpu() { RegClass::Sgpr } else { RegClass::Gp };
-                        out.push(MetalNode::new(id.clone(), MetalOp::IntConst { value: val })
-                            .with_ty(var_ty.clone(), cls));
-                        self.env.insert(var.clone(), (id, var_ty.clone(), cls));
-                        self.lower_stmts(body, out)?;
-                        cur += st128;
+                    if i32::try_from(step_val).is_err() {
+                        return Err(err_unsupported(
+                            self.target,
+                            "`CountedLoop` step exceeds i32 immediate range",
+                        ));
                     }
-                    // Restore the outer binding (or remove `var` entirely if it was not
-                    // bound before the loop) so subsequent statements see the pre-loop env.
-                    match prior_outer {
-                        Some(info) => self.env.insert(var.clone(), info),
-                        None => self.env.remove(var),
-                    };
+                    let (start_id, start_ty, start_cls) = self.lower_expr(start, out)?;
+                    let (end_id, end_ty, end_cls) = self.lower_expr(end, out)?;
+                    if start_ty != MetalType::Scalar(ScalarType::I64)
+                        || end_ty != MetalType::Scalar(ScalarType::I64)
+                        || matches!(start_cls, RegClass::Flags | RegClass::Pred)
+                        || matches!(end_cls, RegClass::Flags | RegClass::Pred)
+                    {
+                        return Err(err_unsupported(
+                            self.target,
+                            "`CountedLoop` requires plain non-Secret Scalar(I64) start/end bounds",
+                        ));
+                    }
+                    let mut mutated_outer = BTreeSet::new();
+                    Self::scan_counted_loop_body(body, var, &self.env, &mut mutated_outer, self.target)?;
+
+                    let env_before = self.env.clone();
+                    let iv_id = self.fresh("iv");
+                    let mut carry_specs: Vec<(String, String, String, MetalType, RegClass)> = Vec::new();
+                    for vname in &mutated_outer {
+                        let (init_id, ty, cls) = env_before.get(vname).cloned().ok_or_else(|| {
+                            err_unsupported(self.target, &format!("missing outer carry `{vname}`"))
+                        })?;
+                        if !matches!(ty, MetalType::Scalar(ScalarType::I64 | ScalarType::F64))
+                            || matches!(cls, RegClass::Flags | RegClass::Pred)
+                        {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("`CountedLoop` carry `{vname}` must be plain non-Secret Scalar(I64|F64), got {ty:?}"),
+                            ));
+                        }
+                        let phi_id = self.fresh(&format!("phi_{vname}"));
+                        carry_specs.push((vname.clone(), phi_id, init_id, ty, cls));
+                    }
+
+                    // Enter loop body scope: bind `var -> iv_id` and each carry `vname -> phi_id`.
+                    self.env.insert(var.clone(), (iv_id.clone(), MetalType::Scalar(ScalarType::I64), RegClass::Gp));
+                    for (vname, phi_id, _, ty, cls) in &carry_specs {
+                        self.env.insert(vname.clone(), (phi_id.clone(), ty.clone(), *cls));
+                    }
+                    let mut loop_body = Vec::new();
+                    let body_res = self.lower_stmts(body, &mut loop_body);
+                    let env_after_body = std::mem::replace(&mut self.env, env_before);
+                    body_res?;
+                    if !self.pending_vs_tokens.is_empty() {
+                        return Err(err_unsupported(
+                            self.target,
+                            "`CountedLoop` body left pending async tokens",
+                        ));
+                    }
+
+                    let mut carries = Vec::with_capacity(carry_specs.len());
+                    for (vname, phi_id, init_id, ty, cls) in carry_specs {
+                        let (next_id, next_ty, next_cls) = env_after_body.get(&vname).cloned().ok_or_else(|| {
+                            err_unsupported(self.target, &format!("`CountedLoop` lost binding for `{vname}`"))
+                        })?;
+                        if next_ty != ty || matches!(next_cls, RegClass::Flags | RegClass::Pred) {
+                            return Err(err_unsupported(
+                                self.target,
+                                &format!("`CountedLoop` carry `{vname}` changed type from {ty:?} to {next_ty:?}"),
+                            ));
+                        }
+                        self.env.insert(vname, (phi_id.clone(), ty.clone(), cls));
+                        carries.push(LoopCarry { phi_id, init_id, next_id, ty });
+                    }
+
+                    let lid = self.fresh("cloop");
+                    out.push(
+                        MetalNode::new(
+                            lid,
+                            MetalOp::CountedLoop {
+                                iv_id,
+                                start: start_id,
+                                end: end_id,
+                                step: step_val,
+                                carries,
+                                body: loop_body,
+                            },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::Void), RegClass::Gp),
+                    );
                 }
                 other => {
                     return Err(err_unsupported(self.target, &format!("statement {other:?}")));
@@ -2387,14 +2537,17 @@ def shr_const(x: int) -> int:
             }
         };
 
-        // Dynamic end (variable `n`) must fail closed.
+        // Dynamic end (variable `n`) lowers to CountedLoop on X86_64 and fails closed on GPU.
         let dyn_end = mk(Expr::IntLit { value: 0 }, Expr::Var { name: "n".into() }, None);
+        let (mm_dyn, _) = lower_poly_to_metal(&dyn_end, TargetArch::X86_64, None)
+            .expect("dynamic ForRange end must lower to CountedLoop on X86_64");
+        assert!(mm_dyn.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. })));
         assert!(
-            lower_poly_to_metal(&dyn_end, TargetArch::X86_64, None).is_err(),
-            "dynamic ForRange end must fail closed"
+            lower_poly_to_metal(&dyn_end, TargetArch::Sm120, None).is_err(),
+            "dynamic ForRange end must fail closed on GPU"
         );
 
-        // Zero step must fail closed.
+        // Zero step and dynamic step must still fail closed on X86_64.
         let zero_step = mk(
             Expr::IntLit { value: 0 },
             Expr::IntLit { value: 8 },
@@ -2404,28 +2557,39 @@ def shr_const(x: int) -> int:
             lower_poly_to_metal(&zero_step, TargetArch::X86_64, None).is_err(),
             "zero-step ForRange must fail closed"
         );
+        let dyn_step = mk(
+            Expr::IntLit { value: 0 },
+            Expr::IntLit { value: 8 },
+            Some(Expr::Var { name: "n".into() }),
+        );
+        assert!(
+            lower_poly_to_metal(&dyn_step, TargetArch::X86_64, None).is_err(),
+            "dynamic-step ForRange must fail closed"
+        );
 
-        // 0..100 (> MAX_FOR_RANGE_UNROLL = 64) must fail closed.
+        // 0..100 (> MAX_FOR_RANGE_UNROLL = 64) lowers to CountedLoop on X86_64 and fails closed on GPU.
         let huge = mk(
             Expr::IntLit { value: 0 },
             Expr::IntLit { value: 100 },
             None,
         );
+        let (mm_huge, _) = lower_poly_to_metal(&huge, TargetArch::X86_64, None)
+            .expect("ForRange > MAX_FOR_RANGE_UNROLL must lower to CountedLoop on X86_64");
+        assert!(mm_huge.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. })));
         assert!(
-            lower_poly_to_metal(&huge, TargetArch::X86_64, None).is_err(),
-            "ForRange with trip count > MAX_FOR_RANGE_UNROLL must fail closed"
+            lower_poly_to_metal(&huge, TargetArch::Sm120, None).is_err(),
+            "ForRange with trip count > MAX_FOR_RANGE_UNROLL must fail closed on GPU"
         );
 
-        // 0..64 (== MAX_FOR_RANGE_UNROLL) must lower (boundary is inclusive).
+        // 0..64 (== MAX_FOR_RANGE_UNROLL) still unrolls cleanly (no CountedLoop).
         let boundary = mk(
             Expr::IntLit { value: 0 },
             Expr::IntLit { value: 64 },
             None,
         );
-        assert!(
-            lower_poly_to_metal(&boundary, TargetArch::X86_64, None).is_ok(),
-            "ForRange with trip count == MAX_FOR_RANGE_UNROLL must lower"
-        );
+        let (mm_b, _) = lower_poly_to_metal(&boundary, TargetArch::X86_64, None)
+            .expect("ForRange with trip count == MAX_FOR_RANGE_UNROLL must lower");
+        assert!(!mm_b.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. })));
     }
 
     #[test]
@@ -2619,13 +2783,18 @@ def shr_const(x: int) -> int:
             "extreme bounds with huge trip count must fail closed, not panic"
         );
 
-        // start = i64::MAX - 1, end = i64::MAX + 1 (wraps as literal? no: use max), step = 1
-        // -> i64 subtraction (end - start) + step - 1 = 2, fine; but ensure the cap
-        // check still rejects a 65-trip range near the extremes.
+        // 65-trip range at i64::MIN exceeds MAX_FOR_RANGE_UNROLL (64): lowers via
+        // CountedLoop on X86_64 (never unrolled into 65 copies) and fails closed on GPU.
         let m3 = mk(i64::MIN, i64::MIN + 65, 1);
+        let (mm3, _) = lower_poly_to_metal(&m3, TargetArch::X86_64, None)
+            .expect("65-trip range at i64::MIN must lower via CountedLoop on X86_64");
         assert!(
-            lower_poly_to_metal(&m3, TargetArch::X86_64, None).is_err(),
-            "65-trip range at i64::MIN must fail closed"
+            mm3.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. })),
+            "65-trip range must emit CountedLoop, not unroll"
+        );
+        assert!(
+            lower_poly_to_metal(&m3, TargetArch::Sm120, None).is_err(),
+            "65-trip range at i64::MIN must fail closed on GPU"
         );
     }
 

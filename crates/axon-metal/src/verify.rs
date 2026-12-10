@@ -1353,6 +1353,182 @@ fn verify_block(
                 env.secret_mem_bases.extend(l_env.secret_mem_bases);
                 continue;
             }
+            MetalOp::CountedLoop { iv_id, start, end, step, carries, body } => {
+                if *step == 0 {
+                    push_diag(
+                        diags,
+                        RuleId::V9,
+                        &k.name,
+                        &node.id,
+                        "CountedLoop step must be non-zero",
+                    );
+                }
+                if let Some((ty, _, sec)) = record_use(start, env, diags) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!("CountedLoop start must be Scalar(I64), got {:?}", ty.strip_secret()),
+                        );
+                    }
+                    if k.constant_time && sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent CountedLoop start violates V15");
+                    }
+                }
+                if let Some((ty, _, sec)) = record_use(end, env, diags) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!("CountedLoop end must be Scalar(I64), got {:?}", ty.strip_secret()),
+                        );
+                    }
+                    if k.constant_time && sec {
+                        push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent CountedLoop end violates V15");
+                    }
+                }
+                let mut l_env = env.clone();
+                l_env.in_loop_depth += 1;
+                let iv_cls = if k.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp };
+                l_env.vals.insert(iv_id.clone(), (MetalType::Scalar(ScalarType::I64), iv_cls, false));
+                for c in carries {
+                    if !matches!(c.ty, MetalType::Scalar(ScalarType::I64 | ScalarType::F64)) {
+                        push_diag(
+                            diags,
+                            RuleId::V2,
+                            &k.name,
+                            &node.id,
+                            format!("CountedLoop carry `{}` must be plain Scalar(I64|F64), got {:?}", c.phi_id, c.ty),
+                        );
+                    }
+                    if let Some((ity, _, isec)) = record_use(&c.init_id, env, diags) {
+                        if ity.strip_secret() != c.ty.strip_secret() {
+                            push_diag(
+                                diags,
+                                RuleId::V2,
+                                &k.name,
+                                &node.id,
+                                format!(
+                                    "CountedLoop carry `{}` init `{}` type {:?} != {:?}",
+                                    c.phi_id,
+                                    c.init_id,
+                                    ity.strip_secret(),
+                                    c.ty.strip_secret()
+                                ),
+                            );
+                        }
+                        if isec || c.ty.is_secret() {
+                            push_diag(
+                                diags,
+                                RuleId::V15,
+                                &k.name,
+                                &node.id,
+                                format!("CountedLoop carry `{}` cannot be Secret", c.phi_id),
+                            );
+                        }
+                    }
+                    let cls = if k.target.is_gpu() {
+                        RegClass::Vgpr
+                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64)) {
+                        RegClass::Xmm
+                    } else {
+                        RegClass::Gp
+                    };
+                    if l_env.vals.contains_key(&c.phi_id) {
+                        push_diag(
+                            diags,
+                            RuleId::V1,
+                            &k.name,
+                            &node.id,
+                            format!("duplicate SSA definition for CountedLoop carry `{}`", c.phi_id),
+                        );
+                    } else {
+                        l_env.vals.insert(c.phi_id.clone(), (c.ty.clone(), cls, false));
+                    }
+                }
+                let pre_tokens = env.token_keys();
+                l_env.loop_iter_tokens = Some(pre_tokens.clone());
+                verify_block(k, machine, post_isel, body, &mut l_env, diags);
+                if l_env.token_keys() != pre_tokens {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "CountedLoop back-edge token invariant violated: entry={pre_tokens:?} != backedge={:?}",
+                            l_env.token_keys()
+                        ),
+                    );
+                }
+                for c in carries {
+                    match l_env.vals.get(&c.next_id) {
+                        None => push_diag(
+                            diags,
+                            RuleId::V1,
+                            &k.name,
+                            &node.id,
+                            format!("CountedLoop carry `{}` references undefined next value `{}`", c.phi_id, c.next_id),
+                        ),
+                        Some((nty, _, nsec)) => {
+                            if nty.strip_secret() != c.ty.strip_secret() {
+                                push_diag(
+                                    diags,
+                                    RuleId::V2,
+                                    &k.name,
+                                    &node.id,
+                                    format!(
+                                        "CountedLoop carry `{}` next `{}` type {:?} != {:?}",
+                                        c.phi_id,
+                                        c.next_id,
+                                        nty.strip_secret(),
+                                        c.ty.strip_secret()
+                                    ),
+                                );
+                            }
+                            if *nsec {
+                                push_diag(
+                                    diags,
+                                    RuleId::V15,
+                                    &k.name,
+                                    &node.id,
+                                    format!("CountedLoop carry `{}` next `{}` cannot be Secret", c.phi_id, c.next_id),
+                                );
+                            }
+                        }
+                    }
+                    let cls = if k.target.is_gpu() {
+                        RegClass::Vgpr
+                    } else if matches!(c.ty, MetalType::Scalar(ScalarType::F64)) {
+                        RegClass::Xmm
+                    } else {
+                        RegClass::Gp
+                    };
+                    if env.vals.contains_key(&c.phi_id) {
+                        push_diag(
+                            diags,
+                            RuleId::V1,
+                            &k.name,
+                            &node.id,
+                            format!("duplicate SSA definition for CountedLoop carry `{}`", c.phi_id),
+                        );
+                    } else {
+                        env.vals.insert(c.phi_id.clone(), (c.ty.clone(), cls, false));
+                    }
+                }
+                if l_env.avx_state == AvxState::Dirty {
+                    env.avx_state = AvxState::Dirty;
+                }
+                env.vgpr_used = env.vgpr_used.max(l_env.vgpr_used);
+                env.sgpr_used = env.sgpr_used.max(l_env.sgpr_used);
+                env.required_features.extend(l_env.required_features);
+                env.secret_mem_bases.extend(l_env.secret_mem_bases);
+                continue;
+            }
             MetalOp::WhileMask { cond, body } => {
                 if let Some((_, _, c_sec)) = record_use(cond, env, diags) {
                     if k.constant_time && c_sec {

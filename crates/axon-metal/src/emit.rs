@@ -378,6 +378,16 @@ fn mark_op_uses(
                 mark_op_uses(&n.op, idx, body_prefix, last_use);
             }
         }
+        MetalOp::CountedLoop { start, end, carries, body, .. } => {
+            mark(start);
+            mark(end);
+            for c in carries {
+                mark(&c.init_id);
+            }
+            for n in body {
+                mark_op_uses(&n.op, idx, body_prefix, last_use);
+            }
+        }
         MetalOp::WhileMask { cond, body } => {
             mark(cond);
             for n in body {
@@ -574,6 +584,30 @@ fn emit_x86_vfmadd231sd(asm: &mut X86Asm, dst_xmm: u8, a_xmm: u8, b_xmm: u8) {
     let vex2 = 0x80 | (((!a_xmm) & 0x0F) << 3) | 0x01;
     let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (b_xmm & 7);
     asm.buf.extend_from_slice(&[0xC4, vex1, vex2, 0xB9, modrm]);
+}
+
+/// Push low 64-bit IEEE-754 double from `xmm` onto the stack (`sub rsp, 8; movsd [rsp], xmm`).
+fn emit_x86_push_xmm64(asm: &mut X86Asm, xmm: u8) {
+    assert!(xmm < 16, "xmm register index out of range: {xmm}");
+    asm.buf.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    let modrm = ((xmm & 7) << 3) | 0x04;
+    if xmm >= 8 {
+        asm.buf.extend_from_slice(&[0xF2, 0x44, 0x0F, 0x11, modrm, 0x24]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF2, 0x0F, 0x11, modrm, 0x24]);
+    }
+}
+
+/// Pop 64-bit IEEE-754 double from stack into `xmm` (`movsd xmm, [rsp]; add rsp, 8`).
+fn emit_x86_pop_xmm64(asm: &mut X86Asm, xmm: u8) {
+    assert!(xmm < 16, "xmm register index out of range: {xmm}");
+    let modrm = ((xmm & 7) << 3) | 0x04;
+    if xmm >= 8 {
+        asm.buf.extend_from_slice(&[0xF2, 0x44, 0x0F, 0x10, modrm, 0x24]);
+    } else {
+        asm.buf.extend_from_slice(&[0xF2, 0x0F, 0x10, modrm, 0x24]);
+    }
+    asm.buf.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1304,6 +1338,181 @@ fn emit_x86_nodes(
                     )?;
                     let end_pos = asm.pos();
                     asm.patch_rel32(j_end, end_pos);
+                }
+            }
+            MetalOp::CountedLoop { iv_id, start, end, step, carries, body } => {
+                if *step == 0 {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "CountedLoop step must be non-zero".into(),
+                    });
+                }
+                let step_i32 = i32::try_from(*step).map_err(|_| MetalError::EmitError {
+                    target: "x86_64".into(),
+                    msg: format!("CountedLoop step {step} exceeds i32 immediate range"),
+                })?;
+                let start_r = get_reg(reg_map, start)?;
+                let end_r = get_reg(reg_map, end)?;
+                let iv_r = alloc_reg(iv_id)?;
+                if iv_r != start_r {
+                    asm.mov_r64_r64(iv_r, start_r);
+                }
+
+                // Allocate dedicated register per carry and initialize from outer `init_id`
+                // BEFORE the header check so 0-trip loops preserve initial values cleanly.
+                let mut gp_carries: Vec<(Reg64, String)> = Vec::new();
+                let mut xmm_carries: Vec<(u8, String)> = Vec::new();
+                for c in carries {
+                    match &c.ty {
+                        MetalType::Scalar(ScalarType::I64) => {
+                            let init_r = get_reg(reg_map, &c.init_id)?;
+                            let phi_r = alloc_reg(&c.phi_id)?;
+                            if phi_r != init_r {
+                                asm.mov_r64_r64(phi_r, init_r);
+                            }
+                            reg_map.insert(c.phi_id.clone(), phi_r);
+                            gp_carries.push((phi_r, c.next_id.clone()));
+                        }
+                        MetalType::Scalar(ScalarType::F64) => {
+                            let init_x = get_xmm(xmm_map, &c.init_id)?;
+                            let phi_x = alloc_xmm(&c.phi_id)?;
+                            if phi_x != init_x {
+                                asm.movapd_xmm(phi_x, init_x);
+                            }
+                            xmm_map.insert(c.phi_id.clone(), phi_x);
+                            xmm_carries.push((phi_x, c.next_id.clone()));
+                        }
+                        other => {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!(
+                                    "CountedLoop carry `{}` only supports plain Scalar(I64|F64), got {other:?}",
+                                    c.phi_id
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // Loop header: exit immediately if iv >= end (step > 0) or iv <= end (step < 0).
+                let hdr_pos = asm.pos();
+                asm.cmp_r64_r64(iv_r, end_r);
+                let j_exit = asm.jcc_rel32_placeholder(if *step > 0 { 0x8D } else { 0x8E });
+
+                // Pin every outer-owned register + `iv_id` + `end` + all carry `phi_id`s so
+                // body scratch recycling never clobbers loop-live state across iterations.
+                let mut loop_pinned = outer_pinned.clone();
+                loop_pinned.insert(iv_id.clone());
+                loop_pinned.insert(end.clone());
+                for (_, owner) in reg_owner.iter() {
+                    loop_pinned.insert(owner.clone());
+                }
+                for (_, owner) in xmm_owner.iter() {
+                    loop_pinned.insert(owner.clone());
+                }
+                for c in carries {
+                    loop_pinned.insert(c.phi_id.clone());
+                }
+
+                let mut body_reg_map = reg_map.clone();
+                body_reg_map.insert(iv_id.clone(), iv_r);
+                let mut body_xmm_map = xmm_map.clone();
+                let mut body_cmp_map = cmp_map.clone();
+                let mut body_fcmp_map = fcmp_map.clone();
+                let mut body_idx_map = index_bytes_map.clone();
+                let mut body_free = free_regs.clone();
+                let mut body_owner = reg_owner.clone();
+                let mut body_free_x = free_xmms.clone();
+                let mut body_owner_x = xmm_owner.clone();
+
+                emit_x86_nodes(
+                    body,
+                    no_frame,
+                    asm,
+                    &mut body_reg_map,
+                    &mut body_xmm_map,
+                    &mut body_cmp_map,
+                    &mut body_fcmp_map,
+                    &mut body_idx_map,
+                    &mut body_free,
+                    &mut body_owner,
+                    &mut body_free_x,
+                    &mut body_owner_x,
+                    &loop_pinned,
+                )?;
+
+                // Parallel-safe back-edge updates for GP carries (handles swap cycles like a,b=b,a).
+                if gp_carries.len() == 1 {
+                    let (phi_r, ref next_id) = gp_carries[0];
+                    let next_r = get_reg(&body_reg_map, next_id)?;
+                    if phi_r != next_r {
+                        asm.mov_r64_r64(phi_r, next_r);
+                    }
+                } else if gp_carries.len() > 1 {
+                    let mut next_regs = Vec::with_capacity(gp_carries.len());
+                    for (_, next_id) in &gp_carries {
+                        next_regs.push(get_reg(&body_reg_map, next_id)?);
+                    }
+                    let any_alias = next_regs.iter().enumerate().any(|(i, nr)| {
+                        gp_carries.iter().enumerate().any(|(j, (pr, _))| i != j && pr == nr)
+                    });
+                    if !any_alias {
+                        for ((phi_r, _), next_r) in gp_carries.iter().zip(next_regs.iter()) {
+                            if phi_r != next_r {
+                                asm.mov_r64_r64(*phi_r, *next_r);
+                            }
+                        }
+                    } else {
+                        for next_r in &next_regs {
+                            asm.push_r64(*next_r);
+                        }
+                        for (phi_r, _) in gp_carries.iter().rev() {
+                            asm.pop_r64(*phi_r);
+                        }
+                    }
+                }
+
+                // Parallel-safe back-edge updates for XMM carries.
+                if xmm_carries.len() == 1 {
+                    let (phi_x, ref next_id) = xmm_carries[0];
+                    let next_x = get_xmm(&body_xmm_map, next_id)?;
+                    if phi_x != next_x {
+                        asm.movapd_xmm(phi_x, next_x);
+                    }
+                } else if xmm_carries.len() > 1 {
+                    let mut next_xmms = Vec::with_capacity(xmm_carries.len());
+                    for (_, next_id) in &xmm_carries {
+                        next_xmms.push(get_xmm(&body_xmm_map, next_id)?);
+                    }
+                    let any_alias = next_xmms.iter().enumerate().any(|(i, nx)| {
+                        xmm_carries.iter().enumerate().any(|(j, (px, _))| i != j && px == nx)
+                    });
+                    if !any_alias {
+                        for ((phi_x, _), next_x) in xmm_carries.iter().zip(next_xmms.iter()) {
+                            if phi_x != next_x {
+                                asm.movapd_xmm(*phi_x, *next_x);
+                            }
+                        }
+                    } else {
+                        for next_x in &next_xmms {
+                            emit_x86_push_xmm64(asm, *next_x);
+                        }
+                        for (phi_x, _) in xmm_carries.iter().rev() {
+                            emit_x86_pop_xmm64(asm, *phi_x);
+                        }
+                    }
+                }
+
+                // Latch: advance induction variable and jump back to header.
+                asm.add_r64_imm32(iv_r, step_i32);
+                let j_back = asm.jmp_rel32_placeholder();
+                asm.patch_rel32(j_back, hdr_pos);
+                asm.patch_rel32(j_exit, asm.pos());
+
+                // Release loop-local `iv_r` back to `free_regs` (carries stay live in outer scope).
+                reg_owner.retain(|(_, owner)| owner != iv_id);
+                if !free_regs.contains(&iv_r) {
+                    free_regs.push(iv_r);
                 }
             }
             MetalOp::VMov { val } | MetalOp::Declassify { val } => {
@@ -7715,5 +7924,276 @@ mod tests {
         let mut m_bad_fma = m.clone();
         m_bad_fma.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
         assert!(emit_metal_x86_64(&m_bad_fma, None).is_err(), "Secret Fma must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_counted_loop_dynamic_dot_axpy_countdown_fib_and_fail_closed() {
+        use crate::ir::{LoopCarry, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch};
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // 1. Dynamic dot_f64(a, b, n) -> f64 using FMA inside a runtime CountedLoop!
+        let f_dot = PolyFunction {
+            name: "dot_f64_dyn".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::Call {
+                            callee: "fma".into(),
+                            args: vec![
+                                Expr::Index { base: Box::new(Expr::Var { name: "a".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                                Expr::Index { base: Box::new(Expr::Var { name: "b".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                                Expr::Var { name: "acc".into() },
+                            ],
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+
+        // 2. Dynamic axpy_f64(y, x, alpha, n) -> i64 (0 carries, array load/store loop)
+        let f_axpy = PolyFunction {
+            name: "axpy_f64_dyn".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("y", PolyType::PtrF64),
+                Param::new("x", PolyType::PtrF64),
+                Param::new("alpha", PolyType::F64),
+                Param::new("n", PolyType::I64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::IndexAssign {
+                        array: "y".into(),
+                        index: Expr::Var { name: "i".into() },
+                        value: Expr::Call {
+                            callee: "fma".into(),
+                            args: vec![
+                                Expr::Var { name: "alpha".into() },
+                                Expr::Index { base: Box::new(Expr::Var { name: "x".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                                Expr::Index { base: Box::new(Expr::Var { name: "y".into() }), index: Box::new(Expr::Var { name: "i".into() }) },
+                            ],
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "n".into() }) },
+            ],
+        };
+
+        // 3. Dynamic 2-carry Fibonacci(n): tests swap-safe parallel GP back-edge (a, b = b, a + b)!
+        let f_fib = PolyFunction {
+            name: "fib_dyn".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "a".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::VarDecl { name: "b".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 1 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![
+                        Stmt::VarDecl {
+                            name: "nxt".into(),
+                            ty: Some(PolyType::I64),
+                            init: Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var { name: "a".into() }),
+                                rhs: Box::new(Expr::Var { name: "b".into() }),
+                            },
+                        },
+                        Stmt::Assign { name: "a".into(), value: Expr::Var { name: "b".into() } },
+                        Stmt::Assign { name: "b".into(), value: Expr::Var { name: "nxt".into() } },
+                    ],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "a".into() }) },
+            ],
+        };
+
+        // 4. Dynamic countdown loop (step = -2)
+        let f_down = PolyFunction {
+            name: "countdown_sum".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::Var { name: "n".into() },
+                    end: Expr::IntLit { value: 0 },
+                    step: Some(Expr::IntLit { value: -2 }),
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "s".into() }),
+                            rhs: Box::new(Expr::Var { name: "i".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+
+        let pm = PolyModule {
+            name: "m_cloop".into(),
+            functions: vec![f_dot, f_axpy, f_fib, f_down],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("counted loops must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+
+        let dot_fn: fn(*const f64, *const f64, i64) -> f64 = unsafe { jit.get_fn("dot_f64_dyn").unwrap() };
+        let axpy_fn: fn(*mut f64, *const f64, f64, i64) -> i64 = unsafe { jit.get_fn("axpy_f64_dyn").unwrap() };
+        let fib_fn: fn(i64) -> i64 = unsafe { jit.get_fn("fib_dyn").unwrap() };
+        let down_fn: fn(i64) -> i64 = unsafe { jit.get_fn("countdown_sum").unwrap() };
+
+        // Test dot_f64_dyn for n = -3, 0, 1, 7, 1000
+        let a: Vec<f64> = (0..1000).map(|i| (i as f64) * 0.25 - 10.0).collect();
+        let b: Vec<f64> = (0..1000).map(|i| ((i % 13) as f64) * 0.5 + 1.0).collect();
+        assert_eq!(dot_fn(a.as_ptr(), b.as_ptr(), -3), 0.0);
+        assert_eq!(dot_fn(a.as_ptr(), b.as_ptr(), 0), 0.0);
+        for n in [1i64, 7, 65, 1000] {
+            let mut want = 0.0f64;
+            for i in 0..n as usize {
+                want = a[i].mul_add(b[i], want);
+            }
+            assert_eq!(dot_fn(a.as_ptr(), b.as_ptr(), n).to_bits(), want.to_bits(), "dot_f64_dyn n={n}");
+        }
+
+        // Test axpy_f64_dyn for n = 0 and n = 257
+        let mut y: Vec<f64> = (0..257).map(|i| i as f64).collect();
+        let y_orig = y.clone();
+        assert_eq!(axpy_fn(y.as_mut_ptr(), a.as_ptr(), 2.5, 0), 0);
+        assert_eq!(y, y_orig);
+        assert_eq!(axpy_fn(y.as_mut_ptr(), a.as_ptr(), 2.5, 257), 257);
+        for i in 0..257 {
+            let want = 2.5f64.mul_add(a[i], y_orig[i]);
+            assert_eq!(y[i].to_bits(), want.to_bits(), "axpy_f64_dyn i={i}");
+        }
+
+        // Test Fibonacci (swap-safe 2-carry GP loop): fib(0)=0, fib(1)=1, fib(10)=55, fib(40)=102334155
+        assert_eq!(fib_fn(-1), 0);
+        assert_eq!(fib_fn(0), 0);
+        assert_eq!(fib_fn(1), 1);
+        assert_eq!(fib_fn(10), 55);
+        assert_eq!(fib_fn(40), 102_334_155);
+
+        // Test countdown_sum (step = -2): n=10 -> 10+8+6+4+2 = 30; n=5 -> 5+3+1 = 9; n=0 -> 0
+        assert_eq!(down_fn(-2), 0);
+        assert_eq!(down_fn(0), 0);
+        assert_eq!(down_fn(5), 9);
+        assert_eq!(down_fn(10), 30);
+
+        // 5. Direct IR test: 2-carry XMM swap cycle (x, y = y, x) + fail-closed step==0 & Secret carry
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let f64_ty = MetalType::Scalar(ScalarType::F64);
+        let mut m_xswap = MetalModule::new("xmm_swap");
+        m_xswap.kernels.push(MetalKernel {
+            name: "swap_f64".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "x0".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "y0".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+                MetalParam { name: "n".into(), ty: i64_ty.clone(), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: f64_ty.clone(),
+            body: vec![
+                MetalNode::new("z", MetalOp::IntConst { value: 0 }).with_ty(i64_ty.clone(), RegClass::Gp),
+                MetalNode::new(
+                    "lp",
+                    MetalOp::CountedLoop {
+                        iv_id: "iv".into(),
+                        start: "z".into(),
+                        end: "n".into(),
+                        step: 1,
+                        carries: vec![
+                            LoopCarry { phi_id: "px".into(), init_id: "x0".into(), next_id: "py".into(), ty: f64_ty.clone() },
+                            LoopCarry { phi_id: "py".into(), init_id: "y0".into(), next_id: "px".into(), ty: f64_ty.clone() },
+                        ],
+                        body: vec![],
+                    },
+                )
+                .with_ty(MetalType::Scalar(ScalarType::Void), RegClass::Gp),
+                MetalNode::new("ret", MetalOp::Return { value: Some("px".into()) }).with_ty(f64_ty.clone(), RegClass::Xmm),
+            ],
+        });
+        assert!(verify_module(&m_xswap, None, false).passed);
+        let jit_xs = jit_artifact(&m_xswap);
+        let f_xs: fn(f64, f64, i64) -> f64 = unsafe { jit_xs.get_fn("swap_f64").unwrap() };
+        assert_eq!(f_xs(1.25, 9.5, 0), 1.25);
+        assert_eq!(f_xs(1.25, 9.5, 1), 9.5);
+        assert_eq!(f_xs(1.25, 9.5, 2), 1.25);
+        assert_eq!(f_xs(1.25, 9.5, 7), 9.5);
+
+        // Fail-closed: step == 0 and Secret carry must be rejected by emit_metal_x86_64.
+        let mut m_zero = m_xswap.clone();
+        if let MetalOp::CountedLoop { ref mut step, .. } = m_zero.kernels[0].body[1].op {
+            *step = 0;
+        }
+        assert!(emit_metal_x86_64(&m_zero, None).is_err(), "step==0 CountedLoop must fail closed");
+
+        let mut m_sec = m_xswap.clone();
+        if let MetalOp::CountedLoop { ref mut carries, .. } = m_sec.kernels[0].body[1].op {
+            carries[0].ty = MetalType::Secret(Box::new(f64_ty));
+        }
+        assert!(emit_metal_x86_64(&m_sec, None).is_err(), "Secret carry CountedLoop must fail closed");
     }
 }
