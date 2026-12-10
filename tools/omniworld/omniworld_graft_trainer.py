@@ -380,11 +380,13 @@ class OmniWorldDynamicsLayer(nn.Module):
 
     def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False,
                  use_mla: bool = False, mla_kv_dim: int = 192,
-                 use_v5_multitimescale: bool = False):
+                 use_v5_multitimescale: bool = False,
+                 use_v6_surprise_gelu: bool = False):
         super().__init__()
         self.use_adaln_hc4 = bool(use_adaln_hc4)
         self.use_mla = bool(use_mla)
         self.use_v5_multitimescale = bool(use_v5_multitimescale)
+        self.use_v6_surprise_gelu = bool(use_v6_surprise_gelu)
         if self.use_mla:
             # nemo_zero MLA: low-rank KV latent causal attention with a zero-init output
             # gate (smooth residual identity at step 0). Placed on every 4th layer.
@@ -404,6 +406,18 @@ class OmniWorldDynamicsLayer(nn.Module):
             nn.init.normal_(self.v5_slow_proj.weight, std=0.02)
             nn.init.zeros_(self.v5_slow_proj.bias)
             self.v5_gamma = nn.Parameter(torch.zeros(d_model))
+        if self.use_v6_surprise_gelu and self.use_adaln_hc4:
+            # Phase-10 opt-in: Wave-3/6 token-wise surprise gate + 1-step shallow GELU
+            # Coconut residual on delta1. v6_gamma zero-init -> exact 0.0000 step-0
+            # identity when warm-starting; identical for T=1 ticks and T>1 sequences.
+            self.v6_coconut_fc1 = nn.Linear(d_model, d_ff // 2)
+            self.v6_coconut_fc2 = nn.Linear(d_ff // 2, d_model)
+            nn.init.normal_(self.v6_coconut_fc2.weight, std=0.02)
+            nn.init.zeros_(self.v6_coconut_fc2.bias)
+            self.v6_surprise_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.v6_surprise_proj.weight, std=0.02)
+            nn.init.zeros_(self.v6_surprise_proj.bias)
+            self.v6_gamma = nn.Parameter(torch.zeros(d_model))
         if self.use_adaln_hc4:
             # Wave 47B WorldModelBench #1: AdaLN action conditioning + 4-stream HC-4
             # hyper-connections. AdaLN starts zero-initialized so step-0 is exact
@@ -461,6 +475,15 @@ class OmniWorldDynamicsLayer(nn.Module):
                     ema_list.append(s)
                 ema_seq = torch.stack(ema_list, dim=1)  # [B, T, D]
                 delta1 = delta1 + torch.tanh(self.v5_gamma) * self.v5_slow_proj(ema_seq.to(delta1.dtype))
+            if self.use_v6_surprise_gelu:
+                # Phase-10 opt-in: 1-step shallow GELU Coconut MLP + token-wise
+                # surprise gate on delta1. v6_gamma zero-init -> tanh(0)=0 -> exact
+                # 0.0000 identity contribution at step 0. Works for T=1 ticks and T>1
+                # sequences alike (the gate and projection are elementwise/tokenwise).
+                z_coco = F.gelu(self.v6_coconut_fc2(F.gelu(self.v6_coconut_fc1(u_in))))
+                surp_gate = torch.sigmoid(torch.linalg.vector_norm(delta1.float(), dim=-1, keepdim=True).clamp_min(1e-6)).to(delta1.dtype)
+                surp = surp_gate * self.v6_surprise_proj(delta1)
+                delta1 = delta1 + torch.tanh(self.v6_gamma) * (z_coco + surp)
             x = torch.einsum("ij,btjd->btid", self.hc_a1, x) \
                 + self.hc_b1.view(1, 1, 4, 1) * delta1.unsqueeze(2)
             u_in = (x * self.hc_in2.view(1, 1, 4, 1)).sum(dim=2)  # [B, T, D]
@@ -497,7 +520,8 @@ class CereOmniWorldAdapter(nn.Module):
                  use_mla: bool = False, use_engram: bool = False,
                  mla_kv_dim: int = 192, engram_table_size: int = 4096,
                  action_vocab_size: int | None = None,
-                 use_v5_multitimescale: bool = False):
+                 use_v5_multitimescale: bool = False,
+                 use_v6_surprise_gelu: bool = False):
         super().__init__()
         self.feat_dim = feat_dim
         self.d_model = d_model
@@ -509,6 +533,7 @@ class CereOmniWorldAdapter(nn.Module):
         self.use_mla = bool(use_mla)
         self.use_engram = bool(use_engram)
         self.use_v5_multitimescale = bool(use_v5_multitimescale)
+        self.use_v6_surprise_gelu = bool(use_v6_surprise_gelu)
         self.mla_kv_dim = int(mla_kv_dim)
         self.engram_table_size = int(engram_table_size)
         # Action vocabulary size the embedding was built for. Defaults to the CURRENT
@@ -523,7 +548,8 @@ class CereOmniWorldAdapter(nn.Module):
             OmniWorldDynamicsLayer(
                 d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4,
                 use_mla=self.use_mla and ((i + 1) % 4 == 0), mla_kv_dim=self.mla_kv_dim,
-                use_v5_multitimescale=self.use_v5_multitimescale)
+                use_v5_multitimescale=self.use_v5_multitimescale,
+                use_v6_surprise_gelu=self.use_v6_surprise_gelu)
             for i in range(n_layers)
         ])
         # O(1) hashed (prev_action, action) bigram engram added to the AdaLN conditioning
@@ -917,6 +943,9 @@ def train_rtx5090_small_graft(
     use_metal_ops: bool = True,
     use_nvfp4_ste: bool = False,
     use_v5_multitimescale: bool = False,
+    use_v6_surprise_gelu: bool = False,
+    lr_scale: float = 1.0,
+    rollout_k_end: int | None = None,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -954,6 +983,13 @@ def train_rtx5090_small_graft(
             k_start = k_end = max(1, int(rollout_k))
     elif rollout_k is not None and int(rollout_k) != k_start:
         k_start = k_end = max(1, int(rollout_k))
+    # Phase-10 opt-in: explicit rollout_k_end override (when provided and > 0) replaces
+    # the profile's curriculum end-horizon (e.g. K=8->16 for H=64 stability); default
+    # None keeps the profile-driven k_end bit-for-bit.
+    if rollout_k_end is not None and int(rollout_k_end) > 0:
+        k_end = int(rollout_k_end)
+        if k_end < k_start:
+            k_start, k_end = k_end, k_start
     rollout_k = max(1, k_start)
 
     dm = int(d_model or prof["d_model"])
@@ -973,6 +1009,7 @@ def train_rtx5090_small_graft(
     engram_table_size = int(engram_table_size or prof.get("engram_table_size") or 4096)
     use_adaln_hc4 = bool(use_adaln_hc4 or prof.get("use_adaln_hc4", False))
     use_v5_multitimescale = bool(use_v5_multitimescale or prof.get("use_v5_multitimescale", False))
+    use_v6_surprise_gelu = bool(use_v6_surprise_gelu or prof.get("use_v6_surprise_gelu", False))
     # BF16 autocast: explicit flag wins, else the profile declares it, and it only ever
     # engages on CUDA (CPU runs stay fp32 — hermetic self-tests included).
     if use_bf16 is None:
@@ -1046,6 +1083,7 @@ def train_rtx5090_small_graft(
         mla_kv_dim=mla_kv_dim, engram_table_size=engram_table_size,
         action_vocab_size=len(ACTION_VOCAB),
         use_v5_multitimescale=use_v5_multitimescale,
+        use_v6_surprise_gelu=use_v6_surprise_gelu,
     ).to(device)
     # Optional NVFP4 STE swap for the output dynamics projection head: replaces the
     # FP Linear dyn_head with the Blackwell NVFP4 E2M1 RHT+STE quantized layer.
@@ -1066,6 +1104,9 @@ def train_rtx5090_small_graft(
     # Optimizer selection: adamw (default), muon_adamw (Muon on 2-D hidden matrices +
     # AdamW on rest), or lowmem_muon_8bit (BF16 Muon + blockwise INT8 AdamW states,
     # >= 3.5x optimizer-state VRAM reduction; from blackwell_nexttier_train_ops).
+    # Phase-10 opt-in lr_scale: multiplies lr_val before the optimizer is built
+    # (default 1.0 keeps every default run bit-for-bit).
+    lr_val = lr_val * float(lr_scale)
     opt: torch.optim.Optimizer
     if optimizer == 'muon_adamw':
         opt = MuonAdamW(model, lr=lr_val, weight_decay=0.01)
@@ -1097,15 +1138,15 @@ def train_rtx5090_small_graft(
 
         # Cosine LR decay for MuonAdamW
         if optimizer == 'muon_adamw':
-            lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
-            opt.set_lr_scale(lr_scale)
+            _cos_lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
+            opt.set_lr_scale(_cos_lr_scale)
         # Cosine LR decay for LowMemMuon8BitAdamW: scale muon_lr and adam_lr groups in lockstep.
         if optimizer == 'lowmem_muon_8bit':
-            lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
+            _cos_lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
             for _grp in opt.param_groups:
                 if "muon_lr" in _grp:
-                    _grp["muon_lr"] = _BASE_MUON_LR * lr_scale
-                    _grp["adam_lr"] = _BASE_ADAM_LR * lr_scale
+                    _grp["muon_lr"] = _BASE_MUON_LR * _cos_lr_scale
+                    _grp["adam_lr"] = _BASE_ADAM_LR * _cos_lr_scale
 
         # Sample batch of (episode, start_t) windows for multi-step rollout
         if _ep_batcher is not None:
@@ -1358,6 +1399,7 @@ def train_rtx5090_small_graft(
         "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
         "use_bf16": bool(use_bf16),
         "use_v5_multitimescale": bool(use_v5_multitimescale),
+        "use_v6_surprise_gelu": bool(use_v6_surprise_gelu),
         "action_vocab": list(ACTION_VOCAB), "action_vocab_size": len(ACTION_VOCAB),
     }
     if init_from_ckpt:
@@ -1401,6 +1443,8 @@ def train_rtx5090_small_graft(
         "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
         "use_bf16": bool(use_bf16),
         "use_v5_multitimescale": bool(use_v5_multitimescale),
+        "use_v6_surprise_gelu": bool(use_v6_surprise_gelu),
+        "lr_scale": float(lr_scale),
         "ctrl_loss_weight": ctrl_w,
         "loss_ctrl_final": round(loss_ctrl_final, 5) if ctrl_w > 0.0 else 0.0,
         "init_from_ckpt": str(init_from_ckpt) if init_from_ckpt else None,
@@ -1605,7 +1649,8 @@ def eval_closed_loop_rollout_and_bypass(
     # checkpoints without use_mla/use_engram default them off in the adapter ctor.
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
+                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale",
+                 "use_v6_surprise_gelu")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -1819,7 +1864,8 @@ def predict_omniworld_rollout(
     # Split provenance keys off the bundle config (see eval_closed_loop_rollout_and_bypass).
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
+                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale",
+                 "use_v6_surprise_gelu")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -2150,7 +2196,8 @@ def self_test() -> int:
             # off in the adapter ctor.
             ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                          "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                         "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
+                         "engram_table_size", "action_vocab_size", "use_v5_multitimescale",
+                         "use_v6_surprise_gelu")
             z = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg})
             z.load_state_dict(b["state_dict"])
             z.eval()
@@ -2383,6 +2430,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--use-v5-multitimescale", action="store_true", default=False,
                     help="Enable Wave-3B #1 H=64 breakthrough: causal slow-timescale EMA on "
                          "delta1 in the AdaLN/HC-4 dynamics layer (opt-in; zero-init -> step-0 identity)")
+    ap.add_argument("--use-v6-surprise-gelu", action="store_true", default=False,
+                    help="Opt-in Phase-10: Wave-3/6 token-wise surprise gate + 1-step shallow "
+                         "GELU Coconut residual on delta1 in the AdaLN/HC-4 dynamics layer "
+                         "(requires --arch-v2; zero-init v6_gamma -> step-0 identity)")
+    ap.add_argument("--lr-scale", type=float, default=1.0,
+                    help="Multiply the resolved lr before building the optimizer (default 1.0)")
+    ap.add_argument("--rollout-k-end", type=int, default=None,
+                    help="Override the curriculum end horizon (e.g. 16 for K=8->16 H=64 "
+                         "stability); default None keeps the profile's rollout_k_end")
     ap.add_argument("--no-fast-cache", action="store_true", default=False,
                     help="Disable FastTrajectoryCache binary .pt caching of JSONL loads")
     ap.add_argument("--batch-size", type=int, default=None,
@@ -2435,6 +2491,9 @@ def main(argv: list[str] | None = None) -> int:
             use_metal_ops=not args.no_metal_ops,
             use_nvfp4_ste=args.nvfp4_ste,
             use_v5_multitimescale=args.use_v5_multitimescale,
+            use_v6_surprise_gelu=args.use_v6_surprise_gelu,
+            lr_scale=args.lr_scale,
+            rollout_k_end=args.rollout_k_end,
         )
     else:
         if args.graft_records is None:
