@@ -129,12 +129,16 @@ def _atlas(doc: dict) -> tuple[float | None, float, float]:
 
 def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
     lat = _lat(doc, "scan_s", "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s", "bench_run_seconds", "elapsed_s")
+    if lat is None and isinstance(doc.get("bench"), dict):
+        lat = _lat(doc["bench"], "wall_s", "wall_ms", "cycle_latency_s")
     wa = doc.get("wrong_acc")
     if wa is None and isinstance(doc.get("bench"), dict):
         wa = doc["bench"].get("wrong_acc")
     if wa is None and isinstance(doc.get("metrics"), dict):
         wa = doc["metrics"].get("wrong_acc")
-    ok = (wa == 0) if wa is not None else bool(doc.get("all_pass"))
+    if wa is None and isinstance(doc.get("gates"), dict):
+        wa = doc["gates"].get("wrong_acc")
+    ok = (wa == 0) if wa is not None else bool(doc.get("all_pass") or (doc.get("gates") or {}).get("pass"))
     return (lat if (lat is not None and lat > 0) else 1.0), float(ok), 1.0
 
 
@@ -181,6 +185,20 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("coding_frontier_rsi", "CODING_FRONTIER_RSI_RECEIPT.json", _generic_receipt),
     ("fusen_cereworld_unified", "FUSEN_CEREWORLD_UNIFIED_RECEIPT.json", _generic_receipt),
     ("compiler_world_surrogate", "COMPILER_WORLD_SURROGATE_RECEIPT.json", _generic_receipt),
+    ("repo_swe_frontier", "REPO_SWE_FRONTIER_RECEIPT.json", _generic_receipt),
+    ("curriculum_hardness", "CURRICULUM_HARDNESS_RECEIPT.json", _generic_receipt),
+    ("security_redteam", "SECURITY_REDTEAM_RECEIPT.json", _generic_receipt),
+    ("systems_perf_vram", "SYSTEMS_PERF_VRAM_RECEIPT.json", _generic_receipt),
+    ("long_horizon_agent", "LONG_HORIZON_AGENT_RECEIPT.json", _generic_receipt),
+    ("bio_chem_world", "BIO_CHEM_WORLD_RECEIPT.json", _generic_receipt),
+    ("robotics_control", "ROBOTICS_CONTROL_RECEIPT.json", _generic_receipt),
+    ("quant_market_world", "QUANT_MARKET_WORLD_RECEIPT.json", _generic_receipt),
+    ("os_browser_agent", "OS_BROWSER_AGENT_RECEIPT.json", _generic_receipt),
+    ("av_generative_world", "AV_GENERATIVE_WORLD_RECEIPT.json", _generic_receipt),
+    ("fleet_distributed", "FLEET_DISTRIBUTED_RECEIPT.json", _generic_receipt),
+    ("legal_compliance", "LEGAL_COMPLIANCE_RECEIPT.json", _generic_receipt),
+    ("cere_omni_moe_unified", "CERE_OMNI_MOE_UNIFIED_RECEIPT.json", _generic_receipt),
+    ("omniworld_frontier_daemon", "OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json", _generic_receipt),
 ]
 
 
