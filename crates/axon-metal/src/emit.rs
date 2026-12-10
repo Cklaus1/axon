@@ -64,6 +64,10 @@ const TEMP_GP_POOL: [Reg64; 9] = [
     Reg64::Rdi,
 ];
 
+/// System V AMD64 delivers float/double args in `xmm0..xmm7`, disjoint from the GP arg regs.
+/// All 16 XMM regs are caller-saved under SysV, so every one is safe scratch here.
+const SYSV_XMM_REGS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
 /// Emit a verified `MetalModule` targeting `x86_64` directly to raw machine bytes (zero LLVM).
 pub fn emit_metal_x86_64(
     module: &MetalModule,
@@ -124,6 +128,13 @@ fn get_reg(reg_map: &HashMap<String, Reg64>, id: &str) -> Result<Reg64> {
     reg_map.get(id).copied().ok_or_else(|| MetalError::EmitError {
         target: "x86_64".into(),
         msg: format!("missing physical register binding for SSA value `{id}`"),
+    })
+}
+
+fn get_xmm(xmm_map: &HashMap<String, u8>, id: &str) -> Result<u8> {
+    xmm_map.get(id).copied().ok_or_else(|| MetalError::EmitError {
+        target: "x86_64".into(),
+        msg: format!("missing XMM register binding for SSA value `{id}`"),
     })
 }
 
@@ -290,20 +301,49 @@ fn mark_op_uses(
 fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     // Map SSA value ID -> physical GP register (and fused flag comparison / IndexBytes tables)
     let mut reg_map: HashMap<String, Reg64> = HashMap::new();
+    // Map SSA value ID -> physical XMM register for scalar `f64` values (SysV float args).
+    let mut xmm_map: HashMap<String, u8> = HashMap::new();
     let mut cmp_map: HashMap<String, (CmpOp, Reg64, Reg64)> = HashMap::new();
     let mut index_bytes_map: HashMap<String, (Reg64, ScalarType)> = HashMap::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
+    let mut used_xmms: Vec<u8> = Vec::new();
 
-    for (i, p) in k.params.iter().enumerate() {
-        if i >= SYSV_ARG_REGS.len() {
-            return Err(MetalError::EmitError {
-                target: "x86_64".into(),
-                msg: "more than 6 GP params not yet supported in direct metal emitter".into(),
-            });
+    // SysV AMD64 binds float params in `xmm0..xmm7`, independently of the GP arg regs.
+    let mut gp_idx = 0usize;
+    let mut xmm_idx = 0usize;
+    for p in &k.params {
+        match p.ty.strip_secret() {
+            MetalType::Scalar(ScalarType::F64) => {
+                if xmm_idx >= SYSV_XMM_REGS.len() {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "more than 8 float params not yet supported in direct metal x86_64 emitter".into(),
+                    });
+                }
+                let x = SYSV_XMM_REGS[xmm_idx];
+                xmm_map.insert(p.name.clone(), x);
+                used_xmms.push(x);
+                xmm_idx += 1;
+            }
+            MetalType::Scalar(ScalarType::F32) => {
+                return Err(MetalError::EmitError {
+                    target: "x86_64".into(),
+                    msg: "F32 param not yet supported in direct metal x86_64 emitter".into(),
+                });
+            }
+            _ => {
+                if gp_idx >= SYSV_ARG_REGS.len() {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "more than 6 GP params not yet supported in direct metal emitter".into(),
+                    });
+                }
+                let r = SYSV_ARG_REGS[gp_idx];
+                reg_map.insert(p.name.clone(), r);
+                used_regs.push(r);
+                gp_idx += 1;
+            }
         }
-        let r = SYSV_ARG_REGS[i];
-        reg_map.insert(p.name.clone(), r);
-        used_regs.push(r);
     }
 
     // Build caller-saved scratch register pool strictly disjoint from live arg registers;
@@ -314,6 +354,12 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         .filter(|r| !used_regs.contains(r))
         .collect();
     let mut reg_owner: Vec<(Reg64, String)> = Vec::new();
+    // All 16 XMM registers are caller-saved under SysV AMD64; only the float-arg ones are
+    // live. Iterate ascending and pop() from the back so xmm8 is allocated first (and
+    // xmm15..xmm8 in descending order) — live float params in xmm0..xmm7 are protected
+    // longest, mirroring the GP pool's pop-from-back ordering.
+    let mut free_xmms: Vec<u8> = (0u8..16u8).filter(|r| !used_xmms.contains(r)).collect();
+    let mut xmm_owner: Vec<(u8, String)> = Vec::new();
 
     if !k.no_frame {
         asm.push_r64(Reg64::Rbp);
@@ -326,10 +372,13 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         k.no_frame,
         asm,
         &mut reg_map,
+        &mut xmm_map,
         &mut cmp_map,
         &mut index_bytes_map,
         &mut free_regs,
         &mut reg_owner,
+        &mut free_xmms,
+        &mut xmm_owner,
         &outer_pinned,
     )?;
 
@@ -349,10 +398,13 @@ fn emit_x86_nodes(
     no_frame: bool,
     asm: &mut X86Asm,
     reg_map: &mut HashMap<String, Reg64>,
+    xmm_map: &mut HashMap<String, u8>,
     cmp_map: &mut HashMap<String, (CmpOp, Reg64, Reg64)>,
     index_bytes_map: &mut HashMap<String, (Reg64, ScalarType)>,
     free_regs: &mut Vec<Reg64>,
     reg_owner: &mut Vec<(Reg64, String)>,
+    free_xmms: &mut Vec<u8>,
+    xmm_owner: &mut Vec<(u8, String)>,
     outer_pinned: &std::collections::HashSet<String>,
 ) -> Result<()> {
     // Precompute exact last-use node index for every SSA value in this block so dead scratch
@@ -380,6 +432,23 @@ fn emit_x86_nodes(
             }
         }
         *reg_owner = still_live;
+        // Same last-use recycling for XMM scratch registers (all 16 are caller-saved under SysV).
+        let mut still_live_x = Vec::with_capacity(xmm_owner.len());
+        for (x, owner) in xmm_owner.drain(..) {
+            if outer_pinned.contains(&owner) {
+                still_live_x.push((x, owner));
+                continue;
+            }
+            let lu = last_use.get(&owner).copied().unwrap_or(0);
+            if lu < idx {
+                if !free_xmms.contains(&x) {
+                    free_xmms.push(x);
+                }
+            } else {
+                still_live_x.push((x, owner));
+            }
+        }
+        *xmm_owner = still_live_x;
         let mut alloc_reg = |node_id: &str| -> Result<Reg64> {
             let r = free_regs.pop().ok_or_else(|| MetalError::EmitError {
                 target: "x86_64".into(),
@@ -388,35 +457,121 @@ fn emit_x86_nodes(
             reg_owner.push((r, node_id.to_string()));
             Ok(r)
         };
+        let mut alloc_xmm = |node_id: &str| -> Result<u8> {
+            let x = free_xmms.pop().ok_or_else(|| MetalError::EmitError {
+                target: "x86_64".into(),
+                msg: format!("x86_64 caller-saved XMM pool exhausted at node `{node_id}`"),
+            })?;
+            xmm_owner.push((x, node_id.to_string()));
+            Ok(x)
+        };
         match &node.op {
             MetalOp::IntConst { value } => {
                 let dst = alloc_reg(&node.id)?;
                 asm.mov_r64_imm64(dst, *value as u64);
                 reg_map.insert(node.id.clone(), dst);
             }
+            MetalOp::FloatConst { value } => {
+                // Fail closed on F32: this path only carries scalar f64 bit patterns.
+                if let Some(MetalType::Scalar(ScalarType::F32)) = node.ty.as_ref().map(|t| t.strip_secret()) {
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "F32 float const not yet supported in direct metal x86_64 emitter".into(),
+                    });
+                }
+                let dst = alloc_xmm(&node.id)?;
+                // 100% preserve a live `Rax` (push/pop) so mixing GP and float values
+                // never silently clobbers a register another live SSA value owns.
+                let rax_live = reg_map.values().any(|r| *r == Reg64::Rax)
+                    || reg_owner.iter().any(|(r, _)| *r == Reg64::Rax)
+                    || !free_regs.contains(&Reg64::Rax);
+                if rax_live {
+                    asm.push_r64(Reg64::Rax);
+                }
+                asm.mov_r64_imm64(Reg64::Rax, value.to_bits());
+                asm.movq_xmm_rax(dst);
+                if rax_live {
+                    asm.pop_r64(Reg64::Rax);
+                }
+                xmm_map.insert(node.id.clone(), dst);
+            }
             MetalOp::Add { lhs, rhs } => {
-                let lr = get_reg(reg_map, lhs)?;
-                let rr = get_reg(reg_map, rhs)?;
-                let dst = alloc_reg(&node.id)?;
-                asm.mov_r64_r64(dst, lr);
-                asm.add_r64_r64(dst, rr);
-                reg_map.insert(node.id.clone(), dst);
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
+                    // Require BOTH operands in `xmm_map` so mixed int/float fails closed.
+                    let lx = get_xmm(xmm_map, lhs)?;
+                    let rx = get_xmm(xmm_map, rhs)?;
+                    // `alloc_xmm` only pops dead/free XMMs, so `dst` is disjoint from live lx/rx.
+                    let dst = alloc_xmm(&node.id)?;
+                    if dst != lx {
+                        asm.movapd_xmm(dst, lx);
+                    }
+                    asm.addsd_xmm(dst, rx);
+                    xmm_map.insert(node.id.clone(), dst);
+                } else {
+                    let lr = get_reg(reg_map, lhs)?;
+                    let rr = get_reg(reg_map, rhs)?;
+                    let dst = alloc_reg(&node.id)?;
+                    asm.mov_r64_r64(dst, lr);
+                    asm.add_r64_r64(dst, rr);
+                    reg_map.insert(node.id.clone(), dst);
+                }
             }
             MetalOp::Sub { lhs, rhs } => {
-                let lr = get_reg(reg_map, lhs)?;
-                let rr = get_reg(reg_map, rhs)?;
-                let dst = alloc_reg(&node.id)?;
-                asm.mov_r64_r64(dst, lr);
-                asm.sub_r64_r64(dst, rr);
-                reg_map.insert(node.id.clone(), dst);
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
+                    let lx = get_xmm(xmm_map, lhs)?;
+                    let rx = get_xmm(xmm_map, rhs)?;
+                    let dst = alloc_xmm(&node.id)?;
+                    if dst != lx {
+                        asm.movapd_xmm(dst, lx);
+                    }
+                    asm.subsd_xmm(dst, rx);
+                    xmm_map.insert(node.id.clone(), dst);
+                } else {
+                    let lr = get_reg(reg_map, lhs)?;
+                    let rr = get_reg(reg_map, rhs)?;
+                    let dst = alloc_reg(&node.id)?;
+                    asm.mov_r64_r64(dst, lr);
+                    asm.sub_r64_r64(dst, rr);
+                    reg_map.insert(node.id.clone(), dst);
+                }
             }
             MetalOp::Mul { lhs, rhs } => {
-                let lr = get_reg(reg_map, lhs)?;
-                let rr = get_reg(reg_map, rhs)?;
-                let dst = alloc_reg(&node.id)?;
-                asm.mov_r64_r64(dst, lr);
-                asm.imul_r64_r64(dst, rr);
-                reg_map.insert(node.id.clone(), dst);
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
+                    let lx = get_xmm(xmm_map, lhs)?;
+                    let rx = get_xmm(xmm_map, rhs)?;
+                    let dst = alloc_xmm(&node.id)?;
+                    if dst != lx {
+                        asm.movapd_xmm(dst, lx);
+                    }
+                    asm.mulsd_xmm(dst, rx);
+                    xmm_map.insert(node.id.clone(), dst);
+                } else {
+                    let lr = get_reg(reg_map, lhs)?;
+                    let rr = get_reg(reg_map, rhs)?;
+                    let dst = alloc_reg(&node.id)?;
+                    asm.mov_r64_r64(dst, lr);
+                    asm.imul_r64_r64(dst, rr);
+                    reg_map.insert(node.id.clone(), dst);
+                }
+            }
+            MetalOp::Div { lhs, rhs, .. } => {
+                if xmm_map.contains_key(lhs) || xmm_map.contains_key(rhs) {
+                    let lx = get_xmm(xmm_map, lhs)?;
+                    let rx = get_xmm(xmm_map, rhs)?;
+                    let dst = alloc_xmm(&node.id)?;
+                    if dst != lx {
+                        asm.movapd_xmm(dst, lx);
+                    }
+                    asm.divsd_xmm(dst, rx);
+                    xmm_map.insert(node.id.clone(), dst);
+                } else {
+                    // Integer `Div` has no dedicated lowering arm here: fail closed exactly
+                    // as the catch-all "not yet supported" error did before.
+                    return Err(MetalError::EmitError {
+                        target: "x86_64".into(),
+                        msg: "op `Div` not yet supported in direct metal x86_64 emitter".into(),
+                    });
+                }
             }
             MetalOp::BitAnd { lhs, rhs } => {
                 let lr = get_reg(reg_map, lhs)?;
@@ -522,19 +677,27 @@ fn emit_x86_nodes(
                         });
                     }
                 }
-                let dst = alloc_reg(&node.id)?;
-                match elem {
-                    ScalarType::I64 | ScalarType::U64 => asm.load_indexed_i64(dst, br, ir),
-                    ScalarType::I32 => asm.load_indexed_i32(dst, br, ir),
-                    ScalarType::U8 | ScalarType::Bool => asm.load_indexed_u8(dst, br, ir),
-                    other => {
-                        return Err(MetalError::EmitError {
-                            target: "x86_64".into(),
-                            msg: format!("unsupported Load scalar type {other:?} in direct metal x86_64 emitter"),
-                        });
+                // f64 loads live entirely in XMM: never allocate (and never touch) a GP scratch
+                // reg for them, so the GP/XMM pools stay strictly disjoint.
+                if matches!(elem, ScalarType::F64) {
+                    let dx = alloc_xmm(&node.id)?;
+                    asm.load_indexed_f64(dx, br, ir);
+                    xmm_map.insert(node.id.clone(), dx);
+                } else {
+                    let dst = alloc_reg(&node.id)?;
+                    match elem {
+                        ScalarType::I64 | ScalarType::U64 => asm.load_indexed_i64(dst, br, ir),
+                        ScalarType::I32 => asm.load_indexed_i32(dst, br, ir),
+                        ScalarType::U8 | ScalarType::Bool => asm.load_indexed_u8(dst, br, ir),
+                        other => {
+                            return Err(MetalError::EmitError {
+                                target: "x86_64".into(),
+                                msg: format!("unsupported Load scalar type {other:?} in direct metal x86_64 emitter"),
+                            });
+                        }
                     }
+                    reg_map.insert(node.id.clone(), dst);
                 }
-                reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::Store {
                 base,
@@ -550,15 +713,29 @@ fn emit_x86_nodes(
                     });
                 }
                 let br = get_reg(reg_map, base)?;
-                let vr = get_reg(reg_map, val)?;
                 let &(ir, elem) = index_bytes_map.get(byte_off).ok_or_else(|| MetalError::EmitError {
                     target: "x86_64".into(),
                     msg: format!("Store byte_off `{byte_off}` must come from IndexBytes in direct metal x86_64 emitter"),
                 })?;
+                // Check the elem type BEFORE looking the value up in `reg_map` so F64 stores
+                // don't fail looking for a GP binding that intentionally never exists.
                 match elem {
-                    ScalarType::I64 | ScalarType::U64 => asm.store_indexed_i64(br, ir, vr),
-                    ScalarType::I32 | ScalarType::U32 => asm.store_indexed_i32(br, ir, vr),
-                    ScalarType::U8 | ScalarType::Bool => asm.store_indexed_u8(br, ir, vr),
+                    ScalarType::F64 => {
+                        let vx = get_xmm(xmm_map, val)?;
+                        asm.store_indexed_f64(br, ir, vx);
+                    }
+                    ScalarType::I64 | ScalarType::U64 => {
+                        let vr = get_reg(reg_map, val)?;
+                        asm.store_indexed_i64(br, ir, vr);
+                    }
+                    ScalarType::I32 | ScalarType::U32 => {
+                        let vr = get_reg(reg_map, val)?;
+                        asm.store_indexed_i32(br, ir, vr);
+                    }
+                    ScalarType::U8 | ScalarType::Bool => {
+                        let vr = get_reg(reg_map, val)?;
+                        asm.store_indexed_u8(br, ir, vr);
+                    }
                     other => {
                         return Err(MetalError::EmitError {
                             target: "x86_64".into(),
@@ -663,20 +840,29 @@ fn emit_x86_nodes(
                 for (_, owner) in reg_owner.iter() {
                     branch_pinned.insert(owner.clone());
                 }
+                for (_, owner) in xmm_owner.iter() {
+                    branch_pinned.insert(owner.clone());
+                }
                 let mut then_reg_map = reg_map.clone();
+                let mut then_xmm_map = xmm_map.clone();
                 let mut then_cmp_map = cmp_map.clone();
                 let mut then_idx_map = index_bytes_map.clone();
                 let mut then_free = free_regs.clone();
                 let mut then_owner = reg_owner.clone();
+                let mut then_free_x = free_xmms.clone();
+                let mut then_owner_x = xmm_owner.clone();
                 emit_x86_nodes(
                     then_body,
                     no_frame,
                     asm,
                     &mut then_reg_map,
+                    &mut then_xmm_map,
                     &mut then_cmp_map,
                     &mut then_idx_map,
                     &mut then_free,
                     &mut then_owner,
+                    &mut then_free_x,
+                    &mut then_owner_x,
                     &branch_pinned,
                 )?;
                 if else_body.is_empty() {
@@ -687,19 +873,25 @@ fn emit_x86_nodes(
                     let else_pos = asm.pos();
                     asm.patch_rel32(j_else, else_pos);
                     let mut else_reg_map = reg_map.clone();
+                    let mut else_xmm_map = xmm_map.clone();
                     let mut else_cmp_map = cmp_map.clone();
                     let mut else_idx_map = index_bytes_map.clone();
                     let mut else_free = free_regs.clone();
                     let mut else_owner = reg_owner.clone();
+                    let mut else_free_x = free_xmms.clone();
+                    let mut else_owner_x = xmm_owner.clone();
                     emit_x86_nodes(
                         else_body,
                         no_frame,
                         asm,
                         &mut else_reg_map,
+                        &mut else_xmm_map,
                         &mut else_cmp_map,
                         &mut else_idx_map,
                         &mut else_free,
                         &mut else_owner,
+                        &mut else_free_x,
+                        &mut else_owner_x,
                         &branch_pinned,
                     )?;
                     let end_pos = asm.pos();
@@ -707,17 +899,28 @@ fn emit_x86_nodes(
                 }
             }
             MetalOp::VMov { val } | MetalOp::Declassify { val } => {
-                let sr = get_reg(reg_map, val)?;
-                reg_map.insert(node.id.clone(), sr);
+                if let Some(&vx) = xmm_map.get(val) {
+                    xmm_map.insert(node.id.clone(), vx);
+                } else {
+                    let sr = get_reg(reg_map, val)?;
+                    reg_map.insert(node.id.clone(), sr);
+                }
             }
             MetalOp::VZeroUpper => {
                 asm.vzeroupper();
             }
             MetalOp::Return { value } => {
                 if let Some(v) = value {
-                    let vr = get_reg(reg_map, v)?;
-                    if vr != Reg64::Rax {
-                        asm.mov_r64_r64(Reg64::Rax, vr);
+                    if let Some(&vx) = xmm_map.get(v) {
+                        // SysV returns doubles in `xmm0`.
+                        if vx != 0 {
+                            asm.movapd_xmm(0, vx);
+                        }
+                    } else {
+                        let vr = get_reg(reg_map, v)?;
+                        if vr != Reg64::Rax {
+                            asm.mov_r64_r64(Reg64::Rax, vr);
+                        }
                     }
                 }
                 if !no_frame {
@@ -5937,4 +6140,260 @@ L_EXIT:\n\
         ptx_sha256,
         external_tools_invoked: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{MemOrder, MemScope, MetalAbi, MetalParam, RegClass};
+    use axon_polyglot::native_x86_64::NativeJitModule;
+
+    fn f64_ty() -> MetalType {
+        MetalType::Scalar(ScalarType::F64)
+    }
+
+    fn f64_param(name: &str) -> MetalParam {
+        MetalParam {
+            name: name.into(),
+            ty: f64_ty(),
+            class: RegClass::Xmm,
+            pin: None,
+        }
+    }
+
+    fn kernel(name: &str, params: Vec<MetalParam>, body: Vec<MetalNode>) -> MetalKernel {
+        MetalKernel {
+            name: name.into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params,
+            ret_type: f64_ty(),
+            body,
+        }
+    }
+
+    fn jit(name: &str, params: Vec<MetalParam>, body: Vec<MetalNode>) -> NativeJitModule {
+        let mut mod_ = MetalModule::new("jitmod");
+        mod_.kernels.push(kernel(name, params, body));
+        let em = emit_metal_x86_64(&mod_, None).expect("x86_64 emit failed");
+        NativeJitModule::from_artifact(&em.artifact).expect("JIT mmap failed")
+    }
+
+    // SysV AMD64 delivers f64 args in xmm0; the pre-F64 emitter bound params to GP
+    // regs (rdi/rsi/...) and would read garbage. Kernel: return p0 * 2.5.
+    // Exercises FloatConst -> XMM scratch -> movsd multiply -> xmm0 return end-to-end.
+    #[test]
+    fn sysv_f64_param_xmm0_multiply() {
+        let body = vec![
+            MetalNode::new("c25", MetalOp::FloatConst { value: 2.5 })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("t0", MetalOp::Mul { lhs: "p0".into(), rhs: "c25".into() })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("ret", MetalOp::Return { value: Some("t0".into()) }),
+        ];
+        let j = jit("scale25", vec![f64_param("p0")], body);
+        unsafe {
+            let f: fn(f64) -> f64 = j.get_fn("scale25").expect("missing scale25 symbol");
+            assert_eq!(f(3.0), 7.5);
+            assert_eq!(f(-2.0), -5.0);
+            assert_eq!(f(0.5), 1.25);
+            assert_eq!(f(1e300), 2.5e300);
+        }
+    }
+
+    // Mixed int+float kernel must emit: GP param binds rdi, float param binds xmm0,
+    // the two pools stay disjoint and neither is mis-allocated to the other.
+    #[test]
+    fn mixed_int_float_params_bind_distinct_pools() {
+        let body = vec![
+            MetalNode::new("c3", MetalOp::FloatConst { value: 3.0 })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("t0", MetalOp::Mul { lhs: "x".into(), rhs: "c3".into() })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("ret", MetalOp::Return { value: Some("t0".into()) }),
+        ];
+        let mut mod_ = MetalModule::new("mixmod");
+        let mut k = kernel(
+            "mix",
+            vec![
+                MetalParam {
+                    name: "i".into(),
+                    ty: MetalType::Scalar(ScalarType::I64),
+                    class: RegClass::Gp,
+                    pin: None,
+                },
+                f64_param("x"),
+            ],
+            body,
+        );
+        k.name = "mix".into();
+        mod_.kernels.push(k);
+        let em = emit_metal_x86_64(&mod_, None)
+            .expect("mixed int/float param emit failed (pools collided?)");
+        assert!(!em.artifact.code.is_empty());
+        assert!(em.verify_post.passed, "post-emit verification failed: {:?}", em.verify_post.diagnostics);
+    }
+
+    // F32 params fail closed with a dedicated message (never mis-allocated to GP regs).
+    #[test]
+    fn f32_param_failclosed() {
+        let mut mod_ = MetalModule::new("f32mod");
+        let mut k = kernel(
+            "f32k",
+            vec![MetalParam {
+                name: "x".into(),
+                ty: MetalType::Scalar(ScalarType::F32),
+                class: RegClass::Xmm,
+                pin: None,
+            }],
+            vec![MetalNode::new("ret", MetalOp::Return { value: Some("x".into()) })],
+        );
+        k.ret_type = MetalType::Scalar(ScalarType::F32);
+        mod_.kernels.push(k);
+        let err = emit_metal_x86_64(&mod_, None).expect_err("F32 param must fail closed");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("F32"), "unexpected error: {msg}");
+    }
+
+    // Exhaust the XMM scratch pool fail-closed: 8 float params bind xmm0..xmm7 (live)
+    // and FloatConst `a` binds xmm8, leaving only xmm9..xmm15 (7 free). The 8 `Add`
+    // nodes below are pairwise independent (each reads two distinct params) and none
+    // is dead until the final sum chain, so peak live pressure is 9 bound + 8 temps =
+    // 17 XMMs > 16 available: last-use recycling cannot help and the 8th scratch alloc
+    // must fail closed rather than silently clobber a live register.
+    #[test]
+    fn xmm_scratch_pool_failclosed() {
+        let params: Vec<MetalParam> = (0..8).map(|i| f64_param(&format!("p{i}"))).collect();
+        let mut body = vec![
+            MetalNode::new("a", MetalOp::FloatConst { value: 1.5 })
+                .with_ty(f64_ty(), RegClass::Xmm),
+        ];
+        // 8 independent partial sums, each reading two distinct params.
+        for i in 0..8 {
+            let j = (i + 1) % 8;
+            body.push(MetalNode::new(
+                format!("s{i}"),
+                MetalOp::Add {
+                    lhs: format!("p{i}"),
+                    rhs: format!("p{j}"),
+                },
+            )
+            .with_ty(f64_ty(), RegClass::Xmm));
+        }
+        // Reduce all partial sums into `acc` so every `s_i` stays live to the end.
+        let mut prev = "s0".to_string();
+        for i in 1..8 {
+            body.push(MetalNode::new(
+                format!("acc{i}"),
+                MetalOp::Add { lhs: prev.clone(), rhs: format!("s{i}") },
+            )
+            .with_ty(f64_ty(), RegClass::Xmm));
+            prev = format!("acc{i}");
+        }
+        body.push(MetalNode::new("ret", MetalOp::Return { value: Some(prev) }));
+        let mut mod_ = MetalModule::new("flood");
+        mod_.kernels.push(kernel("flood", params, body));
+        let err = emit_metal_x86_64(&mod_, None)
+            .expect_err("XMM scratch pool exhaustion must fail closed");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("XMM"), "expected XMM exhaustion error, got: {msg}");
+    }
+
+    // End-to-end f64 memory path (the `PtrF64`/`SliceF64` shape): load x[0], multiply by
+    // 2.5, store back. Exercises IndexBytes(F64) -> load_indexed_f64 -> XMM mul ->
+    // store_indexed_f64 with a real buffer through the JIT.
+    #[test]
+    fn sysv_f64_load_store_roundtrip() {
+        // Kernel: p0 (PtrF64 base) -> i0=IntConst 0 -> ib=IndexBytes(i0, F64)
+        //        -> v0=Load[ib] -> c=FloatConst 2.5 -> t=Mul(v0,c) -> Store[ib]=t -> ret 0
+        let body = vec![
+            MetalNode::new("i0", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("ib", MetalOp::IndexBytes { idx: "i0".into(), elem: ScalarType::F64 }),
+            MetalNode::new("v0", MetalOp::Load {
+                base: "p0".into(),
+                byte_off: "ib".into(),
+                space: AddrSpace::Global,
+                async_op: false,
+                order: MemOrder::Relaxed,
+                scope: MemScope::Device,
+                align_bytes: 8,
+                claim_conflict_free: false,
+            })
+            .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("c", MetalOp::FloatConst { value: 2.5 })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("t", MetalOp::Mul { lhs: "v0".into(), rhs: "c".into() })
+                .with_ty(f64_ty(), RegClass::Xmm),
+            MetalNode::new("st", MetalOp::Store {
+                base: "p0".into(),
+                byte_off: "ib".into(),
+                val: "t".into(),
+                space: AddrSpace::Global,
+                order: MemOrder::Relaxed,
+                scope: MemScope::Device,
+                align_bytes: 8,
+                lane_injective: false,
+            }),
+            MetalNode::new("zero", MetalOp::IntConst { value: 0 }),
+            MetalNode::new("ret", MetalOp::Return { value: Some("zero".into()) }),
+        ];
+        let mut mod_ = MetalModule::new("memmod");
+        mod_.kernels.push(MetalKernel {
+            name: "memk".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![MetalParam {
+                name: "p0".into(),
+                ty: MetalType::Ptr {
+                    space: AddrSpace::Global,
+                    elem: ScalarType::F64,
+                    layout: None,
+                    residency: None,
+                    noalias: false,
+                },
+                class: RegClass::Gp,
+                pin: None,
+            }],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body,
+        });
+        let em = emit_metal_x86_64(&mod_, None).expect("f64 mem kernel emit failed");
+        assert!(em.verify_post.passed, "post-emit verify failed: {:?}", em.verify_post.diagnostics);
+        let jit = NativeJitModule::from_artifact(&em.artifact).expect("JIT mmap failed");
+        let mut buf = [1.5f64, 2.5, 3.5];
+        unsafe {
+            let f: fn(*const f64) -> i64 = jit.get_fn("memk").expect("missing memk symbol");
+            let rc = f(buf.as_ptr());
+            assert_eq!(rc, 0);
+        }
+        assert_eq!(buf[0], 3.75, "x[0] should be 1.5 * 2.5");
+        assert_eq!(buf[1], 2.5, "x[1] untouched");
+        assert_eq!(buf[2], 3.5, "x[2] untouched");
+    }
 }
