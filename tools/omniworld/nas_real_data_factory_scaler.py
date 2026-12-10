@@ -1038,11 +1038,15 @@ def build_real_omniworld_trajectories(
     out_dir: Path,
     nas_root: Path = NAS_DATASETS,
     episodes_per_world: int = 40,
-    steps_per_episode: int = 16,
+    steps_per_episode: int = 72,
     device: str = "cpu",
 ) -> dict[str, Any]:
     """Convert real NAS OS-Atlas / SYNTHETIC-1 / FNSPID / MidiCaps rows into
-    `real_external_capture` OmniWorld trajectories gateable by `omniworld_databench.py`."""
+    `real_external_capture` OmniWorld trajectories gateable by `omniworld_databench.py`.
+
+    Default steps_per_episode=72 ensures each episode natively supports full
+    closed-loop H=64 rollout evaluation (72 > 65 ticks, rollout_finite_h64 == true,
+    wrong_acc == 0) without callers needing to override the default."""
     assert_gpu_isolated(device)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1349,7 +1353,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=FACTORIES_V2, help="Output directory for scaled factories")
     ap.add_argument("--build-real-trajectories", type=Path, default=None, help="Output dir for real_external_capture OmniWorld trajectories")
     ap.add_argument("--episodes-per-world", type=int, default=200, help="Episodes per world for real trajectory builder")
-    ap.add_argument("--steps-per-episode", type=int, default=16, help="Steps per episode for real trajectory builder")
+    ap.add_argument("--steps-per-episode", type=int, default=72, help="Steps per episode for real trajectory builder (default 72, supports H=64 closed-loop rollout)")
     ap.add_argument("--ingest-audio-dir", type=Path, default=None, help="Ingest real human Think-Aloud .wav files")
     ap.add_argument("--device", default="cpu", help="Device (cpu/cuda:0 only; cuda:1 refused)")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
