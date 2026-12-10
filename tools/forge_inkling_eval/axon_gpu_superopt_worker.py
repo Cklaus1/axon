@@ -1803,9 +1803,16 @@ def run_worker(
     outer_timeout = max(int(short_bound_s) + 1800, 2400)
     res = exec_fn(gpu_queue_cmd, outer_timeout)
 
-    status = "completed_queued_gpu0" if res.get("ok") else (
-        "refused_gpu_queue" if res.get("returncode") in (2, 3) else "failed_gpu_queue"
-    )
+    stderr_text = str(res.get("stderr") or "")
+    thermal_deferred = (not res.get("ok")) and "thermal guard" in stderr_text.lower()
+    if res.get("ok"):
+        status = "completed_queued_gpu0"
+    elif thermal_deferred:
+        status = "deferred_thermal"
+    elif res.get("returncode") in (2, 3):
+        status = "refused_gpu_queue"
+    else:
+        status = "failed_gpu_queue"
     rec = {
         "schema": SCHEMA_WORKER_RUN,
         "run_id": rid,
@@ -2085,6 +2092,72 @@ def self_test() -> dict[str, Any]:
             sg_rows = read_jsonl(tmp / "ledger_sg_rej.jsonl")
             assert len(sg_rows) == 1 and sg_rows[0]["superopt_gate_ok"] is False
 
+        # 9. GPU-0 thermal safety deferral: a queued executor failing on the 82C thermal
+        #    guard must yield deferred_thermal (exit 0, guard stays fully active), while a
+        #    generic executor failure still yields failed_gpu_queue (systemd exit 1).
+        thermal_q_script = tmp / "gpu_queue_stub.py"
+        thermal_q_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        def thermal_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            _ = (cmd, timeout_s)
+            return {
+                "ok": False,
+                "returncode": 1,
+                "stderr": "gpu0_sm120_abba_bench.GpuSafetyViolation: Thermal guard tripped on GPU 0: 89.0 C > 82.0 C",
+                "elapsed_s": 0.5,
+            }
+
+        thermal_res = run_worker(
+            dry_run=False,
+            now_et="2026-12-04T22:30:00-05:00",
+            gpu_queue_script=thermal_q_script,
+            gpu0_lock=tmp / "gpu0-dev.lock",
+            queue_path=q_file,
+            hot_loop_tickets_path=tmp / "missing_tickets.jsonl",
+            dapo_out_path=dapo_p,
+            mirror_dapo_path=None,
+            ledger_path=tmp / "ledger_thermal.jsonl",
+            report_path=tmp / "report_thermal.md",
+            executor=thermal_exec,
+        )
+        assert thermal_res["status"] == "deferred_thermal", thermal_res["status"]
+        assert thermal_res["gpu_claimed"] is False
+        assert "Thermal guard tripped" in (thermal_res["queue_exec"]["stderr_tail"] or "")
+        assert thermal_res["queue_exec"]["returncode"] == 1
+        assert main(
+            [
+                "--now-et", "2026-12-04T22:30:00-05:00",
+                "--gpu-queue-script", str(thermal_q_script),
+                "--gpu0-lock", str(tmp / "gpu0-dev.lock"),
+                "--queue-path", str(q_file),
+                "--hot-loop-tickets", str(tmp / "missing_tickets.jsonl"),
+                "--dapo-out", str(dapo_p),
+                "--no-mirror-dapo",
+                "--ledger-out", str(tmp / "ledger_thermal.jsonl"),
+                "--report-out", str(tmp / "report_thermal.md"),
+            ]
+        ) == 0, "deferred_thermal must not fail the systemd unit"
+
+        def generic_fail_exec(cmd: list[str], timeout_s: int) -> dict[str, Any]:
+            _ = (cmd, timeout_s)
+            return {"ok": False, "returncode": 1, "stderr": "queue worker exploded: No space left on device", "elapsed_s": 0.5}
+
+        generic_res = run_worker(
+            dry_run=False,
+            now_et="2026-12-04T22:30:00-05:00",
+            gpu_queue_script=thermal_q_script,
+            gpu0_lock=tmp / "gpu0-dev.lock",
+            queue_path=q_file,
+            hot_loop_tickets_path=tmp / "missing_tickets.jsonl",
+            dapo_out_path=dapo_p,
+            mirror_dapo_path=None,
+            ledger_path=tmp / "ledger_generic_fail.jsonl",
+            report_path=tmp / "report_generic_fail.md",
+            executor=generic_fail_exec,
+        )
+        assert generic_res["status"] == "failed_gpu_queue", generic_res["status"]
+        assert generic_res["gpu_claimed"] is False
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "self_test": "PASS",
@@ -2099,6 +2172,7 @@ def self_test() -> dict[str, Any]:
             "dry_run_zero_gpu_claim",
             "cere_math_pregate_fail_soft_and_fail_closed",
             "cere_math_superopt_gate_pillar1_accept_and_reject",
+            "deferred_thermal_on_gpu0_thermal_guard_and_generic_fail_exit_1",
         ],
         "elapsed_ms": elapsed_ms,
     }

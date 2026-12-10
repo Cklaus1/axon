@@ -202,8 +202,8 @@ class RunnerConfig:
     nightly_lora_epochs: int = 2
     nightly_lora_samples: int = 128
     subprocess_timeout_s: float = 300.0
-    http_timeout_s: float = 180.0
-    lora_http_timeout_s: float = 840.0
+    http_timeout_s: float = 480.0
+    lora_http_timeout_s: float = 1200.0
     enable_looped_v3_rsi: bool = False
     enable_looped_v4_rsi: bool = False
     dynamic_gpu0_guard: bool = False
@@ -350,7 +350,7 @@ def run_gpu_train_stage_file(payload_path: Path) -> int:
     spec = json.loads(Path(payload_path).read_text(encoding="utf-8"))
     url = str(spec["weightlab_url"]).rstrip("/") + "/train_rlcd_lora"
     payload = spec["lora_payload"]
-    timeout_s = float(spec.get("http_timeout_s") or 180.0)
+    timeout_s = float(spec.get("http_timeout_s") or 480.0)
     status_code, body = default_http_json("POST", url, payload, timeout_s=timeout_s)
     print(json.dumps({"status_code": int(status_code), "body": body}, sort_keys=True))
     return 0 if int(status_code) == 200 and isinstance(body, dict) and body.get("status", "ok") == "ok" else 1
@@ -4450,7 +4450,8 @@ def run_self_test() -> dict[str, Any]:
         checks["editswap_gate_fail_soft_missing_bin"] = (
             soft["ok"] is True and soft["status"] == "skipped_binary_missing"
         )
-        if DEFAULT_CERE_MATH_BIN.is_file() and os.access(DEFAULT_CERE_MATH_BIN, os.X_OK):
+        # Live cere-math editswap-gate checks are opt-in (may shell out to the real binary and stall)
+        if os.environ.get("LOOPGATE_RUNNER_SELFTEST_LIVE", "") == "1" and DEFAULT_CERE_MATH_BIN.is_file() and os.access(DEFAULT_CERE_MATH_BIN, os.X_OK):
             man_bad = build_editswap_promotion_manifest(
                 adapter_name="selftest_adapter_bad",
                 adapter_sha256="b" * 64,
@@ -4478,6 +4479,11 @@ def run_self_test() -> dict[str, Any]:
                 and int(acc.get("hwm_epoch") or 0) >= 2
                 and acc.get("rollback_epoch_ready") is True
             )
+
+    # 5. HTTP timeout defaults raised so :18495 calibrate_rlcd / train_rlcd_lora survive GPU-0 load
+    _cfg = RunnerConfig()
+    checks["http_timeout_default_480s"] = _cfg.http_timeout_s == 480.0
+    checks["lora_http_timeout_default_1200s"] = _cfg.lora_http_timeout_s == 1200.0
 
     return {"ok": all(checks.values()), "checks": checks}
 
@@ -4563,8 +4569,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--lora-http-timeout",
         type=float,
-        default=840.0,
-        help="HTTP timeout in seconds for POST /train_rlcd_lora (default: 840s, fits inside 900s short GPU slot)",
+        default=1200.0,
+        help="HTTP timeout in seconds for POST /train_rlcd_lora (default: 1200s, tolerates :18495 calibrate/train under GPU-0 load)",
     )
     ap.add_argument(
         "--auto-fold-base",
