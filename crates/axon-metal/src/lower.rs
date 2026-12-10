@@ -797,7 +797,33 @@ impl LowerCtx {
                         }
                     }
                 }
-                // Fail closed on narrowing/widening/float<->int/pointer casts.
+                // Signed 64-bit integer <-> IEEE-754 f64 conversions (`cvtsi2sd` / `cvttsd2si`).
+                // Secret operands were already rejected above; F32/I32/U32/U64/pointer casts
+                // continue to fail closed.
+                if !matches!(v_cls, RegClass::Flags | RegClass::Pred) {
+                    match (&v_ty, &dst_ty) {
+                        (MetalType::Scalar(ScalarType::I64), MetalType::Scalar(ScalarType::F64)) => {
+                            let id = self.fresh("i2f");
+                            let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Xmm };
+                            out.push(
+                                MetalNode::new(id.clone(), MetalOp::IntToFloat { val: v_id })
+                                    .with_ty(MetalType::Scalar(ScalarType::F64), out_cls),
+                            );
+                            return Ok((id, MetalType::Scalar(ScalarType::F64), out_cls));
+                        }
+                        (MetalType::Scalar(ScalarType::F64), MetalType::Scalar(ScalarType::I64)) => {
+                            let id = self.fresh("f2i");
+                            let out_cls = if self.target.is_gpu() { RegClass::Vgpr } else { RegClass::Gp };
+                            out.push(
+                                MetalNode::new(id.clone(), MetalOp::FloatToInt { val: v_id })
+                                    .with_ty(MetalType::Scalar(ScalarType::I64), out_cls),
+                            );
+                            return Ok((id, MetalType::Scalar(ScalarType::I64), out_cls));
+                        }
+                        _ => {}
+                    }
+                }
+                // Fail closed on narrowing/widening/F32/unsigned-float/pointer casts.
                 Err(err_unsupported(
                     self.target,
                     &format!("cast from {v_ty:?} to {dst_ty:?}"),
@@ -2912,7 +2938,8 @@ def shr_const(x: int) -> int:
             .expect("same-type cast must lower");
         assert!(verify_module(&mm_noop, None, false).passed, "verify_module must pass for noop cast");
 
-        // 2. f64 as i64 must fail closed (float↔int conversion not supported).
+        // 2. f64 as i64 and i64 as f64 lower cleanly to FloatToInt / IntToFloat,
+        //    verify under V1-V15, and emit native x86_64 code.
         let f_f_to_i = PolyFunction {
             name: "f_to_i".into(),
             source_lang: SourceLang::Rust,
@@ -2930,9 +2957,56 @@ def shr_const(x: int) -> int:
             }],
         };
         let pm_fi = PolyModule { name: "m_fi".into(), functions: vec![f_f_to_i], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_fi, _) = lower_poly_to_metal(&pm_fi, TargetArch::X86_64, None)
+            .expect("f64 as i64 must lower to FloatToInt");
+        assert!(mm_fi.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::FloatToInt { .. })));
+        assert!(verify_module(&mm_fi, None, false).passed, "verify_module must pass for FloatToInt");
+        assert!(crate::emit::emit_metal_x86_64(&mm_fi, None).is_ok(), "emit_metal_x86_64 must succeed for FloatToInt");
+
+        let f_i_to_f = PolyFunction {
+            name: "i_to_f".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("x", PolyType::I64)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "x".into() }),
+                    target: PolyType::F64,
+                }),
+            }],
+        };
+        let pm_if = PolyModule { name: "m_if".into(), functions: vec![f_i_to_f], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_if, _) = lower_poly_to_metal(&pm_if, TargetArch::X86_64, None)
+            .expect("i64 as f64 must lower to IntToFloat");
+        assert!(mm_if.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::IntToFloat { .. })));
+        assert!(verify_module(&mm_if, None, false).passed, "verify_module must pass for IntToFloat");
+        assert!(crate::emit::emit_metal_x86_64(&mm_if, None).is_ok(), "emit_metal_x86_64 must succeed for IntToFloat");
+
+        // 3. Narrow/unsigned float<->int casts (f32 as i64, u64 as f64) must still fail closed.
+        let f_f32_to_i = PolyFunction {
+            name: "f32_to_i".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![Param::new("f", PolyType::F32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::Cast {
+                    expr: Box::new(Expr::Var { name: "f".into() }),
+                    target: PolyType::I64,
+                }),
+            }],
+        };
+        let pm_f32i = PolyModule { name: "m_f32i".into(), functions: vec![f_f32_to_i], externs: vec![], structs: vec![], enums: vec![] };
         assert!(
-            lower_poly_to_metal(&pm_fi, TargetArch::X86_64, None).is_err(),
-            "f64 as i64 must fail closed"
+            lower_poly_to_metal(&pm_f32i, TargetArch::X86_64, None).is_err(),
+            "f32 as i64 must fail closed"
         );
     }
 

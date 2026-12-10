@@ -279,6 +279,8 @@ fn mark_op_uses(
         | MetalOp::WarpReduce { val, .. }
         | MetalOp::Rsqrt { val }
         | MetalOp::Exp2 { val }
+        | MetalOp::IntToFloat { val }
+        | MetalOp::FloatToInt { val }
         | MetalOp::ViewCoherent { src: val, .. }
         | MetalOp::TransferDma { src: val, .. }
         | MetalOp::Return { value: Some(val) } => mark(val),
@@ -528,6 +530,24 @@ fn emit_x86_i64_div_rem(
     }
 }
 
+/// Emit single-instruction zero-aliasing `cvtsi2sd dst_xmm, src_r64` (`I64 -> F64`).
+fn emit_x86_cvtsi2sd(asm: &mut X86Asm, dst_xmm: u8, src_r64: Reg64) {
+    assert!(dst_xmm < 16, "xmm register index out of range: {dst_xmm}");
+    let s = src_r64 as u8;
+    let rex = 0x48 | if dst_xmm >= 8 { 0x04 } else { 0 } | if s >= 8 { 0x01 } else { 0 };
+    let modrm = 0xC0 | ((dst_xmm & 7) << 3) | (s & 7);
+    asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x2A, modrm]);
+}
+
+/// Emit single-instruction zero-aliasing `cvttsd2si dst_r64, src_xmm` (`F64 -> I64`, truncate toward zero).
+fn emit_x86_cvttsd2si(asm: &mut X86Asm, dst_r64: Reg64, src_xmm: u8) {
+    assert!(src_xmm < 16, "xmm register index out of range: {src_xmm}");
+    let d = dst_r64 as u8;
+    let rex = 0x48 | if d >= 8 { 0x04 } else { 0 } | if src_xmm >= 8 { 0x01 } else { 0 };
+    let modrm = 0xC0 | ((d & 7) << 3) | (src_xmm & 7);
+    asm.buf.extend_from_slice(&[0xF2, rex, 0x0F, 0x2C, modrm]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_x86_nodes(
     nodes: &[MetalNode],
@@ -748,6 +768,34 @@ fn emit_x86_nodes(
                 let rr = get_reg(reg_map, rhs)?;
                 let dst = alloc_reg(&node.id)?;
                 emit_x86_i64_div_rem(asm, dst, lr, rr, true, free_regs);
+                reg_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::IntToFloat { val } => {
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::F64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`IntToFloat` only supports plain Scalar(F64), got {ty:?}"),
+                        });
+                    }
+                }
+                let sr = get_reg(reg_map, val)?;
+                let dst = alloc_xmm(&node.id)?;
+                emit_x86_cvtsi2sd(asm, dst, sr);
+                xmm_map.insert(node.id.clone(), dst);
+            }
+            MetalOp::FloatToInt { val } => {
+                if let Some(ty) = &node.ty {
+                    if !matches!(ty, MetalType::Scalar(ScalarType::I64)) {
+                        return Err(MetalError::EmitError {
+                            target: "x86_64".into(),
+                            msg: format!("`FloatToInt` only supports plain Scalar(I64), got {ty:?}"),
+                        });
+                    }
+                }
+                let sx = get_xmm(xmm_map, val)?;
+                let dst = alloc_reg(&node.id)?;
+                emit_x86_cvttsd2si(asm, dst, sx);
                 reg_map.insert(node.id.clone(), dst);
             }
             MetalOp::BitAnd { lhs, rhs } => {
@@ -7303,5 +7351,138 @@ mod tests {
             ],
         });
         assert!(emit_metal_x86_64(&m3, None).is_err(), "U64 Div must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_int_to_float_and_float_to_int_live_jit_and_fail_closed() {
+        use crate::ir::{MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch};
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let f64_ty = MetalType::Scalar(ScalarType::F64);
+        let f32_ty = MetalType::Scalar(ScalarType::F32);
+        let i32_ty = MetalType::Scalar(ScalarType::I32);
+
+        // 1. Live JIT: f(i64 a, f64 b) -> i64 = (i64)(((f64)a * 1.5) + b)
+        //    Tests both IntToFloat and FloatToInt with truncation toward zero,
+        //    negatives, zero, and large values.
+        let mut m = MetalModule::new("i2f_f2i_live");
+        m.kernels.push(MetalKernel {
+            name: "mixed_conv".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: i64_ty.clone(), class: RegClass::Gp, pin: None },
+                MetalParam { name: "b".into(), ty: f64_ty.clone(), class: RegClass::Xmm, pin: None },
+            ],
+            ret_type: i64_ty.clone(),
+            body: vec![
+                MetalNode::new("fa", MetalOp::IntToFloat { val: "a".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("c15", MetalOp::FloatConst { value: 1.5 }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("prod", MetalOp::Mul { lhs: "fa".into(), rhs: "c15".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("sum", MetalOp::Add { lhs: "prod".into(), rhs: "b".into() }).with_ty(f64_ty.clone(), RegClass::Xmm),
+                MetalNode::new("out", MetalOp::FloatToInt { val: "sum".into() }).with_ty(i64_ty.clone(), RegClass::Gp),
+                MetalNode::new("ret", MetalOp::Return { value: Some("out".into()) }).with_ty(i64_ty.clone(), RegClass::Gp),
+            ],
+        });
+        let vr = verify_module(&m, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&m);
+        let f: fn(i64, f64) -> i64 = unsafe { jit.get_fn("mixed_conv").expect("missing mixed_conv") };
+        for (a, b) in [
+            (0i64, 0.0f64),
+            (2, 0.9),          // 3.9 -> 3
+            (-2, -0.9),        // -3.9 -> -3
+            (7, -10.75),       // 10.5 - 10.75 = -0.25 -> 0
+            (-1000, 12.25),    // -1487.75 -> -1487
+            (1_000_000, 0.5),  // 1_500_000.5 -> 1_500_000
+        ] {
+            let expected = (((a as f64) * 1.5) + b) as i64;
+            assert_eq!(f(a, b), expected, "mixed_conv({a}, {b}) mismatch");
+        }
+
+        // 2. High-register pressure (r8/r9 + xmm8..xmm11) live JIT test via PolyIR lowering:
+        //    6 integer params (i4=r8, i5=r9) + 2 float params -> exercises extended REX.R / REX.B bits!
+        let f_poly = PolyFunction {
+            name: "high_reg_conv".into(),
+            source_lang: SourceLang::Rust,
+            params: vec![
+                Param::new("i0", PolyType::I64),
+                Param::new("i1", PolyType::I64),
+                Param::new("i2", PolyType::I64),
+                Param::new("i3", PolyType::I64),
+                Param::new("i4", PolyType::I64),
+                Param::new("i5", PolyType::I64),
+                Param::new("x0", PolyType::F64),
+                Param::new("x1", PolyType::F64),
+            ],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![Stmt::Return {
+                value: Some(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Cast {
+                        expr: Box::new(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::Var { name: "i4".into() }),
+                                    rhs: Box::new(Expr::Var { name: "i5".into() }),
+                                }),
+                                target: PolyType::F64,
+                            }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var { name: "x0".into() }),
+                                rhs: Box::new(Expr::Var { name: "x1".into() }),
+                            }),
+                        }),
+                        target: PolyType::I64,
+                    }),
+                    rhs: Box::new(Expr::Var { name: "i0".into() }),
+                }),
+            }],
+        };
+        let pm = PolyModule { name: "m_hreg".into(), functions: vec![f_poly], externs: vec![], structs: vec![], enums: vec![] };
+        let (mm_h, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("high_reg_conv must lower");
+        assert!(verify_module(&mm_h, None, false).passed);
+        let jit_h = jit_artifact(&mm_h);
+        let fh: fn(i64, i64, i64, i64, i64, i64, f64, f64) -> i64 =
+            unsafe { jit_h.get_fn("high_reg_conv").expect("missing high_reg_conv") };
+        assert_eq!(fh(10, 1, 2, 3, -5, 12, 0.4, 0.5), 10 + ((-5 + 12) as f64 + 0.9) as i64);
+        assert_eq!(fh(-3, 0, 0, 0, -20, 4, -2.7, -0.2), -3 + ((-20 + 4) as f64 - 2.9) as i64);
+
+        // 3. Fail-closed checks: F32 output on IntToFloat, I32 output on FloatToInt,
+        //    and Secret-wrapped output on IntToFloat must all be rejected by emit_metal_x86_64.
+        let mut m_f32 = m.clone();
+        m_f32.kernels[0].body[0].ty = Some(f32_ty);
+        assert!(emit_metal_x86_64(&m_f32, None).is_err(), "F32 IntToFloat must fail closed");
+
+        let mut m_i32 = m.clone();
+        m_i32.kernels[0].body[4].ty = Some(i32_ty);
+        assert!(emit_metal_x86_64(&m_i32, None).is_err(), "I32 FloatToInt must fail closed");
+
+        let mut m_sec = m.clone();
+        m_sec.kernels[0].body[0].ty = Some(MetalType::Secret(Box::new(f64_ty)));
+        assert!(emit_metal_x86_64(&m_sec, None).is_err(), "Secret IntToFloat must fail closed");
     }
 }

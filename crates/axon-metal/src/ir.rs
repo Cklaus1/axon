@@ -332,6 +332,10 @@ pub enum MetalOp {
     Rsqrt { val: String },
     /// Fast hardware base-2 exponential (`ex2.approx.f32` / `v_exp_f32`).
     Exp2 { val: String },
+    /// Signed 64-bit integer to IEEE-754 f64 conversion (`cvtsi2sd`).
+    IntToFloat { val: String },
+    /// IEEE-754 f64 to signed 64-bit integer truncation toward zero (`cvttsd2si`).
+    FloatToInt { val: String },
     /// 128-bit vectorized load (`ld.global.v4.f32`, requires 16-byte alignment in V5).
     LoadVec4 {
         base: String,
