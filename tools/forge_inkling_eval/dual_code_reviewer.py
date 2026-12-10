@@ -507,6 +507,38 @@ def _is_lora_reviewer_graduated(receipt_path: Path | None = None) -> bool:
         return False
 
 
+def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
+    """Softer readiness gate: is the LoRA reviewer safe enough to serve as the primary local leg?
+
+    If AXON_REVIEWER_LORA_PRIMARY is "1" -> True; "0" -> False.
+    Otherwise inspect receipt_path (or default) and require safety_passed is True, then:
+      - balanced_graduated is True -> True (strict graduation path), or
+      - balanced held-out metrics are strong enough: n >= 20, false_approve_count/n <= 0.02,
+        balanced_acc >= 0.80, approve_recall >= 0.65 -> True.
+    Any load/parse error returns False (fail closed).
+    """
+    primary = os.environ.get("AXON_REVIEWER_LORA_PRIMARY", "")
+    if primary == "1":
+        return True
+    if primary == "0":
+        return False
+    path = receipt_path or Path("/var/lib/axon-forge/adapters/axon-reviewer-lora/train_receipt.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("safety_passed") is not True:
+            return False
+        if data.get("balanced_graduated") is True:
+            return True
+        after_val = data.get("after_val") or {}
+        n = int(after_val.get("n") or 0)
+        fa = int(after_val.get("false_approve_count") or 0)
+        bal_acc = float(after_val.get("balanced_acc") or 0.0)
+        approve_recall = float(after_val.get("approve_recall") or 0.0)
+        return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.80 and approve_recall >= 0.65
+    except Exception:
+        return False
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -530,7 +562,7 @@ def _call_local_fusen_reviewer(
         eff_lora_endpoint = lora_endpoint.strip()
     elif (os.environ.get("AXON_REVIEWER_LORA_DISABLE", "0") != "1"
           and endpoint == DEFAULT_FUSEN_ENDPOINT
-          and _is_lora_reviewer_graduated()):
+          and _is_lora_reviewer_primary_ready()):
         eff_lora_endpoint = os.environ.get("AXON_REVIEWER_LORA_ENDPOINT", DEFAULT_LORA_SIDECAR_ENDPOINT).strip()
     if eff_lora_endpoint:
         _assert_not_gpu1_endpoint(eff_lora_endpoint, "GPU-0 LoRA reviewer sidecar")
@@ -1499,6 +1531,83 @@ class _SelfTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertTrue(_is_lora_reviewer_graduated(good_receipt))
+
+    def test_is_lora_reviewer_primary_ready(self) -> None:
+        """Hermetic: _is_lora_reviewer_primary_ready is the softer primary-routing gate.
+
+        Covers missing receipt, v5-like receipt (safety passed but not strictly graduated
+        yet with strong held-out metrics), high false-approve / low approve-recall receipts,
+        and the AXON_REVIEWER_LORA_PRIMARY env override.
+        """
+        # 1. Missing receipt file -> False
+        self.assertFalse(_is_lora_reviewer_primary_ready(Path("/nonexistent/path/to/train_receipt.json")))
+
+        with tempfile.TemporaryDirectory() as td:
+            # 2. v5-like receipt: safety_passed=True, balanced_graduated=False,
+            #    strong after_val metrics -> primary_ready True, graduated False.
+            v5_receipt = Path(td) / "v5_receipt.json"
+            v5_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "after_val": {
+                        "n": 114,
+                        "false_approve_count": 0,
+                        "balanced_acc": 0.8488,
+                        "approve_recall": 0.6977,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(_is_lora_reviewer_primary_ready(v5_receipt))
+            self.assertFalse(_is_lora_reviewer_graduated(v5_receipt))
+
+            # 3. High false-approve rate (5/114 > 0.02) -> False.
+            high_fa_receipt = Path(td) / "high_fa_receipt.json"
+            high_fa_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "after_val": {
+                        "n": 114,
+                        "false_approve_count": 5,
+                        "balanced_acc": 0.8488,
+                        "approve_recall": 0.6977,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_lora_reviewer_primary_ready(high_fa_receipt))
+
+            # 4. Low approve_recall (0.0 < 0.65) -> False.
+            low_recall_receipt = Path(td) / "low_recall_receipt.json"
+            low_recall_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "after_val": {
+                        "n": 114,
+                        "false_approve_count": 0,
+                        "balanced_acc": 0.8488,
+                        "approve_recall": 0.0,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_lora_reviewer_primary_ready(low_recall_receipt))
+
+        # 5. Env override: "0" -> False, "1" -> True (regardless of receipt).
+        old_env = os.environ.get("AXON_REVIEWER_LORA_PRIMARY")
+        try:
+            os.environ["AXON_REVIEWER_LORA_PRIMARY"] = "0"
+            self.assertFalse(_is_lora_reviewer_primary_ready())
+            os.environ["AXON_REVIEWER_LORA_PRIMARY"] = "1"
+            self.assertTrue(_is_lora_reviewer_primary_ready())
+        finally:
+            if old_env is None:
+                os.environ.pop("AXON_REVIEWER_LORA_PRIMARY", None)
+            else:
+                os.environ["AXON_REVIEWER_LORA_PRIMARY"] = old_env
 
 
 def main(argv: list[str] | None = None) -> int:

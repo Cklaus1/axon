@@ -51,6 +51,9 @@ SYSTEMD_SERVICES = (
     "axon-gpu0-lora-sidecar.service",
 )
 
+# Unit-name prefixes that belong to the RSI fleet (axon/cere/loopgate tooling).
+RSI_UNIT_PREFIXES = ("axon-", "cere-", "loopgate-")
+
 DEFAULT_REPO_ROOT = Path("/home/cklaus/projects/axon")
 DEFAULT_BASELINES_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_BIN_DIR = Path("/usr/local/bin")
@@ -479,6 +482,58 @@ def check_compilebench_freshness(
 # Aggregator
 # ---------------------------------------------------------------------------
 
+def check_rsi_failed_units(
+    prefixes: tuple[str, ...] = RSI_UNIT_PREFIXES,
+    runner: CmdRunner = default_cmd_runner,
+) -> dict[str, Any]:
+    """Read-only probe: count failed systemd services that belong to the RSI fleet.
+
+    Runs ``systemctl list-units --type=service --state=failed --no-legend --plain``
+    and filters unit names to those starting with any of ``prefixes``.  NEVER
+    restarts, stops, or touches any service.  Read-only probe only.
+    """
+    rc, out, _err = runner(
+        [
+            "systemctl", "list-units", "--type=service",
+            "--state=failed", "--no-legend", "--plain",
+        ],
+        10,
+    )
+    if rc != 0:
+        return {
+            "name": "rsi_failed_units",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"systemctl list-units failed (rc={rc})",
+            "failed_units": [],
+        }
+
+    failed: list[str] = []
+    for line in out.splitlines():
+        unit = line.split()
+        if not unit:
+            continue
+        first = unit[0]
+        if first.startswith(prefixes):
+            failed.append(first)
+
+    if not failed:
+        return {
+            "name": "rsi_failed_units",
+            "ok": True,
+            "severity": "ok",
+            "detail": "0 failed RSI services",
+            "failed_units": [],
+        }
+    return {
+        "name": "rsi_failed_units",
+        "ok": False,
+        "severity": "warning",
+        "detail": f"{len(failed)} failed RSI service(s): " + ", ".join(failed[:6]),
+        "failed_units": failed,
+    }
+
+
 def run_doctor(
     *,
     services: tuple[str, ...] = SYSTEMD_SERVICES,
@@ -509,6 +564,7 @@ def run_doctor(
     checks.append(check_binary_freshness(repo_root, bin_paths))
     checks.append(check_lora_sidecar_health(sidecar_url, opener))
     checks.append(check_gpu0_vram_headroom(min_free_mib, runner))
+    checks.append(check_rsi_failed_units(runner=runner))
     checks.append(check_disk_headroom((Path("/"),), min_free_gb, disk_usage_fn))
     checks.append(
         check_compilebench_freshness(
@@ -786,6 +842,55 @@ class _DoctorSelfTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["severity"], "warning")
 
+    # -- RSI failed units ---------------------------------------------------
+
+    def test_rsi_failed_units_none(self) -> None:
+        """0 failed RSI services, even when an unrelated service is failed."""
+        def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            assert argv[:2] == ["systemctl", "list-units"], argv
+            return (
+                0,
+                "foo.service loaded failed failed Unrelated\n",
+                "",
+            )
+        result = check_rsi_failed_units(runner=runner)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["severity"], "ok")
+        self.assertEqual(result["detail"], "0 failed RSI services")
+        self.assertEqual(result["failed_units"], [])
+
+    def test_rsi_failed_units_present(self) -> None:
+        """1+ failed RSI services -> ok=False, severity=warning."""
+        def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            assert argv[:2] == ["systemctl", "list-units"], argv
+            return (
+                0,
+                "axon-gpu-superopt-worker.service loaded failed failed Axon worker\n"
+                "foo.service loaded failed failed Unrelated\n"
+                "cere-research.service loaded failed failed CERE\n"
+                "unrelated-timer.service loaded failed failed Not ours\n",
+                "",
+            )
+        result = check_rsi_failed_units(runner=runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertEqual(
+            result["failed_units"],
+            ["axon-gpu-superopt-worker.service", "cere-research.service"],
+        )
+        self.assertIn("2 failed RSI service(s)", result["detail"])
+        self.assertIn("axon-gpu-superopt-worker.service", result["detail"])
+
+    def test_rsi_failed_units_systemctl_error(self) -> None:
+        """Non-zero rc from systemctl list-units -> warning with empty list."""
+        def runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            return (1, "", "Failed to connect to bus\n")
+        result = check_rsi_failed_units(runner=runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertIn("systemctl list-units failed (rc=1)", result["detail"])
+        self.assertEqual(result["failed_units"], [])
+
     # -- compilebench freshness ---------------------------------------------
 
     def test_compilebench_fresh_ok(self) -> None:
@@ -868,7 +973,7 @@ class _DoctorSelfTest(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertEqual(report["blockers_failed"], 0)
             self.assertEqual(report["warnings"], 0)
-            self.assertEqual(len(report["checks"]), 8)
+            self.assertEqual(len(report["checks"]), 9)
 
     def test_run_doctor_blocker_propagates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
