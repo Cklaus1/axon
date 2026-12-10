@@ -541,6 +541,7 @@ def _run_bucket1_selftest(script_path: Path) -> Dict[str, Any]:
 
 
 def run_all_and_write(out_dir: Path, write: bool = True) -> Dict[str, Any]:
+    t0 = time.perf_counter()
     repo_root = Path(__file__).resolve().parents[2]
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -658,6 +659,20 @@ def run_all_and_write(out_dir: Path, write: bool = True) -> Dict[str, Any]:
         skills.register(r["name"], "bucket1", uses=12, signature_hash=r["name"], healthy=(r["status"] == "PASS"))
     skill_summary = skills.consolidate()
 
+    # Record outcomes for each real evaluated row
+    for r in loss_rows:
+        states["ArchRSI"].record_outcome(r.get("wrong_acc", 0) == 0 and r.get("composite", 0) > 0)
+    for r in opt_rows:
+        states["WeightRSI"].record_outcome(r.get("wrong_acc", 0) == 0 and r.get("reduction_pct", 0) > 0)
+    for r in policy_rows:
+        states["KernelRSI"].record_outcome(r.get("wrong_acc", 0) == 0 and r.get("ood_hits", 0) == 0 and r.get("est_lossless_speedup_x", 0) > 1.0)
+    for r in curr_rows:
+        states["DataRSI"].record_outcome(r.get("wrong_acc", 0) == 0 and r.get("focus_ratio", 0) > 1.0)
+    for r in b1_rows:
+        states["CapabilityCompileRSI"].record_outcome(r.get("wrong_acc", 0) == 0 and r.get("status") == "PASS")
+    for r in swarm_rows:
+        states["AntiGoodhartRSI"].record_outcome(r.get("pass_at_1", 0) >= 0.70 and r.get("conflict_rate", 1) <= 0.10)
+
     state_payload = {
         "schema": SCHEMA,
         "next_recommended_loop": next_recommended,
@@ -670,6 +685,7 @@ def run_all_and_write(out_dir: Path, write: bool = True) -> Dict[str, Any]:
         "swarm_bench": swarm_rows,
         "skill_consolidation": skill_summary,
         "wrong_acc": sum(int(r.get("wrong_acc", 0)) for r in b1_rows),
+        "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
     if write:

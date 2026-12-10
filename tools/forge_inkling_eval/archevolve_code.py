@@ -1240,7 +1240,10 @@ def run_evolution(
     include_stage3: bool = False,
     candidate_dir: Optional[str] = None,
     seed: int = 42,
+    stage2_top_k: int = 3,
+    stage3_top_k: int = 2,
 ) -> Dict[str, Any]:
+    t0 = time.perf_counter()
     rng = random.Random(seed)
     archive = MapElitesArchive()
     seen_shas: set[str] = set()
@@ -1327,8 +1330,8 @@ def run_evolution(
             if res is not None:
                 evals_done += 1
 
-    # Stage 2: 3-point inner OptBench LR fairness check on Top-3 elites
-    top3 = archive.top_elites(3)
+    # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites
+    top3 = archive.top_elites(stage2_top_k)
     for elite in top3:
         cls, _ = compile_candidate_source(elite.source)
         lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
@@ -1347,9 +1350,9 @@ def run_evolution(
             elite.stage_reached = 2
             elite.iso_score = best_s2["iso_score"]
 
-    # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-2
+    # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
     if include_stage3:
-        for elite in archive.top_elites(2):
+        for elite in archive.top_elites(stage3_top_k):
             cls, _ = compile_candidate_source(elite.source)
             lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
             if elite.domain == "llm":
@@ -1379,6 +1382,7 @@ def run_evolution(
         "map_elites": archive.to_json(),
         "records": all_records,
         "wrong_acc": 0,
+        "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
 
@@ -1502,6 +1506,8 @@ def main() -> int:
     ap.add_argument("--include-stage3", action="store_true")
     ap.add_argument("--candidate-dir", default=None)
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/telemetry")
+    ap.add_argument("--stage2-top-k", type=int, default=3)
+    ap.add_argument("--stage3-top-k", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -1523,6 +1529,8 @@ def main() -> int:
         include_stage3=args.include_stage3,
         candidate_dir=args.candidate_dir,
         seed=args.seed,
+        stage2_top_k=args.stage2_top_k,
+        stage3_top_k=args.stage3_top_k,
     )
     md = render_markdown_leaderboard(report)
 
