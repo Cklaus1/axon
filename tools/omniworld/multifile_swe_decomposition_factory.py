@@ -47,6 +47,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -528,6 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2, default=str))
         return 0 if res.get("wrong_acc") == 0 and res.get("ok") else 1
 
+    t0 = time.perf_counter()
     recs, stats = build_records(args.max_records, max(20, args.max_chunk_loc), args.repo)
     summary = {
         "schema": SCHEMA, "ok": True, "wrong_acc": sum(int(r["wrong_acc"]) for r in recs),
@@ -540,6 +542,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_jsonl(OUT_JSONL, recs)
         receipt = {"schema": SCHEMA, "factory": FACTORY, "emitted": len(recs),
                    "jsonl": str(OUT_JSONL), "stats": stats,
+                   "wrong_acc": summary['wrong_acc'],
+                   "all_pass": (summary['wrong_acc'] == 0 and len(recs) > 0),
+                   "elapsed_s": round(time.perf_counter() - t0, 3),
                    "generated_at": datetime.now(timezone.utc).isoformat()}
         _write_receipt(receipt)
         _write_report(stats, len(recs))
