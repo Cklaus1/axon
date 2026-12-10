@@ -949,6 +949,102 @@ class SpatialTKG:
 
 
 # ==========================================================================
+# 4b. Batched RK4 Pendulum — Metal dispatch with pure-Python fallback
+# ==========================================================================
+
+
+def _import_metal_accel():
+    """Try to import the metal_accel module; return None if unavailable."""
+    try:
+        from tools.omniworld import metal_accel
+        return metal_accel
+    except (ImportError, ValueError):
+        pass
+    try:
+        import metal_accel
+        return metal_accel
+    except (ImportError, ValueError):
+        pass
+    return None
+
+
+def rollout_pendulum_batch(
+    theta: list[float],
+    omega: list[float],
+    torque: list[float],
+    *,
+    g: float = 9.81,
+    m: float = 1.0,
+    l: float = 0.5,
+    b: float = 0.05,
+    dt: float = 0.01,
+    steps: int = 64,
+    use_metal: bool = True,
+) -> tuple[list[float], list[float], str]:
+    """Integrate *n* damped pendulums for *steps* RK4 steps.
+
+    Dispatches to ``metal_accel.rk4_pendulum_batch`` when available;
+    falls back to an exact pure-Python RK4 loop otherwise.
+
+    Returns ``(theta_out, omega_out, backend)`` where *backend* is
+    ``"axon_metal_avx512"`` or ``"python_fallback"``.
+    """
+    n = len(theta)
+    if len(omega) != n or len(torque) != n:
+        raise ValueError("theta, omega, and torque must have identical lengths")
+
+    mod = _import_metal_accel() if use_metal else None
+    if mod is not None:
+        return mod.rk4_pendulum_batch(
+            theta, omega, torque,
+            g=g, m=m, l=l, b=b, dt=dt, steps=steps,
+            use_metal=True,
+        )
+
+    # -- exact pure-Python fallback (mirrors metal_accel scalar kernel) ------
+    import struct as _struct
+
+    def _f32(v: float) -> float:
+        return _struct.unpack("f", _struct.pack("f", float(v)))[0]
+
+    th = [_f32(v) for v in theta]
+    om = [_f32(v) for v in omega]
+    tq = [_f32(v) for v in torque]
+    g_over_l = _f32(g / l)
+    inv_ml2 = _f32(1.0 / (m * l * l))
+    b_f = _f32(b)
+    dt_f = _f32(dt)
+    half_dt = _f32(0.5 * dt_f)
+    sixth_dt = _f32(dt_f / 6.0)
+
+    for _ in range(steps):
+        for i in range(n):
+            t0, w0, tau = th[i], om[i], tq[i]
+            k1_t = w0
+            k1_w = _f32(-g_over_l * _f32(math.sin(t0)) + (tau - b_f * w0) * inv_ml2)
+
+            t1 = _f32(t0 + half_dt * k1_t)
+            w1 = _f32(w0 + half_dt * k1_w)
+            k2_t = w1
+            k2_w = _f32(-g_over_l * _f32(math.sin(t1)) + (tau - b_f * w1) * inv_ml2)
+
+            t2 = _f32(t0 + half_dt * k2_t)
+            w2 = _f32(w0 + half_dt * k2_w)
+            k3_t = w2
+            k3_w = _f32(-g_over_l * _f32(math.sin(t2)) + (tau - b_f * w2) * inv_ml2)
+
+            t3 = _f32(t0 + dt_f * k3_t)
+            w3 = _f32(w0 + dt_f * k3_w)
+            k4_t = w3
+            k4_w = _f32(-g_over_l * _f32(math.sin(t3)) + (tau - b_f * w3) * inv_ml2)
+
+            th[i] = _f32(t0 + sixth_dt * _f32(k1_t + 2.0 * k2_t + 2.0 * k3_t + k4_t))
+            om[i] = _f32(w0 + sixth_dt * _f32(k1_w + 2.0 * k2_w + 2.0 * k3_w + k4_w))
+
+    return th, om, "python_fallback"
+
+
+# ==========================================================================
 # 5. Self-test — hermetic, WrongAcc == 0
 # ==========================================================================
 def _check(cond: bool, msg: str) -> None:
@@ -1192,9 +1288,44 @@ def run_self_test() -> int:
                len(tkg.query_episode("red mug")),
                "JSONL round-trip episodic recall broken")
 
+    # ---- RK4 pendulum batch parity ----------------------------------------
+    _rng_p = random.Random(42)
+    _n_p, _steps_p = 32, 16
+    _th = [_rng_p.uniform(-1.0, 1.0) for _ in range(_n_p)]
+    _om = [_rng_p.uniform(-2.0, 2.0) for _ in range(_n_p)]
+    _tq = [_rng_p.uniform(-0.5, 0.5) for _ in range(_n_p)]
+
+    _th_py, _om_py, _bk_py = rollout_pendulum_batch(
+        _th, _om, _tq, steps=_steps_p, use_metal=False)
+    _check(_bk_py == "python_fallback",
+           f"use_metal=False backend must be python_fallback, got {_bk_py}")
+    _check(all(math.isfinite(v) for v in _th_py) and
+           all(math.isfinite(v) for v in _om_py),
+           "RK4 python fallback produced non-finite values")
+
+    _th_mt, _om_mt, _bk_mt = rollout_pendulum_batch(
+        _th, _om, _tq, steps=_steps_p, use_metal=True)
+    _check(_bk_mt in ("axon_metal_avx512", "python_fallback"),
+           f"unexpected backend: {_bk_mt}")
+    _check(all(math.isfinite(v) for v in _th_mt) and
+           all(math.isfinite(v) for v in _om_mt),
+           "RK4 metal dispatch produced non-finite values")
+    _check(all(abs(a - b) < 1e-4 for a, b in zip(_th_py, _th_mt)) and
+           all(abs(a - b) < 1e-4 for a, b in zip(_om_py, _om_mt)),
+           "RK4 metal vs python parity exceeded 1e-4")
+
+    # mismatched lengths must raise ValueError
+    _raised = False
+    try:
+        rollout_pendulum_batch([0.1, 0.2], [0.0], [0.0], steps=1)
+    except ValueError:
+        _raised = True
+    _check(_raised, "mismatched input lengths did not raise ValueError")
+
     print("SELF-TEST PASSED: CoW/fork/time-travel + MCTS DPO pairs, "
           "bus 240/60/20/2 exact + causal order, CBF 0 violations / "
-          "firewall 0 false positives, TKG <1ms + JSONL round-trip.")
+          "firewall 0 false positives, TKG <1ms + JSONL round-trip, "
+          "RK4 pendulum metal/python parity.")
     return 0
 
 
