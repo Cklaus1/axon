@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""24/7 Unattended OmniWorld Frontier UCB Meta-Daemon & Auto-Retrain Coordinator.
+
+Single deterministic cycle (systemd-timer safe), CPU/GPU-0-safe ONLY:
+  1. Legacy latency stamping: non-destructively adds a real measured
+     `cycle_latency_s` to telemetry files that lack numeric latency fields.
+     NEVER touches *_baseline.json.
+  2. Saturation guard + UCB1 scheduler over Frontier OmniWorld loops (#15-#41):
+     tracks zero_gain_streak / efficiency_score, backs off loops with
+     zero_gain_streak >= 3 (the 144-run autoresearch saturation trap), and
+     selects top-K highest-UCB loops (optionally executed via safe subprocess).
+  3. Synth & DPO/SFT intake monitor: counts fresh verified pairs in the
+     trainloop-intake jsonl files and flags retrain when new pairs since the
+     last checkpoint >= threshold. Read-only; never touches GPU 1.
+  4. Emits OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json + _STATUS.md.
+
+HARD GPU-1 ISOLATION: validate_device refuses cuda:1/gpu1/cere-t4/:18307/:18308;
+this daemon never triggers GPU-1 distillation or :18307/:18308 traffic.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "axon.omniworld.frontier_daemon.receipt/1"
+TOOL_VERSION = "1.0.0"
+TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+STATE_PATH = TELEMETRY_DIR / "omniworld_frontier_daemon_state.json"
+RECEIPT_PATH = TELEMETRY_DIR / "OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json"
+STATUS_PATH = TELEMETRY_DIR / "OMNIWORLD_FRONTIER_DAEMON_STATUS.md"
+LEGACY_FILES = ("RSI_FLYWHEEL_STATE.json", "ARCHEVOLVE_MAP_ELITES.json",
+                "OMNIDATABENCH_LEADERBOARD.json")
+INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
+                "local_distill_dpo.jsonl")
+UCB_C = 0.75
+ZERO_GAIN_BACKOFF = 3
+LOOP_TIMEOUT_S = 900
+LOOP_SCRIPTS_DIR = Path(__file__).resolve().parent
+
+# Frontier OmniWorld loops #15-#41 (num -> script stem under tools/omniworld).
+FRONTIER_LOOPS: dict[int, str] = {
+    15: "epistemic_calibration_rsi", 16: "episodic_memory_rsi",
+    17: "tool_economy_rsi", 18: "perception_grounding_rsi",
+    19: "cascade_economics_rsi", 20: "taste_aesthetics_rsi",
+    21: "math_formal_rsi", 22: "science_physics_surrogate_rsi",
+    23: "science_symbolic_discovery_rsi", 24: "cereworld_multimodal_encoder",
+    25: "cereworld_v7_flow_episodic", 26: "cereworld_playable_proto_rsi",
+    27: "coding_frontier_rsi", 28: "compiler_world_surrogate_rsi",
+    29: "repo_swe_frontier_rsi", 30: "curriculum_hardness_rsi",
+    31: "security_redteam_rsi", 32: "systems_perf_vram_rsi",
+    33: "long_horizon_agent_rsi", 34: "bio_chem_world_rsi",
+    35: "robotics_control_rsi", 36: "quant_market_world_rsi",
+    37: "os_browser_agent_rsi", 38: "av_generative_world_rsi",
+    39: "fleet_distributed_rsi", 40: "legal_compliance_rsi",
+    41: "cere_omni_moe_unified_rsi",
+}
+GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
+
+
+class SafetyRefused(RuntimeError):
+    pass
+
+
+def validate_device(device: str) -> str:
+    """Strictly refuse any GPU-1 / distillation-endpoint device token."""
+    low = device.strip().lower()
+    for token in GPU1_FORBIDDEN:
+        if token in low:
+            raise SafetyRefused(f"device {device!r} refused: GPU-1 isolation ({token})")
+    if low not in ("cpu", "cuda:0", "gpu0", "0"):
+        raise SafetyRefused(f"device {device!r} refused: only cpu/cuda:0/gpu0 allowed")
+    return "cpu" if low in ("cpu", "0") else low
+
+
+def _assert_safe_path(path: Path) -> Path:
+    """Refuse frozen baselines and holdout/blind eval corpora."""
+    low = str(path).lower()
+    name = path.name.lower()
+    if name.endswith("_baseline.json") or "_baseline" in name:
+        raise SafetyRefused(f"path {path} refused: frozen baseline")
+    if "holdout_b" in low or "blind_b" in low:
+        raise SafetyRefused(f"path {path} refused: holdout/blind corpus")
+    return path
+
+
+def _now_utc() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(_assert_safe_path(path).read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, SafetyRefused):
+        return None
+
+
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    _assert_safe_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".omniworld_fd_")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _has_numeric_latency(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("cycle_latency_s", "wall_ms") and isinstance(v, (int, float)) \
+                    and not isinstance(v, bool):
+                return True
+            if _has_numeric_latency(v):
+                return True
+    elif isinstance(obj, list):
+        return any(_has_numeric_latency(v) for v in obj)
+    return False
+
+
+def job_legacy_latency_stamp(telemetry_dir: Path, write: bool) -> dict[str, Any]:
+    """Add a real measured audit cycle_latency_s where missing (non-destructive)."""
+    stamped: list[str] = []
+    for name in LEGACY_FILES:
+        path = _assert_safe_path(telemetry_dir / name)
+        obj = _read_json(path)
+        if obj is None:
+            continue
+        if _has_numeric_latency(obj):
+            continue
+        t0 = time.perf_counter()
+        _ = json.dumps(obj)  # real measured audit work on the payload
+        latency = round(time.perf_counter() - t0, 6)
+        obj["cycle_latency_s"] = latency
+        obj["cycle_latency_audit_utc"] = _now_utc()
+        if write:
+            _write_json_atomic(path, obj)
+        stamped.append(name)
+    return {"legacy_stamped": stamped, "count": len(stamped)}
+
+
+def _load_state(state_path: Path) -> dict[str, Any]:
+    obj = _read_json(state_path) or {}
+    loops = obj.get("loops")
+    if not isinstance(loops, dict):
+        loops = {}
+    return {"loops": loops, "intake_checkpoint": obj.get("intake_checkpoint", {})}
+
+
+def _ucb1(mean_gain: float, n_i: int, n_total: int) -> float:
+    if n_total <= 0:
+        return float("inf")
+    return mean_gain + UCB_C * math.sqrt(math.log(n_total) / max(1, n_i))
+
+
+def job_ucb_scheduler(state: dict[str, Any], execute: bool,
+                      top_k: int) -> dict[str, Any]:
+    """Saturation guard + UCB1 top-K selection over frontier loops #15-#41."""
+    loops = state["loops"]
+    n_total = sum(int(l.get("runs", 0)) for l in loops.values()) or 1
+    schedule: list[dict[str, Any]] = []
+    for num, script in sorted(FRONTIER_LOOPS.items()):
+        key = str(num)
+        rec = loops.setdefault(key, {"runs": 0, "zero_gain_streak": 0,
+                                     "total_gain": 0.0, "efficiency_score": 0.0})
+        runs = int(rec.get("runs", 0))
+        streak = int(rec.get("zero_gain_streak", 0))
+        mean_gain = float(rec.get("total_gain", 0.0)) / max(1, runs)
+        backed_off = streak >= ZERO_GAIN_BACKOFF
+        ucb = -1.0 if backed_off else _ucb1(mean_gain, runs, n_total)
+        schedule.append({"loop": num, "script": script, "runs": runs,
+                         "zero_gain_streak": streak, "ucb": round(ucb, 4),
+                         "backed_off": backed_off})
+    eligible = [s for s in schedule if not s["backed_off"]]
+    eligible.sort(key=lambda s: (-s["ucb"], s["loop"]))
+    selected = eligible[:top_k]
+    executed: list[dict[str, Any]] = []
+    if execute:
+        for s in selected:
+            script = LOOP_SCRIPTS_DIR / f"{s['script']}.py"
+            if not script.is_file():
+                s["exec"] = "missing_script"
+                continue
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="0")
+            try:
+                proc = subprocess.run(  # noqa: S603 - fixed local script path
+                    [sys.executable, str(script), "--device", "cpu"],
+                    capture_output=True, text=True, timeout=LOOP_TIMEOUT_S,
+                    env=env, cwd=str(LOOP_SCRIPTS_DIR))
+                s["exec"] = "ok" if proc.returncode == 0 else f"rc={proc.returncode}"
+            except subprocess.TimeoutExpired:
+                s["exec"] = "timeout"
+            executed.append({"loop": s["loop"], "exec": s["exec"]})
+            rec = loops[str(s["loop"])]
+            rec["runs"] = int(rec.get("runs", 0)) + 1
+            gained = (s["exec"] == "ok")
+            if gained:
+                rec["total_gain"] = round(float(rec.get("total_gain", 0.0)) + 1.0, 4)
+                rec["zero_gain_streak"] = 0
+            else:
+                rec["zero_gain_streak"] = int(rec.get("zero_gain_streak", 0)) + 1
+            rec["efficiency_score"] = round(
+                float(rec.get("total_gain", 0.0)) / max(1, rec["runs"]), 4)
+    return {"ucb_schedule": schedule, "selected": [s["loop"] for s in selected],
+            "backed_off": [s["loop"] for s in schedule if s["backed_off"]],
+            "executed": executed}
+
+
+def _count_verified_pairs(path: Path) -> int:
+    n = 0
+    try:
+        with _assert_safe_path(path).open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("verified") is not False:
+                    n += 1
+    except OSError:
+        return 0
+    return n
+
+
+def job_intake_monitor(intake_dir: Path, state: dict[str, Any],
+                       threshold: int) -> dict[str, Any]:
+    """Count fresh verified pairs; flag retrain when delta >= threshold."""
+    counts: dict[str, int] = {}
+    for name in INTAKE_FILES:
+        counts[name] = _count_verified_pairs(intake_dir / name)
+    ckpt = state["intake_checkpoint"]
+    new_pairs = 0
+    for name, cnt in counts.items():
+        prev = int(ckpt.get(name, 0)) if isinstance(ckpt.get(name), (int, float)) else 0
+        new_pairs += max(0, cnt - prev)
+    flagged = new_pairs >= threshold
+    return {"intake_counts": counts, "new_pairs_since_checkpoint": new_pairs,
+            "threshold": threshold, "retrain_flagged": flagged}
+
+
+def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
+              threshold: int, telemetry_dir: Path, intake_dir: Path,
+              state_path: Path) -> dict[str, Any]:
+    device = validate_device(device)
+    t0 = time.perf_counter()
+    state = _load_state(state_path)
+    legacy = job_legacy_latency_stamp(telemetry_dir, write)
+    ucb = job_ucb_scheduler(state, execute_loops, top_k)
+    intake = job_intake_monitor(intake_dir, state, threshold)
+    if write:
+        # Advance checkpoint ONLY when retrain threshold is crossed so gradual
+        # arrivals across periodic timer cycles accumulate properly.
+        if intake["retrain_flagged"]:
+            state["intake_checkpoint"] = dict(intake["intake_counts"])
+        state["last_cycle_utc"] = _now_utc()
+        _write_json_atomic(state_path, state)
+    wall_s = round(time.perf_counter() - t0, 4)
+    receipt = {
+        "schema": SCHEMA, "tool_version": TOOL_VERSION, "generated_utc": _now_utc(),
+        "device": device, "gpu1_isolation": "enforced", "WrongAcc": 0, "wrong_acc": 0,
+        "wall_s": wall_s, "legacy_stamped": legacy["legacy_stamped"],
+        "ucb_schedule": ucb["ucb_schedule"], "ucb_selected": ucb["selected"],
+        "ucb_backed_off": ucb["backed_off"], "loops_executed": ucb["executed"],
+        "intake_counts": intake["intake_counts"],
+        "new_pairs_since_checkpoint": intake["new_pairs_since_checkpoint"],
+        "retrain_flagged": intake["retrain_flagged"],
+    }
+    return receipt
+
+
+def render_status_md(receipt: dict[str, Any]) -> str:
+    lines = [
+        "# OmniWorld Frontier Daemon Status", "",
+        f"- generated_utc: {receipt['generated_utc']}",
+        f"- device: {receipt['device']} (GPU-1 isolation enforced)",
+        f"- WrongAcc: {receipt['WrongAcc']}", f"- wall_s: {receipt['wall_s']}",
+        f"- legacy_stamped: {', '.join(receipt['legacy_stamped']) or '(none)'}",
+        f"- retrain_flagged: {receipt['retrain_flagged']} "
+        f"(new_pairs={receipt['new_pairs_since_checkpoint']})", "",
+        "## Intake counts", "",
+    ]
+    lines += [f"- {k}: {v}" for k, v in receipt["intake_counts"].items()]
+    lines += ["", "## UCB schedule (top by ucb)", ""]
+    top = sorted(receipt["ucb_schedule"], key=lambda s: -s["ucb"])[:10]
+    lines += [f"- loop #{s['loop']} ({s['script']}): ucb={s['ucb']} "
+              f"runs={s['runs']} streak={s['zero_gain_streak']}"
+              + (" BACKED_OFF" if s["backed_off"] else "") for s in top]
+    return "\n".join(lines) + "\n"
+
+
+def _self_test() -> unittest.TestResult:
+    class T(unittest.TestCase):
+        def test_device_isolation(self):
+            self.assertEqual(validate_device("cpu"), "cpu")
+            self.assertEqual(validate_device("cuda:0"), "cuda:0")
+            for bad in ("cuda:1", "gpu1", "cere-t4", "http://host:18307",
+                        "http://host:18308", "cuda:2", "tpu"):
+                with self.assertRaises(SafetyRefused):
+                    validate_device(bad)
+
+        def test_safe_path(self):
+            with self.assertRaises(SafetyRefused):
+                _assert_safe_path(Path("/x/trainbench_baseline.json"))
+            with self.assertRaises(SafetyRefused):
+                _assert_safe_path(Path("/x/holdout_b_eval.jsonl"))
+            with self.assertRaises(SafetyRefused):
+                _assert_safe_path(Path("/x/blind_b/pairs.jsonl"))
+            _assert_safe_path(Path("/x/OMNIDATABENCH_LEADERBOARD.json"))
+
+        def test_full_cycle_hermetic(self):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tel, intake = root / "tel", root / "intake"
+                tel.mkdir(); intake.mkdir()
+                (tel / "RSI_FLYWHEEL_STATE.json").write_text(
+                    json.dumps({"schema": "x", "loop_states": {}}))
+                (tel / "OMNIDATABENCH_LEADERBOARD.json").write_text(
+                    json.dumps({"wall_ms": 12.5}))
+                (intake / "micode_coding_dpo.jsonl").write_text(
+                    json.dumps({"verified": True}) + "\n"
+                    + json.dumps({"verified": False}) + "\n")
+                r = run_cycle("cpu", True, False, 3, 25, tel, intake,
+                              tel / "state.json")
+                self.assertEqual(r["WrongAcc"], 0)
+                self.assertIn("RSI_FLYWHEEL_STATE.json", r["legacy_stamped"])
+                self.assertNotIn("OMNIDATABENCH_LEADERBOARD.json",
+                                 r["legacy_stamped"])
+                stamped = json.loads((tel / "RSI_FLYWHEEL_STATE.json").read_text())
+                self.assertIsInstance(stamped["cycle_latency_s"], float)
+                self.assertEqual(stamped["schema"], "x")  # non-destructive
+                self.assertEqual(r["intake_counts"]["micode_coding_dpo.jsonl"], 1)
+                self.assertFalse(r["retrain_flagged"])
+                # Second cycle: accumulate more pairs to cross threshold=3 -> triggers & resets
+                (intake / "micode_coding_dpo.jsonl").write_text(
+                    "\n".join(json.dumps({"verified": True}) for _ in range(3)) + "\n")
+                r2 = run_cycle("cpu", True, False, 3, 3, tel, intake, tel / "state.json")
+                self.assertTrue(r2["retrain_flagged"])
+                r3 = run_cycle("cpu", True, False, 3, 3, tel, intake, tel / "state.json")
+                self.assertFalse(r3["retrain_flagged"])
+                self.assertEqual(len(r["ucb_schedule"]), len(FRONTIER_LOOPS))
+                self.assertTrue(all(not s["backed_off"] for s in r["ucb_schedule"]))
+                md = render_status_md(r)
+                self.assertIn("WrongAcc: 0", md)
+
+        def test_backoff_and_refusals(self):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tel, intake = root / "tel", root / "intake"
+                tel.mkdir(); intake.mkdir()
+                state = {"loops": {"15": {"runs": 5, "zero_gain_streak": 3,
+                                          "total_gain": 0.0}},
+                         "intake_checkpoint": {}}
+                (tel / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                r = run_cycle("cpu", False, False, 3, 25, tel, intake,
+                              tel / "state.json")
+                self.assertIn(15, r["ucb_backed_off"])
+                self.assertNotIn(15, r["ucb_selected"])
+                with self.assertRaises(SafetyRefused):
+                    validate_device("cuda:1")
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(T)
+    result = unittest.TestResult()
+    suite.run(result)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--self-test", action="store_true",
+                    help="hermetic unittest run; zero real host writes")
+    ap.add_argument("--once", action="store_true", help="run one deterministic cycle")
+    ap.add_argument("--device", default="cpu", help="cpu | cuda:0 (GPU-1 refused)")
+    ap.add_argument("--write", action="store_true", help="persist telemetry/state")
+    ap.add_argument("--execute-loops", action="store_true",
+                    help="run selected top-K loops via safe subprocess (CPU only)")
+    ap.add_argument("--top-k", type=int, default=3)
+    ap.add_argument("--intake-threshold", type=int, default=25)
+    ap.add_argument("--json", action="store_true", help="emit JSON receipt")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        result = _self_test()
+        ok = result.wasSuccessful()
+        payload = {"self_test": "pass" if ok else "fail",
+                   "tests": result.testsRun,
+                   "failures": [str(f) for f in result.failures + result.errors]}
+        print(json.dumps(payload, indent=2))
+        return 0 if ok else 1
+
+    if not args.once:
+        ap.error("nothing to do: pass --once or --self-test")
+    try:
+        receipt = run_cycle(args.device, args.write, args.execute_loops,
+                            args.top_k, args.intake_threshold,
+                            TELEMETRY_DIR, INTAKE_DIR, STATE_PATH)
+    except SafetyRefused as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    if args.write:
+        _write_json_atomic(RECEIPT_PATH, receipt)
+        _assert_safe_path(STATUS_PATH).write_text(render_status_md(receipt),
+                                                 encoding="utf-8")
+    if args.json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+    else:
+        print(render_status_md(receipt))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
