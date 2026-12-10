@@ -54,6 +54,9 @@ SYSTEMD_SERVICES = (
 DEFAULT_REPO_ROOT = Path("/home/cklaus/projects/axon")
 DEFAULT_BASELINES_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_BIN_DIR = Path("/usr/local/bin")
+DEFAULT_COMPILEBENCH_LATEST = Path(
+    "/home/cklaus/projects/aicoding/compilebench/results/latest-full"
+)
 DEFAULT_METAL_SRC = DEFAULT_REPO_ROOT / "crates" / "axon-metal" / "src"
 
 # Injectable runner type: ``runner(argv, timeout) -> (rc, stdout, stderr)``
@@ -415,6 +418,63 @@ def check_disk_headroom(
     }
 
 
+def check_compilebench_freshness(
+    latest_full: Path = DEFAULT_COMPILEBENCH_LATEST,
+    max_age_hours: float = 24.0,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Verify the CompileBench ``latest-full`` result dir is fresh.
+
+    Resolves ``latest_full`` (following symlinks) and reads the mtime of the
+    resolved directory.  A missing dir or a stale age is a *warning*, never a
+    blocker, so clean hosts without compilebench do not hard-fail.
+    """
+    if not latest_full.exists():
+        return {
+            "name": "compilebench_freshness",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"CompileBench latest-full missing ({latest_full})",
+            "path": str(latest_full),
+        }
+    resolved = latest_full.resolve()
+    try:
+        mtime = resolved.stat().st_mtime
+    except OSError as exc:
+        return {
+            "name": "compilebench_freshness",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"CompileBench latest-full unreadable: {str(exc)[:120]}",
+            "path": str(latest_full),
+        }
+    now = now_ts if now_ts is not None else dt.datetime.now().timestamp()
+    age_hours = (now - mtime) / 3600.0
+    if age_hours > max_age_hours:
+        return {
+            "name": "compilebench_freshness",
+            "ok": False,
+            "severity": "warning",
+            "detail": (
+                f"CompileBench latest-full is stale "
+                f"({age_hours:.1f}h > {max_age_hours:.0f}h)"
+            ),
+            "path": str(latest_full),
+            "age_hours": round(age_hours, 1),
+        }
+    return {
+        "name": "compilebench_freshness",
+        "ok": True,
+        "severity": "ok",
+        "detail": (
+            f"CompileBench latest-full fresh "
+            f"({age_hours:.1f}h <= {max_age_hours:.0f}h)"
+        ),
+        "path": str(latest_full),
+        "age_hours": round(age_hours, 1),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Aggregator
 # ---------------------------------------------------------------------------
@@ -432,6 +492,9 @@ def run_doctor(
     sidecar_url: str = "http://127.0.0.1:18499/health",
     min_free_mib: int = 4096,
     min_free_gb: float = 20.0,
+    compilebench_latest: Path = DEFAULT_COMPILEBENCH_LATEST,
+    compilebench_max_age_hours: float = 24.0,
+    now_ts: float | None = None,
     runner: CmdRunner = default_cmd_runner,
     opener: OpenerFn = default_http_opener,
     disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
@@ -447,6 +510,11 @@ def run_doctor(
     checks.append(check_lora_sidecar_health(sidecar_url, opener))
     checks.append(check_gpu0_vram_headroom(min_free_mib, runner))
     checks.append(check_disk_headroom((Path("/"),), min_free_gb, disk_usage_fn))
+    checks.append(
+        check_compilebench_freshness(
+            compilebench_latest, compilebench_max_age_hours, now_ts
+        )
+    )
 
     blockers_failed = sum(1 for c in checks if not c["ok"] and c["severity"] == "blocker")
     warnings = sum(1 for c in checks if not c["ok"] and c["severity"] == "warning")
@@ -718,6 +786,45 @@ class _DoctorSelfTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["severity"], "warning")
 
+    # -- compilebench freshness ---------------------------------------------
+
+    def test_compilebench_fresh_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_ts = dt.datetime.now().timestamp()
+            fresh_ts = now_ts - 3600  # 1h old
+            os.utime(base, (fresh_ts, fresh_ts))
+            result = check_compilebench_freshness(
+                latest_full=base, max_age_hours=24.0, now_ts=now_ts
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["severity"], "ok")
+            self.assertIn("fresh", result["detail"])
+
+    def test_compilebench_stale_warn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_ts = dt.datetime.now().timestamp()
+            stale_ts = now_ts - 90000  # 25h old
+            os.utime(base, (stale_ts, stale_ts))
+            result = check_compilebench_freshness(
+                latest_full=base, max_age_hours=24.0, now_ts=now_ts
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["severity"], "warning")
+            # NOT a blocker so clean hosts without compilebench do not hard-fail
+            self.assertNotEqual(result["severity"], "blocker")
+            self.assertIn("stale", result["detail"])
+
+    def test_compilebench_missing_warn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "no-such-latest-full"
+            result = check_compilebench_freshness(latest_full=missing)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["severity"], "warning")
+            self.assertNotEqual(result["severity"], "blocker")
+            self.assertIn("missing", result["detail"])
+
     # -- run_doctor aggregation --------------------------------------------
 
     def test_run_doctor_all_pass(self) -> None:
@@ -741,12 +848,18 @@ class _DoctorSelfTest(unittest.TestCase):
             def usage(path: str) -> Any:
                 return type("U", (), {"free": 200 * 1024**3, "total": 1000 * 1024**3})()
 
+            cb = base / "compilebench-latest-full"
+            cb.mkdir()
+            os.utime(cb, (now_ts := dt.datetime.now().timestamp(), now_ts))
+
             report = run_doctor(
                 baselines_dir=base,
                 tmp_dir=base / "empty_tmp",
                 repo_root=base,
                 bin_paths=(bin1, bin2),
                 sidecar_url="http://127.0.0.1:18499/health",
+                compilebench_latest=cb,
+                now_ts=now_ts,
                 runner=self._make_ok_runner(),
                 opener=self._ok_opener,
                 disk_usage_fn=usage,
@@ -755,7 +868,7 @@ class _DoctorSelfTest(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertEqual(report["blockers_failed"], 0)
             self.assertEqual(report["warnings"], 0)
-            self.assertEqual(len(report["checks"]), 7)
+            self.assertEqual(len(report["checks"]), 8)
 
     def test_run_doctor_blocker_propagates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -780,11 +893,14 @@ class _DoctorSelfTest(unittest.TestCase):
             base = Path(td)
             for name in FROZEN_BASELINE_NAMES:
                 (base / name).write_text('{}', encoding="utf-8")
+            cb = base / "cb-latest-full"
+            cb.mkdir()
             report = run_doctor(
                 baselines_dir=base,
                 tmp_dir=base,
                 repo_root=base,
                 bin_paths=(),
+                compilebench_latest=cb,
                 runner=self._make_ok_runner(),
                 opener=self._ok_opener,
                 disk_usage_fn=lambda p: type("U", (), {"free": 200 * 1024**3, "total": 1000 * 1024**3})(),
@@ -794,6 +910,7 @@ class _DoctorSelfTest(unittest.TestCase):
             self.assertIn("PASS", text)
             self.assertIn("systemd_services", text)
             self.assertIn("frozen_baselines", text)
+            self.assertIn("compilebench_freshness", text)
 
     # -- edge cases ---------------------------------------------------------
 

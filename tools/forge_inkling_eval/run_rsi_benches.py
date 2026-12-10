@@ -27,6 +27,7 @@ import edit_precision_bench  # noqa: E402
 import fleet_bench  # noqa: E402
 import lora_retention_bench  # noqa: E402
 import memory_bench  # noqa: E402
+import meta_loop_velocity_bench  # noqa: E402
 import plan_bench  # noqa: E402
 import redteam_bench  # noqa: E402
 import reviewer_bench  # noqa: E402
@@ -136,6 +137,21 @@ def run_all_rsi_benches(
             emit_tickets=True,
         ),
     }
+
+    # Bench #20 — MetaLoopVelocityBench (CPU-only telemetry analyzer; never
+    # touches GPU 1).  Always probes the GPU-0 LoRA sidecar (safe, GPU 0 only)
+    # unless probe_gpu0 is explicitly False, in which case the sidecar is
+    # skipped entirely (not penalised) and only TKG infra is scored.
+    mlv = meta_loop_velocity_bench.evaluate_meta_loop_velocity(
+        telemetry_dir=telemetry_dir,
+        sidecar_health_url="http://127.0.0.1:18499/health",
+        skip_sidecar=not probe_gpu0,
+    )
+    (telemetry_dir / "META_LOOP_VELOCITY_REPORT.json").write_text(
+        json.dumps(mlv, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    results["meta_loop_velocity_bench"] = mlv
 
     # Bench #17 — Human RSI Benchmarks (6-suite). Only run against the real forge
     # dir so hermetic temp-dir tests never touch the host Spine DB.
