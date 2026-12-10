@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Meta-RSI Loop Velocity & Effectiveness Benchmark (CPU-only telemetry analyzer).
 
-Scores the 9 live RSI loops from /var/lib/axon-forge/telemetry (--telemetry-dir)
+Scores all registered RSI loops from /var/lib/axon-forge/telemetry (--telemetry-dir)
 on status (LIVE/STALE/MISSING), cycle velocity, verified yield, and a weighted
 efficiency composite; ranks loops and lists Top-5 velocity bottlenecks. Also
 computes MiCode-First local resolution (overall + per-domain, auto-flagging
@@ -128,8 +128,12 @@ def _atlas(doc: dict) -> tuple[float | None, float, float]:
 
 
 def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
-    return _lat(doc, "scan_s", "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s") or 1.0, \
-        float(doc.get("wrong_acc", 1) == 0), 1.0
+    lat = _lat(doc, "scan_s", "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s", "bench_run_seconds")
+    wa = doc.get("wrong_acc")
+    if wa is None and isinstance(doc.get("bench"), dict):
+        wa = doc["bench"].get("wrong_acc")
+    ok = (wa == 0) if wa is not None else bool(doc.get("all_pass"))
+    return (lat if (lat is not None and lat > 0) else 1.0), float(ok), 1.0
 
 
 SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
@@ -147,6 +151,12 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("ceremorph", "CEREMORPH_BENCH_RECEIPT.json", _generic_receipt),
     ("nas_live_refusal", "NAS_LIVE_REFUSAL_RECEIPT.json", _generic_receipt),
     ("reasoning_5axis_flywheel", "nas_5axis_reasoning_inventory.json", _generic_receipt),
+    ("epistemic_calibration", "EPISTEMIC_CALIBRATION_RECEIPT.json", _generic_receipt),
+    ("episodic_memory", "EPISODIC_MEMORY_RSI_RECEIPT.json", _generic_receipt),
+    ("tool_economy", "TOOL_ECONOMY_RSI_RECEIPT.json", _generic_receipt),
+    ("perception_grounding", "PERCEPTION_GROUNDING_RECEIPT.json", _generic_receipt),
+    ("cascade_economics", "CASCADE_ECONOMICS_RECEIPT.json", _generic_receipt),
+    ("taste_aesthetics", "TASTE_AESTHETICS_RECEIPT.json", _generic_receipt),
 ]
 
 
