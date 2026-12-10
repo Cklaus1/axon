@@ -627,8 +627,83 @@ pub fn rms_norm(v: &mut [f32], n: usize) {
     let mut acc = 0.0f32;
     simd_dot_self_acc(v, n, &mut acc);
     let inv = 1.0 / (acc / n as f32 + 1e-6).sqrt();
-    for i in 0..n {
-        v[i] *= inv;
+    simd_scale_inplace_f32(&mut v[..n], inv);
+}
+
+/// `v[..n] *= alpha` elementwise, runtime-detected AVX-512F / AVX2 / scalar.
+pub fn simd_scale_inplace_f32(v: &mut [f32], alpha: f32) {
+    let n = v.len();
+    debug_assert!(!v.is_empty() || n == 0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            if is_x86_feature_detected!("avx512f") {
+                scale_inplace_avx512(v.as_mut_ptr(), alpha, n);
+                return;
+            }
+            if is_x86_feature_detected!("avx2") {
+                scale_inplace_avx2(v.as_mut_ptr(), alpha, n);
+                return;
+            }
+        }
+    }
+    let _ = n;
+    for x in v.iter_mut() {
+        *x *= alpha;
+    }
+}
+
+/// `v[i] = max(v[i], 0)^2` (ReLU-squared activation) in place, runtime-detected
+/// AVX-512F (16-wide) / AVX2 (8-wide) / scalar tail.
+pub fn simd_relu_squared_inplace_f32(v: &mut [f32]) {
+    let n = v.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            if is_x86_feature_detected!("avx512f") {
+                relu_squared_inplace_avx512(v.as_mut_ptr(), n);
+                return;
+            }
+            if is_x86_feature_detected!("avx2") {
+                relu_squared_inplace_avx2(v.as_mut_ptr(), n);
+                return;
+            }
+        }
+    }
+    let _ = n;
+    for x in v.iter_mut() {
+        let r = x.max(0.0);
+        *x = r * r;
+    }
+}
+
+/// `dst[i] += src[i]` elementwise in place, runtime-detected AVX-512F (16-wide) /
+/// AVX2 (8-wide) / scalar tail.
+pub fn simd_add_inplace_f32(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "simd_add_inplace_f32: dst length {} != src length {}",
+        dst.len(),
+        src.len()
+    );
+    let n = dst.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            if is_x86_feature_detected!("avx512f") {
+                add_inplace_avx512(dst.as_mut_ptr(), src.as_ptr(), n);
+                return;
+            }
+            if is_x86_feature_detected!("avx2") {
+                add_inplace_avx2(dst.as_mut_ptr(), src.as_ptr(), n);
+                return;
+            }
+        }
+    }
+    let _ = n;
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d += *s;
     }
 }
 
@@ -794,9 +869,7 @@ pub fn forward_probs(
 
         // attn_out = y @ o_proj; x += attn_out
         linear_fast_f32(&y, &bw.o_proj, c, c, t_len, &mut attn_out);
-        for i in 0..t_len * c {
-            x[i] += attn_out[i];
-        }
+        simd_add_inplace_f32(&mut x, &attn_out);
 
         // --- MLP block: x += mlp(rms_norm(x)) ---
         for tt in 0..t_len {
@@ -806,20 +879,17 @@ pub fn forward_probs(
         // h = xn @ fc -> [T, 4C]
         linear_fast_f32(&xn, &bw.fc, 4 * c, c, t_len, &mut h);
         let inner = 4 * c;
-        for i in 0..t_len * inner {
-            if cfg.use_relu_squared {
-                let r = h[i].max(0.0);
-                h[i] = r * r;
-            } else {
-                // Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+        if cfg.use_relu_squared {
+            simd_relu_squared_inplace_f32(&mut h);
+        } else {
+            // Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+            for i in 0..t_len * inner {
                 h[i] = 0.5 * h[i] * (1.0 + erf_f32(h[i] * std::f32::consts::FRAC_1_SQRT_2));
             }
         }
         // mlp_out = h @ proj -> [T, C]; x += mlp_out
         linear_fast_f32(&h, &bw.proj, c, inner, t_len, &mut mlp_out);
-        for i in 0..t_len * c {
-            x[i] += mlp_out[i];
-        }
+        simd_add_inplace_f32(&mut x, &mlp_out);
 
         // U-Net skip push (first half of layers).
         if cfg.use_unet_skips && cfg.half > 0 && idx < cfg.half {
@@ -867,8 +937,10 @@ fn apply_rope(v: &mut [f32], half_d: usize, cos: &[f32], sin: &[f32]) {
 // ---------------------------------------------------------------------------
 
 /// Causal multi-head scaled dot-product attention (`[T, nh*hd] -> [T, nh*hd]`).
-/// Packs each head contiguously and runs register-resident AVX-512F / AVX2+FMA inner loops
-/// with zero per-step feature-detection overhead.
+/// When the problem is big enough (`nh >= 2 && t_len >= 64`) the heads are independent: each
+/// worker reads the shared `q, k, v` and writes only its own disjoint `t_len * hd` output slice,
+/// so `nh - 1` heads run on scoped threads and the last head runs on the current thread.
+/// Smaller problems run serially (thread spawn would dominate).
 fn sdpa_causal_f32(
     q: &[f32],
     k: &[f32],
@@ -878,51 +950,110 @@ fn sdpa_causal_f32(
     hd: usize,
     y: &mut [f32],
 ) {
+    let c = nh * hd;
+    debug_assert!(y.len() >= t_len * c);
+    if nh >= 2 && t_len >= 64 {
+        // One flat output per head, tightly packed `[t_len, hd]`, then gathered into `y`.
+        let mut y_heads = vec![0.0f32; nh * t_len * hd];
+        let mut rest: &mut [f32] = &mut y_heads;
+        std::thread::scope(|s| {
+            // Split the flat output into `nh` disjoint head slices. Each worker writes
+            // only its own slice; the last head runs on the current thread.
+            let mut handles = Vec::with_capacity(nh - 1);
+            for hh in 0..nh - 1 {
+                let (head, tail) = rest.split_at_mut(t_len * hd);
+                let piece: &mut [f32] = head;
+                handles.push(s.spawn(move || {
+                    sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, piece);
+                }));
+                rest = tail;
+            }
+            sdpa_causal_single_head_f32(q, k, v, t_len, c, (nh - 1) * hd, hd, rest);
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        // Borrow of `y_heads` has ended; gather the packed per-head results into `y`.
+        for tt in 0..t_len {
+            for hh in 0..nh {
+                let src_off = hh * t_len * hd + tt * hd;
+                let dst_off = tt * c + hh * hd;
+                y[dst_off..dst_off + hd]
+                    .copy_from_slice(&y_heads[src_off..src_off + hd]);
+            }
+        }
+        return;
+    }
+    // Serial path: heads are independent; write head `hh` straight into its strided
+    // `y` columns via a tightly packed scratch row, then scatter per token.
+    if nh == 0 || t_len == 0 {
+        return;
+    }
+    let mut head_buf = vec![0.0f32; t_len * hd];
+    for hh in 0..nh {
+        sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, &mut head_buf);
+        for tt in 0..t_len {
+            y[tt * c + hh * hd..tt * c + hh * hd + hd]
+                .copy_from_slice(&head_buf[tt * hd..(tt + 1) * hd]);
+        }
+    }
+}
+
+/// Causal SDPA for a single head: reads `q, k, v` at stride `c` starting at column `h_off`,
+/// and writes the tightly packed `[t_len, hd]` result into `y_head`. Dispatches to the
+/// AVX-512F / AVX2+FMA / scalar kernel chosen at runtime.
+fn sdpa_causal_single_head_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    t_len: usize,
+    c: usize,
+    h_off: usize,
+    hd: usize,
+    y_head: &mut [f32],
+) {
+    debug_assert!(y_head.len() >= t_len * hd);
     #[cfg(target_arch = "x86_64")]
     {
         unsafe {
             if is_x86_feature_detected!("avx512f") {
-                sdpa_causal_avx512(q, k, v, t_len, nh, hd, y);
+                sdpa_causal_single_head_avx512(q, k, v, t_len, c, h_off, hd, &mut y_head[..t_len * hd]);
                 return;
             }
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                sdpa_causal_avx2(q, k, v, t_len, nh, hd, y);
+                sdpa_causal_single_head_avx2(q, k, v, t_len, c, h_off, hd, &mut y_head[..t_len * hd]);
                 return;
             }
         }
     }
-    let c = nh * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut scores = vec![0.0f32; t_len];
-    for hh in 0..nh {
-        for tt in 0..t_len {
-            let mut mx = f32::NEG_INFINITY;
-            for st in 0..=tt {
-                let mut dot = 0.0f32;
-                for i in 0..hd {
-                    dot += q[tt * c + hh * hd + i] * k[st * c + hh * hd + i];
-                }
-                let s = dot * scale;
-                scores[st] = s;
-                if s > mx {
-                    mx = s;
-                }
+    for tt in 0..t_len {
+        let mut mx = f32::NEG_INFINITY;
+        for st in 0..=tt {
+            let mut dot = 0.0f32;
+            for i in 0..hd {
+                dot += q[tt * c + h_off + i] * k[st * c + h_off + i];
             }
-            let mut sum = 0.0f32;
-            for st in 0..=tt {
-                let e = (scores[st] - mx).exp();
-                scores[st] = e;
-                sum += e;
+            let s = dot * scale;
+            scores[st] = s;
+            if s > mx {
+                mx = s;
             }
-            let inv = 1.0 / sum;
-            let dst = &mut y[tt * c + hh * hd..tt * c + (hh + 1) * hd];
-            dst.fill(0.0);
-            for st in 0..=tt {
-                let p = scores[st] * inv;
-                let vsrc = &v[st * c + hh * hd..st * c + (hh + 1) * hd];
-                for i in 0..hd {
-                    dst[i] += p * vsrc[i];
-                }
+        }
+        let mut sum = 0.0f32;
+        for st in 0..=tt {
+            let e = (scores[st] - mx).exp();
+            scores[st] = e;
+            sum += e;
+        }
+        let inv = 1.0 / sum;
+        let dst = &mut y_head[tt * hd..(tt + 1) * hd];
+        dst.fill(0.0);
+        for st in 0..=tt {
+            let p = scores[st] * inv;
+            for i in 0..hd {
+                dst[i] += p * v[st * c + h_off + i];
             }
         }
     }
@@ -958,138 +1089,86 @@ unsafe fn exp_avx512_ps(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m5
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn sdpa_causal_avx512(
+unsafe fn sdpa_causal_single_head_avx512(
     q: &[f32],
     k: &[f32],
     v: &[f32],
     t_len: usize,
-    nh: usize,
+    c: usize,
+    h_off: usize,
     hd: usize,
-    y: &mut [f32],
+    y_head: &mut [f32],
 ) {
+    debug_assert!(y_head.len() >= t_len * hd);
     use std::arch::x86_64::*;
-    let c = nh * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut scores = vec![0.0f32; t_len];
     let mut kh = vec![0.0f32; t_len * hd];
     let mut vh = vec![0.0f32; t_len * hd];
-
-    for hh in 0..nh {
-        let h_off = hh * hd;
-        for st in 0..t_len {
-            kh[st * hd..(st + 1) * hd].copy_from_slice(&k[st * c + h_off..st * c + h_off + hd]);
-            vh[st * hd..(st + 1) * hd].copy_from_slice(&v[st * c + h_off..st * c + h_off + hd]);
-        }
-        let kp = kh.as_ptr();
-        let vp = vh.as_ptr();
-
-        if hd == 32 {
-            for tt in 0..t_len {
-                let qp = q.as_ptr().add(tt * c + h_off);
-                let q0 = _mm512_loadu_ps(qp);
-                let q1 = _mm512_loadu_ps(qp.add(16));
-                let mut mx = f32::NEG_INFINITY;
-                for st in 0..=tt {
-                    let ks = kp.add(st * 32);
-                    let prod = _mm512_fmadd_ps(
-                        q1,
-                        _mm512_loadu_ps(ks.add(16)),
-                        _mm512_mul_ps(q0, _mm512_loadu_ps(ks)),
-                    );
-                    let s = hsum_avx512(prod) * scale;
-                    *scores.get_unchecked_mut(st) = s;
-                    if s > mx {
-                        mx = s;
-                    }
-                }
-                let len = tt + 1;
-                let vmx = _mm512_set1_ps(mx);
-                let mut vsum = _mm512_setzero_ps();
-                let mut st = 0usize;
-                let sp = scores.as_mut_ptr();
-                while st + 16 <= len {
-                    let e = exp_avx512_ps(_mm512_sub_ps(_mm512_loadu_ps(sp.add(st)), vmx));
-                    _mm512_storeu_ps(sp.add(st), e);
-                    vsum = _mm512_add_ps(vsum, e);
-                    st += 16;
-                }
-                let mut sum = hsum_avx512(vsum);
-                while st < len {
-                    let e = (*sp.add(st) - mx).exp();
-                    *sp.add(st) = e;
-                    sum += e;
-                    st += 1;
-                }
-                let inv = 1.0 / sum;
-                let mut acc0 = _mm512_setzero_ps();
-                let mut acc1 = _mm512_setzero_ps();
-                for st in 0..len {
-                    let wp = _mm512_set1_ps(*sp.add(st) * inv);
-                    let vs = vp.add(st * 32);
-                    acc0 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs), acc0);
-                    acc1 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs.add(16)), acc1);
-                }
-                let dst = y.as_mut_ptr().add(tt * c + h_off);
-                _mm512_storeu_ps(dst, acc0);
-                _mm512_storeu_ps(dst.add(16), acc1);
-            }
-        } else {
-            for tt in 0..t_len {
-                let qp = q.as_ptr().add(tt * c + h_off);
-                let mut mx = f32::NEG_INFINITY;
-                for st in 0..=tt {
-                    let s = dot_avx512(qp, kp.add(st * hd), hd) * scale;
-                    *scores.get_unchecked_mut(st) = s;
-                    if s > mx {
-                        mx = s;
-                    }
-                }
-                let mut sum = 0.0f32;
-                for st in 0..=tt {
-                    let e = (*scores.get_unchecked(st) - mx).exp();
-                    *scores.get_unchecked_mut(st) = e;
-                    sum += e;
-                }
-                let inv = 1.0 / sum;
-                let dst = y.as_mut_ptr().add(tt * c + h_off);
-                std::ptr::write_bytes(dst, 0, hd);
-                for st in 0..=tt {
-                    scalar_axpy_avx512(dst, *scores.get_unchecked(st) * inv, vp.add(st * hd), hd);
-                }
-            }
-        }
+    for st in 0..t_len {
+        kh[st * hd..(st + 1) * hd].copy_from_slice(&k[st * c + h_off..st * c + h_off + hd]);
+        vh[st * hd..(st + 1) * hd].copy_from_slice(&v[st * c + h_off..st * c + h_off + hd]);
     }
-}
+    let kp = kh.as_ptr();
+    let vp = vh.as_ptr();
+    let yp = y_head.as_mut_ptr();
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn sdpa_causal_avx2(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    t_len: usize,
-    nh: usize,
-    hd: usize,
-    y: &mut [f32],
-) {
-    let c = nh * hd;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut scores = vec![0.0f32; t_len];
-    let mut kh = vec![0.0f32; t_len * hd];
-    let mut vh = vec![0.0f32; t_len * hd];
-    for hh in 0..nh {
-        let h_off = hh * hd;
-        for st in 0..t_len {
-            kh[st * hd..(st + 1) * hd].copy_from_slice(&k[st * c + h_off..st * c + h_off + hd]);
-            vh[st * hd..(st + 1) * hd].copy_from_slice(&v[st * c + h_off..st * c + h_off + hd]);
+    if hd == 32 {
+        for tt in 0..t_len {
+            let qp = q.as_ptr().add(tt * c + h_off);
+            let q0 = _mm512_loadu_ps(qp);
+            let q1 = _mm512_loadu_ps(qp.add(16));
+            let mut mx = f32::NEG_INFINITY;
+            for st in 0..=tt {
+                let ks = kp.add(st * 32);
+                let prod = _mm512_fmadd_ps(
+                    q1,
+                    _mm512_loadu_ps(ks.add(16)),
+                    _mm512_mul_ps(q0, _mm512_loadu_ps(ks)),
+                );
+                let s = hsum_avx512(prod) * scale;
+                *scores.get_unchecked_mut(st) = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let len = tt + 1;
+            let vmx = _mm512_set1_ps(mx);
+            let mut vsum = _mm512_setzero_ps();
+            let mut st = 0usize;
+            let sp = scores.as_mut_ptr();
+            while st + 16 <= len {
+                let e = exp_avx512_ps(_mm512_sub_ps(_mm512_loadu_ps(sp.add(st)), vmx));
+                _mm512_storeu_ps(sp.add(st), e);
+                vsum = _mm512_add_ps(vsum, e);
+                st += 16;
+            }
+            let mut sum = hsum_avx512(vsum);
+            while st < len {
+                let e = (*sp.add(st) - mx).exp();
+                *sp.add(st) = e;
+                sum += e;
+                st += 1;
+            }
+            let inv = 1.0 / sum;
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            for st in 0..len {
+                let wp = _mm512_set1_ps(*sp.add(st) * inv);
+                let vs = vp.add(st * 32);
+                acc0 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs), acc0);
+                acc1 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs.add(16)), acc1);
+            }
+            let dst = yp.add(tt * 32);
+            _mm512_storeu_ps(dst, acc0);
+            _mm512_storeu_ps(dst.add(16), acc1);
         }
-        let kp = kh.as_ptr();
-        let vp = vh.as_ptr();
+    } else {
         for tt in 0..t_len {
             let qp = q.as_ptr().add(tt * c + h_off);
             let mut mx = f32::NEG_INFINITY;
             for st in 0..=tt {
-                let s = dot_avx2(qp, kp.add(st * hd), hd) * scale;
+                let s = dot_avx512(qp, kp.add(st * hd), hd) * scale;
                 *scores.get_unchecked_mut(st) = s;
                 if s > mx {
                     mx = s;
@@ -1102,11 +1181,60 @@ unsafe fn sdpa_causal_avx2(
                 sum += e;
             }
             let inv = 1.0 / sum;
-            let dst = y.as_mut_ptr().add(tt * c + h_off);
+            let dst = yp.add(tt * hd);
             std::ptr::write_bytes(dst, 0, hd);
             for st in 0..=tt {
-                scalar_axpy_avx2(dst, *scores.get_unchecked(st) * inv, vp.add(st * hd), hd);
+                scalar_axpy_avx512(dst, *scores.get_unchecked(st) * inv, vp.add(st * hd), hd);
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sdpa_causal_single_head_avx2(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    t_len: usize,
+    c: usize,
+    h_off: usize,
+    hd: usize,
+    y_head: &mut [f32],
+) {
+    debug_assert!(y_head.len() >= t_len * hd);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut scores = vec![0.0f32; t_len];
+    let mut kh = vec![0.0f32; t_len * hd];
+    let mut vh = vec![0.0f32; t_len * hd];
+    for st in 0..t_len {
+        kh[st * hd..(st + 1) * hd].copy_from_slice(&k[st * c + h_off..st * c + h_off + hd]);
+        vh[st * hd..(st + 1) * hd].copy_from_slice(&v[st * c + h_off..st * c + h_off + hd]);
+    }
+    let kp = kh.as_ptr();
+    let vp = vh.as_ptr();
+    let yp = y_head.as_mut_ptr();
+    for tt in 0..t_len {
+        let qp = q.as_ptr().add(tt * c + h_off);
+        let mut mx = f32::NEG_INFINITY;
+        for st in 0..=tt {
+            let s = dot_avx2(qp, kp.add(st * hd), hd) * scale;
+            *scores.get_unchecked_mut(st) = s;
+            if s > mx {
+                mx = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for st in 0..=tt {
+            let e = (*scores.get_unchecked(st) - mx).exp();
+            *scores.get_unchecked_mut(st) = e;
+            sum += e;
+        }
+        let inv = 1.0 / sum;
+        let dst = yp.add(tt * hd);
+        std::ptr::write_bytes(dst, 0, hd);
+        for st in 0..=tt {
+            scalar_axpy_avx2(dst, *scores.get_unchecked(st) * inv, vp.add(st * hd), hd);
         }
     }
 }
@@ -1958,6 +2086,112 @@ unsafe fn scalar_axpy_avx2(y: *mut f32, alpha: f32, x: *const f32, n: usize) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scale_inplace_avx512(v: *mut f32, alpha: f32, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm512_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vx = _mm512_loadu_ps(v.add(i));
+        _mm512_storeu_ps(v.add(i), _mm512_mul_ps(vx, va));
+        i += 16;
+    }
+    while i < n {
+        *v.add(i) *= alpha;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_inplace_avx2(v: *mut f32, alpha: f32, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vx = _mm256_loadu_ps(v.add(i));
+        _mm256_storeu_ps(v.add(i), _mm256_mul_ps(vx, va));
+        i += 8;
+    }
+    while i < n {
+        *v.add(i) *= alpha;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn relu_squared_inplace_avx512(v: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let x = _mm512_loadu_ps(v.add(i));
+        let r = _mm512_max_ps(x, zero);
+        _mm512_storeu_ps(v.add(i), _mm512_mul_ps(r, r));
+        i += 16;
+    }
+    while i < n {
+        let r = (*v.add(i)).max(0.0);
+        *v.add(i) = r * r;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn relu_squared_inplace_avx2(v: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(v.add(i));
+        let r = _mm256_max_ps(x, zero);
+        _mm256_storeu_ps(v.add(i), _mm256_mul_ps(r, r));
+        i += 8;
+    }
+    while i < n {
+        let r = (*v.add(i)).max(0.0);
+        *v.add(i) = r * r;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_inplace_avx512(dst: *mut f32, src: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vd = _mm512_loadu_ps(dst.add(i));
+        let vs = _mm512_loadu_ps(src.add(i));
+        _mm512_storeu_ps(dst.add(i), _mm512_add_ps(vd, vs));
+        i += 16;
+    }
+    while i < n {
+        *dst.add(i) += *src.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_inplace_avx2(dst: *mut f32, src: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vd = _mm256_loadu_ps(dst.add(i));
+        let vs = _mm256_loadu_ps(src.add(i));
+        _mm256_storeu_ps(dst.add(i), _mm256_add_ps(vd, vs));
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) += *src.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn hsum_avx512(v: std::arch::x86_64::__m512) -> f32 {
@@ -2731,5 +2965,135 @@ mod tests {
         (0..s.len()/2)
             .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
             .collect()
+    }
+
+    // ------------------------------------------------------------------
+    // Phase-2: multi-head parallel SDPA + elementwise SIMD helpers
+    // ------------------------------------------------------------------
+
+    /// Deterministic pseudo-random f32 in roughly [-1, 1].
+    fn pseudo_rand(n: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let hi = (state >> 33) as f32;
+                let lo = (state >> 8 & 0x1FF_FFFF) as f32;
+                let u = hi / 910.0 + lo / 2305843009213693952.0; // in [0, 1)
+                u * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// Naive scalar causal SDPA reference over the full `[T, nh*hd]` layout.
+    fn sdpa_causal_reference(q: &[f32], k: &[f32], v: &[f32], t_len: usize, nh: usize, hd: usize) -> Vec<f32> {
+        let c = nh * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut y = vec![0.0f32; t_len * c];
+        let mut scores = vec![0.0f32; t_len];
+        for hh in 0..nh {
+            for tt in 0..t_len {
+                let mut mx = f32::NEG_INFINITY;
+                for st in 0..=tt {
+                    let mut dot = 0.0f32;
+                    for i in 0..hd {
+                        dot += q[tt * c + hh * hd + i] * k[st * c + hh * hd + i];
+                    }
+                    let s = dot * scale;
+                    scores[st] = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for st in 0..=tt {
+                    let e = (scores[st] - mx).exp();
+                    scores[st] = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for i in 0..hd {
+                    let mut acc = 0.0f32;
+                    for st in 0..=tt {
+                        acc += scores[st] * inv * v[st * c + hh * hd + i];
+                    }
+                    y[tt * c + hh * hd + i] = acc;
+                }
+            }
+        }
+        y
+    }
+
+    #[test]
+    fn sdpa_matches_naive_scalar() {
+        // Serial path (t_len < 64), parallel hd==32 path, and parallel general-hd path.
+        for (t_len, nh, hd) in [(12usize, 4usize, 32usize), (80, 4, 32), (72, 2, 16)] {
+            let c = nh * hd;
+            let q = pseudo_rand(t_len * c, 1);
+            let k = pseudo_rand(t_len * c, 2);
+            let v = pseudo_rand(t_len * c, 3);
+            let mut y = vec![0.0f32; t_len * c];
+            sdpa_causal_f32(&q, &k, &v, t_len, nh, hd, &mut y);
+            let expect = sdpa_causal_reference(&q, &k, &v, t_len, nh, hd);
+            let mut max_err = 0.0f32;
+            for (i, (a, b)) in y.iter().zip(expect.iter()).enumerate() {
+                let e = (a - b).abs();
+                if e > max_err {
+                    max_err = e;
+                }
+                assert!(
+                    e < 1e-4,
+                    "shape ({t_len},{nh},{hd}) idx {i}: {a} vs {b} (err {e})"
+                );
+            }
+            assert!(max_err.is_finite());
+        }
+    }
+
+    #[test]
+    fn simd_elementwise_helpers_match_scalar() {
+        for n in [37usize, 512usize] {
+            // relu-squared
+            let mut a = pseudo_rand(n, 7);
+            let mut b: Vec<f32> = a.clone();
+            simd_relu_squared_inplace_f32(&mut a);
+            for x in b.iter_mut() {
+                let r = x.max(0.0);
+                *x = r * r;
+            }
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!((x - y).abs() < 1e-5, "relu_squared n={n} idx {i}: {x} vs {y}");
+            }
+
+            // add in place
+            let mut d = pseudo_rand(n, 11);
+            let s = pseudo_rand(n, 13);
+            let mut d_ref = d.clone();
+            simd_add_inplace_f32(&mut d, &s);
+            for i in 0..n {
+                d_ref[i] += s[i];
+            }
+            for (i, (x, y)) in d.iter().zip(d_ref.iter()).enumerate() {
+                assert!((x - y).abs() < 1e-5, "add n={n} idx {i}: {x} vs {y}");
+            }
+
+            // rms_norm vs scalar reference (scale step)
+            let mut rn = pseudo_rand(n, 17);
+            let mut rn_ref = rn.clone();
+            rms_norm(&mut rn, n);
+            {
+                let mut acc = 0.0f32;
+                for i in 0..n {
+                    acc += rn_ref[i] * rn_ref[i];
+                }
+                let inv = 1.0 / (acc / n as f32 + 1e-6).sqrt();
+                for i in 0..n {
+                    rn_ref[i] *= inv;
+                }
+            }
+            for (i, (x, y)) in rn.iter().zip(rn_ref.iter()).enumerate() {
+                assert!((x - y).abs() < 1e-5, "rms_norm n={n} idx {i}: {x} vs {y}");
+            }
+        }
     }
 }
