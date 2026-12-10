@@ -78,6 +78,7 @@ FACTORY_FILES = (
     "architecture_props_sft.jsonl",
     "pbr_materials_vfx_sft.jsonl",
     "cereworld_engine_arch_sft.jsonl",
+    "frontier_7_hard_problems_dpo.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (

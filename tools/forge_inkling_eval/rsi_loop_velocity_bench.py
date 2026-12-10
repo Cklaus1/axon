@@ -257,6 +257,13 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("architecture_props_factory", "ARCHITECTURE_PROPS_FACTORY_RECEIPT.json", _generic_receipt),
     ("pbr_materials_vfx_factory", "PBR_MATERIALS_VFX_FACTORY_RECEIPT.json", _generic_receipt),
     ("cereworld_engine_arch_rsi", "CEREWORLD_ENGINE_ARCH_RECEIPT.json", _generic_receipt),
+    ("continual_ortho_subspace_rsi", "CONTINUAL_ORTHO_SUBSPACE_RECEIPT.json", _generic_receipt),
+    ("long_horizon_credit_merkle_rsi", "LONG_HORIZON_CREDIT_MERKLE_RECEIPT.json", _generic_receipt),
+    ("ood_compositional_invention_rsi", "OOD_COMPOSITIONAL_INVENTION_RECEIPT.json", _generic_receipt),
+    ("latent_coconut_mtp_efficiency_rsi", "LATENT_COCONUT_MTP_RECEIPT.json", _generic_receipt),
+    ("long_horizon_physics_consistency_rsi", "LONG_HORIZON_PHYSICS_CONSISTENCY_RECEIPT.json", _generic_receipt),
+    ("epistemic_ece_selective_routing_rsi", "EPISTEMIC_ECE_ROUTING_RECEIPT.json", _generic_receipt),
+    ("kv_bandwidth_wall_breaker_rsi", "KV_BANDWIDTH_WALL_RECEIPT.json", _generic_receipt),
 ]
 
 
