@@ -80,10 +80,16 @@ fn has_disqualifying_prefix(arg: &str) -> bool {
 /// allowed; C++ dialects (`-std=c++*`, `-std=g++*`) are disqualifying because
 /// the zero-LLVM frontend is C-only.
 pub fn parse_cc_intercept(args: &[String]) -> Option<(PathBuf, PathBuf)> {
+    parse_cc_intercept_with_opts(args).map(|(src, out, _)| (src, out))
+}
+
+/// Parse with fast-math detection. Returns `Some((src, out, fast_math))`.
+pub fn parse_cc_intercept_with_opts(args: &[String]) -> Option<(PathBuf, PathBuf, bool)> {
     let mut has_c = false;
     let mut src: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut c_inputs = 0usize;
+    let mut fast_math = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -104,6 +110,27 @@ pub fn parse_cc_intercept(args: &[String]) -> Option<(PathBuf, PathBuf)> {
         // Any `-g*` (e.g. -gdwarf-4) — but not `-O`-family or allowed -W etc.
         if arg.starts_with("-g") && arg.len() > 2 {
             return None;
+        }
+
+        // Fast-math flags: accept but don't disqualify. `-fno-fast-math` is the
+        // explicit negation — it clears fast_math regardless of position, so
+        // `-ffast-math -fno-fast-math` (and `-Ofast -fno-fast-math`) end up
+        // strict, matching real-compiler "last flag wins" semantics rather than
+        // silently leaving fast_math on.
+        if arg == "-ffast-math" {
+            fast_math = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-Ofast" {
+            fast_math = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-fno-fast-math" {
+            fast_math = false;
+            i += 1;
+            continue;
         }
 
         if arg == "-c" {
@@ -175,7 +202,7 @@ pub fn parse_cc_intercept(args: &[String]) -> Option<(PathBuf, PathBuf)> {
     }
     let src = src?;
     let out = out?;
-    Some((src, out))
+    Some((src, out, fast_math))
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +224,14 @@ pub fn try_compile_zero_llvm_obj(
     src: &Path,
     out: &Path,
 ) -> Result<(&'static str, usize), String> {
+    try_compile_zero_llvm_obj_with_opts(src, out, false)
+}
+
+pub fn try_compile_zero_llvm_obj_with_opts(
+    src: &Path,
+    out: &Path,
+    fast_math: bool,
+) -> Result<(&'static str, usize), String> {
     let t0 = Instant::now();
 
     let stem = src
@@ -207,8 +242,13 @@ pub fn try_compile_zero_llvm_obj(
     let source = fs::read_to_string(src)
         .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
 
-    let poly = axon_polyglot::parse_c_to_poly_module(&stem, &source, src.parent())
+    let mut poly = axon_polyglot::parse_c_to_poly_module(&stem, &source, src.parent())
         .map_err(|e| format!("C parse failed: {e}"))?;
+    if fast_math {
+        for f in &mut poly.functions {
+            f.fast_math = true;
+        }
+    }
     if poly.functions.is_empty() {
         return Err("no functions in module".into());
     }
@@ -237,14 +277,26 @@ pub fn try_compile_zero_llvm_obj(
 // Cache + receipts
 // ---------------------------------------------------------------------------
 
+/// Content-addressed cache key for a source blob. The fast-math dimension is
+/// folded into the hashed domain tag so a strict and a fast-math `.o` for the
+/// SAME source never collide in `AXON_SHIM_CACHE_DIR` (they emit different
+/// bytes: `mulsd+addsd` vs fused `vfmadd231sd`).
+fn cache_key(source: &[u8], fast_math: bool) -> String {
+    let mut h = Sha256::new();
+    if fast_math {
+        h.update(b"axon-cc-v1-fastmath\n");
+    } else {
+        h.update(b"axon-cc-v1\n");
+    }
+    h.update(source);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Cache-first probe: when `AXON_SHIM_CACHE_DIR` holds a previously-built `.o`
 /// for this exact source, copy it to `out` and return `Some(backend)`.
 /// On miss (or any I/O error) returns `None` so the caller compiles.
-fn cache_hit_copy(cache_dir: &Path, source: &[u8], out: &Path) -> Option<&'static str> {
-    let mut h = Sha256::new();
-    h.update(b"axon-cc-v1\n");
-    h.update(source);
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+fn cache_hit_copy(cache_dir: &Path, source: &[u8], out: &Path, fast_math: bool) -> Option<&'static str> {
+    let hex = cache_key(source, fast_math);
     let hit = cache_dir.join(hex);
     if !hit.is_file() {
         return None;
@@ -254,11 +306,8 @@ fn cache_hit_copy(cache_dir: &Path, source: &[u8], out: &Path) -> Option<&'stati
 }
 
 /// Store `obj_bytes` under the content-addressed cache key (best-effort).
-fn cache_store(cache_dir: &Path, source: &[u8], obj_bytes: &[u8]) {
-    let mut h = Sha256::new();
-    h.update(b"axon-cc-v1\n");
-    h.update(source);
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+fn cache_store(cache_dir: &Path, source: &[u8], obj_bytes: &[u8], fast_math: bool) {
+    let hex = cache_key(source, fast_math);
     let path = cache_dir.join(&hex);
     if path.is_file() {
         return;
@@ -377,14 +426,14 @@ fn run(args: &[String]) -> ! {
     let receipt = env::var_os("AXON_SHIM_RECEIPT_LOG").map(PathBuf::from);
     let cache_dir = env::var_os("AXON_SHIM_CACHE_DIR").map(PathBuf::from);
 
-    let Some((src, out)) = parse_cc_intercept(args) else {
+    let Some((src, out, fast_math)) = parse_cc_intercept_with_opts(args) else {
         fallback_exec(args, t0.elapsed().as_micros() as usize)
     };
 
     // Cache-first: a previously-built `.o` for this exact source wins.
     if let Some(dir) = &cache_dir {
         if let Ok(source) = fs::read(&src) {
-            if let Some(backend) = cache_hit_copy(dir, &source, &out) {
+            if let Some(backend) = cache_hit_copy(dir, &source, &out, fast_math) {
                 let wall = t0.elapsed().as_micros() as usize;
                 if let Some(log) = &receipt {
                     log_receipt(log, true, backend, true, wall, 0);
@@ -395,12 +444,12 @@ fn run(args: &[String]) -> ! {
     }
 
     // In-process zero-LLVM compile.
-    match try_compile_zero_llvm_obj(&src, &out) {
+    match try_compile_zero_llvm_obj_with_opts(&src, &out, fast_math) {
         Ok((backend, _us)) => {
             // Store the fresh object for future runs (best-effort).
             if let Some(dir) = &cache_dir {
                 if let (Ok(obj_bytes), Ok(source)) = (fs::read(&out), fs::read(&src)) {
-                    cache_store(dir, &source, &obj_bytes);
+                    cache_store(dir, &source, &obj_bytes, fast_math);
                 }
             }
             let wall = t0.elapsed().as_micros() as usize;
@@ -534,10 +583,15 @@ mod tests {
         if env::var_os("AXON_CC_DEBUG").is_some() {
             eprintln!("--- source ---\n{src_text}");
         }
+        // Unique per test invocation: `std::process::id()` is shared by every
+        // test in this harness process, so parallel tests would otherwise race
+        // on `remove_dir_all`/write of the same temp tree. The atomic counter
+        // makes each call's directory distinct even under `--test-threads=N`.
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "axon_cc_e2e_{}_{:?}",
-            std::process::id(),
-            Instant::now().elapsed()
+            "axon_cc_e2e_{}_{seq}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("tmpdir");
@@ -640,7 +694,9 @@ long long wrongacc(void) {
         // A `.c` file the zero-LLVM frontend cannot handle must yield Err so
         // the shim falls back — here we just assert the pipeline reports Err
         // (or succeeds) without panicking, and that eligibility rejects flags.
-        let dir = std::env::temp_dir().join(format!("axon_cc_fb_{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("axon_cc_fb_{}_{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("tmpdir");
         let c_path = dir.join("bad.c");
@@ -649,6 +705,125 @@ long long wrongacc(void) {
         let res = try_compile_zero_llvm_obj(&c_path, &o_path);
         assert!(res.is_err(), "garbage source must not compile in-process");
         assert!(!o_path.is_file(), "no .o may be written on failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -- fast-math flag parsing ------------------------------------------
+
+    #[test]
+    fn accepts_ffast_math_flag() {
+        let args = s(&["-O3", "-ffast-math", "-c", "foo.c", "-o", "foo.o"]);
+        let (src, out, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept with -ffast-math");
+        assert_eq!(src, PathBuf::from("foo.c"));
+        assert_eq!(out, PathBuf::from("foo.o"));
+        assert!(fast_math, "-ffast-math must set fast_math = true");
+    }
+
+    #[test]
+    fn accepts_ofast_flag() {
+        let args = s(&["-Ofast", "-c", "foo.c", "-o", "foo.o"]);
+        let (src, out, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept with -Ofast");
+        assert_eq!(src, PathBuf::from("foo.c"));
+        assert_eq!(out, PathBuf::from("foo.o"));
+        assert!(fast_math, "-Ofast must set fast_math = true");
+    }
+
+    #[test]
+    fn no_fast_math_without_flag() {
+        let args = s(&["-O3", "-c", "foo.c", "-o", "foo.o"]);
+        let (_, _, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept plain -O3");
+        assert!(!fast_math, "plain -O3 must not set fast_math");
+    }
+
+    // -- fast-math negation ----------------------------------------------
+
+    #[test]
+    fn fno_fast_math_resets_after_ffast_math() {
+        let args = s(&["-O3", "-ffast-math", "-fno-fast-math", "-c", "foo.c", "-o", "foo.o"]);
+        let (src, out, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept -ffast-math -fno-fast-math");
+        assert_eq!(src, PathBuf::from("foo.c"));
+        assert_eq!(out, PathBuf::from("foo.o"));
+        assert!(!fast_math, "-fno-fast-math must reset fast_math to false");
+    }
+
+    #[test]
+    fn fno_fast_math_resets_after_ofast() {
+        let args = s(&["-Ofast", "-fno-fast-math", "-c", "foo.c", "-o", "foo.o"]);
+        let (_, _, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept -Ofast -fno-fast-math");
+        assert!(!fast_math, "-fno-fast-math must reset fast_math to false");
+    }
+
+    #[test]
+    fn fast_math_sticks_when_no_negation() {
+        let args = s(&["-O3", "-fno-fast-math", "-ffast-math", "-c", "foo.c", "-o", "foo.o"]);
+        let (_, _, fast_math) = parse_cc_intercept_with_opts(&args)
+            .expect("should intercept -fno-fast-math -ffast-math");
+        assert!(fast_math, "later -ffast-math must re-enable fast_math");
+    }
+
+    // -- cache key ------------------------------------------------------------
+
+    #[test]
+    fn cache_key_separates_fast_math_domain() {
+        let src = b"double mac(double a, double b, double c) { return a * b + c; }\n";
+        let strict = cache_key(src, false);
+        let fast = cache_key(src, true);
+        assert_ne!(strict, fast, "cache keys must not collide between strict and fast-math");
+        // Determinism + shape sanity (hex digest).
+        assert_eq!(strict, cache_key(src, false));
+        assert_eq!(fast, cache_key(src, true));
+        assert_eq!(strict.len(), 64, "sha256 hex digest must be 64 chars");
+        assert!(strict.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(fast.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // -- fast-math produces different .o bytes ---------------------------
+
+    #[test]
+    fn fast_math_produces_different_object_bytes() {
+        const MAC_SRC: &str = "double mac(double a, double b, double c) { return a * b + c; }\n";
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("axon_cc_fm_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("tmpdir");
+        let c_path = dir.join("mac.c");
+        fs::write(&c_path, MAC_SRC).expect("write c");
+
+        // Strict compile (fast_math = false) → mulsd + addsd
+        let o_strict = dir.join("mac_strict.o");
+        let (backend_s, _) = try_compile_zero_llvm_obj_with_opts(&c_path, &o_strict, false)
+            .unwrap_or_else(|e| panic!("strict compile failed: {e}"));
+        assert_eq!(backend_s, "axon_metal_v15", "strict must use metal v15 backend");
+
+        // Fast-math compile (fast_math = true) → vfmadd231sd
+        let o_fast = dir.join("mac_fast.o");
+        let (backend_f, _) = try_compile_zero_llvm_obj_with_opts(&c_path, &o_fast, true)
+            .unwrap_or_else(|e| panic!("fast-math compile failed: {e}"));
+        assert_eq!(backend_f, "axon_metal_v15", "fast-math must use metal v15 backend");
+
+        // Both must produce valid ELF objects
+        let bytes_s = fs::read(&o_strict).expect("read strict .o");
+        let bytes_f = fs::read(&o_fast).expect("read fast .o");
+        assert_eq!(&bytes_s[0..4], b"\x7fELF", "strict .o must be ELF");
+        assert_eq!(&bytes_f[0..4], b"\x7fELF", "fast .o must be ELF");
+
+        // The two .o files MUST differ (FMA fusion changes instruction encoding)
+        assert_ne!(
+            bytes_s, bytes_f,
+            "strict (mulsd+addsd) and fast-math (vfmadd231sd) must produce different bytes"
+        );
+
+        // Cache keys must not collide (via the shared helper, not duplicated hashing).
+        let hex_strict = cache_key(MAC_SRC.as_bytes(), false);
+        let hex_fast = cache_key(MAC_SRC.as_bytes(), true);
+        assert_ne!(hex_strict, hex_fast, "cache keys must not collide between strict and fast-math");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
