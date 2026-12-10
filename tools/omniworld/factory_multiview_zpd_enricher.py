@@ -65,6 +65,18 @@ FACTORY_FILES = (
     "genomics_admet_sft.jsonl",
     "multios_universal_ui_sft.jsonl",
     "omnisurface_ai_ui_dpo.jsonl",
+    "online_rlvr_grpo_coding.jsonl",
+    "testtime_search_prm_dpo.jsonl",
+    "scaffold_greenfield_sft.jsonl",
+    "repo_merkle_memory_sft.jsonl",
+    "character_cinema_3d_sft.jsonl",
+    "swesmith_closed_loop_dpo.jsonl",
+    "axon_metal_compiler_loop_sft.jsonl",
+    "spec_to_ir_binary_sft.jsonl",
+    "vehicles_aerospace_world_sft.jsonl",
+    "flora_biome_weather_sft.jsonl",
+    "architecture_props_sft.jsonl",
+    "pbr_materials_vfx_sft.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (

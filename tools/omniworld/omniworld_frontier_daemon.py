@@ -73,7 +73,19 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "biomarker_wearable_sim_sft.jsonl",
                 "genomics_admet_sft.jsonl",
                 "multios_universal_ui_sft.jsonl",
-                "omnisurface_ai_ui_dpo.jsonl")
+                "omnisurface_ai_ui_dpo.jsonl",
+                "online_rlvr_grpo_coding.jsonl",
+                "testtime_search_prm_dpo.jsonl",
+                "scaffold_greenfield_sft.jsonl",
+                "repo_merkle_memory_sft.jsonl",
+                "character_cinema_3d_sft.jsonl",
+                "swesmith_closed_loop_dpo.jsonl",
+                "axon_metal_compiler_loop_sft.jsonl",
+                "spec_to_ir_binary_sft.jsonl",
+                "vehicles_aerospace_world_sft.jsonl",
+                "flora_biome_weather_sft.jsonl",
+                "architecture_props_sft.jsonl",
+                "pbr_materials_vfx_sft.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -109,6 +121,10 @@ FRONTIER_LOOPS: dict[int, str] = {
     72: "world3d_sim_factories",
     75: "health_medical_world_factories",
     79: "omnisurface_multios_ui_factories",
+    81: "cereworld_coding_no1_engine",
+    86: "character_cinema_3d_factory",
+    87: "frontier_coding_spec2ir_engine",
+    91: "world_objects_physics_factories",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

@@ -242,6 +242,20 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("genomics_admet_factory", "GENOMICS_ADMET_FACTORY_RECEIPT.json", _generic_receipt),
     ("multios_universal_ui_factory", "MULTIOS_UNIVERSAL_UI_FACTORY_RECEIPT.json", _generic_receipt),
     ("omnisurface_ai_ui_factory", "OMNISURFACE_AI_UI_FACTORY_RECEIPT.json", _generic_receipt),
+    ("cereomnimoe_coder_bridge", "CEREOMNIMOE_CODER_BRIDGE_RECEIPT.json", _generic_receipt),
+    ("online_rlvr_grpo_coding", "ONLINE_RLVR_GRPO_CODING_RECEIPT.json", _generic_receipt),
+    ("testtime_search_prm", "TESTTIME_SEARCH_PRM_RECEIPT.json", _generic_receipt),
+    ("scaffold_greenfield_engine", "SCAFFOLD_GREENFIELD_ENGINE_RECEIPT.json", _generic_receipt),
+    ("repo_merkle_memory", "REPO_MERKLE_MEMORY_RECEIPT.json", _generic_receipt),
+    ("character_cinema_3d_factory", "CHARACTER_CINEMA_3D_FACTORY_RECEIPT.json", _generic_receipt),
+    ("live_35b_grpo_router", "LIVE_35B_GRPO_ROUTER_RECEIPT.json", _generic_receipt),
+    ("swesmith_closed_loop", "SWESMITH_CLOSED_LOOP_RECEIPT.json", _generic_receipt),
+    ("axon_metal_compiler_loop", "AXON_METAL_COMPILER_LOOP_RECEIPT.json", _generic_receipt),
+    ("direct_to_metal_blueprint", "SPEC_TO_IR_BINARY_RECEIPT.json", _generic_receipt),
+    ("vehicles_aerospace_world_factory", "VEHICLES_AEROSPACE_WORLD_FACTORY_RECEIPT.json", _generic_receipt),
+    ("flora_biome_weather_factory", "FLORA_BIOME_WEATHER_FACTORY_RECEIPT.json", _generic_receipt),
+    ("architecture_props_factory", "ARCHITECTURE_PROPS_FACTORY_RECEIPT.json", _generic_receipt),
+    ("pbr_materials_vfx_factory", "PBR_MATERIALS_VFX_FACTORY_RECEIPT.json", _generic_receipt),
 ]
 
 
