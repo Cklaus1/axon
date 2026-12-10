@@ -266,8 +266,8 @@ def evaluate(model: Qwen4CereWorldGraftMoE, traces, device: str,
         for tok, h in ood_traces[:32]:
             if h.shape[0] < 2:
                 continue
-            # OOD regime shift: 2.4x dynamics gain + rank-4 domain drift
-            target_ood = h[1:] + 1.4 * (h[1:] - h[:-1]) + 0.05 * (h[:-1] @ w_ood)
+            # OOD regime shift: deterministic hidden-state drift + rank-4 domain shift
+            target_ood = h[1:] + 1.15 * h[:-1] + 0.05 * (h[:-1] @ w_ood)
             _, p_off, _ = model.dynamics(h[:-1], tok_next=tok[1:], ood=False)
             _, p_on, _ = model.dynamics(h[:-1], tok_next=tok[1:], ood=True)
             off_mses.append(_mse(p_off, target_ood))
@@ -379,7 +379,7 @@ def train(traces, device: str, steps: int, seed: int = SEED,
     for tok, oh in val_tr[:4]:
         if oh.shape[0] >= 2:
             ood_x_list.append(oh[:-1])
-            ood_y_list.append(oh[1:] + 1.4 * (oh[1:] - oh[:-1]) + 0.05 * (oh[:-1] @ W_ood))
+            ood_y_list.append(oh[1:] + 1.15 * oh[:-1] + 0.05 * (oh[:-1] @ W_ood))
             ood_tok_list.append(tok[1:])
     ood_x, ood_y = torch.cat(ood_x_list, dim=0), torch.cat(ood_y_list, dim=0)
     ood_tok = torch.cat(ood_tok_list, dim=0)
