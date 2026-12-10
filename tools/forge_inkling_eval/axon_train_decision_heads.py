@@ -40,6 +40,8 @@ DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
 DEFAULT_DISTILL_PATH = Path("/var/lib/axon-forge/trainloop-intake/dual_review_distill_rlvr.jsonl")
 DEFAULT_FAILURES_PATH = Path("/var/lib/axon-forge/telemetry/live_failure_rlvr_tasks.jsonl")
 DEFAULT_MICODE_RECEIPTS_PATH = Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl")
+DEFAULT_SFT_PATH = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl")
+DEFAULT_REVIEW_HISTORY_PATH = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 
 
 def _now_et() -> str:
@@ -132,6 +134,42 @@ def load_router_labeled_examples(
     return examples
 
 
+def _estimate_live_reviewer_reject_prior(
+    history_path: Path = DEFAULT_REVIEW_HISTORY_PATH,
+    min_samples: int = 30,
+    tail_n: int = 200,
+) -> float | None:
+    """Estimate the live P(CHANGES_REQUESTED) from the most recent review-history entries.
+
+    Scans the last ``tail_n`` JSONL entries, keeps only those whose ``neon_verdict`` is
+    ``APPROVE`` or ``CHANGES_REQUESTED``, and returns ``round(p1, 5)`` where ``p1`` is
+    clamped to ``[0.05, 0.95]``.  Returns ``None`` when the file is absent or too few
+    samples remain (``< min_samples``).
+    """
+    if not history_path.is_file():
+        return None
+    valid: list[int] = []  # 1 = CHANGES_REQUESTED, 0 = APPROVE
+    for ln in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            d = json.loads(ln)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        nv = str(d.get("neon_verdict") or "").upper()
+        if nv == "CHANGES_REQUESTED":
+            valid.append(1)
+        elif nv == "APPROVE":
+            valid.append(0)
+    tail = valid[-tail_n:]
+    if len(tail) < min_samples:
+        return None
+    n_cr = sum(tail)
+    p1 = n_cr / len(tail)
+    p1 = max(0.05, min(0.95, p1))
+    return round(p1, 5)
+
+
 def _extract_reviewer_inference_text(raw_prompt: str) -> str:
     """Strip static system-prompt boilerplate so training matches `shadow_prescreen_diff` input format."""
     txt = raw_prompt or ""
@@ -150,9 +188,17 @@ def _extract_reviewer_inference_text(raw_prompt: str) -> str:
 def load_reviewer_labeled_examples(
     distill_path: Path = DEFAULT_DISTILL_PATH,
     repo_root: Path = DEFAULT_AXON_REPO,
+    sft_path: Path | None = DEFAULT_SFT_PATH,
+    max_sft_approve: int = 160,
 ) -> list[tuple[str, int]]:
-    """Build `(text, label)` pairs: 0=`APPROVE`, 1=`CHANGES_REQUESTED` from Neon ground-truth reviews."""
+    """Build ``(text, label)`` pairs: 0=``APPROVE``, 1=``CHANGES_REQUESTED`` from Neon ground-truth reviews.
+
+    When *sft_path* points at a valid SFT JSONL file and *max_sft_approve* > 0, also
+    incorporates verified APPROVE examples (``approved is True`` + ``verify_ok is True``
+    with ``diff --git`` in the response) to increase reviewer training coverage.
+    """
     examples: list[tuple[str, int]] = []
+    seen: set[str] = set()
     if distill_path.is_file():
         for ln in distill_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if not ln.strip():
@@ -165,10 +211,42 @@ def load_reviewer_labeled_examples(
                     continue
                 if nv == "CHANGES_REQUESTED":
                     examples.append((sample, 1))
+                    seen.add(sample)
                 elif nv == "APPROVE":
                     examples.append((sample, 0))
+                    seen.add(sample)
             except ValueError:
                 continue
+
+    # Incorporate verified SFT APPROVE examples for additional training coverage.
+    eff_sft: Path | None = (
+        sft_path
+        if (sft_path is not None and (sft_path != DEFAULT_SFT_PATH or distill_path == DEFAULT_DISTILL_PATH))
+        else None
+    )
+    if eff_sft is not None and eff_sft.is_file() and max_sft_approve > 0:
+        sft_added = 0
+        for ln in reversed(eff_sft.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if sft_added >= max_sft_approve:
+                break
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if d.get("approved") is True and d.get("verify_ok") is True:
+                resp = d.get("response")
+                if isinstance(resp, str) and "diff --git" in resp:
+                    sample = sm_inf.format_reviewer_diff_features(
+                        resp,
+                        f"verify_ok=True domain={d.get('domain') or ''}",
+                    )
+                    if sample not in seen:
+                        seen.add(sample)
+                        examples.append((sample, 0))
+                        sft_added += 1
+
     # Only fall back to synthetic supplements when real Neon-labeled reviews are scarce (<20),
     # preventing distribution-shift shortcuts between repo headers and diff prompts.
     if len(examples) < 20:
@@ -190,6 +268,23 @@ def load_reviewer_labeled_examples(
                 except ValueError:
                     continue
     return examples
+
+
+def _compute_prior_shift_bias(
+    temp: float,
+    val_class1_rate: float,
+    target_class1_prior: float,
+) -> float:
+    """Return a logit-space bias that adjusts the served P(class1) from the validation rate
+    to *target_class1_prior* after temperature scaling.
+
+    Both rates are clamped to ``[0.05, 0.95]`` to avoid log-of-zero.  A negative bias
+    is returned when *target_class1_prior* < *val_class1_rate* (i.e. the live class-1 rate is
+    lower than in the training validation set), which raises P(class0) at inference.
+    """
+    val = max(0.05, min(0.95, float(val_class1_rate)))
+    target = max(0.05, min(0.95, float(target_class1_prior)))
+    return float(temp) * (math.log(target / (1.0 - target)) - math.log(val / (1.0 - val)))
 
 
 def _atomic_swap_symlink(link_path: Path, target_dir: Path) -> None:
@@ -217,6 +312,7 @@ def train_decision_head_model(
     base_ckpt_dir: Path | None = None,
     seed: int = 42,
     split_seed: int = 42,
+    target_class1_prior: float | None = None,
 ) -> dict[str, Any]:
     """Train a zero-token JEPA pooled `decision_head` classifier & evaluate holdout ROC-AUC/F1."""
     import torch
@@ -440,6 +536,16 @@ def train_decision_head_model(
         p1_cal = list(p1_raw)
         val_ece_cal = _ece(p1_cal, y_true)
 
+    # Prior-shift correction: when a target class-1 prior is supplied (e.g. from live review
+    # history) and we have a binary head, adjust the served bias so the calibration matches
+    # the real-world prior instead of the training validation split.
+    served_bias = best_bias
+    prior_shift_bias: float | None = None
+    if len(labels) == 2 and target_class1_prior is not None:
+        val_p1 = sum(y_true) / max(1, len(y_true))
+        prior_shift_bias = _compute_prior_shift_bias(best_temp, val_p1, target_class1_prior)
+        served_bias = max(-6.0, min(6.0, best_bias + prior_shift_bias))
+
     acc = round(sum(1 for a, b in zip(y_true, preds) if a == b) / float(len(y_true)), 5)
     f1 = compute_binary_f1(y_true, preds)
     auc = compute_binary_roc_auc(y_true, p1_raw)
@@ -472,13 +578,16 @@ def train_decision_head_model(
         "val_roc_auc": auc,
         "class_weights": [round(float(w), 4) for w in class_weights.tolist()],
         "calibration_temperature": round(best_temp, 2),
-        "calibration_bias": [0.0, round(best_bias, 2)] if len(labels) == 2 else [0.0] * len(labels),
+        "calibration_bias": [0.0, round(served_bias, 3)] if len(labels) == 2 else [0.0] * len(labels),
         "val_ece_raw": val_ece_raw,
         "val_ece_calibrated": val_ece_cal,
         "warm_decision_ms": infer_ms,
         "generated_tokens": 0,
         "ts_et": _now_et(),
     }
+    if prior_shift_bias is not None:
+        metrics["prior_shift_bias"] = round(prior_shift_bias, 4)
+        metrics["target_class1_prior"] = round(float(target_class1_prior), 5)  # type: ignore[arg-type]
     if save_dir is not None:
         metrics["checkpoint"] = axon_sm.save_smallmodel_checkpoint(model, cfg, metrics, save_dir)
     return metrics
@@ -693,6 +802,131 @@ class _SelfTest(unittest.TestCase):
         self.assertLessEqual(res_a["val_ece_calibrated"], res_a["val_ece_raw"] + 1e-6)
         self.assertLessEqual(res_b["val_ece_calibrated"], res_b["val_ece_raw"] + 1e-6)
 
+    def test_estimate_live_reviewer_reject_prior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Missing file -> None
+            self.assertIsNone(
+                _estimate_live_reviewer_reject_prior(root / "no_such_file.jsonl"),
+            )
+            # Fewer than min_samples valid verdicts -> None
+            sparse = root / "sparse.jsonl"
+            rows: list[str] = []
+            for i in range(5):
+                rows.append(json.dumps({"neon_verdict": "APPROVE"}))
+            for i in range(3):
+                rows.append(json.dumps({"neon_verdict": "CHANGES_REQUESTED"}))
+            sparse.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            self.assertIsNone(
+                _estimate_live_reviewer_reject_prior(sparse, min_samples=30),
+            )
+            # 80 APPROVE + 20 CHANGES_REQUESTED -> 0.2, ignoring malformed & unknown verdicts
+            good = root / "good.jsonl"
+            rows = []
+            for _ in range(80):
+                rows.append(json.dumps({"neon_verdict": "APPROVE"}))
+            for _ in range(20):
+                rows.append(json.dumps({"neon_verdict": "CHANGES_REQUESTED"}))
+            # Noise: malformed JSON and unrelated verdicts must be silently ignored
+            rows.append("not-json{{{")
+            rows.append(json.dumps({"neon_verdict": "UNKNOWN"}))
+            rows.append(json.dumps({"neon_verdict": ""}))
+            good.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            self.assertEqual(
+                _estimate_live_reviewer_reject_prior(good, min_samples=30),
+                0.2,
+            )
+
+    def test_compute_prior_shift_bias_sign(self) -> None:
+        # target (0.27) < val (0.50) -> negative shift (raises P(APPROVE) at inference)
+        shift = _compute_prior_shift_bias(1.0, 0.50, 0.27)
+        self.assertLess(shift, 0.0)
+        # Scales linearly with temperature
+        self.assertAlmostEqual(
+            _compute_prior_shift_bias(2.0, 0.50, 0.27),
+            2.0 * shift,
+            places=6,
+        )
+        # Zero shift when rates match
+        self.assertAlmostEqual(
+            _compute_prior_shift_bias(1.5, 0.50, 0.50),
+            0.0,
+            places=6,
+        )
+
+    def test_load_reviewer_labeled_examples_mixes_verified_sft(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            distill = root / "distill.jsonl"
+            rows: list[dict[str, Any]] = []
+            # 5 distill rows (triggers synthetic fallback, harmless in temp repo)
+            for i in range(3):
+                rows.append({"neon_verdict": "APPROVE", "prompt": f"summary: ok {i}\n\ngit diff:\n+pass {i}"})
+            for i in range(2):
+                rows.append({"neon_verdict": "CHANGES_REQUESTED", "prompt": f"summary: bad {i}\n\ngit diff:\n-bad {i}"})
+            distill.write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8",
+            )
+            sft = root / "sft.jsonl"
+            sft_rows: list[dict[str, Any]] = [
+                # Good: approved + verify_ok + diff --git in response
+                {"approved": True, "verify_ok": True, "domain": "python",
+                 "response": "diff --git a/x.py b/x.py\n+good1"},
+                {"approved": True, "verify_ok": True, "domain": "rust",
+                 "response": "diff --git a/y.rs b/y.rs\n+good2"},
+                # Bad: not approved
+                {"approved": False, "verify_ok": True, "domain": "python",
+                 "response": "diff --git a/z.py b/z.py\n+bad1"},
+                # Bad: verify_ok is False
+                {"approved": True, "verify_ok": False, "domain": "python",
+                 "response": "diff --git a/w.py b/w.py\n+bad2"},
+                # Bad: no diff --git in response
+                {"approved": True, "verify_ok": True, "domain": "python",
+                 "response": "just text, no diff marker"},
+            ]
+            sft.write_text(
+                "\n".join(json.dumps(r) for r in sft_rows) + "\n", encoding="utf-8",
+            )
+            ex = load_reviewer_labeled_examples(
+                distill_path=distill,
+                repo_root=root / "empty_repo",
+                sft_path=sft,
+                max_sft_approve=160,
+            )
+            # Collect the 2 SFT entries by their domain markers
+            sft_entries = [(t, l) for t, l in ex if "domain=python" in t or "domain=rust" in t]
+            self.assertEqual(len(sft_entries), 2)
+            self.assertTrue(all(l == 0 for _, l in sft_entries))
+            # Dedup test: same SFT row twice -> only one copy
+            sft_dup = root / "sft_dup.jsonl"
+            dup_row = json.dumps({"approved": True, "verify_ok": True, "domain": "python",
+                                   "response": "diff --git a/x.py b/x.py\n+good1"})
+            sft_dup.write_text(dup_row + "\n" + dup_row + "\n", encoding="utf-8")
+            ex2 = load_reviewer_labeled_examples(
+                distill_path=distill,
+                repo_root=root / "empty_repo",
+                sft_path=sft_dup,
+                max_sft_approve=160,
+            )
+            sft2 = [(t, l) for t, l in ex2 if "domain=python" in t or "domain=rust" in t]
+            self.assertEqual(len(sft2), 1)
+            # Cap test: max_sft_approve=1 -> only 1 SFT row
+            sft_many = root / "sft_many.jsonl"
+            many_rows = [
+                json.dumps({"approved": True, "verify_ok": True, "domain": "python",
+                            "response": f"diff --git a/f{i}.py b/f{i}.py\n+ok {i}"})
+                for i in range(10)
+            ]
+            sft_many.write_text("\n".join(many_rows) + "\n", encoding="utf-8")
+            ex3 = load_reviewer_labeled_examples(
+                distill_path=distill,
+                repo_root=root / "empty_repo",
+                sft_path=sft_many,
+                max_sft_approve=1,
+            )
+            sft3 = [(t, l) for t, l in ex3 if "domain=" in t]
+            self.assertEqual(len(sft3), 1)
+
 
 def _should_promote(
     new_auc: float,
@@ -743,6 +977,12 @@ def main(argv: list[str] | None = None) -> int:
         served_link = DEFAULT_SERVED_DIR / mtype
         base_dir = served_link.resolve() if (served_link.is_dir() and preset == "smoke" and mtype == "axon-small-router") else None
 
+        # For the reviewer model, estimate the live reject prior so the served calibration
+        # matches the real-world P(CHANGES_REQUESTED) rather than the training split's rate.
+        target_class1_prior: float | None = None
+        if mtype == "axon-small-reviewer":
+            target_class1_prior = _estimate_live_reviewer_reject_prior()
+
         if args.num_seeds > 1:
             # Multi-seed sweep: all seeds share the same split_seed=42 so every candidate
             # is evaluated on the exact same validation split (zero split-cherry-picking).
@@ -765,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_seq_len=args.max_seq_len,
                     seed=s,
                     split_seed=42,
+                    target_class1_prior=target_class1_prior,
                 )
                 # Winner maximises (val_roc_auc, -val_ece_calibrated, -val_loss)
                 key = (res["val_roc_auc"], -res["val_ece_calibrated"], -res["val_loss"])
@@ -794,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_ckpt_dir=base_dir,
                 max_seq_len=args.max_seq_len,
                 split_seed=42,
+                target_class1_prior=target_class1_prior,
             )
         promoted = False
         if args.promote:
