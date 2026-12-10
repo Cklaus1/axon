@@ -1103,6 +1103,14 @@ impl<'a> TsParser<'a> {
     }
 
     fn parse_for(&mut self) -> Result<Stmt> {
+        // Helper enum for step recognition in ForRange lowering.
+        #[derive(Debug, Clone)]
+        enum StepInfo {
+            /// Constant step value `k` (positive for ascending, negative for descending).
+            Const(i64),
+            /// Non-constant dynamic step expression (only valid for ascending `Lt` conditions).
+            Dynamic,
+        }
         self.expect(&TsTokKind::For, "'for'")?;
         self.expect(&TsTokKind::LParen, "'('")?;
 
@@ -1138,46 +1146,143 @@ impl<'a> TsParser<'a> {
             vec![self.parse_stmt()?]
         };
 
-        // Optimize canonical `for (let i = start; i < end; i++ / i += step)` into `Stmt::ForRange`
-        if let (
-            Some(Stmt::VarDecl {
-                name: init_var,
-                ty: init_ty,
-                init: start_expr,
-            }),
-            Expr::BinOp {
-                op: BinOp::Lt,
-                lhs,
-                rhs: end_expr,
-            },
-            Some(Stmt::Assign {
-                name: upd_var,
-                value:
-                    Expr::BinOp {
-                        op: BinOp::Add,
-                        lhs: upd_lhs,
-                        rhs: step_expr,
-                    },
-            }),
-        ) = (&init, &cond, &update)
-        {
-            let is_int_var = matches!(init_ty, None | Some(PolyType::I64));
-            if is_int_var
-                && matches!(lhs.as_ref(), Expr::Var { name } if name == init_var)
-                && upd_var == init_var
-                && matches!(upd_lhs.as_ref(), Expr::Var { name } if name == init_var)
-            {
-                let step = match step_expr.as_ref() {
-                    Expr::IntLit { value: 1 } => None,
-                    other => Some(other.clone()),
+        // Lower canonical counted TS for-loops into `Stmt::ForRange` so the native
+        // x86_64 AVX2/AVX-512F auto-vectorizer triggers identically to C/C++/Python.
+        // Handles ascending (`i < end`, `i <= end`), descending (`i > end`, `i >= end`),
+        // constant steps (`i += k`, `i -= k`, `i++`, `i--`), and dynamic ascending steps.
+        // Fails closed on direction mismatch, zero step, or inclusive-bound overflow.
+        if let Some(ref init_stmt) = init {
+            let init_ok = matches!(
+                init_stmt,
+                Stmt::VarDecl {
+                    ty: None | Some(PolyType::I64 | PolyType::I32),
+                    ..
+                }
+            );
+            if init_ok {
+                let (var, start_e) = match init_stmt {
+                    Stmt::VarDecl { name, init: start_e, .. } => (name.clone(), start_e.clone()),
+                    _ => unreachable!(),
                 };
-                return Ok(Stmt::ForRange {
-                    var: init_var.clone(),
-                    start: start_expr.clone(),
-                    end: (**end_expr).clone(),
-                    step,
-                    body,
-                });
+
+                // Recognize ascending and descending loop conditions:
+                //   - `i < end`  (Lt, ascending):  end_e = rhs
+                //   - `i <= end` (Le, ascending, rhs IntLit): end_e = int(end + 1)
+                //   - `i > end`  (Gt, descending): end_e = rhs
+                //   - `i >= end` (Ge, descending, rhs IntLit): end_e = int(end - 1)
+                let cond_info: Option<(i64, Expr)> = match &cond {
+                    Expr::BinOp { op, lhs, rhs }
+                        if matches!(lhs.as_ref(), Expr::Var { name } if name == &var) =>
+                    {
+                        match op {
+                            BinOp::Lt => Some((1, (**rhs).clone())),
+                            BinOp::Gt => Some((-1, (**rhs).clone())),
+                            BinOp::Le => match rhs.as_ref() {
+                                Expr::IntLit { value } =>
+                                    value.checked_add(1).map(|next| (1, Expr::int(next))),
+                                _ => None,
+                            },
+                            BinOp::Ge => match rhs.as_ref() {
+                                Expr::IntLit { value } =>
+                                    value.checked_sub(1).map(|prev| (-1, Expr::int(prev))),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+
+                // Recognize constant and dynamic steps in `update`:
+                //   - BinOp::Add with lhs==Var(var): positive step or dynamic
+                //   - BinOp::Sub with lhs==Var(var) and rhs==IntLit(k): negative step -k
+                let step_info: Option<StepInfo> = match &update {
+                    Some(Stmt::Assign { name: sv, value }) if sv == &var => match value {
+                        Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
+                            if !matches!(lhs.as_ref(), Expr::Var { name } if name == &var) {
+                                None
+                            } else {
+                                match rhs.as_ref() {
+                                    Expr::IntLit { value: k } if *k > 0 =>
+                                        Some(StepInfo::Const(*k)),
+                                    Expr::IntLit { value: k } if *k < 0 =>
+                                        Some(StepInfo::Const(*k)),
+                                    Expr::IntLit { value: 0 } => None,
+                                    Expr::UnaryOp { op: UnaryOp::Neg, expr: e2 } => {
+                                        match e2.as_ref() {
+                                            Expr::IntLit { value: k } =>
+                                                k.checked_neg().filter(|&nk| nk < 0)
+                                                    .map(StepInfo::Const),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => Some(StepInfo::Dynamic),
+                                }
+                            }
+                        }
+                        Expr::BinOp { op: BinOp::Sub, lhs, rhs } => {
+                            if !matches!(lhs.as_ref(), Expr::Var { name } if name == &var) {
+                                None
+                            } else {
+                                match rhs.as_ref() {
+                                    Expr::IntLit { value: k } =>
+                                        k.checked_neg().filter(|&nk| nk < 0)
+                                            .map(StepInfo::Const),
+                                    _ => None,
+                                }
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+
+                if let (Some((dir, end_e)), Some(si)) = (cond_info, step_info) {
+                    let final_step: Option<Expr> = match si {
+                        StepInfo::Const(k) => {
+                            // Direction-consistency: fail closed on mismatched directions
+                            // (e.g. `i > 0` with `i++`, or `i < 10` with `i--`).
+                            let dir_ok = (dir == 1 && k > 0) || (dir == -1 && k < 0);
+                            if !dir_ok {
+                                // Fall through to While desugaring below
+                                if let Some(upd) = update { body.push(upd); }
+                                let while_stmt = Stmt::While { cond, body };
+                                return Ok(Stmt::If {
+                                    cond: Expr::bool(true),
+                                    then_body: vec![init_stmt.clone(), while_stmt],
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            if k == 1 { None } else { Some(Expr::int(k)) }
+                        }
+                        StepInfo::Dynamic => {
+                            // Dynamic step_expr only valid when cond is Lt (dir == +1)
+                            if dir != 1 {
+                                // Fall through to While desugaring
+                                if let Some(upd) = update { body.push(upd); }
+                                let while_stmt = Stmt::While { cond, body };
+                                return Ok(Stmt::If {
+                                    cond: Expr::bool(true),
+                                    then_body: vec![init_stmt.clone(), while_stmt],
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            // Extract the dynamic step expression (the rhs of BinOp::Add)
+                            if let Some(Stmt::Assign { value: Expr::BinOp { op: BinOp::Add, rhs: se, .. }, .. }) = &update {
+                                Some((**se).clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    return Ok(Stmt::ForRange {
+                        var,
+                        start: start_e,
+                        end: end_e,
+                        step: final_step,
+                        body,
+                    });
+                }
             }
         }
 
@@ -1855,5 +1960,123 @@ let a = 1;", " ".repeat(pad));
         // unterminated block comment error
         let src = "/* never closed";
         assert!(lex_ts(src).is_err());
+    }
+
+    // ---------------------------------------------------------------------------
+    // ForRange recognition tests
+    // ---------------------------------------------------------------------------
+
+    /// Parse a TS source string as a module and extract the first `Stmt::ForRange`.
+    fn ts_for_range(src: &str) -> (String, Expr, Expr, Option<Expr>) {
+        let toks = lex_ts(src).expect("lex_ts failed");
+        let mut parser = TsParser::new(toks);
+        let module = parser.parse_module("test").expect("parse_module failed");
+        let func = module.functions.first().expect("no function in module");
+        let stmt = func.body.iter()
+            .find(|s| matches!(s, Stmt::ForRange { .. }))
+            .expect("no ForRange found");
+        match stmt {
+            Stmt::ForRange { var, start, end, step, .. } =>
+                (var.clone(), start.clone(), end.clone(), step.clone()),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Parse a TS source string and check that the first non-trivial stmt is NOT ForRange.
+    fn ts_has_no_for_range(src: &str) {
+        let toks = lex_ts(src).expect("lex_ts failed");
+        let mut parser = TsParser::new(toks);
+        let module = parser.parse_module("test").expect("parse_module failed");
+        let func = module.functions.first().expect("no function in module");
+        assert!(
+            !func.body.iter().any(|s| matches!(s, Stmt::ForRange { .. })),
+            "expected no ForRange, but found one"
+        );
+    }
+
+    #[test]
+    fn ts_for_countdown_i_gt_i_minus_k_lowers_to_for_range() {
+        // `for (let i = 8; i > 0; i -= 2)` -> ForRange(start=8, end=0, step=-2)
+        let (var, start, end, step) = ts_for_range(
+            r#"
+function main(): i64 {
+    let acc: i64 = 0;
+    for (let i = 8; i > 0; i -= 2) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(8));
+        assert_eq!(end, Expr::int(0));
+        assert_eq!(step, Some(Expr::int(-2)));
+    }
+
+    #[test]
+    fn ts_for_countdown_i_ge_inclusive_lowers_to_for_range() {
+        // `for (let i = 6; i >= 0; i--)` -> ForRange(start=6, end=-1, step=-1)
+        // (inclusive `i >= 0` rewrites end to 0 - 1 = -1; step is -1, not elided)
+        let (var, start, end, step) = ts_for_range(
+            r#"
+function main(): i64 {
+    let acc: i64 = 0;
+    for (let i = 6; i >= 0; i--) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(6));
+        assert_eq!(end, Expr::int(-1));
+        assert_eq!(step, Some(Expr::int(-1)));
+    }
+
+    #[test]
+    fn ts_for_ascending_i_le_inclusive_lowers_to_for_range() {
+        // `for (let i = 0; i <= 5; i++)` -> ForRange(start=0, end=6, step=None)
+        // (inclusive `i <= 5` rewrites end to 5 + 1 = 6; step 1 is elided)
+        let (var, start, end, step) = ts_for_range(
+            r#"
+function main(): i64 {
+    let acc: i64 = 0;
+    for (let i = 0; i <= 5; i++) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(0));
+        assert_eq!(end, Expr::int(6));
+        assert_eq!(step, None);
+    }
+
+    #[test]
+    fn ts_for_mismatched_direction_stays_while() {
+        // `for (let i = 8; i > 0; i++)`: descending condition with ascending step
+        // violates the direction-consistency invariant -> falls back to While.
+        ts_has_no_for_range(
+            r#"
+function main(): i64 {
+    let acc: i64 = 0;
+    for (let i = 8; i > 0; i++) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn ts_for_overflow_inclusive_bound_stays_while() {
+        // `for (let i = 0; i <= 9223372036854775807; i++)`: inclusive bound
+        // `i64::MAX` overflows `checked_add(1)` -> fails closed to While.
+        ts_has_no_for_range(
+            r#"
+function main(): i64 {
+    let acc: i64 = 0;
+    for (let i = 0; i <= 9223372036854775807; i++) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
     }
 }
