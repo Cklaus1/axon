@@ -318,7 +318,22 @@ impl SsaBuilder {
 
                     let cmp_v = self.fresh_vreg();
                     let cur_i = self.env[var];
-                    self.emit(Some(cmp_v), PolyType::Bool, SsaRhs::Bin(BinOp::Lt, cur_i, ev), false);
+                    // Pick the loop-guard direction from the step constant: positive -> `i < end`,
+                    // negative -> `i > end` (descending countdown). Without this the header would
+                    // compare `Lt` unconditionally and a negative step would exit on the first
+                    // iteration (SSA lowering would miscompile descending ForRange loops).
+                    let cmp_op = match step {
+                        Some(Expr::IntLit { value }) if *value < 0 => BinOp::Gt,
+                        Some(Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr,
+                        }) if matches!(expr.as_ref(), Expr::IntLit { value } if *value > 0) =>
+                        {
+                            BinOp::Gt
+                        }
+                        _ => BinOp::Lt,
+                    };
+                    self.emit(Some(cmp_v), PolyType::Bool, SsaRhs::Bin(cmp_op, cur_i, ev), false);
                     self.blocks[head_bb].term = SsaTerm::Branch {
                         cond: cmp_v,
                         then_bb: body_bb,
@@ -2054,6 +2069,51 @@ def two_loops(a: list[int], b: list[int], n: int) -> int:
         .unwrap();
         assert_eq!(rec.wrong_acc, 0);
         assert_ne!(rec.winner_name, "bad_rejected");
+    }
+
+    #[test]
+    fn test_ssa_for_range_descending_step_uses_gt_guard() {
+        // Descending countdown: `for (long i = 8; i > 0; i = i - 2)` lowers to
+        // ForRange(start=8, end=0, step=-2). The SSA loop header MUST compare with `Gt`
+        // (`i > end`), not the ascending `Lt` default, or the loop would exit immediately.
+        let c_src = r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 8; i > 0; i = i - 2) { acc = acc + i; }
+    return acc;
+}
+"#;
+        let m = crate::parse_c_to_poly_module("desc_ssa_test", c_src, None).unwrap();
+        let ssa = lower_poly_to_ssa(&m.functions[0]);
+        let has_gt_guard = ssa.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|inst| {
+                matches!(inst.rhs, SsaRhs::Bin(BinOp::Gt, _, _) if inst.ty == PolyType::Bool)
+            })
+        });
+        let has_lt_guard = ssa.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|inst| {
+                matches!(inst.rhs, SsaRhs::Bin(BinOp::Lt, _, _) if inst.ty == PolyType::Bool)
+            })
+        });
+        assert!(has_gt_guard, "descending ForRange must lower a `Gt` loop guard: {ssa:?}");
+        assert!(!has_lt_guard, "descending ForRange must not emit an ascending `Lt` guard");
+
+        // Ascending loop keeps the default `Lt` guard.
+        let c_src_asc = r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 0; i < 8; i++) { acc = acc + i; }
+    return acc;
+}
+"#;
+        let m_asc = crate::parse_c_to_poly_module("asc_ssa_test", c_src_asc, None).unwrap();
+        let ssa_asc = lower_poly_to_ssa(&m_asc.functions[0]);
+        let has_lt_guard_asc = ssa_asc.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|inst| {
+                matches!(inst.rhs, SsaRhs::Bin(BinOp::Lt, _, _) if inst.ty == PolyType::Bool)
+            })
+        });
+        assert!(has_lt_guard_asc, "ascending ForRange must keep the `Lt` loop guard");
     }
 }
 

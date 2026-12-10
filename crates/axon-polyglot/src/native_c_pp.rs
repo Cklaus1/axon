@@ -863,16 +863,47 @@ impl CParser {
                             _ => None,
                         };
                         if let Some((var, start_e)) = init_info {
-                            let cond_end = match &cond {
+                            // Recognize BOTH ascending (dir = +1) and descending (dir = -1)
+                            // countdown loop conditions, always matching `lhs` == `Expr::Var { name }
+                            //` where `name == &var`:
+                            //   - `i < end`  (Lt, ascending):  end_e = rhs
+                            //   - `i <= end` (Le, ascending, rhs is IntLit): end_e = int(end + 1),
+                            //     failing closed when `end.checked_add(1)` overflows (e.g. `i <= i64::MAX`).
+                            //   - `i > end`  (Gt, descending): end_e = rhs
+                            //   - `i >= end` (Ge, descending, rhs is IntLit): end_e = int(end - 1),
+                            //     failing closed when `end.checked_sub(1)` overflows (e.g. `i >= i64::MIN`).
+                            let cond_info: Option<(i64, Expr)> = match &cond {
                                 Expr::BinOp {
-                                    op: BinOp::Lt,
+                                    op,
                                     lhs,
                                     rhs,
                                 } if matches!(lhs.as_ref(), Expr::Var { name } if name == &var) => {
-                                    Some((**rhs).clone())
+                                    match op {
+                                        BinOp::Lt => Some((1, (**rhs).clone())),
+                                        BinOp::Gt => Some((-1, (**rhs).clone())),
+                                        BinOp::Le => match rhs.as_ref() {
+                                            Expr::IntLit { value } => value
+                                                .checked_add(1)
+                                                .map(|next| (1, Expr::int(next))),
+                                            _ => None,
+                                        },
+                                        BinOp::Ge => match rhs.as_ref() {
+                                            Expr::IntLit { value } => value
+                                                .checked_sub(1)
+                                                .map(|prev| (-1, Expr::int(prev))),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
                                 }
                                 _ => None,
                             };
+                            // Recognize BOTH positive and negative constant steps in `step_stmt`
+                            // (`Stmt::Assign { name: sv, value }` where `sv == &var`):
+                            //   - `BinOp::Add` with `(Var, IntLit(k))` or `(IntLit(k), Var)`, k != 0 -> k
+                            //     (also `(Var, Neg IntLit)` / `(Neg IntLit, Var)` -> -k).
+                            //   - `BinOp::Sub` with `(Var, IntLit(k))` -> -k (handles `i = i - 2`,
+                            //     `i -= 2`, and `i--`, which the parser lowers to `BinOp::Sub`).
                             let step_const = match step_stmt {
                                 Stmt::Assign { name: sv, value } if sv == &var => match value {
                                     Expr::BinOp {
@@ -881,14 +912,46 @@ impl CParser {
                                         rhs,
                                     } => match (lhs.as_ref(), rhs.as_ref()) {
                                         (Expr::Var { name: v }, Expr::IntLit { value: k })
-                                            if v == &var && *k > 0 =>
+                                            if v == &var && *k != 0 =>
                                         {
                                             Some(*k)
                                         }
                                         (Expr::IntLit { value: k }, Expr::Var { name: v })
-                                            if v == &var && *k > 0 =>
+                                            if v == &var && *k != 0 =>
                                         {
                                             Some(*k)
+                                        }
+                                        (Expr::Var { name: v }, Expr::UnaryOp { op: UnaryOp::Neg, expr: e2 })
+                                            if v == &var =>
+                                        {
+                                            match e2.as_ref() {
+                                                Expr::IntLit { value: k } => {
+                                                    k.checked_neg().filter(|&nk| nk != 0)
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        (Expr::UnaryOp { op: UnaryOp::Neg, expr: e2 }, Expr::Var { name: v })
+                                            if v == &var =>
+                                        {
+                                            match e2.as_ref() {
+                                                Expr::IntLit { value: k } => {
+                                                    k.checked_neg().filter(|&nk| nk != 0)
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    },
+                                    Expr::BinOp {
+                                        op: BinOp::Sub,
+                                        lhs,
+                                        rhs,
+                                    } => match (lhs.as_ref(), rhs.as_ref()) {
+                                        (Expr::Var { name: v }, Expr::IntLit { value: k })
+                                            if v == &var =>
+                                        {
+                                            k.checked_neg().filter(|&nk| nk != 0)
                                         }
                                         _ => None,
                                     },
@@ -896,20 +959,24 @@ impl CParser {
                                 },
                                 _ => None,
                             };
-                            if let (Some(end_e), Some(k)) = (cond_end, step_const) {
-                                let mut end_vars = Vec::new();
-                                collect_expr_vars(&end_e, &mut end_vars);
-                                if !expr_has_call_or_index(&end_e)
-                                    && !stmts_mutate_any(&body, &var, &end_vars)
-                                    && !stmts_have_loop_cf(&body)
-                                {
-                                    return Ok(Stmt::ForRange {
-                                        var,
-                                        start: start_e,
-                                        end: end_e,
-                                        step: if k == 1 { None } else { Some(Expr::int(k)) },
-                                        body,
-                                    });
+                            if let (Some((dir, end_e)), Some(k)) = (cond_info, step_const) {
+                                // Direction-consistency invariant: fail closed on mismatched
+                                // directions (e.g. `for (i = 8; i > 0; i = i + 1)` stays a `While`).
+                                if (dir == 1 && k > 0) || (dir == -1 && k < 0) {
+                                    let mut end_vars = Vec::new();
+                                    collect_expr_vars(&end_e, &mut end_vars);
+                                    if !expr_has_call_or_index(&end_e)
+                                        && !stmts_mutate_any(&body, &var, &end_vars)
+                                        && !stmts_have_loop_cf(&body)
+                                    {
+                                        return Ok(Stmt::ForRange {
+                                            var,
+                                            start: start_e,
+                                            end: end_e,
+                                            step: if k == 1 { None } else { Some(Expr::int(k)) },
+                                            body,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1651,6 +1718,160 @@ int64_t mutated_idx_loop(int64_t n) {
 
             // Mutated loop counter stays `While`: i=0,1,2(->5->6),6,7 -> 0+1+2+6+7 = 16
             assert_eq!(mut_i(8), 16);
+        }
+    }
+
+    /// Parse a C module and return the first statement matching `pred` in `main`'s body
+    /// (scanning past leading declarations).
+    fn parse_main_stmts(c_src: &str) -> Vec<Stmt> {
+        let m = parse_c_to_poly_module("c_forrange_test", c_src, None).expect("parse C");
+        let f = m
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main fn");
+        f.body.clone()
+    }
+
+    fn first_stmt_matching(c_src: &str, pred: impl Fn(&Stmt) -> bool) -> Stmt {
+        parse_main_stmts(c_src)
+            .into_iter()
+            .find(|s| pred(s))
+            .expect("matching stmt")
+    }
+
+    fn for_range_stmt(c_src: &str) -> (String, Expr, Expr, Option<Expr>) {
+        match first_stmt_matching(c_src, |s| matches!(s, Stmt::ForRange { .. })) {
+            Stmt::ForRange {
+                var, start, end, step, ..
+            } => (var, start, end, step),
+            other => panic!("expected Stmt::ForRange, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_c_for_countdown_i_gt_i_minus_k_lowers_to_for_range() {
+        // `for (long i = 8; i > 0; i = i - 2)` -> ForRange(start=8, end=0, step=-2).
+        let (var, start, end, step) = for_range_stmt(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 8; i > 0; i = i - 2) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(8));
+        assert_eq!(end, Expr::int(0));
+        assert_eq!(step, Some(Expr::int(-2)));
+    }
+
+    #[test]
+    fn test_c_for_countdown_i_ge_inclusive_lowers_to_for_range() {
+        // `for (long i = 6; i >= 0; i -= 2)` -> ForRange(start=6, end=-1, step=-2)
+        // (inclusive `i >= 0` rewrites end to 0 - 1 = -1).
+        let (var, start, end, step) = for_range_stmt(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 6; i >= 0; i -= 2) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(6));
+        assert_eq!(end, Expr::int(-1));
+        assert_eq!(step, Some(Expr::int(-2)));
+    }
+
+    #[test]
+    fn test_c_for_ascending_i_le_inclusive_lowers_to_for_range() {
+        // `for (long i = 0; i <= 5; i++)` -> ForRange(start=0, end=6, step=None)
+        // (inclusive `i <= 5` rewrites end to 5 + 1 = 6; step 1 is elided).
+        let (var, start, end, step) = for_range_stmt(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 0; i <= 5; i++) { acc = acc + i; }
+    return acc;
+}
+"#,
+        );
+        assert_eq!(var, "i");
+        assert_eq!(start, Expr::int(0));
+        assert_eq!(end, Expr::int(6));
+        assert_eq!(step, None);
+    }
+
+    #[test]
+    fn test_c_for_mismatched_direction_stays_while() {
+        // `for (long i = 8; i > 0; i = i + 1)`: descending condition with an ascending
+        // step violates the direction-consistency invariant -> falls back to `While`.
+        let st = first_stmt_matching(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 8; i > 0; i = i + 1) { acc = acc + i; }
+    return acc;
+}
+"#,
+            |s| matches!(s, Stmt::If { .. } | Stmt::While { .. }),
+        );
+        match &st {
+            // `if (true) { i = 8; while (i > 0) { ... } }`
+            Stmt::If { then_body, .. } => {
+                assert!(
+                    then_body.iter().any(|s| matches!(s, Stmt::While { .. })),
+                    "expected While fallback, got {st:?}"
+                );
+            }
+            other => panic!("expected While fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_c_for_overflow_boundaries_fall_back_safely() {
+        // `i <= i64::MAX` would need `checked_add(1)` (None) -> must not panic, must stay While.
+        let st = first_stmt_matching(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 0; i <= 9223372036854775807; i++) { acc = acc + i; }
+    return acc;
+}
+"#,
+            |s| matches!(s, Stmt::If { .. } | Stmt::While { .. }),
+        );
+        match &st {
+            Stmt::If { then_body, .. } => {
+                assert!(
+                    then_body.iter().any(|s| matches!(s, Stmt::While { .. })),
+                    "expected While fallback for i64::MAX upper bound, got {st:?}"
+                );
+            }
+            other => panic!("expected While fallback for i64::MAX, got {other:?}"),
+        }
+        // `i >= i64::MIN` would need `checked_sub(1)` (None) -> same safe fallback.
+        let st = first_stmt_matching(
+            r#"
+int64_t main(void) {
+    int64_t acc = 0;
+    for (long i = 0; i >= -9223372036854775807 - 1; i--) { acc = acc + i; }
+    return acc;
+}
+"#,
+            |s| matches!(s, Stmt::If { .. } | Stmt::While { .. }),
+        );
+        match &st {
+            Stmt::If { then_body, .. } => {
+                assert!(
+                    then_body.iter().any(|s| matches!(s, Stmt::While { .. })),
+                    "expected While fallback for i64::MIN lower bound, got {st:?}"
+                );
+            }
+            other => panic!("expected While fallback for i64::MIN, got {other:?}"),
         }
     }
 }
