@@ -82,6 +82,24 @@ _ANSWER_MARKER = re.compile(
     re.IGNORECASE,
 )
 
+# Compact formal scratchpad patterns (positive signal for dense symbolic reasoning)
+_COMPACT_SYMBOLIC_MARKER = re.compile(
+    r"\b(S\d+\s*:|ANS\s*:|=>)",
+)
+
+# Verbose English filler phrases (negative signal)
+_VERBOSE_FILLER = re.compile(
+    r"\b(wait,?\s+let\s+me|let\s+us\s+think|hmm)\b",
+    re.IGNORECASE,
+)
+
+# Compact Formal Scratchpad system prompt (used when compact_formal=True)
+COMPACT_FORMAL_SCRATCHPAD_SYSTEM = (
+    "Use compact formal scratchpad notation ONLY: emit terse symbolic steps "
+    "(`S1: <eq/expr/invariant>`, `S2: <eval>`, `ANS: <final_value>`). "
+    "Zero English prose or filler words."
+)
+
 
 def score_reasoning_steps(
     probe: Any,
@@ -95,11 +113,13 @@ def score_reasoning_steps(
     and can be used interchangeably as a ``StepScorerFn``
     ``(prompt: str, candidate: str) -> float`` fallback.
 
-    Returns a float in [0.0, 1.0] combining four sub-scores:
+    Returns a float in [0.0, 1.0] combining six sub-scores:
       - step_coherence: presence of logical flow markers (therefore, step N, ...)
       - verification_markers: explicit self-verification language
       - no_contradictions: absence of self-correction / error signals
       - format_alignment: clear answer marker present
+      - compact_formal: dense symbolic scratchpad markers (S1:, ANS:, =>) vs verbose filler
+      - brevity: conciseness reward (<= 32 words) / verbosity penalty (> 60 words)
 
     Used as fast CPU-only PRM when no neural PRM model is loaded, and
     combines multiplicatively with a neural PRM score when one is supplied.
@@ -142,9 +162,26 @@ def score_reasoning_steps(
     else:
         length_score = 0.7  # overly verbose
 
+    # --- 6. Compact formal scratchpad scoring ---
+    compact_hits = len(_COMPACT_SYMBOLIC_MARKER.findall(text))
+    compact_score = min(1.0, compact_hits / 3.0)
+
+    # Verbosity: count words and penalize verbose English filler
+    words = text.split()
+    n_words = len(words)
+    filler_hits = len(_VERBOSE_FILLER.findall(text))
+    if n_words <= 32:
+        brevity_score = 1.0
+    elif n_words > 60:
+        brevity_score = 0.2
+    else:
+        brevity_score = 1.0 - 0.8 * (n_words - 32) / (60 - 32)
+    brevity_score = max(0.0, brevity_score - filler_hits * 0.20)
+
     # Weighted combination
-    raw = (0.25 * coherence + 0.25 * verification + 0.20 * no_contra
-           + 0.20 * fmt + 0.10 * length_score)
+    raw = (0.20 * coherence + 0.20 * verification + 0.15 * no_contra
+           + 0.15 * fmt + 0.05 * length_score
+           + 0.15 * compact_score + 0.10 * brevity_score)
     return round(max(0.0, min(1.0, raw)), 4)
 
 
@@ -181,6 +218,8 @@ class System2Amplifier:
     neural_prm_scorer : StepScorerFn, optional
         Neural PRM score (e.g. from Qwen2.5-Math-PRM-7B).  Combined
         multiplicatively with the heuristic scorer.
+    compact_formal : bool
+        If True, use compact formal scratchpad notation (default True).
     """
 
     def __init__(
@@ -188,10 +227,12 @@ class System2Amplifier:
         generator_fn: GeneratorFn,
         step_scorer_fn: Optional[StepScorerFn] = None,
         neural_prm_scorer: Optional[StepScorerFn] = None,
+        compact_formal: bool = True,
     ) -> None:
         self._gen = generator_fn
         self._heuristic_scorer = step_scorer_fn or score_reasoning_steps
         self._neural_prm = neural_prm_scorer
+        self.compact_formal = compact_formal
 
     # --- internal helpers -----------------------------------------------
 
@@ -447,6 +488,7 @@ class System2Amplifier:
                 "sys2_tokens": r2["total_tokens"],
                 "sys2_rounds": r2["rounds_used"],
                 "sys2_early_exit": r2["early_exit"],
+                "sys2_best_text": r2.get("best_text", ""),
             })
 
         n = len(suite)
@@ -455,6 +497,11 @@ class System2Amplifier:
         lift_pp = round((sys2_rate - sys1_rate) * 100.0, 2)
         token_overhead_x = round(sys2_tokens / max(1, sys1_tokens), 2)
         wall_s = round(time.perf_counter() - t0, 3)
+
+        # Average words per solution across all System-2 best texts
+        all_best_texts = [pd.get("sys2_best_text", "") for pd in probe_details]
+        word_counts = [len(t.split()) for t in all_best_texts if t]
+        avg_words = round(sum(word_counts) / max(1, len(word_counts)), 1) if word_counts else 0.0
 
         return {
             "schema": SCHEMA,
@@ -470,6 +517,8 @@ class System2Amplifier:
             "ood_sys1": round(ood_sys1 / max(1, ood_total), 4),
             "ood_sys2": round(ood_sys2 / max(1, ood_total), 4),
             "wrong_acc": wrong_acc,
+            "compact_formal_scratchpad": bool(self.compact_formal),
+            "avg_words_per_solution": avg_words,
             "wall_s": wall_s,
             "probe_details": probe_details,
         }
@@ -483,6 +532,7 @@ def make_hf_generator(
     model_dir: str,
     device: str = "cuda:0",
     max_new_tokens: int = 96,
+    compact_formal: bool = True,
 ) -> GeneratorFn:
     """Load a HuggingFace causal LM and return a generator function.
 
@@ -497,6 +547,8 @@ def make_hf_generator(
         Device string — must be cpu, cuda, or cuda:0 (validated).
     max_new_tokens : int
         Maximum new tokens to generate per call.
+    compact_formal : bool
+        If True (default), use compact formal scratchpad system prompt.
 
     Returns
     -------
@@ -515,8 +567,9 @@ def make_hf_generator(
 
     def _gen(prompt: str, temperature: float, seed: int) -> Tuple[str, int]:
         torch.manual_seed(seed)
+        system_prompt = COMPACT_FORMAL_SCRATCHPAD_SYSTEM if compact_formal else "You are a precise reasoning assistant. Think step-by-step."
         messages = [
-            {"role": "system", "content": "You are a precise reasoning assistant. Think step-by-step."},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
         if hasattr(tok, "chat_template") and tok.chat_template:
@@ -631,6 +684,8 @@ def render_markdown_report(receipt: Dict[str, Any]) -> str:
         f"| OOD S1 Accuracy | {receipt.get('ood_sys1', 0):.4f} |",
         f"| OOD S2 Accuracy | {receipt.get('ood_sys2', 0):.4f} |",
         f"| Wrong Accuracy | {receipt.get('wrong_acc', 0)} |",
+        f"| Compact Formal Scratchpad | {receipt.get('compact_formal_scratchpad', False)} |",
+        f"| Avg Words/Solution | {receipt.get('avg_words_per_solution', 0):.1f} |",
         "",
         "## Per-Axis Pass Rates (%)",
         "",
@@ -968,6 +1023,8 @@ def main() -> int:
                     help="Maximum refinement rounds (1 = no LoopGate)")
     ap.add_argument("--max-new-tokens", type=int, default=96,
                     help="Maximum new tokens per generation")
+    ap.add_argument("--no-compact-formal", action="store_true",
+                    help="Disable compact formal scratchpad (use verbose English)")
     ap.add_argument("--out-json",
                     default="/var/lib/axon-forge/telemetry/SYSTEM2_AMPLIFIER_RECEIPT.json")
     ap.add_argument("--out-md",
@@ -996,8 +1053,10 @@ def main() -> int:
         return 1
 
     # Build generator
+    compact_formal = not args.no_compact_formal
     generator_fn = make_hf_generator(
-        args.model_dir, device=args.device, max_new_tokens=args.max_new_tokens)
+        args.model_dir, device=args.device, max_new_tokens=args.max_new_tokens,
+        compact_formal=compact_formal)
 
     # Build PRM scorer (optional)
     neural_prm = None
@@ -1008,6 +1067,7 @@ def main() -> int:
     amp = System2Amplifier(
         generator_fn=generator_fn,
         neural_prm_scorer=neural_prm,
+        compact_formal=compact_formal,
     )
     receipt = amp.benchmark_suite(
         n_samples=args.n_samples,

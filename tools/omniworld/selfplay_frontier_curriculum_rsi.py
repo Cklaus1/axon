@@ -39,6 +39,7 @@ from system2_reasoning_amplifier import (  # noqa: E402
     score_reasoning_steps,
     make_hf_generator,
     make_hf_prm_scorer,
+    COMPACT_FORMAL_SCRATCHPAD_SYSTEM,
 )
 
 SCHEMA = "axon.omniworld.selfplay_frontier_curriculum_rsi/1"
@@ -311,6 +312,7 @@ def run_selfplay_wave(
     n_samples: int = 4,
     max_rounds: int = 2,
     neural_prm_scorer: Optional[Any] = None,
+    compact_formal: bool = True,
 ) -> Dict[str, Any]:
     """Run one full self-play wave: propose -> System-1 vs System-2 -> harvest."""
     t0 = time.perf_counter()
@@ -319,7 +321,8 @@ def run_selfplay_wave(
     problems = propose_frontier_problems(n_per_axis=n_per_axis, difficulty=difficulty, seed=seed)
 
     # ---- Build System-2 amplifier ----
-    amp = System2Amplifier(generator_fn=generator_fn, neural_prm_scorer=neural_prm_scorer)
+    amp = System2Amplifier(generator_fn=generator_fn, neural_prm_scorer=neural_prm_scorer,
+                           compact_formal=compact_formal)
 
     # Override the amplifier's verify to use our frontier verifier
     def _frontier_verify(probe: Dict[str, Any], text: str) -> Tuple[bool, str]:
@@ -695,6 +698,8 @@ def main() -> int:
                     help="Maximum refinement rounds (1 = no LoopGate)")
     ap.add_argument("--max-new-tokens", type=int, default=96,
                     help="Maximum new tokens per generation")
+    ap.add_argument("--no-compact-formal", action="store_true",
+                    help="Disable compact formal scratchpad (use verbose English)")
     ap.add_argument("--seed", type=int, default=42,
                     help="Random seed for problem generation")
     ap.add_argument("--sft-out",
@@ -729,8 +734,10 @@ def main() -> int:
         return 1
 
     # Build generator
+    compact_formal = not args.no_compact_formal
     generator_fn = make_hf_generator(
-        args.model_dir, device=args.device, max_new_tokens=args.max_new_tokens)
+        args.model_dir, device=args.device, max_new_tokens=args.max_new_tokens,
+        compact_formal=compact_formal)
 
     # Build PRM scorer (optional)
     neural_prm = None
@@ -746,6 +753,7 @@ def main() -> int:
         n_samples=args.n_samples,
         max_rounds=args.max_rounds,
         neural_prm_scorer=neural_prm,
+        compact_formal=compact_formal,
     )
 
     # Unload model to free VRAM
