@@ -196,6 +196,77 @@ def _compute_sha256(clean_source: str, opt_level: int, compiler_bin: str) -> str
     return h.hexdigest()
 
 
+
+# ---------------------------------------------------------------------------
+# Roofline offload selection (CPU AVX-512 vs GPU-0 sm_120)
+# ---------------------------------------------------------------------------
+
+def roofline_select_target(
+    parallel_items: int,
+    flops_per_item: int,
+    has_loop_carried_dep: bool = False,
+    gpu0_available: bool = True,
+    pcie_overhead_us: float = 40.0,
+) -> Dict[str, Any]:
+    """Analytical roofline estimate: pick 'cpu_avx512' or 'gpu0_sm120'.
+
+    Strictly additive helper. Pure stdlib. Hard GPU-1 isolation: never
+    proposes anything other than 'cpu_avx512' or 'gpu0_sm120'.
+
+    Args:
+        parallel_items: number of independent work items in the batch.
+        flops_per_item: estimated FLOPs per item.
+        has_loop_carried_dep: True if items are serially dependent (loop-
+            carried dependency), which rules out GPU offload.
+        gpu0_available: False if GPU-0 is busy/unavailable (GPU-1 is
+            production and must never be touched).
+        pcie_overhead_us: fixed PCIe transfer latency in microseconds.
+
+    Returns:
+        dict with keys: target, reason, parallel_items, total_flops,
+        est_cpu_us, est_gpu0_us, est_gpu_speedup_x.
+    """
+    total_flops = max(0, int(parallel_items)) * max(1, int(flops_per_item))
+
+    # Analytical roofline estimates.
+    # CPU: 25 GFLOP/s single-core AVX-512 (no PCIe cost).
+    est_cpu_us = max(0.5, total_flops / 25e9 * 1e6)
+    # GPU-0: 2.5 TFLOP/s effective sm_120 throughput + PCIe overhead.
+    est_gpu0_us = pcie_overhead_us + (total_flops / 2.5e12 * 1e6)
+
+    if (
+        has_loop_carried_dep
+        or parallel_items < 256
+        or total_flops < 500_000
+        or not gpu0_available
+        or est_gpu0_us >= est_cpu_us
+    ):
+        target = "cpu_avx512"
+        if has_loop_carried_dep:
+            reason = "serial_dep: loop-carried dependency prevents GPU-0 offload"
+        elif parallel_items < 256:
+            reason = "small_batch: fewer than 256 parallel items; PCIe cost dominates"
+        elif total_flops < 500_000:
+            reason = "low_flops: total work below 500k FLOPs; not worth offload"
+        elif not gpu0_available:
+            reason = "no_gpu0: GPU-0 unavailable (GPU-1 is production, never used)"
+        else:
+            reason = "cpu_faster: analytical roofline favors CPU AVX-512 over GPU-0"
+    else:
+        target = "gpu0_sm120"
+        reason = "data_parallel_gpu0_faster"
+
+    return {
+        "target": target,
+        "reason": reason,
+        "parallel_items": int(parallel_items),
+        "total_flops": int(total_flops),
+        "est_cpu_us": round(est_cpu_us, 3),
+        "est_gpu0_us": round(est_gpu0_us, 3),
+        "est_gpu_speedup_x": round(est_cpu_us / max(est_gpu0_us, 1e-6), 2),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Compile & load
 # ---------------------------------------------------------------------------
@@ -457,18 +528,41 @@ def axon_polyglot(
     fallback: bool = True,
     cache_dir: Optional[Union[pathlib.Path, str]] = None,
     compiler_bin: Optional[str] = None,
+    target: str = "native",
 ) -> Union[Callable, Callable[[Callable], Callable]]:
     """Decorator that compiles a typed Python function via axon-polyglot.
 
     Supports both:
         @axon_polyglot
         @axon_polyglot(opt_level=3, verify=True, ...)
+
+    target:
+        'native' (default) — CPU AVX-512 native .so.
+        'auto' — resolve via roofline_select_target; currently always
+           resolves to 'native' for scalar functions (serial dep assumed).
     """
+    # Resolve 'auto' target via roofline
+    if target == "auto":
+        _roof = roofline_select_target(
+            parallel_items=1, flops_per_item=1000, has_loop_carried_dep=True,
+        )
+        # For scalar functions, auto always picks cpu_avx512 -> native
+        target = "native"
+    else:
+        _roof = None
+
     _cache_dir = pathlib.Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
     _compiler_bin = compiler_bin if compiler_bin else DEFAULT_COMPILER_BIN
 
     def decorator(f: Callable) -> Callable:
-        return _make_wrapper(f, opt_level, verify, fallback, _cache_dir, _compiler_bin)
+        wrapped = _make_wrapper(f, opt_level, verify, fallback, _cache_dir, _compiler_bin)
+        if _roof is not None:
+            # Record roofline resolution in axon_meta
+            meta = getattr(wrapped, "axon_meta", None)
+            if meta is not None:
+                meta["roofline_target"] = _roof["target"]
+                meta["roofline_reason"] = _roof["reason"]
+        return wrapped
 
     if fn is not None:
         return decorator(fn)
@@ -936,6 +1030,52 @@ def _run_self_test() -> int:
 
         # 7. Verify nothing was written outside tmpdir
         print("[self-test] Hermetic check: all writes confined to tempdir")
+
+        # 8. Roofline target selection
+        print("[self-test] Testing roofline_select_target...")
+        rl_serial = roofline_select_target(1, 10000, True)
+        assert rl_serial["target"] == "cpu_avx512", (
+            f"Expected cpu_avx512 for serial dep, got {rl_serial['target']}"
+        )
+        assert rl_serial["reason"].startswith("serial_dep"), (
+            f"Expected serial_dep reason, got {rl_serial['reason']}"
+        )
+
+        rl_gpu = roofline_select_target(8192, 500, False, gpu0_available=True)
+        assert rl_gpu["target"] == "gpu0_sm120", (
+            f"Expected gpu0_sm120 for large parallel batch, got {rl_gpu['target']}"
+        )
+        assert rl_gpu["reason"] == "data_parallel_gpu0_faster", (
+            f"Expected data_parallel_gpu0_faster reason, got {rl_gpu['reason']}"
+        )
+        # Verify returned dict structure
+        for key in ("target", "reason", "parallel_items", "total_flops",
+                    "est_cpu_us", "est_gpu0_us", "est_gpu_speedup_x"):
+            assert key in rl_gpu, f"Missing key: {key}"
+        assert rl_gpu["total_flops"] == 8192 * 500
+        print(f"[self-test]   serial: {rl_serial['target']} ({rl_serial['reason']})")
+        print(f"[self-test]   parallel: {rl_gpu['target']} (est speedup {rl_gpu['est_gpu_speedup_x']}x)")
+
+        # 9. target='auto' in axon_polyglot records roofline_target in axon_meta
+        print("[self-test] Testing axon_polyglot(target='auto')...")
+
+        @axon_polyglot(target="auto", cache_dir=cache_dir, verify=True)
+        def test_auto_scalar(x: float, n: int) -> float:
+            result = 0.0
+            for i in range(n):
+                result += x * i
+            return result
+
+        meta_auto = getattr(test_auto_scalar, "axon_meta", {})
+        # Scalar function with serial dep -> roofline resolves to cpu_avx512
+        assert meta_auto.get("roofline_target") == "cpu_avx512", (
+            f"Expected roofline_target=cpu_avx512 in axon_meta, got {meta_auto.get('roofline_target')}"
+        )
+        r_auto = test_auto_scalar(2.0, 100)
+        assert abs(r_auto - sum(2.0 * i for i in range(100))) < 1e-9, (
+            f"Auto-target result mismatch: {r_auto}"
+        )
+        print("[self-test] target='auto' roofline: OK")
 
     print(f"[self-test] ALL CHECKS PASSED (wrong_acc=0)")
     return 0
