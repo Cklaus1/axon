@@ -128,7 +128,7 @@ def _atlas(doc: dict) -> tuple[float | None, float, float]:
 
 
 def _generic_receipt(doc: dict) -> tuple[float | None, float, float]:
-    return _lat(doc, "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s") or 1.0, \
+    return _lat(doc, "scan_s", "wall_ms", "wall_s", "cycle_latency_s", "total_wall_s") or 1.0, \
         float(doc.get("wrong_acc", 1) == 0), 1.0
 
 
@@ -146,6 +146,7 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("omnipack_world_v2", "omnipack_world_v2/OMNIPACK_WORLD_V2_RECEIPT.json", _generic_receipt),
     ("ceremorph", "CEREMORPH_BENCH_RECEIPT.json", _generic_receipt),
     ("nas_live_refusal", "NAS_LIVE_REFUSAL_RECEIPT.json", _generic_receipt),
+    ("reasoning_5axis_flywheel", "nas_5axis_reasoning_inventory.json", _generic_receipt),
 ]
 
 

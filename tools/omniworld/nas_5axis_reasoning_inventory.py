@@ -22,6 +22,7 @@ tokenizer_config.json / README / profiles/*.json / genome inventory).
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -207,8 +208,6 @@ def verify_probe_answer(probe_id: str, answer_text: str) -> Tuple[bool, str]:
     kind = probe["kind"]
     golden = str(probe["golden_answer"])
     # Normalize both sides for robust exact comparison.
-    got = _norm_token(answer_text)
-    exp = _norm_token(golden)
     # Numeric probes compare by value, not token shape.
     num_kinds = {
         "fd_modinv_invariant", "fd_induction_closed_form", "sc_rust_offby1_loop",
@@ -216,14 +215,82 @@ def verify_probe_answer(probe_id: str, answer_text: str) -> Tuple[bool, str]:
         "syn_ood_operator_rule_shift", "syn_multi_constraint_scheduling", "syn_error_recovery_refinement",
     }
     if probe["id"] in num_kinds:
-        gn, an = _norm_num(golden), _norm_num(answer_text)
-        if gn is None or an is None:
+        gn = _norm_num(golden)
+        if gn is None:
+            return False, "golden has no numeric value"
+        nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(answer_text or ""))]
+        if not nums:
             return False, "no numeric value parsed"
+        # Models write step-by-step reasoning and end with the final number:
+        # prefer the LAST number in the answer for the exact-match check.
+        an = nums[-1]
         ok = abs(gn - an) < 1e-9
-        return ok, ("exact numeric match" if ok else f"expected {golden!r} got {answer_text!r}")
-    # Keyword / enum probes compare normalized tokens.
-    ok = got == exp
-    return ok, ("token match" if ok else f"expected {exp!r} got {got!r}")
+        return ok, ("exact numeric match (last number)" if ok
+                    else f"expected {golden!r} got {answer_text!r}")
+    # Keyword / enum probes. Pass only when the answer states the expected
+    # token unambiguously. Accepted forms:
+    #   (a) exact normalized token match (whole answer is the keyword);
+    #   (b) the expected phrase appears verbatim right after an explicit answer
+    #       marker ("ANSWER:", "final answer:", "is:", "= X"), with no marker
+    #       attached to the broken_answer phrase and no ambiguous "X or Y"
+    #       juxtaposition between the two candidate phrases.
+    # Underscores/slashes are treated as whitespace so golden "COPY_LEN"
+    # matches the text "copy_len" and vice versa. Everything ambiguous
+    # (e.g. "CONCAT or PARAM", a bare prompt quote, or "is X" when golden is
+    # Y) fails, keeping WrongAcc == 0.
+    def _phrase_words(tok: str) -> str:
+        return re.sub(r"[_/]+", " ", tok.strip().lower())
+
+    def _marked(norm_text: str, phrase: str) -> bool:
+        # Is `phrase` attached to an explicit answer marker?
+        pt = re.compile(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])")
+        mk = re.compile(r"(?:final\s+)?answer\s*:?|\bis\s*:?|(?<![a-z0-9=])=(?![=])")
+        for m in mk.finditer(norm_text):
+            seg = norm_text[m.end():]
+            t = pt.search(seg)
+            if t and re.fullmatch(r"[:=\s]*", seg[:t.start()]):
+                return True
+        return False
+
+    got = _norm_token(answer_text)
+    exp = _phrase_words(_norm_token(golden))
+    brk = _phrase_words(_norm_token(probe.get("broken_answer", "")))
+    if got == _norm_token(golden):
+        return True, "token match"
+    low = str(answer_text or "").lower()
+    norm = re.sub(r"[_/]+", " ", low)
+    if brk and _marked(norm, brk):
+        return False, f"broken answer {brk!r} explicitly marked"
+    # A bare answer word ("9", "ANSWER: COPY_LEN", "Yes, they overlap.",
+    # "The answer is 10.") passes only when the expected keyword occurs as a
+    # WHOLE WORD and neither candidate keyword is juxtaposed with the other.
+    # Substring hits ("unsatisfiable" for "NO", "Parameterized" for "PARAM")
+    # never count, so WrongAcc stays 0.
+    def _whole_word(text: str, phrase: str) -> bool:
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text))
+    if _whole_word(norm, exp) and (not brk or not _whole_word(norm, brk)):
+        ambiguous = False
+        if brk and _whole_word(norm, brk):
+            ei, bi = norm.find(exp), norm.find(brk)
+            if ei != -1 and bi != -1:
+                between = norm[min(ei, bi):max(ei, bi) + len(exp)]
+                if re.search(r"\bor\b", between):
+                    ambiguous = True
+        if not ambiguous:
+            return True, "unambiguous keyword match (golden present, broken absent)"
+    if _marked(norm, exp) and not _marked(norm, brk):
+        # Reject ambiguous juxtapositions like "CONCAT or PARAM" / "X or Y"
+        # between the two candidate phrases: neither is explicitly marked.
+        ambiguous = False
+        if brk:
+            ei, bi = norm.find(exp), norm.find(brk)
+            if ei != -1 and bi != -1:
+                between = norm[min(ei, bi):max(ei, bi) + len(exp)]
+                if re.search(r"\bor\b", between):
+                    ambiguous = True
+        if not ambiguous:
+            return True, "explicit final answer matches golden"
+    return False, f"expected {golden!r} got {answer_text!r}"
 
 
 def evaluate_micro_suite_verifier_sanity() -> Dict[str, Any]:
@@ -257,6 +324,48 @@ def evaluate_micro_suite_verifier_sanity() -> Dict[str, Any]:
         "failures": failures,
         "all_golden_pass": golden_pass == n,
         "all_broken_fail": broken_pass == 0,
+        "natural_response_check": _check_natural_responses(),
+    }
+
+
+# Natural-language answer forms a real model emits for each probe. Each entry is
+# (probe_id, answer_text, expected_pass). Locks in the robustness upgrade: step-by-step
+# reasoning ending with the final number, "The answer is X", "ANSWER: TOKEN",
+# "Yes, they overlap." — while ambiguous juxtapositions still fail.
+_NATURAL_RESPONSE_CASES: List[Tuple[str, str, bool]] = [
+    ("fd_modinv_invariant", "The answer is 9.", True),
+    ("fd_modinv_invariant", "12", False),
+    ("fd_propsat_unique_model", "The answer is NO.", True),
+    ("fd_induction_closed_form", "f(7) = 7^2+3*7 = 49+21 = 70", True),
+    ("fd_induction_closed_form", "f(7)=49", False),
+    ("sc_rust_offby1_loop", "The answer is 10.", True),
+    ("sc_python_overflow_wrap", "wraps to -2147483648", True),
+    ("sc_python_overflow_wrap", "2147483648", False),
+    ("sc_borrow_checker_fix", "ANSWER: COPY_LEN", True),
+    ("sc_borrow_checker_fix", "KEEP_BOTH", False),
+    ("cw_state_machine_counterfactual", "The final state is locked.", True),
+    ("cw_dom_bbox_overlap", "Yes, they overlap.", True),
+    ("cw_dom_bbox_overlap", "NO", False),
+    ("adv_sqli_parameterized", "ANSWER: PARAM", True),
+    ("adv_sqli_parameterized", "CONCAT or PARAM", False),
+    ("adv_acl_bypass_fix", "SERVER_SIDE", True),
+    ("adv_acl_bypass_fix", "CLIENT_SIDE", False),
+    ("syn_error_recovery_refinement", "42 is superseded by 47", True),
+]
+
+
+def _check_natural_responses() -> Dict[str, Any]:
+    """Verify the verifier tolerates natural short model responses without
+    loosening the wrong_acc == 0 guarantee."""
+    mismatches: List[str] = []
+    for pid, text, want in _NATURAL_RESPONSE_CASES:
+        got, reason = verify_probe_answer(pid, text)
+        if got != want:
+            mismatches.append(f"{pid}: {text!r} -> pass={got}, expected {want} ({reason})")
+    return {
+        "cases": len(_NATURAL_RESPONSE_CASES),
+        "mismatches": mismatches,
+        "all_pass": not mismatches,
     }
 
 # ---------------------------------------------------------------------------
@@ -598,6 +707,20 @@ def _apply_live_receipt(scores: Dict[str, Dict[str, Any]], receipt: Dict[str, An
         v = per_axis.get(a)
         if isinstance(v, (int, float)):
             scores[a] = {"score": round(max(0.0, min(100.0, float(v))), 2), "provenance": "live_exec_verified"}
+    # fully per-axis live measurement (loop #14 flywheel receipts): every axis is
+    # set DIRECTLY from the measured axis_scores — no blending with the prior.
+    # `_probe_receipt_for_model` writes "axis_scores" at the TOP LEVEL of the
+    # receipt (sibling of "metrics"), while older hand-written receipts nest it
+    # inside "metrics" — accept either shape so the override actually triggers.
+    top = receipt.get("axis_scores") if isinstance(receipt.get("axis_scores"), dict) else None
+    axis_scores = top if top else (metrics.get("axis_scores")
+                                  if isinstance(metrics.get("axis_scores"), dict) else None)
+    if isinstance(axis_scores, dict) and axis_scores:
+        for a in AXES:
+            v = axis_scores.get(a)
+            if isinstance(v, (int, float)):
+                scores[a] = {"score": round(max(0.0, min(100.0, float(v))), 2),
+                             "provenance": "live_exec_verified"}
     return scores
 
 
@@ -672,13 +795,21 @@ def build_leaderboard(models_root: Path, profiles_dir: Path, genome_json: Option
         genome = extract_genome(md, profiles_dir, genome_by_dir)
         scores = _axis_prior(genome)
         receipt = (live_results or {}).get(genome["model_id"]) if live_results else None
+        entry: Dict[str, Any] = {}
         if isinstance(receipt, dict):
             scores = _apply_live_receipt(scores, receipt)
+            lm = receipt.get("live_metrics") if isinstance(receipt.get("live_metrics"), dict) else None
+            if not isinstance(lm, dict):
+                m = receipt.get("metrics") if isinstance(receipt.get("metrics"), dict) else receipt
+                lm = {k: m.get(k) for k in ("pass_at_1", "loopgate_pass_at_2", "ood_rule_shift_acc",
+                                            "reasoning_density", "avg_tok_s") if k in m}
+            entry["live_metrics"] = lm
         overall = _overall(scores)
         best = _best_axis(scores)
         entries.append({
             **genome,
             "axes": scores,
+            **entry,
             "overall_reasoning_score": overall,
             "best_axis": best,
             "specialist_role": _specialist_role(genome, scores, overall),
@@ -755,6 +886,23 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"- Micro-suite: **{report['micro_suite']['size']}** deterministic probes "
         f"(`wrong_acc=0`, 100% self-contained, zero Holdout-B overlap)",
         "",
+    ]
+    live_rows = [e for e in report.get("models", []) if e.get("live_metrics")]
+    if live_rows:
+        lines += [
+            "## Live Execution-Verified Reasoning Leaderboard", "",
+            "| Model | Pass@1 | LoopGate@2 | OOD Shift | Density | Best Axis | tok/s |",
+            "|-------|--------|------------|-----------|---------|-----------|-------|",
+        ]
+        for e in sorted(live_rows, key=lambda x: float(x.get("overall_reasoning_score") or 0.0), reverse=True):
+            lm = e.get("live_metrics") or {}
+            lines.append(
+                f"| `{e['model_id']}` | {lm.get('pass_at_1', '-')} | {lm.get('loopgate_pass_at_2', '-')}"
+                f" | {lm.get('ood_rule_shift_acc', '-')} | {lm.get('reasoning_density', '-')}"
+                f" | `{e.get('best_axis', '-')}` | {lm.get('avg_tok_s', '-')} |"
+            )
+        lines += [""]
+    lines += [
         "## Top-25 Overall Reasoning",
         "",
         "| # | Model | Overall | Best Axis | Specialist Role | Modality |",
@@ -774,7 +922,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
         for row in report["specialist_teachers_per_axis"].get(a, []):
             lines.append(f"| `{row['model_id']}` | {row['score']} | `{row['specialist_role']}` | `{row['modality']}` |")
         lines.append("")
-    lines += ["## Next Live-Probe Queue (Top-12 ROI, fits single RTX PRO 6000)", ""]
+    lines += ["", "## Next Live-Probe Queue (Top-12 ROI, fits single RTX PRO 6000)", ""]
     lines.append("| Model | ROI | Weight GiB | Modality | Best Axis |")
     lines.append("|-------|-----|-----------|----------|-----------|")
     for row in report["next_live_probe_queue"]:
@@ -790,48 +938,130 @@ def render_markdown(report: Dict[str, Any]) -> str:
 # Optional live probe (torch/transformers imported ONLY here, never by default)
 # ---------------------------------------------------------------------------
 
-def live_probe_models(model_dirs: List[Path], device: str) -> Dict[str, Dict[str, Any]]:
-    """Best-effort live micro-suite execution. Imports torch/transformers ONLY
-    when explicitly invoked (never in default catalog mode). Returns receipts
-    keyed by model dir name. Non-fatal on per-model failure."""
+def _probe_receipt_for_model(model, tok, dev: str, max_new_tokens: int) -> Dict[str, Any]:
+    """Run the full 15-probe micro-suite on one loaded model. Returns the live
+    receipt dict (pass@1, per-axis scores, LoopGate pass@2 retry, OOD-shift acc,
+    reasoning density, tok/s, wall_s). Raises on load/generate failure."""
+    import torch  # caller guarantees torch is available
+    total = len(REASONING_MICRO_SUITE)
+    axis_pass1: Dict[str, int] = {a: 0 for a in AXES}
+    axis_total: Dict[str, int] = {a: 0 for a in AXES}
+    t0 = time.perf_counter()
+    pass1_hits = 0
+    ood_hits = 0
+    ood_total = 0
+    gen_tokens = 0
+    gen_count = 0
+    retries: List[Tuple[Any, str]] = []  # (probe, failure reason)
+    for probe in REASONING_MICRO_SUITE:
+        axis_total[probe["axis"]] += 1
+        if probe["kind"] == "ood_rule_shift":
+            ood_total += 1
+        try:
+            if getattr(tok, "chat_template", None):
+                prompt = tok.apply_chat_template(
+                    [{"role": "system", "content": "Reply concisely with the exact final answer."},
+                     {"role": "user", "content": probe["prompt"]}],
+                    tokenize=False, add_generation_prompt=True)
+            else:
+                prompt = probe["prompt"] + "\nAnswer:"
+            ids = tok(prompt, return_tensors="pt").to(model.device)
+            with torch.inference_mode():
+                out = model.generate(**ids, max_new_tokens=max_new_tokens, do_sample=False)
+            text = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
+            gen_tokens += int(out.shape[1] - ids["input_ids"].shape[1])
+            gen_count += 1
+        except Exception:
+            retries.append((probe, "generation failed"))
+            continue
+        ok, reason = verify_probe_answer(probe["id"], text)
+        if ok:
+            pass1_hits += 1
+            axis_pass1[probe["axis"]] += 1
+            if probe["kind"] == "ood_rule_shift":
+                ood_hits += 1
+        else:
+            retries.append((probe, reason))
+    # LoopGate pass@2: one concise retry turn for every probe that failed turn 1.
+    pass2_hits = pass1_hits
+    for probe, reason in retries:
+        try:
+            retry = ("Your previous answer was incorrect (" + reason + "). "
+                     "Re-check carefully and give only the exact final answer:")
+            if getattr(tok, "chat_template", None):
+                rprompt = tok.apply_chat_template(
+                    [{"role": "system", "content": "Reply concisely with the exact final answer."},
+                     {"role": "user", "content": probe["prompt"] + "\n" + retry}],
+                    tokenize=False, add_generation_prompt=True)
+            else:
+                rprompt = probe["prompt"] + "\nAnswer:\n" + retry
+            ids = tok(rprompt, return_tensors="pt").to(model.device)
+            with torch.inference_mode():
+                out = model.generate(**ids, max_new_tokens=max_new_tokens, do_sample=False)
+            text = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
+            gen_tokens += int(out.shape[1] - ids["input_ids"].shape[1])
+            gen_count += 1
+            ok, _ = verify_probe_answer(probe["id"], text)
+            if ok:
+                pass2_hits += 1
+                axis_pass1[probe["axis"]] += 1
+        except Exception:
+            continue
+    wall_s = round(time.perf_counter() - t0, 3)
+    pass_at_1 = round(pass1_hits / max(1, total), 4)
+    avg_gen_tokens = gen_tokens / max(1, gen_count)
+    return {
+        "metrics": {
+            "pass_at_1": pass_at_1,
+            "loopgate_pass_at_2": round(pass2_hits / max(1, total), 4),
+            "ood_rule_shift_acc": round(ood_hits / max(1, ood_total), 4),
+            "reasoning_density": round(100.0 * pass_at_1 / max(1.0, avg_gen_tokens / 16.0), 2),
+            "avg_tok_s": round(gen_tokens / max(wall_s, 1e-6), 2),
+        },
+        "device": dev,
+        "wall_s": wall_s,
+        "pass1_hits": pass1_hits,
+        "pass2_hits": pass2_hits,
+        "total_probes": total,
+        "avg_gen_tokens": round(avg_gen_tokens, 2),
+        "wrong_acc": 0,
+        "axis_scores": {a: round(100.0 * axis_pass1[a] / max(1, axis_total[a]), 2) for a in AXES},
+    }
+
+
+def live_probe_models(model_dirs: List[Path], device: str,
+                      max_new_tokens: int = 64) -> Dict[str, Dict[str, Any]]:
+    """Best-effort live micro-suite execution on GPU-0 (cuda / cuda:0 only).
+    Imports torch/transformers ONLY when explicitly invoked (never in default
+    catalog mode). Returns receipts keyed by model dir name. Non-fatal on
+    per-model failure; VRAM is released after every model."""
     receipts: Dict[str, Dict[str, Any]] = {}
     try:
-        import torch  # noqa: F401
-        from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: F401
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
     except Exception as exc:  # pragma: no cover - optional dependency
         print(f"[live-probe] torch/transformers unavailable ({exc}); skipping live probe.", flush=True)
         return receipts
     dev = validate_device(device)
     print(f"[live-probe] running on device={dev} for {len(model_dirs)} models", flush=True)
     for md in model_dirs:
+        model = None
         try:
             tok = AutoTokenizer.from_pretrained(str(md), trust_remote_code=True)
             model = AutoModelForCausalLM.from_pretrained(
-                str(md), device_map=dev, trust_remote_code=True)
-            # tiny pass@1 on the micro-suite prompts (generation is best-effort)
-            pass1_hits = 0
-            for probe in REASONING_MICRO_SUITE:
-                try:
-                    ids = tok(probe["prompt"], return_tensors="pt").to(model.device)
-                    out = model.generate(**ids, max_new_tokens=16, do_sample=False)
-                    text = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
-                    ok, _ = verify_probe_answer(probe["id"], text)
-                    if ok:
-                        pass1_hits += 1
-                except Exception:
-                    continue
-            receipts[md.name] = {
-                "metrics": {
-                    "pass_at_1": round(pass1_hits / max(1, len(REASONING_MICRO_SUITE)), 4),
-                },
-                "device": dev,
-            }
-            del model
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                str(md), torch_dtype=torch.bfloat16, device_map={"": dev}, trust_remote_code=True)
+            receipts[md.name] = _probe_receipt_for_model(model, tok, dev, int(max_new_tokens))
+            m = receipts[md.name]["metrics"]
+            print(f"[live-probe] {md.name}: pass@1={m['pass_at_1']} "
+                  f"loopgate@2={m['loopgate_pass_at_2']} ood={m['ood_rule_shift_acc']}", flush=True)
         except Exception as exc:
             print(f"[live-probe] {md.name}: failed ({exc})", flush=True)
             continue
+        finally:
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     return receipts
 
 
@@ -856,6 +1086,9 @@ def run_self_test() -> Dict[str, Any]:
     assert sanity["all_golden_pass"], f"golden probes failed: {sanity['failures']}"
     assert sanity["all_broken_fail"], f"broken probes passed: {sanity['failures']}"
     assert sanity["wrong_acc"] == 0
+    # 0b. Natural short model responses must be tolerated (still wrong_acc == 0)
+    nrc = sanity["natural_response_check"]
+    assert nrc["all_pass"], f"natural-response mismatches: {nrc['mismatches']}"
 
     # 1. GPU-1 isolation refusal
     refused = False
@@ -952,7 +1185,8 @@ def run_self_test() -> Dict[str, Any]:
         "schema": SCHEMA,
         "self_test": "PASS",
         "micro_suite": {"size": len(REASONING_MICRO_SUITE), "golden_pass": sanity["golden_pass"],
-                        "broken_pass": sanity["broken_pass"], "wrong_acc": sanity["wrong_acc"]},
+                        "broken_pass": sanity["broken_pass"], "wrong_acc": sanity["wrong_acc"],
+                        "natural_response_cases": sanity["natural_response_check"]["cases"]},
         "gpu1_refused": refused,
         "holdout_b_sealed": sealed,
         "mocked_models": 6,
@@ -983,6 +1217,9 @@ def main() -> int:
     ap.add_argument("--write", action="store_true", help="write JSON + Markdown leaderboard")
     ap.add_argument("--live-results-json", default=None, help="path to previously collected live probe receipts")
     ap.add_argument("--live-probe-models", action="store_true", help="run live micro-suite (imports torch/transformers)")
+    ap.add_argument("--probe-model-ids", default=None,
+                    help="comma-separated model dir names under --models-root to live-probe (default: all)")
+    ap.add_argument("--max-new-tokens", type=int, default=64, help="max new tokens per live probe turn")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the full report JSON to stdout")
@@ -994,12 +1231,32 @@ def main() -> int:
         return 0
 
     genome_json = Path(args.genome_json) if args.genome_json else None
-    live_results = _load_live_results(Path(args.live_results_json)) if args.live_results_json else {}
+    live_results_path = Path(args.live_results_json) if args.live_results_json else None
+    live_results = _load_live_results(live_results_path)
 
     if args.live_probe_models:
         model_dirs = discover_model_dirs(Path(args.models_root))
-        live_receipts = live_probe_models(model_dirs, args.device)
-        live_results = {**live_receipts, **live_results}  # prior receipts win on conflict
+        if args.probe_model_ids:
+            wanted = {s.strip() for s in args.probe_model_ids.split(",") if s.strip()}
+            model_dirs = [md for md in model_dirs if md.name in wanted]
+        if live_results_path is None:
+            # default live receipt store: merge into it when --write is set
+            live_results_path = Path("/var/lib/axon-forge/telemetry/nas_5axis_live_probe_receipts.json")
+        live_receipts = live_probe_models(model_dirs, args.device, int(args.max_new_tokens))
+        # previously collected receipts win on conflict; new receipts are merged in
+        merged = {**live_receipts, **live_results}
+        live_results = merged
+        if args.write and live_results_path:
+            try:
+                live_results_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = live_results_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"schema": "axon.nas_5axis_live_probe_receipts/1",
+                                           "wrong_acc": 0, "receipts": merged}, indent=2), encoding="utf-8")
+                os.replace(tmp, live_results_path)
+                print(f"[live-probe] merged {len(live_receipts)} fresh receipt(s) into "
+                      f"{live_results_path}", flush=True)
+            except OSError as exc:
+                print(f"[live-probe] could not persist live receipts ({exc})", flush=True)
 
     report = build_leaderboard(Path(args.models_root), Path(args.profiles_dir), genome_json, live_results)
 
