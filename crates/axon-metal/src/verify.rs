@@ -1409,13 +1409,13 @@ fn verify_block(
                     );
                 }
                 if let Some((ty, _, sec)) = record_use(start, env, diags) {
-                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
                             RuleId::V2,
                             &k.name,
                             &node.id,
-                            format!("CountedLoop start must be Scalar(I64), got {:?}", ty.strip_secret()),
+                            format!("CountedLoop start must be Scalar(I64|I32), got {:?}", ty.strip_secret()),
                         );
                     }
                     if k.constant_time && sec {
@@ -1423,13 +1423,13 @@ fn verify_block(
                     }
                 }
                 if let Some((ty, _, sec)) = record_use(end, env, diags) {
-                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
+                    if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
                             RuleId::V2,
                             &k.name,
                             &node.id,
-                            format!("CountedLoop end must be Scalar(I64), got {:?}", ty.strip_secret()),
+                            format!("CountedLoop end must be Scalar(I64|I32), got {:?}", ty.strip_secret()),
                         );
                     }
                     if k.constant_time && sec {

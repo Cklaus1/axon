@@ -444,6 +444,27 @@ fn mark_op_uses(
     }
 }
 
+/// Sign-extend low 32 bits of GP register `r` into full 64-bit `r` (`movsxd r, r32`).
+/// Ensures SysV AMD64 `i32` parameters ignore undefined upper 32 bits from callers.
+fn emit_x86_movsxd_self(asm: &mut X86Asm, r: Reg64) {
+    let enc = r as u8;
+    let rex = 0x48 | if enc >= 8 { 0x05 } else { 0 };
+    let modrm = 0xC0 | ((enc & 7) << 3) | (enc & 7);
+    asm.buf.extend_from_slice(&[rex, 0x63, modrm]);
+}
+
+/// Zero-extend low 32 bits of GP register `r` into full 64-bit `r` (`mov r32, r32`).
+/// Ensures SysV AMD64 `u32` parameters clear undefined upper 32 bits from callers.
+fn emit_x86_mov_zext32_self(asm: &mut X86Asm, r: Reg64) {
+    let enc = r as u8;
+    let modrm = 0xC0 | ((enc & 7) << 3) | (enc & 7);
+    if enc >= 8 {
+        asm.buf.extend_from_slice(&[0x45, 0x89, modrm]);
+    } else {
+        asm.buf.extend_from_slice(&[0x89, modrm]);
+    }
+}
+
 /// SysV AMD64 callee-saved GP registers available on demand when caller-saved
 /// `TEMP_GP_POOL` is exhausted (e.g. 2D GEMV / 3D GEMM nested loops).
 const CALLEE_SAVED_GP: [Reg64; 5] = [
@@ -461,6 +482,8 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     let mut init_xmm_f32: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut used_regs: Vec<Reg64> = Vec::new();
     let mut used_xmms: Vec<u8> = Vec::new();
+    let mut i32_gp_params: Vec<Reg64> = Vec::new();
+    let mut u32_gp_params: Vec<Reg64> = Vec::new();
 
     let mut gp_idx = 0usize;
     let mut xmm_idx = 0usize;
@@ -496,6 +519,11 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
                 }
                 let r = SYSV_ARG_REGS[gp_idx];
                 init_reg_map.insert(p.name.clone(), r);
+                match p.ty.strip_secret() {
+                    MetalType::Scalar(ScalarType::I32) => i32_gp_params.push(r),
+                    MetalType::Scalar(ScalarType::U32) => u32_gp_params.push(r),
+                    _ => {}
+                }
                 used_regs.push(r);
                 gp_idx += 1;
             }
@@ -541,6 +569,13 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
         }
         for &r in callee_prologue {
             out_asm.push_r64(r);
+        }
+        // Canonicalize SysV AMD64 32-bit integer params (upper 32 bits are unspecified by ABI).
+        for &r in &i32_gp_params {
+            emit_x86_movsxd_self(out_asm, r);
+        }
+        for &r in &u32_gp_params {
+            emit_x86_mov_zext32_self(out_asm, r);
         }
 
         let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -9221,5 +9256,87 @@ mod tests {
         k_mix.ret_type = MetalType::Scalar(ScalarType::F64);
         m_mix.kernels.push(k_mix);
         assert!(emit_metal_x86_64(&m_mix, None).is_err(), "mixed F32+F64 Add must fail closed");
+    }
+
+    #[test]
+    fn test_x86_64_sysv_i32_counted_loop_and_poisoned_upper_bits_abi() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // Standard C idiom: `double dot_int_n(const double *a, const double *b, int n)`
+        // with `fast_math = true` (auto-fuses `acc + a[i] * b[i]` -> `MetalOp::Fma`!)
+        // and `PolyType::I32` runtime loop bound `n`.
+        let f_dot = PolyFunction {
+            name: "dot_int_n".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: true,
+            fast_math: true,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                                rhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "b".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm = PolyModule {
+            name: "m_i32_loop".into(),
+            functions: vec![f_dot],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("I32-bound CountedLoop must lower cleanly");
+        assert!(mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::CountedLoop { .. })));
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        let jit = jit_artifact(&mm);
+        // Call via raw 64-bit register signature so we can deliberately poison the upper 32 bits
+        // of the 3rd arg (`rdx`), proving `movsxd rdx, edx` canonicalizes both positive and negative i32!
+        let f_raw: fn(*const f64, *const f64, i64) -> f64 =
+            unsafe { jit.get_fn("dot_int_n").unwrap() };
+        let a = [1.5f64, -2.0, 3.25, 4.0, -5.5, 6.0, 7.25, -8.0];
+        let b = [2.0f64, 3.0, -1.0, 0.5, 4.0, -2.5, 1.0, 0.25];
+        let mut want = 0.0f64;
+        for i in 0..8 {
+            want = a[i].mul_add(b[i], want);
+        }
+        let poisoned_pos8: i64 = (0xDEAD_BEEFu64 << 32) as i64 | 8i64;
+        let poisoned_neg3: i64 = (0x1234_5678u64 << 32) as i64 | ((-3i32 as u32) as i64);
+        let poisoned_zero: i64 = (0xCAFE_BABEu64 << 32) as i64;
+        assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_pos8).to_bits(), want.to_bits());
+        assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_neg3).to_bits(), 0.0f64.to_bits());
+        assert_eq!(f_raw(a.as_ptr(), b.as_ptr(), poisoned_zero).to_bits(), 0.0f64.to_bits());
     }
 }

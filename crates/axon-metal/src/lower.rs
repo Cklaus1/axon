@@ -1654,14 +1654,14 @@ impl LowerCtx {
                     }
                     let (start_id, start_ty, start_cls) = self.lower_expr(start, out)?;
                     let (end_id, end_ty, end_cls) = self.lower_expr(end, out)?;
-                    if start_ty != MetalType::Scalar(ScalarType::I64)
-                        || end_ty != MetalType::Scalar(ScalarType::I64)
+                    if !matches!(start_ty, MetalType::Scalar(ScalarType::I64 | ScalarType::I32))
+                        || !matches!(end_ty, MetalType::Scalar(ScalarType::I64 | ScalarType::I32))
                         || matches!(start_cls, RegClass::Flags | RegClass::Pred)
                         || matches!(end_cls, RegClass::Flags | RegClass::Pred)
                     {
                         return Err(err_unsupported(
                             self.target,
-                            "`CountedLoop` requires plain non-Secret Scalar(I64) start/end bounds",
+                            "`CountedLoop` requires plain non-Secret Scalar(I64|I32) start/end bounds",
                         ));
                     }
                     let mut mutated_outer = BTreeSet::new();
