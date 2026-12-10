@@ -38,13 +38,15 @@ use axon_polyglot::{compile_module_to_x86_64, write_relocatable_elf64_obj};
 // ---------------------------------------------------------------------------
 
 /// Exact-match disqualifiers. Everything a real `cc` would need that the
-/// zero-LLVM in-process path cannot honour: debug info, PIC/PIE/shared output,
-/// preprocessor-only modes, dependency-file generation, language selection.
+/// zero-LLVM in-process path cannot honour: debug info, shared objects, negative
+/// PIC/PIE, preprocessor-only modes, dependency-file generation, language selection.
 const DISQUALIFYING_FLAGS: &[&str] = &[
     // debug info (-g, -g0..-g3, and anything -g*)
     "-g",
     // position independence / shared objects
-    "-fPIC", "-fpic", "-fPIE", "-fpie", "-fno-PIC", "-fno-PIE", "-shared",
+    // note: -fPIC, -fpic, -fPIE, -fpie are ACCEPTED: axon-metal x86_64 emits
+    // only PC-relative rel32 jumps with zero absolute relocations.
+    "-fno-PIC", "-fno-PIE", "-shared",
     // preprocessor / assembly / dependency output
     "-E", "-S", "-M", "-MM", "-MD", "-MMD", "-MF", "-MT", "-MQ",
     // language selection
@@ -171,6 +173,7 @@ pub fn parse_cc_intercept_with_opts(args: &[String]) -> Option<(PathBuf, PathBuf
             || arg == "-pipe"
             || arg == "-fno-strict-aliasing" || arg == "-fno-stack-protector"
             || arg == "-fomit-frame-pointer" || arg == "-fno-common" || arg == "-fwrapv"
+            || arg == "-fPIC" || arg == "-fpic" || arg == "-fPIE" || arg == "-fpie"
         {
             i += 1;
             continue;
@@ -518,12 +521,69 @@ mod tests {
 
     #[test]
     fn rejects_pic_pie_shared() {
-        for f in ["-fPIC", "-fpic", "-fPIE", "-fpie", "-shared"] {
+        for f in ["-fno-PIC", "-fno-PIE", "-shared"] {
             assert!(
                 parse_cc_intercept(&s(&[f, "-c", "a.c", "-o", "a.o"])).is_none(),
                 "{f} must disqualify"
             );
         }
+    }
+
+    #[test]
+    fn accepts_fpic_fpie_and_emits_zero_reloc_elf64() {
+        // 1. Verify interception works for all PIC/PIE flags
+        for flag in ["-fPIC", "-fpic", "-fPIE", "-fpie"] {
+            let args = s(&["-O3", flag, "-c", "a.c", "-o", "a.o"]);
+            let result = parse_cc_intercept(&args);
+            assert!(result.is_some(), "{flag} should be accepted");
+            let (src, out) = result.unwrap();
+            assert_eq!(src, PathBuf::from("a.c"));
+            assert_eq!(out, PathBuf::from("a.o"));
+        }
+
+        // 2. Verify compiled ELF64 has valid magic and zero .rela.* sections
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("axon_cc_pic_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("tmpdir");
+        
+        let c_path = dir.join("test.c");
+        let o_path = dir.join("test.o");
+        fs::write(&c_path, "int add(int a, int b) { return a + b; }").expect("write c");
+        
+        let (_backend, _) = try_compile_zero_llvm_obj(&c_path, &o_path)
+            .unwrap_or_else(|e| panic!("compile failed: {e}"));
+        
+        let elf_bytes = fs::read(&o_path).expect("read .o");
+        assert_eq!(&elf_bytes[0..4], b"\x7fELF", "must be ELF64");
+        
+        // Check for zero .rela.* sections (no absolute relocations)
+        // ELF64 header layout:
+        //   e_shoff   at 0x28..0x30 (u64, section header table offset)
+        //   e_shentsize at 0x3A..0x3C (u16)
+        //   e_shnum   at 0x3C..0x3E (u16)
+        let sh_offset = u64::from_le_bytes(elf_bytes[0x28..0x30].try_into().unwrap());
+        let sh_entsize = u16::from_le_bytes(elf_bytes[0x3A..0x3C].try_into().unwrap());
+        let shnum = u16::from_le_bytes(elf_bytes[0x3C..0x3E].try_into().unwrap());
+        assert!(sh_offset > 0 && sh_entsize >= 64 && shnum > 0, "invalid ELF64 section table");
+        
+        let mut rela_sections = 0;
+        if sh_offset > 0 && sh_entsize >= 64 {
+            for i in 0..shnum {
+                let off = (sh_offset + i as u64 * sh_entsize as u64) as usize;
+                if off + 64 > elf_bytes.len() { break; }
+                // Check section type at offset 4 (SHT_RELA=4, SHT_REL=9)
+                let sh_type = u32::from_le_bytes(elf_bytes[off+4..off+8].try_into().unwrap());
+                if sh_type == 4 || sh_type == 9 {
+                    rela_sections += 1;
+                }
+            }
+        }
+        
+        assert_eq!(rela_sections, 0, "axon-metal must emit zero relocation sections");
+        
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
