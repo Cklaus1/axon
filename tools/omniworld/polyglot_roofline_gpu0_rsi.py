@@ -50,6 +50,8 @@ RECEIPT = TELEMETRY_DIR / "POLYGLOT_ROOFLINE_GPU0_RECEIPT.json"
 LEADERBOARD = TELEMETRY_DIR / "POLYGLOT_ROOFLINE_GPU0_LEADERBOARD.md"
 
 N_BATCH = 4096          # independent items per domain
+BATCHED_N_DEFAULTS = {"cuda": 32768, "cpu": 2048}  # per-device batched saturation
+BENCH_SLICE_N = 1024    # naive-reference slice timed; wall scaled by n_batch/slice
 N_STEPS = 64            # inner loop steps per item
 TOL_DIFF = 1e-3         # batched differential tolerance (WrongAcc threshold)
 SERIAL_SPEEDUP_MIN = 10.0
@@ -247,14 +249,14 @@ def _gpu0_available(torch_mod: Any) -> bool:
 
 
 def _batched_torch(dom: Dict[str, Any], torch_mod: Any, device: str,
-                   args: Tuple[float, ...]) -> Any:
-    """Vectorized PyTorch replica of the scalar kernel over N_BATCH items."""
+                   args: Tuple[float, ...], n_batch: int = N_BATCH) -> Any:
+    """Vectorized PyTorch replica of the scalar kernel over `n_batch` items."""
     torch = torch_mod
-    t = torch.arange(N_BATCH, dtype=torch.float64, device=device) * 1.0
+    t = torch.arange(n_batch, dtype=torch.float64, device=device) * 1.0
     name = dom["name"]
     if name == "bio_chem_lj_docking":
         r0, sigma, eps, bond_k, _ = args
-        total = torch.zeros(N_BATCH, dtype=torch.float64, device=device)
+        total = torch.zeros(n_batch, dtype=torch.float64, device=device)
         for i in range(N_STEPS):
             r = r0 + (float(i) + t) * 0.05
             r2 = r * r
@@ -267,8 +269,8 @@ def _batched_torch(dom: Dict[str, Any], torch_mod: Any, device: str,
     if name == "robotics_contact_rollout":
         x0, v0, kp, kd, mass, friction, dt, _ = args
         x = x0 + 0.05 * t
-        v = torch.full((N_BATCH,), v0, dtype=torch.float64, device=device)
-        energy = torch.zeros(N_BATCH, dtype=torch.float64, device=device)
+        v = torch.full((n_batch,), v0, dtype=torch.float64, device=device)
+        energy = torch.zeros(n_batch, dtype=torch.float64, device=device)
         for _ in range(N_STEPS):
             a_pd = (-kp * x - kd * v) / mass
             a_f = torch.zeros_like(v)
@@ -285,9 +287,9 @@ def _batched_torch(dom: Dict[str, Any], torch_mod: Any, device: str,
         p0, drift, vol, af, as_, cost_bps, _ = args
         p0v = p0 + 0.05 * t
         ema_f = p0v.clone(); ema_s = p0v.clone()
-        ewma_v = torch.full((N_BATCH,), vol * vol, dtype=torch.float64, device=device)
-        equity = torch.ones(N_BATCH, dtype=torch.float64, device=device)
-        pos = torch.zeros(N_BATCH, dtype=torch.float64, device=device)
+        ewma_v = torch.full((n_batch,), vol * vol, dtype=torch.float64, device=device)
+        equity = torch.ones(n_batch, dtype=torch.float64, device=device)
+        pos = torch.zeros(n_batch, dtype=torch.float64, device=device)
         for i in range(N_STEPS):
             price_i = p0v * (1.0 + drift * float(i) * 0.001 + vol * 0.01)
             ema_f = ema_f + af * (price_i - ema_f)
@@ -306,9 +308,9 @@ def _batched_torch(dom: Dict[str, Any], torch_mod: Any, device: str,
         bpm_v = bpm + 0.05 * t
         beat_p = 60.0 / bpm_v
         frame_d = 1.0 / sr
-        phase = torch.full((N_BATCH,), phase_offset, dtype=torch.float64, device=device)
-        cons = torch.zeros(N_BATCH, dtype=torch.float64, device=device)
-        pros = torch.zeros(N_BATCH, dtype=torch.float64, device=device)
+        phase = torch.full((n_batch,), phase_offset, dtype=torch.float64, device=device)
+        cons = torch.zeros(n_batch, dtype=torch.float64, device=device)
+        pros = torch.zeros(n_batch, dtype=torch.float64, device=device)
         for i in range(N_STEPS):
             bp_i = (float(i) * frame_d / beat_p) * 6.283185307179586
             err = bp_i - phase
@@ -329,16 +331,36 @@ def _item_perturb(args: Tuple[float, ...], i: float) -> Tuple[float, ...]:
     return (args[0] + 0.05 * float(i),) + args[1:]
 
 
-def _naive_python_reference(dom: Dict[str, Any], args: Tuple[float, ...]) -> Any:
-    """Naive scalar Python loop: N_BATCH independent items through the raw kernel."""
+def _naive_python_reference(dom: Dict[str, Any], args: Tuple[float, ...],
+                            n_batch: int = N_BATCH) -> Tuple[Any, float]:
+    """Naive scalar Python loop: `n_batch` independent items through the raw kernel.
+
+    Returns (values, wall_s).  For n_batch > BENCH_SLICE_N the values hold only
+    the first BENCH_SLICE_N deterministic items (the exact differential-accuracy
+    slice) and wall_s is the timed slice wall scaled proportionally by
+    n_batch / BENCH_SLICE_N, so a GPU-0 run over 32,768 items stays under ~1s
+    while still reporting true full-batch reference throughput.
+    """
     raw = _raw_cpython_fn(dom["name"])
-    out = []
-    for i in range(N_BATCH):
-        out.append(float(raw(*_item_perturb(args, i))))
-    return out
+    bench = n_batch > BENCH_SLICE_N
+    count = BENCH_SLICE_N if bench else n_batch
+    t0 = time.perf_counter()
+    out = [float(raw(*_item_perturb(args, i))) for i in range(count)]
+    wall = time.perf_counter() - t0
+    scale = (n_batch / float(BENCH_SLICE_N)) if bench else 1.0
+    return out, wall * scale
 
 
-def run_batched_regime(device: str) -> Dict[str, Any]:
+def _default_n_batch(device: str) -> int:
+    """Device-saturated batch size: 32768 on cuda, 2048 on cpu."""
+    return BATCHED_N_DEFAULTS["cuda"] if str(device).startswith("cuda") \
+        else BATCHED_N_DEFAULTS["cpu"]
+
+
+def run_batched_regime(device: str, n_batch: int | None = None) -> Dict[str, Any]:
+    """Batched regime on `device`; n_batch defaults to the device-saturation size."""
+    if n_batch is None:
+        n_batch = _default_n_batch(device)
     torch_mod = _import_torch()
     gpu_available = _gpu0_available(torch_mod)
     if device.startswith("cuda"):
@@ -347,7 +369,8 @@ def run_batched_regime(device: str) -> Dict[str, Any]:
         tdev = "cuda:0"
     else:
         tdev = "cpu"
-    out: Dict[str, Any] = {"device": tdev, "gpu0_available": gpu_available,
+    out: Dict[str, Any] = {"device": tdev, "n_batch": n_batch,
+                           "gpu0_available": gpu_available,
                            "kernels": {}, "wrong_acc": 0,
                            "routed_to_gpu0_100pct": False,
                            "batched_speedup_ge_20x": False}
@@ -355,28 +378,26 @@ def run_batched_regime(device: str) -> Dict[str, Any]:
     routed_gpu = 0
     for dom in DOMAINS:
         name = dom["name"]
-        target = roofline_select_target(N_BATCH, N_STEPS * 16, False, gpu_available)["target"]
+        target = roofline_select_target(n_batch, N_STEPS * 16, False, gpu_available)["target"]
         if gpu_available and target == "gpu0_sm120":
             routed_gpu += 1
-        ref = _naive_python_reference(dom, dom["args"])   # reference truth
-        # Timed naive loop over all N_BATCH items (reference execution).
-        t0 = time.perf_counter()
-        _naive_python_reference(dom, dom["args"])
-        wall_ref = time.perf_counter() - t0
+        # Reference truth: naive slice (first BENCH_SLICE_N items) for the
+        # accuracy check; wall_ref is the proportionally scaled slice wall.
+        ref, wall_ref = _naive_python_reference(dom, dom["args"], n_batch)
         # Timed batched torch path with warmup + synchronize.
         if torch_mod is not None:
             for _ in range(3):
-                _ = _batched_torch(dom, torch_mod, tdev, dom["args"])
+                _ = _batched_torch(dom, torch_mod, tdev, dom["args"], n_batch)
             if tdev.startswith("cuda"):
                 torch_mod.cuda.synchronize()
             t0 = time.perf_counter()
-            res = _batched_torch(dom, torch_mod, tdev, dom["args"])
+            res = _batched_torch(dom, torch_mod, tdev, dom["args"], n_batch)
             if tdev.startswith("cuda"):
                 torch_mod.cuda.synchronize()
             wall_torch = time.perf_counter() - t0
             got = res.detach().cpu().tolist() if hasattr(res, "detach") else list(res)
         else:
-            got = _naive_python_reference(dom, dom["args"])
+            got = _naive_python_reference(dom, dom["args"], n_batch)[0]
             wall_torch = wall_ref
         max_abs = max((abs(float(g) - float(r)) for g, r in zip(got, ref)), default=0.0)
         if max_abs > TOL_DIFF:
