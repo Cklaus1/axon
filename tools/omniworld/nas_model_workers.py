@@ -49,6 +49,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import builtins
 import hashlib
 import json
 import os
@@ -472,6 +473,30 @@ class WorkerFamily:
 # 3.0 LIVE SAFETENSORS GPU-0 BACKEND (real weight-tensor forward projection)
 # ---------------------------------------------------------------------------
 
+def _find_safetensors_files(model_dir: Path) -> list[Path]:
+    """Bounded nested-subdirectory ``*.safetensors`` discovery under *model_dir*.
+
+    Scans at most depth 2 (``*.safetensors``, ``*/*.safetensors``,
+    ``*/*/*.safetensors``), keeps only real files that resolve inside
+    *model_dir* (symlink escape is dropped), and returns a
+    deterministically sorted, deduplicated list.
+    """
+    root = Path(model_dir).resolve()
+    found: set[Path] = set()
+    for pattern in ("*.safetensors", "*/*.safetensors", "*/*/*.safetensors"):
+        for p in Path(model_dir).glob(pattern):
+            if not p.is_file():
+                continue
+            try:
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root):
+                continue  # symlink escape -> drop
+            found.add(resolved)
+    return sorted(found)
+
+
 class LiveSafetensorsGPU0Backend:
     """Strictly GPU-0 / CPU only live execution backend.
 
@@ -523,8 +548,8 @@ class LiveSafetensorsGPU0Backend:
                 "ok": True,
             }
 
-        # Find safetensors files in the model directory
-        st_files = sorted(model_dir.glob("*.safetensors"))
+        # Find safetensors files in the model directory (bounded nested scan)
+        st_files = _find_safetensors_files(model_dir)
         if not st_files:
             return {
                 "mode": "live_safetensors_no_files",
@@ -1133,6 +1158,27 @@ class NASWorkerHub:
             raise ValueError(f"unknown model_id {model_id!r} (not in the 20-model registry)")
         return fam, self.workers[fam]
 
+    def catalog_summary(self) -> dict[str, Any]:
+        """In-memory catalog summary: zero disk I/O, instant and hermetic.
+
+        Returns ``{"total_models": ..., "families": [...], "models":
+        [{"model_id": ..., "family": ..., "est_vram_gib": ...}, ...]}``
+        purely from the already-loaded registry/family maps.
+        """
+        models = [
+            {
+                "model_id": mid,
+                "family": self.family_of_model[mid],
+                "est_vram_gib": self.estimated_model_gib(mid),
+            }
+            for mid in sorted(self.model_spec)
+        ]
+        return {
+            "total_models": len(self.model_spec),
+            "families": sorted(self.workers.keys()),
+            "models": models,
+        }
+
     # -- NAS probe -------------------------------------------------------
 
     def probe_all_workers(self, nas_root: Path | None = None,
@@ -1723,6 +1769,79 @@ class NasModelWorkersSelfTest(unittest.TestCase):
             self.assertTrue(result.ok, msg=str(result.error))
             self.assertEqual(result.payload.get("mode"), "live_safetensors_corrupt_header")
             self.assertIn("corrupt safetensors header", result.payload.get("fallback_reason", ""))
+
+    def test_find_safetensors_files_nested_discovery(self) -> None:
+        """Bounded nested scan finds .safetensors at depth 0, 1 and 2 only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "top.safetensors").write_bytes(b"x")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "mid.safetensors").write_bytes(b"x")
+            nested = sub / "nested"
+            nested.mkdir()
+            (nested / "low.safetensors").write_bytes(b"x")
+            # Depth 3 must be ignored (bounded at 2).
+            too_deep = nested / "extra"
+            too_deep.mkdir()
+            (too_deep / "out.safetensors").write_bytes(b"x")
+            found = _find_safetensors_files(root)
+            rel = sorted(str(p.relative_to(root)) for p in found)
+            self.assertEqual(rel, [
+                "sub/mid.safetensors",
+                "sub/nested/low.safetensors",
+                "top.safetensors",
+            ])
+            self.assertNotIn("sub/nested/extra/out.safetensors", rel)
+
+    def test_registry_family_map_is_consistent(self) -> None:
+        """Every registry model resolves to exactly one worker family."""
+        hub = NASWorkerHub()
+        self.assertEqual(len(hub.model_spec), len(OMNIWORLD_MODEL_REGISTRY))
+        for mid in hub.model_spec:
+            fam = hub.family_of_model.get(mid)
+            self.assertIn(fam, hub.workers, f"model {mid} has no worker family")
+
+    def test_catalog_summary_matches_registry(self) -> None:
+        """catalog_summary() reports every registry model with a VRAM estimate."""
+        hub = NASWorkerHub()
+        summary = hub.catalog_summary()
+        self.assertEqual(summary["total_models"], len(OMNIWORLD_MODEL_REGISTRY))
+        ids = {m["model_id"] for m in summary["models"]}
+        reg_ids = {m["model_id"] for m in OMNIWORLD_MODEL_REGISTRY}
+        self.assertEqual(ids, reg_ids)
+        for m in summary["models"]:
+            self.assertGreater(m["est_vram_gib"], 0.0)
+        self.assertIn("sense_perception", summary["families"])
+
+    def test_catalog_summary_zero_io(self) -> None:
+        """catalog_summary() performs no filesystem I/O (in-memory only)."""
+        hub = NASWorkerHub()
+        real_open = builtins.open
+        real_glob = Path.glob
+        def _no_io(*a, **k):
+            raise AssertionError("catalog_summary must not touch the filesystem")
+        builtins.open = _no_io
+        Path.glob = _no_io
+        try:
+            summary = hub.catalog_summary()
+        finally:
+            builtins.open = real_open
+            Path.glob = real_glob
+        self.assertGreater(summary["total_models"], 0)
+
+    def test_live_backend_is_gpu0_only(self) -> None:
+        """The live backend is GPU-0-only and refuses cuda:1 before touching a device."""
+        hub = NASWorkerHub()
+        self.assertIsInstance(hub.live_backend, LiveSafetensorsGPU0Backend)
+        with self.assertRaises(ValueError):
+            hub.live_backend.execute(WorkerRequest(
+                family="sense_perception",
+                model_id="google/siglip2-base-patch16-224",
+                device="cuda:1",
+                payload={},
+                dry_run=True,
+            ))
 
 
 def main(argv: list[str] | None = None) -> int:

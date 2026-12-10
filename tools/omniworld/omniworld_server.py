@@ -45,6 +45,7 @@ import omni_browser_rsi as obr  # noqa: E402
 import progression_and_balancer as pab  # noqa: E402
 import sandbox_city_voxel_world as scv  # noqa: E402
 import world_runtime_core as wrc  # noqa: E402
+import nas_model_workers as nas_mod  # noqa: E402
 
 SCHEMA = "axon.omniworld.server/1"
 CASHOUT_ENABLED = False
@@ -485,6 +486,9 @@ class OmniWorldRuntime:
         self.tab_swarm = obr.TabSwarmEngine()
         self.taint_fw = obr.BrowserTaintFirewall()
         self.browser_tkg = obr.BrowserKnowledgeTKG(db_path=str(db_path.with_suffix(".tkg.sqlite")))
+        # Live NAS GPU-0 worker RPCs: hub + GPU-0 backend, both lazily built.
+        self._nas_hub_obj = None
+        self._nas_lock = threading.Lock()
         self.pim = obr.OmniPIMWorkspace()
         self.commitments = obr.CommitmentLedger(self.pim)
         self.triage = obr.TriageAndVoiceDraftEngine(self.pim, self.browser_tkg, self.taint_fw)
@@ -513,6 +517,58 @@ class OmniWorldRuntime:
     def close(self) -> None:
         self.browser_tkg.close()
         self.store.close()
+
+    # -- NAS GPU-0 live worker RPC ---------------------------------------
+
+    def _nas_hub(self):
+        """Lazily construct (once) and return the NASWorkerHub."""
+        if self._nas_hub_obj is None:
+            with self._nas_lock:
+                if self._nas_hub_obj is None:
+                    self._nas_hub_obj = nas_mod.NASWorkerHub()
+        return self._nas_hub_obj
+
+    def _nas_live_backend(self):
+        """Return the GPU-0 live backend attached to the lazily-built hub."""
+        return self._nas_hub().live_backend
+
+    def nas_model_catalog(self) -> dict[str, Any]:
+        """``GET /api/nas/models`` — GPU-0-only in-memory catalog summary."""
+        summary = self._nas_hub().catalog_summary()
+        return {"ok": True, **summary}
+
+    def nas_probe(
+        self,
+        model_id: str,
+        *,
+        device: str = "cpu",
+        dry_run: bool = True,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Dispatch a strictly GPU-0 / CPU NAS worker probe.
+
+        Rejects any GPU-1 or disallowed device with HTTP 403, missing ``model_id``
+        with 400, and unknown ``model_id`` with 404.
+        """
+        dev = str(device or "cpu").strip().lower()
+        forbidden = ("cuda:1", "gpu1", "gpu-1", ":18307", ":18308", "cere-t4")
+        if dev not in ("cuda:0", "cpu") or any(tok in dev for tok in forbidden):
+            return 403, {"ok": False, "error": f"GPU-1 / disallowed device rejected: {device!r}"}
+        mid = str(model_id or "").strip()
+        if not mid:
+            return 400, {"ok": False, "error": "missing_model_id"}
+        hub = self._nas_hub()
+        if mid not in hub.model_spec:
+            return 404, {"ok": False, "error": f"unknown model_id: {mid!r}"}
+        req = nas_mod.WorkerRequest(
+            model_id=mid,
+            payload=dict(payload) if isinstance(payload, dict) else {},
+            device=dev,
+            dry_run=bool(dry_run),
+        )
+        res = hub.dispatch(req)
+        out = res.to_dict() if hasattr(res, "to_dict") else vars(res)
+        return (200 if out.get("ok") else 400), out
 
     def _world_state(self) -> wrc.WorldState:
         return wrc.WorldState(
@@ -1006,6 +1062,15 @@ def make_http_server(runtime: OmniWorldRuntime, host: str = "127.0.0.1", port: i
                 caller = (qs.get("caller_origin") or ["https://untrusted.invalid"])[0]
                 res = runtime.query_pim_docs(origin, caller)
                 self._send_json(200 if res.get("ok") else 403, res)
+            elif path == "/api/nas/models":
+                self._send_json(200, runtime.nas_model_catalog())
+            elif path == "/api/nas/probe":
+                model_id = (qs.get("model") or qs.get("model_id") or [""])[0]
+                device = (qs.get("device") or ["cpu"])[0]
+                dry_raw = (qs.get("dry_run") or ["true"])[0].strip().lower()
+                dry_run = dry_raw not in ("0", "false", "no")
+                code, res = runtime.nas_probe(model_id, device=device, dry_run=dry_run)
+                self._send_json(code, res)
             else:
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
@@ -1062,6 +1127,14 @@ def make_http_server(runtime: OmniWorldRuntime, host: str = "127.0.0.1", port: i
                     confirmation_token=body.get("confirmation_token"),
                 )
                 self._send_json(200 if res.get("ok") else 403, res)
+            elif path == "/api/nas/probe":
+                code, res = runtime.nas_probe(
+                    str(body.get("model_id") or body.get("model") or ""),
+                    device=str(body.get("device") or "cpu"),
+                    dry_run=bool(body.get("dry_run", True)),
+                    payload=body.get("payload") if isinstance(body.get("payload"), dict) else None,
+                )
+                self._send_json(code, res)
             elif path == "/api/browser/swarm":
                 titles = body.get("branch_titles") if isinstance(body.get("branch_titles"), list) else ["Alt1", "Alt2"]
                 res = runtime.run_tab_swarm(str(body.get("root_url") or "https://example.org"), [str(x) for x in titles])
@@ -1195,6 +1268,41 @@ def run_self_test() -> int:
             assert c_ok_pim == 200 and json.loads(ok_pim_txt)["count"] >= 2
             c_blk_pim, _ = _http_call(base, "/api/pim/docs?origin=omni://mail&caller_origin=https://evil.example")
             assert c_blk_pim == 403
+
+            # NAS GPU-0 live worker RPCs: catalog + POST/GET probe + GPU-1 403 guard.
+            c_nas, nas_txt = _http_call(base, "/api/nas/models")
+            assert c_nas == 200, f"/api/nas/models: {nas_txt[:200]}"
+            nas_cat = json.loads(nas_txt)
+            assert nas_cat["ok"] and nas_cat["total_models"] >= 20, nas_txt[:200]
+            assert "sense_perception" in nas_cat["families"]
+            assert any(m["est_vram_gib"] > 0 for m in nas_cat["models"])
+
+            c_probe, probe_txt = _http_call(
+                base,
+                "/api/nas/probe",
+                "POST",
+                {"model_id": "facebook/dinov2-large", "device": "cpu", "dry_run": True},
+            )
+            assert c_probe == 200, probe_txt[:200]
+            probe = json.loads(probe_txt)
+            assert probe["ok"] is True and probe.get("device") == "cpu", probe_txt[:200]
+
+            # GPU-1 target MUST be rejected with HTTP 403 (fail-closed).
+            c_gpu1, gpu1_txt = _http_call(
+                base,
+                "/api/nas/probe",
+                "POST",
+                {"model_id": "facebook/dinov2-large", "device": "cuda:1", "dry_run": True},
+            )
+            assert c_gpu1 == 403 and json.loads(gpu1_txt)["ok"] is False, gpu1_txt[:200]
+
+            # Unknown model must 404, not 500.
+            c_bad, bad_txt = _http_call(base, "/api/nas/probe?model=no/such-model")
+            assert c_bad == 404, bad_txt[:200]
+
+            # Missing model param must 400.
+            c_nom, nom_txt = _http_call(base, "/api/nas/probe")
+            assert c_nom == 400, nom_txt[:200]
 
             # Cross-context <5ms TKG brief
             c_br, br_txt = _http_call(base, "/api/pim/brief?q=Hardware")
