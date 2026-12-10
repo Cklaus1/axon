@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,6 +34,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -1294,6 +1296,159 @@ def _build_ast_impact_cone_hint(repo: Path, files: list[str] | None) -> str:
     return '[CEREWORLD AST IMPACT CONE] Direct callers of ' + '; '.join(hints)
 
 
+def _prm_diff_completeness_score(diff_text: str) -> float:
+    """Deterministic structural PRM completeness score in [0.05, 0.99].
+
+    Penalizes stub/incomplete patterns (`NotImplementedError`, `TODO`, `FIXME`,
+    bare `pass` bodies) and rewards clean added definitions/returns/assertions.
+    """
+    if not diff_text or not diff_text.strip():
+        return 0.05
+    added = [
+        ln[1:]
+        for ln in diff_text.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    if not added:
+        return 0.20
+    score = 0.72
+    joined = "\n".join(added)
+    if "NotImplementedError" in joined:
+        score -= 0.40
+    if re.search(r"\b(TODO|FIXME|XXX)\b", joined):
+        score -= 0.20
+    bare_pass = sum(1 for ln in added if ln.strip() == "pass")
+    if bare_pass >= 2:
+        score -= min(0.25, 0.08 * bare_pass)
+    if any(ln.lstrip().startswith(("def ", "class ", "fn ", "pub fn ")) for ln in added):
+        score += 0.10
+    if any(ln.lstrip().startswith(("return ", "assert ", "self.assert")) for ln in added):
+        score += 0.08
+    if len(added) >= 4:
+        score += 0.05
+    return round(max(0.05, min(0.99, score)), 4)
+
+
+def _extract_exact_traceback_repair_prompt(
+    prompt: str,
+    attempt: int,
+    verify_cmd: str,
+    verify_out: str,
+) -> str:
+    """Extract exact failing File/line/Exception/Rust error lines for targeted repair."""
+    lines = (verify_out or "").splitlines()
+    file_lines: list[str] = []
+    exc_lines: list[str] = []
+    for ln in lines:
+        m_py = re.search(r'File\s+["\']([^"\']+)["\'],\s*line\s+(\d+)', ln)
+        if m_py:
+            loc = f"{m_py.group(1)}:{m_py.group(2)}"
+            if loc not in file_lines:
+                file_lines.append(loc)
+        m_rs = re.search(r"-->\s*([^\s:]+:\d+:\d+)", ln)
+        if m_rs:
+            loc = m_rs.group(1)
+            if loc not in file_lines:
+                file_lines.append(loc)
+        st = ln.strip()
+        if (
+            re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception)\b", st)
+            or st.startswith(("E ", "FAILED ", "error[E"))
+            or "AssertionError" in st
+        ):
+            if st not in exc_lines:
+                exc_lines.append(st)
+
+    parts = [
+        prompt,
+        "",
+        f"[EXACT TRACEBACK AUTO-REPAIR attempt={attempt}] Verification failed (`{verify_cmd}`).",
+    ]
+    if file_lines:
+        parts.append("Exact failing locations:")
+        parts.extend(f"  - {loc}" for loc in file_lines[:8])
+    if exc_lines:
+        parts.append("Exact failing errors/assertions:")
+        parts.extend(f"  - {el}" for el in exc_lines[:8])
+    tail = (verify_out or "")[-1200:]
+    if tail.strip():
+        parts.append("Verification output tail:")
+        parts.append(tail)
+    parts.append(
+        "Fix ONLY the exact failure above without breaking passing behavior or leaving stubs."
+    )
+    return "\n".join(parts)
+
+
+def _create_isolated_workspace(repo: Path, tag: str) -> tuple[Path, bool]:
+    """Create an isolated temporary workspace for parallel candidate execution.
+
+    Uses a detached `git worktree` when `repo` is a git repository, or falls back
+    to `shutil.copytree` for hermetic non-git temp directories.
+    Returns `(workspace_path, is_git_worktree)`.
+    """
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"micode_cand_{tag}_"))
+    ws = tmp_root / "ws"
+    is_git = (repo / ".git").exists()
+    if is_git:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "--detach", "--quiet", str(ws), "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and ws.is_dir():
+                return ws, True
+        except Exception:
+            pass
+    shutil.copytree(
+        repo,
+        ws,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "target", ".pytest_cache", "node_modules"),
+    )
+    return ws, False
+
+
+def _cleanup_isolated_workspace(repo: Path, ws: Path, is_git_worktree: bool) -> None:
+    """Remove an isolated candidate workspace cleanly (best-effort, never raises)."""
+    try:
+        if is_git_worktree:
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "remove", "--force", str(ws)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+    except Exception:
+        pass
+    try:
+        parent = ws.parent
+        if parent.name.startswith("micode_cand_") and parent.exists():
+            shutil.rmtree(parent, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _apply_unified_diff(workspace: Path, diff_text: str) -> bool:
+    """Apply a unified diff cleanly to `workspace` via `git apply` when applicable."""
+    if not diff_text.strip():
+        return False
+    if "diff --git " not in diff_text and "--- " not in diff_text:
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), "apply", "--whitespace=nowarn", "-"],
+            input=diff_text,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def _cereworld_rank_candidate_diffs(
     candidates: list[str],
     repo: Path,
@@ -1302,28 +1457,322 @@ def _cereworld_rank_candidate_diffs(
     prompt: str = '',
     graft_url: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Score each candidate diff with _cereworld_prescreen_diff and return ranked dicts.
+    """Score each candidate diff with CereWorld Graft + PRM completeness and rank descending.
 
-    Returns dicts {index, diff, prescreen} sorted descending by
-    (not prescreen['fast_rejected'], prescreen['pass_prob'], -index).
+    Returns dicts `{index, diff, prescreen, prm_score, combined_score, prescreen_ms}`
+    sorted descending by `(not prescreen['fast_rejected'], combined_score, -index)`.
     """
     if not candidates:
         return []
 
     scored = []
     for i, diff in enumerate(candidates):
-        prescreen = _cereworld_prescreen_diff(diff, repo, target_files, task_class, prompt=prompt, graft_url=graft_url)
+        t_ps = time.perf_counter()
+        prescreen = _cereworld_prescreen_diff(
+            diff, repo, target_files, task_class, prompt=prompt, graft_url=graft_url
+        )
+        ps_ms = round((time.perf_counter() - t_ps) * 1000.0, 3)
+        prm_score = _prm_diff_completeness_score(diff)
+        combined = (
+            0.0
+            if prescreen['fast_rejected']
+            else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+        )
         scored.append({
             'index': i,
             'diff': diff,
             'prescreen': prescreen,
+            'prm_score': prm_score,
+            'combined_score': combined,
+            'prescreen_ms': ps_ms,
         })
 
-    # Sort descending by (not fast_rejected, pass_prob, -index)
-    # Python's sort is stable, but we use all three keys for explicit control
-    scored.sort(key=lambda x: (not x['prescreen']['fast_rejected'], x['prescreen']['pass_prob'], -x['index']), reverse=True)
-
+    scored.sort(
+        key=lambda x: (not x['prescreen']['fast_rejected'], x['combined_score'], -x['index']),
+        reverse=True,
+    )
     return scored
+
+
+def run_parallel_test_time_search(
+    *,
+    prompt: str,
+    repo: Path,
+    verify_cmd: str,
+    target_files: list[str] | None,
+    task_class: str,
+    k_candidates: int = 4,
+    top_m: int = 2,
+    max_traceback_repairs: int = 2,
+    graft_url: str | None = None,
+    timeout_s: int = 90,
+    candidate_gen_fn: Callable[..., list[str]] | None = None,
+    invoker_fn: Callable[[str, Path, int], tuple[int, str, str]] | None = None,
+    diff_fn: Callable[[Path, list[str] | None], str] | None = None,
+    verify_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+    repair_fn: Callable[[str, Path, int], str] | None = None,
+    apply_winner_to_repo: bool = True,
+) -> dict[str, Any]:
+    """K=2..8 Parallel Test-Time Search -> Graft+PRM Rank -> Top-M Sandbox -> Traceback Auto-Repair.
+
+    All parallel candidate generations and top-M verifications execute in isolated
+    temporary workspaces so concurrent candidates never race on `repo`.
+    """
+    k_clamped = max(2, min(8, int(k_candidates)))
+    top_m_clamped = max(1, min(k_clamped, int(top_m)))
+    max_repairs = max(0, int(max_traceback_repairs))
+    verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
+    differ = diff_fn or _git_diff_files
+
+    strategy_suffixes = (
+        "",
+        "\n[STRATEGY: SCAFFOLD-FIRST] Define interfaces/guards first, then concise verified helpers.",
+        "\n[STRATEGY: EDGE-CASE-FIRST] Handle boundary conditions, empty inputs, and invariants explicitly.",
+        "\n[STRATEGY: MINIMAL-SURGICAL] Keep edits minimal, modular, and strictly scoped to target symbols.",
+        "\n[STRATEGY: INVARIANT-DRIVEN] Enforce exact assertions and deterministic outputs throughout.",
+        "\n[STRATEGY: CLEAN-DECOMPOSITION] Split logic into small pure helper functions with explicit types.",
+        "\n[STRATEGY: ZERO-STUB] Complete every branch with zero placeholders or TODOs.",
+        "\n[STRATEGY: ROOT-CAUSE] Fix root invariants cleanly without altering unrelated callers.",
+    )
+
+    # Phase 1: Generate K isolated candidates
+    raw_candidates: list[str] = []
+    if candidate_gen_fn is not None:
+        try:
+            generated = candidate_gen_fn(
+                prompt=prompt,
+                repo=repo,
+                target_files=target_files,
+                task_class=task_class,
+                k_candidates=k_clamped,
+            )
+            raw_candidates = [str(c)[:MAX_DIFF_CHARS] for c in (generated or []) if str(c).strip()]
+        except Exception:
+            raw_candidates = []
+    elif invoker_fn is not None:
+        def _gen_one(idx: int) -> str:
+            ws, is_wt = _create_isolated_workspace(repo, f"gen{idx}")
+            try:
+                variant_prompt = prompt + strategy_suffixes[idx % len(strategy_suffixes)]
+                rc, _out, _err = invoker_fn(variant_prompt, ws, max(10, int(timeout_s)))
+                if rc != 0:
+                    return ""
+                return differ(ws, target_files)[:MAX_DIFF_CHARS]
+            except Exception:
+                return ""
+            finally:
+                _cleanup_isolated_workspace(repo, ws, is_wt)
+
+        with ThreadPoolExecutor(max_workers=min(k_clamped, 4)) as pool:
+            futs = {pool.submit(_gen_one, i): i for i in range(k_clamped)}
+            indexed_out: dict[int, str] = {}
+            for fut in as_completed(futs):
+                i = futs[fut]
+                try:
+                    d = fut.result()
+                    if d and d.strip():
+                        indexed_out[i] = d
+                except Exception:
+                    pass
+            raw_candidates = [indexed_out[i] for i in sorted(indexed_out)]
+
+    if not raw_candidates:
+        return {
+            "ok": False,
+            "winning_diff": "",
+            "winning_rank": -1,
+            "k_generated": 0,
+            "top_m_executed": 0,
+            "rank_ms": 0.0,
+            "traceback_repairs": 0,
+            "last_error": "parallel search generated 0 candidates",
+            "prescreen": None,
+            "candidates_summary": [],
+        }
+
+    # Phase 2: <4ms CereWorld Graft + PRM Ranking across all K candidates
+    t_rank = time.perf_counter()
+    ranked = _cereworld_rank_candidate_diffs(
+        raw_candidates,
+        repo,
+        target_files,
+        task_class,
+        prompt=prompt,
+        graft_url=graft_url,
+    )
+    rank_ms = round((time.perf_counter() - t_rank) * 1000.0, 3)
+
+    # Phase 3: Execute ONLY top_m non-rejected candidates in isolated sandboxes
+    executed = 0
+    candidates_summary: list[dict[str, Any]] = []
+    last_error = ""
+    best_failed_entry: dict[str, Any] | None = None
+    best_failed_out = ""
+
+    for rank_pos, entry in enumerate(ranked):
+        ps = entry["prescreen"]
+        if ps.get("fast_rejected"):
+            candidates_summary.append({
+                "rank": rank_pos,
+                "index": entry["index"],
+                "combined_score": entry["combined_score"],
+                "prm_score": entry["prm_score"],
+                "pass_prob": ps.get("pass_prob", 0.0),
+                "fast_rejected": True,
+                "executed": False,
+                "verify_ok": False,
+            })
+            continue
+
+        if executed >= top_m_clamped:
+            candidates_summary.append({
+                "rank": rank_pos,
+                "index": entry["index"],
+                "combined_score": entry["combined_score"],
+                "prm_score": entry["prm_score"],
+                "pass_prob": ps.get("pass_prob", 0.0),
+                "fast_rejected": False,
+                "executed": False,
+                "verify_ok": False,
+            })
+            continue
+
+        executed += 1
+        cand_diff = entry["diff"]
+        safe, issues = _audit_diff_safety(cand_diff, repo, _TOOLKIT_AVAILABLE)
+        evex_issues = _check_emit_rs_evex_invariants(cand_diff)
+        if not safe or evex_issues:
+            reason = "; ".join(issues + evex_issues)
+            last_error = f"candidate rank {rank_pos} failed safety/EVEX guard: {reason}"[:MAX_ERROR_CHARS]
+            candidates_summary.append({
+                "rank": rank_pos,
+                "index": entry["index"],
+                "combined_score": entry["combined_score"],
+                "prm_score": entry["prm_score"],
+                "pass_prob": ps.get("pass_prob", 0.0),
+                "fast_rejected": False,
+                "executed": True,
+                "verify_ok": False,
+                "safety_error": reason[:200],
+            })
+            continue
+
+        ws, is_wt = _create_isolated_workspace(repo, f"eval{rank_pos}")
+        try:
+            applied = _apply_unified_diff(ws, cand_diff) if candidate_gen_fn is None else True
+            if not applied and candidate_gen_fn is None:
+                v_ok, v_out = False, "git apply failed for candidate diff"
+            else:
+                v_ok, v_out = verifier(verify_cmd, ws)
+        finally:
+            _cleanup_isolated_workspace(repo, ws, is_wt)
+
+        candidates_summary.append({
+            "rank": rank_pos,
+            "index": entry["index"],
+            "combined_score": entry["combined_score"],
+            "prm_score": entry["prm_score"],
+            "pass_prob": ps.get("pass_prob", 0.0),
+            "fast_rejected": False,
+            "executed": True,
+            "verify_ok": bool(v_ok),
+        })
+        if v_ok:
+            if apply_winner_to_repo and candidate_gen_fn is None:
+                _apply_unified_diff(repo, cand_diff)
+            return {
+                "ok": True,
+                "winning_diff": cand_diff,
+                "winning_rank": rank_pos,
+                "k_generated": len(raw_candidates),
+                "top_m_executed": executed,
+                "rank_ms": rank_ms,
+                "traceback_repairs": 0,
+                "last_error": "",
+                "prescreen": ps,
+                "candidates_summary": candidates_summary,
+            }
+
+        last_error = f"verify failed (rank {rank_pos}): {v_out}"[:MAX_ERROR_CHARS]
+        if best_failed_entry is None:
+            best_failed_entry = entry
+            best_failed_out = v_out
+
+    # Phase 4: Exact Traceback Auto-Repair on best failing sandbox candidate before escalating
+    repairs_done = 0
+    if max_repairs > 0 and best_failed_entry is not None and (repair_fn is not None or invoker_fn is not None):
+        current_diff = best_failed_entry["diff"]
+        current_vout = best_failed_out
+        for rep_idx in range(1, max_repairs + 1):
+            repairs_done = rep_idx
+            repair_prompt = _extract_exact_traceback_repair_prompt(
+                prompt, rep_idx, verify_cmd, current_vout
+            )
+            ws, is_wt = _create_isolated_workspace(repo, f"rep{rep_idx}")
+            try:
+                if candidate_gen_fn is None and current_diff.strip():
+                    _apply_unified_diff(ws, current_diff)
+                if repair_fn is not None:
+                    repaired_diff = str(repair_fn(repair_prompt, ws, max(10, int(timeout_s))))[:MAX_DIFF_CHARS]
+                else:
+                    assert invoker_fn is not None
+                    rrc, _rout, _rerr = invoker_fn(repair_prompt, ws, max(10, int(timeout_s)))
+                    repaired_diff = differ(ws, target_files)[:MAX_DIFF_CHARS] if rrc == 0 else ""
+
+                if not repaired_diff.strip():
+                    last_error = f"traceback repair {rep_idx} produced empty diff"
+                    continue
+                safe, issues = _audit_diff_safety(repaired_diff, ws, _TOOLKIT_AVAILABLE)
+                evex_issues = _check_emit_rs_evex_invariants(repaired_diff)
+                if not safe or evex_issues:
+                    last_error = f"traceback repair {rep_idx} failed safety/EVEX: {'; '.join(issues + evex_issues)}"[:MAX_ERROR_CHARS]
+                    continue
+
+                rep_ps = _cereworld_prescreen_diff(
+                    repaired_diff, ws, target_files, task_class, prompt=prompt, graft_url=graft_url
+                )
+                if rep_ps.get("fast_rejected"):
+                    current_vout = f"SyntaxError: {rep_ps.get('syntax_error', '')}"
+                    last_error = f"traceback repair {rep_idx} AST rejected: {current_vout}"[:MAX_ERROR_CHARS]
+                    continue
+
+                if repair_fn is not None and candidate_gen_fn is None:
+                    _apply_unified_diff(ws, repaired_diff)
+                r_ok, r_out = verifier(verify_cmd, ws)
+                if r_ok:
+                    if apply_winner_to_repo and candidate_gen_fn is None:
+                        _apply_unified_diff(repo, repaired_diff)
+                    return {
+                        "ok": True,
+                        "winning_diff": repaired_diff,
+                        "winning_rank": best_failed_entry["index"],
+                        "k_generated": len(raw_candidates),
+                        "top_m_executed": executed,
+                        "rank_ms": rank_ms,
+                        "traceback_repairs": repairs_done,
+                        "last_error": "",
+                        "prescreen": rep_ps,
+                        "candidates_summary": candidates_summary,
+                    }
+                # Update fresh traceback for next repair iteration
+                current_diff = repaired_diff
+                current_vout = r_out
+                last_error = f"traceback repair {rep_idx} verify failed: {r_out}"[:MAX_ERROR_CHARS]
+            finally:
+                _cleanup_isolated_workspace(repo, ws, is_wt)
+
+    return {
+        "ok": False,
+        "winning_diff": best_failed_entry["diff"] if best_failed_entry else "",
+        "winning_rank": -1,
+        "k_generated": len(raw_candidates),
+        "top_m_executed": executed,
+        "rank_ms": rank_ms,
+        "traceback_repairs": repairs_done,
+        "last_error": last_error or "all top-M candidates and traceback repairs failed",
+        "prescreen": ranked[0]["prescreen"] if ranked else None,
+        "candidates_summary": candidates_summary,
+    }
 
 
 def run_micode_first(
@@ -1353,6 +1802,12 @@ def run_micode_first(
     enable_coding_super_tkg: bool = True,
     enable_cereworld_prescreen: bool = True,
     cereworld_graft_url: str | None = None,
+    k_candidates: int = 1,
+    top_m_sandbox: int = 2,
+    max_traceback_repairs: int = 2,
+    enable_parallel_search: bool = False,
+    candidate_gen_fn: Callable[..., list[str]] | None = None,
+    repair_fn: Callable[[str, Path, int], str] | None = None,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -1413,154 +1868,212 @@ def run_micode_first(
     verify_ok = False
     review_ok = False
     attempts_used = 0
+    parallel_search_telemetry: dict[str, Any] | None = None
 
-    for attempt in range(1, max_attempts + 1):
-        attempts_used = attempt
-        elapsed = time.monotonic() - t0
-        remaining = max(1, int(effective_timeout_s - elapsed))
-        if elapsed >= effective_timeout_s and attempt > 1:
-            last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
-            break
-
-        rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
-        if files is not None:
-            target_files = files
-        elif diff_fn is None:
-            now_dirty = _git_changed_files(repo)
-            newly_changed = sorted(now_dirty - baseline_dirty)
-            target_files = newly_changed if newly_changed else None
-        else:
-            target_files = None
-
-        last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
-
-        # NEW: Audit diff for safety issues (force push, .env, secrets)
-        if last_diff.strip():
-            safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
-            if not safe:
-                last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
-                # Skip this attempt and retry without the unsafe changes
-                attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
-                    f"Please fix the issue without introducing these patterns."
-                )
-                continue
-
-            # NEW: Pre-submit EVEX/x86-64 invariant guard for emit.rs edits.
-            evex_issues = _check_emit_rs_evex_invariants(last_diff)
-            if evex_issues:
-                last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
-                attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
-                    f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
-                    f"Fix the encoding without reintroducing these patterns."
-                )
-                continue
-
-            # Stage-B CereWorld AST pre-screen: fast-reject broken syntax before expensive verify
-            if enable_cereworld_prescreen and last_diff.strip():
-                cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
-                if cereworld_prescreen['fast_rejected']:
-                    last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+    # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
+    use_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
+    if use_parallel:
+        k_eff = max(2, min(8, int(k_candidates) if int(k_candidates) >= 2 else 4))
+        p_target_files = list(files) if files is not None else None
+        ps_res = run_parallel_test_time_search(
+            prompt=attempt_prompt,
+            repo=repo,
+            verify_cmd=verify_cmd,
+            target_files=p_target_files,
+            task_class=task_class,
+            k_candidates=k_eff,
+            top_m=top_m_sandbox,
+            max_traceback_repairs=max_traceback_repairs,
+            graft_url=active_graft_url,
+            timeout_s=effective_timeout_s,
+            candidate_gen_fn=candidate_gen_fn,
+            invoker_fn=invoker if candidate_gen_fn is None else None,
+            diff_fn=differ,
+            verify_fn=verifier,
+            repair_fn=repair_fn,
+            apply_winner_to_repo=True,
+        )
+        parallel_search_telemetry = {
+            "enabled": True,
+            "k_generated": ps_res["k_generated"],
+            "top_m_executed": ps_res["top_m_executed"],
+            "winning_rank": ps_res["winning_rank"],
+            "rank_ms": ps_res["rank_ms"],
+            "traceback_repairs": ps_res["traceback_repairs"],
+            "candidates_summary": ps_res["candidates_summary"],
+        }
+        if ps_res.get("prescreen") is not None:
+            cereworld_prescreen = ps_res["prescreen"]
+        attempts_used = 1
+        if ps_res["ok"] and ps_res["winning_diff"].strip():
+            last_diff = ps_res["winning_diff"]
+            verify_ok = True
+            if dual_review:
+                review_ok, last_review_verdict, rev_data = reviewer(last_diff, verify_cmd)
+                if not review_ok:
+                    last_review_feedback = str(
+                        rev_data.get("neon_response")
+                        or rev_data.get("local_response")
+                        or rev_data.get("error")
+                        or last_review_verdict
+                    )[:MAX_ERROR_CHARS]
+                    last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
                     attempt_prompt = (
-                        f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
-                        f"{cereworld_prescreen['syntax_error']}\n"
-                        f"Fix the syntax errors cleanly."
+                        f"{prompt}\n\nParallel search candidate passed tests but failed Dual Code Review "
+                        f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
+                    )
+            else:
+                review_ok = True
+                last_review_verdict = "BYPASSED"
+        else:
+            last_diff = ps_res.get("winning_diff", "")
+            last_error = ps_res.get("last_error", "")
+            attempt_prompt = _extract_exact_traceback_repair_prompt(
+                prompt, 1, verify_cmd, last_error
+            )
+
+    if not (verify_ok and review_ok and last_diff.strip()):
+        for attempt in range(1, max_attempts + 1):
+            attempts_used = attempt
+            elapsed = time.monotonic() - t0
+            remaining = max(1, int(effective_timeout_s - elapsed))
+            if elapsed >= effective_timeout_s and attempt > 1:
+                last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
+                break
+
+            rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
+            if files is not None:
+                target_files = files
+            elif diff_fn is None:
+                now_dirty = _git_changed_files(repo)
+                newly_changed = sorted(now_dirty - baseline_dirty)
+                target_files = newly_changed if newly_changed else None
+            else:
+                target_files = None
+
+            last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
+
+            # NEW: Audit diff for safety issues (force push, .env, secrets)
+            if last_diff.strip():
+                safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
+                if not safe:
+                    last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
+                    # Skip this attempt and retry without the unsafe changes
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
+                        f"Please fix the issue without introducing these patterns."
                     )
                     continue
 
-        if rc != 0 and not last_diff.strip():
-            last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
-            # Failfast: greenfield_large timeout with empty diff -> break immediately
-            if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
-                break
-            attempt_prompt = (
-                f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
-                f"Error:\n{last_error}\nFix cleanly and verify."
-            )
-            continue
+                # NEW: Pre-submit EVEX/x86-64 invariant guard for emit.rs edits.
+                evex_issues = _check_emit_rs_evex_invariants(last_diff)
+                if evex_issues:
+                    last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
+                        f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
+                        f"Fix the encoding without reintroducing these patterns."
+                    )
+                    continue
 
-        # Perf Engine #4: declaration-granular Merkle impact cone for Python edits
-        merkle_cone = _compute_merkle_impact_cone(repo, files)
+                # Stage-B CereWorld AST pre-screen: fast-reject broken syntax before expensive verify
+                if enable_cereworld_prescreen and last_diff.strip():
+                    cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
+                    if cereworld_prescreen['fast_rejected']:
+                        last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+                        attempt_prompt = (
+                            f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
+                            f"{cereworld_prescreen['syntax_error']}\n"
+                            f"Fix the syntax errors cleanly."
+                        )
+                        continue
 
-        # Lightweight fail-early pre-check: targeted impacted tests before full verify
-        merkle_prefilter_ran = False
-        merkle_prefilter_failed = False
-        if (
-            merkle_cone_filter
-            and "pytest" in verify_cmd
-            and merkle_cone
-            and merkle_cone.get("impacted_tests")
-            and float(merkle_cone.get("skip_ratio_pct") or 0.0) >= 20.0
-        ):
-            pre_cmd = verify_cmd + " -k \"" + " or ".join(merkle_cone["impacted_tests"]) + "\""
-            merkle_prefilter_ran = True
-            pf_ok, pf_out = verifier(pre_cmd, repo)
-            if not pf_ok:
-                merkle_prefilter_failed = True
-                last_error = (
-                    f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
-                )[:MAX_ERROR_CHARS]
+            if rc != 0 and not last_diff.strip():
+                last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+                # Failfast: greenfield_large timeout with empty diff -> break immediately
+                if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
+                    break
                 attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} failed the Merkle impact-cone pre-check:\n"
-                    f"{last_error}\nFix the failure cleanly without breaking existing behavior."
+                    f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
+                    f"Error:\n{last_error}\nFix cleanly and verify."
                 )
                 continue
 
-        verify_ok, verify_out = verifier(verify_cmd, repo)
-        if not verify_ok:
-            # NEW: Format verify triage for structured error reporting
-            triage_block = _format_verify_triage(verify_out, _TOOLKIT_AVAILABLE)
-            if triage_block:
-                # Prepend triage block to error message
-                last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+            # Perf Engine #4: declaration-granular Merkle impact cone for Python edits
+            merkle_cone = _compute_merkle_impact_cone(repo, files)
+
+            # Lightweight fail-early pre-check: targeted impacted tests before full verify
+            merkle_prefilter_ran = False
+            merkle_prefilter_failed = False
+            if (
+                merkle_cone_filter
+                and "pytest" in verify_cmd
+                and merkle_cone
+                and merkle_cone.get("impacted_tests")
+                and float(merkle_cone.get("skip_ratio_pct") or 0.0) >= 20.0
+            ):
+                pre_cmd = verify_cmd + " -k \"" + " or ".join(merkle_cone["impacted_tests"]) + "\""
+                merkle_prefilter_ran = True
+                pf_ok, pf_out = verifier(pre_cmd, repo)
+                if not pf_ok:
+                    merkle_prefilter_failed = True
+                    last_error = (
+                        f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
+                    )[:MAX_ERROR_CHARS]
+                    attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, pre_cmd, last_error)
+                    continue
+
+            verify_ok, verify_out = verifier(verify_cmd, repo)
+            if not verify_ok:
+                # NEW: Format verify triage for structured error reporting
+                triage_block = _format_verify_triage(verify_out, _TOOLKIT_AVAILABLE)
+                if triage_block:
+                    # Prepend triage block to error message
+                    last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+                else:
+                    last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+
+                attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
+                continue
+
+            if not last_diff.strip():
+                verify_ok = False
+                last_error = "verify passed but diff was empty"
+                continue
+
+            if dual_review:
+                review_ok, last_review_verdict, rev_data = reviewer(last_diff, verify_cmd)
+                if not review_ok:
+                    last_review_feedback = str(
+                        rev_data.get("neon_response")
+                        or rev_data.get("local_response")
+                        or rev_data.get("error")
+                        or last_review_verdict
+                    )[:MAX_ERROR_CHARS]
+                    last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
+                        f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
+                    )
+                    if (
+                        attempt == 1
+                        and auto_failfast
+                        and task_class == 'greenfield_large'
+                        and not review_grace_applied
+                        and effective_timeout_s < timeout_s
+                        and review_grace_s > 0
+                    ):
+                        new_eff = min(timeout_s, effective_timeout_s + review_grace_s)
+                        review_grace_added_s = new_eff - effective_timeout_s
+                        effective_timeout_s = new_eff
+                        review_grace_applied = review_grace_added_s > 0
+                        failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
+                    continue
             else:
-                last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+                review_ok = True
+                last_review_verdict = "BYPASSED"
 
-            attempt_prompt = (
-                f"{prompt}\n\nPrevious attempt {attempt} failed verification (`{verify_cmd}`):\n"
-                f"{last_error}\nFix the failure cleanly without breaking existing behavior."
-            )
-            continue
-
-        if not last_diff.strip():
-            verify_ok = False
-            last_error = "verify passed but diff was empty"
-            continue
-
-        if dual_review:
-            review_ok, last_review_verdict, rev_data = reviewer(last_diff, verify_cmd)
-            if not review_ok:
-                last_review_feedback = str(
-                    rev_data.get("neon_response")
-                    or rev_data.get("local_response")
-                    or rev_data.get("error")
-                    or last_review_verdict
-                )[:MAX_ERROR_CHARS]
-                last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
-                attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
-                    f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
-                )
-                if (
-                    attempt == 1
-                    and auto_failfast
-                    and task_class == 'greenfield_large'
-                    and not review_grace_applied
-                    and effective_timeout_s < timeout_s
-                    and review_grace_s > 0
-                ):
-                    new_eff = min(timeout_s, effective_timeout_s + review_grace_s)
-                    review_grace_added_s = new_eff - effective_timeout_s
-                    effective_timeout_s = new_eff
-                    review_grace_applied = review_grace_added_s > 0
-                    failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
-                continue
-        else:
-            review_ok = True
-            last_review_verdict = "BYPASSED"
-
-        break
+            break
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     local_resolved = bool(verify_ok and review_ok and last_diff.strip())
@@ -1615,6 +2128,7 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "cereworld_prescreen": cereworld_prescreen,
+            "parallel_search": parallel_search_telemetry,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -1638,6 +2152,7 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "cereworld_prescreen": cereworld_prescreen,
+            "parallel_search": parallel_search_telemetry,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1693,6 +2208,7 @@ def run_micode_first(
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
         "cereworld_prescreen": cereworld_prescreen,
+        "parallel_search": parallel_search_telemetry,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -1717,6 +2233,7 @@ def run_micode_first(
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
         "cereworld_prescreen": cereworld_prescreen,
+        "parallel_search": parallel_search_telemetry,
     }
 
 
@@ -3228,6 +3745,123 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertIn('graft_backend', cp)
             self.assertEqual(cp['graft_backend'], 'local_ast_heuristic')
 
+    def test_prm_diff_completeness_and_combined_ranking(self) -> None:
+        stub_diff = "diff --git a/a.py b/a.py\n+def f():\n+    raise NotImplementedError\n"
+        clean_diff = (
+            "diff --git a/a.py b/a.py\n+def f(x: int) -> int:\n"
+            "+    assert x >= 0\n+    y = x * 2\n+    return y\n"
+        )
+        self.assertLess(_prm_diff_completeness_score(stub_diff), _prm_diff_completeness_score(clean_diff))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            ranked = _cereworld_rank_candidate_diffs([stub_diff, clean_diff], repo, None, "greenfield_large")
+            self.assertEqual(ranked[0]["index"], 1)
+            self.assertGreater(ranked[0]["combined_score"], ranked[1]["combined_score"])
+
+    def test_parallel_k4_search_ranks_and_executes_top2_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "mod.py").write_text("def f(x):\n    return x\n", encoding="utf-8")
+
+            cands = [
+                "diff --git a/mod.py b/mod.py\n+def f(x):\n+    raise NotImplementedError\n",
+                "diff --git a/mod.py b/mod.py\n+def f(x):\n+    # TODO finish\n+    pass\n+    pass\n",
+                "diff --git a/mod.py b/mod.py\n+def f(x):\n+    assert x >= 0\n+    y = x + 1\n+    return y\n",
+                "diff --git a/mod.py b/mod.py\n+def f(x):\n+    assert x >= 0\n+    y = x + 2\n+    return y\n",
+            ]
+            verify_calls = {"n": 0}
+            review_calls = {"n": 0}
+
+            def fake_verify(vc: str, ws: Path) -> tuple[bool, str]:
+                verify_calls["n"] += 1
+                self.assertNotEqual(ws.resolve(), repo.resolve())
+                if verify_calls["n"] == 1:
+                    return False, 'File "mod.py", line 3\nAssertionError: expected x+2'
+                return True, "2 passed"
+
+            def fake_review(df: str, vc: str) -> tuple[bool, str, dict[str, Any]]:
+                review_calls["n"] += 1
+                return True, "APPROVE", {}
+
+            res = run_micode_first(
+                prompt="Implement mod.py greenfield module",
+                repo=repo,
+                verify_cmd="pytest -q",
+                domain="coding",
+                files=["mod.py"],
+                dual_review=True,
+                forge_dir=forge,
+                enable_parallel_search=True,
+                k_candidates=4,
+                top_m_sandbox=2,
+                candidate_gen_fn=lambda **kw: cands,
+                verify_fn=fake_verify,
+                review_fn=fake_review,
+                invoke_fn=lambda pr, rp, to: (1, "", "should not fall through"),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(verify_calls["n"], 2)
+            self.assertEqual(review_calls["n"], 1)
+            ps = res["parallel_search"]
+            self.assertEqual(ps["k_generated"], 4)
+            self.assertEqual(ps["top_m_executed"], 2)
+            self.assertEqual(ps["traceback_repairs"], 0)
+
+    def test_parallel_k4_traceback_auto_repair_recovers_before_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+            cands = [
+                "diff --git a/calc.py b/calc.py\n+def add(a, b):\n+    assert True\n+    z = a - b\n+    return z\n",
+                "diff --git a/calc.py b/calc.py\n+def add(a, b):\n+    assert True\n+    z = a * b\n+    return z\n",
+                "diff --git a/calc.py b/calc.py\n+def add(a, b):\n+    raise NotImplementedError\n",
+                "diff --git a/calc.py b/calc.py\n+def add(a, b):\n+    # TODO\n+    pass\n+    pass\n",
+            ]
+            seen_repair_prompts: list[str] = []
+            verify_calls = {"n": 0}
+
+            def fake_verify(vc: str, ws: Path) -> tuple[bool, str]:
+                verify_calls["n"] += 1
+                if verify_calls["n"] <= 2:
+                    return False, 'File "calc.py", line 2\nAssertionError: add(2, 3) == -1 != 5'
+                if verify_calls["n"] == 3:
+                    return False, 'File "calc.py", line 2\nAssertionError: add(2, 3) == 6 != 5'
+                return True, "all passed"
+
+            def fake_repair(rp: str, ws: Path, to: int) -> str:
+                seen_repair_prompts.append(rp)
+                return "diff --git a/calc.py b/calc.py\n+def add(a, b):\n+    return a + b\n"
+
+            res = run_micode_first(
+                prompt="Fix calc.py add function",
+                repo=repo,
+                verify_cmd="pytest -q",
+                domain="coding",
+                files=["calc.py"],
+                dual_review=True,
+                forge_dir=forge,
+                enable_parallel_search=True,
+                k_candidates=4,
+                top_m_sandbox=2,
+                max_traceback_repairs=2,
+                candidate_gen_fn=lambda **kw: cands,
+                verify_fn=fake_verify,
+                repair_fn=fake_repair,
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+                invoke_fn=lambda pr, rp, to: (1, "", "should not fall through"),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(len(seen_repair_prompts), 2)
+            self.assertIn("calc.py:2", seen_repair_prompts[0])
+            self.assertIn("== 6 != 5", seen_repair_prompts[1])
+            self.assertEqual(res["parallel_search"]["traceback_repairs"], 2)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
@@ -3253,6 +3887,14 @@ def main(argv: list[str] | None = None) -> int:
                        help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
     p_run.add_argument("--merkle-cone-filter", dest="merkle_cone_filter", action="store_true",
                        help="Pre-check impacted pytest tests via Merkle impact cone before full verify (fail-early)")
+    p_run.add_argument("--parallel-search", dest="parallel_search", action="store_true",
+                       help="Enable K=4..8 parallel test-time search with Graft+PRM ranking and Top-2 sandbox verification")
+    p_run.add_argument("--k-candidates", type=int, default=0,
+                       help="Number of parallel candidates (2..8; 0=auto 4 when --parallel-search is set)")
+    p_run.add_argument("--top-m-sandbox", type=int, default=2,
+                       help="Number of top-ranked candidates executed in isolated sandboxes (default 2)")
+    p_run.add_argument("--max-traceback-repairs", type=int, default=2,
+                       help="Maximum exact traceback auto-repair rounds before escalation (default 2)")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -3295,6 +3937,10 @@ def main(argv: list[str] | None = None) -> int:
             greenfield_timeout_s=args.greenfield_timeout_s,
             review_grace_s=args.review_grace_s,
             merkle_cone_filter=args.merkle_cone_filter,
+            k_candidates=(args.k_candidates if args.k_candidates > 0 else (4 if args.parallel_search else 1)),
+            top_m_sandbox=args.top_m_sandbox,
+            max_traceback_repairs=args.max_traceback_repairs,
+            enable_parallel_search=args.parallel_search,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2
