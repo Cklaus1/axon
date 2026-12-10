@@ -179,6 +179,7 @@ class AxonSmallModelConfig:
     # presets and checkpoints load bit-identically.
     coconut_latent_steps: int = 0
     use_falcon_coconut_v6: bool = False
+    use_cere_v8_adaptive_concept: bool = False
     use_fp8_linear: bool = False
     # Use F.layer_norm (no extra weight keys) for hidden residual norms, post-wte norm, final norm, and MTP norm.
     # Default False keeps all existing checkpoints bit-identical (uses _rms_norm instead).
@@ -257,6 +258,8 @@ class AxonSmallModelConfig:
             feats.append(f"coconut_latent(k={self.coconut_latent_steps})")
         if self.use_falcon_coconut_v6:
             feats.append("falcon_coconut_v6")
+        if self.use_cere_v8_adaptive_concept:
+            feats.append("cere_v8_adaptive_concept")
         feats.append(f"chunked_ce(c={self.chunk_ce_size})")
         return feats
 
@@ -565,6 +568,116 @@ def _get_axon_model_class():
             ).to(x.dtype) * self.surprise_proj(base_delta)
             return torch.tanh(self.coco_gamma) * (z + surp)
 
+    class _DynamicCoconutRouterGate(nn.Module):
+        """CERE v8 adaptive-depth DynamicCoconut: zero-KV, strictly-causal prefix-mean AdaLN + 3-step
+        shallow GELU refinement with differentiable per-token survival router. Zero-init coco_gamma
+        gives exact step-0 identity (0.0000 output) while keeping router & refinement gradients live."""
+
+        def __init__(self, n_embd: int) -> None:
+            super().__init__()
+            self.n_embd = n_embd
+            self.adaln_mod = nn.Linear(n_embd, 2 * n_embd, bias=True)
+            nn.init.zeros_(self.adaln_mod.weight)
+            nn.init.zeros_(self.adaln_mod.bias)
+            # 3-step refinement MLPs (shallow GELU)
+            self.refine_fcs = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(n_embd, n_embd, bias=False),
+                    nn.GELU(),
+                    nn.Linear(n_embd, n_embd, bias=False),
+                )
+                for _ in range(3)
+            ])
+            for fc in self.refine_fcs:
+                nn.init.normal_(fc[0].weight, std=0.02)
+                nn.init.normal_(fc[2].weight, std=0.02)
+            # Per-token halting router: p_halt = sigmoid(router(h)) of shape [B, T, 3]
+            self.router = nn.Linear(n_embd, 3, bias=True)
+            nn.init.normal_(self.router.weight, std=0.02)
+            nn.init.zeros_(self.router.bias)
+            # Zero-init gating parameter for exact step-0 identity
+            self.coco_gamma = nn.Parameter(torch.zeros(n_embd))
+            # Runtime telemetry (aux_compute_loss is a live tensor during forward for backprop)
+            self.last_expected_steps: float = 0.0
+            self.aux_compute_loss: torch.Tensor | None = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            B, T, _C = x.shape
+            # Strictly-causal prefix mean (AdaLN conditioning)
+            idx = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+            prefix = (torch.cumsum(x.float(), dim=1) / idx).to(x.dtype)
+            scale, shift = self.adaln_mod(prefix).chunk(2, dim=-1)
+            h = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+
+            # Differentiable cumulative survival weights across 3 latent refinement steps
+            p_halt = torch.sigmoid(self.router(h))  # [B, T, 3]
+            survive = torch.cumprod(1.0 - p_halt, dim=-1)  # [B, T, 3]
+            step_weights = (
+                torch.ones_like(p_halt[..., 0]),
+                survive[..., 0],
+                survive[..., 1],
+            )
+            self.aux_compute_loss = 0.01 * (1.0 - p_halt).mean()
+            self.last_expected_steps = float((1.0 + survive[..., 0] + survive[..., 1]).mean().detach().item())
+
+            z = torch.zeros_like(x)
+            for step_idx in range(3):
+                delta = self.refine_fcs[step_idx](h)
+                w = step_weights[step_idx].to(x.dtype).unsqueeze(-1)
+                z = z + w * delta
+                h = h + 0.5 * w * delta
+
+            return torch.tanh(self.coco_gamma).to(x.dtype) * (z / 3.0)
+
+    class _TTTMuonFastWeightBlock(nn.Module):
+        """CERE v8 TTT-Muon fast-weight block: zero-KV, strictly causal chunked fast-weight state
+        S_t = 0.9 * S_{t-1} + eta_t * outer(v_t, k_t) with per-sample FP32 Newton-Schulz
+        orthogonalization and Frobenius renorm. Zero-init residual_scale gives exact step-0 identity."""
+
+        def __init__(self, n_embd: int) -> None:
+            super().__init__()
+            self.n_embd = n_embd
+            self.d_fast = max(16, min(32, n_embd // 16))
+            self.k_proj = nn.Linear(n_embd, self.d_fast, bias=False)
+            self.v_proj = nn.Linear(n_embd, self.d_fast, bias=False)
+            self.q_proj = nn.Linear(n_embd, self.d_fast, bias=False)
+            self.eta_proj = nn.Linear(n_embd, self.d_fast, bias=False)
+            self.out_proj = nn.Linear(self.d_fast, n_embd, bias=False)
+            for proj in (self.k_proj, self.v_proj, self.q_proj, self.eta_proj, self.out_proj):
+                nn.init.normal_(proj.weight, std=0.02)
+            # Zero-init residual scale for exact step-0 identity (non-zero grads on step 0!)
+            self.residual_scale = nn.Parameter(torch.zeros(n_embd))
+
+        @staticmethod
+        def _orthogonalize_fast_weight(S_fp32: torch.Tensor) -> torch.Tensor:
+            """1-step per-sample FP32 Newton-Schulz: S' = 1.5*S - 0.5*(S @ S.T @ S) + unit Frobenius renorm."""
+            S_next = 1.5 * S_fp32 - 0.5 * torch.bmm(S_fp32, torch.bmm(S_fp32.transpose(-1, -2), S_fp32))
+            norm = S_next.flatten(1).norm(dim=1).view(-1, 1, 1).clamp_min(1e-6)
+            return S_next / norm
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            B, T, _C = x.shape
+            e = F.gelu(x)
+            k = F.normalize(self.k_proj(e).float(), dim=-1, eps=1e-6)  # [B, T, d_fast]
+            v = self.v_proj(e).float()                                  # [B, T, d_fast]
+            q = self.q_proj(e).float()                                  # [B, T, d_fast]
+            eta = 0.25 * torch.sigmoid(self.eta_proj(e).float())        # [B, T, d_fast]
+
+            S = x.new_zeros((B, self.d_fast, self.d_fast), dtype=torch.float32)
+            outputs = []
+            for t in range(T):
+                # Strictly causal fast-weight update: S_t depends only on tokens 0..t
+                S = 0.9 * S + eta[:, t, :].unsqueeze(-1) * (
+                    v[:, t, :].unsqueeze(-1) * k[:, t, :].unsqueeze(-2)
+                )
+                if (t + 1) % 8 == 0:
+                    S = self._orthogonalize_fast_weight(S)
+                y_t = torch.bmm(S, q[:, t, :].unsqueeze(-1)).squeeze(-1)  # [B, d_fast]
+                outputs.append(y_t)
+
+            y = torch.stack(outputs, dim=1).to(x.dtype)  # [B, T, d_fast]
+            return torch.tanh(self.residual_scale).to(x.dtype) * self.out_proj(y)
+
     class Block(nn.Module):
         def __init__(self, cfg: AxonSmallModelConfig, has_ve: bool, layer_idx: int) -> None:
             super().__init__()
@@ -572,12 +685,17 @@ def _get_axon_model_class():
             self.coco_gate = None
             self.alpha_ssm = None
             self.alpha_attn = None
-            if cfg.use_falcon_coconut_v6:
+            self.v8_dynamic_coco = None
+            self.v8_ttt_fw = None
+            if cfg.use_falcon_coconut_v6 or cfg.use_cere_v8_adaptive_concept:
                 self.attn = CausalSelfAttn(cfg, has_ve=has_ve)
                 self.parallel_gdn = HybridGDNMixer(cfg, layer_idx=layer_idx)
                 self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
                 self.alpha_attn = nn.Parameter(torch.tensor(0.5))
                 self.coco_gate = _ShallowGELUCoconutSurpriseGate(cfg.n_embd)
+                if cfg.use_cere_v8_adaptive_concept:
+                    self.v8_dynamic_coco = _DynamicCoconutRouterGate(cfg.n_embd)
+                    self.v8_ttt_fw = _TTTMuonFastWeightBlock(cfg.n_embd)
             else:
                 use_gdn = cfg.use_gated_deltanet and (
                     cfg.gdn_ratio == 0 or ((layer_idx + 1) % max(2, cfg.gdn_ratio) != 0)
@@ -606,6 +724,10 @@ def _get_axon_model_class():
                 ssm_out = self.parallel_gdn(h_in, cos, sin)
                 base_delta = self.alpha_attn * attn_out + self.alpha_ssm * ssm_out
                 x = x + base_delta + self.coco_gate(h_in, base_delta)
+                if self.v8_dynamic_coco is not None:
+                    x = x + self.v8_dynamic_coco(h_in)
+                if self.v8_ttt_fw is not None:
+                    x = x + self.v8_ttt_fw(h_in)
                 x = x + self.mlp(_norm(x, self._use_ln))
                 if return_kv:
                     return x, new_kv
@@ -974,6 +1096,11 @@ def _get_axon_model_class():
                             mc_logits.float(), flat_my[c0 : c0 + chunk], reduction="sum"
                         )
                     loss = loss + float(self.cfg.mtp_aux_weight) * (mtp_total / max(n_mtok, 1))
+                # CERE v8 adaptive concept: add aux_compute_loss from DynamicCoconutRouterGate
+                if self.cfg.use_cere_v8_adaptive_concept:
+                    for blk in self.blocks:
+                        if blk.v8_dynamic_coco is not None and hasattr(blk.v8_dynamic_coco, 'aux_compute_loss'):
+                            loss = loss + blk.v8_dynamic_coco.aux_compute_loss
                 return None, loss
 
             logits = self.lm_head(x_norm)
@@ -1226,6 +1353,7 @@ def train_axon_smallmodel(
     use_layernorm: bool = False,
     coconut_latent_steps: int = 0,
     use_falcon_coconut_v6: bool = False,
+    use_cere_v8_adaptive_concept: bool = False,
 ) -> dict[str, Any]:
     """Train AxonSmallModel from scratch with Batched Polar Express NorMuon + WSD + BF16 Autocast."""
     import torch
@@ -1323,6 +1451,7 @@ def train_axon_smallmodel(
         use_layernorm=use_layernorm,
         coconut_latent_steps=coconut_latent_steps,
         use_falcon_coconut_v6=use_falcon_coconut_v6,
+        use_cere_v8_adaptive_concept=use_cere_v8_adaptive_concept,
         **({"use_zero_init_out": use_zero_init_out} if use_zero_init_out is not None else {}),
     )
     cfg.validate_specialist_scope()
@@ -1605,6 +1734,8 @@ def train_axon_smallmodel(
         "target_val_loss": tgt_val,
         "time_to_target_val_loss_s": time_to_target_s,
         "peak_vram_mib": peak_vram,
+        "expected_steps": float(sum(blk.v8_dynamic_coco.last_expected_steps for blk in raw_model.blocks if blk.v8_dynamic_coco is not None and hasattr(blk.v8_dynamic_coco, 'last_expected_steps')) / max(len(raw_model.blocks), 1)) if cfg.use_cere_v8_adaptive_concept else 0.0,
+        "aux_compute_loss": float(sum(blk.v8_dynamic_coco.aux_compute_loss for blk in raw_model.blocks if blk.v8_dynamic_coco is not None and hasattr(blk.v8_dynamic_coco, 'aux_compute_loss')) / max(len(raw_model.blocks), 1)) if cfg.use_cere_v8_adaptive_concept else 0.0,
         "muon_lr": eff_muon_lr,
         "corpus_sha256": corpus_digest,
         "trace_path": str(trace_path),
@@ -2426,6 +2557,70 @@ class _SelfTest(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_cere_v8_adaptive_concept_forward_backward_and_causal_leak_cpu(self) -> None:
+        """CERE v8 adaptive concept: DynamicCoconutRouterGate + TTT-Muon fast-weight blocks
+        with zero-init residual scales and zero-init coco_gamma for exact step-0 identity."""
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+
+        # --- Config plumbing ---
+        self.assertFalse(AxonSmallModelConfig().use_cere_v8_adaptive_concept)
+
+        # Hide fla on CPU so HybridGDNMixer runs its pure-PyTorch causal CPU fallback cleanly.
+        saved_fla = {k: sys.modules.get(k) for k in list(sys.modules) if k == "fla" or k.startswith("fla.")}
+        saved_fla.setdefault("fla", None)
+        saved_fla.setdefault("fla.layers", None)
+        for k in list(saved_fla):
+            sys.modules[k] = None  # type: ignore[assignment]
+        try:
+            cfg = AxonSmallModelConfig(
+                vocab_size=64, n_layer=2, n_head=4, n_embd=64, max_seq_len=32,
+                tie_embeddings=True, use_cere_v8_adaptive_concept=True,
+            )
+            self.assertIn("cere_v8_adaptive_concept", cfg.active_features())
+            model = build_axon_smallmodel(cfg)
+            # Step-0 zero-init identity check
+            with torch.no_grad():
+                x_probe = torch.randn(2, 8, 64)
+                self.assertEqual(model.blocks[0].v8_dynamic_coco(x_probe).abs().max().item(), 0.0)
+                self.assertEqual(model.blocks[0].v8_ttt_fw(x_probe).abs().max().item(), 0.0)
+            # Activate non-zero gates for causal + gradient verification
+            with torch.no_grad():
+                for b in model.blocks:
+                    b.v8_dynamic_coco.coco_gamma.fill_(0.25)
+                    b.v8_ttt_fw.residual_scale.fill_(0.25)
+            model.train()
+            torch.manual_seed(7)
+            ids = torch.randint(0, cfg.vocab_size, (2, 16))
+            _, loss = model(ids, ids)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            for b in model.blocks:
+                self.assertIsNotNone(b.v8_dynamic_coco.aux_compute_loss)
+                self.assertGreater(b.v8_dynamic_coco.aux_compute_loss.item(), 0.0)
+                self.assertGreater(b.v8_dynamic_coco.coco_gamma.grad.abs().sum().item(), 0.0)
+                self.assertGreater(b.v8_dynamic_coco.router.weight.grad.abs().sum().item(), 0.0)
+                self.assertGreater(b.v8_ttt_fw.residual_scale.grad.abs().sum().item(), 0.0)
+            # Strictly causal check: perturbing future token 10 must not leak to positions < 10
+            model.eval()
+            with torch.no_grad():
+                hid_a = model.forward_hidden(ids[:1])
+                ids_mod = ids[:1].clone()
+                ids_mod[0, 10] = (ids_mod[0, 10] + 13) % cfg.vocab_size
+                hid_b = model.forward_hidden(ids_mod)
+                max_diff_past = (hid_a[:, :10, :] - hid_b[:, :10, :]).abs().max().item()
+                self.assertLess(max_diff_past, 1e-5, f"CERE v8 causal leak={max_diff_past}")
+                diff_future = (hid_a[:, 10:, :] - hid_b[:, 10:, :]).abs().max().item()
+                self.assertGreater(diff_future, 1e-6)
+        finally:
+            for k, v in saved_fla.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -2461,6 +2656,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--layernorm", action="store_true", help="Use F.layer_norm (no extra weight keys) for hidden norms instead of _rms_norm")
     ap.add_argument("--coconut-latent-steps", type=int, default=0, help="ConceptPred: continuous latent refinement steps before lm_head (0 = off, bit-identical default)")
     ap.add_argument("--falcon-coconut-v6", action="store_true", help="Enable Real-248K-BPE scale-300m champion: Falcon-Coconut-v6 parallel GDN+attn with zero-init surprise gate")
+    ap.add_argument("--cere-v8-adaptive-concept", action="store_true", default=False, help="Enable Cere v8 adaptive-depth DynamicCoconut (0-3 steps) + TTTMuon fast-weight blocks")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -2503,6 +2699,7 @@ def main(argv: list[str] | None = None) -> int:
         use_layernorm=args.layernorm,
         coconut_latent_steps=args.coconut_latent_steps,
         use_falcon_coconut_v6=args.falcon_coconut_v6,
+        use_cere_v8_adaptive_concept=args.cere_v8_adaptive_concept,
     )
     print(json.dumps(out, indent=2))
     return 0
