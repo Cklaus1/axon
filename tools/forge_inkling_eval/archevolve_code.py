@@ -567,6 +567,104 @@ class CandidateOperator(TokenMixerContract):
         plan = self.plan_proj(F.silu(z))
         return x + 0.35 * plan + 0.35 * deter
 ''',
+
+    "muon_ortho_ttt_fastweight_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly causal chunked fast-weight associative memory with 1-step Newton-Schulz orthogonalized outer-product delta and surprise gating."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_state = max(8, min(24, d_model // max(1, n_heads)))
+        self.qkv = nn.Linear(d_model, 3 * self.d_state, bias=False)
+        self.gate_proj = nn.Linear(d_model, 2, bias=True)
+        self.out_proj = nn.Linear(self.d_state, d_model, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.ns_a = 1.5
+        self.ns_b = 0.5
+        self.surprise_scale = 0.85
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, _ = h.shape
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = F.normalize(F.silu(q), dim=-1)
+        k = F.normalize(F.silu(k), dim=-1)
+        v = F.silu(v)
+        gates = self.gate_proj(h)
+        S = torch.zeros(B, self.d_state, self.d_state, device=x.device, dtype=x.dtype)
+        ys = []
+        for t in range(T):
+            kt = k[:, t]
+            vt = v[:, t]
+            qt = q[:, t]
+            alpha = torch.sigmoid(gates[:, t, 0:1].unsqueeze(-1) + 1.2)
+            beta = torch.sigmoid(gates[:, t, 1:2].unsqueeze(-1)) * 0.35
+            pred_v = torch.bmm(S, kt.unsqueeze(-1)).squeeze(-1)
+            err = vt - pred_v
+            surprise = torch.tanh(self.surprise_scale * err.norm(dim=-1, keepdim=True)).unsqueeze(-1)
+            G = torch.bmm(err.unsqueeze(-1), kt.unsqueeze(1))
+            gnorm = G.flatten(1).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-4)
+            X = G / gnorm
+            X_ortho = self.ns_a * X - self.ns_b * torch.bmm(torch.bmm(X, X.transpose(1, 2)), X)
+            S = alpha * S + beta * (0.5 + 0.5 * surprise) * X_ortho
+            yt = torch.bmm(S, qt.unsqueeze(-1)).squeeze(-1)
+            ys.append(yt)
+        y = torch.stack(ys, dim=1)
+        return x + 0.5 * self.out_proj(y)
+''',
+
+    "surprise_gated_gdn_world_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly causal prediction-error surprise-gated delta-rule state recurrence for world modeling."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_state = max(8, min(24, d_model // max(1, n_heads)))
+        self.qkv = nn.Linear(d_model, 3 * self.d_state, bias=False)
+        self.gate_proj = nn.Linear(d_model, 2, bias=True)
+        self.out_proj = nn.Linear(self.d_state, d_model, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.decay_bias = 1.4
+        self.err_gain = 0.6
+        self.ctrl_weight = 0.10
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, _ = h.shape
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = F.normalize(F.silu(q), dim=-1)
+        k = F.normalize(F.silu(k), dim=-1)
+        v = F.silu(v)
+        gates = self.gate_proj(h)
+        S = torch.zeros(B, self.d_state, self.d_state, device=x.device, dtype=x.dtype)
+        ys = []
+        for t in range(T):
+            kt = k[:, t]
+            vt = v[:, t]
+            qt = q[:, t]
+            alpha = torch.sigmoid(gates[:, t, 0:1].unsqueeze(-1) + self.decay_bias)
+            beta = torch.sigmoid(gates[:, t, 1:2].unsqueeze(-1)) * self.err_gain
+            pred_v = torch.bmm(S, kt.unsqueeze(-1)).squeeze(-1)
+            err = vt - pred_v
+            surprise = torch.tanh(err.norm(dim=-1, keepdim=True)).unsqueeze(-1)
+            S = alpha * S + beta * surprise * torch.bmm(err.unsqueeze(-1), kt.unsqueeze(1))
+            yt = torch.bmm(S, qt.unsqueeze(-1)).squeeze(-1)
+            ys.append(yt)
+        y = torch.stack(ys, dim=1)
+        return x + 0.5 * self.out_proj(y) + self.ctrl_weight * x
+''',
 }
 
 
