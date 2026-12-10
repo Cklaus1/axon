@@ -54,7 +54,8 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "deep_reasoning_compact_sft.jsonl", "multimodal_crossmodal_sft.jsonl",
                 "axon_metal_lang_sft.jsonl", "repair_trajectories_sft.jsonl",
                 "world_asset_towers_sft.jsonl", "omniworld_multiview_zpd_master.jsonl",
-                "coding_adversarial_searchtree_dpo.jsonl", "world_frontier_dynamics_sft.jsonl")
+                "coding_adversarial_searchtree_dpo.jsonl", "world_frontier_dynamics_sft.jsonl",
+                "reliability_99_breaker_dpo.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -82,6 +83,7 @@ FRONTIER_LOOPS: dict[int, str] = {
     50: "world_asset_towers_graft_rsi", 51: "factory_multiview_zpd_enricher",
     52: "coding_frontier_adversarial_suite_rsi", 57: "world_frontier_dynamics_suite_rsi",
     61: "omniworld_prm_asset_runtime",
+    62: "qwen4_mtp_distill_gpu0", 63: "reliability_99_search_breaker_rsi",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

@@ -223,6 +223,8 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("causal_counterfactual_rsi", "CAUSAL_COUNTERFACTUAL_RSI_RECEIPT.json", _generic_receipt),
     ("sim2real_calibration_rsi", "SIM2REAL_CALIBRATION_RSI_RECEIPT.json", _generic_receipt),
     ("omniworld_prm_asset_runtime", "OMNIWORLD_PRM_ASSET_RUNTIME_RECEIPT.json", _generic_receipt),
+    ("qwen4_mtp_distill_gpu0", "QWEN4_MTP_DISTILL_RECEIPT.json", _generic_receipt),
+    ("reliability_99_search_breaker", "RELIABILITY_99_SEARCH_BREAKER_RECEIPT.json", _generic_receipt),
 ]
 
 
