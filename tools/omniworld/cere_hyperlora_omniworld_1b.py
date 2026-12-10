@@ -23,7 +23,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -54,6 +54,116 @@ def _assert_safe_output(path: Path) -> None:
     name = path.name.lower()
     if name.endswith("_baseline.json") or name.endswith(".baseline.json"):
         raise ValueError(f"REFUSED write to frozen baseline: {path}")
+
+
+def _synth_ood_shift(
+    z: torch.Tensor,
+    base_pred: torch.Tensor,
+    y: torch.Tensor,
+    episode_idx: int,
+    split: str,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+    seed: int = 1234,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic OOD physics/rule-shift synthesis for one captured episode.
+
+    Returns (z_ood, base_ood, y_ood, W_shift) where:
+      - z_ood  = z * gravity_scale            (gravity/scale multiplier on hidden state)
+      - base_ood = base_pred * gravity_scale  (frozen trunk prediction under shifted physics)
+      - y_ood = y + (z @ W_shift) * drift_scale  (affine feature drift on targets)
+      - W_shift is rank-`shift_rank` per episode, drawn from a split-specific
+        deterministic RNG (train vs val shift directions are distinct).
+    """
+    if split not in ("train", "val"):
+        raise ValueError(f"_synth_ood_shift: unknown split '{split}'")
+    g = torch.Generator()
+    g.manual_seed(int(seed) + 101 * int(episode_idx) + (0 if split == "train" else 500000))
+    d_model = int(z.shape[-1])
+    out_dim = int(y.shape[-1])
+    r = int(min(shift_rank, d_model, out_dim))
+    u = torch.randn(d_model, r, generator=g, dtype=z.dtype)
+    v = torch.randn(r, out_dim, generator=g, dtype=y.dtype)
+    scale_norm = math.sqrt(32.0 / max(1.0, float(d_model)))
+    w_shift = ((u @ v) * scale_norm).to(device=z.device)  # [d_model, out_dim], rank <= shift_rank
+    z_ood = z * float(gravity_scale)
+    base_ood = base_pred * float(gravity_scale)
+    y_ood = y + (z @ w_shift) * float(drift_scale)
+    return z_ood, base_ood, y_ood, w_shift
+
+
+def _shift_episode_family(
+    episodes: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    split: str,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+    seed: int = 1234,
+) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Apply `_synth_ood_shift` to every episode of a family (train or val split)."""
+    shifted: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for i, (z, base_p, y) in enumerate(episodes):
+        z_ood, base_ood, y_ood, _w = _synth_ood_shift(
+            z, base_p, y, episode_idx=i, split=split,
+            gravity_scale=gravity_scale, drift_scale=drift_scale,
+            shift_rank=shift_rank, seed=seed,
+        )
+        shifted.append((z_ood, base_ood, y_ood))
+    return shifted
+
+
+def _ood_shift_benchmark(
+    episodes: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    d_model: int,
+    out_dim: int,
+    device: torch.device,
+    rank: int = _RANK,
+    k_ctx: int = 8,
+    train_steps: int = 160,
+    lr: float = 2e-3,
+    seed: int = 42,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+) -> Dict[str, Any]:
+    """OOD physics/rule-shift benchmark: meta-train on shifted train episodes,
+    evaluate frozen-base / zero-shot / polish5 / cold-50 on shifted val episodes."""
+    n_ep = len(episodes)
+    split = max(1, int(n_ep * 0.75))
+    tr_raw = episodes[:split]
+    va_raw = episodes[split:] if split < n_ep else episodes[-1:]
+    tr_eps = _shift_episode_family(tr_raw, "train", gravity_scale=gravity_scale,
+                                   drift_scale=drift_scale, shift_rank=shift_rank, seed=seed)
+    va_eps = _shift_episode_family(va_raw, "val", gravity_scale=gravity_scale,
+                                   drift_scale=drift_scale, shift_rank=shift_rank, seed=seed)
+    rep = _meta_train_and_eval(
+        tr_eps + va_eps, d_model=d_model, out_dim=out_dim, device=device,
+        rank=rank, k_ctx=k_ctx, train_steps=train_steps, lr=lr, seed=seed,
+        train_episodes=tr_eps, eval_episodes=va_eps,
+    )
+    return {
+        "schema": SCHEMA,
+        "device": str(device),
+        "d_model": d_model,
+        "out_dim": out_dim,
+        "rank": rank,
+        "k_ctx": k_ctx,
+        "episodes_train": len(tr_eps),
+        "episodes_val": len(va_eps),
+        "gravity_scale": gravity_scale,
+        "drift_scale": drift_scale,
+        "shift_rank": shift_rank,
+        "ood_frozen_base_mse": rep["frozen_base_mse"],
+        "ood_hyperlora_zeroshot_mse": rep["hyperlora_zeroshot_mse"],
+        "ood_hyperlora_polish5_mse": rep["hyperlora_polish5_mse"],
+        "ood_cold50_sgd_mse": rep["cold50_sgd_mse"],
+        "ood_zeroshot_drop_pct": rep["zeroshot_vs_base_drop_pct"],
+        "ood_polish5_drop_pct": rep["polish5_vs_base_drop_pct"],
+        "ood_predict_ms": rep["predict_ms"],
+        "ood_bypass_max_diff": rep["ood_bypass_max_diff"],
+        "wrong_acc": rep["wrong_acc"],
+    }
 
 
 class EpisodeContextEncoder(nn.Module):
@@ -168,13 +278,23 @@ def _meta_train_and_eval(
     train_steps: int = 160,
     lr: float = 2e-3,
     seed: int = 42,
+    train_episodes: Optional[List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = None,
+    eval_episodes: Optional[List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = None,
 ) -> Dict[str, Any]:
-    """Meta-train OmniWorldHyperLoRA on 75% episodes and evaluate on unseen 25% episodes."""
+    """Meta-train OmniWorldHyperLoRA on 75% episodes and evaluate on unseen 25% episodes.
+
+    When `train_episodes`/`eval_episodes` are supplied (e.g. OOD-shifted families),
+    they override the default 75/25 split of `episodes`.
+    """
     torch.manual_seed(seed)
-    n_ep = len(episodes)
-    split = max(1, int(n_ep * 0.75))
-    tr_eps = episodes[:split]
-    va_eps = episodes[split:] if split < n_ep else episodes[-1:]
+    if train_episodes is not None and eval_episodes is not None:
+        tr_eps = list(train_episodes)
+        va_eps = list(eval_episodes)
+    else:
+        n_ep = len(episodes)
+        split = max(1, int(n_ep * 0.75))
+        tr_eps = episodes[:split]
+        va_eps = episodes[split:] if split < n_ep else episodes[-1:]
 
     hyper = OmniWorldHyperLoRA(d_model, out_dim, rank=rank).to(device)
     opt = torch.optim.AdamW(hyper.parameters(), lr=lr, weight_decay=1e-4)
@@ -357,6 +477,101 @@ def benchmark_on_omniworld_1b(
     return rep
 
 
+def benchmark_ood_shift(
+    ckpt_path: Path,
+    traj_jsonl: Path,
+    device: str = "cuda:0",
+    n_episodes: int = 64,
+    k_ctx: int = 8,
+    train_steps: int = 240,
+    gravity_scale: float = 1.35,
+    drift_scale: float = 0.05,
+    shift_rank: int = 4,
+) -> Dict[str, Any]:
+    """Capture real hidden features from the frozen 985.6M trunk, then run the
+    OOD physics/rule-shift benchmark (`_ood_shift_benchmark`) on shifted episodes."""
+    dev = validate_device(device)
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    import omniworld_graft_trainer as g
+
+    blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    cfg = dict(blob["config"])
+    valid_keys = {
+        "feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
+        "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim", "engram_table_size", "action_vocab_size",
+    }
+    model = g.CereOmniWorldAdapter(**{k: v for k, v in cfg.items() if k in valid_keys})
+    model.load_state_dict(blob["state_dict"])
+    for p in model.parameters():
+        p.requires_grad_(False)
+    model.eval().to(dev)
+
+    feat_mean = torch.as_tensor(blob['feat_mean'], device=dev, dtype=torch.float32)
+    feat_std = torch.as_tensor(blob['feat_std'], device=dev, dtype=torch.float32).clamp_min(1.0)
+    fdim = int(cfg["feat_dim"])
+    nop = int(cfg["n_opcodes"])
+    sdim = int(cfg["sense_dim"])
+    dm = int(cfg["d_model"])
+
+    # Load trajectories (reuses fast .pt cache if present!)
+    from omniworld_fast_ops import FastTrajectoryCache
+    cache_tag = f"hyperlora_epseq_f{fdim}_o{nop}_s{sdim}"
+    data = FastTrajectoryCache.load_or_build_cache(
+        Path(traj_jsonl),
+        lambda: {"episode_seqs": g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)},
+        cache_tag=cache_tag,
+    )
+    if "episode_seqs" not in data:
+        data["episode_seqs"] = g._load_episode_sequences(Path(traj_jsonl), fdim, nop, sdim)
+    ep_seqs = data["episode_seqs"]
+    step_stride = max(1, len(ep_seqs) // max(1, n_episodes))
+    selected = ep_seqs[::step_stride][:n_episodes]
+
+    # Capture post-norm hidden z via forward hook on model.norm_out
+    captured: List[torch.Tensor] = []
+    handle = model.norm_out.register_forward_hook(lambda _m, _i, out: captured.append(out.detach().float()))
+    episodes_feats: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    use_bf16 = dev.type == "cuda"
+    try:
+        with torch.no_grad():
+            for x_ep, a_ep, y_ep, _sym, _sn in selected:
+                if x_ep.shape[0] <= k_ctx + 4:
+                    continue
+                x_n = ((x_ep.to(dev).float() - feat_mean) / feat_std)
+                y_n = ((y_ep.to(dev).float() - feat_mean) / feat_std)
+                a_d = a_ep.to(dev)
+                hs = None
+                zs_ep, preds_ep = [], []
+                for t in range(x_n.shape[0]):
+                    captured.clear()
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else torch.no_grad():
+                        nf, _, _, hs = model(x_n[t:t + 1].unsqueeze(0), a_d[t:t + 1].unsqueeze(0), h_states=hs, sense_bypass=True)
+                    zs_ep.append(captured[-1][0, 0])
+                    preds_ep.append(nf[0, 0].float())
+                episodes_feats.append((torch.stack(zs_ep), torch.stack(preds_ep), y_n))
+    finally:
+        handle.remove()
+
+    # Release frozen 1B trunk before OOD-shift meta-training
+    del model
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if not episodes_feats:
+        raise ValueError("benchmark_ood_shift: no episodes captured (check trajectory length vs k_ctx)")
+
+    rep = _ood_shift_benchmark(
+        episodes_feats, d_model=dm, out_dim=fdim, device=dev,
+        rank=_RANK, k_ctx=k_ctx, train_steps=train_steps, lr=1e-3, seed=42,
+        gravity_scale=gravity_scale, drift_scale=drift_scale, shift_rank=shift_rank,
+    )
+    rep["ckpt_path"] = str(ckpt_path)
+    rep["trajectories_path"] = str(traj_jsonl)
+    return rep
+
+
 def _self_test() -> Dict[str, Any]:
     t0 = time.perf_counter()
     gpu1_refused = False
@@ -394,6 +609,24 @@ def _self_test() -> Dict[str, Any]:
     assert rep["wrong_acc"] == 0 and rep["ood_bypass_max_diff"] == 0.0
     assert rep["hyperlora_zeroshot_mse"] < rep["frozen_base_mse"], rep
     assert rep["hyperlora_polish5_mse"] <= rep["hyperlora_zeroshot_mse"] * 1.05, rep
+
+    # OOD physics/rule-shift helper: deterministic rank-4 shift with distinct
+    # train/val directions; meta-train on shifted train episodes, eval on shifted val.
+    ood_rep = _ood_shift_benchmark(
+        episodes, d_model=dm, out_dim=out_dim, device=torch.device("cpu"),
+        rank=4, k_ctx=k_ctx, train_steps=160, lr=5e-3, seed=7,
+        gravity_scale=1.35, drift_scale=0.05, shift_rank=4,
+    )
+    assert ood_rep["wrong_acc"] == 0, ood_rep
+    assert ood_rep["ood_bypass_max_diff"] == 0.0, ood_rep
+    assert ood_rep["ood_zeroshot_drop_pct"] > 25.0, ood_rep
+    # Determinism: same seed -> identical shift matrices and identical report.
+    z0, b0, y0 = episodes[0]
+    z1, b1, y1, w0 = _synth_ood_shift(z0, b0, y0, episode_idx=0, split="train", seed=7)
+    z2, b2, y2, w1 = _synth_ood_shift(z0, b0, y0, episode_idx=0, split="train", seed=7)
+    assert torch.equal(w0, w1) and torch.equal(y1, y2) and torch.equal(z1, z2)
+    _, _, _, wv = _synth_ood_shift(z0, b0, y0, episode_idx=0, split="val", seed=7)
+    assert not torch.equal(w0, wv), "train/val shift directions must differ"
     return {
         "schema": SCHEMA,
         "self_test": "PASS",
@@ -406,6 +639,17 @@ def _self_test() -> Dict[str, Any]:
         "ood_bypass_max_diff": rep["ood_bypass_max_diff"],
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "wrong_acc": 0,
+        "ood_shift_benchmark": {
+            "ood_frozen_base_mse": ood_rep["ood_frozen_base_mse"],
+            "ood_hyperlora_zeroshot_mse": ood_rep["ood_hyperlora_zeroshot_mse"],
+            "ood_hyperlora_polish5_mse": ood_rep["ood_hyperlora_polish5_mse"],
+            "ood_cold50_sgd_mse": ood_rep["ood_cold50_sgd_mse"],
+            "ood_zeroshot_drop_pct": ood_rep["ood_zeroshot_drop_pct"],
+            "ood_polish5_drop_pct": ood_rep["ood_polish5_drop_pct"],
+            "ood_predict_ms": ood_rep["ood_predict_ms"],
+            "ood_bypass_max_diff": ood_rep["ood_bypass_max_diff"],
+            "wrong_acc": ood_rep["wrong_acc"],
+        },
     }
 
 
@@ -413,18 +657,37 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereHyperLoRA-OmniWorld-1B instant adapter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run", action="store_true")
+    ap.add_argument("--ood-shift-test", action="store_true",
+                    help="run the OOD physics/rule-shift benchmark on captured episodes")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--trajectories", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--episodes", type=int, default=64)
     ap.add_argument("--k-ctx", type=int, default=8)
     ap.add_argument("--train-steps", type=int, default=240)
+    ap.add_argument("--gravity-scale", type=float, default=1.35)
+    ap.add_argument("--drift-scale", type=float, default=0.05)
+    ap.add_argument("--shift-rank", type=int, default=4)
     ap.add_argument("--out-json", default=_DEFAULT_RECEIPT)
     args = ap.parse_args()
 
     if args.self_test:
         print(json.dumps(_self_test(), indent=2))
         return 0
+    if args.ood_shift_test:
+        if args.ckpt is None or args.trajectories is None:
+            ap.error("--ood-shift-test requires --ckpt and --trajectories")
+        rep = benchmark_ood_shift(
+            args.ckpt, args.trajectories, device=args.device,
+            n_episodes=args.episodes, k_ctx=args.k_ctx, train_steps=args.train_steps,
+            gravity_scale=args.gravity_scale, drift_scale=args.drift_scale, shift_rank=args.shift_rank,
+        )
+        out = Path(args.out_json)
+        _assert_safe_output(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["wrong_acc"] == 0 else 1
     if args.run:
         if args.ckpt is None or args.trajectories is None:
             ap.error("--run requires --ckpt and --trajectories")
