@@ -594,11 +594,15 @@ def _sense_vec_from_delta_or_tick(rec: dict[str, Any], sense_dim: int = 8) -> li
         intensity = float(sd.get("music_intensity", 0.0) or 0.0)
         mood_id = _opcode_to_id(mood, 8) / 7.0
         ed = rec.get("entity_delta") or {}
-        if ed.get("avatar_dpos"):
+        if isinstance(ed, dict) and ed.get("avatar_dpos"):
             speed = math.sqrt(sum(float(v) ** 2 for v in ed["avatar_dpos"]))
-        else:
+        elif isinstance(ed, dict):
             # Legacy records without avatar_dpos: derive motion from the moved-entity count.
             speed = min(1.0, float(ed.get("moved", 0)) / 4.0)
+        elif isinstance(ed, list):
+            speed = min(1.0, float(len(ed)) / 4.0)
+        else:
+            speed = 0.0
         vec = [
             min(1.0, float(len(sfx)) / 3.0),
             1.0 if "spark_error" in sfx else 0.0,
