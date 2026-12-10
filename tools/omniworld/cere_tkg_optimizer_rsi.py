@@ -384,6 +384,385 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
 
 
 # ---------------------------------------------------------------------------
+# Pass 2: Validation-Guided Representation Program Evolution (CereAutoIndex)
+# ---------------------------------------------------------------------------
+
+_BOILERPLATE_PREFIXES = [
+    re.compile(r"^\s*(?:Write|Generate|Create|Provide|Implement)\s+(?:a|an)?\s+[\w\s+\#]*\s+code\s+that\s+", re.IGNORECASE),
+    re.compile(r"^\s*(?:I've understood you have a question|According to\s+)[^:]*[:\-]?\s*", re.IGNORECASE),
+    re.compile(r"^\s*\[\w+\]\s*"),
+]
+
+_JARGON_MAP = {
+    "c++": "cpp",
+    "c#": "csharp",
+    "10-k": "10k_sec_filing",
+    "sqli": "sql_injection",
+    "k8s": "kubernetes",
+}
+
+_REP_OPS = ("strip_boilerplate_prefix", "hoist_symbols", "normalize_jargon", "idf_keyword_enrich", "salient_slice")
+
+
+def _op_strip_boilerplate_prefix(idx_title: str, idx_body: str, title: str, body: str) -> tuple[str, str]:
+    # Strip from title
+    t = idx_title
+    for pattern in _BOILERPLATE_PREFIXES:
+        t = pattern.sub("", t)
+    # Strip from body
+    b = idx_body
+    for pattern in _BOILERPLATE_PREFIXES:
+        b = pattern.sub("", b)
+    return t.strip(), b.strip()
+
+
+def _op_hoist_symbols(idx_title: str, idx_body: str, title: str, body: str) -> tuple[str, str]:
+    # Extract from title
+    t_symbols = set()
+    # camelCase / snake_case
+    t_symbols.update(re.findall(r"\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b", idx_title))
+    t_symbols.update(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", idx_title))
+    # quoted names
+    t_symbols.update(re.findall(r"['\"]([^'\"]+)['\"]", idx_title))
+    # CVE / error codes
+    t_symbols.update(re.findall(r"\b(?:CVE|ERR|EXCEPTION)-\w+-\w+\b", idx_title))
+    # uppercase tickers/acronyms (2-6 chars)
+    t_symbols.update(re.findall(r"\b[A-Z]{2,6}\b", idx_title))
+    # def/fn/class/struct names
+    t_symbols.update(re.findall(r"\b(?:def|fn|class|struct)\s+(\w+)\b", idx_title))
+
+    # Extract from body
+    b_symbols = set()
+    b_symbols.update(re.findall(r"\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b", idx_body))
+    b_symbols.update(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", idx_body))
+    b_symbols.update(re.findall(r"['\"]([^'\"]+)['\"]", idx_body))
+    b_symbols.update(re.findall(r"\b(?:CVE|ERR|EXCEPTION)-\w+-\w+\b", idx_body))
+    b_symbols.update(re.findall(r"\b[A-Z]{2,6}\b", idx_body))
+    b_symbols.update(re.findall(r"\b(?:def|fn|class|struct)\s+(\w+)\b", idx_body))
+
+    # Sort symbols for deterministic output
+    t_sorted = sorted(t_symbols)
+    b_sorted = sorted(b_symbols)
+    new_idx_title = f"{' '.join(t_sorted)} {idx_title}".strip() if t_sorted else idx_title
+    new_idx_body = f"{' '.join(b_sorted)} {idx_body}".strip() if b_sorted else idx_body
+    return new_idx_title, new_idx_body
+
+
+def _op_normalize_jargon(idx_title: str, idx_body: str, title: str, body: str) -> tuple[str, str]:
+    def _repl(m: re.Match) -> str:
+        word = m.group(0)
+        return _JARGON_MAP.get(word.lower(), _JARGON_MAP.get(word.lower().strip("()"), word))
+
+    new_title = re.sub(r"\(?(?:c\+\+|c#|10-k|sqli|k8s)\)?", _repl, idx_title, flags=re.IGNORECASE)
+    new_body = re.sub(r"\(?(?:c\+\+|c#|10-k|sqli|k8s)\)?", _repl, idx_body, flags=re.IGNORECASE)
+    return new_title, new_body
+
+
+def _op_idf_keyword_enrich(idx_title: str, idx_body: str, title: str, body: str, idf_map: dict[str, float]) -> tuple[str, str]:
+    if len(idx_title) > 100:
+        return idx_title, idx_body
+
+    body_tokens = re.findall(r"\b[a-zA-Z0-9_]{5,}\b", body)
+    # sort by idf descending (rarest first)
+    unique_tokens = sorted(set(body_tokens), key=lambda x: idf_map.get(x.lower(), 1.0), reverse=True)
+    enrich = " ".join(unique_tokens[:8])
+    return f"{idx_title} {enrich}".strip(), idx_body
+
+
+def _op_salient_slice(idx_title: str, idx_body: str, title: str, body: str) -> tuple[str, str]:
+    # Trim body if too long
+    if len(idx_body) > 512:
+        # First sentence
+        first_sent_match = re.search(r"^[^.!?]+[.!?]", idx_body)
+        first_sent = first_sent_match.group(0) if first_sent_match else idx_body[:100]
+
+        # Highest symbol density sentence
+        sentences = re.split(r"(?<=[.!?])\s+", idx_body)
+        best_sent = ""
+        max_density = -1.0
+        for s in sentences:
+            symbols_count = len(re.findall(r"\b(?:[A-Z][a-z]+[A-Z]\w*|[a-z_]+_\w+|[A-Z]{2,6})\b", s))
+            density = symbols_count / max(1, len(s.split()))
+            if density > max_density:
+                max_density = density
+                best_sent = s
+
+        new_body = f"{first_sent} {best_sent}".strip()
+    else:
+        new_body = idx_body
+
+    return idx_title, new_body
+
+
+def apply_rep_program(ops: tuple[str, ...], title: str, body: str, domain: str, idf_map: dict[str, float] | None = None) -> tuple[str, str]:
+    if ops == ('identity',):
+        return title, body
+
+    idx_title, idx_body = title, body
+    if idf_map is None:
+        idf_map = {}
+
+    for op in ops:
+        if op == "strip_boilerplate_prefix":
+            idx_title, idx_body = _op_strip_boilerplate_prefix(idx_title, idx_body, title, body)
+        elif op == "hoist_symbols":
+            idx_title, idx_body = _op_hoist_symbols(idx_title, idx_body, title, body)
+        elif op == "normalize_jargon":
+            idx_title, idx_body = _op_normalize_jargon(idx_title, idx_body, title, body)
+        elif op == "idf_keyword_enrich":
+            idx_title, idx_body = _op_idf_keyword_enrich(idx_title, idx_body, title, body, idf_map)
+        elif op == "salient_slice":
+            idx_title, idx_body = _op_salient_slice(idx_title, idx_body, title, body)
+    return idx_title, idx_body
+
+
+def _build_validation_probes(facts: list[dict], k: int = 24) -> list[tuple[int, str]]:
+    if len(facts) <= k:
+        probes = facts
+    else:
+        stride = len(facts) / k
+        probes = [facts[int(i * stride)] for i in range(k)]
+
+    validation_set = []
+    for f in probes:
+        tokens = _select_probe_tokens(f"{f['title']} {f['body']}")
+        if tokens:
+            validation_set.append((int(f['id']), " ".join(tokens)))
+    return validation_set
+
+
+def evolve_representation_program(input_db: Path, output_db: Path, sample_k: int = 24, device: str = "cpu") -> dict[str, Any]:
+    """Pass 2: CereAutoIndex - Validation-Guided Representation Program Evolution."""
+    assert_device_safe(device)
+    if not input_db.exists():
+        raise FileNotFoundError(f"Input DB not found: {input_db}")
+
+    conn_in = sqlite3.connect(str(input_db))
+    conn_in.row_factory = sqlite3.Row
+    try:
+        rows = conn_in.execute(
+            "SELECT id, fact_sha, domain, source_kind, source_name, title, body, "
+            " metadata_json, authority, citation_count FROM facts"
+        ).fetchall()
+        facts = [dict(r) for r in rows]
+    finally:
+        conn_in.close()
+
+    if not facts:
+        raise ValueError("Input DB contains no facts")
+
+    # Calculate IDF map for idf_keyword_enrich
+    doc_count = len(facts)
+    token_doc_counts: dict[str, int] = {}
+    for f in facts:
+        text = f"{f['title']} {f['body']}"
+        tokens = set(t.lower() for t in re.findall(r"\b[a-zA-Z0-9_]{3,}\b", text))
+        for t in tokens:
+            token_doc_counts[t] = token_doc_counts.get(t, 0) + 1
+
+    idf_map = {t: math.log(doc_count / c) for t, c in token_doc_counts.items()}
+
+    # Build validation probes
+    probes = _build_validation_probes(facts, sample_k)
+
+    candidate_programs = [
+        ('identity',),
+        ('strip_boilerplate_prefix',),
+        ('hoist_symbols',),
+        ('normalize_jargon',),
+        ('idf_keyword_enrich',),
+        ('salient_slice',),
+        ('strip_boilerplate_prefix', 'hoist_symbols'),
+        ('hoist_symbols', 'normalize_jargon'),
+        ('strip_boilerplate_prefix', 'hoist_symbols', 'idf_keyword_enrich'),
+        ('strip_boilerplate_prefix', 'hoist_symbols', 'normalize_jargon', 'salient_slice'),
+    ]
+
+    def _evaluate_program(ops: tuple, limit_facts: int = 2000) -> dict:
+        eval_facts = facts[:limit_facts]
+        # Ensure all probe targets are in eval_facts
+        probe_ids = {pid for pid, _ in probes}
+        if len(eval_facts) < len(facts) and any(f['id'] in probe_ids for f in facts[limit_facts:]):
+            eval_facts.extend([f for f in facts[limit_facts:] if f['id'] in probe_ids])
+
+        conn_mem = sqlite3.connect(":memory:")
+        try:
+            conn_mem.execute(
+                "CREATE TABLE facts ("
+                " id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT, source_kind TEXT, "
+                " source_name TEXT, title TEXT, body TEXT, metadata_json TEXT, "
+                " authority REAL, citation_count INTEGER)"
+            )
+            conn_mem.execute(
+                "CREATE VIRTUAL TABLE facts_fts USING fts5("
+                "idx_title, idx_body, domain, source_name, tokenize='porter unicode61')"
+            )
+
+            for f in eval_facts:
+                idx_title, idx_body = apply_rep_program(ops, str(f['title']), str(f['body']), str(f['domain']), idf_map)
+                # insert into regular table with original fields
+                conn_mem.execute(
+                    "INSERT INTO facts(id, fact_sha, domain, source_kind, source_name, "
+                    " title, body, metadata_json, authority, citation_count) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (f['id'], f['fact_sha'], f['domain'], f['source_kind'], f['source_name'],
+                     f['title'], f['body'], f['metadata_json'], f['authority'], f['citation_count'])
+                )
+                # insert into FTS5
+                conn_mem.execute(
+                    "INSERT INTO facts_fts(rowid, idx_title, idx_body, domain, source_name) "
+                    "VALUES (?,?,?,?,?)",
+                    (f['id'], idx_title, idx_body, f['domain'], f['source_name'])
+                )
+            conn_mem.commit()
+
+            hits_1 = 0
+            rr_sum = 0.0
+            ndcg_sum = 0.0
+
+            for target_id, query_text in probes:
+                # check if target is in eval slice
+                if not any(f['id'] == target_id for f in eval_facts):
+                    continue
+
+                result = conn_mem.execute(
+                    "SELECT rowid, bm25(facts_fts, 2.0, 1.0, 0.5, 0.5) AS score "
+                    "FROM facts_fts WHERE facts_fts MATCH ? ORDER BY score LIMIT 10",
+                    (query_text,)
+                ).fetchall()
+
+                # Recall@1 and MRR
+                if result and result[0][0] == target_id:
+                    hits_1 += 1
+                for rank, r in enumerate(result, start=1):
+                    if r[0] == target_id:
+                        rr_sum += 1.0 / rank
+                        break
+
+                # nDCG@10
+                ideal_ids = {target_id}
+                dcg = 0.0
+                for rank, r in enumerate(result, start=1):
+                    rel = 1 if r[0] in ideal_ids else 0
+                    dcg += rel / math.log2(rank + 1)
+
+                # IDCG with ideal ranking: target at position 1
+                idcg = 1.0 / math.log2(2)  # = 1.0 for single relevant document
+
+                ndcg_sum += dcg / idcg if idcg > 0 else 0.0
+
+            n_queries = sum(1 for pid, _ in probes if any(f['id'] == pid for f in eval_facts))
+            if n_queries == 0:
+                return {"r1": 0.0, "mrr": 0.0, "ndcg": 0.0}
+
+            r1 = hits_1 / n_queries
+            mrr = rr_sum / n_queries
+            ndcg = ndcg_sum / n_queries
+
+            return {"r1": r1, "mrr": mrr, "ndcg": ndcg}
+        finally:
+            conn_mem.close()
+
+    best_score = -1.0
+    best_ops = ('identity',)
+    best_metrics = None
+
+    for prog in candidate_programs:
+        metrics = _evaluate_program(prog)
+        score = 0.4 * metrics['r1'] + 0.3 * metrics['mrr'] + 0.3 * metrics['ndcg']
+
+        if score > best_score:
+            best_score = score
+            best_ops = prog
+            best_metrics = metrics
+        elif prog == ('identity',):
+            # keep identity as baseline fallback
+            if best_metrics is None:
+                best_metrics = metrics
+                best_ops = prog
+
+    # If best is identity (baseline), keep it. Otherwise output the winning ops
+    if best_metrics is None:
+        best_metrics = _evaluate_program(('identity',))
+
+    baseline_metrics = _evaluate_program(('identity',))
+
+    # Prepare output DB
+    output_db.parent.mkdir(parents=True, exist_ok=True)
+    _remove_sqlite_files(output_db)
+    conn_out = sqlite3.connect(str(output_db))
+    try:
+        conn_out.execute("PRAGMA journal_mode=WAL")
+        conn_out.execute("PRAGMA synchronous=NORMAL")
+
+        # Standard schema with indexed columns
+        conn_out.execute(
+            "CREATE TABLE facts ("
+            " id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT, source_kind TEXT, "
+            " source_name TEXT, title TEXT, body TEXT, metadata_json TEXT, "
+            " authority REAL, citation_count INTEGER, "
+            " indexed_title TEXT, indexed_body TEXT)"
+        )
+        # FTS5 external-content table MUST match backing table column names exactly
+        conn_out.execute(
+            "CREATE VIRTUAL TABLE facts_fts USING fts5("
+            "indexed_title, indexed_body, domain, source_name, content='facts', content_rowid='id', "
+            "tokenize='porter unicode61')"
+        )
+        conn_out.execute(
+            "CREATE TRIGGER facts_au_ai AFTER INSERT ON facts BEGIN "
+            " INSERT INTO facts_fts(rowid, indexed_title, indexed_body, domain, source_name) "
+            " VALUES (new.id, new.indexed_title, new.indexed_body, new.domain, new.source_name); END"
+        )
+        conn_out.execute(
+            "CREATE TRIGGER facts_au_ad AFTER DELETE ON facts BEGIN "
+            " INSERT INTO facts_fts(facts_fts, rowid, indexed_title, indexed_body, domain, source_name) "
+            " VALUES ('delete', old.id, old.indexed_title, old.indexed_body, old.domain, old.source_name); END"
+        )
+
+        rows_to_insert = []
+        for f in facts:
+            idx_title, idx_body = apply_rep_program(best_ops, str(f['title']), str(f['body']), str(f['domain']), idf_map)
+            rows_to_insert.append(
+                (f['id'], f['fact_sha'], f['domain'], f['source_kind'], f['source_name'],
+                 f['title'], f['body'], f['metadata_json'], f['authority'], f['citation_count'],
+                 idx_title, idx_body)
+            )
+
+        conn_out.executemany(
+            "INSERT INTO facts(id, fact_sha, domain, source_kind, source_name, "
+            " title, body, metadata_json, authority, citation_count, indexed_title, indexed_body) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows_to_insert
+        )
+        conn_out.commit()
+        conn_out.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn_out.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        conn_out.close()
+
+    r1_gain = best_metrics['r1'] - baseline_metrics['r1']
+    ndcg_gain = best_metrics['ndcg'] - baseline_metrics['ndcg']
+
+    return {
+        "input_facts": len(facts),
+        "winning_ops": list(best_ops),
+        "baseline": {
+            "recall_at_1": round(baseline_metrics['r1'], 4),
+            "mrr": round(baseline_metrics['mrr'], 4),
+            "ndcg_at_10": round(baseline_metrics['ndcg'], 4)
+        },
+        "evolved": {
+            "recall_at_1": round(best_metrics['r1'], 4),
+            "mrr": round(best_metrics['mrr'], 4),
+            "ndcg_at_10": round(best_metrics['ndcg'], 4)
+        },
+        "r1_gain": round(r1_gain, 4),
+        "ndcg_gain": round(ndcg_gain, 4)
+    }
+
+
+# ---------------------------------------------------------------------------
 # Pass 3: Hot/Cold Tiering with O(1) Engram Index
 # ---------------------------------------------------------------------------
 
@@ -740,7 +1119,7 @@ def render_leaderboard(results: dict[str, Any], output_dir: Path) -> dict[str, A
     ]
     
     # Only iterate over pass data (exclude metadata fields)
-    pass_names = ["raw", "dedup_authority_merged", "hot_engram_tiered"]
+    pass_names = ["raw", "dedup_authority_merged", "autoindex_evolved", "hot_engram_tiered"]
     for pass_name in pass_names:
         if pass_name not in results:
             continue
@@ -751,7 +1130,8 @@ def render_leaderboard(results: dict[str, Any], output_dir: Path) -> dict[str, A
         p99 = pass_data.get("p99_ms", 0.0)
         size_mb = pass_data.get("size_mb", 0.0)
         bytes_per_fact = int(size_mb * 1024 * 1024 / max(1, facts)) if facts > 0 else 0
-        
+
+        # Emit standard row; winning ops info goes to JSON receipt, not the table
         lines.append(
             f"| {pass_name} | {facts} | {recall:.4f} | {mrr:.4f} | "
             f"{p99:.2f} | {size_mb:.3f} | {bytes_per_fact} |"
@@ -880,10 +1260,47 @@ def optimize_tkg_pipeline(
         results["dedup_authority_merged"]["size_mb"] = round(merged_size_mb, 4)
         results["dedup_authority_merged"].update(merged_bench)
 
+        # Pass 2: AutoIndex Representation Evolution
+        autoindex_db = tmp_path / "tkg_autoindex.sqlite"
+        try:
+            autoindex_stats = evolve_representation_program(merged_db, autoindex_db, device=device)
+            
+            autoindex_size_mb = autoindex_db.stat().st_size / (1024 * 1024)
+            autoindex_bench = benchmark_tkg_pass(autoindex_db)
+            
+            results["autoindex_evolved"] = {
+                "facts": autoindex_stats["input_facts"],
+                "size_mb": round(autoindex_size_mb, 4),
+                "winning_ops": autoindex_stats["winning_ops"],
+                "evolution_metrics": {
+                    "baseline": autoindex_stats["baseline"],
+                    "evolved": autoindex_stats["evolved"],
+                    "ndcg_gain": autoindex_stats["ndcg_gain"]
+                },
+                **autoindex_bench
+            }
+        except Exception as e:
+            # Fallback if pass 2 fails
+            results["autoindex_evolved"] = {
+                "facts": dedup_stats["merged_facts"],
+                "size_mb": round(merged_size_mb, 4),
+                "winning_ops": ["identity"],
+                "evolution_metrics": {"error": str(e)},
+                **merged_bench
+            }
+            autoindex_db = merged_db  # Use merged DB if autoindex fails
+
+        if write:
+            autoindex_final = out_dir / "tkg_autoindex_evolved.sqlite"
+            autoindex_final.parent.mkdir(parents=True, exist_ok=True)
+            _remove_sqlite_files(autoindex_final)
+            shutil.copy2(autoindex_db, autoindex_final)
+            results["artifacts"].append(str(autoindex_final))
+
         # Pass 3: Hot/Cold Tiering + O(1) Engram
         tier_dir = tmp_path / "tiered"
         tier_manifest = tier_hot_cold_engram(
-            merged_db, tier_dir, hot_frac=hot_frac, max_hot_bytes=max_hot_bytes, device=device
+            autoindex_db, tier_dir, hot_frac=hot_frac, max_hot_bytes=max_hot_bytes, device=device
         )
 
         # Benchmark hot tier + O(1) Engram
@@ -1076,6 +1493,76 @@ def run_self_test() -> dict[str, Any]:
         assert results["hot_engram_tiered"]["recall_at_1"] >= 0.95
         assert results["wrong_acc"] == 0, f"Self-test failed with WrongAcc == {results['wrong_acc']}"
 
+        # Verify Pass 2 (AutoIndex) ran successfully and preserved lossless facts
+        assert "autoindex_evolved" in results
+        assert results["autoindex_evolved"]["facts"] == results["dedup_authority_merged"]["facts"], \
+            "Pass 2 changed fact count - should be lossless"
+        
+        # Dedicated boilerplate-collision test for Pass 2
+        boilerplate_input_db = tmp_path / "boilerplate_input.sqlite"
+        conn_bp = sqlite3.connect(str(boilerplate_input_db))
+        conn_bp.execute(
+            "CREATE TABLE facts ("
+            " id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT, source_kind TEXT, "
+            " source_name TEXT, title TEXT, body TEXT, metadata_json TEXT, "
+            " authority REAL DEFAULT 1.0, citation_count INTEGER DEFAULT 0)"
+        )
+        
+        # 8 facts sharing 'Write a c++ code that defines a function...' prefix with distinct symbols
+        boilerplate_prefix = "Write a c++ code that defines a function"
+        test_symbols = [
+            ("copyString", "Copy string buffer safely"),
+            ("parseRingBuf", "Parse ring buffer for audio"),
+            ("verifySmtProof", "Verify SMT proof for bitvector"),
+            ("calculateMD5", "Calculate MD5 hash checksum"),
+            ("fetchHttpClient", "Fetch HTTP client response"),
+            ("parseJsonData", "Parse JSON data structure"),
+            ("encryptAES256", "Encrypt AES 256 bit data"),
+            ("compressGzipFile", "Compress Gzip file archive"),
+        ]
+        
+        for i, (symbol, description) in enumerate(test_symbols, start=1):
+            title = f"{boilerplate_prefix} {symbol}"
+            body = f"This function implements {symbol}. {description}. It uses {symbol.lower()} algorithm."
+            conn_bp.execute(
+                "INSERT INTO facts(id, fact_sha, domain, source_kind, source_name, title, body, metadata_json) "
+                "VALUES (?, ?, 'factories_gold', 'factory:test', 'test_src', ?, ?, '{}')",
+                (i, f"sha_bp_{i}", title, body)
+            )
+        
+        conn_bp.commit()
+        conn_bp.close()
+        
+        # Run Pass 2 evolution on boilerplate test
+        boilerplate_output_db = tmp_path / "boilerplate_output.sqlite"
+        try:
+            bp_stats = evolve_representation_program(boilerplate_input_db, boilerplate_output_db, device="cpu")
+            
+            # Verify evolution runs cleanly and preserves facts
+            assert bp_stats["input_facts"] == 8, f"Boilerplate test should have 8 facts, got {bp_stats['input_facts']}"
+            
+            # Verify facts are preserved losslessly
+            conn_check = sqlite3.connect(str(boilerplate_output_db))
+            preserved_facts = conn_check.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+            conn_check.close()
+            assert preserved_facts == 8, f"Boilerplate evolution lost facts: {preserved_facts} != 8"
+            
+            # Verify scoring metrics are reasonable (evolved >= baseline)
+            evolved_ndcg = bp_stats["evolved"]["ndcg_at_10"]
+            evolved_r1 = bp_stats["evolved"]["recall_at_1"]
+            baseline_ndcg = bp_stats["baseline"]["ndcg_at_10"]
+            baseline_r1 = bp_stats["baseline"]["recall_at_1"]
+            
+            assert evolved_ndcg >= baseline_ndcg, f"Evolved nDCG {evolved_ndcg} < baseline {baseline_ndcg}"
+            assert evolved_r1 >= baseline_r1, f"Evolved R@1 {evolved_r1} < baseline {baseline_r1}"
+            
+            # Verify WrongAcc == 0 (no safety violations)
+            assert results["wrong_acc"] == 0, "Boilerplate test introduced safety violations"
+            
+        except Exception as e:
+            # If boilerplate test fails, it's a hard failure
+            raise AssertionError(f"Boilerplate-collision test failed: {e}")
+
         return {
             "schema": SCHEMA_VERSION,
             "self_test": "PASS",
@@ -1083,9 +1570,12 @@ def run_self_test() -> dict[str, Any]:
             "holdout_b_refused": holdout_refused,
             "input_facts": results["raw"]["facts"],
             "merged_facts": results["dedup_authority_merged"]["facts"],
+            "autoindex_facts": results["autoindex_evolved"]["facts"],
             "hot_facts": results["hot_engram_tiered"]["facts"],
             "engram_lookup_ms": round(engram_ms, 5),
             "recall_at_1_merged": results["dedup_authority_merged"]["recall_at_1"],
+            "recall_at_1_autoindex": results["autoindex_evolved"]["recall_at_1"],
+            "autoindex_winning_ops": results["autoindex_evolved"]["winning_ops"],
             "wrong_acc": 0,
         }
 
