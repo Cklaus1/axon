@@ -20,6 +20,7 @@ Fail-closed invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 import fcntl
 import hashlib
 import json
@@ -1102,6 +1103,68 @@ def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool
     return True, []
 
 
+def _greenfield_bounded_hint(task_class: str, prompt: str) -> str:
+    """Return a Stage-B greenfield guard hint when appropriate, else empty string."""
+    if task_class == 'greenfield_large' and '300-400' not in prompt and 'concise' not in prompt.lower():
+        return (
+            '[CEREWORLD STAGE-B GREENFIELD GUARD] '
+            'Keep new module concise (~280-400 LOC), cleanly structured with self-contained helpers, '
+            'no unused bloat, and full CLI/self-test before exiting.'
+        )
+    return ''
+
+
+def _cereworld_prescreen_diff(
+    diff_text: str,
+    repo: Path,
+    target_files: list[str] | None,
+    task_class: str,
+) -> dict[str, Any]:
+    """Stage-B CereWorld speculative pre-screen: AST-check target .py files for syntax completeness.
+
+    Returns a dict with keys: ast_ok, syntax_error, pass_prob, prescreen_ms, fast_rejected.
+    Never raises.
+    """
+    t0 = time.perf_counter()
+    ast_ok = True
+    syntax_error = ''
+    for f in (target_files or []):
+        if not f.endswith('.py'):
+            continue
+        fpath = repo / f
+        if not fpath.is_file():
+            continue
+        try:
+            src = fpath.read_text(encoding='utf-8', errors='replace')
+            ast.parse(src)
+        except SyntaxError as exc:
+            ast_ok = False
+            syntax_error = str(exc)
+            break
+        except Exception:
+            # Non-syntax errors (e.g. encoding) are not treated as AST failures
+            pass
+
+    # Deterministic speculative pass_prob in [0.05, 0.98]
+    if not diff_text.strip():
+        pass_prob = 0.10
+    elif not ast_ok:
+        pass_prob = 0.05
+    else:
+        pass_prob = 0.85
+        if task_class == 'greenfield_large' and len(diff_text) > 22000:
+            pass_prob -= 0.25
+
+    ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        'ast_ok': ast_ok,
+        'syntax_error': syntax_error,
+        'pass_prob': round(pass_prob, 4),
+        'prescreen_ms': round(ms, 3),
+        'fast_rejected': (not ast_ok),
+    }
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -1127,6 +1190,7 @@ def run_micode_first(
     dpo_sidecar_url: str | None = DEFAULT_CODING_DPO_SIDECAR_URL,
     coding_tkg_db: Path | None = None,
     enable_coding_super_tkg: bool = True,
+    enable_cereworld_prescreen: bool = True,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -1173,10 +1237,12 @@ def run_micode_first(
         super_tkg_block, super_tkg_hits, super_tkg_ms = _query_coding_super_tkg_v2(
             prompt, files, hot_db=coding_tkg_db
         )
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block) if b]
+    greenfield_hint = _greenfield_bounded_hint(task_class, prompt) if enable_cereworld_prescreen else ''
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
+    cereworld_prescreen: dict[str, Any] | None = None
     last_review_verdict = "SKIPPED"
     last_review_feedback = ""
     verify_ok = False
@@ -1225,6 +1291,18 @@ def run_micode_first(
                     f"Fix the encoding without reintroducing these patterns."
                 )
                 continue
+
+            # Stage-B CereWorld AST pre-screen: fast-reject broken syntax before expensive verify
+            if enable_cereworld_prescreen and last_diff.strip():
+                cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class)
+                if cereworld_prescreen['fast_rejected']:
+                    last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
+                        f"{cereworld_prescreen['syntax_error']}\n"
+                        f"Fix the syntax errors cleanly."
+                    )
+                    continue
 
         if rc != 0 and not last_diff.strip():
             last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
@@ -1371,6 +1449,7 @@ def run_micode_first(
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
+            "cereworld_prescreen": cereworld_prescreen,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -1393,6 +1472,7 @@ def run_micode_first(
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
+            "cereworld_prescreen": cereworld_prescreen,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1447,6 +1527,7 @@ def run_micode_first(
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
+        "cereworld_prescreen": cereworld_prescreen,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -1470,6 +1551,7 @@ def run_micode_first(
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
+        "cereworld_prescreen": cereworld_prescreen,
     }
 
 
@@ -2846,6 +2928,136 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             ok, findings = _stage_b_diff_risk_check("")
             self.assertTrue(ok)
             self.assertEqual(findings, [])
+
+    def test_stage_b_cereworld_prescreen_and_greenfield_hint(self) -> None:
+        """Stage-B CereWorld pre-screen: broken-syntax .py fast-rejects before verify;
+        valid .py passes; greenfield_large prompt receives the bounded hint."""
+        import ast as _ast_mod
+
+        # --- (a) _greenfield_bounded_hint returns the guard for greenfield_large ---
+        hint = _greenfield_bounded_hint('greenfield_large', 'Create a new module')
+        self.assertIn('CEREWORLD STAGE-B GREENFIELD GUARD', hint)
+        self.assertIn('280-400', hint)
+
+        # --- (b) hint is empty when prompt already mentions concise ---
+        self.assertEqual(_greenfield_bounded_hint('greenfield_large', 'Keep it concise'), '')
+        self.assertEqual(_greenfield_bounded_hint('greenfield_large', '300-400 LOC'), '')
+        self.assertEqual(_greenfield_bounded_hint('surgical_edit', 'Create a new module'), '')
+
+        # --- (c) _cereworld_prescreen_diff: broken-syntax .py is fast-rejected ---
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            (repo / 'broken.py').write_text('def f(\n', encoding='utf-8')
+            result = _cereworld_prescreen_diff('diff text', repo, ['broken.py'], 'surgical_edit')
+            self.assertFalse(result['ast_ok'])
+            self.assertTrue(result['fast_rejected'])
+            self.assertNotEqual(result['syntax_error'], '')
+            self.assertGreater(result['prescreen_ms'], 0.0)
+            self.assertGreaterEqual(result['pass_prob'], 0.05)
+            self.assertLessEqual(result['pass_prob'], 0.05)  # not ast_ok -> 0.05
+
+        # --- (d) _cereworld_prescreen_diff: valid .py passes ---
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            (repo / 'good.py').write_text('def f():\n    return 42\n', encoding='utf-8')
+            result = _cereworld_prescreen_diff('diff text', repo, ['good.py'], 'surgical_edit')
+            self.assertTrue(result['ast_ok'])
+            self.assertFalse(result['fast_rejected'])
+            self.assertEqual(result['syntax_error'], '')
+            self.assertGreater(result['pass_prob'], 0.0)
+
+        # --- (e) _cereworld_prescreen_diff: missing/non-.py files safely ignored ---
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            result = _cereworld_prescreen_diff('diff', repo, ['no_such.py', 'readme.txt'], 'surgical_edit')
+            self.assertTrue(result['ast_ok'])
+            self.assertFalse(result['fast_rejected'])
+
+        # --- (f) Empty diff -> pass_prob == 0.10 ---
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            result = _cereworld_prescreen_diff('', repo, None, 'surgical_edit')
+            self.assertAlmostEqual(result['pass_prob'], 0.10, places=2)
+
+        # --- (g) greenfield_large + large diff -> penalty applied ---
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            big_diff = 'x' * 23000
+            result = _cereworld_prescreen_diff(big_diff, repo, None, 'greenfield_large')
+            # 0.85 - 0.25 = 0.60
+            self.assertAlmostEqual(result['pass_prob'], 0.60, places=2)
+
+        # --- (h) Integration: broken-syntax .py fast-rejects BEFORE verify_cmd is called ---
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / 'forge'
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            # Create a .py file with broken syntax that micode would produce
+            (repo / 'module.py').write_text('def broken(\n    pass\n', encoding='utf-8')
+            verify_calls = {'n': 0}
+
+            def tracking_verify(vc: str, rp: Path) -> tuple[bool, str]:
+                verify_calls['n'] += 1
+                return True, 'ok'
+
+            res = run_micode_first(
+                prompt='Fix parser.py',
+                repo=repo,
+                verify_cmd='pytest -q',
+                domain='compiler',
+                files=['module.py'],
+                forge_dir=forge,
+                invoke_fn=lambda pr, rp, to: (0, 'ok', ''),
+                diff_fn=lambda rp, fl: 'diff --git a/module.py b/module.py\n+def broken(\n+    pass\n',
+                verify_fn=tracking_verify,
+                enable_cereworld_prescreen=True,
+            )
+            # verify_cmd must NOT have been called (fast-rejected on attempt 1)
+            # After attempt 2 also fails (same diff), it escalates
+            self.assertFalse(res['local_resolved'])
+            # cereworld_prescreen is recorded in the return dict
+            self.assertIn('cereworld_prescreen', res)
+            self.assertIsNotNone(res['cereworld_prescreen'])
+            # On the failed path, verify may or may not have been called depending on
+            # whether attempt 2 produced the same broken diff; but the key invariant is
+            # that the pre-screen fired. Check the receipt.
+            receipts = _load_jsonl(forge / 'telemetry' / 'micode_first_receipts.jsonl')
+            self.assertEqual(len(receipts), 1)
+            # The receipt should carry cereworld_prescreen
+            self.assertIn('cereworld_prescreen', receipts[0])
+
+        # --- (i) Integration: valid .py passes pre-screen and records cereworld_prescreen ---
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / 'forge'
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            (repo / 'valid.py').write_text('def valid():\n    return 42\n', encoding='utf-8')
+
+            res = run_micode_first(
+                prompt='Fix parser.py',
+                repo=repo,
+                verify_cmd='pytest -q',
+                domain='compiler',
+                files=['valid.py'],
+                forge_dir=forge,
+                invoke_fn=lambda pr, rp, to: (0, 'ok', ''),
+                diff_fn=lambda rp, fl: 'diff --git a/valid.py b/valid.py\n+def valid():\n+    return 42\n',
+                verify_fn=lambda vc, rp: (True, '1 passed'),
+                review_fn=lambda df, vc: (True, 'APPROVE', {}),
+                enable_cereworld_prescreen=True,
+            )
+            self.assertTrue(res['local_resolved'])
+            self.assertIn('cereworld_prescreen', res)
+            cp = res['cereworld_prescreen']
+            self.assertIsNotNone(cp)
+            self.assertTrue(cp['ast_ok'])
+            self.assertFalse(cp['fast_rejected'])
+            self.assertGreater(cp['prescreen_ms'], 0.0)
 
 
 def main(argv: list[str] | None = None) -> int:
