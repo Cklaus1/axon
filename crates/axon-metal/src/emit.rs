@@ -579,6 +579,16 @@ const CALLEE_SAVED_GP: [Reg64; 5] = [
     Reg64::R15,
 ];
 
+/// Emit zero-latency `xorps xmm, xmm` (exact IEEE-754 +0.0, never -0.0).
+fn emit_x86_xorps_self(asm: &mut X86Asm, dst: u8) {
+    assert!(dst < 16, "xmm register index out of range: {dst}");
+    if dst < 8 {
+        asm.buf.extend_from_slice(&[0x0F, 0x57, 0xC0 | (dst << 3) | dst]);
+    } else {
+        asm.buf.extend_from_slice(&[0x45, 0x0F, 0x57, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+    }
+}
+
 fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
     // SysV AMD64 binds float params in `xmm0..xmm7`, independently of the GP arg regs.
     let mut init_reg_map: HashMap<String, Reg64> = HashMap::new();
@@ -690,6 +700,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
 
         let outer_pinned: std::collections::HashSet<String> = std::collections::HashSet::new();
         let empty_inplace: HashMap<String, u8> = HashMap::new();
+        let empty_gp_inplace: HashMap<String, Reg64> = HashMap::new();
         emit_x86_nodes(
             &k.body,
             k.no_frame,
@@ -707,6 +718,7 @@ fn emit_x86_kernel(k: &MetalKernel, asm: &mut X86Asm) -> Result<()> {
             &outer_pinned,
             &canonical_i32_params,
             &empty_inplace,
+            &empty_gp_inplace,
             callee_prologue,
             callee_used,
         )?;
@@ -914,7 +926,8 @@ fn emit_x86_nodes(
     xmm_owner: &mut Vec<(u8, String)>,
     outer_pinned: &std::collections::HashSet<String>,
     canonical_i32_params: &std::collections::HashSet<String>,
-    inplace_fma_targets: &HashMap<String, u8>,
+    inplace_xmm_targets: &HashMap<String, u8>,
+    inplace_gp_targets: &HashMap<String, Reg64>,
     callee_saved_prologue: &[Reg64],
     callee_saved_used: &mut Vec<Reg64>,
 ) -> Result<()> {
@@ -997,23 +1010,28 @@ fn emit_x86_nodes(
                     }
                 };
                 let dst = alloc_xmm(&node.id)?;
-                // 100% preserve a live `Rax` (push/pop) so mixing GP and float values
-                // never silently clobbers a register another live SSA value owns.
-                let rax_live = reg_map.values().any(|r| *r == Reg64::Rax)
-                    || reg_owner.iter().any(|(r, _)| *r == Reg64::Rax)
-                    || !free_regs.contains(&Reg64::Rax);
-                if rax_live {
-                    asm.push_r64(Reg64::Rax);
-                }
                 let bits: u64 = if is_f32 {
                     (*value as f32).to_bits() as u64
                 } else {
                     value.to_bits()
                 };
-                asm.mov_r64_imm64(Reg64::Rax, bits);
-                asm.movq_xmm_rax(dst);
-                if rax_live {
-                    asm.pop_r64(Reg64::Rax);
+                // Exact IEEE-754 +0.0 (bits == 0) via zero-latency xorps — never -0.0.
+                if bits == 0 {
+                    emit_x86_xorps_self(asm, dst);
+                } else {
+                    // 100% preserve a live `Rax` (push/pop) so mixing GP and float values
+                    // never silently clobbers a register another live SSA value owns.
+                    let rax_live = reg_map.values().any(|r| *r == Reg64::Rax)
+                        || reg_owner.iter().any(|(r, _)| *r == Reg64::Rax)
+                        || !free_regs.contains(&Reg64::Rax);
+                    if rax_live {
+                        asm.push_r64(Reg64::Rax);
+                    }
+                    asm.mov_r64_imm64(Reg64::Rax, bits);
+                    asm.movq_xmm_rax(dst);
+                    if rax_live {
+                        asm.pop_r64(Reg64::Rax);
+                    }
                 }
                 xmm_map.insert(node.id.clone(), dst);
                 if is_f32 {
@@ -1034,24 +1052,50 @@ fn emit_x86_nodes(
                             msg: format!("mixed F32/F64 operands in Add `{}`", node.id),
                         });
                     }
-                    let dst = alloc_xmm(&node.id)?;
-                    if dst != lx {
-                        asm.movapd_xmm(dst, lx);
-                    }
+                    // (dst, src): in-place accumulation must keep the carry register as dst
+                    // and use the *other* operand as the source — never `rx, rx`!
+                    let (dst, src_x) = if let Some(&target_x) = inplace_xmm_targets.get(&node.id) {
+                        if target_x == lx && target_x != rx {
+                            (target_x, rx)
+                        } else if target_x == rx && target_x != lx {
+                            (target_x, lx)
+                        } else {
+                            let d = alloc_xmm(&node.id)?;
+                            if d != lx { asm.movapd_xmm(d, lx); }
+                            (d, rx)
+                        }
+                    } else {
+                        let d = alloc_xmm(&node.id)?;
+                        if d != lx { asm.movapd_xmm(d, lx); }
+                        (d, rx)
+                    };
                     if lf32 {
-                        emit_x86_sse_ss(asm, 0x58, dst, rx);
+                        emit_x86_sse_ss(asm, 0x58, dst, src_x);
                         xmm_f32.insert(node.id.clone());
                     } else {
-                        asm.addsd_xmm(dst, rx);
+                        asm.addsd_xmm(dst, src_x);
                         xmm_f32.remove(&node.id);
                     }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
                     let rr = get_reg(reg_map, rhs)?;
-                    let dst = alloc_reg(&node.id)?;
-                    asm.mov_r64_r64(dst, lr);
-                    asm.add_r64_r64(dst, rr);
+                    let (dst, src_r) = if let Some(&target_r) = inplace_gp_targets.get(&node.id) {
+                        if target_r == lr && target_r != rr {
+                            (target_r, rr)
+                        } else if target_r == rr && target_r != lr {
+                            (target_r, lr)
+                        } else {
+                            let d = alloc_reg(&node.id)?;
+                            asm.mov_r64_r64(d, lr);
+                            (d, rr)
+                        }
+                    } else {
+                        let d = alloc_reg(&node.id)?;
+                        asm.mov_r64_r64(d, lr);
+                        (d, rr)
+                    };
+                    asm.add_r64_r64(dst, src_r);
                     reg_map.insert(node.id.clone(), dst);
                 }
             }
@@ -1067,10 +1111,19 @@ fn emit_x86_nodes(
                             msg: format!("mixed F32/F64 operands in Sub `{}`", node.id),
                         });
                     }
-                    let dst = alloc_xmm(&node.id)?;
-                    if dst != lx {
-                        asm.movapd_xmm(dst, lx);
-                    }
+                    let dst = if let Some(&target_x) = inplace_xmm_targets.get(&node.id) {
+                        if target_x == lx && target_x != rx {
+                            target_x
+                        } else {
+                            let d = alloc_xmm(&node.id)?;
+                            if d != lx { asm.movapd_xmm(d, lx); }
+                            d
+                        }
+                    } else {
+                        let d = alloc_xmm(&node.id)?;
+                        if d != lx { asm.movapd_xmm(d, lx); }
+                        d
+                    };
                     if lf32 {
                         emit_x86_sse_ss(asm, 0x5C, dst, rx);
                         xmm_f32.insert(node.id.clone());
@@ -1082,8 +1135,19 @@ fn emit_x86_nodes(
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
                     let rr = get_reg(reg_map, rhs)?;
-                    let dst = alloc_reg(&node.id)?;
-                    asm.mov_r64_r64(dst, lr);
+                    let dst = if let Some(&target_r) = inplace_gp_targets.get(&node.id) {
+                        if target_r == lr && target_r != rr {
+                            target_r
+                        } else {
+                            let d = alloc_reg(&node.id)?;
+                            asm.mov_r64_r64(d, lr);
+                            d
+                        }
+                    } else {
+                        let d = alloc_reg(&node.id)?;
+                        asm.mov_r64_r64(d, lr);
+                        d
+                    };
                     asm.sub_r64_r64(dst, rr);
                     reg_map.insert(node.id.clone(), dst);
                 }
@@ -1100,24 +1164,50 @@ fn emit_x86_nodes(
                             msg: format!("mixed F32/F64 operands in Mul `{}`", node.id),
                         });
                     }
-                    let dst = alloc_xmm(&node.id)?;
-                    if dst != lx {
-                        asm.movapd_xmm(dst, lx);
-                    }
+                    // (dst, src): in-place accumulation must keep the carry register as dst
+                    // and use the *other* operand as the source — never `rx, rx`!
+                    let (dst, src_x) = if let Some(&target_x) = inplace_xmm_targets.get(&node.id) {
+                        if target_x == lx && target_x != rx {
+                            (target_x, rx)
+                        } else if target_x == rx && target_x != lx {
+                            (target_x, lx)
+                        } else {
+                            let d = alloc_xmm(&node.id)?;
+                            if d != lx { asm.movapd_xmm(d, lx); }
+                            (d, rx)
+                        }
+                    } else {
+                        let d = alloc_xmm(&node.id)?;
+                        if d != lx { asm.movapd_xmm(d, lx); }
+                        (d, rx)
+                    };
                     if lf32 {
-                        emit_x86_sse_ss(asm, 0x59, dst, rx);
+                        emit_x86_sse_ss(asm, 0x59, dst, src_x);
                         xmm_f32.insert(node.id.clone());
                     } else {
-                        asm.mulsd_xmm(dst, rx);
+                        asm.mulsd_xmm(dst, src_x);
                         xmm_f32.remove(&node.id);
                     }
                     xmm_map.insert(node.id.clone(), dst);
                 } else {
                     let lr = get_reg(reg_map, lhs)?;
                     let rr = get_reg(reg_map, rhs)?;
-                    let dst = alloc_reg(&node.id)?;
-                    asm.mov_r64_r64(dst, lr);
-                    asm.imul_r64_r64(dst, rr);
+                    let (dst, src_r) = if let Some(&target_r) = inplace_gp_targets.get(&node.id) {
+                        if target_r == lr && target_r != rr {
+                            (target_r, rr)
+                        } else if target_r == rr && target_r != lr {
+                            (target_r, lr)
+                        } else {
+                            let d = alloc_reg(&node.id)?;
+                            asm.mov_r64_r64(d, lr);
+                            (d, rr)
+                        }
+                    } else {
+                        let d = alloc_reg(&node.id)?;
+                        asm.mov_r64_r64(d, lr);
+                        (d, rr)
+                    };
+                    asm.imul_r64_r64(dst, src_r);
                     reg_map.insert(node.id.clone(), dst);
                 }
             }
@@ -1394,7 +1484,7 @@ fn emit_x86_nodes(
                 // If this Fma is proven safe for in-place accumulation into a CountedLoop
                 // carry register (`c == phi_id`, `phi_id` dead after this node, no aliases),
                 // write directly into `target_x` with zero `movapd` and zero scratch XMM alloc.
-                let dst = if let Some(&target_x) = inplace_fma_targets.get(&node.id) {
+                let dst = if let Some(&target_x) = inplace_xmm_targets.get(&node.id) {
                     if target_x == cx && target_x != ax && target_x != bx {
                         target_x
                     } else {
@@ -1855,6 +1945,7 @@ fn emit_x86_nodes(
                     asm.patch_rel32(p, asm.pos());
                 }
                 let empty_inplace: HashMap<String, u8> = HashMap::new();
+                let empty_gp_inplace: HashMap<String, Reg64> = HashMap::new();
                 emit_x86_nodes(
                     then_body,
                     no_frame,
@@ -1872,6 +1963,7 @@ fn emit_x86_nodes(
                     &branch_pinned,
                     canonical_i32_params,
                     &empty_inplace,
+                    &empty_gp_inplace,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
@@ -1913,6 +2005,7 @@ fn emit_x86_nodes(
                         &branch_pinned,
                         canonical_i32_params,
                         &empty_inplace,
+                        &empty_gp_inplace,
                         callee_saved_prologue,
                         callee_saved_used,
                     )?;
@@ -1940,7 +2033,7 @@ fn emit_x86_nodes(
 
                 // Allocate dedicated register per carry and initialize from outer `init_id`
                 // BEFORE the header check so 0-trip loops preserve initial values cleanly.
-                let mut gp_carries: Vec<(Reg64, String)> = Vec::new();
+                let mut gp_carries: Vec<(Reg64, String, String)> = Vec::new();
                 let mut xmm_carries: Vec<(u8, String, String, bool)> = Vec::new();
                 for c in carries {
                     match &c.ty {
@@ -1951,7 +2044,7 @@ fn emit_x86_nodes(
                                 asm.mov_r64_r64(phi_r, init_r);
                             }
                             reg_map.insert(c.phi_id.clone(), phi_r);
-                            gp_carries.push((phi_r, c.next_id.clone()));
+                            gp_carries.push((phi_r, c.phi_id.clone(), c.next_id.clone()));
                         }
                         MetalType::Scalar(ScalarType::F64 | ScalarType::F32) => {
                             let want_f32 = matches!(c.ty, MetalType::Scalar(ScalarType::F32));
@@ -2065,29 +2158,58 @@ fn emit_x86_nodes(
                 let mut body_fcmp_map = fcmp_map.clone();
                 let mut body_idx_map = index_bytes_map.clone();
 
-                // Detect top-level `Fma { a, b, c }` carry accumulators safe for in-place
-                // emission directly into `phi_x` (eliminating both pre-FMA and back-edge `movapd`).
-                let mut inplace_fma_targets: HashMap<String, u8> = HashMap::new();
+                // Detect safe in-place carry accumulators for XMM (Fma, Add, Sub, Mul)
+                // and GP (Add, Sub, Mul) to eliminate both pre- and back-edge `movapd`/`mov`.
+                let mut inplace_xmm_targets: HashMap<String, u8> = HashMap::new();
+                let mut inplace_gp_targets: HashMap<String, Reg64> = HashMap::new();
                 for (phi_x, phi_id, next_id, _) in &xmm_carries {
                     let shared_with_other = carries.iter().any(|other| {
                         other.phi_id != *phi_id
                             && (other.next_id == *phi_id || other.next_id == *next_id)
                     });
-                    if shared_with_other {
-                        continue;
-                    }
-                    if let Some((fma_idx, fma_node)) =
+                    if shared_with_other { continue; }
+                    if let Some((op_idx, op_node)) =
                         body.iter().enumerate().find(|(_, n)| n.id == *next_id)
                     {
-                        if let MetalOp::Fma { a, b, c } = &fma_node.op {
-                            if c == phi_id
-                                && a != phi_id
-                                && b != phi_id
-                                && !nodes_alias_id(&body[..fma_idx], phi_id)
-                                && !suffix_uses_id(body, fma_idx + 1, phi_id)
-                            {
-                                inplace_fma_targets.insert(next_id.clone(), *phi_x);
+                        if nodes_alias_id(&body[..op_idx], phi_id)
+                            || suffix_uses_id(body, op_idx + 1, phi_id) { continue; }
+                        let safe = match &op_node.op {
+                            MetalOp::Fma { a, b, c } => {
+                                c == phi_id && a != phi_id && b != phi_id
                             }
+                            MetalOp::Add { lhs, rhs } | MetalOp::Mul { lhs, rhs } => {
+                                (lhs == phi_id && rhs != phi_id)
+                                    || (rhs == phi_id && lhs != phi_id)
+                            }
+                            MetalOp::Sub { lhs, rhs } => lhs == phi_id && rhs != phi_id,
+                            _ => false,
+                        };
+                        if safe {
+                            inplace_xmm_targets.insert(next_id.clone(), *phi_x);
+                        }
+                    }
+                }
+                for (phi_r, phi_id, next_id) in &gp_carries {
+                    let shared_with_other = carries.iter().any(|other| {
+                        other.phi_id != *phi_id
+                            && (other.next_id == *phi_id || other.next_id == *next_id)
+                    });
+                    if shared_with_other { continue; }
+                    if let Some((op_idx, op_node)) =
+                        body.iter().enumerate().find(|(_, n)| n.id == *next_id)
+                    {
+                        if nodes_alias_id(&body[..op_idx], phi_id)
+                            || suffix_uses_id(body, op_idx + 1, phi_id) { continue; }
+                        let safe = match &op_node.op {
+                            MetalOp::Add { lhs, rhs } | MetalOp::Mul { lhs, rhs } => {
+                                (lhs == phi_id && rhs != phi_id)
+                                    || (rhs == phi_id && lhs != phi_id)
+                            }
+                            MetalOp::Sub { lhs, rhs } => lhs == phi_id && rhs != phi_id,
+                            _ => false,
+                        };
+                        if safe {
+                            inplace_gp_targets.insert(next_id.clone(), *phi_r);
                         }
                     }
                 }
@@ -2108,28 +2230,29 @@ fn emit_x86_nodes(
                     &mut body_owner_x,
                     &loop_pinned,
                     canonical_i32_params,
-                    &inplace_fma_targets,
+                    &inplace_xmm_targets,
+                    &inplace_gp_targets,
                     callee_saved_prologue,
                     callee_saved_used,
                 )?;
 
                 // Parallel-safe back-edge updates for GP carries (handles swap cycles like a,b=b,a).
                 if gp_carries.len() == 1 {
-                    let (phi_r, ref next_id) = gp_carries[0];
+                    let (phi_r, _, ref next_id) = gp_carries[0];
                     let next_r = get_reg(&body_reg_map, next_id)?;
                     if phi_r != next_r {
                         asm.mov_r64_r64(phi_r, next_r);
                     }
                 } else if gp_carries.len() > 1 {
                     let mut next_regs = Vec::with_capacity(gp_carries.len());
-                    for (_, next_id) in &gp_carries {
+                    for (_, _, next_id) in &gp_carries {
                         next_regs.push(get_reg(&body_reg_map, next_id)?);
                     }
                     let any_alias = next_regs.iter().enumerate().any(|(i, nr)| {
-                        gp_carries.iter().enumerate().any(|(j, (pr, _))| i != j && pr == nr)
+                        gp_carries.iter().enumerate().any(|(j, (pr, _, _))| i != j && pr == nr)
                     });
                     if !any_alias {
-                        for ((phi_r, _), next_r) in gp_carries.iter().zip(next_regs.iter()) {
+                        for ((phi_r, _, _), next_r) in gp_carries.iter().zip(next_regs.iter()) {
                             if phi_r != next_r {
                                 asm.mov_r64_r64(*phi_r, *next_r);
                             }
@@ -2138,7 +2261,7 @@ fn emit_x86_nodes(
                         for next_r in &next_regs {
                             asm.push_r64(*next_r);
                         }
-                        for (phi_r, _) in gp_carries.iter().rev() {
+                        for (phi_r, _, _) in gp_carries.iter().rev() {
                             asm.pop_r64(*phi_r);
                         }
                     }
@@ -9986,5 +10109,601 @@ mod tests {
             prev.to_bits(),
             "multi-carry swap guard must preserve old phi_acc for `prev`"
         );
+    }
+
+    #[test]
+    fn test_x86_counted_loop_gp_carry_inplace() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+        // `fn sum_i64(n: i32) -> i64 { let mut s = 0i64; for i in 0..n { s = s + i as i64; } s }`
+        let sum_fn = PolyFunction {
+            name: "sum_i64_gp".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "s".into() }),
+                            rhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::I64,
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        let pm = PolyModule {
+            name: "gp_carry".into(),
+            functions: vec![sum_fn],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("gp_carry module must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+        let sum_jit: fn(i32) -> i64 = unsafe { jit.get_fn("sum_i64_gp").unwrap() };
+        for n in [0i32, 1, 5, 10, 100, 1000] {
+            let want: i64 = (0..n as i64).sum();
+            assert_eq!(sum_jit(n), want, "sum_i64_gp({n})");
+        }
+    }
+
+    #[test]
+    fn test_x86_counted_loop_xmm_add_sub_mul_carry_inplace() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+        // `fn reduce_add(acc: f64, n: i32) -> f64 { for i in 0..n { acc = acc + i as f64; } acc }`
+        let add_fn = PolyFunction {
+            name: "reduce_add_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("acc", PolyType::F64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::F64,
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        // `fn mul_carry(acc: f64, factor: f64, n: i32) -> f64 { for _ in 0..n { acc = acc * factor; } acc }`
+        let mul_fn = PolyFunction {
+            name: "mul_carry_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("acc", PolyType::F64), Param::new("factor", PolyType::F64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::Var { name: "factor".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        // `fn sub_carry(acc: f64, n: i32) -> f64 { for i in 0..n { acc = acc - i as f64; } acc }`
+        let sub_fn = PolyFunction {
+            name: "sub_carry_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("acc", PolyType::F64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::F64,
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let pm = PolyModule {
+            name: "xmm_carry".into(),
+            functions: vec![add_fn, mul_fn, sub_fn],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("xmm_carry module must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+        let jit = jit_artifact(&mm);
+        let add_jit: fn(f64, i32) -> f64 = unsafe { jit.get_fn("reduce_add_f64").unwrap() };
+        let mul_jit: fn(f64, f64, i32) -> f64 = unsafe { jit.get_fn("mul_carry_f64").unwrap() };
+        let sub_jit: fn(f64, i32) -> f64 = unsafe { jit.get_fn("sub_carry_f64").unwrap() };
+
+        // Add carry: acc + 0 + 1 + ... + (n-1)
+        for (init, n) in [(0.0f64, 0i32), (1.0, 5), (100.0, 10), (0.0, 100)] {
+            let want = (0..n).fold(init, |a, i| a + i as f64);
+            assert_eq!(add_jit(init, n).to_bits(), want.to_bits(), "reduce_add_f64({init}, {n})");
+        }
+        // Mul carry: acc * factor^n
+        assert_eq!(mul_jit(1.0, 2.0, 0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(mul_jit(1.0, 2.0, 10).to_bits(), 1024.0f64.to_bits());
+        assert_eq!(mul_jit(3.0, 0.5, 4).to_bits(), 0.1875f64.to_bits());
+        // Sub carry: acc - (0 + 1 + ... + (n-1))
+        assert_eq!(sub_jit(10.0, 0).to_bits(), 10.0f64.to_bits());
+        assert_eq!(sub_jit(100.0, 10).to_bits(), (100.0 - (0..10).map(|i| i as f64).sum::<f64>()).to_bits());
+
+        // FloatConst zero uses xorps — verify via a direct MetalKernel construction
+        // (bypassing the polyglot lowerer which may optimize away trivial returns).
+        let zero_kernel = crate::MetalKernel {
+            name: "zero_xorps_direct".into(),
+            is_kernel: false,
+            target: crate::TargetArch::X86_64,
+            abi: crate::MetalAbi::SysV64,
+            wave_size: 64,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![],
+            ret_type: crate::MetalType::Scalar(crate::ScalarType::F64),
+            body: vec![
+                crate::MetalNode::new("z", crate::MetalOp::FloatConst { value: 0.0 })
+                    .with_ty(crate::MetalType::Scalar(crate::ScalarType::F64), crate::RegClass::Xmm),
+                crate::MetalNode::new("ret", crate::MetalOp::Return { value: Some("z".into()) }),
+            ],
+        };
+        let zero_mod = crate::MetalModule::new("zero_xorps");
+        let zero_mod = crate::MetalModule {
+            schema: zero_mod.schema,
+            name: "zero_xorps".into(),
+            kernels: vec![zero_kernel],
+        };
+        let art = emit_metal_x86_64(&zero_mod, None).expect("emit x86_64 zero_xorps_direct");
+        let sym_off = *art.artifact.symbols.get("zero_xorps_direct").unwrap();
+        let sym_end = art.artifact.symbols.values().copied()
+            .filter(|&o| o > sym_off).min().unwrap_or(art.artifact.code.len());
+        let code = &art.artifact.code[sym_off..sym_end];
+        // xorps xmm, xmm is 0x0F 0x57 0xC0+reg — verify at least one xorps in the kernel
+        // xorps xmm, xmm: 0F 57 /r (3 bytes for xmm<8) or 45 0F 57 /r (4 bytes for xmm>=8)
+        // The modrm byte for xmm<x, xmm<x is 0xC0 | (x<<3) | x, so reg field == rm field.
+        // Check for the 0F 57 opcode followed by a valid modrm (mod=11, reg==rm).
+        let has_xorps = code.windows(3).any(|w| {
+            w[0] == 0x0F && w[1] == 0x57 && (w[2] & 0xC0) == 0xC0 && ((w[2] >> 3) & 7) == (w[2] & 7)
+        }) || code.windows(4).any(|w| {
+            w[0] == 0x45 && w[1] == 0x0F && w[2] == 0x57 && (w[3] & 0xC0) == 0xC0
+                && ((w[3] >> 3) & 7) == (w[3] & 7)
+        });
+        assert!(has_xorps, "FloatConst(0.0) must emit xorps xmm,xmm (zero-latency +0.0); bytes: {:02x?}", code);
+    }
+
+    #[test]
+    fn test_x86_xorps_zero_and_inplace_scalar_add_sub_mul_carries() {
+        use crate::verify::verify_module;
+        use axon_polyglot::{BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt};
+
+        // ---- Part 1: FloatConst(0.0) -> xorps with no `push rax`; FloatConst(-0.0) keeps
+        //      the negative-zero bit pattern through the Rax load path. ----
+        let mk_float_kernel = |name: &str, value: f64| {
+            let k = crate::MetalKernel {
+                name: name.into(),
+                is_kernel: false,
+                target: TargetArch::X86_64,
+                abi: crate::MetalAbi::SysV64,
+                wave_size: 64,
+                features: vec![],
+                refines: None,
+                fast_math: false,
+                domain: None,
+                constant_time: false,
+                machine: None,
+                no_frame: false,
+                vgpr_limit: None,
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![],
+                ret_type: f64_ty(),
+                body: vec![
+                    crate::MetalNode::new("c", crate::MetalOp::FloatConst { value })
+                        .with_ty(f64_ty(), RegClass::Xmm),
+                    crate::MetalNode::new("ret", crate::MetalOp::Return { value: Some("c".into()) }),
+                ],
+            };
+            let mut mod_ = crate::MetalModule::new(name);
+            mod_.kernels.push(k);
+            mod_
+        };
+        let zero_mod = mk_float_kernel("fc_zero", 0.0);
+        let zero_art = emit_metal_x86_64(&zero_mod, None).expect("emit fc_zero");
+        let z_off = *zero_art.artifact.symbols.get("fc_zero").unwrap();
+        let z_code = &zero_art.artifact.code[z_off..];
+        // No `push rax` (0x50) / `pop rax` (0x58) in the zero-const kernel — the xorps
+        // path must never touch Rax.
+        assert!(
+            !z_code.iter().any(|&b| b == 0x50 || b == 0x58),
+            "FloatConst(0.0) xorps path must not push/pop rax; bytes: {:02x?}",
+            &z_code[..z_code.len().min(48)]
+        );
+        let jit = jit_artifact(&zero_mod);
+        let zero_jit: fn() -> f64 = unsafe { jit.get_fn("fc_zero").unwrap() };
+        assert_eq!(zero_jit().to_bits(), 0.0f64.to_bits());
+        assert_eq!(zero_jit().is_sign_negative(), false, "+0.0 must stay positive");
+
+        let neg_mod = mk_float_kernel("fc_negzero", -0.0);
+        let neg_art = emit_metal_x86_64(&neg_mod, None).expect("emit fc_negzero");
+        let n_off = *neg_art.artifact.symbols.get("fc_negzero").unwrap();
+        let n_code = &neg_art.artifact.code[n_off..];
+        // -0.0 must NOT use xorps: it takes the Rax imm64 load path, so the kernel
+        // contains `mov rax, imm64` (48 B8) with the sign bit set in the immediate.
+        let neg_bits = (-0.0f64).to_bits();
+        assert!(
+            n_code.windows(2).enumerate().any(|(i, w)| {
+                w[0] == 0x48 && w[1] == 0xB8
+                    && n_code.len() >= i + 10
+                    && u64::from_le_bytes(n_code[i + 2..i + 10].try_into().unwrap()) == neg_bits
+            }),
+            "FloatConst(-0.0) must keep sign bit via Rax imm64 path ({}); bytes: {:02x?}",
+            neg_bits,
+            &n_code[..n_code.len().min(48)]
+        );
+        let jit_n = jit_artifact(&neg_mod);
+        let neg_jit: fn() -> f64 = unsafe { jit_n.get_fn("fc_negzero").unwrap() };
+        assert_eq!(neg_jit().to_bits(), neg_bits, "-0.0 bit pattern must survive JIT");
+        assert!(neg_jit().is_sign_negative(), "-0.0 must stay negative");
+
+        // ---- Part 2: strict (fast_math=false) JIT bit-for-bit parity for strict dot,
+        //      i64 sum/sub carries, plus commutative rhs==phi forms. ----
+        // Strict dot: acc = acc + a[i]*b[i] (no reassociation, no FMA contraction).
+        let dot_fn = PolyFunction {
+            name: "dot_strict_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![
+                Param::new("a", PolyType::PtrF64),
+                Param::new("b", PolyType::PtrF64),
+                Param::new("n", PolyType::I32),
+            ],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "acc".into(), ty: Some(PolyType::F64), init: Expr::FloatLit { value: 0.0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "acc".into() }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "a".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                                rhs: Box::new(Expr::Index {
+                                    base: Box::new(Expr::Var { name: "b".into() }),
+                                    index: Box::new(Expr::Var { name: "i".into() }),
+                                }),
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        // Strict sum: s = s + (i64)i
+        let sum_fn = PolyFunction {
+            name: "sum_i64_strict".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var { name: "s".into() }),
+                            rhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::I64,
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        // Strict sub: s = s - (i64)i
+        let sub_fn = PolyFunction {
+            name: "sub_i64_strict".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 1000 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Var { name: "s".into() }),
+                            rhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::I64,
+                            }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        // Commutative rhs==phi forms (regression guard for the dst/src swap bug):
+        //   acc = (i as f64) + acc   and   acc = (i as f64) * acc
+        let comm_add_fn = PolyFunction {
+            name: "comm_add_acc_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("acc", PolyType::F64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::F64,
+                            }),
+                            rhs: Box::new(Expr::Var { name: "acc".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        let comm_mul_fn = PolyFunction {
+            name: "comm_mul_acc_f64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("acc", PolyType::F64), Param::new("n", PolyType::I32)],
+            ret_type: PolyType::F64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 1 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "acc".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::F64,
+                            }),
+                            rhs: Box::new(Expr::Var { name: "acc".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "acc".into() }) },
+            ],
+        };
+        // GP commutative rhs==phi: s = (i as i64) + s
+        let comm_gp_fn = PolyFunction {
+            name: "comm_add_s_i64".into(),
+            source_lang: SourceLang::C,
+            params: vec![Param::new("n", PolyType::I32)],
+            ret_type: PolyType::I64,
+            noalias: false,
+            pure: false,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl { name: "s".into(), ty: Some(PolyType::I64), init: Expr::IntLit { value: 0 } },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::IntLit { value: 0 },
+                    end: Expr::Var { name: "n".into() },
+                    step: None,
+                    body: vec![Stmt::Assign {
+                        name: "s".into(),
+                        value: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Cast {
+                                expr: Box::new(Expr::Var { name: "i".into() }),
+                                target: PolyType::I64,
+                            }),
+                            rhs: Box::new(Expr::Var { name: "s".into() }),
+                        },
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::Var { name: "s".into() }) },
+            ],
+        };
+        let pm = PolyModule {
+            name: "strict_carries".into(),
+            functions: vec![dot_fn, sum_fn, sub_fn, comm_add_fn, comm_mul_fn, comm_gp_fn],
+            externs: vec![],
+            structs: vec![],
+            enums: vec![],
+        };
+        let (mm, _) = crate::lower::lower_poly_to_metal(&pm, TargetArch::X86_64, None)
+            .expect("strict_carries module must lower");
+        let vr = verify_module(&mm, None, false);
+        assert!(vr.passed, "verify_module failed: {:?}", vr.diagnostics);
+
+        // Byte inspection: strict dot must emit `addsd` with ZERO movapd around it
+        // (strict f64 uses legacy SSE addsd = F2 0F 58; movapd = 66 0F 28).
+        let art = emit_metal_x86_64(&mm, None).expect("emit strict_carries");
+        let dot_off = *art.artifact.symbols.get("dot_strict_f64").unwrap();
+        let dot_end = art.artifact.symbols.values().copied()
+            .filter(|&o| o > dot_off).min().unwrap_or(art.artifact.code.len());
+        let dot_code = &art.artifact.code[dot_off..dot_end];
+        // Legacy SSE f64 addsd is F2 0F 58 (mod=11 -> F2 44/46 0F 58 for xmm8..15).
+        let has_addsd = dot_code.windows(3).any(|w| {
+            w[0] == 0xF2 && w[1] == 0x0F && w[2] == 0x58
+        }) || dot_code.windows(4).any(|w| {
+            w[0] == 0xF2 && (w[1] & 0xFE) == 0x44 && w[2] == 0x0F && w[3] == 0x58
+        });
+        assert!(has_addsd, "strict dot must use legacy addsd; bytes: {:02x?}", &dot_code[..dot_code.len().min(64)]);
+        // Inside the loop body (the region bracketed by the backward jump that ends
+        // the trip), the acc carry must be pure in-place: addsd with no intervening
+        // movapd. Pointer-operand copies before the loop are unrelated to the carry.
+        let is_movapd = |w: &[u8]| -> bool {
+            match w.len() {
+                3 => w == [0x66, 0x0F, 0x28],
+                4 => (w[0] == 0x66 && (w[1] & 0xFE) == 0x44 && w[2] == 0x0F && w[3] == 0x28)
+                    || (w[0] == 0x45 && w[1] == 0x0F && w[2] == 0x28)
+                    || (w[0] == 0x4D && w[1] == 0x0F && w[2] == 0x28),
+                _ => false,
+            }
+        };
+        let is_addsd = |w: &[u8]| -> bool {
+            (w.len() == 3 && w[0] == 0xF2 && w[1] == 0x0F && w[2] == 0x58)
+                || (w.len() == 4 && w[0] == 0xF2 && (w[1] & 0xFE) == 0x44 && w[2] == 0x0F && w[3] == 0x58)
+        };
+        let first_addsd = dot_code.windows(4).position(|w| is_addsd(w))
+            .or_else(|| dot_code.windows(3).position(|w| is_addsd(w)));
+        assert!(first_addsd.is_some(), "strict dot must use legacy addsd; bytes: {:02x?}", &dot_code[..dot_code.len().min(96)]);
+        let addsd_off = first_addsd.unwrap();
+        let loop_body = &dot_code[addsd_off..];
+        let first_movapd = loop_body.windows(3).position(|w| is_movapd(w))
+            .or_else(|| loop_body.windows(4).position(|w| is_movapd(w)));
+        assert!(
+            first_movapd.is_none(),
+            "strict in-place dot carry must emit addsd with no movapd in the loop body; first at offset {:?}; bytes: {:02x?}",
+            first_movapd,
+            &loop_body[..loop_body.len().min(96)]
+        );
+
+        let jit = jit_artifact(&mm);
+        let dot_jit: fn(*const f64, *const f64, i32) -> f64 = unsafe { jit.get_fn("dot_strict_f64").unwrap() };
+        let sum_jit: fn(i32) -> i64 = unsafe { jit.get_fn("sum_i64_strict").unwrap() };
+        let sub_jit: fn(i32) -> i64 = unsafe { jit.get_fn("sub_i64_strict").unwrap() };
+        let cadd_jit: fn(f64, i32) -> f64 = unsafe { jit.get_fn("comm_add_acc_f64").unwrap() };
+        let cmul_jit: fn(f64, i32) -> f64 = unsafe { jit.get_fn("comm_mul_acc_f64").unwrap() };
+        let cgp_jit: fn(i32) -> i64 = unsafe { jit.get_fn("comm_add_s_i64").unwrap() };
+
+        let a: Vec<f64> = (0..64).map(|i| (i as f64) * 0.125 - 3.0).collect();
+        let b: Vec<f64> = (0..64).map(|i| (i as f64) * 0.25 + 1.5).collect();
+        for n in [0i32, 1, 7, 32, 64] {
+            let want: f64 = (0..n as usize).fold(0.0f64, |acc, i| acc + a[i] * b[i]);
+            assert_eq!(dot_jit(a.as_ptr(), b.as_ptr(), n).to_bits(), want.to_bits(), "dot_strict_f64 n={n}");
+        }
+        for n in [0i32, 1, 5, 10, 100, 1000] {
+            assert_eq!(sum_jit(n), (0..n as i64).sum::<i64>(), "sum_i64_strict({n})");
+            let want_sub: i64 = 1000 - (0..n as i64).sum::<i64>();
+            assert_eq!(sub_jit(n), want_sub, "sub_i64_strict({n})");
+        }
+        // Commutative rhs==phi regressions (would emit `add rx, rx` under the old bug).
+        for (init, n) in [(0.0f64, 0i32), (1.0, 5), (-2.5, 10), (0.5, 64)] {
+            let want: f64 = (0..n).fold(init, |acc, i| i as f64 + acc);
+            assert_eq!(cadd_jit(init, n).to_bits(), want.to_bits(), "comm_add_acc_f64({init}, {n})");
+        }
+        for (init, n) in [(1.0f64, 0i32), (2.0, 10), (0.5, 5)] {
+            let want: f64 = (1..n).fold(init, |acc, i| i as f64 * acc);
+            assert_eq!(cmul_jit(init, n).to_bits(), want.to_bits(), "comm_mul_acc_f64({init}, {n})");
+        }
+        for n in [0i32, 1, 5, 100] {
+            assert_eq!(cgp_jit(n), (0..n as i64).sum::<i64>(), "comm_add_s_i64({n})");
+        }
     }
 }
