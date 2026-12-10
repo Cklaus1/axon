@@ -804,6 +804,114 @@ def _audit_diff_safety(
     return (len(issues) == 0), issues
 
 
+# ---------------------------------------------------------------------------
+# Pre-submit EVEX/x86-64 invariant guard for crates/axon-metal/src/emit.rs
+# ---------------------------------------------------------------------------
+_EMIT_RS_EVEX_B_HI_TRUE_RX = re.compile(r"emit_evex\s*\([^,]+,\s*[^,]+,\s*[^,]+,\s*true\s*,")
+_EMIT_RS_EVEX_DISP8_RX = re.compile(
+    r"emit_evex_mem_zmm_indexed\s*\((?:[^,]+,){5}\s*-?(?:64|128)\b"
+)
+_EMIT_RS_EVEX_VEXTRACTF64X4_RX = re.compile(
+    r"emit_evex\s*\([^,]+,\s*dst\w*\s*>=\s*8\s*,[^)]*0x1[bB]\s*\)"
+)
+
+
+def _check_emit_rs_evex_invariants(diff_text: str) -> list[str]:
+    """Pre-submit EVEX/x86-64 invariant guard for diffs touching emit.rs.
+
+    Parses unified-diff file headers (`+++ ...`), collects ONLY added lines
+    (`+...`, excluding `+++` headers and pure-comment lines) belonging to
+    `crates/axon-metal/src/emit.rs`, and flags a small set of high-precision
+    fatal EVEX encoder bug patterns. Returns a deduplicated list of issue
+    strings; an empty list means the diff is clean (or emit.rs is untouched).
+    """
+    target = "crates/axon-metal/src/emit.rs"
+    in_target = False
+    emit_lines: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith("+++"):
+            header = line[4:].strip()
+            if header.startswith("b/"):
+                header = header[2:]
+            in_target = header == target
+            continue
+        if not in_target or not line.startswith("+"):
+            continue
+        code = line[1:].strip()
+        if code.startswith("//"):
+            continue
+        emit_lines.append(code)
+    if not emit_lines:
+        return []
+
+    issues: list[str] = []
+    joined = "\n".join(emit_lines)
+
+    if _EMIT_RS_EVEX_B_HI_TRUE_RX.search(joined):
+        issues.append(
+            "evex_hardcoded_b_hi_true: emit_evex() called with a hardcoded `true` b_hi; "
+            "b_hi must be derived from the base/register index (>= 8 selects the EVEX.B "
+            "extended register), never hardcoded true."
+        )
+    if _EMIT_RS_EVEX_DISP8_RX.search(joined):
+        issues.append(
+            "evex_disp8_uncompressed: emit_evex_mem_zmm_indexed() called with an "
+            "uncompressed byte displacement (64/128); disp64_units uses the EVEX "
+            "compressed disp8*64 encoding where 1 means +64B, not 64."
+        )
+    if _EMIT_RS_EVEX_VEXTRACTF64X4_RX.search(joined):
+        issues.append(
+            "evex_vextractf64x4_mr_order: vextractf64x4 is encoded MR (opcode 0x1b): "
+            "r_hi must come from the source zmm (>= 8) and b_hi from the destination "
+            "ymm (>= 8); a dst-first/operand-swapped encoding decodes as (bad)."
+        )
+
+    # Deduplicate while preserving first-seen order.
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for issue in issues:
+        if issue not in seen:
+            seen.add(issue)
+            deduped.append(issue)
+    return deduped
+
+
+def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool, list[str]]:
+    """Run `objdump -d` on a built object and fail if it decodes any `(bad)` insn.
+
+    `runner(argv) -> (rc, stdout, stderr)` is injectable for hermetic tests;
+    when `runner is None`, `subprocess.run` is used. If objdump is missing the
+    check fails open with `(True, [])`. Returns `(ok, issues)`.
+    """
+    argv = ["objdump", "-d", str(obj_path)]
+    try:
+        if runner is not None:
+            rc, stdout, _stderr = runner(argv)
+        else:
+            cp = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env=_build_tool_env(),
+            )
+            rc, stdout = cp.returncode, cp.stdout or ""
+    except FileNotFoundError:
+        # objdump not installed on this host: fail open, do not block submit.
+        return True, []
+
+    if rc != 0:
+        return False, [f"objdump failed (rc={rc})"]
+
+    bad_lines = [ln for ln in (stdout or "").splitlines() if "(bad)" in ln.lower()]
+    if bad_lines:
+        return False, [
+            f"objdump decoded {len(bad_lines)} (bad) instruction(s): "
+            f"{bad_lines[0].strip()[:120]}"
+        ]
+    return True, []
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -902,6 +1010,17 @@ def run_micode_first(
                 attempt_prompt = (
                     f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
                     f"Please fix the issue without introducing these patterns."
+                )
+                continue
+
+            # NEW: Pre-submit EVEX/x86-64 invariant guard for emit.rs edits.
+            evex_issues = _check_emit_rs_evex_invariants(last_diff)
+            if evex_issues:
+                last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
+                attempt_prompt = (
+                    f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
+                    f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
+                    f"Fix the encoding without reintroducing these patterns."
                 )
                 continue
 
@@ -2006,6 +2125,83 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertFalse(safe)
             self.assertTrue(any("secret" in i.lower() for i in issues))
             self.assertNotIn(fake_sk, " ".join(issues))
+
+    def test_check_emit_rs_evex_invariants_untouched_file(self) -> None:
+        """EVEX guard is inert when emit.rs is not part of the diff."""
+        diff = (
+            "diff --git a/crates/axon-metal/src/other.rs b/crates/axon-metal/src/other.rs\n"
+            "+++ b/crates/axon-metal/src/other.rs\n"
+            "+    emit_evex(asm, true, true, true, 1, false, 0, 1, 0x58)\n"
+        )
+        self.assertEqual(_check_emit_rs_evex_invariants(diff), [])
+        self.assertEqual(_check_emit_rs_evex_invariants(""), [])
+
+    def test_check_emit_rs_evex_invariants_fatal_patterns(self) -> None:
+        """EVEX guard flags hardcoded b_hi=true, uncompressed disp8, and vextractf64x4 MR order."""
+        diff = (
+            "diff --git a/crates/axon-metal/src/emit.rs b/crates/axon-metal/src/emit.rs\n"
+            "+++ b/crates/axon-metal/src/emit.rs\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+    emit_evex(asm, r_hi, x_hi, true, 1, false, 0, pp, 0x58)\n"
+            "+    emit_evex_mem_zmm_indexed(asm, zmm, base, idx, scale_bits, 64, is_f32, 0x10)\n"
+            "+    emit_evex(asm, dst_ymm >= 8, false, false, 1, !is_f32, 0, 1, 0x1B)\n"
+            "+// emit_evex(asm, true, true, true, 1, false, 0, 1, 0x58)\n"
+        )
+        issues = _check_emit_rs_evex_invariants(diff)
+        self.assertEqual(len(issues), 3, f"expected 3 issues, got: {issues}")
+        joined = "\n".join(issues)
+        self.assertIn("evex_hardcoded_b_hi_true", joined)
+        self.assertIn("evex_disp8_uncompressed", joined)
+        self.assertIn("evex_vextractf64x4_mr_order", joined)
+
+    def test_check_emit_rs_evex_invariants_clean_emit_diff(self) -> None:
+        """EVEX guard passes for a correct emit.rs diff (derived hi bits, compressed disp)."""
+        diff = (
+            "diff --git a/crates/axon-metal/src/emit.rs b/crates/axon-metal/src/emit.rs\n"
+            "+++ b/crates/axon-metal/src/emit.rs\n"
+            "+    let b_hi = (base as u8) >= 8;\n"
+            "+    emit_evex(asm, r_hi, x_hi, b_hi, 1, !is_f32, 0, pp, opcode)\n"
+            "+    emit_evex_mem_zmm_indexed(asm, zmm, base, idx, scale_bits, 1, is_f32, 0x10)\n"
+        )
+        self.assertEqual(_check_emit_rs_evex_invariants(diff), [])
+
+    def test_check_objdump_no_bad_insns(self) -> None:
+        """objdump checker: bad-insn detection, rc failure, and fail-open on missing binary."""
+        # Clean disassembly -> pass.
+        ok, issues = check_objdump_no_bad_insns(
+            Path("/nonexistent/obj.o"),
+            runner=lambda argv: (0, "0000000000000000 <f>:\n  62 f1 fd 4f 58  movzwl (%rax),%ecx\n", ""),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(issues, [])
+
+        # (bad) instruction -> fail with count + first line.
+        bad_out = (
+            "  4010:  c4 e2 7d 0f 3a 34 00   vextractf64x4   (bad)\n"
+            "  4016:  90                      nop\n"
+        )
+        ok, issues = check_objdump_no_bad_insns(
+            Path("/nonexistent/obj.o"), runner=lambda argv: (0, bad_out, ""),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("1 (bad) instruction(s)", issues[0])
+        self.assertIn("vextractf64x4", issues[0])
+
+        # Non-zero rc -> fail.
+        ok, issues = check_objdump_no_bad_insns(
+            Path("/nonexistent/obj.o"), runner=lambda argv: (1, "", "objdump: file format not recognized"),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(issues, ["objdump failed (rc=1)"])
+
+        # Missing objdump binary -> fail open.
+        def missing(argv):
+            raise FileNotFoundError(2, "No such file or directory: 'objdump'")
+
+        ok, issues = check_objdump_no_bad_insns(Path("/nonexistent/obj.o"), runner=missing)
+        self.assertTrue(ok)
+        self.assertEqual(issues, [])
 
     def test_attempt2_receives_auto_triage_on_traceback_failure(self) -> None:
         """Verify Attempt 2 prompt includes [AUTO-TRIAGE] after Attempt 1 fails with a traceback."""
