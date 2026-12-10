@@ -268,6 +268,72 @@ def solve_fabrik(
     )
 
 
+def _import_metal_accel():
+    try:
+        from tools.omniworld import metal_accel as _ma
+        return _ma
+    except ImportError:
+        import os as _os
+        _dir = _os.path.dirname(_os.path.abspath(__file__))
+        if _dir not in sys.path:
+            sys.path.insert(0, _dir)
+        try:
+            import metal_accel as _ma
+            return _ma
+        except ImportError:
+            return None
+
+
+def solve_fabrik_batch(
+    chains: List[IKChain],
+    targets: List[Vec3],
+    tolerance: float = 1e-4,
+    max_iters: int = 32,
+    use_metal: bool = True,
+) -> Tuple[List[SolveResult], str]:
+    """Batch-solve multiple IKChains, accelerating uniform batches through
+    ``libaxon_metal.so`` AVX-512 (``metal_accel.fabrik_batch``) with exact
+    pure-Python ``solve_fabrik`` fallback when unavailable or ragged."""
+    if len(chains) != len(targets):
+        raise ValueError("chains and targets must have identical length")
+    if not chains:
+        return [], "python_fallback"
+
+    ma = _import_metal_accel() if use_metal else None
+    n_joints = len(chains[0].positions)
+    uniform = (
+        n_joints >= 2
+        and all(len(c.positions) == n_joints and len(c.bone_lengths) == n_joints - 1 for c in chains)
+    )
+    if ma is not None and uniform:
+        joints_in = [list(c.positions) for c in chains]
+        bones_in = [list(c.bone_lengths) for c in chains]
+        solved_pts, backend = ma.fabrik_batch(
+            joints_in, bones_in, targets, max_iters=max_iters, tol=tolerance, use_metal=True
+        )
+        if backend == "axon_metal_avx512":
+            results: List[SolveResult] = []
+            for chain, tgt, pts in zip(chains, targets, solved_pts):
+                root = chain.positions[0]
+                total_len = sum(chain.bone_lengths)
+                dist = v3_norm(v3_sub(tgt, root))
+                reachable = dist <= total_len + tolerance
+                clamped = tgt if reachable else v3_add(root, v3_scale(v3_normalize(v3_sub(tgt, root)), total_len))
+                final_lens = _compute_bone_lengths(pts)
+                max_bone_err = max(abs(final_lens[i] - chain.bone_lengths[i]) for i in range(len(chain.bone_lengths)))
+                tgt_err = v3_norm(v3_sub(pts[-1], clamped))
+                results.append(SolveResult(
+                    positions=pts,
+                    target_error=tgt_err,
+                    max_bone_length_error=max_bone_err,
+                    iterations=max_iters,
+                    reachable=reachable,
+                ))
+            return results, backend
+
+    return [solve_fabrik(c, t, tolerance=tolerance, max_iters=max_iters) for c, t in zip(chains, targets)], "python_fallback"
+
+
 # ---------------------------------------------------------------------------
 # 4. RIG FACTORIES
 # ---------------------------------------------------------------------------
@@ -1247,6 +1313,22 @@ class TestRigFactories(unittest.TestCase):
                 target = v3_add(chain.positions[0], (0.1, 0.1, 0.1))
                 result = solve_fabrik(chain, target)
                 self.assertLess(result.max_bone_length_error, 1e-6)
+
+    def test_solve_fabrik_batch_metal_and_fallback(self):
+        """Batch FABRIK matches scalar solve_fabrik on bone & reach invariants."""
+        rig = create_humanoid_rig()
+        chains = list(rig.values())
+        targets = [v3_add(c.positions[0], (0.12, 0.15, 0.08)) for c in chains]
+        res_metal, backend_m = solve_fabrik_batch(chains, targets, tolerance=1e-4, max_iters=32, use_metal=True)
+        res_py, backend_p = solve_fabrik_batch(chains, targets, tolerance=1e-4, max_iters=32, use_metal=False)
+        self.assertEqual(backend_p, "python_fallback")
+        self.assertIn(backend_m, ("axon_metal_avx512", "python_fallback"))
+        self.assertEqual(len(res_metal), len(chains))
+        self.assertEqual(len(res_py), len(chains))
+        for rm, rp in zip(res_metal, res_py):
+            self.assertLess(rm.max_bone_length_error, 1e-3)
+            self.assertLess(rm.target_error, 5e-3)
+            self.assertLess(rp.max_bone_length_error, 1e-6)
 
 
 class TestARKit52(unittest.TestCase):

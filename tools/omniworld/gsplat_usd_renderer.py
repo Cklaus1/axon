@@ -872,6 +872,51 @@ def gsplat_accelerator(stage: USDStage, gaussians: List[Gaussian3D],
 # 5. CLI
 # ---------------------------------------------------------------------------
 
+def _import_metal_accel():
+    try:
+        from tools.omniworld import metal_accel as _ma
+        return _ma
+    except ImportError:
+        import os as _os
+        _dir = _os.path.dirname(_os.path.abspath(__file__))
+        if _dir not in sys.path:
+            sys.path.insert(0, _dir)
+        try:
+            import metal_accel as _ma
+            return _ma
+        except ImportError:
+            return None
+
+
+def eval_ewa_alpha_batch(
+    dx: List[float],
+    dy: List[float],
+    inv00: List[float],
+    inv01: List[float],
+    inv11: List[float],
+    opacity: List[float],
+    use_metal: bool = True,
+) -> Tuple[List[float], str]:
+    """Evaluate 2D EWA Gaussian splat alpha over a batch via ``libaxon_metal.so``
+    AVX-512 (``metal_accel.ewa_splat_alpha_batch``) with exact pure-Python fallback."""
+    n = len(dx)
+    if any(len(a) != n for a in (dy, inv00, inv01, inv11, opacity)):
+        raise ValueError("all EWA alpha batch inputs must have identical length")
+    if n == 0:
+        return [], "python_fallback"
+    ma = _import_metal_accel()
+    if ma is not None:
+        return ma.ewa_splat_alpha_batch(dx, dy, inv00, inv01, inv11, opacity, use_metal=use_metal)
+    out = []
+    for i in range(n):
+        q = inv00[i] * dx[i] * dx[i] + 2.0 * inv01[i] * dx[i] * dy[i] + inv11[i] * dy[i] * dy[i]
+        if not math.isfinite(q) or q < 0.0 or not math.isfinite(opacity[i]):
+            out.append(0.0)
+        else:
+            out.append(min(0.99, max(0.0, opacity[i] * math.exp(-0.5 * q))))
+    return out, "python_fallback"
+
+
 def build_demo_stage() -> USDStage:
     """Build a 3-prim OpenUSD scene: /World, /World/Ground, /World/Robot/Torso."""
     stage = USDStage()
@@ -1018,6 +1063,21 @@ class TestEWA(unittest.TestCase):
         for y in range(cam.height):
             for x in range(cam.width):
                 self.assertAlmostEqual(buf.alpha[y][x] + buf.transmittance[y][x], 1.0, places=9)
+
+    def test_eval_ewa_alpha_batch_metal_and_fallback(self):
+        dx = [0.0, 0.25, -0.5, 0.8]
+        dy = [0.0, -0.25, 0.3, -0.6]
+        i00 = [1.0, 1.5, 2.0, 1.2]
+        i01 = [0.0, 0.1, -0.2, 0.05]
+        i11 = [1.0, 1.2, 1.8, 1.4]
+        op = [0.9, 0.8, 0.7, 0.6]
+        al_m, be_m = eval_ewa_alpha_batch(dx, dy, i00, i01, i11, op, use_metal=True)
+        al_p, be_p = eval_ewa_alpha_batch(dx, dy, i00, i01, i11, op, use_metal=False)
+        self.assertEqual(be_p, "python_fallback")
+        self.assertIn(be_m, ("axon_metal_avx512", "python_fallback"))
+        self.assertEqual(len(al_m), 4)
+        for am, ap in zip(al_m, al_p):
+            self.assertLess(abs(am - ap), 1e-4)
 
 
 if __name__ == "__main__":
