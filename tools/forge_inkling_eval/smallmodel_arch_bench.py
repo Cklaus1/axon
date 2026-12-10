@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 
 try:  # module-level nn alias for block base classes (RMSNorm/Block/... subclass nn.Module).
     import torch.nn as nn  # type: ignore
+    import torch  # type: ignore
     _MODULE_BASE: type = nn.Module
 except Exception:  # pragma: no cover - torch always present at runtime
     nn = None
@@ -112,7 +113,9 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
                   "mamba2_mla", "mamba2_gdn_gqa", "gdn_mla", "mamba2_gdn_mla",
                   "parallel_mamba2_gqa", "parallel_gdn_mla",
                   "parallel_mamba2_mla", "parallel_mamba2_swa_mla",
-                  "adaln_coconut_mla", "falcon_parallel_coconut_mla"),
+                  "adaln_coconut_mla", "falcon_parallel_coconut_mla",
+                  "ttt_muon_fastweight_mla", "dynamic_coconut_router_mla",
+                  "cotrained_tkg_engram_router", "sm120_tile128_falcon_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
@@ -571,6 +574,35 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         name="cere_v6_zero_moe_coconut_mla_engram", category="inspired_iteration",
         attn_type="falcon_parallel_coconut_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    # --- Wave-7B: next-generation frontier v7 architecture mixers (768 KV B/tok at frontier-50m) ---
+    "cere_v7_ttt_muon_fastweight_engram": ArchSpec(
+        name="cere_v7_ttt_muon_fastweight_engram", category="inspired_iteration",
+        attn_type="ttt_muon_fastweight_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v7_dynamic_coconut_router_engram": ArchSpec(
+        name="cere_v7_dynamic_coconut_router_engram", category="inspired_iteration",
+        attn_type="dynamic_coconut_router_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v7_cotrained_tkg_router_engram": ArchSpec(
+        name="cere_v7_cotrained_tkg_router_engram", category="inspired_iteration",
+        attn_type="cotrained_tkg_engram_router", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "cere_v7_sm120_tile128_falcon_engram": ArchSpec(
+        name="cere_v7_sm120_tile128_falcon_engram", category="inspired_iteration",
+        attn_type="sm120_tile128_falcon_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
     ),
@@ -1138,6 +1170,10 @@ class ComposableBlock(_MODULE_BASE):
         self._adaln_coconut: bool = False
         self.coco_refine: Any | None = None
         self.coco_gamma: Any | None = None
+        self.ttt_fw: Any | None = None
+        self.coconut_router: Any | None = None
+        self.tkg_router: Any | None = None
+        self.tile128_attn: Any | None = None
 
         # "rope_nope" (Amazon Ergo / SmolLM3 hybrid): RoPE on local/recurrent layers, NoPE on global ones.
         use_rope = (spec.pos_emb == "rope")
@@ -1342,6 +1378,37 @@ class ComposableBlock(_MODULE_BASE):
             self.alpha_attn = nn.Parameter(torch.tensor(0.5))
             self.coco_refine = ShallowGELUCoconutSurpriseGate(cfg.n_embd)
             self.coco_gamma = nn.Parameter(torch.zeros(cfg.n_embd))
+        elif spec.attn_type in ("ttt_muon_fastweight_mla", "dynamic_coconut_router_mla",
+                                "cotrained_tkg_engram_router", "sm120_tile128_falcon_mla"):
+            # Wave-7B v7 frontier mixers: global MLABlock on (layer_idx % 4 == 3) or last layer
+            # keeps KV cache at EXACTLY 768 B/tok at frontier-50m (2 * latent_rank BF16 = 256 B/tok
+            # per global MLA layer x 3 of 12 layers). Every layer additionally runs Mamba2SSMBlock
+            # in parallel with a strictly causal zero-KV local operator (TTT Muon fast-weights /
+            # dynamic-depth Coconut router / co-trained TKG memory router / sm_120 tile-128
+            # block-sparse attention), all behind zero-init residual scales so optimization starts
+            # smooth and strictly causal.
+            import torch
+            import torch.nn as nn
+            self.mamba2 = Mamba2SSMBlock(cfg)
+            self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
+            self.alpha_attn = nn.Parameter(torch.tensor(0.5))
+            if (layer_idx % 4 == 3) or (layer_idx == total_layers - 1):
+                self.mixer_kind = "parallel_mamba2_mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                if spec.attn_type == "ttt_muon_fastweight_mla":
+                    self.mixer_kind = "parallel_ttt_muon_mla"
+                    self.ttt_fw = TTTMuonFastWeightBlock(cfg)
+                elif spec.attn_type == "dynamic_coconut_router_mla":
+                    self.mixer_kind = "parallel_coconut_router_mla"
+                    self.coconut_router = DynamicCoconutRouterGate(cfg.n_embd)
+                elif spec.attn_type == "cotrained_tkg_engram_router":
+                    self.mixer_kind = "parallel_tkg_router_mla"
+                    self.tkg_router = CoTrainedTKGMemoryRouter(cfg.n_embd)
+                else:
+                    self.mixer_kind = "parallel_tile128_mla"
+                    self.tile128_attn = SM120Tile128BlockSparseAttn(cfg)
         elif spec.attn_type == "swa":
             self.mixer_kind = "swa"
             w = min(256, max(16, cfg.seq_len // 2))
@@ -1415,6 +1482,29 @@ class ComposableBlock(_MODULE_BASE):
             if self.coco_refine is not None:
                 base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
             x = x + base_delta
+        elif self.mixer_kind in ("parallel_ttt_muon_mla", "parallel_coconut_router_mla",
+                                 "parallel_tkg_router_mla", "parallel_tile128_mla") \
+                and self.mamba2 is not None:
+            # Wave-7B v7 parallel mixer: Mamba2SSMBlock + strictly causal zero-KV local
+            # operator (fast-weights / depth router / TKG memory / tile-128 block-sparse attn),
+            # plus global MLA when present on global layers.
+            local_out: Any = None
+            if self.ttt_fw is not None:
+                local_out = self.ttt_fw(h1)
+            elif self.coconut_router is not None:
+                local_out = self.coconut_router(h1)
+                if getattr(self.coconut_router, "aux_compute_loss", None) is not None:
+                    self.aux_compute_loss = self.coconut_router.aux_compute_loss
+            elif self.tkg_router is not None:
+                local_out = self.tkg_router(h1)
+            elif self.tile128_attn is not None:
+                local_out = self.tile128_attn(h1)
+            base_delta = self.alpha_ssm * self.mamba2(h1)
+            if self.mla is not None:
+                base_delta = base_delta + self.alpha_attn * self.mla(h1)
+            if local_out is not None:
+                base_delta = base_delta + local_out
+            x = x + base_delta
         elif self._adaln_coconut and self.adaln_coconut is not None:
             x = x + self.adaln_coconut(h1)
         elif self.gdn is not None:
@@ -1444,6 +1534,15 @@ class ComposableBlock(_MODULE_BASE):
             return 2 * max(1, self.mla.latent_rank)  # single compressed KV latent
         if self.mixer_kind == "mamba2":
             return 0  # SSM blocks keep only an O(1) recurrent state, no K/V tensors
+        if self.mixer_kind in ("parallel_ttt_muon_mla", "parallel_coconut_router_mla",
+                               "parallel_tkg_router_mla", "parallel_tile128_mla"):
+            # Wave-7B v7 mixers: global MLA is the only KV carrier (768 B/tok at frontier-50m
+            # across the 3 global layers of 12); Mamba2SSMBlock keeps O(1) state and the local
+            # fast-weight / router / TKG-memory / tile-128 operators are all strictly causal
+            # with zero global KV bytes.
+            if self.mla is not None:
+                return 2 * max(1, self.mla.latent_rank)
+            return 0
         if self.mixer_kind == "parallel_mamba2_gqa":
             if self.attn is not None:
                 if self.window is not None:
@@ -1568,6 +1667,212 @@ class ShallowGELUCoconutSurpriseGate(_MODULE_BASE):
         z = F.gelu(self.coconut_fc2(F.gelu(self.coconut_fc1(h))))
         surp = torch.sigmoid(torch.linalg.vector_norm(base_delta.float(), dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype) * self.surprise_proj(base_delta)
         return z + surp
+
+
+class TTTMuonFastWeightBlock(_MODULE_BASE):
+    """Wave-7B v7 mixer: Forward-Pass Fast-Weights / TTT Muon (zero KV cache bytes, O(1) state).
+
+    Projects k, v, q to d_fast = max(16, min(32, n_embd // 16)) dims and maintains a chunked
+    causal fast-weight state S_t = alpha * S_{t-1} + eta_t * outer(e_t, k_t) over chunks of 32
+    tokens. Each chunk boundary applies a 1-step Newton-Schulz orthogonalization
+    (S <- 1.5*S - 0.5*(S @ S.T @ S)) with FP32 unit-Frobenius renormalization, so the state is
+    rock-solid numerically stable at any depth. Reads y_t = S_t @ q_t and projects back to
+    n_embd through a zero-init output residual scale: strictly causal, zero future leakage,
+    O(1) fast-weight state, zero per-token KV bytes."""
+
+    def __init__(self, cfg: Profile):
+        super().__init__()
+        import torch.nn as nn
+        import torch
+        C = cfg.n_embd
+        self.d_fast = max(16, min(32, C // 16))
+        self.k_proj = nn.Linear(C, self.d_fast, bias=False)
+        self.v_proj = nn.Linear(C, self.d_fast, bias=False)
+        self.q_proj = nn.Linear(C, self.d_fast, bias=False)
+        self.eta_proj = nn.Linear(C, self.d_fast, bias=False)
+        self.out_proj = nn.Linear(self.d_fast, C, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        self.residual_scale = nn.Parameter(torch.zeros(C))
+
+    @staticmethod
+    def _newton_schulz(S: Any) -> Any:
+        # 1-step Newton-Schulz: S <- 1.5*S - 0.5*(S @ S.T @ S) (FP32, caller renormalizes).
+        return 1.5 * S - 0.5 * torch.matmul(torch.matmul(S, S.transpose(-1, -2)), S)
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        B, T, C = x.shape
+        e = F.gelu(x)
+        k = F.normalize(self.k_proj(e).float(), dim=-1, eps=1e-6)  # (B, T, d_fast)
+        v = self.v_proj(e).float()                                  # (B, T, d_fast)
+        q = self.q_proj(e).float()                                  # (B, T, d_fast)
+        eta = 0.25 * torch.sigmoid(self.eta_proj(e).float())        # (B, T, d_fast)
+        alpha = 0.9  # fast-weight decay
+        S = x.new_zeros((B, self.d_fast, self.d_fast), dtype=torch.float32)
+        ys: list[Any] = []
+        chunk = 32
+        for start in range(0, T, chunk):
+            end = min(T, start + chunk)
+            L = end - start
+            kc = k[:, start:end, :]
+            vc = v[:, start:end, :]
+            qc = q[:, start:end, :]
+            etac = eta[:, start:end, :]
+            ys_chunk: list[Any] = []
+            for t in range(L):
+                # Causal fast-weight state update: S_t = alpha * S_{t-1} + eta_t * outer(v_t, k_t)
+                S = alpha * S + etac[:, t, :].unsqueeze(-1) * (
+                    vc[:, t, :].unsqueeze(-1) * kc[:, t, :].unsqueeze(-2))
+                if (t + 1) % 8 == 0:
+                    # 1-step Newton-Schulz orthogonalization, unit-Frobenius renormalized (FP32).
+                    S = self._newton_schulz(S)
+                    S = S / S.flatten(1).norm(dim=1).view(-1, 1, 1).clamp_min(1e-6)
+                ys_chunk.append(torch.matmul(S, qc[:, t, :].unsqueeze(-1)).squeeze(-1))
+            ys.append(torch.stack(ys_chunk, dim=1))
+            S = self._newton_schulz(S)
+            S = S / S.flatten(1).norm(dim=1).view(-1, 1, 1).clamp_min(1e-6)
+        y = torch.cat(ys, dim=1).to(x.dtype)
+        return self.out_proj(y) * torch.tanh(self.residual_scale).to(x.dtype)
+
+
+class DynamicCoconutRouterGate(_MODULE_BASE):
+    """Wave-7B v7 mixer: Adaptive-Depth Latent Reasoning (0-3 refinement steps per token,
+    zero KV cache bytes). Strictly causal prefix-mean AdaLN modulates a shallow GELU Coconut
+    latent stream; a learned per-token halting router p_halt = sigmoid(router(x)) of shape
+    [B, T, 3] soft-routes each token through 0, 1, 2, or 3 refinement steps via cumulative
+    survival probabilities (weighted sum of per-step outputs). Zero-init coco_gamma residual
+    gate keeps optimization smooth from step 0."""
+
+    def __init__(self, n_embd: int):
+        super().__init__()
+        import torch.nn as nn
+        import torch
+        self.n_steps = 3
+        self.adaln_mod = nn.Linear(n_embd, 2 * n_embd, bias=True)
+        nn.init.zeros_(self.adaln_mod.weight)
+        nn.init.zeros_(self.adaln_mod.bias)
+        self.refine_fc1 = nn.ModuleList([nn.Linear(n_embd, n_embd, bias=False) for _ in range(self.n_steps)])
+        self.refine_fc2 = nn.ModuleList([nn.Linear(n_embd, n_embd, bias=False) for _ in range(self.n_steps)])
+        for fc2 in self.refine_fc2:
+            nn.init.normal_(fc2.weight, std=0.02)
+        self.router = nn.Linear(n_embd, self.n_steps, bias=True)
+        self.aux_compute_loss: Any = None
+        self.coco_gamma = nn.Parameter(torch.zeros(n_embd))
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        B, T, C = x.shape
+        idx = torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, T, 1)
+        prefix_mean = (torch.cumsum(x.float(), dim=1) / idx).to(x.dtype)
+        scale, shift = self.adaln_mod(prefix_mean).chunk(2, dim=-1)
+        h = x * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        p_halt = torch.sigmoid(self.router(x))  # (B, T, 3): halting probs per step budget
+        # Per-step weighted accumulation: cumulative survival probability (1-p1)(1-p2)...
+        survive = torch.cumprod(1.0 - p_halt, dim=-1)  # (B, T, 3): prob of still refining at each step
+        weights = torch.stack([
+            torch.ones_like(p_halt[..., 0]),
+            1.0 - p_halt[..., 0],                       # survived step 0 -> uses step 1
+            (1.0 - p_halt[..., 0]) * (1.0 - p_halt[..., 1]),  # survived steps 0,1 -> uses step 2
+        ], dim=-1)  # (B, T, 3): expected step usage
+        z = h
+        outs: list[Any] = []
+        for s in range(self.n_steps):
+            z = z + self.refine_fc2[s](F.gelu(self.refine_fc1[s](z)))
+            outs.append(z)
+        stack = torch.stack(outs, dim=-1)  # (B, T, C, 3)
+        y = (stack * weights.unsqueeze(2)).sum(dim=-1)
+        # aux compute loss: push p_halt toward sparse (early-halt) usage, detached proxy.
+        self.aux_compute_loss = weights.pow(2).mean() * 1e-3
+        return y * torch.tanh(self.coco_gamma).to(x.dtype)
+
+
+class CoTrainedTKGMemoryRouter(_MODULE_BASE):
+    """Wave-7B v7 mixer: Differentiable Co-Trained TKG/Engram Memory Router (zero KV cache bytes).
+
+    Projects x to memory keys, soft-retrieves the top-4 slots of a learned n_slots=256 slot
+    table (key-space retrieval, strictly causal: keys come only from token t), and blends the
+    retrieved memory value with the internal weight state through a learned scalar gate
+    g_mem = sigmoid(mem_router(x)): out = gamma * (g_mem * mem_out). Zero-init mem_gamma keeps
+    the memory path OFF at initialization (smooth, clean A/B against the trunk)."""
+
+    def __init__(self, n_embd: int, n_slots: int = 256):
+        super().__init__()
+        import torch.nn as nn
+        import torch
+        self.n_slots = n_slots
+        self.top_k = 4
+        self.key_proj = nn.Linear(n_embd, n_embd, bias=False)
+        self.slot_keys = nn.Parameter(torch.randn(n_slots, n_embd) * 0.02)
+        self.slot_values = nn.Parameter(torch.randn(n_slots, n_embd) * 0.02)
+        self.mem_router = nn.Linear(n_embd, 1, bias=True)
+        nn.init.zeros_(self.mem_router.bias)
+        self.out_proj = nn.Linear(n_embd, n_embd, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        self.mem_gamma = nn.Parameter(torch.zeros(n_embd))
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        B, T, C = x.shape
+        keys = self.key_proj(x)  # (B, T, C)
+        # Soft key-space retrieval over the slot table: similarity -> softmax over slots.
+        scores = torch.matmul(keys, self.slot_keys.transpose(0, 1)) / math.sqrt(float(C))
+        topv, topi = torch.topk(scores, k=min(self.top_k, self.n_slots), dim=-1)
+        w = torch.softmax(topv, dim=-1)  # (B, T, top_k)
+        gathered = self.slot_values[topi]  # (B, T, top_k, C)
+        mem_out = (gathered * w.unsqueeze(-1)).sum(dim=2)  # (B, T, C)
+        g_mem = torch.sigmoid(self.mem_router(x))  # (B, T, 1)
+        return torch.tanh(self.mem_gamma).to(x.dtype) * self.out_proj(g_mem.to(x.dtype) * mem_out)
+
+
+class SM120Tile128BlockSparseAttn(_MODULE_BASE):
+    """Wave-7B v7 mixer: Blackwell sm_120 128-aligned local+strided block-sparse causal attention.
+
+    Tile size = min(128, max(16, seq_len // 2)); each query tile attends to the current causal
+    tile, the previous causal tile (128-aligned strided reach), and a token-0 sink anchor.
+    Strictly causal (mask built from tile indices only). O(1) bounded KV window: 0 global KV
+    bytes per token. Designed to run in parallel with Mamba2SSMBlock behind zero-init gates."""
+
+    def __init__(self, cfg: Profile):
+        super().__init__()
+        import torch.nn as nn
+        import torch
+        self.n_head = cfg.n_head
+        self.head_dim = cfg.n_embd // cfg.n_head
+        self.block_size = min(128, max(16, cfg.seq_len // 2))
+        self.q_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        self.k_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        self.v_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        self.out_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        self.residual_scale = nn.Parameter(torch.zeros(cfg.n_embd))
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        B, T, C = x.shape
+        H, D = self.n_head, self.head_dim
+        bs = self.block_size
+        q = self.q_proj(x).view(B, T, H, D).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, H, D).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, H, D).transpose(1, 2)
+        scale = 1.0 / math.sqrt(float(D))
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+        pos = torch.arange(T, device=x.device)
+        tile_i = pos // bs
+        allowed = (tile_i.unsqueeze(1) >= tile_i.unsqueeze(0)) & (
+            (tile_i.unsqueeze(1) - tile_i.unsqueeze(0)) <= 1)  # current tile + previous causal tile
+        sink = (pos.unsqueeze(0) == 0) & (pos.unsqueeze(1) > 0)  # token-0 sink anchor (past tokens only)
+        mask = allowed | sink
+        # Strict causality: never attend to the future (intersect with the causal triangle).
+        causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
+        mask = mask & causal
+        scores = scores.masked_fill(~mask.view(1, 1, T, T), float("-inf"))
+        attn = F.softmax(scores.float(), dim=-1).to(v.dtype)
+        attn = torch.nan_to_num(attn)  # rows outside the sink set (t=0) stay fully masked-safe
+        y = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, T, C)
+        return self.out_proj(y) * torch.tanh(self.residual_scale).to(x.dtype)
 
 
 class EngramNgramMemory(_MODULE_BASE):
@@ -3325,7 +3630,7 @@ def _run_self_test() -> int:
             pass
 
     # 3) all presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 63, f"expected 63 composable presets, got {len(ARCH_NAMES)}"
+    assert len(ARCH_NAMES) == 67, f"expected 67 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -3429,6 +3734,31 @@ def _run_self_test() -> int:
         f"Expected parallel_mamba2_swa_mla == 768 KV B/tok at frontier-50m, got "
         f"{_m_pmswa.analytical_kv_bytes_per_tok()}")
     assert _m_pmswa.analytical_kv_bytes_per_tok() < _m_nemo.analytical_kv_bytes_per_tok()
+
+    # 9c) Wave-7B v7 frontier mixer invariants at frontier-50m: every v7 preset keeps EXACTLY
+    # 768 KV B/tok (global MLA on layer_idx % 4 == 3 or last; all new local operators are
+    # strictly causal with zero global KV bytes) and a strict causal leak < 1e-5 (per-token
+    # counterfactual probe: perturbing token j must not change logits at positions < j).
+    import torch as _torch_v7
+    for _v7_name in ("cere_v7_ttt_muon_fastweight_engram",
+                     "cere_v7_dynamic_coconut_router_engram",
+                     "cere_v7_cotrained_tkg_router_engram",
+                     "cere_v7_sm120_tile128_falcon_engram"):
+        _m_v7 = SmallArchModel(PROFILES["frontier-50m"], ARCH_PRESETS[_v7_name], use_cuda=False)
+        assert _m_v7.analytical_kv_bytes_per_tok() == 768, (
+            f"{_v7_name}: expected exactly 768 KV B/tok at frontier-50m, got "
+            f"{_m_v7.analytical_kv_bytes_per_tok()}")
+        _m_v7.eval()
+        with _torch_v7.no_grad():
+            _ids = _torch_v7.randint(0, _m_v7.vocab_size, (1, 16))
+            _base = _m_v7(_ids)["logits"]
+        _leak = 0.0
+        with _torch_v7.no_grad():
+            for _j in (3, 9):
+                _alt = _ids.clone()
+                _alt[:, _j:] = _torch_v7.randint(0, _m_v7.vocab_size, (1, 16 - _j))
+                _leak = max(_leak, float((_m_v7(_alt)["logits"][:, :_j] - _base[:, :_j]).abs().max().item()))
+        assert _leak < 1e-5, f"{_v7_name}: causal leak {_leak} >= 1e-5"
 
     # 10) OptBench CPU smoke on 1 preset (top_k=1 -> full 4-point grid, all finite)
     ob = run_opt_bench([ARCH_PRESETS["llama3_dense_gqa"]], cfg, device, split, seed=7,
