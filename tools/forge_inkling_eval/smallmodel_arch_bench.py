@@ -96,7 +96,9 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "attn_type": ("mha", "gqa", "swa", "swa_gqa", "mla", "gdn_3to1", "gdn_pure",
                   "dsa_mla", "swa_1to1_sink", "mamba2_hybrid", "kda_mla",
                   "mamba2_mla", "mamba2_gdn_gqa", "gdn_mla", "mamba2_gdn_mla",
-                  "parallel_mamba2_gqa", "parallel_gdn_mla", "adaln_coconut_mla"),
+                  "parallel_mamba2_gqa", "parallel_gdn_mla",
+                  "parallel_mamba2_mla", "parallel_mamba2_swa_mla",
+                  "adaln_coconut_mla"),
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
@@ -512,6 +514,34 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
     "mimimo_expert_tied_nemo_mla_engram": ArchSpec(
         name="mimimo_expert_tied_nemo_mla_engram", category="inspired_iteration",
         attn_type="mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id_tied_loop", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=2, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "falcon_h1_parallel_mamba2_mla_engram": ArchSpec(
+        name="falcon_h1_parallel_mamba2_mla_engram", category="inspired_iteration",
+        attn_type="parallel_mamba2_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=False, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "falcon_h1_parallel_mamba2_swa_mla_engram": ArchSpec(
+        name="falcon_h1_parallel_mamba2_swa_mla_engram", category="inspired_iteration",
+        attn_type="parallel_mamba2_swa_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "falcon_h1_zero_moe_mla_engram": ArchSpec(
+        name="falcon_h1_zero_moe_mla_engram", category="inspired_iteration",
+        attn_type="parallel_mamba2_swa_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="moe_8e2_zero_id", residual_type="hc4", value_embed=True, logit_softcap=30.0,
+        zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        use_engram=True,
+    ),
+    "falcon_h1_mimimo_tied_mla_engram": ArchSpec(
+        name="falcon_h1_mimimo_tied_mla_engram", category="inspired_iteration",
+        attn_type="parallel_mamba2_swa_mla", pos_emb="rope_nope", norm_type="rmsnorm", qk_norm=True,
         mlp_type="moe_8e2_zero_id_tied_loop", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=2, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
@@ -1212,6 +1242,40 @@ class ComposableBlock(_MODULE_BASE):
             import torch.nn as nn
             self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
             self.alpha_attn = nn.Parameter(torch.tensor(0.5))
+        elif spec.attn_type == "parallel_mamba2_mla":
+            # Falcon-H1 x Nemo parallel hybrid: Mamba2SSMBlock + MLABlock in parallel on h1
+            # with learnable muP branch multipliers alpha_ssm/alpha_attn.
+            self.mixer_kind = "parallel_mamba2_mla"
+            self.mamba2 = Mamba2SSMBlock(cfg)
+            rope = use_rope and not use_rope_nope
+            self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            import torch
+            import torch.nn as nn
+            self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
+            self.alpha_attn = nn.Parameter(torch.tensor(0.5))
+        elif spec.attn_type == "parallel_mamba2_swa_mla":
+            # Falcon-H1 parallel hybrid, hybrid attention backbone: every layer runs Mamba2
+            # in parallel with either a global MLA layer (layer_idx % 4 == 3 or last) or a
+            # sliding-window compact-GQA layer. With rope_nope: RoPE on SWA layers, NoPE
+            # on MLA layers. SWA layers keep O(W) bounded KV state; MLA layers keep
+            # exactly 2*latent_rank BF16 KV bytes/tok (768 at frontier-50m d=512).
+            self.mamba2 = Mamba2SSMBlock(cfg)
+            is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+            if is_mla:
+                self.mixer_kind = "parallel_mamba2_mla"
+                rope = use_rope and not use_rope_nope
+                self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+            else:
+                self.mixer_kind = "parallel_mamba2_gqa"
+                self.window = min(256, max(16, cfg.seq_len // 2))
+                rope = use_rope or use_rope_nope
+                self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head,
+                                                n_kv_heads=max(1, gqa_kv // 2),
+                                                use_qk_norm=spec.qk_norm, use_rope=rope)
+            import torch
+            import torch.nn as nn
+            self.alpha_ssm = nn.Parameter(torch.tensor(0.5))
+            self.alpha_attn = nn.Parameter(torch.tensor(0.5))
         elif spec.attn_type == "adaln_coconut_mla":
             # AdaLN-Coconut: on non-MLA layers (layer_idx % 4 != 3) runs AdaLNCoconutBlock,
             # on global layers (layer_idx % 4 == 3 or last) runs MLABlock.
@@ -1288,6 +1352,8 @@ class ComposableBlock(_MODULE_BASE):
             x = x + self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.attn(h1, window=self.window, ve_embed=ve_embed)
         elif self.mixer_kind == "parallel_gdn_mla" and self.gdn is not None and self.mla is not None:
             x = x + self.alpha_ssm * self.gdn(h1) + self.alpha_attn * self.mla(h1)
+        elif self.mixer_kind == "parallel_mamba2_mla" and self.mamba2 is not None and self.mla is not None:
+            x = x + self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.mla(h1)
         elif self._adaln_coconut and self.adaln_coconut is not None:
             x = x + self.adaln_coconut(h1)
         elif self.gdn is not None:
@@ -3163,8 +3229,8 @@ def _run_self_test() -> int:
         except ValueError:
             pass
 
-    # 3) all 53 presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 57, f"expected 57 composable presets, got {len(ARCH_NAMES)}"
+    # 3) all presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
+    assert len(ARCH_NAMES) == 61, f"expected 61 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -3258,6 +3324,16 @@ def _run_self_test() -> int:
         f"Expected nemo_kimi_mla_768kv KV < nemotron3_mamba2_moe KV, got "
         f"{_m_nmla.analytical_kv_bytes_per_tok()} vs {_m_nemo.analytical_kv_bytes_per_tok()}"
     )
+
+    # 9b) Stage-4 Falcon-H1 parallel hybrid invariants at frontier-50m:
+    # parallel_mamba2_swa_mla keeps exactly 768 KV B/tok (one global MLA per 4 layers,
+    # 2*latent_rank BF16 = 256 B/tok each; the SWA layers run bounded-window GQA ->
+    # 0 per-token KV), strictly below the 3:1 Nemotron mamba2 hybrid (1,536 B/tok).
+    _m_pmswa = SmallArchModel(PROFILES["frontier-50m"], ARCH_PRESETS["falcon_h1_parallel_mamba2_swa_mla_engram"], use_cuda=False)
+    assert _m_pmswa.analytical_kv_bytes_per_tok() == 768, (
+        f"Expected parallel_mamba2_swa_mla == 768 KV B/tok at frontier-50m, got "
+        f"{_m_pmswa.analytical_kv_bytes_per_tok()}")
+    assert _m_pmswa.analytical_kv_bytes_per_tok() < _m_nemo.analytical_kv_bytes_per_tok()
 
     # 10) OptBench CPU smoke on 1 preset (top_k=1 -> full 4-point grid, all finite)
     ob = run_opt_bench([ARCH_PRESETS["llama3_dense_gqa"]], cfg, device, split, seed=7,
