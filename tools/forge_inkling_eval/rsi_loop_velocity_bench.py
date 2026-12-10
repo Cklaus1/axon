@@ -199,6 +199,8 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("legal_compliance", "LEGAL_COMPLIANCE_RECEIPT.json", _generic_receipt),
     ("cere_omni_moe_unified", "CERE_OMNI_MOE_UNIFIED_RECEIPT.json", _generic_receipt),
     ("omniworld_frontier_daemon", "OMNIWORLD_FRONTIER_DAEMON_RECEIPT.json", _generic_receipt),
+    ("qwen4_cereworld_graft", "QWEN4_CEREWORLD_GRAFT_RECEIPT.json", _generic_receipt),
+    ("elastic_matryoshka_omnimoe", "ELASTIC_MATRYOSHKA_OMNIMOE_RECEIPT.json", _generic_receipt),
 ]
 
 
