@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,48 @@ DEFAULT_DISTILL_JSONL = Path("/var/lib/axon-forge/trainloop-intake/dual_review_d
 DEFAULT_BASE_MODEL = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_ADAPTER_OUT = Path("/var/lib/axon-forge/adapters/axon-reviewer-lora")
 HOLDOUT_FORBIDDEN = ("08-delegation-forced", "holdout-b", "split-c")
+
+
+def notify_lora_sidecar_reload(
+    adapter_name: str,
+    adapter_path: Path,
+    *,
+    endpoint: str | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Notify the LoRA sidecar of a new adapter via HTTP POST.
+
+    GPU-1 isolation is enforced: endpoints or paths containing 18307, 18308,
+    cere-t4, or cuda:1 are rejected with ValueError.  The function never raises
+    on network errors -- training must not crash if the sidecar is stopped.
+    """
+    ep = (endpoint if endpoint is not None else os.environ.get(
+        "AXON_LORA_SIDECAR_RELOAD_URL",
+        "http://127.0.0.1:18499/v1/adapters/reload",
+    )).strip()
+    if not ep:
+        return {"attempted": False, "ok": False, "reason": "disabled"}
+
+    # GPU-1 isolation check
+    ep_lower = ep.lower()
+    path_lower = str(adapter_path).lower()
+    for token in ("18307", "18308", "cere-t4", "cuda:1"):
+        if token in ep_lower or token in path_lower:
+            raise ValueError(f"GPU-1 isolation violation: {token!r} found in endpoint or adapter path")
+
+    body = json.dumps({"adapter": adapter_name, "path": str(adapter_path)}).encode("utf-8")
+    req = urllib.request.Request(
+        ep,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return {"attempted": True, "ok": bool(doc.get("ok", True)), "response": doc}
+    except Exception as exc:  # noqa: BLE001
+        return {"attempted": True, "ok": False, "error": str(exc)[:200]}
 
 
 def load_neon_critique_examples(jsonl_path: Path = DEFAULT_DISTILL_JSONL) -> list[dict[str, Any]]:
@@ -228,6 +273,7 @@ def train_reviewer_lora(
     verdict_margin: float = 0.35,
     grad_accum: int = 8,
     seed: int = 42,
+    reload_sidecar: bool = True,
 ) -> dict[str, Any]:
     """Fine-tune `axon-reviewer-lora` on Qwen3.5-4B (GPU 0 only) and verify held-out Neon agreement."""
     import torch
@@ -414,8 +460,11 @@ def train_reviewer_lora(
     )
 
     adapter_out.mkdir(parents=True, exist_ok=True)
+    sidecar_reload: dict[str, Any] | None = None
     if safety_passed:
         model.save_pretrained(str(adapter_out))
+        if reload_sidecar:
+            sidecar_reload = notify_lora_sidecar_reload("axon-reviewer-lora", adapter_out)
     meta = {
         "schema": "axon.reviewer_lora/1",
         "base_model": str(base_model_dir),
@@ -443,6 +492,7 @@ def train_reviewer_lora(
         "saved": safety_passed,
         "peak_vram_mib": peak_vram,
         "wall_s": round(time.perf_counter() - t0, 2),
+        "sidecar_reload": sidecar_reload,
     }
     (adapter_out / "train_receipt.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return meta
@@ -646,6 +696,80 @@ class _SelfTest(unittest.TestCase):
                 verdict_margin=0.35,
             )
         self.assertEqual(opt3.step.call_count, 1, "grad_accum > n should step exactly once")
+
+    def test_notify_lora_sidecar_reload(self) -> None:
+        """Hermetic tests for notify_lora_sidecar_reload."""
+        import threading
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+
+        # 1. GPU-1 isolation: 18307 endpoint rejected
+        with self.assertRaises(ValueError) as ctx:
+            notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="http://127.0.0.1:18307/reload")
+        self.assertIn("18307", str(ctx.exception))
+
+        # 2. GPU-1 isolation: cere-t4 endpoint rejected
+        with self.assertRaises(ValueError):
+            notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="http://cere-t4:18499/reload")
+
+        # 3. GPU-1 isolation: cuda:1 in adapter path rejected
+        with self.assertRaises(ValueError):
+            notify_lora_sidecar_reload("test", Path("/var/models/cuda:1/adapter"), endpoint="http://127.0.0.1:18499/reload")
+
+        # 4. Disabled endpoint (empty string) returns gracefully
+        result = notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="")
+        self.assertFalse(result["attempted"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "disabled")
+
+        # 5. Successful POST to local HTTPServer stub
+        received_data: list[dict[str, Any]] = []
+
+        class _StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length)
+                received_data.append(json.loads(body))
+                resp = json.dumps({"ok": True, "reloaded": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format, *args):
+                pass  # suppress stderr
+
+        server = HTTPServer(("127.0.0.1", 0), _StubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            result = notify_lora_sidecar_reload(
+                "axon-reviewer-lora",
+                Path("/var/lib/axon-forge/adapters/axon-reviewer-lora"),
+                endpoint=f"http://127.0.0.1:{port}/v1/adapters/reload",
+                timeout_s=5.0,
+            )
+            self.assertTrue(result["attempted"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["response"]["ok"], True)
+            self.assertEqual(result["response"]["reloaded"], True)
+            self.assertEqual(len(received_data), 1)
+            self.assertEqual(received_data[0]["adapter"], "axon-reviewer-lora")
+        finally:
+            server.shutdown()
+
+        # 6. Network error (closed port) returns gracefully without crashing
+        result = notify_lora_sidecar_reload(
+            "test",
+            Path("/tmp/adapter"),
+            endpoint="http://127.0.0.1:1/v1/adapters/reload",
+            timeout_s=2.0,
+        )
+        self.assertTrue(result["attempted"])
+        self.assertFalse(result["ok"])
+        self.assertIn("error", result)
 
 
 def _parse_cli_args(argv: list[str] | None = None) -> Any:

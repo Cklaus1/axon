@@ -26,6 +26,8 @@ import math
 import os
 import random
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,48 @@ def assert_output_path_safe(path: Any) -> None:
             raise ValueError(
                 f"Refusing frozen baseline path {str(path)!r}: filename {name!r} is reserved"
             )
+
+
+def notify_lora_sidecar_reload(
+    adapter_name: str,
+    adapter_path: Path,
+    *,
+    endpoint: str | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Notify the LoRA sidecar of a new adapter via HTTP POST.
+
+    GPU-1 isolation is enforced: endpoints or paths containing 18307, 18308,
+    cere-t4, or cuda:1 are rejected with ValueError.  The function never raises
+    on network errors -- training must not crash if the sidecar is stopped.
+    """
+    ep = (endpoint if endpoint is not None else os.environ.get(
+        "AXON_LORA_SIDECAR_RELOAD_URL",
+        "http://127.0.0.1:18499/v1/adapters/reload",
+    )).strip()
+    if not ep:
+        return {"attempted": False, "ok": False, "reason": "disabled"}
+
+    # GPU-1 isolation check
+    ep_lower = ep.lower()
+    path_lower = str(adapter_path).lower()
+    for token in ("18307", "18308", "cere-t4", "cuda:1"):
+        if token in ep_lower or token in path_lower:
+            raise ValueError(f"GPU-1 isolation violation: {token!r} found in endpoint or adapter path")
+
+    body = json.dumps({"adapter": adapter_name, "path": str(adapter_path)}).encode("utf-8")
+    req = urllib.request.Request(
+        ep,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return {"attempted": True, "ok": bool(doc.get("ok", True)), "response": doc}
+    except Exception as exc:  # noqa: BLE001
+        return {"attempted": True, "ok": False, "error": str(exc)[:200]}
 
 
 # ---------------------------------------------------------------------------
@@ -551,11 +595,14 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
 
     promote, reason = should_promote_dpo(pre_dpo, post_dpo)
     adapter_saved = False
+    sidecar_reload: dict[str, Any] | None = None
     if promote:
         assert_output_path_safe(args.adapter_out)
         args.adapter_out.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(args.adapter_out))
         adapter_saved = True
+        if getattr(args, "reload_sidecar", True):
+            sidecar_reload = notify_lora_sidecar_reload(ADAPTER_NAME, args.adapter_out)
 
     report = {
         "schema": "axon.axon_lang_metal_dpo/1",
@@ -588,6 +635,7 @@ def run_dpo_training(args: argparse.Namespace) -> dict[str, Any]:
             "seed": args.seed,
             "gradient_checkpointing": bool(getattr(args, "gradient_checkpointing", True)),
         },
+        "sidecar_reload": sidecar_reload,
     }
 
     assert_output_path_safe(args.report_out)
@@ -872,6 +920,36 @@ def _run_self_test() -> dict[str, Any]:
     checks["gc_cli_default_true"] = gc_default.gradient_checkpointing is True
     checks["gc_cli_flip_false"] = gc_off.gradient_checkpointing is False
 
+    # 9. notify_lora_sidecar_reload: GPU-1 isolation + disabled endpoint
+    # 9a. GPU-1 endpoint rejection (18307)
+    try:
+        notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="http://127.0.0.1:18307/reload")
+        checks["sidecar_gpu1_18307_reject"] = False
+    except ValueError:
+        checks["sidecar_gpu1_18307_reject"] = True
+
+    # 9b. GPU-1 endpoint rejection (cere-t4)
+    try:
+        notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="http://cere-t4:18499/reload")
+        checks["sidecar_gpu1_cere_t4_reject"] = False
+    except ValueError:
+        checks["sidecar_gpu1_cere_t4_reject"] = True
+
+    # 9c. GPU-1 adapter path rejection (cuda:1)
+    try:
+        notify_lora_sidecar_reload("test", Path("/var/models/cuda:1/adapter"), endpoint="http://127.0.0.1:18499/reload")
+        checks["sidecar_gpu1_cuda1_path_reject"] = False
+    except ValueError:
+        checks["sidecar_gpu1_cuda1_path_reject"] = True
+
+    # 9d. Disabled endpoint (empty string) returns gracefully
+    result = notify_lora_sidecar_reload("test", Path("/tmp/adapter"), endpoint="")
+    checks["sidecar_disabled_endpoint"] = (
+        not result["attempted"]
+        and not result["ok"]
+        and result.get("reason") == "disabled"
+    )
+
     ok = all(checks.values())
     return {"schema": "axon.axon_lang_metal_dpo/selftest/1", "ok": ok, "checks": checks}
 
@@ -904,6 +982,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seq-len", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True, help="enable gradient checkpointing to reduce VRAM (default: True)")
+    ap.add_argument("--reload-sidecar", action=argparse.BooleanOptionalAction, default=True, help="notify LoRA sidecar after adapter save (default: True; --no-reload-sidecar to disable)")
     args = ap.parse_args(argv)
 
     if args.self_test:
