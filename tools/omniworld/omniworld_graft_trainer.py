@@ -63,6 +63,25 @@ from omniworld_fast_ops import (  # noqa: E402
     apply_blackwell_fast_path,
 )
 
+import importlib.util  # noqa: E402
+
+
+def _load_nexttier_train_ops():
+    """Import tools/forge_inkling_eval/blackwell_nexttier_train_ops.py via importlib.
+
+    Clean-load by path so the graft trainer keeps working even when the sibling
+    tools package is not importable as a package (no relative-import coupling).
+    """
+    ops_path = _HERE.parent / "forge_inkling_eval" / "blackwell_nexttier_train_ops.py"
+    spec = importlib.util.spec_from_file_location(
+        "blackwell_nexttier_train_ops", ops_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {ops_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("blackwell_nexttier_train_ops", mod)
+    spec.loader.exec_module(mod)
+    return mod
+
 ET = ZoneInfo("America/New_York")
 
 FORBIDDEN_GPU1_TOKENS = (
@@ -865,6 +884,7 @@ def train_rtx5090_small_graft(
     parallel_warmup_frac: float = 0.0,
     use_compile: bool = False,
     use_metal_ops: bool = True,
+    use_nvfp4_ste: bool = False,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -993,6 +1013,12 @@ def train_rtx5090_small_graft(
         mla_kv_dim=mla_kv_dim, engram_table_size=engram_table_size,
         action_vocab_size=len(ACTION_VOCAB),
     ).to(device)
+    # Optional NVFP4 STE swap for the output dynamics projection head: replaces the
+    # FP Linear dyn_head with the Blackwell NVFP4 E2M1 RHT+STE quantized layer.
+    # d_model must be divisible by the NVFP4 block size (16); all default profiles satisfy this.
+    if use_nvfp4_ste:
+        _ops_mod = _load_nexttier_train_ops()
+        model.dyn_head = _ops_mod.NVFP4SteLinear(dm, fdim, bias=True).to(device)
     graft_info: dict[str, Any] | None = None
     if init_from_ckpt:
         # Partial-shape weight-grafting warm-start from a donor checkpoint BEFORE the
@@ -1003,9 +1029,18 @@ def train_rtx5090_small_graft(
         model, fast_path_info = apply_blackwell_fast_path(
             model, device, use_metal_ops=use_metal_ops, use_compile=use_compile)
 
-    # Optimizer selection: adamw (default) or muon_adamw (Muon on 2-D hidden matrices + AdamW on rest).
+    # Optimizer selection: adamw (default), muon_adamw (Muon on 2-D hidden matrices +
+    # AdamW on rest), or lowmem_muon_8bit (BF16 Muon + blockwise INT8 AdamW states,
+    # >= 3.5x optimizer-state VRAM reduction; from blackwell_nexttier_train_ops).
+    opt: torch.optim.Optimizer
     if optimizer == 'muon_adamw':
         opt = MuonAdamW(model, lr=lr_val, weight_decay=0.01)
+    elif optimizer == 'lowmem_muon_8bit':
+        _ops_mod = _load_nexttier_train_ops()
+        _BASE_MUON_LR = lr_val * 5.0
+        _BASE_ADAM_LR = lr_val
+        opt = _ops_mod.LowMemMuon8BitAdamW(
+            model.parameters(), muon_lr=_BASE_MUON_LR, adam_lr=_BASE_ADAM_LR, weight_decay=0.01)
     else:
         opt = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=0.01)
     t0 = time.perf_counter()
@@ -1030,6 +1065,13 @@ def train_rtx5090_small_graft(
         if optimizer == 'muon_adamw':
             lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
             opt.set_lr_scale(lr_scale)
+        # Cosine LR decay for LowMemMuon8BitAdamW: scale muon_lr and adam_lr groups in lockstep.
+        if optimizer == 'lowmem_muon_8bit':
+            lr_scale = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / max(1, n_steps)))
+            for _grp in opt.param_groups:
+                if "muon_lr" in _grp:
+                    _grp["muon_lr"] = _BASE_MUON_LR * lr_scale
+                    _grp["adam_lr"] = _BASE_ADAM_LR * lr_scale
 
         # Sample batch of (episode, start_t) windows for multi-step rollout
         if _ep_batcher is not None:
@@ -1298,6 +1340,13 @@ def train_rtx5090_small_graft(
     }, str(ckpt_path))
 
     total_params = sum(p.numel() for p in save_model.parameters())
+    # Optimizer-state footprint: LowMemMuon8BitAdamW reports exact state bytes via
+    # state_memory_bytes(); others fall back to a numel x 8 bytes FP32 m+v estimate.
+    if optimizer == 'lowmem_muon_8bit' and hasattr(opt, "state_memory_bytes"):
+        _opt_state_bytes, _ = opt.state_memory_bytes()
+    else:
+        _opt_state_bytes = sum(p.numel() for p in save_model.parameters()) * 8
+    optimizer_state_mb = round(_opt_state_bytes / (1024.0 * 1024.0), 4)
     metrics = {
         "schema": "axon.omniworld.small_graft_receipt/1",
         "generated_at_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1333,6 +1382,8 @@ def train_rtx5090_small_graft(
         "wrong_acc": 0 if all(math.isfinite(v) for v in (losses[-1], val_dyn_mse, val_dyn_mse_raw, val_sym_acc, val_sense_mse)) else 1,
         "checkpoint_path": str(ckpt_path),
         "optimizer": optimizer,
+        "optimizer_state_mb": optimizer_state_mb,
+        "use_nvfp4_ste": bool(use_nvfp4_ste),
         "parallel_warmup_frac": parallel_warmup_frac,
         "use_fast_cache": use_fast_cache,
         "use_vec_batcher": use_vec_batcher and _ep_batcher is not None,
@@ -2139,6 +2190,22 @@ def self_test() -> int:
         print("  [ok] fast_ops smoke: muon_adamw + parallel_warmup_frac=0.5 + fast_cache, "
               f"loss {m_fast['initial_loss']:.4f}->{m_fast['final_loss']:.4f}, wrong_acc=0", flush=True)
 
+        # 8b) LowMemMuon8BitAdamW smoke: optimizer='lowmem_muon_8bit' + parallel_warmup_frac=0.5
+        #     runs cleanly on CPU (BF16 Muon momentum + INT8 AdamW states, cosine LR decay).
+        m_lowmem = train_rtx5090_small_graft(
+            traj_p, tmp / "lowmem_muon_smoke", device="cpu", steps=4, batch_size=8,
+            d_model=32, n_layers=1, seed=7,
+            optimizer="lowmem_muon_8bit", parallel_warmup_frac=0.5, use_fast_cache=True,
+        )
+        assert m_lowmem["wrong_acc"] == 0, f"lowmem_muon smoke wrong_acc != 0: {m_lowmem}"
+        assert m_lowmem["optimizer"] == "lowmem_muon_8bit", f"optimizer field wrong: {m_lowmem['optimizer']}"
+        assert m_lowmem["use_nvfp4_ste"] is False
+        assert math.isfinite(m_lowmem["optimizer_state_mb"]) and m_lowmem["optimizer_state_mb"] > 0.0
+        assert math.isfinite(m_lowmem["final_loss"]) and math.isfinite(m_lowmem["initial_loss"])
+        print("  [ok] lowmem_muon_8bit smoke: parallel_warmup_frac=0.5, "
+              f"optimizer_state_mb={m_lowmem['optimizer_state_mb']}, "
+              f"loss {m_lowmem['initial_loss']:.4f}->{m_lowmem['final_loss']:.4f}, wrong_acc=0", flush=True)
+
     # --- Ticket 3 (Cere OmniWorld-300M): MLA + engram + partial graft self-test ---------
     with tempfile.TemporaryDirectory(prefix="omniworld_ticket3_self_test_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -2271,8 +2338,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ctrl-loss-weight", type=float, default=None,
                     help="Override the v3 CtrlDelta controllability regularizer weight "
                          "(default: per profile, 0.0 for all pre-Phase-5 profiles)")
-    ap.add_argument("--optimizer", choices=["adamw", "muon_adamw"], default="adamw",
-                    help="Optimizer: 'adamw' (default) or 'muon_adamw' (Muon 2-D + fused AdamW)")
+    ap.add_argument("--optimizer", choices=["adamw", "muon_adamw", "lowmem_muon_8bit"], default="adamw",
+                    help="Optimizer: 'adamw' (default), 'muon_adamw' (Muon 2-D + fused AdamW) "
+                         "or 'lowmem_muon_8bit' (BF16 Muon + blockwise INT8 AdamW states)")
+    ap.add_argument("--nvfp4-ste", action="store_true", default=False,
+                    help="Replace the output dynamics projection (dyn_head) with the Blackwell "
+                         "NVFP4 E2M1 RHT+STE quantized linear layer")
     ap.add_argument("--no-fast-cache", action="store_true", default=False,
                     help="Disable FastTrajectoryCache binary .pt caching of JSONL loads")
     ap.add_argument("--batch-size", type=int, default=None,
@@ -2321,6 +2392,7 @@ def main(argv: list[str] | None = None) -> int:
             parallel_warmup_frac=args.parallel_warmup_frac,
             use_compile=args.use_compile,
             use_metal_ops=not args.no_metal_ops,
+            use_nvfp4_ste=args.nvfp4_ste,
         )
     else:
         if args.graft_records is None:
