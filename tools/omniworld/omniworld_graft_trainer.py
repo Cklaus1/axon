@@ -379,10 +379,12 @@ class OmniWorldDynamicsLayer(nn.Module):
     """Causal selective conv-SSM + GRU recurrent memory + FactorMoEBlock."""
 
     def __init__(self, d_model: int, d_ff: int, use_adaln_hc4: bool = False,
-                 use_mla: bool = False, mla_kv_dim: int = 192):
+                 use_mla: bool = False, mla_kv_dim: int = 192,
+                 use_v5_multitimescale: bool = False):
         super().__init__()
         self.use_adaln_hc4 = bool(use_adaln_hc4)
         self.use_mla = bool(use_mla)
+        self.use_v5_multitimescale = bool(use_v5_multitimescale)
         if self.use_mla:
             # nemo_zero MLA: low-rank KV latent causal attention with a zero-init output
             # gate (smooth residual identity at step 0). Placed on every 4th layer.
@@ -393,6 +395,15 @@ class OmniWorldDynamicsLayer(nn.Module):
         self.gru = nn.GRU(d_model, d_model, batch_first=True)
         self.norm2 = nn.LayerNorm(d_model)
         self.moe = FactorMoEBlock(d_model, d_ff)
+        if self.use_v5_multitimescale and self.use_adaln_hc4:
+            # Wave-3B #1 H=64 breakthrough: causal slow-timescale EMA on delta1.
+            # v5_gamma zero-init -> exact 0.0000 step-0 identity when warm-starting.
+            self.v5_slow_gate = nn.Linear(d_model, 1)
+            nn.init.zeros_(self.v5_slow_gate.bias)
+            self.v5_slow_proj = nn.Linear(d_model, d_model)
+            nn.init.normal_(self.v5_slow_proj.weight, std=0.02)
+            nn.init.zeros_(self.v5_slow_proj.bias)
+            self.v5_gamma = nn.Parameter(torch.zeros(d_model))
         if self.use_adaln_hc4:
             # Wave 47B WorldModelBench #1: AdaLN action conditioning + 4-stream HC-4
             # hyper-connections. AdaLN starts zero-initialized so step-0 is exact
@@ -437,6 +448,19 @@ class OmniWorldDynamicsLayer(nn.Module):
                 # MLA delta on the collapsed stream (zero output gate -> step-0 identity);
                 # broadcast back onto the 4 HC streams as a residual delta.
                 delta1 = delta1 + self.mla(x.mean(dim=2))  # [B, T, D]
+            if self.use_v5_multitimescale:
+                # Wave-3B #1: strictly causal slow-timescale EMA over delta1 in float32.
+                # alpha = 0.25 * sigmoid(gate) -> [B, T, 1]; loop t=0..T-1 building ema_seq.
+                # v5_gamma zero-init -> tanh(0)=0 -> exact 0.0000 identity contribution.
+                _delta_f32 = delta1.float()  # [B, T, D]
+                alpha = 0.25 * torch.sigmoid(self.v5_slow_gate(_delta_f32))  # [B, T, 1]
+                s = torch.zeros_like(_delta_f32[:, 0, :])  # [B, D]
+                ema_list: list[torch.Tensor] = []
+                for t in range(T):
+                    s = (1.0 - alpha[:, t, :]) * s + alpha[:, t, :] * _delta_f32[:, t, :]
+                    ema_list.append(s)
+                ema_seq = torch.stack(ema_list, dim=1)  # [B, T, D]
+                delta1 = delta1 + torch.tanh(self.v5_gamma) * self.v5_slow_proj(ema_seq.to(delta1.dtype))
             x = torch.einsum("ij,btjd->btid", self.hc_a1, x) \
                 + self.hc_b1.view(1, 1, 4, 1) * delta1.unsqueeze(2)
             u_in = (x * self.hc_in2.view(1, 1, 4, 1)).sum(dim=2)  # [B, T, D]
@@ -472,7 +496,8 @@ class CereOmniWorldAdapter(nn.Module):
                  use_adaln_hc4: bool = False,
                  use_mla: bool = False, use_engram: bool = False,
                  mla_kv_dim: int = 192, engram_table_size: int = 4096,
-                 action_vocab_size: int | None = None):
+                 action_vocab_size: int | None = None,
+                 use_v5_multitimescale: bool = False):
         super().__init__()
         self.feat_dim = feat_dim
         self.d_model = d_model
@@ -483,6 +508,7 @@ class CereOmniWorldAdapter(nn.Module):
         self.use_adaln_hc4 = bool(use_adaln_hc4)
         self.use_mla = bool(use_mla)
         self.use_engram = bool(use_engram)
+        self.use_v5_multitimescale = bool(use_v5_multitimescale)
         self.mla_kv_dim = int(mla_kv_dim)
         self.engram_table_size = int(engram_table_size)
         # Action vocabulary size the embedding was built for. Defaults to the CURRENT
@@ -496,7 +522,8 @@ class CereOmniWorldAdapter(nn.Module):
         self.layers = nn.ModuleList([
             OmniWorldDynamicsLayer(
                 d_model, d_ff, use_adaln_hc4=self.use_adaln_hc4,
-                use_mla=self.use_mla and ((i + 1) % 4 == 0), mla_kv_dim=self.mla_kv_dim)
+                use_mla=self.use_mla and ((i + 1) % 4 == 0), mla_kv_dim=self.mla_kv_dim,
+                use_v5_multitimescale=self.use_v5_multitimescale)
             for i in range(n_layers)
         ])
         # O(1) hashed (prev_action, action) bigram engram added to the AdaLN conditioning
@@ -885,6 +912,7 @@ def train_rtx5090_small_graft(
     use_compile: bool = False,
     use_metal_ops: bool = True,
     use_nvfp4_ste: bool = False,
+    use_v5_multitimescale: bool = False,
 ) -> dict[str, Any]:
     """Train `CereOmniWorldAdapter` on `omniworld_trajectories.jsonl` and save checkpoint + metrics.
 
@@ -940,6 +968,7 @@ def train_rtx5090_small_graft(
     mla_kv_dim = int(mla_kv_dim or prof.get("mla_kv_dim") or 192)
     engram_table_size = int(engram_table_size or prof.get("engram_table_size") or 4096)
     use_adaln_hc4 = bool(use_adaln_hc4 or prof.get("use_adaln_hc4", False))
+    use_v5_multitimescale = bool(use_v5_multitimescale or prof.get("use_v5_multitimescale", False))
     # BF16 autocast: explicit flag wins, else the profile declares it, and it only ever
     # engages on CUDA (CPU runs stay fp32 — hermetic self-tests included).
     if use_bf16 is None:
@@ -1012,6 +1041,7 @@ def train_rtx5090_small_graft(
         use_mla=use_mla, use_engram=use_engram,
         mla_kv_dim=mla_kv_dim, engram_table_size=engram_table_size,
         action_vocab_size=len(ACTION_VOCAB),
+        use_v5_multitimescale=use_v5_multitimescale,
     ).to(device)
     # Optional NVFP4 STE swap for the output dynamics projection head: replaces the
     # FP Linear dyn_head with the Blackwell NVFP4 E2M1 RHT+STE quantized layer.
@@ -1323,6 +1353,7 @@ def train_rtx5090_small_graft(
         "use_mla": bool(use_mla), "use_engram": bool(use_engram),
         "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
         "use_bf16": bool(use_bf16),
+        "use_v5_multitimescale": bool(use_v5_multitimescale),
         "action_vocab": list(ACTION_VOCAB), "action_vocab_size": len(ACTION_VOCAB),
     }
     if init_from_ckpt:
@@ -1365,6 +1396,7 @@ def train_rtx5090_small_graft(
         "use_mla": bool(use_mla), "use_engram": bool(use_engram),
         "mla_kv_dim": int(mla_kv_dim), "engram_table_size": int(engram_table_size),
         "use_bf16": bool(use_bf16),
+        "use_v5_multitimescale": bool(use_v5_multitimescale),
         "ctrl_loss_weight": ctrl_w,
         "loss_ctrl_final": round(loss_ctrl_final, 5) if ctrl_w > 0.0 else 0.0,
         "init_from_ckpt": str(init_from_ckpt) if init_from_ckpt else None,
@@ -1569,7 +1601,7 @@ def eval_closed_loop_rollout_and_bypass(
     # checkpoints without use_mla/use_engram default them off in the adapter ctor.
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                 "engram_table_size", "action_vocab_size")
+                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -1783,7 +1815,7 @@ def predict_omniworld_rollout(
     # Split provenance keys off the bundle config (see eval_closed_loop_rollout_and_bypass).
     ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                  "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                 "engram_table_size", "action_vocab_size")
+                 "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
     model = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg}).to(device)
     model.load_state_dict(blob["state_dict"])
     model.eval()
@@ -2114,7 +2146,7 @@ def self_test() -> int:
             # off in the adapter ctor.
             ctor_keys = ("feat_dim", "d_model", "n_layers", "d_ff", "n_opcodes", "sense_dim",
                          "use_adaln_hc4", "use_mla", "use_engram", "mla_kv_dim",
-                         "engram_table_size", "action_vocab_size")
+                         "engram_table_size", "action_vocab_size", "use_v5_multitimescale")
             z = CereOmniWorldAdapter(**{k: cfg[k] for k in ctor_keys if k in cfg})
             z.load_state_dict(b["state_dict"])
             z.eval()
@@ -2344,6 +2376,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nvfp4-ste", action="store_true", default=False,
                     help="Replace the output dynamics projection (dyn_head) with the Blackwell "
                          "NVFP4 E2M1 RHT+STE quantized linear layer")
+    ap.add_argument("--use-v5-multitimescale", action="store_true", default=False,
+                    help="Enable Wave-3B #1 H=64 breakthrough: causal slow-timescale EMA on "
+                         "delta1 in the AdaLN/HC-4 dynamics layer (opt-in; zero-init -> step-0 identity)")
     ap.add_argument("--no-fast-cache", action="store_true", default=False,
                     help="Disable FastTrajectoryCache binary .pt caching of JSONL loads")
     ap.add_argument("--batch-size", type=int, default=None,
@@ -2354,6 +2389,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Enable torch.compile on the model (Blackwell fast path)")
     ap.add_argument("--no-metal-ops", action="store_true", default=False,
                     help="Disable metalgym metal ops in the Blackwell fast path")
+    ap.add_argument("--json", action="store_true", default=False,
+                    help="Emit machine-readable JSON output")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -2393,6 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
             use_compile=args.use_compile,
             use_metal_ops=not args.no_metal_ops,
             use_nvfp4_ste=args.nvfp4_ste,
+            use_v5_multitimescale=args.use_v5_multitimescale,
         )
     else:
         if args.graft_records is None:
