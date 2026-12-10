@@ -204,6 +204,7 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("qwen4_cereworld_graft", "QWEN4_CEREWORLD_GRAFT_RECEIPT.json", _generic_receipt),
     ("elastic_matryoshka_omnimoe", "ELASTIC_MATRYOSHKA_OMNIMOE_RECEIPT.json", _generic_receipt),
     ("polyglot_hot_kernels", "POLYGLOT_HOT_KERNELS_RECEIPT.json", _polyglot_shim),
+    ("polyglot_roofline_gpu0", "POLYGLOT_ROOFLINE_GPU0_RECEIPT.json", _generic_receipt),
 ]
 
 
