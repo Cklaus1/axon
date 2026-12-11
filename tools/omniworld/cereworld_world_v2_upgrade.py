@@ -32,6 +32,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -67,6 +69,8 @@ NAS_WAN2_DIR = Path("/mnt/nas/Models/hf-research/Wan-AI--Wan2.2-TI2V-5B")
 NAS_KREA2_DIR = Path("/mnt/nas/Models/image-gen/krea-2-turbo")
 DEFAULT_JOURNAL_DIR = Path("/var/lib/axon-forge/journals")
 DEFAULT_RLVR_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_v2_32agent_rlvr.jsonl")
+DEFAULT_LAYERB_VENV_PY = Path("/opt/cere-layerb-venv/bin/python")
+DEFAULT_LAYERB_WORKER = Path(__file__).resolve().parent / "layer_b_diffusion_worker.py"
 
 
 def assert_safe_device(device: str) -> str:
@@ -660,6 +664,66 @@ class LayerBPhotorealRefiner:
         self.device = torch.device("cuda:0" if use_cuda else "cpu")
         self.comfy_url = comfy_url
         self.nas_assets = probe_nas_layer_b_assets()
+
+    @staticmethod
+    def _gpu0_isolated_env() -> dict[str, str]:
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = "0"  # Strictly hides GPU 1 from Layer-B worker subprocess
+        return env
+
+    def probe_isolated_venv(self, venv_py: Path = DEFAULT_LAYERB_VENV_PY) -> dict[str, Any]:
+        """Probe `/opt/cere-layerb-venv` (`diffusers`/`accelerate`/`einops`) pinned strictly to GPU 0."""
+        assert_safe_path(venv_py)
+        if not venv_py.exists():
+            return {"ok": False, "reason": f"isolated venv not found: {venv_py}"}
+        proc = subprocess.run(
+            [str(venv_py), str(DEFAULT_LAYERB_WORKER), "--probe"],
+            capture_output=True, text=True, check=False, timeout=30,
+            env=self._gpu0_isolated_env(),
+        )
+        if proc.returncode != 0:
+            return {"ok": False, "rc": proc.returncode, "stderr": proc.stderr[-400:]}
+        return json.loads(proc.stdout)
+
+    def refine_via_isolated_venv(
+        self,
+        input_png: Path,
+        out_path: Path,
+        *,
+        prompt: str = "cinematic photoreal 3d world",
+        mode: str = "gpu0_tensor",
+        model_dir: str = "",
+        steps: int = 4,
+        strength: float = 0.45,
+        venv_py: Path = DEFAULT_LAYERB_VENV_PY,
+    ) -> dict[str, Any]:
+        """Invoke `layer_b_diffusion_worker.py` inside `/opt/cere-layerb-venv` pinned strictly to GPU 0."""
+        assert_safe_path(input_png)
+        assert_safe_path(out_path)
+        assert_safe_path(venv_py)
+        if model_dir:
+            assert_safe_path(Path(model_dir))
+        if not venv_py.exists():
+            raise FileNotFoundError(f"isolated Layer-B venv missing: {venv_py}")
+        cmd = [
+            str(venv_py), str(DEFAULT_LAYERB_WORKER),
+            "--mode", str(mode),
+            "--input-png", str(input_png),
+            "--out-path", str(out_path),
+            "--prompt", str(prompt),
+            "--steps", str(int(steps)),
+            "--strength", str(float(strength)),
+            "--device", "cuda:0",
+        ]
+        if model_dir:
+            cmd.extend(["--model-dir", str(model_dir)])
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=180,
+            env=self._gpu0_isolated_env(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"isolated Layer-B worker failed (rc={proc.returncode}): {proc.stderr[-500:]}")
+        return json.loads(proc.stdout)
 
     def refine_frame_gpu(
         self,
