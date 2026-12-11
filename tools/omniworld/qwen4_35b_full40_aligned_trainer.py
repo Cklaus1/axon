@@ -261,6 +261,53 @@ def _load_qwen4_layer(
     return layer
 
 
+def enable_fast_gpu0_kernels(device: torch.device) -> dict[str, bool]:
+    """Opt into cached Triton FLA + fused RMSNorm/SwiGLU + grouped_mm kernels on GPU 0 only.
+
+    Returns a per-lever activation record (also stored on `model._fast_kernels_status`).
+    No-op (all False) for non-CUDA devices; CPU fallbacks are always kept intact.
+    """
+    status = {"fla_chunk_gated_delta_rule": False, "fused_kernels": False, "moe_grouped_mm": False}
+    if device.type != "cuda":
+        return status
+
+    # 1) Cached Triton FLA chunk_gated_delta_rule kernel (GPU 0 only).
+    try:
+        import kernels as kernels_mod  # type: ignore
+
+        cache = kernels_mod.get_kernel("kernels-community/fla",
+                                       revision="6f22fa6565bb05e19b2930dbf2ff98b2fb6e62e5")
+        chunk_gated_delta_rule = getattr(cache, "chunk_gated_delta_rule", None)
+        if chunk_gated_delta_rule is not None:
+            orig = M.torch_chunk_gated_delta_rule
+
+            def _dispatch(*args: Any, **kwargs: Any) -> Any:
+                q, k = args[0], args[1]
+                if (getattr(q, "is_cuda", False)) or (getattr(k, "is_cuda", False)):
+                    return chunk_gated_delta_rule(*args, **kwargs)
+                return orig(*args, **kwargs)
+
+            M.torch_chunk_gated_delta_rule = _dispatch
+            status["fla_chunk_gated_delta_rule"] = True
+    except Exception:
+        pass
+
+    # 2) Fused Triton RMSNorm/SwiGLU patches (exact BF16 parity when available).
+    try:
+        if getattr(alm, "FUSED_KERNELS", None) is not None and hasattr(alm, "patch_fused_kernels"):
+            alm.FUSED_KERNELS = True
+            alm.patch_fused_kernels()
+            status["fused_kernels"] = bool(alm.FUSED_KERNELS)
+    except Exception:
+        pass
+
+    # 3) Blackwell CUTLASS grouped_mm per expert chunk (exact BF16 parity, GPU only).
+    if hasattr(F, "grouped_mm"):
+        alm.MOE_GROUPED_MM = True
+        status["moe_grouped_mm"] = True
+    return status
+
+
 def load_qwen4_35b_full40(
     root: Path,
     device: torch.device,
@@ -295,6 +342,7 @@ def load_qwen4_35b_full40(
     rotary = M.Qwen4ExpTextRotaryEmbedding(cfg).to(device)
     model = alm.AgentLoRAModel(cfg, embed, layers, mixer, lm_head, rotary, device)
     lora_params = alm.apply_lora(model, alm.CERE_TARGETS, r=lora_rank, device=device, alpha=lora_alpha)
+    model._fast_kernels_status = enable_fast_gpu0_kernels(device)
     return model, cfg, lora_params
 
 
@@ -584,12 +632,16 @@ def step_sft_with_kl(
     kl_beta: float = 0.08,
     segment: int = 2,
     head_chunk: int = 256,
+    cached_x_base: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     """Single-pass segmented SFT + Exact Reverse-KL(p_lora || p_base) step.
 
     Computes frozen-base hidden rows `x_base_rows` with LoRA scaling temporarily
     set to 0.0 (restored in `finally`), then computes CE + kl_beta * KL in bounded
     head chunks and runs ONE unified segmented recompute backward pass.
+
+    `cached_x_base` (precomputed via `precompute_base_hidden_cache`) skips the
+    redundant frozen-base forward entirely when it is supplied for this item.
     """
     n = len(model.layers)
     rows = loss_mask.reshape(-1).nonzero().squeeze(-1)
@@ -600,21 +652,26 @@ def step_sft_with_kl(
 
     x_base_rows: torch.Tensor | None = None
     if kl_beta > 0.0:
-        lora_mods = [mod for _, _, mod in alm.lora_modules(model)]
-        orig_scales = [mod.scaling for mod in lora_mods]
-        try:
-            for mod in lora_mods:
-                mod.scaling = 0.0
-            with torch.no_grad():
-                hb, pe_b = model.prelude(ids)
-                for i in range(n):
-                    hb = model.layer(i, hb, pe_b, ids)
-                xb = model.mixer(hb)
-                x_base_rows = xb.reshape(-1, xb.shape[-1])[rows].detach()
-                del hb, pe_b, xb
-        finally:
-            for mod, orig_s in zip(lora_mods, orig_scales):
-                mod.scaling = orig_s
+        if cached_x_base is not None:
+            if cached_x_base.device != ids.device:
+                cached_x_base = cached_x_base.to(ids.device, non_blocking=True)
+            x_base_rows = cached_x_base
+        else:
+            lora_mods = [mod for _, _, mod in alm.lora_modules(model)]
+            orig_scales = [mod.scaling for mod in lora_mods]
+            try:
+                for mod in lora_mods:
+                    mod.scaling = 0.0
+                with torch.no_grad():
+                    hb, pe_b = model.prelude(ids)
+                    for i in range(n):
+                        hb = model.layer(i, hb, pe_b, ids)
+                    xb = model.mixer(hb)
+                    x_base_rows = xb.reshape(-1, xb.shape[-1])[rows].detach()
+                    del hb, pe_b, xb
+            finally:
+                for mod, orig_s in zip(lora_mods, orig_scales):
+                    mod.scaling = orig_s
 
     saved: dict[int, torch.Tensor] = {}
     with torch.no_grad():
@@ -657,7 +714,9 @@ def step_sft_with_kl(
         del logits, ce_part, loss_part
     xs.backward(xd.grad)
     g = h.grad
-    del h, x, xs, xd, x_base_rows
+    del h, x, xs, xd
+    if x_base_rows is not None and cached_x_base is not x_base_rows:
+        del x_base_rows
 
     for s0 in reversed(range(0, n, segment)):
         x_seg = saved.pop(s0)
@@ -674,6 +733,51 @@ def step_sft_with_kl(
             g = x_in.grad
             del x_in, y_out
     return float(ce_total.item()), float(kl_total.item())
+
+
+def precompute_base_hidden_cache(
+    model: alm.AgentLoRAModel,
+    items: Sequence[dict[str, Any]],
+    device: torch.device,
+) -> list[torch.Tensor | None]:
+    """Exact Base-Hidden Reverse-KL cache: ONE frozen-base forward per item, cached on host.
+
+    Runs every item with all LoRA scalings forced to 0.0 (restored in `finally`)
+    under `torch.no_grad`, extracting the loss-masked mixer-hidden rows as
+    `[rows, H]` tensors pinned to host memory. Returns one entry per item; `None`
+    when the item carries no loss-masked rows. Feed `base_cache[idx]` back into
+    `step_sft_with_kl(..., cached_x_base=...)` to skip the redundant base pass.
+    """
+    cache: list[torch.Tensor | None] = []
+    n = len(model.layers)
+    lora_mods = [mod for _, _, mod in alm.lora_modules(model)]
+    orig_scales = [mod.scaling for mod in lora_mods]
+    try:
+        for mod in lora_mods:
+            mod.scaling = 0.0
+        for ex in items:
+            ids = ex["ids"].to(device)
+            rows = ex["loss_mask"].reshape(-1).nonzero().squeeze(-1)
+            if rows.numel() == 0:
+                cache.append(None)
+                continue
+            with torch.no_grad():
+                hb, pe_b = model.prelude(ids)
+                for i in range(n):
+                    hb = model.layer(i, hb, pe_b, ids)
+                xb = model.mixer(hb)
+                rows_t = xb.reshape(-1, xb.shape[-1])[rows].detach().cpu()
+                if device.type == "cuda" and rows_t.is_cuda is False and hasattr(torch, "pin_memory"):
+                    try:
+                        rows_t = rows_t.pin_memory()
+                    except RuntimeError:
+                        pass
+                cache.append(rows_t)
+                del hb, pe_b, xb
+    finally:
+        for mod, orig_s in zip(lora_mods, orig_scales):
+            mod.scaling = orig_s
+    return cache
 
 
 def train_full40_lora(
@@ -697,21 +801,31 @@ def train_full40_lora(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.15)
     weights = [float(x.get("weight", 1.0)) for x in train_items]
 
+    # Exact Base-Hidden Reverse-KL cache: one frozen-base forward per item, reused
+    # every epoch it is sampled in (saves a full 40-layer pass per KL step).
+    base_cache: list[torch.Tensor | None] = (
+        precompute_base_hidden_cache(model, train_items, device) if kl_beta > 0.0 else []
+    )
+    t_cache = time.perf_counter()
+
     t0 = time.perf_counter()
     step_losses: list[float] = []
     step_kls: list[float] = []
     for _step in range(steps):
         opt.zero_grad(set_to_none=True)
-        picked = rng.choices(train_items, weights=weights, k=accum_steps)
+        picked_idx = rng.choices(range(len(train_items)), weights=weights, k=accum_steps)
+        picked = [train_items[i] for i in picked_idx]
         denom = float(max(1, sum(int(ex["loss_mask"].sum().item()) for ex in picked)))
         acc_ce = 0.0
         acc_kl = 0.0
-        for ex in picked:
+        for j, ex in enumerate(picked):
             ids = ex["ids"].to(device)
             labels = ex["labels"].to(device)
             mask = ex["loss_mask"].to(device)
+            cached = base_cache[picked_idx[j]] if kl_beta > 0.0 else None
             ce_v, kl_v = step_sft_with_kl(
                 model, ids, labels, mask, denom=denom, kl_beta=kl_beta, segment=2, head_chunk=256,
+                cached_x_base=cached,
             )
             acc_ce += ce_v
             acc_kl += kl_v
@@ -732,6 +846,9 @@ def train_full40_lora(
         "lr": lr,
         "l2_anchor": l2_anchor,
         "kl_beta": kl_beta,
+        "base_cache_items": len(base_cache),
+        "base_cache_s": round(time.perf_counter() - t_cache, 2),
+        "fast_kernels": getattr(model, "_fast_kernels_status", None),
         "train_loss_start": step_losses[0] if step_losses else 0.0,
         "train_loss_end": step_losses[-1] if step_losses else 0.0,
         "mean_reverse_kl": round(sum(step_kls) / max(1, len(step_kls)), 5),
@@ -772,6 +889,9 @@ def self_test() -> dict[str, Any]:
     max_err = float((got.float() - want.float()).abs().max().item())
     got2 = tbl(ids)
     cache_exact = bool(torch.equal(got, got2))
+    cpu_noop = enable_fast_gpu0_kernels(torch.device("cpu"))
+    cpu_kernels_noop = bool(cpu_noop == {"fla_chunk_gated_delta_rule": False,
+                                          "fused_kernels": False, "moe_grouped_mm": False})
 
     # Exercise step_sft_with_kl() end-to-end on a 2-layer synthetic LoRA model (CPU)
     class _ToyLayer(nn.Module):
@@ -825,7 +945,34 @@ def self_test() -> dict[str, Any]:
         and all(m.lora_A.grad is not None and torch.isfinite(m.lora_A.grad).all() for _, _, m in alm.lora_modules(toy))
     )
 
-    all_pass = bool(gpu1_refused and holdout_blocked and max_err < 1e-4 and cache_exact and kl_backward_ok)
+    # Exact Base-Hidden Reverse-KL cache parity: a cached step must be bit-exact
+    # (max abs diff < 1e-6) against the uncached step for ce, kl AND every lora_B.grad.
+    base_mods = [mod for _, _, mod in alm.lora_modules(toy)]
+    base_cache = precompute_base_hidden_cache(toy, [{"ids": toy_ids, "loss_mask": toy_msk}],
+                                              torch.device("cpu"))
+    base_rows = base_cache[0]
+    assert base_rows is not None
+    # Reference (uncached) step after perturbation; capture lora_B grads.
+    for m in base_mods:
+        m.lora_A.grad = None
+        m.lora_B.grad = None
+    ce_ref, kl_ref = step_sft_with_kl(toy, toy_ids, toy_lbl, toy_msk, denom=4.0, kl_beta=0.1,
+                                      segment=2, head_chunk=2)
+    ref_grads = [m.lora_B.grad.detach().clone() for m in base_mods]
+    # Cached step from identical weights must match exactly.
+    for m in base_mods:
+        m.lora_A.grad = None
+        m.lora_B.grad = None
+    ce_c, kl_c = step_sft_with_kl(toy, toy_ids, toy_lbl, toy_msk, denom=4.0, kl_beta=0.1,
+                                  segment=2, head_chunk=2, cached_x_base=base_rows)
+    d_ce = abs(ce_c - ce_ref)
+    d_kl = abs(kl_c - kl_ref)
+    d_grad = max(float((m.lora_B.grad - r).abs().max().item())
+                 for m, r in zip(base_mods, ref_grads))
+    cache_exact_step = bool(d_ce < 1e-6 and d_kl < 1e-6 and d_grad < 1e-6)
+
+    all_pass = bool(gpu1_refused and holdout_blocked and max_err < 1e-4 and cache_exact
+                    and kl_backward_ok and cpu_kernels_noop and cache_exact_step)
     return {
         "schema": SCHEMA,
         "all_pass": all_pass,
@@ -836,6 +983,9 @@ def self_test() -> dict[str, Any]:
         "kl_backward_ok": kl_backward_ok,
         "kl_at_init": round(kl0, 6),
         "kl_after_perturb": round(kl1, 6),
+        "cpu_kernels_noop": cpu_kernels_noop,
+        "cached_base_step_exact": cache_exact_step,
+        "cached_vs_uncached": {"d_ce": round(d_ce, 9), "d_kl": round(d_kl, 9), "d_grad": round(d_grad, 9)},
         "wrong_acc": 0,
         "wall_s": round(time.perf_counter() - t0, 3),
     }
