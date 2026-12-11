@@ -135,6 +135,48 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def load_adapter_verdict_tau(adapter_dir: Path) -> float:
+    """Read ``verdict_threshold_tau`` from ``adapter_dir/train_receipt.json``.
+
+    Returns the calibrated threshold as a float.  Returns 0.0 when the file
+    is missing, unreadable, or the key is absent.
+
+    Args:
+        adapter_dir: Directory containing ``train_receipt.json``.
+
+    Returns:
+        Calibrated verdict threshold (>= 0.0), or 0.0 on any error.
+    """
+    receipt_path = adapter_dir / "train_receipt.json"
+    if not receipt_path.is_file():
+        return 0.0
+    try:
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0.0
+    try:
+        tau = float(doc.get("verdict_threshold_tau") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, tau)
+
+
+def decide_calibrated_verdict(lp_approve: float, lp_changes: float, tau: float) -> str:
+    """Return ``"APPROVE"`` when ``(lp_approve - lp_changes) > tau``, else ``"CHANGES_REQUESTED"``.
+
+    Mirrors the live calibration logic in ``axon_train_reviewer_lora.py``.
+
+    Args:
+        lp_approve:  Mean log-probability of the ``" APPROVE"`` candidate.
+        lp_changes:  Mean log-probability of the ``" CHANGES_REQUESTED"`` candidate.
+        tau:         Calibrated decision threshold (from ``train_receipt.json``).
+
+    Returns:
+        ``"APPROVE"`` or ``"CHANGES_REQUESTED"``.
+    """
+    return "APPROVE" if (lp_approve - lp_changes) > tau else "CHANGES_REQUESTED"
+
+
 def validate_reviewer_adapter_safety(
     adapter_name: str,
     adapter_dir: Path,
@@ -204,12 +246,15 @@ def discover_adapter_registry(
     reviewer_adapter_file = reviewer_path / ADAPTER_FILENAME
     reviewer_present = reviewer_path.is_dir() and reviewer_adapter_file.is_file()
     reviewer_sha = sha256_file(reviewer_adapter_file) if reviewer_present else ""
+    reviewer_tau = load_adapter_verdict_tau(reviewer_path) if reviewer_present else 0.0
 
     registry[reviewer_name] = {
         "name": reviewer_name,
         "path": str(reviewer_path),
         "present": reviewer_present,
         "adapter_sha256": reviewer_sha,
+        "verdict_threshold_tau": reviewer_tau,
+        "calibrated_tau_enforced": True,
     }
 
     # Coding adapter
@@ -668,13 +713,60 @@ class Gpu0LoraEngine:
                 input_ids = torch.cat([input_ids[:, :head], input_ids[:, -tail:]], dim=1)
                 input_len = input_ids.shape[1]
 
+            # Calibrated verdict gate for axon-reviewer-lora
+            if model_name == "axon-reviewer-lora":
+                import torch.nn.functional as F  # noqa: F401 — lazy, only in live mode
+
+                tau = float(self.registry.get(model_name, {}).get("verdict_threshold_tau") or 0.0)
+                cand_app = self.tokenizer.encode(" APPROVE", add_special_tokens=False)
+                cand_chg = self.tokenizer.encode(" CHANGES_REQUESTED", add_special_tokens=False)
+                verdict_hdr = self.tokenizer.encode("VERDICT:", add_special_tokens=False)
+                prompt_len = input_ids.shape[1]
+
+                with adapter_ctx, torch.no_grad():
+                    # Single forward pass: teacher-force VERDICT: + APPROVE together
+                    # so the logits at position (prompt_len + len(hdr) - 1) predict
+                    # the first candidate token — matching axon_train_reviewer_lora.py
+                    score_ids = input_ids[0].tolist() + verdict_hdr + cand_app
+                    x = torch.tensor([score_ids], dtype=torch.long, device=self.model.device)
+                    logits = self.model(input_ids=x).logits[0]
+                    start = prompt_len + len(verdict_hdr) - 1
+                    lp = F.log_softmax(logits[start : start + len(cand_app)].float(), dim=-1)
+                    total = torch.zeros((), device=self.model.device, dtype=lp.dtype)
+                    for i, tid in enumerate(cand_app):
+                        total = total + lp[i, tid]
+                    lp_app = float(total / max(len(cand_app), 1))
+
+                    # Second forward for CHANGES_REQUESTED (shorter candidate)
+                    score_ids2 = input_ids[0].tolist() + verdict_hdr + cand_chg
+                    x2 = torch.tensor([score_ids2], dtype=torch.long, device=self.model.device)
+                    logits2 = self.model(input_ids=x2).logits[0]
+                    start2 = prompt_len + len(verdict_hdr) - 1
+                    lp2 = F.log_softmax(logits2[start2 : start2 + len(cand_chg)].float(), dim=-1)
+                    total2 = torch.zeros((), device=self.model.device, dtype=lp2.dtype)
+                    for i, tid in enumerate(cand_chg):
+                        total2 = total2 + lp2[i, tid]
+                    lp_chg = float(total2 / max(len(cand_chg), 1))
+
+                verdict = decide_calibrated_verdict(lp_app, lp_chg, tau)
+                prefix_text = f"VERDICT: {verdict}\n"
+                prefix_ids = self.tokenizer.encode(prefix_text, add_special_tokens=False)
+                input_ids = torch.cat(
+                    [input_ids, torch.tensor([prefix_ids], dtype=torch.long, device=self.model.device)],
+                    dim=1,
+                )
+                input_len = input_ids.shape[1]
+                cont_max_tokens = max(16, max_tokens - len(prefix_ids))
+            else:
+                cont_max_tokens = max_tokens
+
             # Generate
             do_sample = temperature > 0.0
             with adapter_ctx, torch.no_grad():
                 if do_sample:
                     outputs = self.model.generate(
                         input_ids,
-                        max_new_tokens=max_tokens,
+                        max_new_tokens=cont_max_tokens,
                         temperature=temperature,
                         do_sample=True,
                         pad_token_id=self.tokenizer.pad_token_id,
@@ -683,7 +775,7 @@ class Gpu0LoraEngine:
                 else:
                     outputs = self.model.generate(
                         input_ids,
-                        max_new_tokens=max_tokens,
+                        max_new_tokens=cont_max_tokens,
                         do_sample=False,
                         pad_token_id=self.tokenizer.pad_token_id,
                         eos_token_id=self.tokenizer.eos_token_id,
@@ -691,7 +783,12 @@ class Gpu0LoraEngine:
 
             # Decode only newly generated tokens
             generated_ids = outputs[0, input_len:]
-            generated_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            decoded_cont = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+            if model_name == "axon-reviewer-lora":
+                generated_text = prefix_text + decoded_cont
+            else:
+                generated_text = decoded_cont
 
             completion_tokens = generated_ids.shape[0]
             prompt_tokens = input_len
@@ -750,13 +847,19 @@ class Gpu0LoraEngine:
             # Compute new SHA
             new_sha = sha256_file(new_path / ADAPTER_FILENAME)
 
-            # Update registry
-            self.registry[name] = {
+            # Build updated registry entry, carrying forward calibrated tau for reviewer
+            updated_meta: dict[str, Any] = {
                 "name": name,
                 "path": str(new_path),
                 "present": True,
                 "adapter_sha256": new_sha,
             }
+            if name == "axon-reviewer-lora":
+                updated_meta["verdict_threshold_tau"] = load_adapter_verdict_tau(new_path)
+                updated_meta["calibrated_tau_enforced"] = True
+
+            # Update registry
+            self.registry[name] = updated_meta
 
             # Clear CUDA cache
             torch.cuda.empty_cache()
@@ -788,6 +891,7 @@ class Gpu0LoraEngine:
             "ok": True,
             "device": "cuda:0",
             "base_model": self.base_model_path,
+            "calibrated_tau_enforced": True,
             "adapters": adapters_snapshot,
             "stats": {
                 "requests": requests_count,
@@ -1454,7 +1558,71 @@ def self_test() -> bool:
 
     print("[self-test] PASS: validate_reviewer_adapter_safety")
 
-    # Test 8: PayloadTooLargeError (413)
+    # Test 8: load_adapter_verdict_tau
+    print("[self-test] Testing load_adapter_verdict_tau...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adapter_dir = Path(tmpdir) / "adapter"
+        adapter_dir.mkdir()
+        receipt = adapter_dir / "train_receipt.json"
+
+        # Missing receipt -> 0.0
+        tau_missing = load_adapter_verdict_tau(adapter_dir)
+        if tau_missing != 0.0:
+            print(f"[self-test] FAIL: missing receipt should return 0.0, got {tau_missing}")
+            return False
+
+        # Receipt with tau
+        receipt.write_text(json.dumps({"verdict_threshold_tau": 0.25}), encoding="utf-8")
+        tau_read = load_adapter_verdict_tau(adapter_dir)
+        if abs(tau_read - 0.25) > 1e-9:
+            print(f"[self-test] FAIL: expected 0.25, got {tau_read}")
+            return False
+
+        # Invalid JSON -> 0.0
+        receipt.write_text("not json", encoding="utf-8")
+        tau_invalid = load_adapter_verdict_tau(adapter_dir)
+        if tau_invalid != 0.0:
+            print(f"[self-test] FAIL: invalid JSON should return 0.0, got {tau_invalid}")
+            return False
+
+        # No tau key -> 0.0
+        receipt.write_text(json.dumps({"other": 1}), encoding="utf-8")
+        tau_nokey = load_adapter_verdict_tau(adapter_dir)
+        if tau_nokey != 0.0:
+            print(f"[self-test] FAIL: missing tau key should return 0.0, got {tau_nokey}")
+            return False
+
+        print("[self-test] PASS: load_adapter_verdict_tau")
+
+    # Test 9: decide_calibrated_verdict
+    print("[self-test] Testing decide_calibrated_verdict...")
+    # tau=0: margin > 0 -> APPROVE
+    if decide_calibrated_verdict(0.5, 0.0, 0.0) != "APPROVE":
+        print("[self-test] FAIL: tau=0, margin>0 should be APPROVE")
+        return False
+    # tau=0: margin == 0 -> CHANGES_REQUESTED
+    if decide_calibrated_verdict(0.0, 0.0, 0.0) != "CHANGES_REQUESTED":
+        print("[self-test] FAIL: tau=0, margin==0 should be CHANGES_REQUESTED")
+        return False
+    # tau=0: margin < 0 -> CHANGES_REQUESTED
+    if decide_calibrated_verdict(-0.5, 0.0, 0.0) != "CHANGES_REQUESTED":
+        print("[self-test] FAIL: tau=0, margin<0 should be CHANGES_REQUESTED")
+        return False
+    # Positive tau overriding a small positive margin
+    if decide_calibrated_verdict(0.5, 0.0, 1.0) != "CHANGES_REQUESTED":
+        print("[self-test] FAIL: positive tau should override small positive margin")
+        return False
+    # Positive tau, margin > tau -> APPROVE
+    if decide_calibrated_verdict(2.0, 0.0, 1.0) != "APPROVE":
+        print("[self-test] FAIL: margin > tau should be APPROVE")
+        return False
+    # Negative tau (not typical but should work)
+    if decide_calibrated_verdict(0.0, 0.0, -1.0) != "APPROVE":
+        print("[self-test] FAIL: margin 0 > tau=-1 should be APPROVE")
+        return False
+    print("[self-test] PASS: decide_calibrated_verdict")
+
+    # Test 10: PayloadTooLargeError (413)
     print("[self-test] Testing PayloadTooLargeError...")
     from http.client import HTTPConnection
     from http.server import HTTPServer
