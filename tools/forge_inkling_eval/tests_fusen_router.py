@@ -994,5 +994,14 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                 self.assertIn("/v1/media/files/", obj_s["file_url"])
                 self.assertIn("/v1/media/files/", obj_s["srt_url"])
 
+                code_v2, _, body_v2 = self._post("/v1/innervoice/playtest32-v2", {
+                    "room": "room_arena", "rounds": 2, "live_llm": False,
+                })
+                self.assertEqual(code_v2, 200)
+                obj_v2 = _json.loads(body_v2)
+                self.assertTrue(obj_v2["ok"])
+                self.assertEqual(obj_v2["rooms_count"], 4)
+                self.assertIn("/v1/media/files/", obj_v2["multiview_after_url"])
+
 if __name__ == "__main__":
     unittest.main()

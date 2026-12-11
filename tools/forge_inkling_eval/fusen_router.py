@@ -8055,6 +8055,47 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"innervoice/playtest32: {exc}"}).encode("utf-8"))
                 return
+            elif self.path == "/v1/innervoice/playtest32-v2":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    import torch as _torch
+                    import cereworld_world_v2_upgrade as _v2  # type: ignore[import-not-found]
+                    room = str(body.get("room") or "room_arena")
+                    if room not in ("room_sanctum", "room_arena", "room_observatory", "room_market"):
+                        self._send(400, "application/json", b'{"error":"invalid room"}')
+                        return
+                    n_rounds = max(1, min(int(body.get("rounds") or 3), 5))
+                    live_llm = bool(body.get("live_llm", False))
+                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                    res = _v2.run_upgraded_32agent_session(
+                        active_room=room,
+                        n_rounds=n_rounds,
+                        live_llm=live_llm,
+                        device="cuda:0" if _torch.cuda.is_available() else "cpu",
+                        out_dir=out_dir,
+                    )
+                    for k_src, k_url in (
+                        ("multiview_before_png", "multiview_before_url"),
+                        ("multiview_after_png", "multiview_after_url"),
+                        ("layer_a_cam0_png", "layer_a_cam0_url"),
+                        ("layer_b_cam0_png", "layer_b_cam0_url"),
+                        ("usda_path", "usda_url"),
+                    ):
+                        nm = Path(str(res.get(k_src) or "")).name
+                        res[k_url] = f"/v1/media/files/{nm}" if nm else ""
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"innervoice/playtest32-v2: {exc}"}).encode("utf-8"))
+                return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
                 return
