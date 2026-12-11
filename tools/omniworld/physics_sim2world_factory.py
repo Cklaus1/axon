@@ -1541,7 +1541,9 @@ _TRANSLATOR_TASK_TEMPLATES: dict[str, list[dict]] = {
 
 
 def _build_translator_sft_records(verified_episodes: dict[str,
-                                                           list[dict]]) -> list[dict]:
+                                                           list[dict]], *,
+                                   translator_count: int = 2000,
+                                   seed: int = 42) -> list[dict]:
     """ChatML tool-use SFT: NL physical control task -> exact PhysicsCalc JSON
     invocation + verified rollout outcome.
 
@@ -1606,6 +1608,107 @@ def _build_translator_sft_records(verified_episodes: dict[str,
                 "verified_outcome": outcome,
                 "schema": SCHEMA,
             })
+    # Scale beyond the canonical 10 templates with deterministic, simulator-
+    # verified rows.  Cycle envs, vary initial state, goal params, horizon,
+    # cost-weight profile, and NL phrasing.  Deduplicate by user prompt.
+    if translator_count > len(recs):
+        rng = random.Random(seed)
+        # Canonical template bank (already appended) plus the per-env NL
+        # template bank give enough distinct prompts to reach 2000 rows; the
+        # prompt is keyed by the *exact* NL string so uniqueness is strict.
+        _SYSTEM_MSG = ("You are the Cere OmniWorld physics tool "
+                       "translator. Map natural-language physical "
+                       "control tasks to exact PhysicsCalc JSON "
+                       "invocations. Never invent dynamics.")
+        seen_prompts: set[str] = {r["messages"][1]["content"] for r in recs}
+        # Precompute the pool of (phrasing, env) pairs we will cycle through.
+        _phrasing_pool: list[tuple[str, str]] = [
+            (ph, env)
+            for env in ENVS
+            for ph in _TRANSLATOR_NL_TEMPLATES[env]
+        ]
+        # Shuffle deterministically so env coverage stays even.
+        rng.shuffle(_phrasing_pool)
+        # Deterministic suffix generators: cycle horizons and profiles so each
+        # (phrasing, env) pair can produce multiple unique prompts by varying
+        # the target-setpoint description embedded in the NL string.
+        _horizons = (16, 32, 48, 64)
+        _profiles = ("balanced", "energy_saver",
+                     "fast_tracking", "safety_first")
+        # Use a combined counter: pool_idx cycles through phrasings, combo_idx
+        # cycles through (horizon, profile) pairs.  This guarantees
+        # len(pool) * 16 = 2400 unique prompts, enough for 2000.
+        _pool_len = len(_phrasing_pool)
+        max_attempts = max(50000, translator_count * 30)
+        attempts = 0
+        combo_idx = 0
+        while len(recs) < translator_count and attempts < max_attempts:
+            attempts += 1
+            pool_idx = attempts % _pool_len
+            combo_idx = (attempts // _pool_len) % 16
+            phrasing, env_name = _phrasing_pool[pool_idx]
+            horizon = _horizons[combo_idx % len(_horizons)]
+            profile = _profiles[combo_idx // len(_horizons)]
+            spec = get_env(env_name)
+            # Vary initial state: sample fresh from the env's rng; when real
+            # verified episodes are supplied we reuse one of their states to
+            # keep the dataset grounded in the simulator's own trajectories.
+            eps = verified_episodes.get(env_name) or []
+            init_state: list[float] | None = None
+            if eps and rng.random() < 0.5:
+                ep = eps[rng.randrange(len(eps))]
+                if ep:
+                    idx = rng.randrange(len(ep))
+                    init_state = [float(v) for v in ep[idx]["state"]]
+            if init_state is None:
+                init_state = [float(v) for v in spec.initial_state(rng)]
+            init_state = [round(float(v), 4) for v in init_state]
+            cost_weights = _translator_cost_weights_for(profile, spec.contact)
+            controller_name, target_state, _ = _translator_generate_task(
+                env_name, spec, rng)
+            target_desc = ", ".join(
+                f"{k}={v}" for k, v in sorted(target_state.items())
+            )
+            init_desc = "[" + ", ".join(f"{v:.4f}" for v in init_state) + "]"
+            nl = (
+                f"{phrasing} "
+                f"Initial state: {init_desc}. "
+                f"Target: {{{target_desc}}}. "
+                f"Use controller={controller_name}, horizon={horizon}, profile={profile}."
+            )
+            if nl in seen_prompts:
+                continue
+            invocation = {
+                "tool": "PhysicsCalc",
+                "env": env_name,
+                "controller": controller_name,
+                "target_state": target_state,
+                "cbf_safety_bounds": _cbf_bounds_for(env_name),
+                "cost_weights": cost_weights,
+                "horizon": int(horizon),
+                "initial_state": [float(v) for v in init_state],
+            }
+            traj = _translator_rollout(env_name, spec, init_state,
+                                       controller_name, target_state,
+                                       int(horizon))
+            if not all(_is_finite_vec(s) for s in traj):
+                continue
+            outcome = _rollout_outcome(env_name, traj)
+            if not outcome["all_states_finite"]:
+                continue
+            seen_prompts.add(nl)
+            recs.append({
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_MSG},
+                    {"role": "user", "content": nl},
+                    {"role": "assistant",
+                     "content": json.dumps(invocation, sort_keys=True)},
+                ],
+                "env": env_name,
+                "invocation": invocation,
+                "verified_outcome": outcome,
+                "schema": SCHEMA,
+            })
     return recs
 
 
@@ -1622,9 +1725,274 @@ def _cbf_bounds_for(env_name: str) -> dict:
     return bounds
 
 
+# ---------------------------------------------------------------------------
+# Scaling helpers for the expanded translator SFT (L4.c).
+# ---------------------------------------------------------------------------
+
+_TRANSLATOR_COST_PROFILES: dict[str, dict] = {
+    "balanced": {"state_tracking": 1.0, "control_effort": 0.01,
+                 "energy": 0.001, "contact_safety": None},
+    "energy_saver": {"state_tracking": 0.6, "control_effort": 0.05,
+                     "energy": 0.02, "contact_safety": None},
+    "fast_tracking": {"state_tracking": 2.0, "control_effort": 0.005,
+                      "energy": 0.0005, "contact_safety": None},
+    "safety_first": {"state_tracking": 0.8, "control_effort": 0.02,
+                     "energy": 0.001, "contact_safety": 2.0},
+}
+
+
+def _translator_cost_weights_for(profile: str, contact: bool) -> dict:
+    """Deterministic cost-weight dict for a named profile; ``contact_safety``
+    falls back to 1.0 on contact envs when the profile leaves it unset."""
+    base = _TRANSLATOR_COST_PROFILES[profile]
+    weights = dict(base)
+    if weights.get("contact_safety") is None:
+        weights["contact_safety"] = 1.0 if contact else 0.0
+    return {k: float(v) for k, v in weights.items()}
+
+
+_TRANSLATOR_NL_TEMPLATES: dict[str, list[str]] = {
+    "pendulum_swingup": [
+        "Swing the pendulum up to the upright position and hold it there.",
+        "Bring the pendulum to a stable rest at the bottom.",
+        "Pump energy into the pendulum until it reaches upright.",
+        "Stabilize the pendulum at the inverted equilibrium point.",
+        "Get the pendulum from its current angle to straight-up and stay there.",
+        "Drive the pendulum to the upright position using energy shaping.",
+        "Swing the pendulum upward and capture it at the top.",
+        "Use LQR capture to hold the pendulum at theta = pi.",
+        "Bring the pendulum to the unstable equilibrium and stabilize it.",
+        "Swing up the pendulum from a low-energy initial state.",
+        "Achieve and maintain the inverted pendulum configuration.",
+        "Control the pendulum to reach and hold the vertical-up pose.",
+        "Apply energy-shaping torque to swing the pendulum upright.",
+        "Transition the pendulum from downward to upward equilibrium.",
+        "Regulate the pendulum angle to pi radians and hold it steady.",
+        "Swing the pendulum to vertical and reject small disturbances.",
+        "Drive the pendulum to the top and keep it there via feedback.",
+        "Stabilize the pendulum at its unstable upright equilibrium.",
+        "Bring the pendulum from rest at the bottom to upright.",
+        "Use energy pumping to swing the pendulum to the top position.",
+        "Hold the pendulum at theta = pi despite initial perturbations.",
+        "Swing the pendulum upward and capture it with LQR feedback.",
+        "Achieve the inverted pendulum configuration from a low state.",
+        "Control the pendulum to reach vertical-up and stay there.",
+        "Apply torque to bring the pendulum to the upright hold point.",
+        "Swing the pendulum to pi radians and stabilize at the top.",
+        "Transition from downward to upward using energy shaping.",
+        "Regulate the pendulum to the inverted equilibrium and hold.",
+        "Bring the pendulum to upright via iterative energy pumping.",
+        "Drive the pendulum to vertical-up and maintain via feedback.",
+    ],
+    "cartpole_balance": [
+        "Balance the pole upright while keeping the cart near the origin.",
+        "Drive the cart to the target position and keep the pole balanced.",
+        "Move the cart to the goal while holding the pole vertical.",
+        "Track the cart position setpoint and reject pole tilts.",
+        "Stabilize the cart-pole system at the requested cart coordinate.",
+        "Swing the cart to the target and balance the pole upright.",
+        "Regulate the cart position while maintaining pole verticality.",
+        "Balance the pole at theta = pi and track the cart setpoint.",
+        "Use full-state feedback to stabilize the cart-pole at the goal.",
+        "Drive the cart to the waypoint and reject pole-angle disturbances.",
+        "Hold the pole upright while moving the cart to the target x.",
+        "Achieve cart-pole balance at the commanded horizontal position.",
+        "Control the cart to track the reference while stabilizing the pole.",
+        "Swing up the pole and stabilize the cart at the setpoint.",
+        "Maintain pole verticality and drive the cart to the goal.",
+        "Regulate both pole angle and cart position to their targets.",
+        "Balance the inverted pole and track the cart coordinate setpoint.",
+        "Apply LQR torque to hold the pole upright at the target cart pos.",
+        "Drive the cart to x_ref while keeping the pole at theta = pi.",
+        "Stabilize the cart-pole at the commanded horizontal coordinate.",
+        "Use state feedback to balance the pole and position the cart.",
+        "Hold the pole vertical and move the cart to the reference point.",
+        "Track the cart setpoint while rejecting pole-angle perturbations.",
+        "Achieve cart-pole equilibrium at the desired cart location.",
+        "Regulate the pole to upright and drive the cart to the target.",
+        "Balance the pole at pi and stabilize the cart at x_ref.",
+        "Swing the pole upright and hold the cart at the commanded position.",
+        "Control cart position and pole angle to their simultaneous targets.",
+        "Maintain inverted pole configuration at the target cart coordinate.",
+        "Drive cart to goal with pole held vertical via full-state feedback.",
+    ],
+    "double_pendulum_chaos": [
+        "Suppress the chaotic double pendulum into its downward equilibrium.",
+        "Damp both pendulum links toward vertical-down while rejecting noise.",
+        "Bring the double pendulum to rest at its lowest energy state.",
+        "Stabilize the two-link pendulum against chaotic divergence.",
+        "Drive both links of the double pendulum toward the hanging rest pose.",
+        "Suppress the chaotic motion of the double pendulum to rest.",
+        "Stabilize both links of the double pendulum at the downward pose.",
+        "Damp the double pendulum to its stable equilibrium configuration.",
+        "Bring the two-link pendulum to rest at the vertical-down position.",
+        "Reject chaos in the double pendulum and drive it to equilibrium.",
+        "Stabilize the double pendulum against Lyapunov divergence.",
+        "Control both joints of the double pendulum toward hanging rest.",
+        "Suppress chaotic swinging and settle the double pendulum downward.",
+        "Drive the double pendulum to its minimum-energy rest state.",
+        "Stabilize the two-link system at the downward equilibrium.",
+        "Damp both links to vertical-down while rejecting initial chaos.",
+        "Bring the chaotic double pendulum to a stable downward rest.",
+        "Regulate both links of the double pendulum toward the hanging pose.",
+        "Suppress divergence in the double pendulum and reach equilibrium.",
+        "Stabilize the double pendulum at theta1 = 0 and theta2 = 0.",
+        "Drive both links downward and hold the double pendulum at rest.",
+        "Reject chaotic instability in the two-link pendulum.",
+        "Control the double pendulum to its lowest-energy configuration.",
+        "Damp the double pendulum to vertical-down with PD feedback.",
+        "Stabilize both joints at the hanging equilibrium of the double pend.",
+        "Suppress the chaotic dynamics and reach the downward rest pose.",
+        "Bring the double pendulum links to rest at theta1 = theta2 = 0.",
+        "Drive the two-link pendulum toward its stable vertical-down state.",
+        "Regulate chaotic double-pendulum motion to the hanging equilibrium.",
+        "Stabilize the double pendulum against sensitivity to initial conditions.",
+    ],
+    "planar_quadrotor_2d": [
+        "Hover the planar quadrotor at the requested altitude over the origin.",
+        "Fly the quadrotor to the target waypoint and hold altitude.",
+        "Navigate the quadrotor to the waypoint with smooth attitude control.",
+        "Track the quadrotor position setpoint in the vertical plane.",
+        "Regulate the quadrotor to the commanded (x, z) point and keep it steady.",
+        "Hover the quadrotor at the target (x, z) coordinate.",
+        "Fly to the waypoint and maintain position in the vertical plane.",
+        "Control the quadrotor to reach and hold the target waypoint.",
+        "Navigate the planar quadrotor to the commanded hover point.",
+        "Track the quadrotor x-z setpoint with smooth thrust control.",
+        "Hold the quadrotor at the target altitude and lateral position.",
+        "Drive the quadrotor to the waypoint and reject disturbances.",
+        "Stabilize the quadrotor at the commanded (x, z) hover position.",
+        "Fly the planar quadrotor to the target and maintain hover.",
+        "Regulate quadrotor position to the requested waypoint in 2D.",
+        "Control thrust and attitude to reach the quadrotor waypoint.",
+        "Hover the quadrotor at the target coordinate despite perturbations.",
+        "Navigate to the (x, z) setpoint and hold the quadrotor steady.",
+        "Track the quadrotor waypoint in the vertical plane via PD control.",
+        "Fly the quadrotor to the commanded hover point and stabilize.",
+        "Regulate the quadrotor to the target altitude and lateral offset.",
+        "Control the planar quadrotor to reach and hold the waypoint.",
+        "Maintain quadrotor hover at the requested (x, z) coordinate.",
+        "Drive the quadrotor to the target position with smooth attitude.",
+        "Stabilize the quadrotor at the commanded hover waypoint.",
+        "Navigate the 2D quadrotor to the setpoint and reject drift.",
+        "Hover at the target (x, z) while rejecting external disturbances.",
+        "Track the quadrotor waypoint with position-feedback control.",
+        "Fly to the commanded hover point and maintain steady state.",
+        "Regulate the quadrotor's vertical-plane position to the target.",
+    ],
+    "elastic_hopper_contact": [
+        "Make the elastic hopper bounce to the target altitude.",
+        "Hop the spring-loaded legged robot while keeping pitch upright.",
+        "Regulate the hopper's average flight height to the setpoint.",
+        "Control the legged spring hopper to a stable bounce height.",
+        "Maintain the hopper at the commanded altitude with level pitch.",
+        "Bounce the elastic hopper to the target height with upright pitch.",
+        "Hop at the commanded altitude while stabilizing the robot body.",
+        "Regulate the spring-leg hopper's flight height via leg stiffness.",
+        "Control the hopper to reach and maintain the target bounce height.",
+        "Make the elastic hopper hop steadily at the requested altitude.",
+        "Drive the legged hopper to the target height with level attitude.",
+        "Maintain stable bouncing at the commanded flight altitude.",
+        "Hop the spring-loaded robot to the setpoint and hold pitch level.",
+        "Regulate the hopper's average height via leg force modulation.",
+        "Bounce the elastic hopper at the target altitude with stable pitch.",
+        "Control the legged spring system to reach the commanded hop height.",
+        "Maintain the hopper's flight altitude via spring-leg PD control.",
+        "Hop the robot to the target height and reject altitude perturbations.",
+        "Regulate elastic hopper bounce to the setpoint with upright body.",
+        "Drive the spring-leg hopper to steady bouncing at the target height.",
+        "Control hopper altitude via leg stiffness modulation.",
+        "Make the elastic hopper bounce steadily at the commanded height.",
+        "Maintain level pitch while hopping at the target altitude.",
+        "Regulate the legged robot's flight height to the setpoint.",
+        "Hop the spring-loaded mechanism to the target bounce height.",
+        "Control the elastic hopper to stable periodic bouncing at altitude.",
+        "Drive the hopper to the commanded height with stable contact dynamics.",
+        "Maintain the spring-leg hopper at the requested flight altitude.",
+        "Bounce the elastic robot to the target height with PD leg control.",
+        "Regulate hopper flight height via spring-leg force modulation.",
+    ],
+}
+
+
+def _translator_round(v: float, nd: int = 3) -> float:
+    return round(float(v), nd)
+
+
+def _translator_generate_task(env_name: str, spec: Any, rng: random.Random
+                              ) -> tuple[str, dict, str]:
+    """Sample a deterministic (controller, target_state, NL prompt) triple for
+    a generated translator row.  Goal parameters are randomized within the
+    env's physically sensible ranges; the NL phrasing is chosen from a
+    per-env template bank so prompts stay diverse yet grammatical."""
+    phrasing = rng.choice(_TRANSLATOR_NL_TEMPLATES[env_name])
+    if env_name == "pendulum_swingup":
+        controller = "energy_shaping_lqr"
+        # Upright hold is the canonical swing-up goal; vary the prompt only.
+        target_state = {"theta": math.pi, "omega": 0.0}
+        return controller, target_state, phrasing
+    if env_name == "cartpole_balance":
+        controller = "lqr_full_state_feedback"
+        target_x = _translator_round(rng.uniform(-2.0, 2.0), 2)
+        target_state = {"x": target_x, "theta": math.pi}
+        return controller, target_state, phrasing
+    if env_name == "double_pendulum_chaos":
+        controller = "pd_stabilization"
+        target_state = {"th1": 0.0, "th2": 0.0}
+        return controller, target_state, phrasing
+    if env_name == "planar_quadrotor_2d":
+        controller = "pd_hover_waypoint"
+        wx = _translator_round(rng.uniform(-5.0, 5.0), 2)
+        wz = _translator_round(rng.uniform(2.0, 6.0), 2)
+        target_state = {"x": wx, "z": wz}
+        return controller, target_state, phrasing
+    # elastic_hopper_contact
+    controller = "spring_leg_pd_hop"
+    target_z = _translator_round(rng.uniform(0.4, 0.9), 2)
+    target_state = {"z": target_z, "pitch": 0.0}
+    return controller, target_state, phrasing
+
+
+def _translator_rollout(env_name: str, spec: Any, init_state: list[float],
+                        controller_name: str, target_state: dict,
+                        horizon: int) -> list[list[float]]:
+    """Run the REAL analytical nominal rollout for ``horizon`` steps under the
+    env's controller, wiring env-specific setpoints (quadrotor waypoint,
+    hopper target altitude) from ``target_state``."""
+    traj: list[list[float]] = [list(init_state)]
+    cur = list(init_state)
+    params = dict(spec.nominal_params)
+    for _ in range(horizon):
+        if env_name == "planar_quadrotor_2d":
+            u = spec.controller(cur, params,
+                                waypoint=(float(target_state.get("x", 0.0)),
+                                          float(target_state.get("z", 3.0))))
+        elif env_name == "elastic_hopper_contact":
+            u = hopper_controller(cur, params,
+                                  float(target_state.get("z", 0.6)))
+        elif env_name == "cartpole_balance":
+            u = cartpole_controller(cur, params,
+                                    float(target_state.get("x", 0.0)))
+        elif env_name == "pendulum_swingup":
+            u = pendulum_controller(cur, params,
+                                    float(target_state.get("theta",
+                                                            math.pi)))
+        else:
+            u = spec.controller(cur, params)
+        # pendulum / cartpole controllers return a scalar torque; step_nominal
+        # expects a list, so normalize.
+        if not isinstance(u, list):
+            u = [float(u)]
+        cur = spec.step_nominal(cur, u, params)
+        traj.append(list(cur))
+    return traj
+
+
+
 def emit_training_datasets(out_dir: str | Path,
                             transitions: list[dict],
-                            seed: int = 42) -> dict:
+                            seed: int = 42,
+                            translator_count: int = 2000) -> dict:
     """Layer 4 entry point: gate on Layer 3, emit the three verified JSONL
     datasets into ``out_dir``, return the emission summary."""
     out_dir = assert_safe_out_dir(out_dir)
@@ -1644,7 +2012,8 @@ def emit_training_datasets(out_dir: str | Path,
     rng = random.Random(seed)
     residual_recs = _build_residual_sft_records(transitions, verified_eps)
     dpo_recs = _build_counterfactual_dpo_records(transitions, verified_eps, rng)
-    translator_recs = _build_translator_sft_records(verified_by_env)
+    translator_recs = _build_translator_sft_records(
+        verified_by_env, translator_count=translator_count, seed=seed)
 
     paths = {
         "residual_sft": out_dir / RESIDUAL_SFT_FILENAME,
@@ -1844,13 +2213,15 @@ def write_factory_receipt(telemetry_dir: str | Path,
 # ---------------------------------------------------------------------------
 
 def run_factory(episodes_per_env: int, steps: int, seed: int,
-                out_dir: str | Path, telemetry_dir: str | Path) -> dict:
+                out_dir: str | Path, telemetry_dir: str | Path,
+                translator_count: int = 2000) -> dict:
     """Full pipeline: harvest -> verify -> emit -> DAgger queue -> receipt."""
     t0 = time.time()
     transitions = harvest_mixed_trajectories(episodes_per_env=episodes_per_env,
                                              steps=steps, seed=seed)
     bank_verification = verify_whole_bank(transitions)
-    emission = emit_training_datasets(out_dir, transitions, seed=seed)
+    emission = emit_training_datasets(out_dir, transitions, seed=seed,
+                                      translator_count=translator_count)
     dagger_queue = select_high_surprise_for_dagger(
         transitions, threshold_rmse=DAGGER_DEFAULT_THRESHOLD)
     nas_report = probe_nas_models()
@@ -1888,6 +2259,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--episodes-per-env", type=int, default=6)
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--translator-count", type=int, default=2000,
+                    help="number of PhysicsCalc translator SFT rows to emit "
+                         "(default 2000; 10 canonical rows are always kept)")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -1901,7 +2275,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     summary = run_factory(args.episodes_per_env, args.steps, args.seed,
-                          args.out_dir, args.telemetry_dir)
+                          args.out_dir, args.telemetry_dir,
+                          translator_count=args.translator_count)
     print(json.dumps({k: summary[k] for k in (
         "schema", "transitions", "bank_verification",
         "dagger_high_surprise_count", "emission", "receipt_path",
@@ -2181,7 +2556,7 @@ class PhysicsFactorySelfTest(unittest.TestCase):
         for ep_id, episode in grouped.items():
             env = episode[0]["env"]
             by_env.setdefault(env, []).append(episode)
-        recs = _build_translator_sft_records(by_env)
+        recs = _build_translator_sft_records(by_env, translator_count=0)
         self.assertEqual(len(recs), sum(len(v) for v in
                                         _TRANSLATOR_TASK_TEMPLATES.values()))
         for rec in recs:
@@ -2199,6 +2574,46 @@ class PhysicsFactorySelfTest(unittest.TestCase):
             self.assertEqual(rec["messages"][1]["role"], "user")
             self.assertEqual(rec["messages"][2]["role"], "assistant")
             json.dumps(inv)  # must serialize
+
+    def test_translator_sft_scales_to_translator_count(self) -> None:
+        """_build_translator_sft_records with translator_count=50, seed=7 must
+        emit exactly 50 unique, finite, exact-JSON PhysicsCalc invocations
+        spanning all 5 envs with valid verified_outcome."""
+        recs = _build_translator_sft_records({}, translator_count=50, seed=7)
+        self.assertEqual(len(recs), 50)
+        prompts: set[str] = set()
+        envs_seen: set[str] = set()
+        for rec in recs:
+            # ChatML structure.
+            self.assertEqual(rec["messages"][0]["role"], "system")
+            self.assertEqual(rec["messages"][1]["role"], "user")
+            self.assertEqual(rec["messages"][2]["role"], "assistant")
+            nl = rec["messages"][1]["content"]
+            self.assertNotIn(nl, prompts, f"duplicate NL prompt: {nl!r}")
+            prompts.add(nl)
+            envs_seen.add(rec["env"])
+            inv = rec["invocation"]
+            self.assertEqual(inv["tool"], "PhysicsCalc")
+            self.assertEqual(inv["env"], rec["env"])
+            self.assertIn("cbf_safety_bounds", inv)
+            self.assertIn("cost_weights", inv)
+            self.assertIn("horizon", inv)
+            self.assertIn("initial_state", inv)
+            self.assertIn("target_state", inv)
+            self.assertIn("controller", inv)
+            # Exact-JSON assistant turn must parse back to the invocation.
+            parsed = json.loads(rec["messages"][2]["content"])
+            self.assertEqual(parsed, inv)
+            # Verified outcome is finite and well-formed.
+            outcome = rec["verified_outcome"]
+            self.assertTrue(outcome["all_states_finite"])
+            self.assertTrue(math.isfinite(outcome["final_energy"]))
+            self.assertTrue(math.isfinite(outcome["drift_from_start"]))
+            self.assertEqual(outcome["horizon"], inv["horizon"])
+            self.assertTrue(all(math.isfinite(v)
+                                for v in outcome["final_state"]))
+        self.assertEqual(envs_seen, set(ENVS),
+                         "generated rows must span all 5 envs")
 
     # -- Layer 5: DAgger + catalog ---------------------------------------------
 
