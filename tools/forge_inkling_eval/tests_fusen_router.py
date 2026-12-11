@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -866,6 +866,65 @@ class SafeMediaFileTests(unittest.TestCase):
                 else:
                     os.environ["FUSEN_MEDIA_DIR"] = old_dir
 
+
+import json as _json
+import urllib.error
+import urllib.request
+
+
+class TestOmniWorldEndpoints(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp()
+        eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _get(self, path: str) -> tuple[int, str, bytes]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type", ""), e.read()
+
+    def _post(self, path: str, body: dict) -> tuple[int, str, bytes]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = _json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type", ""), e.read()
+
+    def test_omni_viewer_returns_html_with_canvas(self):
+        code, ctype, body = self._get("/v1/media/omni-viewer")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn(b"<canvas", body)
+
+    def test_omniworld_state_returns_merkle_and_usda(self):
+        code, ctype, body = self._get("/v1/omniworld/state")
+        self.assertEqual(code, 200)
+        self.assertIn("application/json", ctype)
+        obj = _json.loads(body)
+        self.assertIn("merkle_root", obj)
+        self.assertIn("usda", obj)
+        self.assertIn("state", obj)
+
+    def test_omniworld_imagine_returns_diag_tuples_and_repaired_skills(self):
+        code, ctype, body = self._post("/v1/omniworld/imagine", {"prompt": "bpm 120"})
+        self.assertEqual(code, 200)
+        obj = _json.loads(body)
+        self.assertIn("diag_tuples", obj)
+        self.assertIn("repaired_skills", obj)
+        self.assertIn("after_merkle", obj)
 
 if __name__ == "__main__":
     unittest.main()

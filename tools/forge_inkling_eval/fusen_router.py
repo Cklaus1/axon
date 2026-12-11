@@ -68,6 +68,27 @@ import loopgate_optimizer as lgo  # noqa: E402
 import megabrain_harvest as mbh  # noqa: E402
 import pipeline_telemetry as ptel  # noqa: E402
 
+# ---------------------------------------------------------------------------
+# OmniWorld unified engine singleton (process-wide, thread-safe)
+# ---------------------------------------------------------------------------
+_omniworld_state: "Any | None" = None
+_omniworld_lock = threading.RLock()
+
+
+def _get_omniworld_state():
+    """Lazily return the process-wide UnifiedMerkleWorldState singleton."""
+    global _omniworld_state
+    with _omniworld_lock:
+        if _omniworld_state is None:
+            _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+            if _omni_dir not in sys.path:
+                sys.path.insert(0, _omni_dir)
+            from cereworld_unified_engine import UnifiedMerkleWorldState  # type: ignore[import-not-found]
+            _omniworld_state = UnifiedMerkleWorldState()
+        return _omniworld_state
+
+
+
 try:  # Wave 5 Pillar B (#417/#418/#427) — graceful when the module is absent
     from fusen_wave5_routing import (
         COMPLEXITY_FAST,
@@ -7380,6 +7401,27 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
                 self._send(200, "text/html; charset=utf-8", _render_media_player_html(filename))
+            elif self.path == "/v1/media/omni-viewer":
+                try:
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    from cereworld_unified_engine import render_omni_browser_html  # type: ignore[import-not-found]
+                    html = render_omni_browser_html()
+                    if isinstance(html, bytes):
+                        self._send(200, "text/html; charset=utf-8", html)
+                    else:
+                        self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omniworld/state":
+                try:
+                    with _omniworld_lock:
+                        state = _get_omniworld_state()
+                        payload = json.dumps({"merkle_root": state.merkle_root(), "state": state.to_dict(), "usda": state.to_usda()}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/state: {exc}"}).encode("utf-8"))
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 
@@ -7639,6 +7681,42 @@ def make_handler(engine: FusenRouterEngine):
                 shape = "anthropic"
             elif self.path.startswith("/v1/chat/completions"):
                 shape = "openai"
+            elif self.path == "/v1/omniworld/imagine":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    state = _get_omniworld_state()
+                    from cereworld_unified_engine import (  # type: ignore[import-not-found]
+                        imagine_simulate_repair,
+                    )
+                    skills = body.get("skills") or []
+                    if not skills:
+                        prompt = str(body.get("prompt") or "").lower()
+                        if "bpm" in prompt:
+                            skills = [{"skill": "orbit_beat_drop", "args": {"bpm": 120, "intensity": 0.5}}]
+                        elif "rain" in prompt:
+                            skills = [{"skill": "set_physics_env", "args": {"gravity": 9.81, "wind": 0.1, "friction": 0.05}}]
+                        elif "spawn" in prompt:
+                            skills = [{"skill": "spawn_entity", "args": {"prim_id": "entity_1", "pos": [0, 0, 0], "scale": [1, 1, 1], "color": "blue", "mass": 1.0}}]
+                        elif "gravity" in prompt:
+                            skills = [{"skill": "set_physics_env", "args": {"gravity": 9.81, "wind": 0.0, "friction": 0.0}}]
+                        elif "economy" in prompt or "resource" in prompt:
+                            skills = [{"skill": "rebalance_economy", "args": {"resource": "general", "delta": 0.0}}]
+                        else:
+                            skills = [{"skill": "conservation_check"}]
+                    with _omniworld_lock:
+                        result = imagine_simulate_repair(state, skills, rollout_steps=int(body.get("rollout_steps") or 10))
+                        out = {
+                            "diag_tuples": result.get("diag_tuples", []),
+                            "repaired_skills": result.get("repaired_skills", []),
+                            "after_merkle": result.get("after_merkle", ""),
+                            "usda": state.to_usda(),
+                            "state": state.to_dict(),
+                        }
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/imagine: {exc}"}).encode("utf-8"))
+                return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
                 return
