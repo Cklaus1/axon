@@ -62,11 +62,8 @@ DEFAULT_LEADERBOARD = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_FULL40_ALIGN
 
 INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 CORPUS_FILES: tuple[tuple[Path, str, float], ...] = (
-    (INTAKE_DIR / "micode_coding_dpo.jsonl", "neon_escalation", 3.0),
-    (INTAKE_DIR / "axon_lang_metal_sft.jsonl", "axon_lang_metal", 3.0),
-    (INTAKE_DIR / "swesmith_closed_loop_dpo.jsonl", "swesmith", 2.5),
-    (INTAKE_DIR / "micode_coding_sft.jsonl", "local_sft", 1.5),
-    (INTAKE_DIR / "omniworld_multiview_zpd_master.jsonl", "multiview_zpd", 1.5),
+    (INTAKE_DIR / "verifier_backed_super_teacher_dpo.jsonl", "verifier_backed", 3.0),
+    (INTAKE_DIR / "axon_lang_dpo.jsonl", "axon_lang_dpo", 3.0),
 )
 
 FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = (
@@ -305,20 +302,29 @@ def load_qwen4_35b_full40(
 def load_aligned_corpus(
     tokenizer_json: Path,
     *,
-    max_examples: int = 240,
-    max_len: int = 384,
+    max_examples: int = 320,
+    max_len: int = 512,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Load clean chat-formatted examples with exact loss_mask on assistant tokens ONLY."""
+    """Load clean chat-formatted examples with exact loss_mask on assistant tokens ONLY.
+
+    Chat template matches Qwen4-35B-A3B serving chat_template.jinja byte-for-byte:
+      prefix ends with '<|im_start|>assistant\n<think></think>' (outside loss_mask)
+      suffix is '{response}<|im_end|>'
+
+    Corpus: verifier-backed super-teacher DPO (Python + Rust, shuffled for balance)
+    + Axon-Lang DPO + clean non-canary Axon/Physics/AXBP anchors. Skips 'diff --git'
+    and raw JSON rows, and NEVER truncates responses mid-block.
+    """
     from tokenizers import Tokenizer  # type: ignore
 
     tok = Tokenizer.from_file(str(tokenizer_json))
     rng = random.Random(seed)
     raw_items: list[dict[str, Any]] = []
-    stats = {"scanned": 0, "blocked": 0, "kept": 0, "by_source": {}}
+    stats = {"scanned": 0, "blocked": 0, "kept": 0, "skipped_diff": 0, "skipped_json": 0,
+             "skipped_truncate": 0, "by_source": {}}
 
-    # High-signal general Axon-Lang syntax/idiom anchor examples (non-canary!) so the
-    # 40-layer model learns clean Axon-Lang syntax alongside Neon escalations & ZPD rows.
+    # Clean non-canary Axon-Lang syntax anchors (strictly disjoint from HOLDOUT_FORBIDDEN)
     axon_syntax_anchors = [
         (
             "Write valid Axon-Lang code defining `fn abs_i64(x: i64) -> i64` returning the absolute value of x.",
@@ -338,13 +344,63 @@ def load_aligned_corpus(
         ),
     ]
     for p, r in axon_syntax_anchors:
-        raw_items.append({"prompt": p, "response": r, "source": "axon_idiom_anchor", "weight": 4.0})
+        raw_items.append({"prompt": p, "response": r, "source": "axon_idiom_anchor", "weight": 3.5})
 
+    # Clean non-canary Symplectic Physics anchors (strictly disjoint from all Suite A/B physics tasks)
+    physics_anchors = [
+        (
+            "Write a Python function `kepler_2d_leapfrog(x, y, vx, vy, mu, dt, steps) -> tuple[float, float, float, float]` "
+            "integrating a 2D central gravity orbit with velocity-Verlet (symplectic leapfrog).",
+            "```python\nimport math\n\ndef kepler_2d_leapfrog(x, y, vx, vy, mu, dt, steps):\n"
+            "    def accel(px, py):\n"
+            "        r2 = px * px + py * py\n"
+            "        inv_r3 = 1.0 / (r2 * math.sqrt(r2))\n"
+            "        return -mu * px * inv_r3, -mu * py * inv_r3\n"
+            "    ax, ay = accel(x, y)\n"
+            "    for _ in range(steps):\n"
+            "        vx += 0.5 * ax * dt\n"
+            "        vy += 0.5 * ay * dt\n"
+            "        x += vx * dt\n"
+            "        y += vy * dt\n"
+            "        ax, ay = accel(x, y)\n"
+            "        vx += 0.5 * ax * dt\n"
+            "        vy += 0.5 * ay * dt\n"
+            "    return x, y, vx, vy\n```",
+        ),
+        (
+            "Write a Python function `sphere_overlap_3d(c1, r1, c2, r2) -> bool` checking whether two 3D spheres overlap.",
+            "```python\ndef sphere_overlap_3d(c1, r1, c2, r2):\n"
+            "    dx = c1[0] - c2[0]\n"
+            "    dy = c1[1] - c2[1]\n"
+            "    dz = c1[2] - c2[2]\n"
+            "    rs = r1 + r2\n"
+            "    return (dx * dx + dy * dy + dz * dz) <= rs * rs\n```",
+        ),
+    ]
+    for p, r in physics_anchors:
+        raw_items.append({"prompt": p, "response": r, "source": "physics_anchor", "weight": 2.5})
+
+    # Clean non-canary AXBP IR anchors (strictly disjoint from HOLDOUT_FORBIDDEN)
+    axbp_anchors = [
+        (
+            "Write a Python function `axbp_decode(instr: str) -> tuple[int, int]` that decodes a 5-char hex AXBP "
+            "instruction address (2 hex digits for register + 3 hex digits for slot) into (register, slot).",
+            "```python\ndef axbp_decode(instr: str):\n"
+            "    if len(instr) != 5:\n"
+            "        raise ValueError('Expected 5 hex chars')\n"
+            "    return int(instr[:2], 16), int(instr[2:], 16)\n```",
+        ),
+    ]
+    for p, r in axbp_anchors:
+        raw_items.append({"prompt": p, "response": r, "source": "axbp_anchor", "weight": 2.0})
+
+    # File-based corpora: verifier-backed DPO (Python + Rust) + Axon-Lang DPO.
+    # Load all clean candidates and shuffle per file so Rust & diverse families are balanced.
     for fpath, src_name, weight in CORPUS_FILES:
         if not fpath.is_file():
             continue
-        taken = 0
-        limit = 80 if src_name == "multiview_zpd" else 60
+        candidates: list[dict[str, Any]] = []
+        limit = 180 if src_name == "verifier_backed" else 100
         with fpath.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if not line.strip():
@@ -358,35 +414,57 @@ def load_aligned_corpus(
                 r = str(row.get("chosen") or row.get("response") or "").strip()
                 if not p or not r or len(r) < 16:
                     continue
+                if r.startswith("diff --git"):
+                    stats["skipped_diff"] += 1
+                    continue
+                if r.startswith("{") or r.startswith("["):
+                    stats["skipped_json"] += 1
+                    continue
                 if is_holdout_or_canary_contaminated(p, r):
                     stats["blocked"] += 1
                     continue
-                raw_items.append({"prompt": p[:700], "response": r[:900], "source": src_name, "weight": weight})
-                taken += 1
-                if taken >= limit:
-                    break
-        stats["by_source"][src_name] = taken
+                if src_name == "axon_lang_dpo" and not r.startswith("```"):
+                    r = f"```axon\n{r}\n```"
+                candidates.append({"prompt": p, "response": r, "source": src_name, "weight": weight})
+        rng.shuffle(candidates)
+        selected = candidates[:limit]
+        raw_items.extend(selected)
+        stats["by_source"][src_name] = len(selected)
 
     rng.shuffle(raw_items)
+
+    # Encode with exact Qwen4 chat_template.jinja (effort == 'off'):
+    #   prefix ends with '<|im_start|>assistant\n<think></think>' (outside loss_mask)
+    #   suffix is '{response}<|im_end|>'
+    # NEVER truncate mid-response: skip any row where len(p_ids) + len(r_ids) > max_len.
     encoded: list[dict[str, Any]] = []
     sys_msg = "You are an elite systems engineer. Output ONLY clean, concise, bug-free code."
     for it in raw_items:
-        prefix = f"<|im_start|>system\n{sys_msg}<|im_end|>\n<|im_start|>user\n{it['prompt']}<|im_end|>\n<|im_start|>assistant\n"
+        prefix = (
+            f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
+            f"<|im_start|>user\n{it['prompt']}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think></think>"
+        )
         suffix = f"{it['response']}<|im_end|>"
         p_ids = list(tok.encode(prefix).ids)
         r_ids = list(tok.encode(suffix).ids)
-        if len(p_ids) >= max_len - 16 or len(r_ids) < 4:
+        total = len(p_ids) + len(r_ids)
+        if total > max_len:
+            stats["skipped_truncate"] += 1
             continue
-        full = (p_ids + r_ids)[:max_len]
-        if len(full) < len(p_ids) + 4:
+        if len(r_ids) < 4:
+            continue
+        full = p_ids + r_ids
+        mask = torch.zeros(total - 1, dtype=torch.bool)
+        mask[len(p_ids) - 1:] = True
+        if int(mask.sum().item()) < 4:
             continue
         ids = torch.tensor(full[:-1], dtype=torch.long).unsqueeze(0)
         labels = torch.tensor(full[1:], dtype=torch.long).unsqueeze(0)
-        mask = torch.zeros_like(labels, dtype=torch.bool)
-        mask[0, len(p_ids) - 1 :] = True
-        if int(mask.sum().item()) < 4:
-            continue
-        encoded.append({"ids": ids, "labels": labels, "loss_mask": mask, "weight": it["weight"], "source": it["source"]})
+        encoded.append({
+            "ids": ids, "labels": labels, "loss_mask": mask.unsqueeze(0),
+            "weight": it["weight"], "source": it["source"],
+        })
         if len(encoded) >= max_examples:
             break
 
@@ -493,6 +571,108 @@ def evaluate_val_loss(model: alm.AgentLoRAModel, val_items: Sequence[dict[str, A
     return round(sum(losses) / len(losses), 4)
 
 
+def step_sft_with_kl(
+    model: Any,
+    ids: torch.Tensor,
+    labels: torch.Tensor,
+    loss_mask: torch.Tensor,
+    *,
+    denom: float,
+    kl_beta: float = 0.08,
+    segment: int = 2,
+    head_chunk: int = 256,
+) -> tuple[float, float]:
+    """Single-pass segmented SFT + Exact Reverse-KL(p_lora || p_base) step.
+
+    Computes frozen-base hidden rows `x_base_rows` with LoRA scaling temporarily
+    set to 0.0 (restored in `finally`), then computes CE + kl_beta * KL in bounded
+    head chunks and runs ONE unified segmented recompute backward pass.
+    """
+    n = len(model.layers)
+    rows = loss_mask.reshape(-1).nonzero().squeeze(-1)
+    if rows.numel() == 0:
+        return 0.0, 0.0
+    if denom <= 0.0:
+        denom = float(rows.numel())
+
+    x_base_rows: torch.Tensor | None = None
+    if kl_beta > 0.0:
+        lora_mods = [mod for _, _, mod in alm.lora_modules(model)]
+        orig_scales = [mod.scaling for mod in lora_mods]
+        try:
+            for mod in lora_mods:
+                mod.scaling = 0.0
+            with torch.no_grad():
+                hb, pe_b = model.prelude(ids)
+                for i in range(n):
+                    hb = model.layer(i, hb, pe_b, ids)
+                xb = model.mixer(hb)
+                x_base_rows = xb.reshape(-1, xb.shape[-1])[rows].detach()
+                del hb, pe_b, xb
+        finally:
+            for mod, orig_s in zip(lora_mods, orig_scales):
+                mod.scaling = orig_s
+
+    saved: dict[int, torch.Tensor] = {}
+    with torch.no_grad():
+        h, pe = model.prelude(ids)
+        for i in range(n):
+            if i % segment == 0:
+                if h.is_cuda:
+                    buf = torch.empty(h.shape, dtype=h.dtype, pin_memory=True)
+                    buf.copy_(h, non_blocking=True)
+                    saved[i] = buf
+                else:
+                    saved[i] = h.clone()
+            h = model.layer(i, h, pe, ids)
+
+    h = h.detach().requires_grad_(True)
+    x = model.mixer(h)
+    xs = x.reshape(-1, x.shape[-1])[rows]
+    xd = xs.detach().requires_grad_(True)
+    ys = labels.reshape(-1)[rows]
+    ce_total = torch.zeros((), dtype=torch.float32, device=h.device)
+    kl_total = torch.zeros((), dtype=torch.float32, device=h.device)
+    for c0 in range(0, rows.numel(), head_chunk):
+        c1 = min(rows.numel(), c0 + head_chunk)
+        logits = F.linear(xd[c0:c1], model.lm_head_w).float()
+        ce_part = F.cross_entropy(logits, ys[c0:c1], reduction="sum") / denom
+        if x_base_rows is not None:
+            with torch.no_grad():
+                base_logits = F.linear(x_base_rows[c0:c1], model.lm_head_w).float()
+                base_lp = F.log_softmax(base_logits, dim=-1)
+                del base_logits
+            lp = F.log_softmax(logits, dim=-1)
+            kl_part = (lp.exp() * (lp - base_lp)).sum() / denom
+            loss_part = ce_part + kl_beta * kl_part
+            kl_total += kl_part.detach()
+            del base_lp, lp, kl_part
+        else:
+            loss_part = ce_part
+        loss_part.backward()
+        ce_total += ce_part.detach()
+        del logits, ce_part, loss_part
+    xs.backward(xd.grad)
+    g = h.grad
+    del h, x, xs, xd, x_base_rows
+
+    for s0 in reversed(range(0, n, segment)):
+        x_seg = saved.pop(s0)
+        if x_seg.device != ids.device:
+            x_seg = x_seg.to(ids.device, non_blocking=True)
+        inputs = [x_seg]
+        with torch.no_grad():
+            for i in range(s0, min(s0 + segment, n) - 1):
+                inputs.append(model.layer(i, inputs[-1], pe, ids))
+        for i in reversed(range(s0, min(s0 + segment, n))):
+            x_in = inputs.pop().detach().requires_grad_(True)
+            y_out = model.layer(i, x_in, pe, ids)
+            y_out.backward(g)
+            g = x_in.grad
+            del x_in, y_out
+    return float(ce_total.item()), float(kl_total.item())
+
+
 def train_full40_lora(
     model: alm.AgentLoRAModel,
     lora_params: list[nn.Parameter],
@@ -500,13 +680,14 @@ def train_full40_lora(
     val_items: Sequence[dict[str, Any]],
     device: torch.device,
     *,
-    steps: int = 24,
+    steps: int = 48,
     accum_steps: int = 4,
-    lr: float = 6e-5,
+    lr: float = 8e-5,
     l2_anchor: float = 1e-3,
+    kl_beta: float = 0.08,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train all 160 cered LoRA targets through bit-matched 40-layer recompute backward."""
+    """Train all 160 cered LoRA targets through bit-matched 40-layer SFT + Reverse-KL."""
     val_before = evaluate_val_loss(model, val_items, device)
     rng = random.Random(seed)
     opt = torch.optim.AdamW(lora_params, lr=lr, weight_decay=0.01)
@@ -515,25 +696,31 @@ def train_full40_lora(
 
     t0 = time.perf_counter()
     step_losses: list[float] = []
+    step_kls: list[float] = []
     for _step in range(steps):
         opt.zero_grad(set_to_none=True)
         picked = rng.choices(train_items, weights=weights, k=accum_steps)
-        denom = float(sum(int(ex["loss_mask"].sum().item()) for ex in picked))
-        acc_loss = 0.0
+        denom = float(max(1, sum(int(ex["loss_mask"].sum().item()) for ex in picked)))
+        acc_ce = 0.0
+        acc_kl = 0.0
         for ex in picked:
             ids = ex["ids"].to(device)
             labels = ex["labels"].to(device)
             mask = ex["loss_mask"].to(device)
-            loss = model.step(ids, labels, mask, offload="host", segment=2, head_chunk=1024, denom=denom)
-            acc_loss += float(loss.item())
-        # Mild L2 trust-region anchor on B matrices to keep updates tight on the 40-layer manifold
+            ce_v, kl_v = step_sft_with_kl(
+                model, ids, labels, mask, denom=denom, kl_beta=kl_beta, segment=2, head_chunk=256,
+            )
+            acc_ce += ce_v
+            acc_kl += kl_v
+
         for p in lora_params:
             if p.grad is not None:
                 p.grad.add_(p.detach(), alpha=l2_anchor)
         torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
         opt.step()
         sched.step()
-        step_losses.append(round(acc_loss, 4))
+        step_losses.append(round(acc_ce, 4))
+        step_kls.append(round(acc_kl, 5))
 
     val_after = evaluate_val_loss(model, val_items, device)
     return {
@@ -541,8 +728,11 @@ def train_full40_lora(
         "accum_steps": accum_steps,
         "lr": lr,
         "l2_anchor": l2_anchor,
+        "kl_beta": kl_beta,
         "train_loss_start": step_losses[0] if step_losses else 0.0,
         "train_loss_end": step_losses[-1] if step_losses else 0.0,
+        "mean_reverse_kl": round(sum(step_kls) / max(1, len(step_kls)), 5),
+        "final_reverse_kl": step_kls[-1] if step_kls else 0.0,
         "val_loss_before": val_before,
         "val_loss_after": val_after,
         "val_loss_delta": round(val_after - val_before, 4),
@@ -551,7 +741,7 @@ def train_full40_lora(
 
 
 def self_test() -> dict[str, Any]:
-    """Hermetic CPU self-test: GPU-1 refusal, Holdout/Canary block, HostFP8E4M3Table parity, WrongAcc==0."""
+    """Hermetic CPU self-test: GPU-1 refusal, Holdout/Canary block, HostFP8E4M3Table & Reverse-KL backward parity."""
     t0 = time.perf_counter()
     gpu1_refused = True
     for bad in ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308"):
@@ -577,11 +767,62 @@ def self_test() -> dict[str, Any]:
     got = tbl(ids)
     want = (raw_f32[ids].float() * scale).to(torch.bfloat16)
     max_err = float((got.float() - want.float()).abs().max().item())
-    # Also exercise cache-hit path
     got2 = tbl(ids)
     cache_exact = bool(torch.equal(got, got2))
 
-    all_pass = bool(gpu1_refused and holdout_blocked and max_err < 1e-4 and cache_exact)
+    # Exercise step_sft_with_kl() end-to-end on a 2-layer synthetic LoRA model (CPU)
+    class _ToyLayer(nn.Module):
+        def __init__(self, d: int, seed: int) -> None:
+            super().__init__()
+            base = nn.Linear(d, d, bias=False)
+            for p in base.parameters():
+                p.requires_grad_(False)
+            self.proj = alm.LoRALinear(base, d, d, r=4, alpha=8.0, device=torch.device("cpu"), seed=seed)
+
+        def forward(self, h: torch.Tensor) -> torch.Tensor:
+            return h + torch.tanh(self.proj(h)) * 0.2
+
+    class _ToyModel:
+        def __init__(self, d: int = 8, vocab: int = 16) -> None:
+            self.device = torch.device("cpu")
+            self.emb = nn.Embedding(vocab, d)
+            self.layers = nn.ModuleList([_ToyLayer(d, 11), _ToyLayer(d, 13)])
+            self.lm_head_w = torch.randn(vocab, d) * 0.2
+
+        def prelude(self, x_ids: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return self.emb(x_ids), None
+
+        def layer(self, idx: int, h: torch.Tensor, _pe: Any, _ids: torch.Tensor) -> torch.Tensor:
+            return self.layers[idx](h)
+
+        def mixer(self, h: torch.Tensor) -> torch.Tensor:
+            return h
+
+    toy = _ToyModel()
+    toy_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    toy_lbl = torch.tensor([[2, 3, 4, 5, 6, 7]], dtype=torch.long)
+    toy_msk = torch.tensor([[False, False, True, True, True, True]], dtype=torch.bool)
+    ce0, kl0 = step_sft_with_kl(toy, toy_ids, toy_lbl, toy_msk, denom=4.0, kl_beta=0.1, segment=2, head_chunk=2)
+    # With lora_B initialized to 0, KL(p_lora || p_base) must be ~0 and scaling restored to 2.0
+    scales_restored = all(abs(m.scaling - 2.0) < 1e-9 for _, _, m in alm.lora_modules(toy))
+    b_grads_ok = all(
+        m.lora_B.grad is not None and torch.isfinite(m.lora_B.grad).all() and float(m.lora_B.grad.abs().sum()) > 0.0
+        for _, _, m in alm.lora_modules(toy)
+    )
+    # Perturb lora_B -> KL must become strictly positive and finite
+    with torch.no_grad():
+        for _, _, m in alm.lora_modules(toy):
+            m.lora_B.fill_(0.25)
+            m.lora_A.grad = None
+            m.lora_B.grad = None
+    ce1, kl1 = step_sft_with_kl(toy, toy_ids, toy_lbl, toy_msk, denom=4.0, kl_beta=0.1, segment=2, head_chunk=2)
+    kl_backward_ok = bool(
+        math.isfinite(ce0) and math.isfinite(ce1) and abs(kl0) < 1e-5 and kl1 > 1e-6
+        and scales_restored and b_grads_ok
+        and all(m.lora_A.grad is not None and torch.isfinite(m.lora_A.grad).all() for _, _, m in alm.lora_modules(toy))
+    )
+
+    all_pass = bool(gpu1_refused and holdout_blocked and max_err < 1e-4 and cache_exact and kl_backward_ok)
     return {
         "schema": SCHEMA,
         "all_pass": all_pass,
@@ -589,6 +830,9 @@ def self_test() -> dict[str, Any]:
         "holdout_and_canary_blocked": holdout_blocked,
         "fp8_ple_max_err": max_err,
         "fp8_ple_cache_exact": cache_exact,
+        "kl_backward_ok": kl_backward_ok,
+        "kl_at_init": round(kl0, 6),
+        "kl_after_perturb": round(kl1, 6),
         "wrong_acc": 0,
         "wall_s": round(time.perf_counter() - t0, 3),
     }
@@ -598,14 +842,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Bit-Matched Full 40-Layer Qwen4-35B-A3B PEFT LoRA Trainer (GPU 0 Only)")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--adapter-name", default="qwen4-35b-a3b-cereworld-full40-v2")
+    ap.add_argument("--steps", type=int, default=48)
     ap.add_argument("--accum-steps", type=int, default=4)
     ap.add_argument("--lora-rank", type=int, default=16)
-    ap.add_argument("--lora-alpha", type=float, default=16.0)
-    ap.add_argument("--lr", type=float, default=6e-5)
+    ap.add_argument("--lora-alpha", type=float, default=8.0)
+    ap.add_argument("--lr", type=float, default=8e-5)
+    ap.add_argument("--kl-beta", type=float, default=0.08,
+                    help="Exact base-model reverse-KL anchor coefficient")
     ap.add_argument("--l2-anchor", type=float, default=1e-3)
-    ap.add_argument("--max-len", type=int, default=384)
-    ap.add_argument("--max-examples", type=int, default=240)
+    ap.add_argument("--max-len", type=int, default=512)
+    ap.add_argument("--max-examples", type=int, default=320)
     ap.add_argument("--expert-chunk", type=int, default=32)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -635,12 +882,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     train_res = train_full40_lora(
         model, lora_params, corpus["train"], corpus["val"], dev,
         steps=args.steps, accum_steps=args.accum_steps, lr=args.lr, l2_anchor=args.l2_anchor,
+        kl_beta=args.kl_beta,
     )
 
+    out_adapter_dir = Path("/var/lib/axon-forge/adapters") / args.adapter_name
+    out_mirror_dir = Path("/root/cere/lora") / args.adapter_name
     if args.write:
         abi = export_and_verify_full40_peft(
             model, cfg, args.lora_rank, args.lora_alpha,
-            DEFAULT_ADAPTER_DIR, mirror_dir=DEFAULT_CERE_LORA_MIRROR,
+            out_adapter_dir, mirror_dir=out_mirror_dir,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="full40_dry_") as td:
