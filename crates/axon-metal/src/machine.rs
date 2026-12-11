@@ -18,6 +18,14 @@ pub struct InterconnectRule {
     pub zero_copy: bool,
 }
 
+fn default_max_regs_per_cta() -> u32 {
+    0
+}
+
+fn default_doorbell_memtype() -> MemType {
+    MemType::Wc
+}
+
 /// Declarative silicon descriptor (`axon.metal.machine/1`) verified statically by `V13`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineFile {
@@ -29,12 +37,16 @@ pub struct MachineFile {
     pub max_vgpr_per_wave: u32,
     pub vgpr_granule: u32,
     pub max_sgpr_per_wave: u32,
+    #[serde(default = "default_max_regs_per_cta")]
+    pub max_regs_per_cta: u32,
     pub waves_per_simd: u32,
     pub lds_bytes_per_wg: u32,
     pub lds_banks: u32,
     pub bank_bytes: u32,
     pub tmem_bytes_per_cta: u32,
     pub ring_memtype: MemType,
+    #[serde(default = "default_doorbell_memtype")]
+    pub doorbell_memtype: MemType,
     pub kfd_cwsr_bytes: u32,
     pub kfd_ctl_stack_bytes: u32,
     pub kfd_debug_bytes: u32,
@@ -72,6 +84,17 @@ impl MachineFile {
         count.div_ceil(g) * g
     }
 
+    /// Check whether a workgroup/CTA of `threads_per_wg` threads using `rounded_vgprs`
+    /// registers per lane fits within `max_regs_per_cta` (`V13`).
+    pub fn cta_regs_fit(&self, rounded_vgprs: u32, threads_per_wg: u32) -> bool {
+        if self.max_regs_per_cta == 0 {
+            return true;
+        }
+        let ws = self.wave_size.max(1);
+        let waves = threads_per_wg.max(1).div_ceil(ws);
+        rounded_vgprs.saturating_mul(waves).saturating_mul(ws) <= self.max_regs_per_cta
+    }
+
     pub fn x86_64_avx2() -> Self {
         Self {
             schema: "axon.metal.machine/1".into(),
@@ -82,12 +105,14 @@ impl MachineFile {
             max_vgpr_per_wave: 16,
             vgpr_granule: 1,
             max_sgpr_per_wave: 16,
+            max_regs_per_cta: 0,
             waves_per_simd: 1,
             lds_bytes_per_wg: 0,
             lds_banks: 1,
             bank_bytes: 8,
             tmem_bytes_per_cta: 0,
             ring_memtype: MemType::Wb,
+            doorbell_memtype: MemType::Wb,
             kfd_cwsr_bytes: 0,
             kfd_ctl_stack_bytes: 0,
             kfd_debug_bytes: 0,
@@ -110,12 +135,14 @@ impl MachineFile {
             max_vgpr_per_wave: 256,
             vgpr_granule: 8,
             max_sgpr_per_wave: 106,
+            max_regs_per_cta: 49_152,
             waves_per_simd: 16,
             lds_bytes_per_wg: 65_536,
             lds_banks: 32,
             bank_bytes: 4,
             tmem_bytes_per_cta: 0,
             ring_memtype: MemType::Wc,
+            doorbell_memtype: MemType::Wc,
             kfd_cwsr_bytes: 19_185_664,
             kfd_ctl_stack_bytes: 16_384,
             kfd_debug_bytes: 24_576,
@@ -139,12 +166,14 @@ impl MachineFile {
             max_vgpr_per_wave: 255,
             vgpr_granule: 8,
             max_sgpr_per_wave: 64,
+            max_regs_per_cta: 65_536,
             waves_per_simd: 16,
             lds_bytes_per_wg: 101_376,
             lds_banks: 32,
             bank_bytes: 4,
             tmem_bytes_per_cta: 0,
             ring_memtype: MemType::Wc,
+            doorbell_memtype: MemType::Wc,
             kfd_cwsr_bytes: 0,
             kfd_ctl_stack_bytes: 0,
             kfd_debug_bytes: 0,
@@ -173,12 +202,14 @@ impl MachineFile {
             max_vgpr_per_wave: 255,
             vgpr_granule: 8,
             max_sgpr_per_wave: 64,
+            max_regs_per_cta: 65_536,
             waves_per_simd: 16,
             lds_bytes_per_wg: 233_472,
             lds_banks: 32,
             bank_bytes: 4,
             tmem_bytes_per_cta: 262_144,
             ring_memtype: MemType::Wc,
+            doorbell_memtype: MemType::Wc,
             kfd_cwsr_bytes: 0,
             kfd_ctl_stack_bytes: 0,
             kfd_debug_bytes: 0,

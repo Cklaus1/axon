@@ -12,7 +12,7 @@ use crate::ir::{
     AddrSpace, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, PinSpec, RegClass,
     ScalarType, TokenKind,
 };
-use crate::layout::verify_phase_bank_conflicts;
+use crate::layout::verify_phase_bank_conflicts_wide;
 use crate::machine::{MachineFile, StaticResourceSummary};
 use crate::spec::{lower_memory_model, select_op_spec};
 
@@ -236,6 +236,17 @@ fn verify_kernel(
         }
     }
 
+    // V15: constant_time and fast_math are mutually exclusive (v0.4 §5.5)
+    if k.constant_time && k.fast_math {
+        push_diag(
+            diags,
+            RuleId::V15,
+            &k.name,
+            "<header>",
+            "`constant_time = true` is incompatible with `fast_math = true` (disallows non-CT algebraic/FP rewrites)",
+        );
+    }
+
     // Bind parameters and check V3/V13/V14/V15 on parameter types & pins
     let mut kernarg_max: u32 = 0;
     for p in &k.params {
@@ -251,6 +262,7 @@ fn verify_kernel(
         }
         if let MetalType::Ptr {
             space,
+            elem,
             residency,
             layout,
             ..
@@ -281,8 +293,35 @@ fn verify_kernel(
                 }
             }
             if let Some(lay) = layout {
-                if let Err(e) = lay.validate() {
-                    push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string());
+                match lay.validate() {
+                    Err(e) => push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string()),
+                    Ok(()) => {
+                        let eb = elem.byte_size().max(1) as u64;
+                        let cap_opt = match space {
+                            AddrSpace::Lds | AddrSpace::Shared if k.lds_bytes > 0 => {
+                                Some(("lds_bytes", k.lds_bytes as u64))
+                            }
+                            AddrSpace::Tmem if k.tmem_bytes > 0 => {
+                                Some(("tmem_bytes", k.tmem_bytes as u64))
+                            }
+                            _ => None,
+                        };
+                        if let Some((cap_name, cap_bytes)) = cap_opt {
+                            match lay.fits_capacity_bytes(eb, cap_bytes) {
+                                Ok(true) => {}
+                                Ok(false) => push_diag(
+                                    diags,
+                                    RuleId::V14,
+                                    &k.name,
+                                    &p.name,
+                                    format!(
+                                        "layout footprint exceeds declared {cap_name} ({cap_bytes} bytes)"
+                                    ),
+                                ),
+                                Err(e) => push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string()),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -372,6 +411,19 @@ fn verify_kernel(
             format!(
                 "rounded VGPR count ({rounded_vgprs}) exceeds MachineFile max_vgpr_per_wave ({})",
                 machine.max_vgpr_per_wave
+            ),
+        );
+    }
+    if machine.max_regs_per_cta > 0 && !machine.cta_regs_fit(rounded_vgprs, k.wave_size.max(1)) {
+        push_diag(
+            diags,
+            RuleId::V13,
+            &k.name,
+            "<exit>",
+            format!(
+                "minimum 1-wave CTA register footprint ({rounded_vgprs} * {}) exceeds max_regs_per_cta ({})",
+                k.wave_size.max(1),
+                machine.max_regs_per_cta
             ),
         );
     }
@@ -481,6 +533,98 @@ fn check_use(
     }
 }
 
+fn op_breaks_basic_block(op: &MetalOp) -> bool {
+    matches!(
+        op,
+        MetalOp::Barrier { .. }
+            | MetalOp::Call { .. }
+            | MetalOp::Fence { .. }
+            | MetalOp::FenceProxyAsync { .. }
+            | MetalOp::If { .. }
+            | MetalOp::Mask { .. }
+            | MetalOp::Loop { .. }
+            | MetalOp::CountedLoop { .. }
+            | MetalOp::WhileMask { .. }
+            | MetalOp::Break
+            | MetalOp::Continue
+            | MetalOp::Return { .. }
+    )
+}
+
+fn op_reads_ssa(op: &MetalOp, target: &str) -> bool {
+    match op {
+        MetalOp::IntConst { .. }
+        | MetalOp::FloatConst { .. }
+        | MetalOp::GidX
+        | MetalOp::VZeroUpper
+        | MetalOp::Await { .. }
+        | MetalOp::Fence { .. }
+        | MetalOp::FenceProxyAsync { .. }
+        | MetalOp::Barrier { .. }
+        | MetalOp::AqlReserveSlot { .. }
+        | MetalOp::AqlWritePayload { .. }
+        | MetalOp::AqlPublishHeader32 { .. }
+        | MetalOp::Break
+        | MetalOp::Continue => false,
+        MetalOp::Add { lhs, rhs }
+        | MetalOp::Sub { lhs, rhs }
+        | MetalOp::Mul { lhs, rhs }
+        | MetalOp::Div { lhs, rhs, .. }
+        | MetalOp::Rem { lhs, rhs, .. }
+        | MetalOp::BitAnd { lhs, rhs }
+        | MetalOp::BitOr { lhs, rhs }
+        | MetalOp::BitXor { lhs, rhs }
+        | MetalOp::Cmp { lhs, rhs, .. } => lhs == target || rhs == target,
+        MetalOp::Fma { a, b, c }
+        | MetalOp::MmaSync { a, b, c }
+        | MetalOp::Wmma { a, b, c } => a == target || b == target || c == target,
+        MetalOp::Tcgen05Mma { a, b, acc_tmem } => a == target || b == target || acc_tmem == target,
+        MetalOp::Select { cond, then_val, else_val } => {
+            cond == target || then_val == target || else_val == target
+        }
+        MetalOp::Sar { val, .. }
+        | MetalOp::Shl { val, .. }
+        | MetalOp::Shr { val, .. }
+        | MetalOp::LeaAffine { base: val, .. }
+        | MetalOp::IndexBytes { idx: val, .. }
+        | MetalOp::Declassify { val }
+        | MetalOp::ReadFirstLane { val }
+        | MetalOp::VMov { val }
+        | MetalOp::WarpReduce { val, .. }
+        | MetalOp::Rsqrt { val }
+        | MetalOp::Sqrt { val }
+        | MetalOp::Exp2 { val }
+        | MetalOp::IntToFloat { val }
+        | MetalOp::FloatToInt { val }
+        | MetalOp::FloatToFloat { val }
+        | MetalOp::Round { val, .. }
+        | MetalOp::Abs { val }
+        | MetalOp::SignExtend { val }
+        | MetalOp::ViewCoherent { src: val, .. }
+        | MetalOp::TransferDma { src: val, .. }
+        | MetalOp::DoorbellRing64 { new_wptr: val, .. } => val == target,
+        MetalOp::Load { base, byte_off, .. } | MetalOp::LoadVec4 { base, byte_off, .. } => {
+            base == target || byte_off == target
+        }
+        MetalOp::Store { base, byte_off, val, .. } => {
+            base == target || byte_off == target || val == target
+        }
+        MetalOp::StoreVec4 { base, byte_off, vals, .. } => {
+            base == target || byte_off == target || vals.iter().any(|v| v == target)
+        }
+        MetalOp::TmaLoad { src, dst_smem, .. } => src == target || dst_smem == target,
+        MetalOp::Call { args, .. } => args.iter().any(|a| a == target),
+        MetalOp::If { cond, .. }
+        | MetalOp::Mask { cond, .. }
+        | MetalOp::Loop { cond, .. }
+        | MetalOp::WhileMask { cond, .. } => cond == target,
+        MetalOp::CountedLoop { start, end, carries, .. } => {
+            start == target || end == target || carries.iter().any(|c| c.init_id == target)
+        }
+        MetalOp::Return { value } => value.as_deref() == Some(target),
+    }
+}
+
 fn verify_block(
     k: &MetalKernel,
     machine: &MachineFile,
@@ -489,7 +633,7 @@ fn verify_block(
     env: &mut VerifyEnv,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
-    for node in nodes {
+    for (node_idx, node) in nodes.iter().enumerate() {
         let spec = select_op_spec(k.target, &node.op);
 
         // V12: Static SASS sched(...) field legality (purely static, zero runtime checks!)
@@ -835,8 +979,31 @@ fn verify_block(
                 }
             }
             MetalOp::LoadVec4 { base, byte_off, align_bytes, async_op, .. } => {
-                let _ = record_use(base, env, diags);
-                let _ = record_use(byte_off, env, diags);
+                let base_info = record_use(base, env, diags);
+                let off_info = record_use(byte_off, env, diags);
+                if k.constant_time {
+                    if base_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent LoadVec4 base pointer violates constant-time V15",
+                        );
+                    }
+                    if off_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent LoadVec4 byte offset violates constant-time V15",
+                        );
+                    }
+                }
+                if env.secret_mem_bases.contains(base) {
+                    inferred_secret = true;
+                }
                 if *align_bytes < 16 {
                     push_diag(
                         diags,
@@ -857,10 +1024,34 @@ fn verify_block(
                 }
             }
             MetalOp::StoreVec4 { base, byte_off, vals, align_bytes, .. } => {
-                let _ = record_use(base, env, diags);
-                let _ = record_use(byte_off, env, diags);
+                let base_info = record_use(base, env, diags);
+                let off_info = record_use(byte_off, env, diags);
+                if k.constant_time {
+                    if base_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent StoreVec4 base pointer violates constant-time V15",
+                        );
+                    }
+                    if off_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                        push_diag(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            "secret-dependent StoreVec4 byte offset violates constant-time V15",
+                        );
+                    }
+                }
                 for v in vals {
-                    let _ = record_use(v, env, diags);
+                    if let Some((_, _, v_sec)) = record_use(v, env, diags) {
+                        if v_sec {
+                            env.secret_mem_bases.insert(base.clone());
+                        }
+                    }
                 }
                 if *align_bytes < 16 {
                     push_diag(
@@ -884,6 +1075,15 @@ fn verify_block(
             } => {
                 let base_info = record_use(base, env, diags);
                 let off_info = record_use(byte_off, env, diags);
+                if k.constant_time && base_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        "secret-dependent load base pointer violates constant-time V15",
+                    );
+                }
                 // V2: check byte offset is integer (non-float)
                 if let Some((ref off_ty, _, off_sec)) = off_info {
                     if off_ty.is_float() {
@@ -937,8 +1137,9 @@ fn verify_block(
                                         addrs.push(off * eb);
                                     }
                                 }
-                                let rep = verify_phase_bank_conflicts(
+                                let rep = verify_phase_bank_conflicts_wide(
                                     &addrs,
+                                    eb as u32,
                                     machine.lds_banks,
                                     machine.bank_bytes,
                                     machine.phase_lanes(eb as u32),
@@ -987,6 +1188,15 @@ fn verify_block(
                 let base_info = record_use(base, env, diags);
                 let off_info = record_use(byte_off, env, diags);
                 let val_info = record_use(val, env, diags);
+                if k.constant_time && base_info.as_ref().is_some_and(|(_, _, s)| *s) {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        "secret-dependent store base pointer violates constant-time V15",
+                    );
+                }
                 if let Some((_, _, off_sec)) = off_info {
                     if k.constant_time && off_sec {
                         push_diag(
@@ -1734,6 +1944,50 @@ fn verify_block(
                     );
                 }
                 continue;
+            }
+        }
+
+        // V12: Static SASS `.reuse` cache legality on Blackwell (`sm_120`, `sm_100a`)
+        if matches!(k.target, crate::ir::TargetArch::Sm120 | crate::ir::TargetArch::Sm100a) {
+            if let Some(sc) = &node.sched {
+                for &src_idx in &sc.reuse {
+                    let idx = src_idx as usize;
+                    if idx >= operand_infos.len() {
+                        push_diag(
+                            diags,
+                            RuleId::V12,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "SASS `.reuse` src index {src_idx} out of bounds for {} operand(s)",
+                                operand_infos.len()
+                            ),
+                        );
+                    } else {
+                        let ssa_id = &operand_infos[idx].0;
+                        let mut has_later_reader = false;
+                        for later in &nodes[node_idx + 1..] {
+                            if op_reads_ssa(&later.op, ssa_id) {
+                                has_later_reader = true;
+                                break;
+                            }
+                            if op_breaks_basic_block(&later.op) || later.id == *ssa_id {
+                                break;
+                            }
+                        }
+                        if !has_later_reader {
+                            push_diag(
+                                diags,
+                                RuleId::V12,
+                                &k.name,
+                                &node.id,
+                                format!(
+                                    "illegal SASS `.reuse` on operand `{ssa_id}` (src{src_idx}): no subsequent reader in same basic block before barrier/control-flow/redefinition"
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
 

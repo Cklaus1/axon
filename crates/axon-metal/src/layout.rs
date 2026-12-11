@@ -144,6 +144,15 @@ impl LayoutSpec {
             .ok_or_else(|| MetalError::LayoutError("layout cosize overflow".into()))
     }
 
+    /// Verify `cosize(Layout) * elem_bytes <= cap_bytes` (`V14` static bounds check).
+    pub fn fits_capacity_bytes(&self, elem_bytes: u64, cap_bytes: u64) -> Result<bool> {
+        let total = self
+            .cosize()?
+            .checked_mul(elem_bytes.max(1))
+            .ok_or_else(|| MetalError::LayoutError("layout capacity byte size overflow".into()))?;
+        Ok(total <= cap_bytes)
+    }
+
     /// Evaluate linear/swizzled element offset for multidimensional coordinates `coords`.
     pub fn eval_offset(&self, coords: &[u64]) -> Result<u64> {
         self.validate()?;
@@ -254,18 +263,20 @@ pub struct BankConflictReport {
     pub conflict_free: bool,
 }
 
-/// Check per-phase bank conflicts across a wave/warp accessing `lane_byte_addrs`.
-/// Wide instructions (e.g. 64b/128b LDS/SMEM) execute in `phase_lanes` sub-groups
-/// (`16` lanes for 64b, `8` lanes for 128b, `32` lanes for 32b).
-/// Identical byte addresses within a phase are hardware broadcasts (0 conflict).
-pub fn verify_phase_bank_conflicts(
+/// Check per-phase bank conflicts across a wave/warp accessing `lane_byte_addrs` with per-lane
+/// width `access_bytes` (e.g., 4B for `f32`, 8B for `f64`, 16B for `v4.f32`).
+/// Each active lane expands across all `access_bytes.div_ceil(bank_bytes)` consecutive words it
+/// touches, while identical word reads within a phase remain hardware broadcasts (0 conflict).
+pub fn verify_phase_bank_conflicts_wide(
     lane_byte_addrs: &[u64],
+    access_bytes: u32,
     lds_banks: u32,
     bank_bytes: u32,
     phase_lanes: usize,
 ) -> BankConflictReport {
     let banks = lds_banks.max(1) as u64;
     let bwidth = bank_bytes.max(1) as u64;
+    let words_per_lane = (access_bytes as u64).div_ceil(bwidth).max(1);
     let chunk = phase_lanes.max(1);
     let mut max_way = 1usize;
     let mut phases = 0usize;
@@ -276,9 +287,12 @@ pub fn verify_phase_bank_conflicts(
         let mut bank_words: std::collections::HashMap<u64, std::collections::HashSet<u64>> =
             std::collections::HashMap::new();
         for &addr in phase {
-            let word = addr / bwidth;
-            let bank = word % banks;
-            bank_words.entry(bank).or_default().insert(word);
+            let start_word = addr / bwidth;
+            for w in 0..words_per_lane {
+                let word = start_word.saturating_add(w);
+                let bank = word % banks;
+                bank_words.entry(bank).or_default().insert(word);
+            }
         }
         for words in bank_words.values() {
             if words.len() > max_way {
@@ -292,4 +306,14 @@ pub fn verify_phase_bank_conflicts(
         max_way_conflict: max_way,
         conflict_free: max_way <= 1,
     }
+}
+
+/// Check per-phase bank conflicts for single-word (`bank_bytes`-wide) accesses.
+pub fn verify_phase_bank_conflicts(
+    lane_byte_addrs: &[u64],
+    lds_banks: u32,
+    bank_bytes: u32,
+    phase_lanes: usize,
+) -> BankConflictReport {
+    verify_phase_bank_conflicts_wide(lane_byte_addrs, bank_bytes, lds_banks, bank_bytes, phase_lanes)
 }

@@ -39,7 +39,10 @@ pub use ir::{
     MetalParam, MetalType, PinSpec, ReduceKind, RegClass, Residency, ScalarType, SchedMeta,
     TargetArch, TokenKind, METAL_IR_SCHEMA,
 };
-pub use layout::{verify_phase_bank_conflicts, BankConflictReport, LayoutSpec, Swizzle};
+pub use layout::{
+    verify_phase_bank_conflicts, verify_phase_bank_conflicts_wide, BankConflictReport, LayoutSpec,
+    Swizzle,
+};
 pub use lower::lower_poly_to_metal;
 pub use machine::{DispatchAdmissionReceipt, InterconnectRule, MachineFile, MemType, StaticResourceSummary};
 pub use parse::parse_metal_source;
@@ -88,6 +91,190 @@ mod tests {
     }
 
     #[test]
+    fn test_v04_hardening_v12_v13_v14_v15() {
+        // 1. V14 multi-word 64-bit bank conflict detection (catches upper-word bank collision!)
+        // Lane 0 reads f64 at byte 0 -> words {0, 1} (banks 0, 1).
+        // Lane 1 reads f64 at byte 132 -> words {33, 34} (banks 1, 2).
+        // Single-word check misses bank 1 collision; wide check catches exact 2-way conflict!
+        let mut f64_conflict_addrs = vec![0u64; 16];
+        f64_conflict_addrs[0] = 0;
+        f64_conflict_addrs[1] = 132;
+        for l in 2..16 {
+            f64_conflict_addrs[l] = (l as u64) * 8;
+        }
+        let rep_wide_bad = verify_phase_bank_conflicts_wide(&f64_conflict_addrs, 8, 32, 4, 16);
+        assert!(!rep_wide_bad.conflict_free);
+        assert!(rep_wide_bad.max_way_conflict >= 2);
+
+        // Stride-8B f64 across 16 lanes in phase 0 covers banks 0..31 once -> conflict-free!
+        let f64_stride8: Vec<u64> = (0..32).map(|l| l * 8).collect();
+        let rep_wide_ok = verify_phase_bank_conflicts_wide(&f64_stride8, 8, 32, 4, 16);
+        assert!(rep_wide_ok.conflict_free);
+        assert_eq!(rep_wide_ok.phases_checked, 2);
+
+        // Broadcast f64 (all lanes read same 8B word pair 0..8) -> conflict-free!
+        let f64_bcast = vec![0u64; 32];
+        assert!(verify_phase_bank_conflicts_wide(&f64_bcast, 8, 32, 4, 16).conflict_free);
+
+        // 2. V14 layout capacity bounds check: 16x16 f16 tile = 512B > declared lds_bytes=256
+        let mut m_cap = MetalModule::new("bad_lds_cap");
+        m_cap.kernels.push(MetalKernel {
+            name: "oob_tile".into(),
+            is_kernel: true,
+            target: TargetArch::Sm120,
+            abi: MetalAbi::PtxKernel,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 256,
+            tmem_bytes: 0,
+            params: vec![MetalParam {
+                name: "tile".into(),
+                ty: std_tile::alloc_shared(AddrSpace::Shared, ScalarType::F16, 16, 16, None),
+                class: RegClass::Sgpr,
+                pin: None,
+            }],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![],
+        });
+        let r_cap = verify_module(&m_cap, Some(&MachineFile::rtx_pro_6000_sm120()), false);
+        assert!(!r_cap.passed);
+        assert!(r_cap.diagnostics.iter().any(|d| d.rule == RuleId::V14));
+
+        // 3. V15 rejects constant_time + fast_math AND secret base pointer in Load
+        let mut m_ct = MetalModule::new("bad_ct_v04");
+        m_ct.kernels.push(MetalKernel {
+            name: "ct_fast_and_sec_base".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: true,
+            domain: None,
+            constant_time: true,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam {
+                    name: "sec_ptr".into(),
+                    ty: MetalType::Secret(Box::new(MetalType::Ptr {
+                        space: AddrSpace::Global,
+                        elem: ScalarType::I64,
+                        layout: None,
+                        residency: None,
+                        noalias: true,
+                    })),
+                    class: RegClass::Gp,
+                    pin: None,
+                },
+                MetalParam {
+                    name: "off".into(),
+                    ty: MetalType::Scalar(ScalarType::U64),
+                    class: RegClass::Gp,
+                    pin: None,
+                },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                MetalNode::new(
+                    "v0",
+                    MetalOp::Load {
+                        base: "sec_ptr".into(),
+                        byte_off: "off".into(),
+                        space: AddrSpace::Global,
+                        async_op: false,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::System,
+                        align_bytes: 8,
+                        claim_conflict_free: false,
+                    },
+                )
+                .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("ret0", MetalOp::Return { value: Some("v0".into()) }),
+            ],
+        });
+        let r_ct = verify_module(&m_ct, None, false);
+        assert!(!r_ct.passed);
+        assert!(r_ct.diagnostics.iter().filter(|d| d.rule == RuleId::V15).count() >= 2);
+
+        // 4. V12 SASS .reuse legality: dangling reuse fails, valid reuse with subsequent reader passes
+        let make_reuse_mod = |with_second_reader: bool| {
+            let mut body = vec![MetalNode::new(
+                "y0",
+                MetalOp::Fma { a: "a".into(), b: "x".into(), c: "y".into() },
+            )
+            .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+            .with_sched(SchedMeta {
+                stall: 4,
+                yield_hint: false,
+                wr_bar: None,
+                rd_bar: None,
+                wait_mask: 0,
+                reuse: vec![0], // marks `a` for reuse cache
+            })];
+            if with_second_reader {
+                body.push(
+                    MetalNode::new(
+                        "y1",
+                        MetalOp::Fma { a: "a".into(), b: "y0".into(), c: "y".into() },
+                    )
+                    .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr),
+                );
+            }
+            let mut m = MetalModule::new("sass_reuse");
+            m.kernels.push(MetalKernel {
+                name: "k_reuse".into(),
+                is_kernel: true,
+                target: TargetArch::Sm120,
+                abi: MetalAbi::SassKernel,
+                wave_size: 32,
+                features: vec![],
+                refines: None,
+                fast_math: false,
+                domain: None,
+                constant_time: false,
+                machine: None,
+                no_frame: false,
+                vgpr_limit: None,
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![
+                    MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: None },
+                    MetalParam { name: "x".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: None },
+                    MetalParam { name: "y".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: None },
+                ],
+                ret_type: MetalType::Scalar(ScalarType::Void),
+                body,
+            });
+            m
+        };
+        let r_reuse_bad = verify_module(&make_reuse_mod(false), Some(&MachineFile::rtx_pro_6000_sm120()), false);
+        assert!(!r_reuse_bad.passed);
+        assert!(r_reuse_bad.diagnostics.iter().any(|d| d.rule == RuleId::V12));
+        let r_reuse_ok = verify_module(&make_reuse_mod(true), Some(&MachineFile::rtx_pro_6000_sm120()), false);
+        assert!(r_reuse_ok.passed, "valid reuse failed: {:?}", r_reuse_ok.diagnostics);
+
+        // 5. V13 CTA aggregate register capacity check (`cta_regs_fit`)
+        let sm120 = MachineFile::rtx_pro_6000_sm120();
+        assert!(!sm120.cta_regs_fit(255, 1024), "1024 threads * 255 regs > 65536");
+        assert!(sm120.cta_regs_fit(64, 256), "256 threads * 64 regs = 16384 <= 65536");
+    }
+
+    #[test]
     fn test_phase1_v13_sm120_rejects_tmem_tcgen05_while_sm100a_admits() {
         let make_tmem_mod = |target: TargetArch| {
             let mut m = MetalModule::new("bw_tmem");
@@ -107,7 +294,7 @@ mod tests {
                 vgpr_limit: None,
                 sgpr_limit: None,
                 lds_bytes: 32_768,
-                tmem_bytes: 65_536,
+                tmem_bytes: 131_072,
                 params: vec![
                     MetalParam {
                         name: "a".into(),
