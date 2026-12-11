@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import types
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +51,7 @@ NAS_LAYERB_DIRS: dict[str, Path] = {
     "sd_controlnet_depth": Path("/mnt/nas/Models/hf-research/lllyasviel--sd-controlnet-depth"),
     "hunyuan3d_2mini": Path("/mnt/nas/Models/hf-research/tencent--Hunyuan3D-2mini"),
     "trellis_image_large": Path("/mnt/nas/Models/hf-research/microsoft--TRELLIS-image-large"),
+    "sdxl_turbo": Path("/mnt/nas/Models/hf-research/stabilityai--sdxl-turbo"),
 }
 
 
@@ -101,6 +103,7 @@ def probe_environment() -> dict[str, Any]:
             "Flux2KleinPipeline",
             "AutoPipelineForImage2Image",
             "AutoencoderKLWan",
+            "ZImageImg2ImgPipeline",
         ):
             pipelines[cls_name] = hasattr(diffusers, cls_name)
 
@@ -124,6 +127,8 @@ def probe_environment() -> dict[str, Any]:
             "diffusers_model_index": is_diffusers_dir,
         }
 
+    wan2_native_ok = Path("/opt/cere-wan2_2/wan/textimage2video.py").exists()
+
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -132,6 +137,7 @@ def probe_environment() -> dict[str, Any]:
         "pipelines": pipelines,
         "gpu0": gpu0_info,
         "nas_assets": nas,
+        "wan2_native_wrapper": wan2_native_ok,
     }
 
 
@@ -208,6 +214,10 @@ def run_diffusers_refine(
     num_frames: int = 17,
     device: str = "cuda:0",
     seed: int = 42,
+    guidance_scale: float | None = None,
+    target_width: int = 0,
+    target_height: int = 0,
+    variant: str | None = None,
 ) -> dict[str, Any]:
     """Run real local Diffusers Layer-B refinement (`Wan2.2`, `Flux2`, or `img2img`) with GPU-0 CPU offload."""
     assert_safe_path(input_png)
@@ -230,18 +240,42 @@ def run_diffusers_refine(
     use_cuda = device == "cuda:0" and torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
     init_img = Image.open(input_png).convert("RGB")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # SDXL-Turbo / zimage detection & upscaling
+    is_turbo = 'sdxl-turbo' in str(model_dir).lower() or 'turbo' in str(model_dir).lower()
+    if is_turbo:
+        fp16_weights = (model_dir / 'unet' / 'diffusion_pytorch_model.fp16.safetensors').exists()
+        variant = 'fp16' if fp16_weights else 'fp32'
+        if guidance_scale is None:
+            guidance_scale = 0.0
+        dtype = torch.float16 if use_cuda and fp16_weights else torch.float32
+        # Up-scale if the image is too small for rich photoreal diffusion
+        if max(init_img.width, init_img.height) < 512 or (target_width > 0 and target_height > 0):
+            w, h = init_img.size
+            if target_width > 0 and target_height > 0:
+                tw, th = target_width, target_height
+            else:
+                tw, th = 768, int(768 * h / w)
+                tw = (tw // 64) * 64 or 64
+                th = (th // 64) * 64 or 64
+            init_img = init_img.resize((tw, th), Image.LANCZOS)
 
     kind = pipeline_kind.lower().strip()
+
+    # Auto-detect pipeline kind from model_index.json when kind == "auto"
+    idx_doc = json.loads((model_dir / "model_index.json").read_text(encoding="utf-8"))
+    cls_name_idx = str(idx_doc.get("_class_name", "")).lower()
     if kind == "auto":
-        idx_doc = json.loads((model_dir / "model_index.json").read_text(encoding="utf-8"))
-        cls_name = str(idx_doc.get("_class_name", "")).lower()
-        if "wan" in cls_name:
+        if "zimage" in cls_name_idx:
+            kind = "zimage"
+        elif "wan" in cls_name_idx:
             kind = "wan2_i2v"
-        elif "flux" in cls_name:
+        elif "flux" in cls_name_idx:
             kind = "flux2"
         else:
             kind = "img2img"
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     pipe: Any = None
     try:
@@ -274,19 +308,38 @@ def run_diffusers_refine(
                 generator=gen,
             )
             res.images[0].save(str(out_path))
+        elif kind == "zimage":
+            pipe = diffusers.ZImageImg2ImgPipeline.from_pretrained(
+                str(model_dir), torch_dtype=torch.bfloat16, local_files_only=True
+            )
+            if use_cuda:
+                pipe.enable_model_cpu_offload(gpu_id=0)
+            res = pipe(
+                image=init_img,
+                prompt=prompt,
+                strength=float(np.clip(strength, 0.05, 0.95)),
+                num_inference_steps=max(1, int(steps)),
+                generator=gen,
+            )
+            res.images[0].save(str(out_path))
         else:
             pipe = diffusers.AutoPipelineForImage2Image.from_pretrained(
                 str(model_dir), torch_dtype=dtype, local_files_only=True
             )
             if use_cuda:
                 pipe.enable_model_cpu_offload(gpu_id=0)
-            res = pipe(
-                prompt=prompt,
-                image=init_img,
-                strength=float(np.clip(strength, 0.05, 0.95)),
-                num_inference_steps=max(2, int(steps)),
-                generator=gen,
-            )
+            st = max(0.25, float(strength))
+            n_steps = max(2, int(steps))
+            kwargs = {
+                "prompt": prompt,
+                "image": init_img,
+                "strength": st,
+                "num_inference_steps": n_steps,
+                "generator": gen,
+            }
+            if guidance_scale is not None:
+                kwargs["guidance_scale"] = guidance_scale
+            res = pipe(**kwargs)
             res.images[0].save(str(out_path))
     finally:
         if pipe is not None:
@@ -305,6 +358,101 @@ def run_diffusers_refine(
         "bytes": int(out_path.stat().st_size),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
+
+
+def run_wan2_native_ti2v(
+    input_png: Path,
+    out_path: Path,
+    *,
+    prompt: str,
+    model_dir: Path = NAS_LAYERB_DIRS["wan2_2_ti2v_5b"],
+    wan_repo_dir: Path = Path("/opt/cere-wan2_2"),
+    steps: int = 20,
+    num_frames: int = 25,
+    width: int = 832,
+    height: int = 480,
+    guide_scale: float = 5.0,
+    device: str = "cuda:0",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Native Wan2.2 TI2V generation from a start image (no diffusers wrapper)."""
+    assert_safe_path(input_png)
+    assert_safe_path(out_path)
+    assert_safe_path(model_dir)
+    assert_safe_device(device)
+    if not input_png.exists():
+        raise FileNotFoundError(f"input_png not found: {input_png}")
+
+    t0 = time.perf_counter()
+    use_cuda = device == "cuda:0" and torch.cuda.is_available()
+    dev = torch.device("cuda:0" if use_cuda else "cpu")
+
+    # Clean namespace shim to avoid pulling optional speech2video/animate deps
+    wan_pkg = types.ModuleType("wan")
+    wan_pkg.__path__ = [str(wan_repo_dir / "wan")]
+    sys.modules["wan"] = wan_pkg
+
+    model = None
+    try:
+        from wan.textimage2video import WanTI2V
+        from wan.configs import WAN_CONFIGS
+        from wan.utils.utils import save_video
+
+        # Snap num_frames to 4*k + 1 (min 9)
+        snapped = max(9, ((num_frames - 1) // 4) * 4 + 1)
+
+        init_img = Image.open(input_png).convert("RGB")
+        cfg = WAN_CONFIGS["ti2v-5B"]
+        model = WanTI2V(
+            config=cfg,
+            checkpoint_dir=str(model_dir),
+            device_id=0,
+            rank=0,
+            t5_cpu=True,
+            init_on_cpu=True,
+            convert_model_dtype=True,
+        )
+        video = model.generate(
+            input_prompt=prompt,
+            img=init_img,
+            size=(width, height),
+            max_area=width * height,
+            frame_num=snapped,
+            shift=5.0,
+            sample_solver="unipc",
+            sampling_steps=max(4, int(steps)),
+            guide_scale=float(guide_scale),
+            seed=int(seed),
+            offload_model=True,
+        )
+        fps = int(getattr(cfg, "sample_fps", 24))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        save_video(
+            tensor=video[None],
+            save_file=str(out_path),
+            fps=fps,
+            nrow=1,
+            normalize=True,
+            value_range=(-1, 1),
+        )
+        if use_cuda:
+            torch.cuda.synchronize(dev)
+        return {
+            "schema": SCHEMA,
+            "ok": True,
+            "mode": "wan2_native",
+            "device": str(dev),
+            "frames": int(snapped),
+            "fps": fps,
+            "bytes": int(out_path.stat().st_size),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        sys.modules.pop("wan", None)
 
 
 def run_self_test() -> dict[str, Any]:
@@ -352,6 +500,23 @@ def run_self_test() -> dict[str, Any]:
         res = run_gpu0_tensor_refine(in_p, out_p, strength=0.5, device=dev)
         checks["gpu0_tensor_refine_ok"] = bool(res["ok"] and out_p.exists() and res["bytes"] > 500)
 
+    # (d) SDXL-Turbo / Wan2.2 native readiness
+    sdxl_dir = NAS_LAYERB_DIRS["sdxl_turbo"]
+    checks["sdxl_turbo_diffusers_ready"] = bool(
+        sdxl_dir.exists() and (sdxl_dir / "model_index.json").exists()
+    )
+    wan2_dir = NAS_LAYERB_DIRS["wan2_2_ti2v_5b"]
+    wan2_ok = bool(wan2_dir.exists())
+    try:
+        wan_pkg = types.ModuleType("wan")
+        wan_pkg.__path__ = [str(Path("/opt/cere-wan2_2/wan"))]
+        sys.modules["wan"] = wan_pkg
+        from wan.textimage2video import WanTI2V  # noqa: F401
+        sys.modules.pop("wan", None)
+    except Exception:
+        wan2_ok = False
+    checks["wan2_native_import_ready"] = wan2_ok
+
     wrong_acc = sum(1 for ok in checks.values() if not ok)
     return {
         "schema": SCHEMA,
@@ -368,7 +533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Isolated Layer-B Diffusion Worker (GPU 0 only)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--probe", action="store_true")
-    ap.add_argument("--mode", default="probe", choices=["probe", "gpu0_tensor", "wan2_i2v", "flux2", "img2img", "auto"])
+    ap.add_argument("--mode", default="probe", choices=["probe", "gpu0_tensor", "wan2_i2v", "flux2", "img2img", "auto", "zimage", "wan2_native"])
     ap.add_argument("--input-png", default="")
     ap.add_argument("--out-path", default="")
     ap.add_argument("--prompt", default="cinematic photoreal 3d scene, volumetric lighting, crisp details")
@@ -376,6 +541,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--strength", type=float, default=0.45)
     ap.add_argument("--num-frames", type=int, default=17)
+    ap.add_argument("--guidance-scale", type=float, default=None)
+    ap.add_argument("--width", type=int, default=0)
+    ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args(argv)
 
@@ -393,6 +561,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0 if out["ok"] else 1
 
+    if args.mode == "wan2_native":
+        out = run_wan2_native_ti2v(
+            Path(args.input_png),
+            Path(args.out_path),
+            prompt=args.prompt,
+            model_dir=Path(args.model_dir) if args.model_dir else NAS_LAYERB_DIRS["wan2_2_ti2v_5b"],
+            steps=args.steps,
+            num_frames=args.num_frames,
+            width=args.width if args.width > 0 else 832,
+            height=args.height if args.height > 0 else 480,
+            device=args.device,
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out["ok"] else 1
+
     out = run_diffusers_refine(
         Path(args.input_png),
         Path(args.out_path),
@@ -403,6 +586,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         strength=args.strength,
         num_frames=args.num_frames,
         device=args.device,
+        guidance_scale=args.guidance_scale,
+        target_width=args.width,
+        target_height=args.height,
     )
     print(json.dumps(out, indent=2))
     return 0 if out["ok"] else 1
