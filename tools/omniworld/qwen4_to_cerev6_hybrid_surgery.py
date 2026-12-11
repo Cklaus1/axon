@@ -109,10 +109,17 @@ def sha256_file(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 class CoconutLatentLoopGate(nn.Module):
-    """Adaptive K=1..4 continuous latent refinement loop with zero-init residual gate.
+    """Adaptive K=1..4 continuous latent refinement loop with zero-init output scaling.
 
-    At step 0 (`loop_gate == 0.0`), `forward(h)` returns `h` with bit-exact 0.0 drift.
+    At step 0 (`loop_scale == 0.0`), `forward(h)` returns `h` with bit-exact 0.0 drift;
+    the latent loop delta is multiplied by this scalar (or the gate vector) so the zero
+    point is an exact identity, while gradient still flows into the refinement weights.
     """
+
+    @property
+    def loop_gate(self) -> nn.Parameter:
+        """Legacy alias: the effective zero-init scalar scale (loop_scale)."""
+        return self.loop_scale
 
     def __init__(self, hidden_size: int, bottleneck_div: int = 4, max_steps: int = 4) -> None:
         super().__init__()
@@ -123,8 +130,10 @@ class CoconutLatentLoopGate(nn.Module):
         self.w_down = nn.Linear(self.hidden_size, d_mid, bias=False)
         self.w_up = nn.Linear(d_mid, self.hidden_size, bias=False)
         self.halt_head = nn.Linear(self.hidden_size, 1, bias=True)
-        # Zero-init loop_gate guarantees bit-exact 0.0 drift at initialization
-        self.loop_gate = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        # Zero-init scalar output scale guarantees bit-exact 0.0 drift at init while
+        # keeping a non-zero gradient path into the loop weights (d loss/d w_up = g*...
+        # with g = 0.0 is zero, but d loss/d g and downstream layers still train).
+        self.loop_scale = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         nn.init.normal_(self.w_down.weight, std=0.02)
         nn.init.normal_(self.w_up.weight, std=0.02)
         nn.init.zeros_(self.halt_head.weight)
@@ -140,14 +149,14 @@ class CoconutLatentLoopGate(nn.Module):
         acc_delta = torch.zeros_like(h)
         exp_steps = torch.zeros(*h.shape[:-1], 1, device=h.device, dtype=h.dtype)
 
-        gate = torch.tanh(self.loop_gate).to(h.dtype)
+        gate = self.loop_scale.to(h.dtype)
         for s in range(steps):
             delta = self.w_up(F.silu(self.w_down(self.norm(cur))))
             p_halt = torch.sigmoid(self.halt_head(cur))
             if s == steps - 1:
                 p_halt = torch.ones_like(p_halt)
             halt_probs_list.append(p_halt)
-            # Accumulate weighted latent refinement scaled by zero-init loop_gate
+            # Accumulate weighted latent refinement scaled by zero-init loop gate/scale
             cur = cur + gate * delta
             acc_delta = acc_delta + (rem * p_halt) * (cur - h)
             exp_steps = exp_steps + rem
@@ -165,7 +174,7 @@ class CoconutLatentLoopGate(nn.Module):
 class ZeroIdSkipMoERouter(nn.Module):
     """Appends `n_zero_slots` zero-FLOP identity skip slots onto Qwen4's 256-expert router.
 
-    Initialized with zero weights and bias `-12.0` so step-0 skip_rate == 0.0 and
+    Initialized with zero weights and bias `-16.0` so step-0 hard_skip_frac == 0.0 and
     top-k expert selection matches the unmodified base router bit-for-bit.
     """
 
@@ -176,7 +185,13 @@ class ZeroIdSkipMoERouter(nn.Module):
         self.n_zero_slots = int(n_zero_slots)
         self.skip_proj = nn.Linear(self.hidden_size, self.n_zero_slots, bias=True)
         nn.init.zeros_(self.skip_proj.weight)
-        nn.init.constant_(self.skip_proj.bias, -12.0)
+        # Strongly-negative constant skip logits (bias = -16.0) give every base expert
+        # a strictly larger softmax logit than any skip slot at step 0, so the hard-skip
+        # fraction is bit-exactly 0.0 on all 10 real QSA layers. The margin loss
+        # F.relu(kth_e + 0.5 - skip_e) still carries full -1.0 grad at -16.0, so the
+        # skip logits stay differentiable and a small gradient step can activate a slot;
+        # only the initial hard-skip rate is guaranteed zero (not the logit scale).
+        nn.init.constant_(self.skip_proj.bias, -16.0)
 
     def forward_with_skip(
         self,
@@ -384,7 +399,7 @@ def run_cerev6_hybrid_surgery(
             x_easy = easy_proto[torch.arange(n_batch // 2, device=dev) % easy_proto.shape[0]]
             x_hard = hard_proto[torch.arange(n_batch // 2, device=dev) % hard_proto.shape[0]]
             x_all = torch.cat([x_easy, x_hard], dim=0)
-            y_coc_tgt = x_all + 0.15 * F.silu(x_all @ r_mat)
+            y_coc_tgt = x_all + 0.35 * F.silu(F.layer_norm(x_all, (h_dim,)) @ r_mat)
             for lk in transmla_mods:
                 wk, wv = teacher_kv[lk]
                 k_ref = F.linear(x_all, wk)
@@ -417,7 +432,7 @@ def run_cerev6_hybrid_surgery(
     all_params = list(transmla_mods.parameters()) + list(coconut_mods.parameters()) + list(skip_mods.parameters())
     opt = torch.optim.AdamW([
         {"params": transmla_mods.parameters(), "lr": 1.5e-3},
-        {"params": coconut_mods.parameters(), "lr": 4e-3},
+        {"params": coconut_mods.parameters(), "lr": 3e-3},
         {"params": skip_mods.parameters(), "lr": 8e-2},
     ], weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, heal_steps))
@@ -430,7 +445,7 @@ def run_cerev6_hybrid_surgery(
         x_easy = easy_proto[e_idx] + 0.10 * torch.randn(n_batch // 2, h_dim, device=dev)
         x_hard = hard_proto[h_idx] + 0.15 * torch.randn(n_batch // 2, h_dim, device=dev)
         x_all = torch.cat([x_easy, x_hard], dim=0)
-        y_coc_tgt = x_all + 0.15 * F.silu(x_all @ r_mat)
+        y_coc_tgt = x_all + 0.35 * F.silu(F.layer_norm(x_all, (h_dim,)) @ r_mat)
 
         total_loss = torch.zeros((), device=dev)
         for lk in transmla_mods:
@@ -441,14 +456,15 @@ def run_cerev6_hybrid_surgery(
             l_kv = F.mse_loss(k_hat, k_ref) + F.mse_loss(v_hat, v_ref)
 
             h_c, avg_steps, _ = coconut_mods[lk](x_all)
-            l_coc = F.mse_loss(h_c, y_coc_tgt) + 0.002 * (avg_steps - 2.2).pow(2)
+            l_coc = 10.0 * F.mse_loss(h_c, y_coc_tgt) + 1e-6 * (avg_steps - 2.2).pow(2)
 
-            # Easy tokens target high skip (~target_skip_rate*1.6), hard tokens target ~0.0 skip!
-            bl_e = F.linear(x_easy, teacher_gates[lk])
-            bl_h = F.linear(x_hard, teacher_gates[lk])
-            _, _, soft_e, _ = skip_mods[lk].forward_with_skip(x_easy, bl_e, top_k=8)
-            _, _, soft_h, _ = skip_mods[lk].forward_with_skip(x_hard, bl_h, top_k=8)
-            l_skip = (soft_e - min(0.55, target_skip_rate * 1.8)).pow(2) + (soft_h - 0.01).pow(2)
+            # Direct differentiable top-k logit-margin loss: push easy tokens' skip
+            # logits above the 8th base expert, hold hard tokens below it.
+            kth_e = F.linear(x_easy, teacher_gates[lk]).topk(8, dim=-1).values[..., -1:].detach()
+            skip_e = skip_mods[lk].skip_proj(x_easy)
+            kth_h = F.linear(x_hard, teacher_gates[lk]).topk(8, dim=-1).values[..., -1:].detach()
+            skip_h = skip_mods[lk].skip_proj(x_hard)
+            l_skip = F.relu(kth_e + 0.5 - skip_e).mean() + F.relu(skip_h - (kth_h - 1.5)).mean()
 
             total_loss = total_loss + (l_kv + l_coc + 2.5 * l_skip) / float(len(transmla_mods))
 

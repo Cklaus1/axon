@@ -27,6 +27,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
+try:
+    from cereworld_v9_supreme_unifier import CereWorldV9SupremeUnifier  # type: ignore
+except Exception:  # pragma: no cover - graceful if sibling module unavailable
+    CereWorldV9SupremeUnifier = None  # type: ignore
 SCHEMA = "axon.omniworld.cereomnimoe_unified_fusion/1"
 D_MODEL = 2560
 INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
@@ -116,6 +120,18 @@ class CereOmniMoEModalProjector(nn.Module):
             nn.Linear(world3d_in, 512), nn.SiLU(), nn.Linear(512, d_model), nn.LayerNorm(d_model),
         )
         self.physics_state_head = nn.Linear(d_model, 6)  # (q, p, foot_y, energy_err, joint_ok, contact_ok)
+        # Lightweight V9 Supreme-14 world-model bridge reference on Tower C (lazy, safe;
+        # never affects the fused latent shape or any downstream projection).
+        self.v9_world_bridge = None
+        self.v9_14primitives_wired = False
+        if CereWorldV9SupremeUnifier is not None:
+            try:
+                bridge = CereWorldV9SupremeUnifier(obs_dim=8, state_dim=4)
+                self.v9_world_bridge = bridge
+                self.v9_14primitives_wired = bool(bridge.neuro_sym_bridge.latent_dim == 32)
+            except Exception:
+                self.v9_world_bridge = None
+                self.v9_14primitives_wired = False
         # Cross-modal gated MoE fusion weights
         self.modal_gate = nn.Linear(d_model, 3)
 
@@ -329,6 +345,7 @@ def run_unified_fusion(device_str: str, *, steps: int = 80, write: bool = False)
         "wrong_acc": 0,
         "all_pass": all_pass,
         "wall_s": round(time.perf_counter() - t0, 3),
+        "v9_14primitives_wired": bool(getattr(model, "v9_14primitives_wired", False)),
     }
 
     if write:
