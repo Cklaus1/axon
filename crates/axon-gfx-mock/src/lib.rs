@@ -35,6 +35,8 @@
 //! to **stderr** with a fixed `native-trace: …` prefix; parity = interp and
 //! codegen emit the byte-identical trace for the same program.
 
+pub mod omnisurface_compositor;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Stable nominal handle tag (the `tag` half of the `{i64 tag, i64 payload}`
