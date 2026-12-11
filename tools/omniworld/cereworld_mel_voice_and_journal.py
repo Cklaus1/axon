@@ -358,8 +358,80 @@ def _is_safe_voice_id(voice_id: str) -> bool:
     return voice_id in VOICE_CATALOG and re.fullmatch(r"[a-z]{2}_[a-z0-9_]{2,16}", voice_id) is not None
 
 
+_KOKORO_WORKER_LOCK = threading.Lock()
+_KOKORO_WORKER_PROC: Optional[subprocess.Popen] = None
+
+_KOKORO_DAEMON_SCRIPT = """
+import base64, io, json, sys, torch, numpy as np, soundfile as sf
+from pathlib import Path
+from kokoro import KModel, KPipeline
+
+kokoro_dir = Path(sys.argv[1])
+voices_dir = kokoro_dir / "voices"
+dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+model = KModel(config=str(kokoro_dir / "config.json"), model=str(kokoro_dir / "kokoro-v1_0.pth")).to(dev).eval()
+pipes = {}
+vcache = {}
+sys.stdout.write(json.dumps({"ready": True, "device": dev}) + "\\n")
+sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        vid = str(req["voice_id"])
+        spd = float(req.get("speed", 0.96))
+        txt = str(req["text"])
+        lang = "b" if vid.startswith("b") else "a"
+        if lang not in pipes:
+            pipes[lang] = KPipeline(lang_code=lang, model=model, repo_id=None)
+        if vid not in vcache:
+            vcache[vid] = torch.load(str(voices_dir / f"{vid}.pt"), weights_only=True)
+        chunks = [
+            a.cpu().numpy() if hasattr(a, "cpu") else np.asarray(a, dtype=np.float32)
+            for _, _, a in pipes[lang](txt, voice=vcache[vid], speed=spd) if a is not None
+        ]
+        buf = np.concatenate(chunks) if chunks else np.zeros(2400, dtype=np.float32)
+        buf = np.clip(buf.astype(np.float32), -1.0, 1.0)
+        bio = io.BytesIO()
+        sf.write(bio, buf, 24000, format="WAV", subtype="PCM_16")
+        sys.stdout.write(json.dumps({"ok": True, "wav_b64": base64.b64encode(bio.getvalue()).decode("ascii")}) + "\\n")
+        sys.stdout.flush()
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\\n")
+        sys.stdout.flush()
+"""
+
+
+def _ensure_kokoro_worker() -> subprocess.Popen:
+    global _KOKORO_WORKER_PROC
+    if _KOKORO_WORKER_PROC is not None and _KOKORO_WORKER_PROC.poll() is None:
+        return _KOKORO_WORKER_PROC
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
+    proc = subprocess.Popen(
+        [KOKORO_PY, "-c", _KOKORO_DAEMON_SCRIPT, str(KOKORO_DIR)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    ready_line = proc.stdout.readline() if proc.stdout else ""
+    if not ready_line or '"ready": true' not in ready_line.lower():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise RuntimeError("Warm Kokoro-82M worker failed to initialize")
+    _KOKORO_WORKER_PROC = proc
+    return proc
+
+
 def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 0.96) -> bytes:
-    """Synthesize 24 kHz mono PCM WAV bytes locally with Kokoro-82M on GPU 0 only."""
+    """Synthesize 24 kHz mono PCM WAV bytes via warm Kokoro-82M worker on GPU 0 (~45 ms)."""
     if not _is_safe_voice_id(voice_id):
         raise MelVoiceSafetyError(f"Unsafe or unknown Kokoro voice preset: {voice_id!r}")
     spd = float(speed)
@@ -371,35 +443,61 @@ def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 
     for p in (cfg_path, ckpt_path, voice_path):
         if not p.exists():
             raise MelVoiceSafetyError(f"Kokoro-82M asset missing on NAS: {p}")
-    lang_code = "b" if voice_id.startswith("b") else "a"
-    code = (
-        "import io, json, sys, torch, numpy as np, soundfile as sf\n"
-        "from kokoro import KModel, KPipeline\n"
-        "cfg_p, ckpt_p, voice_p, lang, spd, txt = sys.argv[1:7]\n"
-        "dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'\n"
-        "m = KModel(config=cfg_p, model=ckpt_p).to(dev).eval()\n"
-        "pipe = KPipeline(lang_code=lang, model=m, repo_id=None)\n"
-        "v_tensor = torch.load(voice_p, weights_only=True)\n"
-        "chunks = [\n"
-        "    a.cpu().numpy() if hasattr(a, 'cpu') else np.asarray(a, dtype=np.float32)\n"
-        "    for _, _, a in pipe(txt, voice=v_tensor, speed=float(spd)) if a is not None\n"
-        "]\n"
-        "buf = np.concatenate(chunks) if chunks else np.zeros(2400, dtype=np.float32)\n"
-        "buf = np.clip(buf.astype(np.float32), -1.0, 1.0)\n"
-        "bio = io.BytesIO()\n"
-        "sf.write(bio, buf, 24000, format='WAV', subtype='PCM_16')\n"
-        "sys.stdout.buffer.write(bio.getvalue())\n"
-    )
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
-    proc = subprocess.run(
-        [KOKORO_PY, "-c", code, str(cfg_path), str(ckpt_path), str(voice_path), lang_code, str(spd), str(text)],
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"Kokoro-82M synthesis failed: {proc.stderr.decode('utf-8', 'ignore')[:240]}")
-    return proc.stdout
+    with _KOKORO_WORKER_LOCK:
+        global _KOKORO_WORKER_PROC
+        for attempt in range(2):
+            try:
+                proc = _ensure_kokoro_worker()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({"text": str(text), "voice_id": voice_id, "speed": spd}) + "\n")
+                proc.stdin.flush()
+                resp_line = proc.stdout.readline()
+                if not resp_line:
+                    raise RuntimeError("Warm Kokoro worker closed stdout")
+                data = json.loads(resp_line)
+                if not data.get("ok"):
+                    raise RuntimeError(data.get("error") or "Kokoro synthesis error")
+                return base64.b64decode(data["wav_b64"])
+            except Exception:
+                if _KOKORO_WORKER_PROC is not None:
+                    try:
+                        _KOKORO_WORKER_PROC.kill()
+                    except Exception:
+                        pass
+                    _KOKORO_WORKER_PROC = None
+                if attempt == 1:
+                    raise
+    raise RuntimeError("Kokoro-82M synthesis failed")
+
+
+def transcribe_audio_local_fallback(audio_bytes: bytes, audio_mime: str = "audio/webm") -> str:
+    """Fallback local CPU transcription via faster-whisper in /opt/cere-layerb-venv when remote Whisper is offline."""
+    if not audio_bytes:
+        return ""
+    ext = "wav" if "wav" in audio_mime else ("ogg" if "ogg" in audio_mime else "webm")
+    with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tf:
+        tf.write(audio_bytes)
+        tmp_path = tf.name
+    try:
+        code = (
+            "import sys\n"
+            "from faster_whisper import WhisperModel\n"
+            "m = WhisperModel('base.en', device='cpu', compute_type='int8')\n"
+            "segs, _ = m.transcribe(sys.argv[1], beam_size=1)\n"
+            "print(' '.join(s.text.strip() for s in segs).strip())\n"
+        )
+        proc = subprocess.run(
+            [KOKORO_PY, "-c", code, tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def classify_facial_state(reply_text: str, inner_thought: str = "") -> tuple[str, str]:
@@ -504,13 +602,19 @@ class MelVoiceConversationEngine:
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return str(data.get("text") or "").strip()
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                txt = str(data.get("text") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+        return transcribe_audio_local_fallback(audio_bytes, audio_mime)
 
     def _http_llm(self, messages: list[dict[str, str]]) -> str:
         payload = json.dumps({
-            "model": "cerepack-v3.1",
+            "model": "Qwen4-35B-A3B",
             "messages": messages,
             "temperature": 0.7,
             "max_tokens": 220,
@@ -916,6 +1020,10 @@ def render_mel_voice_studio_html() -> str:
   .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 11px; }
   .voice-row select, .voice-row input[type=range] { background:#0b1626; color:#eefcff; border:1px solid #2ee8c8; border-radius:6px; padding:4px 6px; font-size:11px; }
   #delegateBadge { font-size: 11px; color: #ffd166; min-height: 16px; }
+  .meter-wrap { width: 100%; height: 10px; background: #0b1626; border: 1px solid #1e334a; border-radius: 6px; overflow: hidden; }
+  #micMeter { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #38f9d7, #ffd166); transition: width 0.06s linear; }
+  #liveHeard { font-size: 11px; color: #ffd166; min-height: 16px; padding: 2px 0; }
+  .msg.pending { border-color: #2ee8c8; opacity: 0.92; }
 </style>
 </head>
 <body>
@@ -926,10 +1034,12 @@ def render_mel_voice_studio_html() -> str:
     <div class="pill" id="statePill">STATE: listening_attentive</div>
   </div>
   <div class="controls">
-    <button id="btnMic">Hold / Toggle Mic</button>
+    <button id="btnMic">Start Live Mic</button>
     <button id="btnReflect">Trigger Inner-Voice Reflection</button>
     <button id="btnLaugh" onclick="setClip('/v1/media/files/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
   </div>
+  <div class="meter-wrap" title="Live Microphone Input Level"><div id="micMeter"></div></div>
+  <div id="liveHeard"></div>
   <div class="voice-row">
     <label>Engine <select id="selEngine"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
     <label>Voice <select id="selVoice"></select></label>
@@ -940,7 +1050,7 @@ def render_mel_voice_studio_html() -> str:
     <button id="btnBarge">Barge-In / Interrupt</button>
     <span id="delegateBadge"></span>
   </div>
-  <div id="micStatus" style="font-size:11px;color:#8ad4e6;">Click Mic to speak (MediaRecorder → Whisper STT → GPU-0 CerePack → Voice + Thought Journal)</div>
+  <div id="micStatus" style="font-size:11px;color:#8ad4e6;">Click "Start Live Mic" to talk hands-free (live waveform + real-time speech + barge-in), or type below.</div>
   <audio id="melAudio" controls style="width:100%;height:34px;"></audio>
 </div>
 <div class="chat-col">
@@ -954,7 +1064,7 @@ def render_mel_voice_studio_html() -> str:
   </div>
   <div id="feed"></div>
   <div class="input-row">
-    <input id="txtIn" type="text" placeholder="Say anything to Mel..." />
+    <input id="txtIn" type="text" placeholder="Say anything to Mel..." autocomplete="off" />
     <button id="btnSend">Send</button>
   </div>
 </div>
@@ -965,46 +1075,86 @@ const feed = document.getElementById('feed');
 const aud = document.getElementById('melAudio');
 const micBtn = document.getElementById('btnMic');
 const micStatus = document.getElementById('micStatus');
+const micMeter = document.getElementById('micMeter');
+const liveHeard = document.getElementById('liveHeard');
 let mediaRec = null, chunks = [], recording = false;
+let micStream = null, audioCtx = null, meterRaf = null, speechRec = null, melSpeaking = false;
 
 function setClip(url, label) {
   if (vid.getAttribute('src') !== url) { vid.src = url; vid.play().catch(()=>{}); }
   pill.textContent = 'STATE: ' + label;
 }
 function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function renderTurnHTML(d) {
+  return (d.user_said ? '<div class="u"><b>You:</b> ' + esc(d.user_said) + '</div>' : '') +
+    '<div class="m"><b>Mel:</b> ' + esc(d.reply || d.mel_reply || '...') + '</div>' +
+    (d.inner_thought ? '<details open><summary>Mel&#39;s Inner Voice (' + esc(d.facial_state||'') + ')</summary>' + esc(d.inner_thought) + '</details>' : '');
+}
 function appendTurn(d) {
   const el = document.createElement('div');
   el.className = 'msg';
-  el.innerHTML =
-    (d.user_said ? '<div class="u"><b>You:</b> ' + esc(d.user_said) + '</div>' : '') +
-    '<div class="m"><b>Mel:</b> ' + esc(d.reply || d.mel_reply || '') + '</div>' +
-    (d.inner_thought ? '<details open><summary>Mel&#39;s Inner Voice (' + esc(d.facial_state||'') + ')</summary>' + esc(d.inner_thought) + '</details>' : '');
+  el.innerHTML = renderTurnHTML(d);
   feed.appendChild(el);
   feed.scrollTop = feed.scrollHeight;
+  return el;
+}
+function appendPending(userText) {
+  const el = document.createElement('div');
+  el.className = 'msg pending';
+  el.innerHTML =
+    (userText ? '<div class="u"><b>You:</b> ' + esc(userText) + '</div>' : '<div class="u"><b>You (voice):</b> <i>transcribing...</i></div>') +
+    '<div class="m"><b>Mel:</b> <i>thinking &amp; preparing voice...</i></div>';
+  feed.appendChild(el);
+  feed.scrollTop = feed.scrollHeight;
+  return el;
+}
+function stopMelAudio() {
+  try { aud.pause(); aud.currentTime = 0; } catch(_) {}
+  try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch(_) {}
+  melSpeaking = false;
+  setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
 }
 async function sendToMel(payload) {
+  const pendingEl = appendPending(payload.user_text || '');
   setClip('/v1/media/files/melete_closeup_listening.mp4', 'thinking...');
   payload.voice_engine = document.getElementById('selEngine').value;
   payload.voice_id = document.getElementById('selVoice').value;
   payload.voice_speed = parseFloat(document.getElementById('rngSpeed').value);
-  const r = await fetch('/v1/mel/talk', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-  const d = await r.json();
-  if (!d.ok) { micStatus.textContent = 'Error: ' + (d.error || 'unknown'); return; }
-  if (d.active_delegate_ids && d.active_delegate_ids.length) {
-    document.getElementById('delegateBadge').textContent = '⏳ ' + d.active_delegate_ids.length + ' background task(s) running';
-  } else if ((d.total_active||0) === 0) {
-    document.getElementById('delegateBadge').textContent = '';
-  }
-  appendTurn(d);
-  setClip(d.closeup_clip || '/v1/media/files/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
-  if (d.audio_b64) {
-    aud.src = 'data:' + (d.audio_mime || 'audio/wav') + ';base64,' + d.audio_b64;
-    aud.onended = () => setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
-    aud.play().catch(()=>{});
-  } else if ('speechSynthesis' in window && d.reply) {
-    const u = new SpeechSynthesisUtterance(d.reply);
-    u.onend = () => setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
-    window.speechSynthesis.speak(u);
+  const endpoint = (payload.voice_engine === 'venus_duplex' && payload.user_text) ? '/v1/mel/duplex' : '/v1/mel/talk';
+  try {
+    const r = await fetch(endpoint, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    const d = await r.json();
+    if (!d.ok) {
+      pendingEl.classList.remove('pending');
+      pendingEl.innerHTML = '<div class="u"><b>Error:</b> ' + esc(d.error || ('HTTP ' + r.status)) + '</div>';
+      micStatus.textContent = 'Error: ' + (d.error || ('HTTP ' + r.status));
+      setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
+      return;
+    }
+    if (d.active_delegate_ids && d.active_delegate_ids.length) {
+      document.getElementById('delegateBadge').textContent = '⏳ ' + d.active_delegate_ids.length + ' background task(s) running';
+    } else if ((d.total_active||0) === 0) {
+      document.getElementById('delegateBadge').textContent = '';
+    }
+    pendingEl.classList.remove('pending');
+    pendingEl.innerHTML = renderTurnHTML(d);
+    feed.scrollTop = feed.scrollHeight;
+    setClip(d.closeup_clip || '/v1/media/files/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
+    if (d.audio_b64) {
+      melSpeaking = true;
+      aud.src = 'data:' + (d.audio_mime || 'audio/wav') + ';base64,' + d.audio_b64;
+      aud.onended = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); };
+      aud.play().catch(()=>{ melSpeaking = false; });
+    } else if ('speechSynthesis' in window && d.reply) {
+      melSpeaking = true;
+      const u = new SpeechSynthesisUtterance(d.reply);
+      u.onend = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); };
+      window.speechSynthesis.speak(u);
+    }
+  } catch (err) {
+    pendingEl.classList.remove('pending');
+    pendingEl.innerHTML = '<div class="u"><b>Network error:</b> ' + esc(err.message) + '</div>';
+    micStatus.textContent = 'Network error: ' + err.message;
   }
 }
 document.getElementById('btnSend').onclick = () => {
@@ -1013,43 +1163,140 @@ document.getElementById('btnSend').onclick = () => {
   document.getElementById('txtIn').value = '';
   sendToMel({ user_text: v, include_tts: true });
 };
-document.getElementById('txtIn').onkeydown = e => { if (e.key === 'Enter') document.getElementById('btnSend').click(); };
+document.getElementById('txtIn').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('btnSend').click(); } };
 document.getElementById('btnReflect').onclick = async () => {
-  const r = await fetch('/v1/mel/reflect', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ topic: 'our sanctuary and creative vision' }) });
-  const d = await r.json();
-  if (d.ok && d.entry) { appendTurn({ inner_thought: d.entry.inner_thought, reply: d.entry.mel_reply, facial_state: d.facial_state }); }
+  const pend = appendPending('[Triggering inner-voice reflection...]');
+  try {
+    const r = await fetch('/v1/mel/reflect', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ topic: 'our sanctuary and creative vision' }) });
+    const d = await r.json();
+    if (d.ok && d.entry) {
+      pend.classList.remove('pending');
+      pend.innerHTML = renderTurnHTML({ inner_thought: d.entry.inner_thought, reply: d.entry.mel_reply, facial_state: d.facial_state });
+    }
+  } catch (err) { pend.innerHTML = '<div class="u">Reflection error: ' + esc(err.message) + '</div>'; }
 };
+function stopMeterAndStream() {
+  if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
+  micMeter.style.width = '0%';
+  if (audioCtx) { try { audioCtx.close(); } catch(_) {} audioCtx = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+}
+function startMeter(stream) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  const src = audioCtx.createMediaStreamSource(stream);
+  const an = audioCtx.createAnalyser();
+  an.fftSize = 256;
+  src.connect(an);
+  const data = new Uint8Array(an.frequencyBinCount);
+  const tick = () => {
+    if (!recording) { micMeter.style.width = '0%'; return; }
+    an.getByteTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
+    const rms = Math.sqrt(sum / data.length);
+    micMeter.style.width = Math.min(100, Math.round(rms * 320)) + '%';
+    meterRaf = requestAnimationFrame(tick);
+  };
+  meterRaf = requestAnimationFrame(tick);
+}
 micBtn.onclick = async () => {
   if (!recording) {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      chunks = [];
-      mediaRec = new MediaRecorder(stream);
-      mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-      mediaRec.onstop = async () => {
-        stream.getTracks().forEach(t => t.stop());
-        const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
-        const buf = await blob.arrayBuffer();
-        let bin = ''; const bytes = new Uint8Array(buf);
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        micStatus.textContent = 'Sending voice clip to Mel...';
-        await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
-        micStatus.textContent = 'Ready — click Mic to speak again.';
-      };
-      mediaRec.start();
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       recording = true;
       micBtn.classList.add('rec');
-      micBtn.textContent = 'Stop & Send Voice';
-      micStatus.textContent = 'Listening to your microphone...';
-      setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
+      startMeter(micStream);
+      setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_live_mic');
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SR) {
+        speechRec = new SR();
+        speechRec.continuous = true;
+        speechRec.interimResults = true;
+        speechRec.lang = 'en-US';
+        speechRec.onresult = (ev) => {
+          let interim = '', finalTxt = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const t = ev.results[i][0].transcript;
+            if (ev.results[i].isFinal) finalTxt += t + ' ';
+            else interim += t;
+          }
+          if ((interim || finalTxt) && melSpeaking) { stopMelAudio(); }
+          liveHeard.textContent = interim ? ('Hearing: "' + interim + '"') : '';
+          if (finalTxt.trim()) {
+            liveHeard.textContent = '';
+            sendToMel({ user_text: finalTxt.trim(), include_tts: true });
+          }
+        };
+        speechRec.onerror = (ev) => {
+          if (ev.error === 'network' || ev.error === 'service-not-allowed') {
+            try { speechRec.onend = null; speechRec.stop(); } catch(_) {}
+            speechRec = null;
+            chunks = [];
+            mediaRec = new MediaRecorder(micStream);
+            mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+            mediaRec.onstop = async () => {
+              const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
+              stopMeterAndStream();
+              const buf = await blob.arrayBuffer();
+              let bin = ''; const bytes = new Uint8Array(buf);
+              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+              micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
+              await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
+              micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
+            };
+            mediaRec.start();
+            micBtn.textContent = 'Stop & Send Voice';
+            micStatus.textContent = 'Browser cloud STT unavailable — switched to local Whisper recording. Click Stop & Send when done.';
+          } else if (ev.error !== 'no-speech') {
+            micStatus.textContent = 'Mic listening note: ' + ev.error;
+          }
+        };
+        speechRec.onend = () => {
+          if (recording && speechRec) { try { speechRec.start(); } catch(_) {} }
+        };
+        speechRec.start();
+        micBtn.textContent = 'Stop Live Mic (Listening)';
+        micStatus.textContent = 'LIVE LISTENING — speak naturally; Mel auto-replies when you pause (barge-in enabled!).';
+      } else {
+        chunks = [];
+        mediaRec = new MediaRecorder(micStream);
+        mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+        mediaRec.onstop = async () => {
+          const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
+          stopMeterAndStream();
+          const buf = await blob.arrayBuffer();
+          let bin = ''; const bytes = new Uint8Array(buf);
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
+          await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
+          micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
+        };
+        mediaRec.start();
+        micBtn.textContent = 'Stop & Send Voice';
+        micStatus.textContent = 'Recording audio clip (local Whisper STT) — click Stop & Send when done.';
+      }
     } catch (err) {
-      micStatus.textContent = 'Mic unavailable (' + err.message + ') — type below instead.';
+      recording = false;
+      stopMeterAndStream();
+      micStatus.textContent = 'Mic blocked/unavailable (' + err.message + '). Ensure HTTPS (:8443) and allow mic permission.';
     }
   } else {
     recording = false;
     micBtn.classList.remove('rec');
-    micBtn.textContent = 'Hold / Toggle Mic';
-    if (mediaRec && mediaRec.state !== 'inactive') mediaRec.stop();
+    micBtn.textContent = 'Start Live Mic';
+    liveHeard.textContent = '';
+    if (speechRec) {
+      const sr = speechRec; speechRec = null;
+      try { sr.onend = null; sr.stop(); } catch(_) {}
+      stopMeterAndStream();
+      micStatus.textContent = 'Live Mic stopped.';
+    } else if (mediaRec && mediaRec.state !== 'inactive') {
+      mediaRec.stop();
+    } else {
+      stopMeterAndStream();
+    }
   }
 };
 fetch('/v1/mel/journal?format=json&limit=8').then(r=>r.json()).then(d=>{ (d.entries||[]).forEach(appendTurn); }).catch(()=>{});
@@ -1069,9 +1316,10 @@ document.getElementById('btnAudition').onclick = async () => {
 };
 function selEngineVal(){ return document.getElementById('selEngine').value; }
 document.getElementById('btnBarge').onclick = async () => {
+  stopMelAudio();
   const r = await fetch('/v1/mel/barge-in', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reason: 'user_interrupted' }) });
   const d = await r.json();
-  document.getElementById('delegateBadge').textContent = (d.ok ? 'Cancelled ' + (d.cancelled||[]).length + ' task(s)' : 'Barge-in failed');
+  document.getElementById('delegateBadge').textContent = (d.ok ? 'Interrupted · Cancelled ' + (d.cancelled||[]).length + ' task(s)' : 'Barge-in failed');
 };
 </script>
 </body>
