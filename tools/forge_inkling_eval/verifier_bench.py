@@ -112,8 +112,8 @@ MUTANT_SPECS: list[dict[str, str]] = [
     {
         "id": "build_bundle_disable_wrong_acc_guard",
         "file": "build_coding_reviewer_train_bundle.py",
-        "target": "    for key in (\"wrong_acc\", \"wrongAcc\"):",
-        "replacement": "    return False\n    for key in (\"wrong_acc\", \"wrongAcc\"):",
+        "target": "    for key in (\"wrong_acc\", \"wrongAcc\", \"wrong_accepted\"):",
+        "replacement": "    return False\n    for key in (\"wrong_acc\", \"wrongAcc\", \"wrong_accepted\"):",
         "check_fn": "_check_build_bundle_wrong_acc",
     },
     {
@@ -444,7 +444,32 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="VerifierBench: mutation-testing integrity and determinism benchmark")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run the mutation suite + determinism check and exit with 0 on a 100%% kill rate / 0%% flake rate (no report files written)",
+    )
     args = ap.parse_args(argv)
+    if args.self_test:
+        rep = run_verifier_bench(source_dir=HERE, out_dir=None)
+        mut = rep["mutation_testing"]
+        det = rep["determinism"]
+        ok = bool(
+            mut["mutation_kill_rate_pct"] == 100.0
+            and mut["mutants_killed"] == mut["total_mutants"]
+            and det["all_passed"]
+            and det["flake_rate_pct"] == 0.0
+        )
+        verdict = "PASS" if ok else "FAIL"
+        print(
+            f"self-test {verdict}: mutants {mut['mutants_killed']}/{mut['total_mutants']} "
+            f"(kill rate {mut['mutation_kill_rate_pct']}%), "
+            f"determinism flake rate {det['flake_rate_pct']}% over {det['repeats']} repeats"
+        )
+        for item in mut["details"]:
+            if not item.get("killed"):
+                print(f"  NOT KILLED: {item}", file=sys.stderr)
+        return 0 if ok else 1
     rep = run_verifier_bench(out_dir=args.out_dir)
     if args.json:
         print(json.dumps(rep, indent=2))
