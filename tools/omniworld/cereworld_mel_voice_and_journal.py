@@ -1102,11 +1102,15 @@ def render_mel_voice_studio_html() -> str:
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   body { background: #060b14; color: #dffbff; display: grid; grid-template-columns: 440px 1fr; height: 100vh; overflow: hidden; }
-  .stage-col { background: #081120; border-right: 1px solid rgba(46,232,200,0.3); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .stage-col { background: #081120; border-right: 1px solid rgba(46,232,200,0.25); padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+  .settings-box { background: rgba(11,22,38,0.75); border: 1px solid rgba(46,232,200,0.25); border-radius: 8px; padding: 8px 10px; margin-top: auto; }
+  .settings-box summary { cursor: pointer; font-size: 11px; color: #7ae8d8; user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+  .settings-box summary::-webkit-details-marker { display: none; }
+  .settings-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(46,232,200,0.18); }
   .vid-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid #2ee8c8; background: #03070e; aspect-ratio: 16/9; }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .pill { position: absolute; bottom: 8px; left: 8px; background: rgba(6,12,22,0.82); color: #54ffe2; font-size: 11px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(46,232,200,0.4); }
-  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   button { background: #10283d; color: #e2fcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 9px 12px; font-size: 12px; cursor: pointer; }
   button:hover { background: #19455e; }
   button.rec { background: #6b1429; border-color: #ff6b8b; color: #ffe4ea; }
@@ -1122,46 +1126,56 @@ def render_mel_voice_studio_html() -> str:
   input[type=text] { flex: 1; background: #0b1626; color: #eefcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 10px; font-size: 12px; }
   .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 11px; }
   .voice-row select, .voice-row input[type=range] { background:#0b1626; color:#eefcff; border:1px solid #2ee8c8; border-radius:6px; padding:4px 6px; font-size:11px; }
-  #delegateBadge { font-size: 11px; color: #ffd166; min-height: 16px; }
-  .meter-wrap { width: 100%; height: 10px; background: #0b1626; border: 1px solid #1e334a; border-radius: 6px; overflow: hidden; }
+  #delegateBadge { font-size: 11px; color: #ffd166; min-height: 14px; }
+  .meter-wrap { width: 100%; height: 6px; background: #0b1626; border: 1px solid #1e334a; border-radius: 6px; overflow: hidden; }
   #micMeter { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #38f9d7, #ffd166); transition: width 0.06s linear; }
-  #liveHeard { font-size: 11px; color: #ffd166; min-height: 16px; padding: 2px 0; }
+  #liveHeard { font-size: 11px; color: #ffd166; min-height: 14px; }
   .msg.pending { border-color: #2ee8c8; opacity: 0.92; }
 </style>
 </head>
 <body>
 <div class="stage-col">
-  <h2 style="font-size:15px;color:#54ffe2;">MEL (MELETE) · LIVE VOICE STUDIO</h2>
+  <h2 style="font-size:15px;color:#54ffe2;">MEL (MELETE)</h2>
   <div id="httpsBanner" style="display:none;background:#3a1d08;border:1px solid #f59e0b;border-radius:8px;padding:8px 10px;font-size:11px;color:#fde68a;">
-    Microphone is blocked by your browser on plain HTTP.
-    <a href="https://gpumaster.tail6765ef.ts.net:8443/v1/mel/talk" style="color:#54ffe2;font-weight:bold;text-decoration:underline;margin-left:4px;">Open HTTPS (:8443) for Live Mic &rarr;</a>
+    Microphone is blocked on plain HTTP.
+    <a href="https://gpumaster.tail6765ef.ts.net/v1/mel/talk" style="color:#54ffe2;font-weight:bold;text-decoration:underline;margin-left:4px;">Open HTTPS for Live Mic &rarr;</a>
   </div>
   <div class="vid-wrap">
     <video id="melVid" src="/v1/media/files/melete_closeup_listening.mp4" autoplay loop muted playsinline></video>
     <div class="pill" id="statePill">STATE: listening_attentive</div>
   </div>
   <div class="controls">
-    <button id="btnMic">Start Live Mic</button>
+    <button id="btnMic" style="flex:1;font-weight:700;">Start Live Mic</button>
     <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:#9de8f8;cursor:pointer;">
-      <input id="chkHandsFree" type="checkbox" checked /> Hands-Free Loop
+      <input id="chkHandsFree" type="checkbox" checked /> Hands-Free
     </label>
-    <button id="btnReflect">Trigger Inner-Voice Reflection</button>
-    <button id="btnLaugh" onclick="setClip('/v1/media/files/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
   </div>
   <div class="meter-wrap" title="Live Microphone Input Level"><div id="micMeter"></div></div>
   <div id="liveHeard"></div>
-  <div class="voice-row">
-    <label>Engine <select id="selEngine"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
-    <label>Voice <select id="selVoice"></select></label>
-    <label>Speed <input id="rngSpeed" type="range" min="0.80" max="1.25" step="0.01" value="0.96" /></label>
-    <button id="btnAudition">Audition Voice</button>
-  </div>
-  <div class="voice-row">
-    <button id="btnBarge">Barge-In / Interrupt</button>
-    <span id="delegateBadge"></span>
-  </div>
-  <div id="micStatus" style="font-size:11px;color:#8ad4e6;">Click "Start Live Mic" to talk hands-free (live waveform + real-time speech + barge-in), or type below.</div>
-  <audio id="melAudio" controls style="width:100%;height:34px;"></audio>
+  <div id="micStatus" style="font-size:11px;color:#7cb8cc;">Click Start Live Mic to talk, or type below.</div>
+  <span id="delegateBadge"></span>
+
+  <details class="settings-box" id="studioSettings">
+    <summary><span>&#9881; Voice &amp; Studio Options</span><span style="opacity:0.7;">&#9662;</span></summary>
+    <div class="settings-body">
+      <div class="voice-row">
+        <label style="width:100%;">Engine <select id="selEngine" style="width:100%;margin-top:3px;"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
+      </div>
+      <div class="voice-row">
+        <label style="width:100%;">Voice <select id="selVoice" style="width:100%;margin-top:3px;"></select></label>
+      </div>
+      <div class="voice-row">
+        <label style="flex:1;">Speed <input id="rngSpeed" type="range" min="0.80" max="1.25" step="0.01" value="0.96" style="width:100%;" /></label>
+        <button id="btnAudition" style="padding:5px 9px;font-size:11px;">Audition</button>
+      </div>
+      <div class="voice-row">
+        <button id="btnBarge" style="padding:5px 8px;font-size:11px;">Interrupt</button>
+        <button id="btnReflect" style="padding:5px 8px;font-size:11px;">Reflect</button>
+        <button id="btnLaugh" style="padding:5px 8px;font-size:11px;" onclick="setClip('/v1/media/files/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
+      </div>
+      <audio id="melAudio" controls style="width:100%;height:30px;"></audio>
+    </div>
+  </details>
 </div>
 <div class="chat-col">
   <div class="topbar">

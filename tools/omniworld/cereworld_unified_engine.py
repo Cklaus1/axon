@@ -421,37 +421,121 @@ uniform vec3 uLightACol;
 uniform vec3 uLightB;
 uniform vec3 uLightBCol;
 uniform float uTime;
+
+// Compact deterministic procedural noise & fBM for tri-planar stone, marble, wood & crystal textures
+float hash21(vec2 p){
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p){
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * vnoise(p); p *= 2.03; a *= 0.5; }
+  return s;
+}
+float triFbm(vec3 p, vec3 n){
+  vec3 w = abs(n); w = pow(w, vec3(4.0)); w /= max(w.x + w.y + w.z, 0.001);
+  return fbm(p.yz) * w.x + fbm(p.xz) * w.y + fbm(p.xy) * w.z;
+}
+
 void main(){
   vec3 N = normalize(vNorm);
   vec3 V = normalize(uCam - vWorld);
+  vec3 baseCol = vCol;
+  float roughness = 0.55;
+  float extraEmit = 0.0;
+
+  // Material 1: Ground & Stepped Stone Dais (carved obsidian masonry tiles + marble veins + wet puddles)
+  if (N.y > 0.80 && vEmit < 0.25) {
+    vec2 uv = vWorld.xz * 0.75;
+    vec2 cell = floor(uv);
+    vec2 local = fract(uv);
+    float tileHash = hash21(cell);
+    float mortar = smoothstep(0.03, 0.065, min(min(local.x, 1.0 - local.x), min(local.y, 1.0 - local.y)));
+    float grain = fbm(vWorld.xz * 2.4);
+    float vein = smoothstep(0.46, 0.54, sin(vWorld.x * 1.9 + grain * 5.0) * 0.5 + 0.5);
+    float puddle = smoothstep(0.56, 0.72, fbm(vWorld.xz * 0.35 + vec2(3.1, 1.7)));
+
+    // Subtle per-tile stone tint variation + carved bevel darkening + marble veins
+    baseCol *= (0.78 + 0.30 * grain + 0.14 * tileHash);
+    baseCol = mix(baseCol * 0.42, baseCol, mortar);
+    baseCol += vec3(0.06, 0.11, 0.12) * vein * mortar;
+
+    // Perturb surface normal slightly along tile seams & grain for real tactile bump relief
+    float hC = grain * 0.18 + mortar * 0.35;
+    float hX = fbm((vWorld.xz + vec2(0.05, 0.0)) * 2.4) * 0.18;
+    float hZ = fbm((vWorld.xz + vec2(0.0, 0.05)) * 2.4) * 0.18;
+    N = normalize(N + vec3((hC - hX) * 0.65, 0.0, (hC - hZ) * 0.65));
+
+    // Sanctum inlaid emerald rings & bridge trim
+    float distCenter = length(vWorld.xz);
+    float sanctumRing = smoothstep(0.16, 0.0, abs(distCenter - 7.35)) + smoothstep(0.12, 0.0, abs(distCenter - 4.15));
+    float seamGlow = (1.0 - mortar) * smoothstep(14.0, 2.0, distCenter) * 0.35;
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+    baseCol += uLightACol * (sanctumRing * 0.52 + seamGlow) + uSkyTop * (fresnel * (0.28 + 0.45 * puddle));
+    roughness = mix(0.48, 0.14, puddle);
+  }
+  // Material 2: Bazaar Warm Wood / Woven Sandstone Walls (warm x < -14)
+  else if (vWorld.x < -14.0 && vEmit < 0.25) {
+    float planks = smoothstep(0.05, 0.12, abs(fract(vWorld.y * 3.2) - 0.5) * 2.0);
+    float woodGrain = fbm(vec2(vWorld.x + vWorld.z, vWorld.y * 5.0) * 1.8);
+    baseCol *= (0.76 + 0.42 * woodGrain) * (0.78 + 0.22 * planks);
+    N = normalize(N + vec3(0.0, (woodGrain - 0.5) * 0.22, 0.0));
+    roughness = 0.68;
+  }
+  // Material 3: Carved Obsidian Pillars, Monoliths, Arena & Observatory Stone Masonry
+  else if (vEmit < 0.25) {
+    float stone = triFbm(vWorld * 1.4, N);
+    float courses = smoothstep(0.03, 0.08, abs(fract(vWorld.y * 1.25) - 0.5) * 2.0);
+    float flutes = 0.88 + 0.12 * sin((vWorld.x + vWorld.z) * 14.0);
+    float mineral = smoothstep(0.68, 0.82, triFbm(vWorld * 3.2 + vec3(4.2), N));
+    baseCol *= (0.72 + 0.44 * stone) * (0.80 + 0.20 * courses) * flutes;
+    baseCol += uLightACol * mineral * 0.18;
+    // Chiseled horizontal stone relief bump
+    float bump = (stone - 0.5) * 0.35 + (1.0 - courses) * 0.25;
+    N = normalize(N + vec3(bump * 0.35, bump * 0.25, -bump * 0.35));
+    roughness = 0.38;
+  }
+  // Material 4: Glowing Faceted Crystals & Portals (crystalline internal shimmer + facet highlights)
+  else {
+    float facet = triFbm(vWorld * 4.5 + vec3(0.0, uTime * 0.4, 0.0), N);
+    float glint = pow(max(0.0, facet), 3.0) * 0.65;
+    float edgeRim = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+    baseCol = baseCol * (0.88 + 0.35 * facet) + vec3(glint + edgeRim * 0.35);
+    extraEmit = edgeRim * 0.25;
+    roughness = 0.12;
+  }
+
   vec3 L = normalize(uSunDir);
   float diff = max(dot(N, L), 0.0);
   vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), 36.0) * 0.45;
+  float shininess = mix(96.0, 14.0, roughness);
+  float specStr = mix(0.85, 0.18, roughness);
+  float spec = pow(max(dot(N, H), 0.0), shininess) * specStr;
+
   // Dynamic point light A (emerald sanctuary core)
   vec3 dA = uLightA - vWorld;
-  float attA = 1.0 / (1.0 + 0.035 * dot(dA, dA));
-  vec3 lA = uLightACol * (max(dot(N, normalize(dA)), 0.15) * attA * 1.6);
-  // Dynamic point light B (warm golden lantern)
+  float attA = 1.0 / (1.0 + 0.032 * dot(dA, dA));
+  vec3 lA = uLightACol * (max(dot(N, normalize(dA)), 0.15) * attA * 1.7);
+  // Dynamic point light B (orbiting warm golden lantern)
   vec3 dB = uLightB - vWorld;
-  float attB = 1.0 / (1.0 + 0.045 * dot(dB, dB));
-  vec3 lB = uLightBCol * (max(dot(N, normalize(dB)), 0.15) * attB * 1.45);
-  vec3 baseCol = vCol;
-  // Reflective architectural grid lines on floor (y near 0)
-  if (abs(vWorld.y) < 0.03 && N.y > 0.85) {
-    vec2 g = abs(fract(vWorld.xz * 0.5 - 0.5) - 0.5) / 0.035;
-    float line = 1.0 - min(min(g.x, g.y), 1.0);
-    float ring = smoothstep(0.18, 0.0, abs(length(vWorld.xz) - 7.5));
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    baseCol += uLightACol * (line * 0.22 + ring * 0.55) + uSkyTop * (fresnel * 0.35);
-  }
-  vec3 amb = mix(uFogCol * 0.42, uSkyTop * 0.48, N.y * 0.5 + 0.5);
-  vec3 lit = baseCol * (amb + diff * 0.72 + lA + lB) + vec3(spec) * (0.4 + lA + lB);
-  vec3 col = mix(lit, vCol * (1.25 + 0.22 * sin(uTime * 3.0)), clamp(vEmit, 0.0, 1.0));
+  float attB = 1.0 / (1.0 + 0.040 * dot(dB, dB));
+  vec3 lB = uLightBCol * (max(dot(N, normalize(dB)), 0.15) * attB * 1.55);
+
+  vec3 amb = mix(uFogCol * 0.44, uSkyTop * 0.52, N.y * 0.5 + 0.5);
+  vec3 lit = baseCol * (amb + diff * 0.76 + lA + lB) + vec3(spec) * (0.45 + lA + lB);
+  vec3 col = mix(lit, baseCol * (1.22 + 0.18 * sin(uTime * 3.0)), clamp(vEmit + extraEmit, 0.0, 1.0));
+
   float dist = length(uCam - vWorld);
-  float fog = 1.0 - exp(-dist * dist * 0.00052);
+  float fog = 1.0 - exp(-dist * dist * 0.00048);
   vec3 finalCol = mix(col, uFogCol, clamp(fog, 0.0, 0.94));
-  // Subtle ACES-like tone mapping
   finalCol = (finalCol * (2.51 * finalCol + 0.03)) / (finalCol * (2.43 * finalCol + 0.59) + 0.14);
   gl_FragColor = vec4(pow(clamp(finalCol, 0.0, 1.0), vec3(0.92)), 1.0);
 }`;
