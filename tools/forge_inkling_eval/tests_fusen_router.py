@@ -941,5 +941,58 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                 self.assertIn("mel_spectrogram_url", obj)
                 self.assertGreater(obj["critic"]["overall_score"], 0)
 
+    def test_omnisurface_os_status_and_policy_denial(self):
+        code, _, body = self._get("/v1/omnisurface/os/status")
+        self.assertEqual(code, 200)
+        obj = _json.loads(body)
+        self.assertTrue(obj["stage1_host_bridge"]["active"])
+        self.assertIn("stage2_native_compositor", obj)
+        code_ok, _, body_ok = self._post("/v1/omnisurface/os/intent", {
+            "surface_id": "surf_agent_hud", "capability": "agent.intent",
+            "action": "focus", "payload": {"focused": True},
+        })
+        self.assertEqual(code_ok, 200)
+        self.assertTrue(_json.loads(body_ok)["ok"])
+        code_deny, _, body_deny = self._post("/v1/omnisurface/os/intent", {
+            "surface_id": "surf_agent_hud", "capability": "systemd.status",
+            "action": "check", "payload": {"unit": "cere-t4.service"},
+        })
+        self.assertEqual(code_deny, 403)
+        self.assertEqual(_json.loads(body_deny)["code"], "POLICY_DENIED")
+
+    def test_multiworld_delta_interrupt_brief_and_studio(self):
+        code_u, _, body_u = self._post("/v1/omniworld/worlds/update", {
+            "world_id": "world_demo_1", "entity_id": "hero_0", "patch": {"pos": [1, 0, 2]},
+        })
+        self.assertEqual(code_u, 200)
+        self.assertNotEqual(_json.loads(body_u)["before_merkle"], _json.loads(body_u)["after_merkle"])
+
+        code_i, _, _ = self._post("/v1/omniworld/interrupt", {
+            "event_type": "beat_drop_in_200ms", "world_id": "world_demo_1", "payload": {"bpm": 124},
+        })
+        self.assertEqual(code_i, 200)
+
+        code_d, _, body_d = self._get("/v1/omniworld/delta?world_id=world_demo_1&since=0")
+        self.assertEqual(code_d, 200)
+        obj_d = _json.loads(body_d)
+        self.assertGreaterEqual(len(obj_d["deltas"]), 1)
+        self.assertGreaterEqual(obj_d["interrupts"]["count"], 1)
+
+        code_b, _, body_b = self._get("/v1/innervoice/brief")
+        self.assertEqual(code_b, 200)
+        self.assertEqual(len(_json.loads(body_b)["top_3_strategic_brief"]), 3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with unittest.mock.patch.dict(os.environ, {"FUSEN_MEDIA_DIR": tmpdir}):
+                code_s, _, body_s = self._post("/v1/media/studio", {
+                    "format_name": "tiktok", "prompt": "Vertical demo", "title": "tt_unit",
+                    "duration_s": 1.0, "style": "emerald",
+                })
+                self.assertEqual(code_s, 200)
+                obj_s = _json.loads(body_s)
+                self.assertTrue(obj_s["ok"])
+                self.assertIn("/v1/media/files/", obj_s["file_url"])
+                self.assertIn("/v1/media/files/", obj_s["srt_url"])
+
 if __name__ == "__main__":
     unittest.main()

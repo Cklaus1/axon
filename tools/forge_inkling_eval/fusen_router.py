@@ -72,7 +72,17 @@ import pipeline_telemetry as ptel  # noqa: E402
 # OmniWorld unified engine singleton (process-wide, thread-safe)
 # ---------------------------------------------------------------------------
 _omniworld_state: "Any | None" = None
+_omnisurface_os_bridge: "Any | None" = None
+_multiworld_registry: "Any | None" = None
+_async_interrupt_bus: "Any | None" = None
+_innervoice_dreamer: "Any | None" = None
 _omniworld_lock = threading.RLock()
+
+
+def _ensure_omniworld_path() -> None:
+    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+    if _omni_dir not in sys.path:
+        sys.path.insert(0, _omni_dir)
 
 
 def _get_omniworld_state():
@@ -80,12 +90,52 @@ def _get_omniworld_state():
     global _omniworld_state
     with _omniworld_lock:
         if _omniworld_state is None:
-            _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
-            if _omni_dir not in sys.path:
-                sys.path.insert(0, _omni_dir)
+            _ensure_omniworld_path()
             from cereworld_unified_engine import UnifiedMerkleWorldState  # type: ignore[import-not-found]
             _omniworld_state = UnifiedMerkleWorldState()
         return _omniworld_state
+
+
+def _get_omnisurface_os_bridge():
+    global _omnisurface_os_bridge
+    with _omniworld_lock:
+        if _omnisurface_os_bridge is None:
+            _ensure_omniworld_path()
+            from omnisurface_os_bridge import OmniSurfaceOSBridge  # type: ignore[import-not-found]
+            _omnisurface_os_bridge = OmniSurfaceOSBridge()
+        return _omnisurface_os_bridge
+
+
+def _get_multiworld_registry():
+    global _multiworld_registry
+    with _omniworld_lock:
+        if _multiworld_registry is None:
+            _ensure_omniworld_path()
+            from cereworld_sensory_synergy_engine import MultiWorldRegistry  # type: ignore[import-not-found]
+            _multiworld_registry = MultiWorldRegistry()
+        return _multiworld_registry
+
+
+def _get_async_interrupt_bus():
+    global _async_interrupt_bus
+    with _omniworld_lock:
+        if _async_interrupt_bus is None:
+            _ensure_omniworld_path()
+            from cereworld_sensory_synergy_engine import AsyncInterruptBus  # type: ignore[import-not-found]
+            _async_interrupt_bus = AsyncInterruptBus()
+        return _async_interrupt_bus
+
+
+def _get_innervoice_dreamer():
+    global _innervoice_dreamer
+    with _omniworld_lock:
+        if _innervoice_dreamer is None:
+            _ensure_omniworld_path()
+            import torch as _torch
+            from cereworld_innervoice_dreamer import CereWorldInnerVoiceDreamer  # type: ignore[import-not-found]
+            dev = "cuda:0" if _torch.cuda.is_available() else "cpu"
+            _innervoice_dreamer = CereWorldInnerVoiceDreamer(device=dev)
+        return _innervoice_dreamer
 
 
 
@@ -7422,6 +7472,44 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", payload)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/state: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os/status":
+                try:
+                    bridge = _get_omnisurface_os_bridge()
+                    self._send(200, "application/json", json.dumps(bridge.get_status()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omniworld/worlds":
+                try:
+                    reg = _get_multiworld_registry()
+                    self._send(200, "application/json", json.dumps(reg.summary()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/worlds: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omniworld/delta" or self.path.startswith("/v1/omniworld/delta?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    wid = str((qs.get("world_id") or ["default"])[0])
+                    since = int((qs.get("since") or ["0"])[0])
+                    reg = _get_multiworld_registry()
+                    bus = _get_async_interrupt_bus()
+                    out = {
+                        "world_id": reg._norm_world_id(wid),
+                        "deltas": reg.get_deltas_since(wid, since),
+                        "interrupts": bus.drain_for_llm(4),
+                    }
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except (ValueError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid query: {exc}"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/delta: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/innervoice/brief":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_innervoice_dreamer import ProactiveBottleneckScanner  # type: ignore[import-not-found]
+                    out = ProactiveBottleneckScanner().scan_live_telemetry()
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"innervoice/brief: {exc}"}).encode("utf-8"))
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 
@@ -7778,6 +7866,194 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/imagine: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/os/intent":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_os_bridge import OSPolicyError  # type: ignore[import-not-found]
+                    bridge = _get_omnisurface_os_bridge()
+                    res = bridge.dispatch_intent(
+                        surface_id=str(body.get("surface_id") or "surf_agent_hud"),
+                        capability=str(body.get("capability") or ""),
+                        action=str(body.get("action") or ""),
+                        payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except OSPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os/intent: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/worlds/update":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    reg = _get_multiworld_registry()
+                    delta = reg.update_world(
+                        str(body.get("world_id") or "default"),
+                        str(body.get("entity_id") or "entity_0"),
+                        body.get("patch") if isinstance(body.get("patch"), dict) else {},
+                    )
+                    self._send(200, "application/json", json.dumps(delta).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/worlds/update: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/interrupt":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    bus = _get_async_interrupt_bus()
+                    ev_type = str(body.get("event_type") or "").strip()
+                    if ev_type:
+                        out = bus.push_interrupt(
+                            ev_type,
+                            world_id=str(body.get("world_id") or "default"),
+                            severity=str(body.get("severity") or "high"),
+                            payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                        )
+                    else:
+                        out = bus.drain_for_llm(int(body.get("max_items") or 8))
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/interrupt: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/media/studio":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    import torch as _torch
+                    import cereworld_production_studio as _cps  # type: ignore[import-not-found]
+                    fmt_name = str(body.get("format_name") or "ad_60s")
+                    if fmt_name not in _cps.FORMAT_PRESETS:
+                        self._send(400, "application/json", json.dumps({"error": f"invalid format_name {fmt_name!r}"}).encode("utf-8"))
+                        return
+                    style = str(body.get("style") or "cyberpunk")
+                    if style not in ("cyberpunk", "solar", "emerald"):
+                        self._send(400, "application/json", b'{"error":"invalid style"}')
+                        return
+                    audio_mode = str(body.get("audio_mode") or "synth")
+                    if audio_mode not in ("synth", "musicgen"):
+                        self._send(400, "application/json", b'{"error":"invalid audio_mode"}')
+                        return
+                    dur = max(0.5, min(float(body.get("duration_s") or 3.0), 15.0))
+                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                    safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(body.get("title") or "studio_clip")).strip("_")[:48] or "studio_clip"
+                    res = _cps.render_production(
+                        format_name=fmt_name,
+                        prompt=str(body.get("prompt") or "CereWorld AI-OS studio production"),
+                        title=safe_title,
+                        out_dir=out_dir,
+                        duration_s=dur,
+                        style=style,
+                        audio_mode=audio_mode,
+                        device="cuda:0" if _torch.cuda.is_available() else "cpu",
+                    )
+                    mp4_name = Path(str((res.get("media") or {}).get("path") or "")).name
+                    srt_name = Path(str(res.get("srt_path") or "")).name
+                    board_name = Path(str((res.get("storyboard") or {}).get("path") or "")).name
+                    out = {
+                        "ok": True,
+                        "format_name": fmt_name,
+                        "file_url": f"/v1/media/files/{mp4_name}" if mp4_name else "",
+                        "player_url": f"/v1/media/player/{mp4_name}" if mp4_name else "",
+                        "srt_url": f"/v1/media/files/{srt_name}" if srt_name else "",
+                        "storyboard_url": f"/v1/media/files/{board_name}" if board_name else "",
+                        "mean_shot_score": res.get("mean_shot_score"),
+                        "audio_mix": res.get("audio_mix"),
+                        "continuity": res.get("continuity"),
+                    }
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"media/studio: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/innervoice/melete-avatar":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    dreamer = _get_innervoice_dreamer()
+                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                    n_iters = max(1, min(int(body.get("n_iters") or 2), 5))
+                    res = dreamer.design_melete_avatar(
+                        concept_prompt=str(body.get("concept_prompt") or "obsidian emerald circuitry calm crystalline voice"),
+                        n_iters=n_iters,
+                        out_dir=out_dir,
+                    )
+                    png_name = Path(str(res.get("preview_png") or "")).name
+                    res["preview_url"] = f"/v1/media/files/{png_name}" if png_name else ""
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"innervoice/melete-avatar: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/innervoice/playtest32":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    import torch as _torch
+                    import cereworld_32agent_world_improver as _imp  # type: ignore[import-not-found]
+                    style = str(body.get("style") or "emerald")
+                    if style not in ("cyberpunk", "solar", "emerald"):
+                        self._send(400, "application/json", b'{"error":"invalid style"}')
+                        return
+                    n_rounds = max(1, min(int(body.get("rounds") or 3), 6))
+                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                    res = _imp.improve_world(
+                        style=style,
+                        n_rounds=n_rounds,
+                        target_score=float(body.get("target_score") or 8.6),
+                        device="cuda:0" if _torch.cuda.is_available() else "cpu",
+                        preview_dir=out_dir,
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"innervoice/playtest32: {exc}"}).encode("utf-8"))
                 return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
