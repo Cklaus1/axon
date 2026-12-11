@@ -7573,13 +7573,27 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/html; charset=utf-8", render_avatar_creator_html().encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/avatar-creator: {exc}"}).encode("utf-8"))
-            elif self.path == "/v1/mel/talk":
+            elif self.path == "/v1/mel/voice-catalog":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_voice_and_journal import get_mel_voice_engine  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mel_voice_engine().get_voice_catalog()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/voice-catalog: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/mel/voice-studio":
                 try:
                     _ensure_omniworld_path()
                     from cereworld_mel_voice_and_journal import render_mel_voice_studio_html  # type: ignore[import-not-found]
                     self._send(200, "text/html; charset=utf-8", render_mel_voice_studio_html().encode("utf-8"))
                 except Exception as exc:
-                    self._send(500, "application/json", json.dumps({"error": f"mel/talk: {exc}"}).encode("utf-8"))
+                    self._send(500, "application/json", json.dumps({"error": f"mel/voice-studio: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/mel/barge-in":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_voice_and_journal import get_mel_voice_engine  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mel_voice_engine().barge_in_cancel()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/barge-in: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/mel/journal" or self.path.startswith("/v1/mel/journal?"):
                 try:
                     parsed = urllib.parse.urlsplit(self.path)
@@ -8417,17 +8431,61 @@ def make_handler(engine: FusenRouterEngine):
                     audio_mime = str(body.get("audio_mime") or "audio/webm")
                     include_tts = bool(body.get("include_tts", True))
                     eng = _get_mel_voice_engine()
+                    vid = body.get("voice_id")
+                    ven = body.get("voice_engine")
+                    spd = body.get("voice_speed")
                     out = eng.talk(
                         user_text=str(user_text) if user_text is not None else None,
                         audio_bytes=audio_bytes,
                         audio_mime=audio_mime,
                         include_tts=include_tts,
+                        voice_id=str(vid) if isinstance(vid, str) else None,
+                        voice_engine=str(ven) if isinstance(ven, str) else None,
+                        voice_speed=float(spd) if isinstance(spd, (int, float)) else None,
                     )
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except (ValueError, KeyError, TypeError) as exc:
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/talk: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/mel/voices/audition":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_voice_and_journal import get_mel_voice_engine  # type: ignore[import-not-found]
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    spd = body.get("speed")
+                    out = get_mel_voice_engine().audition_voice(
+                        voice_id=str(body["voice_id"]) if isinstance(body.get("voice_id"), str) else None,
+                        sample_text=str(body.get("sample_text", "")),
+                        speed=float(spd) if isinstance(spd, (int, float)) else None,
+                    )
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/voices/audition: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/mel/voice-config":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_voice_and_journal import get_mel_voice_engine  # type: ignore[import-not-found]
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    spd = body.get("voice_speed")
+                    out = get_mel_voice_engine().set_voice_config(
+                        voice_engine=str(body["voice_engine"]) if isinstance(body.get("voice_engine"), str) else None,
+                        voice_id=str(body["voice_id"]) if isinstance(body.get("voice_id"), str) else None,
+                        voice_speed=float(spd) if isinstance(spd, (int, float)) else None,
+                    )
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/voice-config: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/mel/reflect":
                 try:

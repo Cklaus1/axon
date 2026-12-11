@@ -18,7 +18,10 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -329,6 +332,66 @@ MEL_SYSTEM_PROMPT = (
 )
 
 
+KOKORO_DIR = Path("/mnt/nas/Models/hf-research/hexgrad--Kokoro-82M")
+VOICES_DIR = KOKORO_DIR / "voices"
+KOKORO_PY = "/opt/cere-layerb-venv/bin/python"
+VENUS_BRIDGE_URL = "http://127.0.0.1:18497"
+PREVIEW_SAMPLE = "Hello from Mel, your voice studio assistant."
+
+VOICE_CATALOG: dict[str, str] = {
+    "af_heart": "Warm Expressive Feminine US",
+    "af_nicole": "Soft Serene Feminine US",
+    "af_bella": "Bright Natural Feminine US",
+    "af_nova": "Clear Modern Feminine US",
+    "af_sarah": "Gentle Conversational Feminine US",
+    "af_sky": "Light Airy Feminine US",
+    "bf_emma": "Poised Intelligent Feminine UK",
+    "bf_isabella": "Warm Classic Feminine UK",
+    "am_adam": "Deep Calm Masculine US",
+    "am_michael": "Warm Natural Masculine US",
+    "bm_george": "Classic Narrator Masculine UK",
+}
+VOICE_ENGINES: tuple[str, ...] = ("kokoro_82m", "venus_duplex", "chatterbox")
+
+
+def _is_safe_voice_id(voice_id: str) -> bool:
+    return voice_id in VOICE_CATALOG and re.fullmatch(r"[a-z]{2}_[a-z0-9_]{2,16}", voice_id) is not None
+
+
+def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 0.96) -> bytes:
+    """Synthesize 24 kHz mono PCM WAV bytes locally with Kokoro-82M on GPU 0 only."""
+    if not _is_safe_voice_id(voice_id):
+        raise MelVoiceSafetyError(f"Unsafe or unknown Kokoro voice preset: {voice_id!r}")
+    cfg_path = KOKORO_DIR / "config.json"
+    ckpt_path = KOKORO_DIR / "kokoro-v1_0.pth"
+    voice_path = VOICES_DIR / f"{voice_id}.pt"
+    for p in (cfg_path, ckpt_path, voice_path):
+        if not p.exists():
+            raise MelVoiceSafetyError(f"Kokoro-82M asset missing on NAS: {p}")
+    code = (
+        "import sys, torch, numpy as np, soundfile as sf\n"
+        "from kokoro import KPipeline\n"
+        "from kokoro.models.kokoro_1_0 import KokoroModel1_0\n"
+        f"dev='cuda:{0}' if torch.cuda.is_available() else 'cpu'\n"
+        f"m=KokoroModel1_0.from_pretrained('{KOKORO_DIR}', device=dev)\n"
+        f"pipe=KPipeline('a', model=m, lang_code='a', speed=float({speed}))\n"
+        f"out=[].append\n"
+        f"buf=np.array(list(pipe({json.dumps(str(text))}, voice='{voice_id}')), dtype=np.float32)\n"
+        "buf=np.clip(buf,-1.0,1.0)\n"
+        "import io\n"
+        "with io.BytesIO() as bio:\n"
+        "    sf.write(bio, buf, 24000, format='WAV', subtype='PCM_16')\n"
+        "    sys.stdout.buffer.write(bio.getvalue())\n"
+    )
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
+    proc = subprocess.run(
+        [KOKORO_PY, "-c", code], capture_output=True, env=env, timeout=60
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Kokoro-82M synthesis failed: {proc.stderr.decode('utf-8', 'ignore')[:240]}")
+    return proc.stdout
+
+
 def classify_facial_state(reply_text: str, inner_thought: str = "") -> tuple[str, str]:
     """Map Mel's response & inner thought to one of STANDARD_16_FACIAL_STATES + close-up MP4."""
     combined = f"{reply_text} {inner_thought}".lower()
@@ -397,9 +460,12 @@ class MelVoiceConversationEngine:
         stt_url: str = DEFAULT_STT_URL,
         llm_url: str = DEFAULT_LLM_URL,
         tts_url: str = DEFAULT_TTS_URL,
-        voice_id: str = "af_nicole",
+        voice_id: str = "af_heart",
+        voice_engine: str = "kokoro_82m",
+        voice_speed: float = 0.96,
+        venus_bridge_url: str = VENUS_BRIDGE_URL,
     ) -> None:
-        for url in (stt_url, llm_url, tts_url):
+        for url in (stt_url, llm_url, tts_url, venus_bridge_url):
             low = str(url).lower()
             for tok in FORBIDDEN_GPU1_TOKENS:
                 if tok in low:
@@ -408,7 +474,11 @@ class MelVoiceConversationEngine:
         self.stt_url = stt_url
         self.llm_url = llm_url
         self.tts_url = tts_url
-        self.voice_id = voice_id
+        self.voice_id = voice_id if _is_safe_voice_id(voice_id) else "af_heart"
+        self.voice_engine = voice_engine if voice_engine in VOICE_ENGINES else "chatterbox"
+        self.voice_speed = float(voice_speed)
+        self.venus_bridge_url = venus_bridge_url
+        self.active_delegate_ids: set[str] = set()
 
     def _http_stt(self, audio_bytes: bytes, audio_mime: str) -> str:
         boundary = "----CereMelAudioBoundary7MA4YWxkTrZu0gW"
@@ -467,6 +537,170 @@ class MelVoiceConversationEngine:
             ctype = resp.headers.get("Content-Type", "audio/wav")
             return resp.read(), ctype
 
+    # -- voice catalog, Kokoro-82M TTS, Venus duplex, barge-in -------------
+    def get_voice_catalog(self) -> dict[str, Any]:
+        return {
+            "voice_engine": self.voice_engine,
+            "voice_id": self.voice_id,
+            "voice_speed": self.voice_speed,
+            "engines": list(VOICE_ENGINES),
+            "catalog": dict(VOICE_CATALOG),
+            "kokoro_nas_available": KOKORO_DIR.exists(),
+            "venus_bridge_available": Path("/opt/realtime-venus").exists(),
+        }
+
+    def set_voice_config(
+        self,
+        *,
+        voice_engine: Optional[str] = None,
+        voice_id: Optional[str] = None,
+        voice_speed: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if voice_engine is not None:
+            if voice_engine not in VOICE_ENGINES:
+                raise MelVoiceSafetyError(f"Unknown voice engine: {voice_engine!r}")
+            self.voice_engine = voice_engine
+        if voice_id is not None:
+            if not _is_safe_voice_id(voice_id):
+                raise MelVoiceSafetyError(f"Unsafe or unknown voice preset: {voice_id!r}")
+            self.voice_id = voice_id
+        if voice_speed is not None:
+            speed = float(voice_speed)
+            if not (0.80 <= speed <= 1.25):
+                raise MelVoiceSafetyError("voice_speed must be within [0.80, 1.25]")
+            self.voice_speed = speed
+        return self.get_voice_catalog()
+
+    def audition_voice(
+        self,
+        *,
+        voice_id: Optional[str] = None,
+        sample_text: str = "",
+        speed: Optional[float] = None,
+        tts_fn: Optional[Callable[[str], bytes]] = None,
+    ) -> dict[str, Any]:
+        vid = voice_id or self.voice_id
+        if not _is_safe_voice_id(vid):
+            raise MelVoiceSafetyError(f"Unsafe or unknown voice preset: {vid!r}")
+        spd = float(speed) if speed is not None else self.voice_speed
+        if not (0.80 <= spd <= 1.25):
+            raise MelVoiceSafetyError("voice_speed must be within [0.80, 1.25]")
+        text = sample_text.strip() or PREVIEW_SAMPLE
+        cache_path = Path(f"/var/lib/axon-forge/media/melete_voice_{vid}.wav")
+        if not sample_text.strip() and cache_path.exists():
+            return {
+                "ok": True, "voice_id": vid,
+                "audio_b64": base64.b64encode(cache_path.read_bytes()).decode("ascii"),
+                "audio_mime": "audio/wav", "engine": "cache", "latency_ms": 0,
+            }
+        try:
+            if tts_fn is not None:
+                wav = tts_fn(text)
+            elif self.voice_engine == "kokoro_82m":
+                wav = synthesize_kokoro_wav(text, vid, spd)
+            else:
+                wav, mime = self._http_tts(text)
+                return {
+                    "ok": True, "voice_id": vid,
+                    "audio_b64": base64.b64encode(wav).decode("ascii"),
+                    "audio_mime": mime, "engine": "chatterbox",
+                }
+            if not wav:
+                raise RuntimeError("empty audio")
+            return {
+                "ok": True, "voice_id": vid,
+                "audio_b64": base64.b64encode(wav).decode("ascii"),
+                "audio_mime": "audio/wav", "engine": self.voice_engine,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "voice_id": vid}
+
+    def duplex_turn(
+        self,
+        user_text: str,
+        *,
+        voice_id: Optional[str] = None,
+        venus_parse_fn: Optional[Callable[[str], dict[str, Any]]] = None,
+        llm_fn: Optional[Callable[[list[dict[str, str]]], str]] = None,
+        tts_fn: Optional[Callable[[str], bytes]] = None,
+    ) -> dict[str, Any]:
+        text = str(user_text or "").strip()
+        if not text:
+            raise MelVoiceSafetyError("Empty user_text for duplex_turn")
+        if venus_parse_fn is not None:
+            parsed = venus_parse_fn(text) or {}
+            spoken = str(parsed.get("spoken") or text)
+            dispatch = parsed.get("dispatch") or []
+        else:
+            spoken, dispatch = text, []
+        messages = self._build_messages(spoken)
+        try:
+            raw_out = llm_fn(messages) if llm_fn else self._http_llm(messages)
+            if not raw_out:
+                raise RuntimeError("empty llm reply")
+        except Exception:
+            raw_out = (
+                f"<inner_thought>Heard '{spoken[:80]}' and keeping the conversation warm and grounded.</inner_thought>"
+                f"I hear you clearly. Let us shape this together in CereWorld."
+            )
+        inner_thought, reply = parse_inner_and_spoken(raw_out)
+        if "<delegate" in reply.lower():
+            reply = re.sub(r"<delegate[\s\S]*?>[\s\S]*?</delegate>", "", reply, flags=re.IGNORECASE).strip()
+        audio_b64 = ""
+        try:
+            wav = tts_fn(reply) if tts_fn else synthesize_kokoro_wav(reply, voice_id or self.voice_id, self.voice_speed)
+            if wav:
+                audio_b64 = base64.b64encode(wav).decode("ascii")
+        except Exception:
+            audio_b64 = ""
+        active_ids: list[str] = []
+        if isinstance(dispatch, list) and dispatch:
+            for item in dispatch:
+                tid = str((item or {}).get("id") or item)
+                active_ids.append(tid)
+                self.active_delegate_ids.add(tid)
+        entry = self.journal.append_entry(
+            kind="conversation",
+            inner_thought=inner_thought,
+            mel_reply=reply,
+            user_said=user_text,
+            tags=["duplex_turn", self.voice_engine] + [f"delegate:{t}" for t in active_ids],
+            metadata={"active_delegate_ids": sorted(self.active_delegate_ids)},
+        )
+        return {
+            "ok": True, "entry_id": entry["entry_id"], "user_said": user_text,
+            "reply": reply, "inner_thought": inner_thought,
+            "audio_b64": audio_b64, "active_delegate_ids": active_ids,
+            "total_active": len(self.active_delegate_ids),
+        }
+
+    def barge_in_cancel(
+        self,
+        reason: str = "user_interrupted",
+        *,
+        cancel_fn: Optional[Callable[[str], bool]] = None,
+    ) -> dict[str, Any]:
+        cancelled: list[str] = []
+        for tid in list(self.active_delegate_ids):
+            ok = False
+            if cancel_fn is not None:
+                ok = bool(cancel_fn(tid))
+            else:
+                req = urllib.request.Request(
+                    f"{self.venus_bridge_url}/v1/venus/delegate/{tid}/cancel",
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        ok = resp.status == 200
+                except Exception:
+                    ok = False
+            if ok:
+                cancelled.append(tid)
+                self.active_delegate_ids.discard(tid)
+        return {"ok": True, "cancelled": cancelled, "reason": reason,
+                "remaining_active": len(self.active_delegate_ids)}
+
     def _build_messages(self, user_text: str) -> list[dict[str, str]]:
         msgs: list[dict[str, str]] = [{"role": "system", "content": MEL_SYSTEM_PROMPT}]
         for entry in self.journal.recent(limit=4):
@@ -487,7 +721,17 @@ class MelVoiceConversationEngine:
         stt_fn: Optional[Callable[[bytes, str], str]] = None,
         llm_fn: Optional[Callable[[list[dict[str, str]]], str]] = None,
         tts_fn: Optional[Callable[[str], tuple[bytes, str]]] = None,
+        voice_id: Optional[str] = None,
+        voice_engine: Optional[str] = None,
+        voice_speed: Optional[float] = None,
     ) -> dict[str, Any]:
+        vid = voice_id or self.voice_id
+        if not _is_safe_voice_id(vid):
+            raise MelVoiceSafetyError(f"Unsafe or unknown voice preset: {vid!r}")
+        eng = voice_engine or self.voice_engine
+        spd = float(voice_speed) if voice_speed is not None else self.voice_speed
+        if not (0.80 <= spd <= 1.25):
+            raise MelVoiceSafetyError("voice_speed must be within [0.80, 1.25]")
         heard = str(user_text or "").strip()
         stt_used = False
         if not heard and audio_bytes:
@@ -520,15 +764,30 @@ class MelVoiceConversationEngine:
         tts_ok = False
         if include_tts:
             try:
-                wav_bytes, out_audio_mime = (
-                    tts_fn(spoken_reply) if tts_fn else self._http_tts(spoken_reply)
-                )
+                if tts_fn is not None:
+                    res = tts_fn(spoken_reply)
+                    wav_bytes, out_audio_mime = res if isinstance(res, tuple) else (res, "audio/wav")
+                elif eng == "kokoro_82m":
+                    wav_bytes = synthesize_kokoro_wav(spoken_reply, vid, spd)
+                    out_audio_mime = "audio/wav"
+                else:
+                    wav_bytes, out_audio_mime = self._http_tts(spoken_reply)
                 if wav_bytes:
                     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
                     tts_ok = True
             except Exception:
-                audio_b64 = ""
-                tts_ok = False
+                if eng == "kokoro_82m":
+                    try:
+                        wav_bytes, out_audio_mime = self._http_tts(spoken_reply)
+                        if wav_bytes:
+                            audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                            tts_ok = True
+                    except Exception:
+                        audio_b64 = ""
+                        tts_ok = False
+                else:
+                    audio_b64 = ""
+                    tts_ok = False
 
         entry = self.journal.append_entry(
             kind="conversation",
@@ -634,6 +893,9 @@ def render_mel_voice_studio_html() -> str:
   .msg details { margin-top: 6px; color: #7ae8b8; font-style: italic; font-size: 11px; }
   .input-row { display: flex; gap: 8px; }
   input[type=text] { flex: 1; background: #0b1626; color: #eefcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 10px; font-size: 12px; }
+  .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 11px; }
+  .voice-row select, .voice-row input[type=range] { background:#0b1626; color:#eefcff; border:1px solid #2ee8c8; border-radius:6px; padding:4px 6px; font-size:11px; }
+  #delegateBadge { font-size: 11px; color: #ffd166; min-height: 16px; }
 </style>
 </head>
 <body>
@@ -647,6 +909,16 @@ def render_mel_voice_studio_html() -> str:
     <button id="btnMic">Hold / Toggle Mic</button>
     <button id="btnReflect">Trigger Inner-Voice Reflection</button>
     <button id="btnLaugh" onclick="setClip('/v1/media/file/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
+  </div>
+  <div class="voice-row">
+    <label>Engine <select id="selEngine"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
+    <label>Voice <select id="selVoice"></select></label>
+    <label>Speed <input id="rngSpeed" type="range" min="0.80" max="1.25" step="0.01" value="0.96" /></label>
+    <button id="btnAudition">Audition Voice</button>
+  </div>
+  <div class="voice-row">
+    <button id="btnBarge">Barge-In / Interrupt</button>
+    <span id="delegateBadge"></span>
   </div>
   <div id="micStatus" style="font-size:11px;color:#8ad4e6;">Click Mic to speak (MediaRecorder → Whisper STT → GPU-0 CerePack → Voice + Thought Journal)</div>
   <audio id="melAudio" controls style="width:100%;height:34px;"></audio>
@@ -692,9 +964,17 @@ function appendTurn(d) {
 }
 async function sendToMel(payload) {
   setClip('/v1/media/file/melete_closeup_listening.mp4', 'thinking...');
+  payload.voice_engine = document.getElementById('selEngine').value;
+  payload.voice_id = document.getElementById('selVoice').value;
+  payload.voice_speed = parseFloat(document.getElementById('rngSpeed').value);
   const r = await fetch('/v1/mel/talk', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   const d = await r.json();
   if (!d.ok) { micStatus.textContent = 'Error: ' + (d.error || 'unknown'); return; }
+  if (d.active_delegate_ids && d.active_delegate_ids.length) {
+    document.getElementById('delegateBadge').textContent = '⏳ ' + d.active_delegate_ids.length + ' background task(s) running';
+  } else if ((d.total_active||0) === 0) {
+    document.getElementById('delegateBadge').textContent = '';
+  }
   appendTurn(d);
   setClip(d.closeup_clip || '/v1/media/file/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
   if (d.audio_b64) {
@@ -753,14 +1033,34 @@ micBtn.onclick = async () => {
   }
 };
 fetch('/v1/mel/journal?format=json&limit=8').then(r=>r.json()).then(d=>{ (d.entries||[]).forEach(appendTurn); }).catch(()=>{});
+
+// Voice catalog + audition + barge-in wiring
+const VOICE_CATALOG = __VOICE_CATALOG_JSON__;
+const selVoice = document.getElementById('selVoice');
+Object.keys(VOICE_CATALOG).forEach(v => {
+  const o = document.createElement('option'); o.value = v; o.textContent = v + ' (' + VOICE_CATALOG[v] + ')'; selVoice.appendChild(o);
+});
+selVoice.value = 'af_heart';
+document.getElementById('btnAudition').onclick = async () => {
+  const body = { voice_id: selVoice.value, voice_engine: selEngineVal(), speed: parseFloat(document.getElementById('rngSpeed').value) };
+  const r = await fetch('/v1/mel/voices/audition', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  const d = await r.json();
+  if (d.ok && d.audio_b64) { aud.src = 'data:' + (d.audio_mime||'audio/wav') + ';base64,' + d.audio_b64; aud.play().catch(()=>{}); }
+};
+function selEngineVal(){ return document.getElementById('selEngine').value; }
+document.getElementById('btnBarge').onclick = async () => {
+  const r = await fetch('/v1/mel/barge-in', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reason: 'user_interrupted' }) });
+  const d = await r.json();
+  document.getElementById('delegateBadge').textContent = (d.ok ? 'Cancelled ' + (d.cancelled||[]).length + ' task(s)' : 'Barge-in failed');
+};
 </script>
 </body>
 </html>
-"""
+""".replace("__VOICE_CATALOG_JSON__", json.dumps(VOICE_CATALOG, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------
-# 5. Self-Test (7 strict CPU-only invariants, temp dir, WrongAcc == 0)
+# 5. Self-Test (10 strict CPU-only invariants, temp dir, WrongAcc == 0)
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> dict[str, Any]:
@@ -853,6 +1153,49 @@ def run_self_test() -> dict[str, Any]:
         i1, s1 = parse_inner_and_spoken("<think>Step 1 check.</think>Hello friend.")
         i2, s2 = parse_inner_and_spoken("Plain warm hello.")
         checks["c7_inner_spoken_parser"] = bool(i1 == "Step 1 check." and s1 == "Hello friend." and s2 == "Plain warm hello.")
+
+        # 8. Voice catalog, safety validation, and cached/echoed audition
+        cat = eng.get_voice_catalog()
+        cfg = eng.set_voice_config(voice_engine="chatterbox", voice_id="af_sky", voice_speed=1.10)
+        ok_refused = False
+        try:
+            eng.set_voice_config(voice_id="gpu1_backdoor")
+        except MelVoiceSafetyError:
+            ok_refused = True
+        aud = eng.audition_voice(voice_id="af_heart", sample_text="", tts_fn=lambda t: b"RIFFFAKEWAVCACHE")
+        checks["c8_voice_catalog_and_audition"] = bool(
+            len(cat["catalog"]) == 11
+            and cat["voice_engine"] == "kokoro_82m"
+            and cfg["voice_id"] == "af_sky" and abs(cfg["voice_speed"] - 1.10) < 1e-9
+            and ok_refused and aud["ok"] and aud["audio_mime"] == "audio/wav"
+            and len(aud.get("audio_b64", "")) > 0
+        )
+
+        # 9. Venus duplex turn with delegate dispatch + async barge-in cancel
+        eng2 = MelVoiceConversationEngine(journal=j)
+        eng2.active_delegate_ids = {"dt-1", "dt-2"}
+        res_du = eng2.duplex_turn(
+            user_text="can you fetch the latest build status?",
+            venus_parse_fn=lambda t: {"spoken": t, "dispatch": [{"id": "dt-1"}]},
+            llm_fn=lambda msgs: "<inner_thought>Dispatching build check asynchronously.</inner_thought>Sure! <delegate id='dt-1'>fetching</delegate> I've kicked it off in the background.",
+            tts_fn=lambda r: b"RIFFFAKEDUPLEX",
+        )
+        res_cancel = eng2.barge_in_cancel(reason="user_interrupted", cancel_fn=lambda tid: True)
+        checks["c9_venus_duplex_delegate_and_barge_in"] = bool(
+            res_du["ok"] and res_du["active_delegate_ids"] == ["dt-1"]
+            and "<delegate" not in res_du["reply"]
+            and res_cancel["ok"] and sorted(res_cancel["cancelled"]) == ["dt-1", "dt-2"]
+            and res_cancel["remaining_active"] == 0
+        )
+
+        # 10. Studio HTML exposes voice selectors, audition endpoint, and barge-in
+        html = render_mel_voice_studio_html()
+        checks["c10_studio_html_voice_selector_and_duplex"] = bool(
+            "selEngine" in html and "selVoice" in html and "rngSpeed" in html
+            and "/v1/mel/voices/audition" in html and "/v1/mel/barge-in" in html
+            and "af_heart" in html and "VOICE_CATALOG" in html
+            and "delegateBadge" in html
+        )
 
     wrong_acc = sum(0 if v else 1 for v in checks.values())
     return {
