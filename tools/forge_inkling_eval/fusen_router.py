@@ -79,6 +79,7 @@ _innervoice_dreamer: "Any | None" = None
 
 _omniworld_lock = threading.RLock()
 _LIVE_SCENE_EDITOR: "Any | None" = None
+_AVATAR_CREATOR: "Any | None" = None
 
 
 def _get_live_scene_editor() -> Any:
@@ -90,6 +91,17 @@ def _get_live_scene_editor() -> Any:
             from cereworld_game_engine_tier3 import LiveSceneEditor  # type: ignore[import-not-found]
             _LIVE_SCENE_EDITOR = LiveSceneEditor()
         return _LIVE_SCENE_EDITOR
+
+
+def _get_avatar_creator() -> Any:
+    """Lazy thread-safe singleton for the 360-degree Avatar Library & PlayerCharacterCreator."""
+    global _AVATAR_CREATOR
+    with _omniworld_lock:
+        if _AVATAR_CREATOR is None:
+            _ensure_omniworld_path()
+            from cereworld_3d_avatar_creator import AvatarDataFactoryLibrary, PlayerCharacterCreator  # type: ignore[import-not-found]
+            _AVATAR_CREATOR = PlayerCharacterCreator(AvatarDataFactoryLibrary())
+        return _AVATAR_CREATOR
 
 
 def _ensure_omniworld_path() -> None:
@@ -7530,6 +7542,21 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/html; charset=utf-8", render_playable_omni_game_html().encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/play: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/game/avatar-creator":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_3d_avatar_creator import render_avatar_creator_html  # type: ignore[import-not-found]
+                    self._send(200, "text/html; charset=utf-8", render_avatar_creator_html().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/avatar-creator: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/game/avatar/library":
+                try:
+                    with _omniworld_lock:
+                        creator = _get_avatar_creator()
+                        payload = json.dumps({"ok": True, "avatars": creator.library.list_avatars()}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/avatar/library: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/game/editor/state":
                 try:
                     with _omniworld_lock:
@@ -8163,6 +8190,36 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", payload)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"editor/timeline: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/game/avatar/customize":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    op = str(body.get("op") or "tweak").strip().lower()
+                    with _omniworld_lock:
+                        creator = _get_avatar_creator()
+                        if op == "select_preset":
+                            out = creator.select_preset(str(body.get("avatar_id") or "melete_emerald_guardian"))
+                        elif op == "randomize":
+                            out = creator.randomize(int(body.get("seed") or 42))
+                        elif op == "undo":
+                            out = creator.undo()
+                        elif op == "redo":
+                            out = creator.redo()
+                        elif op == "save":
+                            out = creator.save_custom_avatar(str(body.get("name") or "Custom Hero"))
+                        else:
+                            patch = body.get("patch") if isinstance(body.get("patch"), dict) else {k: v for k, v in body.items() if k != "op"}
+                            out = creator.tweak(patch)
+                        payload = json.dumps(out).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/avatar/customize: {exc}"}).encode("utf-8"))
                 return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
