@@ -82,6 +82,7 @@ _LIVE_SCENE_EDITOR: "Any | None" = None
 _AVATAR_CREATOR: "Any | None" = None
 _PROGRESSIVE_STREAMER: "Any | None" = None
 _MEL_VOICE_ENGINE: "Any | None" = None
+_BROWSER_RECORDER: "Any | None" = None
 
 
 def _get_live_scene_editor() -> Any:
@@ -126,6 +127,17 @@ def _get_mel_voice_engine() -> Any:
             from cereworld_mel_voice_and_journal import MelVoiceConversationEngine  # type: ignore[import-not-found]
             _MEL_VOICE_ENGINE = MelVoiceConversationEngine()
         return _MEL_VOICE_ENGINE
+
+
+def _get_browser_recorder() -> Any:
+    """Lazy thread-safe singleton for the Local Browser Flight Recorder."""
+    global _BROWSER_RECORDER
+    with _omniworld_lock:
+        if _BROWSER_RECORDER is None:
+            _ensure_omniworld_path()
+            from cereworld_browser_recorder import BrowserSessionRecorder  # type: ignore[import-not-found]
+            _BROWSER_RECORDER = BrowserSessionRecorder()
+        return _BROWSER_RECORDER
 
 
 def _ensure_omniworld_path() -> None:
@@ -7268,6 +7280,13 @@ def make_handler(engine: FusenRouterEngine):
             return str(self.client_address or "unix")
 
         def _send(self, code: int, ctype: str, payload: bytes, extra_headers: dict[str, str] | None = None) -> None:
+            if code == 200 and ctype.lower().startswith("text/html") and payload:
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_browser_recorder import inject_flight_recorder  # type: ignore[import-not-found]
+                    payload = inject_flight_recorder(payload.decode("utf-8", "ignore")).encode("utf-8")
+                except Exception:
+                    pass
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
@@ -7593,6 +7612,24 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(eng.barge_in_cancel()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/barge-in: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/debug/session/recent" or self.path.startswith("/v1/debug/session/recent?"):
+                try:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    limit = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
+                    sid = (qs.get("session_id") or [None])[0]
+                    err_only = (qs.get("errors_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                    rec = _get_browser_recorder()
+                    payload = json.dumps({
+                        "ok": True,
+                        "summary": rec.summarize_sessions(limit=20),
+                        "events": rec.recent_events(limit=limit, session_id=sid, errors_only=err_only),
+                    }).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"debug/session/recent: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/mel/journal" or self.path.startswith("/v1/mel/journal?"):
                 try:
                     parsed = urllib.parse.urlsplit(self.path)
@@ -8523,6 +8560,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/barge-in: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/debug/session/event":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if isinstance(body, list):
+                        events = body
+                        sid = str((events[0].get("session_id") if events and isinstance(events[0], dict) else "") or "anon")
+                    elif isinstance(body, dict):
+                        events = body.get("events") if isinstance(body.get("events"), list) else ([body] if body else [])
+                        sid = str(body.get("session_id") or (events[0].get("session_id") if events and isinstance(events[0], dict) else "") or "anon")
+                    else:
+                        self._send(400, "application/json", b'{"error":"body must be JSON object or list"}')
+                        return
+                    client_ip = str(self.client_address[0]) if self.client_address else ""
+                    rec = _get_browser_recorder()
+                    out = rec.record_events(sid, events, client_ip=client_ip)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"debug/session/event: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/mel/reflect":
                 try:
