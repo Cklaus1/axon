@@ -407,28 +407,28 @@ def classify_facial_state(reply_text: str, inner_thought: str = "") -> tuple[str
     combined = f"{reply_text} {inner_thought}".lower()
     if any(w in combined for w in ("haha", "laugh", "hilarious", "delight", "amusing", "chuckle", "joy")):
         state = "laughing_genuine"
-        clip = "/v1/media/file/melete_closeup_laughing.mp4"
+        clip = "/v1/media/files/melete_closeup_laughing.mp4"
     elif any(w in combined for w in ("wow", "whoa", "surpris", "unexpected", "amazing")):
         state = "surprised_gasp"
-        clip = "/v1/media/file/melete_closeup_talking.mp4"
+        clip = "/v1/media/files/melete_closeup_talking.mp4"
     elif any(w in combined for w in ("wonder", "ponder", "hmm", "curious", "analyz", "think")):
         state = "confused_thinking"
-        clip = "/v1/media/file/melete_closeup_talking.mp4"
+        clip = "/v1/media/files/melete_closeup_talking.mp4"
     elif any(w in combined for w in ("sorry", "sad", "unfortunat", "empath", "heavy")):
         state = "empathetic_sad"
-        clip = "/v1/media/file/melete_closeup_talking.mp4"
+        clip = "/v1/media/files/melete_closeup_talking.mp4"
     elif any(w in combined for w in ("victory", "triumph", "proud", "accomplish", "succeeded", "ready")):
         state = "proud_triumphant"
-        clip = "/v1/media/file/melete_closeup_talking.mp4"
+        clip = "/v1/media/files/melete_closeup_talking.mp4"
     elif any(w in combined for w in ("playful", "tease", "wink", "smirk", "clever")):
         state = "smirk_playful"
-        clip = "/v1/media/file/melete_closeup_laughing.mp4"
+        clip = "/v1/media/files/melete_closeup_laughing.mp4"
     elif reply_text.strip():
         state = "talking_warm_smile"
-        clip = "/v1/media/file/melete_closeup_talking.mp4"
+        clip = "/v1/media/files/melete_closeup_talking.mp4"
     else:
         state = "listening_attentive"
-        clip = "/v1/media/file/melete_closeup_listening.mp4"
+        clip = "/v1/media/files/melete_closeup_listening.mp4"
     if state not in STANDARD_16_FACIAL_STATES:
         state = "talking_warm_smile"
     return state, clip
@@ -922,13 +922,13 @@ def render_mel_voice_studio_html() -> str:
 <div class="stage-col">
   <h2 style="font-size:15px;color:#54ffe2;">MEL (MELETE) · LIVE VOICE STUDIO</h2>
   <div class="vid-wrap">
-    <video id="melVid" src="/v1/media/file/melete_closeup_listening.mp4" autoplay loop muted playsinline></video>
+    <video id="melVid" src="/v1/media/files/melete_closeup_listening.mp4" autoplay loop muted playsinline></video>
     <div class="pill" id="statePill">STATE: listening_attentive</div>
   </div>
   <div class="controls">
     <button id="btnMic">Hold / Toggle Mic</button>
     <button id="btnReflect">Trigger Inner-Voice Reflection</button>
-    <button id="btnLaugh" onclick="setClip('/v1/media/file/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
+    <button id="btnLaugh" onclick="setClip('/v1/media/files/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
   </div>
   <div class="voice-row">
     <label>Engine <select id="selEngine"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
@@ -983,7 +983,7 @@ function appendTurn(d) {
   feed.scrollTop = feed.scrollHeight;
 }
 async function sendToMel(payload) {
-  setClip('/v1/media/file/melete_closeup_listening.mp4', 'thinking...');
+  setClip('/v1/media/files/melete_closeup_listening.mp4', 'thinking...');
   payload.voice_engine = document.getElementById('selEngine').value;
   payload.voice_id = document.getElementById('selVoice').value;
   payload.voice_speed = parseFloat(document.getElementById('rngSpeed').value);
@@ -996,14 +996,14 @@ async function sendToMel(payload) {
     document.getElementById('delegateBadge').textContent = '';
   }
   appendTurn(d);
-  setClip(d.closeup_clip || '/v1/media/file/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
+  setClip(d.closeup_clip || '/v1/media/files/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
   if (d.audio_b64) {
     aud.src = 'data:' + (d.audio_mime || 'audio/wav') + ';base64,' + d.audio_b64;
-    aud.onended = () => setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+    aud.onended = () => setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
     aud.play().catch(()=>{});
   } else if ('speechSynthesis' in window && d.reply) {
     const u = new SpeechSynthesisUtterance(d.reply);
-    u.onend = () => setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+    u.onend = () => setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
     window.speechSynthesis.speak(u);
   }
 }
@@ -1041,7 +1041,7 @@ micBtn.onclick = async () => {
       micBtn.classList.add('rec');
       micBtn.textContent = 'Stop & Send Voice';
       micStatus.textContent = 'Listening to your microphone...';
-      setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+      setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
     } catch (err) {
       micStatus.textContent = 'Mic unavailable (' + err.message + ') — type below instead.';
     }

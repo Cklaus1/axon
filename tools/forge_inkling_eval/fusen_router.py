@@ -7445,8 +7445,9 @@ def make_handler(engine: FusenRouterEngine):
                     **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
-            elif self.path.startswith("/v1/media/files/"):
-                filename = urllib.parse.unquote(self.path[len("/v1/media/files/"):].split("?", 1)[0])
+            elif self.path.startswith("/v1/media/files/") or self.path.startswith("/v1/media/file/"):
+                _prefix = "/v1/media/files/" if self.path.startswith("/v1/media/files/") else "/v1/media/file/"
+                filename = urllib.parse.unquote(self.path[len(_prefix):].split("?", 1)[0])
                 resolved = _resolve_safe_media_file(filename)
                 if resolved is None:
                     self._send(404, "application/json", b'{"error":"not found"}')
