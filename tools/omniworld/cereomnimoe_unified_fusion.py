@@ -35,6 +35,10 @@ try:
     from cereworld_v11_omega_unifier import CereWorldV11OmegaUnifier  # type: ignore
 except Exception:  # pragma: no cover - graceful if sibling module unavailable
     CereWorldV11OmegaUnifier = None  # type: ignore
+try:
+    from cereworld_v12_apex_unifier import CereWorldV12ApexUnifier  # type: ignore
+except Exception:  # pragma: no cover - graceful if sibling module unavailable
+    CereWorldV12ApexUnifier = None  # type: ignore
 SCHEMA = "axon.omniworld.cereomnimoe_unified_fusion/1"
 D_MODEL = 2560
 INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
@@ -150,6 +154,20 @@ class CereOmniMoEModalProjector(nn.Module):
             except Exception:
                 self.v11_omega_bridge = None
                 self.v11_28primitives_wired = False
+        # V12 Apex 34-primitive unifier bridge reference on Tower C (lazy, safe;
+        # never affects the fused latent shape or any downstream projection).
+        self.v12_apex_bridge = None
+        self.v12_34primitives_wired = False
+        if CereWorldV12ApexUnifier is not None:
+            try:
+                bridge = CereWorldV12ApexUnifier(obs_dim=8, state_dim=4)
+                self.v12_apex_bridge = bridge
+                self.v12_34primitives_wired = bool(
+                    bridge.v11_omega is not None and hasattr(bridge, "inverse_graphics")
+                )
+            except Exception:
+                self.v12_apex_bridge = None
+                self.v12_34primitives_wired = False
         # Cross-modal gated MoE fusion weights
         self.modal_gate = nn.Linear(d_model, 3)
 
@@ -365,6 +383,7 @@ def run_unified_fusion(device_str: str, *, steps: int = 80, write: bool = False)
         "wall_s": round(time.perf_counter() - t0, 3),
         "v9_14primitives_wired": bool(getattr(model, "v9_14primitives_wired", False)),
         "v11_28primitives_wired": bool(getattr(model, "v11_28primitives_wired", False)),
+        "v12_34primitives_wired": bool(getattr(model, "v12_34primitives_wired", False)),
     }
 
     if write:

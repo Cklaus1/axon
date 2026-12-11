@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -532,82 +533,63 @@ def call_cere_editswap(endpoint: str, prompt: str, k: int = 4,
 
 
 def import_v8_unifier_scorer():
-    """System-2 world-scorer: prefer the V11 Omega 28-primitive unifier, with clean
-    backward-compatible fallbacks to the V10 Ultimate (22 primitives), the V9 Supreme
-    Unifier (14 primitives), the V8 Grand Unifier, and a final length-heuristic shim."""
+    """System-2 world-scorer: prefer the V12 Apex 34-primitive unifier, with clean
+    backward-compatible fallbacks to the V11 Omega (28 primitives), the V10 Ultimate
+    (22 primitives), the V9 Supreme Unifier (14 primitives), the V8 Grand Unifier, and
+    a final length-heuristic shim."""
     try:
         sys.path.insert(0, str(Path(__file__).parent))
         import torch as _t
-        try:
-            from cereworld_v11_omega_unifier import CereWorldV11OmegaUnifier as _Cls  # type: ignore
 
-            unifier = _Cls(obs_dim=8, state_dim=4).eval()
+        def _heuristic_scorer(candidate: str, prompt: str) -> float:
+            length_score = min(1.0, len(candidate) / 500.0)
+            return 0.5 + 0.3 * length_score
 
-            def v11_scorer(candidate: str, prompt: str) -> float:
-                digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
-                feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
-                with _t.no_grad():
-                    sc = unifier.score_world_state(feats.unsqueeze(0))
-                return float(sc.reshape(-1)[0].item())
-
-            v11_scorer.mode = "v11_omega_28"
-            return v11_scorer
-        except Exception:
+        _heuristic_scorer.mode = "heuristic"
+        for _mod_name, _cls_name, _mode in (
+            ("cereworld_v12_apex_unifier", "CereWorldV12ApexUnifier", "v12_apex_34"),
+            ("cereworld_v11_omega_unifier", "CereWorldV11OmegaUnifier", "v11_omega_28"),
+            ("cereworld_v10_ultimate_unifier", "CereWorldV10UltimateUnifier", "v10_ultimate_22"),
+            ("cereworld_v9_supreme_unifier", "CereWorldV9SupremeUnifier", "v9_supreme"),
+        ):
             try:
-                from cereworld_v10_ultimate_unifier import CereWorldV10UltimateUnifier as _Cls  # type: ignore
-
+                _mod = importlib.import_module(_mod_name)
+                _Cls = getattr(_mod, _cls_name)
                 unifier = _Cls(obs_dim=8, state_dim=4).eval()
 
-                def v10_scorer(candidate: str, prompt: str) -> float:
-                    digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
+                def _unifier_scorer(candidate: str, prompt: str) -> float:
+                    digest = hashlib.sha256(
+                        (prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")
+                    ).digest()
                     feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
                     with _t.no_grad():
                         sc = unifier.score_world_state(feats.unsqueeze(0))
                     return float(sc.reshape(-1)[0].item())
 
-                v10_scorer.mode = "v10_ultimate_22"
-                return v10_scorer
+                _unifier_scorer.mode = _mode
+                return _unifier_scorer
             except Exception:
-                try:
-                    from cereworld_v9_supreme_unifier import CereWorldV9SupremeUnifier as _Cls  # type: ignore
+                continue
+        try:
+            from cereworld_v8_grand_unifier import CereWorldV8GrandUnifier  # type: ignore
 
-                    unifier = _Cls(obs_dim=8, state_dim=4).eval()
+            CereWorldV8GrandUnifier().eval()  # import smoke-test; scoring stays heuristic
 
-                    def v9_scorer(candidate: str, prompt: str) -> float:
-                        digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
-                        feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
-                        with _t.no_grad():
-                            sc = unifier.score_world_state(feats.unsqueeze(0))
-                        return float(sc.reshape(-1)[0].item())
+            def _v8_fallback_scorer(candidate: str, prompt: str) -> float:
+                length_score = min(1.0, len(candidate) / 500.0)
+                return 0.5 + 0.3 * length_score
 
-                    v9_scorer.mode = "v9_supreme"
-                    return v9_scorer
-                except Exception:
-                    try:
-                        from cereworld_v8_grand_unifier import CereWorldV8GrandUnifier  # type: ignore
-
-                        unifier = CereWorldV8GrandUnifier().eval()
-
-                        def v8_scorer(candidate: str, prompt: str) -> float:
-                            length_score = min(1.0, len(candidate) / 500.0)
-                            return 0.5 + 0.3 * length_score
-
-                        v8_scorer.mode = "v8_fallback"
-                        return v8_scorer
-                    except Exception:
-                        def v8_scorer(candidate: str, prompt: str) -> float:
-                            length_score = min(1.0, len(candidate) / 500.0)
-                            return 0.5 + 0.3 * length_score
-
-                        v8_scorer.mode = "heuristic"
-                        return v8_scorer
+            _v8_fallback_scorer.mode = "v8_fallback"
+            return _v8_fallback_scorer
+        except Exception:
+            return _heuristic_scorer
     except Exception:
-        def v8_scorer(candidate: str, prompt: str) -> float:
+        def _heuristic(candidate: str, prompt: str) -> float:
             length_score = min(1.0, len(candidate) / 500.0)
             return 0.5 + 0.3 * length_score
 
-        v8_scorer.mode = "heuristic"
-        return v8_scorer
+        _heuristic.mode = "heuristic"
+        return _heuristic
 
 
 def score_candidate_with_prm(candidate: str, prompt: str) -> float:
