@@ -100,6 +100,7 @@ def _get_aethergate_session() -> dict[str, Any]:
             for bp_id in CATALOG_BLUEPRINTS:
                 reg.discover("player_1", bp_id, source="aethergate_starter")
             builder = BaseBuilderSystem(reg)
+            builder.territory_owner["plot_alpha"] = "player_1"
             rumors = EpistemicRumorReputationEngine(
                 town_factions={"sanctum": "emerald_order", "ironhaven_bazaar": "merchant_guild", "duskmarket_arena": "shadow_syndicate"},
                 town_links={
@@ -8233,9 +8234,12 @@ def make_handler(engine: FusenRouterEngine):
                         sess = _get_aethergate_session()
                         rumors = sess["rumors"]
                         if act == "intercept":
-                            cid = str(body.get("courier_id") or (sess["active_couriers"][-1]["courier_id"] if sess["active_couriers"] else ""))
-                            res = rumors.intercept_courier(cid) if cid else {"ok": False, "reason": "no_active_courier"}
-                            sess["active_couriers"] = [c for c in sess["active_couriers"] if c["courier_id"] != cid]
+                            intercepted = []
+                            for c in list(sess["active_couriers"]):
+                                rumors.intercept_courier(c["courier_id"])
+                                intercepted.append(c["courier_id"])
+                            sess["active_couriers"] = []
+                            res = {"ok": bool(intercepted), "intercepted": intercepted}
                         elif act == "arrive":
                             res = rumors.step_time(15.0, auto_forward=True)
                             sess["active_couriers"] = []
@@ -8262,6 +8266,7 @@ def make_handler(engine: FusenRouterEngine):
                                 rumors.dispatch_courier(courier_id=cid, packet=pkts[0], from_town="ironhaven_bazaar", to_town="sanctum", travel_time_s=8.0)
                                 rumors.dispatch_courier(courier_id=cid + "_arena", packet=pkts[0], from_town="ironhaven_bazaar", to_town="duskmarket_arena", travel_time_s=10.0)
                                 sess["active_couriers"].append({"courier_id": cid, "from": "ironhaven_bazaar", "to": "sanctum", "kind": "bazaar_heist"})
+                                sess["active_couriers"].append({"courier_id": cid + "_arena", "from": "ironhaven_bazaar", "to": "duskmarket_arena", "kind": "bazaar_heist"})
                             sess["gold"] += 90
                             res = {"ok": True, "courier_id": cid, "event": "bazaar_heist", "packets": len(pkts)}
                         out = {"ok": True, "result": res, "gameplay": _aethergate_snapshot(sess)}
