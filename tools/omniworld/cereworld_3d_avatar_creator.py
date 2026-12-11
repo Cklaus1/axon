@@ -91,29 +91,26 @@ HAIR_PHYSICS_MODES: tuple[str, ...] = (
 )
 
 SKIN_TONE_PRESETS: dict[str, tuple[int, int, int]] = {
-    "porcelain": (250, 224, 210),
-    "fair": (242, 205, 187),
-    "light": (232, 198, 178),
-    "olive": (208, 176, 138),
-    "tan": (188, 148, 112),
-    "brown": (152, 108, 76),
-    "deep": (112, 74, 50),
-    "ebony": (84, 52, 36),
-    "dusk_violet": (196, 158, 214),
-    "fae_cyan": (176, 224, 226),
-    "ash_grey": (206, 206, 214),
-    "amber_warm": (246, 208, 158),
+    "porcelain": (247, 223, 208),
+    "fair": (240, 203, 182),
+    "light": (228, 184, 156),
+    "olive": (207, 164, 124),
+    "tan": (186, 139, 99),
+    "brown": (148, 99, 66),
+    "deep": (110, 68, 43),
+    "ebony": (77, 45, 29),
 }
 
 EYE_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
-    "emerald": (40, 235, 190),
-    "glacier_blue": (85, 195, 255),
-    "amber": (255, 175, 50),
-    "violet": (165, 95, 255),
-    "hazel": (175, 135, 70),
-    "steel_grey": (150, 160, 172),
-    "nebula_pink": (255, 115, 220),
-    "obsidian": (30, 30, 38),
+    "dark_brown": (44, 27, 18),
+    "warm_brown": (92, 58, 33),
+    "amber": (168, 111, 45),
+    "hazel": (122, 104, 56),
+    "forest_green": (63, 107, 75),
+    "emerald": (47, 125, 87),
+    "ocean_blue": (59, 112, 151),
+    "ice_blue": (122, 163, 189),
+    "storm_grey": (109, 122, 132),
 }
 
 
@@ -542,12 +539,12 @@ class Deformable3DGSAvatar:
 
 def _default_6_presets() -> list[AvatarTraits]:
     return [
-        AvatarTraits("melete_emerald_guardian", "Melete", "emerald_guardian", 1.72, 0.96, (234, 202, 184), "flowing_long", (24, 48, 54), (45, 245, 195), (20, 178, 134), (188, 224, 230), "nova", 1.02, ["emerald_core", "floating_lantern"], "listening", "/var/lib/axon-forge/media/melete_avatar_layerB_zimage.png"),
-        AvatarTraits("kael_obsidian_vanguard", "Kael", "obsidian_vanguard", 1.88, 1.18, (195, 148, 118), "cropped", (25, 24, 28), (65, 215, 255), (38, 44, 58), (0, 210, 255), "onyx", 0.88, ["obsidian_pauldron", "energy_shield"]),
-        AvatarTraits("lyra_neon_alchemist", "Lyra", "neon_alchemist", 1.66, 0.92, (226, 188, 162), "braided", (165, 58, 195), (255, 115, 220), (140, 42, 180), (65, 245, 230), "shimmer", 1.08, ["alchemist_satchel", "glow_vials"]),
-        AvatarTraits("orion_cyber_scout", "Orion", "cyber_scout", 1.78, 1.02, (132, 88, 64), "cropped", (22, 22, 26), (255, 188, 55), (42, 92, 128), (255, 175, 50), "echo", 0.95, ["recon_visor", "grapple_rig"]),
-        AvatarTraits("sable_bazaar_artisan", "Sable", "bazaar_artisan", 1.70, 1.06, (176, 126, 94), "cyber_bob", (68, 38, 28), (95, 235, 145), (178, 112, 46), (230, 195, 115), "alloy", 1.00, ["forge_apron", "emerald_core"]),
-        AvatarTraits("vega_starlight_synth", "Vega", "starlight_synth", 1.76, 0.98, (212, 220, 232), "hood", (210, 230, 248), (115, 230, 255), (62, 76, 132), (175, 215, 255), "fable", 1.05, ["star_halo", "emerald_core"]),
+        AvatarTraits("melete_emerald_guardian", "Melete", "emerald_guardian", 1.72, 0.96, (234, 196, 174), "flowing_long", (28, 34, 38), (47, 125, 87), (26, 98, 86), (176, 198, 204), "af_heart", 1.00, ["emerald_core", "floating_lantern"], "listening", "/var/lib/axon-forge/media/melete_avatar_layerB_zimage.png", gender="feminine"),
+        AvatarTraits("kael_obsidian_vanguard", "Kael", "obsidian_vanguard", 1.88, 1.16, (195, 148, 118), "cropped", (28, 24, 22), (59, 112, 151), (42, 50, 66), (122, 163, 189), "am_adam", 0.94, ["obsidian_pauldron", "energy_shield"], gender="masculine"),
+        AvatarTraits("lyra_neon_alchemist", "Lyra", "neon_alchemist", 1.66, 0.92, (228, 184, 156), "braided", (138, 59, 36), (122, 104, 56), (92, 54, 88), (194, 168, 126), "af_bella", 1.04, ["alchemist_satchel", "glow_vials"], gender="feminine"),
+        AvatarTraits("orion_cyber_scout", "Orion", "cyber_scout", 1.78, 1.02, (132, 88, 64), "cropped", (22, 20, 18), (92, 58, 33), (44, 78, 104), (186, 146, 86), "am_michael", 0.96, ["recon_visor", "grapple_rig"], gender="masculine"),
+        AvatarTraits("sable_bazaar_artisan", "Sable", "bazaar_artisan", 1.70, 1.04, (176, 126, 94), "cyber_bob", (68, 42, 28), (63, 107, 75), (146, 94, 52), (212, 186, 134), "bf_emma", 1.00, ["forge_apron", "emerald_core"], gender="feminine"),
+        AvatarTraits("vega_starlight_synth", "Vega", "starlight_synth", 1.76, 0.98, (240, 203, 182), "slick_back", (154, 163, 173), (109, 122, 132), (56, 68, 104), (175, 198, 224), "af_nova", 1.02, ["star_halo", "emerald_core"], gender="androgynous"),
     ]
 
 
@@ -682,258 +679,1140 @@ class PlayerCharacterCreator:
 
 
 def render_avatar_creator_html() -> str:
-    """Zero-dependency interactive 360° Avatar Selection & Character Creator HTML UI."""
+    """Zero-dependency Studio Avatar Creator HTML UI (Photoreal Live + 360° WebGL2 PBR Sculpt)."""
     return """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CereWorld 360° Avatar Library &amp; Character Creator</title>
+<title>CereWorld Avatar Studio</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  body { background: #060b14; color: #d8f8ff; display: grid; grid-template-columns: 360px 1fr; height: 100vh; overflow: hidden; }
-  .panel { background: rgba(9, 16, 28, 0.94); border-right: 1px solid rgba(40, 235, 200, 0.35); padding: 16px; overflow-y: auto; }
-  h2 { font-size: 14px; color: #4fffe0; margin-bottom: 10px; }
-  label { display: block; font-size: 11px; color: #9ad8ec; margin-top: 10px; }
-  input[type=range], input[type=text], select { width: 100%; margin-top: 4px; background: #0d182b; color: #e2fbff; border: 1px solid #26c6b8; border-radius: 6px; padding: 6px; }
-  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-  button { background: #102438; color: #d8f8ff; border: 1px solid #2ee5c8; border-radius: 6px; padding: 6px 9px; font-size: 11px; cursor: pointer; }
-  button:hover { background: #184256; }
-  #stage { width: 100%; height: 100vh; display: block; cursor: grab; }
-  .badge { position: fixed; top: 14px; right: 16px; background: rgba(6,12,22,0.82); border: 1px solid #2de2c6; border-radius: 8px; padding: 8px 12px; font-size: 11px; }
+  :root {
+    --bg: #070b14;
+    --panel: #0c1322;
+    --card: #121c30;
+    --border: rgba(148, 184, 218, 0.16);
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.14);
+    --text: #edf4fb;
+    --muted: #8ea3be;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: grid;
+    grid-template-columns: 344px 1fr;
+    height: 100vh;
+    overflow: hidden;
+  }
+  /* Clean Studio Left Sidebar */
+  .sidebar {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .sb-header {
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sb-title { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; color: #f8fbff; }
+  .sb-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .nav-links { display: flex; gap: 6px; }
+  .nav-links a {
+    font-size: 11px; color: #cbd5e1; text-decoration: none;
+    background: var(--card); border: 1px solid var(--border);
+    padding: 5px 9px; border-radius: 7px; transition: border-color 0.15s, color 0.15s;
+  }
+  .nav-links a:hover { border-color: var(--accent); color: #fff; }
+
+  .tab-bar {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    background: rgba(7, 11, 20, 0.45);
+  }
+  .tab-btn {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    border-radius: 8px; padding: 7px 4px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tab-btn:hover { color: #e2e8f0; background: rgba(255,255,255,0.04); }
+  .tab-btn.active {
+    background: var(--accent-soft); color: var(--accent);
+    border-color: rgba(45, 212, 191, 0.38);
+  }
+
+  .sb-body { flex: 1; overflow-y: auto; padding: 16px 18px; }
+  .tab-pane { display: none; flex-direction: column; gap: 16px; }
+  .tab-pane.active { display: flex; }
+
+  .field { display: flex; flex-direction: column; gap: 7px; }
+  .field-head { display: flex; justify-content: space-between; align-items: center; }
+  .field-label { font-size: 11.5px; font-weight: 600; color: #c7d6e8; letter-spacing: 0.2px; }
+  .field-val { font-size: 11px; color: var(--accent); font-weight: 500; }
+
+  select, input[type=text] {
+    width: 100%; background: var(--card); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12.5px; outline: none; transition: border-color 0.15s;
+  }
+  select:focus, input[type=text]:focus { border-color: var(--accent); }
+
+  input[type=range] {
+    width: 100%; accent-color: var(--accent); cursor: pointer;
+    height: 5px; background: #1e2d44; border-radius: 99px;
+  }
+
+  .swatch-grid { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .swatch {
+    width: 28px; height: 28px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.18); cursor: pointer;
+    transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s;
+    padding: 0; background: none;
+  }
+  .swatch:hover { transform: scale(1.1); border-color: rgba(255,255,255,0.65); }
+  .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); transform: scale(1.08); }
+
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    background: var(--card); color: #d5e2f2; border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 11.5px; font-weight: 500;
+    cursor: pointer; transition: all 0.14s;
+  }
+  .chip:hover { border-color: rgba(45,212,191,0.55); color: #fff; }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+  details.adv {
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 11px; background: rgba(18, 28, 48, 0.55);
+  }
+  details.adv summary {
+    cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--muted);
+    user-select: none;
+  }
+  details.adv[open] summary { color: #e2e8f0; margin-bottom: 10px; }
+  .color-mini-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .color-mini { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+  .color-mini input[type=color] {
+    width: 30px; height: 24px; border: 1px solid var(--border);
+    border-radius: 6px; background: transparent; cursor: pointer; padding: 1px;
+  }
+
+  .sb-footer {
+    padding: 12px 16px 14px;
+    border-top: 1px solid var(--border);
+    background: rgba(7, 11, 20, 0.72);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .row { display: flex; gap: 7px; align-items: center; }
+  .btn-primary {
+    background: linear-gradient(135deg, #0d9488, #2563eb);
+    color: #fff; border: none; border-radius: 8px;
+    padding: 8px 14px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-ghost {
+    flex: 1; background: var(--card); color: #cbd5e1;
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 8px; font-size: 11.5px; font-weight: 500; cursor: pointer;
+  }
+  .btn-ghost:hover { border-color: var(--accent); color: #fff; }
+  #statusBox { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Studio Right Viewport */
+  .viewport {
+    position: relative; width: 100%; height: 100vh; overflow: hidden;
+    background: radial-gradient(circle at 50% 38%, #162238 0%, #090f1d 55%, #050810 100%);
+  }
+  #stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  #stage:active { cursor: grabbing; }
+
+  .mode-bar {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+    z-index: 20; display: flex; gap: 4px; padding: 4px;
+    background: rgba(10, 16, 28, 0.84); border: 1px solid var(--border);
+    border-radius: 999px; backdrop-filter: blur(10px);
+  }
+  .mode-pill {
+    background: transparent; color: var(--muted); border: none;
+    border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .mode-pill.active { background: var(--accent); color: #05131a; }
+
+  .cam-bar {
+    position: absolute; bottom: 18px; left: 20px; z-index: 20;
+    display: flex; gap: 6px;
+  }
+  .cam-btn {
+    background: rgba(10, 16, 28, 0.80); color: #d5e2f2;
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 11px; font-size: 11.5px; cursor: pointer; backdrop-filter: blur(8px);
+  }
+  .cam-btn:hover, .cam-btn.active { border-color: var(--accent); color: #fff; }
+
+  .badge {
+    position: absolute; top: 16px; right: 18px; z-index: 20;
+    background: rgba(10, 16, 28, 0.80); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 11px; font-size: 11px; color: #b7cae0;
+    backdrop-filter: blur(8px);
+  }
+
+  /* Photoreal Live Studio Overlay */
+  #photoStage {
+    position: absolute; inset: 0; z-index: 12;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 68px 24px 56px;
+    background: radial-gradient(circle at 50% 42%, rgba(28, 66, 78, 0.42) 0%, #070c16 68%);
+  }
+  #photoStage.hidden { display: none; }
+  .photo-frame {
+    position: relative; width: min(460px, 76vw); height: min(590px, 74vh);
+    border-radius: 20px; overflow: hidden;
+    border: 1px solid rgba(45, 212, 191, 0.34);
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 42px rgba(45, 212, 191, 0.14);
+    background: #090e19;
+  }
+  .photo-frame video, .photo-frame img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+  }
+  .photo-caption {
+    position: absolute; left: 14px; right: 14px; bottom: 14px;
+    background: rgba(7, 12, 22, 0.78); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 12px; padding: 10px 13px; backdrop-filter: blur(10px);
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  }
+  .photo-name { font-size: 13.5px; font-weight: 700; color: #f8fbff; }
+  .photo-meta { font-size: 11px; color: #9db4ce; margin-top: 2px; }
+  .photo-actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 </style>
 </head>
 <body>
-<div class="panel">
-  <h2>CEREWORLD 360° CHARACTER CREATOR</h2>
-  <label>Pre-Created Avatar Library (6 Rigged 360° Presets)</label>
-  <select id="presetSel">
-    <option value="melete_emerald_guardian">Melete — Emerald Guardian</option>
-    <option value="kael_obsidian_vanguard">Kael — Obsidian Vanguard</option>
-    <option value="lyra_neon_alchemist">Lyra — Neon Alchemist</option>
-    <option value="orion_cyber_scout">Orion — Cyber Scout</option>
-    <option value="sable_bazaar_artisan">Sable — Bazaar Artisan</option>
-    <option value="vega_starlight_synth">Vega — Starlight Synth</option>
-  </select>
-
-  <label>Gender / Presentation</label>
-  <select id="genderSel">
-    <option value="androgynous">Androgynous</option>
-    <option value="masculine">Masculine</option>
-    <option value="feminine">Feminine</option>
-    <option value="non_binary">Non-Binary</option>
-  </select>
-
-  <label>Skin Tone</label>
-  <div class="row" id="skinSwatches"></div>
-  <input id="skinColor" type="color" value="#e8c6b2" style="width:100%;height:28px;background:none;border:none;" />
-
-  <label>Hair Style</label>
-  <select id="hairStyleSel">
-    <option value="flowing_long">Flowing Long</option>
-    <option value="wavy_shoulder">Wavy Shoulder</option>
-    <option value="ponytail">Ponytail</option>
-    <option value="twin_braids">Twin Braids</option>
-    <option value="bob_cut">Bob Cut</option>
-    <option value="cropped">Cropped</option>
-    <option value="mohawk_cyber">Mohawk Cyber</option>
-    <option value="afro_curls">Afro Curls</option>
-    <option value="slick_back">Slick Back</option>
-    <option value="hood">Hood</option>
-    <option value="bald">Bald</option>
-  </select>
-
-  <label>Hair Color</label>
-  <input id="hairColor" type="color" value="#1a2e34" style="width:100%;height:28px;background:none;border:none;" />
-
-  <label>Eye Color</label>
-  <div class="row" id="eyeSwatches"></div>
-  <input id="eyeColor" type="color" value="#2df5c3" style="width:100%;height:28px;background:none;border:none;" />
-
-  <label>Hair Animation Mode</label>
-  <select id="hairPhysicsSel">
-    <option value="wind_flow">Wind Flow</option>
-    <option value="bouncy_spring">Bouncy Spring</option>
-    <option value="zero_g_float">Zero-G Float</option>
-    <option value="sleek_damped">Sleek Damped</option>
-    <option value="static">Static</option>
-  </select>
-  <label>Wind Speed (<span id="windVal">0.38</span>)</label>
-  <input id="windRange" type="range" min="0" max="2" step="0.02" value="0.38" />
-
-  <label>Height (<span id="hVal">1.72</span> m)</label>
-  <input id="hRange" type="range" min="1.45" max="2.10" step="0.01" value="1.72" />
-
-  <label>Build Ratio (<span id="bVal">1.00</span>)</label>
-  <input id="bRange" type="range" min="0.80" max="1.30" step="0.02" value="1.00" />
-
-  <label>Voice Pitch (<span id="vpVal">1.00</span>)</label>
-  <input id="vpRange" type="range" min="0.70" max="1.35" step="0.01" value="1.00" />
-
-  <label>Primary Armor Hue</label>
-  <input id="armorColor" type="color" value="#14b286" style="width:100%;height:28px;background:none;border:none;" />
-
-  <label>Voice Preset (Kokoro-82M)</label>
-  <div class="row" style="align-items:center;">
-    <select id="voiceSel" style="flex:1;">
-      <option value="af_heart">Heart — Female (US · Warm &amp; Expressive)</option>
-      <option value="af_nicole">Nicole — Female (US · Soft &amp; Serene)</option>
-      <option value="af_bella">Bella — Female (US · Bright &amp; Natural)</option>
-      <option value="af_nova">Nova — Female (US · Clear &amp; Modern)</option>
-      <option value="af_sarah">Sarah — Female (US · Gentle &amp; Conversational)</option>
-      <option value="af_sky">Sky — Female (US · Light &amp; Airy)</option>
-      <option value="bf_emma">Emma — Female (UK · Poised &amp; Intelligent)</option>
-      <option value="bf_isabella">Isabella — Female (UK · Warm &amp; Classic)</option>
-      <option value="am_adam">Adam — Male (US · Deep &amp; Calm)</option>
-      <option value="am_michael">Michael — Male (US · Warm &amp; Natural)</option>
-      <option value="bm_george">George — Male (UK · Classic Narrator)</option>
-    </select>
-    <button id="btnAuditionVoice" title="Audition this voice via /v1/mel/voices/audition">Audition</button>
-  </div>
-  <audio id="voiceAud" controls style="width:100%;margin-top:6px;display:none;"></audio>
-
-  <label>Live 360° Facial &amp; Body Action Test</label>
-  <div class="row">
-    <button onclick="setAction('idle','idle')">Idle</button>
-    <button onclick="setAction('idle','listening')">Listen</button>
-    <button onclick="setAction('idle','talking')">Talk</button>
-    <button onclick="setAction('idle','laughing')">Laugh</button>
-    <button onclick="setAction('idle','smirk')">Smirk</button>
-    <button onclick="setAction('idle','surprised')">Surprised</button>
-    <button onclick="setAction('wave','smirk')">Wave</button>
-    <button onclick="setAction('hug','smirk')">Hug</button>
-    <button onclick="setAction('jump','surprised')">Jump</button>
+<aside class="sidebar">
+  <div class="sb-header">
+    <div>
+      <div class="sb-title">Avatar Studio</div>
+      <div class="sb-sub">Photoreal Live &amp; 360° 3D Sculpt</div>
+    </div>
+    <div class="nav-links">
+      <a href="/v1/media/omni-viewer">3D World</a>
+      <a href="/v1/mel/talk">Talk to Mel</a>
+    </div>
   </div>
 
-  <label>Save Custom Avatar into Data Factory Library</label>
-  <div class="row">
-    <input id="customName" type="text" placeholder="e.g. Aria Starwalker" style="flex:1;" />
-    <button id="btnSave">Save</button>
+  <div class="tab-bar">
+    <button class="tab-btn active" data-tab="tab-character">Character</button>
+    <button class="tab-btn" data-tab="tab-face">Face &amp; Hair</button>
+    <button class="tab-btn" data-tab="tab-body">Body</button>
+    <button class="tab-btn" data-tab="tab-voice">Voice &amp; Pose</button>
   </div>
-  <div class="row">
-    <button id="btnRand">Randomize</button>
-    <button id="btnUndo">Undo</button>
-    <button id="btnRedo">Redo</button>
+
+  <div class="sb-body">
+    <!-- TAB 1: CHARACTER -->
+    <div class="tab-pane active" id="tab-character">
+      <div class="field">
+        <div class="field-head"><span class="field-label">Character Preset</span></div>
+        <select id="presetSel">
+          <option value="melete_emerald_guardian">Melete — Emerald Guardian</option>
+          <option value="kael_obsidian_vanguard">Kael — Obsidian Vanguard</option>
+          <option value="lyra_neon_alchemist">Lyra — Alchemist</option>
+          <option value="orion_cyber_scout">Orion — Field Scout</option>
+          <option value="sable_bazaar_artisan">Sable — Artisan</option>
+          <option value="vega_starlight_synth">Vega — Starlight Envoy</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Presentation / Frame</span></div>
+        <select id="genderSel">
+          <option value="feminine">Feminine</option>
+          <option value="masculine">Masculine</option>
+          <option value="androgynous">Androgynous</option>
+          <option value="non_binary">Non-Binary</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Outfit Palette</span>
+          <span class="field-val" id="armorLabel">Emerald Slate</span>
+        </div>
+        <div class="swatch-grid" id="armorSwatches"></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: FACE & HAIR -->
+    <div class="tab-pane" id="tab-face">
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Skin Tone</span>
+          <span class="field-val" id="skinLabel">Light Warm</span>
+        </div>
+        <div class="swatch-grid" id="skinSwatches"></div>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Eye Color (Natural)</span>
+          <span class="field-val" id="eyeLabel">Deep Emerald</span>
+        </div>
+        <div class="swatch-grid" id="eyeSwatches"></div>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Hair Color</span>
+          <span class="field-val" id="hairColorLabel">Espresso Black</span>
+        </div>
+        <div class="swatch-grid" id="hairSwatches"></div>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Hair Style</span></div>
+        <select id="hairStyleSel">
+          <option value="flowing_long">Flowing Long</option>
+          <option value="wavy_shoulder">Wavy Shoulder</option>
+          <option value="ponytail">Ponytail</option>
+          <option value="twin_braids">Twin Braids</option>
+          <option value="bob_cut">Bob Cut</option>
+          <option value="cropped">Short Cropped</option>
+          <option value="slick_back">Slick Back</option>
+          <option value="afro_curls">Natural Curls</option>
+          <option value="mohawk_cyber">Undercut Crest</option>
+          <option value="hood">Hooded</option>
+          <option value="bald">Clean Shaven</option>
+        </select>
+      </div>
+
+      <details class="adv">
+        <summary>Hair Motion &amp; Fine Color Picker</summary>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div class="field">
+            <div class="field-head"><span class="field-label">Hair Physics</span></div>
+            <select id="hairPhysicsSel">
+              <option value="wind_flow">Natural Breeze</option>
+              <option value="bouncy_spring">Soft Spring</option>
+              <option value="sleek_damped">Sleek Damped</option>
+              <option value="zero_g_float">Zero-G Float</option>
+              <option value="static">Static</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <span class="field-label">Breeze Strength</span>
+              <span class="field-val" id="windVal">0.38</span>
+            </div>
+            <input id="windRange" type="range" min="0" max="2" step="0.02" value="0.38" />
+          </div>
+          <div class="color-mini-row">
+            <label class="color-mini">Skin <input id="skinColor" type="color" value="#eac4ae" /></label>
+            <label class="color-mini">Eyes <input id="eyeColor" type="color" value="#2f7d57" /></label>
+            <label class="color-mini">Hair <input id="hairColor" type="color" value="#1c2226" /></label>
+            <label class="color-mini">Outfit <input id="armorColor" type="color" value="#1a6256" /></label>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- TAB 3: BODY -->
+    <div class="tab-pane" id="tab-body">
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Height</span>
+          <span class="field-val"><span id="hVal">1.72</span> m</span>
+        </div>
+        <input id="hRange" type="range" min="1.45" max="2.10" step="0.01" value="1.72" />
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Build &amp; Frame</span>
+          <span class="field-val" id="bVal">1.00</span>
+        </div>
+        <input id="bRange" type="range" min="0.80" max="1.30" step="0.02" value="1.00" />
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Camera Framing (3D View)</span></div>
+        <div class="chip-row">
+          <button class="chip" type="button" onclick="setCameraView('closeup')">Portrait Close-Up</button>
+          <button class="chip active" type="button" onclick="setCameraView('full')">Full Body</button>
+          <button class="chip" type="button" onclick="setCameraView('threequarter')">3/4 Studio</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: VOICE & POSE -->
+    <div class="tab-pane" id="tab-voice">
+      <div class="field">
+        <div class="field-head"><span class="field-label">Studio Voice (Kokoro-82M)</span></div>
+        <div class="row">
+          <select id="voiceSel" style="flex:1;">
+            <option value="af_heart">Heart — Female (US · Warm &amp; Expressive)</option>
+            <option value="af_nicole">Nicole — Female (US · Soft &amp; Serene)</option>
+            <option value="af_bella">Bella — Female (US · Bright &amp; Natural)</option>
+            <option value="af_nova">Nova — Female (US · Clear &amp; Modern)</option>
+            <option value="af_sarah">Sarah — Female (US · Gentle &amp; Conversational)</option>
+            <option value="af_sky">Sky — Female (US · Light &amp; Airy)</option>
+            <option value="bf_emma">Emma — Female (UK · Poised &amp; Intelligent)</option>
+            <option value="bf_isabella">Isabella — Female (UK · Warm &amp; Classic)</option>
+            <option value="am_adam">Adam — Male (US · Deep &amp; Calm)</option>
+            <option value="am_michael">Michael — Male (US · Warm &amp; Natural)</option>
+            <option value="bm_george">George — Male (UK · Classic Narrator)</option>
+          </select>
+          <button class="btn-primary" id="btnAuditionVoice" type="button" style="padding:8px 11px;">Audition</button>
+        </div>
+        <audio id="voiceAud" controls style="width:100%;margin-top:4px;display:none;"></audio>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">Voice Pitch</span>
+          <span class="field-val" id="vpVal">1.00</span>
+        </div>
+        <input id="vpRange" type="range" min="0.70" max="1.35" step="0.01" value="1.00" />
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Facial Expression</span></div>
+        <div class="chip-row">
+          <button class="chip active" type="button" onclick="setAction('idle','listening',this)">Listening</button>
+          <button class="chip" type="button" onclick="setAction('idle','talking',this)">Talking</button>
+          <button class="chip" type="button" onclick="setAction('idle','laughing',this)">Laughing</button>
+          <button class="chip" type="button" onclick="setAction('idle','smirk',this)">Warm Smile</button>
+          <button class="chip" type="button" onclick="setAction('idle','surprised',this)">Surprised</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Body Motion (3D Mode)</span></div>
+        <div class="chip-row">
+          <button class="chip active" type="button" onclick="setAction('idle','listening',this)">Idle</button>
+          <button class="chip" type="button" onclick="setAction('wave','smirk',this)">Wave</button>
+          <button class="chip" type="button" onclick="setAction('hug','smirk',this)">Hug</button>
+          <button class="chip" type="button" onclick="setAction('jump','surprised',this)">Jump</button>
+        </div>
+      </div>
+    </div>
   </div>
-  <div id="statusBox" style="margin-top:10px;font-size:11px;color:#62f8de;">Drag viewport to orbit 360° around rigged 3DGS avatar</div>
-</div>
-<canvas id="stage"></canvas>
-<div class="badge" id="orbitBadge">360° Orbit · 17 SMPL-X Bones · 12 ARKit Blendshapes</div>
+
+  <div class="sb-footer">
+    <div class="row">
+      <input id="customName" type="text" placeholder="Save avatar name..." style="flex:1;padding:7px 9px;" />
+      <button class="btn-primary" id="btnSave" type="button">Save</button>
+    </div>
+    <div class="row">
+      <button class="btn-ghost" id="btnRand" type="button">Randomize</button>
+      <button class="btn-ghost" id="btnUndo" type="button">Undo</button>
+      <button class="btn-ghost" id="btnRedo" type="button">Redo</button>
+    </div>
+    <div id="statusBox">Ready · Switch between Photoreal Live &amp; 360° 3D Studio</div>
+  </div>
+</aside>
+
+<main class="viewport">
+  <div class="mode-bar">
+    <button class="mode-pill active" id="modePhoto" type="button" onclick="setViewMode('photo')">Photoreal Live</button>
+    <button class="mode-pill" id="mode3D" type="button" onclick="setViewMode('3d')">360° 3D Studio</button>
+  </div>
+
+  <div class="badge" id="orbitBadge">Photoreal Live Studio · LivePortrait + Z-Image-Turbo</div>
+
+  <!-- Photoreal Live Studio Preview (Real animated Mel LivePortrait videos) -->
+  <div id="photoStage">
+    <div class="photo-frame">
+      <video id="melLiveVid" autoplay loop muted playsinline poster="/v1/media/files/melete_avatar_layerB_zimage.png">
+        <source src="/v1/media/files/melete_closeup_listening.mp4" type="video/mp4" />
+      </video>
+      <div class="photo-caption">
+        <div>
+          <div class="photo-name" id="photoTitle">Melete — Emerald Guardian</div>
+          <div class="photo-meta" id="photoMeta">Light Warm · Deep Emerald Eyes · Flowing Long · Heart Voice</div>
+        </div>
+        <button class="btn-primary" type="button" style="padding:6px 11px;font-size:11px;" onclick="setViewMode('3d')">Inspect 360° 3D</button>
+      </div>
+    </div>
+    <div class="photo-actions">
+      <button class="chip active" type="button" onclick="setAction('idle','listening',this)">Listening</button>
+      <button class="chip" type="button" onclick="setAction('idle','talking',this)">Talking</button>
+      <button class="chip" type="button" onclick="setAction('idle','laughing',this)">Laughing</button>
+    </div>
+  </div>
+
+  <!-- Real WebGL2 PBR 360° Sculpted Character Canvas -->
+  <canvas id="stage"></canvas>
+
+  <div class="cam-bar" id="camBar" style="display:none;">
+    <button class="cam-btn" type="button" onclick="setCameraView('closeup')">Portrait Close-Up</button>
+    <button class="cam-btn active" type="button" onclick="setCameraView('full')">Full Body</button>
+    <button class="cam-btn" id="btnAutoSpin" type="button" onclick="toggleSpin()">Turntable: ON</button>
+  </div>
+</main>
+
 <script>
-const cv = document.getElementById('stage'), ctx = cv.getContext('2d');
-let W = cv.width = window.innerWidth - 360, H = cv.height = window.innerHeight;
-window.addEventListener('resize', () => { W = cv.width = window.innerWidth - 360; H = cv.height = window.innerHeight; });
-let yaw = 0.0, dragging = false, lx = 0, curPose = 'idle', curExpr = 'listening', armorHex = '#14b286', eyeHex = '#2df5c3', hScale = 1.0, bScale = 1.0;
-let curGender = 'androgynous', curHair = 'flowing_long', hairHex = '#1a2e34', skinHex = '#e8c6b2', curPhys = 'wind_flow', windSpeed = 0.38;
-cv.addEventListener('mousedown', e => { dragging = true; lx = e.clientX; });
-window.addEventListener('mouseup', () => dragging = false);
-window.addEventListener('mousemove', e => { if (dragging) { yaw += (e.clientX - lx) * 0.01; lx = e.clientX; } });
-function setAction(p, ex) { curPose = p; curExpr = ex; document.getElementById('statusBox').textContent = `Pose: ${p} · Expression: ${ex}`; }
-document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = e.target.value; };
-document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = e.target.value; };
-document.getElementById('vpRange').oninput = e => { document.getElementById('vpVal').textContent = parseFloat(e.target.value).toFixed(2); };
-document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; };
-document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; };
-document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; };
-document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; };
-document.getElementById('genderSel').onchange = e => { curGender = e.target.value; postCustom({ op: 'tweak', patch: { gender: e.target.value } }); };
-document.getElementById('hairStyleSel').onchange = e => { curHair = e.target.value; postCustom({ op: 'tweak', patch: { hair_style: e.target.value } }); };
-document.getElementById('hairPhysicsSel').onchange = e => { curPhys = e.target.value; postCustom({ op: 'tweak', patch: { hair_physics_mode: e.target.value } }); };
-document.getElementById('windRange').oninput = e => { windSpeed = parseFloat(e.target.value); document.getElementById('windVal').textContent = windSpeed.toFixed(2); };
-const SKIN_PRESETS = ['#fadfd2','#f2c9bb','#e8c6b2','#d0b08a','#bc9470','#986c4c','#704a32','#543424'];
-const EYE_PRESETS = ['#28ebbe','#55c3ff','#ffaf32','#a55fff','#af8746','#96a0ac','#ff73dc','#1e1e26'];
-(function () {
-  const ss = document.getElementById('skinSwatches');
-  SKIN_PRESETS.forEach(p => { const b = document.createElement('button'); b.style.background = p; b.title = p; b.onclick = () => { skinHex = p; document.getElementById('skinColor').value = p; }; ss.appendChild(b); });
-  const es = document.getElementById('eyeSwatches');
-  EYE_PRESETS.forEach(p => { const b = document.createElement('button'); b.style.background = p; es.appendChild(b); b.onclick = () => { eyeHex = p; document.getElementById('eyeColor').value = p; }; });
+(function(){
+  // Tab switching
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      const pane = document.getElementById(btn.dataset.tab);
+      if (pane) pane.classList.add('active');
+    });
+  });
+
+  // 100% Realistic Human Swatch Palettes (NO pink/neon eye colors!)
+  const SKIN_PRESETS = [
+    {hex:'#f7dfd0', name:'Porcelain'},
+    {hex:'#f0cbb6', name:'Fair'},
+    {hex:'#e4b89c', name:'Light Warm'},
+    {hex:'#cfa47c', name:'Olive'},
+    {hex:'#ba8b63', name:'Golden Tan'},
+    {hex:'#946342', name:'Caramel Brown'},
+    {hex:'#6e442b', name:'Deep Brown'},
+    {hex:'#4d2d1d', name:'Rich Ebony'},
+  ];
+  const EYE_PRESETS = [
+    {hex:'#2c1b12', name:'Dark Espresso'},
+    {hex:'#5c3a21', name:'Warm Brown'},
+    {hex:'#a86f2d', name:'Warm Amber'},
+    {hex:'#7a6838', name:'Hazel'},
+    {hex:'#3f6b4b', name:'Forest Green'},
+    {hex:'#2f7d57', name:'Deep Emerald'},
+    {hex:'#3b7097', name:'Ocean Blue'},
+    {hex:'#7aa3bd', name:'Light Blue'},
+    {hex:'#6d7a84', name:'Steel Grey'},
+  ];
+  const HAIR_PRESETS = [
+    {hex:'#181515', name:'Jet Black'},
+    {hex:'#1c2226', name:'Espresso Black'},
+    {hex:'#3b2618', name:'Dark Chestnut'},
+    {hex:'#613e26', name:'Warm Brown'},
+    {hex:'#8a3b24', name:'Auburn'},
+    {hex:'#c49a5c', name:'Honey Blonde'},
+    {hex:'#d9c9a8', name:'Platinum'},
+    {hex:'#9aa3ad', name:'Silver Grey'},
+  ];
+  const ARMOR_PRESETS = [
+    {hex:'#1a6256', name:'Emerald Slate'},
+    {hex:'#2a3242', name:'Obsidian Navy'},
+    {hex:'#5c3658', name:'Plum Velvet'},
+    {hex:'#2c4e68', name:'Steel Blue'},
+    {hex:'#7a5030', name:'Warm Leather'},
+    {hex:'#3a4454', name:'Charcoal'},
+  ];
+  const PRESET_MAP = {
+    melete_emerald_guardian: {name:'Melete — Emerald Guardian', gender:'feminine', skin:'#e4b89c', eye:'#2f7d57', hair:'#1c2226', hairStyle:'flowing_long', armor:'#1a6256', h:1.72, b:0.96, voice:'af_heart', hasPhoto:true},
+    kael_obsidian_vanguard:  {name:'Kael — Obsidian Vanguard',  gender:'masculine', skin:'#ba8b63', eye:'#3b7097', hair:'#181515', hairStyle:'cropped', armor:'#2a3242', h:1.88, b:1.16, voice:'am_adam', hasPhoto:false},
+    lyra_neon_alchemist:     {name:'Lyra — Alchemist',          gender:'feminine', skin:'#f0cbb6', eye:'#7a6838', hair:'#8a3b24', hairStyle:'twin_braids', armor:'#5c3658', h:1.66, b:0.92, voice:'af_bella', hasPhoto:false},
+    orion_cyber_scout:       {name:'Orion — Field Scout',       gender:'masculine', skin:'#6e442b', eye:'#5c3a21', hair:'#181515', hairStyle:'cropped', armor:'#2c4e68', h:1.78, b:1.02, voice:'am_michael', hasPhoto:false},
+    sable_bazaar_artisan:    {name:'Sable — Artisan',           gender:'feminine', skin:'#946342', eye:'#3f6b4b', hair:'#3b2618', hairStyle:'bob_cut', armor:'#7a5030', h:1.70, b:1.04, voice:'bf_emma', hasPhoto:false},
+    vega_starlight_synth:    {name:'Vega — Starlight Envoy',    gender:'androgynous', skin:'#f0cbb6', eye:'#6d7a84', hair:'#9aa3ad', hairStyle:'slick_back', armor:'#3a4454', h:1.76, b:0.98, voice:'af_nova', hasPhoto:false},
+  };
+
+  let viewMode = 'photo';
+  let curPreset = 'melete_emerald_guardian';
+  let curGender = 'feminine', curHair = 'flowing_long', curPhys = 'wind_flow';
+  let curPose = 'idle', curExpr = 'listening';
+  let skinHex = '#e4b89c', eyeHex = '#2f7d57', hairHex = '#1c2226', armorHex = '#1a6256';
+  let hScale = 1.0, bScale = 1.0, windSpeed = 0.38;
+  let yaw = 0.22, pitch = 0.08, camDist = 2.75, camY = 1.02, autoSpin = true;
+  let dragging = false, lx = 0, ly = 0;
+
+  function hexToRgb01(h){
+    const s = String(h || '#888888').replace('#','');
+    const n = parseInt(s.length === 3 ? s.split('').map(c=>c+c).join('') : s, 16) || 0x888888;
+    return [((n>>16)&255)/255, ((n>>8)&255)/255, (n&255)/255];
+  }
+  function hexToRgb255(h){
+    return hexToRgb01(h).map(v => Math.round(v * 255));
+  }
+  function findName(list, hex){
+    const hit = list.find(x => x.hex.toLowerCase() === String(hex).toLowerCase());
+    return hit ? hit.name : hex;
+  }
+  function updatePhotoMeta(){
+    const pm = PRESET_MAP[curPreset] || PRESET_MAP.melete_emerald_guardian;
+    const tEl = document.getElementById('photoTitle');
+    const mEl = document.getElementById('photoMeta');
+    if (tEl) tEl.textContent = pm.name;
+    if (mEl) mEl.textContent = `${findName(SKIN_PRESETS, skinHex)} · ${findName(EYE_PRESETS, eyeHex)} Eyes · ${curHair.replace('_',' ')}`;
+  }
+
+  function renderSwatches(containerId, list, activeHex, labelId, onPick){
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.innerHTML = '';
+    list.forEach(item => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch' + (item.hex.toLowerCase() === activeHex.toLowerCase() ? ' active' : '');
+      b.style.background = item.hex;
+      b.title = item.name;
+      b.onclick = () => {
+        el.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+        b.classList.add('active');
+        if (labelId) { const l = document.getElementById(labelId); if (l) l.textContent = item.name; }
+        onPick(item.hex, item.name);
+        updatePhotoMeta();
+      };
+      el.appendChild(b);
+    });
+  }
+
+  function refreshAllSwatches(){
+    renderSwatches('skinSwatches', SKIN_PRESETS, skinHex, 'skinLabel', h => {
+      skinHex = h; document.getElementById('skinColor').value = h; rebuildCharacter();
+      postCustom({op:'tweak', patch:{skin_tone_rgb: hexToRgb255(h)}});
+    });
+    renderSwatches('eyeSwatches', EYE_PRESETS, eyeHex, 'eyeLabel', h => {
+      eyeHex = h; document.getElementById('eyeColor').value = h; rebuildCharacter();
+      postCustom({op:'tweak', patch:{eye_color_rgb: hexToRgb255(h)}});
+    });
+    renderSwatches('hairSwatches', HAIR_PRESETS, hairHex, 'hairColorLabel', h => {
+      hairHex = h; document.getElementById('hairColor').value = h; rebuildCharacter();
+      postCustom({op:'tweak', patch:{hair_color_rgb: hexToRgb255(h)}});
+    });
+    renderSwatches('armorSwatches', ARMOR_PRESETS, armorHex, 'armorLabel', h => {
+      armorHex = h; document.getElementById('armorColor').value = h; rebuildCharacter();
+      postCustom({op:'tweak', patch:{armor_primary_rgb: hexToRgb255(h)}});
+    });
+  }
+
+  window.setViewMode = function(mode){
+    viewMode = mode;
+    const ps = document.getElementById('photoStage');
+    const cb = document.getElementById('camBar');
+    document.getElementById('modePhoto').classList.toggle('active', mode === 'photo');
+    document.getElementById('mode3D').classList.toggle('active', mode === '3d');
+    if (mode === 'photo') {
+      ps.classList.remove('hidden');
+      cb.style.display = 'none';
+      document.getElementById('orbitBadge').textContent = 'Photoreal Live Studio · LivePortrait + Z-Image-Turbo';
+    } else {
+      ps.classList.add('hidden');
+      cb.style.display = 'flex';
+      resize();
+    }
+  };
+
+  window.setCameraView = function(preset){
+    if (preset === 'closeup') { camDist = 1.05; camY = 1.56 * hScale; pitch = 0.04; yaw = 0.14; autoSpin = false; }
+    else if (preset === 'threequarter') { camDist = 2.05; camY = 1.24 * hScale; pitch = 0.10; yaw = 0.48; }
+    else { camDist = 2.80; camY = 0.98 * hScale; pitch = 0.08; }
+    const sb = document.getElementById('btnAutoSpin');
+    if (sb) sb.textContent = 'Turntable: ' + (autoSpin ? 'ON' : 'OFF');
+    if (viewMode !== '3d') window.setViewMode('3d');
+  };
+
+  window.toggleSpin = function(){
+    autoSpin = !autoSpin;
+    const sb = document.getElementById('btnAutoSpin');
+    if (sb) sb.textContent = 'Turntable: ' + (autoSpin ? 'ON' : 'OFF');
+  };
+
+  window.setAction = function(p, ex, btn){
+    curPose = p; curExpr = ex;
+    if (btn && btn.parentElement) {
+      btn.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      btn.classList.add('active');
+    }
+    const vid = document.getElementById('melLiveVid');
+    if (vid && curPreset === 'melete_emerald_guardian') {
+      const clip = ex === 'talking' ? '/v1/media/files/melete_closeup_talking.mp4'
+                 : (ex === 'laughing' ? '/v1/media/files/melete_closeup_laughing.mp4'
+                 : '/v1/media/files/melete_closeup_listening.mp4');
+      if (vid.getAttribute('data-clip') !== clip) {
+        vid.setAttribute('data-clip', clip);
+        vid.src = clip;
+        vid.play().catch(()=>{});
+      }
+    }
+    if (p !== 'idle' && viewMode === 'photo') window.setViewMode('3d');
+    document.getElementById('statusBox').textContent = `Pose: ${p} · Expression: ${ex}`;
+  };
+
+  async function postCustom(payload){
+    try {
+      const r = await fetch('/v1/game/avatar/customize', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+      });
+      if (r.ok) {
+        const d = await r.json();
+        document.getElementById('statusBox').textContent = 'Synced · Merkle ' + (d.merkle_id || '').slice(0, 10);
+      }
+    } catch(_){}
+  }
+
+  function applyPreset(id){
+    const pm = PRESET_MAP[id]; if (!pm) return;
+    curPreset = id;
+    curGender = pm.gender; skinHex = pm.skin; eyeHex = pm.eye; hairHex = pm.hair;
+    curHair = pm.hairStyle; armorHex = pm.armor;
+    hScale = pm.h / 1.72; bScale = pm.b;
+    document.getElementById('genderSel').value = curGender;
+    document.getElementById('hairStyleSel').value = curHair;
+    document.getElementById('hRange').value = pm.h.toFixed(2);
+    document.getElementById('hVal').textContent = pm.h.toFixed(2);
+    document.getElementById('bRange').value = pm.b.toFixed(2);
+    document.getElementById('bVal').textContent = pm.b.toFixed(2);
+    document.getElementById('skinColor').value = skinHex;
+    document.getElementById('eyeColor').value = eyeHex;
+    document.getElementById('hairColor').value = hairHex;
+    document.getElementById('armorColor').value = armorHex;
+    document.getElementById('voiceSel').value = pm.voice;
+    document.getElementById('skinLabel').textContent = findName(SKIN_PRESETS, skinHex);
+    document.getElementById('eyeLabel').textContent = findName(EYE_PRESETS, eyeHex);
+    document.getElementById('hairColorLabel').textContent = findName(HAIR_PRESETS, hairHex);
+    document.getElementById('armorLabel').textContent = findName(ARMOR_PRESETS, armorHex);
+    refreshAllSwatches();
+    updatePhotoMeta();
+    rebuildCharacter();
+    window.setViewMode(pm.hasPhoto ? 'photo' : '3d');
+  }
+
+  document.getElementById('presetSel').onchange = e => {
+    applyPreset(e.target.value);
+    postCustom({op:'select_preset', avatar_id: e.target.value});
+  };
+  document.getElementById('genderSel').onchange = e => { curGender = e.target.value; rebuildCharacter(); postCustom({op:'tweak', patch:{gender: e.target.value}}); };
+  document.getElementById('hairStyleSel').onchange = e => { curHair = e.target.value; rebuildCharacter(); updatePhotoMeta(); postCustom({op:'tweak', patch:{hair_style: e.target.value}}); };
+  document.getElementById('hairPhysicsSel').onchange = e => { curPhys = e.target.value; postCustom({op:'tweak', patch:{hair_physics_mode: e.target.value}}); };
+  document.getElementById('windRange').oninput = e => { windSpeed = parseFloat(e.target.value); document.getElementById('windVal').textContent = windSpeed.toFixed(2); };
+  document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = parseFloat(e.target.value).toFixed(2); rebuildCharacter(); };
+  document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = bScale.toFixed(2); rebuildCharacter(); };
+  document.getElementById('vpRange').oninput = e => { document.getElementById('vpVal').textContent = parseFloat(e.target.value).toFixed(2); };
+  document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); };
+  document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); };
+  document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); };
+  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; rebuildCharacter(); };
+  document.getElementById('voiceSel').onchange = e => postCustom({voice_id: e.target.value});
+  document.getElementById('btnAuditionVoice').onclick = async () => {
+    const vs = document.getElementById('voiceSel').value;
+    const aud = document.getElementById('voiceAud');
+    document.getElementById('statusBox').textContent = 'Auditioning voice...';
+    try {
+      const r = await fetch('/v1/mel/voices/audition', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({voice_id: vs})});
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.audio_b64) { aud.style.display = 'block'; aud.src = 'data:audio/wav;base64,' + d.audio_b64; aud.play().catch(()=>{}); document.getElementById('statusBox').textContent = 'Playing studio voice preview'; return; }
+      }
+    } catch(_){}
+  };
+  document.getElementById('btnRand').onclick = () => {
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+    skinHex = pick(SKIN_PRESETS).hex;
+    eyeHex = pick(EYE_PRESETS).hex;
+    hairHex = pick(HAIR_PRESETS).hex;
+    armorHex = pick(ARMOR_PRESETS).hex;
+    const styles = ['flowing_long','wavy_shoulder','ponytail','twin_braids','bob_cut','cropped','slick_back','afro_curls'];
+    curHair = pick(styles);
+    document.getElementById('hairStyleSel').value = curHair;
+    refreshAllSwatches();
+    rebuildCharacter();
+    window.setViewMode('3d');
+    postCustom({op:'randomize', seed: Date.now() % 99999});
+  };
+  document.getElementById('btnSave').onclick = () => postCustom({op:'save', name: document.getElementById('customName').value || 'Custom Hero'});
+  document.getElementById('btnUndo').onclick = () => postCustom({op:'undo'});
+  document.getElementById('btnRedo').onclick = () => postCustom({op:'redo'});
+
+  // =========================================================================
+  // Real WebGL2 PBR 360° Smooth-Shaded Human Character Studio Renderer
+  // =========================================================================
+  const cv = document.getElementById('stage');
+  const gl = cv.getContext('webgl2', {antialias:true}) || cv.getContext('webgl', {antialias:true});
+
+  function resize(){
+    const rect = cv.parentElement.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.max(1, Math.floor(rect.width * dpr));
+    cv.height = Math.max(1, Math.floor(rect.height * dpr));
+    if (gl) gl.viewport(0, 0, cv.width, cv.height);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  cv.addEventListener('mousedown', e => { dragging = true; lx = e.clientX; ly = e.clientY; autoSpin = false; const sb = document.getElementById('btnAutoSpin'); if (sb) sb.textContent = 'Turntable: OFF'; });
+  window.addEventListener('mouseup', () => dragging = false);
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    yaw += (e.clientX - lx) * 0.009;
+    pitch = Math.max(-0.28, Math.min(0.62, pitch + (e.clientY - ly) * 0.006));
+    lx = e.clientX; ly = e.clientY;
+  });
+  cv.addEventListener('wheel', e => {
+    camDist = Math.max(0.85, Math.min(4.6, camDist + e.deltaY * 0.0022));
+    e.preventDefault();
+  }, {passive:false});
+
+  if (!gl) { refreshAllSwatches(); return; }
+
+  const VS = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    attribute vec3 aCol;
+    attribute float aMat;
+    uniform mat4 uProj;
+    uniform mat4 uView;
+    uniform mat4 uModel;
+    varying vec3 vW;
+    varying vec3 vN;
+    varying vec3 vC;
+    varying float vM;
+    void main(){
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vW = wp.xyz;
+      vN = normalize(mat3(uModel) * aNorm);
+      vC = aCol;
+      vM = aMat;
+      gl_Position = uProj * uView * wp;
+    }`;
+  // Material tags: 0=skin (subsurface wrap), 1=hair (anisotropic sheen), 2=fabric/armor, 3=eye glossy, 4=emissive/floor
+  const FS = `
+    precision highp float;
+    varying vec3 vW;
+    varying vec3 vN;
+    varying vec3 vC;
+    varying float vM;
+    uniform vec3 uCam;
+    void main(){
+      vec3 N = normalize(vN);
+      vec3 V = normalize(uCam - vW);
+      vec3 keyDir = normalize(vec3(0.55, 0.72, 0.65));
+      vec3 fillDir = normalize(vec3(-0.75, 0.30, 0.45));
+      vec3 rimDir = normalize(vec3(-0.20, 0.55, -0.85));
+
+      float ndlKey = dot(N, keyDir);
+      float ndlFill = max(dot(N, fillDir), 0.0);
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+      float rim = pow(max(dot(N, rimDir), 0.0) * 0.5 + 0.5, 2.0) * fresnel;
+
+      vec3 col = vC;
+      if (vM < 0.5) {
+        // Skin: warm subsurface wrap lighting so face & jaw look soft and human
+        float wrap = clamp((ndlKey + 0.42) / 1.42, 0.0, 1.0);
+        vec3 sss = vec3(0.95, 0.42, 0.30) * smoothstep(0.0, 0.55, 0.5 - abs(ndlKey)) * 0.16;
+        vec3 H = normalize(keyDir + V);
+        float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.16;
+        col = vC * (vec3(0.24, 0.25, 0.29) + vec3(1.02, 0.96, 0.90) * wrap * 0.85 + vec3(0.45, 0.55, 0.68) * ndlFill * 0.34) + sss + vec3(spec) + vec3(0.45, 0.78, 0.85) * rim * 0.32;
+      } else if (vM < 1.5) {
+        // Hair: anisotropic-like soft specular highlight band
+        float diff = max(ndlKey, 0.0) * 0.78 + ndlFill * 0.28 + 0.22;
+        vec3 H = normalize(keyDir + V);
+        float sheen = pow(max(dot(N, H), 0.0), 42.0) * 0.38;
+        col = vC * diff + (vC * 0.5 + vec3(0.42, 0.46, 0.52)) * sheen + vec3(0.32, 0.72, 0.78) * rim * 0.38;
+      } else if (vM < 2.5) {
+        // Tailored fabric / matte studio armor
+        float diff = max(ndlKey, 0.0) * 0.82 + ndlFill * 0.30 + 0.20;
+        vec3 H = normalize(keyDir + V);
+        float spec = pow(max(dot(N, H), 0.0), 36.0) * 0.24;
+        col = vC * diff + vec3(spec) + vec3(0.30, 0.78, 0.80) * rim * 0.34;
+      } else if (vM < 3.5) {
+        // Eye cornea: crisp wet specular catchlight
+        float diff = max(ndlKey, 0.0) * 0.72 + 0.38;
+        vec3 H = normalize(keyDir + V);
+        float catchlight = pow(max(dot(N, H), 0.0), 110.0) * 1.15;
+        col = vC * diff + vec3(catchlight);
+      } else {
+        // Studio turntable pedestal / subtle glow ring
+        float r = length(vW.xz);
+        float ring = smoothstep(0.035, 0.0, abs(r - 0.58));
+        float diff = max(ndlKey, 0.0) * 0.55 + 0.32;
+        col = vC * diff + vec3(0.20, 0.88, 0.78) * (ring * 0.65 + fresnel * 0.14);
+      }
+      // Subtle ACES filmic tone curve
+      col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    }`;
+
+  function mkShader(t, s){
+    const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, mkShader(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, mkShader(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const L = {
+    aPos: gl.getAttribLocation(prog, 'aPos'),
+    aNorm: gl.getAttribLocation(prog, 'aNorm'),
+    aCol: gl.getAttribLocation(prog, 'aCol'),
+    aMat: gl.getAttribLocation(prog, 'aMat'),
+    uProj: gl.getUniformLocation(prog, 'uProj'),
+    uView: gl.getUniformLocation(prog, 'uView'),
+    uModel: gl.getUniformLocation(prog, 'uModel'),
+    uCam: gl.getUniformLocation(prog, 'uCam'),
+  };
+
+  function makeSmoothBuilder(){
+    const data = [];
+    function pushV(p, n, c, m){
+      const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+      data.push(p[0], p[1], p[2], n[0]/nl, n[1]/nl, n[2]/nl, c[0], c[1], c[2], m);
+    }
+    // Smooth UV ellipsoid with true analytical surface normals (looks sculpted, never faceted!)
+    function ellipsoid(cx, cy, cz, rx, ry, rz, col, mat, lat=14, lon=20, taperY=0){
+      for (let i=0;i<lat;i++){
+        const v0 = (i/lat)*Math.PI, v1 = ((i+1)/lat)*Math.PI;
+        for (let j=0;j<lon;j++){
+          const u0 = (j/lon)*Math.PI*2, u1 = ((j+1)/lon)*Math.PI*2;
+          const pt = (u, v) => {
+            const sv = Math.sin(v), cv2 = Math.cos(v);
+            const tScale = 1.0 + taperY * (-cv2);
+            const sx = sv * Math.cos(u), sy = cv2, sz = sv * Math.sin(u);
+            return [
+              [cx + rx * tScale * sx, cy + ry * sy, cz + rz * tScale * sz],
+              [sx / Math.max(0.01, rx * tScale), sy / Math.max(0.01, ry), sz / Math.max(0.01, rz * tScale)]
+            ];
+          };
+          const a = pt(u0,v0), b = pt(u1,v0), c = pt(u1,v1), d = pt(u0,v1);
+          pushV(a[0],a[1],col,mat); pushV(b[0],b[1],col,mat); pushV(c[0],c[1],col,mat);
+          pushV(a[0],a[1],col,mat); pushV(c[0],c[1],col,mat); pushV(d[0],d[1],col,mat);
+        }
+      }
+    }
+    // Smooth tapered cylinder/limb between y0 and y1
+    function limb(cx, y0, cz, y1, rx0, rz0, rx1, rz1, col, mat, segs=18){
+      for (let i=0;i<segs;i++){
+        const a0=(i/segs)*Math.PI*2, a1=((i+1)/segs)*Math.PI*2;
+        const c0=Math.cos(a0), s0=Math.sin(a0), c1=Math.cos(a1), s1=Math.sin(a1);
+        const p0=[cx+c0*rx0, y0, cz+s0*rz0], p1=[cx+c1*rx0, y0, cz+s1*rz0];
+        const p2=[cx+c1*rx1, y1, cz+s1*rz1], p3=[cx+c0*rx1, y1, cz+s0*rz1];
+        const n0=[c0, 0.08, s0], n1=[c1, 0.08, s1];
+        pushV(p0,n0,col,mat); pushV(p1,n1,col,mat); pushV(p2,n1,col,mat);
+        pushV(p0,n0,col,mat); pushV(p2,n1,col,mat); pushV(p3,n0,col,mat);
+      }
+    }
+    function build(prevBuf){
+      if (prevBuf) gl.deleteBuffer(prevBuf);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      const arr = new Float32Array(data);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      return {buf, count: arr.length / 10};
+    }
+    return {ellipsoid, limb, build};
+  }
+
+  // Static studio turntable floor
+  const floorB = makeSmoothBuilder();
+  floorB.limb(0, -0.07, 0, 0.0, 0.72, 0.72, 0.68, 0.68, [0.10, 0.14, 0.21], 4, 36);
+  floorB.ellipsoid(0, 0.0, 0, 0.68, 0.012, 0.68, [0.09, 0.13, 0.19], 4, 8, 36);
+  const floorMesh = floorB.build();
+
+  let bodyMesh = null, headMesh = null, hairMesh = null, armLMesh = null, armRMesh = null;
+
+  function rebuildCharacter(){
+    const skin = hexToRgb01(skinHex);
+    const skinWarm = [Math.min(1, skin[0]*0.94+0.05), skin[1]*0.86, skin[2]*0.82];
+    const lipCol = [Math.min(1, skin[0]*0.78+0.16), skin[1]*0.54, skin[2]*0.52];
+    const eyeCol = hexToRgb01(eyeHex);
+    const hair = hexToRgb01(hairHex);
+    const armor = hexToRgb01(armorHex);
+    const darkCloth = [armor[0]*0.42+0.05, armor[1]*0.42+0.06, armor[2]*0.45+0.08];
+    const trim = [Math.min(1, armor[0]*0.5+0.42), Math.min(1, armor[1]*0.5+0.45), Math.min(1, armor[2]*0.5+0.46)];
+
+    const shW = curGender === 'masculine' ? 1.12 : (curGender === 'feminine' ? 0.90 : 1.0);
+    const hipW = curGender === 'masculine' ? 0.96 : (curGender === 'feminine' ? 1.08 : 1.0);
+    const waistW = curGender === 'feminine' ? 0.84 : (curGender === 'masculine' ? 1.04 : 0.94);
+
+    // 1. Body (Legs, Boots, Pelvis, Tailored Jacket Torso, Collar, Neck)
+    const bm = makeSmoothBuilder();
+    for (const side of [-1, 1]) {
+      const lx = side * 0.092 * hipW * bScale;
+      // Boots & feet
+      bm.ellipsoid(lx, 0.045, 0.035, 0.044*bScale, 0.042, 0.095, [0.10, 0.12, 0.16], 2, 10, 14);
+      bm.limb(lx, 0.05, 0, 0.44*hScale, 0.044*bScale, 0.048*bScale, 0.056*bScale, 0.058*bScale, [0.12, 0.14, 0.19], 2);
+      // Thighs
+      bm.limb(lx, 0.44*hScale, 0, 0.88*hScale, 0.056*bScale, 0.058*bScale, 0.078*hipW*bScale, 0.076*bScale, darkCloth, 2);
+      bm.ellipsoid(lx, 0.44*hScale, 0.008, 0.055*bScale, 0.058, 0.056*bScale, darkCloth, 2, 8, 12);
+    }
+    // Pelvis & belted waist
+    bm.ellipsoid(0, 0.90*hScale, 0, 0.155*hipW*bScale, 0.10*hScale, 0.105*bScale, darkCloth, 2, 12, 18);
+    bm.limb(0, 0.93*hScale, 0, 1.02*hScale, 0.145*hipW*bScale, 0.102*bScale, 0.126*waistW*bScale, 0.092*bScale, trim, 2);
+    // Tailored Jacket Torso + Chest
+    bm.limb(0, 1.01*hScale, 0, 1.37*hScale, 0.126*waistW*bScale, 0.092*bScale, 0.175*shW*bScale, 0.112*bScale, armor, 2);
+    bm.ellipsoid(0, 1.34*hScale, 0.01, 0.182*shW*bScale, 0.105*hScale, 0.116*bScale, armor, 2, 14, 20);
+    // Lapel collar & subtle studio core accent
+    bm.limb(0, 1.38*hScale, -0.005, 1.44*hScale, 0.088*bScale, 0.082*bScale, 0.072*bScale, 0.070*bScale, darkCloth, 2);
+    bm.ellipsoid(0, 1.27*hScale, 0.112*bScale, 0.032, 0.044, 0.015, [0.22, 0.88, 0.72], 4, 10, 14);
+    // Anatomical Neck
+    bm.limb(0, 1.39*hScale, 0, 1.50*hScale, 0.056*bScale, 0.056*bScale, 0.049*bScale, 0.050*bScale, skin, 0);
+    bodyMesh = bm.build(bodyMesh && bodyMesh.buf);
+
+    // 2. Sculpted Anatomical Head + Face (Cranium, Jaw, Cheekbones, Nose, Lips, Ears, Sclera+Iris+Pupil Eyes!)
+    const hm = makeSmoothBuilder();
+    const hy = 1.60 * hScale;
+    // Cranium + tapered jawline
+    hm.ellipsoid(0, hy + 0.012, -0.004, 0.092, 0.112, 0.102, skin, 0, 18, 24, -0.14);
+    hm.ellipsoid(0, hy - 0.048, 0.022, 0.064, 0.058, 0.076, skin, 0, 14, 18, -0.22); // chin & lower jaw
+    // Cheekbones & ears
+    for (const s of [-1, 1]) {
+      hm.ellipsoid(s * 0.052, hy - 0.010, 0.068, 0.032, 0.024, 0.026, skinWarm, 0, 10, 14);
+      hm.ellipsoid(s * 0.091, hy - 0.006, -0.006, 0.014, 0.026, 0.018, skinWarm, 0, 8, 12);
+    }
+    // Sculpted Nose bridge & tip
+    hm.ellipsoid(0, hy - 0.008, 0.099, 0.011, 0.024, 0.016, skinWarm, 0, 10, 12);
+    hm.ellipsoid(0, hy - 0.026, 0.106, 0.014, 0.010, 0.013, skinWarm, 0, 10, 12);
+    // Upper & Lower Sculpted Lips
+    hm.ellipsoid(0, hy - 0.050, 0.094, 0.023, 0.0065, 0.010, lipCol, 0, 8, 14);
+    hm.ellipsoid(0, hy - 0.059, 0.093, 0.020, 0.0072, 0.010, lipCol, 0, 8, 14);
+    // Detailed Anatomical Eyes (white sclera -> iris ring -> dark pupil -> brow ridge)
+    for (const s of [-1, 1]) {
+      const ex = s * 0.034, ey = hy + 0.010, ez = 0.085;
+      hm.ellipsoid(ex, ey, ez, 0.0155, 0.0115, 0.012, [0.95, 0.96, 0.97], 3, 10, 14); // sclera
+      hm.ellipsoid(ex, ey, ez + 0.0075, 0.0088, 0.0088, 0.006, eyeCol, 3, 10, 14);     // natural iris
+      hm.ellipsoid(ex, ey, ez + 0.0115, 0.0044, 0.0044, 0.0035, [0.04, 0.04, 0.05], 3, 8, 12); // pupil
+      // Upper lash line & natural eyebrow
+      hm.ellipsoid(ex, ey + 0.010, ez + 0.006, 0.017, 0.0032, 0.006, hair, 1, 6, 10);
+      hm.ellipsoid(ex * 1.05, ey + 0.025, ez + 0.005, 0.022, 0.0042, 0.006, hair, 1, 6, 10);
+    }
+    headMesh = hm.build(headMesh && headMesh.buf);
+
+    // 3. Sculpted Volumetric Hair Mesh (all 11 styles!)
+    const hrm = makeSmoothBuilder();
+    if (curHair !== 'bald') {
+      hrm.ellipsoid(0, hy + 0.036, -0.012, 0.099, 0.092, 0.106, hair, 1, 14, 20);
+      if (curHair === 'flowing_long' || curHair === 'wavy_shoulder') {
+        const drop = curHair === 'flowing_long' ? 0.34 : 0.18;
+        for (let k=-3;k<=3;k++){
+          const ang = k * 0.36;
+          const sx = Math.sin(ang) * 0.095, sz = -0.045 - Math.cos(ang) * 0.058;
+          hrm.ellipsoid(sx, hy + 0.01 - drop*0.48, sz, 0.038, drop*0.58, 0.036, hair, 1, 10, 12);
+        }
+        // Soft side face-framing waves
+        for (const s of [-1, 1]) {
+          hrm.ellipsoid(s * 0.088, hy - 0.04, 0.022, 0.026, 0.095, 0.030, hair, 1, 10, 12);
+        }
+      } else if (curHair === 'ponytail') {
+        hrm.ellipsoid(0, hy - 0.06, -0.145, 0.042, 0.17, 0.044, hair, 1, 10, 14);
+      } else if (curHair === 'twin_braids') {
+        for (const s of [-1, 1]) hrm.ellipsoid(s * 0.088, hy - 0.11, -0.03, 0.028, 0.15, 0.028, hair, 1, 10, 12);
+      } else if (curHair === 'bob_cut') {
+        hrm.ellipsoid(0, hy - 0.01, -0.022, 0.112, 0.098, 0.106, hair, 1, 12, 18);
+      } else if (curHair === 'afro_curls') {
+        hrm.ellipsoid(0, hy + 0.05, -0.01, 0.145, 0.132, 0.140, hair, 1, 14, 18);
+      } else if (curHair === 'mohawk_cyber') {
+        hrm.ellipsoid(0, hy + 0.11, 0.0, 0.028, 0.085, 0.112, hair, 1, 10, 14);
+      } else if (curHair === 'hood') {
+        hrm.ellipsoid(0, hy + 0.02, -0.02, 0.138, 0.132, 0.138, armor, 2, 14, 18);
+      }
+    }
+    hairMesh = hrm.build(hairMesh && hairMesh.buf);
+
+    // 4. Articulated Left & Right Arms (built relative to shoulder pivot for smooth wave/hug/idle sway)
+    function makeArm(side){
+      const am = makeSmoothBuilder();
+      am.ellipsoid(0, 0, 0, 0.055*bScale, 0.055, 0.055*bScale, armor, 2, 10, 14);
+      am.limb(0, -0.28*hScale, 0, 0, 0.042*bScale, 0.042*bScale, 0.050*bScale, 0.050*bScale, armor, 2);
+      am.limb(0, -0.54*hScale, 0.02, -0.28*hScale, 0.035*bScale, 0.035*bScale, 0.042*bScale, 0.042*bScale, trim, 2);
+      am.ellipsoid(0, -0.59*hScale, 0.028, 0.030, 0.048, 0.022, skin, 0, 10, 12);
+      return am.build();
+    }
+    if (armLMesh) gl.deleteBuffer(armLMesh.buf);
+    if (armRMesh) gl.deleteBuffer(armRMesh.buf);
+    armLMesh = makeArm(-1);
+    armRMesh = makeArm(1);
+  }
+
+  function mat4Ident(){ return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+  function mat4Persp(fov, asp, n, f){
+    const t = 1/Math.tan(fov/2), nf = 1/(n-f);
+    return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)*nf,-1, 0,0,2*f*n*nf,0]);
+  }
+  function mat4LookAt(eye, tgt){
+    let zx=eye[0]-tgt[0], zy=eye[1]-tgt[1], zz=eye[2]-tgt[2];
+    let rl=Math.hypot(zx,zy,zz)||1; zx/=rl; zy/=rl; zz/=rl;
+    let xx=zz, xy=0, xz=-zx; rl=Math.hypot(xx,xy,xz)||1; xx/=rl; xz/=rl;
+    const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+    return new Float32Array([
+      xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+      -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1
+    ]);
+  }
+  function mat4TRS(x, y, z, rx, ry, rz){
+    const cx=Math.cos(rx||0), sx=Math.sin(rx||0);
+    const cy=Math.cos(ry||0), sy=Math.sin(ry||0);
+    const cz=Math.cos(rz||0), sz=Math.sin(rz||0);
+    return new Float32Array([
+      cy*cz,  sx*sy*cz + cx*sz, -cx*sy*cz + sx*sz, 0,
+      -cy*sz, -sx*sy*sz + cx*cz, cx*sy*sz + sx*cz, 0,
+      sy,     -sx*cy,            cx*cy,            0,
+      x,      y,                 z,                1
+    ]);
+  }
+  function drawM(m, mat){
+    if (!m || !m.count) return;
+    gl.uniformMatrix4fv(L.uModel, false, mat);
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
+    const st = 40;
+    gl.enableVertexAttribArray(L.aPos);  gl.vertexAttribPointer(L.aPos, 3, gl.FLOAT, false, st, 0);
+    gl.enableVertexAttribArray(L.aNorm); gl.vertexAttribPointer(L.aNorm, 3, gl.FLOAT, false, st, 12);
+    gl.enableVertexAttribArray(L.aCol);  gl.vertexAttribPointer(L.aCol, 3, gl.FLOAT, false, st, 24);
+    gl.enableVertexAttribArray(L.aMat);  gl.vertexAttribPointer(L.aMat, 1, gl.FLOAT, false, st, 36);
+    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+  }
+
+  refreshAllSwatches();
+  rebuildCharacter();
+  updatePhotoMeta();
+
+  function frame(now){
+    const t = now * 0.001;
+    if (viewMode === '3d') {
+      if (autoSpin && !dragging) yaw += 0.0045;
+      gl.clearColor(0.035, 0.055, 0.095, 1.0);
+      gl.enable(gl.DEPTH_TEST);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      const tgt = [0, camY, 0];
+      const eye = [
+        Math.sin(yaw) * Math.cos(pitch) * camDist,
+        camY + Math.sin(pitch) * camDist,
+        Math.cos(yaw) * Math.cos(pitch) * camDist,
+      ];
+      gl.uniformMatrix4fv(L.uProj, false, mat4Persp(0.68, cv.width / Math.max(1, cv.height), 0.1, 40));
+      gl.uniformMatrix4fv(L.uView, false, mat4LookAt(eye, tgt));
+      gl.uniform3fv(L.uCam, eye);
+
+      const jumpY = curPose === 'jump' ? Math.abs(Math.sin(t * 5.2)) * 0.28 : 0.0;
+      const breathe = Math.sin(t * 2.1) * 0.006;
+      const nodX = curExpr === 'listening' ? Math.sin(t * 2.4) * 0.05 : (curExpr === 'laughing' ? -Math.abs(Math.sin(t * 7.5)) * 0.07 : 0);
+      const hairAmp = curPhys === 'static' ? 0 : (curPhys === 'wind_flow' ? 0.032 * windSpeed : (curPhys === 'zero_g_float' ? 0.025 : 0.014));
+      const hairSwayX = Math.sin(t * 2.8) * hairAmp;
+      const shW = curGender === 'masculine' ? 1.12 : (curGender === 'feminine' ? 0.90 : 1.0);
+      const shX = 0.205 * shW * bScale;
+      const shY = 1.34 * hScale + jumpY + breathe;
+
+      drawM(floorMesh, mat4Ident());
+      drawM(bodyMesh, mat4TRS(0, jumpY + breathe, 0, 0, 0, 0));
+      drawM(headMesh, mat4TRS(0, jumpY + breathe, 0, nodX, Math.sin(t * 0.9) * 0.05, 0));
+      drawM(hairMesh, mat4TRS(hairSwayX, jumpY + breathe, 0, nodX, Math.sin(t * 0.9) * 0.05, hairSwayX * 0.4));
+
+      const armLRotX = curPose === 'hug' ? -0.95 : Math.sin(t * 1.6) * 0.04;
+      const armRRotX = curPose === 'hug' ? -0.95 : (curPose === 'wave' ? -2.35 : -Math.sin(t * 1.6) * 0.04);
+      const armRRotZ = curPose === 'wave' ? 0.35 + Math.sin(t * 8.0) * 0.26 : -0.06;
+      drawM(armLMesh, mat4TRS(-shX, shY, 0, armLRotX, 0, 0.06));
+      drawM(armRMesh, mat4TRS(shX, shY, 0, armRRotX, 0, armRRotZ));
+
+      const deg = Math.round(((yaw * 180 / Math.PI) % 360 + 360) % 360);
+      document.getElementById('orbitBadge').textContent = `360° WebGL2 PBR · Yaw ${deg}° · ${curPose} / ${curExpr}`;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
 })();
-async function postCustom(payload) {
-  try {
-    const r = await fetch('/v1/game/avatar/customize', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-    if (r.ok) { const d = await r.json(); document.getElementById('statusBox').textContent = 'Synced · Merkle: ' + (d.merkle_id || '').slice(0,12); }
-  } catch(_) {}
-}
-document.getElementById('presetSel').onchange = e => postCustom({ op: 'select_preset', avatar_id: e.target.value });
-document.getElementById('voiceSel').onchange = e => postCustom({ voice_id: e.target.value });
-document.getElementById('btnAuditionVoice').onclick = async () => {
-  const vs = document.getElementById('voiceSel').value;
-  const aud = document.getElementById('voiceAud');
-  try {
-    const r = await fetch('/v1/mel/voices/audition', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ voice_id: vs }) });
-    if (r.ok) {
-      const d = await r.json();
-      if (d && d.audio_b64) { aud.style.display = 'block'; aud.src = 'data:audio/wav;base64,' + d.audio_b64; aud.play().catch(() => {}); return; }
-    }
-  } catch(_) {}
-  // Offline fallback: browser speechSynthesis
-  try {
-    const u = new SpeechSynthesisUtterance('Hello, this is the ' + vs + ' voice audition.');
-    u.rate = 1.0; speechSynthesis.cancel(); speechSynthesis.speak(u);
-  } catch(_) {}
-};
-document.getElementById('btnRand').onclick = () => { armorHex = '#' + Math.floor(Math.random()*0xffffff).toString(16).padStart(6,'0'); postCustom({ op: 'randomize', seed: Date.now() % 99999 }); };
-document.getElementById('btnSave').onclick = () => postCustom({ op: 'save', name: document.getElementById('customName').value || 'Custom Hero' });
-document.getElementById('btnUndo').onclick = () => postCustom({ op: 'undo' });
-document.getElementById('btnRedo').onclick = () => postCustom({ op: 'redo' });
-
-function draw(now) {
-  const t = now * 0.001;
-  if (!dragging) yaw += 0.006;
-  ctx.fillStyle = '#070d1a'; ctx.fillRect(0, 0, W, H);
-  const rg = ctx.createRadialGradient(W*0.5, H*0.44, 15, W*0.5, H*0.44, Math.min(W,H)*0.42);
-  rg.addColorStop(0, 'rgba(35, 235, 195, 0.28)'); rg.addColorStop(1, 'rgba(7, 13, 26, 0)');
-  ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
-
-  const cx = W * 0.5, cy = H * 0.56;
-  const c = Math.cos(yaw), s = Math.sin(yaw);
-  const jumpY = curPose === 'jump' ? 0.35 * Math.abs(Math.sin(2*Math.PI*1.5*t)) : 0.0;
-  const nod = curExpr === 'listening' ? Math.sin(t*3)*4 : (curExpr === 'laughing' ? -Math.abs(Math.sin(t*8))*5 : 0);
-  const shoulder = curGender === 'masculine' ? 1.12 : (curGender === 'feminine' ? 0.92 : 1.0);
-  const drawPart = (x, y, z, rx, ry, col) => {
-    const px = x*c + z*s, pz = -x*s + z*c;
-    const sc = 240 / (2.6 - pz);
-    ctx.fillStyle = col;
-    ctx.beginPath(); ctx.ellipse(cx + px*sc*bScale, cy - y*sc*hScale + nod - jumpY*40, Math.max(4, rx*sc*bScale), Math.max(4, ry*sc*hScale), 0, 0, Math.PI*2); ctx.fill();
-  };
-  // Real-time physically plausible hair sway (wind_flow / bouncy_spring / zero_g_float / sleek_damped / static).
-  const hairSway = (amp, phase) => {
-    if (curPhys === 'static') return [0, 0];
-    if (curPhys === 'wind_flow') return [amp * Math.sin(2*Math.PI*1.3*t + phase) * windSpeed, amp * 0.5 * Math.sin(6*Math.PI*t - phase) * windSpeed];
-    if (curPhys === 'bouncy_spring') return [0, 0.06 * Math.exp(-3*t) * Math.sin(8*Math.PI*t)];
-    if (curPhys === 'zero_g_float') return [0.02 * Math.sin(1.6*Math.PI*0.7*t + phase), 0.03];
-    return [0.012 * Math.sin(Math.PI*0.8*t + phase), 0.01 * Math.cos(Math.PI*0.8*t + phase)];
-  };
-  const [hx, hy] = hairSway(0.05, yaw*2.0);
-  // 360-projected limbs + torso + head
-  drawPart(-0.10, -0.45, 0, 0.07, 0.38, armorHex);
-  drawPart(0.10, -0.45, 0, 0.07, 0.38, armorHex);
-  const waveY = curPose === 'wave' ? 0.52 + Math.sin(t*9)*0.08 : 0.14;
-  const hugZ = curPose === 'hug' ? 0.24 : 0.0;
-  drawPart(-0.27*shoulder, 0.14, hugZ, 0.055, 0.26, '#8ac4d0');
-  drawPart(0.27*shoulder, waveY, hugZ, 0.055, 0.26, '#8ac4d0');
-  drawPart(0, 0.22, 0, 0.19, 0.30, armorHex);
-  drawPart(0, 0.27, 0.14, 0.055, 0.075, '#42ffcb');
-  drawPart(0, 0.66, 0, 0.115, 0.14, skinHex);
-  if (curHair !== 'bald') {
-    drawPart(0, 0.72, -0.02, 0.125, 0.09, hairHex);
-    if (curHair === 'flowing_long' || curHair === 'ponytail' || curHair === 'twin_braids') {
-      drawPart(hx, 0.60, -0.06, 0.09, 0.20, hairHex);
-    }
-    if (curHair === 'mohawk_cyber') drawPart(0, 0.78, 0, 0.03, 0.10, hairHex);
-  }
-  if (c > -0.25) {
-    const jaw = curExpr === 'talking' ? 0.012 + Math.abs(Math.sin(t*11))*0.016 : (curExpr === 'laughing' ? 0.024 : 0.005);
-    const blink = (Math.floor(t*2) % 7 === 0 && (t*2)%1 < 0.15) ? 0.002 : 0.011;
-    const browL = curExpr === 'surprised' ? 0.008 : 0;
-    drawPart(-0.042, 0.68, 0.11, 0.016, blink, eyeHex);
-    drawPart(0.042, 0.68, 0.11, 0.016, blink, eyeHex);
-    drawPart(0, 0.61 + browL, 0.11, curExpr === 'laughing' ? 0.036 : 0.026, jaw, '#c95c62');
-  }
-  document.getElementById('orbitBadge').textContent = `360° Yaw: ${Math.round(((yaw*180/Math.PI)%360+360)%360)}° · Pose: ${curPose} · Expr: ${curExpr}`;
-  requestAnimationFrame(draw);
-}
-requestAnimationFrame(draw);
 </script>
 </body>
 </html>
