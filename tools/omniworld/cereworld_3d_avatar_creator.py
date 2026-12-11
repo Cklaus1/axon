@@ -773,6 +773,25 @@ def render_avatar_creator_html() -> str:
   <label>Primary Armor Hue</label>
   <input id="armorColor" type="color" value="#14b286" style="width:100%;height:28px;background:none;border:none;" />
 
+  <label>Voice Preset (Kokoro-82M)</label>
+  <div class="row" style="align-items:center;">
+    <select id="voiceSel" style="flex:1;">
+      <option value="af_heart">af_heart — Warm Expressive Feminine (US)</option>
+      <option value="af_nicole">af_nicole — Soft Serene Feminine (US)</option>
+      <option value="af_bella">af_bella — Bright Natural Feminine (US)</option>
+      <option value="af_nova">af_nova — Clear Modern Feminine (US)</option>
+      <option value="af_sarah">af_sarah — Gentle Conversational Feminine (US)</option>
+      <option value="af_sky">af_sky — Light Airy Feminine (US)</option>
+      <option value="bf_emma">bf_emma — Poised British Feminine (UK)</option>
+      <option value="bf_isabella">bf_isabella — Warm Classic Feminine (UK)</option>
+      <option value="am_adam">am_adam — Deep Calm Masculine (US)</option>
+      <option value="am_michael">am_michael — Warm Natural Masculine (US)</option>
+      <option value="bm_george">bm_george — Classic Narrator Masculine (UK)</option>
+    </select>
+    <button id="btnAuditionVoice" title="Audition this voice via /v1/mel/voices/audition">Audition</button>
+  </div>
+  <audio id="voiceAud" controls style="width:100%;margin-top:6px;display:none;"></audio>
+
   <label>Live 360° Facial &amp; Body Action Test</label>
   <div class="row">
     <button onclick="setAction('idle','idle')">Idle</button>
@@ -836,6 +855,23 @@ async function postCustom(payload) {
   } catch(_) {}
 }
 document.getElementById('presetSel').onchange = e => postCustom({ op: 'select_preset', avatar_id: e.target.value });
+document.getElementById('voiceSel').onchange = e => postCustom({ voice_id: e.target.value });
+document.getElementById('btnAuditionVoice').onclick = async () => {
+  const vs = document.getElementById('voiceSel').value;
+  const aud = document.getElementById('voiceAud');
+  try {
+    const r = await fetch('/v1/mel/voices/audition', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ voice_id: vs }) });
+    if (r.ok) {
+      const d = await r.json();
+      if (d && d.audio_b64) { aud.style.display = 'block'; aud.src = 'data:audio/wav;base64,' + d.audio_b64; aud.play().catch(() => {}); return; }
+    }
+  } catch(_) {}
+  // Offline fallback: browser speechSynthesis
+  try {
+    const u = new SpeechSynthesisUtterance('Hello, this is the ' + vs + ' voice audition.');
+    u.rate = 1.0; speechSynthesis.cancel(); speechSynthesis.speak(u);
+  } catch(_) {}
+};
 document.getElementById('btnRand').onclick = () => { armorHex = '#' + Math.floor(Math.random()*0xffffff).toString(16).padStart(6,'0'); postCustom({ op: 'randomize', seed: Date.now() % 99999 }); };
 document.getElementById('btnSave').onclick = () => postCustom({ op: 'save', name: document.getElementById('customName').value || 'Custom Hero' });
 document.getElementById('btnUndo').onclick = () => postCustom({ op: 'undo' });
@@ -966,6 +1002,7 @@ def run_self_test() -> dict[str, Any]:
         and r1["ok"] and r1["merkle_id"] == t1["merkle_id"]
         and saved["ok"] and saved["library_count"] == 7
         and "/v1/game/avatar/customize" in html and len(html) > 3500
+        and "voiceSel" in html and "/v1/mel/voices/audition" in html
     )
 
     # (e) Hair styles, real-time hair physics, and gender silhouette
