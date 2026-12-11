@@ -926,5 +926,20 @@ class TestOmniWorldEndpoints(unittest.TestCase):
         self.assertIn("repaired_skills", obj)
         self.assertIn("after_merkle", obj)
 
+    def test_media_render_cinema_music_video(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with unittest.mock.patch.dict(os.environ, {"FUSEN_MEDIA_DIR": tmpdir}):
+                code, _, body = self._post("/v1/media/render", {
+                    "mode": "music_video", "quality": "cinema", "audio_mode": "synth",
+                    "duration_s": 0.5, "width": 160, "height": 90,
+                })
+                self.assertEqual(code, 200)
+                obj = _json.loads(body)
+                self.assertIn("file_url", obj)
+                self.assertIn("player_url", obj)
+                self.assertIn("contact_sheet_url", obj)
+                self.assertIn("mel_spectrogram_url", obj)
+                self.assertGreater(obj["critic"]["overall_score"], 0)
+
 if __name__ == "__main__":
     unittest.main()

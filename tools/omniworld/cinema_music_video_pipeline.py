@@ -550,8 +550,8 @@ def render_cinema_gpu_frames(
     fps: int = DEFAULT_FPS,
     device: str = "cuda:0",
     style: str = "cyberpunk",
-    exposure: float = 1.15,
-    bloom: float = 0.55,
+    exposure: float = 0.78,
+    bloom: float = 0.30,
     beat_gain: float = 1.0,
     spotlight_gain: float = 1.0,
 ) -> list[np.ndarray]:
@@ -608,7 +608,6 @@ def render_cinema_gpu_frames(
     star_x = torch.rand(n_stars, generator=gen).to(dev)
     star_y = (torch.rand(n_stars, generator=gen) * (horizon * 0.78)).to(dev)
     star_phase = (torch.rand(n_stars, generator=gen) * (2.0 * math.pi)).to(dev)
-    star_size = (0.0022 + 0.0025 * torch.rand(n_stars, generator=gen)).to(dev)
 
     # Static deterministic cyberpunk city skyline across 48 columns
     n_bldg = 48
@@ -834,8 +833,7 @@ def render_cinema_gpu_frames(
             # 8. Beat-Reactive Floating Bokeh Particles
             px_cur = (part_x0 + 0.03 * torch.sin(t_sec * 1.5 + part_hue * 6.28)) % 1.0
             py_cur = (part_y0 - t_sec * part_spd) % 1.0
-            part_layer = torch.zeros((h, w, 3), dtype=torch.float32, device=dev)
-            # Vectorized chunk over 24 particles (tiny memory: [24, H, W] -> ~5M floats)
+            # Vectorized chunk over 24 particles
             dx_p = (xx.unsqueeze(0) - px_cur.view(-1, 1, 1)) * aspect
             dy_p = yy.unsqueeze(0) - py_cur.view(-1, 1, 1)
             r_p = part_rad.view(-1, 1, 1) * (0.85 + 0.45 * pulse)
@@ -1199,8 +1197,8 @@ def render_cinema_music_video(
             ast_res = evaluate_audio_ast(wav_path, device=device)
 
         # Closed-loop render + visual/AV critic refinement
-        exposure = 1.18
-        bloom = 0.55
+        exposure = 0.78
+        bloom = 0.30
         beat_gain = 1.05
         spotlight_gain = 1.0
 

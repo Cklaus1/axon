@@ -7513,39 +7513,101 @@ def make_handler(engine: FusenRouterEngine):
                 if codec not in _ALLOWED_CODECS or fmt not in _ALLOWED_FMT:
                     self._send(400, "application/json", b'{"error":"codec or fmt not allowed"}')
                     return
+
+                # Optional cinema/music-video quality params (default 'draft' preserves existing callers/schema)
+                quality = str(body.get("quality") or "draft")
+                if quality not in ("cinema", "draft"):
+                    self._send(400, "application/json", b'{"error":"invalid quality"}')
+                    return
+                style = str(body.get("style") or "cyberpunk")
+                if style not in ("cyberpunk", "solar", "emerald"):
+                    self._send(400, "application/json", b'{"error":"invalid style"}')
+                    return
+                audio_mode = str(body.get("audio_mode") or "synth")
+                if audio_mode not in ("synth", "musicgen"):
+                    self._send(400, "application/json", b'{"error":"invalid audio_mode"}')
+                    return
+                use_ast_critic = bool(body.get("use_ast_critic", False))
+                raw_title = str(body.get("title") or "omni_cinema")
+                safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_title).strip("_")[:48] or "omni_cinema"
+
                 width = max(64, min(width, 1280))
                 height = max(64, min(height, 720))
                 render_size = max(32, min(render_size, width, height))
                 fps = max(1, min(fps, 30))
                 duration_s = max(0.1, min(duration_s, 15.0))
                 bpm = max(1.0, min(bpm, 1000.0))
-                try:
-                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
-                    if _omni_dir not in sys.path:
-                        sys.path.insert(0, _omni_dir)
-                    import media_export as _me  # type: ignore[import-not-found]
-                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
-                    result = _me.render_media(
-                        mode=mode,
-                        prompt=prompt,
-                        out_dir=out_dir,
-                        width=width,
-                        height=height,
-                        render_size=render_size,
-                        fps=fps,
-                        duration_s=duration_s,
-                        bpm=bpm,
-                        codec=codec,
-                        fmt=fmt,
-                    )
-                except Exception as exc:
-                    self._send(500, "application/json", json.dumps({"error": f"render failed: {exc}"}).encode("utf-8"))
-                    return
-                name = Path(str(result.get("path") or "")).name
-                if not name:
-                    self._send(500, "application/json", b'{"error":"render returned no path"}')
-                    return
-                out = dict(result)
+
+                if mode == "music_video" and quality == "cinema" and fmt == "mp4":
+                    try:
+                        _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                        if _omni_dir not in sys.path:
+                            sys.path.insert(0, _omni_dir)
+                        import cinema_music_video_pipeline as _cmv
+                        import torch as _torch
+                        out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                        render_dev = "cuda:0" if _torch.cuda.is_available() else "cpu"
+                        result = _cmv.render_cinema_music_video(
+                            prompt=prompt or "cyberpunk neon synthwave",
+                            title=safe_title,
+                            out_dir=out_dir,
+                            duration_s=duration_s,
+                            fps=fps,
+                            width=width - (width % 2),
+                            height=height - (height % 2),
+                            bpm=bpm,
+                            style=style,
+                            audio_mode=audio_mode,
+                            device=render_dev,
+                            codec=codec,
+                            use_ast_critic=use_ast_critic,
+                            max_iters=2,
+                        )
+                    except Exception as exc:
+                        self._send(500, "application/json", json.dumps({"error": f"cinema render failed: {exc}"}).encode("utf-8"))
+                        return
+                    media_path = str((result.get("media") or {}).get("path") or "")
+                    name = Path(media_path).name if media_path else ""
+                    if not name:
+                        self._send(500, "application/json", b'{"error":"cinema render returned no path"}')
+                        return
+                    contact_path = str((result.get("contact_sheet") or {}).get("path") or "")
+                    mel_path = str((result.get("mel_spectrogram") or {}).get("path") or "")
+                    out: dict = {
+                        "path": media_path,
+                        "contact_sheet_url": f"/v1/media/files/{Path(contact_path).name}" if contact_path else "",
+                        "mel_spectrogram_url": f"/v1/media/files/{Path(mel_path).name}" if mel_path else "",
+                        "critic": result.get("critic"),
+                        "audio_dsp": result.get("audio_dsp"),
+                    }
+                else:
+                    try:
+                        _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                        if _omni_dir not in sys.path:
+                            sys.path.insert(0, _omni_dir)
+                        import media_export as _me
+                        out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                        result = _me.render_media(
+                            mode=mode,
+                            prompt=prompt,
+                            out_dir=out_dir,
+                            width=width,
+                            height=height,
+                            render_size=render_size,
+                            fps=fps,
+                            duration_s=duration_s,
+                            bpm=bpm,
+                            codec=codec,
+                            fmt=fmt,
+                        )
+                    except Exception as exc:
+                        self._send(500, "application/json", json.dumps({"error": f"render failed: {exc}"}).encode("utf-8"))
+                        return
+                    name = Path(str(result.get("path") or "")).name
+                    if not name:
+                        self._send(500, "application/json", b'{"error":"render returned no path"}')
+                        return
+                    out = dict(result)
                 out["file_url"] = f"/v1/media/files/{name}"
                 out["player_url"] = f"/v1/media/player/{name}"
                 self._send(200, "application/json", json.dumps(out).encode("utf-8"))

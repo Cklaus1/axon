@@ -386,7 +386,7 @@ headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:v})});
 const d=await r.json();document.getElementById('diag').textContent=JSON.stringify(d).slice(0,200)}
 function exportPNG(){const a=document.createElement('a');a.download='omni.png';a.href=C.toDataURL();a.click()}
 async function exportMP4(){const r=await fetch('/v1/media/render',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'music_video'})});
+headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'music_video',quality:'cinema',audio_mode:'synth',width:640,height:360,duration_s:4.0,fps:24})});
 const d=await r.json();const v=document.getElementById('mp4player');
 v.style.display='block';v.src=d.path||d.url||'';v.play()}
 poll();setInterval(poll,2000);requestAnimationFrame(draw);
