@@ -332,8 +332,11 @@ def step_router_bank_steering(
     try:
         with torch.no_grad():
             h, pe = model.prelude(ids)
-            for layer in model.layers:
-                h = layer(h, pe)
+            for i, layer in enumerate(model.layers):
+                if hasattr(model, 'layer') and callable(model.layer):
+                    h = model.layer(i, h, pe, ids)
+                else:
+                    h = layer(h, pe)
     finally:
         for gt in wrappers:
             gt.capture_input = False
