@@ -558,16 +558,19 @@ attribute float aEmit;
 uniform mat4 uProj;
 uniform mat4 uView;
 uniform mat4 uModel;
+uniform mat4 uLightVP;
 varying vec3 vWorld;
 varying vec3 vNorm;
 varying vec3 vCol;
 varying float vEmit;
+varying vec4 vShadowCoord;
 void main(){
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorld = wp.xyz;
   vNorm = normalize(mat3(uModel) * aNorm);
   vCol = aCol;
   vEmit = aEmit;
+  vShadowCoord = uLightVP * wp;
   gl_Position = uProj * uView * wp;
 }`;
 const FS = `
@@ -576,6 +579,7 @@ varying vec3 vWorld;
 varying vec3 vNorm;
 varying vec3 vCol;
 varying float vEmit;
+varying vec4 vShadowCoord;
 uniform vec3 uCam;
 uniform vec3 uFogCol;
 uniform vec3 uSkyTop;
@@ -585,6 +589,27 @@ uniform vec3 uLightACol;
 uniform vec3 uLightB;
 uniform vec3 uLightBCol;
 uniform float uTime;
+uniform sampler2D uShadowMap;
+uniform float uShadowEnabled;
+
+float unpackDepth(vec4 c){
+  return dot(c.rgb, vec3(1.0, 1.0/255.0, 1.0/65025.0));
+}
+float calcShadow(vec4 sc, vec3 N, vec3 L){
+  if (uShadowEnabled < 0.5) return 1.0;
+  vec3 proj = sc.xyz / max(sc.w, 0.0001) * 0.5 + 0.5;
+  if (proj.x < 0.01 || proj.x > 0.99 || proj.y < 0.01 || proj.y > 0.99 || proj.z > 0.99) return 1.0;
+  float bias = max(0.0022 * (1.0 - max(dot(N, L), 0.0)), 0.0008);
+  float lit = 0.0;
+  float texel = 1.0 / 1024.0;
+  for (int x = -1; x <= 1; x++) {
+    for (int y = -1; y <= 1; y++) {
+      float d = unpackDepth(texture2D(uShadowMap, proj.xy + vec2(float(x), float(y)) * texel));
+      lit += (proj.z - bias <= d) ? 1.0 : 0.36;
+    }
+  }
+  return lit / 9.0;
+}
 
 // Compact deterministic procedural noise & fBM for tri-planar stone, marble, wood & crystal textures
 float hash21(vec2 p){
@@ -694,8 +719,9 @@ void main(){
   vec3 lB = uLightBCol * (max(dot(N, normalize(dB)), 0.15) * attB * 1.55);
 
   vec3 amb = mix(uFogCol * 0.44, uSkyTop * 0.52, N.y * 0.5 + 0.5);
-  vec3 lit = baseCol * (amb + diff * 0.76 + lA + lB) + vec3(spec) * (0.45 + lA + lB);
-  vec3 col = mix(lit, baseCol * (1.22 + 0.18 * sin(uTime * 3.0)), clamp(vEmit + extraEmit, 0.0, 1.0));
+  float sh = calcShadow(vShadowCoord, N, L);
+  vec3 lit = baseCol * (amb + diff * 0.82 * sh + lA + lB) + vec3(spec) * (0.48 * sh + lA + lB);
+  vec3 col = mix(lit, baseCol * (1.26 + 0.18 * sin(uTime * 3.0)), clamp(vEmit + extraEmit, 0.0, 1.0));
 
   float dist = length(uCam - vWorld);
   float fog = 1.0 - exp(-dist * dist * 0.00048);
@@ -732,7 +758,151 @@ const loc = {
   uLightB: gl.getUniformLocation(prog, 'uLightB'),
   uLightBCol: gl.getUniformLocation(prog, 'uLightBCol'),
   uTime: gl.getUniformLocation(prog, 'uTime'),
+  uLightVP: gl.getUniformLocation(prog, 'uLightVP'),
+  uShadowMap: gl.getUniformLocation(prog, 'uShadowMap'),
+  uShadowEnabled: gl.getUniformLocation(prog, 'uShadowEnabled'),
 };
+
+// Real-Time WebGL2 Directional Shadow Map Shader & 1024x1024 Depth FBO
+const SHADOW_VS = `
+attribute vec3 aPos;
+uniform mat4 uLightVP;
+uniform mat4 uModel;
+void main(){ gl_Position = uLightVP * uModel * vec4(aPos, 1.0); }`;
+const SHADOW_FS = `
+precision highp float;
+void main(){
+  float d = clamp(gl_FragCoord.z, 0.0, 1.0);
+  vec3 enc = fract(vec3(1.0, 255.0, 65025.0) * d);
+  enc.xy -= enc.yz / 255.0;
+  gl_FragColor = vec4(enc, 1.0);
+}`;
+const shadowProg = gl.createProgram();
+gl.attachShader(shadowProg, compile(gl.VERTEX_SHADER, SHADOW_VS));
+gl.attachShader(shadowProg, compile(gl.FRAGMENT_SHADER, SHADOW_FS));
+gl.linkProgram(shadowProg);
+const sLoc = {
+  aPos: gl.getAttribLocation(shadowProg, 'aPos'),
+  uLightVP: gl.getUniformLocation(shadowProg, 'uLightVP'),
+  uModel: gl.getUniformLocation(shadowProg, 'uModel'),
+};
+const SHADOW_RES = 1024;
+const shadowMapTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, shadowMapTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADOW_RES, SHADOW_RES, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+const shadowDepthRB = gl.createRenderbuffer();
+gl.bindRenderbuffer(gl.RENDERBUFFER, shadowDepthRB);
+gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, SHADOW_RES, SHADOW_RES);
+const shadowFBO = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shadowMapTex, 0);
+gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, shadowDepthRB);
+const shadowMapReady = (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+// Real-Time Offscreen Post-Processing Pass (bloomPass + atmospheric vignette)
+const POST_VS = `
+attribute vec2 aQuad;
+varying vec2 vUv;
+void main(){ vUv = aQuad * 0.5 + 0.5; gl_Position = vec4(aQuad, 0.0, 1.0); }`;
+const POST_FS = `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uScene;
+uniform vec2 uTexel;
+void main(){
+  vec3 base = texture2D(uScene, vUv).rgb;
+  // Multi-tap physical emissive bloomPass
+  vec3 bloom = vec3(0.0);
+  vec2 offs[8];
+  offs[0]=vec2(2.0,0.0); offs[1]=vec2(-2.0,0.0); offs[2]=vec2(0.0,2.0); offs[3]=vec2(0.0,-2.0);
+  offs[4]=vec2(3.5,3.5); offs[5]=vec2(-3.5,3.5); offs[6]=vec2(3.5,-3.5); offs[7]=vec2(-3.5,-3.5);
+  for (int i = 0; i < 8; i++) {
+    vec3 s = texture2D(uScene, clamp(vUv + offs[i] * uTexel, 0.001, 0.999)).rgb;
+    float lum = dot(s, vec3(0.2126, 0.7152, 0.0722));
+    bloom += s * smoothstep(0.68, 1.0, lum);
+  }
+  vec3 col = base + (bloom / 8.0) * 0.42;
+  // Subtle cinematic edge vignette
+  float vig = 1.0 - dot(vUv - 0.5, vUv - 0.5) * 0.34;
+  gl_FragColor = vec4(clamp(col * vig, 0.0, 1.0), 1.0);
+}`;
+const postProg = gl.createProgram();
+gl.attachShader(postProg, compile(gl.VERTEX_SHADER, POST_VS));
+gl.attachShader(postProg, compile(gl.FRAGMENT_SHADER, POST_FS));
+gl.linkProgram(postProg);
+const pLoc = {
+  aQuad: gl.getAttribLocation(postProg, 'aQuad'),
+  uScene: gl.getUniformLocation(postProg, 'uScene'),
+  uTexel: gl.getUniformLocation(postProg, 'uTexel'),
+};
+const postQuadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+let postFBO = null, sceneTex = null, postDepthRB = null, postW = 0, postH = 0, postReady = false;
+function ensurePostFBO(w, h){
+  if (postFBO && postW === w && postH === h) return;
+  postW = Math.max(1, w); postH = Math.max(1, h);
+  if (!postFBO) { postFBO = gl.createFramebuffer(); sceneTex = gl.createTexture(); postDepthRB = gl.createRenderbuffer(); }
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, postW, postH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, postDepthRB);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, postW, postH);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, postFBO);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, postDepthRB);
+  postReady = (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+let activeRenderPass = 'main';
+
+// Native Binary glTF 2.0 (.glb) High-Poly Mesh Loader (zero external dependencies!)
+const glbMeshCache = {};
+async function loadGlbMesh(url){
+  if (glbMeshCache[url]) return glbMeshCache[url];
+  const resp = await fetch(url);
+  if (!resp.ok) return null;
+  const ab = await resp.arrayBuffer();
+  const dv = new DataView(ab);
+  if (dv.getUint32(0, true) !== 0x46546C67) return null; // 'glTF'
+  const jsonLen = dv.getUint32(12, true);
+  const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 20, jsonLen)));
+  const binOff = 20 + jsonLen + 8;
+  const prim = gltf.meshes && gltf.meshes[0] && gltf.meshes[0].primitives[0];
+  if (!prim) return null;
+  const readVec3 = (accIdx) => {
+    const acc = gltf.accessors[accIdx], bv = gltf.bufferViews[acc.bufferView];
+    const start = binOff + (bv.byteOffset || 0) + (acc.byteOffset || 0);
+    return new Float32Array(ab, start, acc.count * 3);
+  };
+  const pos = readVec3(prim.attributes.POSITION);
+  const norm = readVec3(prim.attributes.NORMAL);
+  const col = prim.attributes.COLOR_0 !== undefined ? readVec3(prim.attributes.COLOR_0) : null;
+  const count = pos.length / 3;
+  const inter = new Float32Array(count * 10);
+  for (let i = 0; i < count; i++) {
+    const o = i * 10, i3 = i * 3;
+    const r = col ? col[i3] : 0.78, g = col ? col[i3+1] : 0.82, b = col ? col[i3+2] : 0.86;
+    const emit = (r > 0.92 && g > 0.88) || (g > 0.92 && b > 0.78) || (r > 0.92 && g < 0.20) ? 0.95 : 0.06;
+    inter[o]=pos[i3]; inter[o+1]=pos[i3+1]; inter[o+2]=pos[i3+2];
+    inter[o+3]=norm[i3]; inter[o+4]=norm[i3+1]; inter[o+5]=norm[i3+2];
+    inter[o+6]=r; inter[o+7]=g; inter[o+8]=b; inter[o+9]=emit;
+  }
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, inter, gl.STATIC_DRAW);
+  const mesh = {buf, count, isGlb: true};
+  glbMeshCache[url] = mesh;
+  return mesh;
+}
 
 // Geometry builder: accumulates interleaved [px,py,pz, nx,ny,nz, r,g,b, emit]
 function makeBuilder(){
@@ -898,7 +1068,9 @@ melB.prism(0, 0.85, 0, 0.26, 0.20, 0.58, 8, [0.10, 0.68, 0.52], 0.1);  // torso 
 melB.crystal(0, 1.18, 0.18, 0.10, 0.22, [0.25, 1.0, 0.82], 1.0);       // emerald chest core
 buildDetailedFace(melB, 1.46, [0.92, 0.77, 0.68], [0.10, 0.15, 0.18], [0.18, 0.56, 0.40], true);
 melB.ring(0, 2.02, 0, 0.34, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0); // guardian halo
-const melMesh = melB.build();
+let melMesh = melB.build();
+// Upgrade Mel Guardian & Starter GT Sports Car asynchronously to high-poly glTF 2.0 (.glb) meshes!
+loadGlbMesh('/v1/media/files/melete_guardian_hero.glb').then(m => { if (m) melMesh = m; }).catch(()=>{});
 
 // Playable Player Avatar articulated rig builder (syncs live with Avatar Studio /v1/game/avatar/library!)
 function buildArticulatedRig(traits){
@@ -1937,6 +2109,17 @@ function mat4Persp(fovRad, asp, n, f){
   const t = 1 / Math.tan(fovRad / 2), nf = 1 / (n - f);
   return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)*nf,-1, 0,0,2*f*n*nf,0]);
 }
+function mat4Ortho(l, r, b, t, n, f){
+  const lr = 1/(l-r), bt = 1/(b-t), nf = 1/(n-f);
+  return new Float32Array([-2*lr,0,0,0, 0,-2*bt,0,0, 0,0,2*nf,0, (l+r)*lr,(t+b)*bt,(f+n)*nf,1]);
+}
+function mat4Mul(a, b){
+  const o = new Float32Array(16);
+  for (let c=0;c<4;c++) for (let r=0;r<4;r++) {
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  }
+  return o;
+}
 function mat4LookAt(eye, tgt){
   let zx=eye[0]-tgt[0], zy=eye[1]-tgt[1], zz=eye[2]-tgt[2];
   let rl=Math.hypot(zx,zy,zz)||1; zx/=rl; zy/=rl; zz/=rl;
@@ -1958,9 +2141,17 @@ function mat4TRS(x,y,z, ry, rx, sc){
   ]);
 }
 function drawMesh(m, modelMat){
-  gl.uniformMatrix4fv(loc.uModel, false, modelMat);
+  if (!m || !m.buf) return;
   gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
   const stride = 40;
+  if (activeRenderPass === 'shadow') {
+    gl.uniformMatrix4fv(sLoc.uModel, false, modelMat);
+    gl.enableVertexAttribArray(sLoc.aPos);
+    gl.vertexAttribPointer(sLoc.aPos, 3, gl.FLOAT, false, stride, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+    return;
+  }
+  gl.uniformMatrix4fv(loc.uModel, false, modelMat);
   gl.enableVertexAttribArray(loc.aPos);  gl.vertexAttribPointer(loc.aPos,  3, gl.FLOAT, false, stride, 0);
   gl.enableVertexAttribArray(loc.aNorm); gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
   gl.enableVertexAttribArray(loc.aCol);  gl.vertexAttribPointer(loc.aCol,  3, gl.FLOAT, false, stride, 24);
@@ -2103,6 +2294,7 @@ const starterCar = addSpawnedMesh('car', 4.6, 8.2, [0.85, 0.12, 0.16], 'Crimson 
 starterCar.birth = -5000;
 starterCar.isBuild = false;
 starterCar.isStarter = true;
+loadGlbMesh('/v1/media/files/crimson_coupe_hero.glb').then(m => { if (m) starterCar.mesh = m; }).catch(()=>{});
 lastBuiltEnt = starterCar;
 loadWorldBuilds();
 window.__omniReady = true;
@@ -2218,10 +2410,93 @@ function frame(now){
 
   const eye = getEye();
   const at = ATMOS[atmosIdx];
+  // Compute Sun Light-Space VP Matrix for Real-Time Shadow Mapping
+  const sunPos = [at.sun[0] * 42, Math.max(26, at.sun[1] * 46), at.sun[2] * 42];
+  const lightVP = mat4Mul(mat4Ortho(-34, 34, -34, 34, 4, 115), mat4LookAt(sunPos, [0, 0, 0]));
+
+  // Advance roaming NPCs, couriers & ghosts once per frame before shadow + main render passes
+  for (const n of townNpcs) {
+    const wp = n.wps[n.wi];
+    const dx = wp[0] - n.x, dz = wp[1] - n.z, d = Math.hypot(dx, dz);
+    if (d < 0.45) { n.wi = (n.wi + 1) % n.wps.length; }
+    else { n.x += (dx / d) * n.speed * dt; n.z += (dz / d) * n.speed * dt; n.yaw = Math.atan2(dx, dz); }
+    n.phase += dt * n.speed * 4.2;
+  }
+  for (let i = liveCouriers3D.length - 1; i >= 0; i--) {
+    const c = liveCouriers3D[i];
+    c.x += c.vx * dt;
+    if (c.x >= 23.0) { liveCouriers3D.splice(i, 1); window.triggerRumor('arrive'); }
+  }
+  for (let i = liveGhosts3D.length - 1; i >= 0; i--) {
+    if ((now - liveGhosts3D[i].born) / 1000.0 > 8.0) liveGhosts3D.splice(i, 1);
+  }
+
+  function renderWorldGeometry(includeEmissiveFx){
+    drawMesh(staticWorld, mat4Ident());
+    drawMesh(coreMesh, mat4TRS(0, 2.7 + Math.sin(t*2.1)*0.28, 0, t*0.9, Math.sin(t)*0.18, 1.0));
+    drawMesh(melMesh, mat4TRS(melActor.x, melActor.y + Math.sin(t*2.4)*0.04, melActor.z, (melActor.rotY || 0) + Math.sin(t*0.5)*0.25, 0, melActor.scale || 1.0));
+    drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35, 1.0));
+    if (includeEmissiveFx) drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0, 1.0));
+    if (playAvatar && !editMode && !driving) {
+      const moving = !!(keys['w']||keys['a']||keys['s']||keys['d']||keys['arrowup']||keys['arrowdown']||keys['arrowleft']||keys['arrowright']);
+      drawRiggedHuman(playerRig, playerX, playerY, playerZ, playerYaw, playerStridePhase, moving ? (keys['shift'] ? 0.68 : 0.48) : 0.0, playerOnGround ? 0 : 0.35);
+    }
+    for (const n of townNpcs) {
+      drawRiggedHuman(n.rig, n.x, groundHeightAt(n.x, n.z), n.z, n.yaw, n.phase, 0.42, 0);
+    }
+    for (const s of spawned){
+      const age = (now - s.birth) / 1000.0;
+      const riseT = Math.min(1, age / 0.85);
+      const ease = 1 - Math.pow(1 - riseT, 3);
+      const riseY = s.y - 2.4 * (1 - ease);
+      drawMesh(s.mesh, mat4TRS(s.x, riseY, s.z, (s.rotY || 0) + (s.spin ? t*0.6 : 0), 0, s.scale || 1.0));
+      if (includeEmissiveFx && s.isBuild && age < 2.2){
+        drawMesh(beaconMesh, mat4TRS(s.x, s.y + 0.06, s.z, t * 1.6, 0, s.scale || 1.0));
+      }
+    }
+    if (includeEmissiveFx && editMode && selectedObj) {
+      drawMesh(selectRingMesh, mat4TRS(selectedObj.x, selectedObj.y + 0.04, selectedObj.z, t * 1.2, 0, (selectedObj.scale || 1.0) * Math.max(0.85, (selectedObj.radius || 1.6) / 1.7)));
+    }
+    for (const c of liveCouriers3D) {
+      const cy = groundHeightAt(c.x, c.z) + Math.abs(Math.sin(t * 12)) * 0.14;
+      drawMesh(courierMesh, mat4TRS(c.x, cy, c.z, Math.PI * 0.5, 0, 1.0));
+    }
+    if (includeEmissiveFx) {
+      for (let i = 0; i < liveGhosts3D.length; i++) {
+        const g = liveGhosts3D[i];
+        drawMesh(ghostHoloMesh, mat4TRS(g.x, groundHeightAt(g.x, g.z) + Math.sin(t * 3 + i) * 0.18, g.z, t * 1.4, 0, 1.0));
+      }
+    }
+  }
+
+  // PASS 1: Real-Time 1024x1024 Directional Shadow Map Pass
+  if (shadowMapReady) {
+    activeRenderPass = 'shadow';
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+    gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(1, 1, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(shadowProg);
+    gl.uniformMatrix4fv(sLoc.uLightVP, false, lightVP);
+    renderWorldGeometry(false);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  // PASS 2: Main Lit PBR Scene Pass (into offscreen postFBO for bloomPass!)
+  ensurePostFBO(C.width, C.height);
+  activeRenderPass = 'main';
+  gl.bindFramebuffer(gl.FRAMEBUFFER, postReady ? postFBO : null);
+  gl.viewport(0, 0, C.width, C.height);
   gl.clearColor(at.fog[0], at.fog[1], at.fog[2], 1.0);
   gl.enable(gl.DEPTH_TEST);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
+  gl.useProgram(prog);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, shadowMapTex);
+  gl.uniform1i(loc.uShadowMap, 0);
+  gl.uniform1f(loc.uShadowEnabled, shadowMapReady ? 1.0 : 0.0);
+  gl.uniformMatrix4fv(loc.uLightVP, false, lightVP);
   gl.uniformMatrix4fv(loc.uProj, false, mat4Persp(0.92, C.width / Math.max(1, C.height), 0.2, 160));
   gl.uniformMatrix4fv(loc.uView, false, mat4LookAt(eye, target));
   gl.uniform3fv(loc.uCam, eye);
@@ -2233,60 +2508,23 @@ function frame(now){
   gl.uniform3f(loc.uLightB, Math.cos(t*0.7)*6.5, 3.2, Math.sin(t*0.7)*6.5);
   gl.uniform3fv(loc.uLightBCol, at.lB);
   gl.uniform1f(loc.uTime, t);
+  renderWorldGeometry(true);
 
-  drawMesh(staticWorld, mat4Ident());
-  drawMesh(coreMesh, mat4TRS(0, 2.7 + Math.sin(t*2.1)*0.28, 0, t*0.9, Math.sin(t)*0.18, 1.0));
-  drawMesh(melMesh, mat4TRS(melActor.x, melActor.y + Math.sin(t*2.4)*0.04, melActor.z, (melActor.rotY || 0) + Math.sin(t*0.5)*0.25, 0, melActor.scale || 1.0));
-  drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35, 1.0));
-  drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0, 1.0));
-  // Draw articulated player avatar with live leg/arm stride animation!
-  if (playAvatar && !editMode && !driving) {
-    const moving = !!(keys['w']||keys['a']||keys['s']||keys['d']||keys['arrowup']||keys['arrowdown']||keys['arrowleft']||keys['arrowright']);
-    drawRiggedHuman(playerRig, playerX, playerY, playerZ, playerYaw, playerStridePhase, moving ? (keys['shift'] ? 0.68 : 0.48) : 0.0, playerOnGround ? 0 : 0.35);
-  }
-  // Animate & draw all 8 autonomous roaming 3D Town NPCs across the 4 districts!
-  for (const n of townNpcs) {
-    const wp = n.wps[n.wi];
-    const dx = wp[0] - n.x, dz = wp[1] - n.z, d = Math.hypot(dx, dz);
-    if (d < 0.45) { n.wi = (n.wi + 1) % n.wps.length; }
-    else {
-      n.x += (dx / d) * n.speed * dt;
-      n.z += (dz / d) * n.speed * dt;
-      n.yaw = Math.atan2(dx, dz);
-    }
-    n.phase += dt * n.speed * 4.2;
-    drawRiggedHuman(n.rig, n.x, groundHeightAt(n.x, n.z), n.z, n.yaw, n.phase, 0.42, 0);
-  }
-  for (const s of spawned){
-    const age = (now - s.birth) / 1000.0;
-    const riseT = Math.min(1, age / 0.85);
-    const ease = 1 - Math.pow(1 - riseT, 3);
-    const riseY = s.y - 2.4 * (1 - ease);
-    drawMesh(s.mesh, mat4TRS(s.x, riseY, s.z, (s.rotY || 0) + (s.spin ? t*0.6 : 0), 0, s.scale || 1.0));
-    if (s.isBuild && age < 2.2){
-      drawMesh(beaconMesh, mat4TRS(s.x, s.y + 0.06, s.z, t * 1.6, 0, s.scale || 1.0));
-    }
-  }
-  if (editMode && selectedObj) {
-    drawMesh(selectRingMesh, mat4TRS(selectedObj.x, selectedObj.y + 0.04, selectedObj.z, t * 1.2, 0, (selectedObj.scale || 1.0) * Math.max(0.85, (selectedObj.radius || 1.6) / 1.7)));
-  }
-  // Animate & draw live 3D Rumor Couriers sprinting across the bridges!
-  for (let i = liveCouriers3D.length - 1; i >= 0; i--) {
-    const c = liveCouriers3D[i];
-    c.x += c.vx * dt;
-    const cy = groundHeightAt(c.x, c.z) + Math.abs(Math.sin(t * 12)) * 0.14;
-    drawMesh(courierMesh, mat4TRS(c.x, cy, c.z, Math.PI * 0.5, 0, 1.0));
-    if (c.x >= 23.0) {
-      liveCouriers3D.splice(i, 1);
-      window.triggerRumor('arrive');
-    }
-  }
-  // Draw translucent glowing 3D Counterfactual Ghost-Future holograms (8s)
-  for (let i = liveGhosts3D.length - 1; i >= 0; i--) {
-    const g = liveGhosts3D[i];
-    const age = (now - g.born) / 1000.0;
-    if (age > 8.0) { liveGhosts3D.splice(i, 1); continue; }
-    drawMesh(ghostHoloMesh, mat4TRS(g.x, groundHeightAt(g.x, g.z) + Math.sin(t * 3 + i) * 0.18, g.z, t * 1.4, 0, 1.0));
+  // PASS 3: Fullscreen Bloom + Filmic Vignette Post-FX Pass
+  if (postReady) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, C.width, C.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(postProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.uniform1i(pLoc.uScene, 0);
+    gl.uniform2f(pLoc.uTexel, 1.0 / Math.max(1, C.width), 1.0 / Math.max(1, C.height));
+    gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
+    gl.enableVertexAttribArray(pLoc.aQuad);
+    gl.vertexAttribPointer(pLoc.aQuad, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.enable(gl.DEPTH_TEST);
   }
   drawLiveMinimap();
 

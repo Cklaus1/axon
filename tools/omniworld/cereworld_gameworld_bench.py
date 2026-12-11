@@ -709,15 +709,17 @@ def run_live_gameworld_bench(
         dng_ok = bool(cdp.eval_js("(async()=>{ await window.enterWfcDungeon(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Dungeon'); })()"))
         ghost_ok = bool(cdp.eval_js("(async()=>{ await window.triggerGhostFuture(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Ghost'); })()"))
 
-        # Reload persistence check (real Page.reload + wait for __omniReady)!
+        # Reload persistence check (set sentinel token before real Page.reload, then wait for fresh __omniReady)!
         ent_pre_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
+        cdp.eval_js("window.__omniReloadToken = 'pre';")
         cdp.call("Page.reload", {"ignoreCache": False})
+        time.sleep(0.8)
         ent_post_reload = 0
-        for _ in range(25):
+        for _ in range(30):
             time.sleep(0.25)
-            ready = cdp.eval_js("Boolean(window.__omniReady)")
-            if ready:
-                ent_post_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
+            st = cdp.eval_js("({tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10)})")
+            if isinstance(st, dict) and st.get("tok") != "pre" and st.get("ready") and st.get("ent", 0) > 0:
+                ent_post_reload = int(st["ent"])
                 break
         reload_ok = bool(ent_pre_reload >= 16 and ent_post_reload >= 16)
 

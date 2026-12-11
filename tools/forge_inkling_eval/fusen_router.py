@@ -7271,6 +7271,7 @@ _MEDIA_MIME = {
     ".png": "image/png",
     ".wav": "audio/wav",
     ".usda": "text/plain; charset=utf-8",
+    ".glb": "model/gltf-binary",
 }
 
 
