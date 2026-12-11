@@ -222,13 +222,26 @@ class MaskedColdRouterWrapper(nn.Module):
             torch.zeros(len(cold_expert_ids), int(hidden_size), device=device, dtype=torch.float32)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = self.base_gate(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple:
+        res = self.base_gate(x)
         if not self.active:
-            return logits
-        delta = F.linear(x.to(self.cold_gate_delta.dtype), self.cold_gate_delta).to(logits.dtype)
-        # Scatter-add ONLY onto the 48 cold expert logit columns (leaves all 208 frozen experts bit-exact!)
-        out = logits.clone()
+            return res
+        if isinstance(res, tuple):
+            # Qwen4ExpTextTopKRouter returns (router_logits, router_scores, router_indices)
+            router_logits = res[0]
+            x2d = x.reshape(-1, x.shape[-1])
+            delta = F.linear(x2d.to(self.cold_gate_delta.dtype), self.cold_gate_delta).to(router_logits.dtype)
+            out_logits = router_logits.clone()
+            out_logits[..., self.cold_idx] = out_logits[..., self.cold_idx] + delta
+            probs = F.softmax(out_logits, dtype=torch.float, dim=-1)
+            top_k = int(getattr(self.base_gate, 'top_k', 8))
+            top_v, top_i = torch.topk(probs, top_k, dim=-1)
+            if getattr(self.base_gate, 'norm_topk_prob', True):
+                top_v = top_v / top_v.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            return (out_logits, top_v.to(out_logits.dtype), top_i)
+        # Tensor path: simple nn.Linear stubs (preserves existing behavior exactly)
+        delta = F.linear(x.to(self.cold_gate_delta.dtype), self.cold_gate_delta).to(res.dtype)
+        out = res.clone()
         out[..., self.cold_idx] = out[..., self.cold_idx] + delta
         return out
 
