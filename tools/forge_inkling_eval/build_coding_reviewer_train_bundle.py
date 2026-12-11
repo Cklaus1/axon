@@ -14,7 +14,10 @@ Pipeline (all steps deterministic; no RNG anywhere -- split is seeded by SHA-256
   1. Load each registry source (missing files are skipped and reported).
   2. Normalize every row: extract (prompt, response) / (prompt, chosen, rejected) from the
      standard key families (prompt/response, instruction/output, messages, chosen,
-     neon_response/local_response, ...), coerce to strings.
+     neon_response/local_response, ...), coerce to strings.  Physics-domain rows
+     (``physics_residual``, ``physics_counterfactual_dpo``) carry nested prompt/completion
+     /chosen_rollout/rejected_rollout dicts; those are rendered as deterministic
+     sorted-key JSON with the prompt's ``state`` inlined first.
   3. Hard quality gates -- drop rows where:
        * payload is empty,
        * ``wrong_acc`` is present and != 0,
@@ -306,6 +309,24 @@ def _extract_messages_conv(obj: dict[str, Any]) -> Optional[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+def _render_payload(obj: Any) -> str:
+    """Deterministic text rendering of a nested payload (sorted keys).
+    Strings pass through unchanged; dicts/lists are rendered as JSON so
+    physics-style nested rows survive normalization.
+    """
+    if isinstance(obj, str):
+        return obj
+    if obj is None:
+        return ""
+    return json.dumps(obj, sort_keys=True)
+
+
+def _physics_prompt(prompt_obj: Any) -> str:
+    """Render a physics prompt payload as deterministic JSON (state + action
+    + anything else the producer emitted, sorted keys)."""
+    return f"State:\n{_render_payload(prompt_obj)}"
+
+
 def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, Any]]:
     """Extract (prompt, response) from standard keys; drop empties / wrong_acc!=0 / secrets.
 
@@ -322,6 +343,10 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         p, r = obj.get(p_key), obj.get(r_key)
         if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
             prompt, response = p.strip(), r.strip()
+            break
+        # Nested physics-style payloads: dict prompt/completion render as JSON.
+        if isinstance(p, dict) and isinstance(r, dict):
+            prompt, response = _physics_prompt(p).strip(), _render_payload(r).strip()
             break
     if prompt is None:
         conv = _extract_messages_conv(obj)
@@ -381,6 +406,9 @@ def normalize_dpo_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         if isinstance(v, str) and v.strip():
             prompt = v.strip()
             break
+        if isinstance(v, dict):
+            prompt = _physics_prompt(v).strip()
+            break
     if not prompt:
         conv = _extract_messages_conv(obj)
         if conv is not None:
@@ -394,16 +422,22 @@ def normalize_dpo_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
     chosen = rejected = None
     for c_key, r_key in (("chosen", "rejected"), ("neon_response", "local_response"), ("chosen_rollout", "rejected_rollout")):
         c, r = obj.get(c_key), obj.get(r_key)
-        if c is not None and r is not None:
-            if isinstance(c, str) and isinstance(r, str) and c.strip() and r.strip():
-                chosen, rejected = c.strip(), r.strip()
+        if c is None and r is None:
+            continue
+        if isinstance(c, str) and isinstance(r, str) and c.strip() and r.strip():
+            chosen, rejected = c.strip(), r.strip()
+            break
+        if isinstance(c, (dict, list)) or isinstance(r, (dict, list)):
+            # Nested physics/rollout payloads render as deterministic JSON;
+            # the prompt carries the observation state when present.
+            p_src = obj.get("prompt")
+            c_text = _render_payload(c).strip()
+            r_text = _render_payload(r).strip()
+            if c_text and r_text:
+                chosen, rejected = c_text, r_text
+                if isinstance(p_src, dict):
+                    prompt = _physics_prompt(p_src).strip()
                 break
-            if isinstance(c, (dict, list)) or isinstance(r, (dict, list)):
-                c_text = json.dumps(c, sort_keys=True) if isinstance(c, (dict, list)) else (c or "").strip()
-                r_text = json.dumps(r, sort_keys=True) if isinstance(r, (dict, list)) else (r or "").strip()
-                if c_text.strip() and r_text.strip():
-                    chosen, rejected = c_text.strip(), r_text.strip()
-                    break
     if chosen is None or rejected is None:
         return None
     if chosen == rejected:
@@ -831,6 +865,45 @@ class BuildBundleSelfTest(unittest.TestCase):
         row = normalize_dpo_row({"prompt": "P", "chosen_rollout": "GOOD", "rejected_rollout": "BAD"}, "physics_counterfactual_dpo")
         assert row is not None
         assert row["chosen"] == "GOOD" and row["rejected"] == "BAD"
+
+    def test_normalize_physics_nested_prompt_completion(self) -> None:
+        """physics_residual_sft rows carry nested prompt/completion dicts;
+        they must normalize (deterministic JSON render), not be dropped."""
+        row = normalize_sft_row({
+            "prompt": {"state": {"x": 0.1, "v": 1.0}, "action": "jump"},
+            "completion": {"inferred_params_delta": {"b": 0.03, "g": 0.0}},
+        }, "physics_residual")
+        assert row is not None, "nested physics SFT rows must not be dropped"
+        assert row["prompt"].startswith("State:")
+        assert '"x": 0.1' in row["prompt"]
+        assert "jump" in row["prompt"]
+        assert '"b": 0.03' in row["response"]
+        # determinism: same input renders identically
+        again = normalize_sft_row({
+            "prompt": {"state": {"x": 0.1, "v": 1.0}, "action": "jump"},
+            "completion": {"inferred_params_delta": {"b": 0.03, "g": 0.0}},
+        }, "physics_residual")
+        assert again == row
+
+    def test_normalize_physics_dict_rollouts(self) -> None:
+        """physics_counterfactual_dpo rows carry dict rollouts; they must
+        render as deterministic sorted-key JSON."""
+        row = normalize_dpo_row({
+            "prompt": {"state": {"x": 0.1}, "action": "push"},
+            "chosen_rollout": {"b": 0.03},
+            "rejected_rollout": {"b": -0.05},
+        }, "physics_counterfactual_dpo")
+        assert row is not None, "nested physics DPO rows must not be dropped"
+        assert row["prompt"].startswith("State:")
+        assert row["chosen"] == '{"b": 0.03}'
+        assert row["rejected"] == '{"b": -0.05}'
+        # identical-content rows dedup to the same hash
+        other = normalize_dpo_row({
+            "prompt": {"state": {"x": 0.1}, "action": "push"},
+            "chosen_rollout": {"b": 0.03},
+            "rejected_rollout": {"b": -0.05},
+        }, "physics_counterfactual_dpo")
+        assert _row_sha256(row) == _row_sha256(other)
 
     def test_normalize_dpo_ui_os_world_dict_fields(self) -> None:
         row = normalize_dpo_row({
