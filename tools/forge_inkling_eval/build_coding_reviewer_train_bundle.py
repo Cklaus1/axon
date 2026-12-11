@@ -137,6 +137,22 @@ SFT_SOURCES: tuple[SftSource, ...] = (
     SftSource("zero_english_poly_to_metal_sft.jsonl", "zero_english_poly_to_metal"),
     SftSource("zero_english_reviewer_sft.jsonl", "zero_english_reviewer"),
     SftSource("lean4_zero_english_tactics_sft.jsonl", "lean4_zero_english"),
+    SftSource("cybersec_defensive_sft.jsonl", "cybersec_defensive"),
+    SftSource("science_oracle_sft.jsonl", "science_oracle"),
+    SftSource("world3d_procedural_sft.jsonl", "world3d_procedural"),
+    SftSource("game_world_oracle_sft.jsonl", "game_world_oracle"),
+    SftSource("math_formal_repair_sft.jsonl", "math_formal_repair"),
+    SftSource("coding_perf_systems_sft.jsonl", "coding_perf_systems"),
+    SftSource("quant_options_derivatives_sft.jsonl", "quant_options_derivatives"),
+    SftSource("market_microstructure_crypto_sft.jsonl", "market_microstructure_crypto"),
+    SftSource("fintech_ledger_payments_sft.jsonl", "fintech_ledger_payments"),
+    SftSource("business_corpfin_ops_sft.jsonl", "business_corpfin_ops"),
+    SftSource("multi_file_repo_refactor_sft.jsonl", "multi_file_repo_refactor"),
+    SftSource("simd_gpu_kernel_schedule_sft.jsonl", "simd_gpu_kernel_schedule"),
+    SftSource("concurrency_migration_api_sft.jsonl", "concurrency_migration_api"),
+    SftSource("os_kernel_internals_sft.jsonl", "os_kernel_internals"),
+    SftSource("aios_runtime_capability_sft.jsonl", "aios_runtime_capability"),
+    SftSource("os_sysadmin_net_containers_sft.jsonl", "os_sysadmin_net_containers"),
 )
 
 DPO_SOURCES: tuple[DpoSource, ...] = (
@@ -151,6 +167,22 @@ DPO_SOURCES: tuple[DpoSource, ...] = (
     DpoSource("ui_os_world_dpo.jsonl", "ui_os_world_dpo"),
     DpoSource("physics_counterfactual_dpo.jsonl", "physics_counterfactual_dpo"),
     DpoSource("axonwire_native_ir_dpo.jsonl", "axonwire_native_ir_dpo"),
+    DpoSource("cybersec_defensive_dpo.jsonl", "cybersec_defensive_dpo"),
+    DpoSource("science_oracle_dpo.jsonl", "science_oracle_dpo"),
+    DpoSource("world3d_procedural_dpo.jsonl", "world3d_procedural_dpo"),
+    DpoSource("game_world_oracle_dpo.jsonl", "game_world_oracle_dpo"),
+    DpoSource("math_formal_repair_dpo.jsonl", "math_formal_repair_dpo"),
+    DpoSource("coding_perf_systems_dpo.jsonl", "coding_perf_systems_dpo"),
+    DpoSource("quant_options_derivatives_dpo.jsonl", "quant_options_derivatives_dpo"),
+    DpoSource("market_microstructure_crypto_dpo.jsonl", "market_microstructure_crypto_dpo"),
+    DpoSource("fintech_ledger_payments_dpo.jsonl", "fintech_ledger_payments_dpo"),
+    DpoSource("business_corpfin_ops_dpo.jsonl", "business_corpfin_ops_dpo"),
+    DpoSource("multi_file_repo_refactor_dpo.jsonl", "multi_file_repo_refactor_dpo"),
+    DpoSource("simd_gpu_kernel_schedule_dpo.jsonl", "simd_gpu_kernel_schedule_dpo"),
+    DpoSource("concurrency_migration_api_dpo.jsonl", "concurrency_migration_api_dpo"),
+    DpoSource("os_kernel_internals_dpo.jsonl", "os_kernel_internals_dpo"),
+    DpoSource("aios_runtime_capability_dpo.jsonl", "aios_runtime_capability_dpo"),
+    DpoSource("os_sysadmin_net_containers_dpo.jsonl", "os_sysadmin_net_containers_dpo"),
 )
 
 SFT_OUT_NAME = "coding_reviewer_unified_sft.jsonl"
@@ -637,12 +669,18 @@ _ZERO_ENGLISH_PREFIXES = (
 
 
 def _zone_breakdown(sft_rows: list[dict[str, Any]], dpo_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize emitted SFT+DPO counts into zero_english_core vs english_boundary_and_mixed."""
+    """Summarize emitted SFT+DPO counts into zero_english_core vs english_boundary_and_mixed.
+
+    A row counts as zero_english_core if its domain starts with one of
+    ``_ZERO_ENGLISH_PREFIXES`` OR its prompt starts with ``@`` (the Axon
+    capability-annotation marker).
+    """
     zero_core = 0
     boundary = 0
     for r in sft_rows + dpo_rows:
         d = r.get("domain", "")
-        if d.startswith(_ZERO_ENGLISH_PREFIXES):
+        prompt = r.get("prompt", "")
+        if d.startswith(_ZERO_ENGLISH_PREFIXES) or prompt.startswith("@"):
             zero_core += 1
         else:
             boundary += 1
@@ -1102,6 +1140,70 @@ class BuildBundleSelfTest(unittest.TestCase):
         # metal (1) + reviewer_graduation DPO (1) = 2
         assert zb["english_boundary_and_mixed"] == 2, zb
         assert zb["total"] == 5, zb
+
+    # -- 7. 16 new oracle-verified data factories registered + @-prefix zone --
+
+    def test_all_16_new_sources_registered(self) -> None:
+        """All 16 newly built oracle-verified factories appear in SFT_SOURCES and DPO_SOURCES."""
+        expected_sft = {
+            ("cybersec_defensive_sft.jsonl", "cybersec_defensive"),
+            ("science_oracle_sft.jsonl", "science_oracle"),
+            ("world3d_procedural_sft.jsonl", "world3d_procedural"),
+            ("game_world_oracle_sft.jsonl", "game_world_oracle"),
+            ("math_formal_repair_sft.jsonl", "math_formal_repair"),
+            ("coding_perf_systems_sft.jsonl", "coding_perf_systems"),
+            ("quant_options_derivatives_sft.jsonl", "quant_options_derivatives"),
+            ("market_microstructure_crypto_sft.jsonl", "market_microstructure_crypto"),
+            ("fintech_ledger_payments_sft.jsonl", "fintech_ledger_payments"),
+            ("business_corpfin_ops_sft.jsonl", "business_corpfin_ops"),
+            ("multi_file_repo_refactor_sft.jsonl", "multi_file_repo_refactor"),
+            ("simd_gpu_kernel_schedule_sft.jsonl", "simd_gpu_kernel_schedule"),
+            ("concurrency_migration_api_sft.jsonl", "concurrency_migration_api"),
+            ("os_kernel_internals_sft.jsonl", "os_kernel_internals"),
+            ("aios_runtime_capability_sft.jsonl", "aios_runtime_capability"),
+            ("os_sysadmin_net_containers_sft.jsonl", "os_sysadmin_net_containers"),
+        }
+        expected_dpo = {
+            ("cybersec_defensive_dpo.jsonl", "cybersec_defensive_dpo"),
+            ("science_oracle_dpo.jsonl", "science_oracle_dpo"),
+            ("world3d_procedural_dpo.jsonl", "world3d_procedural_dpo"),
+            ("game_world_oracle_dpo.jsonl", "game_world_oracle_dpo"),
+            ("math_formal_repair_dpo.jsonl", "math_formal_repair_dpo"),
+            ("coding_perf_systems_dpo.jsonl", "coding_perf_systems_dpo"),
+            ("quant_options_derivatives_dpo.jsonl", "quant_options_derivatives_dpo"),
+            ("market_microstructure_crypto_dpo.jsonl", "market_microstructure_crypto_dpo"),
+            ("fintech_ledger_payments_dpo.jsonl", "fintech_ledger_payments_dpo"),
+            ("business_corpfin_ops_dpo.jsonl", "business_corpfin_ops_dpo"),
+            ("multi_file_repo_refactor_dpo.jsonl", "multi_file_repo_refactor_dpo"),
+            ("simd_gpu_kernel_schedule_dpo.jsonl", "simd_gpu_kernel_schedule_dpo"),
+            ("concurrency_migration_api_dpo.jsonl", "concurrency_migration_api_dpo"),
+            ("os_kernel_internals_dpo.jsonl", "os_kernel_internals_dpo"),
+            ("aios_runtime_capability_dpo.jsonl", "aios_runtime_capability_dpo"),
+            ("os_sysadmin_net_containers_dpo.jsonl", "os_sysadmin_net_containers_dpo"),
+        }
+        actual_sft = {(s.filename, s.domain) for s in SFT_SOURCES}
+        actual_dpo = {(s.filename, s.domain) for s in DPO_SOURCES}
+        assert expected_sft.issubset(actual_sft), f"Missing SFT: {expected_sft - actual_sft}"
+        assert expected_dpo.issubset(actual_dpo), f"Missing DPO: {expected_dpo - actual_dpo}"
+        assert len(SFT_SOURCES) == 29, f"Expected 29 SFT sources, got {len(SFT_SOURCES)}"
+        assert len(DPO_SOURCES) == 27, f"Expected 27 DPO sources, got {len(DPO_SOURCES)}"
+
+    def test_at_prefix_prompt_counts_in_zero_english_core(self) -> None:
+        """Rows whose prompt starts with '@' are counted in zero_english_core by _zone_breakdown."""
+        sft_rows = [
+            {"domain": "cybersec_defensive", "prompt": "@secure scan the network"},
+            {"domain": "metal", "prompt": "ordinary english prompt"},
+            {"domain": "micode_coding", "prompt": "@axiom prove this"},
+        ]
+        dpo_rows = [
+            {"domain": "reviewer_graduation", "prompt": "normal DPO prompt", "chosen": "c", "rejected": "r"},
+        ]
+        result = _zone_breakdown(sft_rows, dpo_rows)
+        # @-prefixed: cybersec_defensive + micode_coding = 2; domain prefix: none extra
+        assert result["zero_english_core"] == 2, result
+        # metal + reviewer_graduation = 2
+        assert result["english_boundary_and_mixed"] == 2, result
+        assert result["total"] == 4, result
 
 
 def main(argv: Optional[list[str]] = None) -> int:
