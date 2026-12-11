@@ -52,6 +52,8 @@ NAS_LAYERB_DIRS: dict[str, Path] = {
     "hunyuan3d_2mini": Path("/mnt/nas/Models/hf-research/tencent--Hunyuan3D-2mini"),
     "trellis_image_large": Path("/mnt/nas/Models/hf-research/microsoft--TRELLIS-image-large"),
     "sdxl_turbo": Path("/mnt/nas/Models/hf-research/stabilityai--sdxl-turbo"),
+    "flux2_klein_4b": Path("/mnt/nas/Models/hf-research/black-forest-labs--FLUX.2-klein-4B"),
+    "z_image_turbo": Path("/mnt/nas/Models/hf-research/Tongyi-MAI--Z-Image-Turbo"),
 }
 
 
@@ -241,28 +243,8 @@ def run_diffusers_refine(
     dtype = torch.bfloat16 if use_cuda else torch.float32
     init_img = Image.open(input_png).convert("RGB")
 
-    # SDXL-Turbo / zimage detection & upscaling
-    is_turbo = 'sdxl-turbo' in str(model_dir).lower() or 'turbo' in str(model_dir).lower()
-    if is_turbo:
-        fp16_weights = (model_dir / 'unet' / 'diffusion_pytorch_model.fp16.safetensors').exists()
-        variant = 'fp16' if fp16_weights else 'fp32'
-        if guidance_scale is None:
-            guidance_scale = 0.0
-        dtype = torch.float16 if use_cuda and fp16_weights else torch.float32
-        # Up-scale if the image is too small for rich photoreal diffusion
-        if max(init_img.width, init_img.height) < 512 or (target_width > 0 and target_height > 0):
-            w, h = init_img.size
-            if target_width > 0 and target_height > 0:
-                tw, th = target_width, target_height
-            else:
-                tw, th = 768, int(768 * h / w)
-                tw = (tw // 64) * 64 or 64
-                th = (th // 64) * 64 or 64
-            init_img = init_img.resize((tw, th), Image.LANCZOS)
-
-    kind = pipeline_kind.lower().strip()
-
     # Auto-detect pipeline kind from model_index.json when kind == "auto"
+    kind = pipeline_kind.lower().strip()
     idx_doc = json.loads((model_dir / "model_index.json").read_text(encoding="utf-8"))
     cls_name_idx = str(idx_doc.get("_class_name", "")).lower()
     if kind == "auto":
@@ -275,15 +257,38 @@ def run_diffusers_refine(
         else:
             kind = "img2img"
 
+    # Resize small Layer-A frames to clean multiples of 64 for rich photoreal diffusion
+    if max(init_img.width, init_img.height) < 512 or (target_width > 0 and target_height > 0):
+        w, h = init_img.size
+        if target_width > 0 and target_height > 0:
+            tw, th = (target_width // 64) * 64 or 64, (target_height // 64) * 64 or 64
+        else:
+            tw, th = 768, int(768 * h / max(1, w))
+            tw = (tw // 64) * 64 or 64
+            th = (th // 64) * 64 or 64
+        init_img = init_img.resize((tw, th), Image.LANCZOS)
+
+    # SDXL-Turbo / Z-Image-Turbo detection
+    is_turbo = "turbo" in str(model_dir).lower()
+    if is_turbo:
+        if guidance_scale is None:
+            guidance_scale = 0.0
+        fp16_weights = (model_dir / "unet" / "diffusion_pytorch_model.fp16.safetensors").exists()
+        if fp16_weights and variant is None:
+            variant = "fp16"
+        if kind == "img2img" and use_cuda and fp16_weights:
+            dtype = torch.float16
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     pipe: Any = None
     try:
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        load_kw: dict[str, Any] = {"torch_dtype": dtype, "local_files_only": True}
+        if variant:
+            load_kw["variant"] = variant
         if kind == "wan2_i2v":
-            pipe = diffusers.WanImageToVideoPipeline.from_pretrained(
-                str(model_dir), torch_dtype=dtype, local_files_only=True
-            )
+            pipe = diffusers.WanImageToVideoPipeline.from_pretrained(str(model_dir), **load_kw)
             if use_cuda:
                 pipe.enable_model_cpu_offload(gpu_id=0)
             res = pipe(
@@ -296,36 +301,40 @@ def run_diffusers_refine(
             frames = res.frames[0]
             diffusers.utils.export_to_video(frames, str(out_path), fps=16)
         elif kind == "flux2":
-            pipe = diffusers.Flux2KleinPipeline.from_pretrained(
-                str(model_dir), torch_dtype=dtype, local_files_only=True
-            )
+            pipe = diffusers.Flux2KleinPipeline.from_pretrained(str(model_dir), **load_kw)
             if use_cuda:
                 pipe.enable_model_cpu_offload(gpu_id=0)
-            res = pipe(
-                image=init_img,
-                prompt=prompt,
-                num_inference_steps=max(1, int(steps)),
-                generator=gen,
-            )
+            fkw: dict[str, Any] = {
+                "image": init_img,
+                "prompt": prompt,
+                "width": init_img.width,
+                "height": init_img.height,
+                "num_inference_steps": max(1, int(steps)),
+                "generator": gen,
+            }
+            if guidance_scale is not None:
+                fkw["guidance_scale"] = float(guidance_scale)
+            res = pipe(**fkw)
             res.images[0].save(str(out_path))
         elif kind == "zimage":
             pipe = diffusers.ZImageImg2ImgPipeline.from_pretrained(
-                str(model_dir), torch_dtype=torch.bfloat16, local_files_only=True
+                str(model_dir), torch_dtype=torch.bfloat16 if use_cuda else torch.float32, local_files_only=True
             )
             if use_cuda:
                 pipe.enable_model_cpu_offload(gpu_id=0)
-            res = pipe(
-                image=init_img,
-                prompt=prompt,
-                strength=float(np.clip(strength, 0.05, 0.95)),
-                num_inference_steps=max(1, int(steps)),
-                generator=gen,
-            )
+            zkw: dict[str, Any] = {
+                "image": init_img,
+                "prompt": prompt,
+                "strength": float(np.clip(strength, 0.05, 0.95)),
+                "num_inference_steps": max(2, int(steps)),
+                "generator": gen,
+            }
+            if guidance_scale is not None:
+                zkw["guidance_scale"] = float(guidance_scale)
+            res = pipe(**zkw)
             res.images[0].save(str(out_path))
         else:
-            pipe = diffusers.AutoPipelineForImage2Image.from_pretrained(
-                str(model_dir), torch_dtype=dtype, local_files_only=True
-            )
+            pipe = diffusers.AutoPipelineForImage2Image.from_pretrained(str(model_dir), **load_kw)
             if use_cuda:
                 pipe.enable_model_cpu_offload(gpu_id=0)
             st = max(0.25, float(strength))
@@ -338,7 +347,7 @@ def run_diffusers_refine(
                 "generator": gen,
             }
             if guidance_scale is not None:
-                kwargs["guidance_scale"] = guidance_scale
+                kwargs["guidance_scale"] = float(guidance_scale)
             res = pipe(**kwargs)
             res.images[0].save(str(out_path))
     finally:
