@@ -2020,6 +2020,7 @@ def run_micode_first(
     enable_parallel_search: bool = False,
     candidate_gen_fn: Callable[..., list[str]] | None = None,
     repair_fn: Callable[[str, Path, int], str] | None = None,
+    disable_auto_parallel_search: bool = False,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -2083,9 +2084,10 @@ def run_micode_first(
     parallel_search_telemetry: dict[str, Any] | None = None
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
-    use_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
+    k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
+    use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
     if use_parallel:
-        k_eff = max(2, min(8, int(k_candidates) if int(k_candidates) >= 2 else 4))
+        k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
         p_target_files = list(files) if files is not None else None
         ps_res = run_parallel_test_time_search(
             prompt=attempt_prompt,
@@ -2587,6 +2589,35 @@ def record_escalation(
         "receipt_path": str(p["receipts"]),
     }
 
+
+HARD_PARALLEL_SEARCH_DOMAINS = frozenset({
+    "cuda_systems", "rust_compiler", "multi_file", "compiler",
+})
+
+
+def should_auto_enable_parallel_search(
+    domain: str,
+    task_class: str,
+    cli_k_candidates: int,
+    disable_parallel_search: bool = False,
+) -> int:
+    """Return effective k_candidates after applying auto-parallel-search policy.
+
+    When the CLI caller passed a degenerate ``cli_k_candidates`` (<=1), auto-parallel-search
+    was not disabled, and the *domain* (case-insensitive) is in ``HARD_PARALLEL_SEARCH_DOMAINS``
+    or the *task_class* is ``greenfield_large``, returns ``2`` to force a K=2 parallel branch
+    search (PRMWorldBrancherSearch CoW pruning + process-DPO harvesting).  Otherwise returns
+    ``cli_k_candidates`` unchanged.  Never overrides an explicit CLI k > 1.
+    """
+    if cli_k_candidates > 1:
+        return cli_k_candidates
+    if disable_parallel_search:
+        return cli_k_candidates
+    if domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS or task_class == "greenfield_large":
+        return 2
+    return cli_k_candidates
+
+
 def classify_micode_task(
     prompt: str,
     files: list[str] | None,
@@ -2776,6 +2807,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 invoke_fn=fake_invoke,
                 diff_fn=lambda rp, fl: "diff --git a/tier3a.rs b/tier3a.rs\n+search_from = pos + repl.len();\n",
                 verify_fn=lambda vc, rp: (False, "assertion failed: nested self-index"),
+                disable_auto_parallel_search=True,
             )
             self.assertFalse(fail_res["local_resolved"])
             self.assertEqual(calls["n"], 2)
@@ -2958,6 +2990,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 diff_fn=lambda rp, fl: "",  # empty diff
                 auto_failfast=True,
                 greenfield_timeout_s=90,
+                disable_auto_parallel_search=True,
             )
             # Should break after 1 attempt, not burn 2
             self.assertEqual(calls["n"], 1)
@@ -2978,6 +3011,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 invoke_fn=fake_invoke,
                 diff_fn=lambda rp, fl: "",
                 auto_failfast=False,
+                disable_auto_parallel_search=True,
             )
             self.assertEqual(calls["n"], 2)
             self.assertFalse(result2["local_resolved"])
@@ -3024,6 +3058,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 auto_failfast=True,
                 greenfield_timeout_s=90,
                 review_grace_s=45,
+                disable_auto_parallel_search=True,
             )
             self.assertEqual(res["task_class"], "greenfield_large")
             self.assertTrue(res["review_grace_applied"])
@@ -3060,6 +3095,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 auto_failfast=True,
                 greenfield_timeout_s=90,
                 review_grace_s=45,
+                disable_auto_parallel_search=True,
             )
             self.assertFalse(res2["review_grace_applied"])
             self.assertEqual(res2["review_grace_s"], 0)
@@ -3090,6 +3126,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 auto_failfast=True,
                 greenfield_timeout_s=90,
                 review_grace_s=45,
+                disable_auto_parallel_search=True,
             )
             self.assertFalse(res3["review_grace_applied"])
             self.assertEqual(res3["review_grace_s"], 0)
@@ -3121,6 +3158,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 auto_failfast=True,
                 greenfield_timeout_s=90,
                 review_grace_s=45,
+                disable_auto_parallel_search=True,
             )
             self.assertFalse(res4["review_grace_applied"])
             self.assertEqual(res4["review_grace_s"], 0)
@@ -4175,6 +4213,57 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertIn("== 6 != 5", seen_repair_prompts[1])
             self.assertEqual(res["parallel_search"]["traceback_repairs"], 2)
 
+    def test_should_auto_enable_parallel_search_hard_domains(self) -> None:
+        """cuda_systems and rust_compiler domains auto-engage K=2 parallel search."""
+        self.assertEqual(
+            should_auto_enable_parallel_search("cuda_systems", "surgical_edit", 1), 2,
+        )
+        self.assertEqual(
+            should_auto_enable_parallel_search("rust_compiler", "surgical_edit", 1), 2,
+        )
+        self.assertEqual(
+            should_auto_enable_parallel_search("multi_file", "surgical_edit", 1), 2,
+        )
+        self.assertEqual(
+            should_auto_enable_parallel_search("compiler", "surgical_edit", 1), 2,
+        )
+
+    def test_should_auto_enable_parallel_search_respects_disable(self) -> None:
+        """disable_parallel_search=True keeps k at cli_k_candidates even for hard domains."""
+        self.assertEqual(
+            should_auto_enable_parallel_search(
+                "cuda_systems", "surgical_edit", 1, disable_parallel_search=True,
+            ),
+            1,
+        )
+        self.assertEqual(
+            should_auto_enable_parallel_search(
+                "rust_compiler", "greenfield_large", 1, disable_parallel_search=True,
+            ),
+            1,
+        )
+
+    def test_should_auto_enable_parallel_search_python_tooling_surgical(self) -> None:
+        """python_tooling + surgical_edit stays at k=1 (no auto-parallel)."""
+        self.assertEqual(
+            should_auto_enable_parallel_search("python_tooling", "surgical_edit", 1), 1,
+        )
+
+    def test_should_auto_enable_parallel_search_greenfield_large(self) -> None:
+        """greenfield_large task_class auto-engages K=2 regardless of domain."""
+        self.assertEqual(
+            should_auto_enable_parallel_search("python_tooling", "greenfield_large", 1), 2,
+        )
+
+    def test_should_auto_enable_parallel_search_explicit_k_passthrough(self) -> None:
+        """Explicit CLI k > 1 is never overridden by auto-parallel policy."""
+        self.assertEqual(
+            should_auto_enable_parallel_search("cuda_systems", "surgical_edit", 4), 4,
+        )
+        self.assertEqual(
+            should_auto_enable_parallel_search("python_tooling", "surgical_edit", 3), 3,
+        )
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
@@ -4208,6 +4297,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="Number of top-ranked candidates executed in isolated sandboxes (default 2)")
     p_run.add_argument("--max-traceback-repairs", type=int, default=2,
                        help="Maximum exact traceback auto-repair rounds before escalation (default 2)")
+    p_run.add_argument("--no-auto-parallel-search", dest="no_auto_parallel_search", action="store_true",
+                       help="Disable auto-parallel-search for hard domains (cuda_systems, rust_compiler, multi_file, compiler)")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -4254,6 +4345,7 @@ def main(argv: list[str] | None = None) -> int:
             top_m_sandbox=args.top_m_sandbox,
             max_traceback_repairs=args.max_traceback_repairs,
             enable_parallel_search=args.parallel_search,
+            disable_auto_parallel_search=args.no_auto_parallel_search,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2
