@@ -367,7 +367,27 @@ details.export-tools[open] summary{margin-bottom:6px;color:#dffbff}
 #prompt input:focus{border-color:#4fffe0}
 #prompt button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;padding:8px 16px;border-radius:7px;cursor:pointer;font-weight:700;font-size:12px}
 video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px solid #2ee8c8}
-#buildToast{position:fixed;top:64px;left:50%;transform:translateX(-50%) translateY(-20px);z-index:40;display:flex;align-items:center;gap:10px;background:rgba(5,16,30,0.94);border:1px solid rgba(79,255,224,0.6);box-shadow:0 8px 28px rgba(0,0,0,0.55);border-radius:12px;padding:9px 16px;font-size:12px;color:#dffbff;backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .22s ease,transform .22s ease;max-width:min(640px,92vw)}
+#buildToast{position:fixed;top:64px;left:50%;transform:translateX(-50%) translateY(-20px);z-index:40;display:flex;flex-direction:column;gap:6px;background:rgba(5,16,30,0.95);border:1px solid rgba(79,255,224,0.6);box-shadow:0 8px 28px rgba(0,0,0,0.55);border-radius:12px;padding:9px 16px;font-size:12px;color:#dffbff;backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .22s ease,transform .22s ease;min-width:280px;max-width:min(640px,92vw)}
+#buildToast .bt-row{display:flex;align-items:center;gap:10px}
+#buildProgressWrap{display:none;align-items:center;gap:8px;width:100%}
+#buildProgressWrap.active{display:flex}
+#buildProgressTrack{flex:1;height:6px;background:rgba(255,255,255,0.12);border-radius:999px;overflow:hidden}
+#buildProgress{height:100%;width:0%;background:linear-gradient(90deg,#2ee8c8,#38bdf8);border-radius:999px;transition:width .2s ease}
+#buildProgressPct{font-size:10.5px;color:#5eead4;font-weight:700;min-width:34px;text-align:right}
+#spawnCatalog{position:fixed;inset:0;z-index:50;display:none;align-items:center;justify-content:center;background:rgba(3,8,18,0.72);backdrop-filter:blur(6px)}
+#spawnCatalog.open{display:flex}
+.sc-modal{width:min(760px,92vw);max-height:82vh;display:flex;flex-direction:column;background:rgba(8,16,30,0.97);border:1px solid rgba(46,232,200,0.45);border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,0.68);overflow:hidden}
+.sc-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid rgba(46,232,200,0.2)}
+.sc-head h3{color:#4fffe0;font-size:14px;margin:0}
+.sc-cats{display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid rgba(46,232,200,0.16);background:rgba(4,10,20,0.5)}
+.sc-cat{background:#0d2034;color:#9cd8e8;border:1px solid rgba(46,232,200,0.28);border-radius:999px;padding:4px 11px;font-size:11px;cursor:pointer}
+.sc-cat.active,.sc-cat:hover{background:#154a5c;border-color:#54ffe2;color:#fff}
+.sc-grid{padding:14px 16px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.sc-card{background:#0b182a;border:1px solid rgba(46,232,200,0.24);border-radius:10px;padding:9px;display:flex;flex-direction:column;gap:6px;cursor:pointer;transition:transform .12s,border-color .15s}
+.sc-card:hover{transform:translateY(-2px);border-color:#4fffe0;background:#10243b}
+.sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
+.sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
+.sc-card .sc-tag{font-size:10px;color:#7dd3fc}
 #buildToast.visible{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
 #buildToast.warn{background:rgba(38,16,8,0.95);border-color:#f59e0b;color:#fef3c7}
 #buildToast.warn .bt-dot{background:#f59e0b;box-shadow:0 0 8px #f59e0b}
@@ -381,7 +401,20 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 #buildList .bl-item:hover{background:#123a4a;border-color:#54ffe2;color:#fff}
 </style></head><body>
 <canvas id="canvas"></canvas>
-<div id="buildToast"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnDriveNow" style="display:none" onclick="driveLastBuilt()">Drive Now</button><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
+<div id="buildToast">
+  <div class="bt-row"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnDriveNow" style="display:none" onclick="driveLastBuilt()">Drive Now</button><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
+  <div id="buildProgressWrap"><div id="buildProgressTrack"><div id="buildProgress"></div></div><span id="buildProgressPct">0%</span></div>
+</div>
+<div id="spawnCatalog" onclick="if(event.target===this)toggleSpawnCatalog(false)">
+  <div class="sc-modal">
+    <div class="sc-head">
+      <h3>3D Object Spawn Catalog</h3>
+      <button class="btn" type="button" onclick="toggleSpawnCatalog(false)">Close</button>
+    </div>
+    <div class="sc-cats" id="scCats"></div>
+    <div class="sc-grid" id="scGrid"></div>
+  </div>
+</div>
 <div class="topbar">
   <span class="brand">CEREWORLD 3D</span>
   <button class="active" onclick="goRoom('sanctum',this)">Sanctum</button>
@@ -392,6 +425,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button id="btnAuto" onclick="toggleAuto()">Auto-Orbit: ON</button>
   <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Play Avatar: ON</button>
   <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit World: OFF</button>
+  <button id="btnCatalog" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
   <a href="/v1/mel/talk" target="_blank">Talk With Mel</a>
   <a href="/v1/game/avatar-creator" target="_blank">Avatar Creator</a>
 </div>
@@ -407,12 +441,10 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
     <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
     <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
     <div class="merkle" id="merkle">Merkle: syncing...</div>
-    <div class="diag" id="diag">Drag to orbit 360°, scroll to zoom, WASD to fly. Toggle Edit World to grab &amp; move objects!</div>
+    <div class="diag" id="diag">Drag to orbit 360°, scroll to zoom, WASD to run. Click + Spawn for visual 3D catalog!</div>
     <div class="btn-row">
-      <button class="btn" onclick="spawnMelAvatar()">+ Mel Avatar</button>
-      <button class="btn" onclick="spawnCar()">+ 3D Car</button>
-      <button class="btn" onclick="spawnCrystalCluster()">+ Crystal</button>
-      <button class="btn" onclick="spawnTower()">+ Tower</button>
+      <button class="btn" onclick="toggleSpawnCatalog(true)">+ Spawn Catalog</button>
+      <button class="btn" onclick="inspectAvatarFace()">Inspect Face</button>
     </div>
     <div id="buildList"><div class="bl-title">RECENT 3D BUILDS (CLICK TO FOCUS)</div><div id="buildListItems" style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div></div>
     <details class="export-tools">
@@ -420,6 +452,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
       <div class="btn-row">
         <button class="btn" onclick="exportPNG()">Export PNG</button>
         <button class="btn" onclick="exportMP4()">Render MP4</button>
+        <button class="btn" onclick="resetSavedWorld()">Reset Builds</button>
       </div>
       <video id="mp4player" controls autoplay style="display:none"></video>
     </details>
@@ -761,29 +794,81 @@ coreB.crystal(0, 0, 0, 0.95, 2.4, [0.20, 1.0, 0.78], 1.0);
 coreB.ring(0, 0, 0, 1.65, 0.09, 24, false, [0.35, 0.95, 1.0], 0.95);
 const coreMesh = coreB.build();
 
+// Detailed sculpted 3D face helper (clear eyes with sclera+iris+pupil, eyebrows, nose, lips & parted hair!)
+function buildDetailedFace(b, headY, skinCol, hairCol, eyeCol, hasLongHair){
+  const skin = skinCol || [0.92, 0.77, 0.68];
+  const hair = hairCol || [0.11, 0.14, 0.18];
+  const eye  = eyeCol  || [0.18, 0.56, 0.40];
+  const lip  = [Math.min(1, skin[0]*0.78+0.16), skin[1]*0.54, skin[2]*0.52];
+  // Neck + sculpted head cranium & chin (slightly bright emit=0.14 so face is always clearly readable!)
+  b.prism(0, headY - 0.10, 0, 0.08, 0.07, 0.12, 8, skin, 0.10);
+  b.prism(0, headY, 0, 0.17, 0.15, 0.30, 12, skin, 0.14);
+  b.box(0, headY + 0.04, 0.05, 0.21, 0.14, 0.18, skin, 0.14); // sculpted jawline/chin
+  // Nose bridge & tip on +Z front face
+  b.box(0, headY + 0.15, 0.175, 0.036, 0.075, 0.045, [skin[0]*0.95, skin[1]*0.90, skin[2]*0.86], 0.14);
+  // Crisp expressive eyes: white sclera + colored iris + dark pupil + natural eyebrows
+  for (const s of [-1, 1]) {
+    b.box(s * 0.062, headY + 0.195, 0.158, 0.058, 0.034, 0.024, [0.96, 0.97, 0.99], 0.32); // sclera
+    b.box(s * 0.062, headY + 0.195, 0.171, 0.030, 0.028, 0.016, eye, 0.36);                // colored iris
+    b.box(s * 0.062, headY + 0.195, 0.179, 0.014, 0.016, 0.010, [0.04, 0.04, 0.06], 0.05); // pupil
+    b.box(s * 0.064, headY + 0.236, 0.164, 0.068, 0.016, 0.020, hair, 0.08);               // eyebrow
+  }
+  // Sculpted warm lips
+  b.box(0, headY + 0.082, 0.168, 0.082, 0.024, 0.024, lip, 0.18);
+  // Hair crown + side frames + back cascade cleanly BEHIND the face so forehead & eyes stay 100% visible!
+  b.prism(0, headY + 0.25, -0.02, 0.19, 0.14, 0.12, 12, hair, 0.06);
+  b.box(0, headY + 0.15, -0.11, 0.34, 0.28, 0.16, hair, 0.06);
+  if (hasLongHair) {
+    b.box(0, headY - 0.08, -0.14, 0.32, 0.36, 0.14, hair, 0.06);
+    b.box(-0.165, headY + 0.08, 0.01, 0.065, 0.26, 0.14, hair, 0.06);
+    b.box( 0.165, headY + 0.08, 0.01, 0.065, 0.26, 0.14, hair, 0.06);
+  }
+}
+
 const melB = makeBuilder();
 melB.prism(0, 0, 0, 0.22, 0.28, 0.85, 8, [0.09, 0.38, 0.34], 0);      // lower cloak
 melB.prism(0, 0.85, 0, 0.26, 0.20, 0.58, 8, [0.10, 0.68, 0.52], 0.1);  // torso armor
 melB.crystal(0, 1.18, 0.18, 0.10, 0.22, [0.25, 1.0, 0.82], 1.0);       // emerald chest core
-melB.prism(0, 1.48, 0, 0.15, 0.13, 0.26, 10, [0.92, 0.78, 0.70], 0);   // head
-melB.prism(0, 1.56, -0.05, 0.18, 0.12, 0.30, 10, [0.09, 0.16, 0.20], 0); // dark hair
-melB.ring(0, 1.98, 0, 0.32, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0);  // guardian halo
+buildDetailedFace(melB, 1.46, [0.92, 0.77, 0.68], [0.10, 0.15, 0.18], [0.18, 0.56, 0.40], true);
+melB.ring(0, 2.02, 0, 0.34, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0); // guardian halo
 const melMesh = melB.build();
 
-// Playable Player Avatar mesh (crisp sculpted cobalt-teal adventurer: jacket, head, hair, visor, backpack)
-const playerB = makeBuilder();
-playerB.box(-0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.08, 0.12, 0.19], 0);   // left leg
-playerB.box( 0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.08, 0.12, 0.19], 0);   // right leg
-playerB.box(0, 1.12, 0, 0.44, 0.52, 0.26, [0.05, 0.42, 0.48], 0.10);    // cobalt-teal adventurer jacket torso
-playerB.box(0, 1.14, 0.15, 0.26, 0.34, 0.12, [0.10, 0.86, 0.72], 0.85); // glowing teal chest rune
-playerB.box( 0.28, 1.06, 0, 0.13, 0.46, 0.15, [0.05, 0.42, 0.48], 0);   // left arm
-playerB.box(-0.28, 1.06, 0, 0.13, 0.46, 0.15, [0.05, 0.42, 0.48], 0);   // right arm
-playerB.prism(0, 1.47, 0, 0.15, 0.13, 0.24, 10, [0.94, 0.80, 0.72], 0); // head
-playerB.prism(0, 1.55, -0.05, 0.18, 0.12, 0.28, 10, [0.10, 0.13, 0.20], 0); // dark hair
-playerB.box(0, 1.46, 0.15, 0.22, 0.05, 0.04, [0.30, 0.98, 0.90], 1.0);  // cyan HUD visor
-playerB.box(0, 1.12, -0.20, 0.30, 0.40, 0.14, [0.10, 0.20, 0.30], 0);   // backpack
-playerB.box(0, 1.30, -0.26, 0.18, 0.05, 0.05, [0.20, 0.90, 0.70], 0.8); // backpack glow
-const playerMesh = playerB.build();
+// Playable Player Avatar mesh builder (syncs live with Avatar Studio /v1/game/avatar/library!)
+function buildPlayerMesh(traits){
+  const t = traits || {};
+  const to01 = (arr, def) => (Array.isArray(arr) && arr.length === 3) ? [arr[0]/255, arr[1]/255, arr[2]/255] : def;
+  const skin  = to01(t.skin_tone_rgb, [0.93, 0.78, 0.70]);
+  const hair  = to01(t.hair_color_rgb, [0.11, 0.14, 0.20]);
+  const eye   = to01(t.eye_color_rgb, [0.23, 0.44, 0.59]);
+  const coat  = to01(t.armor_primary_rgb, [0.08, 0.38, 0.46]);
+  const longH = /long|wavy|braid|pony/.test(String(t.hair_style || ''));
+  const pb = makeBuilder();
+  pb.box(-0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.09, 0.13, 0.20], 0);     // left leg
+  pb.box( 0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.09, 0.13, 0.20], 0);     // right leg
+  pb.box(0, 1.12, 0, 0.44, 0.52, 0.26, coat, 0.10);                    // jacket torso
+  pb.box(0, 1.14, 0.14, 0.22, 0.30, 0.08, [0.14, 0.86, 0.72], 0.65);   // chest accent
+  pb.box( 0.28, 1.06, 0, 0.13, 0.46, 0.15, coat, 0.05);                // left arm
+  pb.box(-0.28, 1.06, 0, 0.13, 0.46, 0.15, coat, 0.05);                // right arm
+  pb.box(0, 1.12, -0.20, 0.28, 0.38, 0.13, [0.12, 0.18, 0.28], 0);     // backpack
+  buildDetailedFace(pb, 1.46, skin, hair, eye, longH);
+  return pb.build();
+}
+let playerMesh = buildPlayerMesh(null);
+async function syncPlayerAvatarFromStudio(){
+  try {
+    const r = await fetch('/v1/game/avatar/library');
+    if (!r.ok) return;
+    const d = await r.json();
+    const list = d.avatars || [];
+    const custom = list.find(a => String(a.avatar_id || '').startsWith('custom_')) || list[0];
+    if (custom && custom.traits) {
+      const oldBuf = playerMesh && playerMesh.buf;
+      playerMesh = buildPlayerMesh(custom.traits);
+      if (oldBuf) gl.deleteBuffer(oldBuf);
+    }
+  } catch(_){}
+}
+syncPlayerAvatarFromStudio();
 
 // Playable avatar runtime state
 let playAvatar = true;
@@ -835,6 +920,20 @@ window.toggleInspector = function(){
   if (lbl) lbl.textContent = col ? 'Inspector ▾' : 'Inspector ▴';
 };
 
+function setBuildProgress(pct, label){
+  const wrap = document.getElementById('buildProgressWrap');
+  const bar = document.getElementById('buildProgress');
+  const num = document.getElementById('buildProgressPct');
+  const msg = document.getElementById('buildToastMsg');
+  if (!wrap || !bar || !num) return;
+  if (pct === null || pct === undefined) { wrap.classList.remove('active'); return; }
+  const p = Math.max(0, Math.min(100, Math.round(pct)));
+  wrap.classList.add('active');
+  bar.style.width = p + '%';
+  num.textContent = p + '%';
+  if (label && msg) msg.textContent = label;
+}
+
 function showToast(msg, opts){
   const o = opts || {};
   const toast = document.getElementById('buildToast');
@@ -846,10 +945,60 @@ function showToast(msg, opts){
   txt.textContent = msg;
   if (focusBtn) focusBtn.style.display = o.focus ? 'inline-block' : 'none';
   if (driveBtn) driveBtn.style.display = o.drive ? 'inline-block' : 'none';
+  if (o.progress !== undefined) setBuildProgress(o.progress);
+  else setBuildProgress(null);
   toast.classList.add('visible');
   if (toastHideTimer) clearTimeout(toastHideTimer);
-  if (!o.sticky) toastHideTimer = setTimeout(() => toast.classList.remove('visible'), o.duration || 5200);
+  if (!o.sticky) toastHideTimer = setTimeout(() => { toast.classList.remove('visible'); setBuildProgress(null); }, o.duration || 5200);
 }
+
+// Persistent localStorage world saves so placed/moved 3D objects survive refresh!
+const WORLD_STORAGE_KEY = 'cereworld_omni_builds_v1';
+function saveWorldBuilds(){
+  try {
+    const items = spawned.filter(s => !s.isStarter).map(s => ({
+      archKind: s.archKind, label: s.label, x: s.x, z: s.z,
+      rotY: s.rotY || 0, scale: s.scale || 1.0, col: s.col || [0.20, 0.98, 0.80],
+    }));
+    localStorage.setItem(WORLD_STORAGE_KEY, JSON.stringify(items.slice(-40)));
+  } catch(_){}
+}
+function loadWorldBuilds(){
+  try {
+    const raw = localStorage.getItem(WORLD_STORAGE_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return;
+    for (const it of arr) {
+      if (!it || !it.archKind) continue;
+      const ent = addSpawnedMesh(it.archKind, Number(it.x)||0, Number(it.z)||0, it.col || [0.20,0.98,0.80], it.label || it.archKind, it.archKind, true);
+      ent.rotY = Number(it.rotY) || 0;
+      ent.scale = Number(it.scale) || 1.0;
+      ent.birth = -5000;
+      ent.isBuild = false;
+    }
+  } catch(_){}
+}
+window.resetSavedWorld = function(){
+  try { localStorage.removeItem(WORLD_STORAGE_KEY); } catch(_){}
+  for (let i = spawned.length - 1; i >= 0; i--) {
+    if (!spawned[i].isStarter) spawned.splice(i, 1);
+  }
+  selectedObj = null;
+  document.getElementById('entStat').textContent = String(14 + spawned.length);
+  renderBuildList();
+  showToast('Reset saved 3D builds to clean starter world.', {});
+};
+window.inspectAvatarFace = function(){
+  autoOrbit = false;
+  const ab = document.getElementById('btnAuto'); if (ab) ab.textContent = 'Auto-Orbit: OFF';
+  // Swing camera directly in front of Mel's (+Z) face!
+  goalTarget = [melActor.x, melActor.y + 1.62, melActor.z];
+  yaw = melActor.rotY || 0;
+  pitch = 0.08;
+  dist = 2.6;
+  showToast('Close-up camera framed on Mel Guardian face!', {});
+};
 
 function groundHeightAt(x, z){
   const d0 = Math.hypot(x, z);
@@ -870,9 +1019,8 @@ function buildMelAvatarOnPedestal(b){
   b.box(0.28, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                          // arm R
   b.box(-0.28, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                         // arm L
   b.crystal(0, 1.46, 0.18, 0.10, 0.22, [0.25, 1.0, 0.82], 1.0);                              // emerald chest core
-  b.prism(0, 1.76, 0, 0.16, 0.14, 0.27, 10, [0.92, 0.78, 0.70], 0);                          // head
-  b.prism(0, 1.84, -0.05, 0.19, 0.13, 0.32, 10, [0.09, 0.16, 0.20], 0);                      // flowing hair
-  b.ring(0, 2.28, 0, 0.34, 0.038, 18, false, [0.35, 1.0, 0.85], 1.0);                        // guardian halo
+  buildDetailedFace(b, 1.74, [0.92, 0.77, 0.68], [0.10, 0.15, 0.18], [0.18, 0.56, 0.40], true);
+  b.ring(0, 2.30, 0, 0.34, 0.038, 18, false, [0.35, 1.0, 0.85], 1.0);                        // guardian halo
   b.crystal(0.54, 1.92, 0.2, 0.12, 0.26, [1.0, 0.82, 0.35], 1.0);                            // floating orb lantern
 }
 
@@ -951,7 +1099,7 @@ function classifyPrompt(low){
   return null;
 }
 
-function addSpawnedMesh(kind, x, z, col, label, archKind){
+function addSpawnedMesh(kind, x, z, col, label, archKind, skipSave){
   const b = makeBuilder();
   const k = archKind || kind;
   let focusY = 1.4, hitR = 1.6;
@@ -1013,7 +1161,7 @@ function addSpawnedMesh(kind, x, z, col, label, archKind){
   }
   const gy = groundHeightAt(x, z);
   const ent = {
-    mesh: b.build(), x, y: gy, z,
+    mesh: b.build(), x, y: gy, z, col,
     rotY: 0, scale: 1.0, radius: hitR, focusY,
     spin: k === 'crystal',
     birth: performance.now(),
@@ -1024,8 +1172,126 @@ function addSpawnedMesh(kind, x, z, col, label, archKind){
   spawned.push(ent);
   document.getElementById('entStat').textContent = String(14 + spawned.length);
   renderBuildList();
+  if (!skipSave) saveWorldBuilds();
   return ent;
 }
+
+// Categorized Visual 3D Spawn Catalog with Pre-Rendered Canvas Previews!
+const SPAWN_CATALOG = [
+  {id:'car_red',    cat:'Vehicles',        kind:'car',       name:'Crimson Sports Car',  col:[0.92,0.20,0.24], hex:'#e53935', prompt:'red sports car'},
+  {id:'car_blue',   cat:'Vehicles',        kind:'car',       name:'Cobalt Interceptor',  col:[0.22,0.68,1.0],  hex:'#38bdf8', prompt:'blue sports car'},
+  {id:'boat_sky',   cat:'Vehicles',        kind:'boat',      name:'Starlight Sailboat',  col:[0.25,0.88,0.92], hex:'#2dd4bf', prompt:'cyan sailboat'},
+  {id:'mel_guard',  cat:'Characters',      kind:'avatar',    name:'Mel Guardian Avatar', col:[0.20,0.92,0.74], hex:'#2ee8c8', prompt:'my avatar Mel'},
+  {id:'house_pav',  cat:'Buildings',       kind:'house',     name:'Sanctum Pavilion',    col:[0.95,0.72,0.32], hex:'#d97706', prompt:'wooden pavilion house'},
+  {id:'tower_gold', cat:'Buildings',       kind:'tower',     name:'Obsidian Lantern Tower', col:[1.0,0.78,0.30], hex:'#fbbf24', prompt:'golden lantern tower'},
+  {id:'bridge_stn', cat:'Buildings',       kind:'bridge',    name:'Illuminated Bridge',  col:[0.30,0.86,0.98], hex:'#38bdf8', prompt:'stone bridge'},
+  {id:'tree_emr',   cat:'Nature & Props',  kind:'tree',      name:'Emerald Grove Tree',  col:[0.18,0.85,0.44], hex:'#22c55e', prompt:'emerald garden tree'},
+  {id:'fountain',   cat:'Nature & Props',  kind:'fountain',  name:'Crystal Fountain',    col:[0.32,0.76,1.0],  hex:'#38bdf8', prompt:'crystal fountain'},
+  {id:'furniture',  cat:'Nature & Props',  kind:'furniture', name:'Table & Bench Set',   col:[1.0,0.82,0.36],  hex:'#d4a359', prompt:'wooden table and bench'},
+  {id:'portal_arc', cat:'Portals & Magic', kind:'portal',    name:'Aethergate Portal',   col:[0.22,0.95,0.92], hex:'#2ee8c8', prompt:'cyan portal arch'},
+  {id:'crys_clus',  cat:'Portals & Magic', kind:'crystal',   name:'Mana Crystal Cluster',col:[0.24,0.98,0.80], hex:'#34d399', prompt:'emerald crystal cluster'},
+];
+let activeCatalogCat = 'All';
+
+function drawCatalogThumb(canvas, item){
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width = 180, h = canvas.height = 108;
+  const g = ctx.createRadialGradient(w*0.5, h*0.42, 8, w*0.5, h*0.5, 95);
+  g.addColorStop(0, '#1c3b56'); g.addColorStop(1, '#07101f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+  // Subtle turntable floor ring
+  ctx.strokeStyle = 'rgba(79,255,224,0.28)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.ellipse(w*0.5, h*0.80, 56, 13, 0, 0, Math.PI*2); ctx.stroke();
+  ctx.fillStyle = item.hex;
+  const k = item.kind;
+  if (k === 'car') {
+    ctx.fillRect(42, 54, 96, 20);
+    ctx.beginPath(); ctx.moveTo(62, 54); ctx.lineTo(76, 36); ctx.lineTo(116, 36); ctx.lineTo(128, 54); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#89cff0'; ctx.fillRect(79, 40, 32, 12);
+    ctx.fillStyle = '#111827';
+    ctx.beginPath(); ctx.arc(64, 75, 11, 0, Math.PI*2); ctx.arc(118, 75, 11, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fde68a'; ctx.fillRect(134, 58, 6, 7);
+  } else if (k === 'boat') {
+    ctx.fillStyle = '#6b4226';
+    ctx.beginPath(); ctx.moveTo(38, 64); ctx.lineTo(142, 64); ctx.lineTo(128, 80); ctx.lineTo(52, 80); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = item.hex;
+    ctx.beginPath(); ctx.moveTo(90, 18); ctx.lineTo(128, 60); ctx.lineTo(90, 60); ctx.closePath(); ctx.fill();
+  } else if (k === 'avatar') {
+    ctx.fillStyle = '#0f766e'; ctx.fillRect(74, 46, 32, 34);
+    ctx.fillStyle = '#ebc4b0'; ctx.beginPath(); ctx.arc(90, 34, 13, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#1e293b'; ctx.beginPath(); ctx.arc(90, 30, 13, Math.PI, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(83, 33, 5, 3); ctx.fillRect(92, 33, 5, 3);
+    ctx.fillStyle = '#2ee8c8'; ctx.fillRect(85, 33, 2, 3); ctx.fillRect(94, 33, 2, 3);
+    ctx.strokeStyle = '#5eead4'; ctx.beginPath(); ctx.ellipse(90, 16, 16, 4, 0, 0, Math.PI*2); ctx.stroke();
+  } else if (k === 'house') {
+    ctx.fillStyle = '#5c4033'; ctx.fillRect(54, 48, 72, 34);
+    ctx.fillStyle = item.hex; ctx.beginPath(); ctx.moveTo(44, 50); ctx.lineTo(90, 20); ctx.lineTo(136, 50); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fde68a'; ctx.fillRect(82, 60, 16, 22);
+  } else if (k === 'tree') {
+    ctx.fillStyle = '#5c3a21'; ctx.fillRect(84, 58, 12, 24);
+    ctx.fillStyle = item.hex;
+    ctx.beginPath(); ctx.moveTo(56, 62); ctx.lineTo(90, 26); ctx.lineTo(124, 62); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(64, 44); ctx.lineTo(90, 14); ctx.lineTo(116, 44); ctx.closePath(); ctx.fill();
+  } else if (k === 'portal') {
+    ctx.strokeStyle = item.hex; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(90, 56, 26, Math.PI, Math.PI*2); ctx.stroke();
+    ctx.fillStyle = '#1e293b'; ctx.fillRect(58, 54, 10, 28); ctx.fillRect(112, 54, 10, 28);
+  } else if (k === 'tower') {
+    ctx.fillStyle = '#1e293b'; ctx.fillRect(76, 30, 28, 52);
+    ctx.fillStyle = item.hex; ctx.beginPath(); ctx.moveTo(90, 12); ctx.lineTo(100, 26); ctx.lineTo(90, 36); ctx.lineTo(80, 26); ctx.closePath(); ctx.fill();
+  } else if (k === 'fountain') {
+    ctx.fillStyle = '#334155'; ctx.fillRect(52, 66, 76, 14); ctx.fillRect(68, 52, 44, 14);
+    ctx.fillStyle = item.hex; ctx.beginPath(); ctx.moveTo(90, 20); ctx.lineTo(100, 52); ctx.lineTo(80, 52); ctx.closePath(); ctx.fill();
+  } else if (k === 'bridge') {
+    ctx.fillStyle = '#334155'; ctx.fillRect(36, 58, 108, 16);
+    ctx.strokeStyle = item.hex; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(42, 48); ctx.lineTo(138, 48); ctx.stroke();
+  } else if (k === 'furniture') {
+    ctx.fillStyle = '#7c4d2b'; ctx.fillRect(52, 50, 76, 8); ctx.fillRect(58, 58, 6, 22); ctx.fillRect(116, 58, 6, 22);
+    ctx.fillStyle = item.hex; ctx.beginPath(); ctx.arc(90, 42, 7, 0, Math.PI*2); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.moveTo(90, 18); ctx.lineTo(108, 56); ctx.lineTo(90, 80); ctx.lineTo(72, 56); ctx.closePath(); ctx.fill();
+  }
+}
+
+function renderSpawnCatalog(){
+  const catsEl = document.getElementById('scCats');
+  const gridEl = document.getElementById('scGrid');
+  if (!catsEl || !gridEl) return;
+  const cats = ['All', 'Vehicles', 'Characters', 'Buildings', 'Nature & Props', 'Portals & Magic'];
+  catsEl.innerHTML = '';
+  for (const c of cats) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sc-cat' + (c === activeCatalogCat ? ' active' : '');
+    b.textContent = c;
+    b.onclick = () => { activeCatalogCat = c; renderSpawnCatalog(); };
+    catsEl.appendChild(b);
+  }
+  gridEl.innerHTML = '';
+  const list = activeCatalogCat === 'All' ? SPAWN_CATALOG : SPAWN_CATALOG.filter(x => x.cat === activeCatalogCat);
+  for (const item of list) {
+    const card = document.createElement('div');
+    card.className = 'sc-card';
+    const cv = document.createElement('canvas');
+    const nm = document.createElement('div'); nm.className = 'sc-name'; nm.textContent = item.name;
+    const tg = document.createElement('div'); tg.className = 'sc-tag'; tg.textContent = item.cat + ' · Click to place';
+    card.appendChild(cv); card.appendChild(nm); card.appendChild(tg);
+    drawCatalogThumb(cv, item);
+    card.onclick = () => {
+      window.toggleSpawnCatalog(false);
+      window.buildPromptIn3D(item.prompt, item.name);
+    };
+    gridEl.appendChild(card);
+  }
+}
+window.toggleSpawnCatalog = function(open){
+  const el = document.getElementById('spawnCatalog');
+  if (!el) return;
+  const want = (open === undefined) ? !el.classList.contains('open') : !!open;
+  el.classList.toggle('open', want);
+  if (want) renderSpawnCatalog();
+};
 
 function computeClearSpawnSpot(){
   // Spawn right in front of the current camera view on open ground/dais with gentle slot spread
@@ -1136,13 +1402,14 @@ function updateEditHud(){
 }
 function selectObject(obj){ selectedObj = obj || null; updateEditHud(); }
 window.toggleEditMode = function(){
+  if (driving) exitVehicle();
   editMode = !editMode;
   if (!editMode) { selectedObj = null; draggingObj = false; }
   else { autoOrbit = false; const ab = document.getElementById('btnAuto'); if (ab) ab.textContent = 'Auto-Orbit: OFF'; }
   updateEditHud();
 };
-window.editRotate = function(rad){ if (selectedObj) selectedObj.rotY = (selectedObj.rotY || 0) + rad; };
-window.editScale = function(mult){ if (selectedObj) selectedObj.scale = Math.max(0.35, Math.min(3.5, (selectedObj.scale || 1.0) * mult)); };
+window.editRotate = function(rad){ if (selectedObj) { selectedObj.rotY = (selectedObj.rotY || 0) + rad; saveWorldBuilds(); } };
+window.editScale = function(mult){ if (selectedObj) { selectedObj.scale = Math.max(0.35, Math.min(3.5, (selectedObj.scale || 1.0) * mult)); saveWorldBuilds(); } };
 window.editDelete = function(){
   if (!selectedObj || selectedObj.isCoreMel) {
     if (selectedObj && selectedObj.isCoreMel) showToast('Sanctum Mel Guardian can be moved, not deleted.', {warn:true});
@@ -1154,6 +1421,7 @@ window.editDelete = function(){
     selectedObj = null;
     document.getElementById('entStat').textContent = String(14 + spawned.length);
     renderBuildList();
+    saveWorldBuilds();
     updateEditHud();
     showToast('Deleted selected 3D object.', {});
   }
@@ -1339,6 +1607,7 @@ window.addEventListener('mouseup', e => {
     const hit = rayPickObject(ray);
     if (hit && (hit.archKind === 'car' || hit.archKind === 'boat')) enterVehicle(hit);
   }
+  if (draggingObj) saveWorldBuilds();
   drag = false; draggingObj = false; if (editMode) updateEditHud();
 });
 window.addEventListener('mousemove', e => {
@@ -1387,10 +1656,12 @@ document.getElementById('cmd').addEventListener('keydown', e => { if (e.key === 
 
 let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT;
 // Starter sleek crimson 3D Sports Car parked near the Sanctum bridge so the user can click & drive immediately.
-const starterCar = addSpawnedMesh('car', 4.6, 8.2, [0.85, 0.12, 0.16], 'Crimson Sports Car (Starter)', 'car');
+const starterCar = addSpawnedMesh('car', 4.6, 8.2, [0.85, 0.12, 0.16], 'Crimson Sports Car (Starter)', 'car', true);
 starterCar.birth = -5000;
 starterCar.isBuild = false;
+starterCar.isStarter = true;
 lastBuiltEnt = starterCar;
+loadWorldBuilds();
 
 function wrapAngle(a){
   while (a > Math.PI) a -= Math.PI * 2;
@@ -1564,24 +1835,27 @@ window.buildPromptIn3D = async function(text, labelOverride){
   const [cx, cz] = computeClearSpawnSpot();
   const label = (labelOverride && String(labelOverride).trim()) || v;
   const btn = document.getElementById('btnBuild3D');
-  if (btn) { btn.disabled = true; btn.textContent = 'Building...'; }
-  showToast('⚡ Building "' + label + '" (' + archKind + ') in 3D...', {sticky:true});
+  if (btn) { btn.disabled = true; btn.textContent = 'Building 15%...'; }
+  showToast('Stage 1/3 · Parsing prompt "' + label + '"...', {sticky:true, progress:18});
 
   const ent = addSpawnedMesh(archKind, cx, cz, col, label, archKind);
   lastBuiltEnt = ent;
-  if (archKind === 'car' || archKind === 'boat') {
-    showToast('✓ Built ' + label + ' — click it or click Drive Now!', {focus:true, drive:true});
-  } else {
-    showToast('✓ Built ' + label + ' (' + archKind + ') right in front of you!', {focus:true});
-  }
   focusEntity(ent);
-  document.getElementById('diag').textContent = 'Building ' + archKind + ' ("' + v + '") & syncing Merkle state...';
+  if (btn) btn.textContent = 'Building 60%...';
+  setBuildProgress(58, 'Stage 2/3 · Constructing 3D PBR ' + archKind + ' mesh...');
+  document.getElementById('diag').textContent = 'Building ' + archKind + ' ("' + v + '") & verifying Merkle world state...';
   try{
     const r = await fetch('/v1/omniworld/imagine', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:v})});
     const d = await r.json();
     document.getElementById('diag').textContent = '✓ Built ' + archKind + ' (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') · ' + v;
+    if (archKind === 'car' || archKind === 'boat') {
+      showToast('✓ 100% Built ' + label + ' — click it or click Drive Now!', {focus:true, drive:true, progress:100});
+    } else {
+      showToast('✓ 100% Built ' + label + ' (' + archKind + ') right in front of you!', {focus:true, progress:100});
+    }
   }catch(e){
     document.getElementById('diag').textContent = '✓ Built ' + archKind + ' locally (' + e.message + ')';
+    showToast('✓ 100% Built ' + label + ' right in front of you!', {focus:true, drive:(archKind==='car'||archKind==='boat'), progress:100});
   }finally{
     if (btn) { btn.disabled = false; btn.textContent = 'Build in 3D'; }
   }
