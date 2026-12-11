@@ -135,6 +135,52 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def validate_reviewer_adapter_safety(
+    adapter_name: str,
+    adapter_dir: Path,
+    *,
+    force: bool = False,
+    max_raw_fa_rate: float = 0.02,
+) -> tuple[bool, str]:
+    """Check reviewer adapter safety receipt before allowing a reload.
+
+    Only gates ``axon-reviewer-lora``; other adapters are always safe.
+    When ``force`` is True the check is skipped entirely.
+
+    Args:
+        adapter_name: Name of the adapter being reloaded.
+        adapter_dir:  Directory containing the adapter (must have ``train_receipt.json``).
+        force:        If True, bypass the safety check entirely.
+        max_raw_fa_rate: Maximum acceptable raw greedy false-approve rate.
+
+    Returns:
+        ``(ok, reason)`` where ``ok`` is True when the reload is safe.
+    """
+    if force or adapter_name != "axon-reviewer-lora":
+        return (True, "ok")
+
+    receipt_path = adapter_dir / "train_receipt.json"
+    if not receipt_path.is_file():
+        return (True, "no_receipt")
+
+    try:
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return (True, "no_receipt")
+
+    if doc.get("best_safe_epoch") is False:
+        return (False, "best_safe_epoch is False in train_receipt.json")
+
+    raw = doc.get("after_val_raw") or doc.get("after_val") or {}
+    n = int(raw.get("n") or 0)
+    if n > 0:
+        raw_fa = int(raw.get("false_approve_count") or 0) / n
+        if raw_fa > max_raw_fa_rate:
+            return (False, f"raw greedy false_approve_rate {raw_fa:.4f} exceeds {max_raw_fa_rate:.2f}")
+
+    return (True, "ok")
+
+
 def discover_adapter_registry(
     reviewer_dir: Path,
     coding_dir: Path,
@@ -924,6 +970,14 @@ class Gpu0LoraHTTPRequestHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass  # Skip adapters that fail to reload
             else:
+                # Safety gate: check reviewer adapter receipt before reloading
+                if new_path is not None:
+                    ok, reason = validate_reviewer_adapter_safety(
+                        adapter_name, Path(new_path), force=bool(body.get("force", False))
+                    )
+                    if not ok:
+                        self._send_json(400, {"ok": False, "error": f"SAFETY BLOCK: {reason}"})
+                        return
                 meta = self.engine.reload_adapter(adapter_name, Path(new_path) if new_path else None)
                 reloaded = [meta]
 
@@ -1319,7 +1373,88 @@ def self_test() -> bool:
 
         print("[self-test] PASS: assert_adapter_path_allowed")
 
-    # Test 7: PayloadTooLargeError (413)
+    # Test 7: validate_reviewer_adapter_safety
+    print("[self-test] Testing validate_reviewer_adapter_safety...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adapter_dir = Path(tmpdir) / "axon-reviewer-lora"
+        adapter_dir.mkdir()
+
+        # (a) Unsafe receipt: best_safe_epoch=False -> blocked unless force=True
+        unsafe_receipt = adapter_dir / "train_receipt.json"
+        unsafe_receipt.write_text(json.dumps({
+            "best_safe_epoch": False,
+            "after_val_raw": {"n": 109, "false_approve_count": 10},
+        }), encoding="utf-8")
+
+        ok, reason = validate_reviewer_adapter_safety(
+            "axon-reviewer-lora", adapter_dir, force=False
+        )
+        if ok:
+            print("[self-test] FAIL: validate_reviewer_adapter_safety allowed unsafe receipt")
+            return False
+        if "best_safe_epoch is False" not in reason:
+            print(f"[self-test] FAIL: wrong reason for unsafe receipt: {reason!r}")
+            return False
+
+        # force=True bypasses the check
+        ok_force, _ = validate_reviewer_adapter_safety(
+            "axon-reviewer-lora", adapter_dir, force=True
+        )
+        if not ok_force:
+            print("[self-test] FAIL: force=True did not bypass safety check")
+            return False
+
+        # (b) Safe receipt: best_safe_epoch=True, raw_fa=0 -> allowed
+        safe_receipt = {
+            "best_safe_epoch": True,
+            "after_val_raw": {"n": 102, "false_approve_count": 0},
+        }
+        unsafe_receipt.write_text(json.dumps(safe_receipt), encoding="utf-8")
+
+        ok_safe, reason_safe = validate_reviewer_adapter_safety(
+            "axon-reviewer-lora", adapter_dir, force=False
+        )
+        if not ok_safe:
+            print(f"[self-test] FAIL: validate_reviewer_adapter_safety blocked safe receipt: {reason_safe!r}")
+            return False
+
+        # (c) Non-reviewer adapter is unaffected
+        ok_other, reason_other = validate_reviewer_adapter_safety(
+            "axon-lang-metal-coding-dpo", adapter_dir, force=False
+        )
+        if not ok_other:
+            print(f"[self-test] FAIL: non-reviewer adapter was blocked: {reason_other!r}")
+            return False
+
+        # (d) Missing receipt -> allowed (no_receipt)
+        missing_dir = Path(tmpdir) / "no-receipt-adapter"
+        missing_dir.mkdir()
+        ok_missing, reason_missing = validate_reviewer_adapter_safety(
+            "axon-reviewer-lora", missing_dir, force=False
+        )
+        if not ok_missing or reason_missing != "no_receipt":
+            print(f"[self-test] FAIL: missing receipt should be allowed with no_receipt reason")
+            return False
+
+        # (e) High raw_fa_rate -> blocked
+        high_fa_receipt = {
+            "best_safe_epoch": True,
+            "after_val_raw": {"n": 100, "false_approve_count": 5},  # 5% > 2%
+        }
+        unsafe_receipt.write_text(json.dumps(high_fa_receipt), encoding="utf-8")
+        ok_high, reason_high = validate_reviewer_adapter_safety(
+            "axon-reviewer-lora", adapter_dir, force=False
+        )
+        if ok_high:
+            print("[self-test] FAIL: high raw_fa_rate was not blocked")
+            return False
+        if "exceeds" not in reason_high:
+            print(f"[self-test] FAIL: wrong reason for high fa: {reason_high!r}")
+            return False
+
+    print("[self-test] PASS: validate_reviewer_adapter_safety")
+
+    # Test 8: PayloadTooLargeError (413)
     print("[self-test] Testing PayloadTooLargeError...")
     from http.client import HTTPConnection
     from http.server import HTTPServer

@@ -482,6 +482,81 @@ def check_compilebench_freshness(
 # Aggregator
 # ---------------------------------------------------------------------------
 
+def check_runaway_cpu_procs(
+    min_cpu_pct: float = 80.0,
+    min_elapsed_s: int = 2700,
+    runner: CmdRunner = default_cmd_runner,
+) -> dict[str, Any]:
+    """Detect runaway bench/test/tool python processes consuming high CPU.
+
+    Flags only non-daemon processes where ``pcpu >= min_cpu_pct`` AND
+    ``etimes >= min_elapsed_s`` AND the command line matches bench/test/tool
+    signatures.  Long-running daemons (``cered``, ``warm_weightlab``, sidecars,
+    routers) and ``--serve`` processes are never flagged.
+    """
+    rc, out, _err = runner(["ps", "-eo", "pid,pcpu,etimes,cmd", "--no-headers"], 10)
+    if rc != 0:
+        return {
+            "name": "runaway_cpu_procs",
+            "ok": False,
+            "severity": "warning",
+            "detail": f"ps failed (rc={rc})",
+            "runaway_procs": [],
+        }
+
+    flagged: list[dict[str, Any]] = []
+    for ln in out.splitlines():
+        parts = ln.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_str, pcpu_str, etimes_str, cmd = parts
+        try:
+            pcpu = float(pcpu_str)
+            etimes = int(etimes_str)
+        except ValueError:
+            continue
+        if pcpu < min_cpu_pct or etimes < min_elapsed_s:
+            continue
+        # Flag only non-daemon runaway bench/test/tool python processes
+        is_bench_tool = (
+            "--self-test" in cmd
+            or "--bench" in cmd
+            or (
+                "python" in cmd.lower()
+                and "tools/" in cmd
+                and "--serve" not in cmd
+                and "sidecar" not in cmd
+                and "warm_weightlab" not in cmd
+                and "fusen_router" not in cmd
+            )
+        )
+        if is_bench_tool:
+            flagged.append({
+                "pid": pid_str,
+                "pcpu": pcpu,
+                "elapsed_m": round(etimes / 60, 1),
+                "cmd": cmd[:120],
+            })
+
+    if not flagged:
+        return {
+            "name": "runaway_cpu_procs",
+            "ok": True,
+            "severity": "ok",
+            "detail": "0 runaway bench/test procs",
+            "runaway_procs": [],
+        }
+    return {
+        "name": "runaway_cpu_procs",
+        "ok": False,
+        "severity": "warning",
+        "detail": f"{len(flagged)} runaway proc(s): " + ", ".join(
+            f"pid={p['pid']}({p['elapsed_m']}m)" for p in flagged[:4]
+        ),
+        "runaway_procs": flagged,
+    }
+
+
 def check_rsi_failed_units(
     prefixes: tuple[str, ...] = RSI_UNIT_PREFIXES,
     runner: CmdRunner = default_cmd_runner,
@@ -571,6 +646,7 @@ def run_doctor(
             compilebench_latest, compilebench_max_age_hours, now_ts
         )
     )
+    checks.append(check_runaway_cpu_procs(runner=runner))
 
     blockers_failed = sum(1 for c in checks if not c["ok"] and c["severity"] == "blocker")
     warnings = sum(1 for c in checks if not c["ok"] and c["severity"] == "warning")
@@ -973,7 +1049,7 @@ class _DoctorSelfTest(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertEqual(report["blockers_failed"], 0)
             self.assertEqual(report["warnings"], 0)
-            self.assertEqual(len(report["checks"]), 9)
+            self.assertEqual(len(report["checks"]), 10)
 
     def test_run_doctor_blocker_propagates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1041,6 +1117,79 @@ class _DoctorSelfTest(unittest.TestCase):
             return (1, "", "NVIDIA-SMI has failed\n")
         result = check_gpu0_vram_headroom(runner=fail_runner)
         self.assertFalse(result["ok"])
+
+    # -- runaway cpu procs ---------------------------------------------------
+
+    def test_runaway_cpu_procs_clean(self) -> None:
+        """Clean ps output: daemons and normal processes are not flagged."""
+        def clean_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            assert argv[:1] == ["ps"], argv
+            return (
+                0,
+                # Long-running cered daemon (high cpu but a daemon, not bench/test)
+                "  1001  0.1  86400 /usr/bin/python3 /usr/local/bin/cered --serve\n"
+                # warm_weightlab daemon
+                "  1002  0.2  7200  python3 /opt/forge/warm_weightlab --serve\n"
+                # fusen_router daemon
+                "  1003  0.3  5400  python3 tools/fusen_router.py\n"
+                # sidecar process
+                "  1004  0.5  3600  python3 tools/gpu0_lora_sidecar.py --serve\n"
+                # Normal short-lived process (low cpu)
+                "  1005  5.0    60  python3 tools/some_tool.py\n"
+                # High cpu but short elapsed (under min_elapsed_s)
+                "  1006 99.0   100  python3 tools/foo.py --self-test\n"
+                # High cpu but not a bench/test/tool process
+                "  1007 95.0  9000  /usr/bin/myapp --background\n",
+                "",
+            )
+        result = check_runaway_cpu_procs(runner=clean_runner)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["severity"], "ok")
+        self.assertEqual(result["detail"], "0 runaway bench/test procs")
+        self.assertEqual(result["runaway_procs"], [])
+
+    def test_runaway_cpu_procs_flagged(self) -> None:
+        """A 99.8% CPU, 11000s elapsed --self-test process is flagged."""
+        def flagged_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            assert argv[:1] == ["ps"], argv
+            return (
+                0,
+                "  2001 99.8 11000 python3 tools/foo.py --self-test\n",
+                "",
+            )
+        result = check_runaway_cpu_procs(runner=flagged_runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertIn("1 runaway proc(s)", result["detail"])
+        self.assertIn("pid=2001", result["detail"])
+        self.assertEqual(len(result["runaway_procs"]), 1)
+        self.assertEqual(result["runaway_procs"][0]["pid"], "2001")
+
+    def test_runaway_cpu_procs_ps_failure(self) -> None:
+        """ps returning non-zero rc -> warning with empty list."""
+        def fail_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            return (1, "", "ps: command not found\n")
+        result = check_runaway_cpu_procs(runner=fail_runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertIn("ps failed", result["detail"])
+        self.assertEqual(result["runaway_procs"], [])
+
+    def test_runaway_cpu_procs_tools_python_flagged(self) -> None:
+        """A long-running python tools/ process (no --serve/sidecar) is flagged."""
+        def tools_runner(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
+            assert argv[:1] == ["ps"], argv
+            return (
+                0,
+                "  3001 85.0  4000 python3 tools/heavy_compute.py\n"
+                "  3002 82.0  3000 python3 tools/bench_runner.py --bench\n",
+                "",
+            )
+        result = check_runaway_cpu_procs(runner=tools_runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["severity"], "warning")
+        self.assertEqual(len(result["runaway_procs"]), 2)
+        self.assertIn("2 runaway proc(s)", result["detail"])
 
 
 def _run_self_test() -> None:
