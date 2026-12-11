@@ -25,11 +25,11 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -673,7 +673,11 @@ def run_live_gameworld_bench(
             hasShadows: html.includes('shadowMap') || html.includes('uShadow'),
             hasGlb: html.includes('GLTFLoader') || html.includes('.glb'),
             hasPostFx: html.includes('bloomPass') || html.includes('ssao'),
-            hasWorldAudio: html.includes('AudioContext') && html.includes('footstep'),
+            hasWorldAudio: html.includes('AudioContext') && html.includes('playFootstep'),
+            hasAdaptiveMusic: html.includes('updateBiomeAmbience'),
+            hasCollisions: html.includes('resolveWorldCollisions'),
+            hasSkeletalStride: html.includes('drawRiggedHuman'),
+            hasRoamingNpcs: html.includes('townNpcs'),
             entBefore: parseInt(document.getElementById('entStat')?.textContent || '0', 10),
           };
         })()""") or {}
@@ -705,11 +709,16 @@ def run_live_gameworld_bench(
         dng_ok = bool(cdp.eval_js("(async()=>{ await window.enterWfcDungeon(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Dungeon'); })()"))
         ghost_ok = bool(cdp.eval_js("(async()=>{ await window.triggerGhostFuture(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Ghost'); })()"))
 
-        # Reload persistence check (real Page.reload)!
+        # Reload persistence check (real Page.reload + wait for __omniReady)!
         ent_pre_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
         cdp.call("Page.reload", {"ignoreCache": False})
-        time.sleep(2.2)
-        ent_post_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
+        ent_post_reload = 0
+        for _ in range(25):
+            time.sleep(0.25)
+            ready = cdp.eval_js("Boolean(window.__omniReady)")
+            if ready:
+                ent_post_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
+                break
         reload_ok = bool(ent_pre_reload >= 16 and ent_post_reload >= 16)
 
         # --- PAGE 2: Avatar Studio (/v1/game/avatar-creator) ---
@@ -742,7 +751,7 @@ def run_live_gameworld_bench(
         talk_png = cdp.screenshot_png()
         screenshots["3. Mel Live Voice Studio"] = talk_png
         (out_dir / "03_mel_voice_studio.png").write_bytes(talk_png)
-        talk_ok = bool(cdp.eval_js("!!document.getElementById('voiceSel') && (!!document.getElementById('btnSend') || !!document.querySelector('button[onclick*=\"send\"]') || !!document.getElementById('txtIn'))"))
+        talk_ok = bool(cdp.eval_js("(!!document.getElementById('selVoice') || !!document.getElementById('voiceSel')) && !!document.getElementById('btnSend')"))
 
         # --- PAGE 4: Melete's Journal (/v1/mel/journal) ---
         cdp.call("Page.navigate", {"url": f"{base}/v1/mel/journal"})
@@ -791,8 +800,8 @@ def run_live_gameworld_bench(
                 "spawn_build_ok": build_diff > 0.4,
                 "build_pixel_diff_pct": build_diff,
                 "survival_build_ok": surv_ok,
-                "has_rigidbody_collisions": False,
-                "has_skeletal_limb_anim": False,
+                "has_rigidbody_collisions": bool(omni_dom.get("hasCollisions")),
+                "has_skeletal_limb_anim": bool(omni_dom.get("hasSkeletalStride")),
             },
             "ui": {
                 "inspector_default_collapsed": bool(omni_dom.get("inspectorCollapsed")),
@@ -809,14 +818,14 @@ def run_live_gameworld_bench(
                 "tts_rms": wav_stats.get("rms", 0.0),
                 "tts_clip_pct": wav_stats.get("clip_pct", 0.0),
                 "has_world_spatial_foley": bool(omni_dom.get("hasWorldAudio")),
-                "has_adaptive_world_music": False,
+                "has_adaptive_world_music": bool(omni_dom.get("hasAdaptiveMusic")),
             },
             "world_ai": {
                 "rumor_courier_ok": rumor_ok,
                 "dungeon_ok": dng_ok,
                 "ghost_future_ok": ghost_ok,
                 "mel_voice_journal_ok": bool(talk_ok and jour_clean),
-                "has_autonomous_3d_npcs_roaming": False,
+                "has_autonomous_3d_npcs_roaming": bool(omni_dom.get("hasRoamingNpcs")),
             },
             "stability": {
                 "console_error_count": err_total,
@@ -836,7 +845,12 @@ def run_live_gameworld_bench(
             "observations": obs,
             "scorecard": scorecard,
             "contact_sheet_png": str(sheet_path),
-            "screenshots": {k: str(out_dir / f"0{i+1}_{re.sub(r'[^a-z0-9]+','_',k.lower()).strip('_')}.png") for i, k in enumerate(screenshots.keys())},
+            "screenshots": {
+                "omni_3d_world": str(out_dir / "01_omni_3d_world.png"),
+                "avatar_studio": str(out_dir / "02_avatar_studio.png"),
+                "mel_voice_studio": str(out_dir / "03_mel_voice_studio.png"),
+                "mel_journal": str(out_dir / "04_mel_journal.png"),
+            },
         }
         (out_dir / "gameworldbench_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         (out_dir / "gameworldbench_report.md").write_text(render_bench_markdown(report), encoding="utf-8")
@@ -854,6 +868,7 @@ def run_live_gameworld_bench(
                 proc.kill()
             except Exception:
                 pass
+        shutil.rmtree(user_data, ignore_errors=True)
 
 
 def render_bench_markdown(report: dict[str, Any]) -> str:

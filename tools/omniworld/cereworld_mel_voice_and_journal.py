@@ -1250,7 +1250,7 @@ def render_mel_voice_studio_html() -> str:
   .msg .u { color: #8fd4ff; margin-bottom: 4px; }
   .msg .m { color: #ecfffb; }
   .msg details { margin-top: 6px; color: #7ae8b8; font-style: italic; font-size: 11px; }
-  .input-row { display: flex; gap: 8px; }
+  .input-row { display: flex; gap: 8px; padding-right: 196px; }
   input[type=text] { flex: 1; background: #0b1626; color: #eefcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 10px; font-size: 12px; }
   .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 11px; }
   .voice-row select, .voice-row input[type=range] { background:#0b1626; color:#eefcff; border:1px solid #2ee8c8; border-radius:6px; padding:4px 6px; font-size:11px; }

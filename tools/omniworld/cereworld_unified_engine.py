@@ -327,9 +327,9 @@ def render_omni_browser_html() -> bytes:
 html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 #canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;cursor:grab}
 #canvas:active{cursor:grabbing}
-.topbar{position:fixed;top:12px;left:14px;display:flex;gap:8px;align-items:center;z-index:20;background:rgba(5,12,24,0.82);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:7px 12px;backdrop-filter:blur(8px)}
-.topbar .brand{color:#4fffe0;font-weight:700;font-size:13px;letter-spacing:0.6px;margin-right:6px}
-.topbar button,.topbar a{background:#0d2236;color:#d8f8ff;border:1px solid rgba(46,232,200,0.5);border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer;text-decoration:none}
+.topbar{position:fixed;top:12px;left:14px;max-width:calc(100vw - 235px);display:flex;gap:5px;flex-wrap:wrap;align-items:center;z-index:20;background:rgba(5,12,24,0.84);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:6px 10px;backdrop-filter:blur(8px)}
+.topbar .brand{color:#4fffe0;font-weight:700;font-size:12.5px;letter-spacing:0.5px;margin-right:4px}
+.topbar button,.topbar a{background:#0d2236;color:#d8f8ff;border:1px solid rgba(46,232,200,0.5);border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer;text-decoration:none;white-space:nowrap}
 .topbar button:hover,.topbar a:hover,.topbar button.active{background:#154a5c;border-color:#54ffe2;color:#fff}
 .panel{position:fixed;top:12px;right:14px;width:296px;max-height:74vh;overflow-y:auto;z-index:20;background:rgba(5,12,24,0.86);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:10px 12px;font-size:11px;backdrop-filter:blur(8px);transition:width .18s ease,padding .18s ease}
 .panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:6px 10px}
@@ -439,14 +439,14 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button onclick="goRoom('observatory',this)">Observatory</button>
   <button onclick="goRoom('arena',this)">Arena</button>
   <button onclick="goRoom('bazaar',this)">Bazaar</button>
-  <button id="btnAtmos" onclick="cycleAtmos()">Sky: Emerald Night</button>
-  <button id="btnAuto" onclick="toggleAuto()">Auto-Orbit: ON</button>
-  <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Play Avatar: ON</button>
-  <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit World: OFF</button>
+  <button id="btnAtmos" onclick="cycleAtmos()">Sky: Night</button>
+  <button id="btnAuto" onclick="toggleAuto()">Orbit: ON</button>
+  <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
+  <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit: OFF</button>
   <button id="btnCatalog" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
   <button id="btnGameDrawer" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon & Ghost Futures">Gameplay</button>
-  <a href="/v1/mel/talk" target="_blank">Talk With Mel</a>
-  <a href="/v1/game/avatar-creator" target="_blank">Avatar Creator</a>
+  <a href="/v1/mel/talk" target="_blank">Talk to Mel</a>
+  <a href="/v1/game/avatar-creator" target="_blank">Avatars</a>
 </div>
 <div id="gameDrawer">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
@@ -494,6 +494,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <span class="gh-gold" id="hudGold">Gold 250</span>
   <span id="hudRes">Stone 40 · Wood 32</span>
   <button type="button" onclick="toggleMinimap()">Map (M)</button>
+  <button id="btnWorldAudio" type="button" onclick="toggleWorldAudio()" title="Toggle 3D spatial footsteps, car engine & adaptive biome music">Audio: ON</button>
 </div>
 <div class="panel collapsed" id="inspector">
   <div class="panel-head" onclick="toggleInspector()" title="Click to expand or collapse Inspector">
@@ -899,8 +900,8 @@ buildDetailedFace(melB, 1.46, [0.92, 0.77, 0.68], [0.10, 0.15, 0.18], [0.18, 0.5
 melB.ring(0, 2.02, 0, 0.34, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0); // guardian halo
 const melMesh = melB.build();
 
-// Playable Player Avatar mesh builder (syncs live with Avatar Studio /v1/game/avatar/library!)
-function buildPlayerMesh(traits){
+// Playable Player Avatar articulated rig builder (syncs live with Avatar Studio /v1/game/avatar/library!)
+function buildArticulatedRig(traits){
   const t = traits || {};
   const to01 = (arr, def) => (Array.isArray(arr) && arr.length === 3) ? [arr[0]/255, arr[1]/255, arr[2]/255] : def;
   const skin  = to01(t.skin_tone_rgb, [0.93, 0.78, 0.70]);
@@ -908,18 +909,42 @@ function buildPlayerMesh(traits){
   const eye   = to01(t.eye_color_rgb, [0.23, 0.44, 0.59]);
   const coat  = to01(t.armor_primary_rgb, [0.08, 0.38, 0.46]);
   const longH = /long|wavy|braid|pony/.test(String(t.hair_style || ''));
-  const pb = makeBuilder();
-  pb.box(-0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.09, 0.13, 0.20], 0);     // left leg
-  pb.box( 0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.09, 0.13, 0.20], 0);     // right leg
-  pb.box(0, 1.12, 0, 0.44, 0.52, 0.26, coat, 0.10);                    // jacket torso
-  pb.box(0, 1.14, 0.14, 0.22, 0.30, 0.08, [0.14, 0.86, 0.72], 0.65);   // chest accent
-  pb.box( 0.28, 1.06, 0, 0.13, 0.46, 0.15, coat, 0.05);                // left arm
-  pb.box(-0.28, 1.06, 0, 0.13, 0.46, 0.15, coat, 0.05);                // right arm
-  pb.box(0, 1.12, -0.20, 0.28, 0.38, 0.13, [0.12, 0.18, 0.28], 0);     // backpack
-  buildDetailedFace(pb, 1.46, skin, hair, eye, longH);
-  return pb.build();
+  const torsoB = makeBuilder();
+  torsoB.box(0, 1.12, 0, 0.44, 0.54, 0.26, coat, 0.10);
+  torsoB.box(0, 1.14, 0.14, 0.22, 0.30, 0.08, [0.14, 0.86, 0.72], 0.65);
+  torsoB.box(0, 1.12, -0.20, 0.28, 0.38, 0.13, [0.12, 0.18, 0.28], 0);
+  buildDetailedFace(torsoB, 1.46, skin, hair, eye, longH);
+  // Articulated limbs built relative to hip (y=0.84) & shoulder (y=1.32) pivots!
+  const legB = makeBuilder();
+  legB.box(0, -0.42, 0, 0.16, 0.84, 0.17, [0.09, 0.13, 0.20], 0);
+  legB.box(0, -0.80, 0.05, 0.17, 0.12, 0.25, [0.06, 0.08, 0.12], 0); // boot
+  const armB = makeBuilder();
+  armB.box(0, -0.24, 0, 0.13, 0.48, 0.14, coat, 0.05);
+  armB.box(0, -0.50, 0.02, 0.10, 0.12, 0.11, skin, 0.10); // hand
+  const torso = torsoB.build(), leg = legB.build(), arm = armB.build();
+  return {torso, leg, arm, count: torso.count + leg.count * 2 + arm.count * 2};
 }
-let playerMesh = buildPlayerMesh(null);
+let playerRig = buildArticulatedRig(null);
+let playerMesh = playerRig.torso;
+function disposeRig(rig){
+  if (!rig) return;
+  if (rig.torso && rig.torso.buf) gl.deleteBuffer(rig.torso.buf);
+  if (rig.leg && rig.leg.buf) gl.deleteBuffer(rig.leg.buf);
+  if (rig.arm && rig.arm.buf) gl.deleteBuffer(rig.arm.buf);
+}
+function drawRiggedHuman(rig, x, y, z, ry, stridePhase, strideAmp, jumpTuck){
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const legAng = Math.sin(stridePhase) * strideAmp + (jumpTuck || 0);
+  const armAng = -Math.sin(stridePhase) * strideAmp * 0.8;
+  const bob = Math.abs(Math.sin(stridePhase)) * (strideAmp > 0.05 ? 0.06 : 0.0);
+  drawMesh(rig.torso, mat4TRS(x, y + bob, z, ry, 0, 1.0));
+  // Hip pivots at local (-0.11, 0.84, 0) and (+0.11, 0.84, 0)
+  drawMesh(rig.leg, mat4TRS(x - cy*0.11, y + 0.84 + bob, z + sy*0.11, ry, legAng, 1.0));
+  drawMesh(rig.leg, mat4TRS(x + cy*0.11, y + 0.84 + bob, z - sy*0.11, ry, -legAng, 1.0));
+  // Shoulder pivots at local (-0.28, 1.32, 0) and (+0.28, 1.32, 0)
+  drawMesh(rig.arm, mat4TRS(x - cy*0.28, y + 1.32 + bob, z + sy*0.28, ry, armAng, 1.0));
+  drawMesh(rig.arm, mat4TRS(x + cy*0.28, y + 1.32 + bob, z - sy*0.28, ry, -armAng, 1.0));
+}
 async function syncPlayerAvatarFromStudio(){
   try {
     const r = await fetch('/v1/game/avatar/library');
@@ -928,13 +953,162 @@ async function syncPlayerAvatarFromStudio(){
     const list = d.avatars || [];
     const custom = list.find(a => String(a.avatar_id || '').startsWith('custom_')) || list[0];
     if (custom && custom.traits) {
-      const oldBuf = playerMesh && playerMesh.buf;
-      playerMesh = buildPlayerMesh(custom.traits);
-      if (oldBuf) gl.deleteBuffer(oldBuf);
+      const oldRig = playerRig;
+      playerRig = buildArticulatedRig(custom.traits);
+      playerMesh = playerRig.torso;
+      disposeRig(oldRig);
     }
   } catch(_){}
 }
 syncPlayerAvatarFromStudio();
+
+// 8 Autonomous Roaming 3D Town NPCs across all 4 Districts!
+const townNpcs = [
+  {name:'Sanctum Warden',    rig:buildArticulatedRig({armor_primary_rgb:[26,120,96],  skin_tone_rgb:[236,198,176], hair_color_rgb:[26,30,36]}),  wps:[[-5,5],[5,5],[5,-5],[-5,-5]],       wi:0, x:-5, z:5,   yaw:0, speed:1.6, phase:0},
+  {name:'Sanctum Acolyte',   rig:buildArticulatedRig({armor_primary_rgb:[42,148,136], skin_tone_rgb:[212,168,132], hair_color_rgb:[72,46,28]}),  wps:[[6,-3],[6,6],[-2,6],[-2,-6]],     wi:0, x:6,  z:-3,  yaw:0, speed:1.4, phase:1.1},
+  {name:'Starlight Scholar', rig:buildArticulatedRig({armor_primary_rgb:[48,74,142],  skin_tone_rgb:[242,208,188], hair_color_rgb:[148,158,172]}),wps:[[-4,-22],[4,-22],[4,-27],[-4,-27]], wi:0, x:-4, z:-22, yaw:0, speed:1.3, phase:2.0},
+  {name:'Rift Scout',        rig:buildArticulatedRig({armor_primary_rgb:[56,112,158], skin_tone_rgb:[148,99,66],   hair_color_rgb:[22,20,18]}),  wps:[[0,-14],[0,-21],[3,-24],[-3,-24]], wi:0, x:0,  z:-14, yaw:0, speed:1.8, phase:0.7},
+  {name:'Arena Champion',    rig:buildArticulatedRig({armor_primary_rgb:[136,44,108], skin_tone_rgb:[186,139,99],  hair_color_rgb:[28,24,22]}),  wps:[[20,-4],[28,-4],[28,4],[20,4]],   wi:0, x:20, z:-4,  yaw:0, speed:2.0, phase:1.7},
+  {name:'Arena Duelist',     rig:buildArticulatedRig({armor_primary_rgb:[96,38,128],  skin_tone_rgb:[228,184,156], hair_color_rgb:[138,59,36]}),  wps:[[27,3],[21,3],[21,-3],[27,-3]],   wi:0, x:27, z:3,   yaw:0, speed:1.9, phase:3.1},
+  {name:'Bazaar Trader',     rig:buildArticulatedRig({armor_primary_rgb:[168,104,48], skin_tone_rgb:[176,126,94],  hair_color_rgb:[56,34,22]}),  wps:[[-20,-3],[-27,-3],[-27,3],[-20,3]],wi:0, x:-20,z:-3,  yaw:0, speed:1.4, phase:0.4},
+  {name:'Bazaar Blacksmith', rig:buildArticulatedRig({armor_primary_rgb:[124,78,42],  skin_tone_rgb:[110,68,43],   hair_color_rgb:[20,18,18]}),  wps:[[-26,4],[-21,4],[-14,0],[-21,-4]], wi:0, x:-26,z:4,   yaw:0, speed:1.5, phase:2.5},
+];
+
+// Live WebAudio 3D Spatial Foley & Adaptive Biome Soundtrack Engine!
+const OmniAudio = (function(){
+  let ctx = null, enabled = true, started = false;
+  let engOsc1 = null, engOsc2 = null, engGain = null, engFilt = null;
+  let padOscs = [], padGain = null, lastBiome = '';
+  const CHORDS = {
+    sanctum:     [146.83, 220.00, 277.18, 329.63], // D Lydian emerald
+    observatory: [164.81, 246.94, 329.63, 415.30], // E starlight
+    arena:       [110.00, 164.81, 220.00, 261.63], // A deep obsidian
+    bazaar:      [130.81, 196.00, 246.94, 293.66], // C warm twilight
+  };
+  function ensure(){
+    if (!enabled) return false;
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ctx = new AC();
+    }
+    if (ctx.state === 'suspended') ctx.resume().catch(()=>{});
+    if (!started && ctx) {
+      started = true;
+      // Adaptive biome ambient pad
+      padGain = ctx.createGain();
+      padGain.gain.value = 0.028;
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 620;
+      padGain.connect(lp); lp.connect(ctx.destination);
+      CHORDS.sanctum.forEach((f, idx) => {
+        const o = ctx.createOscillator();
+        o.type = idx % 2 === 0 ? 'sine' : 'triangle';
+        o.frequency.value = f;
+        o.connect(padGain); o.start();
+        padOscs.push(o);
+      });
+      // Continuous car engine synth (silent at 0 speed)
+      engGain = ctx.createGain(); engGain.gain.value = 0.0;
+      engFilt = ctx.createBiquadFilter(); engFilt.type = 'lowpass'; engFilt.frequency.value = 240;
+      engOsc1 = ctx.createOscillator(); engOsc1.type = 'sawtooth'; engOsc1.frequency.value = 55;
+      engOsc2 = ctx.createOscillator(); engOsc2.type = 'triangle'; engOsc2.frequency.value = 110;
+      engOsc1.connect(engFilt); engOsc2.connect(engFilt);
+      engFilt.connect(engGain); engGain.connect(ctx.destination);
+      engOsc1.start(); engOsc2.start();
+    }
+    return !!ctx;
+  }
+  function playFootstep(isSprint, onWood){
+    if (!ensure()) return;
+    const now = ctx.currentTime;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = onWood ? 'triangle' : 'sine';
+    o.frequency.setValueAtTime(onWood ? 155 : 115, now);
+    o.frequency.exponentialRampToValueAtTime(42, now + 0.07);
+    g.gain.setValueAtTime(isSprint ? 0.08 : 0.045, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(now); o.stop(now + 0.08);
+  }
+  function playChime(freq){
+    if (!ensure()) return;
+    const now = ctx.currentTime;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(freq || 587.33, now);
+    o.frequency.exponentialRampToValueAtTime((freq || 587.33) * 1.5, now + 0.18);
+    g.gain.setValueAtTime(0.06, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(now); o.stop(now + 0.25);
+  }
+  function updateEngineAudio(active, speed){
+    if (!ctx || !engGain || !engOsc1 || !engOsc2 || !engFilt) return;
+    const now = ctx.currentTime;
+    if (!enabled || !active) { engGain.gain.setTargetAtTime(0.0, now, 0.08); return; }
+    const sp = Math.abs(speed);
+    engOsc1.frequency.setTargetAtTime(48 + sp * 4.8, now, 0.05);
+    engOsc2.frequency.setTargetAtTime(96 + sp * 9.2, now, 0.05);
+    engFilt.frequency.setTargetAtTime(180 + sp * 28, now, 0.06);
+    engGain.gain.setTargetAtTime(0.032 + Math.min(0.045, sp * 0.0022), now, 0.06);
+  }
+  function updateBiomeAmbience(x, z){
+    if (!ctx || !padGain || !padOscs.length) return;
+    const now = ctx.currentTime;
+    padGain.gain.setTargetAtTime(enabled ? 0.026 : 0.0, now, 0.25);
+    const biome = z < -14 ? 'observatory' : (x > 14 ? 'arena' : (x < -14 ? 'bazaar' : 'sanctum'));
+    if (biome === lastBiome) return;
+    lastBiome = biome;
+    const ch = CHORDS[biome] || CHORDS.sanctum;
+    padOscs.forEach((o, i) => o.frequency.setTargetAtTime(ch[i], now, 0.65));
+  }
+  function toggle(){
+    enabled = !enabled;
+    if (enabled) ensure();
+    else if (ctx && padGain) { padGain.gain.setTargetAtTime(0, ctx.currentTime, 0.1); updateEngineAudio(false, 0); }
+    return enabled;
+  }
+  window.addEventListener('pointerdown', () => { if (enabled) ensure(); }, {once:true});
+  window.addEventListener('keydown', () => { if (enabled) ensure(); }, {once:true});
+  return {playFootstep, playChime, updateEngineAudio, updateBiomeAmbience, toggle};
+})();
+window.toggleWorldAudio = function(){
+  const on = OmniAudio.toggle();
+  const b = document.getElementById('btnWorldAudio');
+  if (b) b.textContent = 'Audio: ' + (on ? 'ON' : 'OFF');
+};
+
+// Real 3D World Solid Obstacle Collider List (pillars, core plinth, bazaar stalls + solid user structures)
+const staticColliders = [{x:0, z:0, r:1.75}]; // Sanctum central crystal plinth
+for (let i=0;i<8;i++){
+  const a=(i/8)*Math.PI*2 + Math.PI/8;
+  staticColliders.push({x:Math.cos(a)*9.8, z:Math.sin(a)*9.8, r:1.05});
+}
+for (let i=0;i<6;i++){
+  const a=(i/6)*Math.PI*2;
+  staticColliders.push({x:Math.cos(a)*6.2, z:-24+Math.sin(a)*6.2, r:0.65});
+}
+for (let i=0;i<4;i++){
+  const a=(i/4)*Math.PI*2 + Math.PI/4;
+  staticColliders.push({x:-24+Math.cos(a)*4.6, z:Math.sin(a)*4.6, r:1.55});
+}
+function resolveWorldCollisions(x, z, bodyR, ignoreEnt){
+  let nx = Math.max(-44, Math.min(44, x)), nz = Math.max(-44, Math.min(44, z));
+  for (const c of staticColliders) {
+    const dx = nx - c.x, dz = nz - c.z, minD = bodyR + c.r;
+    const d = Math.hypot(dx, dz);
+    if (d < minD && d > 1e-4) { nx = c.x + (dx / d) * minD; nz = c.z + (dz / d) * minD; }
+  }
+  for (const s of spawned) {
+    if (s === ignoreEnt || s.archKind === 'bridge' || s.archKind === 'portal') continue;
+    const sr = (s.archKind === 'house' ? 1.8 : (s.archKind === 'tower' ? 1.0 : 0.95)) * (s.scale || 1.0);
+    const dx = nx - s.x, dz = nz - s.z, minD = bodyR + sr;
+    const d = Math.hypot(dx, dz);
+    if (d < minD && d > 1e-4) { nx = s.x + (dx / d) * minD; nz = s.z + (dz / d) * minD; }
+  }
+  return [nx, nz];
+}
 
 // Playable avatar runtime state
 let playAvatar = true;
@@ -1157,6 +1331,11 @@ function drawLiveMinimap(){
   for (const c of liveCouriers3D) {
     const [mx, my] = toMap(c.x, c.z);
     ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(mx, my, 4.5, 0, Math.PI*2); ctx.fill();
+  }
+  // Roaming 3D Town NPCs (cyan dots)
+  for (const n of townNpcs) {
+    const [mx, my] = toMap(n.x, n.z);
+    ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(mx, my, 2.8, 0, Math.PI*2); ctx.fill();
   }
   // Player dot
   const px = driving && driveObj ? driveObj.x : playerX;
@@ -1638,7 +1817,7 @@ window.exitVehicle = exitVehicle;
 window.togglePlayAvatar = function(){
   playAvatar = !playAvatar;
   const b = document.getElementById('btnPlayAvatar');
-  if (b){ b.textContent = 'Play Avatar: ' + (playAvatar ? 'ON' : 'OFF'); b.classList.toggle('on', playAvatar); }
+  if (b){ b.textContent = 'Avatar: ' + (playAvatar ? 'ON' : 'OFF'); b.classList.toggle('on', playAvatar); }
   if (driving && !playAvatar) exitVehicle();
 };
 function driveLastBuilt(){
@@ -1651,7 +1830,7 @@ function updateEditHud(){
   const lbl = document.getElementById('editSelLabel');
   const btn = document.getElementById('btnEditMode');
   if (btn) {
-    btn.textContent = 'Edit World: ' + (editMode ? 'ON' : 'OFF');
+    btn.textContent = 'Edit: ' + (editMode ? 'ON' : 'OFF');
     btn.classList.toggle('edit-on', editMode);
   }
   if (bar) bar.classList.toggle('visible', editMode);
@@ -1926,6 +2105,8 @@ starterCar.isBuild = false;
 starterCar.isStarter = true;
 lastBuiltEnt = starterCar;
 loadWorldBuilds();
+window.__omniReady = true;
+let playerStridePhase = 0, lastStepHalf = 0;
 
 function wrapAngle(a){
   while (a > Math.PI) a -= Math.PI * 2;
@@ -1973,10 +2154,15 @@ function frame(now){
       const sFac = Math.min(1, Math.abs(driveSpeed) / 5.0 + 0.18);
       driveYaw += steer * 2.1 * dt * sFac * (driveSpeed >= 0 ? 1 : -1);
     }
-    driveObj.x = Math.max(-44, Math.min(44, driveObj.x + Math.sin(driveYaw) * driveSpeed * dt));
-    driveObj.z = Math.max(-44, Math.min(44, driveObj.z + Math.cos(driveYaw) * driveSpeed * dt));
+    const nextCx = driveObj.x + Math.sin(driveYaw) * driveSpeed * dt;
+    const nextCz = driveObj.z + Math.cos(driveYaw) * driveSpeed * dt;
+    const [cxRes, czRes] = resolveWorldCollisions(nextCx, nextCz, 1.35, driveObj);
+    if (Math.hypot(cxRes - nextCx, czRes - nextCz) > 0.05) driveSpeed *= 0.65;
+    driveObj.x = cxRes; driveObj.z = czRes;
     driveObj.rotY = driveYaw;
     driveObj.y = groundHeightAt(driveObj.x, driveObj.z);
+    OmniAudio.updateEngineAudio(true, driveSpeed);
+    OmniAudio.updateBiomeAmbience(driveObj.x, driveObj.z);
     const ds = document.getElementById('driveSpeed');
     if (ds) ds.textContent = Math.abs(Math.round(driveSpeed * 3.6)) + ' km/h';
     // Smooth chase camera centered on the car, gently aligning behind its rear spoiler
@@ -1986,8 +2172,10 @@ function frame(now){
       yaw += wrapAngle(desiredYaw - yaw) * Math.min(1, dt * 3.5);
     }
   } else if (isWalk) {
-    // Camera-relative on-foot player avatar run / sprint / jump
-    const sp = (keys['shift'] ? 8.2 : 4.8) * dt;
+    OmniAudio.updateEngineAudio(false, 0);
+    // Camera-relative on-foot player avatar run / sprint / jump + solid obstacle collision + footstep foley!
+    const isSprint = !!keys['shift'];
+    const sp = (isSprint ? 8.2 : 4.8) * dt;
     const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
     let mx = 0, mz = 0;
     if (keys['w'] || keys['arrowup']) { mx += fx; mz += fz; }
@@ -1996,19 +2184,27 @@ function frame(now){
     if (keys['d'] || keys['arrowright']) { mx += rx; mz += rz; }
     const ml = Math.hypot(mx, mz);
     if (ml > 0) {
-      playerX = Math.max(-44, Math.min(44, playerX + (mx / ml) * sp));
-      playerZ = Math.max(-44, Math.min(44, playerZ + (mz / ml) * sp));
+      const [pxRes, pzRes] = resolveWorldCollisions(playerX + (mx / ml) * sp, playerZ + (mz / ml) * sp, 0.45, null);
+      playerX = pxRes; playerZ = pzRes;
       playerYaw = Math.atan2(mx, mz);
+      playerStridePhase += dt * (isSprint ? 13.0 : 8.5);
+      const curHalf = Math.floor(playerStridePhase / Math.PI);
+      if (playerOnGround && curHalf !== lastStepHalf) {
+        lastStepHalf = curHalf;
+        OmniAudio.playFootstep(isSprint, playerX < -14);
+      }
     }
     const gy = groundHeightAt(playerX, playerZ);
-    if (playerOnGround && keys[' ']) { playerVy = 6.2; playerOnGround = false; }
+    if (playerOnGround && keys[' ']) { playerVy = 6.2; playerOnGround = false; OmniAudio.playChime(392); }
     if (!playerOnGround) {
       playerVy -= 15.5 * dt;
       playerY += playerVy * dt;
-      if (playerY <= gy) { playerY = gy; playerVy = 0; playerOnGround = true; }
+      if (playerY <= gy) { playerY = gy; playerVy = 0; playerOnGround = true; OmniAudio.playFootstep(true, playerX < -14); }
     } else { playerY = gy; }
+    OmniAudio.updateBiomeAmbience(playerX, playerZ);
     goalTarget = [playerX, playerY + 1.35, playerZ];
   } else {
+    OmniAudio.updateEngineAudio(false, 0);
     const spd = 9.0 * dt;
     const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
     if (keys['w']) { goalTarget[0] += fx*spd; goalTarget[2] += fz*spd; }
@@ -2043,10 +2239,23 @@ function frame(now){
   drawMesh(melMesh, mat4TRS(melActor.x, melActor.y + Math.sin(t*2.4)*0.04, melActor.z, (melActor.rotY || 0) + Math.sin(t*0.5)*0.25, 0, melActor.scale || 1.0));
   drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35, 1.0));
   drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0, 1.0));
+  // Draw articulated player avatar with live leg/arm stride animation!
   if (playAvatar && !editMode && !driving) {
     const moving = !!(keys['w']||keys['a']||keys['s']||keys['d']||keys['arrowup']||keys['arrowdown']||keys['arrowleft']||keys['arrowright']);
-    const bob = moving && playerOnGround ? Math.abs(Math.sin(t*11))*0.07 : 0;
-    drawMesh(playerMesh, mat4TRS(playerX, playerY + bob, playerZ, playerYaw, 0, 1.0));
+    drawRiggedHuman(playerRig, playerX, playerY, playerZ, playerYaw, playerStridePhase, moving ? (keys['shift'] ? 0.68 : 0.48) : 0.0, playerOnGround ? 0 : 0.35);
+  }
+  // Animate & draw all 8 autonomous roaming 3D Town NPCs across the 4 districts!
+  for (const n of townNpcs) {
+    const wp = n.wps[n.wi];
+    const dx = wp[0] - n.x, dz = wp[1] - n.z, d = Math.hypot(dx, dz);
+    if (d < 0.45) { n.wi = (n.wi + 1) % n.wps.length; }
+    else {
+      n.x += (dx / d) * n.speed * dt;
+      n.z += (dz / d) * n.speed * dt;
+      n.yaw = Math.atan2(dx, dz);
+    }
+    n.phase += dt * n.speed * 4.2;
+    drawRiggedHuman(n.rig, n.x, groundHeightAt(n.x, n.z), n.z, n.yaw, n.phase, 0.42, 0);
   }
   for (const s of spawned){
     const age = (now - s.birth) / 1000.0;
