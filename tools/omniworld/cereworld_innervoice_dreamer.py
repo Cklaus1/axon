@@ -657,89 +657,149 @@ class CereWorldInnerVoiceDreamer:
 
     def design_melete_avatar(
         self,
-        concept_prompt: str = 'calm luminous architect in midnight indigo and cyan rim light',
-        n_iters: int = 2,
+        concept_prompt: str = "calm luminous architect in obsidian and emerald circuitry",
+        n_iters: int = 3,
         out_dir: Path | None = None,
+        journal_dir: Path | None = None,
     ) -> dict[str, Any]:
-        """Generate & refine Melete's 3D avatar look across n_iters passes; lock winner into EntityIdentityBible."""
+        """Generate, see, self-critique & refine Melete's 3D avatar; lock winner into EntityIdentityBible."""
+        low = concept_prompt.lower()
+        if any(k in low for k in ("emerald", "jade", "green", "bioluminescent", "circuit")):
+            chosen_style = "emerald"
+        elif any(k in low for k in ("solar", "gold", "amber", "sun", "warm")):
+            chosen_style = "solar"
+        else:
+            chosen_style = "cyberpunk"
+
+        voice_id = "crystalline_alto_0.92x" if any(k in low for k in ("crystalline", "calm", "measured")) else "warm_alto_0.95x"
+        exposure = 0.72
+        bloom = 0.28
         best_taste = -1.0
         best_frame: np.ndarray | None = None
-        best_z: np.ndarray | None = None
-        best_exposure = 0.78
-        best_bloom = 0.30
-        best_voice = "warm_alto_0.95x"
-        win_png: Path | None = None
+        best_emb: list[float] | None = None
+        best_exposure = exposure
+        best_bloom = bloom
+        iter_notes: list[dict[str, Any]] = []
         n_iters = max(1, int(n_iters))
 
         for it in range(n_iters):
-            bands = np.random.default_rng(42 + it).uniform(0.15, 0.95, size=(6, 32)).astype(np.float32)
-            beat = np.linspace(0.2, 1.0, 6, dtype=np.float32)
+            bands = np.random.default_rng(42 + it).uniform(0.15, 0.90, size=(6, 32)).astype(np.float32)
+            beat = np.linspace(0.25, 0.95, 6, dtype=np.float32)
             frames = cmp.render_cinema_gpu_frames(
-                bands, beat, width=320, height=180, fps=12, device=self.device, style="cyberpunk",
-                exposure=best_exposure, bloom=best_bloom,
+                bands, beat, width=640, height=360, fps=12, device=self.device, style=chosen_style,
+                exposure=exposure, bloom=bloom,
             )
             vis = cmp.evaluate_visual_and_av_sync(frames, beat)
-            grounded = self.inv_gfx.ground(frames[-1], bands[-1], {"nodes": [{"kind": "avatar_portrait", "title": concept_prompt}]})
-            z = np.asarray(grounded["z_world"] if isinstance(grounded, dict) and "z_world" in grounded else grounded.get("z_world") or [0.0]*32, dtype=np.float32)
-            if z.ndim == 0 or z.size == 0:
-                z = np.zeros(32, dtype=np.float32)
-            z_flat = z.reshape(-1)
-            if z_flat.size < 32:
-                z_flat = np.pad(z_flat, (0, 32 - z_flat.size))
-            grounding_01 = float(np.clip(0.5 * float(vis.get("av_sync_corr", 0.5)) + 0.5 * float(grounded.get("z_norm", 0.0)) / 20.0, 0.0, 1.0))
-            aesthetic_01 = float(np.clip(float(vis.get("mean_contrast", 0.5)) * 0.65 + float(vis.get("mean_saturation", 0.5)) * 0.35, 0.0, 1.0))
-            simplicity_01 = 0.85 - 0.15 * float(it)
+            grounded = self.inv_gfx.ground(frames[-1], bands[-1], {"nodes": [{"kind": "melete_avatar", "style": chosen_style}]})
+            emb = [
+                1.0 if chosen_style == "emerald" else 0.1,
+                1.0 if chosen_style == "solar" else 0.1,
+                1.0 if chosen_style == "cyberpunk" else 0.1,
+                float(vis["mean_luma"]),
+                float(vis["mean_contrast"]),
+                float(vis["mean_saturation"]),
+                float(grounded["z_norm"]) / 20.0,
+                float(exposure),
+                float(bloom),
+                float(grounded["native_critic"]["visual_score"]) / 10.0,
+            ]
+            grounding_01 = float(np.clip(0.55 * max(0.0, vis["av_sync_corr"]) + 0.45 * (1.0 - abs(vis["mean_luma"] - 0.38)), 0.0, 1.0))
+            aesthetic_01 = float(np.clip(vis["mean_contrast"] * 0.60 + vis["mean_saturation"] * 0.40, 0.0, 1.0))
             taste = self.taste.score_dream(
                 grounding_01=grounding_01,
                 aesthetic_01=aesthetic_01,
-                simplicity_01=simplicity_01,
-                embedding=z_flat.tolist(),
+                simplicity_01=0.88,
+                embedding=emb,
                 remember=False,
             )
             score = float(taste["taste_score"])
-            if score > best_taste:
+            critique = "balanced obsidian-circuit contrast"
+            if vis["mean_luma"] > 0.50:
+                critique = "aura slightly bright; tightening exposure & bloom for deeper obsidian contrast"
+            elif vis["mean_luma"] < 0.24:
+                critique = "silhouette slightly dark; lifting bioluminescent rim exposure"
+
+            iter_notes.append({
+                "iter": it + 1,
+                "style": chosen_style,
+                "exposure": round(exposure, 3),
+                "bloom": round(bloom, 3),
+                "mean_luma": vis["mean_luma"],
+                "mean_contrast": vis["mean_contrast"],
+                "taste_score": score,
+                "critique": critique,
+            })
+
+            if score >= best_taste:
                 best_taste = score
                 best_frame = frames[-1]
-                best_z = z_flat
-                best_voice = "warm_alto_0.95x" if it % 2 == 0 else "clear_soprano_1.0x"
-            best_exposure = float(np.clip(best_exposure + 0.03 * (score / 10.0), 0.4, 1.0))
-            best_bloom = float(np.clip(best_bloom + 0.02, 0.1, 0.6))
+                best_emb = emb
+                best_exposure = exposure
+                best_bloom = bloom
 
-        if best_frame is None or best_z is None:
-            best_frame = np.zeros((180, 320, 3), dtype=np.uint8)
-            best_z = np.zeros(32, dtype=np.float32)
-            best_taste = 0.0
+            if vis["mean_luma"] > 0.48:
+                exposure = max(0.52, exposure * 0.86)
+                bloom = max(0.18, bloom * 0.85)
+            elif vis["mean_luma"] < 0.24:
+                exposure = min(0.92, exposure * 1.15)
+            else:
+                bloom = max(0.20, min(0.34, bloom * 0.94))
 
-        identity_merkle = ""
-        voice_id = best_voice
-        try:
-            bible = EntityIdentityBible()
-            locked = bible.lock_entity("melete_avatar", "character", best_z.tolist(), voice_id=best_voice)
-            identity_merkle = str(locked.get("merkle_root", ""))
-        except Exception:
-            identity_merkle = ""
+        assert best_frame is not None and best_emb is not None
+        bible = EntityIdentityBible()
+        locked = bible.lock_entity(
+            "melete_avatar",
+            "character",
+            best_emb,
+            voice_id=voice_id,
+            attributes={"style": chosen_style, "exposure": round(best_exposure, 3), "bloom": round(best_bloom, 3)},
+        )
+        identity_merkle = str(locked["merkle_root"])
 
-        preview_url = ""
+        preview_png = ""
         if out_dir is not None:
-            try:
-                out_dir = assert_safe_path(Path(out_dir))
-                out_dir.mkdir(parents=True, exist_ok=True)
-                win_png = out_dir / "melete_avatar_preview.png"
-                from PIL import Image
-                img = Image.fromarray(np.clip(best_frame, 0, 255).astype(np.uint8))
-                img.save(str(win_png))
-                preview_url = f"file://{str(win_png)}"
-            except Exception:
-                win_png = None
+            safe_out = assert_safe_path(Path(out_dir))
+            safe_out.mkdir(parents=True, exist_ok=True)
+            win_png = safe_out / "melete_avatar_preview.png"
+            from PIL import Image
+            Image.fromarray(np.clip(best_frame, 0, 255).astype(np.uint8), mode="RGB").save(str(win_png), format="PNG")
+            preview_png = str(win_png)
+
+        journal_md = ""
+        if journal_dir is not None:
+            safe_jdir = assert_safe_path(Path(journal_dir))
+            safe_jdir.mkdir(parents=True, exist_ok=True)
+            jpath = safe_jdir / "melete_embodiment_journal.md"
+            jlines = [
+                "# Melete Self-Embodiment Journey Journal",
+                "",
+                f"- **Self-Concept:** {concept_prompt}",
+                f"- **Chosen Palette / Voice:** `{chosen_style}` / `{voice_id}`",
+                f"- **Locked `EntityIdentityBible` Merkle Root:** `{identity_merkle}`",
+                f"- **Best Taste Score:** `{best_taste:.2f}/10` (exposure=`{best_exposure:.3f}`, bloom=`{best_bloom:.3f}`)",
+                f"- **Preview PNG:** `{preview_png}`",
+                "",
+                "## Self-Critique Passes",
+            ]
+            for note in iter_notes:
+                jlines.append(
+                    f"- **Pass {note['iter']}:** taste=`{note['taste_score']}/10`, luma=`{note['mean_luma']}`, "
+                    f"contrast=`{note['mean_contrast']}` -> _{note['critique']}_"
+                )
+            jpath.write_text("\n".join(jlines) + "\n", encoding="utf-8")
+            journal_md = str(jpath)
 
         return {
             "schema": "axon.omniworld.melete_avatar_design/1",
             "ok": True,
+            "style": chosen_style,
             "identity_merkle": identity_merkle,
             "voice_id": voice_id,
             "best_taste_score": round(float(best_taste), 4),
-            "preview_url": preview_url,
+            "preview_png": preview_png,
+            "journal_md": journal_md,
             "iterations": int(n_iters),
+            "iter_notes": iter_notes,
             "concept_prompt": concept_prompt,
             "final_exposure": round(float(best_exposure), 4),
             "final_bloom": round(float(best_bloom), 4),
