@@ -345,8 +345,19 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 #prompt input:focus{border-color:#4fffe0}
 #prompt button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;padding:8px 16px;border-radius:7px;cursor:pointer;font-weight:700;font-size:12px}
 video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px solid #2ee8c8}
+#buildToast{position:fixed;top:14px;left:50%;transform:translateX(-50%) translateY(-30px);z-index:40;display:flex;align-items:center;gap:10px;background:rgba(5,16,30,0.92);border:1px solid rgba(79,255,224,0.5);border-radius:12px;padding:9px 16px;font-size:12px;color:#dffbff;backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .25s ease,transform .25s ease;max-width:min(560px,92vw)}
+#buildToast.visible{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+#buildToast .bt-dot{width:9px;height:9px;border-radius:50%;background:#4fffe0;box-shadow:0 0 8px #4fffe0;flex:0 0 auto;animation:btPulse 1s ease-in-out infinite}
+@keyframes btPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
+#buildToast button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 12px;cursor:pointer;font-weight:700;font-size:11px;white-space:nowrap}
+#btnBuild3D:disabled{opacity:.6;cursor:progress;background:linear-gradient(135deg,#0b5c5b,#153a6b)}
+#buildList{margin-top:8px;border-top:1px solid rgba(46,232,200,0.25);padding-top:6px;max-height:132px;overflow-y:auto}
+#buildList .bl-title{color:#4fffe0;font-size:10px;letter-spacing:.5px;margin-bottom:4px}
+#buildList .bl-item{display:block;background:#0b1c2c;border:1px solid rgba(46,232,200,0.3);border-radius:6px;padding:4px 7px;margin-bottom:4px;font-size:10px;color:#c8f4ff;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#buildList .bl-item:hover{background:#123a4a;border-color:#54ffe2;color:#fff}
 </style></head><body>
 <canvas id="canvas"></canvas>
+<div id="buildToast"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
 <div class="topbar">
   <span class="brand">CEREWORLD 3D</span>
   <button class="active" onclick="goRoom('sanctum',this)">Sanctum</button>
@@ -370,15 +381,17 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <div class="btn-row">
     <button class="btn" onclick="spawnCrystalCluster()">+ Spawn Crystal</button>
     <button class="btn" onclick="spawnTower()">+ Spawn Tower</button>
+    <button class="btn" onclick="spawnMelAvatar()">+ Spawn Mel Avatar</button>
     <button class="btn" onclick="exportPNG()">Export PNG</button>
     <button class="btn" onclick="exportMP4()">Render MP4</button>
   </div>
+  <div id="buildList"><div class="bl-title">RECENT 3D BUILDS</div><div id="buildListItems" style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div></div>
   <video id="mp4player" controls autoplay style="display:none"></video>
 </div>
 <div class="hud-hint" id="hudHint">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D + Q/E: Fly · Click room tabs to teleport</div>
 <div id="prompt">
   <input id="cmd" type="text" placeholder="Describe what to add to this 3D world (e.g. 'spawn golden lantern tower' or 'add neon crystal arch')..." />
-  <button onclick="sendCmd()">Build in 3D</button>
+  <button id="btnBuild3D" onclick="sendCmd()">Build in 3D</button>
 </div>
 <script>
 (function(){
@@ -723,28 +736,113 @@ for (let i=0;i<90;i++){
 }
 const partMesh = partB.build();
 
+// Glowing rotating spawn beacon ring mesh
+const beaconB = makeBuilder();
+beaconB.ring(0, 0, 0, 1.7, 0.08, 26, false, [0.32, 0.98, 0.85], 1.0);
+const beaconMesh = beaconB.build();
+
 // Dynamic user-spawned entities list
 const spawned = [];
-function addSpawnedMesh(kind, x, z, col){
+const recentBuilds = [];
+let lastFocusPos = null;
+
+function buildMelAvatarOnPedestal(b){
+  b.prism(0, 0, 0, 0.55, 0.45, 0.28, 12, [0.06, 0.08, 0.12], 0);                       // obsidian pedestal
+  b.prism(0, 0.28, 0, 0.22, 0.28, 0.85, 8, [0.09, 0.38, 0.34], 0);                        // lower cloak
+  b.prism(0, 1.13, 0, 0.26, 0.20, 0.58, 8, [0.10, 0.68, 0.52], 0.1);                       // torso armor
+  b.box(0.24, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.5], 0.12);                           // pauldron R
+  b.box(-0.24, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.5], 0.12);                          // pauldron L
+  b.box(0.26, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                          // arm R
+  b.box(-0.26, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                         // arm L
+  b.crystal(0, 1.46, 0.18, 0.10, 0.22, [0.25, 1.0, 0.82], 1.0);                              // emerald chest core
+  b.prism(0, 1.76, 0, 0.15, 0.13, 0.26, 10, [0.92, 0.78, 0.70], 0);                          // head
+  b.prism(0, 1.84, -0.05, 0.18, 0.12, 0.30, 10, [0.09, 0.16, 0.20], 0);                      // flowing hair
+  b.ring(0, 2.26, 0, 0.32, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0);                         // guardian halo
+  b.crystal(0.5, 1.9, 0.2, 0.11, 0.24, [1.0, 0.82, 0.35], 1.0);                               // floating orb lantern
+}
+function addSpawnedMesh(kind, x, z, col, label, archKind){
   const b = makeBuilder();
-  if (kind === 'tower'){
+  const low = String(label || kind || '').toLowerCase();
+  let focusY = 1.4;
+  if (archKind === 'avatar' || /avatar|mel|melete|character|guardian|npc|person|hero/.test(low)) {
+    buildMelAvatarOnPedestal(b);
+    focusY = 1.35;
+  } else if (archKind === 'portal' || /portal|arch|gate|ring/.test(low)) {
+    b.prism(-1.35, 0, 0, 0.24, 0.19, 3.2, 6, [0.09, 0.12, 0.17], 0);
+    b.prism( 1.35, 0, 0, 0.24, 0.19, 3.2, 6, [0.09, 0.12, 0.17], 0);
+    b.ring(0, 1.7, 0, 1.35, 0.15, 20, true, col, 1.0);
+    b.crystal(0, 3.35, 0, 0.2, 0.4, col, 1.0);
+    focusY = 1.7;
+  } else if (archKind === 'tree' || /tree|forest|garden|plant/.test(low)) {
+    b.prism(0, 0, 0, 0.2, 0.14, 1.4, 6, [0.26, 0.15, 0.08], 0);
+    b.crystal(0, 1.75, 0, 1.05, 1.5, [0.13, 0.68, 0.28], 0.15);
+    b.crystal(0, 2.45, 0, 0.78, 1.15, [0.2, 0.78, 0.34], 0.15);
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + 0.6;
+      b.crystal(Math.cos(a) * 0.5, 2.0 + (i % 2) * 0.5, Math.sin(a) * 0.5, 0.09, 0.18, [1.0, 0.75, 0.25], 1.0);
+    }
+    focusY = 1.6;
+  } else if (archKind === 'house' || /house|home|pavilion|cabin|shop|stall/.test(low)) {
+    b.box(0, 0.1, 0, 3.4, 0.2, 2.8, [0.12, 0.11, 0.10], 0);
+    b.box(0, 1.15, 0, 3.0, 1.9, 2.4, [0.28, 0.2, 0.15], 0);
+    b.prism(0, 2.1, 0, 1.95, 0.0, 1.25, 4, [0.5, 0.24, 0.14], 0.05);
+    b.box(0, 1.05, 1.21, 0.7, 1.5, 0.06, [0.95, 0.72, 0.32], 1.0);
+    b.crystal(0.95, 2.55, 1.05, 0.16, 0.32, [1.0, 0.82, 0.35], 1.0);
+    focusY = 1.6;
+  } else if (archKind === 'fountain' || /fountain|pool|water/.test(low)) {
+    b.prism(0, 0, 0, 1.55, 1.35, 0.5, 16, [0.13, 0.14, 0.18], 0);
+    b.prism(0, 0.5, 0, 1.15, 1.0, 0.42, 16, [0.16, 0.18, 0.22], 0);
+    b.prism(0, 0.92, 0, 0.55, 0.42, 0.55, 10, [0.18, 0.2, 0.25], 0);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      b.crystal(Math.cos(a) * 0.35, 1.6, Math.sin(a) * 0.35, 0.15, 0.55 + i * 0.14, [0.32, 0.72, 1.0], 1.0);
+    }
+    focusY = 1.4;
+  } else if (archKind === 'tower' || /tower|pillar|building|castle|lantern|monolith/.test(low)) {
     b.prism(0, 0, 0, 0.9, 0.5, 5.2, 6, [0.11, 0.15, 0.22], 0);
     b.crystal(0, 5.8, 0, 0.55, 1.4, col, 1.0);
+    focusY = 3.0;
   } else {
+    // Default: faceted crystal cluster on carved plinth
+    b.prism(0, 0, 0, 0.95, 0.78, 0.28, 8, [0.13, 0.15, 0.19], 0);
     b.crystal(0, 1.2, 0, 0.65, 2.2, col, 0.95);
     b.crystal(0.7, 0.7, 0.4, 0.35, 1.2, [1.0, 0.82, 0.38], 0.9);
+    focusY = 1.3;
   }
-  spawned.push({mesh: b.build(), x, y:0, z, spin: kind !== 'tower'});
+  spawned.push({mesh: b.build(), x, y: 0, z, spin: kind !== 'tower', birth: performance.now(), isBuild: !!label, archKind});
   document.getElementById('entStat').textContent = String(14 + spawned.length);
+  return {x, y: focusY, z};
 }
+function focusBuildToast(){
+  if (lastFocusPos) { goalTarget = [lastFocusPos[0], lastFocusPos[1], lastFocusPos[2]]; dist = 10; autoOrbit = false; }
+}
+function renderBuildList(){
+  const items = document.getElementById('buildListItems');
+  if (!items) return;
+  if (!recentBuilds.length) return;
+  items.innerHTML = recentBuilds.map((b, i) =>
+    '<div class="bl-item" data-i="' + i + '">' + b.label.replace(/</g, '&lt;') + '</div>').join('');
+  items.querySelectorAll('.bl-item').forEach(el => {
+    el.addEventListener('click', () => {
+      const idx = parseInt(el.getAttribute('data-i'), 10);
+      const ent = spawned[recentBuilds.length - 1 - idx];
+      if (ent) { goalTarget = [ent.x, ent.y || 1.2, ent.z]; dist = 10; autoOrbit = false; }
+    });
+  });
+}
+window.spawnMelAvatar = function(){
+  const a = Math.random()*Math.PI*2, r = 3.5 + Math.random()*5;
+  addSpawnedMesh('avatar', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [0.25, 1.0, 0.82], 'mel_avatar', 'avatar');
+  document.getElementById('diag').textContent = 'Spawned 3D Mel Guardian Avatar!';
+};
 window.spawnCrystalCluster = function(){
   const a = Math.random()*Math.PI*2, r = 4.5 + Math.random()*5;
-  addSpawnedMesh('crystal', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [0.20, 0.98, 0.80]);
+  addSpawnedMesh('crystal', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [0.20, 0.98, 0.80], '', 'crystal');
   document.getElementById('diag').textContent = 'Spawned glowing 3D crystal cluster into live scene!';
 };
 window.spawnTower = function(){
   const a = Math.random()*Math.PI*2, r = 5.5 + Math.random()*6;
-  addSpawnedMesh('tower', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [1.0, 0.75, 0.30]);
+  addSpawnedMesh('tower', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [1.0, 0.75, 0.30], '', 'tower');
   document.getElementById('diag').textContent = 'Constructed obsidian lantern tower into live scene!';
 };
 
@@ -890,7 +988,16 @@ function frame(now){
   drawMesh(melMesh, mat4TRS(0, 0.72 + Math.sin(t*2.4)*0.04, 3.2, Math.sin(t*0.5)*0.25, 0));
   drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35));
   drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0));
-  for (const s of spawned) drawMesh(s.mesh, mat4TRS(s.x, s.y, s.z, s.spin ? t*0.6 : 0, 0));
+  for (const s of spawned){
+    const age = (now - s.birth) / 1000.0;
+    const riseT = Math.min(1, age / 0.85);
+    const ease = 1 - Math.pow(1 - riseT, 3);
+    const riseY = s.y - 2.6 * (1 - ease);
+    drawMesh(s.mesh, mat4TRS(s.x, riseY, s.z, s.spin ? t*0.6 : 0, 0));
+    if (s.isBuild && age < 2.2){
+      drawMesh(beaconMesh, mat4TRS(s.x, 0.02, s.z, t * 1.6, 0));
+    }
+  }
 
   requestAnimationFrame(frame);
 }
@@ -906,19 +1013,50 @@ async function poll(){
 }
 poll(); setInterval(poll, 4000);
 
-window.sendCmd = async function(){
-  const inp = document.getElementById('cmd');
-  const v = inp.value.trim(); if (!v) return;
-  inp.value = '';
+window.buildPromptIn3D = async function(text, labelOverride){
+  const v = String(text || '').trim(); if (!v) return;
   const low = v.toLowerCase();
-  if (low.includes('tower') || low.includes('pillar') || low.includes('building')) window.spawnTower();
-  else window.spawnCrystalCluster();
+  let col = [0.20, 0.98, 0.80];
+  if (/gold|amber|yellow|sunset|orange|warm|lantern/.test(low)) col = [1.0, 0.78, 0.30];
+  else if (/red|crimson|blood|fire/.test(low)) col = [0.95, 0.22, 0.28];
+  else if (/blue|cyan|ocean|ice|aqua|frost/.test(low)) col = [0.25, 0.72, 1.0];
+  else if (/purple|violet|amethyst|royal/.test(low)) col = [0.62, 0.32, 1.0];
+  else if (/pink|magenta|rose/.test(low)) col = [1.0, 0.38, 0.72];
+  else if (/silver|white|ghost|ivory/.test(low)) col = [0.92, 0.94, 0.98];
+  else if (/emerald|green|jade|forest|nature/.test(low)) col = [0.20, 1.0, 0.62];
+  let archKind = 'crystal';
+  if (/avatar|mel|melete|character|guardian|npc|person|hero/.test(low)) archKind = 'avatar';
+  else if (/portal|arch|gate|ring/.test(low)) archKind = 'portal';
+  else if (/tree|forest|garden|plant/.test(low)) archKind = 'tree';
+  else if (/house|home|pavilion|cabin|shop|stall/.test(low)) archKind = 'house';
+  else if (/fountain|pool|water/.test(low)) archKind = 'fountain';
+  else if (/tower|pillar|building|castle|lantern|monolith/.test(low)) archKind = 'tower';
+  const cx = target[0] + Math.sin(yaw) * 2.8, cz = target[2] + Math.cos(yaw) * 2.8;
+  const label = (labelOverride && String(labelOverride).trim()) || v;
+  const pos = addSpawnedMesh(archKind, cx, cz, col, label, archKind);
+  lastFocusPos = [pos.x, pos.y, pos.z];
+  goalTarget = [pos.x, pos.y, pos.z];
+  autoOrbit = false; dist = 12;
+  const toast = document.getElementById('buildToast'), msg = document.getElementById('buildToastMsg'), focusBtn = document.getElementById('btnBuildFocus');
+  if (toast) { toast.classList.add('visible'); if (msg) msg.textContent = 'Building in 3D: "' + label + '"...'; if (focusBtn) focusBtn.style.display = 'none'; }
+  const btn = document.getElementById('btnBuild3D'); if (btn) { btn.disabled = true; btn.textContent = 'Building...'; }
   document.getElementById('diag').textContent = 'Simulating: "' + v + '"...';
   try{
     const r = await fetch('/v1/omniworld/imagine', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:v})});
     const d = await r.json();
-    document.getElementById('diag').textContent = 'World updated (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') · ' + v;
+    document.getElementById('diag').textContent = 'World updated (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') \u00b7 ' + v;
+    if (toast && msg) { msg.textContent = 'Built ' + label + ' right in front of you!'; if (focusBtn) focusBtn.style.display = 'inline-block'; }
+    recentBuilds.push({label, x: cx, z: cz, kind: archKind});
+    if (recentBuilds.length > 6) recentBuilds.shift();
+    renderBuildList();
   }catch(e){ document.getElementById('diag').textContent = 'Spawned locally (' + e.message + ')'; }
+  finally{ if (btn) { btn.disabled = false; btn.textContent = 'Build in 3D'; } }
+};
+window.sendCmd = async function(){
+  const inp = document.getElementById('cmd');
+  const v = inp.value.trim(); if (!v) return;
+  await window.buildPromptIn3D(v);
+  inp.value = '';
 };
 window.exportPNG = function(){
   const a = document.createElement('a'); a.download = 'cereworld_3d.png'; a.href = C.toDataURL('image/png'); a.click();
