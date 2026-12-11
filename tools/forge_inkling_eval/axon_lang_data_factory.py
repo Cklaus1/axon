@@ -820,6 +820,337 @@ def _gen_conditional(seed: int) -> tuple[str, str, str]:
     )
 
 
+def _gen_poly_eval(seed: int) -> tuple[str, str, str]:
+    """Evaluate a*x*x + b*x + c with varied parameters."""
+    a = 1 + (seed % 97)
+    b = 1 + ((seed // 97) % 251)
+    c = 1 + ((seed // (97 * 251)) % 997)
+    x = 1 + (seed % 199)
+    expected = a * x * x + b * x + c
+    src = (
+        "fn poly(a: i64, b: i64, c: i64, x: i64) -> i64 {\n"
+        "    a * x * x + b * x + c\n"
+        "}\n"
+        "\n"
+        "fn main() -> i64 {\n"
+        "    let r = poly(" + str(a) + ", " + str(b) + ", " + str(c) + ", " + str(x) + ")\n"
+        "    println(\"poly = {to_str(r)}\")\n"
+        "    if r == " + str(expected) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("fn poly(a: i64, b: i64, c: i64, x: i64) -> i64",
+                         "fn poly(a: i64, b: i64, c: i64, x: i64) -> str")
+    return (
+        "Write an Axon program with fn poly(a: i64, b: i64, c: i64, x: i64) -> i64 "
+        "evaluating a*x*x + b*x + c. Call poly(" + str(a) + ", " + str(b) + ", " +
+        str(c) + ", " + str(x) + ") and verify result == " + str(expected) + ".",
+        src, broken,
+    )
+
+
+def _gen_dot_accum(seed: int) -> tuple[str, str, str]:
+    """While-loop accumulating (i * stride + bias) * weight."""
+    n = 8 + (seed % 113)
+    stride = 1 + ((seed // 113) % 47)
+    bias = 1 + ((seed // (113 * 47)) % 97)
+    weight = 1 + ((seed // (113 * 47 * 97)) % 31)
+    total = 0
+    for i in range(n):
+        total += (i * stride + bias) * weight
+    src = (
+        "fn main() -> i64 {\n"
+        "    let mut acc = 0\n"
+        "    let mut i = 0\n"
+        "    while i < " + str(n) + " {\n"
+        "        let term = (i * " + str(stride) + " + " + str(bias) + ") * " + str(weight) + "\n"
+        "        acc = acc + term\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    println(\"dot = {to_str(acc)}\")\n"
+        "    if acc == " + str(total) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("let mut acc = 0", "let mut acc: str = 0")
+    return (
+        "Write an Axon program using a while loop to accumulate "
+        "(i * " + str(stride) + " + " + str(bias) + ") * " + str(weight) + " for i < " +
+        str(n) + ". Verify result == " + str(total) + ".",
+        src, broken,
+    )
+
+
+def _gen_isqrt_search(seed: int) -> tuple[str, str, str]:
+    """Binary search integer square root."""
+    target = 100 + (seed % 249901)
+    # compute isqrt
+    lo, hi = 0, target
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if mid * mid <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    result = lo
+    src = (
+        "fn isqrt(target: i64) -> i64 {\n"
+        "    let mut lo = 0\n"
+        "    let mut hi = target\n"
+        "    while lo < hi {\n"
+        "        let mid = (lo + hi + 1) / 2\n"
+        "        if mid * mid <= target {\n"
+        "            lo = mid\n"
+        "        } else {\n"
+        "            hi = mid - 1\n"
+        "        }\n"
+        "    }\n"
+        "    lo\n"
+        "}\n"
+        "\n"
+        "fn main() -> i64 {\n"
+        "    let r = isqrt(" + str(target) + ")\n"
+        "    println(\"isqrt = {to_str(r)}\")\n"
+        "    if r == " + str(result) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("fn isqrt(target: i64) -> i64", "fn isqrt(target: i64) -> str")
+    return (
+        "Write an Axon program with fn isqrt(target: i64) -> i64 using binary search. "
+        "Call isqrt(" + str(target) + ") and verify result == " + str(result) + ".",
+        src, broken,
+    )
+
+
+def _gen_lcg_checksum(seed: int) -> tuple[str, str, str]:
+    """Modular LCG checksum: acc = (acc * mul + inc) % modv."""
+    steps = 5 + (seed % 60)
+    mul = 3 + ((seed // 60) % 95)
+    inc = 1 + ((seed // (60 * 95)) % 199)
+    modv = 97 + ((seed // (60 * 95 * 199)) % 9877)
+    acc = 0
+    for _ in range(steps):
+        acc = (acc * mul + inc) % modv
+    src = (
+        "fn main() -> i64 {\n"
+        "    let mut acc = 0\n"
+        "    let mut i = 0\n"
+        "    while i < " + str(steps) + " {\n"
+        "        acc = (acc * " + str(mul) + " + " + str(inc) + ") % " + str(modv) + "\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    println(\"checksum = {to_str(acc)}\")\n"
+        "    if acc == " + str(acc) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("let mut acc = 0", "let mut acc: str = 0")
+    return (
+        "Write an Axon program using a while loop to compute a modular LCG checksum: "
+        "acc = (acc * " + str(mul) + " + " + str(inc) + ") % " + str(modv) + " for " +
+        str(steps) + " steps starting from 0. Verify result == " + str(acc) + ".",
+        src, broken,
+    )
+
+
+def _gen_struct_rect_metrics(seed: int) -> tuple[str, str, str]:
+    """type Rect = { w: i64, h: i64, scale: i64 } with scaled area + perimeter."""
+    w = 1 + (seed % 200)
+    h = 1 + ((seed // 200) % 150)
+    scale = 1 + ((seed // (200 * 150)) % 50)
+    scaled_w = w * scale
+    scaled_h = h * scale
+    area = scaled_w * scaled_h
+    perimeter = 2 * (scaled_w + scaled_h)
+    src = (
+        "type Rect = {\n"
+        "    w: i64\n"
+        "    h: i64\n"
+        "    scale: i64\n"
+        "}\n"
+        "\n"
+        "fn scaled_area(r: Rect) -> i64 {\n"
+        "    let sw = r.w * r.scale\n"
+        "    let sh = r.h * r.scale\n"
+        "    sw * sh\n"
+        "}\n"
+        "\n"
+        "fn scaled_perimeter(r: Rect) -> i64 {\n"
+        "    let sw = r.w * r.scale\n"
+        "    let sh = r.h * r.scale\n"
+        "    2 * (sw + sh)\n"
+        "}\n"
+        "\n"
+        "fn main() -> i64 {\n"
+        "    let r = Rect { w: " + str(w) + ", h: " + str(h) + ", scale: " + str(scale) + " }\n"
+        "    let a = scaled_area(r)\n"
+        "    let p = scaled_perimeter(r)\n"
+        "    println(\"area = {to_str(a)}, perimeter = {to_str(p)}\")\n"
+        "    if a == " + str(area) + " && p == " + str(perimeter) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("    w: i64\n    h: i64\n    scale: i64",
+                         "    w: str\n    h: i64\n    scale: i64")
+    return (
+        "Write an Axon program with type Rect = { w: i64, h: i64, scale: i64 }, "
+        "scaled_area and scaled_perimeter functions. Use Rect { w: " + str(w) + ", h: " +
+        str(h) + ", scale: " + str(scale) + " }. Verify area == " + str(area) + " and "
+        "perimeter == " + str(perimeter) + ".",
+        src, broken,
+    )
+
+
+def _gen_enum_state_step(seed: int) -> tuple[str, str, str]:
+    """4-variant enum Phase with match transition function."""
+    steps = 1 + (seed % 40)
+    bonus = 1 + ((seed // 40) % 200)
+    # compute result: start Idle, step `steps` times with bonus
+    # Idle=>Active (after first), then Active accumulates rate=steps, Boost doubles
+    # For simplicity: match on a fixed sequence
+    src = (
+        "enum Phase {\n"
+        "    Idle\n"
+        "    Active { rate: i64 }\n"
+        "    Boost { rate: i64, bonus: i64 }\n"
+        "    Done { count: i64 }\n"
+        "}\n"
+        "\n"
+        "fn step(p: Phase, extra: i64) -> i64 {\n"
+        "    match p {\n"
+        "        Phase::Idle => extra\n"
+        "        Phase::Active { rate } => rate + extra\n"
+        "        Phase::Boost { rate, bonus } => rate * 2 + bonus + extra\n"
+        "        Phase::Done { count } => count + extra\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn main() -> i64 {\n"
+        "    let idle_val = step(Phase::Idle, " + str(bonus) + ")\n"
+        "    let active_val = step(Phase::Active { rate: " + str(steps) + " }, " + str(bonus) + ")\n"
+        "    let boost_val = step(Phase::Boost { rate: " + str(steps) + ", bonus: " + str(bonus) + " }, " + str(bonus) + ")\n"
+        "    let done_val = step(Phase::Done { count: " + str(steps) + " }, " + str(bonus) + ")\n"
+        "    println(\"{to_str(idle_val)} {to_str(active_val)} {to_str(boost_val)} {to_str(done_val)}\")\n"
+        "    if idle_val == " + str(bonus) + " && active_val == " + str(steps + bonus) +
+        " && boost_val == " + str(steps * 2 + bonus * 2) + " && done_val == " + str(steps + bonus) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    # Mutant: wrong type for rate field
+    broken = src.replace("    Active { rate: i64 }",
+                         "    Active { rate: str }")
+    return (
+        "Write an Axon program with enum Phase { Idle, Active { rate: i64 }, "
+        "Boost { rate: i64, bonus: i64 }, Done { count: i64 } }, a step function "
+        "with exhaustive match, and main calling step on each variant. "
+        "Use steps=" + str(steps) + ", bonus=" + str(bonus) + ".",
+        src, broken,
+    )
+
+
+def _gen_safe_div_result(seed: int) -> tuple[str, str, str]:
+    """Result<i64, str> safe division + addition."""
+    num = 1 + (seed % 5000)
+    den = 1 + ((seed // 5000) % 500)
+    offset = 1 + ((seed // (5000 * 500)) % 200)
+    quotient = num // den
+    total = quotient + offset
+    src = (
+        "fn safe_div(num: i64, den: i64) -> Result<i64, str> {\n"
+        "    if den == 0 {\n"
+        "        Err(\"division by zero\")\n"
+        "    } else {\n"
+        "        Ok(num / den)\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn main() -> i64 {\n"
+        "    match safe_div(" + str(num) + ", " + str(den) + ") {\n"
+        "        Ok(v) => {\n"
+        "            let total = v + " + str(offset) + "\n"
+        "            println(\"total = {to_str(total)}\")\n"
+        "            if total == " + str(total) + " {\n"
+        "                0\n"
+        "            } else {\n"
+        "                1\n"
+        "            }\n"
+        "        }\n"
+        "        Err(e) => {\n"
+        "            println(\"error: {e}\")\n"
+        "            1\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace(
+        "fn safe_div(num: i64, den: i64) -> Result<i64, str>",
+        "fn safe_div(num: i64, den: i64) -> Result<str, str>"
+    )
+    return (
+        "Write an Axon program with safe_div(num: i64, den: i64) -> Result<i64, str> "
+        "and main that adds " + str(offset) + " to the quotient of safe_div(" +
+        str(num) + ", " + str(den) + "). Verify total == " + str(total) + ".",
+        src, broken,
+    )
+
+
+def _gen_grid_trace(seed: int) -> tuple[str, str, str]:
+    """Nested while loop summing (r * cols + c + offset)."""
+    rows = 2 + (seed % 19)
+    cols = 2 + ((seed // 19) % 19)
+    offset = 1 + ((seed // (19 * 19)) % 500)
+    total = 0
+    for r in range(rows):
+        for c in range(cols):
+            total += r * cols + c + offset
+    src = (
+        "fn main() -> i64 {\n"
+        "    let mut total = 0\n"
+        "    let mut r = 0\n"
+        "    while r < " + str(rows) + " {\n"
+        "        let mut c = 0\n"
+        "        while c < " + str(cols) + " {\n"
+        "            total = total + r * " + str(cols) + " + c + " + str(offset) + "\n"
+        "            c = c + 1\n"
+        "        }\n"
+        "        r = r + 1\n"
+        "    }\n"
+        "    println(\"grid_sum = {to_str(total)}\")\n"
+        "    if total == " + str(total) + " {\n"
+        "        0\n"
+        "    } else {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+    )
+    broken = src.replace("let mut total = 0", "let mut total: str = 0")
+    return (
+        "Write an Axon program with nested while loops summing (r * " + str(cols) +
+        " + c + " + str(offset) + ") over rows < " + str(rows) + ", cols < " + str(cols) +
+        ". Verify result == " + str(total) + ".",
+        src, broken,
+    )
+
+
 GENERATOR_FAMILIES: list[tuple[str, list]] = [
     ("arithmetic_recursion", [_gen_factorial, _gen_gcd, _gen_fibonacci, _gen_power, _gen_collatz]),
     ("loops", [_gen_loop_accumulator, _gen_while_loop, _gen_mutable_vars]),
@@ -830,6 +1161,14 @@ GENERATOR_FAMILIES: list[tuple[str, list]] = [
     ("arrays", [_gen_list_algorithm]),
     ("floats", [_gen_f64_math]),
     ("conditionals", [_gen_conditional]),
+    ("poly_eval", [_gen_poly_eval]),
+    ("dot_accum", [_gen_dot_accum]),
+    ("isqrt_search", [_gen_isqrt_search]),
+    ("lcg_checksum", [_gen_lcg_checksum]),
+    ("struct_rect_metrics", [_gen_struct_rect_metrics]),
+    ("enum_state_step", [_gen_enum_state_step]),
+    ("safe_div_result", [_gen_safe_div_result]),
+    ("grid_trace", [_gen_grid_trace]),
 ]
 
 
@@ -844,49 +1183,75 @@ def generate_parametric_ax_tasks(count: int = 800, seed: int = 42) -> list[dict[
     tasks: list[dict[str, Any]] = []
     seen_sigs: set[str] = set()
     attempts = 0
-    max_attempts = count * 15
+    max_attempts = max(count * 10, 5000)
+    workers = min(24, max(8, os.cpu_count() or 8))
 
     while len(tasks) < count and attempts < max_attempts:
-        attempts += 1
-        fi = (attempts - 1) % len(GENERATOR_FAMILIES)
-        family_name, gens = GENERATOR_FAMILIES[fi]
-        gen_fn = gens[(len(tasks) + attempts) % len(gens)]
-        seed_idx = attempts + rng.randint(0, 10000)
+        # Generate a batch of candidates, verify them concurrently
+        batch_size = min(max(count - len(tasks), 64) * 2, 512)
+        batch: list[tuple[int, str, str, str, str]] = []  # (idx, family, prompt, chosen, broken)
+        for _ in range(batch_size):
+            attempts += 1
+            fi = (attempts - 1) % len(GENERATOR_FAMILIES)
+            family_name, gens = GENERATOR_FAMILIES[fi]
+            gen_fn = gens[(len(tasks) + attempts) % len(gens)]
+            seed_idx = attempts * 1009 + rng.randint(0, 1000000)
 
-        try:
-            prompt, chosen_src, broken_src = gen_fn(seed_idx)
-        except Exception:
+            try:
+                prompt, chosen_src, broken_src = gen_fn(seed_idx)
+            except Exception:
+                continue
+
+            sig = hashlib.sha256(chosen_src.encode()).hexdigest()[:12]
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            batch.append((len(batch), family_name, prompt, chosen_src, broken_src))
+
+        if not batch:
             continue
 
-        sig = hashlib.sha256(chosen_src.encode()).hexdigest()[:12]
-        if sig in seen_sigs:
-            continue
-        seen_sigs.add(sig)
+        # Verify candidates concurrently
+        def _verify_candidate(idx_family_prompt_chosen_broken):
+            idx, family_name, prompt, chosen_src, broken_src = idx_family_prompt_chosen_broken
+            cr = verify_ax_source(chosen_src, axon_bin)
+            if not cr["ok"]:
+                return None
+            br = verify_ax_source(broken_src, axon_bin)
+            if br["ok"]:
+                return None
+            diagnostic = _extract_diagnostic(br)
+            return (idx, family_name, prompt, chosen_src, broken_src, diagnostic)
 
-        # Verify chosen passes check
-        chosen_result = verify_ax_source(chosen_src, axon_bin)
-        if not chosen_result["ok"]:
-            continue
+        verified: list[tuple] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_verify_candidate, item) for item in batch]
+            for fut in as_completed(futures):
+                try:
+                    result = fut.result()
+                    if result is not None:
+                        verified.append(result)
+                except Exception:
+                    pass
 
-        # Verify broken fails check
-        broken_result = verify_ax_source(broken_src, axon_bin)
-        if broken_result["ok"]:
-            continue
+        # Sort by original candidate index to preserve deterministic ordering
+        verified.sort(key=lambda x: x[0])
 
-        diagnostic = _extract_diagnostic(broken_result)
-        h = hashlib.sha256(chosen_src.encode()).digest()[0]
-        split = "val" if h < 26 else "train"
-
-        tasks.append({
-            "task_id": f"param_{_p(family_name)}_{len(tasks):04d}",
-            "source": "parametric",
-            "family": family_name,
-            "chosen_src": chosen_src,
-            "broken_src": broken_src,
-            "diagnostic": diagnostic,
-            "prompt": prompt,
-            "split": split,
-        })
+        for idx, family_name, prompt, chosen_src, broken_src, diagnostic in verified:
+            if len(tasks) >= count:
+                break
+            h = hashlib.sha256(chosen_src.encode()).digest()[0]
+            split = "val" if h < 26 else "train"
+            tasks.append({
+                "task_id": f"param_{_p(family_name)}_{len(tasks):04d}",
+                "source": "parametric",
+                "family": family_name,
+                "chosen_src": chosen_src,
+                "broken_src": broken_src,
+                "diagnostic": diagnostic,
+                "prompt": prompt,
+                "split": split,
+            })
 
     return tasks
 
@@ -1075,6 +1440,84 @@ class TestAxonLangDataFactory(unittest.TestCase):
         # Check receipt
         self.assertEqual(receipt["schema"], RECEIPT_SCHEMA)
         self.assertEqual(receipt["counts"]["total_tasks"], len(tasks))
+
+    def test_new_generators_distinct_and_verified(self):
+        """Verify all 8 new generators produce distinct tuples and pass axon check."""
+        new_gens = [
+            _gen_poly_eval, _gen_dot_accum, _gen_isqrt_search,
+            _gen_lcg_checksum, _gen_struct_rect_metrics, _gen_enum_state_step,
+            _gen_safe_div_result, _gen_grid_trace,
+        ]
+        test_seeds = [0, 1, 7, 42, 100, 500, 1234, 9999, 50000, 123456, 999999]
+
+        # Part 1: All generators produce distinct (prompt, chosen, broken) tuples
+        all_tuples = []
+        for gen_fn in new_gens:
+            name = gen_fn.__name__
+            for seed in test_seeds:
+                t = gen_fn(seed)
+                self.assertEqual(len(t), 3, f"{name}(seed={seed}) should return 3-tuple")
+                prompt, chosen, broken = t
+                self.assertIsInstance(prompt, str, f"{name}(seed={seed}) prompt not str")
+                self.assertIsInstance(chosen, str, f"{name}(seed={seed}) chosen not str")
+                self.assertIsInstance(broken, str, f"{name}(seed={seed}) broken not str")
+                self.assertGreater(len(chosen), 10, f"{name}(seed={seed}) chosen too short")
+                self.assertGreater(len(broken), 10, f"{name}(seed={seed}) broken too short")
+                self.assertNotEqual(chosen, broken, f"{name}(seed={seed}) chosen == broken")
+                all_tuples.append((name, seed, prompt, chosen, broken))
+
+        # Check all chosen_src are unique across seeds
+        chosen_set = set()
+        for name, seed, _, chosen, _ in all_tuples:
+            sig = hashlib.sha256(chosen.encode()).hexdigest()
+            self.assertNotIn(sig, chosen_set,
+                f"{name}(seed={seed}) produced duplicate chosen_src")
+            chosen_set.add(sig)
+
+        # Check all broken_src are unique across seeds
+        broken_set = set()
+        for name, seed, _, _, broken in all_tuples:
+            sig = hashlib.sha256(broken.encode()).hexdigest()
+            self.assertNotIn(sig, broken_set,
+                f"{name}(seed={seed}) produced duplicate broken_src")
+            broken_set.add(sig)
+
+        # Part 2: Verify a sample from each generator passes axon check
+        # (only if axon binary is available)
+        try:
+            axon_bin = resolve_axon_bin()
+        except FileNotFoundError:
+            return  # skip axon-dependent checks
+
+        for gen_fn in new_gens:
+            name = gen_fn.__name__
+            # Test with seed 42
+            prompt, chosen, broken = gen_fn(42)
+
+            chosen_result = verify_ax_source(chosen, axon_bin)
+            self.assertTrue(
+                chosen_result["ok"],
+                f"{name}(seed=42) chosen_src failed axon check: {chosen_result['stderr'][:300]}"
+            )
+
+            broken_result = verify_ax_source(broken, axon_bin)
+            self.assertFalse(
+                broken_result["ok"],
+                f"{name}(seed=42) broken_src should fail axon check but passed"
+            )
+
+            # Also test with a large seed
+            prompt, chosen, broken = gen_fn(999999)
+            chosen_result = verify_ax_source(chosen, axon_bin)
+            self.assertTrue(
+                chosen_result["ok"],
+                f"{name}(seed=999999) chosen_src failed axon check: {chosen_result['stderr'][:300]}"
+            )
+            broken_result = verify_ax_source(broken, axon_bin)
+            self.assertFalse(
+                broken_result["ok"],
+                f"{name}(seed=999999) broken_src should fail axon check but passed"
+            )
 
     def test_repo_mining(self):
         """Mine up to 10 .ax files from the repo examples directory."""
