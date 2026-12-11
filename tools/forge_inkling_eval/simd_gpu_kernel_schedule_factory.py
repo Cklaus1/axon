@@ -126,7 +126,7 @@ def pillar_gpu_smem(inputs: dict[str, Any]) -> dict[str, Any]:
 
 def pillar_gpu_coalesce(inputs: dict[str, Any]) -> dict[str, Any]:
     """32-lane warp global memory coalescing oracle."""
-    se = inputs["stride_elems"]; eb = inputs["elem_bytes"]; cl = 128
+    se = inputs["stride_elems"]; eb = inputs["elem_bytes"]; cl = inputs["cacheline"]
     ul = len({(lane * se * eb) // cl for lane in range(32)})
     ml = (32 * eb + cl - 1) // cl
     eff = round(100.0 * ml / ul, 4)
@@ -150,11 +150,11 @@ def pillar_simd_evex(inputs: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def gen_simd_tile(rng: random.Random) -> dict[str, Any]:
-    tm = rng.choice([16, 32, 48, 64, 96])
-    tn = rng.choice([16, 32, 64, 128])
-    tk = rng.choice([16, 32, 64])
+    tm = rng.randint(1, 64)
+    tn = rng.randint(4, 128)
+    tk = rng.randint(8, 256)
     eb = rng.choice([4, 8])
-    l1 = rng.choice([32768, 49152, 65536, 98304, 131072])
+    l1 = rng.choice([32768, 49152, 65536, 98304, 131072, 196608])
     inputs = {"tile_m": tm, "tile_n": tn, "tile_k": tk, "elem_bytes": eb, "l1_bytes": l1}
     ans = pillar_simd_tile(inputs)
     bad = dict(ans)
@@ -169,10 +169,10 @@ def gen_simd_tile(rng: random.Random) -> dict[str, Any]:
 
 
 def gen_gpu_smem(rng: random.Random) -> dict[str, Any]:
-    rw = rng.choice([8, 16, 32, 33, 64, 65, 128])
-    sw = rng.choice([1, 2, 4, 8, 16, 32, 33, 64, 65])
-    tpb = rng.choice([32, 64, 128, 256, 512, 1024])
-    rpt = rng.choice([16, 32, 64, 128, 256])
+    rw = rng.randint(16, 512)
+    sw = rng.randint(1, 256)  # uniform: mixes multiples of 2/4/8/16/32 with odd values
+    tpb = rng.choice([32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 1024])
+    rpt = rng.randint(16, 255)
     inputs = {"row_words": rw, "stride_words": sw,
               "threads_per_block": tpb, "regs_per_thread": rpt}
     ans = pillar_gpu_smem(inputs)
@@ -184,9 +184,10 @@ def gen_gpu_smem(rng: random.Random) -> dict[str, Any]:
 
 
 def gen_gpu_coalesce(rng: random.Random) -> dict[str, Any]:
-    se = rng.choice([1, 2, 4, 8, 16, 32, 33, 64, 128, 256])
-    eb = rng.choice([4, 8, 16, 32])
-    inputs = {"stride_elems": se, "elem_bytes": eb}
+    se = rng.randint(1, 512)
+    eb = rng.choice([1, 2, 4, 8, 16])
+    cl = rng.choice([64, 128, 256])
+    inputs = {"stride_elems": se, "elem_bytes": eb, "cacheline": cl}
     ans = pillar_gpu_coalesce(inputs)
     bad = dict(ans)
     bad["coalesced"] = not ans["coalesced"]
@@ -197,8 +198,8 @@ def gen_gpu_coalesce(rng: random.Random) -> dict[str, Any]:
 
 def gen_simd_evex(rng: random.Random) -> dict[str, Any]:
     d = rng.randint(0, 31)
-    s1 = rng.randint(0, 15)
-    s2 = rng.randint(0, 7)
+    s1 = rng.randint(0, 31)
+    s2 = rng.randint(0, 31)
     w = rng.choice([0, 1])
     pp = rng.choice([0, 1, 2, 3])
     mm = rng.choice([1, 2, 3])
@@ -219,7 +220,8 @@ _PROMPTS: dict[str, Any] = {
                             f"eb={i['elem_bytes']} l1={i['l1_bytes']}"),
     "gpu_smem": lambda i: (f"@gpu.smem rw={i['row_words']} sw={i['stride_words']} "
                            f"tpb={i['threads_per_block']} rpt={i['regs_per_thread']}"),
-    "gpu_coalesce": lambda i: (f"@gpu.coalesce se={i['stride_elems']} eb={i['elem_bytes']}"),
+    "gpu_coalesce": lambda i: (f"@gpu.coalesce se={i['stride_elems']} eb={i['elem_bytes']} "
+                            f"cl={i['cacheline']}"),
     "simd_evex": lambda i: (f"@simd.evex dst={i['dst']} src1={i['src1']} src2={i['src2']} "
                             f"w={i['w']} pp={i['pp']} mm={i['mm']}"),
 }
@@ -308,7 +310,7 @@ class SimdGpuKernelScheduleFactoryTests(unittest.TestCase):
         self.assertGreater(r["occ_pct"], 0.0)
 
     def test_gpu_coalesce_coalesced(self) -> None:
-        inp = {"stride_elems": 1, "elem_bytes": 4}
+        inp = {"stride_elems": 1, "elem_bytes": 4, "cacheline": 128}
         r = pillar_gpu_coalesce(inp)
         self.assertTrue(r["coalesced"])
         self.assertEqual(r["unique_lines"], r["min_lines"])
@@ -318,6 +320,12 @@ class SimdGpuKernelScheduleFactoryTests(unittest.TestCase):
         r = pillar_simd_evex(inp)
         self.assertEqual(len(r["bytes_hex"]), 5)
         self.assertEqual(r["bytes_hex"][0], "62")  # EVEX prefix
+
+    def test_prompt_uniqueness(self) -> None:
+        rng = random.Random(42)
+        prompts = [_GENS[i % len(_GENS)](rng)["prompt"] for i in range(400)]
+        frac = len(set(prompts)) / len(prompts)
+        self.assertGreaterEqual(frac, 0.95)
 
     def test_build_determinism_zero_english_and_guards(self) -> None:
         with self.assertRaises(ValueError):
