@@ -72,6 +72,50 @@ NAS_AVATAR_BACKENDS: dict[str, Path] = {
     "z_image_turbo": Path("/mnt/nas/Models/hf-research/Tongyi-MAI--Z-Image-Turbo"),
 }
 
+GENDER_OPTIONS: tuple[str, ...] = ("feminine", "masculine", "androgynous", "non_binary")
+
+HAIR_STYLES: tuple[str, ...] = (
+    "flowing_long", "wavy_shoulder", "ponytail", "twin_braids", "bob_cut", "cropped",
+    "mohawk_cyber", "afro_curls", "slick_back", "hood", "bald",
+)
+
+# Legacy hair style aliases (kept for backwards compatibility with saved traits / presets).
+HAIR_STYLE_ALIASES: dict[str, str] = {
+    "braided": "twin_braids",
+    "cyber_bob": "bob_cut",
+    "bob": "bob_cut",
+}
+
+HAIR_PHYSICS_MODES: tuple[str, ...] = (
+    "wind_flow", "bouncy_spring", "zero_g_float", "sleek_damped", "static",
+)
+
+SKIN_TONE_PRESETS: dict[str, tuple[int, int, int]] = {
+    "porcelain": (250, 224, 210),
+    "fair": (242, 205, 187),
+    "light": (232, 198, 178),
+    "olive": (208, 176, 138),
+    "tan": (188, 148, 112),
+    "brown": (152, 108, 76),
+    "deep": (112, 74, 50),
+    "ebony": (84, 52, 36),
+    "dusk_violet": (196, 158, 214),
+    "fae_cyan": (176, 224, 226),
+    "ash_grey": (206, 206, 214),
+    "amber_warm": (246, 208, 158),
+}
+
+EYE_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
+    "emerald": (40, 235, 190),
+    "glacier_blue": (85, 195, 255),
+    "amber": (255, 175, 50),
+    "violet": (165, 95, 255),
+    "hazel": (175, 135, 70),
+    "steel_grey": (150, 160, 172),
+    "nebula_pink": (255, 115, 220),
+    "obsidian": (30, 30, 38),
+}
+
 
 class AvatarCreatorSafetyError(ValueError):
     """Raised when a forbidden GPU-1, frozen baseline, or Holdout-B target is passed."""
@@ -122,7 +166,7 @@ class AvatarTraits:
     height_m: float = 1.72
     build_ratio: float = 1.0
     skin_tone_rgb: tuple[int, int, int] = (232, 198, 178)
-    hair_style: str = "flowing_long"  # flowing_long | cropped | braided | cyber_bob | hood
+    hair_style: str = "flowing_long"  # any of HAIR_STYLES (legacy aliases: braided, cyber_bob)
     hair_color_rgb: tuple[int, int, int] = (26, 46, 52)
     eye_color_rgb: tuple[int, int, int] = (40, 235, 190)
     armor_primary_rgb: tuple[int, int, int] = (24, 175, 132)
@@ -132,6 +176,9 @@ class AvatarTraits:
     accessories: list[str] = field(default_factory=lambda: ["emerald_core", "floating_lantern"])
     expression: str = "neutral"  # neutral | talking | listening | laughing | smiling
     portrait_path: str = ""
+    gender: str = "androgynous"
+    hair_physics_mode: str = "wind_flow"
+    hair_stiffness: float = 0.45
 
     def compute_merkle_id(self) -> str:
         return _sha256_json(asdict(self))
@@ -159,6 +206,12 @@ class Deformable3DGSAvatar:
         bones_b: list[int] = []
         weights: list[list[float]] = []
         regions: list[str] = []  # head_jaw | head_smile | head_eye | head_brow | hair | torso | arm_l | arm_r | leg_l | leg_r
+        # Gender silhouette scaling: masculine broader shoulders/torso, feminine defined hips, androgynous/non_binary balanced.
+        g = str(getattr(traits, "gender", "androgynous") or "androgynous").strip().lower()
+        shoulder_x = 1.12 if g == "masculine" else (0.92 if g == "feminine" else 1.0)
+        torso_x = 1.08 if g == "masculine" else (0.96 if g == "feminine" else 1.0)
+        hip_x = 1.0 if g == "masculine" else (1.10 if g == "feminine" else 1.0)
+        hair_style = HAIR_STYLE_ALIASES.get(str(traits.hair_style).strip().lower(), str(traits.hair_style).strip().lower())
 
         def _add_ellipsoid(
             center: tuple[float, float, float],
@@ -169,6 +222,7 @@ class Deformable3DGSAvatar:
             b1: int,
             region: str,
             w0: float = 0.8,
+            sz: float = 1.0,
         ) -> None:
             u = rng.uniform(0.0, 2.0 * math.pi, n)
             v = np.arccos(rng.uniform(-1.0, 1.0, n))
@@ -176,7 +230,7 @@ class Deformable3DGSAvatar:
                 x = center[0] + radii[0] * math.sin(vi) * math.cos(ui)
                 y = center[1] + radii[1] * math.cos(vi)
                 z = center[2] + radii[2] * math.sin(vi) * math.sin(ui)
-                pts.append([x * b_scale, y * h_scale, z * b_scale])
+                pts.append([x * b_scale, y * h_scale, z * b_scale * sz])
                 shade = 0.88 + 0.22 * math.sin(vi)
                 cols.append([int(np.clip(c * shade, 0, 255)) for c in rgb])
                 bones_a.append(b0)
@@ -186,10 +240,76 @@ class Deformable3DGSAvatar:
 
         # Head + Face (front +Z has eyes, mouth/jaw, cheeks, brows for real 360° deformation!)
         _add_ellipsoid((0.0, 1.56, 0.0), (0.11, 0.135, 0.115), 240, traits.skin_tone_rgb, 4, 3, "head_base", 0.9)
-        # Hair volume around back/top/sides
-        hair_y = 1.60 if traits.hair_style != "flowing_long" else 1.54
-        hair_ry = 0.14 if traits.hair_style != "flowing_long" else 0.24
-        _add_ellipsoid((0.0, hair_y, -0.045), (0.125, hair_ry, 0.115), 220, traits.hair_color_rgb, 4, 3, "hair", 0.85)
+
+        # Hair: distinct 3D geometry per HAIR_STYLE in canonical unscaled model space
+        # (_add_hair_cluster applies h_scale once, matching _add_ellipsoid).
+        y_crown = 1.66
+
+        def _add_hair_cluster(
+            center: tuple[float, float, float],
+            radii: tuple[float, float, float],
+            n: int,
+            b0: int = 4,
+            b1: int = 3,
+            region: str = "hair",
+        ) -> None:
+            u = rng.uniform(0.0, 2.0 * math.pi, n)
+            v = np.arccos(rng.uniform(-1.0, 1.0, n))
+            for ui, vi in zip(u, v):
+                x = center[0] + radii[0] * math.sin(vi) * math.cos(ui)
+                y = center[1] + radii[1] * math.cos(vi)
+                z = center[2] + radii[2] * math.sin(vi) * math.sin(ui)
+                pts.append([x * b_scale, y * h_scale, z * b_scale])
+                shade = 0.86 + 0.24 * math.cos(vi)
+                cols.append([int(np.clip(c * shade, 0, 255)) for c in traits.hair_color_rgb])
+                bones_a.append(b0)
+                bones_b.append(b1)
+                weights.append([0.85, round(1.0 - 0.85, 4)])
+                regions.append(region)
+
+        if hair_style != "bald":
+            _add_hair_cluster((0.0, y_crown - 0.045, 0.0), (0.118, 0.075, 0.108), 90)
+            if hair_style == "flowing_long":
+                # Long cascading back strands from crown down to mid-back.
+                for k in range(26):
+                    ang = (k / 26.0) * 2.0 * math.pi
+                    cx, cz = 0.105 * math.cos(ang), -0.085 + 0.055 * math.sin(ang)
+                    for s_i in range(7):
+                        t = s_i / 6.0
+                        sway = 0.05 * math.sin(1.6 * math.pi * t + k)
+                        _add_hair_cluster((cx + sway, y_crown - 0.08 - 0.42 * t, cz + 0.03 * sway), (0.02, 0.045, 0.02), 3)
+            elif hair_style == "wavy_shoulder":
+                for k in range(22):
+                    ang = (k / 22.0) * 2.0 * math.pi
+                    cx, cz = 0.105 * math.cos(ang), 0.055 * math.sin(ang)
+                    for s_i in range(5):
+                        t = s_i / 4.0
+                        sway = 0.035 * math.sin(1.2 * math.pi * t + k)
+                        _add_hair_cluster((cx + sway, y_crown - 0.06 - 0.22 * t, cz), (0.022, 0.035, 0.022), 3)
+            elif hair_style == "ponytail":
+                for s_i in range(11):
+                    t = s_i / 10.0
+                    _add_hair_cluster((0.0, y_crown - 0.05 - 0.30 * t, -0.13 - 0.10 * t), (0.028 - 0.014 * t, 0.04, 0.028 - 0.014 * t), 4)
+            elif hair_style == "twin_braids":
+                for side in (-1.0, 1.0):
+                    for s_i in range(9):
+                        t = s_i / 8.0
+                        _add_hair_cluster((side * 0.085, y_crown - 0.06 - 0.26 * t, -0.02), (0.024, 0.034, 0.024), 3)
+            elif hair_style == "bob_cut":
+                _add_hair_cluster((0.0, y_crown - 0.10, -0.04), (0.125, 0.085, 0.115), 150)
+            elif hair_style == "cropped":
+                _add_hair_cluster((0.0, y_crown - 0.02, 0.0), (0.112, 0.045, 0.102), 130)
+            elif hair_style == "mohawk_cyber":
+                for s_i in range(9):
+                    t = s_i / 8.0
+                    hh = 0.09 * (1.0 - abs(2.0 * t - 1.0))
+                    _add_hair_cluster((0.0, y_crown + 0.02 - 0.10 * abs(2.0 * t - 1.0), -0.10 + 0.20 * t), (0.016, 0.05 + hh, 0.02), 4)
+            elif hair_style == "afro_curls":
+                _add_hair_cluster((0.0, y_crown + 0.01, -0.01), (0.155, 0.135, 0.15), 190)
+            elif hair_style == "slick_back":
+                _add_hair_cluster((0.0, y_crown - 0.035, -0.06), (0.112, 0.05, 0.10), 110)
+            elif hair_style == "hood":
+                _add_hair_cluster((0.0, y_crown - 0.05, -0.03), (0.155, 0.125, 0.155), 170)
         # Expressive facial feature splat clusters (eyes, brows, lips/jaw, cheeks) on +Z face
         for side in (-1.0, 1.0):
             _add_ellipsoid((side * 0.042, 1.585, 0.105), (0.018, 0.012, 0.012), 28, traits.eye_color_rgb, 4, 4, "head_eye", 1.0)
@@ -197,21 +317,21 @@ class Deformable3DGSAvatar:
             _add_ellipsoid((side * 0.055, 1.545, 0.095), (0.022, 0.016, 0.014), 20, traits.skin_tone_rgb, 4, 4, "head_smile", 1.0)
         _add_ellipsoid((0.0, 1.505, 0.106), (0.032, 0.014, 0.016), 44, (198, 92, 96), 4, 4, "head_jaw", 1.0)
 
-        # Torso + Emerald-Obsidian Couture Armor + Glowing Core
-        _add_ellipsoid((0.0, 1.18, 0.0), (0.18, 0.27, 0.125), 340, traits.armor_primary_rgb, 2, 1, "torso", 0.75)
-        _add_ellipsoid((0.0, 0.90, 0.0), (0.16, 0.16, 0.115), 180, traits.armor_accent_rgb, 0, 1, "torso", 0.8)
+        # Torso + Emerald-Obsidian Couture Armor + Glowing Core (gender-scaled silhouette)
+        _add_ellipsoid((0.0, 1.18, 0.0), (0.18 * torso_x, 0.27, 0.125), 340, traits.armor_primary_rgb, 2, 1, "torso", 0.75, sz=torso_x)
+        _add_ellipsoid((0.0, 0.90, 0.0), (0.16 * hip_x, 0.16, 0.115), 180, traits.armor_accent_rgb, 0, 1, "torso", 0.8, sz=hip_x)
         if "emerald_core" in traits.accessories:
             _add_ellipsoid((0.0, 1.24, 0.125), (0.055, 0.075, 0.03), 65, (60, 255, 205), 2, 2, "torso", 1.0)
 
         # Arms (Left & Right shoulders/elbows/wrists for wave/hug/handshake 3D deformation!)
-        _add_ellipsoid((-0.26, 1.24, 0.0), (0.055, 0.16, 0.055), 110, traits.armor_accent_rgb, 5, 7, "arm_l", 0.65)
-        _add_ellipsoid((-0.30, 0.98, 0.02), (0.045, 0.14, 0.045), 90, traits.armor_primary_rgb, 7, 9, "arm_l", 0.7)
-        _add_ellipsoid((0.26, 1.24, 0.0), (0.055, 0.16, 0.055), 110, traits.armor_accent_rgb, 6, 8, "arm_r", 0.65)
-        _add_ellipsoid((0.30, 0.98, 0.02), (0.045, 0.14, 0.045), 90, traits.armor_primary_rgb, 8, 10, "arm_r", 0.7)
+        _add_ellipsoid((-0.26 * shoulder_x, 1.24, 0.0), (0.055, 0.16, 0.055), 110, traits.armor_accent_rgb, 5, 7, "arm_l", 0.65, sz=shoulder_x)
+        _add_ellipsoid((-0.30 * shoulder_x, 0.98, 0.02), (0.045, 0.14, 0.045), 90, traits.armor_primary_rgb, 7, 9, "arm_l", 0.7, sz=shoulder_x)
+        _add_ellipsoid((0.26 * shoulder_x, 1.24, 0.0), (0.055, 0.16, 0.055), 110, traits.armor_accent_rgb, 6, 8, "arm_r", 0.65, sz=shoulder_x)
+        _add_ellipsoid((0.30 * shoulder_x, 0.98, 0.02), (0.045, 0.14, 0.045), 90, traits.armor_primary_rgb, 8, 10, "arm_r", 0.7, sz=shoulder_x)
 
         # Legs (Left & Right)
-        _add_ellipsoid((-0.10, 0.48, 0.0), (0.068, 0.42, 0.068), 180, traits.armor_primary_rgb, 11, 13, "leg_l", 0.65)
-        _add_ellipsoid((0.10, 0.48, 0.0), (0.068, 0.42, 0.068), 180, traits.armor_primary_rgb, 12, 14, "leg_r", 0.65)
+        _add_ellipsoid((-0.10 * hip_x, 0.48, 0.0), (0.068, 0.42, 0.068), 180, traits.armor_primary_rgb, 11, 13, "leg_l", 0.65, sz=hip_x)
+        _add_ellipsoid((0.10 * hip_x, 0.48, 0.0), (0.068, 0.42, 0.068), 180, traits.armor_primary_rgb, 12, 14, "leg_r", 0.65, sz=hip_x)
 
         self.base_positions = np.asarray(pts, dtype=np.float32)
         self.colors_u8 = np.asarray(cols, dtype=np.uint8)
@@ -225,14 +345,68 @@ class Deformable3DGSAvatar:
         *,
         pose_action: str = "idle",
         blendshapes: dict[str, float] | None = None,
+        time_s: float = 0.0,
+        wind_vec: tuple[float, float, float] = (0.35, 0.0, 0.15),
+        head_vel: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> np.ndarray:
-        """Deform all 3D Gaussian splats coherently by full-body pose + 12 ARKit facial blendshapes."""
+        """Deform all 3D Gaussian splats coherently by full-body pose + 12 ARKit facial blendshapes.
+
+        Root-pinned physically plausible hair animation (``time_s``, ``wind_vec``, ``head_vel``):
+        tip flexibility grows quadratically with distance below the scalp crown (``1.66 * h_scale``),
+        scaled by ``(1.15 - hair_stiffness)``; ``'static'`` mode emits strictly zero displacement.
+        """
         bs = blendshapes or {}
         pos = self.base_positions.copy()
         jaw = float(np.clip(bs.get("jaw_open", 0.0), 0.0, 1.0))
         smile = 0.5 * (float(bs.get("mouth_smile_left", 0.0)) + float(bs.get("mouth_smile_right", 0.0)))
         brow = float(np.clip(bs.get("brow_inner_up", 0.0), 0.0, 1.0))
         blink = 0.5 * (float(bs.get("eye_blink_left", 0.0)) + float(bs.get("eye_blink_right", 0.0)))
+
+        h_scale = float(np.clip(self.traits.height_m / 1.72, 0.78, 1.30))
+        y_crown = 1.66 * h_scale
+        stiffness = float(np.clip(getattr(self.traits, "hair_stiffness", 0.45), 0.0, 1.0))
+        phys_mode = str(getattr(self.traits, "hair_physics_mode", "wind_flow") or "wind_flow").strip().lower()
+        w_speed = math.sqrt(max(0.0, wind_vec[0] ** 2 + wind_vec[1] ** 2 + wind_vec[2] ** 2))
+        hvx = float(np.clip(head_vel[0], -2.0, 2.0))
+        hvy = float(np.clip(head_vel[1], -2.0, 2.0))
+        hvz = float(np.clip(head_vel[2], -2.0, 2.0))
+        hair_mask = np.array([reg == "hair" for reg in self.regions], dtype=bool)
+        if phys_mode != "static" and hair_mask.any():
+            root_y = pos[hair_mask, 1]
+            flex = np.clip((y_crown - root_y) / max(1e-6, y_crown - 1.35 * h_scale), 0.0, 1.0)
+            flex = flex * flex * (1.15 - stiffness)  # quadratic tip flexibility, scaled by stiffness
+            dx = np.zeros(len(pos))
+            dy = np.zeros(len(pos))
+            dz = np.zeros(len(pos))
+            ph = pos[hair_mask, 0] * 2.0 + pos[hair_mask, 2] * 2.0
+            if phys_mode == "wind_flow":
+                sway = w_speed * 0.10 * flex * np.sin(2.0 * math.pi * (1.3 * time_s) + ph)
+                wave = 0.035 * w_speed * flex * np.sin(6.0 * math.pi * (1.0 * time_s) - root_y * 8.0)
+                dx[hair_mask] = sway * 0.85 + wave * 0.35
+                dz[hair_mask] = sway * 0.55 + wave
+                dy[hair_mask] = 0.02 * w_speed * flex * np.cos(2.0 * math.pi * (1.3 * time_s) + ph)
+            elif phys_mode == "bouncy_spring":
+                decay = math.exp(-3.0 * time_s)
+                bounce = 0.06 * decay * np.sin(8.0 * math.pi * time_s) * flex
+                dy[hair_mask] = bounce - 0.05 * decay * (hvy * flex)
+                dx[hair_mask] = -0.06 * decay * (hvx * flex)
+                dz[hair_mask] = -0.06 * decay * (hvz * flex)
+            elif phys_mode == "zero_g_float":
+                drift = 0.03 * flex
+                curl = 0.02 * flex * np.sin(1.6 * math.pi * (0.7 * time_s) + ph)
+                dx[hair_mask] = curl * 0.7
+                dy[hair_mask] = drift + 0.015 * flex * np.cos(1.1 * math.pi * (0.9 * time_s) + ph)
+                dz[hair_mask] = curl * 0.5
+            elif phys_mode == "sleek_damped":
+                dx[hair_mask] = 0.012 * flex * np.sin(1.0 * math.pi * (0.8 * time_s) + ph)
+                dz[hair_mask] = 0.010 * flex * np.cos(1.0 * math.pi * (0.8 * time_s) + ph)
+            if pose_action == "jump":
+                # Whole body lifts; hair trails downward behind the motion.
+                pos[:, 1] += 0.35 * abs(math.sin(2.0 * math.pi * 1.5 * time_s))
+                dy[hair_mask] -= 0.05 * abs(math.sin(2.0 * math.pi * 1.5 * time_s))
+            pos[hair_mask, 0] += dx[hair_mask]
+            pos[hair_mask, 1] += dy[hair_mask]
+            pos[hair_mask, 2] += dz[hair_mask]
 
         for i, reg in enumerate(self.regions):
             if reg == "head_jaw" and jaw > 0.0:
@@ -449,6 +623,18 @@ class PlayerCharacterCreator:
                 self.current.build_ratio = round(float(np.clip(float(v), 0.75, 1.35)), 3)
             elif k == "voice_pitch":
                 self.current.voice_pitch = round(float(np.clip(float(v), 0.70, 1.35)), 3)
+            elif k == "hair_stiffness":
+                self.current.hair_stiffness = round(float(np.clip(float(v), 0.05, 1.0)), 3)
+            elif k == "gender":
+                g = str(v).strip().lower()
+                self.current.gender = g if g in GENDER_OPTIONS else "androgynous"
+            elif k == "hair_physics_mode":
+                m = str(v).strip().lower()
+                self.current.hair_physics_mode = m if m in HAIR_PHYSICS_MODES else "wind_flow"
+            elif k == "hair_style":
+                h = str(v).strip().lower()
+                h = HAIR_STYLE_ALIASES.get(h, h)
+                self.current.hair_style = h if h in HAIR_STYLES else "flowing_long"
             elif k.endswith("_rgb") and isinstance(v, (list, tuple)) and len(v) == 3:
                 setattr(self.current, k, tuple(int(np.clip(int(c), 0, 255)) for c in v))
             elif k == "accessories" and isinstance(v, list):
@@ -462,9 +648,14 @@ class PlayerCharacterCreator:
         self._push_undo()
         self.current.height_m = round(float(rng.uniform(1.56, 1.96)), 3)
         self.current.build_ratio = round(float(rng.uniform(0.84, 1.22)), 3)
-        self.current.hair_style = ("flowing_long", "cropped", "braided", "cyber_bob", "hood")[int(rng.integers(0, 5))]
+        self.current.gender = GENDER_OPTIONS[int(rng.integers(0, len(GENDER_OPTIONS)))]
+        self.current.hair_style = HAIR_STYLES[int(rng.integers(0, len(HAIR_STYLES)))]
+        self.current.hair_physics_mode = HAIR_PHYSICS_MODES[int(rng.integers(0, len(HAIR_PHYSICS_MODES)))]
+        self.current.hair_stiffness = round(float(rng.uniform(0.05, 1.0)), 3)
+        self.current.skin_tone_rgb = SKIN_TONE_PRESETS[list(SKIN_TONE_PRESETS)[int(rng.integers(0, len(SKIN_TONE_PRESETS)) )]]
         self.current.armor_primary_rgb = tuple(int(x) for x in rng.integers(25, 220, 3))
-        self.current.eye_color_rgb = tuple(int(x) for x in rng.integers(40, 255, 3))
+        self.current.eye_color_rgb = EYE_COLOR_PRESETS[list(EYE_COLOR_PRESETS)[int(rng.integers(0, len(EYE_COLOR_PRESETS)))]]
+        self.current.hair_color_rgb = tuple(int(x) for x in rng.integers(20, 250, 3))
         return {"ok": True, "traits": asdict(self.current), "merkle_id": self.current.compute_merkle_id()}
 
     def undo(self) -> dict[str, Any]:
@@ -525,26 +716,74 @@ def render_avatar_creator_html() -> str:
     <option value="vega_starlight_synth">Vega — Starlight Synth</option>
   </select>
 
+  <label>Gender / Presentation</label>
+  <select id="genderSel">
+    <option value="androgynous">Androgynous</option>
+    <option value="masculine">Masculine</option>
+    <option value="feminine">Feminine</option>
+    <option value="non_binary">Non-Binary</option>
+  </select>
+
+  <label>Skin Tone</label>
+  <div class="row" id="skinSwatches"></div>
+  <input id="skinColor" type="color" value="#e8c6b2" style="width:100%;height:28px;background:none;border:none;" />
+
+  <label>Hair Style</label>
+  <select id="hairStyleSel">
+    <option value="flowing_long">Flowing Long</option>
+    <option value="wavy_shoulder">Wavy Shoulder</option>
+    <option value="ponytail">Ponytail</option>
+    <option value="twin_braids">Twin Braids</option>
+    <option value="bob_cut">Bob Cut</option>
+    <option value="cropped">Cropped</option>
+    <option value="mohawk_cyber">Mohawk Cyber</option>
+    <option value="afro_curls">Afro Curls</option>
+    <option value="slick_back">Slick Back</option>
+    <option value="hood">Hood</option>
+    <option value="bald">Bald</option>
+  </select>
+
+  <label>Hair Color</label>
+  <input id="hairColor" type="color" value="#1a2e34" style="width:100%;height:28px;background:none;border:none;" />
+
+  <label>Eye Color</label>
+  <div class="row" id="eyeSwatches"></div>
+  <input id="eyeColor" type="color" value="#2df5c3" style="width:100%;height:28px;background:none;border:none;" />
+
+  <label>Hair Animation Mode</label>
+  <select id="hairPhysicsSel">
+    <option value="wind_flow">Wind Flow</option>
+    <option value="bouncy_spring">Bouncy Spring</option>
+    <option value="zero_g_float">Zero-G Float</option>
+    <option value="sleek_damped">Sleek Damped</option>
+    <option value="static">Static</option>
+  </select>
+  <label>Wind Speed (<span id="windVal">0.38</span>)</label>
+  <input id="windRange" type="range" min="0" max="2" step="0.02" value="0.38" />
+
   <label>Height (<span id="hVal">1.72</span> m)</label>
   <input id="hRange" type="range" min="1.45" max="2.10" step="0.01" value="1.72" />
 
   <label>Build Ratio (<span id="bVal">1.00</span>)</label>
   <input id="bRange" type="range" min="0.80" max="1.30" step="0.02" value="1.00" />
 
-  <label>Primary Armor Hue</label>
-  <input id="armorColor" type="color" value="#14b286" style="width:100%;height:32px;background:none;border:none;" />
+  <label>Voice Pitch (<span id="vpVal">1.00</span>)</label>
+  <input id="vpRange" type="range" min="0.70" max="1.35" step="0.01" value="1.00" />
 
-  <label>Eye Glow Color</label>
-  <input id="eyeColor" type="color" value="#2df5c3" style="width:100%;height:32px;background:none;border:none;" />
+  <label>Primary Armor Hue</label>
+  <input id="armorColor" type="color" value="#14b286" style="width:100%;height:28px;background:none;border:none;" />
 
   <label>Live 360° Facial &amp; Body Action Test</label>
   <div class="row">
-    <button onclick="setAction('idle','neutral')">Idle</button>
-    <button onclick="setAction('idle','talking')">Talk</button>
+    <button onclick="setAction('idle','idle')">Idle</button>
     <button onclick="setAction('idle','listening')">Listen</button>
+    <button onclick="setAction('idle','talking')">Talk</button>
     <button onclick="setAction('idle','laughing')">Laugh</button>
-    <button onclick="setAction('wave','smiling')">Wave</button>
-    <button onclick="setAction('hug','smiling')">Hug</button>
+    <button onclick="setAction('idle','smirk')">Smirk</button>
+    <button onclick="setAction('idle','surprised')">Surprised</button>
+    <button onclick="setAction('wave','smirk')">Wave</button>
+    <button onclick="setAction('hug','smirk')">Hug</button>
+    <button onclick="setAction('jump','surprised')">Jump</button>
   </div>
 
   <label>Save Custom Avatar into Data Factory Library</label>
@@ -566,14 +805,30 @@ const cv = document.getElementById('stage'), ctx = cv.getContext('2d');
 let W = cv.width = window.innerWidth - 360, H = cv.height = window.innerHeight;
 window.addEventListener('resize', () => { W = cv.width = window.innerWidth - 360; H = cv.height = window.innerHeight; });
 let yaw = 0.0, dragging = false, lx = 0, curPose = 'idle', curExpr = 'listening', armorHex = '#14b286', eyeHex = '#2df5c3', hScale = 1.0, bScale = 1.0;
+let curGender = 'androgynous', curHair = 'flowing_long', hairHex = '#1a2e34', skinHex = '#e8c6b2', curPhys = 'wind_flow', windSpeed = 0.38;
 cv.addEventListener('mousedown', e => { dragging = true; lx = e.clientX; });
 window.addEventListener('mouseup', () => dragging = false);
 window.addEventListener('mousemove', e => { if (dragging) { yaw += (e.clientX - lx) * 0.01; lx = e.clientX; } });
 function setAction(p, ex) { curPose = p; curExpr = ex; document.getElementById('statusBox').textContent = `Pose: ${p} · Expression: ${ex}`; }
 document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = e.target.value; };
 document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = e.target.value; };
+document.getElementById('vpRange').oninput = e => { document.getElementById('vpVal').textContent = parseFloat(e.target.value).toFixed(2); };
 document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; };
 document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; };
+document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; };
+document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; };
+document.getElementById('genderSel').onchange = e => { curGender = e.target.value; postCustom({ op: 'tweak', patch: { gender: e.target.value } }); };
+document.getElementById('hairStyleSel').onchange = e => { curHair = e.target.value; postCustom({ op: 'tweak', patch: { hair_style: e.target.value } }); };
+document.getElementById('hairPhysicsSel').onchange = e => { curPhys = e.target.value; postCustom({ op: 'tweak', patch: { hair_physics_mode: e.target.value } }); };
+document.getElementById('windRange').oninput = e => { windSpeed = parseFloat(e.target.value); document.getElementById('windVal').textContent = windSpeed.toFixed(2); };
+const SKIN_PRESETS = ['#fadfd2','#f2c9bb','#e8c6b2','#d0b08a','#bc9470','#986c4c','#704a32','#543424'];
+const EYE_PRESETS = ['#28ebbe','#55c3ff','#ffaf32','#a55fff','#af8746','#96a0ac','#ff73dc','#1e1e26'];
+(function () {
+  const ss = document.getElementById('skinSwatches');
+  SKIN_PRESETS.forEach(p => { const b = document.createElement('button'); b.style.background = p; b.title = p; b.onclick = () => { skinHex = p; document.getElementById('skinColor').value = p; }; ss.appendChild(b); });
+  const es = document.getElementById('eyeSwatches');
+  EYE_PRESETS.forEach(p => { const b = document.createElement('button'); b.style.background = p; es.appendChild(b); b.onclick = () => { eyeHex = p; document.getElementById('eyeColor').value = p; }; });
+})();
 async function postCustom(payload) {
   try {
     const r = await fetch('/v1/game/avatar/customize', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
@@ -590,36 +845,54 @@ function draw(now) {
   const t = now * 0.001;
   if (!dragging) yaw += 0.006;
   ctx.fillStyle = '#070d1a'; ctx.fillRect(0, 0, W, H);
-  // Subtle observatory bokeh halo
   const rg = ctx.createRadialGradient(W*0.5, H*0.44, 15, W*0.5, H*0.44, Math.min(W,H)*0.42);
   rg.addColorStop(0, 'rgba(35, 235, 195, 0.28)'); rg.addColorStop(1, 'rgba(7, 13, 26, 0)');
   ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
 
   const cx = W * 0.5, cy = H * 0.56;
   const c = Math.cos(yaw), s = Math.sin(yaw);
+  const jumpY = curPose === 'jump' ? 0.35 * Math.abs(Math.sin(2*Math.PI*1.5*t)) : 0.0;
   const nod = curExpr === 'listening' ? Math.sin(t*3)*4 : (curExpr === 'laughing' ? -Math.abs(Math.sin(t*8))*5 : 0);
-  // 360-projected limbs + torso + head
+  const shoulder = curGender === 'masculine' ? 1.12 : (curGender === 'feminine' ? 0.92 : 1.0);
   const drawPart = (x, y, z, rx, ry, col) => {
     const px = x*c + z*s, pz = -x*s + z*c;
     const sc = 240 / (2.6 - pz);
     ctx.fillStyle = col;
-    ctx.beginPath(); ctx.ellipse(cx + px*sc*bScale, cy - y*sc*hScale + nod, Math.max(4, rx*sc*bScale), Math.max(4, ry*sc*hScale), 0, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cx + px*sc*bScale, cy - y*sc*hScale + nod - jumpY*40, Math.max(4, rx*sc*bScale), Math.max(4, ry*sc*hScale), 0, 0, Math.PI*2); ctx.fill();
   };
+  // Real-time physically plausible hair sway (wind_flow / bouncy_spring / zero_g_float / sleek_damped / static).
+  const hairSway = (amp, phase) => {
+    if (curPhys === 'static') return [0, 0];
+    if (curPhys === 'wind_flow') return [amp * Math.sin(2*Math.PI*1.3*t + phase) * windSpeed, amp * 0.5 * Math.sin(6*Math.PI*t - phase) * windSpeed];
+    if (curPhys === 'bouncy_spring') return [0, 0.06 * Math.exp(-3*t) * Math.sin(8*Math.PI*t)];
+    if (curPhys === 'zero_g_float') return [0.02 * Math.sin(1.6*Math.PI*0.7*t + phase), 0.03];
+    return [0.012 * Math.sin(Math.PI*0.8*t + phase), 0.01 * Math.cos(Math.PI*0.8*t + phase)];
+  };
+  const [hx, hy] = hairSway(0.05, yaw*2.0);
+  // 360-projected limbs + torso + head
   drawPart(-0.10, -0.45, 0, 0.07, 0.38, armorHex);
   drawPart(0.10, -0.45, 0, 0.07, 0.38, armorHex);
   const waveY = curPose === 'wave' ? 0.52 + Math.sin(t*9)*0.08 : 0.14;
   const hugZ = curPose === 'hug' ? 0.24 : 0.0;
-  drawPart(-0.27, 0.14, hugZ, 0.055, 0.26, '#8ac4d0');
-  drawPart(0.27, waveY, hugZ, 0.055, 0.26, '#8ac4d0');
+  drawPart(-0.27*shoulder, 0.14, hugZ, 0.055, 0.26, '#8ac4d0');
+  drawPart(0.27*shoulder, waveY, hugZ, 0.055, 0.26, '#8ac4d0');
   drawPart(0, 0.22, 0, 0.19, 0.30, armorHex);
   drawPart(0, 0.27, 0.14, 0.055, 0.075, '#42ffcb');
-  drawPart(0, 0.66, 0, 0.115, 0.14, '#e6c6b2');
+  drawPart(0, 0.66, 0, 0.115, 0.14, skinHex);
+  if (curHair !== 'bald') {
+    drawPart(0, 0.72, -0.02, 0.125, 0.09, hairHex);
+    if (curHair === 'flowing_long' || curHair === 'ponytail' || curHair === 'twin_braids') {
+      drawPart(hx, 0.60, -0.06, 0.09, 0.20, hairHex);
+    }
+    if (curHair === 'mohawk_cyber') drawPart(0, 0.78, 0, 0.03, 0.10, hairHex);
+  }
   if (c > -0.25) {
     const jaw = curExpr === 'talking' ? 0.012 + Math.abs(Math.sin(t*11))*0.016 : (curExpr === 'laughing' ? 0.024 : 0.005);
     const blink = (Math.floor(t*2) % 7 === 0 && (t*2)%1 < 0.15) ? 0.002 : 0.011;
+    const browL = curExpr === 'surprised' ? 0.008 : 0;
     drawPart(-0.042, 0.68, 0.11, 0.016, blink, eyeHex);
     drawPart(0.042, 0.68, 0.11, 0.016, blink, eyeHex);
-    drawPart(0, 0.61, 0.11, curExpr === 'laughing' ? 0.036 : 0.026, jaw, '#c95c62');
+    drawPart(0, 0.61 + browL, 0.11, curExpr === 'laughing' ? 0.036 : 0.026, jaw, '#c95c62');
   }
   document.getElementById('orbitBadge').textContent = `360° Yaw: ${Math.round(((yaw*180/Math.PI)%360+360)%360)}° · Pose: ${curPose} · Expr: ${curExpr}`;
   requestAnimationFrame(draw);
@@ -693,6 +966,74 @@ def run_self_test() -> dict[str, Any]:
         and r1["ok"] and r1["merkle_id"] == t1["merkle_id"]
         and saved["ok"] and saved["library_count"] == 7
         and "/v1/game/avatar/customize" in html and len(html) > 3500
+    )
+
+    # (e) Hair styles, real-time hair physics, and gender silhouette
+    def _hair_count(style: str, gender: str = "androgynous") -> int:
+        tr = AvatarTraits(
+            avatar_id=f"hairtest_{style}", display_name="HairTest", archetype="test",
+            hair_style=style, gender=gender,
+        )
+        av = Deformable3DGSAvatar(tr, seed=7)
+        return int(sum(1 for r in av.regions if r == "hair"))
+
+    n_bald = _hair_count("bald")
+    n_long = _hair_count("flowing_long")
+    n_mohawk = _hair_count("mohawk_cyber")
+    distinct_styles_ok = bool(
+        n_bald == 0 and n_long > 150 and n_mohawk > 0 and n_bald != n_long != n_mohawk
+    )
+
+    def _tip_motion(mode: str) -> float:
+        tr = AvatarTraits(
+            avatar_id=f"phys_{mode}", display_name="PhysTest", archetype="test",
+            hair_style="flowing_long", hair_physics_mode=mode, hair_stiffness=0.45,
+        )
+        av = Deformable3DGSAvatar(tr, seed=11)
+        base = av.deform_3d(pose_action="idle", blendshapes={}, time_s=0.0)
+        best = 0.0
+        for ts in (0.13, 0.37, 0.61, 0.93):
+            p = av.deform_3d(
+                pose_action="idle", blendshapes={}, time_s=ts,
+                wind_vec=(0.35, 0.0, 0.15), head_vel=(0.4, 0.2, -0.1),
+            )
+            d = np.linalg.norm(p - base, axis=1)
+            hair_idx = [i for i, r in enumerate(av.regions) if r == "hair"]
+            if not hair_idx:
+                continue
+            root_y = base[hair_idx, 1]
+            tip_mask = root_y < 1.50 * (tr.height_m / 1.72)
+            tip = d[hair_idx][tip_mask]
+            best = max(best, float(np.max(tip)) if tip.size else 0.0)
+        return best
+
+    motion_ok = all(_tip_motion(m) > 0.002 for m in ("wind_flow", "bouncy_spring", "zero_g_float"))
+    static_ok = True
+    for ts in (0.0, 0.25, 0.75):
+        tr_s = AvatarTraits(
+            avatar_id="phys_static", display_name="StaticTest", archetype="test",
+            hair_style="flowing_long", hair_physics_mode="static",
+        )
+        av_s = Deformable3DGSAvatar(tr_s, seed=11)
+        p0 = av_s.deform_3d(pose_action="idle", blendshapes={}, time_s=0.0)
+        p1 = av_s.deform_3d(pose_action="idle", blendshapes={}, time_s=ts, wind_vec=(1.5, 0.5, 1.0), head_vel=(1.0, 1.0, 1.0))
+        hair_idx = [i for i, r in enumerate(av_s.regions) if r == "hair"]
+        if hair_idx and float(np.max(np.abs(p1[hair_idx] - p0[hair_idx]))) != 0.0:
+            static_ok = False
+
+    av_masc = Deformable3DGSAvatar(AvatarTraits("sil_m", "SilM", "test", gender="masculine"), seed=3)
+    av_fem = Deformable3DGSAvatar(AvatarTraits("sil_f", "SilF", "test", gender="feminine"), seed=3)
+    torso_m = av_masc.base_positions[[i for i, r in enumerate(av_masc.regions) if r == "torso"], 0]
+    torso_f = av_fem.base_positions[[i for i, r in enumerate(av_fem.regions) if r == "torso"], 0]
+    gender_ok = bool(float(np.max(np.abs(torso_m))) > float(np.max(np.abs(torso_f))) * 1.02)
+
+    html_new_controls_ok = bool(
+        "genderSel" in html and "hairStyleSel" in html and "hairPhysicsSel" in html
+        and "windRange" in html and "skinSwatches" in html and "eyeSwatches" in html
+        and "vpRange" in html and "hairColor" in html
+    )
+    checks["hair_styles_physics_and_gender_ok"] = bool(
+        distinct_styles_ok and motion_ok and static_ok and gender_ok and html_new_controls_ok
     )
 
     wrong_acc = sum(1 for ok in checks.values() if not ok)

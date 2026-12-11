@@ -80,6 +80,8 @@ _innervoice_dreamer: "Any | None" = None
 _omniworld_lock = threading.RLock()
 _LIVE_SCENE_EDITOR: "Any | None" = None
 _AVATAR_CREATOR: "Any | None" = None
+_PROGRESSIVE_STREAMER: "Any | None" = None
+_MEL_VOICE_ENGINE: "Any | None" = None
 
 
 def _get_live_scene_editor() -> Any:
@@ -102,6 +104,28 @@ def _get_avatar_creator() -> Any:
             from cereworld_3d_avatar_creator import AvatarDataFactoryLibrary, PlayerCharacterCreator  # type: ignore[import-not-found]
             _AVATAR_CREATOR = PlayerCharacterCreator(AvatarDataFactoryLibrary())
         return _AVATAR_CREATOR
+
+
+def _get_progressive_streamer() -> Any:
+    """Lazy thread-safe singleton for ProgressiveCharacterStreamer (distance/FOV-gated LOD streaming)."""
+    global _PROGRESSIVE_STREAMER
+    with _omniworld_lock:
+        if _PROGRESSIVE_STREAMER is None:
+            _ensure_omniworld_path()
+            from cereworld_progressive_streamer import ProgressiveCharacterStreamer  # type: ignore[import-not-found]
+            _PROGRESSIVE_STREAMER = ProgressiveCharacterStreamer(library=_get_avatar_creator().library)
+        return _PROGRESSIVE_STREAMER
+
+
+def _get_mel_voice_engine() -> Any:
+    """Lazy thread-safe singleton for Mel's Live Voice Studio & Persistent Thought Journal."""
+    global _MEL_VOICE_ENGINE
+    with _omniworld_lock:
+        if _MEL_VOICE_ENGINE is None:
+            _ensure_omniworld_path()
+            from cereworld_mel_voice_and_journal import MelVoiceConversationEngine  # type: ignore[import-not-found]
+            _MEL_VOICE_ENGINE = MelVoiceConversationEngine()
+        return _MEL_VOICE_ENGINE
 
 
 def _ensure_omniworld_path() -> None:
@@ -7549,6 +7573,40 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/html; charset=utf-8", render_avatar_creator_html().encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/avatar-creator: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/mel/talk":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_voice_and_journal import render_mel_voice_studio_html  # type: ignore[import-not-found]
+                    self._send(200, "text/html; charset=utf-8", render_mel_voice_studio_html().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/talk: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/mel/journal" or self.path.startswith("/v1/mel/journal?"):
+                try:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    fmt = (qs.get("format") or ["html"])[0].strip().lower()
+                    limit = max(1, min(200, int((qs.get("limit") or ["50"])[0])))
+                    kind_f = (qs.get("kind") or [None])[0]
+                    q_str = (qs.get("q") or [""])[0].strip()
+                    with _omniworld_lock:
+                        eng = _get_mel_voice_engine()
+                        if fmt == "json":
+                            entries = eng.journal.search(q_str, limit=limit) if q_str else eng.journal.recent(limit=limit, kind=kind_f)
+                            payload = json.dumps({
+                                "ok": True,
+                                "stats": eng.journal.stats(),
+                                "chain": eng.journal.verify_chain(),
+                                "entries": entries,
+                            }).encode("utf-8")
+                            ctype = "application/json"
+                        else:
+                            payload = eng.journal.render_journal_html().encode("utf-8")
+                            ctype = "text/html; charset=utf-8"
+                    self._send(200, ctype, payload)
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/journal: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/game/avatar/library":
                 try:
                     with _omniworld_lock:
@@ -7557,6 +7615,93 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", payload)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/avatar/library: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/game/stream/manifest":
+                try:
+                    with _omniworld_lock:
+                        streamer = _get_progressive_streamer()
+                        payload = json.dumps({"ok": True, **streamer.list_manifest()}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/stream/manifest: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/game/stream/character/"):
+                try:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    avatar_key = urllib.parse.unquote(parsed.path[len("/v1/game/stream/character/"):]).strip("/")
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    lod = int((qs.get("lod") or ["3"])[0])
+                    inm = self.headers.get("If-None-Match")
+                    range_hdr = (self.headers.get("Range") or "").strip()
+                    byte_range: tuple[int, int] | None = None
+                    if range_hdr.lower().startswith("bytes="):
+                        part = range_hdr[6:].split(",", 1)[0].strip()
+                        if "-" not in part:
+                            raise ValueError(f"Malformed Range header: {range_hdr!r}")
+                        s_str, e_str = part.split("-", 1)
+                        if s_str and e_str:
+                            byte_range = (int(s_str), int(e_str))
+                        else:
+                            raise ValueError(f"Unsupported open-ended Range header: {range_hdr!r}")
+                    with _omniworld_lock:
+                        streamer = _get_progressive_streamer()
+                        res = streamer.get_chunk(avatar_key, lod, if_none_match=inm, byte_range=byte_range)
+                    if res.get("not_modified"):
+                        self._send(304, "application/octet-stream", b"", extra_headers={"ETag": res["etag"]})
+                    elif res.get("partial_content"):
+                        self._send(
+                            206,
+                            "application/octet-stream",
+                            res["payload"],
+                            extra_headers={
+                                "ETag": res["etag"],
+                                "Content-Range": res["content_range"],
+                                "Accept-Ranges": "bytes",
+                                "X-Merkle-Hash": res["merkle_hash"],
+                                "X-LOD": str(lod),
+                            },
+                        )
+                    else:
+                        self._send(
+                            200,
+                            "application/octet-stream",
+                            res["payload"],
+                            extra_headers={
+                                "ETag": res["etag"],
+                                "Cache-Control": "public, max-age=31536000, immutable",
+                                "Accept-Ranges": "bytes",
+                                "X-Merkle-Hash": res["merkle_hash"],
+                                "X-LOD": str(lod),
+                                "X-Shared-Deps": ",".join(res["meta"]["shared_deps"]),
+                            },
+                        )
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/stream/character: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/game/stream/shared/"):
+                try:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    shared_key = urllib.parse.unquote(parsed.path[len("/v1/game/stream/shared/"):]).strip("/")
+                    inm = self.headers.get("If-None-Match")
+                    with _omniworld_lock:
+                        streamer = _get_progressive_streamer()
+                        res = streamer.get_shared_chunk(shared_key, if_none_match=inm)
+                    if res.get("not_modified"):
+                        self._send(304, "application/octet-stream", b"", extra_headers={"ETag": res["etag"]})
+                    else:
+                        self._send(
+                            200,
+                            "application/octet-stream",
+                            res["payload"],
+                            extra_headers={
+                                "ETag": res["etag"],
+                                "Cache-Control": "public, max-age=31536000, immutable",
+                                "X-Merkle-Hash": res["merkle_hash"],
+                            },
+                        )
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/stream/shared: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/game/editor/state":
                 try:
                     with _omniworld_lock:
@@ -8220,6 +8365,85 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/avatar/customize: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/game/stream/plan":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    raw_hashes = body.get("client_have_hashes")
+                    if raw_hashes is None:
+                        have_hashes: set[str] = set()
+                    elif isinstance(raw_hashes, list):
+                        have_hashes = {str(h) for h in raw_hashes}
+                    else:
+                        raise ValueError("client_have_hashes must be a JSON list of hash strings")
+                    yaw_val = float(body["player_yaw_deg"]) if body.get("player_yaw_deg") is not None else 0.0
+                    fov_val = float(body["fov_deg"]) if body.get("fov_deg") is not None else 90.0
+                    budget_val = int(body["max_bytes_per_tick"]) if body.get("max_bytes_per_tick") is not None else 65536
+                    with _omniworld_lock:
+                        streamer = _get_progressive_streamer()
+                        plan = streamer.plan_stream(
+                            player_pos=body.get("player_pos") if body.get("player_pos") is not None else [0.0, 0.0, 0.0],
+                            player_yaw_deg=yaw_val,
+                            player_room=str(body.get("player_room") or "room_sanctum"),
+                            adjacent_rooms=body.get("adjacent_rooms") if body.get("adjacent_rooms") is not None else [],
+                            actors=body.get("actors") if body.get("actors") is not None else [],
+                            client_have_hashes=have_hashes,
+                            dialogue_target=body.get("dialogue_target"),
+                            fov_deg=fov_val,
+                            max_bytes_per_tick=budget_val,
+                        )
+                        payload = json.dumps({"ok": True, **plan}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/stream/plan: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/mel/talk":
+                try:
+                    import base64 as _b64
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    user_text = body.get("user_text")
+                    audio_b64 = str(body.get("audio_b64") or "").strip()
+                    audio_bytes = _b64.b64decode(audio_b64) if audio_b64 else None
+                    audio_mime = str(body.get("audio_mime") or "audio/webm")
+                    include_tts = bool(body.get("include_tts", True))
+                    eng = _get_mel_voice_engine()
+                    out = eng.talk(
+                        user_text=str(user_text) if user_text is not None else None,
+                        audio_bytes=audio_bytes,
+                        audio_mime=audio_mime,
+                        include_tts=include_tts,
+                    )
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/talk: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/mel/reflect":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    topic = str(body.get("topic") or "")
+                    eng = _get_mel_voice_engine()
+                    out = eng.reflect_inner_voice(topic=topic)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/reflect: {exc}"}).encode("utf-8"))
                 return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
