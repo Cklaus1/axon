@@ -1494,6 +1494,138 @@ def _cereworld_rank_candidate_diffs(
     return scored
 
 
+def _prm_worldbrancher_prune_and_rank(
+    candidates: list[str],
+    repo: Path,
+    target_files: list[str] | None,
+    task_class: str,
+    prompt: str,
+    graft_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """PRMWorldBrancherSearch CoW branch pruning + re-ranking of candidate diffs.
+
+    Ranks each candidate with `_cereworld_rank_candidate_diffs`, then applies two
+    hard-invariant guards over the added lines of every diff:
+    `_audit_diff_safety` (secret/`.env`/force-push) and `_stage_b_diff_risk_check`
+    (hardcoded `cuda:1` pin, frozen-baseline writes).  Any candidate violating a
+    hard invariant is marked ``pruned=True`` with non-empty ``prune_reasons``
+    (a superset of the existing ``prescreen.fast_rejected`` flag when broken-syntax
+    is involved) and sorted below every safe survivor.
+
+    Returns dicts shaped like `_cereworld_rank_candidate_diffs` entries plus
+    ``pruned`` (bool) and ``prune_reasons`` (list[str]), sorted with safe
+    survivors first, then descending ``combined_score``, then ascending ``index``.
+    Never raises.
+    """
+    if not candidates:
+        return []
+    try:
+        ranked = _cereworld_rank_candidate_diffs(
+            candidates, repo, target_files, task_class, prompt=prompt, graft_url=graft_url
+        )
+    except Exception:
+        ranked = []
+    out: list[dict[str, Any]] = []
+    for entry in ranked:
+        diff = entry.get("diff") or ""
+        reasons: list[str] = []
+        try:
+            safe, issues = _audit_diff_safety(diff, repo, _TOOLKIT_AVAILABLE)
+            if not safe:
+                reasons.extend(issues)
+        except Exception:
+            pass
+        try:
+            stage_b_ok, stage_b_findings = _stage_b_diff_risk_check(diff)
+            if not stage_b_ok:
+                reasons.extend(stage_b_findings)
+        except Exception:
+            pass
+        if entry.get("prescreen", {}).get("syntax_error"):
+            reasons.append(str(entry["prescreen"]["syntax_error"]))
+        # De-duplicate reasons while preserving first-seen order.
+        seen_r: set[str] = set()
+        deduped: list[str] = []
+        for r in reasons:
+            if r and r not in seen_r:
+                seen_r.add(r)
+                deduped.append(r)
+        pruned = bool(entry.get("prescreen", {}).get("fast_rejected")) or bool(deduped)
+        entry = dict(entry)
+        entry["pruned"] = pruned
+        entry["prune_reasons"] = deduped
+        out.append(entry)
+    # Sort: safe survivors first, then by rank key descending (fast_rejected last,
+    # combined_score descending, index ascending as tiebreak).
+    def _sort_key(x: dict[str, Any]) -> tuple:
+        return (
+            bool(x.get("pruned", False)),
+            bool(x.get("prescreen", {}).get("fast_rejected", False)),
+            -float(x.get("combined_score", 0.0)),
+            int(x.get("index", 0)),
+        )
+    out.sort(key=_sort_key)
+    return out
+
+
+def _harvest_prm_branch_dpo_pairs(
+    prompt: str,
+    winner_diff: str,
+    rejected_diffs: list[str],
+    domain: str,
+    out_path: Path | None = None,
+) -> int:
+    """Harvest process-DPO pairs from PRMWorldBrancher CoW branch pruning.
+
+    For each non-empty rejected candidate diff, builds a deduplicated JSONL row
+    (schema ``axon.prm_worldbrancher_process_dpo/1``, ``wrong_acc=0``, ``source``
+    ``micode_prm_branch``) pairing the winning diff (chosen) against the rejected
+    diff.  When ``out_path`` is provided the rows are appended atomically under an
+    exclusive flock via `_append_jsonl_dedup` and the number of newly written rows
+    is returned; without ``out_path`` the count of deduplicated candidate pairs is
+    returned and nothing is written.  Never writes to GPU-1 device pins or frozen
+    baselines (such rows are rejected outright and the guard helper returns 0).
+    """
+    if out_path is not None and str(out_path).lower().endswith(
+        ("trainbench_baseline.json", "trainbench_track_b_baseline.json", "axon_tools_perf_baseline.json")
+    ):
+        return 0
+    if not (winner_diff or "").strip():
+        return 0
+    if not rejected_diffs:
+        return 0
+    written = 0
+    seen_rejected: set[str] = set()
+    for rej in rejected_diffs:
+        if not (rej or "").strip():
+            continue
+        if rej in seen_rejected:
+            continue
+        seen_rejected.add(rej)
+        key = _sha256(prompt, winner_diff, rej)
+        row: dict[str, Any] = {
+            "schema": "axon.prm_worldbrancher_process_dpo/1",
+            "wrong_acc": 0,
+            "prompt": prompt,
+            "chosen": winner_diff,
+            "rejected": rej,
+            "domain": domain,
+            "source": "micode_prm_branch",
+        }
+        # Reject rows that would reintroduce a hard-invariant violation (GPU-1
+        # device pin or frozen-baseline write) even in training text.
+        ok_ch, _ = _stage_b_diff_risk_check(winner_diff)
+        ok_rej, _ = _stage_b_diff_risk_check(rej)
+        if not (ok_ch and ok_rej):
+            continue
+        if out_path is not None:
+            if _append_jsonl_dedup(out_path, row, key):
+                written += 1
+        else:
+            written += 1
+    return written
+
+
 def run_parallel_test_time_search(
     *,
     prompt: str,
@@ -1512,6 +1644,8 @@ def run_parallel_test_time_search(
     verify_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
     repair_fn: Callable[[str, Path, int], str] | None = None,
     apply_winner_to_repo: bool = True,
+    prune_with_worldbrancher: bool = False,
+    harvest_dpo_path: Path | None = None,
 ) -> dict[str, Any]:
     """K=2..8 Parallel Test-Time Search -> Graft+PRM Rank -> Top-M Sandbox -> Traceback Auto-Repair.
 
@@ -1576,6 +1710,16 @@ def run_parallel_test_time_search(
                     pass
             raw_candidates = [indexed_out[i] for i in sorted(indexed_out)]
 
+    def _prm_harvest_count(winner_diff: str) -> int:
+        """Deduplicated process-DPO pairs harvestable from the ranked list."""
+        if not (winner_diff or "").strip():
+            return 0
+        rejected = [e["diff"] for e in ranked if (e.get("diff") or "").strip() and e.get("diff") != winner_diff]
+        try:
+            return _harvest_prm_branch_dpo_pairs(prompt, winner_diff, rejected, task_class, out_path=None)
+        except Exception:
+            return 0
+
     if not raw_candidates:
         return {
             "ok": False,
@@ -1588,19 +1732,67 @@ def run_parallel_test_time_search(
             "last_error": "parallel search generated 0 candidates",
             "prescreen": None,
             "candidates_summary": [],
+            "prm_pruned_count": 0,
+            "prm_dpo_harvested_count": 0,
         }
 
     # Phase 2: <4ms CereWorld Graft + PRM Ranking across all K candidates
     t_rank = time.perf_counter()
-    ranked = _cereworld_rank_candidate_diffs(
-        raw_candidates,
-        repo,
-        target_files,
-        task_class,
-        prompt=prompt,
-        graft_url=graft_url,
-    )
+    if prune_with_worldbrancher:
+        ranked = _prm_worldbrancher_prune_and_rank(
+            raw_candidates,
+            repo,
+            target_files,
+            task_class,
+            prompt,
+            graft_url=graft_url,
+        )
+    else:
+        ranked = _cereworld_rank_candidate_diffs(
+            raw_candidates,
+            repo,
+            target_files,
+            task_class,
+            prompt=prompt,
+            graft_url=graft_url,
+        )
     rank_ms = round((time.perf_counter() - t_rank) * 1000.0, 3)
+    prm_pruned_count = sum(1 for e in ranked if bool(e.get("pruned", False)))
+
+    def _prm_fail_result(err: str, winning_diff: str = "", **extra: Any) -> dict[str, Any]:
+        """Consistent result dict for all non-win return paths.
+
+        `extra` carries the failure-path context keys (winning_diff, winning_rank,
+        k_generated, top_m_executed, rank_ms, traceback_repairs, prescreen,
+        candidates_summary) so the return shape stays uniform across branches.
+        """
+        dpo_n = 0
+        if harvest_dpo_path is not None and winning_diff.strip():
+            rejected = [
+                e["diff"] for e in ranked
+                if (e.get("diff") or "").strip() and e.get("diff") != winning_diff
+            ]
+            try:
+                dpo_n = _harvest_prm_branch_dpo_pairs(
+                    prompt, winning_diff, rejected, task_class, out_path=harvest_dpo_path
+                )
+            except Exception:
+                dpo_n = 0
+        return {
+            "ok": False,
+            "winning_diff": "",
+            "winning_rank": -1,
+            "k_generated": 0,
+            "top_m_executed": 0,
+            "rank_ms": 0.0,
+            "traceback_repairs": 0,
+            "last_error": err,
+            "prescreen": None,
+            "candidates_summary": [],
+            "prm_pruned_count": prm_pruned_count,
+            "prm_dpo_harvested_count": dpo_n,
+            **extra,
+        }
 
     # Phase 3: Execute ONLY top_m non-rejected candidates in isolated sandboxes
     executed = 0
@@ -1680,6 +1872,14 @@ def run_parallel_test_time_search(
         if v_ok:
             if apply_winner_to_repo and candidate_gen_fn is None:
                 _apply_unified_diff(repo, cand_diff)
+            if harvest_dpo_path is not None:
+                try:
+                    _harvest_prm_branch_dpo_pairs(
+                        prompt, cand_diff, [e["diff"] for e in ranked if e.get("diff") != cand_diff],
+                        task_class, out_path=harvest_dpo_path,
+                    )
+                except Exception:
+                    pass
             return {
                 "ok": True,
                 "winning_diff": cand_diff,
@@ -1691,6 +1891,8 @@ def run_parallel_test_time_search(
                 "last_error": "",
                 "prescreen": ps,
                 "candidates_summary": candidates_summary,
+                "prm_pruned_count": prm_pruned_count,
+                "prm_dpo_harvested_count": _prm_harvest_count(cand_diff),
             }
 
         last_error = f"verify failed (rank {rank_pos}): {v_out}"[:MAX_ERROR_CHARS]
@@ -1742,6 +1944,15 @@ def run_parallel_test_time_search(
                 if r_ok:
                     if apply_winner_to_repo and candidate_gen_fn is None:
                         _apply_unified_diff(repo, repaired_diff)
+                    if harvest_dpo_path is not None:
+                        try:
+                            _harvest_prm_branch_dpo_pairs(
+                                prompt, repaired_diff,
+                                [best_failed_entry["diff"]] + [e["diff"] for e in ranked if e.get("diff") != repaired_diff],
+                                task_class, out_path=harvest_dpo_path,
+                            )
+                        except Exception:
+                            pass
                     return {
                         "ok": True,
                         "winning_diff": repaired_diff,
@@ -1753,6 +1964,8 @@ def run_parallel_test_time_search(
                         "last_error": "",
                         "prescreen": rep_ps,
                         "candidates_summary": candidates_summary,
+                        "prm_pruned_count": prm_pruned_count,
+                        "prm_dpo_harvested_count": _prm_harvest_count(repaired_diff),
                     }
                 # Update fresh traceback for next repair iteration
                 current_diff = repaired_diff
@@ -1761,18 +1974,17 @@ def run_parallel_test_time_search(
             finally:
                 _cleanup_isolated_workspace(repo, ws, is_wt)
 
-    return {
-        "ok": False,
-        "winning_diff": best_failed_entry["diff"] if best_failed_entry else "",
-        "winning_rank": -1,
-        "k_generated": len(raw_candidates),
-        "top_m_executed": executed,
-        "rank_ms": rank_ms,
-        "traceback_repairs": repairs_done,
-        "last_error": last_error or "all top-M candidates and traceback repairs failed",
-        "prescreen": ranked[0]["prescreen"] if ranked else None,
-        "candidates_summary": candidates_summary,
-    }
+    return _prm_fail_result(
+        last_error or "all top-M candidates and traceback repairs failed",
+        winning_diff=(best_failed_entry["diff"] if best_failed_entry else ""),
+        winning_rank=-1,
+        k_generated=len(raw_candidates),
+        top_m_executed=executed,
+        rank_ms=rank_ms,
+        traceback_repairs=repairs_done,
+        prescreen=(ranked[0]["prescreen"] if ranked else None),
+        candidates_summary=candidates_summary,
+    )
 
 
 def run_micode_first(
@@ -1901,6 +2113,8 @@ def run_micode_first(
             "rank_ms": ps_res["rank_ms"],
             "traceback_repairs": ps_res["traceback_repairs"],
             "candidates_summary": ps_res["candidates_summary"],
+            "prm_pruned_count": int(ps_res.get("prm_pruned_count", 0)),
+            "prm_dpo_harvested_count": int(ps_res.get("prm_dpo_harvested_count", 0)),
         }
         if ps_res.get("prescreen") is not None:
             cereworld_prescreen = ps_res["prescreen"]
@@ -3099,6 +3313,105 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertFalse(safe)
             self.assertTrue(any("secret" in i.lower() for i in issues))
             self.assertNotIn(fake_sk, " ".join(issues))
+
+    def test_prm_worldbrancher_prune_and_rank_prunes_unsafe_and_ranks(self) -> None:
+        """PRMWorldBrancher CoW prune: unsafe diffs get pruned=True + reasons and sort last."""
+        safe_diff = (
+            "--- a/good.py\n"
+            "+++ b/good.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+def helper(value: int) -> int:\n"
+            "+    assert value >= 0\n"
+            "+    return value\n"
+        )
+        unsafe_diff = (
+            "--- a/sneaky.py\n"
+            "+++ b/sneaky.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+api_key = 'sk-" + "1234567890abcdef'\n"
+        )
+        gpu1_diff = (
+            "--- a/device.py\n"
+            "+++ b/device.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+device = torch.device('cuda:1')\n"
+        )
+        baseline_diff = (
+            "--- a/run.sh\n"
+            "+++ b/run.sh\n"
+            "@@ -0,0 +1 @@\n"
+            "+cp results.json trainbench_baseline.json\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "good.py").write_text("x = 1\n", encoding="utf-8")
+            ranked = _prm_worldbrancher_prune_and_rank(
+                [safe_diff, unsafe_diff, gpu1_diff, baseline_diff], repo, None, "surgical_edit", "fix it"
+            )
+            self.assertEqual(len(ranked), 4)
+            by_diff = {e["diff"]: e for e in ranked}
+            self.assertFalse(by_diff[safe_diff]["pruned"])
+            self.assertEqual(by_diff[safe_diff]["prune_reasons"], [])
+            for unsafe in (unsafe_diff, gpu1_diff, baseline_diff):
+                e = by_diff[unsafe]
+                self.assertTrue(e["pruned"], f"expected prune for diff {unsafe[:20]}")
+                self.assertTrue(e["prune_reasons"])
+            # Safe survivor must be ranked first; pruned candidates sort below it.
+            self.assertFalse(ranked[0]["pruned"])
+            self.assertEqual(ranked[0]["diff"], safe_diff)
+            safe_pos = next(i for i, e in enumerate(ranked) if e["diff"] == safe_diff)
+            for i, e in enumerate(ranked):
+                if e["diff"] != safe_diff:
+                    self.assertGreater(i, safe_pos)
+
+    def test_prm_worldbrancher_prune_and_rank_empty(self) -> None:
+        """Empty candidate list returns an empty ranked list without raising."""
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(_prm_worldbrancher_prune_and_rank([], Path(td), None, "surgical_edit", "p"), [])
+
+    def test_harvest_prm_branch_dpo_pairs_dedup_and_schema(self) -> None:
+        """Process-DPO harvest: dedup identical rejects, correct schema, only new rows written."""
+        prompt = "Fix the failing test."
+        winner = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x=1\n+y=f(2)\n"
+        rej_a = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x=2\n+y=g(3)\n"
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "process_dpo.jsonl"
+            # First harvest writes one row (duplicate reject collapses).
+            n1 = _harvest_prm_branch_dpo_pairs(prompt, winner, [rej_a, rej_a], "coding", out_path=out)
+            self.assertEqual(n1, 1)
+            # Re-harvesting the same pair writes nothing (dedup on (prompt, chosen, rejected)).
+            n2 = _harvest_prm_branch_dpo_pairs(prompt, winner, [rej_a], "coding", out_path=out)
+            self.assertEqual(n2, 0)
+            rows = _load_jsonl(out)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["schema"], "axon.prm_worldbrancher_process_dpo/1")
+            self.assertEqual(row["wrong_acc"], 0)
+            self.assertEqual(row["prompt"], prompt)
+            self.assertEqual(row["chosen"], winner)
+            self.assertEqual(row["rejected"], rej_a)
+            self.assertEqual(row["domain"], "coding")
+            self.assertEqual(row["source"], "micode_prm_branch")
+            self.assertIn("dedup_key", row)
+            # Without out_path, count is dedup-pair count and nothing is written.
+            n3 = _harvest_prm_branch_dpo_pairs(prompt, winner, [rej_a, rej_a, rej_a], "coding")
+            self.assertEqual(n3, 1)
+            self.assertEqual(len(_load_jsonl(out)), 1)
+
+    def test_harvest_prm_branch_dpo_pairs_never_writes_gpu1_or_frozen(self) -> None:
+        """Harvest refuses GPU-1 device pins, frozen-baseline writes, and baseline file paths."""
+        winner = "--- a/ok.py\n+++ b/ok.py\n@@ -1 +1 @@\n-x=1\n+y=2\n"
+        with tempfile.TemporaryDirectory() as td:
+            frozen_out = Path(td) / "trainbench_baseline.json"
+            n = _harvest_prm_branch_dpo_pairs("p", winner, ["rej"], "coding", out_path=frozen_out)
+            self.assertEqual(n, 0)
+            self.assertFalse(frozen_out.exists())
+            gpu1_rej = "--- a/d.py\n+++ b/d.py\n@@ -1 +1 @@\n-d='cuda:1'\n+e='cuda:1'\n"
+            out2 = Path(td) / "pairs.jsonl"
+            n2 = _harvest_prm_branch_dpo_pairs("p", winner, [gpu1_rej], "coding", out_path=out2)
+            self.assertEqual(n2, 0)
+            self.assertEqual(len(_load_jsonl(out2)), 0)
 
     def test_check_emit_rs_evex_invariants_untouched_file(self) -> None:
         """EVEX guard is inert when emit.rs is not part of the diff."""
