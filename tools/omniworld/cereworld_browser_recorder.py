@@ -40,11 +40,62 @@ FLIGHT_RECORDER_JS = (
     'function(e){log("fetch_error",{url:String(u).slice(0,200),err:String(e),ok:false});throw e})};'
     'document.addEventListener("error",function(e){var t=e.target;if(t&&(t.tagName==="VIDEO"||t.tagName==="AUDIO"))log("media_error",{tag:t.tagName,src:t.currentSrc||t.src||""})},true);'
     'document.addEventListener("stalled",function(e){var t=e.target;if(t&&(t.tagName==="VIDEO"||t.tagName==="AUDIO"))log("media_stall",{tag:t.tagName})},true);'
+    'var curMouse={x:0,y:0,norm_x:0,norm_y:0},curHover={tag:"",id:"",cls:"",txt:"",rect:null},trail=[],lastM=0;'
+    'var chEl=null;function drawCross(el,cx,cy){if(!chEl){chEl=document.createElement("div");chEl.id="cereCross";'
+    'chEl.style.cssText="position:fixed;z-index:99998;pointer-events:none;border:2px solid #22d3ee;border-radius:4px;box-shadow:0 0 8px rgba(34,211,238,0.6);display:none";document.body&&document.body.appendChild(chEl)}'
+    'if(cx<0||cy<0){chEl.style.display="none";return}'
+    'if(el&&el.getBoundingClientRect&&el.id!=="cereVoiceFbBtn"&&el.id!=="cereBugSnapBtn"){var r=el.getBoundingClientRect();chEl.style.display="block";chEl.style.left=r.left+"px";chEl.style.top=r.top+"px";chEl.style.width=Math.max(12,r.width)+"px";chEl.style.height=Math.max(12,r.height)+"px"}'
+    'else{chEl.style.display="block";chEl.style.left=(cx-6)+"px";chEl.style.top=(cy-6)+"px";chEl.style.width="12px";chEl.style.height="12px"}}'
+    "document.addEventListener('mousemove',function(e){var now=Date.now();if(now-lastM<100)return;lastM=now;"
+    'curMouse={x:e.clientX,y:e.clientY,norm_x:innerWidth?+(e.clientX/innerWidth).toFixed(4):0,norm_y:innerHeight?+(e.clientY/innerHeight).toFixed(4):0};'
+    'var el=document.elementFromPoint(e.clientX,e.clientY);'
+    'var br=el&&el.getBoundingClientRect?el.getBoundingClientRect():null;'
+    'curHover={tag:el?el.tagName:"",id:el?(el.id||""):"",cls:el?(el.className||"").toString().slice(0,60):"",txt:el?(el.textContent||"").trim().slice(0,80):"",rect:br?{x:Math.round(br.left),y:Math.round(br.top),w:Math.round(br.width),h:Math.round(br.height)}:null};'
+    'if(vfActive){trail.push({x:e.clientX,y:e.clientY,t:now,el:curHover.id||curHover.tag});if(trail.length>40)trail.shift();drawCross(el,e.clientX,e.clientY)}},{passive:true});'
     'var btn=document.createElement("button");btn.id="cereBugSnapBtn";btn.textContent="Bug Snap";'
-    'btn.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.85);color:#54ffe2;border:1px solid #2ee8c8;border-radius:6px;padding:4px 8px;font-size:10px;cursor:pointer;opacity:0.75;";'
+    'btn.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.85);color:#54ffe2;border:1px solid #2ee8c8;border-radius:6px;padding:4px 8px;font-size:10px;cursor:pointer;opacity:0.8;";'
     'btn.onclick=function(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video");'
-    'log("dom_snapshot",{url:location.href,isSecureContext:!!window.isSecureContext,micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):""});btn.textContent="Saved!";setTimeout(function(){btn.textContent="Bug Snap"},1200)};'
+    'log("dom_snapshot",{url:location.href,isSecureContext:!!window.isSecureContext,mouse:curMouse,hovered_element:curHover,micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):""});btn.textContent="Saved!";setTimeout(function(){btn.textContent="Bug Snap"},1200)};'
     'document.body&&document.body.appendChild(btn);'
+    'var vb=document.createElement("button");vb.id="cereVoiceFbBtn";vb.textContent="Voice Note";vb.title="Click (or Alt+V) to speak feedback while pointing your mouse";'
+    'vb.style.cssText="position:fixed;bottom:8px;right:88px;z-index:99999;background:rgba(10,22,38,0.9);color:#22d3ee;border:1px solid #22d3ee;border-radius:6px;padding:4px 9px;font-size:10px;cursor:pointer;opacity:0.92;";'
+    'var toast=document.createElement("div");toast.id="cereFbToast";toast.style.cssText="position:fixed;bottom:42px;right:8px;z-index:99999;max-width:320px;background:rgba(10,22,38,0.95);color:#22d3ee;border:1px solid #22d3ee;border-radius:6px;padding:7px 10px;font-size:11px;display:none;word-break:break-word;";'
+    'function showToast(msg){toast.textContent=msg;toast.style.display="block";clearTimeout(showToast._t);showToast._t=setTimeout(function(){toast.style.display="none"},4000)}'
+    'document.body&&document.body.appendChild(toast);'
+    'var vfActive=false,rec=null,chunks=[],recStart=0,vbAc=null;'
+    'function resetVb(){vb.textContent="Voice Note";vb.style.background="rgba(10,22,38,0.9)";vb.style.borderColor="#22d3ee";vb.style.color="#22d3ee";drawCross(null,-1,-1)}'
+    'function stopRec(){if(rec&&rec.state!=="inactive"){var r=rec;rec=null;r.stop()}}'
+    'function doVoiceFb(){'
+    'if(rec&&rec.state!=="inactive"){stopRec();return}'
+    'vfActive=true;trail=[];'
+    'if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){'
+    'var txt=prompt("Quick feedback note (point your mouse first; plain HTTP fallback):");'
+    'if(txt)fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},'
+    'body:JSON.stringify({session_id:sid,transcript:txt,url:location.href,mouse:curMouse,hovered_element:curHover,mouse_trail:trail,viewport:{w:innerWidth,h:innerHeight}})}).then(function(r){return r.json()}).then(function(j){showToast("Saved note: "+(j.transcript||txt))}).catch(function(){showToast("Save failed")});'
+    'vfActive=false;resetVb();return}'
+    'navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}}).then(function(stream){'
+    'var mr=new MediaRecorder(stream);rec=mr;chunks=[];recStart=Date.now();'
+    'vb.textContent="Stop Note (Rec)";vb.style.background="#6b1429";vb.style.borderColor="#ff6b8b";vb.style.color="#ffe4ea";'
+    'showToast("Listening... point your mouse and speak (auto-saves on pause)");'
+    'mr.ondataavailable=function(e){if(e.data&&e.data.size>0)chunks.push(e.data)};'
+    'mr.onstop=function(){vfActive=false;if(rec===mr)rec=null;resetVb();'
+    'if(vbAc){try{vbAc.close()}catch(e){}vbAc=null}'
+    'var mime=mr.mimeType||"audio/webm";var blob=new Blob(chunks,{type:mime});'
+    'stream.getTracks().forEach(function(t){t.stop()});'
+    'var snapMouse=curMouse,snapHover=curHover,snapTrail=trail.slice();'
+    'var fr=new FileReader();fr.onload=function(){var b64=String(fr.result||"").split(",")[1]||"";'
+    'fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},'
+    'body:JSON.stringify({session_id:sid,audio_b64:b64,audio_mime:mime,url:location.href,mouse:snapMouse,hovered_element:snapHover,mouse_trail:snapTrail,viewport:{w:innerWidth,h:innerHeight}})})'
+    '.then(function(r){return r.json()}).then(function(j){showToast("Saved note: "+(j.transcript||j.error||"(empty)"))}).catch(function(){showToast("Upload error")})};'
+    'fr.readAsDataURL(blob)};'
+    'mr.start();'
+    'try{var AC=window.AudioContext||window.webkitAudioContext;vbAc=new AC();var src=vbAc.createMediaStreamSource(stream),an=vbAc.createAnalyser();an.fftSize=512;src.connect(an);'
+    'var buf=new Uint8Array(an.frequencyBinCount),heard=false;(function checkSilence(){if(!vfActive||mr.state==="inactive")return;an.getByteTimeDomainData(buf);'
+    'var sum=0;for(var i=0;i<buf.length;i++){var dv=(buf[i]-128)/128;sum+=dv*dv}var rms=Math.sqrt(sum/buf.length);'
+    'if(rms>0.03){heard=true;recStart=Date.now()}else if(heard&&Date.now()-recStart>1600){stopRec();return}requestAnimationFrame(checkSilence)})()}catch(e){}'
+    '}).catch(function(err){showToast("Mic error: "+(err&&err.message||"denied"));vfActive=false;resetVb()})}'
+    'vb.onclick=doVoiceFb;document.body&&document.body.appendChild(vb);'
+    "window.addEventListener('keydown',function(e){if(e.altKey&&e.key.toLowerCase()==='v'){e.preventDefault();doVoiceFb()}});"
     'setInterval(flush,1500);'
     "window.addEventListener('pagehide',function(){if(!q.length)return;var batch=q;q=[];var b=JSON.stringify({session_id:sid,events:batch});navigator.sendBeacon&&navigator.sendBeacon('/v1/debug/session/event',b)});"
     '})();</script>'
@@ -107,6 +158,40 @@ class BrowserSessionRecorder:
         self.jsonl_path = assert_safe_telemetry_path(jsonl_path)
         self._lock = threading.RLock()
 
+    def record_voice_feedback(
+        self,
+        session_id: str,
+        transcript: str,
+        url: str = '',
+        mouse: dict | None = None,
+        hovered_element: dict | None = None,
+        mouse_trail: list[dict] | None = None,
+        viewport: dict | None = None,
+        client_ip: str = '',
+    ) -> dict:
+        """Record a structured 'voice_feedback' event (sanitized) into browser_sessions.jsonl."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError('session_id must be a non-empty string')
+        ev = {
+            'kind': 'voice_feedback',
+            'transcript': str(transcript)[:MAX_STRING_LEN],
+            'url': str(url)[:MAX_STRING_LEN],
+            'mouse': _sanitize(mouse) if isinstance(mouse, dict) else None,
+            'hovered_element': _sanitize(hovered_element) if isinstance(hovered_element, dict) else None,
+            'mouse_trail': _sanitize(mouse_trail[-40:]) if isinstance(mouse_trail, list) else [],
+            'viewport': _sanitize(viewport) if isinstance(viewport, dict) else None,
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        rec = _sanitize(ev)
+        rec['server_ts_iso'] = now
+        rec['session_id'] = session_id
+        rec['client_ip'] = client_ip
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            with open(self.jsonl_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        return {'ok': True, 'transcript': rec['transcript'], 'session_id': session_id, 'event': rec}
+
     def record_events(self, session_id: str, events: list[dict], client_ip: str = '') -> dict:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError('session_id must be a non-empty string')
@@ -131,7 +216,7 @@ class BrowserSessionRecorder:
                     f.write(ln + '\n')
         return {'ok': True, 'accepted': len(lines), 'session_id': session_id}
 
-    def recent_events(self, limit: int = 100, session_id: str | None = None, errors_only: bool = False) -> list[dict]:
+    def recent_events(self, limit: int = 100, session_id: str | None = None, errors_only: bool = False, kind: str | None = None) -> list[dict]:
         out: list[dict] = []
         if not self.jsonl_path.exists():
             return out
@@ -146,6 +231,8 @@ class BrowserSessionRecorder:
                     except json.JSONDecodeError:
                         continue
                     if session_id is not None and rec.get('session_id') != session_id:
+                        continue
+                    if kind is not None and rec.get('kind') != kind:
                         continue
                     if errors_only and not _is_error_event(rec):
                         continue
@@ -167,6 +254,7 @@ class BrowserSessionRecorder:
             last = evs[-1] if evs else {}
             page_loads = [e for e in evs if e.get('kind') == 'page_load']
             pl = page_loads[-1] if page_loads else last
+            voice_evs = [e for e in evs if e.get('kind') == 'voice_feedback']
             out[sid] = {
                 'url': _ev_field(pl, 'url', default=''),
                 'is_secure_context': _ev_field(pl, 'is_secure_context', 'isSecureContext'),
@@ -176,6 +264,8 @@ class BrowserSessionRecorder:
                 'failed_fetches': fetch_fail,
                 'last_event_kind': last.get('kind', ''),
                 'latest_ts': last.get('server_ts_iso', ''),
+                'voice_feedback_count': len(voice_evs),
+                'latest_voice_feedback': _ev_field(voice_evs[-1], 'transcript') if voice_evs else None,
             }
         return out
 
@@ -239,7 +329,24 @@ def _self_test() -> int:
             print('c7_schema_and_limits FAIL: no limit enforcement'); fails += 1
         except ValueError:
             pass
-        print('ALL 7 CHECKS PASS — WrongAcc == 0' if fails == 0 else f'{fails} CHECK(S) FAILED')
+        # c8_voice_feedback_and_cursor
+        vf_res = rec.record_voice_feedback(
+            's4', 'the dashboard looks broken', url='https://x/v1/chat',
+            mouse={'x': 100, 'y': 200, 'norm_x': 0.5, 'norm_y': 0.4},
+            hovered_element={'tag': 'button', 'id': 'submit', 'cls': 'btn', 'txt': 'Submit', 'rect': 80},
+            mouse_trail=[{'x': i, 'y': i, 't': i} for i in range(50)],
+            viewport={'w': 1920, 'h': 1080}, client_ip='127.0.0.1')
+        if not (vf_res.get('ok') and vf_res.get('transcript') == 'the dashboard looks broken' and len(vf_res['event']['mouse_trail']) <= 40):
+            print('c8_voice_feedback_and_cursor FAIL: record'); fails += 1
+        vf_only = rec.recent_events(kind='voice_feedback')
+        if len(vf_only) != 1 or vf_only[0]['kind'] != 'voice_feedback':
+            print('c8_voice_feedback_and_cursor FAIL: kind filter'); fails += 1
+        summ2 = rec.summarize_sessions()
+        if 's4' not in summ2 or summ2['s4']['voice_feedback_count'] < 1 or summ2['s4']['latest_voice_feedback'] is None:
+            print('c8_voice_feedback_and_cursor FAIL: summarize'); fails += 1
+        if 'cereVoiceFbBtn' not in FLIGHT_RECORDER_JS or '/v1/debug/session/voice-feedback' not in FLIGHT_RECORDER_JS or 'elementFromPoint' not in FLIGHT_RECORDER_JS:
+            print('c8_voice_feedback_and_cursor FAIL: js markers'); fails += 1
+        print('ALL 8 CHECKS PASS — WrongAcc == 0' if fails == 0 else f'{fails} CHECK(S) FAILED')
     return 0 if fails == 0 else 1
 
 

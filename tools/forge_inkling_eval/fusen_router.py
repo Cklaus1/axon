@@ -7618,12 +7618,13 @@ def make_handler(engine: FusenRouterEngine):
                     qs = urllib.parse.parse_qs(parsed.query)
                     limit = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
                     sid = (qs.get("session_id") or [None])[0]
+                    kind_f = (qs.get("kind") or [None])[0]
                     err_only = (qs.get("errors_only") or ["0"])[0].lower() in ("1", "true", "yes")
                     rec = _get_browser_recorder()
                     payload = json.dumps({
                         "ok": True,
                         "summary": rec.summarize_sessions(limit=20),
-                        "events": rec.recent_events(limit=limit, session_id=sid, errors_only=err_only),
+                        "events": rec.recent_events(limit=limit, session_id=sid, errors_only=err_only, kind=kind_f),
                     }).encode("utf-8")
                     self._send(200, "application/json", payload)
                 except (ValueError, KeyError) as exc:
@@ -8582,6 +8583,43 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"debug/session/event: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/debug/session/voice-feedback":
+                try:
+                    import base64 as _b64
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    sid = str(body.get("session_id") or "anon")
+                    transcript = str(body.get("transcript") or "").strip()
+                    audio_b64 = str(body.get("audio_b64") or "").strip()
+                    if not transcript and audio_b64:
+                        audio_bytes = _b64.b64decode(audio_b64)
+                        audio_mime = str(body.get("audio_mime") or "audio/webm")
+                        _ensure_omniworld_path()
+                        from cereworld_mel_voice_and_journal import transcribe_audio_local_fallback  # type: ignore[import-not-found]
+                        transcript = transcribe_audio_local_fallback(audio_bytes, audio_mime)
+                    if not transcript:
+                        transcript = "(no speech detected)"
+                    client_ip = str(self.client_address[0]) if self.client_address else ""
+                    rec = _get_browser_recorder()
+                    out = rec.record_voice_feedback(
+                        session_id=sid,
+                        transcript=transcript,
+                        url=str(body.get("url") or ""),
+                        mouse=body.get("mouse") if isinstance(body.get("mouse"), dict) else None,
+                        hovered_element=body.get("hovered_element") if isinstance(body.get("hovered_element"), dict) else None,
+                        mouse_trail=body.get("mouse_trail") if isinstance(body.get("mouse_trail"), list) else None,
+                        viewport=body.get("viewport") if isinstance(body.get("viewport"), dict) else None,
+                        client_ip=client_ip,
+                    )
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"debug/session/voice-feedback: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/mel/reflect":
                 try:
