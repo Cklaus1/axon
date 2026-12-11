@@ -88,6 +88,13 @@ REVIEW_RUBRIC = (
     "VERDICT: CHANGES_REQUESTED"
 )
 
+REVIEWER_LORA_SYSTEM_PROMPT = (
+    "You are a strict Axon/CERE senior code reviewer. "
+    "Put your decision on the VERY FIRST LINE as exactly VERDICT: APPROVE or "
+    "VERDICT: CHANGES_REQUESTED, followed by 1-3 concise bullets citing concrete "
+    "blocking bugs or No blocking issues."
+)
+
 
 LOCAL_DEFECT_CHECKLIST = (
     "- Substring vs token-boundary bugs (e.g. 'failed' matching 'failed_count=0').\n"
@@ -339,6 +346,26 @@ def build_local_reviewer_prompt(diff_text: str, effective_summary: str, static_r
         f"{LOCAL_DEFECT_CHECKLIST}\n\n"
         f"git diff:\n{clipped_diff}"
     )
+
+
+def _build_lora_reviewer_messages(diff_text: str, summary: str, static_note: str) -> list[dict[str, str]]:
+    """Build the chat messages for the GPU-0 PEFT LoRA reviewer (`axon-reviewer-lora`).
+
+    System message uses REVIEWER_LORA_SYSTEM_PROMPT (byte-for-byte identical to the
+    canonical training prompt in axon_train_reviewer_lora.py) prefixed with '/no_think\n'
+    so the live :18499 verdict_threshold_tau sidecar has zero prompt-format skew.
+    """
+    clipped_diff = _summarize_diff_for_local(diff_text, max_chars=16000)
+    static_line = f"\nstatic pre-check findings: {static_note}" if (static_note and static_note != "[]") else ""
+    lora_user = (
+        f"{REVIEW_RUBRIC}\n\n"
+        f"test summary: {summary}{static_line}\n\n"
+        f"git diff:\n{clipped_diff}"
+    )
+    return [
+        {"role": "system", "content": f"/no_think\n{REVIEWER_LORA_SYSTEM_PROMPT}"},
+        {"role": "user", "content": lora_user},
+    ]
 
 
 def _summarize_diff_for_local(diff_text: str, max_chars: int = 24000) -> str:
@@ -641,29 +668,12 @@ def _call_local_fusen_reviewer(
             eff_lora_endpoint = candidate_ep
     if eff_lora_endpoint:
         _assert_not_gpu1_endpoint(eff_lora_endpoint, "GPU-0 LoRA reviewer sidecar")
-        static_line = f"\nstatic pre-check findings: {static_note}" if (static_report.get("findings")) else ""
-        lora_user = (
-            f"{REVIEW_RUBRIC}\n\n"
-            f"test summary: {summary}{static_line}\n\n"
-            f"git diff:\n{_summarize_diff_for_local(diff_text, max_chars=16000)}"
-        )
         lora_payload: dict[str, Any] = {
             "model": lora_model,
             "temperature": 0.0,
             "max_tokens": 200,
             "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Put your decision on the VERY FIRST LINE as exactly "
-                        "VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED, "
-                        "followed by 1-3 concise bullets citing concrete blocking bugs "
-                        "or 'No blocking issues.'"
-                    ),
-                },
-                {"role": "user", "content": lora_user},
-            ],
+            "messages": _build_lora_reviewer_messages(diff_text, summary, static_note),
         }
         try:
             lreq = urllib.request.Request(
@@ -1360,6 +1370,22 @@ class _SelfTest(unittest.TestCase):
             self.assertFalse(out6["receipt"]["smallmodel_veto_applied"])
             self.assertEqual(out6["receipt"]["local_verdict"], "APPROVE")
 
+
+    def test_reviewer_lora_system_prompt_canonical(self) -> None:
+        """REVIEWER_LORA_SYSTEM_PROMPT matches the canonical LoRA training string byte-for-byte,
+        and the built chat messages prefix it with '/no_think\n' (zero prompt-format skew at :18499)."""
+        expected = (
+            "You are a strict Axon/CERE senior code reviewer. "
+            "Put your decision on the VERY FIRST LINE as exactly VERDICT: APPROVE or "
+            "VERDICT: CHANGES_REQUESTED, followed by 1-3 concise bullets citing concrete "
+            "blocking bugs or No blocking issues."
+        )
+        self.assertEqual(REVIEWER_LORA_SYSTEM_PROMPT, expected)
+        msgs = _build_lora_reviewer_messages("+++ b/x.py\n@@ -1 +1 @@\n+x = 1\n", "all tests pass", "[]")
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[0]["content"], "/no_think\n" + expected)
+        self.assertIn("git diff:", msgs[1]["content"])
+        self.assertIn("+x = 1", msgs[1]["content"])
 
     def test_local_defect_checklist_and_prompt_builder(self) -> None:
         """Hermetic: LOCAL_DEFECT_CHECKLIST is non-empty, <=800 chars, and included in built prompt."""
