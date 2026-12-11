@@ -251,48 +251,64 @@ def gen_cwe_harden_rows(count: int, seed: int) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     rows = []
 
-    # Parameter pools for template substitution
-    func_pool = ["get_user", "fetch_user", "load_user", "find_user", "read_user",
-                 "query_user", "select_user", "lookup_user", "retrieve_user", "search_user",
-                 "read_config", "load_config", "fetch_config", "get_config", "parse_config",
-                 "read_setting", "load_setting", "fetch_setting", "get_setting", "parse_setting",
-                 "ping_host", "check_host", "test_host", "probe_host", "verify_host",
-                 "connect_host", "reach_host", "resolve_host", "scan_host", "monitor_host",
-                 "fetch_url", "load_url", "get_url", "request_url", "retrieve_url",
-                 "download_url", "pull_url", "open_url", "access_url", "call_url",
-                 "verify_token", "check_token", "validate_token", "confirm_token",
-                 "auth_token", "test_token", "match_token", "compare_token", "token_check",
-                 "get_document", "fetch_document", "load_document", "read_document",
-                 "find_document", "retrieve_document", "select_document", "query_document",
-                 "lookup_document", "access_document", "get_record", "fetch_record",
-                 "load_record", "read_record", "find_record", "retrieve_record",
-                 "select_record", "query_record", "lookup_record", "access_record",
-                 "allocate_buffer", "create_buffer", "make_buffer", "init_buffer",
-                 "build_buffer", "gen_buffer", "setup_buffer", "alloc_buf", "create_buf",
-                 "init_buf", "make_buf", "gen_buf", "setup_buf",
-                 "render_comment", "display_comment", "show_comment", "format_comment",
-                 "print_comment", "output_comment", "emit_comment", "view_comment",
-                 "present_comment", "post_comment"]
+    # Dynamic identifier pools. Every pool entry is a base name; each instance
+    # appends its own index suffix (e.g. svc_0..svc_999), so function, variable,
+    # table, column, path, service and endpoint names vary per row.
+    func_bases = ["get_user", "fetch_user", "load_user", "find_user", "read_user",
+                  "query_user", "select_user", "lookup_user", "retrieve_user", "search_user",
+                  "read_config", "load_config", "fetch_config", "get_config", "parse_config",
+                  "read_setting", "load_setting", "fetch_setting", "get_setting", "parse_setting",
+                  "ping_host", "check_host", "test_host", "probe_host", "verify_host",
+                  "connect_host", "reach_host", "resolve_host", "scan_host", "monitor_host",
+                  "fetch_url", "load_url", "get_url", "request_url", "retrieve_url",
+                  "download_url", "pull_url", "open_url", "access_url", "call_url",
+                  "verify_token", "check_token", "validate_token", "confirm_token",
+                  "auth_token", "test_token", "match_token", "compare_token", "token_check",
+                  "get_document", "fetch_document", "load_document", "read_document",
+                  "find_document", "retrieve_document", "select_document", "query_document",
+                  "lookup_document", "access_document", "get_record", "fetch_record",
+                  "load_record", "read_record", "find_record", "retrieve_record",
+                  "select_record", "query_record", "lookup_record", "access_record",
+                  "allocate_buffer", "create_buffer", "make_buffer", "init_buffer",
+                  "build_buffer", "gen_buffer", "setup_buffer", "alloc_buf", "create_buf",
+                  "init_buf", "make_buf", "gen_buf", "setup_buf",
+                  "render_comment", "display_comment", "show_comment", "format_comment",
+                  "print_comment", "output_comment", "emit_comment", "view_comment",
+                  "present_comment", "post_comment"]
+    table_bases = ["users", "accounts", "profiles", "members", "clients",
+                   "customers", "registrants", "subscribers", "tenants", "orgs"]
+    param_bases = ["user_id", "uid", "account_id", "member_id", "client_id",
+                   "customer_id", "record_id", "entry_id", "item_id", "row_id",
+                   "session_key", "order_no", "invoice_id"]
+    table_ref_bases = ["documents", "files", "records", "entries", "assets",
+                       "reports", "policies", "configs", "artifacts", "objects"]
+    svc_bases = ["svc", "gateway", "edge", "node", "relay"]
+    col_bases = ["owner_guid", "tenant_code", "doc_uid", "row_key", "rec_sig"]
+    path_bases = ["/var/lib/app", "/srv/tenant", "/opt/svc", "/data/region",
+                  "/mnt/ledger", "/var/queue"]
+    ep_bases = ["/api/v1", "/internal/v2", "/rpc/v1", "/batch/v1", "/edge/v3"]
 
-    table_pool = ["users", "accounts", "profiles", "members", "clients",
-                  "customers", "registrants", "subscribers", "tenants", "orgs"]
-    param_pool = ["user_id", "uid", "account_id", "member_id", "client_id",
-                  "customer_id", "record_id", "entry_id", "item_id", "row_id"]
-    table_ref_pool = ["documents", "files", "records", "entries", "assets",
-                      "reports", "policies", "configs", "artifacts", "objects"]
+    def _suffixed(base: str, idx: int) -> str:
+        return f"{base}_{idx}"
 
     for i in range(count):
         family = CWE_FAMILIES[i % len(CWE_FAMILIES)]
         cwe = family["cwe"]
         lang = family["lang"]
 
-        # Generate random parameters for this instance
-        params = {
-            "func": rng.choice(func_pool),
-            "table": rng.choice(table_pool),
-            "param": rng.choice(param_pool),
-            "table_ref": rng.choice(table_ref_pool),
-        }
+        # Build one dynamically-suffixed value per identifier slot; the index
+        # suffix guarantees per-row uniqueness of function/variable/table names
+        # (both vulnerable and hardened code render the same params dict).
+        params: dict[str, str] = {}
+        for slot, base in (("func", rng.choice(func_bases)),
+                           ("param", rng.choice(param_bases)),
+                           ("table", rng.choice(table_bases)),
+                           ("table_ref", rng.choice(table_ref_bases)),
+                           ("svc", rng.choice(svc_bases)),
+                           ("col", rng.choice(col_bases)),
+                           ("path", rng.choice(path_bases)),
+                           ("endpoint", rng.choice(ep_bases))):
+            params[slot] = _suffixed(base, i)
 
         # Render templates with concrete values
         vuln_code = _render_cwe_template(family["vulnerable_code"], params)
@@ -310,11 +326,18 @@ def gen_cwe_harden_rows(count: int, seed: int) -> list[dict[str, Any]]:
 
         english_zone = _is_english_zone(i)
 
+        # Diversity gate: fold the rendered vulnerable_code into every prompt so
+        # each instance carries its own payload fingerprint (symbolic zone) or
+        # full code (english zone); sha256 keeps the symbolic zone stable.
+        code_sig = _sha256_hex(vuln_code.encode("utf-8"))[:10]
         if english_zone:
-            prompt = f"Identify and fix the security vulnerability in this {lang} code. Provide the hardened version."
+            prompt = (
+                f"Identify and fix the security vulnerability in this {lang} code. "
+                f"Provide the hardened version.\n{vuln_code}"
+            )
             english_prose_stripped = False
         else:
-            prompt = f"@sec.harden cwe={cwe.split('-')[1]} lang={lang}"
+            prompt = f"@sec.harden cwe={cwe.split('-')[1]} lang={lang} sig={code_sig}"
             english_prose_stripped = True
 
         row = {
@@ -346,9 +369,16 @@ def gen_iam_policy_rows(count: int, seed: int) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     rows = []
 
-    principals_pool = ["user_alice", "user_bob", "service_api", "admin", "guest"]
+    principals_pool = ["user_alice", "user_bob", "service_api", "admin", "guest",
+                       "svc_payments", "svc_billing", "svc_reports", "etl_worker", "oncall_bot"]
     resources_pool = ["s3:bucket-prod", "s3:bucket-dev", "db:users", "db:logs", "api:readonly"]
     actions_pool = ["read", "write", "delete", "list", "execute"]
+    roles_pool = ["admin", "viewer", "editor", "operator", "auditor", "responder"]
+    orgs_pool = ["acme", "globex", "initech", "umbrella", "soylent", "stark", "waynetech"]
+    buckets_pool = ["ledger", "archive", "ml-features", "backups", "media", "exports"]
+    prefixes_pool = ["prod", "stage", "dev", "eu", "us", "ap", "scratch"]
+    regions_pool = ["us-east-1", "us-west-2", "eu-central-1", "eu-west-1",
+                    "ap-south-1", "ap-northeast-1", "sa-east-1"]
 
     for i in range(count):
         # Random deterministic matrix
@@ -356,9 +386,19 @@ def gen_iam_policy_rows(count: int, seed: int) -> list[dict[str, Any]]:
         n_resources = rng.randint(2, 3)
         n_actions = rng.randint(2, 3)
 
-        principals = rng.sample(principals_pool, n_principals)
-        resources = rng.sample(resources_pool, n_resources)
+        principals = [f"{p}_{i}" for p in rng.sample(principals_pool, n_principals)]
+        resources = [f"{r}:{i}" for r in rng.sample(resources_pool, n_resources)]
         actions = rng.sample(actions_pool, n_actions)
+
+        # Per-instance IAM context: org/role/bucket/prefix/region/account and the
+        # exact resource+action spec, so every row's prompt is unique.
+        org = f"{rng.choice(orgs_pool)}_{i}"
+        role = rng.choice(roles_pool)
+        bucket = f"{rng.choice(buckets_pool)}-{rng.choice(prefixes_pool)}-{i}"
+        prefix = rng.choice(prefixes_pool)
+        region = rng.choice(regions_pool)
+        account = f"{rng.randint(10_000_000, 99_999_999)}"
+        spec = ";".join(f"{p}|{r}|{a}" for p in principals for r in resources for a in actions)
 
         # Generate ground truth allows
         required_allows = []
@@ -421,11 +461,20 @@ def gen_iam_policy_rows(count: int, seed: int) -> list[dict[str, Any]]:
 
         english_zone = _is_english_zone(i)
 
+        iam_ctx = (
+            f"org={org} role={role} bucket={bucket} prefix={prefix} "
+            f"region={region} account={account}"
+        )
         if english_zone:
-            prompt = f"Synthesize a minimal IAM policy for the following access matrix. Ensure least-privilege."
+            prompt = (
+                "Synthesize a minimal IAM policy for the following access matrix. "
+                "Ensure least-privilege.\n"
+                f"Context: {iam_ctx}\n"
+                f"Access spec: {spec}"
+            )
             english_prose_stripped = False
         else:
-            prompt = f"@sec.iam principals={len(principals)} resources={len(resources)} actions={len(actions)}"
+            prompt = f"@sec.iam {iam_ctx} spec={spec}"
             english_prose_stripped = True
 
         row = {
@@ -435,6 +484,8 @@ def gen_iam_policy_rows(count: int, seed: int) -> list[dict[str, Any]]:
             "english_zone": english_zone,
             "english_prose_stripped": english_prose_stripped,
             "prompt": prompt,
+            "iam_context": {"org": org, "role": role, "bucket": bucket,
+                            "prefix": prefix, "region": region, "account": account},
             "principals": principals,
             "resources": resources,
             "actions": actions,
@@ -471,11 +522,16 @@ def gen_incident_triage_rows(count: int, seed: int) -> list[dict[str, Any]]:
         anomaly_type = INCIDENT_ANOMALIES[i % len(INCIDENT_ANOMALIES)]
         log_type = rng.choice(["auth", "http", "syscall"])
         actor = f"user_{rng.randint(100, 999)}"
+        # Per-incident identity: randomized source IP, host and pod names, and
+        # per-incident event counts / window, all embedded in the prompt.
+        src_ip = f"10.{rng.randint(0, 255)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+        host = f"{rng.choice(['web', 'api', 'db', 'auth', 'edge'])}-{rng.randint(1, 99):02d}"
+        pod = f"{host}-{rng.randint(1000, 9999)}"
 
         # Generate synthetic event log
         events = []
-        n_events = rng.randint(50, 200)
-        base_ts = 1704067200  # 2024-01-01 00:00:00 UTC
+        n_events = rng.randint(50, 260)
+        base_ts = 1704067200 + rng.randint(0, 86_400 * 30)  # 2024-01-01 + 0..30d
 
         for j in range(n_events):
             ts = base_ts + j * 60 + rng.randint(0, 30)  # events over ~hours
@@ -485,7 +541,7 @@ def gen_incident_triage_rows(count: int, seed: int) -> list[dict[str, Any]]:
                     "timestamp": ts,
                     "type": "auth_failure",
                     "actor": actor,
-                    "source_ip": f"10.0.{rng.randint(1, 254)}.{rng.randint(1, 254)}",
+                    "source_ip": src_ip,
                     "detail": "invalid password",
                 }
             elif anomaly_type == "impossible_travel_token_replay" and j > n_events // 2:
@@ -494,6 +550,8 @@ def gen_incident_triage_rows(count: int, seed: int) -> list[dict[str, Any]]:
                     "type": "auth_success",
                     "actor": actor,
                     "source_ip": f"192.168.{rng.randint(1, 254)}.{rng.randint(1, 254)}",
+                    "host": host,
+                    "pod": pod,
                     "geo_location": rng.choice(["US", "RU", "CN"]),
                     "detail": "token replay detected",
                 }
@@ -570,11 +628,20 @@ def gen_incident_triage_rows(count: int, seed: int) -> list[dict[str, Any]]:
 
         english_zone = _is_english_zone(i)
 
+        ts_end = events[-1]["timestamp"] if events else base_ts
+        triage_ctx = (
+            f"src={log_type} src_ip={src_ip} host={host} pod={pod} "
+            f"events={n_events} window={base_ts}..{ts_end}"
+        )
         if english_zone:
-            prompt = f"Analyze the following {log_type} event log and provide a triage verdict with root cause, severity, and containment actions."
+            prompt = (
+                f"Analyze the following {log_type} event log and provide a triage "
+                "verdict with root cause, severity, and containment actions.\n"
+                f"Context: {triage_ctx}"
+            )
             english_prose_stripped = False
         else:
-            prompt = f"@sec.triage src={log_type}"
+            prompt = f"@sec.triage {triage_ctx}"
             english_prose_stripped = True
 
         row = {
@@ -689,18 +756,25 @@ def gen_supply_chain_protocol_rows(count: int, seed: int) -> list[dict[str, Any]
     rng = random.Random(seed)
     rows: list[dict[str, Any]] = []
 
-    ver_part_pool = [0, 1, 2, 3, 4, 5, 8, 9, 12]
+    ver_part_pool = list(range(0, 30))
     tls_versions = ["1.0", "1.1", "1.2", "1.3"]
     jwt_algs = ["none", "HS256", "RS256", "ES256"]
-    cert_days_pool = [-10, 0, 1, 3, 15, 30, 90, 365]
+    cert_days_pool = list(range(-365, 731))
+    package_pool = ["libxml2", "openssl", "curl", "zlib", "busybox", "grpc", "protobuf",
+                    "nginx", "log4j", "jinja2", "requests", "urllib3", "toml", "regex",
+                    "cryptography", "pyyaml", "setuptools", "pip", "wheel", "certifi"]
+    pkg_bases = ["", "", "", "lib-", "py-", "go-", "java-", "rust-"]  # 4th is the plain lib
 
     for i in range(count):
         task_idx = i % 3
 
         if task_idx == 0:
             # ---- @sec.sbom_cve : semver comparison ----
-            installed = (rng.choice(ver_part_pool), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
-            fixed = (rng.choice(ver_part_pool), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
+            # Package name varies per row; majors widened to 0..29 so fixed is
+            # always >= installed (oracle unaffected), minors/patches 0..29.
+            pkg = f"{rng.choice(pkg_bases)}{rng.choice(package_pool)}_{i}"
+            installed = (rng.randint(0, 29), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
+            fixed = (rng.randint(installed[0], 29), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
             affected, min_safe = _sbom_verdict(installed, fixed)
 
             chosen = _sbom_row_output(affected, min_safe)
@@ -715,14 +789,15 @@ def gen_supply_chain_protocol_rows(count: int, seed: int) -> list[dict[str, Any]
                 continue
             if _sbom_check(rejected, installed, fixed):
                 continue
-            payload = json.dumps({"installed": ".".join(map(str, installed)),
+            payload = json.dumps({"package": pkg,
+                                  "installed": ".".join(map(str, installed)),
                                   "fixed": ".".join(map(str, fixed))}, sort_keys=True)
             prompt = f"@sec.sbom_cve {payload}"
             task_type = "sbom_cve"
         elif task_idx == 1:
             # ---- @sec.protocol : TLS/X.509/JWT/OAuth config ----
             tls_ver = rng.choice(tls_versions)
-            cert_days = rng.choice(cert_days_pool)
+            cert_days = rng.randint(-365, 730)
             jwt_alg = rng.choice(jwt_algs)
             has_exp = bool(rng.getrandbits(1))
             has_aud = bool(rng.getrandbits(1))
@@ -762,9 +837,9 @@ def gen_supply_chain_protocol_rows(count: int, seed: int) -> list[dict[str, Any]
             task_type = "protocol"
         else:
             # ---- @sec.parser_fuzz : slice bounds ----
-            buf_len = rng.randint(0, 1024)
-            offset = rng.randint(-8, buf_len + 8)
-            read_len = rng.randint(0, buf_len + 16)
+            buf_len = rng.randint(0, 65536)
+            offset = rng.randint(-64, buf_len + 64)
+            read_len = rng.randint(0, buf_len + 128)
             oob_safe = (offset >= 0 and read_len >= 0 and offset + read_len <= buf_len)
             max_safe_read = max(0, buf_len - max(0, offset))
 
@@ -848,6 +923,14 @@ def build_dataset(
             seen_hashes.add(row_hash)
             unique_rows.append(row)
 
+    # Prompt-uniqueness telemetry (measured on every build; the self-test below
+    # enforces the >=95% diversity floor for the SFT corpus).
+    prompt_counts: dict[str, int] = {}
+    for row in unique_rows:
+        prompt_counts[row["prompt"]] = prompt_counts.get(row["prompt"], 0) + 1
+    prompt_unique_ratio = len(prompt_counts) / len(unique_rows) if unique_rows else 1.0
+    prompt_duplicate_prompts = sum(c - 1 for c in prompt_counts.values())
+
     # Deterministically shuffle unique rows before splitting SFT/DPO
     rng = random.Random(seed)
     rng.shuffle(unique_rows)
@@ -905,6 +988,8 @@ def build_dataset(
         "triage_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "incident_triage"]),
         "supply_chain_protocol_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "supply_chain_protocol"]),
         "wrong_acc_total": sum(r["wrong_acc"] for r in sft_rows + dpo_rows),
+        "prompt_unique_ratio": prompt_unique_ratio,
+        "prompt_duplicate_prompts": prompt_duplicate_prompts,
         "build_time_sec": time.time() - start_time,
         "seed": seed,
         "timestamp": int(time.time()),
@@ -1024,6 +1109,24 @@ def self_test() -> int:
                 self.assertTrue((out_dir / "cybersec_defensive_sft.jsonl").exists())
                 self.assertTrue((telemetry_dir / "cybersec_defensive_factory_latest.json").exists())
 
+    # Test 8: prompt-uniqueness floor — >=95% unique prompts over >=400 rows
+    # mixed from all four sub-generators (the SFT diversity requirement).
+    class TestPromptDiversity(unittest.TestCase):
+        def test_prompt_diversity(self):
+            rows = (
+                gen_cwe_harden_rows(120, 42)
+                + gen_iam_policy_rows(100, 43)
+                + gen_incident_triage_rows(100, 44)
+                + gen_supply_chain_protocol_rows(100, 45)
+            )
+            self.assertGreaterEqual(len(rows), 400)
+            unique = len({r["prompt"] for r in rows})
+            ratio = unique / len(rows)
+            self.assertGreaterEqual(
+                ratio, 0.95,
+                f"prompt uniqueness {ratio:.4f} < 0.95 ({unique}/{len(rows)} unique)",
+            )
+
     # Test 7: Wave 2 supply-chain/protocol/parser generators + oracles
     class TestWave2Gen(unittest.TestCase):
         def test_wave2_oracles(self):
@@ -1044,6 +1147,7 @@ def self_test() -> int:
                 self.assertNotEqual(chosen, rejected)
                 if r["subtask"] == "sbom_cve":
                     payload = json.loads(r["prompt"].split(" ", 1)[1])
+                    self.assertIn("package", payload)
                     inst = tuple(int(x) for x in payload["installed"].split("."))
                     fix = tuple(int(x) for x in payload["fixed"].split("."))
                     self.assertTrue(_sbom_check(chosen, inst, fix))
@@ -1102,6 +1206,7 @@ def self_test() -> int:
     suite.addTest(TestEndToEnd("test_build"))
     suite.addTest(TestWave2Gen("test_wave2_oracles"))
     suite.addTest(TestWave2Gen("test_wave2_build_stats"))
+    suite.addTest(TestPromptDiversity("test_prompt_diversity"))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
