@@ -131,22 +131,22 @@ def repair_solve(kind: str, lhs_coeffs: list[int], rhs_coeffs: list[int]) -> dic
 def gen_repair(rng: random.Random) -> dict[str, Any]:
     mode = rng.randrange(4)
     if mode == 0:
-        k1, k2 = rng.randint(1, 9), rng.randint(1, 9)
+        k1, k2 = rng.randint(1, 500), rng.randint(1, 500)
         kind = "nat_linear"
         goal = f"forall_n:Nat,{k1}*n+{k2}*n=({k1 + k2})*n"
         lhs_c, rhs_c = [0, k1 + k2], [0, k1 + k2]
     elif mode == 1:
-        c = rng.randint(1, 6)
+        c = rng.randint(1, 200)
         kind = "poly_ring"
         goal = f"forall_x:Int,(x+{c})^2=x^2+{2 * c}*x+{c * c}"
         lhs_c, rhs_c = [c * c, 2 * c, 1], [c * c, 2 * c, 1]
     elif mode == 2:
-        a, b = rng.randint(1, 9), rng.randint(1, 9)
+        a, b = rng.randint(1, 500), rng.randint(1, 500)
         kind = "real_ineq"
         goal = f"h:x<={a}|-x+{b}<={a + b}"
         lhs_c, rhs_c = [b, 1], [b, 1]
     else:
-        n = rng.randint(0, 100)
+        n = rng.randint(0, 10000)
         kind = "const_refl"
         goal = f"{n}+0={n}"
         lhs_c, rhs_c = [n], [n]
@@ -158,7 +158,7 @@ def gen_repair(rng: random.Random) -> dict[str, Any]:
         "subdomain": "@math.repair",
         "op": "lean_repair",
         "inputs": {"kind": kind, "lhs_coeffs": lhs_c, "rhs_coeffs": rhs_c},
-        "prompt": f"@math.repair op=lean_repair kind={kind} goal={goal} broken={broken} diag={ans['diag']}",
+        "prompt": f"@math.repair op=lean_repair goal={goal} broken={broken}",
         "chosen": ans,
         "rejected": bad,
     }
@@ -204,7 +204,7 @@ def verify_disproof(ans: dict[str, Any]) -> bool:
 
 
 def gen_disproof(rng: random.Random) -> dict[str, Any]:
-    m = rng.choice([7, 11, 13, 17])
+    m = rng.choice([7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97])
     a = rng.randint(1, m - 1)
     b = rng.randint(1, m - 1)
     # False claim: a*x + b = b*x + a (mod m) for all x
@@ -459,8 +459,8 @@ def gen_opt_prob(rng: random.Random) -> dict[str, Any]:
         # LP
         c1 = round(rng.uniform(0.5, 10.0), 4)
         c2 = round(rng.uniform(0.5, 10.0), 4)
-        a1, b1, d1 = rng.randint(1, 10), rng.randint(1, 10), rng.randint(5, 30)
-        a2, b2, d2 = rng.randint(1, 10), rng.randint(1, 10), rng.randint(5, 30)
+        a1, b1, d1 = rng.randint(1, 10), rng.randint(1, 10), rng.randint(5, 200)
+        a2, b2, d2 = rng.randint(1, 10), rng.randint(1, 10), rng.randint(5, 200)
         ans = lp_solve(c1, c2, a1, b1, d1, a2, b2, d2)
         bad = dict(ans)
         bad["obj_val"] = round(ans["obj_val"] + 5.0, 9)
@@ -475,8 +475,8 @@ def gen_opt_prob(rng: random.Random) -> dict[str, Any]:
         }
     if mode == 1:
         # 3-SAT: build satisfying assignment first, then generate clauses it satisfies
-        n_vars = rng.randint(2, 4)
-        n_clauses = rng.randint(2, 4)
+        n_vars = rng.randint(3, 5)
+        n_clauses = rng.randint(3, 6)
         assignment = [rng.randint(0, 1) for _ in range(n_vars)]
         clauses: list[list[int]] = []
         for _ in range(n_clauses):
@@ -633,6 +633,8 @@ class MathFormalRepairFactoryTests(unittest.TestCase):
         self.assertEqual(ans2["repair_tactic"], "ring")
         spec = gen_repair(random.Random(7))
         self.assertNotIn("correct=", spec["prompt"])
+        self.assertNotIn("kind=", spec["prompt"])
+        self.assertNotIn("diag=", spec["prompt"])
         self.assertTrue(verify_answer(spec, spec["chosen"]))
         self.assertFalse(verify_answer(spec, spec["rejected"]))
 
