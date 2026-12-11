@@ -262,6 +262,23 @@ def _build_prm_inputs_dry_run(prompt: str, steps: list[str]) -> list[dict[str, A
     ]
 
 
+_PRM_MODEL_CACHE: dict[tuple[str, str], tuple[Any, Any, str]] = {}
+
+
+def _select_prm_loader_order(cfg: Any) -> list[tuple[str, str]]:
+    """Select exact HuggingFace loader class order from AutoConfig (no brittle path substrings)."""
+    archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+    cfg_cls = type(cfg).__name__
+    if any(
+        ("ProcessReward" in a or "RewardModel" in a or a.endswith("ForReward"))
+        for a in archs
+    ) or "RMConfig" in cfg_cls:
+        return [("AutoModel", "prm"), ("AutoModelForSequenceClassification", "rm")]
+    if any(a.endswith("ForSequenceClassification") for a in archs):
+        return [("AutoModelForSequenceClassification", "rm"), ("AutoModel", "prm")]
+    return [("AutoModelForCausalLM", "causal_lm")]
+
+
 def _score_reasoning_steps_gpu(
     prompt: str,
     steps: list[str],
@@ -274,23 +291,110 @@ def _score_reasoning_steps_gpu(
     Returns {"model_path", "device", "backend", "step_scores", "min_step_score", "mean_step_score"}.
     """
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import (
+        AutoConfig,
+        AutoModel,
+        AutoModelForCausalLM,
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+    )
 
-    tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path, trust_remote_code=True, torch_dtype=torch.bfloat16,
-    ).to(device).eval()
+    cls_map = {
+        "AutoModel": AutoModel,
+        "AutoModelForSequenceClassification": AutoModelForSequenceClassification,
+        "AutoModelForCausalLM": AutoModelForCausalLM,
+    }
+
+    cache_key = (str(model_path), str(device))
+    if cache_key in _PRM_MODEL_CACHE:
+        tok, model, kind = _PRM_MODEL_CACHE[cache_key]
+    else:
+        cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        if not hasattr(cfg, "pad_token_id") or getattr(cfg, "pad_token_id", None) is None:
+            fallback_pad = getattr(tok, "pad_token_id", None)
+            if fallback_pad is None:
+                fallback_pad = getattr(cfg, "eos_token_id", 0)
+            cfg.pad_token_id = fallback_pad
+
+        def _load(model_cls, path: str):
+            try:
+                return model_cls.from_pretrained(
+                    path, config=cfg, dtype=torch.bfloat16, trust_remote_code=True,
+                )
+            except TypeError:
+                return model_cls.from_pretrained(
+                    path, config=cfg, torch_dtype=torch.bfloat16, trust_remote_code=True,
+                )
+
+        model = None
+        kind = None
+        last_err: Exception | None = None
+        for cls_name, lk in _select_prm_loader_order(cfg):
+            try:
+                model = _load(cls_map[cls_name], model_path)
+                kind = lk
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                continue
+        if model is None:
+            raise RuntimeError(
+                f"Could not load any supported model architecture from {model_path!r}: {last_err}"
+            )
+        model.to(device).eval()
+        _PRM_MODEL_CACHE[cache_key] = (tok, model, str(kind))
+
+    pad_id = getattr(tok, "pad_token_id", None)
+
+    def _last_nonpad_pos(ids) -> int:
+        if pad_id is not None:
+            n = int((ids != pad_id).sum())
+        else:
+            n = int(len(ids))
+        return max(n - 1, 0)
 
     step_scores: list[float] = []
     with torch.no_grad():
         running = prompt
-        for i, step in enumerate(steps):
+        prompt_ids = tok(prompt, return_tensors="pt", truncation=True,
+                         max_length=4096).input_ids[0].to(device)
+        for step in steps:
             running = running + "\n" + step
             enc = tok(running, return_tensors="pt", truncation=True, max_length=4096).to(device)
-            logits = model(**enc).logits
-            last_tok_logits = logits[0, -1, :]
-            probs = torch.softmax(last_tok_logits.float(), dim=-1)
-            step_scores.append(round(float(probs.max().item()), 4))
+            try:
+                out = model(**enc, use_cache=False)
+            except TypeError:
+                out = model(**enc)
+            logits = out.logits if hasattr(out, "logits") else out[0]
+            if logits.ndim == 3 and logits.shape[-1] == 2:
+                # PRM 2-class logits (Qwen2.5-Math-PRM): p(correct) at the last
+                # non-pad token position.
+                pos = _last_nonpad_pos(enc["input_ids"][0])
+                last = logits[0, pos, :]
+                step_scores.append(round(float(torch.softmax(last.float(), dim=-1)[1].item()), 4))
+            elif logits.ndim == 3 and logits.shape[-1] == 1:
+                # 1-dim sequence reward at the last non-pad token
+                # (Skywork-Reward-V2-Qwen3-8B style RM).
+                pos = _last_nonpad_pos(enc["input_ids"][0])
+                score = torch.sigmoid(logits[0, pos, 0].float())
+                step_scores.append(round(float(score.item()), 4))
+            elif logits.ndim == 2 and logits.shape[-1] == 1:
+                # Sequence-classification scalar reward: logits (1, 1).
+                step_scores.append(round(float(torch.sigmoid(logits[0, 0].float()).item()), 4))
+            elif logits.ndim == 2 and logits.shape[-1] == 2:
+                # Sequence-classification 2-class logits: p(class 1).
+                step_scores.append(round(float(
+                    torch.softmax(logits[0].float(), dim=-1)[1].item()), 4))
+            else:
+                # CausalLM fallback: mean logprob over the continuation -> sigmoid.
+                full_ids = enc["input_ids"][0]
+                n_gen = max(1, len(full_ids) - len(prompt_ids))
+                logits_gen = logits[0, :-1, :]
+                logp = torch.log_softmax(logits_gen.float(), dim=-1)
+                toks = logp.gather(1, full_ids[1:].unsqueeze(1)).squeeze(1)
+                # Mean logprob over the n_gen continuation tokens -> sigmoid.
+                step_scores.append(round(float(torch.sigmoid(toks[-n_gen:].mean()).item()), 4))
 
     if not step_scores:
         return {"model_path": model_path, "device": device, "backend": "gpu_prm",
