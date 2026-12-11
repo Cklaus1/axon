@@ -348,6 +348,13 @@ details.export-tools[open] summary{margin-bottom:6px;color:#dffbff}
 .btn{background:#0f3a48;border:1px solid #2ee8c8;color:#ecfffb;padding:5px 9px;border-radius:6px;cursor:pointer;font-size:11px}
 .btn:hover{background:#185869}
 .topbar button.edit-on{background:linear-gradient(135deg,#b45309,#d97706);border-color:#fde68a;color:#fff;font-weight:700}
+#btnPlayAvatar.on{background:linear-gradient(135deg,#0e7490,#0f766e);border-color:#5eead4;color:#fff;font-weight:700}
+#driveBar{position:fixed;bottom:62px;left:50%;transform:translateX(-50%);z-index:26;display:none;align-items:center;gap:14px;flex-wrap:wrap;background:rgba(6,18,30,0.94);border:1px solid rgba(94,234,212,0.55);box-shadow:0 6px 24px rgba(0,0,0,0.55);border-radius:12px;padding:8px 16px;font-size:11.5px;color:#dffbff;backdrop-filter:blur(8px)}
+#driveBar.visible{display:flex}
+#driveBar .ds{color:#5eead4;font-weight:700;font-size:15px;min-width:88px}
+#driveBar .dn{color:#fbbf24;font-weight:600}
+#driveBar .ck{color:#9cd8e8;font-size:10.5px}
+#driveBar button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 12px;cursor:pointer;font-weight:700;font-size:11px}
 #editBar{position:fixed;bottom:62px;left:50%;transform:translateX(-50%);z-index:25;display:none;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(16,12,4,0.92);border:1px solid #fbbf24;box-shadow:0 6px 24px rgba(0,0,0,0.55);border-radius:10px;padding:7px 12px;font-size:11px;color:#fef3c7;backdrop-filter:blur(8px)}
 #editBar.visible{display:flex}
 #editBar button{background:#3b2608;color:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer}
@@ -374,7 +381,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 #buildList .bl-item:hover{background:#123a4a;border-color:#54ffe2;color:#fff}
 </style></head><body>
 <canvas id="canvas"></canvas>
-<div id="buildToast"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
+<div id="buildToast"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnDriveNow" style="display:none" onclick="driveLastBuilt()">Drive Now</button><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
 <div class="topbar">
   <span class="brand">CEREWORLD 3D</span>
   <button class="active" onclick="goRoom('sanctum',this)">Sanctum</button>
@@ -383,6 +390,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button onclick="goRoom('bazaar',this)">Bazaar</button>
   <button id="btnAtmos" onclick="cycleAtmos()">Sky: Emerald Night</button>
   <button id="btnAuto" onclick="toggleAuto()">Auto-Orbit: ON</button>
+  <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Play Avatar: ON</button>
   <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit World: OFF</button>
   <a href="/v1/mel/talk" target="_blank">Talk With Mel</a>
   <a href="/v1/game/avatar-creator" target="_blank">Avatar Creator</a>
@@ -424,6 +432,12 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button type="button" onclick="editScale(0.85)">Scale -</button>
   <button type="button" class="danger" onclick="editDelete()">Delete</button>
   <button type="button" onclick="toggleEditMode()">Done</button>
+</div>
+<div id="driveBar">
+  <span class="ds" id="driveSpeed">0 km/h</span>
+  <span class="dn" id="driveName">—</span>
+  <span class="ck">W/S: Gas/Reverse · A/D: Steer · Space: Brake · F/Esc: Exit Car</span>
+  <button type="button" onclick="exitVehicle()">Exit Vehicle</button>
 </div>
 <div class="hud-hint" id="hudHint">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D: Fly · Tab: Edit World Mode</div>
 <div id="prompt">
@@ -756,6 +770,29 @@ melB.prism(0, 1.56, -0.05, 0.18, 0.12, 0.30, 10, [0.09, 0.16, 0.20], 0); // dark
 melB.ring(0, 1.98, 0, 0.32, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0);  // guardian halo
 const melMesh = melB.build();
 
+// Playable Player Avatar mesh (crisp sculpted cobalt-teal adventurer: jacket, head, hair, visor, backpack)
+const playerB = makeBuilder();
+playerB.box(-0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.08, 0.12, 0.19], 0);   // left leg
+playerB.box( 0.11, 0.42, 0, 0.17, 0.86, 0.17, [0.08, 0.12, 0.19], 0);   // right leg
+playerB.box(0, 1.12, 0, 0.44, 0.52, 0.26, [0.05, 0.42, 0.48], 0.10);    // cobalt-teal adventurer jacket torso
+playerB.box(0, 1.14, 0.15, 0.26, 0.34, 0.12, [0.10, 0.86, 0.72], 0.85); // glowing teal chest rune
+playerB.box( 0.28, 1.06, 0, 0.13, 0.46, 0.15, [0.05, 0.42, 0.48], 0);   // left arm
+playerB.box(-0.28, 1.06, 0, 0.13, 0.46, 0.15, [0.05, 0.42, 0.48], 0);   // right arm
+playerB.prism(0, 1.47, 0, 0.15, 0.13, 0.24, 10, [0.94, 0.80, 0.72], 0); // head
+playerB.prism(0, 1.55, -0.05, 0.18, 0.12, 0.28, 10, [0.10, 0.13, 0.20], 0); // dark hair
+playerB.box(0, 1.46, 0.15, 0.22, 0.05, 0.04, [0.30, 0.98, 0.90], 1.0);  // cyan HUD visor
+playerB.box(0, 1.12, -0.20, 0.30, 0.40, 0.14, [0.10, 0.20, 0.30], 0);   // backpack
+playerB.box(0, 1.30, -0.26, 0.18, 0.05, 0.05, [0.20, 0.90, 0.70], 0.8); // backpack glow
+const playerMesh = playerB.build();
+
+// Playable avatar runtime state
+let playAvatar = true;
+let playerX = -2.2, playerZ = 5.2, playerY = groundHeightAt(-2.2, 5.2);
+let playerVy = 0, playerOnGround = true, playerYaw = 0;
+let driving = false;
+let driveObj = null, driveSpeed = 0, driveYaw = 0;
+let lastBuiltEnt = null;
+
 const astroB = makeBuilder();
 astroB.ring(0, 0, 0, 3.8, 0.12, 28, true, [0.35, 0.78, 1.0], 0.9);
 astroB.ring(0, 0, 0, 2.6, 0.10, 24, false, [0.95, 0.78, 0.35], 0.9);
@@ -803,10 +840,12 @@ function showToast(msg, opts){
   const toast = document.getElementById('buildToast');
   const txt = document.getElementById('buildToastMsg');
   const focusBtn = document.getElementById('btnBuildFocus');
+  const driveBtn = document.getElementById('btnDriveNow');
   if (!toast || !txt) return;
   toast.classList.toggle('warn', !!o.warn);
   txt.textContent = msg;
   if (focusBtn) focusBtn.style.display = o.focus ? 'inline-block' : 'none';
+  if (driveBtn) driveBtn.style.display = o.drive ? 'inline-block' : 'none';
   toast.classList.add('visible');
   if (toastHideTimer) clearTimeout(toastHideTimer);
   if (!o.sticky) toastHideTimer = setTimeout(() => toast.classList.remove('visible'), o.duration || 5200);
@@ -1039,6 +1078,46 @@ function renderBuildList(){
   }
 }
 
+function enterVehicle(obj){
+  if (!obj || (obj.archKind !== 'car' && obj.archKind !== 'boat')) return;
+  if (editMode) return;
+  driving = true; driveObj = obj; driveSpeed = 0;
+  driveYaw = obj.rotY || 0;
+  autoOrbit = false;
+  const ab = document.getElementById('btnAuto');
+  if (ab) ab.textContent = 'Auto-Orbit: OFF';
+  dist = 9.0; pitch = 0.24;
+  const bar = document.getElementById('driveBar');
+  if (bar) bar.classList.add('visible');
+  const nm = document.getElementById('driveName');
+  if (nm) nm.textContent = obj.label || obj.archKind;
+  showToast('Driving ' + (obj.label || obj.archKind) + '! W/S gas & reverse, A/D steer, Space brake, F/Esc exit.', {});
+}
+function exitVehicle(){
+  if (!driving || !driveObj) return;
+  // Place player cleanly beside the parked vehicle.
+  playerX = Math.max(-44, Math.min(44, driveObj.x + Math.cos(driveYaw) * 2.1));
+  playerZ = Math.max(-44, Math.min(44, driveObj.z - Math.sin(driveYaw) * 2.1));
+  playerY = groundHeightAt(playerX, playerZ);
+  playerVy = 0; playerOnGround = true;
+  driving = false; driveObj = null; driveSpeed = 0;
+  const bar = document.getElementById('driveBar');
+  if (bar) bar.classList.remove('visible');
+  updateEditHud();
+}
+window.enterVehicle = enterVehicle;
+window.exitVehicle = exitVehicle;
+window.togglePlayAvatar = function(){
+  playAvatar = !playAvatar;
+  const b = document.getElementById('btnPlayAvatar');
+  if (b){ b.textContent = 'Play Avatar: ' + (playAvatar ? 'ON' : 'OFF'); b.classList.toggle('on', playAvatar); }
+  if (driving && !playAvatar) exitVehicle();
+};
+function driveLastBuilt(){
+  if (lastBuiltEnt && (lastBuiltEnt.archKind === 'car' || lastBuiltEnt.archKind === 'boat')) enterVehicle(lastBuiltEnt);
+}
+window.driveLastBuilt = driveLastBuilt;
+
 function updateEditHud(){
   const bar = document.getElementById('editBar');
   const lbl = document.getElementById('editSelLabel');
@@ -1090,9 +1169,10 @@ window.spawnMelAvatar = function(){
 window.spawnCar = function(){
   const [x, z] = computeClearSpawnSpot();
   const ent = addSpawnedMesh('car', x, z, [0.90, 0.22, 0.26], '3D Sports Car', 'car');
+  lastBuiltEnt = ent;
   focusEntity(ent);
-  document.getElementById('diag').textContent = 'Built 3D Sports Car right in front of you!';
-  showToast('✓ Built 3D Sports Car right in front of you!', {focus:true});
+  document.getElementById('diag').textContent = 'Built 3D Sports Car — click it or press F to drive!';
+  showToast('✓ Built 3D Sports Car — click it or click Drive Now!', {focus:true, drive:true});
 };
 window.spawnCrystalCluster = function(){
   const [x, z] = computeClearSpawnSpot();
@@ -1252,7 +1332,15 @@ C.addEventListener('mousedown', e => {
   }
   drag = true;
 });
-window.addEventListener('mouseup', () => { drag = false; draggingObj = false; if (editMode) updateEditHud(); });
+window.addEventListener('mouseup', e => {
+  const moved = Math.hypot(e.clientX - lx, e.clientY - ly);
+  if (!editMode && !driving && moved < 6 && e.target === C) {
+    const ray = screenToRay(e.clientX, e.clientY);
+    const hit = rayPickObject(ray);
+    if (hit && (hit.archKind === 'car' || hit.archKind === 'boat')) enterVehicle(hit);
+  }
+  drag = false; draggingObj = false; if (editMode) updateEditHud();
+});
 window.addEventListener('mousemove', e => {
   if (editMode && draggingObj && selectedObj) {
     const ray = screenToRay(e.clientX, e.clientY);
@@ -1274,6 +1362,18 @@ window.addEventListener('keydown', e => {
   if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
   if (e.key === 'Tab') { e.preventDefault(); window.toggleEditMode(); return; }
   if (e.key === 'Escape' && editMode) { window.toggleEditMode(); return; }
+  if (e.key === 'Escape' && driving) { exitVehicle(); return; }
+  if (e.key.toLowerCase() === 'f' && driving) { exitVehicle(); return; }
+  if (e.key.toLowerCase() === 'f' && !editMode && !driving) {
+    let near = null, nd = 5.0;
+    for (const s of spawned) {
+      if (s.archKind !== 'car' && s.archKind !== 'boat') continue;
+      const d = Math.hypot(playerX - s.x, playerZ - s.z);
+      if (d < nd) { nd = d; near = s; }
+    }
+    if (near) enterVehicle(near);
+    return;
+  }
   if (editMode && selectedObj) {
     if (e.key.toLowerCase() === 'r') { window.editRotate(Math.PI / 4); return; }
     if (e.key === '+' || e.key === '=') { window.editScale(1.18); return; }
@@ -1286,7 +1386,17 @@ window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
 document.getElementById('cmd').addEventListener('keydown', e => { if (e.key === 'Enter') window.sendCmd(); });
 
 let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT;
-document.getElementById('entStat').textContent = '14';
+// Starter sleek crimson 3D Sports Car parked near the Sanctum bridge so the user can click & drive immediately.
+const starterCar = addSpawnedMesh('car', 4.6, 8.2, [0.85, 0.12, 0.16], 'Crimson Sports Car (Starter)', 'car');
+starterCar.birth = -5000;
+starterCar.isBuild = false;
+lastBuiltEnt = starterCar;
+
+function wrapAngle(a){
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
 function frame(now){
   const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
@@ -1294,22 +1404,86 @@ function frame(now){
   fpsFrames++;
   if (now - fpsLast > 600){
     const fps = Math.round(fpsFrames * 1000 / (now - fpsLast));
-    const tris = Math.round((staticWorld.count + coreMesh.count + melMesh.count + astroMesh.count + partMesh.count + spawned.reduce((a,s)=>a+s.mesh.count,0)) / 3);
+    const tris = Math.round((staticWorld.count + coreMesh.count + melMesh.count + astroMesh.count + partMesh.count + playerMesh.count + spawned.reduce((a,s)=>a+s.mesh.count,0)) / 3);
     document.getElementById('perfStat').textContent = fps + ' fps · ' + tris + ' tris';
     const ms = document.getElementById('miniStat');
     if (ms) ms.textContent = fps + ' fps · ' + (14 + spawned.length) + ' objs';
     fpsFrames = 0; fpsLast = now;
   }
-  if (autoOrbit) yaw += dt * 0.16;
-  const spd = 9.0 * dt;
-  const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
-  if (keys['w']) { goalTarget[0] += fx*spd; goalTarget[2] += fz*spd; }
-  if (keys['s']) { goalTarget[0] -= fx*spd; goalTarget[2] -= fz*spd; }
-  if (keys['a']) { goalTarget[0] -= rx*spd; goalTarget[2] -= rz*spd; }
-  if (keys['d']) { goalTarget[0] += rx*spd; goalTarget[2] += rz*spd; }
-  if (keys['e']) { goalTarget[1] = Math.min(12, goalTarget[1] + spd*0.6); }
-  if (keys['q']) { goalTarget[1] = Math.max(0.8, goalTarget[1] - spd*0.6); }
-  for (let i=0;i<3;i++) target[i] += (goalTarget[i] - target[i]) * Math.min(1, dt * 6);
+  const isDrive = driving && !!driveObj && !editMode;
+  const isWalk = playAvatar && !editMode && !isDrive;
+  if (autoOrbit && !isDrive && !isWalk) yaw += dt * 0.16;
+
+  if (isDrive) {
+    // Smooth 60 FPS Ackermann car physics (W=gas, S=brake/reverse, Space=handbrake, A/D=steer)
+    const gas = !!(keys['w'] || keys['arrowup']);
+    const rev = !!(keys['s'] || keys['arrowdown']);
+    const brake = !!keys[' '];
+    if (gas) {
+      driveSpeed += 14.0 * dt;
+    } else if (rev) {
+      if (driveSpeed > 0.35) driveSpeed = Math.max(0, driveSpeed - 20.0 * dt);
+      else driveSpeed = Math.max(-9.0, driveSpeed - 9.0 * dt);
+    } else {
+      driveSpeed *= Math.max(0, 1 - 1.4 * dt);
+      if (Math.abs(driveSpeed) < 0.05) driveSpeed = 0;
+    }
+    if (brake) {
+      driveSpeed *= Math.max(0, 1 - 6.0 * dt);
+      if (Math.abs(driveSpeed) < 0.15) driveSpeed = 0;
+    }
+    driveSpeed = Math.max(-9.0, Math.min(24.0, driveSpeed));
+    const steer = ((keys['a'] || keys['arrowleft']) ? 1 : 0) + ((keys['d'] || keys['arrowright']) ? -1 : 0);
+    if (Math.abs(driveSpeed) > 0.15 && steer !== 0) {
+      const sFac = Math.min(1, Math.abs(driveSpeed) / 5.0 + 0.18);
+      driveYaw += steer * 2.1 * dt * sFac * (driveSpeed >= 0 ? 1 : -1);
+    }
+    driveObj.x = Math.max(-44, Math.min(44, driveObj.x + Math.sin(driveYaw) * driveSpeed * dt));
+    driveObj.z = Math.max(-44, Math.min(44, driveObj.z + Math.cos(driveYaw) * driveSpeed * dt));
+    driveObj.rotY = driveYaw;
+    driveObj.y = groundHeightAt(driveObj.x, driveObj.z);
+    const ds = document.getElementById('driveSpeed');
+    if (ds) ds.textContent = Math.abs(Math.round(driveSpeed * 3.6)) + ' km/h';
+    // Smooth chase camera centered on the car, gently aligning behind its rear spoiler
+    goalTarget = [driveObj.x, driveObj.y + 1.35, driveObj.z];
+    if (!drag) {
+      const desiredYaw = driveYaw + Math.PI;
+      yaw += wrapAngle(desiredYaw - yaw) * Math.min(1, dt * 3.5);
+    }
+  } else if (isWalk) {
+    // Camera-relative on-foot player avatar run / sprint / jump
+    const sp = (keys['shift'] ? 8.2 : 4.8) * dt;
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    let mx = 0, mz = 0;
+    if (keys['w'] || keys['arrowup']) { mx += fx; mz += fz; }
+    if (keys['s'] || keys['arrowdown']) { mx -= fx; mz -= fz; }
+    if (keys['a'] || keys['arrowleft']) { mx -= rx; mz -= rz; }
+    if (keys['d'] || keys['arrowright']) { mx += rx; mz += rz; }
+    const ml = Math.hypot(mx, mz);
+    if (ml > 0) {
+      playerX = Math.max(-44, Math.min(44, playerX + (mx / ml) * sp));
+      playerZ = Math.max(-44, Math.min(44, playerZ + (mz / ml) * sp));
+      playerYaw = Math.atan2(mx, mz);
+    }
+    const gy = groundHeightAt(playerX, playerZ);
+    if (playerOnGround && keys[' ']) { playerVy = 6.2; playerOnGround = false; }
+    if (!playerOnGround) {
+      playerVy -= 15.5 * dt;
+      playerY += playerVy * dt;
+      if (playerY <= gy) { playerY = gy; playerVy = 0; playerOnGround = true; }
+    } else { playerY = gy; }
+    goalTarget = [playerX, playerY + 1.35, playerZ];
+  } else {
+    const spd = 9.0 * dt;
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    if (keys['w']) { goalTarget[0] += fx*spd; goalTarget[2] += fz*spd; }
+    if (keys['s']) { goalTarget[0] -= fx*spd; goalTarget[2] -= fz*spd; }
+    if (keys['a']) { goalTarget[0] -= rx*spd; goalTarget[2] -= rz*spd; }
+    if (keys['d']) { goalTarget[0] += rx*spd; goalTarget[2] += rz*spd; }
+    if (keys['e']) { goalTarget[1] = Math.min(12, goalTarget[1] + spd*0.6); }
+    if (keys['q']) { goalTarget[1] = Math.max(0.8, goalTarget[1] - spd*0.6); }
+  }
+  for (let i=0;i<3;i++) target[i] += (goalTarget[i] - target[i]) * Math.min(1, dt * 7);
 
   const eye = getEye();
   const at = ATMOS[atmosIdx];
@@ -1334,6 +1508,11 @@ function frame(now){
   drawMesh(melMesh, mat4TRS(melActor.x, melActor.y + Math.sin(t*2.4)*0.04, melActor.z, (melActor.rotY || 0) + Math.sin(t*0.5)*0.25, 0, melActor.scale || 1.0));
   drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35, 1.0));
   drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0, 1.0));
+  if (playAvatar && !editMode && !driving) {
+    const moving = !!(keys['w']||keys['a']||keys['s']||keys['d']||keys['arrowup']||keys['arrowdown']||keys['arrowleft']||keys['arrowright']);
+    const bob = moving && playerOnGround ? Math.abs(Math.sin(t*11))*0.07 : 0;
+    drawMesh(playerMesh, mat4TRS(playerX, playerY + bob, playerZ, playerYaw, 0, 1.0));
+  }
   for (const s of spawned){
     const age = (now - s.birth) / 1000.0;
     const riseT = Math.min(1, age / 0.85);
@@ -1389,16 +1568,20 @@ window.buildPromptIn3D = async function(text, labelOverride){
   showToast('⚡ Building "' + label + '" (' + archKind + ') in 3D...', {sticky:true});
 
   const ent = addSpawnedMesh(archKind, cx, cz, col, label, archKind);
+  lastBuiltEnt = ent;
+  if (archKind === 'car' || archKind === 'boat') {
+    showToast('✓ Built ' + label + ' — click it or click Drive Now!', {focus:true, drive:true});
+  } else {
+    showToast('✓ Built ' + label + ' (' + archKind + ') right in front of you!', {focus:true});
+  }
   focusEntity(ent);
   document.getElementById('diag').textContent = 'Building ' + archKind + ' ("' + v + '") & syncing Merkle state...';
   try{
     const r = await fetch('/v1/omniworld/imagine', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:v})});
     const d = await r.json();
     document.getElementById('diag').textContent = '✓ Built ' + archKind + ' (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') · ' + v;
-    showToast('✓ Built ' + label + ' (' + archKind + ') right in front of you!', {focus:true});
   }catch(e){
     document.getElementById('diag').textContent = '✓ Built ' + archKind + ' locally (' + e.message + ')';
-    showToast('✓ Built ' + label + ' right in front of you!', {focus:true});
   }finally{
     if (btn) { btn.disabled = false; btn.textContent = 'Build in 3D'; }
   }
