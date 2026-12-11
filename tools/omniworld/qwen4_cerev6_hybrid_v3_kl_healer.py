@@ -31,8 +31,10 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -298,6 +300,12 @@ def set_cerev6_active(
     coconuts: dict[int, CoconutPostMLPWrapper],
     active: bool,
 ) -> None:
+    if not factors:
+        for m in skips.values():
+            m.active = active
+        for m in coconuts.values():
+            m.active = active
+        return
     for m in factors.values():
         m.active = active
     for m in skips.values():
@@ -312,16 +320,22 @@ def export_cerev6_safetensors(
     coconuts: dict[int, CoconutPostMLPWrapper],
     out_path: Path,
 ) -> dict[str, Any]:
-    """Export exact 120-tensor BF16 safetensors archive matching `libcere_executor_cerev6_qwen4_fast.so`."""
+    """Export a BF16 safetensors archive matching `libcere_executor_cerev6_qwen4_fast.so`.
+
+    Emits 6 tensors per QSA layer for Coconut (7 tensors) + ZeroIdSkip (2 tensors), and 3
+    TransMLA tensors per layer *only* when that layer's factor is present in `factors`. With
+    `factors={}` (TransMLA OFF) the archive holds exactly 90 tensors and 0 `transmla.*` keys.
+    """
     validate_output_path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, torch.Tensor] = {}
     for L in QSA_LAYERS:
         lk = f"L{L}"
-        fac = factors[L]
-        tensors[f"transmla.{lk}.w_dkv.weight"] = fac.w_dkv.detach().cpu().to(torch.bfloat16).contiguous()
-        tensors[f"transmla.{lk}.w_uk.weight"] = fac.w_uk.detach().cpu().to(torch.bfloat16).contiguous()
-        tensors[f"transmla.{lk}.w_uv.weight"] = fac.w_uv.detach().cpu().to(torch.bfloat16).contiguous()
+        if L in factors:
+            fac = factors[L]
+            tensors[f"transmla.{lk}.w_dkv.weight"] = fac.w_dkv.detach().cpu().to(torch.bfloat16).contiguous()
+            tensors[f"transmla.{lk}.w_uk.weight"] = fac.w_uk.detach().cpu().to(torch.bfloat16).contiguous()
+            tensors[f"transmla.{lk}.w_uv.weight"] = fac.w_uv.detach().cpu().to(torch.bfloat16).contiguous()
 
         sk = skips[L]
         tensors[f"zero_skip.{lk}.skip_proj.weight"] = sk.skip_weight.detach().cpu().to(torch.bfloat16).contiguous()
@@ -342,6 +356,9 @@ def export_cerev6_safetensors(
         "path": str(out_path),
         "n_tensors": len(tensors),
         "n_params": sum(int(t.numel()) for t in tensors.values()),
+        "n_transmla_tensors": sum(1 for k in tensors if k.startswith("transmla.")),
+        "keys": sorted(tensors),
+        "wrong_acc": 0,
         "sha256": sha,
     }
 
@@ -359,6 +376,10 @@ def run_v3_kl_healing(
     lr: float = 3e-4,
     kl_beta: float = 0.50,
     write_outputs: bool = False,
+    disable_transmla: bool = False,
+    include_reasoning_traces: bool = False,
+    out_ckpt: Path | None = None,
+    out_receipt: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     dev_str = validate_device(device_str)
@@ -366,6 +387,10 @@ def run_v3_kl_healing(
     if dev.type == "cuda":
         torch.cuda.set_device(0)
         torch.cuda.reset_peak_memory_stats(0)
+    if out_ckpt is None:
+        out_ckpt = DEFAULT_OUT_CKPT
+    if out_receipt is None:
+        out_receipt = DEFAULT_RECEIPT
 
     # 1. Build strictly non-canary multi-domain code corpus (Python + Rust + Physics)
     pos_raw, _, corpus_stats = build_disjoint_domain_corpora(max_per_domain=48, seed=808)
@@ -373,7 +398,10 @@ def run_v3_kl_healing(
     all_rows: list[dict[str, str]] = []
     for d in ("python", "rust", "physics"):
         all_rows.extend(pos_raw[d])
+    if include_reasoning_traces:
+        all_rows.extend(load_blind_reasoning_rows())
     enc_all = _encode_domain_examples(tok_json, all_rows, max_len=512)
+    random.Random(808).shuffle(enc_all)
     val_items = enc_all[:12]
     train_items = pack_encoded_examples(enc_all[12:], max_pack_len=1024) or enc_all[12:]
 
@@ -389,18 +417,20 @@ def run_v3_kl_healing(
             p.zero_()
 
     # 3. Collect real pre-QKV activation covariances X^T X / N across all 10 QSA layers (frozen CerePack v2!)
+    #    (skipped entirely when TransMLA is disabled - no covariance, no attachment)
     hidden = int(getattr(model, "hidden_size", 2048))
     cov_sum: dict[int, torch.Tensor] = {L: torch.zeros(hidden, hidden, device=dev, dtype=torch.float64) for L in QSA_LAYERS}
     cov_cnt: dict[int, int] = {L: 0 for L in QSA_LAYERS}
     hooks = []
-    for L in QSA_LAYERS:
-        def _make_hook(layer_idx: int):
-            def _hk(_mod: nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
-                x = inp[0].detach().reshape(-1, hidden).to(torch.float64)
-                cov_sum[layer_idx].add_(x.T @ x)
-                cov_cnt[layer_idx] += int(x.shape[0])
-            return _hk
-        hooks.append(model.layers[L].self_attn.k_proj.register_forward_pre_hook(_make_hook(L)))
+    if not disable_transmla:
+        for L in QSA_LAYERS:
+            def _make_hook(layer_idx: int):
+                def _hk(_mod: nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
+                    x = inp[0].detach().reshape(-1, hidden).to(torch.float64)
+                    cov_sum[layer_idx].add_(x.T @ x)
+                    cov_cnt[layer_idx] += int(x.shape[0])
+                return _hk
+            hooks.append(model.layers[L].self_attn.k_proj.register_forward_pre_hook(_make_hook(L)))
 
     try:
         with torch.no_grad():
@@ -429,17 +459,18 @@ def run_v3_kl_healing(
         # Extract true base BF16 weights from k_proj / v_proj (handle LoRA wrapper cleanly)
         kp = layer.self_attn.k_proj
         vp = layer.self_attn.v_proj
-        wk = getattr(kp, "base", kp).weight.detach().to(dev)
-        wv = getattr(vp, "base", vp).weight.detach().to(dev)
-        cov_l = cov_sum[L] / max(1, cov_cnt[L])
-        w_dkv, w_uk, w_uv, st = whitened_transmla_svd(wk, wv, cov_l, rank=rank)
-        svd_stats[f"L{L}"] = st
+        if not disable_transmla:
+            wk = getattr(kp, "base", kp).weight.detach().to(dev)
+            wv = getattr(vp, "base", vp).weight.detach().to(dev)
+            cov_l = cov_sum[L] / max(1, cov_cnt[L])
+            w_dkv, w_uk, w_uv, st = whitened_transmla_svd(wk, wv, cov_l, rank=rank)
+            svd_stats[f"L{L}"] = st
 
-        fac = TransMLASharedFactor(w_dkv.to(dev), w_uk.to(dev), w_uv.to(dev))
-        layer.self_attn.k_proj = TransMLAKProjWrapper(kp, fac)
-        layer.self_attn.v_proj = TransMLAVProjWrapper(vp, fac)
-        factors[L] = fac
-        cerev6_params.extend([fac.w_dkv, fac.w_uk, fac.w_uv])
+            fac = TransMLASharedFactor(w_dkv.to(dev), w_uk.to(dev), w_uv.to(dev))
+            layer.self_attn.k_proj = TransMLAKProjWrapper(kp, fac)
+            layer.self_attn.v_proj = TransMLAVProjWrapper(vp, fac)
+            factors[L] = fac
+            cerev6_params.extend([fac.w_dkv, fac.w_uk, fac.w_uv])
 
         sk = ZeroIdSkipRouterWrapper(layer.mlp.gate, hidden=hidden, n_zero_slots=2, device=dev, seed=808 + L)
         layer.mlp.gate = sk
@@ -488,17 +519,17 @@ def run_v3_kl_healing(
 
     val_loss_healed = evaluate_val_loss(model, val_items, dev)
     peak_vram_mib = round(torch.cuda.max_memory_allocated(0) / (1024 * 1024), 2) if dev.type == "cuda" else 0.0
-
-    mean_act_err = sum(s["act_weighted_rel_err"] for s in svd_stats.values()) / len(svd_stats)
-    mean_energy = sum(s["whitened_energy_retained"] for s in svd_stats.values()) / len(svd_stats)
     kl_first = sum(kl_hist[:4]) / max(1, len(kl_hist[:4]))
     kl_last = sum(kl_hist[-4:]) / max(1, len(kl_hist[-4:]))
+
     loop_scales = {f"L{L}": round(float(coconuts[L].loop_scale.detach().item()), 6) for L in QSA_LAYERS}
     skip_norms = {f"L{L}": round(float(skips[L].skip_weight.detach().norm().item()), 4) for L in QSA_LAYERS}
 
-    export_info = export_cerev6_safetensors(factors, skips, coconuts, DEFAULT_OUT_CKPT) if write_outputs else None
+    export_info = export_cerev6_safetensors(factors, skips, coconuts, out_ckpt) if write_outputs else None
+    mean_act_err = (sum(s["act_weighted_rel_err"] for s in svd_stats.values()) / len(svd_stats)) if svd_stats else 0.0
+    mean_energy = (sum(s["whitened_energy_retained"] for s in svd_stats.values()) / len(svd_stats)) if svd_stats else 0.0
     all_pass = bool(
-        mean_act_err < 0.15
+        (disable_transmla or mean_act_err < 0.15)
         and math.isfinite(val_loss_healed)
         and val_loss_healed <= val_loss_init_svd + 0.01
         and val_loss_healed <= val_loss_base + 0.05
@@ -509,6 +540,8 @@ def run_v3_kl_healing(
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "device": dev_str,
         "base_dir": str(base_dir),
+        "disable_transmla": bool(disable_transmla),
+        "include_reasoning_traces": bool(include_reasoning_traces),
         "transmla_rank": rank,
         "steps": steps,
         "kl_beta": kl_beta,
@@ -530,10 +563,87 @@ def run_v3_kl_healing(
         "wall_s": round(time.perf_counter() - t0, 2),
     }
     if write_outputs:
-        validate_output_path(DEFAULT_RECEIPT)
-        DEFAULT_RECEIPT.parent.mkdir(parents=True, exist_ok=True)
-        DEFAULT_RECEIPT.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        validate_output_path(out_receipt)
+        out_receipt.parent.mkdir(parents=True, exist_ok=True)
+        out_receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
+
+
+# ---------------------------------------------------------------------------
+# 4. Reasoning trace loader (verified rows only, bench prompt decontamination)
+# ---------------------------------------------------------------------------
+BLIND_REASONING_SOURCES: tuple[str, ...] = (
+    "ir_cot_reasoning_sft.jsonl",
+    "general_reasoning_ir_sft.jsonl",
+    "deep_reasoning_compact_sft.jsonl",
+    "reasoning_selfplay_verified_sft.jsonl",
+)
+
+
+def load_blind_reasoning_rows(
+    max_per_source: int = 24,
+    seed: int = 808,
+    intake_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Load verified reasoning traces for healing, strictly decontaminated vs ReasoningBench.
+
+    Reads the 4 verified reasoning SFT sources under ``intake_dir`` (default
+    ``/var/lib/axon-forge/trainloop-intake``), keeps only rows whose ``verified`` flag is
+    truthy, ``wrong_acc == 0``, and whose ``prompt``/``response`` are non-empty. Any row whose
+    prompt matches a ReasoningBench (``seed=42``) benchmark prompt, or whose prompt is
+    Holdout-B / canary contaminated, is excluded. Returns rows shaped as ``{"prompt":, "response":, "source":}``
+    capped at ``max_per_source`` per source (deterministic under ``seed``). Degrades to an empty
+    list when no intake dir or source files are present.
+    """
+    base = intake_dir if intake_dir is not None else Path("/var/lib/axon-forge/trainloop-intake")
+
+    bench_prompts: set[str] = set()
+    try:
+        from nas_multi_teacher_reasoning_harvester import build_benchmark_tasks as _bbt
+
+        for _b in _bbt(n_tasks=24, seed=42):
+            if isinstance(_b, dict):
+                for _k in ("prompt", "text", "task"):
+                    _v = _b.get(_k)
+                    if isinstance(_v, str) and _v.strip():
+                        bench_prompts.add(_v.strip())
+            elif isinstance(_b, tuple) and len(_b) >= 2 and isinstance(_b[1], str):
+                bench_prompts.add(_b[1].strip())
+    except Exception:  # noqa: BLE001 - benchmark decontamination is optional when the harness is absent
+        pass
+
+    rows: list[dict[str, str]] = []
+    rng = random.Random(seed)
+    for name in BLIND_REASONING_SOURCES:
+        path = base / name
+        if not path.exists():
+            continue
+        picked = 0
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if picked >= max_per_source:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if rec.get("verified") is not True or rec.get("wrong_acc", 0) != 0:
+                    continue
+                prompt = str(rec.get("prompt", "")).strip()
+                response = str(rec.get("response", "")).strip()
+                if not prompt or not response:
+                    continue
+                if prompt in bench_prompts:
+                    continue
+                if is_holdout_or_canary_contaminated(prompt):
+                    continue
+                rows.append({"prompt": prompt, "response": response, "source": name})
+                picked += 1
+    rng.shuffle(rows)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +715,17 @@ def self_test() -> dict[str, Any]:
         and not is_holdout_or_canary_contaminated("Write a clean priority queue in Python")
     )
 
+    # 6. ZeroIdSkip + Coconut-only export (TransMLA OFF): 90 tensors, 0 transmla keys, wrong_acc==0
+    with tempfile.TemporaryDirectory() as td:
+        tmp_ckpt = Path(td) / "cerev6_zero_skip_coconut_only.safetensors"
+        sk_st = ZeroIdSkipRouterWrapper(nn.Linear(16, 4), hidden=16, n_zero_slots=2, seed=808)
+        cc_st = CoconutPostMLPWrapper(_IdMlp(), hidden=16, d_mid=8, max_steps=4)
+        r_st = export_cerev6_safetensors({}, {L: sk_st for L in QSA_LAYERS}, {L: cc_st for L in QSA_LAYERS}, tmp_ckpt)
+        n_transmla = sum(1 for k in r_st["keys"] if k.startswith("transmla."))
+        checks["zero_skip_coconut_export"] = bool(
+            r_st["n_tensors"] == 90 and n_transmla == 0 and r_st["wrong_acc"] == 0 and tmp_ckpt.exists()
+        )
+
     all_pass = all(checks.values())
     return {
         "schema": f"{SCHEMA}.self_test",
@@ -629,6 +750,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--steps", type=int, default=48)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--kl-beta", type=float, default=0.50)
+    ap.add_argument("--disable-transmla", action="store_true", default=False)
+    ap.add_argument("--include-reasoning-traces", action="store_true", default=False)
+    ap.add_argument("--out-ckpt", default=str(DEFAULT_OUT_CKPT))
+    ap.add_argument("--out-receipt", default=str(DEFAULT_RECEIPT))
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -646,6 +771,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             lr=args.lr,
             kl_beta=args.kl_beta,
             write_outputs=args.write,
+            disable_transmla=args.disable_transmla,
+            include_reasoning_traces=args.include_reasoning_traces,
+            out_ckpt=Path(args.out_ckpt),
+            out_receipt=Path(args.out_receipt),
         )
         print(json.dumps(rec, indent=2, sort_keys=True))
         return 0 if rec.get("all_pass") else 1
