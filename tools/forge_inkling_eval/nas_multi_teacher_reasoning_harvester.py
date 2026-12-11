@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import fnmatch
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +38,7 @@ BENCH_SCHEMA = "axon.reasoning_bench.report/1"
 DEFAULT_NAS_ROOTS = (
     Path("/mnt/nas/Models/hf-research"),
     Path("/mnt/nas/Models/llm"),
+    Path("/var/lib/axon-forge/adapters"),
 )
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/REASONING_BENCH_REPORT.json")
@@ -70,6 +70,8 @@ TEACHER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("google--gemma-4-26B*", "general_frontier"),
     ("Salesforce--xLAM-2-32b*", "tool_reasoner"),
     ("fdtn-ai--Foundation-Sec-8B*", "security_reasoner"),
+    ("cerev6_hybrid*", "cereworld_hybrid"),
+    ("qwen4-35b-a3b-cereworld-full40*", "cereworld_graft"),
 )
 PRM_PATTERNS: tuple[tuple[str, str], ...] = (
     ("Qwen--Qwen2.5-Math-PRM-7B*", "step_prm"),
@@ -84,8 +86,18 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def expected_schema_keys(task: dict[str, Any]) -> list[str]:
+    """Sorted JSON key names expected in the final answer object for *task* (keys ONLY, never values)."""
+    ans = task.get("chosen")
+    if not isinstance(ans, dict):
+        if isinstance(ans, str):
+            obj = extract_final_json(ans)
+            if obj is None:
+                return []
+            ans = obj
+        else:
+            return []
+    return sorted(ans.keys())
 
 
 def ensure_safe_path(path: Path) -> Path:
@@ -114,7 +126,7 @@ def _guard_row(row: dict[str, Any]) -> bool:
             return False
     for tok in FORBIDDEN_GPU1_TOKENS:
         if tok.isdigit():
-            if re.search(r"(?<![\d.])" + tok, low):
+            if re.search(r"(?<![\d.])(?:" + tok + r")(?![\d.])", low):
                 return False
         elif tok in low:
             return False
@@ -373,21 +385,29 @@ def build_benchmark_tasks(n_tasks: int = 24, seed: int = 42) -> list[dict[str, A
     return tasks
 
 
-def _query_gpu0_teacher(url: str, model: str, prompt: str, timeout_s: float = 20.0) -> str:
+def _query_gpu0_teacher(
+    url: str,
+    model: str,
+    prompt: str,
+    required_keys: list[str] | None = None,
+    timeout_s: float = 20.0,
+) -> str:
     assert_safe_endpoint(url)
-    payload = {
+    keys_line = ""
+    if required_keys:
+        keys_line = f" Output JSON keys ONLY (values vary): {json.dumps(sorted(required_keys), separators=(',', ':'))}."
+    sysmsg = (
+        "Pure Zero-English IR oracle mode. Output ONLY compact <think>@s1 ... @verify(ok=1)</think> "
+        "followed by a single exact JSON object matching the task schema. No prose."
+        + keys_line
+    )
+    payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 256,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "max_tokens": 512,
+        "chat_template_kwargs": {"enable_thinking": model == "claude-fusen-local"},
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Pure Zero-English IR oracle mode. Output ONLY compact <think>@s1 ... @verify(ok=1)</think> "
-                    "followed by a single exact JSON object matching the task schema. No prose."
-                ),
-            },
+            {"role": "system", "content": sysmsg},
             {"role": "user", "content": prompt},
         ],
     }
@@ -418,7 +438,7 @@ def run_live_bench(
     candidates: list[dict[str, Any]] = []
     for task in tasks:
         for tname, url, model in DEFAULT_GPU0_TEACHERS:
-            txt = _query_gpu0_teacher(url, model, task["prompt"])
+            txt = _query_gpu0_teacher(url, model, task["prompt"], required_keys=expected_schema_keys(task))
             if txt:
                 candidates.append({
                     "task_id": task["task_id"],
@@ -483,6 +503,24 @@ class NasMultiTeacherHarvesterTests(unittest.TestCase):
         self.assertEqual(len(sft), 0)
         self.assertEqual(len(dpo), 0)
         self.assertEqual(rep["axes"]["best_of_n_union_acc"], 0.0)
+
+    def test_expected_schema_keys_and_cereworld_hybrid_discovery(self) -> None:
+        task = build_benchmark_tasks(n_tasks=6, seed=13)[0]
+        keys = expected_schema_keys(task)
+        self.assertIsInstance(keys, list)
+        self.assertEqual(keys, sorted(keys))
+        for k in keys:
+            self.assertIsInstance(k, str)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "cerev6_hybrid_v3_ckpt").mkdir()
+            (root / "qwen4-35b-a3b-cereworld-full40_sft").mkdir()
+            (root / "unrelated-model").mkdir()
+            inv = discover_nas_reasoning_fleet([root])
+            names = {t["name"]: t["role"] for t in inv["teachers"]}
+            self.assertEqual(names.get("cerev6_hybrid_v3_ckpt"), "cereworld_hybrid")
+            self.assertEqual(names.get("qwen4-35b-a3b-cereworld-full40_sft"), "cereworld_graft")
+            self.assertNotIn("unrelated-model", names)
 
 
 def main() -> int:
