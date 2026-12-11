@@ -76,7 +76,20 @@ _omnisurface_os_bridge: "Any | None" = None
 _multiworld_registry: "Any | None" = None
 _async_interrupt_bus: "Any | None" = None
 _innervoice_dreamer: "Any | None" = None
+
 _omniworld_lock = threading.RLock()
+_LIVE_SCENE_EDITOR: "Any | None" = None
+
+
+def _get_live_scene_editor() -> Any:
+    """Lazy thread-safe singleton for the Tier-3 LiveSceneEditor."""
+    global _LIVE_SCENE_EDITOR
+    with _omniworld_lock:
+        if _LIVE_SCENE_EDITOR is None:
+            _ensure_omniworld_path()
+            from cereworld_game_engine_tier3 import LiveSceneEditor  # type: ignore[import-not-found]
+            _LIVE_SCENE_EDITOR = LiveSceneEditor()
+        return _LIVE_SCENE_EDITOR
 
 
 def _ensure_omniworld_path() -> None:
@@ -7510,6 +7523,29 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"innervoice/brief: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/game/play":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_game_engine_tier3 import render_playable_omni_game_html
+                    self._send(200, "text/html; charset=utf-8", render_playable_omni_game_html().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/play: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/game/editor/state":
+                try:
+                    with _omniworld_lock:
+                        ed = _get_live_scene_editor()
+                        payload = json.dumps({"merkle_root": ed.merkle_root(), "state": ed.state}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/editor/state: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/media/bakeoff":
+                try:
+                    p = Path("/var/lib/axon-forge/telemetry/layerB_3way_bakeoff_report.json")
+                    report = dict(json.loads(p.read_text(encoding="utf-8"))) if p.exists() else {"ok": False, "reason": "not_run_yet"}
+                    report["sheet_url"] = "/v1/media/files/layerB_3way_bakeoff_sheet.png"
+                    self._send(200, "application/json", json.dumps(report).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"media/bakeoff: {exc}"}).encode("utf-8"))
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 
@@ -8095,6 +8131,38 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"innervoice/playtest32-v2: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/game/editor/prompt":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    if not isinstance(body, dict):
+                        self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                        return
+                    prompt = str(body.get("prompt") or "").strip()
+                    if not prompt:
+                        self._send(400, "application/json", json.dumps({"error": "prompt required"}).encode("utf-8"))
+                        return
+                    with _omniworld_lock:
+                        out = _get_live_scene_editor().prompt_edit(prompt)
+                        payload = json.dumps(out).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except (ValueError, TypeError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/editor/prompt: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/game/editor/undo", "/v1/game/editor/redo"):
+                try:
+                    if length > 0:
+                        self.rfile.read(length)
+                    with _omniworld_lock:
+                        ed = _get_live_scene_editor()
+                        res = ed.undo() if self.path.endswith("undo") else ed.redo()
+                        payload = json.dumps({"ok": bool(res.get("ok")), "result": res, "state": ed.state}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"editor/timeline: {exc}"}).encode("utf-8"))
                 return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
