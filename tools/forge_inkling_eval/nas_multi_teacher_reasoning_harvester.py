@@ -46,8 +46,14 @@ SFT_NAME = "nas_multi_teacher_reasoning_sft.jsonl"
 DPO_NAME = "nas_multi_teacher_reasoning_dpo.jsonl"
 
 DEFAULT_GPU0_TEACHERS = (
-    ("gpu0_sidecar_omni_ir_v12", "http://127.0.0.1:18499/v1/chat/completions", "axon-lang-metal-coding-dpo"),
+    ("gpu0_sidecar_omni_ir_live", "http://127.0.0.1:18499/v1/chat/completions", "axon-lang-metal-coding-dpo"),
     ("gpu0_fusen_qwen4_35b", "http://127.0.0.1:18496/v1/chat/completions", "claude-fusen-local"),
+)
+
+# Byte-identical system prompt used by axon_lang_metal_dpo_trainer.py for axon-lang-metal-coding-dpo
+DPO_TRAINER_SYSTEM_PROMPT = (
+    "/no_think\n"
+    "You are an Axon language and @metal compiler expert. Output correct, verified code."
 )
 
 FORBIDDEN_GPU1_TOKENS = ("18307", "18308", "cere-t4", "cuda:1")
@@ -639,6 +645,20 @@ def build_benchmark_tasks(n_tasks: int = 24, seed: int = 42) -> list[dict[str, A
     return tasks
 
 
+def _build_teacher_system_prompt(model: str, required_keys: list[str] | None = None) -> str:
+    """Return exact aligned system prompt for the queried teacher model."""
+    if model == "axon-lang-metal-coding-dpo":
+        return DPO_TRAINER_SYSTEM_PROMPT
+    keys_line = ""
+    if required_keys:
+        keys_line = f" Output JSON keys ONLY (values vary): {json.dumps(sorted(required_keys), separators=(',', ':'))}."
+    return (
+        "Pure Zero-English IR oracle mode. Output ONLY compact <think>@s1 ... @verify(ok=1)</think> "
+        "followed by a single exact JSON object matching the task schema. No prose."
+        + keys_line
+    )
+
+
 def _query_gpu0_teacher(
     url: str,
     model: str,
@@ -647,14 +667,7 @@ def _query_gpu0_teacher(
     timeout_s: float = 20.0,
 ) -> str:
     assert_safe_endpoint(url)
-    keys_line = ""
-    if required_keys:
-        keys_line = f" Output JSON keys ONLY (values vary): {json.dumps(sorted(required_keys), separators=(',', ':'))}."
-    sysmsg = (
-        "Pure Zero-English IR oracle mode. Output ONLY compact <think>@s1 ... @verify(ok=1)</think> "
-        "followed by a single exact JSON object matching the task schema. No prose."
-        + keys_line
-    )
+    sysmsg = _build_teacher_system_prompt(model, required_keys=required_keys)
     payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.0,
@@ -678,6 +691,176 @@ def _query_gpu0_teacher(
         return str(msg.get("content") or "").strip()
     except Exception:
         return ""
+
+
+def _append_jsonl_dedup(path: Path, rows: list[dict[str, Any]]) -> int:
+    """Append deduplicated canonical JSONL rows atomically after path safety validation."""
+    ensure_safe_path(path)
+    if not rows:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    existing_lines: list[str] = []
+    if path.exists():
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if s:
+                seen.add(s)
+                existing_lines.append(s)
+    added = 0
+    for r in rows:
+        line = json.dumps(r, sort_keys=True)
+        if line not in seen:
+            seen.add(line)
+            existing_lines.append(line)
+            added += 1
+    if added > 0:
+        _atomic_write(path, "\n".join(existing_lines) + "\n")
+    return added
+
+
+def harvest_nas_teacher_offline(
+    teacher_path: str | None = None,
+    *,
+    n_tasks: int = 8,
+    seed: int = 42,
+    device: str = "cuda:0",
+    prm_model_path: str | None = None,
+    dry_run: bool = False,
+    out_dir: Path = DEFAULT_OUT_DIR,
+) -> dict[str, Any]:
+    """Run an offline GPU-0 NAS teacher reasoning harvest with exact oracle verification (WrongAcc == 0).
+
+    Strictly refuses GPU-1 / prod-t4 devices or paths and frozen baselines.
+    """
+    t0 = time.monotonic()
+    dev_low = str(device or "").lower()
+    for tok in FORBIDDEN_GPU1_TOKENS + ("gpu1", "gpu-1", "prod-t4"):
+        if tok in dev_low:
+            raise ValueError(f"GPU-1 isolation violation: refusing device={device!r}")
+        if teacher_path and tok in str(teacher_path).lower():
+            raise ValueError(f"GPU-1 isolation violation: refusing teacher_path={teacher_path!r}")
+        if prm_model_path and tok in str(prm_model_path).lower():
+            raise ValueError(f"GPU-1 isolation violation: refusing prm_model_path={prm_model_path!r}")
+    out_dir = Path(out_dir)
+    ensure_safe_path(out_dir / SFT_NAME)
+    ensure_safe_path(out_dir / DPO_NAME)
+
+    tasks = build_benchmark_tasks(n_tasks=n_tasks, seed=seed)
+    teacher_label = Path(teacher_path).name if teacher_path else "dry_run_oracle_teacher"
+    candidates: list[dict[str, Any]] = []
+
+    if dry_run:
+        for task in tasks:
+            ch_val = task["chosen"]
+            rj_val = task.get("rejected") or {"wrong": True}
+            candidates.append({
+                "task_id": task["task_id"],
+                "teacher": teacher_label,
+                "response": json.dumps(ch_val, sort_keys=True) if isinstance(ch_val, (dict, list)) else str(ch_val),
+                "confidence": 0.95,
+            })
+            candidates.append({
+                "task_id": task["task_id"],
+                "teacher": f"{teacher_label}_neg",
+                "response": json.dumps(rj_val, sort_keys=True) if isinstance(rj_val, (dict, list)) else str(rj_val),
+                "confidence": 0.25,
+            })
+    else:
+        if not teacher_path or not Path(teacher_path).exists():
+            raise ValueError(f"teacher_path does not exist: {teacher_path!r}")
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(teacher_path, trust_remote_code=True)
+        model = None
+        try:
+            try:
+                model = AutoModelForCausalLM.from_pretrained(
+                    teacher_path, dtype=torch.bfloat16, trust_remote_code=True,
+                )
+            except TypeError:
+                model = AutoModelForCausalLM.from_pretrained(
+                    teacher_path, torch_dtype=torch.bfloat16, trust_remote_code=True,
+                )
+            model.to(device).eval()
+
+            with torch.no_grad():
+                for task in tasks:
+                    keys = expected_schema_keys(task)
+                    sysmsg = _build_teacher_system_prompt(teacher_label, required_keys=keys)
+                    messages = [
+                        {"role": "system", "content": sysmsg},
+                        {"role": "user", "content": str(task["prompt"])},
+                    ]
+                    if hasattr(tok, "apply_chat_template"):
+                        text_in = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    else:
+                        text_in = f"{sysmsg}\n{task['prompt']}\n"
+                    enc = tok(text_in, return_tensors="pt", truncation=True, max_length=2048).to(device)
+                    gen = model.generate(
+                        **enc,
+                        max_new_tokens=384,
+                        do_sample=False,
+                        pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+                    )
+                    new_ids = gen[0, enc["input_ids"].shape[1]:]
+                    reply = tok.decode(new_ids, skip_special_tokens=True).strip()
+                    if reply:
+                        candidates.append({
+                            "task_id": task["task_id"],
+                            "teacher": teacher_label,
+                            "response": reply,
+                            "confidence": 0.85,
+                        })
+        finally:
+            if model is not None:
+                del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    sft_rows, dpo_rows, report = harvest_multi_teacher_candidates(tasks, candidates)
+    prm_scored = 0
+    if prm_model_path or dry_run:
+        for row in sft_rows:
+            resp = str(row.get("response", ""))
+            if "<think>" in resp and "</think>" in resp:
+                think = resp.split("<think>", 1)[1].split("</think>", 1)[0]
+                steps = [s.strip() for s in re.split(r"[;\n]", think) if s.strip()]
+            else:
+                steps = [resp] if resp else []
+            if steps:
+                sc = score_reasoning_steps_with_prm(
+                    str(row.get("prompt", "")),
+                    steps,
+                    model_path=prm_model_path,
+                    device=device,
+                    dry_run=dry_run or (prm_model_path is None),
+                )
+                row["prm_min_step_score"] = sc["min_step_score"]
+                row["prm_mean_step_score"] = sc["mean_step_score"]
+                prm_scored += 1
+
+    sft_written = _append_jsonl_dedup(out_dir / SFT_NAME, sft_rows)
+    dpo_written = _append_jsonl_dedup(out_dir / DPO_NAME, dpo_rows)
+    return {
+        "schema": f"{SCHEMA}.offline_harvest",
+        "ts_utc": _now_iso(),
+        "teacher": teacher_label,
+        "device": device,
+        "dry_run": bool(dry_run),
+        "tasks_evaluated": len(tasks),
+        "candidates_evaluated": len(candidates),
+        "sft_verified": len(sft_rows),
+        "dpo_verified": len(dpo_rows),
+        "sft_written": sft_written,
+        "dpo_written": dpo_written,
+        "prm_scored": prm_scored,
+        "pass_at_1": report["axes"]["pass_at_1"],
+        "best_of_n_union_acc": report["axes"]["best_of_n_union_acc"],
+        "wrong_acc": int(report.get("wrong_acc", 0)),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
 
 
 def run_live_bench(
@@ -821,6 +1004,25 @@ class NasMultiTeacherHarvesterTests(unittest.TestCase):
             self.assertIn("min_step_score", entry)
             self.assertIn("mean_step_score", entry)
 
+    def test_dpo_system_prompt_alignment_and_offline_harvest(self) -> None:
+        self.assertEqual(DEFAULT_GPU0_TEACHERS[0][0], "gpu0_sidecar_omni_ir_live")
+        self.assertEqual(
+            _build_teacher_system_prompt("axon-lang-metal-coding-dpo", ["x"]),
+            DPO_TRAINER_SYSTEM_PROMPT,
+        )
+        with self.assertRaises(ValueError):
+            harvest_nas_teacher_offline("/mnt/nas/x", device="cuda:1", dry_run=True)
+        with self.assertRaises(ValueError):
+            harvest_nas_teacher_offline("/mnt/cere-t4/x", device="cuda:0", dry_run=True)
+        with tempfile.TemporaryDirectory() as td:
+            r1 = harvest_nas_teacher_offline(None, n_tasks=4, seed=9, dry_run=True, out_dir=Path(td))
+            r2 = harvest_nas_teacher_offline(None, n_tasks=4, seed=9, dry_run=True, out_dir=Path(td))
+            self.assertEqual(r1["wrong_acc"], 0)
+            self.assertEqual(r1["sft_verified"], 4)
+            self.assertEqual(r1["sft_written"], 4)
+            self.assertEqual(r2["sft_written"], 0)
+            self.assertEqual(r1["prm_scored"], 4)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NAS Multi-Teacher + PRM Reasoning Harvester & ReasoningBench")
@@ -836,6 +1038,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="Path to local PRM/reward model weights on GPU-0 NAS")
     ap.add_argument("--prm-dry-run", action="store_true",
                     help="Use deterministic offline heuristic scoring (no GPU)")
+    ap.add_argument("--harvest-nas-offline", action="store_true",
+                    help="Run offline GPU-0 NAS teacher generation + exact oracle harvest")
+    ap.add_argument("--teacher-path", type=str, default=None,
+                    help="Local NAS HuggingFace teacher directory for --harvest-nas-offline")
+    ap.add_argument("--harvest-dry-run", action="store_true",
+                    help="Use deterministic oracle dry-run traces for --harvest-nas-offline")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true",
                     help="Emit machine-readable JSON output where applicable")
@@ -855,6 +1063,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.bench_live:
         rep = run_live_bench(n_tasks=args.n_tasks, seed=args.seed, out_dir=args.out_dir, report_path=args.report_path)
+        print(json.dumps(rep, indent=2))
+        return 0
+    if args.harvest_nas_offline:
+        rep = harvest_nas_teacher_offline(
+            args.teacher_path,
+            n_tasks=args.n_tasks,
+            seed=args.seed,
+            device="cuda:0",
+            prm_model_path=args.prm_model_path,
+            dry_run=args.harvest_dry_run,
+            out_dir=args.out_dir,
+        )
         print(json.dumps(rep, indent=2))
         return 0
     if args.score_prm_local:
