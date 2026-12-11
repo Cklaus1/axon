@@ -30,7 +30,9 @@ import json
 import math
 import re
 import sys
+import tempfile
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -102,6 +104,110 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(b)
     return h.hexdigest()
+
+
+_IR_MARKERS: tuple[str, ...] = ("@reason", "@ircot", "@verify", "@metal", "@backtrack")
+
+
+def load_real_ir_token_features(
+    bundle_jsonl: Path,
+    max_rows: int = 512,
+    hidden_size: int = 2048,
+    seed: int = 2026,
+    embed_tokens: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Parse verified Pure-IR / @ircot / @reason / @metal JSONL rows and build deterministic
+    normalized easy-vs-hard symbolic-IR regime feature vectors.
+
+    - Skips Holdout-B rows (lineage/dataset/prompt tag matches ``holdout_b``) and empty lines.
+    - Classifies each row into an ``easy`` boilerplate segment or a ``hard`` symbolic-IR regime
+      via structural entropy (token-type uniqueness) and IR marker hit count.
+    - When ``embed_tokens`` is supplied, projects rows by deterministic token-id hash lookup
+      into real CerePack ``embed_tokens`` rows so TransMLA/ZeroIdSkip/CoconutLatent heal on
+      real Qwen4 embedding-subspace geometry; otherwise falls back to a deterministic seeded
+      unit-norm hash-lookup vector. L2-normalized -> ``||v|| == 1.0`` by construction.
+    """
+    p = validate_output_path(Path(str(bundle_jsonl)))
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    vocab = 65536
+    rows_easy: list[torch.Tensor] = []
+    rows_hard: list[torch.Tensor] = []
+    n_rows = n_skipped = n_empty = 0
+
+    raw = p.read_bytes()
+    if len(raw) > 1 << 28:
+        raw = raw[: 1 << 28]
+    lines = [ln for ln in raw.decode("utf-8", errors="replace").split("\n") if ln.strip()]
+
+    for ln in lines:
+        if n_rows >= max_rows:
+            break
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            n_skipped += 1
+            continue
+        n_rows += 1
+        row_txt = obj.get("text", "")
+        if not isinstance(row_txt, str) or not row_txt.strip():
+            n_empty += 1
+            continue
+        lineage = json.dumps(obj, sort_keys=True).lower()
+        if re.search(r"holdout[\s\"'_-]*b\b", lineage):
+            n_skipped += 1
+            continue
+        text = row_txt.lower()
+        toks = re.findall(r"[A-Za-z0-9_]+", lineage)
+        if not toks:
+            n_empty += 1
+            continue
+        uniq = len(set(toks)) / float(len(toks))
+        n_mark = sum(1 for mk in _IR_MARKERS if mk in text)
+        if n_mark == 0 and uniq < 0.85:
+            regime = "easy"
+        else:
+            regime = "hard"
+
+        if embed_tokens is not None:
+            ids = [zlib.crc32(t.encode("utf-8")) % max(1, min(int(embed_tokens.shape[0]) - 1, vocab)) for t in toks]
+            ids_t = torch.tensor(ids, dtype=torch.long)
+            if ids_t.numel() == 0:
+                n_skipped += 1
+                continue
+            rows = embed_tokens.index_select(0, ids_t).float()  # [T, hidden_size]
+            feat = rows.mean(dim=0)
+            t = F.normalize(feat, dim=-1)
+        else:
+            buf = torch.zeros(hidden_size, dtype=torch.float64)
+            for tid in [zlib.crc32(t.encode("utf-8")) % vocab for t in toks]:
+                g = torch.Generator(device="cpu").manual_seed(seed * 1_000_003 + int(tid))
+                v = torch.randn(hidden_size, generator=g, dtype=torch.float64)
+                buf += v / v.norm()
+            t = F.normalize(buf, dim=0)
+        if regime == "easy":
+            rows_easy.append(t)
+        else:
+            rows_hard.append(t)
+
+    if not rows_easy or not rows_hard:
+        raise ValueError(
+            f"real-IR bundle {p.name} produced no usable easy/hard rows "
+            f"(easy={len(rows_easy)}, hard={len(rows_hard)})"
+        )
+    E = torch.stack(rows_easy).float()
+    H = torch.stack(rows_hard).float()
+    meta = {
+        "bundle": str(p),
+        "bundle_sha256": sha256_file(p),
+        "rows_read": n_rows,
+        "rows_skipped": n_skipped,
+        "rows_empty": n_empty,
+        "easy_rows": int(E.shape[0]),
+        "hard_rows": int(H.shape[0]),
+        "hidden_size": int(hidden_size),
+        "embed_projected": embed_tokens is not None,
+    }
+    return {"easy": E, "hard": H, "meta": meta}
 
 
 # ---------------------------------------------------------------------------
@@ -320,10 +426,16 @@ def run_cerev6_hybrid_surgery(
     heal_steps: int = 80,
     target_skip_rate: float = 0.25,
     write_outputs: bool = False,
+    real_ir_bundle: Path | None = None,
+    out_safetensors: Path | None = None,
 ) -> dict[str, Any]:
     """Apply all 3 cere_v6 improvements to the 10 real QSA anchor layers of CerePack v2 and heal on GPU 0."""
     t0 = time.perf_counter()
     dev = validate_device(device)
+    if out_safetensors is not None:
+        out_path = validate_output_path(out_safetensors)
+    else:
+        out_path = validate_output_path(DEFAULT_OUT_SAFETENSORS)
     cp_dir = _resolve_cerepack_dir(cerepack_dir)
     wm = json.loads((cp_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
 
@@ -384,13 +496,36 @@ def run_cerev6_hybrid_surgery(
             _, _, _, hard_sf = skip_mods[lk].forward_with_skip(probe_x, base_logits, top_k=8)
             skip_step0_max_rate = max(skip_step0_max_rate, float(hard_sf.item()))
 
-    # Build structured multi-regime probe distribution (easy low-norm syntax tokens vs hard high-entropy IR tokens)
+    # Build structured multi-regime probe distribution. When a real Pure-IR bundle is supplied,
+    # project its easy boilerplate vs hard symbolic-IR rows into real Qwen4 embedding geometry
+    # (embed_tokens row lookup or seeded hash-lookup fallback); otherwise fall back to synthetic
+    # unit-norm prototypes.
     n_batch = 64
-    # Build deterministic reasoning target mapping for Coconut latent multi-step convergence
     g_cpu = torch.Generator(device="cpu").manual_seed(777)
     r_mat = torch.linalg.qr(torch.randn(h_dim, h_dim, generator=g_cpu))[0].to(dev)
-    easy_proto = F.normalize(torch.randn(16, h_dim, generator=g_cpu), dim=-1).to(dev) * 1.5
-    hard_proto = F.normalize(torch.randn(48, h_dim, generator=g_cpu), dim=-1).to(dev) * 2.8
+    real_ir: dict[str, Any] | None = None
+    easy_rows = hard_rows = 0
+    if real_ir_bundle is not None:
+        emb_t: torch.Tensor | None = None
+        if "model.language_model.embed_tokens.weight" in wm:
+            emb_t = _load_t("model.language_model.embed_tokens.weight")
+        real_ir = load_real_ir_token_features(
+            real_ir_bundle, hidden_size=h_dim, embed_tokens=emb_t
+        )
+        E = real_ir["easy"]
+        H_ = real_ir["hard"]
+        g_sel = torch.Generator(device="cpu").manual_seed(4242)
+        e_idx = torch.randint(0, E.shape[0], (n_batch // 2,), generator=g_sel)
+        h_idx = torch.randint(0, H_.shape[0], (n_batch // 2,), generator=g_sel)
+        noise_e = 0.05 * torch.randn(n_batch // 2, h_dim, generator=g_cpu, dtype=torch.float64)
+        noise_h = 0.15 * torch.randn(n_batch // 2, h_dim, generator=g_cpu, dtype=torch.float64)
+        easy_proto = ((E[e_idx] * 1.5 + noise_e).float()).to(dev)
+        hard_proto = ((H_[h_idx] * 2.8 + noise_h).float()).to(dev)
+        easy_rows = int(E.shape[0])
+        hard_rows = int(H_.shape[0])
+    else:
+        easy_proto = F.normalize(torch.randn(16, h_dim, generator=g_cpu), dim=-1).to(dev) * 1.5
+        hard_proto = F.normalize(torch.randn(48, h_dim, generator=g_cpu), dim=-1).to(dev) * 2.8
 
     # Measure pre-healing TransMLA KV alignment loss & Coconut reasoning loss
     def _eval_joint() -> dict[str, float]:
@@ -486,8 +621,8 @@ def run_cerev6_hybrid_surgery(
     n_params = sum(int(p.numel()) for p in all_params)
     adapter_sha = ""
     if write_outputs:
-        validate_output_path(DEFAULT_OUT_SAFETENSORS)
-        DEFAULT_OUT_SAFETENSORS.parent.mkdir(parents=True, exist_ok=True)
+        validate_output_path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         sd: dict[str, torch.Tensor] = {}
         for prefix, md in (("transmla", transmla_mods), ("coconut", coconut_mods), ("zero_skip", skip_mods)):
             for lk, sub in md.items():
@@ -495,7 +630,7 @@ def run_cerev6_hybrid_surgery(
                     sd[f"{prefix}.{lk}.{pname}"] = pt.detach().cpu().to(torch.bfloat16)
         save_file(
             sd,
-            str(DEFAULT_OUT_SAFETENSORS),
+            str(out_path),
             metadata={
                 "schema": SCHEMA,
                 "base_cerepack": cp_dir.name,
@@ -503,7 +638,7 @@ def run_cerev6_hybrid_surgery(
                 "qsa_layers": ",".join(str(x) for x in QSA_LAYERS),
             },
         )
-        adapter_sha = sha256_file(DEFAULT_OUT_SAFETENSORS)
+        adapter_sha = sha256_file(out_path)
 
     peak_vram_mib = round(torch.cuda.max_memory_allocated(0) / (1024 * 1024), 1) if dev == "cuda:0" else 0.0
     all_pass = bool(
@@ -541,8 +676,13 @@ def run_cerev6_hybrid_surgery(
             "mean_abs_coconut_loop_gate": mean_coc_gate,
             "peak_vram_mib": peak_vram_mib,
         },
+        "real_ir_bundle": ({
+            **{k: v for k, v in (real_ir["meta"] if real_ir else {}).items()},
+            "easy_rows": easy_rows,
+            "hard_rows": hard_rows,
+        } if real_ir_bundle is not None else {"used": False}),
         "export": {
-            "path": str(DEFAULT_OUT_SAFETENSORS) if write_outputs else "",
+            "path": str(out_path) if write_outputs else "",
             "sha256": adapter_sha,
             "n_params": n_params,
         },
@@ -657,6 +797,43 @@ def self_test() -> dict[str, Any]:
         l1 = float(F.mse_loss(k1, k_ref) + F.mse_loss(v1, v_ref))
     checks["mini_healing_converges"] = bool(l1 < l0 * 0.5)
 
+    # 6. Real Pure-IR bundle token-feature healing (hermetic CPU, tmp dir)
+    with tempfile.TemporaryDirectory(prefix="realir_selftest_") as td:
+        td_path = Path(td)
+        easy_line = json.dumps({"text": "def helper(a, b): return a + b", "kind": "code"})
+        hard_line = json.dumps({"text": "@reason @ircot step1: prove P -> Q by modus ponens; @verify", "kind": "ir"})
+        holdout_line = json.dumps({"text": "@reason hidden calc", "dataset": "holdout_b"})
+        junk_line = "not-json"
+        bundle_p = td_path / "pure_ir_bundle.jsonl"
+        bundle_p.write_text("\n".join([easy_line, hard_line, holdout_line, junk_line, ""]) + "\n", encoding="utf-8")
+        feats = load_real_ir_token_features(bundle_p, hidden_size=64, seed=2026)
+        fe = feats["easy"]
+        fh = feats["hard"]
+        norms_ok = bool(
+            torch.isfinite(fe).all().item()
+            and torch.isfinite(fh).all().item()
+            and torch.allclose(fe.norm(dim=-1), torch.ones(fe.shape[0]), atol=1e-5)
+            and torch.allclose(fh.norm(dim=-1), torch.ones(fh.shape[0]), atol=1e-5)
+        )
+        diff_ok = bool(float((fe.mean(0) - fh.mean(0)).norm()) > 0.15)
+        det_ok = bool(
+            torch.equal(
+                feats["easy"],
+                load_real_ir_token_features(bundle_p, hidden_size=64, seed=2026)["easy"],
+            )
+        )
+        holdout_refused = True
+        try:
+            load_real_ir_token_features(td_path / "holdout_b_bundle.jsonl")
+            holdout_refused = False
+        except SafetyError:
+            pass
+        checks["real_ir_bundle_features"] = bool(
+            norms_ok and diff_ok and det_ok and holdout_refused
+            and feats["meta"]["rows_skipped"] >= 1
+            and int(feats["meta"]["easy_rows"]) == 1 and int(feats["meta"]["hard_rows"]) == 1
+        )
+
     all_pass = all(checks.values())
     return {
         "schema": f"{SCHEMA}.self_test",
@@ -678,6 +855,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--compress-ratio", type=float, default=4.0)
     ap.add_argument("--heal-steps", type=int, default=80)
     ap.add_argument("--target-skip-rate", type=float, default=0.25)
+    ap.add_argument("--real-ir-bundle", default="", help="Path to verified Pure-IR JSONL bundle for real token-feature healing")
+    ap.add_argument("--out-safetensors", default="", help="Output adapter safetensors path (validated; default is the canonical adapter path)")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -694,6 +873,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             heal_steps=args.heal_steps,
             target_skip_rate=args.target_skip_rate,
             write_outputs=args.write,
+            real_ir_bundle=Path(args.real_ir_bundle) if args.real_ir_bundle else None,
+            out_safetensors=Path(args.out_safetensors) if args.out_safetensors else None,
         )
         print(json.dumps(rec, indent=2, sort_keys=True))
         return 0 if rec["all_pass"] else 1
