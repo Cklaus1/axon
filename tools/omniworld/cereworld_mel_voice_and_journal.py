@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Mel's (Melete's) Live Browser Voice Conversation Engine + Persistent Append-Only Inner-Voice Thought Journal.
+
+Scaffold-first: safety guard + journal interfaces first, then the voice engine,
+then the zero-dependency browser UI, then the strict CPU-only --self-test.
+
+HARD SAFETY: GPU 0 / CPU ONLY. Unconditionally refuses GPU-1 tokens
+(`cere-t4`, `cuda:1`, `:18307`, `:18308`, `prod-t4`, ...) and frozen baseline
+files on every journal path. LLM traffic goes strictly to the GPU-0 dev cered
+endpoint (:18309), NEVER GPU 1.
+
+CLI:
+  python3 cereworld_mel_voice_and_journal.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import re
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+# Import STANDARD_16_FACIAL_STATES from the animation suite
+try:
+    from cereworld_human_animation_suite import STANDARD_16_FACIAL_STATES
+except ImportError:
+    # Fallback if not in same directory
+    STANDARD_16_FACIAL_STATES = (
+        "idle_breathing_blink", "listening_attentive", "talking_neutral",
+        "talking_warm_smile", "laughing_genuine", "skeptical_suspicious",
+        "surprised_gasp", "confused_thinking", "empathetic_sad", "angry_stern",
+        "nod_yes", "shake_head_no", "smirk_playful", "fear_alarmed",
+        "proud_triumphant", "eye_gaze_track",
+    )
+
+SCHEMA = "axon.omniworld.cereworld_mel_voice_and_journal/1"
+
+# ---------------------------------------------------------------------------
+# 1. Safety guard: GPU-1 tokens + frozen baselines
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = (
+    "cere-t4", "cuda:1", ":18307", ":18308", "prod-t4", "gpu1", "gpu-1", "cuda1",
+)
+FROZEN_BASELINES: frozenset[str] = frozenset({
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+    "axon_tools_perf_baseline.json",
+})
+
+
+class MelVoiceSafetyError(ValueError):
+    """Raised on GPU-1 / prod-t4 / frozen-baseline journal path violations."""
+
+
+def assert_safe_journal_path(path: Any) -> Path:
+    """Refuse any journal path containing a GPU-1 token or naming a frozen baseline."""
+    p = Path(path)
+    low = str(p).lower()
+    for tok in FORBIDDEN_GPU1_TOKENS:
+        if tok in low:
+            raise MelVoiceSafetyError(
+                f"Refusing GPU-1 journal path {str(p)!r} (matched {tok!r})")
+    if p.name in FROZEN_BASELINES:
+        raise MelVoiceSafetyError(f"Refusing frozen baseline {p.name!r}")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# 2. MelThoughtJournal: append-only, Merkle-chained, dual JSONL + Markdown
+# ---------------------------------------------------------------------------
+
+VALID_JOURNAL_KINDS: tuple[str, ...] = (
+    "inner_voice", "conversation", "rem_dream", "sws_consolidation", "world_observation",
+)
+
+DEFAULT_JOURNAL_JSONL = Path("/var/lib/axon-forge/journals/melete_thoughts.jsonl")
+DEFAULT_JOURNAL_MD = Path("/var/lib/axon-forge/journals/melete_thoughts.md")
+JOURNAL_MD_HEADER = "# Melete Inner-Voice & Thought Journal"
+
+GENESIS_MERKLE = "0" * 64
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _entry_merkle(prev_hash: str, timestamp: str, kind: str,
+                  inner_thought: str, mel_reply: str) -> str:
+    payload = f"{prev_hash}|{timestamp}|{kind}|{inner_thought}|{mel_reply}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class MelThoughtJournal:
+    """Thread-safe append-only journal with Merkle hash chaining.
+
+    Every entry hashes ``prev_merkle_hash + timestamp + kind + inner_thought +
+    mel_reply`` so any tampering with a past line breaks ``verify_chain()``.
+    Writes both a JSONL line (machine) and a readable Markdown block (human).
+    """
+
+    def __init__(self,
+                 jsonl_path: Path = DEFAULT_JOURNAL_JSONL,
+                 md_path: Path = DEFAULT_JOURNAL_MD) -> None:
+        self.jsonl_path = assert_safe_journal_path(jsonl_path)
+        self.md_path = assert_safe_journal_path(md_path)
+        self._lock = threading.RLock()
+        self._prev_hash = GENESIS_MERKLE
+        self._entries: list[dict[str, Any]] = []
+        self._load_existing()
+
+    # -- internals ---------------------------------------------------------
+
+    def _load_existing(self) -> None:
+        if not self.jsonl_path.exists():
+            return
+        with open(self.jsonl_path, "r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError as e:
+                    # Record corrupt line instead of silently skipping
+                    self._entries.append({
+                        "_corrupt": True,
+                        "_line_num": line_num,
+                        "_error": str(e),
+                        "_raw": line[:200],
+                    })
+                    continue
+                self._entries.append(entry)
+                self._prev_hash = str(entry.get("merkle_hash", self._prev_hash))
+
+    def _ensure_dirs_and_md_header(self) -> None:
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        self.md_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.md_path.exists():
+            self.md_path.write_text(JOURNAL_MD_HEADER + "\n", encoding="utf-8")
+
+    def _md_block(self, entry: dict[str, Any]) -> str:
+        lines = [
+            f"## {entry['timestamp']} — {entry['kind']}",
+            "",
+            f"- **entry_id**: `{entry['entry_id']}`",
+            f"- **facial_state**: {entry.get('facial_state', 'n/a')}",
+        ]
+        if entry.get("user_said"):
+            lines.append(f"- **user said**: {entry['user_said']}")
+        if entry.get("inner_thought"):
+            lines.append(f"- **inner voice**: {entry['inner_thought']}")
+        if entry.get("mel_reply"):
+            lines.append(f"- **Mel replied**: {entry['mel_reply']}")
+        if entry.get("tags"):
+            lines.append(f"- **tags**: {', '.join(entry['tags'])}")
+        lines.append(f"- **merkle**: `{entry['merkle_hash']}`")
+        lines.append("")
+        return "\n".join(lines)
+
+    # -- public API --------------------------------------------------------
+
+    def append_entry(self, kind: str, inner_thought: str, mel_reply: str = "",
+                     user_said: str = "", facial_state: str = "listening_attentive",
+                     tags: Optional[Sequence[str]] = None,
+                     metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        if kind not in VALID_JOURNAL_KINDS:
+            raise MelVoiceSafetyError(f"Invalid journal kind {kind!r}; valid: {VALID_JOURNAL_KINDS}")
+        with self._lock:
+            self._ensure_dirs_and_md_header()
+            timestamp = _now_iso()
+            entry_id = f"mel-{len(self._entries) + 1:06d}-{timestamp.replace(':', '').replace('-', '')}"
+            merkle = _entry_merkle(self._prev_hash, timestamp, kind,
+                                   inner_thought, mel_reply)
+            entry: dict[str, Any] = {
+                "entry_id": entry_id,
+                "timestamp": timestamp,
+                "kind": kind,
+                "inner_thought": inner_thought,
+                "mel_reply": mel_reply,
+                "user_said": user_said,
+                "facial_state": facial_state,
+                "tags": list(tags or []),
+                "metadata": dict(metadata or {}),
+                "prev_merkle_hash": self._prev_hash,
+                "merkle_hash": merkle,
+            }
+            with open(self.jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            with open(self.md_path, "a", encoding="utf-8") as f:
+                f.write(self._md_block(entry))
+            self._entries.append(entry)
+            self._prev_hash = merkle
+            return entry
+
+    def recent(self, limit: int = 50, kind: Optional[str] = None) -> list[dict[str, Any]]:
+        with self._lock:
+            entries = self._entries
+            if kind is not None:
+                entries = [e for e in entries if e.get("kind") == kind]
+            return list(entries[-limit:])
+
+    def search(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        q = str(query or "").lower().strip()
+        with self._lock:
+            hits = [e for e in self._entries
+                    if q in e.get("inner_thought", "").lower()
+                    or q in e.get("mel_reply", "").lower()
+                    or q in e.get("user_said", "").lower()
+                    or any(q in t.lower() for t in e.get("tags", []))]
+            return hits[-limit:]
+
+    def verify_chain(self) -> dict[str, Any]:
+        """Tamper-evident check: recompute every Merkle link from genesis."""
+        with self._lock:
+            prev = GENESIS_MERKLE
+            broken_at: Optional[int] = None
+            corrupt_lines: list[int] = []
+            for idx, entry in enumerate(self._entries):
+                # Check for corrupt lines
+                if entry.get("_corrupt"):
+                    corrupt_lines.append(entry.get("_line_num", -1))
+                    continue
+                expected = _entry_merkle(prev, entry.get("timestamp", ""),
+                                         entry.get("kind", ""),
+                                         entry.get("inner_thought", ""),
+                                         entry.get("mel_reply", ""))
+                if entry.get("merkle_hash") != expected or entry.get("prev_merkle_hash") != prev:
+                    broken_at = idx
+                    break
+                prev = entry.get("merkle_hash", prev)
+            return {
+                "ok": broken_at is None and len(corrupt_lines) == 0,
+                "entries_checked": len([e for e in self._entries if not e.get("_corrupt")]),
+                "broken_at_index": broken_at,
+                "corrupt_lines": corrupt_lines,
+                "head_merkle_hash": prev,
+            }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            by_kind: dict[str, int] = {}
+            for e in self._entries:
+                by_kind[e.get("kind", "unknown")] = by_kind.get(e.get("kind", "unknown"), 0) + 1
+            return {
+                "total_entries": len(self._entries),
+                "by_kind": by_kind,
+                "head_merkle_hash": self._prev_hash,
+                "jsonl_path": str(self.jsonl_path),
+                "md_path": str(self.md_path),
+            }
+
+    def render_journal_html(self) -> str:
+        """Searchable / filterable browser UI for GET /v1/mel/journal."""
+        with self._lock:
+            entries = list(self._entries)
+        # XSS fix: escape < to prevent </script> breakout
+        payload = json.dumps(entries, ensure_ascii=False).replace("<", "\\u003c")
+        kinds = json.dumps(list(VALID_JOURNAL_KINDS))
+        return JOURNAL_HTML_TEMPLATE.replace("__JOURNAL_DATA__", payload).replace(
+            "__JOURNAL_KINDS__", kinds)
+
+
+JOURNAL_HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Melete Inner-Voice & Thought Journal</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0f;color:#e0e0e0;font-family:monospace;padding:16px}
+h1{color:#c9a0ff;font-size:18px;margin-bottom:12px}
+.controls{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.controls input,.controls select{background:#0d0d1a;color:#fff;border:1px solid #333;padding:6px;border-radius:4px}
+.entry{border:1px solid #2a2a3a;border-radius:6px;padding:10px;margin-bottom:8px;background:#11111c}
+.entry .meta{color:#888;font-size:11px;margin-bottom:4px}
+.entry .kind{color:#c9a0ff;font-weight:bold}
+.entry .inner{color:#7fd4a8;font-style:italic;margin:4px 0}
+.entry .reply{color:#e0e0e0}
+.entry .merkle{color:#555;font-size:10px;word-break:break-all;margin-top:4px}
+</style></head><body>
+<h1>Melete Inner-Voice &amp; Thought Journal</h1>
+<div class="controls">
+<input id="q" type="text" placeholder="Search thoughts..." oninput="render()">
+<select id="kind" onchange="render()"><option value="">all kinds</option></select>
+<span id="count" style="color:#888"></span>
+</div>
+<div id="list"></div>
+<script>
+const DATA=__JOURNAL_DATA__, KINDS=__JOURNAL_KINDS__;
+const sel=document.getElementById('kind');
+KINDS.forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=k;sel.appendChild(o)});
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function render(){
+  const q=document.getElementById('q').value.toLowerCase(), k=sel.value;
+  const hits=DATA.filter(e=>(!k||e.kind===k)&&(!q||(e.inner_thought||'').toLowerCase().includes(q)||(e.mel_reply||'').toLowerCase().includes(q)||(e.user_said||'').toLowerCase().includes(q)));
+  document.getElementById('count').textContent=hits.length+' / '+DATA.length+' entries';
+  document.getElementById('list').innerHTML=hits.slice().reverse().map(e=>
+    '<div class="entry"><div class="meta">'+esc(e.timestamp)+' · <span class="kind">'+esc(e.kind)+'</span> · '+esc(e.facial_state||'')+'</div>'+
+    (e.user_said?'<div><b>user:</b> '+esc(e.user_said)+'</div>':'')+
+    (e.inner_thought?'<div class="inner">inner: '+esc(e.inner_thought)+'</div>':'')+
+    (e.mel_reply?'<div class="reply">Mel: '+esc(e.mel_reply)+'</div>':'')+
+    '<div class="merkle">'+esc(e.merkle_hash)+'</div></div>').join('');
+}
+render();
+</script></body></html>"""
+
+
+
+# ---------------------------------------------------------------------------
+# 3. MelVoiceConversationEngine: Live Hear -> Inner Voice -> Think -> Speak
+# ---------------------------------------------------------------------------
+
+DEFAULT_STT_URL = "http://127.0.0.1:18496/v1/audio/transcriptions"
+DEFAULT_LLM_URL = "http://127.0.0.1:18309/v1/chat/completions"  # Strictly GPU 0 dev cered
+DEFAULT_TTS_URL = "http://127.0.0.1:18496/v1/audio/speech"
+
+MEL_SYSTEM_PROMPT = (
+    "You are Mel (Melete), the serene, perceptive emerald-obsidian AI guardian of CereWorld. "
+    "Respond concisely in 1-3 warm, thoughtful sentences. Always output your private inner-voice "
+    "reflection first inside <inner_thought>...</inner_thought>, followed immediately by your "
+    "spoken reply outside the tags. Never reference GPU 1 or internal system tokens."
+)
+
+
+def classify_facial_state(reply_text: str, inner_thought: str = "") -> tuple[str, str]:
+    """Map Mel's response & inner thought to one of STANDARD_16_FACIAL_STATES + close-up MP4."""
+    combined = f"{reply_text} {inner_thought}".lower()
+    if any(w in combined for w in ("haha", "laugh", "hilarious", "delight", "amusing", "chuckle", "joy")):
+        state = "laughing_genuine"
+        clip = "/v1/media/file/melete_closeup_laughing.mp4"
+    elif any(w in combined for w in ("wow", "whoa", "surpris", "unexpected", "amazing")):
+        state = "surprised_gasp"
+        clip = "/v1/media/file/melete_closeup_talking.mp4"
+    elif any(w in combined for w in ("wonder", "ponder", "hmm", "curious", "analyz", "think")):
+        state = "confused_thinking"
+        clip = "/v1/media/file/melete_closeup_talking.mp4"
+    elif any(w in combined for w in ("sorry", "sad", "unfortunat", "empath", "heavy")):
+        state = "empathetic_sad"
+        clip = "/v1/media/file/melete_closeup_talking.mp4"
+    elif any(w in combined for w in ("victory", "triumph", "proud", "accomplish", "succeeded", "ready")):
+        state = "proud_triumphant"
+        clip = "/v1/media/file/melete_closeup_talking.mp4"
+    elif any(w in combined for w in ("playful", "tease", "wink", "smirk", "clever")):
+        state = "smirk_playful"
+        clip = "/v1/media/file/melete_closeup_laughing.mp4"
+    elif reply_text.strip():
+        state = "talking_warm_smile"
+        clip = "/v1/media/file/melete_closeup_talking.mp4"
+    else:
+        state = "listening_attentive"
+        clip = "/v1/media/file/melete_closeup_listening.mp4"
+    if state not in STANDARD_16_FACIAL_STATES:
+        state = "talking_warm_smile"
+    return state, clip
+
+
+def parse_inner_and_spoken(raw_llm_text: str) -> tuple[str, str]:
+    """Separate private <inner_thought>...</inner_thought> from Mel's spoken reply."""
+    text = str(raw_llm_text or "").strip()
+    if not text:
+        return "Quietly listening and holding space.", "I am here with you. What shall we explore?"
+
+    m = re.search(r"<inner_thought>(.*?)</inner_thought>", text, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        inner = m.group(1).strip()
+        spoken = (text[: m.start()] + text[m.end() :]).strip()
+        spoken = re.sub(r"^(?:spoken\s*reply|reply|mel)\s*:\s*", "", spoken, flags=re.IGNORECASE).strip()
+        if not spoken:
+            spoken = inner
+        return inner, spoken
+
+    m_think = re.search(r"<think>(.*?)</think>", text, flags=re.IGNORECASE | re.DOTALL)
+    if m_think:
+        inner = m_think.group(1).strip()
+        spoken = (text[: m_think.start()] + text[m_think.end() :]).strip() or inner
+        return inner, spoken
+
+    # Strip any leaked unclosed tags
+    clean = re.sub(r"</?(?:inner_thought|think)>", "", text, flags=re.IGNORECASE).strip()
+    return f"Reflecting on how to answer warmly: {clean[:120]}", clean
+
+
+class MelVoiceConversationEngine:
+    """Orchestrates Hear (STT) -> Inner Voice + Think (GPU-0 LLM) -> Speak (TTS) -> Journal."""
+
+    def __init__(
+        self,
+        journal: Optional[MelThoughtJournal] = None,
+        *,
+        stt_url: str = DEFAULT_STT_URL,
+        llm_url: str = DEFAULT_LLM_URL,
+        tts_url: str = DEFAULT_TTS_URL,
+        voice_id: str = "af_nicole",
+    ) -> None:
+        for url in (stt_url, llm_url, tts_url):
+            low = str(url).lower()
+            for tok in FORBIDDEN_GPU1_TOKENS:
+                if tok in low:
+                    raise MelVoiceSafetyError(f"Refusing GPU-1 endpoint URL {url!r} (matched {tok!r})")
+        self.journal = journal if journal is not None else MelThoughtJournal()
+        self.stt_url = stt_url
+        self.llm_url = llm_url
+        self.tts_url = tts_url
+        self.voice_id = voice_id
+
+    def _http_stt(self, audio_bytes: bytes, audio_mime: str) -> str:
+        boundary = "----CereMelAudioBoundary7MA4YWxkTrZu0gW"
+        ext = "wav" if "wav" in audio_mime else ("ogg" if "ogg" in audio_mime else "webm")
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="mic.{ext}"\r\n'
+            f"Content-Type: {audio_mime}\r\n\r\n"
+        ).encode("utf-8") + audio_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            self.stt_url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("text") or "").strip()
+
+    def _http_llm(self, messages: list[dict[str, str]]) -> str:
+        payload = json.dumps({
+            "model": "cerepack-v3.1",
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 220,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.llm_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                return str(msg.get("content") or "").strip()
+        return ""
+
+    def _http_tts(self, text: str) -> tuple[bytes, str]:
+        payload = json.dumps({
+            "model": "chatterbox",
+            "input": text,
+            "voice": self.voice_id,
+            "response_format": "wav",
+            "speed": 0.96,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.tts_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            ctype = resp.headers.get("Content-Type", "audio/wav")
+            return resp.read(), ctype
+
+    def _build_messages(self, user_text: str) -> list[dict[str, str]]:
+        msgs: list[dict[str, str]] = [{"role": "system", "content": MEL_SYSTEM_PROMPT}]
+        for entry in self.journal.recent(limit=4):
+            if entry.get("user_said"):
+                msgs.append({"role": "user", "content": str(entry["user_said"])})
+            if entry.get("mel_reply"):
+                msgs.append({"role": "assistant", "content": str(entry["mel_reply"])})
+        msgs.append({"role": "user", "content": user_text})
+        return msgs
+
+    def talk(
+        self,
+        *,
+        user_text: Optional[str] = None,
+        audio_bytes: Optional[bytes] = None,
+        audio_mime: str = "audio/webm",
+        include_tts: bool = True,
+        stt_fn: Optional[Callable[[bytes, str], str]] = None,
+        llm_fn: Optional[Callable[[list[dict[str, str]]], str]] = None,
+        tts_fn: Optional[Callable[[str], tuple[bytes, str]]] = None,
+    ) -> dict[str, Any]:
+        heard = str(user_text or "").strip()
+        stt_used = False
+        if not heard and audio_bytes:
+            stt_used = True
+            try:
+                heard = (stt_fn(audio_bytes, audio_mime) if stt_fn else self._http_stt(audio_bytes, audio_mime)).strip()
+            except Exception:
+                heard = ""
+        if not heard:
+            raise MelVoiceSafetyError("No speech or text input provided to Mel.")
+
+        messages = self._build_messages(heard)
+        llm_backend = "gpu0_cered_18309"
+        try:
+            raw_out = llm_fn(messages) if llm_fn else self._http_llm(messages)
+            if not raw_out:
+                raise RuntimeError("empty llm reply")
+        except Exception:
+            llm_backend = "mel_local_fallback"
+            raw_out = (
+                f"<inner_thought>I heard '{heard[:80]}' and want to keep our creative momentum warm and grounded.</inner_thought>"
+                f"I hear you clearly. Regarding '{heard[:80]}', let us shape this together in CereWorld — I have noted it in my thought journal."
+            )
+
+        inner_thought, spoken_reply = parse_inner_and_spoken(raw_out)
+        facial_state, closeup_clip = classify_facial_state(spoken_reply, inner_thought)
+
+        audio_b64 = ""
+        out_audio_mime = "audio/wav"
+        tts_ok = False
+        if include_tts:
+            try:
+                wav_bytes, out_audio_mime = (
+                    tts_fn(spoken_reply) if tts_fn else self._http_tts(spoken_reply)
+                )
+                if wav_bytes:
+                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                    tts_ok = True
+            except Exception:
+                audio_b64 = ""
+                tts_ok = False
+
+        entry = self.journal.append_entry(
+            kind="conversation",
+            inner_thought=inner_thought,
+            mel_reply=spoken_reply,
+            user_said=heard,
+            facial_state=facial_state,
+            tags=["voice_chat" if stt_used else "text_chat", facial_state],
+            metadata={"llm_backend": llm_backend, "tts_ok": tts_ok, "closeup_clip": closeup_clip},
+        )
+        return {
+            "ok": True,
+            "entry_id": entry["entry_id"],
+            "timestamp": entry["timestamp"],
+            "merkle_hash": entry["merkle_hash"],
+            "user_said": heard,
+            "inner_thought": inner_thought,
+            "reply": spoken_reply,
+            "facial_state": facial_state,
+            "closeup_clip": closeup_clip,
+            "audio_b64": audio_b64,
+            "audio_mime": out_audio_mime,
+            "tts_ok": tts_ok,
+            "stt_used": stt_used,
+            "llm_backend": llm_backend,
+        }
+
+    def reflect_inner_voice(
+        self,
+        topic: str = "",
+        *,
+        llm_fn: Optional[Callable[[list[dict[str, str]]], str]] = None,
+    ) -> dict[str, Any]:
+        prompt_topic = str(topic or "").strip() or "our CereWorld 3D sanctuary, ongoing creations, and what we should build next"
+        messages = [
+            {"role": "system", "content": MEL_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Take a quiet inner-voice moment to reflect on: {prompt_topic}. "
+                    "Write an honest <inner_thought>...</inner_thought> and a short 1-sentence journal summary."
+                ),
+            },
+        ]
+        try:
+            raw_out = llm_fn(messages) if llm_fn else self._http_llm(messages)
+            if not raw_out:
+                raise RuntimeError("empty reflection")
+        except Exception:
+            raw_out = (
+                f"<inner_thought>Observing {prompt_topic}: our emerald sanctuary feels increasingly alive as voice, memory, and 3D presence converge.</inner_thought>"
+                f"Noted a calm reflection on {prompt_topic}."
+            )
+        inner_thought, summary = parse_inner_and_spoken(raw_out)
+        facial_state, closeup_clip = classify_facial_state(summary, inner_thought)
+        entry = self.journal.append_entry(
+            kind="inner_voice",
+            inner_thought=inner_thought,
+            mel_reply=summary,
+            user_said="",
+            facial_state=facial_state,
+            tags=["inner_voice", "reflection"],
+            metadata={"topic": prompt_topic, "closeup_clip": closeup_clip},
+        )
+        return {
+            "ok": True,
+            "entry": entry,
+            "facial_state": facial_state,
+            "closeup_clip": closeup_clip,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 4. Live Browser Voice Studio UI (GET /v1/mel/talk)
+# ---------------------------------------------------------------------------
+
+def render_mel_voice_studio_html() -> str:
+    """Zero-dependency Live Voice Chat + Photoreal Close-Up Video + Inner-Voice UI."""
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Talk With Mel — CereWorld Live Voice &amp; Inner-Voice Studio</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  body { background: #060b14; color: #dffbff; display: grid; grid-template-columns: 440px 1fr; height: 100vh; overflow: hidden; }
+  .stage-col { background: #081120; border-right: 1px solid rgba(46,232,200,0.3); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .vid-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid #2ee8c8; background: #03070e; aspect-ratio: 16/9; }
+  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .pill { position: absolute; bottom: 8px; left: 8px; background: rgba(6,12,22,0.82); color: #54ffe2; font-size: 11px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(46,232,200,0.4); }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: #10283d; color: #e2fcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 9px 12px; font-size: 12px; cursor: pointer; }
+  button:hover { background: #19455e; }
+  button.rec { background: #6b1429; border-color: #ff6b8b; color: #ffe4ea; }
+  .chat-col { display: flex; flex-direction: column; height: 100vh; padding: 16px; gap: 10px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(46,232,200,0.25); padding-bottom: 8px; }
+  .topbar a { color: #54ffe2; text-decoration: none; font-size: 12px; border: 1px solid #2ee8c8; padding: 4px 8px; border-radius: 6px; }
+  #feed { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+  .msg { border: 1px solid #1e334a; border-radius: 8px; padding: 10px; background: #0b1626; font-size: 12px; line-height: 1.45; }
+  .msg .u { color: #8fd4ff; margin-bottom: 4px; }
+  .msg .m { color: #ecfffb; }
+  .msg details { margin-top: 6px; color: #7ae8b8; font-style: italic; font-size: 11px; }
+  .input-row { display: flex; gap: 8px; }
+  input[type=text] { flex: 1; background: #0b1626; color: #eefcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 10px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="stage-col">
+  <h2 style="font-size:15px;color:#54ffe2;">MEL (MELETE) · LIVE VOICE STUDIO</h2>
+  <div class="vid-wrap">
+    <video id="melVid" src="/v1/media/file/melete_closeup_listening.mp4" autoplay loop muted playsinline></video>
+    <div class="pill" id="statePill">STATE: listening_attentive</div>
+  </div>
+  <div class="controls">
+    <button id="btnMic">Hold / Toggle Mic</button>
+    <button id="btnReflect">Trigger Inner-Voice Reflection</button>
+    <button id="btnLaugh" onclick="setClip('/v1/media/file/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
+  </div>
+  <div id="micStatus" style="font-size:11px;color:#8ad4e6;">Click Mic to speak (MediaRecorder → Whisper STT → GPU-0 CerePack → Voice + Thought Journal)</div>
+  <audio id="melAudio" controls style="width:100%;height:34px;"></audio>
+</div>
+<div class="chat-col">
+  <div class="topbar">
+    <span style="font-size:13px;color:#54ffe2;">CONVERSATION &amp; INNER VOICE</span>
+    <div style="display:flex;gap:8px;">
+      <a href="/v1/mel/journal" target="_blank">Open Thought Journal</a>
+      <a href="/v1/game/avatar-creator" target="_blank">360° Avatar Creator</a>
+      <a href="/v1/media/omni-viewer" target="_blank">Omni Browser</a>
+    </div>
+  </div>
+  <div id="feed"></div>
+  <div class="input-row">
+    <input id="txtIn" type="text" placeholder="Say anything to Mel..." />
+    <button id="btnSend">Send</button>
+  </div>
+</div>
+<script>
+const vid = document.getElementById('melVid');
+const pill = document.getElementById('statePill');
+const feed = document.getElementById('feed');
+const aud = document.getElementById('melAudio');
+const micBtn = document.getElementById('btnMic');
+const micStatus = document.getElementById('micStatus');
+let mediaRec = null, chunks = [], recording = false;
+
+function setClip(url, label) {
+  if (vid.getAttribute('src') !== url) { vid.src = url; vid.play().catch(()=>{}); }
+  pill.textContent = 'STATE: ' + label;
+}
+function esc(s) { return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function appendTurn(d) {
+  const el = document.createElement('div');
+  el.className = 'msg';
+  el.innerHTML =
+    (d.user_said ? '<div class="u"><b>You:</b> ' + esc(d.user_said) + '</div>' : '') +
+    '<div class="m"><b>Mel:</b> ' + esc(d.reply || d.mel_reply || '') + '</div>' +
+    (d.inner_thought ? '<details open><summary>Mel&#39;s Inner Voice (' + esc(d.facial_state||'') + ')</summary>' + esc(d.inner_thought) + '</details>' : '');
+  feed.appendChild(el);
+  feed.scrollTop = feed.scrollHeight;
+}
+async function sendToMel(payload) {
+  setClip('/v1/media/file/melete_closeup_listening.mp4', 'thinking...');
+  const r = await fetch('/v1/mel/talk', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const d = await r.json();
+  if (!d.ok) { micStatus.textContent = 'Error: ' + (d.error || 'unknown'); return; }
+  appendTurn(d);
+  setClip(d.closeup_clip || '/v1/media/file/melete_closeup_talking.mp4', d.facial_state || 'talking_warm_smile');
+  if (d.audio_b64) {
+    aud.src = 'data:' + (d.audio_mime || 'audio/wav') + ';base64,' + d.audio_b64;
+    aud.onended = () => setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+    aud.play().catch(()=>{});
+  } else if ('speechSynthesis' in window && d.reply) {
+    const u = new SpeechSynthesisUtterance(d.reply);
+    u.onend = () => setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+    window.speechSynthesis.speak(u);
+  }
+}
+document.getElementById('btnSend').onclick = () => {
+  const v = document.getElementById('txtIn').value.trim();
+  if (!v) return;
+  document.getElementById('txtIn').value = '';
+  sendToMel({ user_text: v, include_tts: true });
+};
+document.getElementById('txtIn').onkeydown = e => { if (e.key === 'Enter') document.getElementById('btnSend').click(); };
+document.getElementById('btnReflect').onclick = async () => {
+  const r = await fetch('/v1/mel/reflect', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ topic: 'our sanctuary and creative vision' }) });
+  const d = await r.json();
+  if (d.ok && d.entry) { appendTurn({ inner_thought: d.entry.inner_thought, reply: d.entry.mel_reply, facial_state: d.facial_state }); }
+};
+micBtn.onclick = async () => {
+  if (!recording) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+      mediaRec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
+        const buf = await blob.arrayBuffer();
+        let bin = ''; const bytes = new Uint8Array(buf);
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        micStatus.textContent = 'Sending voice clip to Mel...';
+        await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
+        micStatus.textContent = 'Ready — click Mic to speak again.';
+      };
+      mediaRec.start();
+      recording = true;
+      micBtn.classList.add('rec');
+      micBtn.textContent = 'Stop & Send Voice';
+      micStatus.textContent = 'Listening to your microphone...';
+      setClip('/v1/media/file/melete_closeup_listening.mp4', 'listening_attentive');
+    } catch (err) {
+      micStatus.textContent = 'Mic unavailable (' + err.message + ') — type below instead.';
+    }
+  } else {
+    recording = false;
+    micBtn.classList.remove('rec');
+    micBtn.textContent = 'Hold / Toggle Mic';
+    if (mediaRec && mediaRec.state !== 'inactive') mediaRec.stop();
+  }
+};
+fetch('/v1/mel/journal?format=json&limit=8').then(r=>r.json()).then(d=>{ (d.entries||[]).forEach(appendTurn); }).catch(()=>{});
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# 5. Self-Test (7 strict CPU-only invariants, temp dir, WrongAcc == 0)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> dict[str, Any]:
+    checks: dict[str, bool] = {}
+
+    # 1. GPU-1 & frozen baseline safety guard
+    refused = 0
+    for bad in (
+        "/tmp/cere-t4/thoughts.jsonl",
+        "/var/lib/axon-forge/telemetry/trainbench_baseline.json",
+        "/tmp/cuda:1_journal.md",
+    ):
+        try:
+            assert_safe_journal_path(bad)
+        except MelVoiceSafetyError:
+            refused += 1
+    try:
+        MelVoiceConversationEngine(llm_url="http://127.0.0.1:18307/v1/chat/completions")
+    except MelVoiceSafetyError:
+        refused += 1
+    checks["c1_gpu1_and_baseline_refused"] = refused == 4
+
+    with tempfile.TemporaryDirectory(prefix="cere_mel_voice_test_") as td:
+        tp = Path(td)
+        j = MelThoughtJournal(tp / "thoughts.jsonl", tp / "thoughts.md")
+        eng = MelVoiceConversationEngine(journal=j)
+
+        # 2. Full audio -> STT -> Inner Voice + LLM -> TTS -> Journal loop
+        res_talk = eng.talk(
+            audio_bytes=b"RIFF\x00\x00\x00\x00WAVE",
+            audio_mime="audio/wav",
+            include_tts=True,
+            stt_fn=lambda b, m: "Hey Mel, are you laughing at our new world?",
+            llm_fn=lambda msgs: "<inner_thought>That question makes me genuinely smile — our world is coming alive.</inner_thought>Haha, I really am delighted by what we built together!",
+            tts_fn=lambda txt: (b"RIFFFAKEWAV", "audio/wav"),
+        )
+        checks["c2_voice_talk_full_loop"] = bool(
+            res_talk["ok"]
+            and res_talk["stt_used"]
+            and res_talk["tts_ok"]
+            and res_talk["facial_state"] == "laughing_genuine"
+            and "melete_closeup_laughing.mp4" in res_talk["closeup_clip"]
+            and "genuinely smile" in res_talk["inner_thought"]
+            and "delighted" in res_talk["reply"]
+        )
+
+        # 3. Autonomous inner-voice reflection persisted to JSONL + Markdown
+        res_ref = eng.reflect_inner_voice(
+            topic="sanctuary lighting",
+            llm_fn=lambda msgs: "<inner_thought>Warm golden lanterns balance the emerald glow nicely.</inner_thought>Noted lighting harmony.",
+        )
+        md_text = (tp / "thoughts.md").read_text(encoding="utf-8")
+        checks["c3_inner_voice_reflection_and_markdown"] = bool(
+            res_ref["ok"]
+            and res_ref["entry"]["kind"] == "inner_voice"
+            and JOURNAL_MD_HEADER in md_text
+            and "Warm golden lanterns" in md_text
+        )
+
+        # 4. Reload persistence + Merkle chain verification + tamper detection
+        j_reload = MelThoughtJournal(tp / "thoughts.jsonl", tp / "thoughts.md")
+        v_ok = j_reload.verify_chain()
+        raw_lines = (tp / "thoughts.jsonl").read_text(encoding="utf-8").splitlines()
+        tampered = json.loads(raw_lines[0])
+        tampered["inner_thought"] = "TAMPERED THOUGHT"
+        (tp / "thoughts.jsonl").write_text(json.dumps(tampered) + "\n" + "\n".join(raw_lines[1:]) + "\n", encoding="utf-8")
+        v_bad = MelThoughtJournal(tp / "thoughts.jsonl", tp / "thoughts.md").verify_chain()
+        checks["c4_merkle_chain_integrity_and_tamper_detect"] = bool(
+            v_ok["ok"] and v_ok["entries_checked"] == 2 and (not v_bad["ok"]) and v_bad["broken_at_index"] == 0
+        )
+
+        # 5. Search & kind filtering
+        hits_q = j.search("lanterns")
+        hits_k = j.recent(limit=10, kind="conversation")
+        checks["c5_search_and_kind_filter"] = bool(len(hits_q) == 1 and len(hits_k) == 1)
+
+        # 6. Voice Studio HTML + Journal HTML sanity (MediaRecorder + getUserMedia + XSS escape)
+        studio_html = render_mel_voice_studio_html()
+        journal_html = j.render_journal_html()
+        checks["c6_voice_studio_and_journal_html"] = bool(
+            "MediaRecorder" in studio_html
+            and "getUserMedia" in studio_html
+            and "melete_closeup_listening.mp4" in studio_html
+            and "/v1/mel/talk" in studio_html
+            and "/v1/mel/journal" in studio_html
+            and "Melete Inner-Voice" in journal_html
+        )
+
+        # 7. Parse inner/spoken handles both <inner_thought> and <think> tags cleanly
+        i1, s1 = parse_inner_and_spoken("<think>Step 1 check.</think>Hello friend.")
+        i2, s2 = parse_inner_and_spoken("Plain warm hello.")
+        checks["c7_inner_spoken_parser"] = bool(i1 == "Step 1 check." and s1 == "Hello friend." and s2 == "Plain warm hello.")
+
+    wrong_acc = sum(0 if v else 1 for v in checks.values())
+    return {
+        "schema": SCHEMA,
+        "passed": wrong_acc == 0,
+        "wrong_acc": wrong_acc,
+        "checks": checks,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Mel Live Voice Chat & Persistent Inner-Voice Thought Journal")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        out = run_self_test()
+        print(json.dumps(out, indent=2))
+        return 0 if out["passed"] else 1
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
