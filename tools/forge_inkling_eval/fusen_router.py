@@ -3130,6 +3130,23 @@ def _openai_to_sse(resp_obj: dict[str, Any]) -> bytes:
     return f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
+def resolve_gpu0_target_model(requested_model: str) -> str:
+    """Resolve the GPU-0 inkling target model from the requested model name.
+
+    If the env var FUSEN_GPU0_CEREWORLD_ADAPTER is set and the requested model is one
+    of the cereworld aliases, return the adapter value. Otherwise fall back to the
+    default Qwen4 model.
+    """
+    adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "cereworld-full40-v3").strip()
+    _CEREWORLD_ALIASES = frozenset({
+        "cereworld", "cereworld-fast", "cereworld-max",
+        "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+    })
+    if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
+        return adapter
+    return "Qwen4-35B-A3B"
+
+
 class FusenRouterEngine:
     # Bounded per-node SSE stream event counters (max 5 events per node)
     MAX_SSE_EVENTS_PER_NODE = 5
@@ -4501,7 +4518,8 @@ class FusenRouterEngine:
         response_headers: dict[str, str] | None = None,
         semantic_key: str = "",
     ) -> tuple[int, str, bytes, bool]:
-        up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen4-35B-A3B", api_shape=api_shape)
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        up_payload = sanitize_qwen4_payload(clean_body, target_model=target_model, api_shape=api_shape)
         if api_shape != "anthropic" and bool(up_payload.get("stream", False)):
             so = up_payload.get("stream_options")
             if not isinstance(so, dict):
@@ -4534,6 +4552,18 @@ class FusenRouterEngine:
                 up_hdrs,
                 timeout_s=180.0,
             )
+            # Retry once with Qwen4 fallback if cered rejects model/adapter/lora
+            if target_model != "Qwen4-35B-A3B" and code in (400, 404):
+                _raw_lower = raw.lower() if isinstance(raw, bytes) else b""
+                if b"model" in _raw_lower or b"lora" in _raw_lower or b"adapter" in _raw_lower:
+                    up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen4-35B-A3B", api_shape=api_shape)
+                    code, ctype, raw = self._forward_http(
+                        f"{self.gpu0_url}{endpoint_suffix}",
+                        up_payload,
+                        {},
+                        up_hdrs,
+                        timeout_s=180.0,
+                    )
             # #818/#823/#825 — GPU-0 usage telemetry capture and cache hit accounting
             usage, usage_src, usage_err = _extract_response_usage_tokens(raw)
             usage_total = int(usage[0])
