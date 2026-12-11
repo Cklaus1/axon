@@ -1276,6 +1276,245 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_gemini_schema(obj: Any) -> Any:
+    """Recursively converts Gemini JSON Schema uppercase type strings to lowercase JSON Schema strings."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k == "type" and isinstance(v, str):
+                out[k] = v.lower()
+            elif k in ("properties", "$defs", "definitions", "items") and isinstance(v, (dict, list)):
+                out[k] = _normalize_gemini_schema(v)
+            else:
+                out[k] = _normalize_gemini_schema(v)
+        return out
+    elif isinstance(obj, list):
+        return [_normalize_gemini_schema(item) for item in obj]
+    return obj
+
+
+def _extract_function_responses(
+    parts: list[Any],
+    messages: list[dict[str, Any]],
+    id_map: dict[str, str],
+) -> None:
+    """Appends tool response messages for each functionResponse part in parts."""
+    for part in parts:
+        if not isinstance(part, dict) or "functionResponse" not in part:
+            continue
+        fr = part.get("functionResponse")
+        if not isinstance(fr, dict):
+            continue
+        name = str(fr.get("name", "")).strip()
+        payload = json.dumps(fr.get("response", {}), separators=(",", ":"))
+        rid = fr.get("id")
+        if rid:
+            tool_call_id = str(id_map.get(str(rid), str(rid)))
+        elif name:
+            tool_call_id = str(id_map.get(name, f"toolu_{name}"))
+        else:
+            tool_call_id = f"toolu_{uuid.uuid4().hex[:20]}"
+        messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": payload})
+
+
+def _convert_gemini_tool_calls(
+    parts: list[Any],
+    id_map: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Converts Gemini functionCall parts into an OpenAI tool_calls list, tracking id_map."""
+    tool_calls: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict) or "functionCall" not in part:
+            continue
+        fc = part.get("functionCall")
+        if not isinstance(fc, dict) or not fc.get("name"):
+            continue
+        name = str(fc["name"])
+        tid = f"toolu_{name}"
+        id_map[name] = tid
+        args = fc.get("args") or {}
+        tool_calls.append({
+            "id": tid,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args, separators=(",", ":")),
+            },
+        })
+    return tool_calls
+
+
+def _convert_gemini_parts(
+    parts: list[Any],
+    role: str,
+    messages: list[dict[str, Any]],
+    id_map: dict[str, str],
+) -> None:
+    """Converts a Gemini contents block parts to OpenAI messages, appending text and tool responses."""
+    text_out: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+
+    for p in parts:
+        if not isinstance(p, dict) or "text" not in p:
+            continue
+        txt = p.get("text")
+        if isinstance(txt, str):
+            text_out.append(txt)
+        elif txt is not None:
+            text_out.append(str(txt))
+
+    _extract_function_responses(parts, messages, id_map)
+    tool_calls = _convert_gemini_tool_calls(parts, id_map)
+
+    joined = "\n".join(text_out)
+    if joined:
+        messages.append({"role": role, "content": joined})
+    if tool_calls:
+        for tc in tool_calls:
+            messages.append({
+                "role": role,
+                "content": None,
+                "tool_calls": [tc],
+            })
+
+
+def gemini_request_to_openai(body: dict[str, Any], requested_model: str) -> dict[str, Any]:
+    """Converts a Gemini generateContent request payload to an OpenAI chat completions request."""
+    messages: list[dict[str, Any]] = []
+
+    sys_instr = body.get("systemInstruction") or body.get("system_instruction")
+    if sys_instr and isinstance(sys_instr, dict) and "parts" in sys_instr:
+        sys_text = "".join(p.get("text", "") for p in sys_instr["parts"] if isinstance(p, dict) and p.get("text"))
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+
+    contents = body.get("contents") or []
+    id_map: dict[str, str] = {}
+    for content in contents:
+        if not isinstance(content, dict):
+            continue
+        role = content.get("role", "user").lower()
+        if role == "model":
+            role = "assistant"
+        elif role != "assistant":
+            role = "user"
+
+        parts = content.get("parts", [])
+        _convert_gemini_parts(parts, role, messages, id_map)
+
+    tools = body.get("tools") or []
+    openai_tools: list[dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        decls = t.get("functionDeclarations") or t.get("function_declarations")
+        if isinstance(decls, list):
+            for decl in decls:
+                if isinstance(decl, dict):
+                    openai_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": decl.get("name", ""),
+                            "description": decl.get("description", ""),
+                            "parameters": _normalize_gemini_schema(decl.get("parameters", {}))
+                        }
+                    })
+
+    gen_config = body.get("generationConfig") or body.get("generation_config") or {}
+    temperature = gen_config.get("temperature")
+    top_p = gen_config.get("topP") or gen_config.get("top_p")
+    max_tokens = gen_config.get("maxOutputTokens") or gen_config.get("max_output_tokens")
+    stop = gen_config.get("stopSequences") or gen_config.get("stop_sequences")
+
+    openai_body: dict[str, Any] = {
+        "model": "cereworld" if not requested_model.startswith("fusen") and not requested_model.startswith("cereworld") else requested_model,
+        "messages": messages
+    }
+    if openai_tools:
+        openai_body["tools"] = openai_tools
+    if temperature is not None:
+        openai_body["temperature"] = temperature
+    if top_p is not None:
+        openai_body["top_p"] = top_p
+    if max_tokens is not None:
+        openai_body["max_tokens"] = max_tokens
+    if stop:
+        openai_body["stop"] = stop
+
+    return openai_body
+
+
+def openai_response_to_gemini(oai_obj: dict[str, Any], requested_model: str) -> dict[str, Any]:
+    """Converts an OpenAI chat completion response to a Gemini generateContent response."""
+    choices = oai_obj.get("choices") or []
+    parts = []
+    finish_reason = "STOP"
+
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message", {})
+        content = msg.get("content")
+        if content:
+            parts.append({"text": content})
+
+        tool_calls = msg.get("tool_calls") or []
+        for tc in tool_calls:
+            fn = tc.get("function", {})
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                parsed_args = raw_args
+            else:
+                try:
+                    parsed_args = json.loads(raw_args or "{}")
+                except (ValueError, TypeError):
+                    parsed_args = {}
+            parts.append({
+                "functionCall": {
+                    "name": fn.get("name", ""),
+                    "args": parsed_args
+                }
+            })
+
+        oai_finish = choices[0].get("finish_reason")
+        if oai_finish in ("length", "max_tokens"):
+            finish_reason = "MAX_TOKENS"
+        elif oai_finish == "stop":
+            finish_reason = "STOP"
+
+    usage = oai_obj.get("usage", {})
+    gem_usage = {
+        "promptTokenCount": usage.get("prompt_tokens", 0),
+        "candidatesTokenCount": usage.get("completion_tokens", 0),
+        "totalTokenCount": usage.get("total_tokens", 0)
+    }
+
+    return {
+        "candidates": [
+            {
+                "content": {
+                    "parts": parts,
+                    "role": "model"
+                },
+                "finishReason": finish_reason
+            }
+        ],
+        "usageMetadata": gem_usage,
+        "modelVersion": oai_obj.get("model", requested_model)
+    }
+
+
+def parse_gemini_rest_path(path: str) -> tuple[str | None, str | None]:
+    """Parses a Gemini REST API path and returns (model, action) or (None, None)."""
+    path = path.split("?")[0]
+    
+    match = re.match(r"^/v1(beta)?/models/([^:]+):([a-zA-Z]+)$", path)
+    if match:
+        model = match.group(2)
+        action = match.group(3)
+        if action in ("generateContent", "streamGenerateContent", "countTokens"):
+            return model, action
+    return None, None
+
+
 def _parse_multipart_audio(raw_body: bytes, content_type: str) -> tuple[bytes, str, dict[str, str]]:
     """Parse `multipart/form-data` Whisper upload using stdlib email parser (Python 3.12+ safe)."""
     header_blob = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
@@ -6839,6 +7078,16 @@ def make_handler(engine: FusenRouterEngine):
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path.split("?", 1)[0] == "/v1beta/models":
+                gem_models = [
+                    {"name": "models/cereworld", "version": "01", "displayName": "CereWorld 397B", "description": "397B MoE local engine (CEREBRAS-CLASS)", "inputTokenLimit": 262144, "outputTokenLimit": 16384, "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                    {"name": "models/cereworld-max", "version": "01", "displayName": "CereWorld 397B max", "description": "397B MoE local engine with max tokens", "inputTokenLimit": 262144, "outputTokenLimit": 32768, "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                    {"name": "models/fusen-local", "version": "01", "displayName": "Fusen Local", "description": "Local Fusen meta-model router", "inputTokenLimit": 262144, "outputTokenLimit": 16384, "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                    {"name": "models/gemini-2.5-pro", "version": "01", "displayName": "Gemini 2.5 Pro", "description": "Cloud Gemini 2.5 Pro", "inputTokenLimit": 262144, "outputTokenLimit": 16384, "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                    {"name": "models/gemini-2.5-flash", "version": "01", "displayName": "Gemini 2.5 Flash", "description": "Cloud Gemini 2.5 Flash", "inputTokenLimit": 262144, "outputTokenLimit": 16384, "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                ]
+                raw = json.dumps({"models": gem_models}).encode("utf-8")
+                self._send(200, "application/json", raw)
             elif self.path.startswith("/v1/models"):
                 raw = json.dumps(
                     {
@@ -6856,6 +7105,9 @@ def make_handler(engine: FusenRouterEngine):
                         ],
                     }
                 ).encode("utf-8")
+                self._send(200, "application/json", raw)
+            elif self.path.startswith("/v1beta/models") or self.path.startswith("/v1/models/"):
+                raw = json.dumps({"models": []}).encode("utf-8")
                 self._send(200, "application/json", raw)
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:
@@ -7113,6 +7365,51 @@ def make_handler(engine: FusenRouterEngine):
                     code, res = engine.handle_triage(body)
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
                 return
+
+            model_name, action = parse_gemini_rest_path(self.path)
+            if action in ("generateContent", "streamGenerateContent", "countTokens"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+
+                if action == "countTokens":
+                    text_to_count = "".join(str(p.get("text") or "") for c in body.get("contents", []) if isinstance(c, dict) for p in c.get("parts", []) if isinstance(p, dict))
+                    tokens = max(1, len(text_to_count) // 4)
+                    self._send(200, "application/json", json.dumps({"totalTokens": tokens}).encode("utf-8"), {"X-Fusen-Tier": "tier_0_local"})
+                    return
+
+                oai_body = gemini_request_to_openai(body, model_name or "")
+                oai_body["stream"] = False
+
+                code, ctype, raw_out, extra = engine.handle_inference("openai", oai_body, in_hdrs, stream_writer=None)
+                
+                if code != 200:
+                    self._send(code, "application/json", raw_out, extra)
+                    return
+
+                try:
+                    oai_obj = json.loads(raw_out.decode("utf-8"))
+                    gem_obj = openai_response_to_gemini(oai_obj, model_name or "")
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"translation error: {exc}"}).encode("utf-8"))
+                    return
+
+                if action == "streamGenerateContent":
+                    if "alt=sse" in self.path:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        self.wfile.write(f"data: {json.dumps(gem_obj)}\n\n".encode("utf-8"))
+                        return
+                    else:
+                        self._send(200, "application/json", json.dumps([gem_obj]).encode("utf-8"), {"X-Fusen-Tier": "tier_0_local"} | (extra or {}))
+                        return
+                else:
+                    self._send(200, "application/json", json.dumps(gem_obj).encode("utf-8"), {"X-Fusen-Tier": "tier_0_local"} | (extra or {}))
+                    return
 
             if self.path.startswith("/v1/messages"):
                 shape = "anthropic"
