@@ -80,6 +80,12 @@ from qwen4_35b_full40_rlvr_v3 import (  # noqa: E402
     ALL_FORBIDDEN_IDS,
     validate_gpu0_endpoint,
 )
+from preflight_training_guard import (  # noqa: E402
+    PreflightGuardError,
+    check_preflight_training_invariants,
+    enforce_semantic_compact_ir,
+)
+
 
 SCHEMA = "axon.omniworld.qwen4_35b_frozen_router_micode_rlvr_v8/1"
 DEFAULT_BASE_CEREPACK_V2 = Path(
@@ -565,6 +571,16 @@ def build_v8_micode_corpus(
 
 def run_v8_training(args: argparse.Namespace) -> dict[str, Any]:
     t_total = time.perf_counter()
+    # Fail-closed pre-flight training guard (CerePack RSI empirical lessons)
+    check_preflight_training_invariants(
+        device=args.device,
+        endpoint=args.endpoint,
+        output_paths=(str(args.out_adapter), str(args.out_moe_deltas)),
+        base_dir=str(args.base_dir),
+        steer_weight=float(getattr(args, "steer_weight", 0.0)),
+        kl_beta=float(getattr(args, "kl_beta", 0.35)),
+        neg_beta=float(getattr(args, "neg_beta", 0.05)),
+    )
     dev_str = validate_device(args.device)
     validate_gpu0_endpoint(args.endpoint)
     base_dir = Path(args.base_dir)
