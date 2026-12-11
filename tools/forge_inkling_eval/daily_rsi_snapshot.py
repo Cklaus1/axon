@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -28,7 +29,7 @@ DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/telemetry/daily_snapshots")
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_BUNDLE_MANIFEST = Path("/var/lib/axon-forge/adapters/coding-reviewer-bundle/coding_reviewer_lora_manifest.json")
 DEFAULT_SMALLMODEL_REVIEWER = Path("/var/lib/axon-forge/smallmodel_served/axon-small-reviewer")
-DEFAULT_COMPILEBENCH_FULL = Path("/home/cklaus/projects/axon/benchmarks/compilebench/results/latest-full.json")
+DEFAULT_COMPILEBENCH_FULL = Path("/home/cklaus/projects/aicoding/compilebench/results/latest-full")
 DEFAULT_REPO_DIR = Path("/home/cklaus/projects/axon")
 DEFAULT_SIDECAR_HEALTH = "http://127.0.0.1:18499/health"
 DEFAULT_TKG_HEALTH = "http://127.0.0.1:18520/health"
@@ -159,14 +160,84 @@ def _parse_dual_review_history(path: Path, window: int = 30) -> dict[str, Any]:
     }
 
 
-def _extract_compilebench_geomean(doc: dict[str, Any] | None) -> float | None:
-    if not doc:
+_CB_PAIRS = (
+    ("axon-polyglot-c", "c-clang"),
+    ("axon-polyglot-cpp", "cpp-clang"),
+    ("axon-polyglot-python", "python"),
+    ("axon-polyglot-rust", "rust"),
+    ("axon-polyglot-ts", "ts-node"),
+)
+
+
+def _runtime_ms(rec: dict[str, Any]) -> float | None:
+    """Extract runtime ms from a compilebench record, preferring median wall_ms."""
+    rt = rec.get("runtime") or {}
+    if not isinstance(rt, dict):
+        return None
+    wall_s = rt.get("wall_s")
+    if isinstance(wall_s, dict) and isinstance(wall_s.get("median"), (int, float)):
+        return float(wall_s["median"]) * 1000.0  # wall_s -> ms
+    wall_ms = rt.get("wall_ms")
+    if isinstance(wall_ms, dict) and isinstance(wall_ms.get("median"), (int, float)):
+        return float(wall_ms["median"])
+    for key in ("median_ms", "wall_ms", "mean_ms"):
+        v = rec.get(key)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
+
+
+def _load_cb_records_from_dir(dir_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load OK records from a CompileBench results directory keyed by (bench, row)."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    rec_dir = dir_path / "records"
+    if not rec_dir.is_dir():
+        return out
+    for fp in sorted(rec_dir.glob("*.json")):
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("status") != "OK":
+            continue
+        bench = d.get("bench")
+        row = d.get("row")
+        if bench and row:
+            prev = out.get((str(bench), str(row)))
+            if prev is None or str(fp.name) >= str(prev.get("_file", "")):
+                rec = dict(d)
+                rec["_file"] = fp.name
+                out[(str(bench), str(row))] = rec
+    return out
+
+
+def _extract_compilebench_geomean(src: "Path | dict[str, Any] | None") -> float | None:
+    if isinstance(src, Path):
+        if src.is_dir():
+            records = _load_cb_records_from_dir(src)
+            ratios: list[float] = []
+            for bench in sorted({k[0] for k in records}):
+                for poly_row, base_row in _CB_PAIRS:
+                    p = records.get((bench, poly_row))
+                    b = records.get((bench, base_row))
+                    if not p or not b:
+                        continue
+                    pms = _runtime_ms(p)
+                    bms = _runtime_ms(b)
+                    if pms and bms and pms > 0 and bms > 0:
+                        ratios.append(bms / pms)
+            if ratios:
+                return round(math.exp(sum(math.log(r) for r in ratios) / len(ratios)), 4)
+            return None
+        src = _read_json(src)  # fallback: single JSON file -> falls through to dict path
+    # dict / JSON-file path (legacy)
+    if not src or not isinstance(src, dict):
         return None
     for key in ("overall_geomean", "geomean_speedup", "geomean"):
-        v = doc.get(key)
+        v = src.get(key)
         if isinstance(v, (int, float)):
             return round(float(v), 4)
-    summ = doc.get("summary")
+    summ = src.get("summary")
     if isinstance(summ, dict):
         for key in ("overall_geomean", "geomean_speedup", "geomean"):
             v = summ.get(key)
@@ -225,6 +296,8 @@ def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
     mc = auto.get("micode") or {}
     dr = auto.get("dual_review") or {}
     fl = snap.get("fleet_reliability") or {}
+    rb = lb.get("reasoning_bench") or {}
+    pr = lb.get("prm_search") or {}
     ds = delta.get("deltas") or {}
 
     def _fmt_d(key: str) -> str:
@@ -233,6 +306,8 @@ def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
             return "-"
         return f"{v:+g}"
 
+    rb_axes = (rb.get("axes") if isinstance(rb, dict) else None) or (rb if isinstance(rb, dict) else {})
+    pr_b4 = (((pr or {}).get("scaling") or {}).get("B=4") or {})
     lines = [
         f"# Daily RSI Snapshot — {snap.get('date')}",
         "",
@@ -249,6 +324,8 @@ def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
         f"| CompileBench Geomean | `{lb.get('compilebench_geomean')}` | `{_fmt_d('compilebench_geomean')}` |",
         f"| Served Weights (`:18499`) | `tau_enforced={((wl.get('sidecar_health') or {}).get('calibrated_tau_enforced'))}` / smallmodel=`{wl.get('smallmodel_reviewer_version')}` | - |",
         f"| Fleet Reliability | `cere_t4_active={fl.get('cere_t4_active')}` / `failed_rsi={fl.get('failed_rsi_units_count')}` / disk free `{fl.get('disk_free_gib')} GiB` | - |",
+        f"| Reasoning Bench | pass@1 `{rb_axes.get('pass_at_1')}` / boN-union `{rb_axes.get('best_of_n_union_acc')}` | - |",
+        f"| PRM Search (B=4) | solve `{pr_b4.get('solve_rate_pct')}%` / violations `{pr_b4.get('invariant_violations_committed')}` | - |",
         "",
     ]
     return "\n".join(lines)
@@ -271,7 +348,8 @@ def build_snapshot(
     thr_doc = _read_json(telemetry_dir / "THROUGHPUT_BENCH_REPORT.json") or {}
     thr_serv = thr_doc.get("serving_telemetry") or {}
     thr_probe = thr_doc.get("gpu0_probe") or {}
-    cb_doc = _read_json(compilebench_path)
+    _p50_candidates = (thr_serv.get("local_p50_ms"), thr_serv.get("p50_ms"), thr_probe.get("p50_ms"))
+    _p50 = next((v for v in _p50_candidates if isinstance(v, (int, float))), None)
 
     git_sha = ""
     if probe_host:
@@ -343,7 +421,9 @@ def build_snapshot(
         "ts_et": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S %Z"),
         "leaderboard": {
             "git_head_sha": git_sha,
-            "compilebench_geomean": _extract_compilebench_geomean(cb_doc),
+            "compilebench_geomean": _extract_compilebench_geomean(compilebench_path),
+            "reasoning_bench": _read_json(telemetry_dir / "REASONING_BENCH_REPORT.json"),
+            "prm_search": _read_json(telemetry_dir / "PRM_WORLDBRANCHER_SEARCH_BENCH.json"),
             "calibration": {
                 "active_auc": active_cal.get("roc_auc"),
                 "active_ece": active_cal.get("ece"),
@@ -351,7 +431,7 @@ def build_snapshot(
             },
             "throughput": {
                 "cache_hit_rate_pct": thr_serv.get("cache_hit_rate_pct", thr_probe.get("cache_hit_rate_pct")),
-                "p50_ms": thr_serv.get("p50_ms", thr_probe.get("p50_ms")),
+                "p50_ms": _p50,
             },
         },
         "weights_lineage": {
@@ -504,6 +584,115 @@ class DailyRsiSnapshotTests(unittest.TestCase):
             snap = build_snapshot(date_str="2026-12-10", telemetry_dir=root, bundle_manifest_path=root / "missing.json", smallmodel_reviewer_path=root / "missing", compilebench_path=root / "missing.json", probe_host=False)
             self.assertEqual(snap["training_corpus"]["total"], 0)
             self.assertEqual(snap["autonomy_roi"]["micode"]["total_receipts"], 0)
+
+
+
+    def test_runtime_ms_wall_units(self) -> None:
+        """wall_s median is seconds -> ms; wall_ms median is already ms (no x1000)."""
+        s = _runtime_ms({"runtime": {"wall_s": {"median": 0.0467}}})
+        self.assertAlmostEqual(s, 46.7, places=6)
+        m = _runtime_ms({"runtime": {"wall_ms": {"median": 46.7}}})
+        self.assertAlmostEqual(m, 46.7, places=6)
+
+    def test_compilebench_geomean_from_dir(self) -> None:
+        """Hermetic: directory-based CompileBench geomean pairing."""
+        with tempfile.TemporaryDirectory() as td:
+            rec_dir = Path(td) / "records"
+            rec_dir.mkdir()
+            # Two OK records per bench: polyglot + baseline
+            for bench, poly_row, base_row, poly_ms, base_ms in [
+                ("fib", "axon-polyglot-rust", "rust", 5.0, 10.0),
+                ("sort", "axon-polyglot-c", "c-clang", 2.0, 4.0),
+            ]:
+                for row, ms in [(poly_row, poly_ms), (base_row, base_ms)]:
+                    if "polyglot" in row:
+                        opt = "full"
+                    elif "clang" in row:
+                        opt = "O2"
+                    elif row in ("python", "rust"):
+                        opt = "3"
+                    else:
+                        opt = "node"
+                    rec = {"format": "compilebench-record/1", "bench": bench, "row": row,
+                           "lang": "x", "opt": opt, "status": "OK",
+                           "runtime": {"wall_s": {"median": ms / 1000.0}}}
+                    fname = f"{bench}__{row}__{opt}.json"
+                    (rec_dir / fname).write_text(json.dumps(rec), encoding="utf-8")
+            g = _extract_compilebench_geomean(Path(td))
+            # geomean of ratios: 10/5=2.0, 4/2=2.0 -> exp(mean(ln(2))) = 2.0
+            self.assertIsNotNone(g)
+            self.assertAlmostEqual(g, 2.0, places=3)
+            # Single-file JSON fallback must also work when passed as a Path
+            jf = Path(td) / "legacy.json"
+            jf.write_text(json.dumps({"overall_geomean": 3.82}), encoding="utf-8")
+            self.assertAlmostEqual(_extract_compilebench_geomean(jf), 3.82, places=3)
+
+    def test_compilebench_geomean_wall_ms_and_opt_tiebreak(self) -> None:
+        """wall_ms median stays ms (no x1000); lexicographically last opt file wins."""
+        with tempfile.TemporaryDirectory() as td:
+            rec_dir = Path(td) / "records"
+            rec_dir.mkdir()
+            rec = {"format": "compilebench-record/1", "bench": "fib", "status": "OK"}
+            for fname, row, ms in [
+                ("fib__axon-polyglot-rust__dev.json", "axon-polyglot-rust", 10.0),
+                ("fib__axon-polyglot-rust__release.json", "axon-polyglot-rust", 5.0),  # lex-last wins
+                ("fib__rust__O2.json", "rust", 20.0),
+            ]:
+                r = dict(rec, row=row, runtime={"wall_ms": {"median": ms}})
+                (rec_dir / fname).write_text(json.dumps(r), encoding="utf-8")
+            g = _extract_compilebench_geomean(Path(td))
+            # ratio = 20/5 = 4 -> geomean = 4.0 (not 0.004 if x1000 misapplied)
+            self.assertAlmostEqual(g, 4.0, places=3)
+
+    def test_local_p50_ms_fallback(self) -> None:
+        """local_p50_ms takes priority over p50_ms in serving_telemetry."""
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            (tel / "THROUGHPUT_BENCH_REPORT.json").write_text(json.dumps({
+                "serving_telemetry": {"cache_hit_rate_pct": 90.0, "local_p50_ms": 42.5, "p50_ms": 999.0},
+                "gpu0_probe": {"p50_ms": 888.0},
+            }), encoding="utf-8")
+            snap = build_snapshot(date_str="2026-12-10", telemetry_dir=tel,
+                                  bundle_manifest_path=Path(td) / "miss.json",
+                                  smallmodel_reviewer_path=Path(td) / "miss",
+                                  compilebench_path=Path(td) / "miss.json",
+                                  probe_host=False)
+            self.assertEqual(snap["leaderboard"]["throughput"]["p50_ms"], 42.5)
+            # Explicit local_p50_ms=None must fall through to p50_ms / gpu0_probe
+            (tel / "THROUGHPUT_BENCH_REPORT.json").write_text(json.dumps({
+                "serving_telemetry": {"local_p50_ms": None, "p50_ms": 111.0},
+                "gpu0_probe": {"p50_ms": 888.0},
+            }), encoding="utf-8")
+            snap2 = build_snapshot(date_str="2026-12-10", telemetry_dir=tel,
+                                   bundle_manifest_path=Path(td) / "miss.json",
+                                   smallmodel_reviewer_path=Path(td) / "miss",
+                                   compilebench_path=Path(td) / "miss.json",
+                                   probe_host=False)
+            self.assertEqual(snap2["leaderboard"]["throughput"]["p50_ms"], 111.0)
+
+    def test_reasoning_bench_parsing(self) -> None:
+        """REASONING_BENCH_REPORT and PRM_WORLDBRANCHER_SEARCH_BENCH parse into leaderboard."""
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            (tel / "REASONING_BENCH_REPORT.json").write_text(json.dumps({
+                "pass_at_1": 0.75, "best_of_n_union_acc": 0.92,
+                "per_teacher": {"t1": {"acc": 0.8}},
+            }), encoding="utf-8")
+            (tel / "PRM_WORLDBRANCHER_SEARCH_BENCH.json").write_text(json.dumps({
+                "scaling": {"B=4": {"solve_rate_pct": 80.0, "invariant_violations_committed": 2}},
+            }), encoding="utf-8")
+            snap = build_snapshot(date_str="2026-12-10", telemetry_dir=tel,
+                                  bundle_manifest_path=Path(td) / "miss.json",
+                                  smallmodel_reviewer_path=Path(td) / "miss",
+                                  compilebench_path=Path(td) / "miss.json",
+                                  probe_host=False)
+            lb = snap["leaderboard"]
+            self.assertEqual(lb["reasoning_bench"]["pass_at_1"], 0.75)
+            self.assertEqual(lb["reasoning_bench"]["best_of_n_union_acc"], 0.92)
+            self.assertEqual(lb["reasoning_bench"]["per_teacher"]["t1"]["acc"], 0.8)
+            b4 = lb["prm_search"]["scaling"]["B=4"]
+            self.assertEqual(b4["solve_rate_pct"], 80.0)
+            self.assertEqual(b4["invariant_violations_committed"], 2)
 
 
 def main() -> int:
