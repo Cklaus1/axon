@@ -70,7 +70,7 @@ from zoneinfo import ZoneInfo
 SCHEMA = "axon.coding_reviewer_train_bundle/1"
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/adapters/coding-reviewer-bundle")
-DEFAULT_MAX_PER_DOMAIN = 1500
+DEFAULT_MAX_PER_DOMAIN = 12000
 VAL_FRACTION = 0.10  # deterministic 90/10 split (hash-seeded, no RNG)
 ET = ZoneInfo("America/New_York")
 
@@ -123,18 +123,26 @@ class DpoSource:
 SFT_SOURCES: tuple[SftSource, ...] = (
     SftSource("metal_surface_sft.jsonl", "metal"),
     SftSource("metal_verifier_repair_sft.jsonl", "metal_repair"),
+    SftSource("axon_metal_lang_sft.jsonl", "axon_metal_lang"),
     SftSource("axon_lang_sft.jsonl", "axon_lang"),
     SftSource("axon_lang_repair_sft.jsonl", "axon_lang_repair"),
     SftSource("micode_coding_sft.jsonl", "micode_coding"),
     SftSource("ui_os_world_sft.jsonl", "ui_os_world"),
+    SftSource("physics_omniworld_translator_sft.jsonl", "physics_translator"),
+    SftSource("physics_residual_sft.jsonl", "physics_residual"),
 )
 
 DPO_SOURCES: tuple[DpoSource, ...] = (
     DpoSource("dual_review_distill_rlvr.jsonl", "reviewer_graduation"),
+    DpoSource("dual_review_balanced_v3.jsonl", "reviewer_balanced"),
+    DpoSource("subtle_bug_review_dpo.jsonl", "subtle_bug_review"),
     DpoSource("micode_coding_dpo.jsonl", "micode_dpo"),
     DpoSource("metal_surface_dpo.jsonl", "metal_dpo"),
+    DpoSource("metal_rsi_verified_rlvr.jsonl", "metal_rlvr_dpo"),
     DpoSource("axon_lang_dpo.jsonl", "axon_lang_dpo"),
+    DpoSource("axon_lang_metal_coding_dpo_v11_rlvr.jsonl", "coding_dpo_v11_rlvr"),
     DpoSource("ui_os_world_dpo.jsonl", "ui_os_world_dpo"),
+    DpoSource("physics_counterfactual_dpo.jsonl", "physics_counterfactual_dpo"),
 )
 
 SFT_OUT_NAME = "coding_reviewer_unified_sft.jsonl"
@@ -227,8 +235,8 @@ def _scan_tree_text(value: Any) -> str:
 
 
 def _wrong_acc_violation(obj: dict[str, Any]) -> bool:
-    """True when the row declares a wrong_acc other than 0."""
-    for key in ("wrong_acc", "wrongAcc"):
+    """True when the row declares a wrong_acc (or wrong_accepted) other than 0."""
+    for key in ("wrong_acc", "wrongAcc", "wrong_accepted"):
         if key in obj:
             try:
                 if float(obj[key]) != 0.0:
@@ -310,7 +318,7 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         return None
 
     prompt = response = None
-    for p_key, r_key in (("prompt", "response"), ("instruction", "output")):
+    for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion")):
         p, r = obj.get(p_key), obj.get(r_key)
         if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
             prompt, response = p.strip(), r.strip()
@@ -319,6 +327,14 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         conv = _extract_messages_conv(obj)
         if conv is not None:
             prompt, response = conv
+    if prompt is None:
+        if "task_name" in obj and "actions" in obj:
+            task_name = obj["task_name"]
+            if isinstance(task_name, str) and task_name.strip():
+                tree_text = json.dumps(obj.get("accessibility_tree", {}), sort_keys=True)[:3000]
+                prompt = f"UI/OS Task: {task_name.strip()}\nAccessibility Tree:\n{tree_text}"
+                actions_text = json.dumps(obj["actions"], sort_keys=True)
+                response = actions_text.strip()
     if prompt is None:
         ch = obj.get("chosen")
         if isinstance(ch, str) and ch.strip() and not (isinstance(obj.get("prompt"), str) and obj.get("prompt").strip()):
@@ -369,13 +385,25 @@ def normalize_dpo_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         conv = _extract_messages_conv(obj)
         if conv is not None:
             prompt = conv[0] or ""
+    if not prompt and "task_name" in obj and "accessibility_tree" in obj:
+        task_name = obj["task_name"]
+        if isinstance(task_name, str) and task_name.strip():
+            tree_text = json.dumps(obj["accessibility_tree"], sort_keys=True)[:3000]
+            prompt = f"UI/OS Task: {task_name.strip()}\nAccessibility Tree:\n{tree_text}"
 
     chosen = rejected = None
-    for c_key, r_key in (("chosen", "rejected"), ("neon_response", "local_response")):
+    for c_key, r_key in (("chosen", "rejected"), ("neon_response", "local_response"), ("chosen_rollout", "rejected_rollout")):
         c, r = obj.get(c_key), obj.get(r_key)
-        if isinstance(c, str) and isinstance(r, str) and c.strip() and r.strip():
-            chosen, rejected = c.strip(), r.strip()
-            break
+        if c is not None and r is not None:
+            if isinstance(c, str) and isinstance(r, str) and c.strip() and r.strip():
+                chosen, rejected = c.strip(), r.strip()
+                break
+            if isinstance(c, (dict, list)) or isinstance(r, (dict, list)):
+                c_text = json.dumps(c, sort_keys=True) if isinstance(c, (dict, list)) else (c or "").strip()
+                r_text = json.dumps(r, sort_keys=True) if isinstance(r, (dict, list)) else (r or "").strip()
+                if c_text.strip() and r_text.strip():
+                    chosen, rejected = c_text.strip(), r_text.strip()
+                    break
     if chosen is None or rejected is None:
         return None
     if chosen == rejected:
@@ -755,6 +783,21 @@ class BuildBundleSelfTest(unittest.TestCase):
         for leak in ("serve on :18307", "cuda:1 backend", "cere-t4.service unit", "port :18308"):
             assert normalize_sft_row({"prompt": leak, "response": "R"}, "metal") is None, leak
 
+    def test_normalize_sft_prompt_completion(self) -> None:
+        row = normalize_sft_row({"prompt": "P", "completion": "C"}, "physics_residual")
+        assert row is not None
+        assert row["prompt"] == "P" and row["response"] == "C"
+
+    def test_normalize_sft_ui_os_world(self) -> None:
+        row = normalize_sft_row({
+            "task_name": "Click Submit",
+            "accessibility_tree": {"node": "button"},
+            "actions": [{"type": "click"}],
+        }, "ui_os_world")
+        assert row is not None
+        assert row["prompt"] == "UI/OS Task: Click Submit\nAccessibility Tree:\n{\"node\": \"button\"}"
+        assert row["response"] == '[{"type": "click"}]'
+
     # -- 2. DPO normalization --------------------------------------------
 
     def test_normalize_dpo_basic(self) -> None:
@@ -783,6 +826,23 @@ class BuildBundleSelfTest(unittest.TestCase):
     def test_normalize_dpo_ui_os_world_task_fallback_prompt(self) -> None:
         row = normalize_dpo_row({"task_id": "ui-001", "chosen": "A", "rejected": "B"}, "ui_os_world_dpo")
         assert row is not None and "ui-001" in row["prompt"]
+
+    def test_normalize_dpo_chosen_rejected_rollout(self) -> None:
+        row = normalize_dpo_row({"prompt": "P", "chosen_rollout": "GOOD", "rejected_rollout": "BAD"}, "physics_counterfactual_dpo")
+        assert row is not None
+        assert row["chosen"] == "GOOD" and row["rejected"] == "BAD"
+
+    def test_normalize_dpo_ui_os_world_dict_fields(self) -> None:
+        row = normalize_dpo_row({
+            "task_name": "Click Submit",
+            "accessibility_tree": {"node": "button"},
+            "chosen": {"type": "click"},
+            "rejected": {"type": "none"},
+        }, "ui_os_world_dpo")
+        assert row is not None
+        assert row["prompt"] == "UI/OS Task: Click Submit\nAccessibility Tree:\n{\"node\": \"button\"}"
+        assert row["chosen"] == '{"type": "click"}'
+        assert row["rejected"] == '{"type": "none"}'
 
     # -- 3. Dedup / cap / split ------------------------------------------
 
