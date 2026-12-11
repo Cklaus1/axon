@@ -35,6 +35,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -507,7 +508,11 @@ def _is_lora_reviewer_graduated(receipt_path: Path | None = None) -> bool:
         return False
 
 
-def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
+def _is_lora_reviewer_primary_ready(
+    receipt_path: Path | None = None,
+    *,
+    calibrated_tau_enforced: bool = False,
+) -> bool:
     """Softer readiness gate: is the LoRA reviewer safe enough to serve as the primary local leg?
 
     If AXON_REVIEWER_LORA_PRIMARY is "1" -> True; "0" -> False.
@@ -518,6 +523,12 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
     Additionally, if best_safe_epoch is explicitly False, return False (no safe epoch found).
     If after_val_raw is present with n > 0, its raw FA rate must also be <= 2%.
     Any load/parse error returns False (fail closed).
+
+    When *calibrated_tau_enforced* is True (live sidecar enforces verdict_threshold_tau
+    bit-for-bit on every request), the gate ignores best_safe_epoch and after_val_raw,
+    and instead checks the calibrated validation metrics from after_val_calibrated
+    (or after_val as fallback) against n >= 20, FA/n <= 0.02, balanced_acc >= 0.75,
+    approve_recall >= 0.55.
     """
     primary = os.environ.get("AXON_REVIEWER_LORA_PRIMARY", "")
     if primary == "1":
@@ -531,6 +542,15 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
             return False
         if data.get("balanced_graduated") is True:
             return True
+        if calibrated_tau_enforced:
+            # Live sidecar enforces verdict_threshold_tau bit-for-bit on every request,
+            # so we trust the calibrated metrics and skip raw-FA / best_safe_epoch checks.
+            cal = data.get("after_val_calibrated") or data.get("after_val") or {}
+            n = int(cal.get("n") or 0)
+            fa = int(cal.get("false_approve_count") or 0)
+            bal_acc = float(cal.get("balanced_acc") or 0.0)
+            approve_recall = float(cal.get("approve_recall") or 0.0)
+            return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.75 and approve_recall >= 0.55
         # Block if no safe epoch was found during training
         if data.get("best_safe_epoch") is False:
             return False
@@ -548,6 +568,45 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
         return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.75 and approve_recall >= 0.55
     except Exception:
         return False
+
+
+def _probe_sidecar_reviewer_status(
+    chat_endpoint: str,
+    timeout_s: float = 0.6,
+) -> tuple[Path | None, bool]:
+    """Probe a LoRA sidecar's /health endpoint for receipt path and tau enforcement.
+
+    Derives the /health URL from *chat_endpoint* (replaces the path component
+    with /health), queries it with urllib, and extracts:
+      - adapters["axon-reviewer-lora"]["path"] -> Path(p)/"train_receipt.json"
+      - calibrated_tau_enforced flag (top-level or adapter-level)
+
+    Returns (receipt_path_or_None, calibrated_tau_enforced).
+    Fail-closed: returns (None, False) on any error.
+    """
+    try:
+        parsed = urllib.parse.urlparse(chat_endpoint)
+        health_url = f"{parsed.scheme}://{parsed.netloc}/health"
+        req = urllib.request.Request(
+            health_url,
+            method="GET",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        adapters = doc.get("adapters") or {}
+        reviewer_adapter = adapters.get("axon-reviewer-lora") or {}
+        adapter_path = reviewer_adapter.get("path")
+        receipt_path = None
+        if adapter_path:
+            receipt_path = Path(adapter_path) / "train_receipt.json"
+        tau_enforced = bool(
+            doc.get("calibrated_tau_enforced")
+            or reviewer_adapter.get("calibrated_tau_enforced")
+        )
+        return (receipt_path, tau_enforced)
+    except Exception:
+        return (None, False)
 
 
 def _call_local_fusen_reviewer(
@@ -572,9 +631,14 @@ def _call_local_fusen_reviewer(
     if lora_endpoint is not None:
         eff_lora_endpoint = lora_endpoint.strip()
     elif (os.environ.get("AXON_REVIEWER_LORA_DISABLE", "0") != "1"
-          and endpoint == DEFAULT_FUSEN_ENDPOINT
-          and _is_lora_reviewer_primary_ready()):
-        eff_lora_endpoint = os.environ.get("AXON_REVIEWER_LORA_ENDPOINT", DEFAULT_LORA_SIDECAR_ENDPOINT).strip()
+          and endpoint == DEFAULT_FUSEN_ENDPOINT):
+        candidate_ep = os.environ.get("AXON_REVIEWER_LORA_ENDPOINT", DEFAULT_LORA_SIDECAR_ENDPOINT).strip()
+        live_receipt, tau_enforced = _probe_sidecar_reviewer_status(candidate_ep)
+        if _is_lora_reviewer_primary_ready(
+            receipt_path=live_receipt,
+            calibrated_tau_enforced=tau_enforced,
+        ):
+            eff_lora_endpoint = candidate_ep
     if eff_lora_endpoint:
         _assert_not_gpu1_endpoint(eff_lora_endpoint, "GPU-0 LoRA reviewer sidecar")
         static_line = f"\nstatic pre-check findings: {static_note}" if (static_report.get("findings")) else ""
@@ -1708,6 +1772,53 @@ class _SelfTest(unittest.TestCase):
                 os.environ.pop("AXON_REVIEWER_LORA_PRIMARY", None)
             else:
                 os.environ["AXON_REVIEWER_LORA_PRIMARY"] = old_env
+
+    def test_is_lora_reviewer_primary_ready_calibrated_tau(self) -> None:
+        """Hermetic: calibrated_tau_enforced=True bypasses raw-FA / best_safe_epoch blocks.
+
+        A receipt with strong calibrated metrics (after_val_calibrated FA=1.83%, bal_acc=0.80,
+        approve_recall=0.67) but bad raw metrics (after_val_raw FA=9.2%) must:
+          - return False when calibrated_tau_enforced=False (legacy raw-FA gate blocks),
+          - return True  when calibrated_tau_enforced=True  (calibrated path trusts the sidecar).
+        """
+        with tempfile.TemporaryDirectory() as td:
+            cal_receipt = Path(td) / "calibrated_tau_receipt.json"
+            cal_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "best_safe_epoch": False,
+                    "after_val": {
+                        "n": 109,
+                        "false_approve_count": 2,
+                        "balanced_acc": 0.80,
+                        "approve_recall": 0.67,
+                    },
+                    "after_val_calibrated": {
+                        "n": 109,
+                        "false_approve_count": 2,
+                        "balanced_acc": 0.80,
+                        "approve_recall": 0.67,
+                    },
+                    "after_val_raw": {
+                        "n": 109,
+                        "false_approve_count": 10,
+                        "balanced_acc": 0.72,
+                        "approve_recall": 0.82,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            # Legacy path (calibrated_tau_enforced=False): raw FA 9.2% > 2% -> False
+            self.assertFalse(
+                _is_lora_reviewer_primary_ready(cal_receipt),
+                "calibrated receipt with raw FA 9.2% must be blocked when calibrated_tau_enforced=False",
+            )
+            # Calibrated-tau path: sidecar enforces tau -> trust calibrated metrics -> True
+            self.assertTrue(
+                _is_lora_reviewer_primary_ready(cal_receipt, calibrated_tau_enforced=True),
+                "calibrated receipt must pass when calibrated_tau_enforced=True",
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
