@@ -1042,6 +1042,10 @@ def render_mel_voice_studio_html() -> str:
 <body>
 <div class="stage-col">
   <h2 style="font-size:15px;color:#54ffe2;">MEL (MELETE) · LIVE VOICE STUDIO</h2>
+  <div id="httpsBanner" style="display:none;background:#3a1d08;border:1px solid #f59e0b;border-radius:8px;padding:8px 10px;font-size:11px;color:#fde68a;">
+    Microphone is blocked by your browser on plain HTTP.
+    <a href="https://gpumaster.tail6765ef.ts.net:8443/v1/mel/talk" style="color:#54ffe2;font-weight:bold;text-decoration:underline;margin-left:4px;">Open HTTPS (:8443) for Live Mic &rarr;</a>
+  </div>
   <div class="vid-wrap">
     <video id="melVid" src="/v1/media/files/melete_closeup_listening.mp4" autoplay loop muted playsinline></video>
     <div class="pill" id="statePill">STATE: listening_attentive</div>
@@ -1090,8 +1094,13 @@ const micBtn = document.getElementById('btnMic');
 const micStatus = document.getElementById('micStatus');
 const micMeter = document.getElementById('micMeter');
 const liveHeard = document.getElementById('liveHeard');
+if (!window.isSecureContext) {
+  const hb = document.getElementById('httpsBanner');
+  if (hb) hb.style.display = 'block';
+}
 let mediaRec = null, chunks = [], recording = false;
 let micStream = null, audioCtx = null, meterRaf = null, speechRec = null, melSpeaking = false;
+let spokeRecently = false, silenceSince = 0;
 
 function setClip(url, label) {
   if (vid.getAttribute('src') !== url) { vid.src = url; vid.play().catch(()=>{}); }
@@ -1209,103 +1218,79 @@ function startMeter(stream) {
     let sum = 0;
     for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
     const rms = Math.sqrt(sum / data.length);
-    micMeter.style.width = Math.min(100, Math.round(rms * 320)) + '%';
+    const pct = Math.min(100, Math.round(rms * 360));
+    micMeter.style.width = pct + '%';
+    const now = performance.now();
+    if (rms > 0.035) {
+      if (melSpeaking) stopMelAudio();
+      spokeRecently = true;
+      silenceSince = 0;
+      liveHeard.textContent = 'Hearing your voice... (pause 1.4s or click Stop & Send)';
+    } else if (spokeRecently && mediaRec && mediaRec.state === 'recording') {
+      if (!silenceSince) silenceSince = now;
+      if (now - silenceSince > 1400) {
+        spokeRecently = false;
+        silenceSince = 0;
+        recording = false;
+        micBtn.classList.remove('rec');
+        micBtn.textContent = 'Start Live Mic';
+        liveHeard.textContent = '';
+        mediaRec.stop();
+        return;
+      }
+    }
     meterRaf = requestAnimationFrame(tick);
   };
   meterRaf = requestAnimationFrame(tick);
 }
 micBtn.onclick = async () => {
   if (!recording) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      micStatus.innerHTML = 'Microphone blocked on plain HTTP. <a href="https://gpumaster.tail6765ef.ts.net:8443/v1/mel/talk" style="color:#54ffe2;">Click here to open HTTPS (:8443)</a>';
+      return;
+    }
     try {
+      stopMelAudio();
       micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       recording = true;
+      spokeRecently = false;
+      silenceSince = 0;
       micBtn.classList.add('rec');
       startMeter(micStream);
       setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_live_mic');
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (SR) {
-        speechRec = new SR();
-        speechRec.continuous = true;
-        speechRec.interimResults = true;
-        speechRec.lang = 'en-US';
-        speechRec.onresult = (ev) => {
-          let interim = '', finalTxt = '';
-          for (let i = ev.resultIndex; i < ev.results.length; i++) {
-            const t = ev.results[i][0].transcript;
-            if (ev.results[i].isFinal) finalTxt += t + ' ';
-            else interim += t;
-          }
-          if ((interim || finalTxt) && melSpeaking) { stopMelAudio(); }
-          liveHeard.textContent = interim ? ('Hearing: "' + interim + '"') : '';
-          if (finalTxt.trim()) {
-            liveHeard.textContent = '';
-            sendToMel({ user_text: finalTxt.trim(), include_tts: true });
-          }
-        };
-        speechRec.onerror = (ev) => {
-          if (ev.error === 'network' || ev.error === 'service-not-allowed') {
-            try { speechRec.onend = null; speechRec.stop(); } catch(_) {}
-            speechRec = null;
-            chunks = [];
-            mediaRec = new MediaRecorder(micStream);
-            mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-            mediaRec.onstop = async () => {
-              const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
-              stopMeterAndStream();
-              const buf = await blob.arrayBuffer();
-              let bin = ''; const bytes = new Uint8Array(buf);
-              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-              micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
-              await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
-              micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
-            };
-            mediaRec.start();
-            micBtn.textContent = 'Stop & Send Voice';
-            micStatus.textContent = 'Browser cloud STT unavailable — switched to local Whisper recording. Click Stop & Send when done.';
-          } else if (ev.error !== 'no-speech') {
-            micStatus.textContent = 'Mic listening note: ' + ev.error;
-          }
-        };
-        speechRec.onend = () => {
-          if (recording && speechRec) { try { speechRec.start(); } catch(_) {} }
-        };
-        speechRec.start();
-        micBtn.textContent = 'Stop Live Mic (Listening)';
-        micStatus.textContent = 'LIVE LISTENING — speak naturally; Mel auto-replies when you pause (barge-in enabled!).';
-      } else {
-        chunks = [];
-        mediaRec = new MediaRecorder(micStream);
-        mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-        mediaRec.onstop = async () => {
-          const blob = new Blob(chunks, { type: mediaRec.mimeType || 'audio/webm' });
-          stopMeterAndStream();
-          const buf = await blob.arrayBuffer();
-          let bin = ''; const bytes = new Uint8Array(buf);
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
-          await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
-          micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
-        };
-        mediaRec.start();
-        micBtn.textContent = 'Stop & Send Voice';
-        micStatus.textContent = 'Recording audio clip (local Whisper STT) — click Stop & Send when done.';
-      }
+      chunks = [];
+      mediaRec = new MediaRecorder(micStream);
+      mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+      mediaRec.onstop = async () => {
+        const blob = new Blob(chunks, { type: (mediaRec && mediaRec.mimeType) || 'audio/webm' });
+        stopMeterAndStream();
+        if (blob.size < 400) {
+          micStatus.textContent = 'No audio captured — click Start Live Mic and speak.';
+          return;
+        }
+        const buf = await blob.arrayBuffer();
+        let bin = ''; const bytes = new Uint8Array(buf);
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
+        await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
+        micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
+      };
+      mediaRec.start();
+      micBtn.textContent = 'Stop & Send Voice';
+      micStatus.textContent = 'LIVE MIC ACTIVE — speak now; auto-sends on 1.4s pause (or click Stop & Send).';
     } catch (err) {
       recording = false;
       stopMeterAndStream();
-      micStatus.textContent = 'Mic blocked/unavailable (' + err.message + '). Ensure HTTPS (:8443) and allow mic permission.';
+      micStatus.textContent = 'Mic error (' + err.message + '). Allow microphone permission in your browser.';
     }
   } else {
     recording = false;
+    spokeRecently = false;
+    silenceSince = 0;
     micBtn.classList.remove('rec');
     micBtn.textContent = 'Start Live Mic';
     liveHeard.textContent = '';
-    if (speechRec) {
-      const sr = speechRec; speechRec = null;
-      try { sr.onend = null; sr.stop(); } catch(_) {}
-      stopMeterAndStream();
-      micStatus.textContent = 'Live Mic stopped.';
-    } else if (mediaRec && mediaRec.state !== 'inactive') {
+    if (mediaRec && mediaRec.state !== 'inactive') {
       mediaRec.stop();
     } else {
       stopMeterAndStream();
