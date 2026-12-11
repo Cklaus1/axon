@@ -79,6 +79,13 @@ PRM_PATTERNS: tuple[tuple[str, str], ...] = (
     ("MoritzLaurer--DeBERTa-v3-large-mnli*", "nli_contradiction"),
 )
 
+LOCAL_GPU0_PRM_DEVICE = "cuda:0"
+FORBIDDEN_PRM_DEVICES = frozenset({"cuda:1", "GPU1", "cere-t4", "prod-t4"})
+DEFAULT_PRM_MODEL_PATHS = {
+    "step_prm": "/mnt/nas/Models/hf-research/Qwen--Qwen2.5-Math-PRM-7B",
+    "outcome_reward": "/mnt/nas/Models/hf-research/Skywork--Skywork-Reward-V2-Qwen3-8B",
+}
+
 _JSON_OBJ_RE = re.compile(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.DOTALL)
 
 
@@ -218,6 +225,149 @@ def score_ircot_process_validity(text: str) -> float:
     if len(text) > 1200:
         score *= 0.7
     return round(min(1.0, max(0.0, score)), 4)
+
+
+def _heuristic_step_score(prompt: str, step: str) -> float:
+    """Deterministic heuristic step score in [0.0, 1.0].
+
+    Scores a single reasoning *step* by surface-structure cues:
+    +0.30 for a JSON object present in the step,
+    +0.20 for numeric literals,
+    +0.20 for math/comparison operators,
+    +0.15 for a key-value assignment.
+    Penalizes empty steps (0.0) and bloated steps (>1500 chars, *0.6).
+    """
+    if not step or not step.strip():
+        return 0.0
+    score = 0.0
+    if re.search(r"\{[^{}]*:.*\}", step):
+        score += 0.30
+    if re.search(r"\b\d+(\.\d+)?\b", step):
+        score += 0.20
+    if any(op in step for op in ("=", "+", "-", "*", "/", "==", "!=", "<", ">", "mod", "sqrt")):
+        score += 0.20
+    if re.search(r"\w+\s*[:=]\s*", step):
+        score += 0.15
+    if len(step) > 1500:
+        score *= 0.6
+    return round(min(1.0, max(0.0, score)), 4)
+
+
+def _build_prm_inputs_dry_run(prompt: str, steps: list[str]) -> list[dict[str, Any]]:
+    """Build PRM-style prefix-scored traces for dry-run / offline heuristic scoring."""
+    return [
+        {"prompt": prompt, "prefix": prefix, "step_idx": i}
+        for i, step in enumerate(steps)
+        for prefix in [prompt + "\n" + "\n".join(steps[: i + 1])]
+    ]
+
+
+def _score_reasoning_steps_gpu(
+    prompt: str,
+    steps: list[str],
+    model_path: str,
+    device: str,
+) -> dict[str, Any]:
+    """Load a local PRM/reward model on *device* and score step prefixes.
+
+    Requires torch + transformers; caller must ensure GPU-1 tokens are absent.
+    Returns {"model_path", "device", "backend", "step_scores", "min_step_score", "mean_step_score"}.
+    """
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, trust_remote_code=True, torch_dtype=torch.bfloat16,
+    ).to(device).eval()
+
+    step_scores: list[float] = []
+    with torch.no_grad():
+        running = prompt
+        for i, step in enumerate(steps):
+            running = running + "\n" + step
+            enc = tok(running, return_tensors="pt", truncation=True, max_length=4096).to(device)
+            logits = model(**enc).logits
+            last_tok_logits = logits[0, -1, :]
+            probs = torch.softmax(last_tok_logits.float(), dim=-1)
+            step_scores.append(round(float(probs.max().item()), 4))
+
+    if not step_scores:
+        return {"model_path": model_path, "device": device, "backend": "gpu_prm",
+                "step_scores": [], "min_step_score": 0.0, "mean_step_score": 0.0}
+    return {
+        "model_path": model_path,
+        "device": device,
+        "backend": "gpu_prm",
+        "step_scores": step_scores,
+        "min_step_score": round(min(step_scores), 4),
+        "mean_step_score": round(sum(step_scores) / len(step_scores), 4),
+    }
+
+
+def score_reasoning_steps_with_prm(
+    prompt: str,
+    steps: list[str],
+    *,
+    model_path: str | None = None,
+    device: str = "cuda:0",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Score reasoning *steps* with a local GPU-0 Process Reward Model.
+
+    * **GPU-1 rejection**: raises ``ValueError`` if *device* or *model_path*
+      contain a forbidden GPU-1 token (``cuda:1``, ``GPU1``, ``cere-t4``, ``prod-t4``).
+    * **dry_run / offline fallback**: when ``dry_run=True`` **or** torch /
+      transformers / weights are unavailable, returns a deterministic heuristic
+      score in ``[0, 1]`` per step (backend ``"heuristic_offline"``).
+    * **GPU scoring**: otherwise loads the model on *device* in ``bfloat16``
+      under ``torch.no_grad()`` and scores step prefixes (backend ``"gpu_prm"``).
+
+    Returns dict with keys ``model_path``, ``device``, ``backend``,
+    ``step_scores``, ``min_step_score``, ``mean_step_score``.
+    """
+    # ── Guard: reject GPU-1 devices ──
+    dev_low = device.strip().lower()
+    if dev_low in FORBIDDEN_PRM_DEVICES or "cuda:1" in dev_low or "gpu1" in dev_low:
+        raise ValueError(f"GPU-1 device {device!r} is forbidden for PRM scoring (GPU-0 only)")
+
+    if model_path:
+        mp_low = str(model_path).lower()
+        for tok in ("cere-t4", "prod-t4"):
+            if tok in mp_low:
+                raise ValueError(f"GPU-1 model path {model_path!r} references forbidden host {tok!r}")
+
+    if model_path is None:
+        model_path = DEFAULT_PRM_MODEL_PATHS["step_prm"]
+
+    # ── Offline / dry-run path ──
+    use_heuristic = dry_run
+    if not dry_run:
+        try:
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError:
+            use_heuristic = True
+        else:
+            if not Path(model_path).exists():
+                use_heuristic = True
+
+    if use_heuristic:
+        step_scores = [_heuristic_step_score(prompt, s) for s in steps]
+        n = max(1, len(step_scores))
+        min_s = round(min(step_scores), 4) if step_scores else 0.0
+        mean_s = round(sum(step_scores) / n, 4)
+        return {
+            "model_path": model_path,
+            "device": device,
+            "backend": "heuristic_offline",
+            "step_scores": step_scores,
+            "min_step_score": min_s,
+            "mean_step_score": mean_s,
+        }
+
+    # ── GPU scoring path ──
+    return _score_reasoning_steps_gpu(prompt, steps, model_path, device)
 
 
 def verify_task_answer(task: dict[str, Any], response_text: str) -> bool:
@@ -522,8 +672,53 @@ class NasMultiTeacherHarvesterTests(unittest.TestCase):
             self.assertEqual(names.get("qwen4-35b-a3b-cereworld-full40_sft"), "cereworld_graft")
             self.assertNotIn("unrelated-model", names)
 
+    def test_prm_gpu1_device_rejection(self) -> None:
+        """score_reasoning_steps_with_prm must reject cuda:1 and GPU-1 host tokens."""
+        with self.assertRaises(ValueError):
+            score_reasoning_steps_with_prm("p", ["s1"], device="cuda:1", dry_run=True)
+        with self.assertRaises(ValueError):
+            score_reasoning_steps_with_prm("p", ["s1"], device="GPU1", dry_run=True)
+        with self.assertRaises(ValueError):
+            score_reasoning_steps_with_prm("p", ["s1"], model_path="/mnt/cere-t4/model", dry_run=True)
+        with self.assertRaises(ValueError):
+            score_reasoning_steps_with_prm("p", ["s1"], model_path="/mnt/prod-t4/model", dry_run=True)
 
-def main() -> int:
+    def test_prm_dry_run_deterministic_scores(self) -> None:
+        """dry_run heuristic scoring is deterministic and bounds [0, 1]."""
+        prompt = "Solve: 3x + 5 = 20"
+        steps = ["subtract 5", "divide by 3", "x = 5"]
+        r1 = score_reasoning_steps_with_prm(prompt, steps, dry_run=True)
+        r2 = score_reasoning_steps_with_prm(prompt, steps, dry_run=True)
+        self.assertEqual(r1["backend"], "heuristic_offline")
+        self.assertEqual(r1["step_scores"], r2["step_scores"])
+        self.assertEqual(len(r1["step_scores"]), len(steps))
+        for s in r1["step_scores"]:
+            self.assertGreaterEqual(s, 0.0)
+            self.assertLessEqual(s, 1.0)
+        self.assertGreaterEqual(r1["min_step_score"], 0.0)
+        self.assertLessEqual(r1["mean_step_score"], 1.0)
+
+    def test_cli_prm_dry_run_json_output(self) -> None:
+        """CLI --score-prm-local --prm-dry-run produces valid JSON with prm_local_scores."""
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["--score-prm-local", "--prm-dry-run", "--n-tasks", "4", "--seed", "7"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf.getvalue())
+        self.assertIn("prm_local_scores", doc)
+        self.assertIsInstance(doc["prm_local_scores"], list)
+        self.assertGreater(len(doc["prm_local_scores"]), 0)
+        for entry in doc["prm_local_scores"]:
+            self.assertIn("backend", entry)
+            self.assertEqual(entry["backend"], "heuristic_offline")
+            self.assertIn("step_scores", entry)
+            self.assertIn("min_step_score", entry)
+            self.assertIn("mean_step_score", entry)
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NAS Multi-Teacher + PRM Reasoning Harvester & ReasoningBench")
     ap.add_argument("--inventory", action="store_true")
     ap.add_argument("--bench-live", action="store_true")
@@ -531,17 +726,54 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     ap.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
+    ap.add_argument("--score-prm-local", action="store_true",
+                    help="Score ReasoningBench canonical traces with a local GPU-0 PRM")
+    ap.add_argument("--prm-model-path", type=str, default=None,
+                    help="Path to local PRM/reward model weights on GPU-0 NAS")
+    ap.add_argument("--prm-dry-run", action="store_true",
+                    help="Use deterministic offline heuristic scoring (no GPU)")
     ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--json", action="store_true",
+                    help="Emit machine-readable JSON output where applicable")
+    args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(NasMultiTeacherHarvesterTests)
-        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+        runner = unittest.TextTestRunner(verbosity=2 if not args.json else 0)
+        result = runner.run(suite)
+        if args.json:
+            print(json.dumps({"ok": result.wasSuccessful(),
+                              "tests_run": result.testsRun,
+                              "failures": len(result.failures),
+                              "errors": len(result.errors)}, indent=2))
+        return 0 if result.wasSuccessful() else 1
     if args.inventory:
         print(json.dumps(discover_nas_reasoning_fleet(), indent=2))
         return 0
     if args.bench_live:
         rep = run_live_bench(n_tasks=args.n_tasks, seed=args.seed, out_dir=args.out_dir, report_path=args.report_path)
         print(json.dumps(rep, indent=2))
+        return 0
+    if args.score_prm_local:
+        tasks = build_benchmark_tasks(n_tasks=args.n_tasks, seed=args.seed)
+        prm_results = []
+        for task in tasks:
+            prompt = str(task.get("prompt", ""))
+            chosen = task.get("chosen", "")
+            if isinstance(chosen, str) and "<think>" in chosen and "</think>" in chosen:
+                think = chosen.split("<think>", 1)[1].split("</think>", 1)[0]
+                steps = [s.strip() for s in re.split(r"[;\n]", think) if s.strip()]
+            else:
+                steps = [str(chosen)] if chosen else []
+            scored = score_reasoning_steps_with_prm(
+                prompt, steps,
+                model_path=args.prm_model_path,
+                device="cuda:0",
+                dry_run=args.prm_dry_run,
+            )
+            scored["task_id"] = str(task["task_id"])
+            prm_results.append(scored)
+        out = {"prm_local_scores": prm_results, "schema": SCHEMA, "ts_utc": _now_iso()}
+        print(json.dumps(out, indent=2))
         return 0
     ap.print_help()
     return 0
