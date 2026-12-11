@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -159,6 +160,29 @@ def _parse_dual_review_history(path: Path, window: int = 30) -> dict[str, Any]:
         "window30_sidecar_pct": round(100.0 * sc / n, 2),
     }
 
+def _discover_latest_dpo_report(telemetry_dir: Path) -> tuple[str, dict[str, Any] | None]:
+    """Find the highest-version axon_omni_ir_dpo_v*_report.json by numeric version,
+    falling back to mtime when versions tie.  Returns (report_name, doc_or_None)."""
+    best_name: str | None = None
+    best_key: tuple[int, float] = (-1, 0.0)
+    for fp in telemetry_dir.glob("axon_omni_ir_dpo_v*_report.json"):
+        m = re.match(r"axon_omni_ir_dpo_v(\d+)_report\.json$", fp.name)
+        if not m:
+            continue
+        ver = int(m.group(1))
+        try:
+            mtime = fp.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        key = (ver, mtime)
+        if key > best_key:
+            best_key = key
+            best_name = fp.name
+    if best_name is None:
+        return ("", None)
+    doc = _read_json(telemetry_dir / best_name)
+    return (best_name, doc)
+
 
 _CB_PAIRS = (
     ("axon-polyglot-c", "c-clang"),
@@ -286,6 +310,53 @@ def compute_day_over_day_delta(
     return {"prev_date": prev_snap.get("date"), "deltas": deltas}
 
 
+def compute_dod_alerts(snapshot: dict[str, Any], prev_snapshot: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Detect meaningful day-over-day regressions.  Returns a list of alert dicts
+    with keys ``metric`` and ``detail``."""
+    alerts: list[dict[str, str]] = []
+    if prev_snapshot is None:
+        return alerts
+    cb_new = (snapshot.get("leaderboard") or {}).get("compilebench_geomean")
+    cb_old = (prev_snapshot.get("leaderboard") or {}).get("compilebench_geomean")
+    if isinstance(cb_new, (int, float)) and isinstance(cb_old, (int, float)) and cb_old > 0:
+        drop_pct = 100.0 * (cb_old - cb_new) / cb_old
+        if drop_pct > 5.0:
+            alerts.append({
+                "metric": "compilebench_geomean",
+                "detail": f"dropped {cb_old} -> {cb_new} (-{drop_pct:.1f}%)",
+            })
+    dr_new = ((snapshot.get("autonomy_roi") or {}).get("dual_review") or {}).get("window30_fa_pct")
+    dr_old = ((prev_snapshot.get("autonomy_roi") or {}).get("dual_review") or {}).get("window30_fa_pct")
+    if isinstance(dr_new, (int, float)) and isinstance(dr_old, (int, float)):
+        fa_delta = dr_new - dr_old
+        if fa_delta > 2.0:
+            alerts.append({
+                "metric": "dual_review_fa_pct",
+                "detail": f"rose {dr_old}% -> {dr_new}% (+{fa_delta:.2f}pp)",
+            })
+    ece_new = ((snapshot.get("leaderboard") or {}).get("calibration") or {}).get("active_ece")
+    ece_old = ((prev_snapshot.get("leaderboard") or {}).get("calibration") or {}).get("active_ece")
+    if isinstance(ece_new, (int, float)) and isinstance(ece_old, (int, float)):
+        ece_delta = ece_new - ece_old
+        if ece_delta > 0.03:
+            alerts.append({
+                "metric": "active_ece",
+                "detail": f"rose {ece_old} -> {ece_new} (+{ece_delta:.4f})",
+            })
+    fl = snapshot.get("fleet_reliability") or {}
+    if (fl.get("failed_rsi_units_count") or 0) > 0:
+        alerts.append({
+            "metric": "failed_rsi_units_count",
+            "detail": f"failed_rsi_units_count={fl['failed_rsi_units_count']}",
+        })
+    if fl.get("cere_t4_active") is False:
+        alerts.append({
+            "metric": "cere_t4_active",
+            "detail": "cere_t4_active=False (cere-t4.service not running)",
+        })
+    return alerts
+
+
 def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
     lb = snap.get("leaderboard") or {}
     cal = lb.get("calibration") or {}
@@ -308,6 +379,7 @@ def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
 
     rb_axes = (rb.get("axes") if isinstance(rb, dict) else None) or (rb if isinstance(rb, dict) else {})
     pr_b4 = (((pr or {}).get("scaling") or {}).get("B=4") or {})
+    dod_alerts: list[dict[str, str]] = snap.get("dod_alerts") or []
     lines = [
         f"# Daily RSI Snapshot — {snap.get('date')}",
         "",
@@ -328,6 +400,12 @@ def render_markdown_digest(snap: dict[str, Any], delta: dict[str, Any]) -> str:
         f"| PRM Search (B=4) | solve `{pr_b4.get('solve_rate_pct')}%` / violations `{pr_b4.get('invariant_violations_committed')}` | - |",
         "",
     ]
+    if dod_alerts:
+        lines.append("## Alerts")
+        lines.append("")
+        for a in dod_alerts:
+            lines.append(f"- **{a.get('metric', 'unknown')}**: {a.get('detail', '')}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -380,9 +458,11 @@ def build_snapshot(
     except Exception:
         sm_ver = ""
 
-    dpo_doc = _read_json(telemetry_dir / "axon_omni_ir_dpo_v12_report.json") or {}
+    dpo_name, dpo_doc = _discover_latest_dpo_report(telemetry_dir)
+    dpo_doc = dpo_doc or {}
     post_dpo = dpo_doc.get("post_dpo") or {}
     latest_dpo = {
+        "report_name": dpo_name or None,
         "post_pref_acc": round(float(post_dpo["pref_acc"]) * 100.0, 2) if isinstance(post_dpo.get("pref_acc"), (int, float)) else None,
         "post_margin": round(float(post_dpo["mean_margin"]), 4) if isinstance(post_dpo.get("mean_margin"), (int, float)) else None,
     }
@@ -498,6 +578,7 @@ def capture_and_write(
     )
     delta = compute_day_over_day_delta(prev, snap)
     snap["day_over_day_delta"] = delta
+    snap["dod_alerts"] = compute_dod_alerts(snap, prev)
 
     day_path = out_dir / f"{day}.json"
     _atomic_write_text(day_path, json.dumps(snap, indent=2, sort_keys=True) + "\n")
@@ -693,6 +774,146 @@ class DailyRsiSnapshotTests(unittest.TestCase):
             b4 = lb["prm_search"]["scaling"]["B=4"]
             self.assertEqual(b4["solve_rate_pct"], 80.0)
             self.assertEqual(b4["invariant_violations_committed"], 2)
+
+    def test_latest_dpo_version_auto_discovery(self) -> None:
+        """Auto-discovery picks the highest numeric version, not lex-order."""
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            for ver, acc, margin in [(3, 0.91, 1.2), (14, 0.98, 3.5), (12, 0.95, 2.8), (2, 0.80, 0.5)]:
+                doc = {
+                    "post_dpo": {"pref_acc": acc, "mean_margin": margin},
+                }
+                (tel / f"axon_omni_ir_dpo_v{ver}_report.json").write_text(
+                    json.dumps(doc), encoding="utf-8",
+                )
+            name, doc = _discover_latest_dpo_report(tel)
+            self.assertEqual(name, "axon_omni_ir_dpo_v14_report.json")
+            self.assertIsNotNone(doc)
+            pd = doc.get("post_dpo") or {}
+            self.assertAlmostEqual(pd.get("pref_acc"), 0.98, places=4)
+            self.assertAlmostEqual(pd.get("mean_margin"), 3.5, places=4)
+            # Empty dir -> no report
+            with tempfile.TemporaryDirectory() as td2:
+                name2, doc2 = _discover_latest_dpo_report(Path(td2))
+                self.assertEqual(name2, "")
+                self.assertIsNone(doc2)
+
+    def test_latest_dpo_mtime_fallback(self) -> None:
+        """Same version but newer mtime wins when version numbers tie."""
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td)
+            f1 = tel / "axon_omni_ir_dpo_v10_report.json"
+            f1.write_text(json.dumps({"post_dpo": {"pref_acc": 0.90, "mean_margin": 1.0}}), encoding="utf-8")
+            time.sleep(0.05)
+            # Overwrite with different content but same version
+            f1.write_text(json.dumps({"post_dpo": {"pref_acc": 0.99, "mean_margin": 2.0}}), encoding="utf-8")
+            name, doc = _discover_latest_dpo_report(tel)
+            self.assertEqual(name, "axon_omni_ir_dpo_v10_report.json")
+            self.assertIsNotNone(doc)
+
+    def test_dod_alerts_regression_detection(self) -> None:
+        """compute_dod_alerts fires on each regression trigger."""
+        prev = {
+            "leaderboard": {"compilebench_geomean": 3.8, "calibration": {"active_ece": 0.05}},
+            "autonomy_roi": {"dual_review": {"window30_fa_pct": 2.0}},
+            "fleet_reliability": {"cere_t4_active": True, "failed_rsi_units_count": 0},
+        }
+        # All-clear
+        good = {
+            "leaderboard": {"compilebench_geomean": 3.9, "calibration": {"active_ece": 0.04}},
+            "autonomy_roi": {"dual_review": {"window30_fa_pct": 3.5}},
+            "fleet_reliability": {"cere_t4_active": True, "failed_rsi_units_count": 0},
+        }
+        self.assertEqual(compute_dod_alerts(good, prev), [])
+
+        # CompileBench drop > 5%
+        cb_drop = json.loads(json.dumps(good))
+        cb_drop["leaderboard"]["compilebench_geomean"] = 3.4  # (3.8-3.4)/3.8 = 10.5% drop
+        alerts = compute_dod_alerts(cb_drop, prev)
+        self.assertTrue(any(a["metric"] == "compilebench_geomean" for a in alerts))
+
+        # FA% increase > 2pp
+        fa_rise = json.loads(json.dumps(good))
+        fa_rise["autonomy_roi"]["dual_review"]["window30_fa_pct"] = 5.0  # +3pp
+        alerts = compute_dod_alerts(fa_rise, prev)
+        self.assertTrue(any(a["metric"] == "dual_review_fa_pct" for a in alerts))
+
+        # ECE increase > 0.03
+        ece_rise = json.loads(json.dumps(good))
+        ece_rise["leaderboard"]["calibration"]["active_ece"] = 0.10  # +0.06
+        alerts = compute_dod_alerts(ece_rise, prev)
+        self.assertTrue(any(a["metric"] == "active_ece" for a in alerts))
+
+        # Failed RSI units
+        failed = json.loads(json.dumps(good))
+        failed["fleet_reliability"]["failed_rsi_units_count"] = 2
+        alerts = compute_dod_alerts(failed, prev)
+        self.assertTrue(any(a["metric"] == "failed_rsi_units_count" for a in alerts))
+
+        # cere_t4 inactive
+        t4_off = json.loads(json.dumps(good))
+        t4_off["fleet_reliability"]["cere_t4_active"] = False
+        alerts = compute_dod_alerts(t4_off, prev)
+        self.assertTrue(any(a["metric"] == "cere_t4_active" for a in alerts))
+
+        # No prev -> no alerts
+        self.assertEqual(compute_dod_alerts(good, None), [])
+
+    def test_dod_alerts_in_digest_and_snapshot(self) -> None:
+        """dod_alerts end up in the JSON snapshot and render in the markdown digest."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tel = root / "tel"
+            tel.mkdir()
+            (tel / "CALIBRATION_BENCH_REPORT.json").write_text(
+                json.dumps({"active_version_smallmodel_shadow": {"roc_auc": 0.88, "ece": 0.06, "samples": 88}}),
+                encoding="utf-8",
+            )
+            (tel / "THROUGHPUT_BENCH_REPORT.json").write_text(
+                json.dumps({"serving_telemetry": {"cache_hit_rate_pct": 86.6, "p50_ms": 900.0}}),
+                encoding="utf-8",
+            )
+            man = root / "manifest.json"
+            man.write_text(
+                json.dumps({"counts": {"sft_total": 100, "dpo_total": 50, "zone_breakdown": {"total": 150, "zero_english_core": 120}}, "drops": {}}),
+                encoding="utf-8",
+            )
+            # Write a fake DPO v12 and v14 report
+            (tel / "axon_omni_ir_dpo_v12_report.json").write_text(
+                json.dumps({"post_dpo": {"pref_acc": 0.95, "mean_margin": 2.8}}), encoding="utf-8",
+            )
+            (tel / "axon_omni_ir_dpo_v14_report.json").write_text(
+                json.dumps({"post_dpo": {"pref_acc": 0.98, "mean_margin": 3.5}}), encoding="utf-8",
+            )
+            out = root / "snaps"
+            # Day 1: capture (baseline)
+            s1 = capture_and_write(
+                out_dir=out, date_str="2026-12-09", telemetry_dir=tel,
+                bundle_manifest_path=man,
+                smallmodel_reviewer_path=root / "none",
+                compilebench_path=root / "none.json",
+                probe_host=False,
+            )
+            self.assertEqual(s1["dod_alerts"], [])
+            # Verify DPO auto-discovery picked v14
+            self.assertEqual(s1["weights_lineage"]["latest_dpo_report"]["report_name"], "axon_omni_ir_dpo_v14_report.json")
+            self.assertAlmostEqual(s1["weights_lineage"]["latest_dpo_report"]["post_pref_acc"], 98.0, places=1)
+            # Day 2: capture (should trigger cere_t4_active=False since probe_host=False -> cere_t4_active defaults False)
+            s2 = capture_and_write(
+                out_dir=out, date_str="2026-12-10", telemetry_dir=tel,
+                bundle_manifest_path=man,
+                smallmodel_reviewer_path=root / "none",
+                compilebench_path=root / "none.json",
+                probe_host=False,
+            )
+            # With probe_host=False, cere_t4_active is False -> alert fires
+            alert_metrics = {a["metric"] for a in s2["dod_alerts"]}
+            self.assertIn("cere_t4_active", alert_metrics)
+            # Digest renders alerts section
+            md = render_markdown_digest(s2, s2["day_over_day_delta"])
+            self.assertIn("## Alerts", md)
+            self.assertIn("cere_t4_active", md)
 
 
 def main() -> int:
