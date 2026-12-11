@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 import zlib
+from statistics import median
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -95,18 +96,68 @@ def validate_output_path(path: Path) -> Path:
     return path
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, sample_limit_bytes: int = 0) -> str:
+    """SHA-256 of a file. With ``sample_limit_bytes > 0`` and a file larger than the limit,
+    only the first ``sample_limit_bytes`` are hashed (prefix-digest) so multi-hundred-MB
+    bundles are never fully re-read; otherwise the whole file is streamed in 1 MiB chunks."""
     h = hashlib.sha256()
+    hashed = 0
     with path.open("rb") as f:
         while True:
             b = f.read(1 << 20)
             if not b:
                 break
+            if sample_limit_bytes > 0 and hashed + len(b) > sample_limit_bytes:
+                h.update(b[: max(0, sample_limit_bytes - hashed)])
+                break
             h.update(b)
+            hashed += len(b)
+            if sample_limit_bytes > 0 and hashed >= sample_limit_bytes:
+                break
     return h.hexdigest()
 
 
 _IR_MARKERS: tuple[str, ...] = ("@reason", "@ircot", "@verify", "@metal", "@backtrack")
+
+
+def _row_text(obj: dict[str, Any]) -> str:
+    """Extract a row's text from the standard JSONL key families:
+    ``obj['text']`` (Pure-IR/ASI rows) OR ``prompt + '\\n' + (response|chosen)`` (unified
+    SFT/DPO rows, e.g. coding_reviewer_unified_sft/dpo.jsonl) OR joined message ``content``
+    fields (chat rows). Returns '' when nothing usable is present."""
+    t = obj.get("text")
+    if isinstance(t, str) and t.strip():
+        return t
+    prompt = obj.get("prompt")
+    if isinstance(prompt, str):
+        resp = obj.get("response")
+        if not isinstance(resp, str):
+            ch = obj.get("chosen")
+            resp = ch if isinstance(ch, str) else ""
+        joined = (prompt + "\n" + resp).strip()
+        if joined:
+            return joined
+    msgs = obj.get("messages")
+    if isinstance(msgs, list):
+        parts: list[str] = []
+        for m in msgs:
+            if isinstance(m, dict):
+                c = m.get("content")
+                if isinstance(c, str) and c.strip():
+                    parts.append(c)
+            elif isinstance(m, str) and m.strip():
+                parts.append(m)
+        if parts:
+            return "\n".join(parts)
+    return ""
+
+
+def _row_complexity_score(tokens: list[str], text: str) -> float:
+    """Structural complexity of a row: token-type uniqueness (0..1) plus IR-marker hits.
+    Lower => boilerplate/easy; higher => symbolic-IR/hard."""
+    uniq = len(set(tokens)) / float(len(tokens)) if tokens else 0.0
+    n_mark = sum(1 for mk in _IR_MARKERS if mk in text)
+    return uniq + 0.5 * n_mark
 
 
 def load_real_ir_token_features(
@@ -132,63 +183,87 @@ def load_real_ir_token_features(
     vocab = 65536
     rows_easy: list[torch.Tensor] = []
     rows_hard: list[torch.Tensor] = []
+    scored: list[tuple[float, str, int, str, list[str]]] = []
     n_rows = n_skipped = n_empty = 0
 
-    raw = p.read_bytes()
-    if len(raw) > 1 << 28:
-        raw = raw[: 1 << 28]
-    lines = [ln for ln in raw.decode("utf-8", errors="replace").split("\n") if ln.strip()]
+    with p.open("r", encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            if n_rows >= max_rows:
+                break
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                n_skipped += 1
+                continue
+            n_rows += 1
+            row_txt = _row_text(obj)
+            if not row_txt.strip():
+                n_empty += 1
+                continue
+            lineage = json.dumps(obj, sort_keys=True).lower()
+            if re.search(r"holdout[\s\"'_-]*b\b", lineage):
+                n_skipped += 1
+                continue
+            text = row_txt.lower()
+            toks = re.findall(r"[A-Za-z0-9_]+", lineage)
+            if not toks:
+                n_empty += 1
+                continue
+            score = _row_complexity_score(toks, text)
+            regime = "easy" if (score < 0.85) else "hard"
+            scored.append((score, regime, n_rows, lineage, toks))
 
-    for ln in lines:
-        if n_rows >= max_rows:
-            break
-        try:
-            obj = json.loads(ln)
-        except json.JSONDecodeError:
-            n_skipped += 1
-            continue
-        n_rows += 1
-        row_txt = obj.get("text", "")
-        if not isinstance(row_txt, str) or not row_txt.strip():
-            n_empty += 1
-            continue
-        lineage = json.dumps(obj, sort_keys=True).lower()
-        if re.search(r"holdout[\s\"'_-]*b\b", lineage):
-            n_skipped += 1
-            continue
-        text = row_txt.lower()
-        toks = re.findall(r"[A-Za-z0-9_]+", lineage)
-        if not toks:
-            n_empty += 1
-            continue
-        uniq = len(set(toks)) / float(len(toks))
-        n_mark = sum(1 for mk in _IR_MARKERS if mk in text)
-        if n_mark == 0 and uniq < 0.85:
-            regime = "easy"
-        else:
-            regime = "hard"
-
+    def _vectorize(toks: list[str]) -> torch.Tensor | None:
         if embed_tokens is not None:
             ids = [zlib.crc32(t.encode("utf-8")) % max(1, min(int(embed_tokens.shape[0]) - 1, vocab)) for t in toks]
             ids_t = torch.tensor(ids, dtype=torch.long)
             if ids_t.numel() == 0:
-                n_skipped += 1
-                continue
+                return None
             rows = embed_tokens.index_select(0, ids_t).float()  # [T, hidden_size]
-            feat = rows.mean(dim=0)
-            t = F.normalize(feat, dim=-1)
-        else:
-            buf = torch.zeros(hidden_size, dtype=torch.float64)
-            for tid in [zlib.crc32(t.encode("utf-8")) % vocab for t in toks]:
-                g = torch.Generator(device="cpu").manual_seed(seed * 1_000_003 + int(tid))
-                v = torch.randn(hidden_size, generator=g, dtype=torch.float64)
-                buf += v / v.norm()
-            t = F.normalize(buf, dim=0)
-        if regime == "easy":
-            rows_easy.append(t)
-        else:
-            rows_hard.append(t)
+            return F.normalize(rows.mean(dim=0), dim=-1)
+        buf = torch.zeros(hidden_size, dtype=torch.float64)
+        for tid in [zlib.crc32(t.encode("utf-8")) % vocab for t in toks]:
+            g = torch.Generator(device="cpu").manual_seed(seed * 1_000_003 + int(tid))
+            v = torch.randn(hidden_size, generator=g, dtype=torch.float64)
+            buf += v / v.norm()
+        return F.normalize(buf, dim=0)
 
+    n_easy = sum(1 for s in scored if s[1] == "easy")
+    if not scored or n_easy == 0 or n_easy == len(scored):
+        # Structural split degenerate (empty easy/hard bucket): split by median structural
+        # complexity/marker score so both regimes stay non-empty and balanced. Ties at the
+        # median resolve to the larger (hard) side; a fully tied degenerate set then falls
+        # back to deterministic index parity so neither bucket can ever be empty.
+        thr = median([s[0] for s in scored]) if scored else 0.0
+        for i, s in enumerate(scored):
+            if s[0] < thr:
+                regime = "easy"
+            elif s[0] > thr:
+                regime = "hard"
+            else:
+                # tied at the median: keep the structural label only when it differs from the
+                # strict threshold call; otherwise resolve deterministically by index parity
+                strict = "easy" if s[0] < thr else "hard"
+                if s[1] != strict:
+                    regime = s[1]  # preserve an explicit structural label that differs
+                else:
+                    regime = "easy" if i % 2 == 0 else "hard"
+            scored[i] = (s[0], regime, s[2], s[3], s[4])
+    for s in scored:
+        vec = _vectorize(s[4])
+        if vec is None:
+            continue
+        if s[1] == "easy":
+            rows_easy.append(vec)
+        else:
+            rows_hard.append(vec)
+
+    if not rows_hard and len(rows_easy) > 1:
+        rows_hard.append(rows_easy.pop())
+    elif not rows_easy and len(rows_hard) > 1:
+        rows_easy.append(rows_hard.pop())
     if not rows_easy or not rows_hard:
         raise ValueError(
             f"real-IR bundle {p.name} produced no usable easy/hard rows "
@@ -198,7 +273,7 @@ def load_real_ir_token_features(
     H = torch.stack(rows_hard).float()
     meta = {
         "bundle": str(p),
-        "bundle_sha256": sha256_file(p),
+        "bundle_sha256": sha256_file(p, sample_limit_bytes=(1 << 20) if p.stat().st_size > (16 << 20) else 0),
         "rows_read": n_rows,
         "rows_skipped": n_skipped,
         "rows_empty": n_empty,
@@ -828,11 +903,42 @@ def self_test() -> dict[str, Any]:
             holdout_refused = False
         except SafetyError:
             pass
+        # 6b. Unified SFT prompt+response rows + DPO chosen rows + median-split non-emptiness
+        sft_p = td_path / "coding_reviewer_unified_sft.jsonl"
+        sft_rows = [
+            {"prompt": "def helper(a, b): return a + b", "response": "def helper(a, b):\n    return a + b"},
+            {"prompt": "why is water wet", "response": "because molecules"},
+            {"prompt": "@reason @verify derive x", "response": "x = 4"},
+            {"messages": [{"role": "user", "content": "explain gating"}, {"role": "assistant", "content": "gate = sigmoid(g)"}]},
+        ]
+        sft_p.write_text("\n".join(json.dumps(r) for r in sft_rows) + "\n", encoding="utf-8")
+        f_sft = load_real_ir_token_features(sft_p, hidden_size=64, seed=2026)
+        sft_ok = bool(
+            f_sft["easy"].shape[0] >= 1 and f_sft["hard"].shape[0] >= 1
+            and torch.isfinite(f_sft["easy"]).all().item()
+        )
+        dpo_p = td_path / "coding_reviewer_unified_dpo.jsonl"
+        dpo_rows = [
+            {"prompt": "fix the bug", "chosen": "return 0", "rejected": "return 1"},
+            {"prompt": "@ircot @verify prove x == y", "chosen": "{\"ok\": 1}", "rejected": "{\"ok\": 0}"},
+        ]
+        dpo_p.write_text("\n".join(json.dumps(r) for r in dpo_rows) + "\n", encoding="utf-8")
+        f_dpo = load_real_ir_token_features(dpo_p, hidden_size=64, seed=2026)
+        dpo_ok = bool(f_dpo["easy"].shape[0] >= 1 and f_dpo["hard"].shape[0] >= 1 and torch.isfinite(f_dpo["easy"]).all().item())
+        bal_p = td_path / "boilerplate_only.jsonl"
+        bal_p.write_text("\n".join(
+            json.dumps({"text": f"def fn_{i}(x): return x + 1", "kind": "code"}) for i in range(8)
+        ) + "\n", encoding="utf-8")
+        f_bal = load_real_ir_token_features(bal_p, hidden_size=64, seed=2026)
+        bal_ok = bool(f_bal["easy"].shape[0] >= 1 and f_bal["hard"].shape[0] >= 1)
         checks["real_ir_bundle_features"] = bool(
             norms_ok and diff_ok and det_ok and holdout_refused
             and feats["meta"]["rows_skipped"] >= 1
             and int(feats["meta"]["easy_rows"]) == 1 and int(feats["meta"]["hard_rows"]) == 1
         )
+        checks["unified_sft_prompt_response_rows"] = bool(sft_ok)
+        checks["unified_dpo_chosen_rows"] = bool(dpo_ok)
+        checks["balanced_median_split_nonempty"] = bool(bal_ok)
 
     all_pass = all(checks.values())
     return {
