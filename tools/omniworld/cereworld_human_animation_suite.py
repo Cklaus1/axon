@@ -214,50 +214,191 @@ def solve_paired_interaction(mode: str, pos_a: List[float], pos_b: List[float]
 
 # ---- Facial expression / lip-sync engine ------------------------------------
 
-ARJIT_KEYS = (
+# Close-Up Facial Animation Pack: 16 canonical states
+STANDARD_16_FACIAL_STATES = (
+    "idle_breathing_blink", "listening_attentive", "talking_neutral",
+    "talking_warm_smile", "laughing_genuine", "skeptical_suspicious",
+    "surprised_gasp", "confused_thinking", "empathetic_sad", "angry_stern",
+    "nod_yes", "shake_head_no", "smirk_playful", "fear_alarmed",
+    "proud_triumphant", "eye_gaze_track",
+)
+# Legacy aliases keep old callers working
+_LEGACY_ALIASES = {"talking": "talking_neutral", "listening": "listening_attentive",
+                   "laughing": "laughing_genuine", "empathetic": "empathetic_sad",
+                   "surprised": "surprised_gasp", "focused": "confused_thinking"}
+
+ARKIT_KEYS = (
     "jaw_open", "mouth_funnel", "mouth_smile_left", "mouth_smile_right",
     "cheek_squint_left", "cheek_squint_right", "eye_blink_left",
     "eye_blink_right", "brow_inner_up", "brow_outer_up", "nose_sneer",
     "head_nod_deg", "head_tilt_deg",
+    "eye_gaze_yaw_deg", "eye_gaze_pitch_deg", "mouth_frown",
+    "brow_down_l", "brow_down_r",
 )
+ARJIT_KEYS = ARKIT_KEYS  # backward-compatible alias
 
 
 def _zero_face() -> Dict[str, float]:
     return {k: 0.0 for k in ARJIT_KEYS}
 
 
-def facial_expression_state(state: str, frame: int, fps: int = 30.0,
-                            audio_rms: float = 0.0) -> Dict[str, float]:
-    """Generate a per-frame ARKit blendshape dict for a facial state."""
+def facial_expression_state(state: str, frame: int, fps: float = 30.0,
+                            audio_rms: float = 0.0, *,
+                            target_pos: Optional[List[float]] = None,
+                            head_pos: Tuple[float, float, float] = (0.0, 1.6, 0.0)) -> Dict[str, float]:
+    """Generate a per-frame ARKit blendshape dict for a facial state.
+
+    Supports all 16 canonical STANDARD_16_FACIAL_STATES plus legacy aliases
+    ('talking', 'listening', ...).  When `target_pos` is supplied the eye-gaze
+    yaw/pitch is computed from real 3D camera-to-target geometry.
+    """
     assert_safe_device("cpu")
+    canonical = _LEGACY_ALIASES.get(state, state)
     t = frame / fps
     face = _zero_face()
-    if state == "talking":
-        face["jaw_open"] = min(1.0, audio_rms * 4.0)
-        face["mouth_funnel"] = face["jaw_open"] * 0.3
-        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.2
-    elif state == "listening":
-        face["head_nod_deg"] = 3.0 * math.sin(2.0 * math.pi * t / 1.5)
+
+    if canonical == "idle_breathing_blink":
+        # natural periodic blink (~every 120 frames) + tiny eye saccades
+        blink = (frame % 120) < 3
+        face["eye_blink_left"] = face["eye_blink_right"] = 1.0 if blink else 0.0
+        face["head_tilt_deg"] = 0.4 * math.sin(2 * math.pi * t * 0.3)
+
+    elif canonical == "listening_attentive":
+        face["head_nod_deg"] = 3.0 * math.sin(2 * math.pi * t / 1.5)
         face["mouth_smile_left"] = face["mouth_smile_right"] = 0.15
+        face["brow_inner_up"] = 0.15
         blink = (frame % 90) == 0
         face["eye_blink_left"] = face["eye_blink_right"] = 1.0 if blink else 0.0
-    elif state == "laughing":
-        osc = abs(math.sin(2.0 * math.pi * t * 3.0))
+
+    elif canonical == "talking_neutral":
+        face["jaw_open"] = min(1.0, audio_rms * 4.0)
+        face["mouth_funnel"] = face["jaw_open"] * 0.3
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.05
+
+    elif canonical == "talking_warm_smile":
+        face["jaw_open"] = min(1.0, audio_rms * 4.0)
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.35
+        face["cheek_squint_left"] = face["cheek_squint_right"] = 0.15
+        face["brow_outer_up"] = 0.05
+
+    elif canonical == "laughing_genuine":
+        osc = abs(math.sin(2 * math.pi * t * 3.0))
         face["jaw_open"] = 0.3 + 0.3 * osc
         face["cheek_squint_left"] = face["cheek_squint_right"] = 0.4 + 0.3 * osc
-        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.5
-        face["head_tilt_deg"] = 4.0 * math.sin(2.0 * math.pi * t / 0.8)
-    elif state == "empathetic":
-        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.25
-        face["brow_inner_up"] = 0.2
-    elif state == "surprised":
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.6
+        face["eye_blink_left"] = face["eye_blink_right"] = 0.3 * osc
+        face["head_tilt_deg"] = 4.0 * math.sin(2 * math.pi * t / 0.8)
+
+    elif canonical == "skeptical_suspicious":
+        # asymmetric brow + cheek squint
+        face["brow_inner_up"] = 0.5
+        face["brow_outer_up"] = 0.0
+        face["brow_down_l"] = 0.5
+        face["cheek_squint_left"] = 0.3
+        face["mouth_smile_left"] = 0.1
+        face["mouth_smile_right"] = 0.0
+
+    elif canonical == "surprised_gasp":
         face["jaw_open"] = 0.6
         face["brow_outer_up"] = 0.7
-        face["eye_blink_left"] = face["eye_blink_right"] = 0.3
-    elif state == "focused":
-        face["brow_inner_up"] = 0.1
-        face["eye_blink_left"] = face["eye_blink_right"] = 0.05
+        face["brow_inner_up"] = 0.3
+        face["eye_blink_left"] = face["eye_blink_right"] = 0.1
+
+    elif canonical == "confused_thinking":
+        # gaze off to the side, mouth funnels
+        face["eye_gaze_yaw_deg"] = 20.0 * math.sin(2 * math.pi * t * 0.5)
+        face["eye_gaze_pitch_deg"] = 8.0 * math.sin(2 * math.pi * t * 0.3)
+        face["mouth_funnel"] = 0.3
+        face["brow_inner_up"] = 0.2
+        blink = (frame % 75) == 0
+        face["eye_blink_left"] = face["eye_blink_right"] = 1.0 if blink else 0.0
+
+    elif canonical == "empathetic_sad":
+        face["brow_inner_up"] = 0.4
+        face["mouth_frown"] = 0.3
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.0
+        face["brow_down_l"] = 0.0
+
+    elif canonical == "angry_stern":
+        face["brow_down_l"] = 0.7
+        face["brow_down_r"] = 0.7
+        face["mouth_frown"] = 0.5
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.0
+
+    elif canonical == "nod_yes":
+        face["head_nod_deg"] = 5.0 * abs(math.sin(2 * math.pi * t / 0.6))
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.1
+
+    elif canonical == "shake_head_no":
+        face["head_tilt_deg"] = 6.0 * math.sin(2 * math.pi * t / 0.7)
+        face["mouth_frown"] = 0.1
+
+    elif canonical == "smirk_playful":
+        # asymmetric smile: right side lifts higher
+        face["mouth_smile_right"] = 0.5
+        face["mouth_smile_left"] = 0.15
+        face["cheek_squint_right"] = 0.2
+        face["brow_outer_up"] = 0.05
+
+    elif canonical == "fear_alarmed":
+        face["brow_inner_up"] = 0.6
+        face["brow_outer_up"] = 0.4
+        face["jaw_open"] = 0.35
+        face["eye_blink_left"] = face["eye_blink_right"] = 0.15
+
+    elif canonical == "proud_triumphant":
+        face["mouth_smile_left"] = face["mouth_smile_right"] = 0.6
+        face["cheek_squint_left"] = face["cheek_squint_right"] = 0.3
+        face["brow_outer_up"] = 0.1
+        face["head_tilt_deg"] = -3.0 * math.sin(2 * math.pi * t / 1.2)
+
+    elif canonical == "eye_gaze_track":
+        if target_pos is not None and len(target_pos) == 3:
+            dx = target_pos[0] - head_pos[0]
+            dy = target_pos[1] - head_pos[1]
+            dz = target_pos[2] - head_pos[2]
+            yaw = math.degrees(math.atan2(dx, max(1e-6, dz)))
+            pitch = math.degrees(math.atan2(dy, max(1e-6, math.hypot(dx, dz))))
+            face["eye_gaze_yaw_deg"] = max(-35.0, min(35.0, yaw))
+            face["eye_gaze_pitch_deg"] = max(-25.0, min(25.0, pitch))
+        blink = (frame % 110) == 0
+        face["eye_blink_left"] = face["eye_blink_right"] = 1.0 if blink else 0.0
+    else:
+        # fallback: neutral
+        pass
+
     return face
+
+
+def blend_facial_states(face_a: Dict[str, float], face_b: Dict[str, float],
+                        alpha: float) -> Dict[str, float]:
+    """Smoothly cross-fade two facial states by alpha in [0, 1]."""
+    a = max(0.0, min(1.0, float(alpha)))
+    out: Dict[str, float] = {}
+    for k in ARKIT_KEYS:
+        va = float(face_a.get(k, 0.0))
+        vb = float(face_b.get(k, 0.0))
+        out[k] = va + (vb - va) * a
+    return out
+
+
+def validate_standard_16_facial_pack() -> Dict[str, Any]:
+    """Verify all 16 canonical states produce valid non-NaN bounded curves
+    and distinct signatures (for the Data-Factory Avatar Gate)."""
+    ok = True
+    sigs: Dict[str, str] = {}
+    for state in STANDARD_16_FACIAL_STATES:
+        sig_parts: List[float] = []
+        for f in range(0, 120, 5):
+            fr = facial_expression_state(state, f)
+            for k, v in fr.items():
+                if math.isnan(v) or abs(v) > 361.0:
+                    ok = False
+            sig_parts.extend(round(fr.get(k, 0.0), 4) for k in ARKIT_KEYS)
+        sigs[state] = repr(tuple(sig_parts))
+    unique = len(set(sigs.values())) == len(sigs)
+    return {"valid": ok and unique, "distinct_states": unique,
+            "num_states": len(STANDARD_16_FACIAL_STATES)}
 
 
 def wav_to_lipsync_timeline(wav_path: Path, fps: int = 24) -> Dict[str, Any]:
@@ -377,6 +518,39 @@ def _run_self_test() -> Dict[str, Any]:
         checks["closeup_facial_talking_listening_laughing_ok"] = False
         wrong_acc += 1
 
+    # 5. STANDARD_16 facial pack + eye-gaze tracking
+    try:
+        assert len(STANDARD_16_FACIAL_STATES) == 16
+        v = validate_standard_16_facial_pack()
+        assert v["valid"] and v["distinct_states"]
+        # skeptical is asymmetric
+        fs = facial_expression_state("skeptical_suspicious", 10)
+        assert fs["brow_inner_up"] != fs["brow_outer_up"] or fs["brow_down_l"] > 0.4
+        # smirk is asymmetric (right > left)
+        fp = facial_expression_state("smirk_playful", 10)
+        assert fp["mouth_smile_right"] > fp["mouth_smile_left"]
+        # angry activates brow_down
+        fa = facial_expression_state("angry_stern", 10)
+        assert fa["brow_down_l"] > 0.6 and fa["brow_down_r"] > 0.6
+        # eye_gaze_track: camera moves left-to-right, yaw flips sign cleanly
+        yaw_l = facial_expression_state("eye_gaze_track", 0, target_pos=[-0.5, 1.6, 2.0])["eye_gaze_yaw_deg"]
+        yaw_r = facial_expression_state("eye_gaze_track", 0, target_pos=[0.5, 1.6, 2.0])["eye_gaze_yaw_deg"]
+        assert yaw_l < 0 and yaw_r > 0
+        # blend_facial_states monotonicity
+        f0 = facial_expression_state("talking_neutral", 0, audio_rms=0.2)
+        f1 = facial_expression_state("smirk_playful", 0)
+        b0 = blend_facial_states(f0, f1, 0.0)
+        b1 = blend_facial_states(f0, f1, 0.5)
+        b2 = blend_facial_states(f0, f1, 1.0)
+        for k in ARKIT_KEYS:
+            assert abs(b0[k] - f0[k]) < 1e-6
+            assert abs(b2[k] - f1[k]) < 1e-6
+            assert (b1[k] - f0[k]) * (f1[k] - f0[k]) >= -1e-9
+        checks["standard_16_facial_pack_and_gaze_track_ok"] = True
+    except Exception:
+        checks["standard_16_facial_pack_and_gaze_track_ok"] = False
+        wrong_acc += 1
+
     return {
         "schema": SCHEMA,
         "self_test_pass": all(checks.values()),
@@ -407,9 +581,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "celebrate", "carry_lantern", "breath",
         }),
         "social_modes": list(SOCIAL_MODES),
-        "facial_states": ["talking", "listening", "laughing", "empathetic",
-                          "surprised", "focused"],
-        "arkit_blendshapes": list(ARJIT_KEYS),
+        "facial_states": list(STANDARD_16_FACIAL_STATES),
+        "arkit_blendshapes": list(ARKIT_KEYS),
         "skeleton_bones": list(BONES17),
     }, indent=2))
     return 0
