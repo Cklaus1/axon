@@ -1075,3 +1075,13 @@ deferred 2-core QEMU SMP harness remains, and the golden-IR proxy already stands
 - Another fresh `REQUIREMENTS.md` SELECT sweep may be needed again if the above don't pan out —
   R24/R25's dual-numbered "spec only, no implementation" rows (defended-approval-boundary,
   information-flow-monitor) haven't been sized yet and could be worth a look.
+
+## 2026-08-20 — Premium 3D World Builder (OmniWorld, commit 4b009faa)
+Upgraded the browser 3D world sim (`tools/omniworld/cereworld_unified_engine.py`, +152/-14, 100% pure-stdlib):
+- 6 `addSpawnedMesh` archetypes: avatar·portal·tree·house·fountain·tower (+ `buildMelAvatarOnPedestal`)
+- Keyword palette classification + camera auto-focus on the built entity (`goalTarget`/`dist`/`autoOrbit`)
+- `recentBuilds` history + `#buildList` panel (last 6, clickable to re-focus)
+- `buildPromptIn3D` unified async builder with `/v1/omniworld/imagine` PATCH + `#buildToast` overlay
+- 61-line `axtest` regression (`assert: omni_browser_html_has_canvas_and_player`) still 100% green;
+  `node --check` on rendered JS clean; local `--self-test` `all_pass: true`.
+- **NOT yet on origin** (networked publish blocked in-sandbox; maintainer pushes the committed tree).
