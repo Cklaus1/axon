@@ -867,6 +867,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     dev = torch.device(dev_str)
     t_all = time.perf_counter()
     if dev.type == "cuda":
+        # Initialize GPU 0 CUDA allocator context before the first CUDA call
+        # (without it, torch.cuda.reset_peak_memory_stats(0) raises
+        # RuntimeError('Invalid device argument') because no device context
+        # exists yet).
+        torch.cuda.set_device(0)
+        _ = torch.empty(1, device=dev)
         torch.cuda.reset_peak_memory_stats(0)
 
     t_load = time.perf_counter()
