@@ -331,22 +331,39 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 .topbar .brand{color:#4fffe0;font-weight:700;font-size:13px;letter-spacing:0.6px;margin-right:6px}
 .topbar button,.topbar a{background:#0d2236;color:#d8f8ff;border:1px solid rgba(46,232,200,0.5);border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer;text-decoration:none}
 .topbar button:hover,.topbar a:hover,.topbar button.active{background:#154a5c;border-color:#54ffe2;color:#fff}
-.panel{position:fixed;top:12px;right:14px;width:300px;max-height:74vh;overflow-y:auto;z-index:20;background:rgba(5,12,24,0.84);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:12px;font-size:11px;backdrop-filter:blur(8px)}
-.panel h3{color:#4fffe0;font-size:12px;margin-bottom:8px;letter-spacing:0.5px}
+.panel{position:fixed;top:12px;right:14px;width:296px;max-height:74vh;overflow-y:auto;z-index:20;background:rgba(5,12,24,0.86);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:10px 12px;font-size:11px;backdrop-filter:blur(8px);transition:width .18s ease,padding .18s ease}
+.panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:6px 10px}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none}
+.panel-head h3{color:#4fffe0;font-size:11.5px;margin:0;letter-spacing:0.5px}
+.panel-mini{color:#9ed8ec;font-size:10px;white-space:nowrap}
+.panel-body{margin-top:8px}
+.panel.collapsed .panel-body{display:none}
+details.export-tools{margin-top:8px;border-top:1px solid rgba(46,232,200,0.22);padding-top:6px}
+details.export-tools summary{cursor:pointer;color:#93c5fd;font-size:10.5px;user-select:none}
+details.export-tools[open] summary{margin-bottom:6px;color:#dffbff}
 .stat-row{display:flex;justify-content:space-between;color:#9ed8ec;margin:3px 0}
 .merkle{color:#54ffe2;font-size:10px;word-break:break-all;margin:6px 0;opacity:0.85}
 .diag{color:#ffd166;font-size:10px;margin:4px 0;line-height:1.35}
 .btn-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .btn{background:#0f3a48;border:1px solid #2ee8c8;color:#ecfffb;padding:5px 9px;border-radius:6px;cursor:pointer;font-size:11px}
 .btn:hover{background:#185869}
+.topbar button.edit-on{background:linear-gradient(135deg,#b45309,#d97706);border-color:#fde68a;color:#fff;font-weight:700}
+#editBar{position:fixed;bottom:62px;left:50%;transform:translateX(-50%);z-index:25;display:none;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(16,12,4,0.92);border:1px solid #fbbf24;box-shadow:0 6px 24px rgba(0,0,0,0.55);border-radius:10px;padding:7px 12px;font-size:11px;color:#fef3c7;backdrop-filter:blur(8px)}
+#editBar.visible{display:flex}
+#editBar button{background:#3b2608;color:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer}
+#editBar button:hover{background:#78350f;color:#fff}
+#editBar button.danger{border-color:#f87171;color:#fecaca;background:#3f1215}
+#editBar button.danger:hover{background:#7f1d1d}
 .hud-hint{position:fixed;bottom:62px;left:14px;z-index:20;background:rgba(5,12,24,0.72);border:1px solid rgba(46,232,200,0.25);border-radius:8px;padding:6px 10px;font-size:11px;color:#9cd8e8}
 #prompt{position:fixed;bottom:10px;left:14px;right:210px;display:flex;gap:8px;z-index:20;background:rgba(6,14,28,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:7px;backdrop-filter:blur(8px)}
 #prompt input{flex:1;background:#091526;color:#f0fdff;border:1px solid #1e4258;padding:8px 10px;border-radius:7px;font-size:12px;outline:none}
 #prompt input:focus{border-color:#4fffe0}
 #prompt button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;padding:8px 16px;border-radius:7px;cursor:pointer;font-weight:700;font-size:12px}
 video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px solid #2ee8c8}
-#buildToast{position:fixed;top:14px;left:50%;transform:translateX(-50%) translateY(-30px);z-index:40;display:flex;align-items:center;gap:10px;background:rgba(5,16,30,0.92);border:1px solid rgba(79,255,224,0.5);border-radius:12px;padding:9px 16px;font-size:12px;color:#dffbff;backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .25s ease,transform .25s ease;max-width:min(560px,92vw)}
+#buildToast{position:fixed;top:64px;left:50%;transform:translateX(-50%) translateY(-20px);z-index:40;display:flex;align-items:center;gap:10px;background:rgba(5,16,30,0.94);border:1px solid rgba(79,255,224,0.6);box-shadow:0 8px 28px rgba(0,0,0,0.55);border-radius:12px;padding:9px 16px;font-size:12px;color:#dffbff;backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .22s ease,transform .22s ease;max-width:min(640px,92vw)}
 #buildToast.visible{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+#buildToast.warn{background:rgba(38,16,8,0.95);border-color:#f59e0b;color:#fef3c7}
+#buildToast.warn .bt-dot{background:#f59e0b;box-shadow:0 0 8px #f59e0b}
 #buildToast .bt-dot{width:9px;height:9px;border-radius:50%;background:#4fffe0;box-shadow:0 0 8px #4fffe0;flex:0 0 auto;animation:btPulse 1s ease-in-out infinite}
 @keyframes btPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
 #buildToast button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 12px;cursor:pointer;font-weight:700;font-size:11px;white-space:nowrap}
@@ -366,31 +383,51 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button onclick="goRoom('bazaar',this)">Bazaar</button>
   <button id="btnAtmos" onclick="cycleAtmos()">Sky: Emerald Night</button>
   <button id="btnAuto" onclick="toggleAuto()">Auto-Orbit: ON</button>
+  <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit World: OFF</button>
   <a href="/v1/mel/talk" target="_blank">Talk With Mel</a>
   <a href="/v1/game/avatar-creator" target="_blank">Avatar Creator</a>
 </div>
-<div class="panel" id="inspector">
-  <h3>OMNI 3D WORLD INSPECTOR</h3>
-  <div class="stat-row"><span>Renderer</span><span id="gpuMode" style="color:#4fffe0;">WebGL2 PBR</span></div>
-  <div class="stat-row"><span>FPS / Triangles</span><span id="perfStat">60 fps</span></div>
-  <div class="stat-row"><span>Active Zone</span><span id="zoneStat">Emerald Sanctum</span></div>
-  <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
-  <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
-  <div class="merkle" id="merkle">Merkle: syncing...</div>
-  <div class="diag" id="diag">Drag to orbit 360°, scroll to zoom, WASD to fly. Type below to spawn structures live!</div>
-  <div class="btn-row">
-    <button class="btn" onclick="spawnCrystalCluster()">+ Spawn Crystal</button>
-    <button class="btn" onclick="spawnTower()">+ Spawn Tower</button>
-    <button class="btn" onclick="spawnMelAvatar()">+ Spawn Mel Avatar</button>
-    <button class="btn" onclick="exportPNG()">Export PNG</button>
-    <button class="btn" onclick="exportMP4()">Render MP4</button>
+<div class="panel collapsed" id="inspector">
+  <div class="panel-head" onclick="toggleInspector()" title="Click to expand or collapse Inspector">
+    <h3 id="inspToggleLabel">Inspector ▾</h3>
+    <span class="panel-mini" id="miniStat">60 fps · 14 objs</span>
   </div>
-  <div id="buildList"><div class="bl-title">RECENT 3D BUILDS</div><div id="buildListItems" style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div></div>
-  <video id="mp4player" controls autoplay style="display:none"></video>
+  <div class="panel-body">
+    <div class="stat-row"><span>Renderer</span><span id="gpuMode" style="color:#4fffe0;">WebGL2 PBR</span></div>
+    <div class="stat-row"><span>FPS / Triangles</span><span id="perfStat">60 fps</span></div>
+    <div class="stat-row"><span>Active Zone</span><span id="zoneStat">Emerald Sanctum</span></div>
+    <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
+    <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
+    <div class="merkle" id="merkle">Merkle: syncing...</div>
+    <div class="diag" id="diag">Drag to orbit 360°, scroll to zoom, WASD to fly. Toggle Edit World to grab &amp; move objects!</div>
+    <div class="btn-row">
+      <button class="btn" onclick="spawnMelAvatar()">+ Mel Avatar</button>
+      <button class="btn" onclick="spawnCar()">+ 3D Car</button>
+      <button class="btn" onclick="spawnCrystalCluster()">+ Crystal</button>
+      <button class="btn" onclick="spawnTower()">+ Tower</button>
+    </div>
+    <div id="buildList"><div class="bl-title">RECENT 3D BUILDS (CLICK TO FOCUS)</div><div id="buildListItems" style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div></div>
+    <details class="export-tools">
+      <summary>Export &amp; Render Tools</summary>
+      <div class="btn-row">
+        <button class="btn" onclick="exportPNG()">Export PNG</button>
+        <button class="btn" onclick="exportMP4()">Render MP4</button>
+      </div>
+      <video id="mp4player" controls autoplay style="display:none"></video>
+    </details>
+  </div>
 </div>
-<div class="hud-hint" id="hudHint">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D + Q/E: Fly · Click room tabs to teleport</div>
+<div id="editBar">
+  <span id="editSelLabel" style="font-weight:700;color:#fcd34d;">EDIT MODE · Click any 3D object to pick up &amp; drag</span>
+  <button type="button" onclick="editRotate(Math.PI/4)">Rotate 45°</button>
+  <button type="button" onclick="editScale(1.18)">Scale +</button>
+  <button type="button" onclick="editScale(0.85)">Scale -</button>
+  <button type="button" class="danger" onclick="editDelete()">Delete</button>
+  <button type="button" onclick="toggleEditMode()">Done</button>
+</div>
+<div class="hud-hint" id="hudHint">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D: Fly · Tab: Edit World Mode</div>
 <div id="prompt">
-  <input id="cmd" type="text" placeholder="Describe what to add to this 3D world (e.g. 'spawn golden lantern tower' or 'add neon crystal arch')..." />
+  <input id="cmd" type="text" placeholder="Add to 3D world: 'red sports car', 'my avatar Mel', 'house', 'tree', 'portal', 'boat', 'fountain', 'tower'..." />
   <button id="btnBuild3D" onclick="sendCmd()">Build in 3D</button>
 </div>
 <script>
@@ -736,114 +773,340 @@ for (let i=0;i<90;i++){
 }
 const partMesh = partB.build();
 
-// Glowing rotating spawn beacon ring mesh
+// Glowing rotating spawn beacon ring + golden selection ring for Edit Mode
 const beaconB = makeBuilder();
 beaconB.ring(0, 0, 0, 1.7, 0.08, 26, false, [0.32, 0.98, 0.85], 1.0);
 const beaconMesh = beaconB.build();
+const selRingB = makeBuilder();
+selRingB.ring(0, 0.08, 0, 1.85, 0.09, 28, false, [1.0, 0.82, 0.24], 1.0);
+const selectRingMesh = selRingB.build();
 
-// Dynamic user-spawned entities list
+// Dynamic user-spawned entities list + interactive world state
 const spawned = [];
-const recentBuilds = [];
 let lastFocusPos = null;
+let editMode = false;
+let selectedObj = null;
+let draggingObj = false;
+let toastHideTimer = null;
+const melActor = {id:'mel_home', label:'Mel Guardian (Sanctum)', x:0, y:0.72, z:3.2, rotY:0, scale:1.0, radius:1.3, isCoreMel:true};
+
+window.toggleInspector = function(){
+  const p = document.getElementById('inspector');
+  const lbl = document.getElementById('inspToggleLabel');
+  if (!p) return;
+  const col = p.classList.toggle('collapsed');
+  if (lbl) lbl.textContent = col ? 'Inspector ▾' : 'Inspector ▴';
+};
+
+function showToast(msg, opts){
+  const o = opts || {};
+  const toast = document.getElementById('buildToast');
+  const txt = document.getElementById('buildToastMsg');
+  const focusBtn = document.getElementById('btnBuildFocus');
+  if (!toast || !txt) return;
+  toast.classList.toggle('warn', !!o.warn);
+  txt.textContent = msg;
+  if (focusBtn) focusBtn.style.display = o.focus ? 'inline-block' : 'none';
+  toast.classList.add('visible');
+  if (toastHideTimer) clearTimeout(toastHideTimer);
+  if (!o.sticky) toastHideTimer = setTimeout(() => toast.classList.remove('visible'), o.duration || 5200);
+}
+
+function groundHeightAt(x, z){
+  const d0 = Math.hypot(x, z);
+  if (d0 < 4.2) return 0.70;
+  if (d0 < 7.5) return 0.35;
+  if (Math.hypot(x, z + 24) < 6.6) return 0.45;
+  if (Math.hypot(x - 24, z) < 7.6) return 0.45;
+  if (Math.hypot(x + 24, z) < 7.1) return 0.40;
+  return 0.0;
+}
 
 function buildMelAvatarOnPedestal(b){
-  b.prism(0, 0, 0, 0.55, 0.45, 0.28, 12, [0.06, 0.08, 0.12], 0);                       // obsidian pedestal
-  b.prism(0, 0.28, 0, 0.22, 0.28, 0.85, 8, [0.09, 0.38, 0.34], 0);                        // lower cloak
-  b.prism(0, 1.13, 0, 0.26, 0.20, 0.58, 8, [0.10, 0.68, 0.52], 0.1);                       // torso armor
-  b.box(0.24, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.5], 0.12);                           // pauldron R
-  b.box(-0.24, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.5], 0.12);                          // pauldron L
-  b.box(0.26, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                          // arm R
-  b.box(-0.26, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                         // arm L
+  b.prism(0, 0, 0, 0.65, 0.52, 0.28, 12, [0.07, 0.10, 0.15], 0);                             // obsidian pedestal
+  b.prism(0, 0.28, 0, 0.24, 0.30, 0.85, 8, [0.09, 0.38, 0.34], 0);                           // lower cloak
+  b.prism(0, 1.13, 0, 0.28, 0.22, 0.58, 8, [0.10, 0.68, 0.52], 0.1);                         // torso armor
+  b.box(0.25, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.50], 0.12);                          // pauldron R
+  b.box(-0.25, 1.28, 0, 0.16, 0.28, 0.22, [0.14, 0.62, 0.50], 0.12);                         // pauldron L
+  b.box(0.28, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                          // arm R
+  b.box(-0.28, 0.95, 0.05, 0.11, 0.52, 0.11, [0.92, 0.78, 0.70], 0);                         // arm L
   b.crystal(0, 1.46, 0.18, 0.10, 0.22, [0.25, 1.0, 0.82], 1.0);                              // emerald chest core
-  b.prism(0, 1.76, 0, 0.15, 0.13, 0.26, 10, [0.92, 0.78, 0.70], 0);                          // head
-  b.prism(0, 1.84, -0.05, 0.18, 0.12, 0.30, 10, [0.09, 0.16, 0.20], 0);                      // flowing hair
-  b.ring(0, 2.26, 0, 0.32, 0.035, 18, false, [0.35, 1.0, 0.85], 1.0);                         // guardian halo
-  b.crystal(0.5, 1.9, 0.2, 0.11, 0.24, [1.0, 0.82, 0.35], 1.0);                               // floating orb lantern
+  b.prism(0, 1.76, 0, 0.16, 0.14, 0.27, 10, [0.92, 0.78, 0.70], 0);                          // head
+  b.prism(0, 1.84, -0.05, 0.19, 0.13, 0.32, 10, [0.09, 0.16, 0.20], 0);                      // flowing hair
+  b.ring(0, 2.28, 0, 0.34, 0.038, 18, false, [0.35, 1.0, 0.85], 1.0);                        // guardian halo
+  b.crystal(0.54, 1.92, 0.2, 0.12, 0.26, [1.0, 0.82, 0.35], 1.0);                            // floating orb lantern
 }
+
+function buildCarMesh(b, col){
+  const body = col || [0.85, 0.18, 0.22];
+  const dark = [0.08, 0.10, 0.14];
+  const glass = [0.14, 0.26, 0.38];
+  const rim = [0.78, 0.84, 0.90];
+  // Lower chassis + sculpted hood & trunk
+  b.box(0, 0.58, 0, 1.92, 0.46, 4.15, body, 0.06);
+  b.box(0, 0.40, 0, 1.98, 0.16, 4.25, dark, 0);
+  // Sloped cabin / roof + tinted windshield & rear glass
+  b.box(0, 1.04, -0.15, 1.56, 0.50, 1.88, body, 0.05);
+  b.box(0, 1.04, 0.80, 1.48, 0.42, 0.26, glass, 0.22);   // front windshield
+  b.box(0, 1.04, -1.10, 1.48, 0.38, 0.24, glass, 0.18);  // rear glass
+  b.box(0.80, 1.04, -0.15, 0.06, 0.34, 1.50, glass, 0.18);
+  b.box(-0.80, 1.04, -0.15, 0.06, 0.34, 1.50, glass, 0.18);
+  // Rear spoiler
+  b.box(0, 1.00, -1.96, 1.76, 0.08, 0.26, dark, 0);
+  b.box(-0.62, 0.88, -1.96, 0.10, 0.22, 0.14, dark, 0);
+  b.box(0.62, 0.88, -1.96, 0.10, 0.22, 0.14, dark, 0);
+  // Glowing LED headlights (front +Z) and red taillights (rear -Z)
+  b.box(-0.62, 0.62, 2.09, 0.42, 0.14, 0.08, [1.0, 0.96, 0.80], 1.0);
+  b.box(0.62, 0.62, 2.09, 0.42, 0.14, 0.08, [1.0, 0.96, 0.80], 1.0);
+  b.box(-0.62, 0.64, -2.09, 0.48, 0.14, 0.08, [1.0, 0.16, 0.18], 1.0);
+  b.box(0.62, 0.64, -2.09, 0.48, 0.14, 0.08, [1.0, 0.16, 0.18], 1.0);
+  // 4 chunky wheels with bright alloy rims
+  for (const wx of [-0.98, 0.98]) {
+    for (const wz of [1.26, -1.26]) {
+      b.box(wx, 0.36, wz, 0.30, 0.72, 0.72, [0.06, 0.06, 0.08], 0);
+      b.box(wx + (wx > 0 ? 0.14 : -0.14), 0.36, wz, 0.06, 0.40, 0.40, rim, 0.15);
+    }
+  }
+}
+
+function buildBoatMesh(b, col){
+  b.box(0, 0.45, 0, 1.75, 0.55, 3.8, [0.34, 0.22, 0.14], 0);
+  b.prism(0, 0.15, 2.25, 0.90, 0.10, 0.70, 4, [0.38, 0.24, 0.15], 0);
+  b.prism(0, 0.70, 0, 0.10, 0.07, 3.1, 8, [0.46, 0.32, 0.18], 0);
+  b.box(0, 2.25, 0.35, 0.10, 2.1, 1.65, col, 0.35);
+  b.crystal(0, 3.95, 0, 0.16, 0.36, [1.0, 0.84, 0.36], 1.0);
+}
+
+function buildFurnitureMesh(b, col){
+  b.box(0, 0.92, 0, 1.9, 0.12, 1.2, [0.36, 0.24, 0.15], 0);
+  for (const lx of [-0.82, 0.82]) for (const lz of [-0.48, 0.48]) b.box(lx, 0.46, lz, 0.11, 0.92, 0.11, [0.24, 0.15, 0.09], 0);
+  b.box(0, 0.50, 1.05, 1.4, 0.10, 0.46, [0.34, 0.22, 0.13], 0);
+  b.box(0, 0.85, 1.24, 1.4, 0.62, 0.08, [0.34, 0.22, 0.13], 0);
+  b.crystal(0, 1.24, 0, 0.16, 0.36, col, 1.0);
+}
+
+function buildBridgeMesh(b, col){
+  b.box(0, 0.32, 0, 2.4, 0.24, 5.2, [0.16, 0.20, 0.26], 0);
+  for (const sx of [-1.12, 1.12]) {
+    for (const sz of [-2.2, 0, 2.2]) {
+      b.prism(sx, 0.44, sz, 0.14, 0.11, 1.15, 6, [0.12, 0.16, 0.22], 0);
+      b.crystal(sx, 1.72, sz, 0.12, 0.24, col, 0.95);
+    }
+    b.box(sx, 1.18, 0, 0.08, 0.08, 4.6, col, 0.55);
+  }
+}
+
+const SUPPORTED_BLUEPRINTS_HINT = 'car, Mel avatar, house, tree, portal, tower, fountain, boat, chair/table, bridge, crystal';
+function classifyPrompt(low){
+  if (/(^|\\b)(car|cars|vehicle|truck|suv|sedan|coupe|cybertruck|auto|automobile|sports\\s*car|race\\s*car|buggy|jeep)(\\b|$)/.test(low)) return 'car';
+  if (/(^|\\b)(avatar|mel|melete|meld|character|guardian|npc|person|hero|statue|woman|man)(\\b|$)/.test(low)) return 'avatar';
+  if (/(^|\\b)(boat|ship|yacht|spaceship|vessel|sailboat)(\\b|$)/.test(low)) return 'boat';
+  if (/(^|\\b)(table|chair|bench|desk|sofa|furniture|couch|seat)(\\b|$)/.test(low)) return 'furniture';
+  if (/(^|\\b)(bridge|walkway|stairs|ramp)(\\b|$)/.test(low)) return 'bridge';
+  if (/(^|\\b)(portal|arch|gate|ring|doorway)(\\b|$)/.test(low)) return 'portal';
+  if (/(^|\\b)(tree|forest|garden|plant|pine|oak|grove)(\\b|$)/.test(low)) return 'tree';
+  if (/(^|\\b)(house|home|pavilion|cabin|shop|stall|hut|temple|cottage)(\\b|$)/.test(low)) return 'house';
+  if (/(^|\\b)(fountain|pool|water|well|pond)(\\b|$)/.test(low)) return 'fountain';
+  if (/(^|\\b)(tower|pillar|building|castle|lantern|monolith|spire|lighthouse)(\\b|$)/.test(low)) return 'tower';
+  if (/(^|\\b)(crystal|gem|shard|prism|obelisk|cluster|rock|stone)(\\b|$)/.test(low)) return 'crystal';
+  return null;
+}
+
 function addSpawnedMesh(kind, x, z, col, label, archKind){
   const b = makeBuilder();
-  const low = String(label || kind || '').toLowerCase();
-  let focusY = 1.4;
-  if (archKind === 'avatar' || /avatar|mel|melete|character|guardian|npc|person|hero/.test(low)) {
+  const k = archKind || kind;
+  let focusY = 1.4, hitR = 1.6;
+  if (k === 'car') {
+    buildCarMesh(b, col);
+    focusY = 1.15; hitR = 2.4;
+  } else if (k === 'avatar') {
     buildMelAvatarOnPedestal(b);
-    focusY = 1.35;
-  } else if (archKind === 'portal' || /portal|arch|gate|ring/.test(low)) {
+    focusY = 1.45; hitR = 1.4;
+  } else if (k === 'boat') {
+    buildBoatMesh(b, col);
+    focusY = 1.6; hitR = 2.4;
+  } else if (k === 'furniture') {
+    buildFurnitureMesh(b, col);
+    focusY = 1.0; hitR = 1.5;
+  } else if (k === 'bridge') {
+    buildBridgeMesh(b, col);
+    focusY = 1.2; hitR = 2.6;
+  } else if (k === 'portal') {
     b.prism(-1.35, 0, 0, 0.24, 0.19, 3.2, 6, [0.09, 0.12, 0.17], 0);
     b.prism( 1.35, 0, 0, 0.24, 0.19, 3.2, 6, [0.09, 0.12, 0.17], 0);
     b.ring(0, 1.7, 0, 1.35, 0.15, 20, true, col, 1.0);
     b.crystal(0, 3.35, 0, 0.2, 0.4, col, 1.0);
-    focusY = 1.7;
-  } else if (archKind === 'tree' || /tree|forest|garden|plant/.test(low)) {
-    b.prism(0, 0, 0, 0.2, 0.14, 1.4, 6, [0.26, 0.15, 0.08], 0);
-    b.crystal(0, 1.75, 0, 1.05, 1.5, [0.13, 0.68, 0.28], 0.15);
-    b.crystal(0, 2.45, 0, 0.78, 1.15, [0.2, 0.78, 0.34], 0.15);
+    focusY = 1.7; hitR = 2.0;
+  } else if (k === 'tree') {
+    b.prism(0, 0, 0, 0.24, 0.15, 1.6, 6, [0.28, 0.16, 0.09], 0);
+    b.crystal(0, 1.9, 0, 1.15, 1.6, [0.13, 0.68, 0.28], 0.12);
+    b.crystal(0, 2.65, 0, 0.82, 1.2, [0.20, 0.78, 0.34], 0.14);
     for (let i = 0; i < 4; i++) {
       const a = (i / 4) * Math.PI * 2 + 0.6;
-      b.crystal(Math.cos(a) * 0.5, 2.0 + (i % 2) * 0.5, Math.sin(a) * 0.5, 0.09, 0.18, [1.0, 0.75, 0.25], 1.0);
+      b.crystal(Math.cos(a) * 0.55, 2.1 + (i % 2) * 0.45, Math.sin(a) * 0.55, 0.10, 0.20, [1.0, 0.78, 0.28], 1.0);
     }
-    focusY = 1.6;
-  } else if (archKind === 'house' || /house|home|pavilion|cabin|shop|stall/.test(low)) {
+    focusY = 1.7; hitR = 1.8;
+  } else if (k === 'house') {
     b.box(0, 0.1, 0, 3.4, 0.2, 2.8, [0.12, 0.11, 0.10], 0);
-    b.box(0, 1.15, 0, 3.0, 1.9, 2.4, [0.28, 0.2, 0.15], 0);
-    b.prism(0, 2.1, 0, 1.95, 0.0, 1.25, 4, [0.5, 0.24, 0.14], 0.05);
+    b.box(0, 1.15, 0, 3.0, 1.9, 2.4, [0.28, 0.20, 0.15], 0);
+    b.prism(0, 2.1, 0, 1.95, 0.0, 1.25, 4, [0.50, 0.24, 0.14], 0.05);
     b.box(0, 1.05, 1.21, 0.7, 1.5, 0.06, [0.95, 0.72, 0.32], 1.0);
     b.crystal(0.95, 2.55, 1.05, 0.16, 0.32, [1.0, 0.82, 0.35], 1.0);
-    focusY = 1.6;
-  } else if (archKind === 'fountain' || /fountain|pool|water/.test(low)) {
+    focusY = 1.6; hitR = 2.4;
+  } else if (k === 'fountain') {
     b.prism(0, 0, 0, 1.55, 1.35, 0.5, 16, [0.13, 0.14, 0.18], 0);
     b.prism(0, 0.5, 0, 1.15, 1.0, 0.42, 16, [0.16, 0.18, 0.22], 0);
-    b.prism(0, 0.92, 0, 0.55, 0.42, 0.55, 10, [0.18, 0.2, 0.25], 0);
+    b.prism(0, 0.92, 0, 0.55, 0.42, 0.55, 10, [0.18, 0.20, 0.25], 0);
     for (let i = 0; i < 3; i++) {
       const a = (i / 3) * Math.PI * 2;
       b.crystal(Math.cos(a) * 0.35, 1.6, Math.sin(a) * 0.35, 0.15, 0.55 + i * 0.14, [0.32, 0.72, 1.0], 1.0);
     }
-    focusY = 1.4;
-  } else if (archKind === 'tower' || /tower|pillar|building|castle|lantern|monolith/.test(low)) {
+    focusY = 1.4; hitR = 1.9;
+  } else if (k === 'tower') {
     b.prism(0, 0, 0, 0.9, 0.5, 5.2, 6, [0.11, 0.15, 0.22], 0);
     b.crystal(0, 5.8, 0, 0.55, 1.4, col, 1.0);
-    focusY = 3.0;
+    focusY = 2.8; hitR = 1.7;
   } else {
-    // Default: faceted crystal cluster on carved plinth
     b.prism(0, 0, 0, 0.95, 0.78, 0.28, 8, [0.13, 0.15, 0.19], 0);
     b.crystal(0, 1.2, 0, 0.65, 2.2, col, 0.95);
     b.crystal(0.7, 0.7, 0.4, 0.35, 1.2, [1.0, 0.82, 0.38], 0.9);
-    focusY = 1.3;
+    focusY = 1.3; hitR = 1.5;
   }
-  spawned.push({mesh: b.build(), x, y: 0, z, spin: kind !== 'tower', birth: performance.now(), isBuild: !!label, archKind});
+  const gy = groundHeightAt(x, z);
+  const ent = {
+    mesh: b.build(), x, y: gy, z,
+    rotY: 0, scale: 1.0, radius: hitR, focusY,
+    spin: k === 'crystal',
+    birth: performance.now(),
+    isBuild: true,
+    archKind: k,
+    label: label || k,
+  };
+  spawned.push(ent);
   document.getElementById('entStat').textContent = String(14 + spawned.length);
-  return {x, y: focusY, z};
+  renderBuildList();
+  return ent;
+}
+
+function computeClearSpawnSpot(){
+  // Spawn right in front of the current camera view on open ground/dais with gentle slot spread
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+  const slot = spawned.length;
+  const spread = ((slot % 3) - 1) * 2.2;
+  const fwd = Math.min(5.2, Math.max(3.2, dist * 0.34));
+  let x = target[0] + fx * fwd + rx * spread;
+  let z = target[2] + fz * fwd + rz * spread;
+  // Avoid clipping into the center spinning crystal pedestal at (0,0)
+  if (Math.hypot(x, z) < 2.6) { x += rx * 3.4 + 2.2; z += rz * 3.4; }
+  return [x, z];
+}
+
+function focusEntity(ent){
+  if (!ent) return;
+  lastFocusPos = [ent.x, (ent.y || 0) + (ent.focusY || 1.4), ent.z];
+  goalTarget = lastFocusPos.slice();
+  dist = Math.min(11.5, Math.max(7.5, (ent.radius || 1.6) * 4.5));
+  autoOrbit = false;
+  const ab = document.getElementById('btnAuto');
+  if (ab) ab.textContent = 'Auto-Orbit: OFF';
 }
 function focusBuildToast(){
-  if (lastFocusPos) { goalTarget = [lastFocusPos[0], lastFocusPos[1], lastFocusPos[2]]; dist = 10; autoOrbit = false; }
+  if (lastFocusPos) {
+    goalTarget = [lastFocusPos[0], lastFocusPos[1], lastFocusPos[2]];
+    dist = 10; autoOrbit = false;
+    const ab = document.getElementById('btnAuto');
+    if (ab) ab.textContent = 'Auto-Orbit: OFF';
+  }
 }
+window.focusBuildToast = focusBuildToast;
+
 function renderBuildList(){
   const items = document.getElementById('buildListItems');
   if (!items) return;
-  if (!recentBuilds.length) return;
-  items.innerHTML = recentBuilds.map((b, i) =>
-    '<div class="bl-item" data-i="' + i + '">' + b.label.replace(/</g, '&lt;') + '</div>').join('');
-  items.querySelectorAll('.bl-item').forEach(el => {
-    el.addEventListener('click', () => {
-      const idx = parseInt(el.getAttribute('data-i'), 10);
-      const ent = spawned[recentBuilds.length - 1 - idx];
-      if (ent) { goalTarget = [ent.x, ent.y || 1.2, ent.z]; dist = 10; autoOrbit = false; }
-    });
-  });
+  if (!spawned.length) {
+    items.innerHTML = '<div style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div>';
+    return;
+  }
+  const recent = spawned.slice(-6).reverse();
+  items.innerHTML = '';
+  for (const ent of recent) {
+    const row = document.createElement('div');
+    row.className = 'bl-item';
+    row.textContent = ent.label + ' [' + ent.archKind + ']';
+    row.onclick = () => { focusEntity(ent); if (editMode) selectObject(ent); };
+    items.appendChild(row);
+  }
 }
+
+function updateEditHud(){
+  const bar = document.getElementById('editBar');
+  const lbl = document.getElementById('editSelLabel');
+  const btn = document.getElementById('btnEditMode');
+  if (btn) {
+    btn.textContent = 'Edit World: ' + (editMode ? 'ON' : 'OFF');
+    btn.classList.toggle('edit-on', editMode);
+  }
+  if (bar) bar.classList.toggle('visible', editMode);
+  C.style.cursor = editMode ? (draggingObj ? 'grabbing' : 'pointer') : 'grab';
+  if (lbl) {
+    lbl.textContent = selectedObj
+      ? ('Selected: ' + selectedObj.label + ' · Drag to move')
+      : 'EDIT MODE · Click any 3D object to pick up & drag';
+  }
+}
+function selectObject(obj){ selectedObj = obj || null; updateEditHud(); }
+window.toggleEditMode = function(){
+  editMode = !editMode;
+  if (!editMode) { selectedObj = null; draggingObj = false; }
+  else { autoOrbit = false; const ab = document.getElementById('btnAuto'); if (ab) ab.textContent = 'Auto-Orbit: OFF'; }
+  updateEditHud();
+};
+window.editRotate = function(rad){ if (selectedObj) selectedObj.rotY = (selectedObj.rotY || 0) + rad; };
+window.editScale = function(mult){ if (selectedObj) selectedObj.scale = Math.max(0.35, Math.min(3.5, (selectedObj.scale || 1.0) * mult)); };
+window.editDelete = function(){
+  if (!selectedObj || selectedObj.isCoreMel) {
+    if (selectedObj && selectedObj.isCoreMel) showToast('Sanctum Mel Guardian can be moved, not deleted.', {warn:true});
+    return;
+  }
+  const idx = spawned.indexOf(selectedObj);
+  if (idx >= 0) {
+    spawned.splice(idx, 1);
+    selectedObj = null;
+    document.getElementById('entStat').textContent = String(14 + spawned.length);
+    renderBuildList();
+    updateEditHud();
+    showToast('Deleted selected 3D object.', {});
+  }
+};
+
 window.spawnMelAvatar = function(){
-  const a = Math.random()*Math.PI*2, r = 3.5 + Math.random()*5;
-  addSpawnedMesh('avatar', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [0.25, 1.0, 0.82], 'mel_avatar', 'avatar');
-  document.getElementById('diag').textContent = 'Spawned 3D Mel Guardian Avatar!';
+  const [x, z] = computeClearSpawnSpot();
+  const ent = addSpawnedMesh('avatar', x, z, [0.25, 1.0, 0.82], 'Mel Guardian Avatar', 'avatar');
+  focusEntity(ent);
+  document.getElementById('diag').textContent = 'Built 3D Mel Guardian Avatar right in front of you!';
+  showToast('✓ Built 3D Mel Avatar right in front of you!', {focus:true});
+};
+window.spawnCar = function(){
+  const [x, z] = computeClearSpawnSpot();
+  const ent = addSpawnedMesh('car', x, z, [0.90, 0.22, 0.26], '3D Sports Car', 'car');
+  focusEntity(ent);
+  document.getElementById('diag').textContent = 'Built 3D Sports Car right in front of you!';
+  showToast('✓ Built 3D Sports Car right in front of you!', {focus:true});
 };
 window.spawnCrystalCluster = function(){
-  const a = Math.random()*Math.PI*2, r = 4.5 + Math.random()*5;
-  addSpawnedMesh('crystal', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [0.20, 0.98, 0.80], '', 'crystal');
-  document.getElementById('diag').textContent = 'Spawned glowing 3D crystal cluster into live scene!';
+  const [x, z] = computeClearSpawnSpot();
+  const ent = addSpawnedMesh('crystal', x, z, [0.20, 0.98, 0.80], 'Crystal Cluster', 'crystal');
+  focusEntity(ent);
+  document.getElementById('diag').textContent = 'Spawned glowing 3D crystal cluster!';
+  showToast('✓ Built Crystal Cluster right in front of you!', {focus:true});
 };
 window.spawnTower = function(){
-  const a = Math.random()*Math.PI*2, r = 5.5 + Math.random()*6;
-  addSpawnedMesh('tower', target[0]+Math.cos(a)*r, target[2]+Math.sin(a)*r, [1.0, 0.75, 0.30], '', 'tower');
-  document.getElementById('diag').textContent = 'Constructed obsidian lantern tower into live scene!';
+  const [x, z] = computeClearSpawnSpot();
+  const ent = addSpawnedMesh('tower', x, z, [1.0, 0.75, 0.30], 'Lantern Tower', 'tower');
+  focusEntity(ent);
+  document.getElementById('diag').textContent = 'Constructed obsidian lantern tower!';
+  showToast('✓ Built Lantern Tower right in front of you!', {focus:true});
 };
 
 // Camera & Room Presets
@@ -895,13 +1158,14 @@ function mat4LookAt(eye, tgt){
     -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1
   ]);
 }
-function mat4TRS(x,y,z, ry, rx){
+function mat4TRS(x,y,z, ry, rx, sc){
+  const s = sc || 1.0;
   const cy=Math.cos(ry), sy=Math.sin(ry), cx=Math.cos(rx||0), sx=Math.sin(rx||0);
   return new Float32Array([
-    cy, sx*sy, cx*sy, 0,
-    0,  cx,    -sx,   0,
-    -sy,sx*cy, cx*cy, 0,
-    x,  y,     z,     1
+    cy*s,  sx*sy*s, cx*sy*s, 0,
+    0,     cx*s,    -sx*s,   0,
+    -sy*s, sx*cy*s, cx*cy*s, 0,
+    x,     y,       z,       1
   ]);
 }
 function drawMesh(m, modelMat){
@@ -923,17 +1187,101 @@ function resize(){
 }
 window.addEventListener('resize', resize); resize();
 
+function getEye(){
+  return [
+    target[0] + Math.sin(yaw) * Math.cos(pitch) * dist,
+    target[1] + Math.sin(pitch) * dist,
+    target[2] + Math.cos(yaw) * Math.cos(pitch) * dist,
+  ];
+}
+function screenToRay(clientX, clientY){
+  const rect = C.getBoundingClientRect();
+  const ndcX = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+  const ndcY = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+  const eye = getEye();
+  let fx = target[0]-eye[0], fy = target[1]-eye[1], fz = target[2]-eye[2];
+  let fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  // Right vector = normalize(cross(forward, up(0,1,0))) = (-fz, 0, fx)
+  let rx = -fz, ry = 0, rz = fx;
+  let rl = Math.hypot(rx, rz) || 1; rx /= rl; rz /= rl;
+  // Up vector = cross(right, forward)
+  const ux = ry*fz - rz*fy, uy = rz*fx - rx*fz, uz = rx*fy - ry*fx;
+  const tanHalf = Math.tan(0.92 / 2);
+  const asp = rect.width / Math.max(1, rect.height);
+  let dx = fx + rx * ndcX * tanHalf * asp + ux * ndcY * tanHalf;
+  let dy = fy + ry * ndcX * tanHalf * asp + uy * ndcY * tanHalf;
+  let dz = fz + rz * ndcX * tanHalf * asp + uz * ndcY * tanHalf;
+  const dl = Math.hypot(dx, dy, dz) || 1;
+  return {o: eye, d: [dx/dl, dy/dl, dz/dl]};
+}
+function rayPickObject(ray){
+  const candidates = spawned.concat([melActor]);
+  let best = null, bestT = 1e9;
+  for (const obj of candidates) {
+    const cy = (obj.y || 0) + (obj.focusY || 1.2) * (obj.scale || 1.0);
+    const ocx = obj.x - ray.o[0], ocy = cy - ray.o[1], ocz = obj.z - ray.o[2];
+    const proj = ocx*ray.d[0] + ocy*ray.d[1] + ocz*ray.d[2];
+    if (proj < 0.2) continue;
+    const d2 = (ocx*ocx + ocy*ocy + ocz*ocz) - proj*proj;
+    const r = (obj.radius || 1.6) * (obj.scale || 1.0) * 1.15;
+    if (d2 <= r*r && proj < bestT) { bestT = proj; best = obj; }
+  }
+  return best;
+}
+function rayGroundHit(ray, planeY){
+  if (Math.abs(ray.d[1]) < 1e-4) return null;
+  const t = (planeY - ray.o[1]) / ray.d[1];
+  if (t < 0.2 || t > 120) return null;
+  return [ray.o[0] + ray.d[0]*t, ray.o[2] + ray.d[2]*t];
+}
+
 let drag = false, lx = 0, ly = 0;
-C.addEventListener('mousedown', e => { drag = true; lx = e.clientX; ly = e.clientY; autoOrbit = false; document.getElementById('btnAuto').textContent = 'Auto-Orbit: OFF'; });
-window.addEventListener('mouseup', () => { drag = false; });
+C.addEventListener('mousedown', e => {
+  lx = e.clientX; ly = e.clientY;
+  autoOrbit = false; document.getElementById('btnAuto').textContent = 'Auto-Orbit: OFF';
+  if (editMode) {
+    const ray = screenToRay(e.clientX, e.clientY);
+    const hit = rayPickObject(ray);
+    if (hit) {
+      selectObject(hit);
+      draggingObj = true;
+      updateEditHud();
+      return;
+    }
+    selectObject(null);
+  }
+  drag = true;
+});
+window.addEventListener('mouseup', () => { drag = false; draggingObj = false; if (editMode) updateEditHud(); });
 window.addEventListener('mousemove', e => {
+  if (editMode && draggingObj && selectedObj) {
+    const ray = screenToRay(e.clientX, e.clientY);
+    const pt = rayGroundHit(ray, selectedObj.y || 0);
+    if (pt) {
+      selectedObj.x = Math.max(-44, Math.min(44, pt[0]));
+      selectedObj.z = Math.max(-44, Math.min(44, pt[1]));
+      selectedObj.y = groundHeightAt(selectedObj.x, selectedObj.z);
+    }
+    return;
+  }
   if (!drag) return;
   yaw += (e.clientX - lx) * 0.007;
   pitch = Math.max(0.06, Math.min(1.25, pitch + (e.clientY - ly) * 0.006));
   lx = e.clientX; ly = e.clientY;
 });
 C.addEventListener('wheel', e => { dist = Math.max(4.5, Math.min(42, dist + e.deltaY * 0.015)); e.preventDefault(); }, {passive:false});
-window.addEventListener('keydown', e => { if (document.activeElement && document.activeElement.tagName === 'INPUT') return; keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keydown', e => {
+  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+  if (e.key === 'Tab') { e.preventDefault(); window.toggleEditMode(); return; }
+  if (e.key === 'Escape' && editMode) { window.toggleEditMode(); return; }
+  if (editMode && selectedObj) {
+    if (e.key.toLowerCase() === 'r') { window.editRotate(Math.PI / 4); return; }
+    if (e.key === '+' || e.key === '=') { window.editScale(1.18); return; }
+    if (e.key === '-' || e.key === '_') { window.editScale(0.85); return; }
+    if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); window.editDelete(); return; }
+  }
+  keys[e.key.toLowerCase()] = true;
+});
 window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
 document.getElementById('cmd').addEventListener('keydown', e => { if (e.key === 'Enter') window.sendCmd(); });
 
@@ -948,6 +1296,8 @@ function frame(now){
     const fps = Math.round(fpsFrames * 1000 / (now - fpsLast));
     const tris = Math.round((staticWorld.count + coreMesh.count + melMesh.count + astroMesh.count + partMesh.count + spawned.reduce((a,s)=>a+s.mesh.count,0)) / 3);
     document.getElementById('perfStat').textContent = fps + ' fps · ' + tris + ' tris';
+    const ms = document.getElementById('miniStat');
+    if (ms) ms.textContent = fps + ' fps · ' + (14 + spawned.length) + ' objs';
     fpsFrames = 0; fpsLast = now;
   }
   if (autoOrbit) yaw += dt * 0.16;
@@ -961,11 +1311,7 @@ function frame(now){
   if (keys['q']) { goalTarget[1] = Math.max(0.8, goalTarget[1] - spd*0.6); }
   for (let i=0;i<3;i++) target[i] += (goalTarget[i] - target[i]) * Math.min(1, dt * 6);
 
-  const eye = [
-    target[0] + Math.sin(yaw) * Math.cos(pitch) * dist,
-    target[1] + Math.sin(pitch) * dist,
-    target[2] + Math.cos(yaw) * Math.cos(pitch) * dist,
-  ];
+  const eye = getEye();
   const at = ATMOS[atmosIdx];
   gl.clearColor(at.fog[0], at.fog[1], at.fog[2], 1.0);
   gl.enable(gl.DEPTH_TEST);
@@ -984,19 +1330,22 @@ function frame(now){
   gl.uniform1f(loc.uTime, t);
 
   drawMesh(staticWorld, mat4Ident());
-  drawMesh(coreMesh, mat4TRS(0, 2.7 + Math.sin(t*2.1)*0.28, 0, t*0.9, Math.sin(t)*0.18));
-  drawMesh(melMesh, mat4TRS(0, 0.72 + Math.sin(t*2.4)*0.04, 3.2, Math.sin(t*0.5)*0.25, 0));
-  drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35));
-  drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0));
+  drawMesh(coreMesh, mat4TRS(0, 2.7 + Math.sin(t*2.1)*0.28, 0, t*0.9, Math.sin(t)*0.18, 1.0));
+  drawMesh(melMesh, mat4TRS(melActor.x, melActor.y + Math.sin(t*2.4)*0.04, melActor.z, (melActor.rotY || 0) + Math.sin(t*0.5)*0.25, 0, melActor.scale || 1.0));
+  drawMesh(astroMesh, mat4TRS(0, 4.6, -24, t*0.55, t*0.35, 1.0));
+  drawMesh(partMesh, mat4TRS(0, Math.sin(t*0.8)*0.45, 0, t*0.08, 0, 1.0));
   for (const s of spawned){
     const age = (now - s.birth) / 1000.0;
     const riseT = Math.min(1, age / 0.85);
     const ease = 1 - Math.pow(1 - riseT, 3);
-    const riseY = s.y - 2.6 * (1 - ease);
-    drawMesh(s.mesh, mat4TRS(s.x, riseY, s.z, s.spin ? t*0.6 : 0, 0));
+    const riseY = s.y - 2.4 * (1 - ease);
+    drawMesh(s.mesh, mat4TRS(s.x, riseY, s.z, (s.rotY || 0) + (s.spin ? t*0.6 : 0), 0, s.scale || 1.0));
     if (s.isBuild && age < 2.2){
-      drawMesh(beaconMesh, mat4TRS(s.x, 0.02, s.z, t * 1.6, 0));
+      drawMesh(beaconMesh, mat4TRS(s.x, s.y + 0.06, s.z, t * 1.6, 0, s.scale || 1.0));
     }
+  }
+  if (editMode && selectedObj) {
+    drawMesh(selectRingMesh, mat4TRS(selectedObj.x, selectedObj.y + 0.04, selectedObj.z, t * 1.2, 0, (selectedObj.scale || 1.0) * Math.max(0.85, (selectedObj.radius || 1.6) / 1.7)));
   }
 
   requestAnimationFrame(frame);
@@ -1016,41 +1365,43 @@ poll(); setInterval(poll, 4000);
 window.buildPromptIn3D = async function(text, labelOverride){
   const v = String(text || '').trim(); if (!v) return;
   const low = v.toLowerCase();
-  let col = [0.20, 0.98, 0.80];
+  const archKind = classifyPrompt(low);
+  if (!archKind) {
+    const warnMsg = 'No 3D blueprint for "' + v + '" yet — try: ' + SUPPORTED_BLUEPRINTS_HINT;
+    document.getElementById('diag').textContent = warnMsg;
+    showToast(warnMsg, {warn:true, duration:6500});
+    return;
+  }
+  let col = archKind === 'car' ? [0.90, 0.22, 0.26] : [0.20, 0.98, 0.80];
   if (/gold|amber|yellow|sunset|orange|warm|lantern/.test(low)) col = [1.0, 0.78, 0.30];
-  else if (/red|crimson|blood|fire/.test(low)) col = [0.95, 0.22, 0.28];
-  else if (/blue|cyan|ocean|ice|aqua|frost/.test(low)) col = [0.25, 0.72, 1.0];
+  else if (/red|crimson|blood|fire|ferrari|sport/.test(low)) col = [0.95, 0.20, 0.24];
+  else if (/blue|cyan|ocean|ice|aqua|frost/.test(low)) col = [0.22, 0.68, 1.0];
   else if (/purple|violet|amethyst|royal/.test(low)) col = [0.62, 0.32, 1.0];
   else if (/pink|magenta|rose/.test(low)) col = [1.0, 0.38, 0.72];
-  else if (/silver|white|ghost|ivory/.test(low)) col = [0.92, 0.94, 0.98];
-  else if (/emerald|green|jade|forest|nature/.test(low)) col = [0.20, 1.0, 0.62];
-  let archKind = 'crystal';
-  if (/avatar|mel|melete|character|guardian|npc|person|hero/.test(low)) archKind = 'avatar';
-  else if (/portal|arch|gate|ring/.test(low)) archKind = 'portal';
-  else if (/tree|forest|garden|plant/.test(low)) archKind = 'tree';
-  else if (/house|home|pavilion|cabin|shop|stall/.test(low)) archKind = 'house';
-  else if (/fountain|pool|water/.test(low)) archKind = 'fountain';
-  else if (/tower|pillar|building|castle|lantern|monolith/.test(low)) archKind = 'tower';
-  const cx = target[0] + Math.sin(yaw) * 2.8, cz = target[2] + Math.cos(yaw) * 2.8;
+  else if (/silver|white|ghost|ivory|grey|gray/.test(low)) col = [0.88, 0.91, 0.96];
+  else if (/black|obsidian|matte|stealth/.test(low)) col = [0.16, 0.19, 0.24];
+  else if (/emerald|green|jade|forest|nature/.test(low)) col = [0.18, 0.88, 0.56];
+
+  const [cx, cz] = computeClearSpawnSpot();
   const label = (labelOverride && String(labelOverride).trim()) || v;
-  const pos = addSpawnedMesh(archKind, cx, cz, col, label, archKind);
-  lastFocusPos = [pos.x, pos.y, pos.z];
-  goalTarget = [pos.x, pos.y, pos.z];
-  autoOrbit = false; dist = 12;
-  const toast = document.getElementById('buildToast'), msg = document.getElementById('buildToastMsg'), focusBtn = document.getElementById('btnBuildFocus');
-  if (toast) { toast.classList.add('visible'); if (msg) msg.textContent = 'Building in 3D: "' + label + '"...'; if (focusBtn) focusBtn.style.display = 'none'; }
-  const btn = document.getElementById('btnBuild3D'); if (btn) { btn.disabled = true; btn.textContent = 'Building...'; }
-  document.getElementById('diag').textContent = 'Simulating: "' + v + '"...';
+  const btn = document.getElementById('btnBuild3D');
+  if (btn) { btn.disabled = true; btn.textContent = 'Building...'; }
+  showToast('⚡ Building "' + label + '" (' + archKind + ') in 3D...', {sticky:true});
+
+  const ent = addSpawnedMesh(archKind, cx, cz, col, label, archKind);
+  focusEntity(ent);
+  document.getElementById('diag').textContent = 'Building ' + archKind + ' ("' + v + '") & syncing Merkle state...';
   try{
     const r = await fetch('/v1/omniworld/imagine', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:v})});
     const d = await r.json();
-    document.getElementById('diag').textContent = 'World updated (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') \u00b7 ' + v;
-    if (toast && msg) { msg.textContent = 'Built ' + label + ' right in front of you!'; if (focusBtn) focusBtn.style.display = 'inline-block'; }
-    recentBuilds.push({label, x: cx, z: cz, kind: archKind});
-    if (recentBuilds.length > 6) recentBuilds.shift();
-    renderBuildList();
-  }catch(e){ document.getElementById('diag').textContent = 'Spawned locally (' + e.message + ')'; }
-  finally{ if (btn) { btn.disabled = false; btn.textContent = 'Build in 3D'; } }
+    document.getElementById('diag').textContent = '✓ Built ' + archKind + ' (' + (d.status || (d.ok ? 'verified' : 'applied')) + ') · ' + v;
+    showToast('✓ Built ' + label + ' (' + archKind + ') right in front of you!', {focus:true});
+  }catch(e){
+    document.getElementById('diag').textContent = '✓ Built ' + archKind + ' locally (' + e.message + ')';
+    showToast('✓ Built ' + label + ' right in front of you!', {focus:true});
+  }finally{
+    if (btn) { btn.disabled = false; btn.textContent = 'Build in 3D'; }
+  }
 };
 window.sendCmd = async function(){
   const inp = document.getElementById('cmd');
