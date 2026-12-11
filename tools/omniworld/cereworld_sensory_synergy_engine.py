@@ -560,8 +560,12 @@ class MultiWorldRegistry:
         self._revs: dict[str, int] = {}
         self._deltas: dict[str, deque[dict[str, Any]]] = {}
 
+    @staticmethod
+    def _norm_world_id(world_id: str) -> str:
+        return str(world_id).strip()[:64] or "default"
+
     def ensure_world(self, world_id: str) -> UnifiedMerkleWorldState:
-        wid = str(world_id).strip()[:64] or "default"
+        wid = self._norm_world_id(world_id)
         with self._lock:
             if wid not in self._worlds:
                 if len(self._worlds) >= self.max_worlds:
@@ -573,27 +577,29 @@ class MultiWorldRegistry:
 
     def update_world(self, world_id: str, entity_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            w = self.ensure_world(world_id)
+            wid = self._norm_world_id(world_id)
+            w = self.ensure_world(wid)
             before = w.merkle_root()
-            w.apply_delta({"entities": {entity_id: patch}})
+            w.apply_delta({"scene_3d": {"entities": [{"prim_id": entity_id, **patch}]}})
             after = w.merkle_root()
-            self._revs[world_id] += 1
-            rev = self._revs[world_id]
+            self._revs[wid] += 1
+            rev = self._revs[wid]
             delta = {
-                "world_id": world_id,
+                "world_id": wid,
                 "rev": rev,
                 "before_merkle": before,
                 "after_merkle": after,
                 "entity_id": entity_id,
                 "patch": patch,
             }
-            self._deltas[world_id].append(delta)
+            self._deltas[wid].append(delta)
             return delta
 
     def get_deltas_since(self, world_id: str, since_rev: int = 0) -> list[dict[str, Any]]:
         with self._lock:
-            self.ensure_world(world_id)
-            return [d for d in self._deltas[world_id] if int(d["rev"]) > int(since_rev)]
+            wid = self._norm_world_id(world_id)
+            self.ensure_world(wid)
+            return [d for d in self._deltas[wid] if int(d["rev"]) > int(since_rev)]
 
     def summary(self) -> dict[str, Any]:
         with self._lock:

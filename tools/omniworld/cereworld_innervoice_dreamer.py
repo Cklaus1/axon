@@ -44,6 +44,7 @@ import cinema_music_video_pipeline as cmp  # noqa: E402
 import media_export as me  # noqa: E402
 from cereworld_sensory_synergy_engine import (  # noqa: E402
     AsyncInterruptBus,
+    EntityIdentityBible,
     InverseGraphicsEncoder,
     SensoryProjectorGraft,
 )
@@ -352,8 +353,6 @@ class BusinessProductCounterfactualSim:
         horizon_months: int = 6,
         seed: int = 42,
     ) -> dict[str, Any]:
-        rng = np.random.default_rng(int(seed))
-
         def _run_arm(params: dict[str, float], r_gen: np.random.Generator) -> np.ndarray:
             leads = float(params.get("monthly_leads", 1000.0))
             conv = float(np.clip(params.get("onboarding_conv", 0.12), 0.01, 0.95))
@@ -654,6 +653,96 @@ class CereWorldInnerVoiceDreamer:
             "consolidated_count": written,
             "macro_skills": macro_skills,
             "out_jsonl": str(out_path),
+        }
+
+    def design_melete_avatar(
+        self,
+        concept_prompt: str = 'calm luminous architect in midnight indigo and cyan rim light',
+        n_iters: int = 2,
+        out_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Generate & refine Melete's 3D avatar look across n_iters passes; lock winner into EntityIdentityBible."""
+        best_taste = -1.0
+        best_frame: np.ndarray | None = None
+        best_z: np.ndarray | None = None
+        best_exposure = 0.78
+        best_bloom = 0.30
+        best_voice = "warm_alto_0.95x"
+        win_png: Path | None = None
+        n_iters = max(1, int(n_iters))
+
+        for it in range(n_iters):
+            bands = np.random.default_rng(42 + it).uniform(0.15, 0.95, size=(6, 32)).astype(np.float32)
+            beat = np.linspace(0.2, 1.0, 6, dtype=np.float32)
+            frames = cmp.render_cinema_gpu_frames(
+                bands, beat, width=320, height=180, fps=12, device=self.device, style="cyberpunk",
+                exposure=best_exposure, bloom=best_bloom,
+            )
+            vis = cmp.evaluate_visual_and_av_sync(frames, beat)
+            grounded = self.inv_gfx.ground(frames[-1], bands[-1], {"nodes": [{"kind": "avatar_portrait", "title": concept_prompt}]})
+            z = np.asarray(grounded["z_world"] if isinstance(grounded, dict) and "z_world" in grounded else grounded.get("z_world") or [0.0]*32, dtype=np.float32)
+            if z.ndim == 0 or z.size == 0:
+                z = np.zeros(32, dtype=np.float32)
+            z_flat = z.reshape(-1)
+            if z_flat.size < 32:
+                z_flat = np.pad(z_flat, (0, 32 - z_flat.size))
+            grounding_01 = float(np.clip(0.5 * float(vis.get("av_sync_corr", 0.5)) + 0.5 * float(grounded.get("z_norm", 0.0)) / 20.0, 0.0, 1.0))
+            aesthetic_01 = float(np.clip(float(vis.get("mean_contrast", 0.5)) * 0.65 + float(vis.get("mean_saturation", 0.5)) * 0.35, 0.0, 1.0))
+            simplicity_01 = 0.85 - 0.15 * float(it)
+            taste = self.taste.score_dream(
+                grounding_01=grounding_01,
+                aesthetic_01=aesthetic_01,
+                simplicity_01=simplicity_01,
+                embedding=z_flat.tolist(),
+                remember=False,
+            )
+            score = float(taste["taste_score"])
+            if score > best_taste:
+                best_taste = score
+                best_frame = frames[-1]
+                best_z = z_flat
+                best_voice = "warm_alto_0.95x" if it % 2 == 0 else "clear_soprano_1.0x"
+            best_exposure = float(np.clip(best_exposure + 0.03 * (score / 10.0), 0.4, 1.0))
+            best_bloom = float(np.clip(best_bloom + 0.02, 0.1, 0.6))
+
+        if best_frame is None or best_z is None:
+            best_frame = np.zeros((180, 320, 3), dtype=np.uint8)
+            best_z = np.zeros(32, dtype=np.float32)
+            best_taste = 0.0
+
+        identity_merkle = ""
+        voice_id = best_voice
+        try:
+            bible = EntityIdentityBible()
+            locked = bible.lock_entity("melete_avatar", "character", best_z.tolist(), voice_id=best_voice)
+            identity_merkle = str(locked.get("merkle_root", ""))
+        except Exception:
+            identity_merkle = ""
+
+        preview_url = ""
+        if out_dir is not None:
+            try:
+                out_dir = assert_safe_path(Path(out_dir))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                win_png = out_dir / "melete_avatar_preview.png"
+                from PIL import Image
+                img = Image.fromarray(np.clip(best_frame, 0, 255).astype(np.uint8))
+                img.save(str(win_png))
+                preview_url = f"file://{str(win_png)}"
+            except Exception:
+                win_png = None
+
+        return {
+            "schema": "axon.omniworld.melete_avatar_design/1",
+            "ok": True,
+            "identity_merkle": identity_merkle,
+            "voice_id": voice_id,
+            "best_taste_score": round(float(best_taste), 4),
+            "preview_url": preview_url,
+            "iterations": int(n_iters),
+            "concept_prompt": concept_prompt,
+            "final_exposure": round(float(best_exposure), 4),
+            "final_bloom": round(float(best_bloom), 4),
         }
 
 
