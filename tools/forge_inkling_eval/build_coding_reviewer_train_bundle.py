@@ -133,6 +133,10 @@ SFT_SOURCES: tuple[SftSource, ...] = (
     SftSource("ui_os_world_sft.jsonl", "ui_os_world"),
     SftSource("physics_omniworld_translator_sft.jsonl", "physics_translator"),
     SftSource("physics_residual_sft.jsonl", "physics_residual"),
+    SftSource("zero_english_core_sft.jsonl", "zero_english_core"),
+    SftSource("zero_english_poly_to_metal_sft.jsonl", "zero_english_poly_to_metal"),
+    SftSource("zero_english_reviewer_sft.jsonl", "zero_english_reviewer"),
+    SftSource("lean4_zero_english_tactics_sft.jsonl", "lean4_zero_english"),
 )
 
 DPO_SOURCES: tuple[DpoSource, ...] = (
@@ -146,6 +150,7 @@ DPO_SOURCES: tuple[DpoSource, ...] = (
     DpoSource("axon_lang_metal_coding_dpo_v11_rlvr.jsonl", "coding_dpo_v11_rlvr"),
     DpoSource("ui_os_world_dpo.jsonl", "ui_os_world_dpo"),
     DpoSource("physics_counterfactual_dpo.jsonl", "physics_counterfactual_dpo"),
+    DpoSource("axonwire_native_ir_dpo.jsonl", "axonwire_native_ir_dpo"),
 )
 
 SFT_OUT_NAME = "coding_reviewer_unified_sft.jsonl"
@@ -339,7 +344,7 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         return None
 
     prompt = response = None
-    for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion")):
+    for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion"), ("formal_goal", "tactic_proof")):
         p, r = obj.get(p_key), obj.get(r_key)
         if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
             prompt, response = p.strip(), r.strip()
@@ -626,6 +631,28 @@ def _count_by(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(sorted(out.items()))
 
 
+_ZERO_ENGLISH_PREFIXES = (
+    "zero_english_", "lean4_", "axonwire_", "physics_residual", "physics_counterfactual",
+)
+
+
+def _zone_breakdown(sft_rows: list[dict[str, Any]], dpo_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize emitted SFT+DPO counts into zero_english_core vs english_boundary_and_mixed."""
+    zero_core = 0
+    boundary = 0
+    for r in sft_rows + dpo_rows:
+        d = r.get("domain", "")
+        if d.startswith(_ZERO_ENGLISH_PREFIXES):
+            zero_core += 1
+        else:
+            boundary += 1
+    return {
+        "zero_english_core": zero_core,
+        "english_boundary_and_mixed": boundary,
+        "total": zero_core + boundary,
+    }
+
+
 def _hyperparams() -> dict[str, Any]:
     """Recommended Qwen4-35B-A3B LoRA + DPO hyperparams (GPU 0, BF16, Blackwell)."""
     return {
@@ -708,6 +735,7 @@ def build_bundle(
             "dpo_by_domain": _count_by(dpo_rows, "domain"),
             "sft_by_split": _count_by(sft_rows, "split"),
             "dpo_by_split": _count_by(dpo_rows, "split"),
+            "zone_breakdown": _zone_breakdown(sft_rows, dpo_rows),
         },
         "drops": drop_summary,
         "split_policy": {
@@ -1027,6 +1055,53 @@ class BuildBundleSelfTest(unittest.TestCase):
         assert (self.out / SFT_OUT_NAME).read_bytes() == first
         # No leftover tmp files.
         assert not [p for p in self.out.iterdir() if p.name.endswith(".tmp")]
+
+    # -- 6. Zero-English core: formal_goal/tactic_proof + zone_breakdown --
+
+    def test_normalize_sft_formal_goal_tactic_proof(self) -> None:
+        """lean4_zero_english_tactics_sft rows use formal_goal/tactic_proof keys."""
+        row = normalize_sft_row(
+            {"formal_goal": "theorem foo : 1 + 1 = 2", "tactic_proof": "rfl"},
+            "lean4_zero_english",
+        )
+        assert row is not None, "formal_goal/tactic_proof rows must not be dropped"
+        assert row["prompt"] == "theorem foo : 1 + 1 = 2"
+        assert row["response"] == "rfl"
+        assert row["domain"] == "lean4_zero_english"
+        assert row["wrong_acc"] == 0
+
+    def test_normalize_sft_formal_goal_drops_empty(self) -> None:
+        """Empty formal_goal or tactic_proof still drops (no regression)."""
+        assert normalize_sft_row({"formal_goal": "", "tactic_proof": "rfl"}, "lean4_zero_english") is None
+        assert normalize_sft_row({"formal_goal": "goal", "tactic_proof": ""}, "lean4_zero_english") is None
+
+    def test_zone_breakdown_populated_in_manifest(self) -> None:
+        """counts['zone_breakdown'] is present and correctly classifies domains."""
+        # Write a mix of zero-English and English-boundary sources.
+        self._write_intake("metal_surface_sft.jsonl", [
+            {"messages": [{"role": "user", "content": "E1"},
+                          {"role": "assistant", "content": "e1"}]}
+        ])
+        self._write_intake("zero_english_core_sft.jsonl", [
+            {"prompt": "Z1", "response": "z1"}
+        ])
+        self._write_intake("lean4_zero_english_tactics_sft.jsonl", [
+            {"formal_goal": "goal", "tactic_proof": "rfl"}
+        ])
+        self._write_intake("dual_review_distill_rlvr.jsonl", [
+            {"prompt": "D1", "chosen": "good", "rejected": "bad"}
+        ])
+        self._write_intake("axonwire_native_ir_dpo.jsonl", [
+            {"prompt": "A1", "chosen": "ch", "rejected": "rej"}
+        ])
+        manifest = self._build()
+        zb = manifest["counts"]["zone_breakdown"]
+        assert "zero_english_core" in zb and "english_boundary_and_mixed" in zb and "total" in zb
+        # zero_english_core_sft (1) + lean4_zero_english (1) + axonwire_native_ir_dpo (1) = 3
+        assert zb["zero_english_core"] == 3, zb
+        # metal (1) + reviewer_graduation DPO (1) = 2
+        assert zb["english_boundary_and_mixed"] == 2, zb
+        assert zb["total"] == 5, zb
 
 
 def main(argv: Optional[list[str]] = None) -> int:
