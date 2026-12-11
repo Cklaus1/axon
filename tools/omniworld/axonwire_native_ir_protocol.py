@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from enum import Enum, auto
+from datetime import datetime, timezone
 
 # -----------------------------------------------------------------------------
 # 1. Global Protocol Configuration
@@ -797,13 +798,17 @@ def write_telemetry(output_dir: Path) -> Dict[str, Any]:
     }
     
     # Write receipt
+    self_test = run_self_test()
     receipt = {
         "protocol": get_axon_protocol(),
         "version": "1.0.0",
         "opcode_base": OPCODE_BASE_ID,
         "opcode_count": OPCODE_COUNT,
         "frame_magic": AXONWIRE_MAGIC.decode("ascii"),
-        "self_test": run_self_test(),
+        "self_test": self_test,
+        "all_pass": bool(self_test["success"]),
+        "wrong_acc": int(self_test["wrong_acc_count"]),
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
     }
     
     receipt_path = telemetry_dir / "AXONWIRE_NATIVE_IR_RECEIPT.json"
