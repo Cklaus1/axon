@@ -365,7 +365,14 @@ def render_playable_omni_game_html() -> str:
   <div class="glass" style="max-width:260px;">
     <div style="font-size:11px;color:#62f4ff;">ACTIVE QUEST</div>
     <div id="questVal" style="font-size:12px;margin-top:4px;">Explore the 4 OpenUSD Portals &amp; Meet Melete</div>
-    <div style="font-size:11px;color:#99b7cf;margin-top:6px;">WASD Move · Mouse Drag Look · Space Jump · Shift Dash · E Editor</div>
+    <div style="font-size:11px;color:#99b7cf;margin-top:6px;">WASD Move · Mouse Drag Look · Space Jump · Shift Dash · 1-4 Cam Mode · E Editor</div>
+    <div class="row" style="pointer-events:auto;margin-top:6px;">
+      <button id="btnCamFPS">1: FPS</button>
+      <button id="btnCamTPS">2: 3rd-P</button>
+      <button id="btnCam25D">3: 2.5D</button>
+      <button id="btnCam2D">4: 2D</button>
+      <span id="camModeVal" style="font-size:11px;color:#4df7d8;align-self:center;">MODE: FPS</span>
+    </div>
   </div>
 </div>
 
@@ -400,7 +407,16 @@ const mm = document.getElementById('mmCanvas').getContext('2d');
 let W = cv.width = window.innerWidth, H = cv.height = window.innerHeight;
 window.addEventListener('resize', () => { W = cv.width = window.innerWidth; H = cv.height = window.innerHeight; });
 
-const player = { x: 0, y: 0, z: 6, vy: 0, yaw: 0, stamina: 100, hp: 100, grounded: true, room: 'room_arena' };
+const player = { x: 0, y: 0, z: 6, vy: 0, yaw: 0, stamina: 100, hp: 100, grounded: true, room: 'room_arena', camMode: 'fps' };
+function setCamMode(m) {
+  player.camMode = m;
+  const el = document.getElementById('camModeVal');
+  if (el) el.textContent = 'MODE: ' + m.toUpperCase();
+}
+document.getElementById('btnCamFPS').onclick = () => setCamMode('fps');
+document.getElementById('btnCamTPS').onclick = () => setCamMode('tps');
+document.getElementById('btnCam25D').onclick = () => setCamMode('2.5d');
+document.getElementById('btnCam2D').onclick = () => setCamMode('2d');
 const scene = { weather: 'clear', fog: 0.18, gravity: -20, nodes: [
   { id: 'melete_guardian', kind: 'avatar', x: 0, y: 0, z: 0, scale: 1.0, color: '#22f2b8' },
   { id: 'portal_north', kind: 'portal', x: 0, y: 1.5, z: -7, scale: 1.2, color: '#00e5ff' },
@@ -409,7 +425,12 @@ const scene = { weather: 'clear', fog: 0.18, gravity: -20, nodes: [
 const keys = {};
 let dragging = false, lastX = 0;
 window.addEventListener('keydown', e => {
+  if (e.target && e.target.tagName === 'INPUT') return;
   keys[e.code] = true;
+  if (e.code === 'Digit1') setCamMode('fps');
+  if (e.code === 'Digit2') setCamMode('tps');
+  if (e.code === 'Digit3') setCamMode('2.5d');
+  if (e.code === 'Digit4') setCamMode('2d');
   if (e.code === 'KeyE') {
     const p = document.getElementById('editorPanel');
     p.style.display = p.style.display === 'none' ? 'block' : 'none';
@@ -448,8 +469,22 @@ document.getElementById('btnUndo').onclick = () => fetch('/v1/game/editor/undo',
 document.getElementById('btnRedo').onclick = () => fetch('/v1/game/editor/redo', { method: 'POST' }).catch(()=>{});
 
 function project(x, y, z) {
-  const dx = x - player.x, dy = y - (player.y + 1.55), dz = z - player.z;
+  if (player.camMode === '2d') {
+    const sc = Math.min(W, H) * 0.042;
+    return { sx: W * 0.5 + (x - player.x) * sc, sy: H * 0.5 + (z - player.z) * sc, scale: sc * 0.7, depth: 10 };
+  }
+  if (player.camMode === '2.5d') {
+    const dx = x - player.x, dy = y - (player.y + 1.4), dz = z - (player.z + 11.0);
+    if (dz > -0.25) return null;
+    const f = Math.min(W, H) * 0.95 / (-dz);
+    return { sx: W * 0.5 + dx * f, sy: H * 0.58 - dy * f, scale: f, depth: -dz };
+  }
   const c = Math.cos(-player.yaw), s = Math.sin(-player.yaw);
+  const backOff = player.camMode === 'tps' ? 4.2 : 0.0;
+  const eyeX = player.x + Math.sin(player.yaw) * backOff;
+  const eyeY = player.y + (player.camMode === 'tps' ? 2.55 : 1.55);
+  const eyeZ = player.z + Math.cos(player.yaw) * backOff;
+  const dx = x - eyeX, dy = y - eyeY, dz = z - eyeZ;
   const rx = dx * c - dz * s, rz = dx * s + dz * c;
   if (rz > -0.25) return null;
   const f = Math.min(W, H) * 0.85 / (-rz);
