@@ -20,12 +20,12 @@ import hashlib
 import json
 import os
 import re
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -362,30 +362,40 @@ def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 
     """Synthesize 24 kHz mono PCM WAV bytes locally with Kokoro-82M on GPU 0 only."""
     if not _is_safe_voice_id(voice_id):
         raise MelVoiceSafetyError(f"Unsafe or unknown Kokoro voice preset: {voice_id!r}")
+    spd = float(speed)
+    if not (0.80 <= spd <= 1.25):
+        raise MelVoiceSafetyError("speed must be within [0.80, 1.25]")
     cfg_path = KOKORO_DIR / "config.json"
     ckpt_path = KOKORO_DIR / "kokoro-v1_0.pth"
     voice_path = VOICES_DIR / f"{voice_id}.pt"
     for p in (cfg_path, ckpt_path, voice_path):
         if not p.exists():
             raise MelVoiceSafetyError(f"Kokoro-82M asset missing on NAS: {p}")
+    lang_code = "b" if voice_id.startswith("b") else "a"
     code = (
-        "import sys, torch, numpy as np, soundfile as sf\n"
-        "from kokoro import KPipeline\n"
-        "from kokoro.models.kokoro_1_0 import KokoroModel1_0\n"
-        f"dev='cuda:{0}' if torch.cuda.is_available() else 'cpu'\n"
-        f"m=KokoroModel1_0.from_pretrained('{KOKORO_DIR}', device=dev)\n"
-        f"pipe=KPipeline('a', model=m, lang_code='a', speed=float({speed}))\n"
-        f"out=[].append\n"
-        f"buf=np.array(list(pipe({json.dumps(str(text))}, voice='{voice_id}')), dtype=np.float32)\n"
-        "buf=np.clip(buf,-1.0,1.0)\n"
-        "import io\n"
-        "with io.BytesIO() as bio:\n"
-        "    sf.write(bio, buf, 24000, format='WAV', subtype='PCM_16')\n"
-        "    sys.stdout.buffer.write(bio.getvalue())\n"
+        "import io, json, sys, torch, numpy as np, soundfile as sf\n"
+        "from kokoro import KModel, KPipeline\n"
+        "cfg_p, ckpt_p, voice_p, lang, spd, txt = sys.argv[1:7]\n"
+        "dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'\n"
+        "m = KModel(config=cfg_p, model=ckpt_p).to(dev).eval()\n"
+        "pipe = KPipeline(lang_code=lang, model=m, repo_id=None)\n"
+        "v_tensor = torch.load(voice_p, weights_only=True)\n"
+        "chunks = [\n"
+        "    a.cpu().numpy() if hasattr(a, 'cpu') else np.asarray(a, dtype=np.float32)\n"
+        "    for _, _, a in pipe(txt, voice=v_tensor, speed=float(spd)) if a is not None\n"
+        "]\n"
+        "buf = np.concatenate(chunks) if chunks else np.zeros(2400, dtype=np.float32)\n"
+        "buf = np.clip(buf.astype(np.float32), -1.0, 1.0)\n"
+        "bio = io.BytesIO()\n"
+        "sf.write(bio, buf, 24000, format='WAV', subtype='PCM_16')\n"
+        "sys.stdout.buffer.write(bio.getvalue())\n"
     )
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
     proc = subprocess.run(
-        [KOKORO_PY, "-c", code], capture_output=True, env=env, timeout=60
+        [KOKORO_PY, "-c", code, str(cfg_path), str(ckpt_path), str(voice_path), lang_code, str(spd), str(text)],
+        capture_output=True,
+        env=env,
+        timeout=60,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Kokoro-82M synthesis failed: {proc.stderr.decode('utf-8', 'ignore')[:240]}")
@@ -546,7 +556,8 @@ class MelVoiceConversationEngine:
             "engines": list(VOICE_ENGINES),
             "catalog": dict(VOICE_CATALOG),
             "kokoro_nas_available": KOKORO_DIR.exists(),
-            "venus_bridge_available": Path("/opt/realtime-venus").exists(),
+            "venus_bridge_available": Path("/mnt/nas/Models/hf-research/inclusionAI--Realtime-Venus").exists(),
+            "venus_bridge_url": self.venus_bridge_url,
         }
 
     def set_voice_config(
@@ -575,6 +586,7 @@ class MelVoiceConversationEngine:
         self,
         *,
         voice_id: Optional[str] = None,
+        voice_engine: Optional[str] = None,
         sample_text: str = "",
         speed: Optional[float] = None,
         tts_fn: Optional[Callable[[str], bytes]] = None,
@@ -582,12 +594,15 @@ class MelVoiceConversationEngine:
         vid = voice_id or self.voice_id
         if not _is_safe_voice_id(vid):
             raise MelVoiceSafetyError(f"Unsafe or unknown voice preset: {vid!r}")
+        eng = voice_engine or self.voice_engine
+        if eng not in VOICE_ENGINES:
+            raise MelVoiceSafetyError(f"Unknown voice engine: {eng!r}")
         spd = float(speed) if speed is not None else self.voice_speed
         if not (0.80 <= spd <= 1.25):
             raise MelVoiceSafetyError("voice_speed must be within [0.80, 1.25]")
         text = sample_text.strip() or PREVIEW_SAMPLE
         cache_path = Path(f"/var/lib/axon-forge/media/melete_voice_{vid}.wav")
-        if not sample_text.strip() and cache_path.exists():
+        if not sample_text.strip() and eng in ("kokoro_82m", "venus_duplex") and cache_path.exists():
             return {
                 "ok": True, "voice_id": vid,
                 "audio_b64": base64.b64encode(cache_path.read_bytes()).decode("ascii"),
@@ -596,7 +611,7 @@ class MelVoiceConversationEngine:
         try:
             if tts_fn is not None:
                 wav = tts_fn(text)
-            elif self.voice_engine == "kokoro_82m":
+            elif eng in ("kokoro_82m", "venus_duplex"):
                 wav = synthesize_kokoro_wav(text, vid, spd)
             else:
                 wav, mime = self._http_tts(text)
@@ -610,7 +625,7 @@ class MelVoiceConversationEngine:
             return {
                 "ok": True, "voice_id": vid,
                 "audio_b64": base64.b64encode(wav).decode("ascii"),
-                "audio_mime": "audio/wav", "engine": self.voice_engine,
+                "audio_mime": "audio/wav", "engine": eng,
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc), "voice_id": vid}
@@ -686,8 +701,11 @@ class MelVoiceConversationEngine:
             if cancel_fn is not None:
                 ok = bool(cancel_fn(tid))
             else:
+                safe_tid = urllib.parse.quote(str(tid), safe="")
                 req = urllib.request.Request(
-                    f"{self.venus_bridge_url}/v1/venus/delegate/{tid}/cancel",
+                    f"{self.venus_bridge_url}/v1/venus/delegate/{safe_tid}/cancel",
+                    data=json.dumps({"reason": reason}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 try:
@@ -729,6 +747,8 @@ class MelVoiceConversationEngine:
         if not _is_safe_voice_id(vid):
             raise MelVoiceSafetyError(f"Unsafe or unknown voice preset: {vid!r}")
         eng = voice_engine or self.voice_engine
+        if eng not in VOICE_ENGINES:
+            raise MelVoiceSafetyError(f"Unknown voice engine: {eng!r}")
         spd = float(voice_speed) if voice_speed is not None else self.voice_speed
         if not (0.80 <= spd <= 1.25):
             raise MelVoiceSafetyError("voice_speed must be within [0.80, 1.25]")
