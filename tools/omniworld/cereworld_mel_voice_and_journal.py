@@ -15,6 +15,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import hashlib
 import json
@@ -362,6 +363,27 @@ def _is_safe_voice_id(voice_id: str) -> bool:
 
 _KOKORO_WORKER_LOCK = threading.Lock()
 _KOKORO_WORKER_PROC: Optional[subprocess.Popen] = None
+_WHISPER_WORKER_LOCK = threading.Lock()
+_WHISPER_WORKER_PROC: Optional[subprocess.Popen] = None
+
+
+def _cleanup_voice_workers() -> None:
+    global _KOKORO_WORKER_PROC, _WHISPER_WORKER_PROC
+    for proc in (_KOKORO_WORKER_PROC, _WHISPER_WORKER_PROC):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    _KOKORO_WORKER_PROC = None
+    _WHISPER_WORKER_PROC = None
+
+
+atexit.register(_cleanup_voice_workers)
 
 _KOKORO_DAEMON_SCRIPT = """
 import base64, io, json, sys, torch, numpy as np, soundfile as sf
@@ -475,8 +497,64 @@ def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 
     raise RuntimeError("Kokoro-82M synthesis failed")
 
 
+_WHISPER_DAEMON_SCRIPT = """
+import base64, json, sys, numpy as np
+from faster_whisper import WhisperModel
+
+proto_out = sys.stdout
+sys.stdout = sys.stderr
+model = WhisperModel("base.en", device="cpu", compute_type="int8")
+proto_out.write(json.dumps({"ready": True}) + "\\n")
+proto_out.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        pcm = np.frombuffer(base64.b64decode(req["pcm_b64"]), dtype=np.float32)
+        if pcm.size < 800:
+            proto_out.write(json.dumps({"ok": True, "text": ""}) + "\\n")
+            proto_out.flush()
+            continue
+        segs, _ = model.transcribe(pcm, beam_size=1, vad_filter=False)
+        txt = " ".join(s.text.strip() for s in segs).strip()
+        proto_out.write(json.dumps({"ok": True, "text": txt}) + "\\n")
+        proto_out.flush()
+    except Exception as exc:
+        proto_out.write(json.dumps({"ok": False, "error": str(exc)}) + "\\n")
+        proto_out.flush()
+"""
+
+
+def _ensure_whisper_worker() -> subprocess.Popen:
+    global _WHISPER_WORKER_PROC
+    if _WHISPER_WORKER_PROC is not None and _WHISPER_WORKER_PROC.poll() is None:
+        return _WHISPER_WORKER_PROC
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    proc = subprocess.Popen(
+        [KOKORO_PY, "-c", _WHISPER_DAEMON_SCRIPT],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    ready_line = proc.stdout.readline() if proc.stdout else ""
+    if not ready_line or '"ready": true' not in ready_line.lower():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise RuntimeError("Warm faster-whisper worker failed to initialize")
+    _WHISPER_WORKER_PROC = proc
+    return proc
+
+
 def transcribe_audio_local_fallback(audio_bytes: bytes, audio_mime: str = "audio/webm") -> str:
-    """Fallback local CPU transcription via ffmpeg -> 16kHz float32 -> faster-whisper (no PyAV bug)."""
+    """Fast local CPU transcription via ffmpeg -> 16kHz float32 -> warm faster-whisper daemon (~180 ms)."""
     if not audio_bytes:
         return ""
     ext = "wav" if "wav" in audio_mime else ("ogg" if "ogg" in audio_mime else "webm")
@@ -491,21 +569,32 @@ def transcribe_audio_local_fallback(audio_bytes: bytes, audio_mime: str = "audio
         )
         if dec.returncode != 0 or not dec.stdout:
             return ""
-        code = (
-            "import sys, numpy as np\n"
-            "from faster_whisper import WhisperModel\n"
-            "pcm = np.frombuffer(sys.stdin.buffer.read(), dtype=np.float32)\n"
-            "m = WhisperModel('base.en', device='cpu', compute_type='int8')\n"
-            "segs, _ = m.transcribe(pcm, beam_size=1)\n"
-            "print(' '.join(s.text.strip() for s in segs).strip())\n"
-        )
-        proc = subprocess.run(
-            [KOKORO_PY, "-c", code],
-            input=dec.stdout,
-            capture_output=True,
-            timeout=45,
-        )
-        return proc.stdout.decode("utf-8", "ignore").strip() if proc.returncode == 0 else ""
+        pcm_b64 = base64.b64encode(dec.stdout).decode("ascii")
+        with _WHISPER_WORKER_LOCK:
+            global _WHISPER_WORKER_PROC
+            for attempt in range(2):
+                try:
+                    proc = _ensure_whisper_worker()
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(json.dumps({"pcm_b64": pcm_b64}) + "\n")
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                    if not resp_line:
+                        raise RuntimeError("Warm faster-whisper worker closed stdout")
+                    data = json.loads(resp_line)
+                    if not data.get("ok"):
+                        raise RuntimeError(data.get("error") or "faster-whisper error")
+                    return str(data.get("text") or "").strip()
+                except Exception:
+                    if _WHISPER_WORKER_PROC is not None:
+                        try:
+                            _WHISPER_WORKER_PROC.kill()
+                        except Exception:
+                            pass
+                        _WHISPER_WORKER_PROC = None
+                    if attempt == 1:
+                        return ""
+        return ""
     finally:
         try:
             Path(tmp_path).unlink(missing_ok=True)
@@ -602,6 +691,10 @@ class MelVoiceConversationEngine:
         self.active_delegate_ids: set[str] = set()
 
     def _http_stt(self, audio_bytes: bytes, audio_mime: str) -> str:
+        # Try fast warm local faster-whisper daemon first (~180 ms, avoids offline :8882 delay)
+        local_txt = transcribe_audio_local_fallback(audio_bytes, audio_mime)
+        if local_txt:
+            return local_txt
         boundary = "----CereMelAudioBoundary7MA4YWxkTrZu0gW"
         ext = "wav" if "wav" in audio_mime else ("ogg" if "ogg" in audio_mime else "webm")
         body = (
@@ -616,14 +709,11 @@ class MelVoiceConversationEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                txt = str(data.get("text") or "").strip()
-                if txt:
-                    return txt
+                return str(data.get("text") or "").strip()
         except Exception:
-            pass
-        return transcribe_audio_local_fallback(audio_bytes, audio_mime)
+            return ""
 
     def _http_llm(self, messages: list[dict[str, str]]) -> str:
         payload = json.dumps({
@@ -904,7 +994,7 @@ class MelVoiceConversationEngine:
                 if tts_fn is not None:
                     res = tts_fn(spoken_reply)
                     wav_bytes, out_audio_mime = res if isinstance(res, tuple) else (res, "audio/wav")
-                elif eng == "kokoro_82m":
+                elif eng in ("kokoro_82m", "venus_duplex"):
                     wav_bytes = synthesize_kokoro_wav(spoken_reply, vid, spd)
                     out_audio_mime = "audio/wav"
                 else:
@@ -913,7 +1003,7 @@ class MelVoiceConversationEngine:
                     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
                     tts_ok = True
             except Exception:
-                if eng == "kokoro_82m":
+                if eng in ("kokoro_82m", "venus_duplex"):
                     try:
                         wav_bytes, out_audio_mime = self._http_tts(spoken_reply)
                         if wav_bytes:
@@ -1052,6 +1142,9 @@ def render_mel_voice_studio_html() -> str:
   </div>
   <div class="controls">
     <button id="btnMic">Start Live Mic</button>
+    <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:#9de8f8;cursor:pointer;">
+      <input id="chkHandsFree" type="checkbox" checked /> Hands-Free Loop
+    </label>
     <button id="btnReflect">Trigger Inner-Voice Reflection</button>
     <button id="btnLaugh" onclick="setClip('/v1/media/files/melete_closeup_laughing.mp4','laughing_genuine')">Preview Laugh</button>
   </div>
@@ -1098,8 +1191,8 @@ if (!window.isSecureContext) {
   const hb = document.getElementById('httpsBanner');
   if (hb) hb.style.display = 'block';
 }
-let mediaRec = null, chunks = [], recording = false;
-let micStream = null, audioCtx = null, meterRaf = null, speechRec = null, melSpeaking = false;
+let mediaRec = null, chunks = [], recording = false, handsFreeActive = false;
+let micStream = null, audioCtx = null, meterRaf = null, melSpeaking = false;
 let spokeRecently = false, silenceSince = 0;
 
 function setClip(url, label) {
@@ -1136,6 +1229,12 @@ function stopMelAudio() {
   melSpeaking = false;
   setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
 }
+function maybeResumeHandsFree() {
+  const chk = document.getElementById('chkHandsFree');
+  if (handsFreeActive && chk && chk.checked && !recording) {
+    setTimeout(() => { if (handsFreeActive && !recording) startMicCapture(); }, 250);
+  }
+}
 async function sendToMel(payload) {
   const pendingEl = appendPending(payload.user_text || '');
   setClip('/v1/media/files/melete_closeup_listening.mp4', 'thinking...');
@@ -1151,6 +1250,7 @@ async function sendToMel(payload) {
       pendingEl.innerHTML = '<div class="u"><b>Error:</b> ' + esc(d.error || ('HTTP ' + r.status)) + '</div>';
       micStatus.textContent = 'Error: ' + (d.error || ('HTTP ' + r.status));
       setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive');
+      maybeResumeHandsFree();
       return;
     }
     if (d.active_delegate_ids && d.active_delegate_ids.length) {
@@ -1165,18 +1265,21 @@ async function sendToMel(payload) {
     if (d.audio_b64) {
       melSpeaking = true;
       aud.src = 'data:' + (d.audio_mime || 'audio/wav') + ';base64,' + d.audio_b64;
-      aud.onended = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); };
-      aud.play().catch(()=>{ melSpeaking = false; });
+      aud.onended = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); maybeResumeHandsFree(); };
+      aud.play().catch(()=>{ melSpeaking = false; maybeResumeHandsFree(); });
     } else if ('speechSynthesis' in window && d.reply) {
       melSpeaking = true;
       const u = new SpeechSynthesisUtterance(d.reply);
-      u.onend = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); };
+      u.onend = () => { melSpeaking = false; setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_attentive'); maybeResumeHandsFree(); };
       window.speechSynthesis.speak(u);
+    } else {
+      maybeResumeHandsFree();
     }
   } catch (err) {
     pendingEl.classList.remove('pending');
     pendingEl.innerHTML = '<div class="u"><b>Network error:</b> ' + esc(err.message) + '</div>';
     micStatus.textContent = 'Network error: ' + err.message;
+    maybeResumeHandsFree();
   }
 }
 document.getElementById('btnSend').onclick = () => {
@@ -1243,47 +1346,56 @@ function startMeter(stream) {
   };
   meterRaf = requestAnimationFrame(tick);
 }
+async function startMicCapture() {
+  if (recording) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    micStatus.innerHTML = 'Microphone blocked on plain HTTP. <a href="https://gpumaster.tail6765ef.ts.net/v1/mel/talk" style="color:#54ffe2;">Click here to open HTTPS</a>';
+    handsFreeActive = false;
+    return;
+  }
+  try {
+    stopMelAudio();
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    recording = true;
+    spokeRecently = false;
+    silenceSince = 0;
+    micBtn.classList.add('rec');
+    startMeter(micStream);
+    setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_live_mic');
+    chunks = [];
+    mediaRec = new MediaRecorder(micStream);
+    mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+    mediaRec.onstop = async () => {
+      const blob = new Blob(chunks, { type: (mediaRec && mediaRec.mimeType) || 'audio/webm' });
+      stopMeterAndStream();
+      if (blob.size < 400) {
+        micStatus.textContent = 'No audio captured — click Start Live Mic and speak.';
+        maybeResumeHandsFree();
+        return;
+      }
+      const buf = await blob.arrayBuffer();
+      let bin = ''; const bytes = new Uint8Array(buf);
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      micStatus.textContent = 'Transcribing via warm local Whisper & sending to Mel...';
+      await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
+      micStatus.textContent = handsFreeActive ? 'Hands-free active — listening again after Mel finishes.' : 'Ready — click Start Live Mic to speak again.';
+    };
+    mediaRec.start();
+    micBtn.textContent = 'Stop Live Mic';
+    micStatus.textContent = 'LIVE MIC ACTIVE — speak now; auto-sends on 1.4s pause (or click Stop).';
+  } catch (err) {
+    recording = false;
+    handsFreeActive = false;
+    stopMeterAndStream();
+    micStatus.textContent = 'Mic error (' + err.message + '). Allow microphone permission in your browser.';
+  }
+}
 micBtn.onclick = async () => {
   if (!recording) {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      micStatus.innerHTML = 'Microphone blocked on plain HTTP. <a href="https://gpumaster.tail6765ef.ts.net:8443/v1/mel/talk" style="color:#54ffe2;">Click here to open HTTPS (:8443)</a>';
-      return;
-    }
-    try {
-      stopMelAudio();
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      recording = true;
-      spokeRecently = false;
-      silenceSince = 0;
-      micBtn.classList.add('rec');
-      startMeter(micStream);
-      setClip('/v1/media/files/melete_closeup_listening.mp4', 'listening_live_mic');
-      chunks = [];
-      mediaRec = new MediaRecorder(micStream);
-      mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-      mediaRec.onstop = async () => {
-        const blob = new Blob(chunks, { type: (mediaRec && mediaRec.mimeType) || 'audio/webm' });
-        stopMeterAndStream();
-        if (blob.size < 400) {
-          micStatus.textContent = 'No audio captured — click Start Live Mic and speak.';
-          return;
-        }
-        const buf = await blob.arrayBuffer();
-        let bin = ''; const bytes = new Uint8Array(buf);
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        micStatus.textContent = 'Transcribing via local Whisper & sending to Mel...';
-        await sendToMel({ audio_b64: btoa(bin), audio_mime: blob.type || 'audio/webm', include_tts: true });
-        micStatus.textContent = 'Ready — click Start Live Mic to speak again.';
-      };
-      mediaRec.start();
-      micBtn.textContent = 'Stop & Send Voice';
-      micStatus.textContent = 'LIVE MIC ACTIVE — speak now; auto-sends on 1.4s pause (or click Stop & Send).';
-    } catch (err) {
-      recording = false;
-      stopMeterAndStream();
-      micStatus.textContent = 'Mic error (' + err.message + '). Allow microphone permission in your browser.';
-    }
+    handsFreeActive = !!(document.getElementById('chkHandsFree') && document.getElementById('chkHandsFree').checked);
+    await startMicCapture();
   } else {
+    handsFreeActive = false;
     recording = false;
     spokeRecently = false;
     silenceSince = 0;
@@ -1297,6 +1409,7 @@ micBtn.onclick = async () => {
     }
   }
 };
+document.getElementById('chkHandsFree').onchange = e => { if (!e.target.checked) handsFreeActive = false; };
 fetch('/v1/mel/journal?format=json&limit=8').then(r=>r.json()).then(d=>{ (d.entries||[]).forEach(appendTurn); }).catch(()=>{});
 
 // Voice catalog + audition + barge-in wiring
