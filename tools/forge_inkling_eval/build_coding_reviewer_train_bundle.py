@@ -376,7 +376,7 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
         return None
 
     prompt = response = None
-    for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion"), ("formal_goal", "tactic_proof")):
+    for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion"), ("prompt", "chosen"), ("formal_goal", "tactic_proof")):
         p, r = obj.get(p_key), obj.get(r_key)
         if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
             prompt, response = p.strip(), r.strip()
@@ -887,6 +887,15 @@ class BuildBundleSelfTest(unittest.TestCase):
         row = normalize_sft_row({"prompt": "P", "completion": "C"}, "physics_residual")
         assert row is not None
         assert row["prompt"] == "P" and row["response"] == "C"
+
+    def test_normalize_sft_prompt_chosen(self) -> None:
+        """science_oracle_sft.jsonl rows use prompt+chosen; they must normalize."""
+        row = normalize_sft_row({"prompt": "What is 2+2?", "chosen": "4", "wrong_acc": 0}, "science_oracle")
+        assert row is not None, "prompt+chosen rows must not be dropped"
+        assert row["prompt"] == "What is 2+2?"
+        assert row["response"] == "4"
+        assert row["wrong_acc"] == 0
+        assert row["domain"] == "science_oracle"
 
     def test_normalize_sft_ui_os_world(self) -> None:
         row = normalize_sft_row({
