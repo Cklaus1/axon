@@ -31,6 +31,10 @@ try:
     from cereworld_v9_supreme_unifier import CereWorldV9SupremeUnifier  # type: ignore
 except Exception:  # pragma: no cover - graceful if sibling module unavailable
     CereWorldV9SupremeUnifier = None  # type: ignore
+try:
+    from cereworld_v11_omega_unifier import CereWorldV11OmegaUnifier  # type: ignore
+except Exception:  # pragma: no cover - graceful if sibling module unavailable
+    CereWorldV11OmegaUnifier = None  # type: ignore
 SCHEMA = "axon.omniworld.cereomnimoe_unified_fusion/1"
 D_MODEL = 2560
 INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
@@ -132,6 +136,20 @@ class CereOmniMoEModalProjector(nn.Module):
             except Exception:
                 self.v9_world_bridge = None
                 self.v9_14primitives_wired = False
+        # V11 Omega 28-primitive unifier bridge reference on Tower C (lazy, safe;
+        # never affects the fused latent shape or any downstream projection).
+        self.v11_omega_bridge = None
+        self.v11_28primitives_wired = False
+        if CereWorldV11OmegaUnifier is not None:
+            try:
+                bridge = CereWorldV11OmegaUnifier(obs_dim=8, state_dim=4)
+                self.v11_omega_bridge = bridge
+                self.v11_28primitives_wired = bool(
+                    bridge.v10_ultimate is not None and hasattr(bridge, "cbf_shield")
+                )
+            except Exception:
+                self.v11_omega_bridge = None
+                self.v11_28primitives_wired = False
         # Cross-modal gated MoE fusion weights
         self.modal_gate = nn.Linear(d_model, 3)
 
@@ -346,6 +364,7 @@ def run_unified_fusion(device_str: str, *, steps: int = 80, write: bool = False)
         "all_pass": all_pass,
         "wall_s": round(time.perf_counter() - t0, 3),
         "v9_14primitives_wired": bool(getattr(model, "v9_14primitives_wired", False)),
+        "v11_28primitives_wired": bool(getattr(model, "v11_28primitives_wired", False)),
     }
 
     if write:

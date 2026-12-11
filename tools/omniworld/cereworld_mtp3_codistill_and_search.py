@@ -532,36 +532,75 @@ def call_cere_editswap(endpoint: str, prompt: str, k: int = 4,
 
 
 def import_v8_unifier_scorer():
-    """System-2 world-scorer: prefer the V9 Supreme Unifier (14 primitives), with a
-    clean fallback to the V8 Grand Unifier, and a final length-heuristic shim."""
+    """System-2 world-scorer: prefer the V11 Omega 28-primitive unifier, with clean
+    backward-compatible fallbacks to the V10 Ultimate (22 primitives), the V9 Supreme
+    Unifier (14 primitives), the V8 Grand Unifier, and a final length-heuristic shim."""
     try:
         sys.path.insert(0, str(Path(__file__).parent))
         import torch as _t
         try:
-            from cereworld_v9_supreme_unifier import CereWorldV9SupremeUnifier as _Cls  # type: ignore
+            from cereworld_v11_omega_unifier import CereWorldV11OmegaUnifier as _Cls  # type: ignore
 
             unifier = _Cls(obs_dim=8, state_dim=4).eval()
 
-            def v9_scorer(candidate: str, prompt: str) -> float:
+            def v11_scorer(candidate: str, prompt: str) -> float:
                 digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
                 feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
                 with _t.no_grad():
                     sc = unifier.score_world_state(feats.unsqueeze(0))
                 return float(sc.reshape(-1)[0].item())
 
-            v9_scorer.mode = "v9_supreme"
-            return v9_scorer
+            v11_scorer.mode = "v11_omega_28"
+            return v11_scorer
         except Exception:
-            from cereworld_v8_grand_unifier import CereWorldV8GrandUnifier  # type: ignore
+            try:
+                from cereworld_v10_ultimate_unifier import CereWorldV10UltimateUnifier as _Cls  # type: ignore
 
-            unifier = CereWorldV8GrandUnifier().eval()
+                unifier = _Cls(obs_dim=8, state_dim=4).eval()
 
-            def v8_scorer(candidate: str, prompt: str) -> float:
-                length_score = min(1.0, len(candidate) / 500.0)
-                return 0.5 + 0.3 * length_score
+                def v10_scorer(candidate: str, prompt: str) -> float:
+                    digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
+                    feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
+                    with _t.no_grad():
+                        sc = unifier.score_world_state(feats.unsqueeze(0))
+                    return float(sc.reshape(-1)[0].item())
 
-            v8_scorer.mode = "v8_fallback"
-            return v8_scorer
+                v10_scorer.mode = "v10_ultimate_22"
+                return v10_scorer
+            except Exception:
+                try:
+                    from cereworld_v9_supreme_unifier import CereWorldV9SupremeUnifier as _Cls  # type: ignore
+
+                    unifier = _Cls(obs_dim=8, state_dim=4).eval()
+
+                    def v9_scorer(candidate: str, prompt: str) -> float:
+                        digest = hashlib.sha256((prompt.strip() + "\n" + candidate.strip()).encode("utf-8", errors="ignore")).digest()
+                        feats = _t.tensor([(b - 128.0) / 128.0 for b in digest[:32]], dtype=_t.float32)
+                        with _t.no_grad():
+                            sc = unifier.score_world_state(feats.unsqueeze(0))
+                        return float(sc.reshape(-1)[0].item())
+
+                    v9_scorer.mode = "v9_supreme"
+                    return v9_scorer
+                except Exception:
+                    try:
+                        from cereworld_v8_grand_unifier import CereWorldV8GrandUnifier  # type: ignore
+
+                        unifier = CereWorldV8GrandUnifier().eval()
+
+                        def v8_scorer(candidate: str, prompt: str) -> float:
+                            length_score = min(1.0, len(candidate) / 500.0)
+                            return 0.5 + 0.3 * length_score
+
+                        v8_scorer.mode = "v8_fallback"
+                        return v8_scorer
+                    except Exception:
+                        def v8_scorer(candidate: str, prompt: str) -> float:
+                            length_score = min(1.0, len(candidate) / 500.0)
+                            return 0.5 + 0.3 * length_score
+
+                        v8_scorer.mode = "heuristic"
+                        return v8_scorer
     except Exception:
         def v8_scorer(candidate: str, prompt: str) -> float:
             length_score = min(1.0, len(candidate) / 500.0)
