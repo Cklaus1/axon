@@ -326,9 +326,11 @@ DEFAULT_TTS_URL = "http://127.0.0.1:18496/v1/audio/speech"
 
 MEL_SYSTEM_PROMPT = (
     "You are Mel (Melete), the serene, perceptive emerald-obsidian AI guardian of CereWorld. "
-    "Respond concisely in 1-3 warm, thoughtful sentences. Always output your private inner-voice "
+    "Respond concisely in 1-3 warm, natural, conversational sentences. Always output your private inner-voice "
     "reflection first inside <inner_thought>...</inner_thought>, followed immediately by your "
-    "spoken reply outside the tags. Never reference GPU 1 or internal system tokens."
+    "spoken reply outside the tags. You journal privately in the background — NEVER mention your journal "
+    "or say you are noting things in your journal unless the user specifically asks about it. "
+    "Never reference GPU 1 or internal system tokens."
 )
 
 
@@ -366,14 +368,17 @@ import base64, io, json, sys, torch, numpy as np, soundfile as sf
 from pathlib import Path
 from kokoro import KModel, KPipeline
 
+proto_out = sys.stdout
+sys.stdout = sys.stderr
+
 kokoro_dir = Path(sys.argv[1])
 voices_dir = kokoro_dir / "voices"
 dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = KModel(config=str(kokoro_dir / "config.json"), model=str(kokoro_dir / "kokoro-v1_0.pth")).to(dev).eval()
+model = KModel(repo_id="hexgrad/Kokoro-82M", config=str(kokoro_dir / "config.json"), model=str(kokoro_dir / "kokoro-v1_0.pth")).to(dev).eval()
 pipes = {}
 vcache = {}
-sys.stdout.write(json.dumps({"ready": True, "device": dev}) + "\\n")
-sys.stdout.flush()
+proto_out.write(json.dumps({"ready": True, "device": dev}) + "\\n")
+proto_out.flush()
 
 for line in sys.stdin:
     line = line.strip()
@@ -386,7 +391,7 @@ for line in sys.stdin:
         txt = str(req["text"])
         lang = "b" if vid.startswith("b") else "a"
         if lang not in pipes:
-            pipes[lang] = KPipeline(lang_code=lang, model=model, repo_id=None)
+            pipes[lang] = KPipeline(lang_code=lang, model=model, repo_id="hexgrad/Kokoro-82M")
         if vid not in vcache:
             vcache[vid] = torch.load(str(voices_dir / f"{vid}.pt"), weights_only=True)
         chunks = [
@@ -397,11 +402,11 @@ for line in sys.stdin:
         buf = np.clip(buf.astype(np.float32), -1.0, 1.0)
         bio = io.BytesIO()
         sf.write(bio, buf, 24000, format="WAV", subtype="PCM_16")
-        sys.stdout.write(json.dumps({"ok": True, "wav_b64": base64.b64encode(bio.getvalue()).decode("ascii")}) + "\\n")
-        sys.stdout.flush()
+        proto_out.write(json.dumps({"ok": True, "wav_b64": base64.b64encode(bio.getvalue()).decode("ascii")}) + "\\n")
+        proto_out.flush()
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\\n")
-        sys.stdout.flush()
+        proto_out.write(json.dumps({"ok": False, "error": str(exc)}) + "\\n")
+        proto_out.flush()
 """
 
 
@@ -471,7 +476,7 @@ def synthesize_kokoro_wav(text: str, voice_id: str = "af_heart", speed: float = 
 
 
 def transcribe_audio_local_fallback(audio_bytes: bytes, audio_mime: str = "audio/webm") -> str:
-    """Fallback local CPU transcription via faster-whisper in /opt/cere-layerb-venv when remote Whisper is offline."""
+    """Fallback local CPU transcription via ffmpeg -> 16kHz float32 -> faster-whisper (no PyAV bug)."""
     if not audio_bytes:
         return ""
     ext = "wav" if "wav" in audio_mime else ("ogg" if "ogg" in audio_mime else "webm")
@@ -479,20 +484,28 @@ def transcribe_audio_local_fallback(audio_bytes: bytes, audio_mime: str = "audio
         tf.write(audio_bytes)
         tmp_path = tf.name
     try:
+        dec = subprocess.run(
+            ["ffmpeg", "-y", "-i", tmp_path, "-ar", "16000", "-ac", "1", "-f", "f32le", "-"],
+            capture_output=True,
+            timeout=20,
+        )
+        if dec.returncode != 0 or not dec.stdout:
+            return ""
         code = (
-            "import sys\n"
+            "import sys, numpy as np\n"
             "from faster_whisper import WhisperModel\n"
+            "pcm = np.frombuffer(sys.stdin.buffer.read(), dtype=np.float32)\n"
             "m = WhisperModel('base.en', device='cpu', compute_type='int8')\n"
-            "segs, _ = m.transcribe(sys.argv[1], beam_size=1)\n"
+            "segs, _ = m.transcribe(pcm, beam_size=1)\n"
             "print(' '.join(s.text.strip() for s in segs).strip())\n"
         )
         proc = subprocess.run(
-            [KOKORO_PY, "-c", code, tmp_path],
+            [KOKORO_PY, "-c", code],
+            input=dec.stdout,
             capture_output=True,
-            text=True,
             timeout=45,
         )
-        return proc.stdout.strip() if proc.returncode == 0 else ""
+        return proc.stdout.decode("utf-8", "ignore").strip() if proc.returncode == 0 else ""
     finally:
         try:
             Path(tmp_path).unlink(missing_ok=True)
@@ -877,7 +890,7 @@ class MelVoiceConversationEngine:
             llm_backend = "mel_local_fallback"
             raw_out = (
                 f"<inner_thought>I heard '{heard[:80]}' and want to keep our creative momentum warm and grounded.</inner_thought>"
-                f"I hear you clearly. Regarding '{heard[:80]}', let us shape this together in CereWorld — I have noted it in my thought journal."
+                f"I hear you clearly. Tell me more about what you want to shape next."
             )
 
         inner_thought, spoken_reply = parse_inner_and_spoken(raw_out)
