@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Unified RSI Benchmark Suite Runner.
 
-Executes all 16 RSI operational/meta benchmarks (ReviewerBench, RouterBench, LoRA Retention,
+Executes all 22 RSI operational/meta benchmarks (ReviewerBench, RouterBench, LoRA Retention,
 MemoryBench, SelfHealBench, RSI Compound-ROI, PlanBench, DistillBench, SoakBench, FleetBench,
-RedTeamBench, VerifierBench, CalibrationBench, EditPrecisionBench, ThroughputBench, and
-ConvergenceBench), optionally refreshes MetalBench, and updates `RSI_NORTH_STAR_SCORECARD.{json,md}`
+RedTeamBench, VerifierBench, CalibrationBench, EditPrecisionBench, ThroughputBench,
+ConvergenceBench, NAS Multi-Teacher ReasoningBench, and PRM WorldBrancher beam-scaling),
+optionally refreshes MetalBench, and updates `RSI_NORTH_STAR_SCORECARD.{json,md}`
 (read-only against GPU 1 `cere-t4.service` and frozen baselines).
 """
 
@@ -239,6 +240,90 @@ def run_all_rsi_benches(
             "error": ow_error,
         }
 
+    # Bench #21 — NAS Multi-Teacher ReasoningBench. Fast hermetic CPU-only
+    # self-test; the 6-axis report is read from telemetry when a live bench
+    # run has left one behind. Never touches GPU 1 or the NAS.
+    try:
+        rb_cmd = [sys.executable, str(HERE / "nas_multi_teacher_reasoning_harvester.py"), "--self-test"]
+        rb_res = subprocess.run(rb_cmd, capture_output=True, text=True, check=False, timeout=60)
+        rb_returncode = rb_res.returncode
+        rb_error: str | None = None
+        rb_report_path = telemetry_dir / "REASONING_BENCH_REPORT.json"
+        rb_axes: dict[str, Any] = {}
+        teachers_discovered: int | None = None
+        if rb_report_path.is_file():
+            try:
+                rb_report = json.loads(rb_report_path.read_text(encoding="utf-8"))
+                rb_axes = dict(rb_report.get("axes") or {})
+                rb_fleet = rb_report.get("nas_fleet") or {}
+                teachers_discovered = int(rb_fleet.get("teacher_count", len(rb_fleet.get("teachers") or [])))
+            except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+                rb_error = f"{type(exc).__name__}: {exc}"
+        results["reasoning_bench"] = {
+            "gate_pass": bool(rb_returncode == 0),
+            "axes": rb_axes,
+            "teachers_discovered": teachers_discovered,
+            "returncode": rb_returncode,
+            "error": rb_error,
+        }
+    except Exception as exc:  # noqa: BLE001 — record, don't crash the suite
+        results["reasoning_bench"] = {
+            "gate_pass": False,
+            "axes": {},
+            "teachers_discovered": None,
+            "returncode": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    # Bench #22 — PRM-Guided WorldBrancher Beam-Scaling Bench. Fast deterministic
+    # CPU-only trap-laden suite; gate requires zero committed invariant violations
+    # at B=4, 100% solve rate at B=4, and non-regression vs greedy B=1.
+    try:
+        wb_cmd = [
+            sys.executable,
+            str(HERE.parent / "omniworld" / "prm_worldbrancher_search.py"),
+            "--bench-scaling",
+            "--n-problems",
+            "10",
+            "--out-path",
+            str(telemetry_dir / "PRM_WORLDBRANCHER_SEARCH_BENCH.json"),
+        ]
+        wb_res = subprocess.run(wb_cmd, capture_output=True, text=True, check=False, timeout=60)
+        wb_returncode = wb_res.returncode
+        wb_error: str | None = None
+        wb_scaling: dict[str, Any] = {}
+        wb_wrong_acc: int | None = None
+        if wb_res.returncode == 0 and wb_res.stdout.strip():
+            try:
+                wb_rep = json.loads(wb_res.stdout)
+                wb_scaling = dict(wb_rep.get("scaling") or {})
+                wb_wrong_acc = wb_rep.get("wrong_acc")
+            except json.JSONDecodeError as exc:
+                wb_error = f"json_decode_error: {exc}"
+        else:
+            wb_error = (wb_res.stderr or wb_res.stdout or "")[-500:].strip() or f"nonzero_exit_{wb_res.returncode}"
+        wb_gate = bool(
+            wb_res.returncode == 0
+            and wb_scaling.get("B=4", {}).get("solve_rate_pct", 0.0) >= 100.0
+            and wb_scaling.get("B=4", {}).get("invariant_violations_committed", -1) == 0
+            and wb_scaling.get("B=1", {}).get("solve_rate_pct", 1e9) <= wb_scaling.get("B=4", {}).get("solve_rate_pct", -1.0)
+        )
+        results["prm_worldbrancher_bench"] = {
+            "gate_pass": wb_gate,
+            "scaling": wb_scaling,
+            "wrong_acc": wb_wrong_acc,
+            "returncode": wb_returncode,
+            "error": wb_error,
+        }
+    except Exception as exc:  # noqa: BLE001 — record, don't crash the suite
+        results["prm_worldbrancher_bench"] = {
+            "gate_pass": False,
+            "scaling": {},
+            "wrong_acc": None,
+            "returncode": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
     if refresh_scorecard:
         card = scorecard.collect_north_star_scorecard(forge_dir=forge_dir, check_live_http=check_live_http)
         (telemetry_dir / "RSI_NORTH_STAR_SCORECARD.json").write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
@@ -254,7 +339,7 @@ def run_all_rsi_benches(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run all 16 RSI operational/meta benchmarks and update North-Star Scorecard")
+    ap = argparse.ArgumentParser(description="Run all 22 RSI operational/meta benchmarks and update North-Star Scorecard")
     ap.add_argument("--forge-dir", type=Path, default=DEFAULT_FORGE_DIR)
     ap.add_argument("--run-metalbench", action="store_true")
     ap.add_argument("--evo-ssh", default=None)
