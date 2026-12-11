@@ -255,6 +255,9 @@ def _load_qwen4_layer(
         mod_name, _, leaf = name.rpartition(".")
         mod = alm._module(layer, mod_name) if mod_name else layer
         mod._buffers[leaf] = ck.get(key).to(device)
+    # Qwen4ExpTextQSAIndexer compat shim
+    if hasattr(layer, 'self_attn') and hasattr(layer.self_attn, 'indexer') and not hasattr(layer.self_attn.indexer, 'block_topk'):
+        layer.self_attn.indexer.block_topk = max(1, int(layer.self_attn.indexer.token_budget) // int(layer.self_attn.indexer.compress_ratio))
     return layer
 
 
