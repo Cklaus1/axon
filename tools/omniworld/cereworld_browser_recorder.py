@@ -53,7 +53,7 @@ FLIGHT_RECORDER_JS = (
     'var br=(el&&!isOwn&&el.getBoundingClientRect)?el.getBoundingClientRect():null;'
     'if(el&&!isOwn){curHover={tag:el.tagName,id:el.id||"",cls:(el.className||"").toString().slice(0,60),txt:(el.textContent||"").trim().slice(0,80),rect:br?{x:Math.round(br.left),y:Math.round(br.top),w:Math.round(br.width),h:Math.round(br.height)}:null}}'
     'if(vfActive){trail.push({x:e.clientX,y:e.clientY,t:now,el:curHover.id||curHover.tag});if(trail.length>40)trail.shift();if(!isOwn)drawCross(el,e.clientX,e.clientY)}},{passive:true});'
-    'var btn=document.createElement("button");btn.id="cereBugSnapBtn";btn.textContent="Bug Snap";'
+    'var btn=document.createElement("button");btn.id="cereBugSnapBtn";btn.textContent="Bug Snap";btn.title="1-click silent technical snapshot (captures page state, video status & errors with no mic)";'
     'btn.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.85);color:#54ffe2;border:1px solid #2ee8c8;border-radius:6px;padding:4px 8px;font-size:10px;cursor:pointer;opacity:0.8;";'
     'btn.onclick=function(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video");'
     'log("dom_snapshot",{url:location.href,isSecureContext:!!window.isSecureContext,mouse:curMouse,hovered_element:curHover,micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):""});btn.textContent="Saved!";setTimeout(function(){btn.textContent="Bug Snap"},1200)};'

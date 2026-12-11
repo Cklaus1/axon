@@ -776,17 +776,17 @@ def render_avatar_creator_html() -> str:
   <label>Voice Preset (Kokoro-82M)</label>
   <div class="row" style="align-items:center;">
     <select id="voiceSel" style="flex:1;">
-      <option value="af_heart">af_heart — Warm Expressive Feminine (US)</option>
-      <option value="af_nicole">af_nicole — Soft Serene Feminine (US)</option>
-      <option value="af_bella">af_bella — Bright Natural Feminine (US)</option>
-      <option value="af_nova">af_nova — Clear Modern Feminine (US)</option>
-      <option value="af_sarah">af_sarah — Gentle Conversational Feminine (US)</option>
-      <option value="af_sky">af_sky — Light Airy Feminine (US)</option>
-      <option value="bf_emma">bf_emma — Poised British Feminine (UK)</option>
-      <option value="bf_isabella">bf_isabella — Warm Classic Feminine (UK)</option>
-      <option value="am_adam">am_adam — Deep Calm Masculine (US)</option>
-      <option value="am_michael">am_michael — Warm Natural Masculine (US)</option>
-      <option value="bm_george">bm_george — Classic Narrator Masculine (UK)</option>
+      <option value="af_heart">Heart — Female (US · Warm &amp; Expressive)</option>
+      <option value="af_nicole">Nicole — Female (US · Soft &amp; Serene)</option>
+      <option value="af_bella">Bella — Female (US · Bright &amp; Natural)</option>
+      <option value="af_nova">Nova — Female (US · Clear &amp; Modern)</option>
+      <option value="af_sarah">Sarah — Female (US · Gentle &amp; Conversational)</option>
+      <option value="af_sky">Sky — Female (US · Light &amp; Airy)</option>
+      <option value="bf_emma">Emma — Female (UK · Poised &amp; Intelligent)</option>
+      <option value="bf_isabella">Isabella — Female (UK · Warm &amp; Classic)</option>
+      <option value="am_adam">Adam — Male (US · Deep &amp; Calm)</option>
+      <option value="am_michael">Michael — Male (US · Warm &amp; Natural)</option>
+      <option value="bm_george">George — Male (UK · Classic Narrator)</option>
     </select>
     <button id="btnAuditionVoice" title="Audition this voice via /v1/mel/voices/audition">Audition</button>
   </div>

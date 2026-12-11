@@ -331,6 +331,9 @@ MEL_SYSTEM_PROMPT = (
     "reflection first inside <inner_thought>...</inner_thought>, followed immediately by your "
     "spoken reply outside the tags. You journal privately in the background — NEVER mention your journal "
     "or say you are noting things in your journal unless the user specifically asks about it. "
+    "Avoid emojis in spoken replies. Whenever you speak or write in a language other than English "
+    "(such as Korean, Japanese, Spanish, etc.), always include the English translation in parentheses "
+    "right after so both languages appear clearly in the conversation and notes. "
     "Never reference GPU 1 or internal system tokens."
 )
 
@@ -342,19 +345,37 @@ VENUS_BRIDGE_URL = "http://127.0.0.1:18497"
 PREVIEW_SAMPLE = "Hello from Mel, your voice studio assistant."
 
 VOICE_CATALOG: dict[str, str] = {
-    "af_heart": "Warm Expressive Feminine US",
-    "af_nicole": "Soft Serene Feminine US",
-    "af_bella": "Bright Natural Feminine US",
-    "af_nova": "Clear Modern Feminine US",
-    "af_sarah": "Gentle Conversational Feminine US",
-    "af_sky": "Light Airy Feminine US",
-    "bf_emma": "Poised Intelligent Feminine UK",
-    "bf_isabella": "Warm Classic Feminine UK",
-    "am_adam": "Deep Calm Masculine US",
-    "am_michael": "Warm Natural Masculine US",
-    "bm_george": "Classic Narrator Masculine UK",
+    "af_heart": "Heart — Female (US · Warm & Expressive)",
+    "af_nicole": "Nicole — Female (US · Soft & Serene)",
+    "af_bella": "Bella — Female (US · Bright & Natural)",
+    "af_nova": "Nova — Female (US · Clear & Modern)",
+    "af_sarah": "Sarah — Female (US · Gentle & Conversational)",
+    "af_sky": "Sky — Female (US · Light & Airy)",
+    "bf_emma": "Emma — Female (UK · Poised & Intelligent)",
+    "bf_isabella": "Isabella — Female (UK · Warm & Classic)",
+    "am_adam": "Adam — Male (US · Deep & Calm)",
+    "am_michael": "Michael — Male (US · Warm & Natural)",
+    "bm_george": "George — Male (UK · Classic Narrator)",
 }
 VOICE_ENGINES: tuple[str, ...] = ("kokoro_82m", "venus_duplex", "chatterbox")
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E0-\U0001F1FF"
+    "\uFE0E\uFE0F\u200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def clean_text_for_tts(text: str) -> str:
+    """Strip emojis and markdown punctuation so TTS never reads 'smiling face with smiling eyes'."""
+    s = _EMOJI_RE.sub(" ", str(text or ""))
+    s = re.sub(r"[*_`~#]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or "Hello."
 
 
 def _is_safe_voice_id(voice_id: str) -> bool:
@@ -870,7 +891,8 @@ class MelVoiceConversationEngine:
             reply = re.sub(r"<delegate[\s\S]*?>[\s\S]*?</delegate>", "", reply, flags=re.IGNORECASE).strip()
         audio_b64 = ""
         try:
-            wav = tts_fn(reply) if tts_fn else synthesize_kokoro_wav(reply, voice_id or self.voice_id, self.voice_speed)
+            tts_reply = clean_text_for_tts(reply)
+            wav = tts_fn(tts_reply) if tts_fn else synthesize_kokoro_wav(tts_reply, voice_id or self.voice_id, self.voice_speed)
             if wav:
                 audio_b64 = base64.b64encode(wav).decode("ascii")
         except Exception:
@@ -927,8 +949,40 @@ class MelVoiceConversationEngine:
                 "remaining_active": len(self.active_delegate_ids)}
 
     def _build_messages(self, user_text: str) -> list[dict[str, str]]:
-        msgs: list[dict[str, str]] = [{"role": "system", "content": MEL_SYSTEM_PROMPT}]
-        for entry in self.journal.recent(limit=4):
+        # Multi-day persistent episodic memory: combine prior-day highlights + last 12 recent turns
+        all_entries = self.journal.recent(limit=200)
+        recent_convs = [e for e in all_entries if e.get("user_said") or e.get("mel_reply")]
+        older_pool = recent_convs[:-12] if len(recent_convs) > 12 else []
+        recent_tail = recent_convs[-12:]
+
+        sys_parts = [MEL_SYSTEM_PROMPT]
+        # Include concise cross-day memory digest from yesterday and earlier sessions
+        if older_pool:
+            q_words = {w for w in re.findall(r"[a-zA-Z0-9]{3,}", user_text.lower())}
+            scored: list[tuple[int, int, dict[str, Any]]] = []
+            for idx, e in enumerate(older_pool):
+                hay = f"{e.get('user_said', '')} {e.get('mel_reply', '')} {e.get('inner_thought', '')}".lower()
+                overlap = sum(1 for w in q_words if w in hay)
+                scored.append((overlap, idx, e))
+            # Take top 5 relevant older memories + 5 most recent prior-day memories
+            top_rel = sorted(scored, key=lambda x: (x[0], x[1]), reverse=True)[:5]
+            seen_ids: set[str] = set()
+            mem_lines: list[str] = []
+            for _, _, e in sorted(top_rel, key=lambda x: x[1]) + [(0, i, e) for i, e in enumerate(older_pool[-5:])]:
+                eid = str(e.get("entry_id") or "")
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                day = str(e.get("timestamp") or "")[:10]
+                u_s = str(e.get("user_said") or "")[:90]
+                m_s = str(e.get("mel_reply") or "")[:110]
+                if u_s or m_s:
+                    mem_lines.append(f"- [{day}] User: {u_s} | Mel: {m_s}")
+            if mem_lines:
+                sys_parts.append("Persistent memory from earlier conversations & prior days:\n" + "\n".join(mem_lines[:10]))
+
+        msgs: list[dict[str, str]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
+        for entry in recent_tail:
             if entry.get("user_said"):
                 msgs.append({"role": "user", "content": str(entry["user_said"])})
             if entry.get("mel_reply"):
@@ -990,22 +1044,23 @@ class MelVoiceConversationEngine:
         out_audio_mime = "audio/wav"
         tts_ok = False
         if include_tts:
+            tts_text = clean_text_for_tts(spoken_reply)
             try:
                 if tts_fn is not None:
-                    res = tts_fn(spoken_reply)
+                    res = tts_fn(tts_text)
                     wav_bytes, out_audio_mime = res if isinstance(res, tuple) else (res, "audio/wav")
                 elif eng in ("kokoro_82m", "venus_duplex"):
-                    wav_bytes = synthesize_kokoro_wav(spoken_reply, vid, spd)
+                    wav_bytes = synthesize_kokoro_wav(tts_text, vid, spd)
                     out_audio_mime = "audio/wav"
                 else:
-                    wav_bytes, out_audio_mime = self._http_tts(spoken_reply)
+                    wav_bytes, out_audio_mime = self._http_tts(tts_text)
                 if wav_bytes:
                     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
                     tts_ok = True
             except Exception:
                 if eng in ("kokoro_82m", "venus_duplex"):
                     try:
-                        wav_bytes, out_audio_mime = self._http_tts(spoken_reply)
+                        wav_bytes, out_audio_mime = self._http_tts(tts_text)
                         if wav_bytes:
                             audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
                             tts_ok = True
@@ -1342,10 +1397,10 @@ function startMeter(stream) {
       if (melSpeaking) stopMelAudio();
       spokeRecently = true;
       silenceSince = 0;
-      liveHeard.textContent = 'Hearing your voice... (pause 1.4s or click Stop & Send)';
+      liveHeard.textContent = 'Hearing your voice... (pause 0.8s or click Stop)';
     } else if (spokeRecently && mediaRec && mediaRec.state === 'recording') {
       if (!silenceSince) silenceSince = now;
-      if (now - silenceSince > 1400) {
+      if (now - silenceSince > 800) {
         spokeRecently = false;
         silenceSince = 0;
         recording = false;
@@ -1430,7 +1485,7 @@ fetch('/v1/mel/journal?format=json&limit=8').then(r=>r.json()).then(d=>{ (d.entr
 const VOICE_CATALOG = __VOICE_CATALOG_JSON__;
 const selVoice = document.getElementById('selVoice');
 Object.keys(VOICE_CATALOG).forEach(v => {
-  const o = document.createElement('option'); o.value = v; o.textContent = v + ' (' + VOICE_CATALOG[v] + ')'; selVoice.appendChild(o);
+  const o = document.createElement('option'); o.value = v; o.textContent = VOICE_CATALOG[v]; selVoice.appendChild(o);
 });
 selVoice.value = 'af_heart';
 document.getElementById('btnAudition').onclick = async () => {
