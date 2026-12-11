@@ -599,6 +599,8 @@ _CERED_OPENAI_TOP_KEYS = frozenset({
     "user",
 })
 
+CERED_MAX_TOKENS = 32768  # cered hard max_tokens limit; requests above clamp to avoid HTTP 400
+
 _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "system": frozenset({"role", "content", "name"}),
     "developer": frozenset({"role", "content", "name"}),
@@ -786,10 +788,16 @@ def sanitize_qwen4_payload(
                 val = payload[tok_k]
                 if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                     payload.pop(tok_k, None)
+                elif val > CERED_MAX_TOKENS:
+                    payload[tok_k] = CERED_MAX_TOKENS
     else:
         payload = {k: v for k, v in body.items() if k not in ("reasoning", "reasoning_effort", "store")}
         if payload.get("max_tokens") is None:
             payload["max_tokens"] = 4096
+        else:
+            _mt = payload["max_tokens"]
+            if isinstance(_mt, int) and not isinstance(_mt, bool) and _mt > CERED_MAX_TOKENS:
+                payload["max_tokens"] = CERED_MAX_TOKENS
 
         # cered's chat template fails to render (400 template_error) when Anthropic
         # `output_config.effort` (low/medium/high) is forwarded from claude-code; dropping
@@ -3137,7 +3145,7 @@ def resolve_gpu0_target_model(requested_model: str) -> str:
     of the cereworld aliases, return the adapter value. Otherwise fall back to the
     default Qwen4 model.
     """
-    adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "cereworld-full40-v3").strip()
+    adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
     _CEREWORLD_ALIASES = frozenset({
         "cereworld", "cereworld-fast", "cereworld-max",
         "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",

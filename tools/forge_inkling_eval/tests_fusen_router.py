@@ -707,5 +707,62 @@ class OpenAIToolTranslationTests(unittest.TestCase):
         self.assertEqual(out.get("chat_template_kwargs"), {"enable_thinking": False})
 
 
+class Gpu0TargetAndTokenClampTests(unittest.TestCase):
+    """CERE-KNOWLEDGE-000595: GPU-0 cereworld alias default + cered max_tokens clamp."""
+
+    def test_resolve_gpu0_target_model_default_and_env_override(self) -> None:
+        env = os.environ.copy()
+        env.pop("FUSEN_GPU0_CEREWORLD_ADAPTER", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Env unset: cereworld aliases default to the merged CerePack v2/v3.1 model.
+            for alias in ("cereworld", "cereworld-fast", "cereworld-max",
+                          "cereworld-local", "claude-cereworld", "claude-fusen-cereworld"):
+                self.assertEqual(fr.resolve_gpu0_target_model(alias), "Qwen4-35B-A3B", alias)
+            self.assertEqual(fr.resolve_gpu0_target_model("claude-fusen-local"), "Qwen4-35B-A3B")
+        # Env explicitly set: override is honored.
+        with mock.patch.dict(os.environ, {"FUSEN_GPU0_CEREWORLD_ADAPTER": "cereworld-full40-v3"}, clear=True):
+            self.assertEqual(fr.resolve_gpu0_target_model("cereworld"), "cereworld-full40-v3")
+            self.assertEqual(fr.resolve_gpu0_target_model("Qwen4-35B-A3B"), "Qwen4-35B-A3B")
+
+    def test_sanitize_qwen4_payload_clamps_max_tokens_openai(self) -> None:
+        for key in ("max_tokens", "max_completion_tokens"):
+            out = fr.sanitize_qwen4_payload(
+                {"model": "claude-fusen-local", "messages": [{"role": "user", "content": "hi"}], key: 128000},
+                target_model="Qwen4-35B-A3B",
+                api_shape="openai",
+            )
+            self.assertEqual(out[key], 32768, key)
+        # Under-cap values pass through untouched.
+        out = fr.sanitize_qwen4_payload(
+            {"model": "claude-fusen-local", "messages": [{"role": "user", "content": "hi"}],
+             "max_completion_tokens": 4096},
+            target_model="Qwen4-35B-A3B",
+            api_shape="openai",
+        )
+        self.assertEqual(out["max_completion_tokens"], 4096)
+
+    def test_sanitize_qwen4_payload_clamps_max_tokens_anthropic(self) -> None:
+        out = fr.sanitize_qwen4_payload(
+            {"model": "claude-fusen-local", "max_tokens": 128000,
+             "messages": [{"role": "user", "content": "hi"}]},
+            target_model="Qwen4-35B-A3B",
+            api_shape="anthropic",
+        )
+        self.assertEqual(out["max_tokens"], 32768)
+        # Default and under-cap values still pass through.
+        out = fr.sanitize_qwen4_payload(
+            {"model": "claude-fusen-local", "messages": [{"role": "user", "content": "hi"}]},
+            target_model="Qwen4-35B-A3B",
+            api_shape="anthropic",
+        )
+        self.assertEqual(out["max_tokens"], 4096)
+        out = fr.sanitize_qwen4_payload(
+            {"model": "claude-fusen-local", "max_tokens": 2048,
+             "messages": [{"role": "user", "content": "hi"}]},
+            target_model="Qwen4-35B-A3B",
+            api_shape="anthropic",
+        )
+        self.assertEqual(out["max_tokens"], 2048)
+
 if __name__ == "__main__":
     unittest.main()
