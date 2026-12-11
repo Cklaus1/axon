@@ -275,42 +275,115 @@ class MelThoughtJournal:
 
 JOURNAL_HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>Melete Inner-Voice & Thought Journal</title>
+<title>Melete Inner-Voice Journal</title>
 <style>
+:root{--bg:#070c16;--card:#0e1628;--border:rgba(148,184,218,0.14);--accent:#2dd4bf;--text:#eef4fb;--muted:#8ea3be;--thought:#86efac}
 *{margin:0;padding:0;box-sizing:border-box}
-body{background:#0a0a0f;color:#e0e0e0;font-family:monospace;padding:16px}
-h1{color:#c9a0ff;font-size:18px;margin-bottom:12px}
-.controls{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
-.controls input,.controls select{background:#0d0d1a;color:#fff;border:1px solid #333;padding:6px;border-radius:4px}
-.entry{border:1px solid #2a2a3a;border-radius:6px;padding:10px;margin-bottom:8px;background:#11111c}
-.entry .meta{color:#888;font-size:11px;margin-bottom:4px}
-.entry .kind{color:#c9a0ff;font-weight:bold}
-.entry .inner{color:#7fd4a8;font-style:italic;margin:4px 0}
-.entry .reply{color:#e0e0e0}
-.entry .merkle{color:#555;font-size:10px;word-break:break-all;margin-top:4px}
+body{background:var(--bg);color:var(--text);font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6;padding:28px 18px 88px}
+.wrap{max-width:780px;margin:0 auto}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:22px;padding-bottom:16px;border-bottom:1px solid var(--border)}
+.brand h1{font-size:24px;font-weight:700;letter-spacing:-0.3px;color:#f8fbff}
+.brand p{font-size:13px;color:var(--muted);margin-top:4px}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+.nav a{font-size:12px;color:#cbd5e1;text-decoration:none;background:var(--card);border:1px solid var(--border);padding:6px 12px;border-radius:8px;transition:border-color .15s,color .15s}
+.nav a:hover{border-color:var(--accent);color:#fff}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:22px}
+.controls input[type=text]{flex:1;min-width:200px;background:var(--card);color:var(--text);border:1px solid var(--border);padding:9px 13px;border-radius:10px;font-size:13.5px;outline:none}
+.controls input[type=text]:focus{border-color:var(--accent)}
+.controls select{background:var(--card);color:var(--text);border:1px solid var(--border);padding:9px 12px;border-radius:10px;font-size:13px;outline:none;cursor:pointer}
+.tech-toggle{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none;padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:var(--card)}
+.tech-toggle input{accent-color:var(--accent);cursor:pointer}
+#count{font-size:12px;color:var(--muted);margin-left:auto}
+.day-group{margin-bottom:26px}
+.day-label{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.8px;color:var(--muted);margin:0 0 10px 4px}
+.entry{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:12px;transition:border-color .15s}
+.entry:hover{border-color:rgba(45,212,191,0.32)}
+.entry-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.time{font-size:12px;color:var(--muted);font-weight:500}
+.pill{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(45,212,191,0.12);color:var(--accent)}
+.pill.dream{background:rgba(167,139,250,0.14);color:#c4b5fd}
+.pill.note{background:rgba(56,189,248,0.14);color:#7dd3fc}
+.user-said{font-size:13px;color:#b8c9df;background:rgba(255,255,255,0.035);border-left:2px solid rgba(148,184,218,0.35);padding:7px 12px;border-radius:0 8px 8px 0;margin-bottom:10px}
+.user-said span{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px;margin-right:6px}
+.reply{font-size:15px;color:#f1f6fc;margin-bottom:8px}
+.inner{font-size:13.5px;color:var(--thought);font-style:italic;border-left:2px solid rgba(45,212,191,0.45);padding:4px 0 4px 12px;margin-top:8px;opacity:0.92}
+.tech-meta{display:none;margin-top:10px;padding-top:8px;border-top:1px dashed var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:#64748b;word-break:break-all}
+body.show-tech .tech-meta{display:block}
+.empty{text-align:center;color:var(--muted);padding:48px 16px;font-size:14px}
 </style></head><body>
-<h1>Melete Inner-Voice &amp; Thought Journal</h1>
-<div class="controls">
-<input id="q" type="text" placeholder="Search thoughts..." oninput="render()">
-<select id="kind" onchange="render()"><option value="">all kinds</option></select>
-<span id="count" style="color:#888"></span>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Melete's Journal</h1>
+      <p>Reflections, conversations, and dreams from CereWorld</p>
+    </div>
+    <nav class="nav">
+      <a href="/v1/mel/talk">Talk With Mel</a>
+      <a href="/v1/media/omni-viewer">3D World</a>
+      <a href="/v1/game/avatar-creator">Avatar Studio</a>
+    </nav>
+  </header>
+  <div class="controls">
+    <input id="q" type="text" placeholder="Search Mel's thoughts and conversations..." oninput="render()">
+    <select id="kind" onchange="render()"><option value="">All entries</option></select>
+    <label class="tech-toggle" title="Show raw timestamps, expression states, and Merkle hashes">
+      <input id="techChk" type="checkbox" onchange="document.body.classList.toggle('show-tech',this.checked)">
+      Technical details
+    </label>
+    <span id="count"></span>
+  </div>
+  <div id="list"></div>
 </div>
-<div id="list"></div>
 <script>
 const DATA=__JOURNAL_DATA__, KINDS=__JOURNAL_KINDS__;
+const KIND_LABELS={
+  conversation:'Conversation',
+  inner_voice:'Reflection',
+  rem_dream:'Dream',
+  sws_consolidation:'Insight',
+  world_observation:'World Note'
+};
 const sel=document.getElementById('kind');
-KINDS.forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=k;sel.appendChild(o)});
-function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+KINDS.forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=KIND_LABELS[k]||k.replace(/_/g,' ');sel.appendChild(o);});
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function fmtDay(ts){
+  const d=new Date(ts); if(isNaN(d.getTime())) return 'Journal';
+  const now=new Date(), same=(a,b)=>a.getFullYear()===b.getFullYear()&&a.getMonth()===b.getMonth()&&a.getDate()===b.getDate();
+  const yest=new Date(now.getTime()-86400000);
+  const full=d.toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'});
+  if(same(d,now)) return 'Today · '+full;
+  if(same(d,yest)) return 'Yesterday · '+full;
+  return full;
+}
+function fmtTime(ts){
+  const d=new Date(ts); if(isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'});
+}
+function pillClass(k){ return k==='rem_dream'?'pill dream':(k==='world_observation'||k==='sws_consolidation'?'pill note':'pill'); }
 function render(){
   const q=document.getElementById('q').value.toLowerCase(), k=sel.value;
   const hits=DATA.filter(e=>(!k||e.kind===k)&&(!q||(e.inner_thought||'').toLowerCase().includes(q)||(e.mel_reply||'').toLowerCase().includes(q)||(e.user_said||'').toLowerCase().includes(q)));
-  document.getElementById('count').textContent=hits.length+' / '+DATA.length+' entries';
-  document.getElementById('list').innerHTML=hits.slice().reverse().map(e=>
-    '<div class="entry"><div class="meta">'+esc(e.timestamp)+' · <span class="kind">'+esc(e.kind)+'</span> · '+esc(e.facial_state||'')+'</div>'+
-    (e.user_said?'<div><b>user:</b> '+esc(e.user_said)+'</div>':'')+
-    (e.inner_thought?'<div class="inner">inner: '+esc(e.inner_thought)+'</div>':'')+
-    (e.mel_reply?'<div class="reply">Mel: '+esc(e.mel_reply)+'</div>':'')+
-    '<div class="merkle">'+esc(e.merkle_hash)+'</div></div>').join('');
+  document.getElementById('count').textContent=hits.length+(hits.length===1?' entry':' entries');
+  const listEl=document.getElementById('list');
+  if(!hits.length){ listEl.innerHTML='<div class="empty">No journal entries match your filter.</div>'; return; }
+  const groups=[], map=new Map();
+  hits.slice().reverse().forEach(e=>{
+    const day=fmtDay(e.timestamp);
+    if(!map.has(day)){ const g={day, items:[]}; map.set(day,g); groups.push(g); }
+    map.get(day).items.push(e);
+  });
+  listEl.innerHTML=groups.map(g=>'<section class="day-group"><div class="day-label">'+esc(g.day)+'</div>'+g.items.map(e=>{
+    const lbl=KIND_LABELS[e.kind]||(e.kind||'Note').replace(/_/g,' ');
+    const tech=[e.timestamp, e.kind, e.facial_state, e.merkle_hash?('merkle:'+String(e.merkle_hash).slice(0,16)):'']
+      .filter(Boolean).join(' · ');
+    return '<article class="entry">'
+      +'<div class="entry-head"><span class="time">'+esc(fmtTime(e.timestamp))+'</span><span class="'+pillClass(e.kind)+'">'+esc(lbl)+'</span></div>'
+      +(e.user_said?'<div class="user-said"><span>You</span>'+esc(e.user_said)+'</div>':'')
+      +(e.mel_reply?'<div class="reply">'+esc(e.mel_reply)+'</div>':'')
+      +(e.inner_thought?'<div class="inner">'+esc(e.inner_thought)+'</div>':'')
+      +'<div class="tech-meta">'+esc(tech)+'</div>'
+      +'</article>';
+  }).join('')+'</section>').join('');
 }
 render();
 </script></body></html>"""
