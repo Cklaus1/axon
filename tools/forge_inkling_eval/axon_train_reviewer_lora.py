@@ -191,6 +191,31 @@ def notify_lora_sidecar_reload(
         return {"attempted": True, "ok": False, "error": str(exc)[:200]}
 
 
+def evaluate_reviewer_safety_gate(
+    before_val: dict[str, Any],
+    after_val: dict[str, Any],
+    after_val_raw: dict[str, Any],
+    max_fa_rate: float = 0.02,
+) -> bool:
+    """Pure safety gate: blocks a checkpoint whose raw (tau=0) FA rate is unsafe,
+    even when a calibrated tau masks it below the threshold.
+
+    Returns True ONLY if:
+      - after_val (calibrated) FA rate <= max_fa_rate
+      - after_val_raw (greedy tau=0) FA rate <= max_fa_rate
+      - after_val val_loss < before_val val_loss
+      - after_val balanced_acc >= before_val balanced_acc
+    """
+    after_fa_rate = after_val["false_approve_count"] / max(after_val["n"], 1)
+    raw_fa_rate = after_val_raw["false_approve_count"] / max(after_val_raw["n"], 1)
+    return (
+        after_fa_rate <= max_fa_rate
+        and raw_fa_rate <= max_fa_rate
+        and after_val["val_loss"] < before_val["val_loss"]
+        and after_val["balanced_acc"] >= before_val["balanced_acc"]
+    )
+
+
 def load_neon_critique_examples(jsonl_path: Path = DEFAULT_DISTILL_JSONL) -> list[dict[str, Any]]:
     """Load deduplicated, zero-contamination Neon review pairs from `dual_review_distill_rlvr.jsonl`."""
     if not jsonl_path.is_file():
@@ -915,12 +940,7 @@ def train_reviewer_lora(
         after_val = after_val_raw
 
     peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
-    after_fa_rate = after_val["false_approve_count"] / max(after_val["n"], 1)
-    safety_passed = (
-        after_fa_rate <= 0.02
-        and after_val["val_loss"] < before_val["val_loss"]
-        and after_val["balanced_acc"] >= before_val["balanced_acc"]
-    )
+    safety_passed = evaluate_reviewer_safety_gate(before_val, after_val, after_val_raw)
     balanced_graduated = compute_balanced_graduated(after_val)
 
     adapter_out.mkdir(parents=True, exist_ok=True)
@@ -1194,6 +1214,75 @@ class _SelfTest(unittest.TestCase):
             compute_balanced_graduated(
                 {"n": 0, "false_approve_count": 0, "approve_recall": 1.0}
             )
+        )
+
+    def test_evaluate_reviewer_safety_gate_blocks_tau_masked_raw_fa(self) -> None:
+        """Hermetic: a tau-masked receipt (calibrated FA <= 2% but raw greedy FA 9.2%) must be blocked.
+
+        When after_val (tau=5.94) has 2/109 FA (1.83%) but after_val_raw (greedy tau=0)
+        has 10/109 FA (9.2%), evaluate_reviewer_safety_gate returns False.
+        When both raw and calibrated FA are <= 2% with lower loss and non-regressing
+        balanced_acc, it returns True.
+        """
+        before_val = {
+            "n": 109,
+            "val_loss": 0.90,
+            "balanced_acc": 0.75,
+            "false_approve_count": 0,
+        }
+
+        # Case 1: tau-masked receipt -- calibrated FA=1.83% but raw greedy FA=9.2% -> False
+        after_val_masked = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.7989,
+            "false_approve_count": 2,
+        }
+        after_val_raw_bad = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.7173,
+            "false_approve_count": 10,
+        }
+        self.assertFalse(
+            evaluate_reviewer_safety_gate(before_val, after_val_masked, after_val_raw_bad),
+            "tau-masked receipt (raw FA 9.2%) must be blocked",
+        )
+
+        # Case 2: both raw and calibrated FA <= 2%, lower loss, non-regressing balanced_acc -> True
+        after_val_good = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.80,
+            "false_approve_count": 2,
+        }
+        after_val_raw_good = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.78,
+            "false_approve_count": 1,
+        }
+        self.assertTrue(
+            evaluate_reviewer_safety_gate(before_val, after_val_good, after_val_raw_good),
+            "safe receipt (both FA <= 2%, lower loss, non-regressing bal_acc) must pass",
+        )
+
+        # Case 3: calibrated FA <= 2% but raw FA > 2% AND balanced_acc regresses -> False
+        after_val_regress = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.70,  # regresses from 0.75
+            "false_approve_count": 1,
+        }
+        after_val_raw_regress = {
+            "n": 109,
+            "val_loss": 0.70,
+            "balanced_acc": 0.72,
+            "false_approve_count": 3,  # 3/109 = 2.75% > 2%
+        }
+        self.assertFalse(
+            evaluate_reviewer_safety_gate(before_val, after_val_regress, after_val_raw_regress),
+            "raw FA > 2% and balanced_acc regression must be blocked",
         )
 
     def test_load_sft_approve_examples(self) -> None:

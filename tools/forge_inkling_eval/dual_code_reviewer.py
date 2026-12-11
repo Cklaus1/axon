@@ -515,6 +515,8 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
       - balanced_graduated is True -> True (strict graduation path), or
       - balanced held-out metrics are strong enough: n >= 20, false_approve_count/n <= 0.02,
         balanced_acc >= 0.75, approve_recall >= 0.55 -> True.
+    Additionally, if best_safe_epoch is explicitly False, return False (no safe epoch found).
+    If after_val_raw is present with n > 0, its raw FA rate must also be <= 2%.
     Any load/parse error returns False (fail closed).
     """
     primary = os.environ.get("AXON_REVIEWER_LORA_PRIMARY", "")
@@ -529,11 +531,20 @@ def _is_lora_reviewer_primary_ready(receipt_path: Path | None = None) -> bool:
             return False
         if data.get("balanced_graduated") is True:
             return True
+        # Block if no safe epoch was found during training
+        if data.get("best_safe_epoch") is False:
+            return False
         after_val = data.get("after_val") or {}
         n = int(after_val.get("n") or 0)
         fa = int(after_val.get("false_approve_count") or 0)
         bal_acc = float(after_val.get("balanced_acc") or 0.0)
         approve_recall = float(after_val.get("approve_recall") or 0.0)
+        # Check raw (greedy tau=0) FA rate if after_val_raw is present
+        after_val_raw = data.get("after_val_raw")
+        if isinstance(after_val_raw, dict) and int(after_val_raw.get("n") or 0) > 0:
+            raw_fa_rate = int(after_val_raw.get("false_approve_count") or 0) / int(after_val_raw["n"])
+            if raw_fa_rate > 0.02:
+                return False
         return n >= 20 and (fa / n) <= 0.02 and bal_acc >= 0.75 and approve_recall >= 0.55
     except Exception:
         return False
@@ -1630,7 +1641,62 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(_is_lora_reviewer_primary_ready(weak_receipt))
 
-        # 7. Env override: "0" -> False, "1" -> True (regardless of receipt).
+            # 7. Tau-masked receipt: safety_passed=True, best_safe_epoch=False,
+            #    after_val FA=2/109 (1.83%) but after_val_raw FA=10/109 (9.2%) -> False.
+            tau_masked_receipt = Path(td) / "tau_masked_receipt.json"
+            tau_masked_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "best_safe_epoch": False,
+                    "after_val": {
+                        "n": 109,
+                        "false_approve_count": 2,
+                        "balanced_acc": 0.7989,
+                        "approve_recall": 0.6747,
+                    },
+                    "after_val_raw": {
+                        "n": 109,
+                        "false_approve_count": 10,
+                        "balanced_acc": 0.7173,
+                        "approve_recall": 0.8193,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                _is_lora_reviewer_primary_ready(tau_masked_receipt),
+                "tau-masked receipt (best_safe_epoch=False, raw FA 9.2%) must be blocked",
+            )
+
+            # 8. Tau-masked receipt without best_safe_epoch=False but raw FA > 2% -> False.
+            raw_fa_receipt = Path(td) / "raw_fa_receipt.json"
+            raw_fa_receipt.write_text(
+                json.dumps({
+                    "safety_passed": True,
+                    "balanced_graduated": False,
+                    "best_safe_epoch": True,
+                    "after_val": {
+                        "n": 109,
+                        "false_approve_count": 2,
+                        "balanced_acc": 0.7989,
+                        "approve_recall": 0.6747,
+                    },
+                    "after_val_raw": {
+                        "n": 109,
+                        "false_approve_count": 10,
+                        "balanced_acc": 0.7173,
+                        "approve_recall": 0.8193,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                _is_lora_reviewer_primary_ready(raw_fa_receipt),
+                "receipt with raw FA 9.2% (even with best_safe_epoch=True) must be blocked",
+            )
+
+        # 9. Env override: "0" -> False, "1" -> True (regardless of receipt).
         old_env = os.environ.get("AXON_REVIEWER_LORA_PRIMARY")
         try:
             os.environ["AXON_REVIEWER_LORA_PRIMARY"] = "0"
