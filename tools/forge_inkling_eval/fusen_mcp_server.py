@@ -14,6 +14,7 @@ Tools:
   - fusen_rank_files      : Batched 1-pass file relevance pre-filter returning top-K files for a query
   - fusen_fleet_status    : Live health & latency across GPU0, GPU1, megapc RTX 5090, Loopgate, evo, GCP
   - fusen_trace_waterfall : End-to-end X-Axon-Trace-Id waterfall spans from Axon's PipelineSpanLedger
+  - fusen_ask_neon        : Consult Gemini 4 Neon via the Fusen AGY escalation bridge (/v1/fusen/escalate_agy)
 """
 
 from __future__ import annotations
@@ -168,6 +169,30 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "fusen_ask_neon",
+        "description": (
+            "Consult Gemini 4 Neon (high-effort reasoning) via the Fusen AGY escalation bridge. "
+            "Routes the prompt to /v1/fusen/escalate_agy and returns the Neon response. "
+            "Use for architecture decisions, complex code review, or any task that benefits from "
+            "deep multi-step reasoning beyond the fast local tiers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The question or task to send to Gemini 4 Neon."},
+                "context": {"type": "string", "description": "Optional surrounding code, diff, or design context."},
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "Reasoning effort level (default: medium).",
+                    "default": "medium",
+                },
+                "reason": {"type": "string", "description": "Optional free-text rationale or tag for the escalation."},
+            },
+            "required": ["prompt"],
+        },
+    },
 ]
 
 
@@ -300,6 +325,22 @@ def _tool_fusen_trace_waterfall(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_fusen_ask_neon(args: dict[str, Any]) -> dict[str, Any]:
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "prompt is required"}
+    payload: dict[str, Any] = {"prompt": prompt}
+    if args.get("context"):
+        payload["context"] = str(args["context"])
+    payload["effort"] = str(args.get("effort") or "medium")
+    if args.get("reason"):
+        payload["reason"] = str(args["reason"])
+    code, obj, _ = _http_json("POST", "/v1/fusen/escalate_agy", payload, timeout_s=180.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
 def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "fusen_complete":
         return _tool_fusen_complete(arguments)
@@ -313,6 +354,8 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _tool_fusen_fleet_status(arguments)
     if name == "fusen_trace_waterfall":
         return _tool_fusen_trace_waterfall(arguments)
+    if name == "fusen_ask_neon":
+        return _tool_fusen_ask_neon(arguments)
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
