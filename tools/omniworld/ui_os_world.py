@@ -1134,6 +1134,32 @@ def create_default_workspace(seed: int = 42) -> DesktopOSWorld:
     return w
 
 
+def _apply_variant_layout(world: DesktopOSWorld, variant: int) -> None:
+    """Shift window positions for harvest diversity.
+
+    Variant 0 (or negative) returns immediately — default coordinates, no RNG.
+    Each non-modal top-level window is displaced by a deterministic offset
+    derived from a per-variant RNG, clamped to the screen with a 4-px margin
+    (top margin 32 px for the menu bar).
+    """
+    if variant <= 0:
+        return
+    import random as _random
+    vrng = _random.Random(10007 * variant + 97)
+    for child in world.root.children:
+        if child.role != "window":
+            continue
+        if "modal" in child.node_id.lower() or child.node_id == world._modal_id:
+            continue
+        dx = vrng.randint(-30, 90)
+        dy = vrng.randint(-15, 65)
+        win = child
+        win.rect.x = max(4, min(SCREEN_W - win.rect.w - 4,
+                                win.rect.x + dx))
+        win.rect.y = max(32, min(SCREEN_H - win.rect.h - 4,
+                                 win.rect.y + dy))
+
+
 def _handler_save(src_id: str):
     def h(world: DesktopOSWorld, node: UINode) -> None:
         src = world.root.find(src_id)
@@ -1488,8 +1514,10 @@ def harvest_ui_trajectories(out_dir, n_tasks: int = 60) -> dict:
         variant = i // len(tasks)
         task = tasks[fam_i]
         world = create_default_workspace(seed=42 + variant)
+        _apply_variant_layout(world, variant)
         if task["setup"] is not None:
             task["setup"](world)
+        pre_tree = export_accessibility_tree(world)
         receipts, steps_ok = _execute_steps(world, task["steps"])
         goal_ok = bool(task["goal"](world))
         if not (steps_ok and goal_ok):
@@ -1501,7 +1529,7 @@ def harvest_ui_trajectories(out_dir, n_tasks: int = 60) -> dict:
             "task_id": task_id,
             "task_name": task["name"],
             "variant": variant,
-            "accessibility_tree": export_accessibility_tree(world),
+            "accessibility_tree": pre_tree,
             "actions": [r["action"] for r in receipts],
             "receipts": receipts,
             "final_state_hash": state_hash(world),
@@ -1515,7 +1543,7 @@ def harvest_ui_trajectories(out_dir, n_tasks: int = 60) -> dict:
                 "task_id": task_id,
                 "task_name": task["name"],
                 "variant": variant,
-                "accessibility_tree": export_accessibility_tree(world),
+                "accessibility_tree": pre_tree,
                 "chosen": {"action": chosen["action"],
                            "receipt": chosen},
                 "rejected": cand,
@@ -1750,6 +1778,28 @@ def _run_self_tests() -> list[str]:
             _check(drow["chosen"]["action"] != drow["rejected"]["action"],
                    "dpo chosen == rejected")
 
+    # -- harvest variant layout diversity ------------------------------------
+    def t_harvest_variant_layout_diversity():
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ui_os_world_selftest_") as td:
+            summary = harvest_ui_trajectories(td, n_tasks=24)
+            _check(summary["WrongAcc"] == 0,
+                   f"WrongAcc={summary['WrongAcc']}")
+            _check(summary["verified"] == 24,
+                   f"verified={summary['verified']}")
+            p = Path(td) / "ui_os_world_sft.jsonl"
+            hashes = set()
+            for line in p.read_text().splitlines():
+                row = json.loads(line)
+                payload = json.dumps(
+                    {"task_name": row["task_name"],
+                     "accessibility_tree": row["accessibility_tree"],
+                     "actions": row["actions"]},
+                    sort_keys=True, separators=(",", ":"))
+                hashes.add(hashlib.sha256(payload.encode()).hexdigest())
+            _check(len(hashes) >= 20,
+                   f"distinct trajectory hashes={len(hashes)}, need >=20")
+
     case("hit_test", t_hit_test)
     case("zorder_occlusion", t_zorder_occlusion)
     case("modal_trapping", t_modal_trapping)
@@ -1760,6 +1810,7 @@ def _run_self_tests() -> list[str]:
     case("replay_byte_exactness", t_replay_exact)
     case("misc_actions", t_misc_actions)
     case("harvester_wrongacc_zero", t_harvester_wrongacc)
+    case("harvest_variant_layout_diversity", t_harvest_variant_layout_diversity)
     return results
 
 
