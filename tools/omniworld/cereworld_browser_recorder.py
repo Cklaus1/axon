@@ -49,9 +49,10 @@ FLIGHT_RECORDER_JS = (
     "document.addEventListener('mousemove',function(e){var now=Date.now();if(now-lastM<100)return;lastM=now;"
     'curMouse={x:e.clientX,y:e.clientY,norm_x:innerWidth?+(e.clientX/innerWidth).toFixed(4):0,norm_y:innerHeight?+(e.clientY/innerHeight).toFixed(4):0};'
     'var el=document.elementFromPoint(e.clientX,e.clientY);'
-    'var br=el&&el.getBoundingClientRect?el.getBoundingClientRect():null;'
-    'curHover={tag:el?el.tagName:"",id:el?(el.id||""):"",cls:el?(el.className||"").toString().slice(0,60):"",txt:el?(el.textContent||"").trim().slice(0,80):"",rect:br?{x:Math.round(br.left),y:Math.round(br.top),w:Math.round(br.width),h:Math.round(br.height)}:null};'
-    'if(vfActive){trail.push({x:e.clientX,y:e.clientY,t:now,el:curHover.id||curHover.tag});if(trail.length>40)trail.shift();drawCross(el,e.clientX,e.clientY)}},{passive:true});'
+    'var isOwn=el&&(el.id==="cereVoiceFbBtn"||el.id==="cereBugSnapBtn"||el.id==="cereFbToast"||el.id==="cereCross");'
+    'var br=(el&&!isOwn&&el.getBoundingClientRect)?el.getBoundingClientRect():null;'
+    'if(el&&!isOwn){curHover={tag:el.tagName,id:el.id||"",cls:(el.className||"").toString().slice(0,60),txt:(el.textContent||"").trim().slice(0,80),rect:br?{x:Math.round(br.left),y:Math.round(br.top),w:Math.round(br.width),h:Math.round(br.height)}:null}}'
+    'if(vfActive){trail.push({x:e.clientX,y:e.clientY,t:now,el:curHover.id||curHover.tag});if(trail.length>40)trail.shift();if(!isOwn)drawCross(el,e.clientX,e.clientY)}},{passive:true});'
     'var btn=document.createElement("button");btn.id="cereBugSnapBtn";btn.textContent="Bug Snap";'
     'btn.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.85);color:#54ffe2;border:1px solid #2ee8c8;border-radius:6px;padding:4px 8px;font-size:10px;cursor:pointer;opacity:0.8;";'
     'btn.onclick=function(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video");'
