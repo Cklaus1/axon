@@ -159,7 +159,7 @@ def run_gpu0_tensor_refine(
     st = float(np.clip(strength, 0.05, 1.0))
 
     im = Image.open(input_png).convert("RGB")
-    arr = np.asarray(im, dtype=np.uint8)
+    arr = np.array(im, dtype=np.uint8, copy=True)
     rgb = torch.from_numpy(np.ascontiguousarray(arr)).to(dev, dtype=torch.float32) / 255.0
     h, w, _ = rgb.shape
 

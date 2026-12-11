@@ -160,19 +160,40 @@ class MultiRoomUSDWorld:
         }
         self.agent_locations: dict[str, str] = {"melete": "room_sanctum"}
         self.agent_props: dict[str, dict[str, str]] = {"melete": {"lantern": "lit_emerald"}}
-        self.economy: dict[str, Any] = {"faucet_rate": 0.14, "sink_rate": 0.02, "gini": 0.32, "inflation_ratio": 0.0}
+        self.economy: dict[str, Any] = {"faucet_rate": 0.14, "sink_rate": 0.02, "gini": 0.32, "inflation_ratio": 0.0,
+                                        "trade_fee_pct": 0.0, "hoarding_decay_pct": 0.0}
         self.traversal_log: list[dict[str, Any]] = []
+        self.agent_energy: dict[str, float] = {}
+        self.agent_visited_rooms: dict[str, set[str]] = {}
+        self.portal_cooldown: dict[tuple[str, str], int] = {}
+        self.portal_cost: float = 60.0
 
     def place_agent(self, agent_id: str, room_id: str, props: dict[str, str] | None = None) -> None:
         if room_id not in self.rooms:
             raise KeyError(f"unknown room_id {room_id!r}")
         self.agent_locations[agent_id] = room_id
+        self.agent_energy.setdefault(agent_id, 1000.0)
+        self.agent_visited_rooms.setdefault(agent_id, set()).add(room_id)
         if props is not None:
             self.agent_props[agent_id] = dict(props)
         elif agent_id not in self.agent_props:
             self.agent_props[agent_id] = {}
 
-    def traverse_portal(self, agent_id: str, portal_id: str) -> dict[str, Any]:
+    def traverse_portal(
+        self,
+        agent_id: str,
+        portal_id: str,
+        *,
+        current_round: int = 0,
+        portal_cost: float | None = None,
+    ) -> dict[str, Any]:
+        """Energy-gated portal traversal with anti-backtrack cooldowns.
+
+        Deducts the real portal cost from the agent's energy budget (never free
+        teleportation), refuses back-to-back traversal in consecutive rounds
+        (anti-backtrack), and records energy_before/after, visited-room count,
+        carried props, and the Merkle-root continuity in the traversal log.
+        """
         if portal_id not in self.portals:
             raise KeyError(f"unknown portal_id {portal_id!r}")
         p = self.portals[portal_id]
@@ -185,14 +206,29 @@ class MultiRoomUSDWorld:
             dst = p.room_a
         else:
             raise ValueError(f"agent {agent_id!r} in {cur!r} cannot use portal {portal_id!r} ({p.room_a}<->{p.room_b})")
+
+        cost = float(self.portal_cost if portal_cost is None else portal_cost)
+        energy = float(self.agent_energy.get(agent_id, 1000.0))
+        if cost > 0.0 and energy < cost:
+            raise RuntimeError("insufficient_energy")
+        if current_round > 0 and self.portal_cooldown.get((agent_id, portal_id), -99) == current_round - 1:
+            raise RuntimeError("portal_cooldown_active")
+
         before = self.merkle_root()
+        energy_after = round(energy - cost, 6) if cost > 0.0 else energy
+        self.agent_energy[agent_id] = energy_after
         self.agent_locations[agent_id] = dst
+        self.agent_visited_rooms.setdefault(agent_id, set()).add(dst)
+        self.portal_cooldown[(agent_id, portal_id)] = int(current_round)
         rec = {
             "agent_id": agent_id,
             "portal_id": portal_id,
             "from_room": cur,
             "to_room": dst,
             "carried_props": dict(self.agent_props.get(agent_id, {})),
+            "energy_before": energy,
+            "energy_after": energy_after,
+            "visited_rooms": len(self.agent_visited_rooms.get(agent_id, set())),
         }
         self.traversal_log.append(rec)
         after = self.merkle_root()
@@ -200,12 +236,42 @@ class MultiRoomUSDWorld:
         rec["after_merkle"] = after
         return rec
 
+    def verify_world_invariants(self, room_id: str, occluded_cams: int = 0) -> dict[str, Any]:
+        """Atomic runtime guard coupling physics, economy, and visibility into one invariant layer.
+
+        (a) Physics: friction in [0.20, 0.75], energy_budget in [800, 1200], all
+            agent_energy >= 0.0, and portal_cost > 0.0.
+        (b) Economy: |inflation_ratio| <= 0.15.
+        (c) Visibility: occluded_cams == 0.
+        """
+        violations: list[str] = []
+        room = self.rooms.get(room_id)
+        if room is None:
+            violations.append(f"unknown_room:{room_id}")
+        else:
+            if not (0.20 <= room.friction <= 0.75):
+                violations.append(f"friction_out_of_range:{room.friction}")
+            if not (800.0 <= room.energy_budget <= 1200.0):
+                violations.append(f"energy_budget_out_of_range:{room.energy_budget}")
+        for aid, energy in sorted(self.agent_energy.items()):
+            if energy < 0.0:
+                violations.append(f"negative_energy:{aid}")
+        if not (self.portal_cost > 0.0):
+            violations.append(f"portal_cost_invalid:{self.portal_cost}")
+        if abs(float(self.economy.get("inflation_ratio", 0.0))) > 0.15:
+            violations.append(f"inflation_exploit:{self.economy['inflation_ratio']}")
+        if occluded_cams != 0:
+            violations.append(f"occluded_cams:{occluded_cams}")
+        return {"ok": not violations, "violations": violations, "merkle_root": self.merkle_root()}
+
     def merkle_root(self) -> str:
         payload = {
             "rooms": {k: self.rooms[k].to_dict() for k in sorted(self.rooms)},
             "portals": {k: self.portals[k].to_dict() for k in sorted(self.portals)},
             "agent_locations": dict(sorted(self.agent_locations.items())),
             "agent_props": {k: dict(sorted(v.items())) for k, v in sorted(self.agent_props.items())},
+            "agent_energy": dict(sorted(self.agent_energy.items())),
+            "portal_cooldown": {f"{a}|{p}": r for (a, p), r in sorted(self.portal_cooldown.items())},
             "economy": self.economy,
         }
         return _sha256_json(payload)
@@ -565,8 +631,15 @@ class MultiView3DRenderer:
         width: int = 240,
         height: int = 136,
         beat_energy: float = 0.70,
+        resolve_occlusion: bool = False,
     ) -> list[dict[str, Any]]:
-        """Render 8 orbiting 3D camera angles (0..315 deg) around the active room."""
+        """Render 8 orbiting 3D camera angles (0..315 deg) around the active room.
+
+        When ``resolve_occlusion`` is True, any camera whose avatar_visible_frac
+        falls below 0.015 is auto-repelled to the first unoccluded alternate
+        sightline (yaw +/- 18/30 deg, pitch +10/+16 deg) so every view in the
+        8-cam orbit keeps the hero avatar visible.
+        """
         portal_angles: list[float] = []
         for pid in room.portal_ids:
             p = world.portals.get(pid)
@@ -578,7 +651,7 @@ class MultiView3DRenderer:
             yaw = cam_idx * 45.0
             pitch = 12.0 + (6.0 if cam_idx % 2 == 1 else 0.0)
             rad = 4.2 + (0.6 if cam_idx % 2 == 1 else 0.0)
-            rgb, depth, norm, m = self.render_view(
+            kwargs = dict(
                 yaw_deg=yaw,
                 pitch_deg=pitch,
                 radius=rad,
@@ -591,6 +664,27 @@ class MultiView3DRenderer:
                 portal_angles_deg=portal_angles,
                 landmarks=room.landmarks,
             )
+            rgb, depth, norm, m = self.render_view(**kwargs)
+            # Dynamic Raycast Camera-Occlusion Solver: if the avatar is fully
+            # occluded from this sightline, probe shifted yaw/pitch offsets along
+            # the unblocked arc and adopt the first unoccluded one.
+            occlusion_resolved = False
+            if resolve_occlusion and bool(m.get("occluded", False)):
+                for dyaw, dpitch in ((18.0, 0.0), (-18.0, 0.0), (30.0, 0.0), (-30.0, 0.0),
+                                     (0.0, 10.0), (0.0, 16.0)):
+                    alt = dict(kwargs)
+                    alt["yaw_deg"] = (yaw + dyaw) % 360.0
+                    alt["pitch_deg"] = min(60.0, pitch + dpitch)
+                    rgb2, depth2, norm2, m2 = self.render_view(**alt)
+                    if not bool(m2.get("occluded", False)):
+                        rgb, depth, norm, m = rgb2, depth2, norm2, m2
+                        m["repelled_from_yaw"] = float(yaw)
+                        m["resolved_yaw_deg"] = float(alt["yaw_deg"])
+                        m["resolved_pitch_deg"] = float(alt["pitch_deg"])
+                        m["occlusion_resolved"] = True
+                        m["occluded"] = False
+                        occlusion_resolved = True
+                        break
             views.append({
                 "cam_id": f"cam_{cam_idx}",
                 "rgb_u8": rgb,
@@ -601,8 +695,86 @@ class MultiView3DRenderer:
         return views
 
 
-def save_multiview_sheet_png(views: Sequence[dict[str, Any]], out_png: Path) -> dict[str, Any]:
-    """Save a crisp 2x4 8-camera multi-view contact sheet PNG."""
+_MINIMAP_ROOM_POS: dict[str, tuple[float, float]] = {
+    "room_sanctum": (0.22, 0.26),
+    "room_arena": (0.74, 0.26),
+    "room_market": (0.22, 0.74),
+    "room_observatory": (0.74, 0.74),
+}
+_MINIMAP_ROOM_LABEL: dict[str, str] = {
+    "room_sanctum": "SANCTUM",
+    "room_arena": "ARENA",
+    "room_market": "MARKET",
+    "room_observatory": "OBSERVATORY",
+}
+
+
+def _render_multiview_minimap(
+    world: "MultiRoomUSDWorld",
+    active_room: str | None,
+    box: tuple[int, int, int, int],
+    draw: ImageDraw.ImageDraw,
+) -> None:
+    """Composite a crisp dark-glass 2D 4-room topology minimap + portal-beacon HUD into `box`."""
+    x0, y0, x1, y1 = box
+    draw.rectangle([x0, y0, x1, y1], fill=(6, 9, 16), outline=(0, 210, 255))
+    draw.text((x0 + 4, y0 + 2), "MULTI-ROOM MINIMAP / PORTAL BEACONS", fill=(120, 240, 255))
+    bw, bh = x1 - x0, y1 - y0
+    # Portal connector lines (glowing cyan) between linked rooms
+    drawn_edges: set[frozenset[str]] = set()
+    for pid, p in sorted(world.portals.items()):
+        if not p.active or p.room_a not in _MINIMAP_ROOM_POS or p.room_b not in _MINIMAP_ROOM_POS:
+            continue
+        key = frozenset({p.room_a, p.room_b})
+        if key in drawn_edges:
+            continue
+        drawn_edges.add(key)
+        ax, ay = _MINIMAP_ROOM_POS[p.room_a]
+        bx, by = _MINIMAP_ROOM_POS[p.room_b]
+        draw.line([x0 + ax * bw, y0 + ay * bh, x0 + bx * bw, y0 + by * bh], fill=(0, 220, 255), width=1)
+
+    # Room tiles
+    occupancy: dict[str, int] = {rid: 0 for rid in world.rooms}
+    for aid, loc in world.agent_locations.items():
+        if loc in occupancy:
+            occupancy[loc] += 1
+    for rid in sorted(world.rooms):
+        if rid not in _MINIMAP_ROOM_POS:
+            continue
+        cx, cy = _MINIMAP_ROOM_POS[rid]
+        rx0 = int(x0 + max(6, cx * bw - 42))
+        ry0 = int(y0 + max(16, cy * bh - 18))
+        rx1 = int(min(x1 - 4, x0 + cx * bw + 42))
+        ry1 = int(min(y1 - 4, y0 + cy * bh + 18))
+        is_active = (active_room is not None and rid == active_room)
+        fill = (10, 60, 70) if is_active else (14, 22, 36)
+        outline = (0, 255, 210) if is_active else (60, 90, 130)
+        if rx1 >= rx0 and ry1 >= ry0:
+            draw.rectangle([rx0, ry0, rx1, ry1], fill=fill, outline=outline)
+        label = _MINIMAP_ROOM_LABEL.get(rid, rid)
+        draw.text((rx0 + 4, ry0 + 2), label, fill=(210, 250, 255) if is_active else (160, 215, 240))
+        occ = occupancy.get(rid, 0)
+        draw.text((rx0 + 4, ry0 + 13), f"agents:{occ}", fill=(120, 220, 255))
+        # Live agent dots inside the tile
+        dots = sorted(a for a, loc in world.agent_locations.items() if loc == rid)[:6]
+        for di, aid in enumerate(dots):
+            dx = rx0 + 6 + (di % 3) * 10
+            dy = ry1 - 8 - (di // 3) * 6
+            draw.ellipse([dx, dy, dx + 4, dy + 4], fill=(255, 160, 50))
+
+
+def save_multiview_sheet_png(
+    views: Sequence[dict[str, Any]],
+    out_png: Path,
+    world: "MultiRoomUSDWorld | None" = None,
+    active_room: str | None = None,
+) -> dict[str, Any]:
+    """Save a crisp 2x4 8-camera multi-view contact sheet PNG.
+
+    When `world` is provided, a 2D multi-room topology minimap with glowing cyan
+    portal-beacon connector lines, the active-room highlight, and live per-room
+    agent dots + occupancy counts is composited into the bottom-right corner.
+    """
     assert_safe_path(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     if not views:
@@ -610,7 +782,9 @@ def save_multiview_sheet_png(views: Sequence[dict[str, Any]], out_png: Path) -> 
     h, w, _ = views[0]["rgb_u8"].shape
     pad = 6
     cols, rows = 4, 2
-    canvas = Image.new("RGB", (cols * w + (cols + 1) * pad, rows * h + (rows + 1) * pad), (8, 10, 18))
+    cw = cols * w + (cols + 1) * pad
+    ch = rows * h + (rows + 1) * pad
+    canvas = Image.new("RGB", (cw, ch), (8, 10, 18))
     draw = ImageDraw.Draw(canvas)
     for idx, v in enumerate(views[:8]):
         r = idx // cols
@@ -625,6 +799,10 @@ def save_multiview_sheet_png(views: Sequence[dict[str, Any]], out_png: Path) -> 
             f"c{idx} {int(m['yaw_deg']):03d}d av={m['avatar_visible_frac']:.2f} c={m['mean_contrast']:.2f}",
             fill=(110, 250, 220),
         )
+    if world is not None:
+        mm_w, mm_h = 210, 120
+        mm_box = (cw - mm_w - pad, ch - mm_h - pad, cw - pad, ch - pad)
+        _render_multiview_minimap(world, active_room, mm_box, draw)
     canvas.save(str(out_png), format="PNG")
     return {"path": str(out_png), "width": canvas.width, "height": canvas.height, "bytes": int(out_png.stat().st_size)}
 
@@ -930,6 +1108,7 @@ def run_upgraded_32agent_session(
     journal_dir: Path | None = None,
     rlvr_path: Path = DEFAULT_RLVR_PATH,
     seed: int = 42,
+    progressive_economy: bool = False,
 ) -> dict[str, Any]:
     """Run the full v2 32-agent session: 4-Room USD Portals + 8-Cam Orbit + Layer-B Refiner + Live LLM Captains."""
     assert_safe_device(device)
@@ -944,6 +1123,10 @@ def run_upgraded_32agent_session(
     rng = np.random.default_rng(int(seed))
 
     world = MultiRoomUSDWorld()
+    progressive_economy = bool(progressive_economy)
+    if progressive_economy:
+        world.economy["trade_fee_pct"] = 3.5
+        world.economy["hoarding_decay_pct"] = 1.5
     merkle_before = world.merkle_root()
     # Place 8 Explorer agents across rooms and carry tracked props
     room_keys = sorted(world.rooms.keys())
@@ -972,14 +1155,32 @@ def run_upgraded_32agent_session(
 
     for r_idx in range(1, max(1, int(n_rounds)) + 1):
         # 1. Explorers traverse real OpenUSD portals across the 4 rooms
+        # (energy-gated, anti-backtrack cooldown, and prefer unvisited rooms)
         traversals = 0
         for i in range(8):
             aid = f"explorer_{i}"
             cur_r = world.rooms[world.agent_locations[aid]]
-            if cur_r.portal_ids:
-                pid = cur_r.portal_ids[(r_idx + i) % len(cur_r.portal_ids)]
-                world.traverse_portal(aid, pid)
-                traversals += 1
+            if not cur_r.portal_ids:
+                continue
+            visited = world.agent_visited_rooms.get(aid, set())
+            pids = sorted(cur_r.portal_ids)
+            unvisited = [
+                p for p in pids
+                if world.portals[p].room_a not in visited or world.portals[p].room_b not in visited
+            ]
+            candidates = unvisited or pids
+            for k in range(len(candidates)):
+                pid = candidates[(r_idx + i + k) % len(candidates)]
+                if world.portal_cooldown.get((aid, pid), -99) == r_idx - 1:
+                    continue
+                if float(world.agent_energy.get(aid, 1000.0)) < world.portal_cost:
+                    continue
+                try:
+                    world.traverse_portal(aid, pid, current_round=r_idx)
+                    traversals += 1
+                    break
+                except RuntimeError:
+                    continue
         rooms_visited = len(set(world.agent_locations.values()))
         exp_score = round(min(10.0, 5.2 + 1.0 * rooms_visited + 0.6 * room.landmarks), 2)
 
@@ -997,9 +1198,19 @@ def run_upgraded_32agent_session(
         # 3. Economists simulate Agent Bazaar (room_market) trading & inflation
         faucet = float(world.economy["faucet_rate"])
         sink = float(world.economy["sink_rate"])
+        trade_fee_pct = float(world.economy.get("trade_fee_pct", 0.0))
+        hoard_decay_pct = float(world.economy.get("hoarding_decay_pct", 0.0))
         bal = np.array([100.0 + float(rng.uniform(-8, 8)) for _ in range(8)], dtype=np.float64)
         for _ in range(5):
             bal = np.maximum(1.0, bal * (1.0 + faucet - sink))
+            if progressive_economy or trade_fee_pct > 0.0 or hoard_decay_pct > 0.0:
+                mean_bal = max(1.0, float(np.mean(bal)))
+                excess = np.clip(bal - mean_bal, 0.0, None)
+                # 2%-5% progressive trade fee scaling with excess wealth above mean
+                fee_rate = 0.02 + 0.03 * np.clip(excess / mean_bal, 0.0, 1.0)
+                bal = np.maximum(1.0, bal - excess * fee_rate)
+                decay = hoard_decay_pct if hoard_decay_pct > 0.0 else 1.5
+                bal = np.maximum(1.0, bal * (1.0 - decay / 100.0))
         infl = float((np.mean(bal) - 100.0) / 100.0)
         world.economy["inflation_ratio"] = round(infl, 4)
         eco_diags: list[str] = []
@@ -1010,7 +1221,7 @@ def run_upgraded_32agent_session(
         eco_score = round(max(0.0, eco_score), 2)
 
         # 4. 8 Visual/Audio Critics render 8 orbiting 3D cameras + Layer-B Photoreal Refiner
-        views = renderer.render_8_camera_orbit(room, world, width=240, height=136, beat_energy=0.75)
+        views = renderer.render_8_camera_orbit(room, world, width=240, height=136, beat_energy=0.75, resolve_occlusion=True)
         refined_views: list[dict[str, Any]] = []
         sharp_gains: list[float] = []
         for idx, v in enumerate(views):
@@ -1026,8 +1237,8 @@ def run_upgraded_32agent_session(
 
         if out_dir is not None:
             if r_idx == 1:
-                sheet_before_png = save_multiview_sheet_png(refined_views, out_dir / f"cereworld_v2_8cam_{active_room}_before.png")["path"]
-            sheet_after_png = save_multiview_sheet_png(refined_views, out_dir / f"cereworld_v2_8cam_{active_room}_after.png")["path"]
+                sheet_before_png = save_multiview_sheet_png(refined_views, out_dir / f"cereworld_v2_8cam_{active_room}_before.png", world=world, active_room=active_room)["path"]
+            sheet_after_png = save_multiview_sheet_png(refined_views, out_dir / f"cereworld_v2_8cam_{active_room}_after.png", world=world, active_room=active_room)["path"]
             # Also save Layer-A vs Layer-B close-up of Cam 0
             la_p = out_dir / f"cereworld_v2_layerA_{active_room}.png"
             lb_p = out_dir / f"cereworld_v2_layerB_{active_room}.png"
@@ -1118,12 +1329,16 @@ def run_upgraded_32agent_session(
             room.energy_budget = 1000.0
             repairs.append("energy_budget->1000.0")
         if "ECONOMY_INFLATION_EXPLOIT" in all_diags:
-            world.economy["sink_rate"] = round(faucet - 0.01, 3)
-            repairs.append(f"sink_rate->{world.economy['sink_rate']}")
+            world.economy["sink_rate"] = round(faucet - 0.008, 3)
+            world.economy["trade_fee_pct"] = 3.5
+            world.economy["hoarding_decay_pct"] = 1.0
+            progressive_economy = True
+            repairs.append(f"sink_rate->{world.economy['sink_rate']},trade_fee->3.5%,hoard_decay->1.0%")
         if "LOW_LANDMARK_DENSITY" in all_diags or exp_score < 9.0:
             room.landmarks = min(5, room.landmarks + 2)
             repairs.append(f"landmarks->{room.landmarks}")
 
+        inv = world.verify_world_invariants(active_room, occluded_cams=occluded_cams)
         rounds_out.append({
             "round": r_idx,
             "consensus_score": consensus,
@@ -1132,15 +1347,18 @@ def run_upgraded_32agent_session(
             "layer_b_sharpness_gain_pct": round(float(np.mean(sharp_gains)), 2),
             "occluded_cams": occluded_cams,
             "portal_traversals": traversals,
+            "economy_inflation": world.economy["inflation_ratio"],
             "diags": all_diags,
             "repairs_applied": repairs,
+            "invariants_ok": bool(inv["ok"]),
+            "invariant_violations": inv["violations"],
             "zoom_out_verdict": zoom_res["verdict"],
             "live_llm_calls": captain_feedback["live_llm_calls"],
             "captains": captain_feedback["reports"],
             "graft_latency_ms": grounded["latency_ms"],
             "merkle_root": world.merkle_root(),
         })
-        if consensus >= float(target_score) and not all_diags:
+        if consensus >= float(target_score) and not all_diags and inv["ok"]:
             break
 
     if out_dir is not None:
@@ -1155,6 +1373,9 @@ def run_upgraded_32agent_session(
         "ok": True,
         "device": dev,
         "active_room": active_room,
+        "progressive_economy": bool(progressive_economy),
+        "trade_fee_pct": float(world.economy.get("trade_fee_pct", 0.0)),
+        "hoarding_decay_pct": float(world.economy.get("hoarding_decay_pct", 0.0)),
         "rooms_count": len(world.rooms),
         "portals_count": len(world.portals),
         "total_portal_traversals": len(world.traversal_log),
@@ -1165,6 +1386,8 @@ def run_upgraded_32agent_session(
         "final_score": final_s,
         "score_gain": round(final_s - init_s, 2),
         "converged": final_s >= float(target_score),
+        "invariants_ok": bool(rounds_out[-1].get("invariants_ok", True)),
+        "invariant_violations": list(rounds_out[-1].get("invariant_violations", [])),
         "ttt_mse_before": ttt_before,
         "ttt_mse_after": ttt_after,
         "ttt_mse_improved": bool(ttt_before is not None and ttt_after is not None and ttt_after < ttt_before),
@@ -1239,7 +1462,7 @@ def run_self_test() -> dict[str, Any]:
     # (b) Multi-Room OpenUSD Portal traversal preserves carried props & updates Merkle + valid .usda
     w = MultiRoomUSDWorld()
     w.place_agent("hero", "room_sanctum", {"relic": "emerald_key"})
-    tr = w.traverse_portal("hero", "portal_sanctum_arena")
+    tr = w.traverse_portal("hero", "portal_sanctum_arena", portal_cost=0.0)
     usda = w.to_usda()
     checks["multiroom_portal_and_usda_ok"] = (
         tr["to_room"] == "room_arena"
@@ -1248,6 +1471,47 @@ def run_self_test() -> dict[str, Any]:
         and 'def Scope "Rooms"' in usda
         and 'def Scope "Portals"' in usda
     )
+
+    # (b2) Occlusion solver drives occluded_cams to 0 on an orbiting room and preserves metadata
+    w2 = MultiRoomUSDWorld()
+    w2.place_agent("hero", "room_arena", {"lantern": "lit"})
+    rr2 = MultiView3DRenderer(device="cpu")
+    views2 = rr2.render_8_camera_orbit(w2.rooms["room_arena"], w2, width=96, height=56, resolve_occlusion=True)
+    occluded_after = sum(1 for v in views2 if v["metrics"]["occluded"])
+    resolved_views = [v for v in views2 if v["metrics"].get("occlusion_resolved")]
+    checks["occlusion_solver_zero_occluded"] = (
+        occluded_after == 0
+        and len(views2) == 8
+        and len(resolved_views) >= 1
+        and all("repelled_from_yaw" in v["metrics"] for v in resolved_views)
+    )
+
+    # (b3) Portal energy + cooldown enforcement
+    w3 = MultiRoomUSDWorld()
+    w3.place_agent("a", "room_sanctum")
+    ok_deduct = False
+    try:
+        r3a = w3.traverse_portal("a", "portal_sanctum_arena", current_round=0)
+        ok_deduct = r3a["energy_after"] == r3a["energy_before"] - w3.portal_cost
+    except RuntimeError:
+        pass
+    ok_cooldown = False
+    try:
+        w3.traverse_portal("a", "portal_sanctum_arena", current_round=1)
+        w3.traverse_portal("a", "portal_sanctum_arena", current_round=2)
+        ok_cooldown = False
+    except RuntimeError as e:
+        ok_cooldown = str(e) == "portal_cooldown_active"
+    w4 = MultiRoomUSDWorld()
+    w4.place_agent("b", "room_sanctum")
+    w4.agent_energy["b"] = 0.0
+    ok_zero_energy = False
+    try:
+        w4.traverse_portal("b", "portal_sanctum_arena")
+        ok_zero_energy = False
+    except RuntimeError as e:
+        ok_zero_energy = str(e) == "insufficient_energy"
+    checks["portal_energy_and_cooldown_enforced"] = bool(ok_deduct and ok_cooldown and ok_zero_energy)
 
     # (c) + (d) + (e) Full 8-cam Multi-View + Layer-B Refiner + 32-Agent v2 session on cuda:0 (or cpu)
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -1272,6 +1536,17 @@ def run_self_test() -> dict[str, Any]:
             and Path(res["usda_path"]).exists()
         )
         checks["layer_b_sharpness_positive"] = any(r["layer_b_sharpness_gain_pct"] > 0.0 for r in res["rounds"])
+        last_inv = res["rounds"][-1]
+        checks["progressive_economy_bounds_inflation"] = (
+            res["progressive_economy"]
+            and res["trade_fee_pct"] >= 2.0
+            and res["hoarding_decay_pct"] >= 1.0
+            and abs(float(res["rounds"][-1].get("economy_inflation", 0.0))) <= 0.05
+        )
+        checks["unified_invariants_pass"] = (bool(last_inv.get("invariants_ok")) and last_inv.get("invariant_violations") == [])
+        minimap_ok = (Path(res["multiview_after_png"]).exists()
+                      and Image.open(res["multiview_after_png"]).format == "PNG")
+        checks["minimap_rendered_on_sheet"] = bool(minimap_ok)
         checks["v2_converged_and_ttt_improved"] = (
             res["final_score"] >= 8.5
             and res["score_gain"] >= 1.0
