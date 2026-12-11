@@ -597,11 +597,219 @@ def gen_incident_triage_rows(count: int, seed: int) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Sub-generator 4 (Wave 2): Supply-Chain, Protocol, and Safe Parser Bounds-Check
+# ---------------------------------------------------------------------------
+# Three deterministic exact-oracle tasks cycled per row, 100% Zero-English IR:
+#   1) @sec.sbom_cve      — compare installed semver vs fixed_semver (exact tuple comparison)
+#   2) @sec.protocol      — verify TLS/X.509/JWT/OAuth config -> violation codes
+#   3) @sec.parser_fuzz   — check binary parser slice bounds (offset + read_len <= buf_len)
+# Every Wave 2 row: english_zone=False, english_prose_stripped=True, wrong_acc=0, and
+# chosen/rejected share identical JSON keys with chosen passing the exact oracle.
+
+WAVE2_CODES = (
+    "TLS_LT_1_2",
+    "CERT_EXPIRED",
+    "JWT_ALG_NONE",
+    "JWT_MISSING_EXP",
+    "JWT_MISSING_AUD",
+    "OAUTH_NO_PKCE",
+)
+
+
+def _sbom_verdict(installed: tuple[int, int, int], fixed: tuple[int, int, int]) -> tuple[bool, str]:
+    """Exact semver tuple comparison. affected iff installed < fixed.
+
+    min_safe_version is the smallest version that is not affected (the fixed
+    version itself when affected, else the installed version).
+    """
+    affected = installed < fixed
+    min_safe = fixed if affected else installed
+    return affected, f"{min_safe[0]}.{min_safe[1]}.{min_safe[2]}"
+
+
+def _sbom_row_output(affected: bool, min_safe_version: str) -> dict[str, Any]:
+    """Shape the sbom_cve verdict JSON. action is derived from affected via the oracle."""
+    return {
+        "affected": affected,
+        "min_safe_version": min_safe_version,
+        "action": "upgrade" if affected else "ok",
+    }
+
+
+SBOM_SENTINEL = "-"
+
+
+def _sbom_check(chosen: dict[str, Any], installed: tuple[int, int, int], fixed: tuple[int, int, int]) -> bool:
+    """Exact sbom_cve oracle: affected == (installed < fixed), action derived from it,
+    and min_safe_version is the fixed version when affected else the installed version."""
+    affected = installed < fixed
+    expected_min = ".".join(str(x) for x in (fixed if affected else installed))
+    return (chosen["affected"] == affected
+            and chosen["action"] == ("upgrade" if affected else "ok")
+            and chosen["min_safe_version"] == expected_min)
+
+
+def _protocol_row_output(violations: list[str]) -> dict[str, Any]:
+    """Shape the protocol verdict JSON. violations are sorted and de-duplicated."""
+    return {
+        "compliant": len(violations) == 0,
+        "violations": sorted(set(violations)),
+    }
+
+
+def _protocol_check(chosen: dict[str, Any], violations: list[str]) -> bool:
+    """Exact protocol oracle: compliant iff no violations; violations sorted & de-duped."""
+    return (chosen["compliant"] == (len(violations) == 0)
+            and chosen["violations"] == sorted(set(violations)))
+
+
+def _parser_row_output(oob_safe: bool, max_safe_read: int) -> dict[str, Any]:
+    """Shape the parser_fuzz verdict JSON."""
+    return {
+        "oob_safe": oob_safe,
+        "max_safe_read": max_safe_read,
+    }
+
+
+def _parser_check(chosen: dict[str, Any], buf_len: int, offset: int, read_len: int) -> bool:
+    """Exact parser_fuzz oracle."""
+    oob_safe = (offset >= 0 and read_len >= 0 and offset + read_len <= buf_len)
+    max_safe_read = max(0, buf_len - max(0, offset))
+    return (chosen["oob_safe"] == oob_safe and chosen["max_safe_read"] == max_safe_read)
+
+
+def gen_supply_chain_protocol_rows(count: int, seed: int) -> list[dict[str, Any]]:
+    """Generate Wave 2 supply-chain / protocol / parser-bounds rows with exact oracles.
+
+    Cycles deterministically across the three tasks. Zero-English IR only:
+    every row is english_zone=False, english_prose_stripped=True, wrong_acc=0.
+    For each row, chosen and rejected are distinct JSON objects sharing identical
+    keys; chosen passes the exact oracle and rejected fails it.
+    """
+    rng = random.Random(seed)
+    rows: list[dict[str, Any]] = []
+
+    ver_part_pool = [0, 1, 2, 3, 4, 5, 8, 9, 12]
+    tls_versions = ["1.0", "1.1", "1.2", "1.3"]
+    jwt_algs = ["none", "HS256", "RS256", "ES256"]
+    cert_days_pool = [-10, 0, 1, 3, 15, 30, 90, 365]
+
+    for i in range(count):
+        task_idx = i % 3
+
+        if task_idx == 0:
+            # ---- @sec.sbom_cve : semver comparison ----
+            installed = (rng.choice(ver_part_pool), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
+            fixed = (rng.choice(ver_part_pool), rng.choice(ver_part_pool), rng.choice(ver_part_pool))
+            affected, min_safe = _sbom_verdict(installed, fixed)
+
+            chosen = _sbom_row_output(affected, min_safe)
+            # rejected must share the same keys, differ from chosen, and fail the
+            # exact oracle: flip 'affected' and use a sentinel min_safe_version that
+            # can never equal the ground-truth min_safe string.
+            rejected = _sbom_row_output(not affected, SBOM_SENTINEL)
+            if rejected == chosen:
+                continue  # pathological collision; skip row
+            # Oracle verification: chosen passes, rejected fails.
+            if not _sbom_check(chosen, installed, fixed):
+                continue
+            if _sbom_check(rejected, installed, fixed):
+                continue
+            payload = json.dumps({"installed": ".".join(map(str, installed)),
+                                  "fixed": ".".join(map(str, fixed))}, sort_keys=True)
+            prompt = f"@sec.sbom_cve {payload}"
+            task_type = "sbom_cve"
+        elif task_idx == 1:
+            # ---- @sec.protocol : TLS/X.509/JWT/OAuth config ----
+            tls_ver = rng.choice(tls_versions)
+            cert_days = rng.choice(cert_days_pool)
+            jwt_alg = rng.choice(jwt_algs)
+            has_exp = bool(rng.getrandbits(1))
+            has_aud = bool(rng.getrandbits(1))
+            pkce_enabled = bool(rng.getrandbits(1))
+
+            violations: list[str] = []
+            if tls_ver in ("1.0", "1.1"):
+                violations.append("TLS_LT_1_2")
+            if cert_days <= 0:
+                violations.append("CERT_EXPIRED")
+            if jwt_alg == "none":
+                violations.append("JWT_ALG_NONE")
+            if not has_exp:
+                violations.append("JWT_MISSING_EXP")
+            if not has_aud:
+                violations.append("JWT_MISSING_AUD")
+            if not pkce_enabled:
+                violations.append("OAUTH_NO_PKCE")
+
+            chosen = _protocol_row_output(violations)
+            # rejected must share the same keys, differ from chosen, and fail the
+            # exact oracle: keep the same violation set (so it is still 'rejected
+            # against the input') but flip 'compliant' to the wrong value.
+            rejected = _protocol_row_output(violations)
+            rejected["compliant"] = not chosen["compliant"]
+            if rejected == chosen:
+                continue  # cannot make a distinct failing variant; skip row
+            # Oracle verification: chosen passes, rejected fails.
+            if not _protocol_check(chosen, violations):
+                continue
+            if _protocol_check(rejected, violations):
+                continue
+            payload = json.dumps({"tls_ver": tls_ver, "cert_days_left": cert_days,
+                                  "jwt_alg": jwt_alg, "has_exp": has_exp,
+                                  "has_aud": has_aud, "pkce_enabled": pkce_enabled}, sort_keys=True)
+            prompt = f"@sec.protocol {payload}"
+            task_type = "protocol"
+        else:
+            # ---- @sec.parser_fuzz : slice bounds ----
+            buf_len = rng.randint(0, 1024)
+            offset = rng.randint(-8, buf_len + 8)
+            read_len = rng.randint(0, buf_len + 16)
+            oob_safe = (offset >= 0 and read_len >= 0 and offset + read_len <= buf_len)
+            max_safe_read = max(0, buf_len - max(0, offset))
+
+            chosen = _parser_row_output(oob_safe, max_safe_read)
+            # rejected must share the same keys, differ from chosen, and fail the
+            # exact oracle: flip 'oob_safe' OR perturb 'max_safe_read'.
+            if oob_safe:
+                rejected = _parser_row_output(False, max_safe_read)
+            else:
+                rejected = _parser_row_output(oob_safe, max_safe_read + 1)
+            if rejected == chosen:
+                continue  # cannot make a distinct failing variant; skip row
+            # Oracle verification: chosen passes, rejected fails.
+            if not _parser_check(chosen, buf_len, offset, read_len):
+                continue
+            if _parser_check(rejected, buf_len, offset, read_len):
+                continue
+            payload = json.dumps({"buf_len": buf_len, "offset": offset, "read_len": read_len}, sort_keys=True)
+            prompt = f"@sec.parser_fuzz {payload}"
+            task_type = "parser_fuzz"
+
+        # Zero-English IR: every Wave 2 row is symbolic, prose-stripped.
+        row: dict[str, Any] = {
+            "schema": SCHEMA,
+            "row_id": f"supply_chain_protocol_{i:06d}",
+            "task_type": "supply_chain_protocol",
+            "subtask": task_type,
+            "english_zone": False,
+            "english_prose_stripped": True,
+            "prompt": prompt,
+            "chosen": json.dumps(chosen, sort_keys=True),
+            "rejected": json.dumps(rejected, sort_keys=True),
+            "wrong_acc": 0,
+        }
+        rows.append(row)
+
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Main build pipeline
 # ---------------------------------------------------------------------------
 def build_dataset(
-    sft_count: int = 6000,
-    dpo_count: int = 4000,
+    sft_count: int = 7200,
+    dpo_count: int = 4800,
     seed: int = 42,
     out_dir: Path = DEFAULT_OUT_DIR,
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
@@ -613,17 +821,19 @@ def build_dataset(
     _check_frozen_path(out_dir / "cybersec_defensive_sft.jsonl")
     _check_frozen_path(out_dir / "cybersec_defensive_dpo.jsonl")
 
-    # Generate rows with mix ratios: 40% CWE, 30% IAM, 30% Triage
+    # Generate rows with mix ratios: 30% CWE, 25% IAM, 20% Triage, 25% Wave 2
     # Generate extra to account for deduplication
     total_needed = sft_count + dpo_count
-    cwe_count = int(total_needed * 0.4)
-    iam_count = int(total_needed * 0.3)
-    triage_count = total_needed - cwe_count - iam_count
+    cwe_count = int(total_needed * 0.3)
+    iam_count = int(total_needed * 0.25)
+    wave2_count = int(total_needed * 0.25)
+    triage_count = total_needed - cwe_count - iam_count - wave2_count
 
     all_rows = []
     all_rows.extend(gen_cwe_harden_rows(cwe_count, seed))
     all_rows.extend(gen_iam_policy_rows(iam_count, seed + 1))
     all_rows.extend(gen_incident_triage_rows(triage_count, seed + 2))
+    all_rows.extend(gen_supply_chain_protocol_rows(wave2_count, seed + 3))
 
     # Filter out rows with GPU-1 tokens
     filtered_rows = [row for row in all_rows if not _contains_gpu1_token(row)]
@@ -638,6 +848,10 @@ def build_dataset(
             seen_hashes.add(row_hash)
             unique_rows.append(row)
 
+    # Deterministically shuffle unique rows before splitting SFT/DPO
+    rng = random.Random(seed)
+    rng.shuffle(unique_rows)
+
     # Split into SFT and DPO
     sft_rows = unique_rows[:sft_count]
     dpo_rows = unique_rows[sft_count:sft_count + dpo_count]
@@ -648,12 +862,14 @@ def build_dataset(
     sft_path = out_dir / "cybersec_defensive_sft.jsonl"
     dpo_path = out_dir / "cybersec_defensive_dpo.jsonl"
 
-    # SFT: write as JSONL
+    # SFT: write as JSONL. SFT rows additionally carry response = row["chosen"].
     fd_sft, tmp_sft = tempfile.mkstemp(dir=out_dir, suffix=".tmp")
     try:
         with os.fdopen(fd_sft, "w") as f:
             for row in sft_rows:
-                f.write(json.dumps(row) + "\n")
+                sft_row = dict(row)
+                sft_row["response"] = row["chosen"]
+                f.write(json.dumps(sft_row) + "\n")
         os.replace(tmp_sft, sft_path)
     except Exception:
         if os.path.exists(tmp_sft):
@@ -687,6 +903,7 @@ def build_dataset(
         "cwe_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "cwe_detect_harden"]),
         "iam_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "iam_policy_synthesis"]),
         "triage_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "incident_triage"]),
+        "supply_chain_protocol_count": len([r for r in sft_rows + dpo_rows if r["task_type"] == "supply_chain_protocol"]),
         "wrong_acc_total": sum(r["wrong_acc"] for r in sft_rows + dpo_rows),
         "build_time_sec": time.time() - start_time,
         "seed": seed,
@@ -709,8 +926,8 @@ def main() -> int:
     parser.add_argument("--build", action="store_true", help="Build dataset")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory")
     parser.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR, help="Telemetry directory")
-    parser.add_argument("--sft-count", type=int, default=6000, help="Number of SFT rows")
-    parser.add_argument("--dpo-count", type=int, default=4000, help="Number of DPO rows")
+    parser.add_argument("--sft-count", type=int, default=7200, help="Number of SFT rows")
+    parser.add_argument("--dpo-count", type=int, default=4800, help="Number of DPO rows")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--self-test", action="store_true", help="Run self-test suite")
 
@@ -807,6 +1024,75 @@ def self_test() -> int:
                 self.assertTrue((out_dir / "cybersec_defensive_sft.jsonl").exists())
                 self.assertTrue((telemetry_dir / "cybersec_defensive_factory_latest.json").exists())
 
+    # Test 7: Wave 2 supply-chain/protocol/parser generators + oracles
+    class TestWave2Gen(unittest.TestCase):
+        def test_wave2_oracles(self):
+            rows = gen_supply_chain_protocol_rows(300, 42)
+            self.assertGreater(len(rows), 0)
+            # Every Wave 2 row: zero-English IR, no prose, wrong_acc=0.
+            self.assertTrue(all(r["english_zone"] is False for r in rows))
+            self.assertTrue(all(r["english_prose_stripped"] is True for r in rows))
+            self.assertTrue(all(r["wrong_acc"] == 0 for r in rows))
+            # All three subtasks present and cycled.
+            subtasks = {r["subtask"] for r in rows}
+            self.assertEqual(subtasks, {"sbom_cve", "protocol", "parser_fuzz"})
+            # Per-row oracle: chosen passes, rejected fails, both share keys, differ.
+            for r in rows:
+                chosen = json.loads(r["chosen"])
+                rejected = json.loads(r["rejected"])
+                self.assertEqual(set(chosen.keys()), set(rejected.keys()))
+                self.assertNotEqual(chosen, rejected)
+                if r["subtask"] == "sbom_cve":
+                    payload = json.loads(r["prompt"].split(" ", 1)[1])
+                    inst = tuple(int(x) for x in payload["installed"].split("."))
+                    fix = tuple(int(x) for x in payload["fixed"].split("."))
+                    self.assertTrue(_sbom_check(chosen, inst, fix))
+                    self.assertFalse(_sbom_check(rejected, inst, fix))
+                elif r["subtask"] == "protocol":
+                    payload = json.loads(r["prompt"].split(" ", 1)[1])
+                    violations = []
+                    if payload["tls_ver"] in ("1.0", "1.1"):
+                        violations.append("TLS_LT_1_2")
+                    if payload["cert_days_left"] <= 0:
+                        violations.append("CERT_EXPIRED")
+                    if payload["jwt_alg"] == "none":
+                        violations.append("JWT_ALG_NONE")
+                    if not payload["has_exp"]:
+                        violations.append("JWT_MISSING_EXP")
+                    if not payload["has_aud"]:
+                        violations.append("JWT_MISSING_AUD")
+                    if not payload["pkce_enabled"]:
+                        violations.append("OAUTH_NO_PKCE")
+                    self.assertTrue(_protocol_check(chosen, violations))
+                    self.assertFalse(_protocol_check(rejected, violations))
+                else:  # parser_fuzz
+                    payload = json.loads(r["prompt"].split(" ", 1)[1])
+                    buf_len = payload["buf_len"]
+                    offset = payload["offset"]
+                    read_len = payload["read_len"]
+                    self.assertTrue(_parser_check(chosen, buf_len, offset, read_len))
+                    self.assertFalse(_parser_check(rejected, buf_len, offset, read_len))
+
+        def test_wave2_build_stats(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_dir = Path(tmpdir) / "output"
+                telemetry_dir = Path(tmpdir) / "telemetry"
+                stats = build_dataset(
+                    sft_count=200,
+                    dpo_count=100,
+                    seed=42,
+                    out_dir=out_dir,
+                    telemetry_dir=telemetry_dir,
+                )
+                self.assertIn("supply_chain_protocol_count", stats)
+                self.assertGreaterEqual(stats["supply_chain_protocol_count"], 0)
+                # SFT rows must carry response == chosen.
+                sft_path = out_dir / "cybersec_defensive_sft.jsonl"
+                with sft_path.open() as f:
+                    first = json.loads(f.readline())
+                self.assertIn("response", first)
+                self.assertEqual(first["response"], first["chosen"])
+
     suite.addTest(TestCWEGen("test_cwe_gen"))
     suite.addTest(TestIAMGen("test_iam_gen"))
     suite.addTest(TestTriageGen("test_triage_gen"))
@@ -814,6 +1100,8 @@ def self_test() -> int:
     suite.addTest(TestGPU1Filter("test_filter"))
     suite.addTest(TestFrozenGuard("test_frozen"))
     suite.addTest(TestEndToEnd("test_build"))
+    suite.addTest(TestWave2Gen("test_wave2_oracles"))
+    suite.addTest(TestWave2Gen("test_wave2_build_stats"))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
