@@ -7068,6 +7068,67 @@ def _render_gateway_prometheus_metrics(engine: FusenRouterEngine) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --- v1 media serving + rendering (safe, no-LLM, deterministic) ---
+_MEDIA_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MEDIA_MIME = {
+    ".mp4": "video/mp4",
+    ".mpg": "video/mpeg",
+    ".png": "image/png",
+    ".wav": "audio/wav",
+    ".usda": "text/plain; charset=utf-8",
+}
+
+
+def _resolve_safe_media_file(filename: str, media_dir: Path | None = None) -> Path | None:
+    """Resolve `filename` against `media_dir` (default `FUSEN_MEDIA_DIR`), rejecting traversal.
+
+    Strict allowlist: only `[A-Za-z0-9._-]+` is accepted; `..`, `/`, and backslashes are rejected.
+    Returns the resolved regular file path, or `None` if invalid or not a regular file.
+    """
+    if not isinstance(filename, str) or not filename:
+        return None
+    if not _MEDIA_SAFE_RE.match(filename):
+        return None
+    if ".." in filename or "/" in filename or "\\" in filename:
+        return None
+    base = media_dir if media_dir is not None else Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+    base_resolved = base.resolve()
+    resolved = (base_resolved / filename).resolve()
+    try:
+        resolved.relative_to(base_resolved)
+    except ValueError:
+        return None
+    try:
+        if resolved.is_file():
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
+def _render_media_player_html(filename: str) -> bytes:
+    """Return a minimal dark-mode HTML5 player page for the given safe filename."""
+    import html as _html
+    esc = _html.escape(filename, quote=True)
+    ext = Path(filename).suffix.lower()
+    if ext in (".mp4", ".mpg"):
+        body = f"<video controls autoplay loop playsinline style='max-width:95vw;max-height:80vh' src='/v1/media/files/{esc}'></video>"
+    elif ext == ".png":
+        body = (
+            f"<img src='/v1/media/files/{esc}' alt='{esc}' style='max-width:95vw;max-height:80vh'>"
+            f"<div><a href='/v1/media/files/{esc}' download>Download</a></div>"
+        )
+    else:
+        body = f"<p>Unsupported media type: {_html.escape(ext)}</p>"
+    page = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{esc}</title>"
+        "<style>body{background:#0b0d12;color:#e6e6e6;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;font-family:system-ui,sans-serif}</style>"
+        "</head><body>" + body + "</body></html>"
+    )
+    return page.encode("utf-8")
+
+
 def make_handler(engine: FusenRouterEngine):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -7264,6 +7325,61 @@ def make_handler(engine: FusenRouterEngine):
                     **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
+            elif self.path.startswith("/v1/media/files/"):
+                filename = urllib.parse.unquote(self.path[len("/v1/media/files/"):].split("?", 1)[0])
+                resolved = _resolve_safe_media_file(filename)
+                if resolved is None:
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                ext = resolved.suffix.lower()
+                ctype = _MEDIA_MIME.get(ext, "application/octet-stream")
+                try:
+                    file_size = resolved.stat().st_size
+                except OSError:
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                range_hdr = self.headers.get("Range", "").strip()
+                partial = False
+                start = 0
+                end = max(0, file_size - 1)
+                m = re.match(r"bytes=(\d+)-(\d*)$", range_hdr)
+                if m:
+                    partial = True
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else (file_size - 1)
+                    if file_size > 0 and end >= file_size:
+                        end = file_size - 1
+                if partial and (file_size == 0 or start >= file_size or start > end):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if file_size == 0:
+                    payload = b""
+                else:
+                    length = end - start + 1
+                    with resolved.open("rb") as fh:
+                        if start:
+                            fh.seek(start)
+                        payload = fh.read(length)
+                code = 206 if partial else 200
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                if partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif self.path.startswith("/v1/media/player/"):
+                filename = urllib.parse.unquote(self.path[len("/v1/media/player/"):].split("?", 1)[0])
+                resolved = _resolve_safe_media_file(filename)
+                if resolved is None:
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                self._send(200, "text/html; charset=utf-8", _render_media_player_html(filename))
             else:
                 self._send(404, "application/json", b'{"error":"not found"}')
 
@@ -7321,6 +7437,76 @@ def make_handler(engine: FusenRouterEngine):
                     with engine._lock:
                         engine.stats["tier0_fusen_decision"] += 4
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
+
+            if self.path == "/v1/media/render":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                mode = str(body.get("mode") or "music_video")
+                if mode not in ("music_video", "video", "image"):
+                    self._send(400, "application/json", b'{"error":"invalid mode"}')
+                    return
+                prompt = str(body.get("prompt") or "")
+                _ALLOWED_CODECS = {"libx264", "h264_nvenc"}
+                _ALLOWED_FMT = {"mp4", "mpg"}
+                try:
+                    width = int(body.get("width") or 320)
+                    height = int(body.get("height") or 180)
+                    render_size = int(body.get("render_size") or 64)
+                    fps = int(body.get("fps") or 16)
+                    duration_s = float(body.get("duration_s") or 2.0)
+                    bpm = float(body.get("bpm") or 120.0)
+                except (TypeError, ValueError):
+                    self._send(400, "application/json", b'{"error":"invalid numeric parameter"}')
+                    return
+                codec = str(body.get("codec") or "libx264")
+                fmt = str(body.get("fmt") or "mp4")
+                if codec not in _ALLOWED_CODECS or fmt not in _ALLOWED_FMT:
+                    self._send(400, "application/json", b'{"error":"codec or fmt not allowed"}')
+                    return
+                width = max(64, min(width, 1280))
+                height = max(64, min(height, 720))
+                render_size = max(32, min(render_size, width, height))
+                fps = max(1, min(fps, 30))
+                duration_s = max(0.1, min(duration_s, 15.0))
+                bpm = max(1.0, min(bpm, 1000.0))
+                try:
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    import media_export as _me  # type: ignore[import-not-found]
+                    out_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                    result = _me.render_media(
+                        mode=mode,
+                        prompt=prompt,
+                        out_dir=out_dir,
+                        width=width,
+                        height=height,
+                        render_size=render_size,
+                        fps=fps,
+                        duration_s=duration_s,
+                        bpm=bpm,
+                        codec=codec,
+                        fmt=fmt,
+                    )
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"render failed: {exc}"}).encode("utf-8"))
+                    return
+                name = Path(str(result.get("path") or "")).name
+                if not name:
+                    self._send(500, "application/json", b'{"error":"render returned no path"}')
+                    return
+                out = dict(result)
+                out["file_url"] = f"/v1/media/files/{name}"
+                out["player_url"] = f"/v1/media/player/{name}"
+                self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 return
 
             if self.path == "/v1/fusen/outcome":

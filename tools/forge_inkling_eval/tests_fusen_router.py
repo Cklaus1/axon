@@ -764,5 +764,108 @@ class Gpu0TargetAndTokenClampTests(unittest.TestCase):
         )
         self.assertEqual(out["max_tokens"], 2048)
 
+
+class SafeMediaFileTests(unittest.TestCase):
+    """Tests for `_resolve_safe_media_file` and `_render_media_player_html`."""
+
+    def test_resolve_safe_media_file_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertIsNone(fr._resolve_safe_media_file("../etc/passwd", base))
+            self.assertIsNone(fr._resolve_safe_media_file("a/b.mp4", base))
+            self.assertIsNone(fr._resolve_safe_media_file("a\\b.mp4", base))
+            self.assertIsNone(fr._resolve_safe_media_file("..", base))
+            self.assertIsNone(fr._resolve_safe_media_file("", base))
+            self.assertIsNone(fr._resolve_safe_media_file("bad name.mp4", base))
+
+    def test_resolve_safe_media_file_valid_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            base.mkdir(parents=True, exist_ok=True)
+            f = base / "ok.mp4"
+            f.write_bytes(b"x")
+            r = fr._resolve_safe_media_file("ok.mp4", base)
+            self.assertIsNotNone(r)
+            self.assertEqual(r.resolve(), f.resolve())
+            # missing file -> None
+            self.assertIsNone(fr._resolve_safe_media_file("missing.png", base))
+
+    def test_render_media_player_html_video_tag(self) -> None:
+        out = fr._render_media_player_html("clip.mp4")
+        self.assertIn(b"<video", out)
+        self.assertIn(b"src='/v1/media/files/clip.mp4'", out)
+        self.assertIn(b"autoplay", out)
+        self.assertIn(b"playsinline", out)
+        # HTML escaping for unsafe content
+        out2 = fr._render_media_player_html("a'b.mp4")
+        self.assertNotIn(b"src='/v1/media/files/a'", out2)
+
+    def test_range_clamping_and_open_ended(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "clip.mp4").write_bytes(b"0123456789" * 10)
+            (base / "empty.png").write_bytes(b"")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Normal 200 GET
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/files/clip.mp4")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(len(body), 100)
+                self.assertEqual(r.getheader("Accept-Ranges"), "bytes")
+
+                # 2. Empty file normal GET -> 200 (not 416)
+                c.request("GET", "/v1/media/files/empty.png")
+                r0 = c.getresponse()
+                self.assertEqual(r0.status, 200)
+                self.assertEqual(r0.read(), b"")
+
+                # 3. Bounded & open-ended 206 Range requests
+                c.request("GET", "/v1/media/files/clip.mp4", headers={"Range": "bytes=10-19"})
+                r1 = c.getresponse()
+                self.assertEqual(r1.status, 206)
+                self.assertEqual(r1.getheader("Content-Range"), "bytes 10-19/100")
+                self.assertEqual(r1.read(), b"0123456789")
+
+                c.request("GET", "/v1/media/files/clip.mp4", headers={"Range": "bytes=90-"})
+                r2 = c.getresponse()
+                self.assertEqual(r2.status, 206)
+                self.assertEqual(r2.getheader("Content-Range"), "bytes 90-99/100")
+                self.assertEqual(r2.read(), b"0123456789")
+
+                # 4. Out-of-range -> 416 with Content-Length: 0
+                c.request("GET", "/v1/media/files/clip.mp4", headers={"Range": "bytes=200-300"})
+                r3 = c.getresponse()
+                self.assertEqual(r3.status, 416)
+                self.assertEqual(r3.getheader("Content-Length"), "0")
+                self.assertEqual(r3.read(), b"")
+
+                # 5. Player HTML route -> 200
+                c.request("GET", "/v1/media/player/clip.mp4")
+                r4 = c.getresponse()
+                self.assertEqual(r4.status, 200)
+                self.assertIn(b"<video", r4.read())
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+
 if __name__ == "__main__":
     unittest.main()
