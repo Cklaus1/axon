@@ -83,6 +83,68 @@ _AVATAR_CREATOR: "Any | None" = None
 _PROGRESSIVE_STREAMER: "Any | None" = None
 _MEL_VOICE_ENGINE: "Any | None" = None
 _BROWSER_RECORDER: "Any | None" = None
+_AETHERGATE_SESSION: "dict[str, Any] | None" = None
+
+
+def _get_aethergate_session() -> dict[str, Any]:
+    """Thread-safe unified Aethergate gameplay session (Survival Base Builder + Epistemic Rumors + WFC Dungeons + Ghost Futures)."""
+    global _AETHERGATE_SESSION
+    with _omniworld_lock:
+        if _AETHERGATE_SESSION is None:
+            _ensure_omniworld_path()
+            from cereworld_embodied_mind_and_survival import BlueprintRegistry, BaseBuilderSystem, CATALOG_BLUEPRINTS  # type: ignore[import-not-found]
+            from cereworld_epistemic_rumors_and_bandit import EpistemicRumorReputationEngine  # type: ignore[import-not-found]
+            from cereworld_pcg_suite import WFCDungeonGenerator  # type: ignore[import-not-found]
+            from cereworld_aha_frontier_systems import CounterfactualGhostEngine  # type: ignore[import-not-found]
+            reg = BlueprintRegistry()
+            for bp_id in CATALOG_BLUEPRINTS:
+                reg.discover("player_1", bp_id, source="aethergate_starter")
+            builder = BaseBuilderSystem(reg)
+            rumors = EpistemicRumorReputationEngine(
+                town_factions={"sanctum": "emerald_order", "ironhaven_bazaar": "merchant_guild", "duskmarket_arena": "shadow_syndicate"},
+                town_links={
+                    "ironhaven_bazaar": [("sanctum", 8.0), ("duskmarket_arena", 12.0)],
+                    "sanctum": [("ironhaven_bazaar", 8.0), ("duskmarket_arena", 9.0)],
+                    "duskmarket_arena": [("sanctum", 9.0), ("ironhaven_bazaar", 12.0)],
+                },
+                alliance_matrix={
+                    "emerald_order": {"emerald_order": 1.0, "merchant_guild": 0.85, "shadow_syndicate": -0.75},
+                    "merchant_guild": {"merchant_guild": 1.0, "emerald_order": 0.85, "shadow_syndicate": -0.80},
+                    "shadow_syndicate": {"shadow_syndicate": 1.0, "emerald_order": -0.75, "merchant_guild": -0.80},
+                },
+            )
+            _AETHERGATE_SESSION = {
+                "builder": builder,
+                "rumors": rumors,
+                "dungeon_gen": WFCDungeonGenerator(),
+                "ghost_eng": CounterfactualGhostEngine(),
+                "inventory": {"stone": 40, "obsidian": 30, "wood": 32, "crystal_glass": 24, "emerald_shard": 16},
+                "gold": 250,
+                "hp": 100,
+                "stamina": 100,
+                "dungeon_clears": 0,
+                "courier_seq": 0,
+                "active_couriers": [],
+                "quest": "Explore Aethergate: build a survival base, drive to the Bazaar, or enter the North Rift Dungeon",
+            }
+        return _AETHERGATE_SESSION
+
+
+def _aethergate_snapshot(sess: dict[str, Any]) -> dict[str, Any]:
+    rumors = sess["rumors"]
+    stances = {t: rumors.evaluate_town_stance(t, "player_1") for t in ("sanctum", "ironhaven_bazaar", "duskmarket_arena")}
+    return {
+        "ok": True,
+        "hp": sess["hp"],
+        "stamina": sess["stamina"],
+        "gold": sess["gold"],
+        "inventory": dict(sess["inventory"]),
+        "base_stats": sess["builder"].base_stats(),
+        "town_stances": stances,
+        "active_couriers": list(sess["active_couriers"][-6:]),
+        "dungeon_clears": sess["dungeon_clears"],
+        "quest": sess["quest"],
+    }
 
 
 def _get_live_scene_editor() -> Any:
@@ -7571,6 +7633,14 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": f"invalid query: {exc}"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/delta: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omniworld/gameplay/state":
+                try:
+                    with _omniworld_lock:
+                        sess = _get_aethergate_session()
+                        out = _aethergate_snapshot(sess)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omniworld/gameplay/state: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/innervoice/brief":
                 try:
                     _ensure_omniworld_path()
@@ -8125,6 +8195,117 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/imagine: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/survival/build":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    op = str(body.get("op") or "place").strip().lower()
+                    with _omniworld_lock:
+                        sess = _get_aethergate_session()
+                        builder = sess["builder"]
+                        if op == "dismantle":
+                            res = builder.dismantle_piece(str(body.get("piece_id") or ""), sess["inventory"])
+                        elif op == "export_prefab":
+                            res = builder.export_prefab(str(body.get("name") or "Aethergate Outpost"))
+                        else:
+                            bp_id = str(body.get("blueprint_id") or "stone_foundation")
+                            gp = body.get("grid_pos")
+                            grid_pos = tuple(int(v) for v in gp[:3]) if isinstance(gp, list) and len(gp) == 3 else (0, 0, 0)
+                            res = builder.place_piece(
+                                player_id="player_1",
+                                blueprint_id=bp_id,
+                                inventory=sess["inventory"],
+                                grid_pos=grid_pos,
+                                rotation_deg=int(body.get("rotation_deg") or 0),
+                            )
+                        out = {"ok": bool(res.get("ok", True)), "result": res, "gameplay": _aethergate_snapshot(sess)}
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"omniworld/survival/build: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/rumor/action":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    act = str(body.get("action") or "heist").strip().lower()
+                    with _omniworld_lock:
+                        sess = _get_aethergate_session()
+                        rumors = sess["rumors"]
+                        if act == "intercept":
+                            cid = str(body.get("courier_id") or (sess["active_couriers"][-1]["courier_id"] if sess["active_couriers"] else ""))
+                            res = rumors.intercept_courier(cid) if cid else {"ok": False, "reason": "no_active_courier"}
+                            sess["active_couriers"] = [c for c in sess["active_couriers"] if c["courier_id"] != cid]
+                        elif act == "arrive":
+                            res = rumors.step_time(15.0, auto_forward=True)
+                            sess["active_couriers"] = []
+                        elif act == "help_merchant":
+                            pkts = rumors.record_event(
+                                actor_id="player_1", event_kind="heroic_defense", origin_town="ironhaven_bazaar",
+                                victim_faction="merchant_guild", severity=-0.65, witnesses=["bazaar_merchant_1"],
+                            )
+                            sess["courier_seq"] += 1
+                            cid = f"courier_{sess['courier_seq']}"
+                            if pkts:
+                                rumors.dispatch_courier(courier_id=cid, packet=pkts[0], from_town="ironhaven_bazaar", to_town="sanctum", travel_time_s=8.0)
+                                sess["active_couriers"].append({"courier_id": cid, "from": "ironhaven_bazaar", "to": "sanctum", "kind": "heroic_defense"})
+                            sess["gold"] += 45
+                            res = {"ok": True, "courier_id": cid, "event": "heroic_defense", "packets": len(pkts)}
+                        else:
+                            pkts = rumors.record_event(
+                                actor_id="player_1", event_kind="bazaar_heist", origin_town="ironhaven_bazaar",
+                                victim_faction="merchant_guild", severity=0.85, witnesses=["witness_guard_1"],
+                            )
+                            sess["courier_seq"] += 1
+                            cid = f"courier_{sess['courier_seq']}"
+                            if pkts:
+                                rumors.dispatch_courier(courier_id=cid, packet=pkts[0], from_town="ironhaven_bazaar", to_town="sanctum", travel_time_s=8.0)
+                                rumors.dispatch_courier(courier_id=cid + "_arena", packet=pkts[0], from_town="ironhaven_bazaar", to_town="duskmarket_arena", travel_time_s=10.0)
+                                sess["active_couriers"].append({"courier_id": cid, "from": "ironhaven_bazaar", "to": "sanctum", "kind": "bazaar_heist"})
+                            sess["gold"] += 90
+                            res = {"ok": True, "courier_id": cid, "event": "bazaar_heist", "packets": len(pkts)}
+                        out = {"ok": True, "result": res, "gameplay": _aethergate_snapshot(sess)}
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"omniworld/rumor/action: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/dungeon/enter":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    with _omniworld_lock:
+                        sess = _get_aethergate_session()
+                        seed = int(body.get("seed") or (420 + sess["dungeon_clears"] * 17))
+                        dng = sess["dungeon_gen"].generate(seed=seed, grid_w=5, grid_h=5)
+                        sess["dungeon_clears"] += 1
+                        sess["gold"] += 120
+                        sess["inventory"]["stone"] += 8
+                        sess["inventory"]["obsidian"] += 6
+                        sess["inventory"]["emerald_shard"] += 4
+                        sess["quest"] = f"Sunken Rift Dungeon #{sess['dungeon_clears']} cleared! Build your base or test Twin-Town rumors."
+                        out = {"ok": True, "dungeon": dng, "reward": {"gold": 120, "stone": 8, "obsidian": 6, "emerald_shard": 4}, "gameplay": _aethergate_snapshot(sess)}
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"omniworld/dungeon/enter: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omniworld/ghost-future":
+                try:
+                    with _omniworld_lock:
+                        sess = _get_aethergate_session()
+                        ws = {"gold": sess["gold"], "hp": sess["hp"], "reputation": 0.5, "base_pieces": sess["builder"].base_stats().get("piece_count", 0)}
+                        branches = sess["ghost_eng"].project_ghost_futures(
+                            ws,
+                            [
+                                {"action": "raid_bazaar", "gold_delta": 90, "reputation_delta": -0.6, "risk": 0.72},
+                                {"action": "defend_merchant", "gold_delta": 45, "reputation_delta": 0.55, "risk": 0.22},
+                                {"action": "fortify_sanctum_base", "gold_delta": -20, "reputation_delta": 0.35, "risk": 0.08},
+                            ],
+                            horizon_steps=10,
+                        )
+                        out = {"ok": True, "horizon_s": 10, "branches": branches, "gameplay": _aethergate_snapshot(sess)}
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"omniworld/ghost-future: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omnisurface/os/intent":
                 raw_in = self.rfile.read(length)

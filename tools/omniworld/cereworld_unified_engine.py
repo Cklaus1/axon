@@ -388,6 +388,24 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
+#gameHudPill{position:fixed;bottom:62px;left:14px;z-index:21;display:flex;align-items:center;gap:10px;background:rgba(5,12,24,0.82);border:1px solid rgba(46,232,200,0.34);border-radius:9px;padding:6px 11px;font-size:11px;color:#dffbff;backdrop-filter:blur(8px)}
+#gameHudPill .gh-hp{color:#34d399;font-weight:700}
+#gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
+#gameHudPill button{background:#0f2a3f;color:#c8f4ff;border:1px solid rgba(46,232,200,0.4);border-radius:6px;padding:2px 8px;font-size:10.5px;cursor:pointer}
+#gameHudPill button:hover{background:#184a5e;color:#fff}
+#minimapWrap{position:fixed;bottom:102px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
+#minimapWrap.open{display:block}
+#minimapCv{width:152px;height:152px;border-radius:6px;display:block}
+#gameDrawer{position:fixed;top:60px;left:14px;width:332px;max-height:68vh;overflow-y:auto;z-index:24;display:none;background:rgba(6,14,26,0.94);border:1px solid rgba(46,232,200,0.45);border-radius:12px;padding:12px;font-size:11.5px;color:#dffbff;backdrop-filter:blur(10px);box-shadow:0 16px 42px rgba(0,0,0,0.58)}
+#gameDrawer.open{display:block}
+.gd-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:10px}
+.gd-tab{background:#0c1e32;color:#9cd8e8;border:1px solid rgba(46,232,200,0.28);border-radius:7px;padding:6px 4px;font-size:11px;font-weight:600;cursor:pointer}
+.gd-tab.active,.gd-tab:hover{background:#14495c;border-color:#54ffe2;color:#fff}
+.gd-pane{display:none;flex-direction:column;gap:8px}
+.gd-pane.active{display:flex}
+.gd-card{background:#0a1728;border:1px solid rgba(46,232,200,0.2);border-radius:8px;padding:8px 10px;font-size:11px;line-height:1.4}
+.gd-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.gd-stance{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06);font-size:11px}
 #buildToast.visible{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
 #buildToast.warn{background:rgba(38,16,8,0.95);border-color:#f59e0b;color:#fef3c7}
 #buildToast.warn .bt-dot{background:#f59e0b;box-shadow:0 0 8px #f59e0b}
@@ -426,8 +444,56 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Play Avatar: ON</button>
   <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit World: OFF</button>
   <button id="btnCatalog" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
+  <button id="btnGameDrawer" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon & Ghost Futures">Gameplay</button>
   <a href="/v1/mel/talk" target="_blank">Talk With Mel</a>
   <a href="/v1/game/avatar-creator" target="_blank">Avatar Creator</a>
+</div>
+<div id="gameDrawer">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <strong style="color:#4fffe0;font-size:12.5px;">AETHERGATE LIVE SYSTEMS</strong>
+    <button class="btn" type="button" onclick="toggleGameDrawer(false)" style="padding:2px 8px;">✕</button>
+  </div>
+  <div class="gd-tabs">
+    <button class="gd-tab active" type="button" onclick="setGameTab('gd-base',this)">Base Build</button>
+    <button class="gd-tab" type="button" onclick="setGameTab('gd-rumor',this)">Town Rumors</button>
+    <button class="gd-tab" type="button" onclick="setGameTab('gd-rift',this)">Rift &amp; Ghost</button>
+  </div>
+  <div class="gd-pane active" id="gd-base">
+    <div class="gd-card" id="gdInv">Resources: loading...</div>
+    <div class="gd-grid">
+      <button class="btn" type="button" onclick="survivalPlace('stone_foundation')">Foundation (4 Stone)</button>
+      <button class="btn" type="button" onclick="survivalPlace('obsidian_wall')">Obsidian Wall (3 Obs)</button>
+      <button class="btn" type="button" onclick="survivalPlace('portal_doorway')">Portal Door (4 Obs)</button>
+      <button class="btn" type="button" onclick="survivalPlace('glass_roof')">Glass Roof (3 Glass)</button>
+      <button class="btn" type="button" onclick="survivalPlace('emerald_lantern')">Lantern (1 Shard)</button>
+      <button class="btn" type="button" onclick="survivalPlace('storage_chest')">Chest (4 Wood)</button>
+    </div>
+    <div class="gd-card" id="gdBaseStats">Base Pieces: 0 · Structural Integrity: 100%</div>
+  </div>
+  <div class="gd-pane" id="gd-rumor">
+    <div class="gd-card" id="gdStances">Loading Twin-Town faction stances...</div>
+    <div class="gd-grid">
+      <button class="btn" type="button" onclick="triggerRumor('heist')">Bazaar Heist (+90g)</button>
+      <button class="btn" type="button" onclick="triggerRumor('help_merchant')">Help Merchant (+45g)</button>
+      <button class="btn" type="button" onclick="triggerRumor('intercept')">Intercept Courier!</button>
+      <button class="btn" type="button" onclick="triggerRumor('arrive')">Let Rumor Arrive</button>
+    </div>
+    <div class="gd-card" id="gdRumorLog" style="color:#fde68a;">No telepathy: towns only learn what witnesses &amp; couriers carry across the bridge!</div>
+  </div>
+  <div class="gd-pane" id="gd-rift">
+    <div class="gd-grid">
+      <button class="btn" type="button" onclick="enterWfcDungeon()">Enter WFC Dungeon</button>
+      <button class="btn" type="button" onclick="triggerGhostFuture()">10s Ghost Future (G)</button>
+    </div>
+    <div class="gd-card" id="gdRiftOut">Clear a procedural NavMesh-solvable dungeon for resources or preview 10-second counterfactual Ghost Futures!</div>
+  </div>
+</div>
+<div id="minimapWrap"><canvas id="minimapCv"></canvas></div>
+<div id="gameHudPill">
+  <span class="gh-hp" id="hudHp">HP 100</span>
+  <span class="gh-gold" id="hudGold">Gold 250</span>
+  <span id="hudRes">Stone 40 · Wood 32</span>
+  <button type="button" onclick="toggleMinimap()">Map (M)</button>
 </div>
 <div class="panel collapsed" id="inspector">
   <div class="panel-head" onclick="toggleInspector()" title="Click to expand or collapse Inspector">
@@ -472,7 +538,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <span class="ck">W/S: Gas/Reverse · A/D: Steer · Space: Brake · F/Esc: Exit Car</span>
   <button type="button" onclick="exitVehicle()">Exit Vehicle</button>
 </div>
-<div class="hud-hint" id="hudHint">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D: Fly · Tab: Edit World Mode</div>
+<div class="hud-hint" id="hudHint" style="display:none">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D: Fly · Tab: Edit World Mode</div>
 <div id="prompt">
   <input id="cmd" type="text" placeholder="Add to 3D world: 'red sports car', 'my avatar Mel', 'house', 'tree', 'portal', 'boat', 'fountain', 'tower'..." />
   <button id="btnBuild3D" onclick="sendCmd()">Build in 3D</button>
@@ -902,6 +968,202 @@ const beaconMesh = beaconB.build();
 const selRingB = makeBuilder();
 selRingB.ring(0, 0.08, 0, 1.85, 0.09, 28, false, [1.0, 0.82, 0.24], 1.0);
 const selectRingMesh = selRingB.build();
+// 3D Live Rumor Courier mesh & 3D Counterfactual Ghost-Future Hologram mesh
+const courierB = makeBuilder();
+courierB.prism(0, 0, 0, 0.22, 0.18, 1.15, 8, [1.0, 0.56, 0.14], 0.92);
+courierB.crystal(0, 1.55, 0, 0.22, 0.48, [1.0, 0.88, 0.30], 1.0);
+const courierMesh = courierB.build();
+const ghostHoloB = makeBuilder();
+ghostHoloB.ring(0, 0.12, 0, 1.35, 0.07, 22, false, [0.24, 0.92, 1.0], 1.0);
+ghostHoloB.crystal(0, 1.65, 0, 0.42, 1.45, [0.35, 0.96, 1.0], 1.0);
+const ghostHoloMesh = ghostHoloB.build();
+const liveCouriers3D = [];
+const liveGhosts3D = [];
+let gameplayState = null;
+
+window.toggleGameDrawer = function(force){
+  const el = document.getElementById('gameDrawer');
+  if (!el) return;
+  const open = (force === undefined) ? !el.classList.contains('open') : !!force;
+  el.classList.toggle('open', open);
+  if (open) refreshGameplayState();
+};
+window.setGameTab = function(paneId, btn){
+  document.querySelectorAll('.gd-tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.gd-pane').forEach(p => p.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  const p = document.getElementById(paneId);
+  if (p) p.classList.add('active');
+};
+window.toggleMinimap = function(){
+  const el = document.getElementById('minimapWrap');
+  if (el) el.classList.toggle('open');
+};
+
+function renderGameplayHud(g){
+  if (!g) return;
+  gameplayState = g;
+  const hp = document.getElementById('hudHp'), gd = document.getElementById('hudGold'), rs = document.getElementById('hudRes');
+  const inv = g.inventory || {};
+  if (hp) hp.textContent = 'HP ' + (g.hp ?? 100);
+  if (gd) gd.textContent = 'Gold ' + (g.gold ?? 0);
+  if (rs) rs.textContent = `Stone ${inv.stone ?? 0} · Wood ${inv.wood ?? 0}`;
+  const invEl = document.getElementById('gdInv');
+  if (invEl) invEl.textContent = `Stone ${inv.stone ?? 0} · Obsidian ${inv.obsidian ?? 0} · Wood ${inv.wood ?? 0} · Glass ${inv.crystal_glass ?? 0} · Shards ${inv.emerald_shard ?? 0}`;
+  const bsEl = document.getElementById('gdBaseStats');
+  if (bsEl && g.base_stats) {
+    const cnt = g.base_stats.piece_count ?? g.base_stats.total_pieces ?? 0;
+    const minStab = g.base_stats.min_stability ?? 1.0;
+    bsEl.textContent = `Base Pieces: ${cnt} · Stability: ${Math.round(minStab * 100)}% · Comfort: ${g.base_stats.comfort_level ?? 0}`;
+  }
+  const stEl = document.getElementById('gdStances');
+  if (stEl && g.town_stances) {
+    stEl.innerHTML = '';
+    for (const [tid, st] of Object.entries(g.town_stances)) {
+      const row = document.createElement('div');
+      row.className = 'gd-stance';
+      const label = tid.replace(/_/g, ' ');
+      const stance = st.stance || st.reaction || 'neutral';
+      const color = stance === 'hostile' ? '#f87171' : (stance === 'friendly' || stance === 'allied' ? '#34d399' : '#93c5fd');
+      row.innerHTML = '<span>' + label + '</span><strong style="color:' + color + '">' + stance.toUpperCase() + ' (' + Number(st.reputation ?? st.score ?? 0).toFixed(2) + ')</strong>';
+      stEl.appendChild(row);
+    }
+  }
+}
+
+async function refreshGameplayState(){
+  try {
+    const r = await fetch('/v1/omniworld/gameplay/state');
+    if (r.ok) renderGameplayHud(await r.json());
+  } catch(_){}
+}
+refreshGameplayState();
+
+window.survivalPlace = async function(bpId){
+  const [sx, sz] = computeClearSpawnSpot();
+  const gx = Math.round(sx / 2), gz = Math.round(sz / 2);
+  try {
+    const r = await fetch('/v1/omniworld/survival/build', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({op:'place', blueprint_id: bpId, grid_pos: [gx, 0, gz]}),
+    });
+    const d = await r.json();
+    if (d.gameplay) renderGameplayHud(d.gameplay);
+    if (!r.ok || !d.ok) {
+      showToast('Cannot place ' + bpId + ': ' + (d.result && d.result.reason || d.error || 'insufficient resources'), {warn:true});
+      return;
+    }
+    const mapKind = bpId === 'portal_doorway' ? 'portal' : (bpId === 'emerald_lantern' ? 'tower' : (bpId === 'storage_chest' ? 'furniture' : 'house'));
+    const col = bpId === 'emerald_lantern' ? [0.22, 1.0, 0.78] : (bpId === 'glass_roof' ? [0.35, 0.86, 1.0] : [0.76, 0.64, 0.44]);
+    const ent = addSpawnedMesh(mapKind, gx * 2, gz * 2, col, bpId.replace(/_/g, ' '), mapKind);
+    focusEntity(ent);
+    showToast('✓ Survival placed ' + bpId.replace(/_/g, ' ') + ' (stability 100%, resources deducted)!', {focus:true});
+  } catch(e) { showToast('Survival build error: ' + e.message, {warn:true}); }
+};
+
+window.triggerRumor = async function(action){
+  try {
+    const r = await fetch('/v1/omniworld/rumor/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action}),
+    });
+    const d = await r.json();
+    if (d.gameplay) renderGameplayHud(d.gameplay);
+    const log = document.getElementById('gdRumorLog');
+    if (action === 'heist' || action === 'help_merchant') {
+      // Spawn a physical glowing 3D Rumor Courier sprinting from Bazaar (-24,0) -> Sanctum (0,0) -> Arena (+24,0)!
+      liveCouriers3D.push({x:-22, z:0, vx:3.4, kind:action, born:performance.now()});
+      const msg = action === 'heist'
+        ? 'Witness spotted Bazaar Heist! Glowing 3D Courier sprinting across West Bridge — intercept before Sanctum finds out!'
+        : 'Bazaar Merchant praised you! Courier spreading good news toward Sanctum.';
+      if (log) log.textContent = msg;
+      showToast(msg, {});
+    } else if (action === 'intercept') {
+      liveCouriers3D.length = 0;
+      const msg = 'Courier intercepted! Zero telepathy — Sanctum & Arena remain unaware.';
+      if (log) log.textContent = msg;
+      showToast('✓ ' + msg, {});
+    } else {
+      liveCouriers3D.length = 0;
+      const msg = 'Rumor arrived! Allied Sanctum vs. Rival Arena updated their signed faction stances.';
+      if (log) log.textContent = msg;
+      showToast(msg, {});
+    }
+  } catch(e) { showToast('Rumor error: ' + e.message, {warn:true}); }
+};
+
+window.enterWfcDungeon = async function(){
+  try {
+    const r = await fetch('/v1/omniworld/dungeon/enter', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({})});
+    const d = await r.json();
+    if (d.gameplay) renderGameplayHud(d.gameplay);
+    const out = document.getElementById('gdRiftOut');
+    const dng = d.dungeon || {};
+    const rooms = dng.room_count || (dng.rooms && dng.rooms.length) || 12;
+    const msg = `Cleared Solvable WFC Dungeon (${rooms} rooms, solvable=${dng.solvable !== false})! Loot: +120 Gold, +8 Stone, +6 Obsidian, +4 Shards.`;
+    if (out) out.textContent = msg;
+    showToast('✓ ' + msg, {});
+  } catch(e) { showToast('Dungeon error: ' + e.message, {warn:true}); }
+};
+
+window.triggerGhostFuture = async function(){
+  try {
+    const r = await fetch('/v1/omniworld/ghost-future', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({})});
+    const d = await r.json();
+    const branches = d.branches || [];
+    liveGhosts3D.length = 0;
+    const nowMs = performance.now();
+    branches.slice(0, 3).forEach((br, idx) => {
+      const ang = yaw + (idx - 1) * 0.55;
+      liveGhosts3D.push({
+        x: playerX - Math.sin(ang) * 4.5,
+        z: playerZ - Math.cos(ang) * 4.5,
+        born: nowMs,
+        label: br.action || ('branch_' + idx),
+      });
+    });
+    const out = document.getElementById('gdRiftOut');
+    if (out) out.textContent = '10s Ghost Futures: ' + branches.map(b => `${b.action} (EV ${Number(b.expected_utility ?? b.score ?? 0).toFixed(1)})`).join(' · ');
+    showToast('⚡ Projecting 3 Counterfactual Ghost Futures (10s foresight) in 3D!', {});
+  } catch(e) { showToast('Ghost Future error: ' + e.message, {warn:true}); }
+};
+
+function drawLiveMinimap(){
+  const wrap = document.getElementById('minimapWrap');
+  if (!wrap || !wrap.classList.contains('open')) return;
+  const cv = document.getElementById('minimapCv');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width = 152, H = cv.height = 152;
+  ctx.fillStyle = '#071120'; ctx.fillRect(0, 0, W, H);
+  const toMap = (wx, wz) => [W*0.5 + wx * 2.1, H*0.5 + wz * 2.1];
+  // 4 Districts
+  const zones = [[0,0,'#2ee8c8','S'],[0,-24,'#38bdf8','O'],[24,0,'#c084fc','A'],[-24,0,'#f59e0b','B']];
+  ctx.strokeStyle = 'rgba(148,184,218,0.28)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(...toMap(-24,0)); ctx.lineTo(...toMap(24,0)); ctx.moveTo(...toMap(0,0)); ctx.lineTo(...toMap(0,-24)); ctx.stroke();
+  for (const [zx, zz, col, tag] of zones) {
+    const [mx, my] = toMap(zx, zz);
+    ctx.fillStyle = col + '33'; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(mx, my, 12, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#e2f8ff'; ctx.font = 'bold 9px sans-serif'; ctx.fillText(tag, mx-3, my+3);
+  }
+  // Spawned objects
+  for (const s of spawned) {
+    const [mx, my] = toMap(s.x, s.z);
+    ctx.fillStyle = s.archKind === 'car' ? '#f87171' : '#5eead4';
+    ctx.fillRect(mx - 2.5, my - 2.5, 5, 5);
+  }
+  // Live Rumor Couriers (gold pulsing dots)
+  for (const c of liveCouriers3D) {
+    const [mx, my] = toMap(c.x, c.z);
+    ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(mx, my, 4.5, 0, Math.PI*2); ctx.fill();
+  }
+  // Player dot
+  const px = driving && driveObj ? driveObj.x : playerX;
+  const pz = driving && driveObj ? driveObj.z : playerZ;
+  const [pmx, pmy] = toMap(px, pz);
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(pmx, pmy, 4, 0, Math.PI*2); ctx.fill();
+}
 
 // Dynamic user-spawned entities list + interactive world state
 const spawned = [];
@@ -1630,6 +1892,8 @@ C.addEventListener('wheel', e => { dist = Math.max(4.5, Math.min(42, dist + e.de
 window.addEventListener('keydown', e => {
   if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
   if (e.key === 'Tab') { e.preventDefault(); window.toggleEditMode(); return; }
+  if (e.key.toLowerCase() === 'm') { window.toggleMinimap(); return; }
+  if (e.key.toLowerCase() === 'g' && !editMode) { window.triggerGhostFuture(); return; }
   if (e.key === 'Escape' && editMode) { window.toggleEditMode(); return; }
   if (e.key === 'Escape' && driving) { exitVehicle(); return; }
   if (e.key.toLowerCase() === 'f' && driving) { exitVehicle(); return; }
@@ -1797,6 +2061,25 @@ function frame(now){
   if (editMode && selectedObj) {
     drawMesh(selectRingMesh, mat4TRS(selectedObj.x, selectedObj.y + 0.04, selectedObj.z, t * 1.2, 0, (selectedObj.scale || 1.0) * Math.max(0.85, (selectedObj.radius || 1.6) / 1.7)));
   }
+  // Animate & draw live 3D Rumor Couriers sprinting across the bridges!
+  for (let i = liveCouriers3D.length - 1; i >= 0; i--) {
+    const c = liveCouriers3D[i];
+    c.x += c.vx * dt;
+    const cy = groundHeightAt(c.x, c.z) + Math.abs(Math.sin(t * 12)) * 0.14;
+    drawMesh(courierMesh, mat4TRS(c.x, cy, c.z, Math.PI * 0.5, 0, 1.0));
+    if (c.x >= 23.0) {
+      liveCouriers3D.splice(i, 1);
+      window.triggerRumor('arrive');
+    }
+  }
+  // Draw translucent glowing 3D Counterfactual Ghost-Future holograms (8s)
+  for (let i = liveGhosts3D.length - 1; i >= 0; i--) {
+    const g = liveGhosts3D[i];
+    const age = (now - g.born) / 1000.0;
+    if (age > 8.0) { liveGhosts3D.splice(i, 1); continue; }
+    drawMesh(ghostHoloMesh, mat4TRS(g.x, groundHeightAt(g.x, g.z) + Math.sin(t * 3 + i) * 0.18, g.z, t * 1.4, 0, 1.0));
+  }
+  drawLiveMinimap();
 
   requestAnimationFrame(frame);
 }

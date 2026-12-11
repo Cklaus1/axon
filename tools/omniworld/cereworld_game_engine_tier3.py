@@ -372,6 +372,7 @@ def render_playable_omni_game_html() -> str:
       <button id="btnCam25D">3: 2.5D</button>
       <button id="btnCam2D">4: 2D</button>
       <span id="camModeVal" style="font-size:11px;color:#4df7d8;align-self:center;">MODE: FPS</span>
+      <a href="/v1/media/omni-viewer" style="font-size:11px;color:#ecfffb;background:#0e7490;border:1px solid #4df7d8;border-radius:6px;padding:4px 8px;text-decoration:none;">Unified 3D World →</a>
     </div>
   </div>
 </div>
