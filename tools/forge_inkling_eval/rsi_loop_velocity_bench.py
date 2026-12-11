@@ -271,6 +271,11 @@ SOURCES: list[tuple[str, str, Callable[[Any], tuple]]] = [
     ("sensorimotor_120hz_fullduplex_rsi", "SENSORIMOTOR_120HZ_DUPLEX_RECEIPT.json", _generic_receipt),
     ("surgical_rome_fact_editing_rsi", "SURGICAL_ROME_EDITING_RECEIPT.json", _generic_receipt),
     ("open_ended_spec_originality_rsi", "OPEN_ENDED_ORIGINALITY_RECEIPT.json", _generic_receipt),
+    ("world_arch_6primitives_bench", "WORLD_ARCH_6PRIMITIVES_RECEIPT.json", _generic_receipt),
+    ("cereworld_v8_grand_unifier", "CEREWORLD_V8_GRAND_UNIFIER_RECEIPT.json", _generic_receipt),
+    ("axonwire_native_ir_protocol", "AXONWIRE_NATIVE_IR_RECEIPT.json", _generic_receipt),
+    ("qwen4_35b_qlora_sft_grpo", "QWEN4_35B_QLORA_SFT_GRPO_RECEIPT.json", _generic_receipt),
+    ("qwen4_35b_moe_surgery_cpt_grpo", "QWEN4_35B_MOE_SURGERY_CPT_GRPO_RECEIPT.json", _generic_receipt),
 ]
 
 

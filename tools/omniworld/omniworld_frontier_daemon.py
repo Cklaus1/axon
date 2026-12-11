@@ -88,7 +88,11 @@ INTAKE_FILES = ("micode_coding_dpo.jsonl", "micode_coding_sft.jsonl",
                 "pbr_materials_vfx_sft.jsonl",
                 "cereworld_engine_arch_sft.jsonl",
                 "frontier_7_hard_problems_dpo.jsonl",
-                "frontier_wave2_grand_challenges_dpo.jsonl")
+                "frontier_wave2_grand_challenges_dpo.jsonl",
+                "world_arch_6primitives_dpo.jsonl",
+                "cereworld_v8_grand_unifier_dpo.jsonl",
+                "axonwire_native_ir_dpo.jsonl",
+                "qwen4_35b_grpo_rlvr_dpo.jsonl")
 UCB_C = 0.75
 ZERO_GAIN_BACKOFF = 3
 LOOP_TIMEOUT_S = 900
@@ -131,6 +135,10 @@ FRONTIER_LOOPS: dict[int, str] = {
     101: "cereworld_engine_arch_rsi",
     102: "frontier_7_hard_problems_rsi",
     109: "frontier_wave2_grand_challenges_rsi",
+    116: "world_arch_6primitives_bench",
+    117: "cereworld_v8_grand_unifier",
+    118: "axonwire_native_ir_protocol",
+    119: "qwen4_35b_moe_surgery_cpt_grpo",
 }
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"

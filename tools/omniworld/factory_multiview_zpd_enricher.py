@@ -80,6 +80,10 @@ FACTORY_FILES = (
     "cereworld_engine_arch_sft.jsonl",
     "frontier_7_hard_problems_dpo.jsonl",
     "frontier_wave2_grand_challenges_dpo.jsonl",
+    "world_arch_6primitives_dpo.jsonl",
+    "cereworld_v8_grand_unifier_dpo.jsonl",
+    "axonwire_native_ir_dpo.jsonl",
+    "qwen4_35b_grpo_rlvr_dpo.jsonl",
 )
 
 FORBIDDEN_DEVICE_TOKENS = (
