@@ -540,11 +540,11 @@ class Deformable3DGSAvatar:
 def _default_6_presets() -> list[AvatarTraits]:
     return [
         AvatarTraits("melete_emerald_guardian", "Melete", "emerald_guardian", 1.72, 0.96, (234, 196, 174), "flowing_long", (28, 34, 38), (47, 125, 87), (26, 98, 86), (176, 198, 204), "af_heart", 1.00, ["emerald_core", "floating_lantern"], "listening", "/var/lib/axon-forge/media/melete_avatar_layerB_zimage.png", gender="feminine"),
-        AvatarTraits("kael_obsidian_vanguard", "Kael", "obsidian_vanguard", 1.88, 1.16, (195, 148, 118), "cropped", (28, 24, 22), (59, 112, 151), (42, 50, 66), (122, 163, 189), "am_adam", 0.94, ["obsidian_pauldron", "energy_shield"], gender="masculine"),
-        AvatarTraits("lyra_neon_alchemist", "Lyra", "neon_alchemist", 1.66, 0.92, (228, 184, 156), "braided", (138, 59, 36), (122, 104, 56), (92, 54, 88), (194, 168, 126), "af_bella", 1.04, ["alchemist_satchel", "glow_vials"], gender="feminine"),
-        AvatarTraits("orion_cyber_scout", "Orion", "cyber_scout", 1.78, 1.02, (132, 88, 64), "cropped", (22, 20, 18), (92, 58, 33), (44, 78, 104), (186, 146, 86), "am_michael", 0.96, ["recon_visor", "grapple_rig"], gender="masculine"),
-        AvatarTraits("sable_bazaar_artisan", "Sable", "bazaar_artisan", 1.70, 1.04, (176, 126, 94), "cyber_bob", (68, 42, 28), (63, 107, 75), (146, 94, 52), (212, 186, 134), "bf_emma", 1.00, ["forge_apron", "emerald_core"], gender="feminine"),
-        AvatarTraits("vega_starlight_synth", "Vega", "starlight_synth", 1.76, 0.98, (240, 203, 182), "slick_back", (154, 163, 173), (109, 122, 132), (56, 68, 104), (175, 198, 224), "af_nova", 1.02, ["star_halo", "emerald_core"], gender="androgynous"),
+        AvatarTraits("kael_obsidian_vanguard", "Kael", "obsidian_vanguard", 1.88, 1.16, (195, 148, 118), "cropped", (28, 24, 22), (59, 112, 151), (42, 50, 66), (122, 163, 189), "am_adam", 0.94, ["obsidian_pauldron", "energy_shield"], "listening", "/var/lib/axon-forge/media/avatar_kael_obsidian_vanguard_zimage.png", gender="masculine"),
+        AvatarTraits("lyra_neon_alchemist", "Lyra", "neon_alchemist", 1.66, 0.92, (228, 184, 156), "braided", (138, 59, 36), (122, 104, 56), (92, 54, 88), (194, 168, 126), "af_bella", 1.04, ["alchemist_satchel", "glow_vials"], "listening", "/var/lib/axon-forge/media/avatar_lyra_neon_alchemist_zimage.png", gender="feminine"),
+        AvatarTraits("orion_cyber_scout", "Orion", "cyber_scout", 1.78, 1.02, (132, 88, 64), "cropped", (22, 20, 18), (92, 58, 33), (44, 78, 104), (186, 146, 86), "am_michael", 0.96, ["recon_visor", "grapple_rig"], "listening", "/var/lib/axon-forge/media/avatar_orion_cyber_scout_zimage.png", gender="masculine"),
+        AvatarTraits("sable_bazaar_artisan", "Sable", "bazaar_artisan", 1.70, 1.04, (176, 126, 94), "cyber_bob", (68, 42, 28), (63, 107, 75), (146, 94, 52), (212, 186, 134), "bf_emma", 1.00, ["forge_apron", "emerald_core"], "listening", "/var/lib/axon-forge/media/avatar_sable_bazaar_artisan_zimage.png", gender="feminine"),
+        AvatarTraits("vega_starlight_synth", "Vega", "starlight_synth", 1.76, 0.98, (240, 203, 182), "slick_back", (154, 163, 173), (109, 122, 132), (56, 68, 104), (175, 198, 224), "af_nova", 1.02, ["star_halo", "emerald_core"], "listening", "/var/lib/axon-forge/media/avatar_vega_starlight_synth_zimage.png", gender="androgynous"),
     ]
 
 
@@ -676,6 +676,90 @@ class PlayerCharacterCreator:
         tr.display_name = str(custom_name).strip() or "Custom Hero"
         av = self.library.register(tr, seed=int(tr.compute_merkle_id()[:6], 16) % 100000)
         return {"ok": True, "avatar_id": av.traits.avatar_id, "merkle_id": av.merkle_id, "library_count": len(self.library.avatars)}
+
+
+def _closest_color_name(rgb: tuple[int, int, int], palette: dict[str, tuple[int, int, int]]) -> str:
+    best_k, best_d = "natural", 1e9
+    for k, ref in palette.items():
+        d = sum((int(rgb[i]) - int(ref[i])) ** 2 for i in range(3))
+        if d < best_d:
+            best_d = d
+            best_k = k
+    return best_k.replace("_", " ")
+
+
+def render_custom_photoreal_portrait(
+    traits: AvatarTraits,
+    *,
+    outfit_name: str = "",
+    hair_color_name: str = "",
+    out_dir: Path = Path("/var/lib/axon-forge/media"),
+) -> dict[str, Any]:
+    """Render a custom photoreal portrait matching exact traits via GPU-0 Z-Image-Turbo (/opt/cere-layerb-venv)."""
+    import os
+    import subprocess
+    import time
+
+    assert_safe_path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = NAS_AVATAR_BACKENDS["z_image_turbo"]
+    venv_py = Path("/opt/cere-layerb-venv/bin/python")
+    if not model_dir.exists() or not venv_py.exists():
+        return {"ok": False, "error": "Z-Image-Turbo or /opt/cere-layerb-venv unavailable"}
+
+    skin_desc = _closest_color_name(traits.skin_tone_rgb, SKIN_TONE_PRESETS)
+    eye_desc = _closest_color_name(traits.eye_color_rgb, EYE_COLOR_PRESETS)
+    hair_style_desc = str(traits.hair_style).replace("_", " ")
+    hair_col_desc = hair_color_name.strip() or f"rgb({traits.hair_color_rgb[0]},{traits.hair_color_rgb[1]},{traits.hair_color_rgb[2]})"
+    outfit_desc = outfit_name.strip() or f"tailored studio jacket in hex #{traits.armor_primary_rgb[0]:02x}{traits.armor_primary_rgb[1]:02x}{traits.armor_primary_rgb[2]:02x}"
+    gender_desc = {
+        "feminine": "woman",
+        "masculine": "man",
+        "androgynous": "androgynous person",
+        "non_binary": "non-binary person",
+    }.get(str(traits.gender).lower(), "person")
+
+    prompt = (
+        f"Photorealistic studio portrait of {traits.display_name}, a charismatic {gender_desc} in their late 20s, "
+        f"{skin_desc} skin, {hair_style_desc} {hair_col_desc} hair, natural {eye_desc} eyes, "
+        f"wearing a tailored {outfit_desc} studio coat with subtle architectural seam detail, "
+        f"soft cinematic three-point studio lighting, dark slate studio backdrop, 85mm f/1.8 lens, "
+        f"ultra realistic skin texture, sharp eyes, authentic portrait photography"
+    )
+    merkle_short = traits.compute_merkle_id()[:10]
+    fname = f"avatar_custom_{merkle_short}_zimage.png"
+    out_path = out_dir / fname
+    t0 = time.perf_counter()
+    if not out_path.exists():
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+        code = (
+            "import sys, torch, diffusers; "
+            "pipe = diffusers.ZImagePipeline.from_pretrained(sys.argv[1], torch_dtype=torch.bfloat16, local_files_only=True); "
+            "pipe.enable_model_cpu_offload(gpu_id=0); "
+            "gen = torch.Generator(device='cpu').manual_seed(int(sys.argv[4])); "
+            "img = pipe(prompt=sys.argv[2], width=640, height=768, num_inference_steps=8, guidance_scale=0.0, generator=gen).images[0]; "
+            "img.save(sys.argv[3])"
+        )
+        seed_int = int(merkle_short[:6], 16) % 100000
+        cp = subprocess.run(
+            [str(venv_py), "-c", code, str(model_dir), prompt, str(out_path), str(seed_int)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if cp.returncode != 0 or not out_path.exists():
+            return {"ok": False, "error": (cp.stderr or cp.stdout or "render failed")[-300:]}
+    ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "ok": True,
+        "image_url": f"/v1/media/files/{fname}",
+        "filename": fname,
+        "prompt": prompt,
+        "latency_ms": ms,
+        "cached": ms < 200.0,
+    }
 
 
 def render_avatar_creator_html() -> str:
@@ -1126,24 +1210,32 @@ def render_avatar_creator_html() -> str:
 
   <div class="badge" id="orbitBadge">Photoreal Live Studio · LivePortrait + Z-Image-Turbo</div>
 
-  <!-- Photoreal Live Studio Preview (Real animated Mel LivePortrait videos) -->
+  <!-- Photoreal Live Studio Preview (ALL 6 presets have real Z-Image-Turbo portraits; Melete also plays LivePortrait video!) -->
   <div id="photoStage">
-    <div class="photo-frame">
+    <div class="photo-frame" id="photoFrame">
       <video id="melLiveVid" autoplay loop muted playsinline poster="/v1/media/files/melete_avatar_layerB_zimage.png">
         <source src="/v1/media/files/melete_closeup_listening.mp4" type="video/mp4" />
       </video>
+      <img id="presetPhotoImg" src="/v1/media/files/melete_avatar_layerB_zimage.png" alt="Photoreal Avatar Preview" style="display:none;" />
+      <div id="outfitTintBar" style="position:absolute;top:12px;left:12px;display:flex;align-items:center;gap:7px;background:rgba(7,12,22,0.78);border:1px solid rgba(45,212,191,0.4);border-radius:999px;padding:5px 11px;font-size:11px;color:#e2f8ff;backdrop-filter:blur(8px);">
+        <span id="outfitDot" style="width:11px;height:11px;border-radius:50%;background:#1a6256;border:1px solid #fff;display:inline-block;"></span>
+        <span id="outfitBadgeText">Outfit: Emerald Slate</span>
+      </div>
       <div class="photo-caption">
         <div>
           <div class="photo-name" id="photoTitle">Melete — Emerald Guardian</div>
-          <div class="photo-meta" id="photoMeta">Light Warm · Deep Emerald Eyes · Flowing Long · Heart Voice</div>
+          <div class="photo-meta" id="photoMeta">Light Warm · Deep Emerald Eyes · Flowing Long</div>
         </div>
-        <button class="btn-primary" type="button" style="padding:6px 11px;font-size:11px;" onclick="setViewMode('3d')">Inspect 360° 3D</button>
+        <button class="btn-primary" type="button" style="padding:6px 11px;font-size:11px;" onclick="setViewMode('3d')">360° 3D View</button>
       </div>
     </div>
     <div class="photo-actions">
-      <button class="chip active" type="button" onclick="setAction('idle','listening',this)">Listening</button>
-      <button class="chip" type="button" onclick="setAction('idle','talking',this)">Talking</button>
-      <button class="chip" type="button" onclick="setAction('idle','laughing',this)">Laughing</button>
+      <div id="melExprBtns" style="display:flex;gap:6px;">
+        <button class="chip active" type="button" onclick="setAction('idle','listening',this)">Listening</button>
+        <button class="chip" type="button" onclick="setAction('idle','talking',this)">Talking</button>
+        <button class="chip" type="button" onclick="setAction('idle','laughing',this)">Laughing</button>
+      </div>
+      <button class="btn-primary" id="btnRenderPhoto" type="button" onclick="renderCustomPhotoreal()" style="padding:6px 13px;font-size:11.5px;">Render Custom Look (GPU 0)</button>
     </div>
   </div>
 
@@ -1211,12 +1303,12 @@ def render_avatar_creator_html() -> str:
     {hex:'#3a4454', name:'Charcoal'},
   ];
   const PRESET_MAP = {
-    melete_emerald_guardian: {name:'Melete — Emerald Guardian', gender:'feminine', skin:'#e4b89c', eye:'#2f7d57', hair:'#1c2226', hairStyle:'flowing_long', armor:'#1a6256', h:1.72, b:0.96, voice:'af_heart', hasPhoto:true},
-    kael_obsidian_vanguard:  {name:'Kael — Obsidian Vanguard',  gender:'masculine', skin:'#ba8b63', eye:'#3b7097', hair:'#181515', hairStyle:'cropped', armor:'#2a3242', h:1.88, b:1.16, voice:'am_adam', hasPhoto:false},
-    lyra_neon_alchemist:     {name:'Lyra — Alchemist',          gender:'feminine', skin:'#f0cbb6', eye:'#7a6838', hair:'#8a3b24', hairStyle:'twin_braids', armor:'#5c3658', h:1.66, b:0.92, voice:'af_bella', hasPhoto:false},
-    orion_cyber_scout:       {name:'Orion — Field Scout',       gender:'masculine', skin:'#6e442b', eye:'#5c3a21', hair:'#181515', hairStyle:'cropped', armor:'#2c4e68', h:1.78, b:1.02, voice:'am_michael', hasPhoto:false},
-    sable_bazaar_artisan:    {name:'Sable — Artisan',           gender:'feminine', skin:'#946342', eye:'#3f6b4b', hair:'#3b2618', hairStyle:'bob_cut', armor:'#7a5030', h:1.70, b:1.04, voice:'bf_emma', hasPhoto:false},
-    vega_starlight_synth:    {name:'Vega — Starlight Envoy',    gender:'androgynous', skin:'#f0cbb6', eye:'#6d7a84', hair:'#9aa3ad', hairStyle:'slick_back', armor:'#3a4454', h:1.76, b:0.98, voice:'af_nova', hasPhoto:false},
+    melete_emerald_guardian: {name:'Melete — Emerald Guardian', gender:'feminine', skin:'#e4b89c', eye:'#2f7d57', hair:'#1c2226', hairStyle:'flowing_long', armor:'#1a6256', h:1.72, b:0.96, voice:'af_heart', hasVideo:true, photoUrl:'/v1/media/files/melete_avatar_layerB_zimage.png'},
+    kael_obsidian_vanguard:  {name:'Kael — Obsidian Vanguard',  gender:'masculine', skin:'#ba8b63', eye:'#3b7097', hair:'#181515', hairStyle:'cropped', armor:'#2a3242', h:1.88, b:1.16, voice:'am_adam', hasVideo:false, photoUrl:'/v1/media/files/avatar_kael_obsidian_vanguard_zimage.png'},
+    lyra_neon_alchemist:     {name:'Lyra — Alchemist',          gender:'feminine', skin:'#f0cbb6', eye:'#7a6838', hair:'#8a3b24', hairStyle:'twin_braids', armor:'#5c3658', h:1.66, b:0.92, voice:'af_bella', hasVideo:false, photoUrl:'/v1/media/files/avatar_lyra_neon_alchemist_zimage.png'},
+    orion_cyber_scout:       {name:'Orion — Field Scout',       gender:'masculine', skin:'#6e442b', eye:'#5c3a21', hair:'#181515', hairStyle:'cropped', armor:'#2c4e68', h:1.78, b:1.02, voice:'am_michael', hasVideo:false, photoUrl:'/v1/media/files/avatar_orion_cyber_scout_zimage.png'},
+    sable_bazaar_artisan:    {name:'Sable — Artisan',           gender:'feminine', skin:'#946342', eye:'#3f6b4b', hair:'#3b2618', hairStyle:'bob_cut', armor:'#7a5030', h:1.70, b:1.04, voice:'bf_emma', hasVideo:false, photoUrl:'/v1/media/files/avatar_sable_bazaar_artisan_zimage.png'},
+    vega_starlight_synth:    {name:'Vega — Starlight Envoy',    gender:'androgynous', skin:'#f0cbb6', eye:'#6d7a84', hair:'#9aa3ad', hairStyle:'slick_back', armor:'#3a4454', h:1.76, b:0.98, voice:'af_nova', hasVideo:false, photoUrl:'/v1/media/files/avatar_vega_starlight_synth_zimage.png'},
   };
 
   let viewMode = 'photo';
@@ -1240,13 +1332,85 @@ def render_avatar_creator_html() -> str:
     const hit = list.find(x => x.hex.toLowerCase() === String(hex).toLowerCase());
     return hit ? hit.name : hex;
   }
-  function updatePhotoMeta(){
+  let traitsDirtyForPhoto = false;
+  function updatePhotoMeta(markDirty){
     const pm = PRESET_MAP[curPreset] || PRESET_MAP.melete_emerald_guardian;
     const tEl = document.getElementById('photoTitle');
     const mEl = document.getElementById('photoMeta');
+    const dot = document.getElementById('outfitDot');
+    const otxt = document.getElementById('outfitBadgeText');
+    const frame = document.getElementById('photoFrame');
+    const stage = document.getElementById('photoStage');
+    const rbtn = document.getElementById('btnRenderPhoto');
+    const outfitName = findName(ARMOR_PRESETS, armorHex);
     if (tEl) tEl.textContent = pm.name;
     if (mEl) mEl.textContent = `${findName(SKIN_PRESETS, skinHex)} · ${findName(EYE_PRESETS, eyeHex)} Eyes · ${curHair.replace('_',' ')}`;
+    if (dot) dot.style.background = armorHex;
+    if (otxt) otxt.textContent = 'Outfit: ' + outfitName;
+    if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 46px ${armorHex}66`; }
+    if (stage) stage.style.background = `radial-gradient(circle at 50% 42%, ${armorHex}48 0%, #070c16 68%)`;
+    if (markDirty) {
+      traitsDirtyForPhoto = true;
+      if (rbtn) rbtn.textContent = `Render "${outfitName}" Look (GPU 0)`;
+      if (viewMode === 'photo') {
+        document.getElementById('statusBox').textContent = `Selected ${outfitName} · Click "Render Look (GPU 0)" or switch to 360° 3D!`;
+      }
+    }
   }
+
+  function showPresetMedia(pm, customImgUrl){
+    const vid = document.getElementById('melLiveVid');
+    const img = document.getElementById('presetPhotoImg');
+    const exprs = document.getElementById('melExprBtns');
+    if (customImgUrl) {
+      if (vid) vid.style.display = 'none';
+      if (img) { img.style.display = 'block'; img.src = customImgUrl + '?t=' + Date.now(); }
+      if (exprs) exprs.style.display = 'none';
+      return;
+    }
+    if (pm.hasVideo) {
+      if (vid) vid.style.display = 'block';
+      if (img) img.style.display = 'none';
+      if (exprs) exprs.style.display = 'flex';
+    } else {
+      if (vid) vid.style.display = 'none';
+      if (img) { img.style.display = 'block'; img.src = pm.photoUrl; }
+      if (exprs) exprs.style.display = 'none';
+    }
+  }
+
+  window.renderCustomPhotoreal = async function(){
+    const btn = document.getElementById('btnRenderPhoto');
+    const outfitName = findName(ARMOR_PRESETS, armorHex);
+    const hairColorName = findName(HAIR_PRESETS, hairHex);
+    if (btn) { btn.disabled = true; btn.textContent = 'Rendering on GPU 0 (~5s)...'; }
+    document.getElementById('statusBox').textContent = `Rendering custom photoreal portrait (${outfitName}) on GPU 0...`;
+    try {
+      await postCustom({op:'tweak', patch:{
+        gender: curGender, hair_style: curHair,
+        skin_tone_rgb: hexToRgb255(skinHex), eye_color_rgb: hexToRgb255(eyeHex),
+        hair_color_rgb: hexToRgb255(hairHex), armor_primary_rgb: hexToRgb255(armorHex),
+      }});
+      const r = await fetch('/v1/game/avatar/render-portrait', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({outfit_name: outfitName, hair_color_name: hairColorName}),
+      });
+      const d = await r.json();
+      if (r.ok && d.ok && d.image_url) {
+        const pm = PRESET_MAP[curPreset] || PRESET_MAP.melete_emerald_guardian;
+        showPresetMedia(pm, d.image_url);
+        window.setViewMode('photo');
+        traitsDirtyForPhoto = false;
+        document.getElementById('statusBox').textContent = `Rendered custom photoreal look in ${(d.latency_ms/1000).toFixed(1)}s!`;
+      } else {
+        document.getElementById('statusBox').textContent = 'Render failed: ' + (d.error || r.status);
+      }
+    } catch(e) {
+      document.getElementById('statusBox').textContent = 'Render error: ' + e.message;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Render Custom Look (GPU 0)'; }
+    }
+  };
 
   function renderSwatches(containerId, list, activeHex, labelId, onPick){
     const el = document.getElementById(containerId);
@@ -1263,7 +1427,7 @@ def render_avatar_creator_html() -> str:
         b.classList.add('active');
         if (labelId) { const l = document.getElementById(labelId); if (l) l.textContent = item.name; }
         onPick(item.hex, item.name);
-        updatePhotoMeta();
+        updatePhotoMeta(true);
       };
       el.appendChild(b);
     });
@@ -1375,9 +1539,10 @@ def render_avatar_creator_html() -> str:
     document.getElementById('hairColorLabel').textContent = findName(HAIR_PRESETS, hairHex);
     document.getElementById('armorLabel').textContent = findName(ARMOR_PRESETS, armorHex);
     refreshAllSwatches();
-    updatePhotoMeta();
+    updatePhotoMeta(false);
+    showPresetMedia(pm, null);
     rebuildCharacter();
-    window.setViewMode(pm.hasPhoto ? 'photo' : '3d');
+    window.setViewMode('photo');
   }
 
   document.getElementById('presetSel').onchange = e => {
@@ -1614,6 +1779,7 @@ def render_avatar_creator_html() -> str:
   let bodyMesh = null, headMesh = null, hairMesh = null, armLMesh = null, armRMesh = null;
 
   function rebuildCharacter(){
+    if (!gl) return;
     const skin = hexToRgb01(skinHex);
     const skinWarm = [Math.min(1, skin[0]*0.94+0.05), skin[1]*0.86, skin[2]*0.82];
     const lipCol = [Math.min(1, skin[0]*0.78+0.16), skin[1]*0.54, skin[2]*0.52];

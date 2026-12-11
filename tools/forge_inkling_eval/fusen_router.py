@@ -8417,6 +8417,25 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/avatar/customize: {exc}"}).encode("utf-8"))
                 return
+            elif self.path == "/v1/game/avatar/render-portrait":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    outfit_name = str(body.get("outfit_name") or "") if isinstance(body, dict) else ""
+                    hair_color_name = str(body.get("hair_color_name") or "") if isinstance(body, dict) else ""
+                    _ensure_omniworld_path()
+                    from cereworld_3d_avatar_creator import render_custom_photoreal_portrait  # type: ignore[import-not-found]
+                    with _omniworld_lock:
+                        creator = _get_avatar_creator()
+                        traits_snap = copy.deepcopy(creator.current)
+                    out = render_custom_photoreal_portrait(
+                        traits_snap, outfit_name=outfit_name, hair_color_name=hair_color_name
+                    )
+                    code = 200 if out.get("ok") else 500
+                    self._send(code, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"game/avatar/render-portrait: {exc}"}).encode("utf-8"))
+                return
             elif self.path == "/v1/game/stream/plan":
                 try:
                     raw_in = self.rfile.read(length)
