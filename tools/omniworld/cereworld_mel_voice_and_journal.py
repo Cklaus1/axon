@@ -263,12 +263,31 @@ class MelThoughtJournal:
             }
 
     def render_journal_html(self) -> str:
-        """Searchable / filterable browser UI for GET /v1/mel/journal."""
+        """Searchable / filterable browser UI for GET /v1/mel/journal (unified Voice + live DMN SQLite)."""
         with self._lock:
             entries = list(self._entries)
+        # Merge read-only DMN Continuous Thought Loop reflections from /var/lib/cere-tkg/mel_dmn.sqlite
+        try:
+            from melete_unified_brain import get_tkg_reader
+            for th in get_tkg_reader().get_dmn_thoughts(limit=40):
+                ts_et = str(th.get("created_at_et") or "")
+                entries.append({
+                    "entry_id": str(th.get("thought_id") or "dmn"),
+                    "timestamp": ts_et[:19].replace(" ", "T") if len(ts_et) >= 19 else ts_et,
+                    "kind": "dmn_reflection",
+                    "user_said": f"[DMN Thread: {th.get('thread_topic') or 'reflection'}]",
+                    "inner_thought": str(th.get("thought_text") or ""),
+                    "mel_reply": str(th.get("speak_message") or th.get("next_question") or ""),
+                    "facial_state": "thinking_deep",
+                    "tags": ["dmn", str(th.get("trigger") or "idle")],
+                    "merkle_hash": f"dmn:{th.get('thought_id', '')}",
+                })
+        except Exception:
+            pass
         # XSS fix: escape < to prevent </script> breakout
         payload = json.dumps(entries, ensure_ascii=False).replace("<", "\\u003c")
-        kinds = json.dumps(list(VALID_JOURNAL_KINDS))
+        kinds_list = list(VALID_JOURNAL_KINDS) + ["dmn_reflection"]
+        kinds = json.dumps(kinds_list)
         return JOURNAL_HTML_TEMPLATE.replace("__JOURNAL_DATA__", payload).replace(
             "__JOURNAL_KINDS__", kinds)
 
@@ -277,7 +296,7 @@ JOURNAL_HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="U
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <meta name="theme-color" content="#0d9488">
 <link rel="manifest" href="/mel/manifest.json">
-<title>Melete — Private Memory Journal</title>
+<title>Melete Inner-Voice &amp; Memory Journal</title>
 <style>
 :root{--bg:#070c16;--card:#0e1628;--border:rgba(148,184,218,0.14);--accent:#2dd4bf;--text:#eef4fb;--muted:#8ea3be;--thought:#86efac}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -1031,7 +1050,19 @@ class MelVoiceConversationEngine:
         older_pool = recent_convs[:-12] if len(recent_convs) > 12 else []
         recent_tail = recent_convs[-12:]
 
-        sys_parts = [MEL_SYSTEM_PROMPT]
+        base_sys = MEL_SYSTEM_PROMPT
+        try:
+            from melete_unified_brain import get_tkg_reader
+            advisor_mode = "chief_of_staff"
+            try:
+                from melete_chief_of_staff import get_cos_store
+                advisor_mode = str(get_cos_store().get_state().get("settings", {}).get("advisor_mode") or "chief_of_staff")
+            except Exception:
+                pass
+            base_sys = get_tkg_reader().build_unified_system_prompt("cklaus", advisor_mode=advisor_mode, for_voice=True)
+        except Exception:
+            pass
+        sys_parts = [base_sys]
         # Include concise cross-day memory digest from yesterday and earlier sessions
         if older_pool:
             q_words = {w for w in re.findall(r"[a-zA-Z0-9]{3,}", user_text.lower())}
@@ -1102,8 +1133,27 @@ class MelVoiceConversationEngine:
 
         messages = self._build_messages(heard)
         llm_backend = "gpu0_cered_18309"
+        raw_out = ""
         try:
-            raw_out = llm_fn(messages) if llm_fn else self._http_llm(messages)
+            if llm_fn is not None:
+                raw_out = llm_fn(messages)
+            else:
+                # Route through unified LoopGate :18520 Inner Voice + Dynamic TKG first (exact same brain as MiRelay Mel!)
+                try:
+                    from melete_unified_brain import is_factual_prompt, query_loopgate_brain
+                    lg_ans, lg_meta = query_loopgate_brain(
+                        messages,
+                        session_id="mel_voice_web",
+                        factual=is_factual_prompt(heard),
+                        timeout_s=22.0,
+                    )
+                    if lg_meta.get("ok") and lg_ans:
+                        raw_out = lg_ans
+                        llm_backend = "loopgate_18520_inner_voice"
+                except Exception:
+                    raw_out = ""
+                if not raw_out:
+                    raw_out = self._http_llm(messages)
             if not raw_out:
                 raise RuntimeError("empty llm reply")
         except Exception:

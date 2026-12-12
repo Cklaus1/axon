@@ -193,21 +193,31 @@ class ChiefOfStaffStore:
         tmp.write_text(json.dumps(self._state, indent=2, sort_keys=True), encoding="utf-8")
         tmp.replace(self.state_path)
 
-    def _build_spoken_briefing(self, st: dict[str, Any]) -> str:
+    def _build_spoken_briefing(self, st: dict[str, Any], cere_brain: dict[str, Any] | None = None) -> str:
         open_pri = [p for p in st.get("priorities", []) if not p.get("done")]
         open_dec = [d for d in st.get("decisions", []) if d.get("status") != "decided"]
         top = open_pri[0]["title"] if open_pri else "All priorities are complete."
         mode = str(st.get("settings", {}).get("advisor_mode") or "chief_of_staff").replace("_", " ")
+        pending_inbox = int(((cere_brain or {}).get("counts") or {}).get("operator_inbox_pending", 0))
+        inbox_clause = f" and {pending_inbox} pending Operator Inbox proposals from our unified TKG" if pending_inbox > 0 else ""
         return (
             f"Good day! Melete here in {mode} mode. "
-            f"You have {len(open_pri)} open priorities and {len(open_dec)} open decisions. "
+            f"You have {len(open_pri)} open priorities, {len(open_dec)} open decisions{inbox_clause}. "
             f"Top priority: {top}"
         )
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             st = copy.deepcopy(self._state)
-        st["spoken_briefing"] = self._build_spoken_briefing(st)
+        cere_brain: dict[str, Any] = {"connected": False, "counts": {}, "operator_inbox": [], "peer_facts": [], "recent_dmn_thoughts": []}
+        try:
+            from melete_unified_brain import get_tkg_reader
+            owner = str(st.get("settings", {}).get("owner_handle") or DEFAULT_OWNER_HANDLE)
+            cere_brain = get_tkg_reader().build_unified_snapshot(person_handle=owner)
+        except Exception:
+            pass
+        st["cere_brain"] = cere_brain
+        st["spoken_briefing"] = self._build_spoken_briefing(st, cere_brain)
         st["valid_advisor_modes"] = list(VALID_ADVISOR_MODES)
         st["valid_voices"] = list(VALID_VOICES)
         st["valid_appearances"] = list(VALID_APPEARANCES)
@@ -405,6 +415,7 @@ input,select{background:#08101d;color:#e6eef8;border:1px solid rgba(148,163,184,
       <h1>Good day. Ready for your Executive Briefing.</h1>
       <p id="spokenBriefing">Loading your priorities, open decisions, and memory highlights...</p>
       <div id="ownerBadge" style="font-size:11.5px;color:#5eead4;">Private Owner-Locked Workspace · Standalone PWA Ready</div>
+      <div id="brainStatusPill" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(13,148,136,0.14);border:1px solid rgba(45,212,191,0.38);border-radius:999px;padding:4px 12px;font-size:11.5px;color:#99f6e4;">🧠 Connecting Unified LoopGate :18520 + CERE TKG...</div>
     </div>
     <div class="cta-col">
       <a class="btn-primary" href="/v1/mel/talk">🎙️ Talk Live with Mel</a>
@@ -430,6 +441,19 @@ input,select{background:#08101d;color:#e6eef8;border:1px solid rgba(148,163,184,
         <button type="button" class="small-btn" style="background:#2563eb;border:none;color:#fff;" onclick="addDecision()">+ Log</button>
       </div>
       <div id="decList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>Unified Operator Inbox <span id="inboxCount" style="font-size:11.5px;color:var(--gold);"></span></h2>
+      <div id="inboxList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Shared Peer TKG &amp; Live DMN Reflections <span id="dmnCount" style="font-size:11.5px;color:var(--accent);"></span></h2>
+      <div id="peerFactsBox" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+      <div id="dmnList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   </section>
 
@@ -522,6 +546,48 @@ async function loadCos(){
   setV('setLook', s.appearance_preset || 'executive_studio');
   const hf = document.getElementById('setHandsFree');
   if (hf) hf.checked = !!s.hands_free_default;
+
+  const cb = d.cere_brain || {};
+  const cnt = cb.counts || {};
+  const bp = document.getElementById('brainStatusPill');
+  if (bp) {
+    bp.textContent = cb.connected
+      ? `🧠 Unified Mel (LoopGate :18520 + MiRelay TKG) · ${cnt.dmn_thoughts || 0} DMN Thoughts · ${cnt.working_memory || 0} Memory Threads · ${cnt.operator_inbox_pending || 0} Pending Inbox · ${cnt.sleep_history || 0} Sleep Cycles`
+      : '🧠 Unified Brain Ready (Local Mode)';
+  }
+  const ic = document.getElementById('inboxCount');
+  if (ic) ic.textContent = (cnt.operator_inbox_pending || 0) + ' pending / ' + (cnt.operator_inbox_total || 0) + ' total';
+  const il = document.getElementById('inboxList');
+  if (il) {
+    const items = cb.operator_inbox || [];
+    il.innerHTML = items.slice(0, 5).map(it => `
+      <div class="row" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong style="font-size:12.5px;">${esc(it.title || it.item_id)}</strong>
+          <span class="pill ${esc(it.status === 'pending' ? 'open' : 'decided')}">${esc(it.status || 'pending')}</span>
+        </div>
+        <div style="font-size:11.5px;color:#94a3b8;">${esc(String(it.summary || '').slice(0, 180))}</div>
+      </div>
+    `).join('') || '<div style="color:#94a3b8;font-size:12px;">No Operator Inbox proposals yet.</div>';
+  }
+  const dc2 = document.getElementById('dmnCount');
+  if (dc2) dc2.textContent = (cnt.peer_facts || 0) + ' peer facts · ' + (cnt.dmn_thoughts || 0) + ' DMN reflections';
+  const pf = document.getElementById('peerFactsBox');
+  if (pf) {
+    pf.innerHTML = (cb.peer_facts || []).map(f => `<span style="font-size:11px;background:rgba(45,212,191,0.12);border:1px solid rgba(45,212,191,0.3);color:#99f6e4;padding:3px 9px;border-radius:999px;">${esc(f.category || 'fact')}: ${esc(f.fact_text)}</span>`).join('');
+  }
+  const dmnBox = document.getElementById('dmnList');
+  if (dmnBox) {
+    dmnBox.innerHTML = (cb.recent_dmn_thoughts || []).slice(0, 4).map(t => `
+      <div class="row" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#5eead4;">
+          <strong>${esc(t.thread_topic || 'DMN Reflection')}</strong>
+          <span style="color:#64748b;">${esc(t.created_at_et || '')}</span>
+        </div>
+        <div style="font-size:12px;color:#cbd5e1;">${esc(String(t.thought_text || '').slice(0, 210))}</div>
+      </div>
+    `).join('') || '<div style="color:#94a3b8;font-size:12px;">No DMN thoughts recorded yet.</div>';
+  }
 }
 window.addPriority = async function(){
   const inp = document.getElementById('priTitle');
