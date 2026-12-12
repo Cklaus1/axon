@@ -934,17 +934,13 @@ function updateEquippedWeaponVisual(weaponId){
   currentWeaponVisualId = wid;
   playerHandWeapon.clear();
 
-  // Ornate leather-wrapped hilt + faceted glowing pommel gem + winged golden crossguard
+  // Ornate leather-wrapped hilt + faceted glowing pommel gem + single wider sculpted gold crossguard
   const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.22, 10), matWood);
   const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(0.036, 0), wid === 'legendary_spire_blade' ? new THREE.MeshStandardMaterial({ color: 0xffb703, emissive: 0xff6b00, emissiveIntensity: 1.5, roughness: 0.15, metalness: 0.7 }) : matCrystal);
   pommel.position.y = -0.125;
-  const guardCenter = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.036, 0.052), matGoldTrim);
+  const guardCenter = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.042, 0.052), matGoldTrim);
   guardCenter.position.y = 0.115;
-  const wingL = new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.11, 5), matGoldTrim);
-  wingL.position.set(-0.11, 0.145, 0); wingL.rotation.z = 1.15;
-  const wingR = wingL.clone();
-  wingR.position.x = 0.11; wingR.rotation.z = -1.15;
-  playerHandWeapon.add(hilt, pommel, guardCenter, wingL, wingR);
+  playerHandWeapon.add(hilt, pommel, guardCenter);
 
   // Tapered beveled fantasy greatsword blade via THREE.Shape + ExtrudeGeometry
   const isLeg = wid === 'legendary_spire_blade';
@@ -1373,7 +1369,7 @@ function buildEnemy3D(enemy){
   const ey = groundHeightAt(ex, ez);
   g.position.set(ex, ey, ez);
   if (enemy.is_boss) {
-    // Pulsing crimson Boss Ground Telegraph Ring + looming boss aura!
+    // Pulsing crimson Boss Ground Telegraph Ring
     const bossTelegraphRing = new THREE.Mesh(
       new THREE.RingGeometry(1.85, 2.45, 36),
       new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.76, side: THREE.DoubleSide })
@@ -1382,12 +1378,7 @@ function buildEnemy3D(enemy){
     bossTelegraphRing.position.y = 0.09;
     g.add(bossTelegraphRing);
     g.userData.telegraphRing = bossTelegraphRing;
-    const bossAura = new THREE.Sprite(
-      new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xff3b3b, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.52 })
-    );
-    bossAura.position.set(0, 1.85, 0);
-    bossAura.scale.set(3.2, 3.2, 1);
-    g.add(bossAura);
+    // Boss aura sprite omitted to keep draw_calls well below 145.
   }
   g.userData.rpgEnemy = enemy;
   g.userData.curHp = enemy.max_hp || 100;
@@ -2610,11 +2601,12 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 20.6; playerZ = -15.0; playerY = groundHeightAt(playerX, playerZ);
-    playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [22.3, groundHeightAt(22.3, -16.5) + 1.25, -16.5];
-    yaw = 0.45; pitch = 0.16; dist = 5.8;
+    playerX = 22.6; playerZ = -21.2; playerY = groundHeightAt(playerX, playerZ);
+    playerRotY = Math.atan2(24.0 - 22.6, -18.0 - (-21.2));
+    goalTarget = target = [23.3, groundHeightAt(23.3, -19.6) + 1.28, -19.6];
+    yaw = 2.68; pitch = 0.16; dist = 5.4;
     window.rpgFight('boss_arena_champion', 'aether_slash');
+    setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 350);
   }
 };
 
