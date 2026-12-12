@@ -726,7 +726,23 @@ class OmniSurfaceFleetHub:
                 steps.append({"capability": "desktop.windows", "action": "list", "payload": {}, "label": "Desktop Window Tree"})
 
         mutating = any(s["capability"] in ("fs.write", "window.control", "audio.route", "clipboard.sync", "agent.intent") for s in steps)
-        return {
+        tkg_grounding: dict[str, Any] = {}
+        if os.environ.get("OMNISURFACE_DISABLE_MIROOMS_SSE") != "1" and goal:
+            try:
+                if str(_THIS_DIR) not in sys.path:
+                    sys.path.insert(0, str(_THIS_DIR))
+                from federated_tkg_facade import get_federated_tkg_facade
+                res = get_federated_tkg_facade().query(goal, scopes=("repo", "personal", "spatial"), active_repo="axon", limit=3)
+                results = res.get("results") or {}
+                tkg_grounding = {
+                    "total_hits": int(res.get("total_hits") or 0),
+                    "repo": (results.get("repo") or [])[:2],
+                    "personal": (results.get("personal") or [])[:1],
+                    "spatial": (results.get("spatial") or [])[:1],
+                }
+            except Exception:
+                tkg_grounding = {}
+        out = {
             "ok": True,
             "schema": SCHEMA,
             "goal": goal,
@@ -737,6 +753,9 @@ class OmniSurfaceFleetHub:
             "confidence": 0.91 if mutating else 0.98,
             "steps": steps,
         }
+        if tkg_grounding:
+            out["tkg_grounding"] = tkg_grounding
+        return out
 
     def get_live_event_snapshot(self, target_node: str = "") -> dict[str, Any]:
         metrics = probe_sys_metrics()

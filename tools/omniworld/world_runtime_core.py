@@ -838,6 +838,43 @@ class SpatialTKG:
         self._episodes.append(fact)
         return fact
 
+    def bind_repo_ref(self, entity_id: str, repo_slug: str,
+                      symbol_or_path: str = "", summary: str = "",
+                      sim_time_s: float = 0.0) -> SpatialFact:
+        """Bind an entity to a repo symbol/path anchor (kind='repo_ref').
+
+        Open-ended (t_end_s = inf) by construction; always indexed in
+        _by_entity so entity-scoped queries see it even though pos is origin.
+        """
+        fact_id = _sha256_hex(_canonical_json_bytes(
+            [entity_id, repo_slug, symbol_or_path, "repo_ref"]))[:16]
+        fact = SpatialFact(
+            fact_id=fact_id, entity_id=entity_id, kind="repo_ref",
+            pos_xyz=(0.0, 0.0, 0.0), t_start_s=sim_time_s,
+            t_end_s=math.inf,
+            summary=summary or f"{repo_slug}:{symbol_or_path}",
+            attrs={"repo_slug": repo_slug,
+                   "symbol_or_path": symbol_or_path})
+        self._facts[fact_id] = fact
+        ent_list = self._by_entity.setdefault(entity_id, [])
+        if fact_id not in ent_list:
+            ent_list.append(fact_id)
+        return fact
+
+    def query_repo_refs(self, entity_id: str = "",
+                        repo_slug: str = "") -> list[SpatialFact]:
+        """All kind='repo_ref' facts, optionally filtered by entity and/or repo slug."""
+        out: list[SpatialFact] = []
+        for f in sorted(self._facts.values(), key=lambda x: x.fact_id):
+            if f.kind != "repo_ref":
+                continue
+            if entity_id and f.entity_id != entity_id:
+                continue
+            if repo_slug and f.attrs.get("repo_slug") != repo_slug:
+                continue
+            out.append(f)
+        return out
+
     # -- query paths ----------------------------------------------------------------
     def query_nearest(self, pos_xyz: tuple[float, float, float],
                       radius_m: float, sim_time_s: Optional[float] = None,
@@ -943,6 +980,10 @@ class SpatialTKG:
                 tkg._facts[f.fact_id] = f
                 if f.kind == "location" or f.pos_xyz != (0.0, 0.0, 0.0):
                     tkg._index(f)
+                if f.kind == "repo_ref":
+                    # repo_ref facts sit at origin; _index would double-add them
+                    # when pos is non-zero, so register entity binding directly.
+                    tkg._by_entity.setdefault(f.entity_id, []).append(f.fact_id)
                 if f.kind == "episode":
                     tkg._episodes.append(f)
         return tkg

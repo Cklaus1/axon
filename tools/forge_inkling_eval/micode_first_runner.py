@@ -581,6 +581,77 @@ def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _query_federated_repo_tkg_boost(
+    repo: Path, prompt: str, limit: int = 3
+) -> tuple[str, int, float]:
+    """Query federated repo-TKG with active-repo boost. Returns (block, n_hits, elapsed_ms)."""
+    t0 = time.monotonic()
+    try:
+        # Skip temp dirs so hermetic tests stay isolated
+        repo_str = str(repo.resolve())
+        if repo_str.startswith("/tmp/"):
+            return ("", 0, 0.0)
+        # Fail-open import of repo_tkg_automount
+        _automount_dir = str(Path(__file__).resolve().parent.parent / "cere_intelligence")
+        if _automount_dir not in sys.path:
+            sys.path.insert(0, _automount_dir)
+        try:
+            from repo_tkg_automount import (
+                ensure_repo_tkg_mounted,
+                sync_dirty_workspace_overlay,
+                query_federated_repo_tkg,
+            )
+        except ImportError:
+            return ("", 0, 0.0)
+
+        slug = repo_str.rsplit("/", 1)[-1].lower().replace("-", "_")
+        # Fast <2ms check: ensure mount exists (no indexer, no hook)
+        ensure_repo_tkg_mounted(repo, run_indexer=False, install_hook=False)
+        # Sync dirty overlay only when /dev/shm/cere-tkg exists
+        dirty_dir = Path("/dev/shm/cere-tkg")
+        if dirty_dir.is_dir():
+            sync_dirty_workspace_overlay(repo)
+        # Query with active-repo priority boost
+        res = query_federated_repo_tkg(prompt, active_repo=slug, limit=limit)
+        hits = res.get("hits", [])
+        if not hits:
+            return ("", 0, round((time.monotonic() - t0) * 1000.0, 3))
+        # Format compact grounding block
+        lines = ["[ACTIVE-REPO-TKG]"]
+        for h in hits[:limit]:
+            pack = h.get("pack", "")
+            subj = h.get("subject", "")
+            obj = h.get("object", "")
+            lines.append(f"  {pack}/{subj} -> {obj}")
+        block = "\n".join(lines)
+        return (block, len(hits), round((time.monotonic() - t0) * 1000.0, 3))
+    except Exception:
+        return ("", 0, 0.0)
+
+
+def _emit_closed_rsi_event(kind: str, repo: Path, domain: str, summary: str) -> None:
+    """Fail-open append a 1-line JSON telemetry event to omnisurface_telemetry.jsonl."""
+    try:
+        telemetry_dir = DEFAULT_FORGE_DIR / "telemetry"
+        if not telemetry_dir.is_dir():
+            return
+        # Skip temp forge dirs
+        if str(repo.resolve()).startswith("/tmp/"):
+            return
+        event = {
+            "ts": _now_et(),
+            "kind": kind,
+            "repo": str(repo),
+            "domain": domain,
+            "summary": summary[:500],
+        }
+        telemetry_file = telemetry_dir / "omnisurface_telemetry.jsonl"
+        with open(telemetry_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def paths_for_forge(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Path]:
     return {
         "dpo": forge_dir / "trainloop-intake" / "micode_coding_dpo.jsonl",
@@ -2365,6 +2436,12 @@ def run_micode_first(
         super_tkg_block, super_tkg_hits, super_tkg_ms = _query_coding_super_tkg_v2(
             prompt, files, hot_db=coding_tkg_db
         )
+    # Federated Repo-TKG boost (active-repo priority) — only for host forge_dir
+    repo_tkg_boost_hits = 0
+    if enable_coding_super_tkg and forge_dir == DEFAULT_FORGE_DIR and repo:
+        _boost_block, repo_tkg_boost_hits, _boost_ms = _query_federated_repo_tkg_boost(repo, prompt)
+        if _boost_block:
+            super_tkg_block = super_tkg_block + "\n" + _boost_block if super_tkg_block else _boost_block
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if enable_cereworld_prescreen else ''
     impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
     ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint) if b]
@@ -2624,6 +2701,7 @@ def run_micode_first(
                 "wrong_acc": 0,
             }
             sft_written = _append_jsonl_dedup(p["sft"], sft_row, _sha256(prompt.strip(), last_diff.strip()))
+            _emit_closed_rsi_event("verified_approve", repo, domain, f"local_resolved attempts={attempts_used} latency_ms={latency_ms:.0f}")
         receipt = {
             "schema": "axon.micode_first_receipt/1",
             "ts_et": ts_et,
@@ -2653,6 +2731,7 @@ def run_micode_first(
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
+            "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -2677,6 +2756,7 @@ def run_micode_first(
             "dpo_sidecar_latency_ms": round(dpo_ms, 2),
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
+            "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -2758,6 +2838,7 @@ def run_micode_first(
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
+        "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
     }
@@ -2888,6 +2969,9 @@ def record_escalation(
         pending_obj["resolved_ts_et"] = ts_et
         pending_obj["dpo_written"] = dpo_written
         pending_path.write_text(json.dumps(pending_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    _emit_closed_rsi_event("escalation_resolved", Path(repo) if repo else DEFAULT_FORGE_DIR, domain,
+                           f"escalation_id={escalation_id} dpo={dpo_written} sft={sft_written}")
 
     return {
         "ok": True,

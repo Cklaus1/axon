@@ -8143,6 +8143,35 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/mirooms/live: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/tkg/mounts" or self.path.startswith("/v1/tkg/mounts?"):
+                try:
+                    _ensure_omniworld_path()
+                    from federated_tkg_facade import get_federated_tkg_facade  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_federated_tkg_facade().get_mounts_summary()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"tkg/mounts: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/tkg/query" or self.path.startswith("/v1/tkg/query?"):
+                try:
+                    _ensure_omniworld_path()
+                    from federated_tkg_facade import FederatedTKGPolicyError, get_federated_tkg_facade  # type: ignore[import-not-found]
+                    from urllib.parse import parse_qs, urlparse
+                    qs = parse_qs(urlparse(self.path).query)
+                    q = qs.get("q", [""])[0]
+                    scopes = [s.strip() for s in (qs.get("scopes", ["repo,personal,spatial"])[0]).split(",") if s.strip()]
+                    active_repo = qs.get("active_repo", [""])[0]
+                    try:
+                        limit = max(1, min(20, int(qs.get("limit", ["6"])[0])))
+                    except ValueError:
+                        limit = 6
+                    try:
+                        res = get_federated_tkg_facade().query(q, scopes=scopes, active_repo=active_repo, limit=limit)
+                        self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                    except FederatedTKGPolicyError as exc:
+                        self._send(403, "application/json", json.dumps({"ok": False, "error": "POLICY_DENIED", "detail": str(exc)}).encode("utf-8"))
+                    except ValueError as exc:
+                        self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"tkg/query: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mirooms/messages" or self.path.startswith("/v1/omnisurface/mirooms/messages?"):
                 try:
                     import urllib.parse as _up
