@@ -944,5 +944,67 @@ class TestTrainloopBridgeV4OutcomesAndWaitFilter(unittest.TestCase):
             self.assertEqual(res5["gates"]["editswap"]["status"], "skipped_flag")
 
 
+class TestCalibrateRlcdFastDeltaSkip(unittest.TestCase):
+    """mode=fast skips /calibrate_rlcd when cached_cal exists and delta < 25 even on a new digest;
+    mode=nightly still invokes it."""
+
+    def test_fast_skips_calibrate_when_delta_below_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=110)
+            http_fn, http_calls = _mock_http_factory()
+            traj = cfg.intake_dir / "trainloop_verified_trajectories.jsonl"
+            traj.parent.mkdir(parents=True, exist_ok=True)
+            traj.write_text('{"id": 1}\n', encoding="utf-8")
+            st = rsi.default_state()
+            st["last_lora_outcome_count"] = 100
+            # Deliberately DIFFERENT digest so skip MUST come from fast_delta_below_threshold!
+            st["last_cal_traj_sha256"] = "0000_stale_digest"
+            st["last_cal_metrics"] = {
+                "cal_brier_before": 0.5,
+                "cal_brier_after": 0.3,
+                "cal_ece_before": 0.4,
+                "cal_ece_after": 0.05,
+                "cal_temperature": 4.2,
+                "cal_bias": 0.1,
+            }
+            rsi.save_state(cfg.state_path, st)
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 36.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 10.0},
+                now_fn=lambda: dt.datetime(2026, 12, 2, 18, 0, tzinfo=dt.timezone.utc),
+            )
+            res = runner.run(mode="fast")
+            self.assertEqual(res["status"], "ok")
+            self.assertIn("fast_delta_below_threshold", res.get("calibrate_rlcd_skipped", ""))
+            self.assertEqual(res["learning"]["brier_after"], 0.3)
+            cal_urls = [u for _, u, _ in http_calls if "/calibrate_rlcd" in u]
+            self.assertEqual(len(cal_urls), 0, "fast mode must NOT call /calibrate_rlcd")
+
+    def test_nightly_always_calls_calibrate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            st = rsi.default_state()
+            st["last_lora_outcome_count"] = 100
+            st["last_cal_traj_sha256"] = "0000_stale_digest"
+            st["last_cal_metrics"] = {"cal_brier_before": 0.5, "cal_brier_after": 0.3}
+            rsi.save_state(cfg.state_path, st)
+            cmd_fn, _ = _mock_cmd_factory(outcomes_loaded=105)
+            http_fn, http_calls = _mock_http_factory()
+            runner = rsi.LoopgateRSIRunner(
+                cfg,
+                cmd_fn=cmd_fn,
+                http_fn=http_fn,
+                gpu_fn=lambda: {"power_w": 36.0, "gpu_mem_mb": 32000.0, "gpu_util_pct": 10.0},
+                now_fn=lambda: dt.datetime(2026, 12, 2, 18, 0, tzinfo=dt.timezone.utc),
+            )
+            res = runner.run(mode="nightly")
+            self.assertEqual(res["status"], "ok")
+            cal_urls = [u for _, u, _ in http_calls if "/calibrate_rlcd" in u]
+            self.assertTrue(len(cal_urls) >= 1, "nightly mode MUST call /calibrate_rlcd")
+
+
 if __name__ == "__main__":
     unittest.main()

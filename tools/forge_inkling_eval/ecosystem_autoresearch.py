@@ -215,6 +215,8 @@ def summarize_compilebench_run(run_dir: Path) -> dict[str, Any]:
         "records": n,
         "status_counts": statuses,
         "ok_records": statuses.get("OK", 0),
+        "na_records": statuses.get("NOT_APPLICABLE", 0),
+        "applicable_records": n - statuses.get("NOT_APPLICABLE", 0),
         "mean_wall_s": _mean(walls),
         "profile_metrics": profile_metrics,
     }
@@ -420,8 +422,10 @@ def run_axon_cycle(
     regressions: list[str] = []
     if cb is None:
         issues.append("no_compilebench_records")
-    elif cb["records"] and cb["ok_records"] < cb["records"]:
-        issues.append(f"compilebench_non_ok_records={cb['records'] - cb['ok_records']}")
+    elif cb["records"]:
+        app_n = cb.get("applicable_records", cb["records"])
+        if app_n and cb["ok_records"] < app_n:
+            issues.append(f"compilebench_non_ok_records={app_n - cb['ok_records']}")
     if check and check.get("modules") and check["passed"] < check["modules"]:
         regressions.append(f"axon_check_failures={check['modules'] - check['passed']}")
     if check and check.get("modules") and check["total_ms"] / check["modules"] > SLOW_CHECK_MS:
@@ -672,6 +676,7 @@ def run_micode_cycle(
         "next_experiments": next_experiments,
         "keep_or_revert": decide_keep_or_revert(issues, regressions),
     }
+    row["active_tier"] = "graduated_hard_tier" if ceiling else "base"
     if ceiling:
         row["ceiling_saturated"] = True
         row["recommended_hard_tier"] = list(MICODE_CEILING_HARD_TIERS)

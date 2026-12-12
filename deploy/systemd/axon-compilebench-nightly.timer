@@ -1,8 +1,8 @@
 [Unit]
-Description=Daily CompileBench Full Compute Sweep (01:45 EST, outside 03:50-07:05 ET blackout)
+Description=CompileBench Full Compute Sweep every 6h (01:45, 07:45, 13:45, 19:45 ET; outside blackout)
 
 [Timer]
-OnCalendar=*-*-* 01:45:00 America/New_York
+OnCalendar=*-*-* 01,07,13,19:45:00 America/New_York
 RandomizedDelaySec=180
 Persistent=true
 Unit=axon-compilebench-nightly.service

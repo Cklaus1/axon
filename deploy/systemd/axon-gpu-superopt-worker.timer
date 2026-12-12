@@ -1,8 +1,8 @@
 [Unit]
-Description=Run Axon GPU 0 Superopt Worker daily at 22:30 ET (Loop #4 — Lever #6 SM120, bounded 600s GPU 0 short slot)
+Description=Run Axon GPU 0 Superopt Worker 4x/day (00:30, 10:30, 16:30, 22:30 ET; bounded 600s GPU 0, outside blackout)
 
 [Timer]
-OnCalendar=*-*-* 22:30:00 America/New_York
+OnCalendar=*-*-* 00,10,16,22:30:00 America/New_York
 Persistent=false
 AccuracySec=15s
 

@@ -617,11 +617,45 @@ def _git_untracked_files(repo: Path) -> set[str]:
     return {ln.strip() for ln in cp.stdout.splitlines() if ln.strip()}
 
 
+def _is_ignored_diff_path(rel: str) -> bool:
+    """True for forbidden/noise paths that must never leak into review diffs."""
+    base = rel.rsplit("/", 1)[-1]
+    if base == "Cargo.lock" or base.endswith(".bak"):
+        return True
+    if rel.startswith(".micode/") or rel.startswith(".claude/") or rel.startswith(".artifacts/") or rel.startswith("target/"):
+        return True
+    if ".micode/" in rel or ".claude/" in rel or ".artifacts/" in rel or "/target/" in rel:
+        return True
+    return False
+
+
 def _git_diff_files(repo: Path, files: list[str] | None = None) -> str:
     cmd = ["git", "-C", str(repo), "diff"]
     if files:
         cmd.append("--")
         cmd.extend(files)
+    elif files is None and _git_changed_files(repo):
+        allowed = [f for f in sorted(_git_changed_files(repo)) if not _is_ignored_diff_path(f)]
+        if not allowed:
+            cmd = ["git", "-C", str(repo), "diff", "--"]
+            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            parts: list[str] = []
+            untracked = _git_untracked_files(repo)
+            for rel in sorted(untracked):
+                if _is_ignored_diff_path(rel):
+                    continue
+                fpath = repo / rel
+                if not fpath.is_file():
+                    continue
+                ucp = subprocess.run(
+                    ["git", "-C", str(repo), "diff", "--no-index", "/dev/null", rel],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if ucp.returncode in (0, 1) and ucp.stdout:
+                    parts.append(ucp.stdout)
+            return "\n".join(parts)
+        cmd.append("--")
+        cmd.extend(allowed)
     cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     parts: list[str] = []
     if cp.returncode == 0 and cp.stdout:
@@ -630,6 +664,8 @@ def _git_diff_files(repo: Path, files: list[str] | None = None) -> str:
     untracked = _git_untracked_files(repo)
     target_untracked = sorted(untracked & set(files)) if files else sorted(untracked)
     for rel in target_untracked:
+        if not files and _is_ignored_diff_path(rel):
+            continue
         fpath = repo / rel
         if not fpath.is_file():
             continue
@@ -1987,6 +2023,16 @@ def run_parallel_test_time_search(
     )
 
 
+def _snapshot_file_hashes(repo: Path, rel_paths: set[str]) -> dict[str, str]:
+    """sha256 hex digest for each existing file in rel_paths."""
+    out: dict[str, str] = {}
+    for rel in rel_paths:
+        f = repo / rel
+        if f.is_file():
+            out[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -2034,6 +2080,7 @@ def run_micode_first(
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
     baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
+    baseline_hashes = _snapshot_file_hashes(repo, baseline_dirty)
     invoker = invoke_fn or (lambda pr, rp, to: _default_invoke_micode(pr, rp, to, micode_bin=micode_bin, model=model))
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
     reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
@@ -2162,12 +2209,24 @@ def run_micode_first(
                 target_files = files
             elif diff_fn is None:
                 now_dirty = _git_changed_files(repo)
-                newly_changed = sorted(now_dirty - baseline_dirty)
+                newly_changed = []
+                for f in sorted(now_dirty):
+                    if _is_ignored_diff_path(f):
+                        continue
+                    if f in baseline_dirty:
+                        cur = _snapshot_file_hashes(repo, {f}).get(f, "")
+                        if cur == baseline_hashes.get(f, ""):
+                            continue
+                    newly_changed.append(f)
+                newly_changed = sorted(set(newly_changed))
                 target_files = newly_changed if newly_changed else None
             else:
                 target_files = None
 
-            last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
+            if files is None and diff_fn is None and not target_files:
+                last_diff = ""
+            else:
+                last_diff = differ(repo, target_files)[:MAX_DIFF_CHARS]
 
             # NEW: Audit diff for safety issues (force push, .env, secrets)
             if last_diff.strip():
@@ -2760,6 +2819,44 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_ignored_diff_paths_excluded_from_diff_and_review(self) -> None:
+        """Pre-existing dirty Cargo.lock / .micode artifacts never leak into diff or review."""
+        self.assertTrue(_is_ignored_diff_path("Cargo.lock"))
+        self.assertTrue(_is_ignored_diff_path("a/b/Cargo.lock"))
+        self.assertTrue(_is_ignored_diff_path("foo.py.bak"))
+        self.assertTrue(_is_ignored_diff_path(".micode/x.log"))
+        self.assertTrue(_is_ignored_diff_path(".claude/state.json"))
+        self.assertTrue(_is_ignored_diff_path(".artifacts/blob.bin"))
+        self.assertTrue(_is_ignored_diff_path("target/debug/ax"))
+        self.assertTrue(_is_ignored_diff_path("a/target/x.c"))
+        self.assertFalse(_is_ignored_diff_path("src/lib.rs"))
+        self.assertFalse(_is_ignored_diff_path("tests/test_x.py"))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "Cargo.lock").write_text("[[package]]\nname = \"x\"\n", encoding="utf-8")
+            (repo / ".micode").mkdir(parents=True, exist_ok=True)
+            (repo / ".micode" / "a.log").write_text("noise", encoding="utf-8")
+            changed = _git_changed_files(repo)
+            diff = _git_diff_files(repo)
+            self.assertNotIn("Cargo.lock", diff)
+            self.assertNotIn(".micode/", diff)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "Cargo.lock").write_text("[[package]]\nname = \"x\"\n", encoding="utf-8")
+            (repo / "clean.py").write_text("def f(): return 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "clean.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            baseline = _git_changed_files(repo)
+            self.assertIn("Cargo.lock", baseline)
+            (repo / "Cargo.lock").write_text("[[package]]\nname = \"y\"\n", encoding="utf-8")
+            diffs = _git_diff_files(repo)
+            self.assertNotIn("Cargo.lock", diffs)
+            self.assertNotIn(".micode/", diffs)
+
     def test_local_win_writes_sft_and_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             forge = Path(td) / "forge"

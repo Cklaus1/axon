@@ -505,6 +505,26 @@ def sweep_calibrated_verdict_threshold(
     return best_result
 
 
+def select_active_verdict_tau(
+    after_val_raw: dict[str, Any],
+    after_val_calibrated: dict[str, Any],
+    verdict_threshold_tau: float,
+) -> tuple[float, dict[str, Any]]:
+    """Pick calibrated tau when safe: FA rate <= 0.02 AND (balanced_acc not worse than raw,
+    OR strictly fewer false approvals with balanced_acc >= 0.75).
+
+    Returns (active_tau, active_val_dict). Falls back to (0.0, raw) otherwise.
+    """
+    cal_fa_rate = after_val_calibrated["false_approve_count"] / max(after_val_calibrated["n"], 1)
+    if cal_fa_rate <= 0.02:
+        safe_acc = after_val_calibrated["balanced_acc"] >= after_val_raw["balanced_acc"] - 0.02
+        less_fa = (after_val_calibrated["false_approve_count"] < after_val_raw["false_approve_count"]
+                   and after_val_calibrated["balanced_acc"] >= 0.75)
+        if safe_acc or less_fa:
+            return verdict_threshold_tau, after_val_calibrated
+    return 0.0, after_val_raw
+
+
 def score_verdict_margins(
     scored: list[tuple[float, str]],
     tau: float = 0.0,
@@ -931,13 +951,7 @@ def train_reviewer_lora(
     after_val_calibrated["val_loss"] = after_val_raw["val_loss"]
 
     # Use calibrated if safe and not worse than raw
-    _cal_fa_rate = after_val_calibrated["false_approve_count"] / max(after_val_calibrated["n"], 1)
-    if _cal_fa_rate <= 0.02 and after_val_calibrated["balanced_acc"] >= after_val_raw["balanced_acc"]:
-        active_tau = verdict_threshold_tau
-        after_val = after_val_calibrated
-    else:
-        active_tau = 0.0
-        after_val = after_val_raw
+    active_tau, after_val = select_active_verdict_tau(after_val_raw, after_val_calibrated, verdict_threshold_tau)
 
     peak_vram = round(torch.cuda.max_memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
     safety_passed = evaluate_reviewer_safety_gate(before_val, after_val, after_val_raw)
@@ -947,6 +961,12 @@ def train_reviewer_lora(
     sidecar_reload: dict[str, Any] | None = None
     if safety_passed:
         model.save_pretrained(str(adapter_out))
+        meta_pre: dict[str, Any] = {
+            "schema": "axon.reviewer_lora/1",
+            "verdict_threshold_tau": active_tau,
+            "safety_passed": True,
+        }
+        (adapter_out / "train_receipt.json").write_text(json.dumps(meta_pre, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if reload_sidecar:
             sidecar_reload = notify_lora_sidecar_reload("axon-reviewer-lora", adapter_out)
     meta = {
@@ -991,6 +1011,29 @@ def train_reviewer_lora(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_select_active_verdict_tau(self) -> None:
+        # Case 1: calibrated FA drops from 1 to 0, acc 0.8253 vs 0.8312 -> use calibrated
+        raw = {"n": 100, "false_approve_count": 1, "balanced_acc": 0.8312}
+        cal = {"n": 100, "false_approve_count": 0, "balanced_acc": 0.8253}
+        tau, picked = select_active_verdict_tau(raw, cal, -0.35)
+        self.assertAlmostEqual(tau, -0.35)
+        self.assertEqual(picked["false_approve_count"], 0)
+        self.assertAlmostEqual(picked["balanced_acc"], 0.8253)
+
+        # Case 2: calibrated FA unchanged but acc dropped hard -> reject
+        raw2 = {"n": 100, "false_approve_count": 0, "balanced_acc": 0.90}
+        cal2 = {"n": 100, "false_approve_count": 0, "balanced_acc": 0.80}
+        tau2, picked2 = select_active_verdict_tau(raw2, cal2, -0.1)
+        self.assertEqual(tau2, 0.0)
+        self.assertEqual(picked2["balanced_acc"], 0.90)
+
+        # Case 3: calibrated FA rate above 2% -> reject
+        raw3 = {"n": 100, "false_approve_count": 0, "balanced_acc": 0.90}
+        cal3 = {"n": 100, "false_approve_count": 3, "balanced_acc": 0.88}
+        tau3, picked3 = select_active_verdict_tau(raw3, cal3, -0.2)
+        self.assertEqual(tau3, 0.0)
+        self.assertEqual(picked3["balanced_acc"], 0.90)
+
     def test_loader_dedup_and_holdout_filter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "distill.jsonl"

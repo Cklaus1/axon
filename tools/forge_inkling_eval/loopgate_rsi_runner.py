@@ -3616,19 +3616,26 @@ class LoopgateRSIRunner:
             except OSError:
                 traj_sha256 = ""
         force_cal = os.environ.get("RSI_FORCE_CALIBRATE_RLCD", "0").strip() == "1"
+        min_fast_cal = int(os.environ.get("RSI_FAST_CALIBRATE_MIN_OUTCOMES", "25"))
         cached_cal = state.get("last_cal_metrics") if isinstance(state.get("last_cal_metrics"), dict) else None
+        unchanged_digest = bool(traj_sha256 and state.get("last_cal_traj_sha256") == traj_sha256)
+        fast_below_min = bool(mode == "fast" and new_outcomes < min_fast_cal)
         if (
             not rec["skip_gpu"]
             and not dry_run
             and mode in ("fast", "nightly")
             and not force_lora
             and not force_cal
-            and traj_sha256
-            and state.get("last_cal_traj_sha256") == traj_sha256
             and cached_cal
+            and (unchanged_digest or fast_below_min)
         ):
+            skip_reason = (
+                "unchanged_trajectories_digest"
+                if unchanged_digest
+                else f"fast_delta_below_threshold ({new_outcomes} < {min_fast_cal})"
+            )
             timings["calibrate_rlcd_ms"] = 0.0
-            rec["calibrate_rlcd_skipped"] = "unchanged_trajectories_digest"
+            rec["calibrate_rlcd_skipped"] = skip_reason
             cb_b = _safe_float(cached_cal.get("cal_brier_before"))
             cb_a = _safe_float(cached_cal.get("cal_brier_after"))
             ce_b = _safe_float(cached_cal.get("cal_ece_before"))
@@ -3645,7 +3652,7 @@ class LoopgateRSIRunner:
             learning["ece_before"] = ce_b
             learning["ece_after"] = ce_a
             learning["ece_delta"] = round(ce_a - ce_b, 6) if (ce_b is not None and ce_a is not None) else None
-            self._emit_span(trace_id, "calibrate_rlcd", 0.0, status="skipped", meta={"reason": "unchanged_trajectories_digest"})
+            self._emit_span(trace_id, "calibrate_rlcd", 0.0, status="skipped", meta={"reason": skip_reason})
         elif not rec["skip_gpu"] and not dry_run:
             cal_samples = self.cfg.fast_calibrate_samples if mode == "fast" else self.cfg.nightly_calibrate_samples
             t0 = time.perf_counter()

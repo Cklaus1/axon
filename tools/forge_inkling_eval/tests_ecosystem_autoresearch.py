@@ -627,3 +627,56 @@ class TestAutoresearchReport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestCompileBenchNADisable(unittest.TestCase):
+    """CompileBench records with NOT_APPLICABLE status must not cause false holds."""
+
+    def test_compilebench_mixed_ok_and_na_keeps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cb = _make_compilebench(tmp / "cb", statuses=("OK", "NOT_APPLICABLE"))
+            s = ear.summarize_compilebench_run(tmp / "cb" / "results" / "run-001")
+            self.assertEqual(s["na_records"], 1)
+            self.assertEqual(s["applicable_records"], 1)
+            self.assertEqual(s["ok_records"], 1)
+            # The run_axon_cycle check uses applicable_records
+            app_n = s["applicable_records"]
+            self.assertFalse(s["ok_records"] < app_n, "OK + NOT_APPLICABLE must not trigger non_ok")
+
+    def test_compilebench_summary_has_na_fields(self) -> None:
+        s = ear.summarize_compilebench_run(Path("/tmp/fake_compilebench"))
+        assert isinstance(s, dict)
+        assert "na_records" in s
+        assert "applicable_records" in s
+
+
+class TestMicodeActiveTier(unittest.TestCase):
+    """run_micode_cycle sets active_tier to graduated_hard_tier on ceiling saturation."""
+
+    def test_active_tier_graduated_on_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb", ok=5, fail=0)
+            for r in sorted((hb / "results").iterdir()):
+                r.write_text("\n".join(json.dumps({
+                    "status": "success", "overallScore": 0.995, "durationMs": 1000,
+                    "costUsd": 0.01, "toolCallCount": 10, "toolErrorCount": 0})
+                    for _ in range(5)) + "\n", encoding="utf-8")
+            tele = tmp / "tele"
+            for row in ({"schema": ear.SCHEMA_MICODE, "performance": {"mean_score": 0.995}},
+                        {"schema": ear.SCHEMA_MICODE, "performance": {"mean_score": 0.99}}):
+                ear.append_jsonl(tele / "autoresearch_micode_ledger.jsonl", row)
+            res = ear.run("micode", out_dir=tele, now=_utc(1, 40), harnessbench_dir=hb)
+            row = res["micode"]
+            self.assertTrue(row["ceiling_saturated"])
+            self.assertEqual(row["active_tier"], "graduated_hard_tier")
+
+    def test_active_tier_base_when_not_saturated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb", ok=5, fail=0)
+            res = ear.run("micode", out_dir=tmp / "tele", dry_run=True,
+                          now=_utc(1, 40), harnessbench_dir=hb)
+            row = res["micode"]
+            self.assertNotIn("ceiling_saturated", row)
+            self.assertEqual(row["active_tier"], "base")

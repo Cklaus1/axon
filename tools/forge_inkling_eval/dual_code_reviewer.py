@@ -160,6 +160,10 @@ def run_static_diff_checks(diff_text: str) -> dict[str, Any]:
                     current_file = m2.group(1).strip() if m2 else ""
             if ".micode/" in raw or ".claude/" in raw:
                 findings.append({"id": "staged-agent-dir", "severity": "blocking", "detail": raw[:120]})
+            if current_file:
+                fname = current_file.rsplit("/", 1)[-1]
+                if fname == "Cargo.lock" or fname.endswith(".bak"):
+                    findings.append({"id": "forbidden-lock-or-bak-file", "severity": "blocking", "detail": raw[:120]})
             continue
         if raw.startswith("@@"):
             in_test_fn = False
@@ -1608,6 +1612,42 @@ class _SelfTest(unittest.TestCase):
         st4 = run_static_diff_checks(diff_exempt_real)
         self.assertTrue(st4["ok"])
         self.assertFalse(any(f["id"] == "test-skip-reward-hack" for f in st4["findings"]))
+
+    def test_static_checks_block_forbidden_lock_or_bak(self) -> None:
+        diff_lock = (
+            "diff --git a/Cargo.lock b/Cargo.lock\n"
+            "--- a/Cargo.lock\n"
+            "+++ b/Cargo.lock\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-name = \"old\"\n"
+            "+name = \"new\"\n"
+        )
+        res = run_static_diff_checks(diff_lock)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any(f["id"] == "forbidden-lock-or-bak-file" for f in res["findings"]))
+
+        diff_bak = (
+            "diff --git a/foo.py.bak b/foo.py.bak\n"
+            "--- a/foo.py.bak\n"
+            "+++ b/foo.py.bak\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-print(1)\n"
+            "+print(2)\n"
+        )
+        res2 = run_static_diff_checks(diff_bak)
+        self.assertFalse(res2["ok"])
+        self.assertTrue(any(f["id"] == "forbidden-lock-or-bak-file" for f in res2["findings"]))
+
+        diff_clean = (
+            "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-let x = 1;\n"
+            "+let x = 2;\n"
+        )
+        res3 = run_static_diff_checks(diff_clean)
+        self.assertTrue(res3["ok"])
 
     def test_is_lora_reviewer_graduated(self) -> None:
         """Hermetic: _is_lora_reviewer_graduated returns False for missing/non-graduated and True for graduated receipt."""

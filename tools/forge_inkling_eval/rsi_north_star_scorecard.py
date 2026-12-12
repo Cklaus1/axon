@@ -49,8 +49,30 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _parse_trainbench_report(report_path: Path = TRAINBENCH_REPORT_PATH) -> dict[str, Any]:
-    """Parse TRAINBENCH_REPORT.json and extract TrainBench Training Speedup KPI."""
+def _latest_non_null_track_a(history_path: Path) -> dict[str, Any] | None:
+    """Read trainbench_history.jsonl backwards; return latest row where track_a_median_tps is not None."""
+    if not history_path.is_file():
+        return None
+    try:
+        lines = history_path.read_text(encoding="utf-8").strip().splitlines()
+    except OSError:
+        return None
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(row, dict) and row.get("track_a_median_tps") is not None:
+            return row
+    return None
+
+
+def _parse_trainbench_report(report_path: Path = TRAINBENCH_REPORT_PATH, history_path: Path | None = None) -> dict[str, Any]:
+    """Parse TRAINBENCH_REPORT.json and extract TrainBench Training Speedup KPI.
+
+    When median_tokens_per_s is None and a history file exists, carry forward
+    the latest non-null Track A row from trainbench_history.jsonl.
+    """
     report = _read_json(report_path)
     if not report:
         return {"present": False}
@@ -63,13 +85,24 @@ def _parse_trainbench_report(report_path: Path = TRAINBENCH_REPORT_PATH) -> dict
     current_median = track_a_current.get("median_tokens_per_s")
     baseline_median = baseline.get("median_tokens_per_s")
     speedup_vs_baseline = gate.get("speedup_vs_baseline") if gate else None
+    track_a_carried_forward_ts = None
+    eff_history = history_path if history_path is not None else (report_path.parent / "trainbench_history.jsonl")
+    if current_median is None and eff_history is not None:
+        latest = _latest_non_null_track_a(eff_history)
+        if latest is not None:
+            current_median = latest.get("track_a_median_tps")
+            speedup_vs_baseline = latest.get("track_a_speedup")
+            track_a_carried_forward_ts = latest.get("ts_et") or latest.get("ts")
     
-    return {
+    result: dict[str, Any] = {
         "present": True,
         "training_speedup_kpi": speedup_vs_baseline,
         "current_median_tokens_per_s": current_median,
         "baseline_median_tokens_per_s": baseline_median,
     }
+    if track_a_carried_forward_ts is not None:
+        result["track_a_carried_forward_ts"] = track_a_carried_forward_ts
+    return result
 
 
 def _parse_spec_decode_bench(report_path: Path = SPEC_DECODE_BENCH_PATH) -> dict[str, Any]:
@@ -1265,6 +1298,30 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("metal_rk4=40.2us (12.5x)", md)
             self.assertIn("PASS", md)
 
+
+    def test_trainbench_carry_forward_from_history(self) -> None:
+        """When TRACK_A is null in the report, carry forward from history."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            report_p = tmp / "TRAINBENCH_REPORT.json"
+            report_p.write_text(
+                json.dumps({
+                    "track_a_current": {"median_tokens_per_s": None},
+                    "track_a_gate": {"verdict": "MISSING"},
+                    "baseline": {"track_a_lora": {"median_tokens_per_s": 68.75}},
+                }),
+                encoding="utf-8",
+            )
+            hist = tmp / "trainbench_history.jsonl"
+            hist.write_text(
+                '{"ts_et": "2026-12-08 15:11:17 EST", "track_a_median_tps": 605.4, "track_a_speedup": 8.81, '
+                '"track_a_best_val_loss": 1.44836, "track_a_verdict": "PASS"}\n'
+                '{"ts_et": "2026-12-09 20:35:08 EST", "track_a_median_tps": null}\n',
+                encoding="utf-8")
+            result = _parse_trainbench_report(report_p)
+            self.assertEqual(result["current_median_tokens_per_s"], 605.4)
+            self.assertEqual(result["training_speedup_kpi"], 8.81)
+            self.assertEqual(result["track_a_carried_forward_ts"], "2026-12-08 15:11:17 EST")
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)

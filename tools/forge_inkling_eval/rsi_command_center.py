@@ -54,8 +54,30 @@ def _read_jsonl_tail(path: Path, n: int = 20) -> list[dict[str, Any]]:
     return out
 
 
-def _parse_trainbench_report(report: dict[str, Any] | None) -> dict[str, Any]:
-    """Parse TRAINBENCH_REPORT.json and extract Track A & B metrics."""
+def _latest_non_null_track_a(history_path: Path) -> dict[str, Any] | None:
+    """Read trainbench_history.jsonl backwards; return latest row where track_a_median_tps is not None."""
+    if not history_path.is_file():
+        return None
+    try:
+        lines = history_path.read_text(encoding="utf-8").strip().splitlines()
+    except OSError:
+        return None
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(row, dict) and row.get("track_a_median_tps") is not None:
+            return row
+    return None
+
+
+def _parse_trainbench_report(report: dict[str, Any] | None, history_path: Path | None = None) -> dict[str, Any]:
+    """Parse TRAINBENCH_REPORT.json and extract Track A & B metrics.
+
+    When median_tokens_per_s is None and a history file exists, carry forward
+    the latest non-null Track A row from trainbench_history.jsonl.
+    """
     if not report:
         return {"present": False}
     track_a = report.get("track_a_current") or {}
@@ -76,10 +98,22 @@ def _parse_trainbench_report(report: dict[str, Any] | None) -> dict[str, Any]:
     else:
         verdict = "INFO"
     
+    # Carry forward from history when Track A is null (Track-B-only run)
+    track_a_carried_forward_ts = None
+    if median_tokens_per_s is None and history_path is not None:
+        latest = _latest_non_null_track_a(history_path)
+        if latest is not None:
+            median_tokens_per_s = latest.get("track_a_median_tps")
+            speedup_vs_baseline = latest.get("track_a_speedup")
+            best_val_loss = latest.get("track_a_best_val_loss")
+            v = str(latest.get("track_a_verdict", ""))
+            verdict = "OK" if v == "PASS" else ("WARN" if v.startswith("FAIL") else "INFO")
+            track_a_carried_forward_ts = latest.get("ts_et") or latest.get("ts")
+    
     # Track B speedrun_val_loss_gain
     speedrun_val_loss_gain = track_b.get("speedrun_val_loss_gain")
     
-    return {
+    result: dict[str, Any] = {
         "present": True,
         "median_tokens_per_s": median_tokens_per_s,
         "speedup_vs_baseline": speedup_vs_baseline,
@@ -87,6 +121,9 @@ def _parse_trainbench_report(report: dict[str, Any] | None) -> dict[str, Any]:
         "verdict": verdict,
         "speedrun_val_loss_gain": speedrun_val_loss_gain,
     }
+    if track_a_carried_forward_ts is not None:
+        result["track_a_carried_forward_ts"] = track_a_carried_forward_ts
+    return result
 
 
 def audit_golden_invariants(
@@ -250,7 +287,10 @@ def collect_command_center(
 
     # 5e. TrainBench telemetry (GPU 0 LoRA & Scratch), Dual Code Review & Small-Model Registry
     trainbench_report = _read_json(forge_dir / "telemetry" / "TRAINBENCH_REPORT.json")
-    trainbench_info = _parse_trainbench_report(trainbench_report)
+    trainbench_info = _parse_trainbench_report(
+        trainbench_report,
+        history_path=forge_dir / "telemetry" / "trainbench_history.jsonl",
+    )
     dual_review_info = _read_json(forge_dir / "telemetry" / "dual_review_summary.json") or {"present": False}
     smallmodel_reg = _read_json(forge_dir / "smallmodel_served" / "registry.json") or {"models": {}}
     metal_cycle = _read_json(forge_dir / "metal_rsi" / "latest_cycle.json")
@@ -524,6 +564,40 @@ class _SelfTest(unittest.TestCase):
             md = render_markdown(snap)
             self.assertIn("| Axon Superopt |", md)
 
+
+    def test_trainbench_carry_forward_from_history(self) -> None:
+        """When TRACK_A is null in the report, carry forward from history."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            report = {"track_a_current": {"median_tokens_per_s": None},
+                      "track_b_scratch": {"speedrun_val_loss_gain": 0.01},
+                      "track_a_gate": {"verdict": "MISSING"}}
+            hist = tmp / "trainbench_history.jsonl"
+            hist.write_text(
+                '{"ts": "2025-01-01", "track_a_median_tps": 100.0, "track_a_speedup": 1.5, '
+                '"track_a_best_val_loss": 0.5, "track_a_verdict": "PASS"}\n'
+                '{"ts": "2025-01-02", "track_a_median_tps": null}\n',
+                encoding="utf-8")
+            result = _parse_trainbench_report(report, history_path=hist)
+            self.assertEqual(result["median_tokens_per_s"], 100.0)
+            self.assertEqual(result["verdict"], "OK")
+            self.assertEqual(result["speedup_vs_baseline"], 1.5)
+            self.assertEqual(result["best_val_loss"], 0.5)
+            self.assertEqual(result["track_a_carried_forward_ts"], "2025-01-01")
+
+    def test_trainbench_no_carry_forward_when_track_a_present(self) -> None:
+        """When TRACK_A is present in the report, no carry-forward from history."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            report = {"track_a_current": {"median_tokens_per_s": 200.0, "best_val_loss": 0.1},
+                      "track_a_gate": {"verdict": "PASS", "speedup_vs_baseline": 2.0}}
+            hist = tmp / "trainbench_history.jsonl"
+            hist.write_text(
+                '{"ts": "2025-01-01", "track_a_median_tps": 100.0, "track_a_verdict": "PASS"}\n',
+                encoding="utf-8")
+            result = _parse_trainbench_report(report, history_path=hist)
+            self.assertEqual(result["median_tokens_per_s"], 200.0)
+            self.assertNotIn("track_a_carried_forward_ts", result)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
