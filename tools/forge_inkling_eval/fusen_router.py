@@ -8096,9 +8096,49 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, **eng.get_voice_catalog()}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/voices: {exc}"}).encode("utf-8"))
-            elif self.path in ("/v1/mel/talk", "/v1/mel/voice-studio"):
+            elif self.path in ("/mel", "/mel/", "/v1/mel/briefing") or self.path.startswith("/mel?") or self.path.startswith("/v1/mel/briefing?"):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from melete_chief_of_staff import check_mel_owner_access, render_mel_home_html  # type: ignore[import-not-found]
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    gate = check_mel_owner_access(str((qs.get("user") or [""])[0]))
+                    if not gate["ok"]:
+                        self._send(403, "application/json", json.dumps(gate).encode("utf-8"))
+                        return
+                    self._send(200, "text/html; charset=utf-8", render_mel_home_html().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/home: {exc}"}).encode("utf-8"))
+            elif self.path == "/mel/manifest.json":
                 try:
                     _ensure_omniworld_path()
+                    from melete_chief_of_staff import render_mel_manifest_json  # type: ignore[import-not-found]
+                    self._send(200, "application/manifest+json; charset=utf-8", render_mel_manifest_json().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/mel/cos/state" or self.path.startswith("/v1/mel/cos/state?"):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from melete_chief_of_staff import check_mel_owner_access, get_cos_store  # type: ignore[import-not-found]
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    gate = check_mel_owner_access(str((qs.get("user") or [""])[0]))
+                    if not gate["ok"]:
+                        self._send(403, "application/json", json.dumps(gate).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(get_cos_store().get_state()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/cos/state: {exc}"}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] in ("/v1/mel/talk", "/v1/mel/voice-studio"):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from melete_chief_of_staff import check_mel_owner_access  # type: ignore[import-not-found]
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    gate = check_mel_owner_access(str((qs.get("user") or [""])[0]))
+                    if not gate["ok"]:
+                        self._send(403, "application/json", json.dumps(gate).encode("utf-8"))
+                        return
                     from cereworld_mel_voice_and_journal import render_mel_voice_studio_html  # type: ignore[import-not-found]
                     self._send(200, "text/html; charset=utf-8", render_mel_voice_studio_html().encode("utf-8"))
                 except Exception as exc:
@@ -8132,6 +8172,12 @@ def make_handler(engine: FusenRouterEngine):
                 try:
                     parsed = urllib.parse.urlsplit(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
+                    _ensure_omniworld_path()
+                    from melete_chief_of_staff import check_mel_owner_access  # type: ignore[import-not-found]
+                    gate = check_mel_owner_access(str((qs.get("user") or [""])[0]))
+                    if not gate["ok"]:
+                        self._send(403, "application/json", json.dumps(gate).encode("utf-8"))
+                        return
                     fmt = (qs.get("format") or ["html"])[0].strip().lower()
                     limit = max(1, min(200, int((qs.get("limit") or ["50"])[0])))
                     kind_f = (qs.get("kind") or [None])[0]
@@ -9746,6 +9792,39 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"game/stream/plan: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/mel/cos/priorities", "/v1/mel/cos/decisions", "/v1/mel/cos/settings"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    _ensure_omniworld_path()
+                    from melete_chief_of_staff import check_mel_owner_access, get_cos_store  # type: ignore[import-not-found]
+                    gate = check_mel_owner_access(str(body.get("user") or ""))
+                    if not gate["ok"]:
+                        self._send(403, "application/json", json.dumps(gate).encode("utf-8"))
+                        return
+                    st = get_cos_store()
+                    if self.path == "/v1/mel/cos/priorities":
+                        act = str(body.get("action") or "add").lower()
+                        if act == "toggle":
+                            out = st.toggle_priority(str(body.get("id") or ""))
+                        elif act == "delete":
+                            out = st.delete_priority(str(body.get("id") or ""))
+                        else:
+                            out = st.add_priority(str(body.get("title") or ""), str(body.get("level") or "P1"))
+                    elif self.path == "/v1/mel/cos/decisions":
+                        act = str(body.get("action") or "add").lower()
+                        if act == "resolve":
+                            out = st.resolve_decision(str(body.get("id") or ""), str(body.get("outcome") or ""))
+                        else:
+                            out = st.add_decision(str(body.get("title") or ""), str(body.get("context") or ""))
+                    else:
+                        out = st.update_settings(body)
+                    self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/cos: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/mel/talk":
                 try:

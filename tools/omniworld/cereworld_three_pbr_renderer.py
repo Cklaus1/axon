@@ -1537,7 +1537,7 @@ function spawnFloatingDamage(worldPos, text, cls){
 
 // Close-Up Avatar Face & Proximity Dialogue Portrait Card (Genshin / Persona LOD!)
 const PORTRAIT_MAP = {
-  melete: { name: 'Melete', role: 'Guardian AI', img: '/v1/media/files/melete_avatar_layerB_zimage.png', line: 'The Sanctum gates are open. Challenge Warden Vaelor or explore the 7-day campaign!' },
+  melete: { name: 'Aurelia', role: 'Sanctum Oracle', img: '/v1/media/files/melete_avatar_layerB_zimage.png', line: 'The Sanctum gates are open. Challenge Warden Vaelor or explore the 7-day campaign!' },
   sable:  { name: 'Sable · Bazaar Merchant', role: 'Merchant Guild', img: '/v1/media/files/avatar_sable_bazaar_artisan_zimage.png', line: 'Ironhaven prices shift with every town rumor—check our Auction House spreads!' },
   lyra:   { name: 'Lyra · Starlight Scholar', role: 'Observatory Conclave', img: '/v1/media/files/avatar_lyra_neon_alchemist_zimage.png', line: 'Six ancient obelisks hold the cipher to the Sunken Rift.' },
   orion:  { name: 'Orion · Arena Warden', role: 'Obsidian Vanguard', img: '/v1/media/files/avatar_orion_cyber_scout_zimage.png', line: 'Press 1/2/3 to test your weapon & combat skills against the Sanctum Wraiths!' },

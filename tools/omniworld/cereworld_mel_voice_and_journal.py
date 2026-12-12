@@ -275,7 +275,9 @@ class MelThoughtJournal:
 
 JOURNAL_HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>Melete Inner-Voice Journal</title>
+<meta name="theme-color" content="#0d9488">
+<link rel="manifest" href="/mel/manifest.json">
+<title>Melete — Private Memory Journal</title>
 <style>
 :root{--bg:#070c16;--card:#0e1628;--border:rgba(148,184,218,0.14);--accent:#2dd4bf;--text:#eef4fb;--muted:#8ea3be;--thought:#86efac}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -315,13 +317,13 @@ body.show-tech .tech-meta{display:block}
   <header>
     <div class="brand">
       <h1>Melete's Journal</h1>
-      <p>Reflections, conversations, and dreams from CereWorld</p>
+      <p>Private reflections, executive briefings, and memory with your Chief of Staff</p>
     </div>
     <nav class="nav">
-      <a href="/v1/worlds/lobby">Worlds</a>
-      <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/game/avatar-creator">Avatars</a>
-      <a href="/v1/mel/talk">Mel Voice</a>
+      <a href="/mel">Briefing</a>
+      <a href="/v1/mel/talk">Live Voice</a>
+      <a href="/v1/mel/journal" style="border-color:#2dd4bf;color:#fff;">Journal</a>
+      <a href="/mel#melSettingsCard">Mel Settings</a>
     </nav>
   </header>
   <div class="controls">
@@ -1227,7 +1229,9 @@ def render_mel_voice_studio_html() -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Talk With Mel — CereWorld Live Voice &amp; Inner-Voice Studio</title>
+<meta name="theme-color" content="#0d9488" />
+<link rel="manifest" href="/mel/manifest.json" />
+<title>Melete — Live Voice Studio &amp; Chief of Staff</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   body { background: #060b14; color: #dffbff; display: grid; grid-template-columns: 440px 1fr; height: 100vh; overflow: hidden; }
@@ -1315,12 +1319,12 @@ def render_mel_voice_studio_html() -> str:
 </div>
 <div class="chat-col">
   <div class="topbar">
-    <span style="font-size:13px;color:#54ffe2;">CONVERSATION &amp; INNER VOICE</span>
+    <span style="font-size:13px;color:#54ffe2;">MELETE · LIVE VOICE &amp; CHIEF OF STAFF</span>
     <div style="display:flex;gap:8px;">
-      <a href="/v1/worlds/lobby">Worlds</a>
-      <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/game/avatar-creator">My Hero</a>
+      <a href="/mel">Briefing</a>
+      <a href="/v1/mel/talk" style="border-color:#2dd4bf;color:#fff;">Live Voice</a>
       <a href="/v1/mel/journal">Journal</a>
+      <a href="/mel#melSettingsCard">Mel Settings</a>
     </div>
   </div>
   <div id="feed"></div>

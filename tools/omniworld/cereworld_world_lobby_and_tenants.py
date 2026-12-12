@@ -1509,9 +1509,7 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
     <div class="nav-links">
       <a class="active" href="/v1/worlds/lobby">Worlds</a>
       <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/game/avatar-creator">Avatars</a>
-      <a href="/v1/mel/talk">Mel</a>
-      <a href="/v1/mel/journal">Journal</a>
+      <a href="/v1/game/avatar-creator">My Hero</a>
     </div>
   </div>
   <div class="nav-links">
@@ -1907,9 +1905,7 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
     <div class="nav-links">
       <a href="/v1/worlds/lobby">Worlds</a>
       <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/game/avatar-creator">Avatars</a>
-      <a href="/v1/mel/talk">Mel</a>
-      <a href="/v1/mel/journal">Journal</a>
+      <a href="/v1/game/avatar-creator">My Hero</a>
     </div>
   </div>
   <span style="background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.38);color:#fde68a;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:700;" id="profPlayerPill">🔥 @cklaus</span>

@@ -596,8 +596,7 @@ body.mobile-mode #desktopSkillOrbs{display:none}
     <button type="button" id="btnAuthSignIn" onclick="signInPersistentSession()" style="margin-top:2px;">Sign In / Save Prefs</button>
   </div>
   <button type="button" onclick="toggleInspector();toggleViewPopover(false)">Renderer Inspector</button>
-  <a class="btn" style="text-align:center;text-decoration:none" href="/v1/game/avatar-creator">Avatar Studio</a>
-  <a class="btn" style="text-align:center;text-decoration:none" href="/v1/mel/talk">Talk to Mel</a>
+  <a class="btn" style="text-align:center;text-decoration:none" href="/v1/game/avatar-creator">My Hero Studio</a>
 </div>
 <div id="mobileTouchHud" aria-label="Mobile Touch Controls">
   <div id="mobileJoy" role="slider" aria-label="Virtual Movement Joystick" tabindex="0"><div id="mobileJoyKnob"></div></div>

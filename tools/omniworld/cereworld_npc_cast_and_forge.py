@@ -139,7 +139,7 @@ def _default_allowed_themes(world_id: str) -> list[str]:
 
 _RAW_STARTER_SPECS: list[tuple[Any, ...]] = [
     # --- HIGH FANTASY (8) ---
-    ("npc_hf_melete", "Melete", "Sanctum Oracle", "high_fantasy", "companion", "melete", "#0f766e", "#5eead4", "af_heart", 25, 650, "sanctum", [2.4, -3.2], "robe", "staff",
+    ("npc_hf_melete", "Aurelia", "Sanctum Oracle", "high_fantasy", "companion", "melete", "#0f766e", "#5eead4", "af_heart", 25, 650, "sanctum", [2.4, -3.2], "robe", "staff",
      "Warm, perceptive ancient-realm oracle guiding travelers through Aethergate's rifts and rumors.",
      "Welcome back to the Sanctum, traveler. The crystal spire hums brighter when you arrive.",
      "Investigate the whispering shards near the Observatory bridge.",

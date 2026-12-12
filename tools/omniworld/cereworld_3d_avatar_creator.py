@@ -1020,8 +1020,6 @@ def render_avatar_creator_html() -> str:
     <div class="nav-links">
       <a href="/v1/worlds/lobby">Worlds</a>
       <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/mel/journal">Journal</a>
-      <a href="/v1/mel/talk#studioSettings">Mel Settings</a>
     </div>
   </div>
 
