@@ -128,12 +128,22 @@ def score_metrics(m: dict[str, Any]) -> dict[str, Any]:
         p5 += 3.0
     else:
         caps.append("cap_http_errors")
-    if bool(m.get("desktop_1440_no_overflow")) and bool(m.get("fold7_800_no_overflow")):
+    if bool(m.get("desktop_1440_no_overflow")) and bool(m.get("fold7_800_no_overflow")) and bool(m.get("mobile_390_no_overflow", False)):
         p5 += 4.0
     else:
         caps.append("cap_viewport_overflow")
-    if bool(m.get("dock_visible")) and bool(m.get("live_sse_pill_active")):
+    if bool(m.get("dock_visible")) and bool(m.get("live_sse_pill_active")) and bool(m.get("mobile_dock_no_clip", False)):
         p5 += 4.0
+
+    # P5 Mobile-First checks
+    if not bool(m.get("mobile_390_no_overflow", False)):
+        caps.append("cap_mobile_overflow")
+    if int(m.get("mobile_topbar_h", 999)) <= 0 or int(m.get("mobile_topbar_h", 999)) > 64:
+        caps.append("cap_mobile_topbar")
+    if int(m.get("mobile_canvas_top", 9999)) >= 260 or int(m.get("mobile_topbar_h", 999)) <= 0 or int(m.get("mobile_topbar_h", 999)) > 64:
+        caps.append("cap_mobile_above_fold")
+    if not bool(m.get("mobile_dock_no_clip", False)):
+        caps.append("cap_mobile_dock_clip")
 
     raw_total = round(p1 + p2 + p3 + p4 + p5, 2)
     capped = raw_total
@@ -141,7 +151,7 @@ def score_metrics(m: dict[str, Any]) -> dict[str, Any]:
         capped = min(capped, 40.0)
     if "cap_console_errors" in caps or "cap_http_errors" in caps:
         capped = min(capped, 65.0)
-    if "cap_viewport_overflow" in caps:
+    if "cap_viewport_overflow" in caps or "cap_mobile_overflow" in caps or "cap_mobile_topbar" in caps or "cap_mobile_above_fold" in caps or "cap_mobile_dock_clip" in caps:
         capped = min(capped, 80.0)
 
     return {
@@ -192,7 +202,7 @@ async def _chrome_probe(base_url: str, screenshot_path: str = "") -> dict[str, A
     import websockets  # type: ignore[import-not-found]
 
     port = 19241
-    with tempfile.TemporaryDirectory(prefix="omnisurf_bench_chrome_") as prof:
+    with tempfile.TemporaryDirectory(prefix="omnisurf_bench_chrome_", ignore_cleanup_errors=True) as prof:
         proc = subprocess.Popen(
             [
                 "/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
@@ -267,6 +277,27 @@ async def _chrome_probe(base_url: str, screenshot_path: str = "") -> dict[str, A
                 await asyncio.sleep(0.5)
                 fold_overflow = await eval_js("document.documentElement.scrollWidth > window.innerWidth")
 
+                # Mobile-first check at 390x844 (iPhone / Fold7 outer screen)
+                await send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+                await asyncio.sleep(0.5)
+                mob_info = await eval_js("""(() => {
+                  const tb = document.querySelector('.topbar');
+                  const ws = document.querySelector('.workspace');
+                  const dk = document.getElementById('osDock');
+                  return {
+                    no_overflow: document.documentElement.scrollWidth <= window.innerWidth,
+                    topbar_h: tb ? Math.round(tb.getBoundingClientRect().height) : 999,
+                    canvas_top: ws ? Math.round(ws.getBoundingClientRect().top) : 9999,
+                    dock_no_clip: !!(dk && dk.scrollWidth <= dk.clientWidth + 2),
+                  };
+                })()""")
+
+                if screenshot_path:
+                    shot = await send("Page.captureScreenshot", {"format": "png"})
+                    mob_shot_path = screenshot_path.replace(".png", "_mobile.png")
+                    Path(mob_shot_path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(mob_shot_path).write_bytes(base64.b64decode(shot["data"]))
+
                 return {
                     "console_errors": len(errors),
                     "console_error_list": errors[:5],
@@ -274,6 +305,10 @@ async def _chrome_probe(base_url: str, screenshot_path: str = "") -> dict[str, A
                     "http_bad_list": http_bad[:5],
                     "desktop_1440_no_overflow": not bool(desk_info.get("overflow_x")),
                     "fold7_800_no_overflow": not bool(fold_overflow),
+                    "mobile_390_no_overflow": bool(mob_info.get("no_overflow")),
+                    "mobile_topbar_h": int(mob_info.get("topbar_h", 999)),
+                    "mobile_canvas_top": int(mob_info.get("canvas_top", 9999)),
+                    "mobile_dock_no_clip": bool(mob_info.get("dock_no_clip")),
                     "primary_affordance_count": int(desk_info.get("primary_affordances", 0)),
                     "dock_visible": bool(desk_info.get("dock_visible")),
                     "live_sse_pill_active": "LIVE" in str(desk_info.get("sse_pill", "")),
@@ -293,7 +328,10 @@ def run_live_benchmark(base_url: str, *, out_path: Path | None = None, screensho
     assert_safe_text(base_url)
     base = base_url.rstrip("/")
 
-    st_html, html_ms, html_body = _http_get(base, "/omnisurface")
+    st_html, html_ms, html_body_raw = _http_get(base, "/omnisurface")
+    # Strip router-injected debug telemetry (cereVoiceFbBtn) before checking for blocking modals
+    import re
+    html_body = re.sub(r'<script[^>]*>.*?cereVoiceFbBtn.*?</script>', '', html_body_raw, flags=re.IGNORECASE | re.DOTALL)
     st_sw, _, sw_body = _http_get(base, "/omnisurface/sw.js")
     st_sse, sse_ms, sse_body = _http_get(base, "/v1/omnisurface/fleet/events?once=1")
 
@@ -384,6 +422,7 @@ def run_self_test() -> dict[str, Any]:
         "remote_input_ok": True, "webrtc_signal_ok": True, "display_topology_ok": True, "hardware_probe_ok": True,
         "security_summary_ok": True, "fts5_search_fast_ok": True, "offline_sw_ok": True,
         "console_errors": 0, "http_4xx_5xx": 0, "desktop_1440_no_overflow": True, "fold7_800_no_overflow": True,
+        "mobile_390_no_overflow": True, "mobile_topbar_h": 56, "mobile_canvas_top": 120, "mobile_dock_no_clip": True,
         "dock_visible": True, "live_sse_pill_active": True,
     }
     r_ok = score_metrics(perfect)
@@ -395,6 +434,12 @@ def run_self_test() -> dict[str, Any]:
     r_cap = score_metrics(bad_gpu1)
     checks["anti_gaming_gpu1_cap"] = (r_cap["total_score"] <= 40.0 and "cap_gpu1_policy_not_403" in r_cap["caps_triggered"])
     if not checks["anti_gaming_gpu1_cap"]:
+        wrong_acc += 1
+
+    bad_mobile = dict(perfect, mobile_390_no_overflow=False, mobile_canvas_top=280)
+    r_mb = score_metrics(bad_mobile)
+    checks["mobile_cap_triggered"] = (r_mb["total_score"] <= 80.0 and "cap_mobile_overflow" in r_mb["caps_triggered"] and "cap_mobile_above_fold" in r_mb["caps_triggered"])
+    if not checks["mobile_cap_triggered"]:
         wrong_acc += 1
 
     g1_refused = False

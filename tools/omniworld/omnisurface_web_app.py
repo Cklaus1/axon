@@ -140,10 +140,14 @@ body.theme-indigo{--accent:#a5b4fc;--blue:#818cf8}
 body{margin:0;background:radial-gradient(circle at 20% 0%,#0f2234 0%,var(--bg) 56%);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh}
 body.mod-touch button,body.mod-touch input{min-height:50px;font-size:15px}
 body.mod-dpad :focus{outline:3px solid var(--gold);outline-offset:3px}
-.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 18px;background:rgba(5,8,17,.94);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.brand-dot{width:10px;height:10px;border-radius:999px;background:var(--accent);box-shadow:0 0 12px var(--accent)}
-.brand strong{font-size:14.5px;letter-spacing:.1em;color:#ffffff}
+.topbar{position:sticky;top:0;z-index:35;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap;height:52px;padding:0 10px;background:rgba(5,8,17,.95);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);overflow:hidden}
+.tb-left,.tb-center,.tb-right{display:flex;align-items:center;gap:6px;min-width:0}
+.tb-btn{min-height:36px;padding:0 10px;border-radius:999px;border:1px solid var(--border);background:#0f172a;color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.tb-btn:hover{border-color:var(--accent)}
+.tb-btn.live{border-color:rgba(96,165,250,.5);color:#93c5fd;background:rgba(37,99,235,.18);font-size:11.5px;padding:0 10px;max-width:none}
+.tb-btn.safe{border-color:rgba(253,224,71,.5);color:#fde047;background:rgba(202,138,4,.16)}
+.brand-dot{width:8px;height:8px;border-radius:999px;background:var(--accent);box-shadow:0 0 10px var(--accent);flex-shrink:0}
+.brand-word{display:none;font-size:13px;letter-spacing:.1em;color:#ffffff;font-weight:800;margin-right:2px}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid var(--border);background:#0f172a;color:#e2e8f0;white-space:nowrap}
 .pill.clickable{cursor:pointer}
 .pill.clickable:hover{border-color:var(--accent)}
@@ -154,34 +158,40 @@ body.mod-dpad :focus{outline:3px solid var(--gold);outline-offset:3px}
 .mod-bar{display:flex;gap:5px;flex-wrap:wrap}
 .mod-btn{min-height:34px;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:#e2e8f0;font-size:11.5px;font-weight:600;cursor:pointer}
 .mod-btn.active{border-color:var(--accent);color:#042f2e;background:var(--accent)}
-.fleet-strip{max-width:1440px;margin:0 auto;padding:10px 18px 0;display:flex;flex-direction:column;gap:8px}
-.fleet-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.desktop-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding-top:4px;border-top:1px solid rgba(148,163,184,.12)}
+.drawer-host{max-width:1440px;margin:0 auto;padding:0 10px;display:flex;flex-direction:column;gap:8px}
+.fleet-row,.desktop-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .node-pill,.desk-pill{min-height:36px;padding:5px 11px;border-radius:999px;border:1px solid var(--border);background:#0b1324;color:#e2e8f0;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:.14s}
 .node-pill:hover,.desk-pill:hover{border-color:var(--accent)}
 .node-pill.active,.desk-pill.active{border-color:var(--accent);background:rgba(13,148,136,.24);color:#ffffff;box-shadow:0 0 0 1px rgba(94,234,212,.35)}
 .node-pill.offline{opacity:.55}
-.dot{width:8px;height:8px;border-radius:999px;display:inline-block}
+.dot{width:8px;height:8px;border-radius:999px;display:inline-block;flex-shrink:0}
 .dot.local{background:#34d399;box-shadow:0 0 8px #34d399}
 .dot.online{background:#60a5fa}
 .dot.off{background:#64748b}
-.inline-drawer{background:var(--panel);border:1px solid rgba(94,234,212,.34);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
-.intent-wrap{max-width:1440px;margin:0 auto;padding:10px 18px 8px;display:flex;flex-direction:column;gap:9px}
-.intent-bar{display:flex;gap:8px;flex-wrap:wrap;background:var(--panel);border:1px solid rgba(94,234,212,.4);border-radius:14px;padding:9px}
-.intent-bar input{flex:1;min-width:240px;min-height:44px;background:#050811;color:#ffffff;border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:14px}
-.btn{min-height:44px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:#132038;color:#ffffff;font-size:13px;font-weight:700;cursor:pointer;transition:.14s}
+.inline-drawer{margin-top:8px;background:var(--panel);border:1px solid rgba(94,234,212,.34);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.intent-wrap{max-width:1440px;margin:0 auto;padding:8px 10px 6px;display:flex;flex-direction:column;gap:6px}
+.intent-bar{display:flex;gap:6px;flex-wrap:nowrap;align-items:center;background:var(--panel);border:1px solid rgba(94,234,212,.38);border-radius:12px;padding:5px}
+.intent-bar input{flex:1;min-width:0;min-height:44px;background:#050811;color:#ffffff;border:1px solid var(--border);border-radius:9px;padding:8px 11px;font-size:13.5px}
+.btn{min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--border);background:#132038;color:#ffffff;font-size:12.5px;font-weight:700;cursor:pointer;transition:.14s;white-space:nowrap}
 .btn:hover{border-color:var(--accent)}
 .btn.sm{min-height:34px;padding:5px 10px;font-size:11.5px;border-radius:8px}
 .btn.primary{background:linear-gradient(135deg,#0d9488,#2563eb);border:none}
 .btn.ghost{background:rgba(253,224,71,.14);border-color:rgba(253,224,71,.5);color:#fef08a}
 .btn.danger{background:rgba(185,28,28,.22);border-color:rgba(248,113,113,.5);color:#fecaca}
-.affordances{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
-.aff-primary{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.ws-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.affordances{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.aff-primary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;width:100%}
+.aff-primary .btn{padding:6px 6px;font-size:12px;text-align:center;overflow:hidden;text-overflow:ellipsis}
+.ws-chips{display:none;gap:6px;flex-wrap:wrap;align-items:center}
 .ws-chip{min-height:34px;padding:5px 10px;border-radius:999px;border:1px solid rgba(96,165,250,.35);background:rgba(30,58,138,.22);color:#dbeafe;font-size:11.5px;font-weight:600;cursor:pointer}
 .ws-chip:hover{border-color:var(--accent);color:#ffffff}
-.workspace{max-width:1440px;margin:0 auto;padding:8px 18px 96px;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr);gap:15px}
-.zone{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:12px;min-height:540px}
+.zone-tabs{max-width:1440px;margin:0 auto;padding:0 10px 6px;display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.zone-tab{min-height:36px;border-radius:9px;border:1px solid var(--border);background:#0b1120;color:var(--muted);font-size:12px;font-weight:700;cursor:pointer}
+.zone-tab.active{border-color:var(--accent);background:rgba(13,148,136,.22);color:#ffffff}
+.workspace{max-width:1440px;margin:0 auto;padding:4px 10px 92px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.zone{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;min-height:460px}
+body[data-mob-zone="canvas"] .zone-tl,body[data-mob-zone="canvas"] .zone-insp{display:none}
+body[data-mob-zone="timeline"] .zone-canvas,body[data-mob-zone="timeline"] .zone-insp{display:none}
+body[data-mob-zone="inspector"] .zone-canvas,body[data-mob-zone="inspector"] .zone-tl{display:none}
 .zone h2{margin:0;font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--accent);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .surface-card{min-width:0;background:var(--card);border:1px solid rgba(148,163,184,.24);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:8px}
 .surface-card.ghost-preview{border:2px dashed var(--gold);background:rgba(253,224,71,.08)}
@@ -214,46 +224,73 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .cc-tabs{display:flex;gap:6px;flex-wrap:wrap}
 .cc-pane{display:none;flex-direction:column;gap:8px}
 .cc-pane.active{display:flex}
-.os-dock{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:40;display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:18px;background:rgba(11,17,32,.92);backdrop-filter:blur(14px);border:1px solid rgba(94,234,212,.35);box-shadow:0 12px 34px rgba(0,0,0,.55);max-width:96vw;overflow-x:auto}
-.dock-btn{min-height:44px;padding:6px 11px;border-radius:12px;border:1px solid transparent;background:transparent;color:#e2e8f0;font-size:12px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:2px;position:relative;white-space:nowrap}
+.os-dock{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:40;display:grid;grid-template-columns:repeat(5,1fr);gap:4px;padding:6px;border-radius:18px;background:rgba(11,17,32,.94);backdrop-filter:blur(14px);border:1px solid rgba(94,234,212,.35);box-shadow:0 12px 34px rgba(0,0,0,.55);width:min(460px,calc(100vw - 16px));overflow:hidden}
+.dock-btn{min-height:48px;padding:5px 2px;border-radius:12px;border:1px solid transparent;background:transparent;color:#e2e8f0;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;white-space:nowrap;min-width:0}
 .dock-btn:hover{background:rgba(94,234,212,.14);border-color:rgba(94,234,212,.4);color:#ffffff}
 .dock-dot{width:5px;height:5px;border-radius:999px;background:var(--accent);opacity:0}
 .dock-btn.running .dock-dot{opacity:1}
 .dropzone{border:2px dashed rgba(96,165,250,.5);border-radius:10px;padding:14px;text-align:center;background:#070d1c;color:var(--muted);cursor:pointer}
 .lock-screen{position:fixed;inset:0;z-index:90;display:none;align-items:center;justify-content:center;background:rgba(5,8,17,.96);backdrop-filter:blur(18px)}
 .lock-card{background:var(--panel);border:1px solid var(--accent);border-radius:16px;padding:24px;width:min(380px,92vw);display:flex;flex-direction:column;gap:12px;text-align:center}
-@media(min-width:640px) and (max-width:1080px){.workspace{grid-template-columns:1fr 1fr}}
-@media(max-width:639px){.workspace{grid-template-columns:1fr}}
+@media(min-width:640px) and (max-width:1079px){
+  .brand-word{display:inline}
+  .workspace{grid-template-columns:minmax(0,1.2fr) minmax(0,0.95fr);padding:6px 16px 96px}
+  body[data-mob-zone] .zone-canvas{display:flex}
+  body[data-mob-zone="canvas"] .zone-tl,body[data-mob-zone="timeline"] .zone-tl{display:flex}
+  body[data-mob-zone="canvas"] .zone-insp,body[data-mob-zone="timeline"] .zone-insp{display:none}
+  body[data-mob-zone="inspector"] .zone-tl{display:none}
+  body[data-mob-zone="inspector"] .zone-insp{display:flex}
+}
+@media(min-width:1080px){
+  .topbar{padding:0 20px}
+  .brand-word{display:inline}
+  .drawer-host,.intent-wrap{padding-left:20px;padding-right:20px}
+  .aff-primary{width:auto;display:flex;gap:8px}
+  .aff-primary .btn{padding:10px 15px;font-size:13px}
+  .ws-chips{display:flex}
+  .zone-tabs{display:none}
+  .workspace{padding:6px 20px 96px;grid-template-columns:minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr);gap:15px}
+  body[data-mob-zone] .zone-canvas,body[data-mob-zone] .zone-tl,body[data-mob-zone] .zone-insp{display:flex}
+}
 </style>
 </head>
-<body>
+<body data-mob-zone="canvas">
 <header class="topbar">
-  <div class="brand">
+  <div class="tb-left">
     <span class="brand-dot"></span>
-    <strong>OMNISURFACE</strong>
-    <span class="pill ok" id="merklePill">Merkle: loading...</span>
-    <span class="pill live" id="liveSsePill">SSE: connecting GPU-0...</span>
-    <span class="pill safe" id="gpuSafePill">GPU-1: HARD DENIED</span>
-    <button type="button" class="pill clickable" id="focusPill" data-action-id="act_focus_toggle" onclick="toggleDrawer('focusPanel')">Focus: available</button>
-    <button type="button" class="pill clickable" id="notifPill" data-action-id="act_notif_toggle" onclick="toggleDrawer('notifPanel')">Alerts: 0</button>
-    <button type="button" class="pill clickable" id="ccPill" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')">Control Center</button>
-    <button type="button" class="pill clickable" id="lockPill" data-action-id="act_lock_screen" onclick="lockSessionNow()">Lock</button>
+    <span class="brand-word">OMNISURFACE</span>
+    <button type="button" class="tb-btn" id="nodeMenuBtn" data-action-id="act_fleet_menu" onclick="toggleDrawer('fleetDrawer')"><span class="dot local"></span><span id="nodeMenuLabel">gpumaster</span> &#9662;</button>
   </div>
-  <div class="mod-bar" role="group" aria-label="Modality Adapter">
-    <button type="button" class="mod-btn active" data-mod="pointer_kb" onclick="setModality('pointer_kb')">Pointer+KB</button>
-    <button type="button" class="mod-btn" data-mod="touch" onclick="setModality('touch')">Touch 48px</button>
-    <button type="button" class="mod-btn" data-mod="dpad" onclick="setModality('dpad')">10-ft D-Pad</button>
-    <button type="button" class="mod-btn" data-mod="spatial_3d" onclick="setModality('spatial_3d')">Spatial 3D</button>
-    <button type="button" class="mod-btn" data-mod="voice" onclick="setModality('voice')">Voice &lt;150ms</button>
+  <div class="tb-center">
+    <button type="button" class="tb-btn" id="deskMenuBtn" data-action-id="act_desk_menu" onclick="toggleDrawer('deskDrawer')">D1 &#9662;</button>
+    <button type="button" class="tb-btn live" id="liveSsePill" data-action-id="act_sse_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Telemetry')">LIVE GPU-0</button>
+  </div>
+  <div class="tb-right">
+    <button type="button" class="tb-btn" id="ccBtn" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')" title="Control Center, Focus, Alerts &amp; Lock">&#9881;<span id="ccBadge" style="font-size:10.5px;color:var(--accent);"></span></button>
   </div>
 </header>
 
-<section class="fleet-strip" aria-label="Tailscale Fleet & Virtual Desktops">
-  <div class="fleet-row" id="fleetBar">
-    <span class="sc-meta">Discovering Tailscale computers...</span>
+<section class="drawer-host" aria-label="On-Demand OS Drawers">
+  <!-- On-Demand Tailscale Fleet Switcher Drawer -->
+  <div id="fleetDrawer" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Tailscale Fleet Computers &amp; Quick Tools</strong>
+      <button type="button" class="btn sm" onclick="toggleDrawer('fleetDrawer', false)">Close</button>
+    </div>
+    <div class="fleet-row" id="fleetBar">
+      <span class="sc-meta">Discovering Tailscale computers...</span>
+    </div>
   </div>
-  <div class="desktop-row" id="desktopStrip">
-    <span class="sc-meta">Loading Virtual Desktops...</span>
+
+  <!-- On-Demand Virtual Desktops Drawer -->
+  <div id="deskDrawer" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Virtual Desktops (Alt+1..4)</strong>
+      <button type="button" class="btn sm" onclick="toggleDrawer('deskDrawer', false)">Close</button>
+    </div>
+    <div class="desktop-row" id="desktopStrip">
+      <span class="sc-meta">Loading Virtual Desktops...</span>
+    </div>
   </div>
 
   <!-- Inline Start / App Grid Launcher (Alt+A) -->
@@ -276,11 +313,27 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     </div>
   </div>
 
-  <!-- Inline Control Center (Audio, Multi-Monitor, Hardware, Security, RSI) -->
+  <!-- Inline Control Center (Quick, Alerts, Audio/Displays, Hardware, Security, RSI) -->
   <div id="controlCenterPanel" class="inline-drawer" style="display:none;">
     <div class="sc-head">
-      <strong style="color:var(--accent);">OS Control Center (Audio, Displays, Hardware, Security &amp; RSI)</strong>
-      <button type="button" class="btn sm" onclick="toggleDrawer('controlCenterPanel', false)">Close</button>
+      <strong style="color:var(--accent);">OS Control Center</strong>
+      <div class="form-row">
+        <span class="pill ok" id="merklePill">Merkle: loading...</span>
+        <span class="pill safe" id="gpuSafePill">GPU-1: HARD DENIED</span>
+        <button type="button" class="btn sm" onclick="toggleDrawer('controlCenterPanel', false)">Close</button>
+      </div>
+    </div>
+    <div class="form-row">
+      <button type="button" class="pill clickable" id="focusPill" data-action-id="act_focus_toggle" onclick="toggleDrawer('focusPanel')">Focus: available</button>
+      <button type="button" class="pill clickable" id="notifPill" data-action-id="act_notif_toggle" onclick="toggleDrawer('notifPanel')">Alerts: 0</button>
+      <button type="button" class="pill clickable" id="lockPill" data-action-id="act_lock_screen" onclick="lockSessionNow()">Lock Session</button>
+    </div>
+    <div class="mod-bar" role="group" aria-label="Modality Adapter">
+      <button type="button" class="mod-btn active" data-mod="pointer_kb" onclick="setModality('pointer_kb')">Pointer+KB</button>
+      <button type="button" class="mod-btn" data-mod="touch" onclick="setModality('touch')">Touch 48px</button>
+      <button type="button" class="mod-btn" data-mod="dpad" onclick="setModality('dpad')">10-ft D-Pad</button>
+      <button type="button" class="mod-btn" data-mod="spatial_3d" onclick="setModality('spatial_3d')">Spatial 3D</button>
+      <button type="button" class="mod-btn" data-mod="voice" onclick="setModality('voice')">Voice &lt;150ms</button>
     </div>
     <div class="cc-tabs">
       <button type="button" class="btn sm primary" onclick="showCcTab('ccDisplay')">Audio &amp; Displays</button>
@@ -416,38 +469,45 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 
 <section class="intent-wrap">
   <div class="intent-bar">
-    <input id="intentInput" data-action-id="act_intent_input" placeholder="State an OS intent for gpumaster (Cmd+K) — e.g. 'show RAM and GPU temp', 'tile desktop window left', or 'draft scratch note'..." />
-    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="compileAndPreviewIntent(true)">Ghost Preview</button>
-    <button type="button" class="btn primary" data-action-id="act_run_intent" onclick="compileAndPreviewIntent(false)">Run Intent</button>
+    <input id="intentInput" data-action-id="act_intent_input" placeholder="Intent (Cmd+K) — RAM, GPU, tile, note..." />
+    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="compileAndPreviewIntent(true)">Ghost</button>
+    <button type="button" class="btn primary" data-action-id="act_run_intent" onclick="compileAndPreviewIntent(false)">Run</button>
   </div>
   <!-- Law 3: Strictly 4 primary intent affordances at rest (3..5 Hick's Law, >=44px Fitts's Law) -->
   <div class="affordances">
     <div class="aff-primary">
-      <button type="button" class="btn" data-action-id="act_open_files" onclick="openFileExplorer('/home/cklaus/projects/axon')">Files Explorer</button>
-      <button type="button" class="btn" data-action-id="act_open_terminal" onclick="openTerminalTile()">Terminal Tile</button>
-      <button type="button" class="btn" data-action-id="act_open_remote" onclick="openRemoteStreamCard()">Remote Stream</button>
-      <button type="button" class="btn ghost" data-action-id="act_ghost_fs" onclick="stageGhostFileWrite()">Ghost-Preview File</button>
+      <button type="button" class="btn" data-action-id="act_open_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')">Files</button>
+      <button type="button" class="btn" data-action-id="act_open_terminal" onclick="setMobileZone('canvas');openTerminalTile()">Term</button>
+      <button type="button" class="btn" data-action-id="act_open_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()">Remote</button>
+      <button type="button" class="btn ghost" data-action-id="act_ghost_fs" onclick="setMobileZone('canvas');stageGhostFileWrite()">Ghost File</button>
     </div>
     <div class="ws-chips" id="workspaceChips"></div>
   </div>
 </section>
 
+<!-- Mobile & Foldable Zone Switcher (hidden on >=1080px Desktop) -->
+<div id="mobileZoneTabs" class="zone-tabs" role="tablist" aria-label="Workspace Views">
+  <button type="button" class="zone-tab active" data-zone="canvas" onclick="setMobileZone('canvas')">Canvas</button>
+  <button type="button" class="zone-tab" data-zone="timeline" onclick="setMobileZone('timeline')">Timeline</button>
+  <button type="button" class="zone-tab" data-zone="inspector" onclick="setMobileZone('inspector')">Inspector</button>
+</div>
+
 <main class="workspace">
   <!-- Law 1 Zone 1: Fluid Canvas (isolated per Virtual Desktop) -->
-  <section class="zone" aria-label="Fluid Canvas">
+  <section class="zone zone-canvas" aria-label="Fluid Canvas">
     <h2>1. Fluid Canvas <span id="canvasCount" class="pill">0 surfaces</span></h2>
     <div id="ghostBanner" style="display:none;"></div>
     <div id="canvasArea" style="display:flex;flex-direction:column;gap:12px;"></div>
   </section>
 
   <!-- Law 1 Zone 2: Reversible Timeline (Law 5: 1-Click Undo) -->
-  <section class="zone" aria-label="Reversible Timeline">
+  <section class="zone zone-tl" aria-label="Reversible Timeline">
     <h2>2. Timeline &amp; 1-Click Undo <span id="tlCount" class="pill">0 events</span></h2>
     <div id="timelineArea" style="display:flex;flex-direction:column;gap:10px;"></div>
   </section>
 
   <!-- Law 1 Zone 3: Inspector (Law 2: 1:1 Semantic Action Graph + Law 5: Trust Badge) -->
-  <section class="zone" aria-label="Dual-Contract Inspector">
+  <section class="zone zone-insp" aria-label="Dual-Contract Inspector">
     <h2>3. Semantic Action Graph <span id="trustBadge" class="pill ok">TRUST: HIGH 0.99</span></h2>
     <div class="surface-card">
       <div class="sc-head">
@@ -466,16 +526,13 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   </section>
 </main>
 
-<!-- Floating Bottom OS App Dock -->
+<!-- True Mobile-First 5-Button Thumb Dock (>=48px targets, zero clip on 390px) -->
 <nav id="osDock" class="os-dock" aria-label="OmniSurface App Dock">
   <button type="button" class="dock-btn" data-action-id="dock_apps" onclick="toggleDrawer('appGridPanel')"><span>&#8862; Apps</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="files" data-action-id="dock_files" onclick="openFileExplorer('/home/cklaus/projects/axon')"><span>&#128193; Files</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="search" data-action-id="dock_search" onclick="openFullTextSearch()"><span>&#128269; Search</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="mirror" data-action-id="dock_mirror" onclick="dispatchFleet('desktop.windows','list',{},'Desktop Mirror')"><span>&#129695; Mirror</span><span class="dock-dot"></span></button>
+  <button type="button" class="dock-btn" data-app-dock="files" data-action-id="dock_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')"><span>&#128193; Files</span><span class="dock-dot"></span></button>
+  <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
+  <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="beam" data-action-id="dock_beam" onclick="toggleDrawer('beamPanel')"><span>&#128225; Beam</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="control" data-action-id="dock_control" onclick="toggleDrawer('controlCenterPanel')"><span>&#9881; Control</span><span class="dock-dot"></span></button>
 </nav>
 
 <!-- Explicit User-Initiated Lock Screen (Never Shown on Rest) -->
@@ -517,11 +574,17 @@ function esc(s){
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+window.setMobileZone = function(zone){
+  const z = ['canvas','timeline','inspector'].includes(zone) ? zone : 'canvas';
+  document.body.setAttribute('data-mob-zone', z);
+  document.querySelectorAll('#mobileZoneTabs .zone-tab').forEach(b => b.classList.toggle('active', b.dataset.zone === z));
+};
+
 window.toggleDrawer = function(id, force){
   const el = document.getElementById(id);
   if (!el) return;
   const open = typeof force === 'boolean' ? force : (el.style.display === 'none');
-  ['appGridPanel','controlCenterPanel','notifPanel','pairPanel','clipboardPanel','focusPanel','beamPanel'].forEach(d => {
+  ['fleetDrawer','deskDrawer','appGridPanel','controlCenterPanel','notifPanel','pairPanel','clipboardPanel','focusPanel','beamPanel'].forEach(d => {
     const x = document.getElementById(d);
     if (x && d !== id) x.style.display = 'none';
   });
@@ -685,6 +748,9 @@ function renderDesktopStrip(vd){
   `);
   pills.push(`<input id="newDeskName" placeholder="+ New desktop name" style="min-height:32px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:11.5px;width:140px;" />`);
   pills.push(`<button type="button" class="btn sm" data-action-id="act_desk_create" onclick="createVirtualDesktop()">+ Desktop</button>`);
+  const dIdx = Math.max(0, vd.desktops.findIndex(d => d.id === _activeDesktopId));
+  const db = document.getElementById('deskMenuBtn');
+  if (db) db.textContent = `D${dIdx + 1} ▾`;
   bar.innerHTML = pills.join('');
 }
 
@@ -1087,6 +1153,8 @@ function renderFleetBar(fl){
   if (!bar) return;
   const selfNode = fl.self_node || 'local';
   if (_activeNode === 'local') _activeNode = selfNode;
+  const nlbl = document.getElementById('nodeMenuLabel');
+  if (nlbl) nlbl.textContent = _activeNode === 'all' ? `All (${fl.online_count || 1})` : _activeNode;
   const pills = [];
   pills.push(`<button type="button" class="node-pill ${_activeNode === 'all' ? 'active' : ''}" data-action-id="act_node_all" onclick="selectFleetNode('all')"><span class="dot local"></span>All Fleet (${fl.online_count || 1} online)</button>`);
   for (const n of (fl.nodes || [])) {
@@ -1123,8 +1191,9 @@ function renderFleetBar(fl){
 
 window.selectFleetNode = async function(nodeId){
   _activeNode = nodeId;
+  window.toggleDrawer('fleetDrawer', false);
   const inp = document.getElementById('intentInput');
-  if (inp) inp.placeholder = `State an OS intent for ${nodeId} (Cmd+K)...`;
+  if (inp) inp.placeholder = `Intent for ${nodeId} (Cmd+K)...`;
   if (_fleetState) renderFleetBar(_fleetState);
   await window.dispatchFleet('desktop.windows', 'list', {}, `Desktop Windows (${nodeId})`, nodeId);
 };
@@ -1515,8 +1584,8 @@ function startLiveEventStream(){
         const d = JSON.parse(ev.data || '{}');
         const m = d.metrics || {};
         const g0 = m.gpu0 || {};
-        const gTxt = g0.available ? `GPU-0 ${g0.temp_c}°C · ${g0.util_pct}%` : `Load ${m.load_1m || 0}`;
-        if (pill) pill.textContent = `LIVE ${gTxt} · RAM ${m.mem_used_pct || 0}%`;
+        const gTxt = g0.available ? `${g0.temp_c}°C · ${g0.util_pct}%` : `L${m.load_1m || 0}`;
+        if (pill) pill.textContent = window.innerWidth < 640 ? `LIVE ${gTxt}` : `LIVE GPU-0 ${gTxt} · RAM ${m.mem_used_pct || 0}%`;
         const mp = document.getElementById('merklePill');
         if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
         if (d.focus) applyFocusUiState(d.focus);
@@ -1688,7 +1757,11 @@ def run_self_test() -> dict[str, Any]:
         and "1-Click Undo" in html_s
         and "TRUST:" in html_s
         and "minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr)" in html_s
-        and "@media(min-width:640px) and (max-width:1080px)" in html_s
+        and "@media(min-width:640px) and (max-width:1079px)" in html_s
+        and "mobileZoneTabs" in html_s
+        and "nodeMenuBtn" in html_s
+        and "deskMenuBtn" in html_s
+        and "repeat(5,1fr)" in html_s
         and "osDock" in html_s
         and "fs.list" in html_s
         and "fs.manage" in html_s
