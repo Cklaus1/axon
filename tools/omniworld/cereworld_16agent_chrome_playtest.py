@@ -546,7 +546,7 @@ def p16_journal_and_chaos_tester(cdp: MinimalCDPClient, base: str) -> dict[str, 
     st = cdp.eval_js(
         "(() => ({cleanDefault: !!(document.getElementById('techChk') && !document.getElementById('techChk').checked && document.querySelector('.day-label')), "
         "navWorlds: !!document.querySelector('a[href=\"/v1/worlds/lobby\"]'), "
-        "voiceNoteBtn: document.body.innerText.includes('Voice Note')}))()"
+        "voiceNoteBtn: (document.body.innerText.includes('Feedback') || document.body.innerText.includes('Voice Note'))}))()"
     ) or {}
     # Rapid cross-page nav chaos check
     for path in ("/v1/worlds/lobby", "/v1/worlds/sunset_speedway", "/v1/worlds/zen_sanctuary", "/v1/mel/journal"):

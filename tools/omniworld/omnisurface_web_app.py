@@ -867,7 +867,7 @@ body[data-shell-skin="mobile"] .dock-btn.running .dock-dot{opacity:0}
       <span id="winTrayTime">5:00 PM</span>
       <span id="winTrayDate" class="win-tray-date">12/12/2026</span>
     </div>
-    <button type="button" class="win-tray-btn win-voice-btn" onclick="window.openCereFeedback && window.openCereFeedback()" title="UI / Bug Feedback with Voice Note &amp; Snapshot (Alt+V)">&#127908; Voice Note</button>
+    <button type="button" class="win-tray-btn win-voice-btn" onclick="window.openCereFeedback && window.openCereFeedback()" title="UI / Bug Feedback with Voice &amp; Snapshot (Alt+V)">&#127908; Feedback</button>
   </div>
 </nav>
 
