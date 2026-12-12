@@ -955,6 +955,7 @@ def _build_micode_cereworld_env(
     env.setdefault("MICODE_SESSION_LOG", "0")
     env.setdefault("MICODE_SKILLS_BUILTINS", "off")
     env.setdefault("MICODE_CAPTURE_TRUST_CASES", "off")
+    env.setdefault("MICODE_DEDUP_READS", "1")
     return env
 
 

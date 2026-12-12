@@ -408,6 +408,27 @@ def collect_command_center(
         check_systemd=check_systemd,
     )
 
+    micode_perf_path = forge_dir / "telemetry" / "micode_perf_bench_latest.json"
+    micode_perf_info: dict[str, Any] = {"present": False}
+    if micode_perf_path.is_file():
+        try:
+            mp_data = json.loads(micode_perf_path.read_text(encoding="utf-8"))
+            if isinstance(mp_data, dict):
+                micode_perf_info = {
+                    "present": True,
+                    "status": str(mp_data.get("status") or "INFO"),
+                    "binary_mb": mp_data.get("binary_mb"),
+                    "is_stripped": mp_data.get("is_stripped"),
+                    "startup_version_ms": mp_data.get("startup_version_ms"),
+                    "exec_wall_ms": mp_data.get("exec_wall_ms"),
+                    "harness_cpu_ms": mp_data.get("harness_cpu_ms"),
+                    "max_rss_mb": mp_data.get("max_rss_mb"),
+                    "kv_cache_hit_ratio": mp_data.get("kv_cache_hit_ratio"),
+                    "issues": mp_data.get("issues") or [],
+                }
+        except Exception:
+            micode_perf_info = {"present": False}
+
     failed_rsi_systemd = audit_failed_rsi_systemd_units(check_systemd=check_systemd)
     return {
         "schema": "axon.rsi.command_center/1",
@@ -422,6 +443,7 @@ def collect_command_center(
         "cere_master_rsi": cere_info,
         "fusen_router": router_info,
         "cereworld_model_gate": cereworld_gate,
+        "micode_perf_bench": micode_perf_info,
         "weightlab": weightlab_info,
         "rlvr_contamination": rlvr_contamination,
         "causal_dispatch": causal_dispatch,
@@ -455,6 +477,8 @@ def render_markdown(snap: dict[str, Any]) -> str:
     rl_badge = "OK" if rl_clean_ok else ("MISSING" if not rl else "ALERT")
     cw = snap.get("cereworld_model_gate") or {}
     cw_badge = "OK" if cw.get("ok") else ("WARN" if cw.get("checked") else "UNCHECKED")
+    mp = snap.get("micode_perf_bench") or {}
+    mp_badge = mp.get("status", "INFO") if mp.get("present") else "INFO"
     lines = [
         "# Axon & CERE RSI Command Center",
         "",
@@ -471,6 +495,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
         f"| CereWorld Latest-Model Gate | `model={cw.get('expected_model')}` `post_ok={cw.get('post_chat_ok')}` `graft={cw.get('graft_loaded')}` `cfgs={cw.get('configs_aligned_count')}` | `{cw_badge}` |",
+        f"| MiCode PerfBench | `bin={mp.get('binary_mb')}MB` `start={mp.get('startup_version_ms')}ms` `cpu={mp.get('harness_cpu_ms')}ms` `rss={mp.get('max_rss_mb')}MB` `kv_hit={mp.get('kv_cache_hit_ratio')}` | `{mp_badge}` |",
         f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('OK (cpu-coexist)' if (wl.get('ok') and str(wl.get('device', '')) == 'cpu') else ('WARN' if wl.get('checked') else 'UNCHECKED'))}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",

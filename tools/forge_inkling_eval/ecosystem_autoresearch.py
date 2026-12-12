@@ -661,6 +661,27 @@ def run_micode_cycle(
             )
             graduated_manifest_path = str(m_path)
 
+    perf_bench: dict[str, Any] | None = None
+    if not dry_run:
+        try:
+            import micode_perf_bench as _mpb  # type: ignore[import-not-found]
+            rep = _mpb.run_benchmark(quick=not live_probe, runs=3)
+            _mpb.write_report(rep, out_dir=out_dir)
+            perf_bench = {
+                "status": rep.get("status"),
+                "binary_mb": rep.get("binary_mb"),
+                "is_stripped": rep.get("is_stripped"),
+                "startup_version_ms": rep.get("startup_version_ms"),
+                "max_rss_mb": rep.get("max_rss_mb"),
+                "kv_cache_hit_ratio": rep.get("kv_cache_hit_ratio"),
+                "issues": rep.get("issues") or [],
+            }
+            if rep.get("status") != "OK":
+                for p_issue in rep.get("issues") or []:
+                    issues.append(f"perf_bench:{p_issue}")
+        except Exception as exc:
+            perf_bench = {"status": "ERROR", "error": str(exc)[:120]}
+
     row = {
         "schema": SCHEMA_MICODE,
         "ts": iso_utc(now),
@@ -671,7 +692,7 @@ def run_micode_cycle(
             "success_rate_delta": sr_delta,
             "mean_score": summary["mean_score"] if summary else None,
         },
-        "performance": {**(summary or {}), "probe": probe},
+        "performance": {**(summary or {}), "probe": probe, "perf_bench": perf_bench},
         "issues": issues + regressions,
         "next_experiments": next_experiments,
         "keep_or_revert": decide_keep_or_revert(issues, regressions),
