@@ -857,14 +857,23 @@ def _load_active_model_pointer(
 
 
 _MICODE_RSI_FLAGS_CACHE: dict[str, bool] = {}
+_MICODE_HELP_FLAGS_CACHE: dict[str, set[str]] = {}
+_KNOWN_MICODE_RSI_FLAGS: tuple[str, ...] = (
+    "--verify-cmd",
+    "--context-map",
+    "--export-trajectory",
+    "--verify-timeout-secs",
+    "--retrieve-lessons",
+    "--best-of-n",
+)
 
 
-def _micode_supports_rsi_flags(micode_bin: Path) -> bool:
-    """Return True if `micode exec --help` advertises native `--verify-cmd` / `--context-map`."""
+def _micode_help_flags(micode_bin: Path) -> set[str]:
+    """Return the set of supported native RSI flags advertised by `micode exec --help`."""
     key = str(micode_bin)
-    if key in _MICODE_RSI_FLAGS_CACHE:
-        return _MICODE_RSI_FLAGS_CACHE[key]
-    ok = False
+    if key in _MICODE_HELP_FLAGS_CACHE:
+        return set(_MICODE_HELP_FLAGS_CACHE[key])
+    found: set[str] = set()
     try:
         cp = subprocess.run(
             [str(micode_bin), "exec", "--help"],
@@ -874,11 +883,52 @@ def _micode_supports_rsi_flags(micode_bin: Path) -> bool:
             check=False,
         )
         help_text = (cp.stdout or "") + (cp.stderr or "")
-        ok = "--verify-cmd" in help_text and "--context-map" in help_text and "--export-trajectory" in help_text
+        for flag in _KNOWN_MICODE_RSI_FLAGS:
+            if flag in help_text:
+                found.add(flag)
     except Exception:
-        ok = False
+        found = set()
+    _MICODE_HELP_FLAGS_CACHE[key] = set(found)
+    return found
+
+
+def _micode_supports_rsi_flags(micode_bin: Path) -> bool:
+    """Return True if `micode exec --help` advertises native `--verify-cmd` / `--context-map`."""
+    key = str(micode_bin)
+    if key in _MICODE_RSI_FLAGS_CACHE:
+        return _MICODE_RSI_FLAGS_CACHE[key]
+    flags = _micode_help_flags(micode_bin)
+    ok = {"--verify-cmd", "--context-map", "--export-trajectory"}.issubset(flags)
     _MICODE_RSI_FLAGS_CACHE[key] = ok
     return ok
+
+
+def _append_micode_rsi_flags(
+    cmd: list[str],
+    flags: set[str],
+    *,
+    verify_cmd: str,
+    timeout_s: int,
+    repo: Path,
+    files: list[str] | None,
+    trajectory_path: Path | None,
+) -> list[str]:
+    """Append capability-gated native MiCode RSI flags to `cmd`."""
+    if {"--verify-cmd", "--context-map", "--export-trajectory"}.issubset(flags):
+        if verify_cmd:
+            cmd.extend(["--verify-cmd", verify_cmd, "--max-verify-retries", "2"])
+            if "--verify-timeout-secs" in flags:
+                verify_to = min(180, max(30, int(timeout_s) - 15))
+                cmd.extend(["--verify-timeout-secs", str(verify_to)])
+        if files:
+            existing = [f for f in files if (repo / f).is_file()]
+            if existing:
+                cmd.extend(["--context-map", ",".join(existing[:8])])
+        if "--retrieve-lessons" in flags:
+            cmd.extend(["--retrieve-lessons", "2"])
+        if trajectory_path is not None:
+            cmd.extend(["--export-trajectory", str(trajectory_path)])
+    return cmd
 
 
 def _build_micode_cereworld_env(
@@ -931,14 +981,15 @@ def _default_invoke_micode(
         "jsonl",
     ]
     if _micode_supports_rsi_flags(micode_bin):
-        if verify_cmd:
-            cmd.extend(["--verify-cmd", verify_cmd, "--max-verify-retries", "2"])
-        if files:
-            existing = [f for f in files if (repo / f).is_file()]
-            if existing:
-                cmd.extend(["--context-map", ",".join(existing[:8])])
-        if trajectory_path is not None:
-            cmd.extend(["--export-trajectory", str(trajectory_path)])
+        _append_micode_rsi_flags(
+            cmd,
+            _micode_help_flags(micode_bin),
+            verify_cmd=verify_cmd,
+            timeout_s=timeout_s,
+            repo=repo,
+            files=files,
+            trajectory_path=trajectory_path,
+        )
     cmd.append(prompt)
     try:
         env = _build_micode_cereworld_env(model=effective_model)
@@ -4543,6 +4594,44 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             # The effective timeout for Rust greenfield must be >= 180
             # (min(300, max(90, 180)) = 180)
             self.assertGreaterEqual(captured_timeout['s'], 180)
+
+    def test_append_micode_rsi_flags_capability_gated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            traj = repo / "traj.jsonl"
+            legacy_cmd = _append_micode_rsi_flags(
+                ["micode", "exec"],
+                {"--verify-cmd", "--context-map", "--export-trajectory"},
+                verify_cmd="pytest -q",
+                timeout_s=240,
+                repo=repo,
+                files=["a.py"],
+                trajectory_path=traj,
+            )
+            self.assertIn("--verify-cmd", legacy_cmd)
+            self.assertNotIn("--verify-timeout-secs", legacy_cmd)
+            self.assertNotIn("--retrieve-lessons", legacy_cmd)
+
+            full_cmd = _append_micode_rsi_flags(
+                ["micode", "exec"],
+                {
+                    "--verify-cmd",
+                    "--context-map",
+                    "--export-trajectory",
+                    "--verify-timeout-secs",
+                    "--retrieve-lessons",
+                },
+                verify_cmd="pytest -q",
+                timeout_s=240,
+                repo=repo,
+                files=["a.py"],
+                trajectory_path=traj,
+            )
+            self.assertIn("--verify-timeout-secs", full_cmd)
+            self.assertEqual(full_cmd[full_cmd.index("--verify-timeout-secs") + 1], "180")
+            self.assertIn("--retrieve-lessons", full_cmd)
+            self.assertEqual(full_cmd[full_cmd.index("--retrieve-lessons") + 1], "2")
 
 
 def main(argv: list[str] | None = None) -> int:
