@@ -52,6 +52,36 @@ impl SassControlCode {
         }
     }
 
+    /// V12 (ABI & Parameter Contract) safety verification matching Axon Metal v0.4.
+    /// Returns `Ok(())` if all control-code fields are within legal ranges, `Err` with
+    /// human-readable violation descriptions otherwise.
+    pub fn validate_v12(&self) -> Result<(), String> {
+        let mut violations: Vec<String> = Vec::new();
+        if self.stall > 15 {
+            violations.push(format!("stall={} exceeds max 15", self.stall));
+        }
+        if self.write_barrier == 6 || self.write_barrier > 7 {
+            violations.push(format!("write_barrier={} is reserved (>5 and !=7)", self.write_barrier));
+        }
+        if self.read_barrier == 6 || self.read_barrier > 7 {
+            violations.push(format!("read_barrier={} is reserved (>5 and !=7)", self.read_barrier));
+        }
+        if self.wait_mask > 0x3F {
+            violations.push(format!("wait_mask=0x{:02X} exceeds 6-bit mask 0x3F", self.wait_mask));
+        }
+        if self.reuse_flags > 0x0F {
+            violations.push(format!("reuse_flags=0x{:02X} exceeds 4-bit reuse cache 0x0F", self.reuse_flags));
+        }
+        if self.sched_ext > 0x03 {
+            violations.push(format!("sched_ext=0x{:02X} exceeds 2-bit field 0x03", self.sched_ext));
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations.join("; "))
+        }
+    }
+
     /// Re-encode this 23-bit control word back into `hi`, preserving all lower 41 instruction bits.
     pub fn apply_to_hi_word(self, hi: u64) -> u64 {
         let low41 = hi & ((1u64 << 41) - 1);
@@ -240,6 +270,72 @@ pub fn audit_cubin_sass(cubin: &[u8]) -> Result<CubinAudit, String> {
     })
 }
 
+/// V12 static verification of every 128-bit SASS instruction in a `.cubin`.
+///
+/// Runs `SassControlCode::validate_v12()` on every instruction in every `.text.*` kernel
+/// section, and additionally rejects a trailing instruction that leaves `reuse_flags != 0`
+/// (dangling operand-reuse cache at section end — the reuse slot has no successor consumer).
+///
+/// Returns `Ok(total_insns_verified)` on success, or `Err(violations)` with one
+/// human-readable message per violation.
+pub fn verify_cubin_v12_control_codes(cubin: &[u8]) -> Result<usize, Vec<String>> {
+    let audit = audit_cubin_sass(cubin).map_err(|e| vec![format!("audit_cubin_sass: {e}")])?;
+    let mut violations: Vec<String> = Vec::new();
+    let mut total_verified: usize = 0;
+
+    for k in &audit.kernels {
+        let sec_end = match k
+            .file_offset
+            .checked_add(k.byte_size)
+        {
+            Some(v) => v,
+            None => {
+                violations.push(format!("kernel {} section offset overflow", k.name));
+                continue;
+            }
+        };
+        let sec = match cubin.get(k.file_offset..sec_end) {
+            Some(s) => s,
+            None => {
+                violations.push(format!("kernel {} section out of bounds", k.name));
+                continue;
+            }
+        };
+
+        for i in 0..k.instruction_count {
+            let hi_off = i * 16 + 8;
+            let hi = match read_u64_le(sec, hi_off) {
+                Some(v) => v,
+                None => {
+                    violations.push(format!("kernel {} insn {} hi word out of bounds", k.name, i));
+                    continue;
+                }
+            };
+            let cc = SassControlCode::from_hi_word(hi);
+            if let Err(msg) = cc.validate_v12() {
+                violations.push(format!(
+                    "kernel {} insn {} V12: {}",
+                    k.name, i, msg
+                ));
+            }
+            // Trailing-instruction check: dangling operand reuse at section end.
+            if i + 1 == k.instruction_count && cc.reuse_flags != 0 {
+                violations.push(format!(
+                    "kernel {} insn {} V12: trailing instruction leaves reuse_flags=0x{:02X} != 0 (dangling operand reuse at section end)",
+                    k.name, i, cc.reuse_flags
+                ));
+            }
+            total_verified += 1;
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(total_verified)
+    } else {
+        Err(violations)
+    }
+}
+
 /// Apply a deterministic 23-bit SASS control-code rewrite strategy to a `.cubin` in memory.
 /// Never alters any opcode or operand bits (lower 105 bits of every 128-bit instruction are bit-identical!).
 pub fn patch_cubin_control_codes(
@@ -297,6 +393,23 @@ pub fn patch_cubin_control_codes(
             }
 
             if new_cc != orig_cc {
+                // V12 fail-closed gate: reject any patch that produces an illegal control word.
+                new_cc.validate_v12().map_err(|msg| {
+                    format!(
+                        "V12 fail-closed: patched control code for kernel {} insn {} is invalid: {}",
+                        k.name, i, msg
+                    )
+                })?;
+                // Hard invariant: control-code strategies MUST NOT alter hardware dependency
+                // barriers or operand-reuse flags — only scheduling hints (stall, yield, sched_ext).
+                assert!(
+                    new_cc.write_barrier == orig_cc.write_barrier
+                        && new_cc.read_barrier == orig_cc.read_barrier
+                        && new_cc.wait_mask == orig_cc.wait_mask
+                        && new_cc.reuse_flags == orig_cc.reuse_flags,
+                    "control-code strategy violated barrier/reuse invariant: orig={:?} new={:?}",
+                    orig_cc, new_cc
+                );
                 let new_hi = new_cc.apply_to_hi_word(hi);
                 // Hard invariant: lower 41 bits of `hi` (opcode/operand bits) MUST be untouched!
                 debug_assert_eq!(new_hi & ((1u64 << 41) - 1), hi & ((1u64 << 41) - 1));
@@ -423,4 +536,62 @@ $L_done:
             reports[0]
         );
     }
+
+    #[test]
+    fn test_validate_v12_rejects_write_barrier_6() {
+        let cc = SassControlCode {
+            stall: 1, no_yield: false, write_barrier: 6, read_barrier: 7,
+            wait_mask: 0, reuse_flags: 0, sched_ext: 0,
+        };
+        let r = cc.validate_v12();
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("write_barrier"));
+    }
+
+    #[test]
+    fn test_validate_v12_rejects_read_barrier_6() {
+        let cc = SassControlCode {
+            stall: 1, no_yield: false, write_barrier: 7, read_barrier: 6,
+            wait_mask: 0, reuse_flags: 0, sched_ext: 0,
+        };
+        let r = cc.validate_v12();
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("read_barrier"));
+    }
+
+    #[test]
+    fn test_validate_v12_rejects_stall_16() {
+        let cc = SassControlCode {
+            stall: 16, no_yield: false, write_barrier: 7, read_barrier: 7,
+            wait_mask: 0, reuse_flags: 0, sched_ext: 0,
+        };
+        assert!(cc.validate_v12().is_err());
+    }
+
+    #[test]
+    fn test_validate_v12_rejects_wait_mask_0x40() {
+        let cc = SassControlCode {
+            stall: 1, no_yield: false, write_barrier: 7, read_barrier: 7,
+            wait_mask: 0x40, reuse_flags: 0, sched_ext: 0,
+        };
+        assert!(cc.validate_v12().is_err());
+    }
+
+    #[test]
+    fn test_validate_v12_accepts_valid_barriers() {
+        for wb in 0..=5u8 {
+            let cc = SassControlCode {
+                stall: 0, no_yield: false, write_barrier: wb, read_barrier: 7,
+                wait_mask: 0x3F, reuse_flags: 0x0F, sched_ext: 3,
+            };
+            assert!(cc.validate_v12().is_ok(), "wb={wb} should pass");
+        }
+        // barrier == 7 (no barrier) is always valid
+        let cc = SassControlCode {
+            stall: 15, no_yield: true, write_barrier: 7, read_barrier: 7,
+            wait_mask: 0, reuse_flags: 0, sched_ext: 0,
+        };
+        assert!(cc.validate_v12().is_ok());
+    }
+
 }
