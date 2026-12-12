@@ -190,7 +190,7 @@ const ATMOS_PRESETS = [
   },
   {
     name: 'Obsidian Boss Storm',
-    skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
+    skyUrl: '/v1/media/files/sky_obsidian_volcanic_opt.jpg',
     fogCol: 0x100516,
     fogDensity: 0.026,
     sunCol: 0xff5a1f,
@@ -2738,7 +2738,7 @@ window.__cereCameraPreset = (preset) => {
     playerX = 22.4; playerZ = -17.2; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
     goalTarget = target = [23.3, groundHeightAt(23.3, -17.6) + 1.38, -17.6];
-    yaw = -1.48; pitch = 0.14; dist = 4.4;
+    yaw = -1.78; pitch = 0.14; dist = 4.4;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
