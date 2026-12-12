@@ -63,9 +63,14 @@ impl AmdHsaKernelDescriptor {
         // GFX11 Wave32 VGPR granularity is 8 VGPRs per granule: granules = ceil(vgprs / 8) - 1
         let vgpr_gran = (vgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(63);
         let sgpr_gran = (sgpr_count.max(8).div_ceil(8)).saturating_sub(1).min(15);
-        // COMPUTE_PGM_RSRC1: VGPRS[5:0], SGPRS[9:6], FLOAT_MODE=0xC0 (bits 19:12), IEEE_MODE=bit 23, WGP_MODE=bit 29, MEM_ORDERED=bit 30, FWD_PROGRESS=bit 31
+        // COMPUTE_PGM_RSRC1: VGPRS[5:0], SGPRS[9:6] MUST be 0 on GFX11, FLOAT_MODE=0xC0 (bits 19:12),
+        // IEEE_MODE=bit 23, WGP_MODE=bit 29, MEM_ORDERED=bit 30, FWD_PROGRESS=bit 31.
+        // Per AMD RDNA 3 / 3.5 ISA & Axon Metal v0.4 V10: COMPUTE_PGM_RSRC1.SGPRS (bits [9:6]) is
+        // reserved and MUST be 0 on GFX11. The _sgpr_count is still validated/tracked in artifact
+        // metadata, NOT written into RSRC1[9:6].
+        let _ = sgpr_gran; // tracked in artifact metadata but NOT written to RSRC1 on GFX11
         let rsrc1: u32 = vgpr_gran
-            | (sgpr_gran << 6)
+            | (0u32 << 6)     // SGPRS[9:6] = 0 (reserved on GFX11)
             | (0xC0u32 << 12) // round-to-nearest-even FP32/FP64
             | (1u32 << 23)    // IEEE_MODE
             | (1u32 << 29)    // WGP_MODE (RDNA)
@@ -110,6 +115,39 @@ impl AmdHsaKernelDescriptor {
         out[58..60].copy_from_slice(&self.kernarg_preload.to_le_bytes());
         out[60..64].copy_from_slice(&self.reserved3.to_le_bytes());
         out
+    }
+
+    /// Validate that this descriptor satisfies the GFX11 V10 hardware contract.
+    pub fn validate_gfx1151_v10(&self, uses_kernarg: bool, uses_wg_id_x: bool, uses_wg_id_y: bool) -> Result<()> {
+        if self.kernel_code_entry_byte_offset <= 0 || (self.kernel_code_entry_byte_offset % 256) != 0 {
+            return Err(PolyglotError::CodegenError(format!(
+                "entry_byte_offset {} must be > 0 and 256-aligned", self.kernel_code_entry_byte_offset)));
+        }
+        if ((self.compute_pgm_rsrc1 >> 6) & 0xF) != 0 {
+            return Err(PolyglotError::CodegenError("RSRC1.SGPRS must be 0 on GFX11".into()));
+        }
+        if (self.kernel_code_properties & (1u16 << 10)) == 0 {
+            return Err(PolyglotError::CodegenError("ENABLE_WAVEFRONT_SIZE32 required".into()));
+        }
+        if uses_kernarg {
+            if (self.kernel_code_properties & (1u16 << 3)) == 0 {
+                return Err(PolyglotError::CodegenError("ENABLE_SGPR_KERNARG_SEGMENT_PTR required".into()));
+            }
+            if ((self.compute_pgm_rsrc2 >> 1) & 0x1F) < 2 {
+                return Err(PolyglotError::CodegenError("USER_SGPR_COUNT must be >= 2".into()));
+            }
+        }
+        if uses_wg_id_x && (self.compute_pgm_rsrc2 & (1u32 << 7)) == 0 {
+            return Err(PolyglotError::CodegenError("ENABLE_SGPR_WORKGROUP_ID_X required".into()));
+        }
+        if uses_wg_id_y && (self.compute_pgm_rsrc2 & (1u32 << 8)) == 0 {
+            return Err(PolyglotError::CodegenError("ENABLE_SGPR_WORKGROUP_ID_Y required".into()));
+        }
+        if self.group_segment_fixed_size > 65_536 {
+            return Err(PolyglotError::CodegenError(format!(
+                "LDS {} exceeds 64 KiB limit", self.group_segment_fixed_size)));
+        }
+        Ok(())
     }
 }
 
@@ -8550,5 +8588,32 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_gfx1151_v10_descriptor_rsrc1_rsrc2_contract() {
+        // Valid descriptor passes validation
+        let d = AmdHsaKernelDescriptor::new_gfx1151_wave32(32, 24, 16, 4096, 256);
+        assert!(d.validate_gfx1151_v10(true, true, false).is_ok());
+        assert_eq!((d.compute_pgm_rsrc1 >> 6) & 0xF, 0);
+
+        // Reject nonzero RSRC1.SGPRS
+        let mut d2 = d;
+        d2.compute_pgm_rsrc1 |= 1 << 6;
+        assert!(d2.validate_gfx1151_v10(true, true, false).is_err());
+
+        // Reject misaligned entry_byte_offset
+        let mut d3 = d;
+        d3.kernel_code_entry_byte_offset = 64;
+        assert!(d3.validate_gfx1151_v10(true, true, false).is_err());
+
+        // Reject missing ENABLE_SGPR_WORKGROUP_ID_Y
+        let mut d4 = d;
+        d4.compute_pgm_rsrc2 &= !(1u32 << 8);
+        assert!(d4.validate_gfx1151_v10(true, true, true).is_err());
+
+        // Accept nd variant with wg_id_y enabled
+        let d5 = AmdHsaKernelDescriptor::new_gfx1151_wave32_nd(32, 24, 16, 4096, 256, true);
+        assert!(d5.validate_gfx1151_v10(true, true, true).is_ok());
     }
 }
