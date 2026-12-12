@@ -1252,11 +1252,13 @@ def run_live_taste_benchmark(
         # 5. Run GPU-0 Neural Judges (CLAP + AudioSet AST + DINOv2-Large across Visuals, HUD & Combat VFX)
         bench_base = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
         v3_dir = bench_base / "digital_foundry_v3"
-        for cand_n in range(25, 1, -1):
-            cand = bench_base / f"digital_foundry_v{cand_n}"
-            if (cand / "shot1_wide_vista.png").exists():
-                v3_dir = cand
-                break
+        foundry_dirs = []
+        for cand in bench_base.glob("digital_foundry_v*"):
+            m = re.fullmatch(r"digital_foundry_v(\d+)", cand.name)
+            if m and cand.is_dir() and int(m.group(1)) > 1 and (cand / "shot1_wide_vista.png").exists():
+                foundry_dirs.append((int(m.group(1)), cand))
+        if foundry_dirs:
+            v3_dir = max(foundry_dirs, key=lambda x: x[0])[1]
         v1_dir = bench_base / "digital_foundry_v1"
         shot_names = ["shot1_wide_vista.png", "shot2_closeup_face_weapon.png", "shot3_closeup_vehicle.png", "shot4_combat_action.png"]
         v3_imgs = [str(v3_dir / nm) for nm in shot_names if (v3_dir / nm).exists()]
