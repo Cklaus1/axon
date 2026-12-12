@@ -20,12 +20,10 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import math
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -233,6 +231,35 @@ def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> t
     return rgba, bbox
 
 
+def bleed_foreground_over_white(rgb_img: Image.Image, thresh: int = 232, passes: int = 18) -> Image.Image:
+    """Iteratively dilate foreground colors outward into white studio background so UV edges have zero white fringe."""
+    arr = np.asarray(rgb_img.convert("RGB"), dtype=np.uint8).copy()
+    rgba, _ = remove_white_studio_background(rgb_img, thresh=thresh)
+    fg = np.asarray(rgba.split()[-1], dtype=np.uint8) > 128
+    # Also fill any interior bright specular cutout hole surrounded by foreground
+    for _ in range(passes):
+        if fg.all():
+            break
+        cur = arr.copy()
+        cur_fg = fg.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            sh_fg = np.roll(cur_fg, shift=(dy, dx), axis=(0, 1))
+            if dy == 1:
+                sh_fg[0, :] = False
+            elif dy == -1:
+                sh_fg[-1, :] = False
+            if dx == 1:
+                sh_fg[:, 0] = False
+            elif dx == -1:
+                sh_fg[:, -1] = False
+            fill = (~fg) & sh_fg
+            if fill.any():
+                sh_rgb = np.roll(cur, shift=(dy, dx), axis=(0, 1))
+                arr[fill] = sh_rgb[fill]
+                fg[fill] = True
+    return Image.fromarray(arr, mode="RGB")
+
+
 def build_front_back_atlas(
     front_crop: Image.Image,
     *,
@@ -240,9 +267,10 @@ def build_front_back_atlas(
     hair_rgb: tuple[int, int, int],
     is_vehicle: bool = False,
 ) -> tuple[bytes, bytes]:
-    """Create a compact 1024x512 JPEG PBR atlas (left=front/side studio render, right=clean back cloak/body)."""
+    """Create a compact 1024x512 JPEG PBR atlas with zero white background fringe."""
+    bled = bleed_foreground_over_white(front_crop, thresh=232, passes=20)
     atlas = Image.new("RGB", (1024, 512), back_rgb)
-    f_res = front_crop.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    f_res = bled.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
     atlas.paste(f_res, (0, 0))
     if is_vehicle:
         # Mirror sleek vehicle profile cleanly for opposite side
@@ -353,7 +381,6 @@ def project_uvs_and_autoskin(
 
     # Automatic smooth 9-bone skeletal skinning for humanoid meshes!
     H = float(vmax2[1])
-    S = H / 1.88
     joints = [
         {"name": "Pelvis", "world": (0.0, 0.49 * H, 0.0), "rel": (0.0, 0.49 * H, 0.0), "children": [1, 5, 6, 7]},
         {"name": "Torso", "world": (0.0, 0.66 * H, 0.0), "rel": (0.0, 0.17 * H, 0.0), "children": [2, 3, 4, 8]},
@@ -447,7 +474,6 @@ def project_uvs_and_autoskin(
             ],
         },
     ]
-    _ = S
     return arrays, joints, animations
 
 
@@ -477,43 +503,50 @@ cfg = json.loads(sys.argv[1])
 work_dir = Path(cfg["work_dir"])
 device = "cuda:0"
 
-# Stage A: Z-Image-Turbo Studio Concept Renders (bfloat16 on GPU 0)
+# Stage A: Z-Image-Turbo Studio Concept Renders (bfloat16 + CPU offload on GPU 0 so peak VRAM <= 13 GB)
 t0 = time.perf_counter()
-from diffusers import ZImagePipeline
-zpipe = ZImagePipeline.from_pretrained(cfg["zimage_dir"], torch_dtype=torch.bfloat16, local_files_only=True).to(device)
-z_times = {}
-for sp in cfg["specs"]:
-    out_png = work_dir / f"{sp['id']}_studio.png"
-    if not out_png.exists():
+need_z = [sp for sp in cfg["specs"] if not (work_dir / f"{sp['id']}_studio.png").exists()]
+if need_z:
+    from diffusers import ZImagePipeline
+    zpipe = ZImagePipeline.from_pretrained(cfg["zimage_dir"], torch_dtype=torch.bfloat16, local_files_only=True)
+    zpipe.enable_model_cpu_offload(gpu_id=0)
+    z_times = {}
+    for sp in need_z:
+        out_png = work_dir / f"{sp['id']}_studio.png"
         st = time.perf_counter()
         gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
         img = zpipe(
             prompt=sp["prompt"],
-            height=1024,
-            width=1024,
+            height=768,
+            width=768,
             num_inference_steps=9,
             guidance_scale=0.0,
             generator=gen,
         ).images[0]
         img.save(out_png)
         z_times[sp["id"]] = round(time.perf_counter() - st, 2)
-del zpipe
-gc.collect()
-torch.cuda.empty_cache()
+    del zpipe
+    gc.collect()
+    torch.cuda.empty_cache()
 
-# Stage B: Hunyuan3D-2mini-Turbo Watertight Sculpted Mesh Generation (fp16 on GPU 0)
+# Stage B: Hunyuan3D-2mini-Turbo Watertight Sculpted Mesh Generation (fp16 on GPU 0, skips cached *_mesh.npz!)
 t1 = time.perf_counter()
-from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline, FloaterRemover, DegenerateFaceRemover
-hpipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-    cfg["hy3d_dir"],
-    subfolder="hunyuan3d-dit-v2-mini-turbo",
-    device=device,
-    dtype=torch.float16,
-    use_safetensors=True,
-    variant="fp16",
-)
-floater_rm = FloaterRemover()
-degen_rm = DegenerateFaceRemover()
+need_h = [sp for sp in cfg["specs"] if not (work_dir / f"{sp['id']}_mesh.npz").exists()]
+hpipe = None
+floater_rm = None
+degen_rm = None
+if need_h:
+    from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline, FloaterRemover, DegenerateFaceRemover
+    hpipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+        cfg["hy3d_dir"],
+        subfolder="hunyuan3d-dit-v2-mini-turbo",
+        device=device,
+        dtype=torch.float16,
+        use_safetensors=True,
+        variant="fp16",
+    )
+    floater_rm = FloaterRemover()
+    degen_rm = DegenerateFaceRemover()
 
 def make_rgba_cutout(path):
     im = Image.open(path).convert("RGB")
@@ -553,6 +586,19 @@ for sp in cfg["specs"]:
     st = time.perf_counter()
     studio_png = work_dir / f"{sp['id']}_studio.png"
     rgba_sq, bbox = make_rgba_cutout(studio_png)
+    mesh_npz = work_dir / f"{sp['id']}_mesh.npz"
+    if mesh_npz.exists():
+        with np.load(mesh_npz) as cached:
+            verts, faces = cached["verts"], cached["faces"]
+        mesh_info.append({
+            "id": sp["id"],
+            "bbox": list(bbox),
+            "raw_tris": int(faces.shape[0]),
+            "decimated_tris": int(faces.shape[0]),
+            "verts": int(verts.shape[0]),
+            "wall_s": 0.0,
+        })
+        continue
     rgba_sq.save(work_dir / f"{sp['id']}_cutout.png")
     gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
     mesh = hpipe(
@@ -574,7 +620,7 @@ for sp in cfg["specs"]:
     if raw_tris > target_tris:
         ratio = max(0.05, min(0.98, 1.0 - (target_tris / float(raw_tris))))
         verts, faces = fast_simplification.simplify(verts, faces, target_reduction=ratio)
-    np.savez_compressed(work_dir / f"{sp['id']}_mesh.npz", verts=verts.astype(np.float32), faces=faces.astype(np.uint32))
+    np.savez_compressed(mesh_npz, verts=verts.astype(np.float32), faces=faces.astype(np.uint32))
     mesh_info.append({
         "id": sp["id"],
         "bbox": list(bbox),
@@ -604,7 +650,7 @@ print(json.dumps({
         env=env,
         capture_output=True,
         text=True,
-        timeout=420,
+        timeout=900,
     )
     if cp.returncode != 0:
         raise RuntimeError(f"GPU-0 Hunyuan3D worker failed rc={cp.returncode}: {cp.stderr[-1500:]}")
@@ -634,8 +680,8 @@ def build_sculpted_glbs(
     built: list[dict[str, Any]] = []
     for sp in specs:
         aid = sp["id"]
-        npz = np.load(refs_dir / f"{aid}_mesh.npz")
-        verts, faces = npz["verts"], npz["faces"]
+        with np.load(refs_dir / f"{aid}_mesh.npz") as npz:
+            verts, faces = npz["verts"], npz["faces"]
         studio_img = Image.open(refs_dir / f"{aid}_studio.png").convert("RGB")
         bx0, by0, bx1, by1 = bbox_map.get(aid, (0, 0, studio_img.width, studio_img.height))
         crop = studio_img.crop((bx0, by0, bx1, by1))

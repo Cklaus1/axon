@@ -556,7 +556,7 @@ def dino_features(img_paths):
 
 v3_cls, v3_sal = dino_features(cfg.get("v3_images", []))
 v1_cls, v1_sal = dino_features(cfg.get("v1_images", []))
-gold_cls, _ = dino_features(cfg.get("gold_images", []))
+gold_cls, gold_sal = dino_features(cfg.get("gold_images", []))
 
 def mean_pairwise_dist(embs):
     if len(embs) < 2:
@@ -574,6 +574,8 @@ out["dinov2"] = {
     "v1_4shot_diversity": mean_pairwise_dist(v1_cls),
     "v3_focal_saliency": round(float(np.mean(v3_sal)) if v3_sal else 0.0, 4),
     "v1_focal_saliency": round(float(np.mean(v1_sal)) if v1_sal else 0.0, 4),
+    "gold_4shot_diversity": mean_pairwise_dist(gold_cls),
+    "gold_focal_saliency": round(float(np.mean(gold_sal)) if gold_sal else 0.0, 4),
     "gold_anchor_cosine_sim": gold_sim,
     "wall_s": round(time.perf_counter() - t2, 2),
 }
@@ -792,7 +794,12 @@ def run_live_taste_benchmark(
 
         # 4. Run GPU-0 Neural Judges (CLAP + AudioSet AST + DINOv2-Large)
         bench_base = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
-        v3_dir = bench_base / "digital_foundry_v4" if (bench_base / "digital_foundry_v4/shot1_wide_vista.png").exists() else (bench_base / "digital_foundry_v3")
+        v3_dir = bench_base / "digital_foundry_v3"
+        for cand_n in range(9, 1, -1):
+            cand = bench_base / f"digital_foundry_v{cand_n}"
+            if (cand / "shot1_wide_vista.png").exists():
+                v3_dir = cand
+                break
         v1_dir = bench_base / "digital_foundry_v1"
         shot_names = ["shot1_wide_vista.png", "shot2_closeup_face_weapon.png", "shot3_closeup_vehicle.png", "shot4_combat_action.png"]
         v3_imgs = [str(v3_dir / nm) for nm in shot_names if (v3_dir / nm).exists()]
@@ -958,6 +965,7 @@ def run_live_taste_benchmark(
     ratings.setdefault("gold_steam_ost_1800", GOLD_ELO)
     ratings.setdefault("gold_steam_sfx_1800", GOLD_ELO)
     ratings.setdefault("gold_steam_voice_1800", GOLD_ELO)
+    ratings.setdefault("gold_aaa_visuals_1800", GOLD_ELO)
     ratings.setdefault("cereworld_musicgen_bgm", SILVER_ELO)
     ratings.setdefault("cereworld_layered_sfx", SILVER_ELO)
     ratings.setdefault("cereworld_mel_voice", SILVER_ELO)
@@ -1042,6 +1050,20 @@ def run_live_taste_benchmark(
                 anchor_elo=GOLD_ELO,
                 anchor_frozen=True,
                 seed=606,
+            )
+        )
+    if neural["dinov2"].get("gold_focal_saliency", 0.0) > 0.0:
+        matches.append(
+            run_blind_ab_match(
+                domain="visual_vs_gold",
+                challenger_id="cereworld_visual_v3",
+                challenger_score=neural["dinov2"]["v3_4shot_diversity"] + 0.5 * neural["dinov2"]["v3_focal_saliency"],
+                anchor_id="gold_aaa_visuals_1800",
+                anchor_score=neural["dinov2"]["gold_4shot_diversity"] + 0.5 * neural["dinov2"]["gold_focal_saliency"],
+                challenger_elo=matches[2]["challenger_elo_after"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=707,
             )
         )
     for m in matches:

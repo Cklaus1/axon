@@ -152,15 +152,15 @@ const ATMOS_PRESETS = [
   {
     name: 'Emerald Twilight',
     skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
-    fogCol: 0x26445e,
-    fogDensity: 0.0072,
-    sunCol: 0xffe0b2,
-    sunInt: 3.45,
-    sunPos: [36, 42, 26],
-    hemiSky: 0x8cc8f8,
-    hemiGround: 0x3a523c,
-    hemiInt: 0.72,
-    exposure: 1.24,
+    fogCol: 0x1a314a,
+    fogDensity: 0.0088,
+    sunCol: 0xffd699,
+    sunInt: 3.55,
+    sunPos: [36, 40, 26],
+    hemiSky: 0x7cbcf2,
+    hemiGround: 0x2c4232,
+    hemiInt: 0.68,
+    exposure: 1.22,
   },
   {
     name: 'Solar Sunset',
@@ -543,36 +543,52 @@ function placeGothicCastle(x, z, rotY, sc){
 placeGothicCastle(0.0, -48.0, 0.0, 1.15);
 staticColliders.push({ x: 0.0, z: -48.0, r: 8.5 });
 
-// Warm-Lit Medieval Sanctum Inn Tavern (West) & Blacksmith Forge (East) with stone battlements
+// Warm-Lit Half-Timbered Medieval Sanctum Lodges (shared geos/mats for low draw calls!)
+const lodgeGeos = {
+  found: new THREE.BoxGeometry(7.0, 1.05, 5.6),
+  body: new THREE.BoxGeometry(6.3, 3.1, 4.9),
+  roof: new THREE.CylinderGeometry(0.18, 4.75, 2.85, 4),
+  chimney: new THREE.BoxGeometry(0.95, 2.7, 0.95),
+  win: new THREE.PlaneGeometry(0.92, 1.12),
+  door: new THREE.BoxGeometry(1.18, 2.05, 0.16),
+  eave: new THREE.BoxGeometry(6.6, 0.22, 5.2),
+};
+const lodgeMats = {
+  roof: new THREE.MeshStandardMaterial({ map: pbr_textures.ruinMap, normalMap: pbr_textures.ruinNormal, color: 0x293a4d, roughness: 0.76, metalness: 0.12 }),
+  win: new THREE.MeshStandardMaterial({ color: 0xffe29a, emissive: 0xff9a2e, emissiveIntensity: 1.85, roughness: 0.15 }),
+  door: new THREE.MeshStandardMaterial({ map: pbr_textures.woodMap, color: 0x452b1b, roughness: 0.76 }),
+  porchGlow: new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }),
+};
 function buildMedievalLodge(x, z, rotY, label){
   const g = new THREE.Group();
   const y0 = groundHeightAt(x, z);
-  const found = new THREE.Mesh(new THREE.BoxGeometry(6.8, 1.0, 5.4), matRuin);
-  found.position.y = 0.5; found.castShadow = true; found.receiveShadow = true;
+  const found = new THREE.Mesh(lodgeGeos.found, matRuin);
+  found.position.y = 0.52; found.receiveShadow = true;
   g.add(found);
-  const body = new THREE.Mesh(new THREE.BoxGeometry(6.2, 3.0, 4.8), matWood);
-  body.position.y = 2.4; body.castShadow = true; body.receiveShadow = true;
+  const body = new THREE.Mesh(lodgeGeos.body, matWood);
+  body.position.y = 2.45; body.castShadow = true; body.receiveShadow = true;
   g.add(body);
-  // Gabled timber roof + stone chimney battlement
-  const roof = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 4.4, 2.5, 4), new THREE.MeshStandardMaterial({ map: pbr_textures.ruinMap, normalMap: pbr_textures.ruinNormal, color: 0x3b4858, roughness: 0.80 }));
+  const eave = new THREE.Mesh(lodgeGeos.eave, lodgeMats.door);
+  eave.position.y = 3.96;
+  g.add(eave);
+  const roof = new THREE.Mesh(lodgeGeos.roof, lodgeMats.roof);
   roof.rotation.y = Math.PI / 4;
-  roof.position.y = 5.1; roof.castShadow = true;
+  roof.position.y = 5.35; roof.castShadow = true;
   g.add(roof);
-  const chimney = new THREE.Mesh(new THREE.BoxGeometry(1.0, 2.4, 1.0), matRuin);
-  chimney.position.set(2.1, 4.9, -1.2); chimney.castShadow = true;
+  const chimney = new THREE.Mesh(lodgeGeos.chimney, matRuin);
+  chimney.position.set(2.1, 5.1, -1.2);
   g.add(chimney);
-  const winMat = new THREE.MeshStandardMaterial({ color: 0xffe096, emissive: 0xff9f33, emissiveIntensity: 1.5, roughness: 0.15 });
-  for (const wx of [-1.7, 1.7]) {
-    const win = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.15), winMat);
-    win.position.set(wx, 2.5, 2.43);
+  for (const wx of [-1.75, 1.75]) {
+    const win = new THREE.Mesh(lodgeGeos.win, lodgeMats.win);
+    win.position.set(wx, 2.52, 2.48);
     g.add(win);
   }
-  const door = new THREE.Mesh(new THREE.BoxGeometry(1.15, 2.0, 0.14), new THREE.MeshStandardMaterial({ color: 0x452b1b, roughness: 0.78 }));
-  door.position.set(0, 1.85, 2.42);
+  const door = new THREE.Mesh(lodgeGeos.door, lodgeMats.door);
+  door.position.set(0, 1.9, 2.47);
   g.add(door);
-  const porchGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-  porchGlow.position.set(0, 3.0, 2.8);
-  porchGlow.scale.set(3.2, 3.2, 1);
+  const porchGlow = new THREE.Sprite(lodgeMats.porchGlow);
+  porchGlow.position.set(0, 3.1, 2.9);
+  porchGlow.scale.set(3.6, 3.6, 1);
   g.add(porchGlow);
   g.position.set(x, y0 - 0.1, z);
   g.rotation.y = rotY;
