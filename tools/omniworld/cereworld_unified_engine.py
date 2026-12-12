@@ -492,6 +492,28 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
 #dialoguePortraitCard .dp-acts{display:flex;gap:6px;flex-wrap:wrap}
 #dialoguePortraitCard .dp-acts button{background:#132338;color:#e6eef8;border:1px solid rgba(45,212,191,0.4);border-radius:7px;padding:4px 9px;font-size:11px;font-weight:600;cursor:pointer}
 #dialoguePortraitCard .dp-acts button:hover{border-color:#5eead4;color:#fff}
+#mobileTouchHud{position:fixed;inset:0;pointer-events:none;z-index:24;display:none}
+body.mobile-mode #mobileTouchHud{display:block}
+#mobileJoy{position:fixed;left:18px;bottom:74px;width:112px;height:112px;border-radius:50%;background:rgba(8,16,30,0.58);border:2px solid rgba(45,212,191,0.55);backdrop-filter:blur(6px);pointer-events:auto;touch-action:none;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 20px rgba(0,0,0,0.45)}
+#mobileJoyKnob{width:46px;height:46px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#5eead4,#0d9488);border:2px solid rgba(255,255,255,0.65);box-shadow:0 3px 10px rgba(0,0,0,0.45);transition:transform 0.04s linear}
+#mobileActions{position:fixed;right:14px;bottom:74px;display:grid;grid-template-columns:52px 52px;gap:10px;pointer-events:auto;touch-action:manipulation}
+#mobileActions button{min-width:48px;min-height:48px;border-radius:50%;border:1.5px solid rgba(45,212,191,0.6);background:rgba(10,20,36,0.82);color:#f8fafc;font-size:13px;font-weight:800;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.48);backdrop-filter:blur(6px);padding:0}
+#mobileActions button span{font-size:9px;font-weight:700;color:#99f6e4;margin-top:1px}
+#mobileActions button.act-atk{background:linear-gradient(135deg,rgba(239,68,68,0.86),rgba(217,119,6,0.86));border-color:#fde047}
+#mobileActions button.act-spl{background:linear-gradient(135deg,rgba(14,165,233,0.86),rgba(124,58,237,0.86));border-color:#7dd3fc}
+@media (max-width:900px){
+  .topbar{left:8px;top:8px;max-width:calc(100vw - 16px);padding:4px 8px;gap:5px;flex-wrap:nowrap;overflow-x:auto}
+  .topbar .brand{display:none}
+  .action-dock{right:8px;top:52px;gap:4px;padding:3px 6px;max-width:calc(100vw - 16px);overflow-x:auto}
+  .action-dock button{padding:5px 8px;font-size:11px;min-height:32px}
+  #gameHudPill{left:8px;right:8px;bottom:8px;transform:none;justify-content:space-between;padding:5px 9px;font-size:11px;gap:6px;flex-wrap:nowrap;overflow-x:auto}
+  #hudRes{display:none}
+  #chatBox,#engagePanel,#gameDrawer,#playersPanel,#huddleDock{left:8px !important;right:8px !important;width:auto !important;max-width:calc(100vw - 16px) !important}
+  #dialoguePortraitCard{bottom:196px;width:calc(100vw - 24px)}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
+}
 </style></head><body>
 <canvas id="canvas"></canvas>
 <div id="combatVfxLayer"></div>
@@ -523,7 +545,7 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
   </div>
 </div>
 <div class="topbar">
-  <a href="/v1/worlds/lobby" title="Back to CereWorld Lobby">← Worlds</a>
+  <a id="navWorldsLink" href="/v1/worlds/lobby" title="Back to CereWorld Lobby" aria-label="Back to CereWorld Lobby">← Worlds</a>
   <span class="brand">CEREWORLD 3D</span>
   <select id="zoneSel" aria-label="Fast Travel Zone" onchange="goRoom(this.value)">
     <option value="sanctum">Sanctum</option>
@@ -531,15 +553,34 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
     <option value="arena">Arena</option>
     <option value="bazaar">Bazaar</option>
   </select>
-  <button id="btnViewMenu" type="button" onclick="toggleViewPopover()">View ▾</button>
+  <select id="langSel" aria-label="Language" title="Display Language" onchange="setCereLocale(this.value)">
+    <option value="en">EN</option>
+    <option value="es">ES</option>
+    <option value="ja">JA</option>
+    <option value="pt">PT</option>
+    <option value="ko">KO</option>
+    <option value="de">DE</option>
+    <option value="fr">FR</option>
+  </select>
+  <button id="btnViewMenu" type="button" aria-label="View and Quality Settings" onclick="toggleViewPopover()">View ▾</button>
 </div>
 <div id="viewPopover">
+  <button id="btnQuality" type="button" onclick="cycleQualityTier()">Quality: Auto</button>
   <button id="btnAtmos" type="button" onclick="cycleAtmos()">Sky: Emerald Night</button>
   <button id="btnAuto" type="button" onclick="toggleAuto()">Orbit: ON</button>
   <button id="btnPlayAvatar" type="button" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
   <button type="button" onclick="toggleInspector();toggleViewPopover(false)">Renderer Inspector</button>
   <a class="btn" style="text-align:center;text-decoration:none" href="/v1/game/avatar-creator">Avatar Studio</a>
   <a class="btn" style="text-align:center;text-decoration:none" href="/v1/mel/talk">Talk to Mel</a>
+</div>
+<div id="mobileTouchHud" aria-label="Mobile Touch Controls">
+  <div id="mobileJoy" role="slider" aria-label="Virtual Movement Joystick" tabindex="0"><div id="mobileJoyKnob"></div></div>
+  <div id="mobileActions">
+    <button type="button" id="mobBtnAtk" class="act-atk" aria-label="Melee Attack" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')">⚔<span>ATK</span></button>
+    <button type="button" id="mobBtnSpl" class="act-spl" aria-label="Cast Spell" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')">✨<span>SPL</span></button>
+    <button type="button" id="mobBtnJmp" aria-label="Dodge or Jump" onclick="window.triggerMobileJump && window.triggerMobileJump()">▲<span>JMP</span></button>
+    <button type="button" id="mobBtnAct" aria-label="Interact or Drive" onclick="window.triggerMobileInteract && window.triggerMobileInteract()">💬<span>ACT</span></button>
+  </div>
 </div>
 <div class="action-dock">
   <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>

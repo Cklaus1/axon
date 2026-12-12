@@ -48,6 +48,7 @@ def render_three_pbr_engine_js() -> str:
     return r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -87,10 +88,19 @@ camera.position.set(0, 5.2, 13.5);
 // Post-FX composer (UnrealBloomPass for warm golden lantern & crystal bloom)
 let composer = null;
 let bloomPass = null;
+let lastSceneDrawCalls = 0;
+let lastSceneTriangles = 0;
 try {
   composer = new EffectComposer(renderer);
-  composer.addPass(new RenderPass(scene, camera));
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.32, 0.55, 0.84);
+  const mainRenderPass = new RenderPass(scene, camera);
+  const origRender = mainRenderPass.render.bind(mainRenderPass);
+  mainRenderPass.render = function(r, wb, rb, dt, ma) {
+    origRender(r, wb, rb, dt, ma);
+    lastSceneDrawCalls = r.info.render.calls;
+    lastSceneTriangles = r.info.render.triangles;
+  };
+  composer.addPass(mainRenderPass);
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
 } catch (_) {
   composer = null;
@@ -119,55 +129,55 @@ function loadPbrTex(url, isColor, repX, repY){
   return t;
 }
 
-pbr_textures.stoneMap = loadPbrTex('/v1/media/files/pbr_stone_albedo.jpg', true, 7, 7);
-pbr_textures.stoneNormal = loadPbrTex('/v1/media/files/pbr_stone_normal.png', false, 7, 7);
-pbr_textures.stoneRough = loadPbrTex('/v1/media/files/pbr_stone_rough.png', false, 7, 7);
+pbr_textures.stoneMap = loadPbrTex('/v1/media/files/pbr_stone_albedo_opt.jpg', true, 7, 7);
+pbr_textures.stoneNormal = loadPbrTex('/v1/media/files/pbr_stone_normal.jpg', false, 7, 7);
+pbr_textures.stoneRough = loadPbrTex('/v1/media/files/pbr_stone_rough.jpg', false, 7, 7);
 
-pbr_textures.grassMap = loadPbrTex('/v1/media/files/pbr_grass_albedo.jpg', true, 26, 26);
-pbr_textures.grassNormal = loadPbrTex('/v1/media/files/pbr_grass_normal.png', false, 26, 26);
-pbr_textures.grassRough = loadPbrTex('/v1/media/files/pbr_grass_rough.png', false, 26, 26);
+pbr_textures.grassMap = loadPbrTex('/v1/media/files/pbr_grass_albedo_opt.jpg', true, 26, 26);
+pbr_textures.grassNormal = loadPbrTex('/v1/media/files/pbr_grass_normal.jpg', false, 26, 26);
+pbr_textures.grassRough = loadPbrTex('/v1/media/files/pbr_grass_rough.jpg', false, 26, 26);
 
-pbr_textures.ruinMap = loadPbrTex('/v1/media/files/pbr_ruin_wall_albedo.jpg', true, 2, 2);
-pbr_textures.ruinNormal = loadPbrTex('/v1/media/files/pbr_ruin_wall_normal.png', false, 2, 2);
-pbr_textures.ruinRough = loadPbrTex('/v1/media/files/pbr_ruin_wall_rough.png', false, 2, 2);
+pbr_textures.ruinMap = loadPbrTex('/v1/media/files/pbr_ruin_wall_albedo_opt.jpg', true, 2, 2);
+pbr_textures.ruinNormal = loadPbrTex('/v1/media/files/pbr_ruin_wall_normal.jpg', false, 2, 2);
+pbr_textures.ruinRough = loadPbrTex('/v1/media/files/pbr_ruin_wall_rough.jpg', false, 2, 2);
 
-pbr_textures.woodMap = loadPbrTex('/v1/media/files/pbr_wood_albedo.jpg', true, 2, 2);
-pbr_textures.woodNormal = loadPbrTex('/v1/media/files/pbr_wood_normal.png', false, 2, 2);
-pbr_textures.woodRough = loadPbrTex('/v1/media/files/pbr_wood_rough.png', false, 2, 2);
+pbr_textures.woodMap = loadPbrTex('/v1/media/files/pbr_wood_albedo_opt.jpg', true, 2, 2);
+pbr_textures.woodNormal = loadPbrTex('/v1/media/files/pbr_wood_normal.jpg', false, 2, 2);
+pbr_textures.woodRough = loadPbrTex('/v1/media/files/pbr_wood_rough.jpg', false, 2, 2);
 
-pbr_textures.waterNormal = loadPbrTex('/v1/media/files/pbr_water_normal.png', false, 10, 10);
+pbr_textures.waterNormal = loadPbrTex('/v1/media/files/pbr_water_normal.jpg', false, 10, 10);
 
 // 3 Atmos Presets backed by real GPU-0 Z-Image-Turbo 360-deg Equirectangular Skyboxes!
 const ATMOS_PRESETS = [
   {
     name: 'Emerald Twilight',
-    skyUrl: '/v1/media/files/sky_sanctum_twilight.jpg',
+    skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
     fogCol: 0x26445e,
     fogDensity: 0.0072,
-    sunCol: 0xffe4be,
-    sunInt: 2.75,
+    sunCol: 0xffe0b2,
+    sunInt: 3.15,
     sunPos: [36, 42, 26],
     hemiSky: 0x8cc8f8,
-    hemiGround: 0x456046,
-    hemiInt: 1.25,
-    exposure: 1.26,
-  },
-  {
-    name: 'Solar Sunset',
-    skyUrl: '/v1/media/files/sky_sunset_speedway.jpg',
-    fogCol: 0x5c3c36,
-    fogDensity: 0.0076,
-    sunCol: 0xffb36c,
-    sunInt: 3.1,
-    sunPos: [-42, 26, 30],
-    hemiSky: 0xffc694,
-    hemiGround: 0x4f433a,
-    hemiInt: 1.20,
+    hemiGround: 0x3a523c,
+    hemiInt: 1.08,
     exposure: 1.24,
   },
   {
+    name: 'Solar Sunset',
+    skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
+    fogCol: 0x5c3c36,
+    fogDensity: 0.0076,
+    sunCol: 0xffb36c,
+    sunInt: 3.3,
+    sunPos: [-42, 26, 30],
+    hemiSky: 0xffc694,
+    hemiGround: 0x453931,
+    hemiInt: 1.05,
+    exposure: 1.22,
+  },
+  {
     name: 'Zen Dawn Mist',
-    skyUrl: '/v1/media/files/sky_zen_sanctuary.jpg',
+    skyUrl: '/v1/media/files/sky_zen_sanctuary_opt.jpg',
     fogCol: 0x625a6b,
     fogDensity: 0.0074,
     sunCol: 0xffe9dc,
@@ -198,9 +208,13 @@ sunLight.shadow.camera.bottom = -46;
 sunLight.shadow.bias = -0.0005;
 scene.add(sunLight);
 
-const rimLight = new THREE.DirectionalLight(0x52f2d6, 0.85);
-rimLight.position.set(-24, 18, -28);
+const rimLight = new THREE.DirectionalLight(0x64f4dc, 1.15);
+rimLight.position.set(-24, 20, -28);
 scene.add(rimLight);
+
+const heroKeyFill = new THREE.DirectionalLight(0xffd29e, 0.68);
+heroKeyFill.position.set(10, 14, 18);
+scene.add(heroKeyFill);
 
 const sanctumGlow = new THREE.PointLight(0x38ffd6, 3.6, 22, 1.6);
 sanctumGlow.position.set(0, 3.8, -1.6);
@@ -809,43 +823,53 @@ function drawRiggedHuman(holder, stridePhase, speed){
   }
 }
 
-function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
-  gltfLoader.load(url, (gltf) => {
-    const model = gltf.scene;
-    model.traverse((o) => {
-      if (o.isMesh || o.isSkinnedMesh) {
-        o.castShadow = true; o.receiveShadow = true;
-        if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.25;
-      }
-    });
-    targetHolder.clear();
-    targetHolder.add(model);
-    if (targetHolder === playerRig) {
-      targetHolder.add(playerHandWeapon);
-    }
-    if (gltf.animations && gltf.animations.length) {
-      const mixer = new THREE.AnimationMixer(model);
-      activeMixers.push(mixer);
-      const getClip = (nm) => THREE.AnimationClip.findByName(gltf.animations, nm) || gltf.animations[0];
-      const walkAction = mixer.clipAction(getClip('Walk'));
-      const idleAction = mixer.clipAction(getClip('Idle'));
-      const attackAction = mixer.clipAction(getClip('AttackSlash'));
-      const spellAction = mixer.clipAction(getClip('SpellCast'));
-      const dodgeAction = mixer.clipAction(getClip('DodgeJump'));
-      for (const a of [attackAction, spellAction, dodgeAction]) {
-        a.setLoop(THREE.LoopOnce, 1);
-        a.clampWhenFinished = false;
-      }
-      targetHolder.userData.mixer = mixer;
-      targetHolder.userData.walkAction = walkAction;
-      targetHolder.userData.idleAction = idleAction;
-      targetHolder.userData.attackAction = attackAction;
-      targetHolder.userData.spellAction = spellAction;
-      targetHolder.userData.dodgeAction = dodgeAction;
-      if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
-      else { idleAction.play(); targetHolder.userData.isWalking = false; }
+const skinnedGlbCache = new Map();
+function mountSkinnedFromGltf(gltf, targetHolder, defaultClip){
+  const model = SkeletonUtils.clone(gltf.scene);
+  model.traverse((o) => {
+    if (o.isMesh || o.isSkinnedMesh) {
+      o.castShadow = true; o.receiveShadow = true;
+      if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.25;
     }
   });
+  targetHolder.clear();
+  targetHolder.add(model);
+  if (targetHolder === playerRig) {
+    targetHolder.add(playerHandWeapon);
+  }
+  if (gltf.animations && gltf.animations.length) {
+    const mixer = new THREE.AnimationMixer(model);
+    activeMixers.push(mixer);
+    const getClip = (nm) => THREE.AnimationClip.findByName(gltf.animations, nm) || gltf.animations[0];
+    const walkAction = mixer.clipAction(getClip('Walk'));
+    const idleAction = mixer.clipAction(getClip('Idle'));
+    const attackAction = mixer.clipAction(getClip('AttackSlash'));
+    const spellAction = mixer.clipAction(getClip('SpellCast'));
+    const dodgeAction = mixer.clipAction(getClip('DodgeJump'));
+    for (const a of [attackAction, spellAction, dodgeAction]) {
+      a.setLoop(THREE.LoopOnce, 1);
+      a.clampWhenFinished = false;
+    }
+    targetHolder.userData.mixer = mixer;
+    targetHolder.userData.walkAction = walkAction;
+    targetHolder.userData.idleAction = idleAction;
+    targetHolder.userData.attackAction = attackAction;
+    targetHolder.userData.spellAction = spellAction;
+    targetHolder.userData.dodgeAction = dodgeAction;
+    if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
+    else { idleAction.play(); targetHolder.userData.isWalking = false; }
+  }
+}
+
+function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
+  let p = skinnedGlbCache.get(url);
+  if (!p) {
+    p = new Promise((resolve, reject) => {
+      gltfLoader.load(url, resolve, undefined, reject);
+    });
+    skinnedGlbCache.set(url, p);
+  }
+  p.then((gltf) => mountSkinnedFromGltf(gltf, targetHolder, defaultClip)).catch(() => {});
 }
 
 function playHeroClip(clipName){
@@ -857,33 +881,33 @@ function playHeroClip(clipName){
 
 // Visible Equipped Weapon in Hand (swaps live by gear tier: apprentice_blade -> aether_blade -> legendary_spire_blade!)
 const playerHandWeapon = new THREE.Group();
-playerHandWeapon.position.set(0.36, 1.02, 0.28);
-playerHandWeapon.rotation.set(0.45, 0.0, -0.18);
+playerHandWeapon.position.set(0.27, 0.90, 0.16);
+playerHandWeapon.rotation.set(0.52, 0.12, -0.08);
 let currentWeaponVisualId = '';
 function updateEquippedWeaponVisual(weaponId){
   const wid = String(weaponId || 'apprentice_blade');
   if (wid === currentWeaponVisualId && playerHandWeapon.children.length) return;
   currentWeaponVisualId = wid;
   playerHandWeapon.clear();
-  const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 0.24, 8), matWood);
-  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.045, 0.06), matGoldTrim);
-  guard.position.y = 0.13;
+  const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.024, 0.20, 8), matWood);
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.036, 0.048), matGoldTrim);
+  guard.position.y = 0.11;
   playerHandWeapon.add(hilt, guard);
   if (wid === 'legendary_spire_blade') {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.095, 1.25, 0.028), new THREE.MeshStandardMaterial({ color: 0xffe484, emissive: 0xff8c1a, emissiveIntensity: 1.9, roughness: 0.14, metalness: 0.85 }));
-    blade.position.y = 0.78;
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-    halo.position.y = 0.82; halo.scale.set(1.4, 1.8, 1);
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.068, 1.02, 0.022), new THREE.MeshStandardMaterial({ color: 0xffe484, emissive: 0xff8c1a, emissiveIntensity: 1.8, roughness: 0.14, metalness: 0.85 }));
+    blade.position.y = 0.62;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.55 }));
+    halo.position.y = 0.66; halo.scale.set(0.65, 1.15, 1);
     playerHandWeapon.add(blade, halo);
   } else if (wid === 'aether_blade') {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.082, 1.12, 0.024), matCrystal);
-    blade.position.y = 0.72;
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-    halo.position.y = 0.75; halo.scale.set(1.1, 1.5, 1);
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.92, 0.018), matCrystal);
+    blade.position.y = 0.57;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.45 }));
+    halo.position.y = 0.60; halo.scale.set(0.52, 0.96, 1);
     playerHandWeapon.add(blade, halo);
   } else {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.96, 0.022), new THREE.MeshStandardMaterial({ color: 0xd0dce8, roughness: 0.24, metalness: 0.90 }));
-    blade.position.y = 0.64;
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.82, 0.016), new THREE.MeshStandardMaterial({ color: 0xd0dce8, roughness: 0.24, metalness: 0.90 }));
+    blade.position.y = 0.52;
     playerHandWeapon.add(blade);
   }
 }
@@ -2315,11 +2339,12 @@ window.__cereDigitalFoundry = () => {
   ];
   const maxGroundErr = grounding.reduce((m, g) => Math.max(m, g.err_m), 0);
   return {
-    draw_calls: renderer.info.render.calls,
-    triangles: renderer.info.render.triangles,
+    draw_calls: lastSceneDrawCalls || renderer.info.render.calls,
+    triangles: lastSceneTriangles || renderer.info.render.triangles,
     geometries: renderer.info.memory.geometries,
     textures: renderer.info.memory.textures,
     wasm_simd128_active: Boolean(window.__cereWasmBridge && window.__cereWasmBridge.wasmActive),
+    quality_tier: window.__cereQuality ? window.__cereQuality.tier : 'desktop_ultra',
     transfer_bytes: transferBytes,
     transfer_mb: Number((transferBytes / (1024 * 1024)).toFixed(2)),
     grounding,
@@ -2332,13 +2357,13 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
   } else if (preset === 'closeup_face_weapon') {
-    goalTarget = target = [playerX + 0.6, groundHeightAt(playerX, playerZ) + 1.25, playerZ - 1.2];
-    yaw = 0.22; pitch = 0.14; dist = 3.2;
+    goalTarget = target = [playerX + 0.35, groundHeightAt(playerX, playerZ) + 1.25, playerZ - 0.6];
+    yaw = 0.18; pitch = 0.12; dist = 3.0;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.9, starterCar.z];
-    yaw = -0.35; pitch = 0.22; dist = 4.2;
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.85, starterCar.z];
+    yaw = 0.85; pitch = 0.24; dist = 4.5;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     goalTarget = target = [playerX + 1.4, groundHeightAt(playerX, playerZ) + 1.2, playerZ - 1.4];
@@ -2347,12 +2372,178 @@ window.__cereCameraPreset = (preset) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// 10b. Auto-Scaling Mobile Quality Ladder, Battery Saver, Touch Controls & i18n
+// ---------------------------------------------------------------------------
+const CERE_I18N = {
+  en: { worlds: '← Worlds', view: 'View ▾', quests: 'Quests', social: 'Social', huddle: 'Huddle', systems: 'Systems', editor: 'Editor', chat: 'Chat', chatPh: 'Say nearby, /shout msg, or /w @user msg...' },
+  es: { worlds: '← Mundos', view: 'Vista ▾', quests: 'Misiones', social: 'Social', huddle: 'Sala', systems: 'Sistemas', editor: 'Editor', chat: 'Chat', chatPh: 'Habla cerca, /shout msg o /w @usuario...' },
+  ja: { worlds: '← ワールド', view: '表示 ▾', quests: 'クエスト', social: 'フレンド', huddle: '通話', systems: 'システム', editor: '編集', chat: 'チャット', chatPh: '近くへ発言、/shout または /w @名前...' },
+  pt: { worlds: '← Mundos', view: 'Visão ▾', quests: 'Missões', social: 'Social', huddle: 'Voz', systems: 'Sistemas', editor: 'Editor', chat: 'Chat', chatPh: 'Fale perto, /shout msg ou /w @usuario...' },
+  ko: { worlds: '← 월드', view: '보기 ▾', quests: '퀘스트', social: '소셜', huddle: '음성', systems: '시스템', editor: '에디터', chat: '채팅', chatPh: '근처 대화, /shout 또는 /w @사용자...' },
+  de: { worlds: '← Welten', view: 'Ansicht ▾', quests: 'Quests', social: 'Sozial', huddle: 'Huddle', systems: 'Systeme', editor: 'Editor', chat: 'Chat', chatPh: 'In der Nähe, /shout oder /w @Nutzer...' },
+  fr: { worlds: '← Mondes', view: 'Vue ▾', quests: 'Quêtes', social: 'Social', huddle: 'Vocal', systems: 'Systèmes', editor: 'Éditeur', chat: 'Chat', chatPh: 'Parler proche, /shout ou /w @joueur...' },
+};
+let activeLocale = 'en';
+window.setCereLocale = (lang) => {
+  const code = CERE_I18N[lang] ? lang : 'en';
+  activeLocale = code;
+  try { localStorage.setItem('cere_lang', code); } catch (_) {}
+  const d = CERE_I18N[code];
+  const sel = document.getElementById('langSel');
+  if (sel) sel.value = code;
+  const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setTxt('navWorldsLink', d.worlds);
+  setTxt('btnViewMenu', d.view);
+  setTxt('btnQuests', d.quests);
+  setTxt('btnPlayers', d.social);
+  setTxt('btnHuddle', d.huddle);
+  setTxt('btnGameDrawer', d.systems);
+  setTxt('btnEditorHub', d.editor);
+  setTxt('btnChatToggle', d.chat);
+  const ci = document.getElementById('chatInput');
+  if (ci) ci.placeholder = d.chatPh;
+  document.documentElement.lang = code;
+};
+window.__cereI18n = {
+  getLocale: () => activeLocale,
+  supported: Object.keys(CERE_I18N),
+  t: (k) => (CERE_I18N[activeLocale] && CERE_I18N[activeLocale][k]) || CERE_I18N.en[k] || k,
+};
+{
+  const qp = new URLSearchParams(window.location.search);
+  let initLang = qp.get('lang') || '';
+  if (!initLang) { try { initLang = localStorage.getItem('cere_lang') || ''; } catch (_) {} }
+  if (!initLang && navigator.language) initLang = navigator.language.slice(0, 2).toLowerCase();
+  window.setCereLocale(CERE_I18N[initLang] ? initLang : 'en');
+}
+
+const QUALITY_PRESETS = {
+  mobile_battery: { label: 'Mobile Saver', dpr: 1.0, bloom: false, shadowSize: 512, grassRatio: 0.35, fogBoost: 1.15 },
+  balanced: { label: 'Balanced', dpr: 1.25, bloom: true, shadowSize: 1024, grassRatio: 0.65, fogBoost: 1.05 },
+  desktop_ultra: { label: 'Desktop Ultra', dpr: 1.5, bloom: true, shadowSize: 2048, grassRatio: 1.0, fogBoost: 1.0 },
+};
+let touchMoveX = 0, touchMoveY = 0;
+function detectMobileContext(){
+  const qp = new URLSearchParams(window.location.search);
+  if (qp.get('mobile') === '1' || qp.get('quality') === 'mobile_battery') return true;
+  if (qp.get('mobile') === '0') return false;
+  const coarse = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  const uaMob = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  return coarse || uaMob || window.innerWidth <= 900;
+}
+function applyQualityTier(tierName){
+  const t = QUALITY_PRESETS[tierName] ? tierName : 'desktop_ultra';
+  const cfg = QUALITY_PRESETS[t];
+  const dpr = Math.min(window.devicePixelRatio || 1, cfg.dpr);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+  WF.bloom_postfx = cfg.bloom;
+  grassInst.count = Math.max(200, Math.floor(GRASS_COUNT * cfg.grassRatio));
+  if (sunLight.shadow && sunLight.shadow.mapSize.x !== cfg.shadowSize) {
+    sunLight.shadow.mapSize.set(cfg.shadowSize, cfg.shadowSize);
+    if (sunLight.shadow.map) { sunLight.shadow.map.dispose(); sunLight.shadow.map = null; }
+  }
+  const bq = document.getElementById('btnQuality');
+  if (bq) bq.textContent = 'Quality: ' + cfg.label;
+  window.__cereQuality.tier = t;
+  window.__cereQuality.dpr = dpr;
+  window.__cereQuality.bloomEnabled = cfg.bloom;
+  window.__cereQuality.shadowSize = cfg.shadowSize;
+  window.__cereQuality.grassCount = grassInst.count;
+}
+window.__cereQuality = {
+  tier: 'desktop_ultra',
+  isMobile: false,
+  dpr: 1.5,
+  bloomEnabled: true,
+  shadowSize: 2048,
+  grassCount: GRASS_COUNT,
+  batterySaver: false,
+  fpsAvg: 60,
+  setTier: applyQualityTier,
+};
+window.cycleQualityTier = () => {
+  const order = ['mobile_battery', 'balanced', 'desktop_ultra'];
+  const nxt = order[(order.indexOf(window.__cereQuality.tier) + 1) % order.length];
+  applyQualityTier(nxt);
+};
+function syncMobileMode(){
+  const isMob = detectMobileContext();
+  window.__cereQuality.isMobile = isMob;
+  document.body.classList.toggle('mobile-mode', isMob);
+  const qp = new URLSearchParams(window.location.search);
+  const forced = qp.get('quality');
+  if (forced && QUALITY_PRESETS[forced]) applyQualityTier(forced);
+  else if (isMob) applyQualityTier('mobile_battery');
+  else if ((navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4)) applyQualityTier('balanced');
+  else applyQualityTier('desktop_ultra');
+}
+syncMobileMode();
+if (navigator.getBattery) {
+  navigator.getBattery().then((bat) => {
+    const chk = () => {
+      if (!bat.charging && bat.level <= 0.20) {
+        window.__cereQuality.batterySaver = true;
+        applyQualityTier('mobile_battery');
+      }
+    };
+    chk();
+    bat.addEventListener('levelchange', chk);
+    bat.addEventListener('chargingchange', chk);
+  }).catch(() => {});
+}
+// Wire Mobile Virtual Joystick (#mobileJoy) + Mobile Action helpers
+{
+  const joy = document.getElementById('mobileJoy');
+  const knob = document.getElementById('mobileJoyKnob');
+  let joyPid = null;
+  const resetJoy = () => {
+    joyPid = null; touchMoveX = 0; touchMoveY = 0;
+    if (knob) knob.style.transform = 'translate(0px,0px)';
+  };
+  const updateJoy = (clientX, clientY) => {
+    if (!joy) return;
+    const r = joy.getBoundingClientRect();
+    const dx = clientX - (r.left + r.width * 0.5);
+    const dy = clientY - (r.top + r.height * 0.5);
+    const maxR = r.width * 0.38;
+    const len = Math.hypot(dx, dy);
+    const cl = len > maxR ? maxR / len : 1;
+    const nx = (dx * cl) / maxR;
+    const ny = (dy * cl) / maxR;
+    touchMoveX = nx;
+    touchMoveY = ny;
+    if (knob) knob.style.transform = 'translate(' + (dx * cl).toFixed(1) + 'px,' + (dy * cl).toFixed(1) + 'px)';
+  };
+  if (joy) {
+    joy.addEventListener('pointerdown', (e) => { joyPid = e.pointerId; try { joy.setPointerCapture(e.pointerId); } catch (_) {} updateJoy(e.clientX, e.clientY); });
+    joy.addEventListener('pointermove', (e) => { if (joyPid === e.pointerId) updateJoy(e.clientX, e.clientY); });
+    joy.addEventListener('pointerup', resetJoy);
+    joy.addEventListener('pointercancel', resetJoy);
+  }
+  window.__setVirtualJoystick = (x, y) => { touchMoveX = Math.max(-1, Math.min(1, Number(x) || 0)); touchMoveY = Math.max(-1, Math.min(1, Number(y) || 0)); };
+  window.triggerMobileJump = () => {
+    if (drivingEnt) { driveSpeed *= 0.25; }
+    else { playHeroClip('DodgeJump'); }
+  };
+  window.triggerMobileInteract = () => {
+    if (drivingEnt) { window.exitVehicle(); return; }
+    const distCar = Math.hypot(playerX - starterCar.x, playerZ - starterCar.z);
+    if (distCar < 5.5) { window.driveLastBuilt(); return; }
+    window.showProximityPortrait('melete');
+  };
+}
+
 // Resize listener
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+  const isMob = detectMobileContext();
+  if (isMob !== window.__cereQuality.isMobile) syncMobileMode();
 });
 
 // ---------------------------------------------------------------------------
@@ -2400,14 +2591,14 @@ function animate(now){
     drawRiggedHuman(n.rig, tSec * 5.0 + n.ang, 1.8);
   }
 
-  // Player WASD or Vehicle Driving
+  // Player WASD / Virtual Joystick or Vehicle Driving
   if (drivingEnt) {
-    if (keys['w'] || keys['arrowup']) driveSpeed = Math.min(18, driveSpeed + 14 * dt);
-    else if (keys['s'] || keys['arrowdown']) driveSpeed = Math.max(-7, driveSpeed - 12 * dt);
+    if (keys['w'] || keys['arrowup'] || touchMoveY < -0.2) driveSpeed = Math.min(18, driveSpeed + 14 * dt);
+    else if (keys['s'] || keys['arrowdown'] || touchMoveY > 0.2) driveSpeed = Math.max(-7, driveSpeed - 12 * dt);
     else driveSpeed *= Math.pow(0.18, dt);
     if (keys[' ']) driveSpeed *= Math.pow(0.02, dt);
     if (Math.abs(driveSpeed) > 0.2) {
-      const steer = (keys['a'] || keys['arrowleft'] ? 1 : 0) - (keys['d'] || keys['arrowright'] ? 1 : 0);
+      const steer = (keys['a'] || keys['arrowleft'] ? 1 : 0) - (keys['d'] || keys['arrowright'] ? 1 : 0) - touchMoveX;
       drivingEnt.rotY += steer * 1.9 * dt * (driveSpeed >= 0 ? 1 : -1);
     }
     const [nx, nz] = resolveWorldCollisions(
@@ -2428,6 +2619,10 @@ function animate(now){
     if (keys['s'] || keys['arrowdown']) { mvX -= fwdX; mvZ -= fwdZ; }
     if (keys['d'] || keys['arrowright']) { mvX += rtX; mvZ += rtZ; }
     if (keys['a'] || keys['arrowleft']) { mvX -= rtX; mvZ -= rtZ; }
+    if (Math.abs(touchMoveX) > 0.12 || Math.abs(touchMoveY) > 0.12) {
+      mvX += rtX * touchMoveX - fwdX * touchMoveY;
+      mvZ += rtZ * touchMoveX - fwdZ * touchMoveY;
+    }
     const mvLen = Math.hypot(mvX, mvZ);
     if (mvLen > 0.01) {
       const spd = 6.2;
@@ -2496,13 +2691,19 @@ function animate(now){
     camShake *= Math.pow(0.02, dt);
   }
 
-  if (composer && WF.bloom_postfx) composer.render();
-  else renderer.render(scene, camera);
+  if (composer && WF.bloom_postfx) {
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+    lastSceneDrawCalls = renderer.info.render.calls;
+    lastSceneTriangles = renderer.info.render.triangles;
+  }
 
   renderChatBubbles3D();
   fpsFrames++;
   if (now - fpsLast > 900) {
     const fps = Math.round((fpsFrames * 1000) / (now - fpsLast));
+    if (window.__cereQuality) window.__cereQuality.fpsAvg = fps;
     const perfEl = document.getElementById('perfStat');
     if (perfEl) perfEl.textContent = fps + ' fps · PBR+IBL';
     const miniEl = document.getElementById('miniStat');
