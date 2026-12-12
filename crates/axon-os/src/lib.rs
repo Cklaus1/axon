@@ -29,6 +29,7 @@ pub mod run_ledger;
 pub mod runtime;
 pub mod supervisor;
 pub mod verdict;
+pub mod world;
 
 pub use approval::{
     canonical_grant, verify_approval, ApprovalKey, TokenFields, VerifiedToken, APPROVAL_KEY_ENV,
