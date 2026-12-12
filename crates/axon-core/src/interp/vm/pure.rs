@@ -202,6 +202,31 @@ struct TIns {
     dst: u8,
 }
 
+/// Compact 4-byte integer instruction for [`exec_int_linear`].
+#[derive(Clone, Copy)]
+struct IntIns {
+    op: IntOp,
+    a: u8,
+    b: u8,
+    dst: u8,
+}
+
+/// The integer/mov ops that fit in a compact 4-byte [`IntIns`].
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum IntOp {
+    AddI,
+    SubI,
+    MulI,
+    LtI,
+    LeI,
+    GtI,
+    GeI,
+    EqI,
+    NeI,
+    Mov,
+}
+
 /// One register instruction: `r[dst] = r[a] op r[b]`.
 pub(super) struct RIns {
     op: TOp,
@@ -461,24 +486,23 @@ fn exec<const N: usize, M: Mem>(code: &[RIns], r: &mut [u64; N], mem: &mut M) ->
 /// checks. `None` where one of the other ops slipped through (the loop
 /// declines, as [`exec`] would).
 #[inline(always)]
-fn exec_int_linear<const N: usize>(code: &[RIns], r: &mut [u64; N]) -> Option<()> {
+fn exec_int_linear<const N: usize>(code: &[IntIns], r: &mut [u64; N]) -> Option<()> {
     let m = N - 1;
     for ins in code {
         let a = r[ins.a as usize & m];
         let b = r[ins.b as usize & m];
         let (ai, bi) = (a as i64, b as i64);
         let v = match ins.op {
-            TOp::AddI => ai.checked_add(bi)? as u64,
-            TOp::SubI => ai.checked_sub(bi)? as u64,
-            TOp::MulI => ai.checked_mul(bi)? as u64,
-            TOp::LtI => (ai < bi) as u64,
-            TOp::LeI => (ai <= bi) as u64,
-            TOp::GtI => (ai > bi) as u64,
-            TOp::GeI => (ai >= bi) as u64,
-            TOp::EqI => (a == b) as u64,
-            TOp::NeI => (a != b) as u64,
-            TOp::Mov => a,
-            _ => return None,
+            IntOp::AddI => ai.checked_add(bi)? as u64,
+            IntOp::SubI => ai.checked_sub(bi)? as u64,
+            IntOp::MulI => ai.checked_mul(bi)? as u64,
+            IntOp::LtI => (ai < bi) as u64,
+            IntOp::LeI => (ai <= bi) as u64,
+            IntOp::GtI => (ai > bi) as u64,
+            IntOp::GeI => (ai >= bi) as u64,
+            IntOp::EqI => (a == b) as u64,
+            IntOp::NeI => (a != b) as u64,
+            IntOp::Mov => a,
         };
         r[ins.dst as usize & m] = v;
     }
@@ -1164,6 +1188,8 @@ struct LoopCode {
     cond: Box<[RIns]>,
     cres: u8,
     body: Box<[RIns]>,
+    /// Compact 4-byte integer body, populated when `body_fast` is `IntLinear`.
+    int_body: Box<[IntIns]>,
     /// Pre-computed fast dispatch for the `while` condition.
     cond_fast: CondFast,
     /// Pre-computed fast dispatch for the body executor.
@@ -1585,6 +1611,31 @@ impl<'p> PureLoop<'p> {
             BodyFast::General
         };
 
+        // Populate compact int_body when body is IntLinear.
+        let int_body: Box<[IntIns]> = if all_int_or_mov {
+            body.iter()
+                .map(|ins| {
+                    let op = match ins.op {
+                        TOp::AddI => IntOp::AddI,
+                        TOp::SubI => IntOp::SubI,
+                        TOp::MulI => IntOp::MulI,
+                        TOp::LtI => IntOp::LtI,
+                        TOp::LeI => IntOp::LeI,
+                        TOp::GtI => IntOp::GtI,
+                        TOp::GeI => IntOp::GeI,
+                        TOp::EqI => IntOp::EqI,
+                        TOp::NeI => IntOp::NeI,
+                        TOp::Mov => IntOp::Mov,
+                        _ => unreachable!("all_int_or_mov checked"),
+                    };
+                    IntIns { op, a: ins.a, b: ins.b, dst: ins.dst }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::default()
+        };
+
         // Compute has_stores
         let has_stores = body.iter().any(|ins| matches!(ins.op, TOp::Store(..)))
             || cond.iter().any(|ins| matches!(ins.op, TOp::Store(..)));
@@ -1596,6 +1647,7 @@ impl<'p> PureLoop<'p> {
             cond: cond.into_boxed_slice(),
             cres,
             body: body.into_boxed_slice(),
+            int_body,
             cond_fast,
             body_fast,
             has_stores,
@@ -1643,7 +1695,7 @@ fn iterate_for<M: Mem>(
         let mut start = [0u64; LOOP_LETS as usize];
         start.copy_from_slice(&r[..LOOP_LETS as usize]);
         let step: Option<()> = match t.body_fast {
-            BodyFast::IntLinear => exec_int_linear(&t.body, r),
+            BodyFast::IntLinear => exec_int_linear(&t.int_body, r),
             BodyFast::Linear => exec_linear(&t.body, r, mem),
             BodyFast::General => exec(&t.body, r, mem),
         };
@@ -1693,7 +1745,7 @@ fn iterate_while<M: Mem>(t: &LoopCode, r: &mut [u64; 32], mem: &mut M) -> bool {
         let mut start = [0u64; LOOP_LETS as usize];
         start.copy_from_slice(&r[..LOOP_LETS as usize]);
         let step: Option<()> = match t.body_fast {
-            BodyFast::IntLinear => exec_int_linear(&t.body, r),
+            BodyFast::IntLinear => exec_int_linear(&t.int_body, r),
             BodyFast::Linear => exec_linear(&t.body, r, mem),
             BodyFast::General => exec(&t.body, r, mem),
         };
