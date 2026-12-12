@@ -155,11 +155,11 @@ const ATMOS_PRESETS = [
     fogCol: 0x26445e,
     fogDensity: 0.0072,
     sunCol: 0xffe0b2,
-    sunInt: 3.15,
+    sunInt: 3.45,
     sunPos: [36, 42, 26],
     hemiSky: 0x8cc8f8,
     hemiGround: 0x3a523c,
-    hemiInt: 1.08,
+    hemiInt: 0.72,
     exposure: 1.24,
   },
   {
@@ -219,6 +219,12 @@ scene.add(heroKeyFill);
 const sanctumGlow = new THREE.PointLight(0x38ffd6, 3.6, 22, 1.6);
 sanctumGlow.position.set(0, 3.8, -1.6);
 scene.add(sanctumGlow);
+
+const sanctumSpot = new THREE.SpotLight(0x88ffe8, 5.5, 28, Math.PI/5.2, 0.55, 1.3);
+sanctumSpot.position.set(0, 16, 4);
+sanctumSpot.target.position.set(0, 1.8, 0);
+scene.add(sanctumSpot.target);
+scene.add(sanctumSpot);
 
 const skyCache = {};
 function applyAtmosphere(idx){
@@ -1457,7 +1463,7 @@ function duckZoneMusic(durationMs){
       const now = audioCtx.currentTime;
       _bgmGain.gain.cancelScheduledValues(now);
       _bgmGain.gain.setValueAtTime(_bgmGain.gain.value, now);
-      _bgmGain.gain.linearRampToValueAtTime(0.50, now + 0.18); // -6 dB duck
+      _bgmGain.gain.linearRampToValueAtTime(0.28, now + 0.18); // -11 dB duck for >8 dB speech-to-music clarity
     } catch(_){}
   }
   _duckTimeout = setTimeout(() => {
@@ -1504,7 +1510,7 @@ function startZoneMusic(zoneId){
       const trackGain = ctx.createGain();
       const now = ctx.currentTime;
       trackGain.gain.setValueAtTime(0.001, now);
-      trackGain.gain.linearRampToValueAtTime(0.42, now + 1.2); // smooth 1.2s crossfade-in
+      trackGain.gain.linearRampToValueAtTime(0.32, now + 1.2); // smooth 1.2s crossfade-in (reduced base for speech clarity)
       src.connect(trackGain); trackGain.connect(_bgmGain || ctx.destination);
       src.start(now);
       src._fadeGain = trackGain;
@@ -1614,7 +1620,8 @@ window.__cereAudioEngine = {
   zoneUrls: ZONE_URLS,
   sfxUrls: SFX_URLS,
   get ducked(){ return _bgmDucked; },
-  duckGainDb: -6,
+  duckGainDb: -11,
+  bgmBaseGain: 0.32,
   pitchVariationPct: 8,
   hitstopMs: 50,
   duckZoneMusic,

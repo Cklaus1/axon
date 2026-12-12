@@ -265,8 +265,15 @@ def compute_audio_dsp(arr: np.ndarray, sr: int) -> dict[str, float]:
     }
 
 
-def simulate_ducked_mix(voice_wav: np.ndarray, voice_sr: int, bgm_wav: np.ndarray, bgm_sr: int, duck_db: float = -6.0) -> dict[str, float]:
-    """Mix voice over ducked BGM (-6 dB) and measure true Speech-to-Music SNR & peak headroom."""
+def simulate_ducked_mix(
+    voice_wav: np.ndarray,
+    voice_sr: int,
+    bgm_wav: np.ndarray,
+    bgm_sr: int,
+    duck_db: float = -11.0,
+    bgm_base_gain: float = 0.32,
+) -> dict[str, float]:
+    """Mix voice over ducked BGM (-11 dB) and measure true Speech-to-Music SNR & peak headroom."""
     v = np.asarray(voice_wav, dtype=np.float32).reshape(-1)
     b = np.asarray(bgm_wav, dtype=np.float32).reshape(-1)
     if bgm_sr != voice_sr and b.size > 16:
@@ -276,12 +283,14 @@ def simulate_ducked_mix(voice_wav: np.ndarray, voice_sr: int, bgm_wav: np.ndarra
     if n < 64:
         return {"speech_to_bgm_snr_db": 0.0, "mix_peak_dbfs": 0.0, "clipping_free": False}
     v_seg = v[:n]
-    # BGM plays at 0.42 base gain in engine, further ducked by -6 dB (0.50x) during voice
-    bgm_ducked = b[:n] * 0.42 * (10.0 ** (duck_db / 20.0))
-    v_rms = float(np.sqrt(np.mean(v_seg * v_seg)) + 1e-9)
+    # Trim leading/trailing silence on voice when measuring active speech RMS
+    v_peak = float(np.max(np.abs(v_seg)) + 1e-9)
+    active = v_seg[np.abs(v_seg) >= 0.04 * v_peak]
+    v_rms = float(np.sqrt(np.mean(active * active)) + 1e-9) if active.size > 64 else float(np.sqrt(np.mean(v_seg * v_seg)) + 1e-9)
+    bgm_ducked = b[:n] * float(bgm_base_gain) * (10.0 ** (duck_db / 20.0))
     b_rms = float(np.sqrt(np.mean(bgm_ducked * bgm_ducked)) + 1e-9)
     snr_db = round(20.0 * math.log10(v_rms / b_rms), 2)
-    mix = v_seg * 0.78 + bgm_ducked
+    mix = v_seg * 0.85 + bgm_ducked
     mix_peak = round(20.0 * math.log10(float(np.max(np.abs(mix)) + 1e-9)), 2)
     return {
         "speech_to_bgm_snr_db": snr_db,
@@ -452,7 +461,8 @@ if audio_items:
     t_embs = clap_text_emb(unique_prompts)
     p_map = {txt: t_embs[i] for i, txt in enumerate(unique_prompts)}
     clap_scores = {}
-    zone_embs = []
+    zone_embs, sfx_embs, voice_embs = [], [], []
+    gold_music_embs, gold_sfx_embs, gold_voice_embs = [], [], []
     for i, it in enumerate(audio_items):
         pos_sim = float(np.dot(a_embs[i], p_map[it["pos_prompt"]]))
         neg_sim = float(np.dot(a_embs[i], p_map[it["neg_prompt"]]))
@@ -461,15 +471,35 @@ if audio_items:
             "neg_sim": round(neg_sim, 4),
             "margin": round(pos_sim - neg_sim, 4),
         }
-        if it.get("group") == "zone_bgm":
+        grp = it.get("group")
+        if grp == "zone_bgm":
             zone_embs.append(a_embs[i])
+        elif grp == "sfx":
+            sfx_embs.append(a_embs[i])
+        elif grp == "voice":
+            voice_embs.append(a_embs[i])
+        elif grp == "gold_music":
+            gold_music_embs.append(a_embs[i])
+        elif grp == "gold_sfx":
+            gold_sfx_embs.append(a_embs[i])
+        elif grp == "gold_voice":
+            gold_voice_embs.append(a_embs[i])
     z_dists = []
     for i in range(len(zone_embs)):
         for j in range(i + 1, len(zone_embs)):
             z_dists.append(1.0 - float(np.dot(zone_embs[i], zone_embs[j])))
+
+    def _cross_sim(a_list, b_list):
+        if not a_list or not b_list:
+            return None
+        return round(float(np.mean([float(np.dot(a, b)) for a in a_list for b in b_list])), 4)
+
     out["clap"] = {
         "scores": clap_scores,
         "zone_bgm_mean_cosine_dist": round(float(np.mean(z_dists)) if z_dists else 0.0, 4),
+        "gold_music_cosine_sim": _cross_sim(zone_embs, gold_music_embs),
+        "gold_sfx_cosine_sim": _cross_sim(sfx_embs, gold_sfx_embs),
+        "gold_voice_cosine_sim": _cross_sim(voice_embs, gold_voice_embs),
         "wall_s": round(time.perf_counter() - t0, 2),
     }
 
@@ -736,24 +766,34 @@ def run_live_taste_benchmark(
                 sfx_dsp[sid] = compute_audio_dsp(arr, sr)
                 audio_items.append({"id": sid, "group": "sfx", "wav": str(wp), "pos_prompt": prompt, "neg_prompt": SFX_NEG_PROMPT})
 
-        # Bronze Anchors & Live Voice into the same single GPU-0 CLAP+AST batch!
+        # Bronze & Gold (1800 Elo) Audio Anchors + Live Voice into one GPU-0 CLAP+AST batch!
         audio_items.append({"id": "bronze_old_bgm", "group": "anchor", "wav": str(bronze_bgm_wav), "pos_prompt": MUSIC_EVAL_PROMPTS["bgm_sanctum"], "neg_prompt": MUSIC_NEG_PROMPT})
         audio_items.append({"id": "bronze_old_sfx", "group": "anchor", "wav": str(bronze_sfx_wav), "pos_prompt": SFX_EVAL_PROMPTS["sfx_sword_slash"], "neg_prompt": SFX_NEG_PROMPT})
+        for idx, gp in enumerate(gold_anchors.get("music", [])):
+            if gp.lower().endswith(".wav"):
+                audio_items.append({"id": f"gold_music_{idx}", "group": "gold_music", "wav": gp, "pos_prompt": MUSIC_EVAL_PROMPTS["bgm_sanctum"], "neg_prompt": MUSIC_NEG_PROMPT})
+        for idx, gp in enumerate(gold_anchors.get("sfx", [])):
+            if gp.lower().endswith(".wav"):
+                audio_items.append({"id": f"gold_sfx_{idx}", "group": "gold_sfx", "wav": gp, "pos_prompt": SFX_EVAL_PROMPTS["sfx_sword_slash"], "neg_prompt": SFX_NEG_PROMPT})
+        for idx, gp in enumerate(gold_anchors.get("voices", [])):
+            if gp.lower().endswith(".wav"):
+                audio_items.append({"id": f"gold_voice_{idx}", "group": "gold_voice", "wav": gp, "pos_prompt": VOICE_POS_PROMPT, "neg_prompt": VOICE_NEG_PROMPT})
         v_arr, v_sr = read_wav_mono(voice_wav)
         voice_dsp = compute_audio_dsp(v_arr, v_sr)
         audio_items.append({"id": "mel_live_voice", "group": "voice", "wav": str(voice_wav), "pos_prompt": VOICE_POS_PROMPT, "neg_prompt": VOICE_NEG_PROMPT})
 
-        # Real Voice + Ducked (-6 dB) BGM mix simulation
+        # Real Voice + Ducked (-11 dB) BGM mix simulation (matches engine duckGainDb=-11, bgmBaseGain=0.32)
         sanctum_wav = masters_dir / "bgm_sanctum.wav"
         if sanctum_wav.exists():
             b_arr, b_sr = read_wav_mono(sanctum_wav)
-            mix_sim = simulate_ducked_mix(v_arr, v_sr, b_arr, b_sr, duck_db=-6.0)
+            mix_sim = simulate_ducked_mix(v_arr, v_sr, b_arr, b_sr, duck_db=-11.0, bgm_base_gain=0.32)
         else:
             mix_sim = {"speech_to_bgm_snr_db": 0.0, "mix_peak_dbfs": 0.0, "clipping_free": False}
 
         # 4. Run GPU-0 Neural Judges (CLAP + AudioSet AST + DINOv2-Large)
-        v3_dir = Path("/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry_v3")
-        v1_dir = Path("/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry_v1")
+        bench_base = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
+        v3_dir = bench_base / "digital_foundry_v4" if (bench_base / "digital_foundry_v4/shot1_wide_vista.png").exists() else (bench_base / "digital_foundry_v3")
+        v1_dir = bench_base / "digital_foundry_v1"
         shot_names = ["shot1_wide_vista.png", "shot2_closeup_face_weapon.png", "shot3_closeup_vehicle.png", "shot4_combat_action.png"]
         v3_imgs = [str(v3_dir / nm) for nm in shot_names if (v3_dir / nm).exists()]
         v1_imgs = [str(v1_dir / nm) for nm in shot_names if (v1_dir / nm).exists()]
@@ -864,6 +904,7 @@ def run_live_taste_benchmark(
             "all_loop_click_free": bool(music_dsp) and all(d["loop_jump"] < 0.08 for d in music_dsp.values()),
             "all_peak_safe": bool(music_dsp) and all(d["peak_dbfs"] <= -1.0 for d in music_dsp.values()),
             "zone_bgm_mean_cosine_dist": neural["clap"]["zone_bgm_mean_cosine_dist"],
+            "gold_music_cosine_sim": neural["clap"].get("gold_music_cosine_sim"),
         },
         "sfx": {
             "mean_clap_margin": round(float(np.mean(sfx_margins)) if sfx_margins else 0.0, 4),
@@ -874,6 +915,7 @@ def run_live_taste_benchmark(
             "all_peak_safe": bool(sfx_dsp) and all(d["peak_dbfs"] <= -1.0 for d in sfx_dsp.values()),
             "sword_attack_ms": sfx_dsp.get("sfx_sword_slash", {}).get("attack_ms", 999.0),
             "pitch_variation_pct": int(chrome_probe.get("pitch_variation_pct", 0)),
+            "gold_sfx_cosine_sim": neural["clap"].get("gold_sfx_cosine_sim"),
         },
         "voice": {
             "clap_margin": clap_scores.get("mel_live_voice", {}).get("margin", 0.0),
@@ -883,6 +925,7 @@ def run_live_taste_benchmark(
             "dsp": voice_dsp,
             "peak_safe": voice_dsp["peak_dbfs"] <= -0.2,
             "zcr_std": voice_dsp["zcr_std"],
+            "gold_voice_cosine_sim": neural["clap"].get("gold_voice_cosine_sim"),
         },
         "visual": {
             "v3_4shot_diversity": neural["dinov2"]["v3_4shot_diversity"],
@@ -912,9 +955,17 @@ def run_live_taste_benchmark(
     ratings.setdefault("bronze_old_webaudio_bgm", BRONZE_ELO)
     ratings.setdefault("bronze_old_sawtooth_sfx", BRONZE_ELO)
     ratings.setdefault("silver_visual_v1", SILVER_ELO)
+    ratings.setdefault("gold_steam_ost_1800", GOLD_ELO)
+    ratings.setdefault("gold_steam_sfx_1800", GOLD_ELO)
+    ratings.setdefault("gold_steam_voice_1800", GOLD_ELO)
     ratings.setdefault("cereworld_musicgen_bgm", SILVER_ELO)
     ratings.setdefault("cereworld_layered_sfx", SILVER_ELO)
+    ratings.setdefault("cereworld_mel_voice", SILVER_ELO)
     ratings.setdefault("cereworld_visual_v3", SILVER_ELO)
+
+    gold_music_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_music_")]
+    gold_sfx_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_sfx_")]
+    gold_voice_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_voice_")]
 
     matches = [
         run_blind_ab_match(
@@ -951,6 +1002,48 @@ def run_live_taste_benchmark(
             seed=303,
         ),
     ]
+    if gold_music_margins:
+        matches.append(
+            run_blind_ab_match(
+                domain="music_vs_gold",
+                challenger_id="cereworld_musicgen_bgm",
+                challenger_score=float(np.mean(music_margins)) if music_margins else 0.0,
+                anchor_id="gold_steam_ost_1800",
+                anchor_score=float(np.mean(gold_music_margins)),
+                challenger_elo=matches[0]["challenger_elo_after"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=404,
+            )
+        )
+    if gold_sfx_margins:
+        matches.append(
+            run_blind_ab_match(
+                domain="sfx_vs_gold",
+                challenger_id="cereworld_layered_sfx",
+                challenger_score=float(np.mean(sfx_margins)) if sfx_margins else 0.0,
+                anchor_id="gold_steam_sfx_1800",
+                anchor_score=float(np.mean(gold_sfx_margins)),
+                challenger_elo=matches[1]["challenger_elo_after"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=505,
+            )
+        )
+    if gold_voice_margins:
+        matches.append(
+            run_blind_ab_match(
+                domain="voice_vs_gold",
+                challenger_id="cereworld_mel_voice",
+                challenger_score=clap_scores.get("mel_live_voice", {}).get("margin", 0.0),
+                anchor_id="gold_steam_voice_1800",
+                anchor_score=float(np.mean(gold_voice_margins)),
+                challenger_elo=ratings["cereworld_mel_voice"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=606,
+            )
+        )
     for m in matches:
         ratings[m["challenger_id"]] = m["challenger_elo_after"]
     ladder["matches"].extend(matches)
