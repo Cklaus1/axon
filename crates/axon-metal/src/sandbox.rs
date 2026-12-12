@@ -153,12 +153,17 @@ impl SandboxPolicy {
 struct FnSigMeta {
     gp_arity: usize,
     ret_i64: bool,
+    /// Resolved JIT entry pointer with provenance preserved, captured once during `compile`.
+    fn_ptr: *const u8,
 }
 
 /// Verified, policy-audited, in-process executable Axon Metal sandbox.
 pub struct VerifiedSandbox {
-    jit: NativeJitModule,
+    /// Kept alive so the executable JIT page remains mapped for the sandbox lifetime.
+    _jit: NativeJitModule,
     sigs: HashMap<String, FnSigMeta>,
+    /// Fast path for single-kernel modules: skip every `HashMap` allocation & lookup.
+    single: Option<(String, FnSigMeta)>,
     pub emission: MetalX86Emission,
 }
 
@@ -178,23 +183,50 @@ impl VerifiedSandbox {
                 ),
             });
         }
-        let mut sigs = HashMap::new();
-        for k in &module.kernels {
-            sigs.insert(k.name.clone(), extract_gp_sig(k));
-        }
         let jit = NativeJitModule::from_artifact(&emission.artifact)?;
+        let (sigs, single) = if module.kernels.len() == 1 {
+            let k = &module.kernels[0];
+            let mut meta = extract_gp_sig(k);
+            meta.fn_ptr = jit.symbol_ptr(&k.name)?;
+            (HashMap::new(), Some((k.name.clone(), meta)))
+        } else {
+            let mut sigs = HashMap::with_capacity(module.kernels.len());
+            for k in &module.kernels {
+                let mut meta = extract_gp_sig(k);
+                meta.fn_ptr = jit.symbol_ptr(&k.name)?;
+                sigs.insert(k.name.clone(), meta);
+            }
+            (sigs, None)
+        };
         Ok(Self {
-            jit,
+            _jit: jit,
             sigs,
+            single,
             emission,
         })
     }
 
-    fn require_sig(&self, fn_name: &str, arity: usize) -> Result<()> {
-        let meta = self.sigs.get(fn_name).ok_or_else(|| MetalError::EmitError {
-            target: "sandbox".into(),
-            msg: format!("symbol `{fn_name}` not found in sandbox"),
-        })?;
+    /// Resolve a validated JIT entry pointer for `fn_name` with the given SysV64 GP arity.
+    ///
+    /// Uses the `single` fast path (zero `HashMap` lookups) when the sandbox has exactly one
+    /// kernel, otherwise falls back to `self.sigs`.
+    #[inline(always)]
+    fn resolve_sig(&self, fn_name: &str, arity: usize) -> Result<*const u8> {
+        let meta = if let Some((ref name, ref meta)) = self.single {
+            if name == fn_name {
+                meta
+            } else {
+                return Err(MetalError::EmitError {
+                    target: "sandbox".into(),
+                    msg: format!("symbol `{fn_name}` not found in sandbox"),
+                });
+            }
+        } else {
+            self.sigs.get(fn_name).ok_or_else(|| MetalError::EmitError {
+                target: "sandbox".into(),
+                msg: format!("symbol `{fn_name}` not found in sandbox"),
+            })?
+        };
         if meta.gp_arity != arity || !meta.ret_i64 {
             return Err(MetalError::EmitError {
                 target: "sandbox".into(),
@@ -203,20 +235,26 @@ impl VerifiedSandbox {
                 ),
             });
         }
-        Ok(())
+        Ok(meta.fn_ptr)
     }
 
     /// Execute a verified 1-argument `fn(gp<i64|u64>) -> i64|u64` inside the sandbox.
     pub fn call_i64(&self, fn_name: &str, a0: i64) -> Result<i64> {
-        self.require_sig(fn_name, 1)?;
-        let f: extern "C" fn(i64) -> i64 = unsafe { self.jit.get_fn(fn_name)? };
+        let ptr = self.resolve_sig(fn_name, 1)?;
+        // SAFETY: `self._jit` owns the executable page for `&self`, `ptr` retains provenance
+        // from `NativeJitModule::symbol_ptr`, and `resolve_sig` verified exact SysV64 GP arity
+        // and `i64` return type.
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         Ok(f(a0))
     }
 
     /// Execute a verified 2-argument `fn(gp<i64|u64>, gp<i64|u64>) -> i64|u64` inside the sandbox.
     pub fn call_i64_2(&self, fn_name: &str, a0: i64, a1: i64) -> Result<i64> {
-        self.require_sig(fn_name, 2)?;
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { self.jit.get_fn(fn_name)? };
+        let ptr = self.resolve_sig(fn_name, 2)?;
+        // SAFETY: `self._jit` owns the executable page for `&self`, `ptr` retains provenance
+        // from `NativeJitModule::symbol_ptr`, and `resolve_sig` verified exact SysV64 GP arity
+        // and `i64` return type.
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         Ok(f(a0, a1))
     }
 
@@ -228,8 +266,11 @@ impl VerifiedSandbox {
 
     /// Resolve a signature-verified 3-argument function pointer for tight ABBA benchmarking loops.
     pub fn get_i64_3_fn(&self, fn_name: &str) -> Result<extern "C" fn(i64, i64, i64) -> i64> {
-        self.require_sig(fn_name, 3)?;
-        let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { self.jit.get_fn(fn_name)? };
+        let ptr = self.resolve_sig(fn_name, 3)?;
+        // SAFETY: `self._jit` owns the executable page for `&self`, `ptr` retains provenance
+        // from `NativeJitModule::symbol_ptr`, and `resolve_sig` verified exact SysV64 GP arity
+        // and `i64` return type.
+        let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         Ok(f)
     }
 }
@@ -249,5 +290,6 @@ fn extract_gp_sig(k: &MetalKernel) -> FnSigMeta {
     FnSigMeta {
         gp_arity: if all_gp_64 { k.params.len() } else { usize::MAX },
         ret_i64,
+        fn_ptr: std::ptr::null(),
     }
 }

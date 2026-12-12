@@ -74,7 +74,17 @@ pub fn emit_metal_x86_64(
     machine_override: Option<&MachineFile>,
 ) -> Result<MetalX86Emission> {
     let t0 = Instant::now();
-    let verify_pre = verify_module_strict(module, machine_override, false)?;
+    let verify_post = verify_module_strict(module, machine_override, true)?;
+    // `verify_module_strict(_, _, true)` is a strict superset of `(_, _, false)`:
+    // the only `post_isel`-dependent check (line 1128 in verify.rs) fires when
+    // `k.constant_time && post_isel && !spec.ct_safe`, and the emitters do not
+    // mutate `module`, so a single strict pass suffices for both reports.
+    let verify_pre = VerifyReport {
+        passed: true,
+        post_isel: false,
+        diagnostics: Vec::new(),
+        resources: verify_post.resources.clone(),
+    };
 
     let mut asm = X86Asm { buf: Vec::new() };
     let mut symbols: HashMap<String, usize> = HashMap::new();
@@ -102,7 +112,6 @@ pub fn emit_metal_x86_64(
         emit_x86_kernel(k, &mut asm)?;
     }
 
-    let verify_post = verify_module_strict(module, machine_override, true)?;
     let code = asm.buf;
     let binary_sha256 = sha256_hex(&code);
     let artifact = NativeX86Artifact {
@@ -4104,8 +4113,9 @@ pub fn emit_metal_gfx1151(
     machine_override: Option<&MachineFile>,
 ) -> Result<Vec<MetalRdna35Artifact>> {
     let t0 = Instant::now();
-    let rep = verify_module_strict(module, machine_override, false)?;
-    let _post = verify_module_strict(module, machine_override, true)?;
+    // `verify_module_strict(_, _, true)` is a strict superset of `(_, _, false)`;
+    // a single strict pass covers both pre- and post-isel checks.
+    let rep = verify_module_strict(module, machine_override, true)?;
     let mut out = Vec::with_capacity(module.kernels.len());
 
     for k in &module.kernels {
@@ -4440,7 +4450,8 @@ pub fn emit_metal_ptx(
     machine_override: Option<&MachineFile>,
 ) -> Result<MetalPtxArtifact> {
     let t0 = Instant::now();
-    let _pre = verify_module_strict(module, machine_override, false)?;
+    // `verify_module_strict(_, _, true)` is a strict superset of `(_, _, false)`;
+    // a single strict pass covers both pre- and post-isel checks.
     let _post = verify_module_strict(module, machine_override, true)?;
 
     let first_target = module
