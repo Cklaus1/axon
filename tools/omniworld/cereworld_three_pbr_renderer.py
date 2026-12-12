@@ -1355,6 +1355,7 @@ const PORTRAIT_MAP = {
 };
 let portraitDismissedAt = 0;
 window.showProximityPortrait = function(key){
+  if (typeof duckZoneMusic === 'function') duckZoneMusic(2800);
   const p = PORTRAIT_MAP[key] || PORTRAIT_MAP.melete;
   const card = document.getElementById('dialoguePortraitCard');
   if (!card) return;
@@ -1418,6 +1419,9 @@ function avoidCameraOcclusion(camPos, lookAt){
 
 // 4 Distinct Per-Zone Adaptive Music Soundtracks + Full Combat & World SFX (WebAudio)
 let audioCtx = null, audioMuted = false, activeMusicZone = 'sanctum', musicTimer = null, musicStep = 0;
+let _bgmGain = null, _bgmSrc = null, _bgmBuffers = {}, _sfxBuffers = {}, _hitstopTimer = 0, _bgmDucked = false, _duckTimeout = null;
+const ZONE_URLS = { sanctum: '/v1/media/files/bgm_sanctum.ogg', observatory: '/v1/media/files/bgm_observatory.ogg', bazaar: '/v1/media/files/bgm_bazaar.ogg', arena: '/v1/media/files/bgm_arena.ogg' };
+const SFX_URLS = { sword_slash: '/v1/media/files/sfx_sword_slash.ogg', spell_cast: '/v1/media/files/sfx_spell_cast.ogg', chest_open: '/v1/media/files/sfx_chest_open.ogg', level_up: '/v1/media/files/sfx_level_up.ogg', car_rev: '/v1/media/files/sfx_car_rev.ogg' };
 const ZONE_MUSIC_SCALES = {
   sanctum:     { tempoMs: 680, wave: 'sine',     notes: [261.6, 329.6, 392.0, 493.9, 587.3, 493.9, 392.0, 329.6] }, // C Lydian twilight harp
   observatory: { tempoMs: 760, wave: 'triangle', notes: [293.7, 349.2, 440.0, 523.3, 659.3, 523.3, 440.0, 329.6] }, // D Dorian cosmic bells
@@ -1430,22 +1434,108 @@ function ensureAudio(){
     try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(_){}
   }
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
+  if (audioCtx && !_bgmGain) {
+    try { _bgmGain = audioCtx.createGain(); _bgmGain.gain.value = 1.0; _bgmGain.connect(audioCtx.destination); } catch(_){}
+  }
   return audioCtx;
 }
-function startZoneMusic(zoneId){
-  activeMusicZone = ZONE_MUSIC_SCALES[zoneId] ? zoneId : 'sanctum';
+function _loadAudioBuf(cache, key, url){
+  const ctx = ensureAudio();
+  if (!ctx || !url) return Promise.resolve(null);
+  if (cache[key]) return Promise.resolve(cache[key]);
+  return fetch(url).then(r => r.ok ? r.arrayBuffer() : null).then(ab => ab ? ctx.decodeAudioData(ab) : null).then(buf => {
+    if (buf) cache[key] = buf;
+    return buf;
+  }).catch(() => null);
+}
+function duckZoneMusic(durationMs){
+  const dur = Math.max(400, Number(durationMs) || 2600);
+  _bgmDucked = true;
+  if (_duckTimeout) clearTimeout(_duckTimeout);
+  if (_bgmGain && audioCtx) {
+    try {
+      const now = audioCtx.currentTime;
+      _bgmGain.gain.cancelScheduledValues(now);
+      _bgmGain.gain.setValueAtTime(_bgmGain.gain.value, now);
+      _bgmGain.gain.linearRampToValueAtTime(0.50, now + 0.18); // -6 dB duck
+    } catch(_){}
+  }
+  _duckTimeout = setTimeout(() => {
+    _bgmDucked = false;
+    if (_bgmGain && audioCtx && !audioMuted) {
+      try {
+        const now = audioCtx.currentTime;
+        _bgmGain.gain.cancelScheduledValues(now);
+        _bgmGain.gain.setValueAtTime(_bgmGain.gain.value, now);
+        _bgmGain.gain.linearRampToValueAtTime(1.0, now + 0.65);
+      } catch(_){}
+    }
+  }, dur);
+}
+function _startSynthFallback(zoneId){
   if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
-  const cfg = ZONE_MUSIC_SCALES[activeMusicZone];
+  const cfg = ZONE_MUSIC_SCALES[zoneId] || ZONE_MUSIC_SCALES.sanctum;
   musicTimer = setInterval(() => {
-    if (audioMuted || !audioCtx || audioCtx.state !== 'running') return;
+    if (audioMuted || !audioCtx || audioCtx.state !== 'running' || _bgmSrc) return;
     const freq = cfg.notes[musicStep % cfg.notes.length];
     musicStep++;
     const o = audioCtx.createOscillator(), g = audioCtx.createGain();
     o.type = cfg.wave; o.frequency.setValueAtTime(freq, audioCtx.currentTime);
     g.gain.setValueAtTime(0.014, audioCtx.currentTime);
     g.gain.exponentialRampToValueAtTime(0.0005, audioCtx.currentTime + (cfg.tempoMs / 1000) * 0.9);
-    o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + cfg.tempoMs / 1000);
+    o.connect(g); g.connect(_bgmGain || audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + cfg.tempoMs / 1000);
   }, cfg.tempoMs);
+}
+function startZoneMusic(zoneId){
+  activeMusicZone = ZONE_MUSIC_SCALES[zoneId] ? zoneId : 'sanctum';
+  if (audioMuted) {
+    if (_bgmSrc) { try { _bgmSrc.stop(); } catch(_){} _bgmSrc = null; }
+    return;
+  }
+  const ctx = ensureAudio();
+  const url = ZONE_URLS[activeMusicZone];
+  if (ctx && ctx.state === 'running' && url) {
+    _loadAudioBuf(_bgmBuffers, activeMusicZone, url).then((buf) => {
+      if (!buf || audioMuted || activeMusicZone !== (ZONE_MUSIC_SCALES[zoneId] ? zoneId : 'sanctum')) return;
+      if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+      const prev = _bgmSrc;
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.loop = true;
+      const trackGain = ctx.createGain();
+      const now = ctx.currentTime;
+      trackGain.gain.setValueAtTime(0.001, now);
+      trackGain.gain.linearRampToValueAtTime(0.42, now + 1.2); // smooth 1.2s crossfade-in
+      src.connect(trackGain); trackGain.connect(_bgmGain || ctx.destination);
+      src.start(now);
+      src._fadeGain = trackGain;
+      _bgmSrc = src;
+      if (prev) {
+        try {
+          if (prev._fadeGain) { prev._fadeGain.gain.linearRampToValueAtTime(0.001, now + 1.2); }
+          prev.stop(now + 1.25);
+        } catch(_){}
+      }
+    });
+  } else {
+    _startSynthFallback(activeMusicZone);
+  }
+}
+function _playSfxOgg(key, gainVal, fallbackFn){
+  const ctx = ensureAudio();
+  if (!ctx || ctx.state !== 'running') return;
+  const buf = _sfxBuffers[key];
+  if (buf) {
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    // +/-8% organic pitch randomization so consecutive attacks never sound robotic
+    src.playbackRate.value = 0.92 + Math.random() * 0.16;
+    const g = ctx.createGain(); g.gain.value = gainVal || 0.65;
+    src.connect(g); g.connect(ctx.destination);
+    src.start();
+    return;
+  }
+  _loadAudioBuf(_sfxBuffers, key, SFX_URLS[key]);
+  if (fallbackFn) fallbackFn(ctx);
 }
 function playFootstep(){
   const ctx = ensureAudio();
@@ -1456,22 +1546,25 @@ function playFootstep(){
   o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.065);
 }
 function playSwordSlash(){
-  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
-  const o = ctx.createOscillator(), g = ctx.createGain();
-  o.type = 'sawtooth'; o.frequency.setValueAtTime(520, ctx.currentTime);
-  o.frequency.exponentialRampToValueAtTime(140, ctx.currentTime + 0.14);
-  g.gain.setValueAtTime(0.06, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
-  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.16);
+  _playSfxOgg('sword_slash', 0.68, (ctx) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(520, ctx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(140, ctx.currentTime + 0.14);
+    g.gain.setValueAtTime(0.06, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.16);
+  });
 }
 function playSpellCast(){
-  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
-  const o = ctx.createOscillator(), g = ctx.createGain();
-  o.type = 'sine'; o.frequency.setValueAtTime(340, ctx.currentTime);
-  o.frequency.exponentialRampToValueAtTime(980, ctx.currentTime + 0.24);
-  g.gain.setValueAtTime(0.05, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.26);
-  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.27);
+  _playSfxOgg('spell_cast', 0.65, (ctx) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(340, ctx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(980, ctx.currentTime + 0.24);
+    g.gain.setValueAtTime(0.05, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.26);
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.27);
+  });
 }
 function playHitImpact(isCrit){
+  if (isCrit) _hitstopTimer = 0.05; // 50ms AAA crit hitstop
   const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
   const o = ctx.createOscillator(), g = ctx.createGain();
   o.type = 'square'; o.frequency.setValueAtTime(isCrit ? 220 : 140, ctx.currentTime);
@@ -1480,36 +1573,51 @@ function playHitImpact(isCrit){
   o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.14);
 }
 function playChestChime(){
-  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
-  [523.3, 659.3, 784.0].forEach((f, idx) => {
-    const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.07;
-    o.type = 'sine'; o.frequency.setValueAtTime(f, t);
-    g.gain.setValueAtTime(0.04, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
-    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.24);
+  _playSfxOgg('chest_open', 0.70, (ctx) => {
+    [523.3, 659.3, 784.0].forEach((f, idx) => {
+      const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.07;
+      o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.04, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.24);
+    });
   });
 }
 function playLevelUpFanfare(){
-  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
-  [392.0, 523.3, 659.3, 784.0, 1046.5].forEach((f, idx) => {
-    const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.08;
-    o.type = 'triangle'; o.frequency.setValueAtTime(f, t);
-    g.gain.setValueAtTime(0.055, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
-    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.32);
+  duckZoneMusic(2800);
+  _playSfxOgg('level_up', 0.78, (ctx) => {
+    [392.0, 523.3, 659.3, 784.0, 1046.5].forEach((f, idx) => {
+      const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.08;
+      o.type = 'triangle'; o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.055, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
+      o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.32);
+    });
   });
 }
 function playCarEngineRev(spd){
-  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
-  const o = ctx.createOscillator(), g = ctx.createGain();
-  o.type = 'sawtooth'; o.frequency.setValueAtTime(62 + Math.abs(spd) * 7.5, ctx.currentTime);
-  g.gain.setValueAtTime(0.016, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
-  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.09);
+  _playSfxOgg('car_rev', 0.45, (ctx) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(62 + Math.abs(spd) * 7.5, ctx.currentTime);
+    g.gain.setValueAtTime(0.016, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.09);
+  });
 }
 function updateBiomeAmbience(z){ startZoneMusic(z || activeMusicZone); }
 window.toggleWorldAudio = function(){
   audioMuted = !audioMuted;
+  if (audioMuted && _bgmSrc) { try { _bgmSrc.stop(); } catch(_){} _bgmSrc = null; }
   if (!audioMuted) startZoneMusic(activeMusicZone);
   const b = document.getElementById('btnWorldAudio') || document.getElementById('btnAudio');
   if (b) b.textContent = audioMuted ? 'Audio: OFF' : 'Audio: ON';
+};
+window.__cereAudioEngine = {
+  get activeZone(){ return activeMusicZone; },
+  zoneUrls: ZONE_URLS,
+  sfxUrls: SFX_URLS,
+  get ducked(){ return _bgmDucked; },
+  duckGainDb: -6,
+  pitchVariationPct: 8,
+  hitstopMs: 50,
+  duckZoneMusic,
 };
 startZoneMusic('sanctum');
 
@@ -2571,8 +2679,13 @@ const tmpCam = new THREE.Vector3(), tmpLook = new THREE.Vector3();
 
 function animate(now){
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, (now - lastT) / 1000);
+  const rawDt = Math.min(0.05, (now - lastT) / 1000);
   lastT = now;
+  if (_hitstopTimer > 0) {
+    _hitstopTimer = Math.max(0, _hitstopTimer - rawDt);
+    return;
+  }
+  const dt = rawDt;
   const tSec = now * 0.001;
 
   // Animate Sanctum crystal & orbital rings
