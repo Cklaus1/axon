@@ -770,6 +770,7 @@ def render_avatar_creator_html() -> str:
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>My Hero Studio</title>
+<script type="importmap">{"imports":{"three":"/v1/media/vendor/three/three.module.js","three/addons/":"/v1/media/vendor/three/addons/"}}</script>
 <style>
   :root {
     --bg: #070b14;
@@ -916,10 +917,10 @@ def render_avatar_creator_html() -> str:
   /* Studio Right Viewport */
   .viewport {
     position: relative; width: 100%; height: 100vh; overflow: hidden;
-    background: radial-gradient(circle at 50% 38%, #162238 0%, #090f1d 55%, #050810 100%);
+    background: radial-gradient(ellipse at 50% 24%, rgba(251,191,36,0.22) 0%, rgba(45,212,191,0.16) 36%, #0b1326 78%, #060a14 100%);
   }
   #heroSummaryCard {
-    position: absolute; top: 62px; right: 18px; width: 236px; z-index: 20;
+    position: absolute; top: 62px; right: 18px; width: 256px; z-index: 20;
     background: rgba(10, 16, 28, 0.88); border: 1px solid rgba(45, 212, 191, 0.34);
     border-radius: 14px; padding: 12px 14px; backdrop-filter: blur(12px);
     color: #e6f0fa; font-size: 12px; line-height: 1.45;
@@ -985,7 +986,7 @@ def render_avatar_creator_html() -> str:
     position: absolute; inset: 0; z-index: 12;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 68px 24px 56px;
-    background: radial-gradient(circle at 50% 42%, rgba(28, 66, 78, 0.42) 0%, #070c16 68%);
+    background: radial-gradient(ellipse at 50% 42%, rgba(251,191,36,0.14) 0%, rgba(45,212,191,0.10) 34%, #070c16 78%);
   }
   #photoStage.hidden { display: none; }
   .photo-frame {
@@ -1256,6 +1257,12 @@ def render_avatar_creator_html() -> str:
     <div class="hs-row"><span class="hs-label">Outfit</span><span class="hs-value" id="heroSummaryOutfit">Obsidian Navy</span></div>
     <div class="hs-row"><span class="hs-label">Hair &amp; Eyes</span><span class="hs-value" id="heroSummaryLook">Cropped · Steel Blue Eyes</span></div>
     <div class="hs-row"><span class="hs-label">Voice</span><span class="hs-value" id="heroSummaryVoice">am_adam</span></div>
+    <div id="heroAttrGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px;font-size:11px;">
+      <div style="background:rgba(251,191,36,0.10);border:1px solid rgba(251,191,36,0.35);border-radius:8px;padding:5px 7px;"><span style="color:#fbbf24;font-weight:700;letter-spacing:0.4px;">ATK</span><div id="heroAttrAtk" style="color:#edf4fb;font-weight:600;">86</div></div>
+      <div style="background:rgba(45,212,191,0.10);border:1px solid rgba(45,212,191,0.35);border-radius:8px;padding:5px 7px;"><span style="color:#2dd4bf;font-weight:700;letter-spacing:0.4px;">DEF</span><div id="heroAttrDef" style="color:#edf4fb;font-weight:600;">74</div></div>
+      <div style="background:rgba(251,146,60,0.10);border:1px solid rgba(251,146,60,0.35);border-radius:8px;padding:5px 7px;"><span style="color:#fb923c;font-weight:700;letter-spacing:0.4px;">Crit</span><div id="heroAttrCrit" style="color:#edf4fb;font-weight:600;">18%</div></div>
+      <div style="background:rgba(167,139,250,0.10);border:1px solid rgba(167,139,250,0.35);border-radius:8px;padding:5px 7px;"><span style="color:#a78bfa;font-weight:700;letter-spacing:0.4px;">Origin Perk</span><div id="heroAttrPerk" style="color:#edf4fb;font-weight:600;">Twilight Oath</div></div>
+    </div>
     <button id="btnPlayHero" class="btn-primary" type="button" style="width:100%;margin-top:10px;">Save &amp; Enter 3D World →</button>
   </div>
   <div class="mode-bar">
@@ -1296,6 +1303,7 @@ def render_avatar_creator_html() -> str:
 
   <!-- Real WebGL2 PBR 360° Sculpted Character Canvas -->
   <canvas id="stage"></canvas>
+  <canvas id="glbStage" style="position:absolute;inset:0;width:100%;height:100%;display:none;z-index:6;cursor:grab;"></canvas>
 
   <div class="cam-bar" id="camBar" style="display:none;">
     <button class="cam-btn" type="button" onclick="setCameraView('closeup')">Portrait Close-Up</button>
@@ -1399,14 +1407,26 @@ def render_avatar_creator_html() -> str:
 
   function myHeroState(){
     return {
-      name: heroName, preset: curPreset, weapon: curWeapon,
+      name: heroName, heroName: heroName, preset: curPreset, weapon: curWeapon,
       gender: curGender, skinHex: skinHex, eyeHex: eyeHex,
       hairHex: hairHex, hairStyle: curHair, armorHex: armorHex,
-      hScale: hScale, bScale: bScale,
-      voice: (document.getElementById('voiceSel') || {}).value || (PRESET_MAP[curPreset] || {}).voice || 'am_adam',
+      hScale: hScale, bScale: bScale, voice: (document.getElementById('voiceSel') || {}).value || (PRESET_MAP[curPreset] || {}).voice || 'am_adam',
     };
   }
   window.__myHeroState = function(){ return myHeroState(); };
+
+  function syncGlbStudioSafe(){
+    try { if (typeof window.__syncGlbStudio === 'function') window.__syncGlbStudio(myHeroState()); } catch(_){}
+  }
+  window.__syncGlbStudioSafe = syncGlbStudioSafe;
+  window.__GLB_HERO_URLS = {
+    kael_obsidian_vanguard: '/v1/media/files/kael_hero_3d.glb',
+    melete_emerald_guardian: '/v1/media/files/melete_guardian_hero.glb',
+    lyra_neon_alchemist: '/v1/media/files/lyra_npc_3d.glb',
+    orion_cyber_scout: '/v1/media/files/orion_npc_3d.glb',
+    sable_bazaar_artisan: '/v1/media/files/sable_npc_3d.glb',
+    vega_starlight_synth: '/v1/media/files/lyra_npc_3d.glb',
+  };
 
   function persistMyHeroState(){
     try { localStorage.setItem(HERO_STORAGE_KEY, JSON.stringify(myHeroState())); } catch(_){}
@@ -1419,16 +1439,36 @@ def render_avatar_creator_html() -> str:
     } catch(_){ return null; }
   }
 
+  const ARCHETYPE_PERKS = {
+    kael_obsidian_vanguard: { atk: 74, def: 78, crit: 14, perk: 'Twilight Oath' },
+    lyra_neon_alchemist:    { atk: 82, def: 62, crit: 22, perk: 'Aether Surge' },
+    orion_cyber_scout:      { atk: 78, def: 68, crit: 24, perk: 'Shadowstep' },
+    sable_bazaar_artisan:   { atk: 70, def: 76, crit: 16, perk: 'Gilded Forge' },
+    vega_starlight_synth:   { atk: 80, def: 72, crit: 20, perk: 'Starlight Aegis' },
+    melete_emerald_guardian:{ atk: 76, def: 82, crit: 18, perk: 'Sanctum Ward' },
+  };
+  const WEAPON_BONUS = {
+    apprentice_blade:      { atk: 6,  crit: 2 },
+    aether_blade:          { atk: 12, crit: 4 },
+    legendary_spire_blade: { atk: 24, crit: 8 },
+  };
   function updateHeroSummaryCard(outfitName){
     const pm = PRESET_MAP[curPreset] || PRESET_MAP.kael_obsidian_vanguard;
     const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
     const voiceVal = (document.getElementById('voiceSel') || {}).value || pm.voice;
+    const ap = ARCHETYPE_PERKS[curPreset] || ARCHETYPE_PERKS.kael_obsidian_vanguard;
+    const wb = WEAPON_BONUS[curWeapon] || WEAPON_BONUS.aether_blade;
+    const buildDef = Math.round((bScale - 1.0) * 18);
     setTxt('heroSummaryName', heroName);
     setTxt('heroSummaryClass', pm.name);
     setTxt('heroSummaryWeapon', WEAPON_MAP[curWeapon] || 'Runed Aetherblade');
     setTxt('heroSummaryOutfit', outfitName || findName(ARMOR_PRESETS, armorHex));
     setTxt('heroSummaryLook', `${curHair.replace('_',' ')} · ${findName(EYE_PRESETS, eyeHex)} Eyes`);
     setTxt('heroSummaryVoice', voiceVal);
+    setTxt('heroAttrAtk', String(ap.atk + wb.atk));
+    setTxt('heroAttrDef', String(ap.def + buildDef));
+    setTxt('heroAttrCrit', String(ap.crit + wb.crit) + '%');
+    setTxt('heroAttrPerk', ap.perk);
   }
   function updatePhotoMeta(markDirty){
     const pm = PRESET_MAP[curPreset] || PRESET_MAP.melete_emerald_guardian;
@@ -1445,8 +1485,8 @@ def render_avatar_creator_html() -> str:
     if (mEl) mEl.textContent = `${findName(SKIN_PRESETS, skinHex)} · ${findName(EYE_PRESETS, eyeHex)} Eyes · ${curHair.replace('_',' ')}`;
     if (dot) dot.style.background = armorHex;
     if (otxt) otxt.textContent = 'Outfit: ' + outfitName;
-    if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 46px ${armorHex}66`; }
-    if (stage) stage.style.background = `radial-gradient(circle at 50% 42%, ${armorHex}48 0%, #070c16 68%)`;
+    if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 54px ${armorHex}88, 0 0 110px rgba(251,191,36,0.22)`; }
+    if (stage) stage.style.background = `radial-gradient(ellipse at 50% 24%, rgba(251,191,36,0.26) 0%, ${armorHex}55 34%, #0d1930 76%, #070d1c 100%)`;
     updateHeroSummaryCard(outfitName);
     persistMyHeroState();
     if (markDirty) {
@@ -1548,6 +1588,7 @@ def render_avatar_creator_html() -> str:
     });
     renderSwatches('armorSwatches', ARMOR_PRESETS, armorHex, 'armorLabel', h => {
       armorHex = h; document.getElementById('armorColor').value = h; rebuildCharacter();
+      syncGlbStudioSafe();
       postCustom({op:'tweak', patch:{armor_primary_rgb: hexToRgb255(h)}});
     });
   }
@@ -1556,16 +1597,19 @@ def render_avatar_creator_html() -> str:
     viewMode = mode;
     const ps = document.getElementById('photoStage');
     const cb = document.getElementById('camBar');
+    const glbCv = document.getElementById('glbStage');
     document.getElementById('modePhoto').classList.toggle('active', mode === 'photo');
     document.getElementById('mode3D').classList.toggle('active', mode === '3d');
     if (mode === 'photo') {
       ps.classList.remove('hidden');
       cb.style.display = 'none';
+      if (glbCv) glbCv.style.display = 'none';
       document.getElementById('orbitBadge').textContent = 'Photoreal Live Studio · LivePortrait + Z-Image-Turbo';
     } else {
       ps.classList.add('hidden');
       cb.style.display = 'flex';
       resize();
+      syncGlbStudioSafe();
     }
   };
 
@@ -1575,6 +1619,7 @@ def render_avatar_creator_html() -> str:
     else { camDist = 2.80; camY = 0.98 * hScale; pitch = 0.08; }
     const sb = document.getElementById('btnAutoSpin');
     if (sb) sb.textContent = 'Turntable: ' + (autoSpin ? 'ON' : 'OFF');
+    if (typeof window.__setGlbStudioCamera === 'function') window.__setGlbStudioCamera(preset);
     if (viewMode !== '3d') window.setViewMode('3d');
   };
 
@@ -1643,6 +1688,7 @@ def render_avatar_creator_html() -> str:
     showPresetMedia(pm, null);
     rebuildCharacter();
     window.setViewMode('photo');
+    syncGlbStudioSafe();
   }
 
   document.getElementById('presetSel').onchange = e => {
@@ -1656,6 +1702,7 @@ def render_avatar_creator_html() -> str:
   document.getElementById('weaponSel').onchange = e => {
     curWeapon = e.target.value;
     updateHeroSummaryCard();
+    syncGlbStudioSafe();
     persistMyHeroState();
     postCustom({op:'tweak', patch:{weapon: curWeapon}});
   };
@@ -1668,13 +1715,13 @@ def render_avatar_creator_html() -> str:
   document.getElementById('hairStyleSel').onchange = e => { curHair = e.target.value; rebuildCharacter(); updatePhotoMeta(); postCustom({op:'tweak', patch:{hair_style: e.target.value}}); };
   document.getElementById('hairPhysicsSel').onchange = e => { curPhys = e.target.value; postCustom({op:'tweak', patch:{hair_physics_mode: e.target.value}}); };
   document.getElementById('windRange').oninput = e => { windSpeed = parseFloat(e.target.value); document.getElementById('windVal').textContent = windSpeed.toFixed(2); };
-  document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = parseFloat(e.target.value).toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
-  document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = bScale.toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
+  document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = parseFloat(e.target.value).toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); syncGlbStudioSafe(); persistMyHeroState(); };
+  document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = bScale.toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); syncGlbStudioSafe(); persistMyHeroState(); };
   document.getElementById('vpRange').oninput = e => { document.getElementById('vpVal').textContent = parseFloat(e.target.value).toFixed(2); };
-  document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
-  document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
-  document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
-  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; rebuildCharacter(); updatePhotoMeta(false); };
+  document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); updateHeroSummaryCard(); syncGlbStudioSafe(); persistMyHeroState(); };
+  document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); updateHeroSummaryCard(); syncGlbStudioSafe(); persistMyHeroState(); };
+  document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); updateHeroSummaryCard(); syncGlbStudioSafe(); persistMyHeroState(); };
+  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; rebuildCharacter(); syncGlbStudioSafe(); updatePhotoMeta(false); };
   document.getElementById('voiceSel').onchange = e => { updateHeroSummaryCard(); persistMyHeroState(); postCustom({voice_id: e.target.value}); };
   document.getElementById('btnAuditionVoice').onclick = async () => {
     const vs = document.getElementById('voiceSel').value;
@@ -2130,6 +2177,204 @@ def render_avatar_creator_html() -> str:
   }
   requestAnimationFrame(frame);
 })();
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const glbCv = document.getElementById('glbStage');
+const legacyCv = document.getElementById('stage');
+if (glbCv) {
+  const renderer = new THREE.WebGLRenderer({ canvas: glbCv, antialias: true, alpha: false, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.24;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x132038);
+  scene.fog = new THREE.FogExp2(0x132038, 0.048);
+
+  const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 40);
+  const hemi = new THREE.HemisphereLight(0xfde68a, 0x1e293b, 1.35);
+  scene.add(hemi);
+  const keyLight = new THREE.DirectionalLight(0xffe4b5, 3.0);
+  keyLight.position.set(2.8, 4.4, 3.6);
+  scene.add(keyLight);
+  const rimLight = new THREE.DirectionalLight(0x38f8dc, 1.65);
+  rimLight.position.set(-2.6, 2.8, -3.2);
+  scene.add(rimLight);
+  const fillLight = new THREE.PointLight(0xfbbf24, 2.2, 12, 1.5);
+  fillLight.position.set(-1.8, 1.4, 2.2);
+  scene.add(fillLight);
+
+  // Carved BG3/WoW golden-stone turntable dais + glowing rune ring
+  const dais = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.18, 1.36, 0.18, 40),
+    new THREE.MeshStandardMaterial({ color: 0x2a3548, roughness: 0.58, metalness: 0.35 })
+  );
+  dais.position.y = -0.09;
+  scene.add(dais);
+  const runeRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.96, 1.08, 48),
+    new THREE.MeshBasicMaterial({ color: 0x4fffe0, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
+  );
+  runeRing.rotation.x = -Math.PI / 2;
+  runeRing.position.y = 0.012;
+  scene.add(runeRing);
+  const goldTrim = new THREE.Mesh(
+    new THREE.TorusGeometry(1.18, 0.025, 10, 48),
+    new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xd97706, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 })
+  );
+  goldTrim.rotation.x = Math.PI / 2;
+  goldTrim.position.y = 0.0;
+  scene.add(goldTrim);
+
+  // Subtle sunlit atmospheric studio backdrop arch
+  const backdrop = new THREE.Mesh(
+    new THREE.PlaneGeometry(16, 10),
+    new THREE.MeshBasicMaterial({ color: 0x1a2b4a })
+  );
+  backdrop.position.set(0, 2.2, -5.2);
+  scene.add(backdrop);
+  const haloGlow = new THREE.Mesh(
+    new THREE.CircleGeometry(2.6, 40),
+    new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.16, depthWrite: false })
+  );
+  haloGlow.position.set(0, 1.55, -3.5);
+  scene.add(haloGlow);
+
+  const heroRoot = new THREE.Group();
+  scene.add(heroRoot);
+  const weaponGroup = new THREE.Group();
+  weaponGroup.position.set(0.36, 0.96, 0.14);
+  weaponGroup.rotation.set(0.35, 0.15, -0.12);
+  heroRoot.add(weaponGroup);
+
+  function buildWeapon(wid){
+    weaponGroup.clear();
+    const isLeg = wid === 'legendary_spire_blade';
+    const isAeth = wid === 'aether_blade';
+    const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.22, 8), new THREE.MeshStandardMaterial({ color: 0x4b2e19, roughness: 0.7 }));
+    const guard = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.04, 0.05), new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.25, metalness: 0.88 }));
+    guard.position.y = 0.12;
+    const len = isLeg ? 1.02 : (isAeth ? 0.92 : 0.80);
+    const shape = new THREE.Shape();
+    shape.moveTo(-0.045, 0); shape.lineTo(0.045, 0); shape.lineTo(0.032, len * 0.78); shape.lineTo(0, len); shape.lineTo(-0.032, len * 0.78); shape.closePath();
+    const bGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.014, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.005, bevelSegments: 2 });
+    bGeo.translate(0, 0, -0.007);
+    const bMat = isLeg
+      ? new THREE.MeshStandardMaterial({ color: 0xffe694, emissive: 0xff7b14, emissiveIntensity: 1.6, roughness: 0.15, metalness: 0.88 })
+      : (isAeth
+        ? new THREE.MeshStandardMaterial({ color: 0xd9f7ff, emissive: 0x14d4c4, emissiveIntensity: 1.0, roughness: 0.16, metalness: 0.86 })
+        : new THREE.MeshStandardMaterial({ color: 0xd6e2ee, roughness: 0.22, metalness: 0.92 }));
+    const blade = new THREE.Mesh(bGeo, bMat);
+    blade.position.y = 0.13;
+    weaponGroup.add(hilt, guard, blade);
+  }
+  buildWeapon('aether_blade');
+
+  const loader = new GLTFLoader();
+  const glbCache = new Map();
+  let activeUrl = '';
+  let activeModel = null;
+  let glbYaw = 0.22, glbPitch = 0.10, glbDist = 3.05, glbTargetY = 1.02;
+  let glbSpin = true, glbDrag = false, lx = 0, ly = 0;
+
+  glbCv.addEventListener('pointerdown', (e) => { glbDrag = true; glbSpin = false; lx = e.clientX; ly = e.clientY; });
+  window.addEventListener('pointerup', () => { glbDrag = false; });
+  window.addEventListener('pointermove', (e) => {
+    if (!glbDrag) return;
+    glbYaw -= (e.clientX - lx) * 0.009;
+    glbPitch = Math.max(-0.22, Math.min(0.65, glbPitch + (e.clientY - ly) * 0.006));
+    lx = e.clientX; ly = e.clientY;
+  });
+  glbCv.addEventListener('wheel', (e) => { glbDist = Math.max(1.35, Math.min(4.8, glbDist + e.deltaY * 0.003)); }, { passive: true });
+
+  function mountModel(gltf){
+    if (activeModel) heroRoot.remove(activeModel);
+    const m = gltf.scene.clone(true);
+    const box = new THREE.Box3().setFromObject(m);
+    const sz = box.getSize(new THREE.Vector3());
+    const sc = 1.86 / Math.max(0.1, sz.y);
+    m.scale.setScalar(sc);
+    box.setFromObject(m);
+    const center = box.getCenter(new THREE.Vector3());
+    m.position.set(-center.x, -box.min.y, -center.z);
+    m.traverse((o) => {
+      if (o.isMesh && o.material) {
+        if ('roughness' in o.material) o.material.roughness = Math.min(0.65, o.material.roughness || 0.45);
+      }
+    });
+    activeModel = m;
+    heroRoot.add(m);
+  }
+
+  function loadHeroUrl(url){
+    if (!url || url === activeUrl) return;
+    activeUrl = url;
+    if (glbCache.has(url)) {
+      mountModel(glbCache.get(url));
+      return;
+    }
+    loader.load(url, (gltf) => {
+      glbCache.set(url, gltf);
+      if (activeUrl === url) mountModel(gltf);
+    });
+  }
+
+  function resizeGlb(){
+    const w = glbCv.clientWidth || window.innerWidth;
+    const h = glbCv.clientHeight || window.innerHeight;
+    if (w > 0 && h > 0) {
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+  }
+  window.addEventListener('resize', resizeGlb);
+
+  window.__setGlbStudioCamera = function(preset){
+    if (preset === 'closeup') { glbDist = 1.65; glbTargetY = 1.48; glbPitch = 0.05; glbYaw = 0.14; glbSpin = false; }
+    else if (preset === 'threequarter') { glbDist = 2.65; glbTargetY = 1.12; glbPitch = 0.10; glbYaw = 0.48; }
+    else { glbDist = 3.15; glbTargetY = 0.98; glbPitch = 0.08; }
+  };
+
+  window.__syncGlbStudio = function(st){
+    if (!st) return;
+    const is3d = document.getElementById('mode3D')?.classList.contains('active');
+    if (is3d) {
+      glbCv.style.display = 'block';
+      if (legacyCv) legacyCv.style.opacity = '0';
+      resizeGlb();
+    } else {
+      glbCv.style.display = 'none';
+      if (legacyCv) legacyCv.style.opacity = '1';
+      return;
+    }
+    const urlMap = window.__GLB_HERO_URLS || {};
+    loadHeroUrl(urlMap[st.preset] || '/v1/media/files/kael_hero_3d.glb');
+    buildWeapon(st.weapon || 'aether_blade');
+    const hs = Math.max(0.8, Math.min(1.25, Number(st.hScale || 1.0)));
+    const bs = Math.max(0.8, Math.min(1.30, Number(st.bScale || 1.0)));
+    heroRoot.scale.set(bs, hs, bs);
+    if (st.armorHex) {
+      try { runeRing.material.color.set(st.armorHex); } catch(_){}
+    }
+  };
+
+  function tick(){
+    if (glbCv.style.display === 'block') {
+      if (glbSpin && !glbDrag) glbYaw += 0.0055;
+      heroRoot.rotation.y = glbYaw;
+      camera.position.set(0, glbTargetY + Math.sin(glbPitch) * glbDist, Math.cos(glbPitch) * glbDist);
+      camera.lookAt(0, glbTargetY, 0);
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
 </script>
 </body>
 </html>
