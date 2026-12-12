@@ -48,8 +48,9 @@ pub use layout::{
 pub use lower::lower_poly_to_metal;
 pub use machine::{DispatchAdmissionReceipt, InterconnectRule, MachineFile, MemType, StaticResourceSummary};
 pub use model_graph::{
-    CompiledModelGraph, GraphNode, GraphOp, ModelGraph, SafeTensorsArchive, TensorView,
-    fuse_rmsnorm_linear, lower_model_graph_to_metal,
+    CompiledModelGraph, GraphNode, GraphOp, ModelGraph, ModelGraphShadowRouter, ModelGraphAbbaReport,
+    SafeTensorsArchive, ShadowRouterReceipt, ShadowRouterState, TensorView,
+    benchmark_model_graph_abba, fuse_rmsnorm_linear, lower_model_graph_to_metal,
 };
 pub use parse::parse_metal_source;
 pub use rsi::{mutate_and_verify, promote_refines_i64_x86_64, select_heuristic_schedule, MetalReceipt, RsiMutation};

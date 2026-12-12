@@ -877,6 +877,23 @@ fn matvec_f64_simd(
     out_dim: usize,
     bias: Option<&[f64]>,
 ) -> Result<Vec<f64>> {
+    if x.len() != in_dim {
+        return Err(MetalError::LayoutError(format!(
+            "matvec_f64_simd expected input len {}, got {}",
+            in_dim,
+            x.len()
+        )));
+    }
+    let expected_weight_len = out_dim.checked_mul(in_dim).ok_or_else(|| {
+        MetalError::LayoutError("matvec_f64_simd weight size overflow".into())
+    })?;
+    if weights.len() < expected_weight_len {
+        return Err(MetalError::LayoutError(format!(
+            "matvec_f64_simd expected weight len >= {}, got {}",
+            expected_weight_len,
+            weights.len()
+        )));
+    }
     let mut y = Vec::with_capacity(out_dim);
     let mut row = 0usize;
     #[cfg(target_arch = "x86_64")]
@@ -1208,7 +1225,7 @@ pub fn benchmark_model_graph_abba(
         let t0 = Instant::now();
         for _ in 0..iters {
             let out = eval_model_graph_reference(&compiled.graph, &compiled.weights, input)?;
-            sink += out[0];
+            sink += out.first().copied().unwrap_or(0.0);
         }
         ref_us.push(t0.elapsed().as_secs_f64() * 1e6 / (iters as f64));
 
@@ -1216,7 +1233,7 @@ pub fn benchmark_model_graph_abba(
             let t1 = Instant::now();
             for _ in 0..iters {
                 let out = compiled.forward_simd_fast(input)?;
-                sink += out[0];
+                sink += out.first().copied().unwrap_or(0.0);
             }
             fast_us.push(t1.elapsed().as_secs_f64() * 1e6 / (iters as f64));
         }
@@ -1224,7 +1241,7 @@ pub fn benchmark_model_graph_abba(
         let t2 = Instant::now();
         for _ in 0..iters {
             let out = eval_model_graph_reference(&compiled.graph, &compiled.weights, input)?;
-            sink += out[0];
+            sink += out.first().copied().unwrap_or(0.0);
         }
         ref_us.push(t2.elapsed().as_secs_f64() * 1e6 / (iters as f64));
     }
@@ -1244,6 +1261,140 @@ pub fn benchmark_model_graph_abba(
         wrong_acc,
         simd_backend: active_simd_backend().into(),
     })
+}
+
+// ============================================================================
+// 7. Wave W4: Fail-Closed Opt-In ModelGraphShadowRouter
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShadowRouterState {
+    Shadowing,
+    Promoted,
+    RolledBack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowRouterReceipt {
+    pub schema: String,
+    pub model_name: String,
+    pub state: ShadowRouterState,
+    pub matched_samples: usize,
+    pub min_samples: usize,
+    pub max_observed_diff: f64,
+    pub max_allowed_diff: f64,
+    pub rollbacks: usize,
+}
+
+pub struct ModelGraphShadowRouter {
+    candidate: Option<CompiledModelGraph>,
+    state: ShadowRouterState,
+    min_samples: usize,
+    max_allowed_diff: f64,
+    matched_samples: usize,
+    max_observed_diff: f64,
+    rollbacks: usize,
+    model_name: String,
+}
+
+impl ModelGraphShadowRouter {
+    pub fn new(candidate: CompiledModelGraph, min_samples: usize, max_allowed_diff: f64) -> Self {
+        Self {
+            candidate: Some(candidate),
+            state: ShadowRouterState::Shadowing,
+            min_samples: min_samples.max(1),
+            max_allowed_diff,
+            matched_samples: 0,
+            max_observed_diff: 0.0,
+            rollbacks: 0,
+            model_name: String::new(),
+        }
+    }
+
+    pub fn state(&self) -> ShadowRouterState {
+        self.state
+    }
+
+    pub fn receipt(&self) -> ShadowRouterReceipt {
+        ShadowRouterReceipt {
+            schema: "axon.metal.shadow_router/1".into(),
+            model_name: self.model_name.clone(),
+            state: self.state,
+            matched_samples: self.matched_samples,
+            min_samples: self.min_samples,
+            max_observed_diff: self.max_observed_diff,
+            max_allowed_diff: self.max_allowed_diff,
+            rollbacks: self.rollbacks,
+        }
+    }
+
+    pub fn call_with_baseline<F>(&mut self, input: &[f64], baseline: F) -> Result<Vec<f64>>
+    where
+        F: FnOnce(&[f64]) -> Result<Vec<f64>>,
+    {
+        // Wrap baseline in an Option so FnOnce can be called at most once across branches.
+        let mut baseline = Some(baseline);
+
+        match self.state {
+            ShadowRouterState::Promoted => {
+                let candidate = self.candidate.as_ref().expect("Promoted state must have candidate");
+                match candidate.forward_simd_fast(input) {
+                    Ok(out) if out.iter().all(|v| v.is_finite()) => Ok(out),
+                    _ => {
+                        self.state = ShadowRouterState::RolledBack;
+                        self.candidate = None;
+                        self.rollbacks += 1;
+                        baseline.take().unwrap()(input)
+                    }
+                }
+            }
+            ShadowRouterState::RolledBack => baseline.take().unwrap()(input),
+            ShadowRouterState::Shadowing => {
+                let base_out = baseline.take().unwrap()(input)?;
+                let candidate = self.candidate.as_ref().expect("Shadowing state must have candidate");
+                match candidate.forward_simd_fast(input) {
+                    Ok(cand_out) => {
+                        let mut ok = cand_out.len() == base_out.len()
+                            && cand_out.iter().all(|v| v.is_finite());
+                        let mut max_diff = 0.0f64;
+                        if ok {
+                            for (&b, &c) in base_out.iter().zip(&cand_out) {
+                                let d = (b - c).abs();
+                                if !d.is_finite() || d > self.max_allowed_diff {
+                                    ok = false;
+                                    break;
+                                }
+                                if d > max_diff {
+                                    max_diff = d;
+                                }
+                            }
+                        }
+                        if ok {
+                            if max_diff > self.max_observed_diff {
+                                self.max_observed_diff = max_diff;
+                            }
+                            self.matched_samples += 1;
+                            if self.matched_samples >= self.min_samples {
+                                self.state = ShadowRouterState::Promoted;
+                            }
+                            Ok(base_out)
+                        } else {
+                            self.state = ShadowRouterState::RolledBack;
+                            self.candidate = None;
+                            self.rollbacks += 1;
+                            Ok(base_out)
+                        }
+                    }
+                    Err(_) => {
+                        self.state = ShadowRouterState::RolledBack;
+                        self.candidate = None;
+                        self.rollbacks += 1;
+                        Ok(base_out)
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1485,5 +1636,68 @@ mod tests {
         assert!(report.max_abs_diff < 1e-10);
         assert!(report.ref_median_us > 0.0 && report.fast_median_us > 0.0);
         assert!(report.speedup_x > 0.0);
+    }
+
+
+    #[test]
+    fn test_wave_w4_shadow_router_promotion_and_drift_rollback() {
+        // --- Part 1: promotion after min_samples matching calls ---
+        let (graph, archive) = make_decision_head_fixture();
+        let x: Vec<f64> = (0..32).map(|i| ((i as f64) - 15.5) * 0.1).collect();
+
+        // Build two independent compiled graphs from the same fixture
+        let compiled_cand = CompiledModelGraph::compile(graph.clone(), archive.clone())
+            .expect("compile candidate");
+        let compiled_ref = CompiledModelGraph::compile(graph, archive)
+            .expect("compile reference");
+
+        let min_samples = 3;
+        let mut router = ModelGraphShadowRouter::new(compiled_cand, min_samples, 1e-9);
+        assert_eq!(router.state(), ShadowRouterState::Shadowing);
+
+        // During shadowing, baseline returns the reference graph output.
+        // Candidate (same graph) should match within tolerance → promotion.
+        for _ in 0..min_samples - 1 {
+            let out = router
+                .call_with_baseline(&x, |inp| compiled_ref.forward(inp))
+                .expect("shadow call");
+            assert_eq!(out.len(), 2); // softmax over 2 classes
+        }
+        assert_eq!(router.state(), ShadowRouterState::Shadowing);
+
+        // The min_samples-th call triggers promotion
+        let _ = router
+            .call_with_baseline(&x, |inp| compiled_ref.forward(inp))
+            .expect("promotion call");
+        assert_eq!(router.state(), ShadowRouterState::Promoted);
+
+        // After promotion, baseline must NOT be invoked (candidate serves directly)
+        let _ = router
+            .call_with_baseline(&x, |_| panic!("baseline must not be called after promotion"))
+            .expect("promoted call");
+
+        // --- Part 2: drift causes immediate rollback ---
+        let (graph2, archive2) = make_decision_head_fixture();
+        let compiled2 = CompiledModelGraph::compile(graph2, archive2).expect("compile2");
+        let mut router2 = ModelGraphShadowRouter::new(compiled2, 100, 1e-9);
+
+        // Baseline returns garbage → candidate (valid model output) won't match → rollback
+        let out = router2
+            .call_with_baseline(&x, |_| Ok(vec![999.0; 2]))
+            .expect("call must not fail live traffic");
+        assert_eq!(router2.state(), ShadowRouterState::RolledBack);
+
+        let receipt = router2.receipt();
+        assert_eq!(receipt.rollbacks, 1);
+        assert_eq!(receipt.schema, "axon.metal.shadow_router/1");
+        // Output is still the baseline result (garbage), not an error
+        assert!(out.iter().all(|&v| v == 999.0));
+
+        // After rollback, subsequent calls serve baseline directly (zero candidate overhead)
+        let out2 = router2
+            .call_with_baseline(&x, |inp| Ok(inp.to_vec()))
+            .expect("post-rollback call");
+        assert_eq!(router2.state(), ShadowRouterState::RolledBack);
+        assert_eq!(out2.len(), 32); // baseline returned input.to_vec()
     }
 }
