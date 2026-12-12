@@ -804,17 +804,19 @@ def render_avatar_creator_html() -> str:
     padding: 16px 18px 12px;
     border-bottom: 1px solid var(--border);
     display: flex;
-    align-items: center;
+    flex-direction: column;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
   }
   .sb-title { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; color: #f8fbff; }
   .sb-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .nav-links { display: flex; gap: 6px; }
+  .nav-links { display: flex; gap: 6px; flex-wrap: wrap; }
   .nav-links a {
     font-size: 11px; color: #cbd5e1; text-decoration: none;
     background: var(--card); border: 1px solid var(--border);
     padding: 5px 9px; border-radius: 7px; transition: border-color 0.15s, color 0.15s;
+    white-space: nowrap;
   }
   .nav-links a:hover { border-color: var(--accent); color: #fff; }
 

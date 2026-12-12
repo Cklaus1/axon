@@ -415,6 +415,7 @@ body.editor-open #gameHudPill{bottom:62px}
 .gd-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
 .gd-stance{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06);font-size:11px}
 #buildToast.visible{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+body.editor-open #buildToast{top:102px}
 #buildToast.warn{background:rgba(38,16,8,0.95);border-color:#f59e0b;color:#fef3c7}
 #buildToast.warn .bt-dot{background:#f59e0b;box-shadow:0 0 8px #f59e0b}
 #buildToast .bt-dot{width:9px;height:9px;border-radius:50%;background:#4fffe0;box-shadow:0 0 8px #4fffe0;flex:0 0 auto;animation:btPulse 1s ease-in-out infinite}
@@ -441,7 +442,7 @@ body.editor-open #gameHudPill{bottom:62px}
 #chatBox{position:fixed;left:14px;bottom:56px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px;transition:bottom .16s ease}
 body.editor-open #chatBox{bottom:106px}
 #engagePanel{position:fixed;left:14px;top:56px;width:348px;max-height:calc(100vh - 130px);overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
-body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 300px)}
+body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 375px)}
 #engagePanel.open{display:block}
 .eg-sec{font-size:10.5px;color:#fcd34d;font-weight:800;letter-spacing:.05em;margin:10px 0 5px;text-transform:uppercase}
 .eg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;background:rgba(15,27,46,0.72);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
@@ -2932,7 +2933,13 @@ function appendChatMessage(m){
   log.scrollTop = log.scrollHeight;
   const cfg = window.__chatCfg || {};
   if (cfg.chat_bubbles !== false && ch !== 'system' && ch !== 'dm') {
+    const ts = Number(m.ts || 0);
+    const fresh = !ts || ((Date.now() / 1000) - ts) < 12;
+    if (!fresh) return;
     const durMs = Math.max(2, Number(cfg.bubble_duration_s || 6)) * 1000;
+    for (let i = liveBubbles.length - 1; i >= 0; i--) {
+      if (liveBubbles[i].sender_id === m.sender_id) liveBubbles.splice(i, 1);
+    }
     liveBubbles.push({
       id: m.id,
       sender_id: m.sender_id,
@@ -3692,7 +3699,7 @@ window.buildPromptIn3D = async function(text, labelOverride){
   }
   let col = archKind === 'car' ? [0.90, 0.22, 0.26] : [0.20, 0.98, 0.80];
   if (/gold|amber|yellow|sunset|orange|warm|lantern/.test(low)) col = [1.0, 0.78, 0.30];
-  else if (/red|crimson|blood|fire|ferrari|sport/.test(low)) col = [0.95, 0.20, 0.24];
+  else if (/red|crimson|blood|fire|ferrari/.test(low)) col = [0.95, 0.20, 0.24];
   else if (/blue|cyan|ocean|ice|aqua|frost/.test(low)) col = [0.22, 0.68, 1.0];
   else if (/purple|violet|amethyst|royal/.test(low)) col = [0.62, 0.32, 1.0];
   else if (/pink|magenta|rose/.test(low)) col = [1.0, 0.38, 0.72];

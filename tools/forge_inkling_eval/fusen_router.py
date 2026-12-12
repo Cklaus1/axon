@@ -7365,6 +7365,15 @@ def make_handler(engine: FusenRouterEngine):
             sys.stderr.write(f"[fusen-router] {self.address_string()} - {fmt % args}\n")
 
         def do_GET(self) -> None:
+            if self.path == "/favicon.ico":
+                svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='#07101f'/><polygon points='16,4 28,16 16,28 4,16' fill='#2dd4bf'/></svg>"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(svg.encode())))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(svg.encode())
+                return
             if self.path in ("/healthz", "/health"):
                 raw = json.dumps(
                     {
@@ -8951,6 +8960,9 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": f"omniworld/dungeon/enter: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/ghost-future":
+                # Drain body early to keep HTTP/1.1 keep-alive safe
+                if length > 0:
+                    _ = self.rfile.read(length)
                 try:
                     with _omniworld_lock:
                         sess = _get_aethergate_session()
