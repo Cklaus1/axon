@@ -48,6 +48,8 @@ DEFAULT_DUAL_REVIEWER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eva
 DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.sqlite")
 DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
+DEFAULT_CEREWORLD_ROUTER_URL = "http://127.0.0.1:18496"
+DEFAULT_CEREWORLD_MODEL = "cereworld"
 DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
 DEFAULT_CODING_SUPER_ENGRAM = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/engram_hot.json")
 
@@ -835,6 +837,29 @@ def _run_dual_review(
             pass
 
 
+def _build_micode_cereworld_env(
+    base_env: dict[str, str] | None = None,
+    model: str | None = None,
+    router_url: str = DEFAULT_CEREWORLD_ROUTER_URL,
+) -> dict[str, str]:
+    """Build subprocess env for `micode exec` targeting the local CereWorld/Fusen router (`:18496`).
+
+    Preserves explicit non-GPU-1 overrides, strictly refuses GPU-1 endpoints (`:18307`, `:18308`,
+    `cere-t4`, `gpu1`), and defaults to OpenAI-wire `cereworld` on `http://127.0.0.1:18496` so
+    headless runs never inherit a stale `:3456` config.
+    """
+    env = _build_tool_env(base_env)
+    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url).strip()
+    url_lower = effective_url.lower()
+    for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
+        if forbidden in url_lower:
+            raise ValueError(f"refusing GPU-1 MICODE_PROVIDER_BASE_URL containing {forbidden!r}: {effective_url}")
+    env.setdefault("MICODE_PROVIDER", "openai")
+    env["MICODE_PROVIDER_BASE_URL"] = effective_url
+    env["MICODE_PROVIDER_MODEL"] = (model or env.get("MICODE_PROVIDER_MODEL") or DEFAULT_CEREWORLD_MODEL).strip()
+    return env
+
+
 def _default_invoke_micode(
     prompt: str,
     repo: Path,
@@ -842,23 +867,22 @@ def _default_invoke_micode(
     micode_bin: Path = DEFAULT_MICODE_BIN,
     model: str | None = None,
 ) -> tuple[int, str, str]:
-    cmd = [str(micode_bin), "exec", "--format", "jsonl"]
-    if model:
-        cmd.extend(["--model", model])
-    cmd.append(prompt)
+    effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or DEFAULT_CEREWORLD_MODEL).strip()
+    cmd = [str(micode_bin), "exec", "--format", "jsonl", "--model", effective_model, prompt]
     try:
+        env = _build_micode_cereworld_env(model=effective_model)
         cp = subprocess.run(
             cmd,
             cwd=str(repo),
             capture_output=True,
             text=True,
             timeout=timeout_s,
-            env=_build_tool_env(),
+            env=env,
         )
         return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
     except subprocess.TimeoutExpired:
         return 124, "", f"micode timed out after {timeout_s}s"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return 127, "", f"micode failed to launch: {exc}"
 
 
@@ -4360,6 +4384,15 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         self.assertEqual(
             should_auto_enable_parallel_search("python_tooling", "surgical_edit", 3), 3,
         )
+
+    def test_build_micode_cereworld_env_defaults_and_blocks_gpu1(self) -> None:
+        env = _build_micode_cereworld_env(base_env={"PATH": "/usr/bin"})
+        self.assertEqual(env["MICODE_PROVIDER"], "openai")
+        self.assertEqual(env["MICODE_PROVIDER_BASE_URL"], DEFAULT_CEREWORLD_ROUTER_URL)
+        self.assertEqual(env["MICODE_PROVIDER_MODEL"], DEFAULT_CEREWORLD_MODEL)
+        for bad in ("http://127.0.0.1:18307/v1", "http://127.0.0.1:18308/v1"):
+            with self.assertRaises(ValueError):
+                _build_micode_cereworld_env(base_env={"PATH": "/usr/bin", "MICODE_PROVIDER_BASE_URL": bad})
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -9622,7 +9622,7 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/reflect: {exc}"}).encode("utf-8"))
                 return
-            if self.path.startswith("/v1/rpg/"):
+            elif self.path.startswith("/v1/rpg/"):
                 raw_in = self.rfile.read(length)
                 try:
                     body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
@@ -9662,6 +9662,11 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 return
             else:
+                if length > 0:
+                    try:
+                        self.rfile.read(min(length, 1024 * 1024))
+                    except Exception:
+                        pass
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
                 return
             raw_in = self.rfile.read(length)
