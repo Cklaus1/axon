@@ -1197,43 +1197,51 @@ const rpgEnemyMeshes = [];
 let rpgObjectsCache = [];
 let rpgEnemiesCache = [];
 
+const rpgPropGeos = {
+  box: new THREE.BoxGeometry(0.95, 0.58, 0.65),
+  ore: new THREE.DodecahedronGeometry(0.64, 0),
+  herb: new THREE.ConeGeometry(0.38, 0.65, 7),
+  stele: new THREE.CylinderGeometry(0.22, 0.38, 2.3, 6),
+  anvil: new THREE.CylinderGeometry(0.55, 0.68, 0.85, 10),
+  gate: new THREE.TorusGeometry(0.85, 0.12, 10, 24),
+};
+const rpgHerbMat = new THREE.MeshStandardMaterial({ color: 0x38d890, emissive: 0x106848, emissiveIntensity: 0.45, roughness: 0.55 });
+const rpgWarmSpriteMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+
 function buildInteractiveObject3D(obj){
   const g = new THREE.Group();
   const k = obj.kind;
   if (k === 'chest') {
-    if (cachedChestTemplate) g.add(cachedChestTemplate.clone(true));
-    else {
-      const box = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.58, 0.65), matWood);
-      box.position.y = 0.29; box.castShadow = true;
+    if (cachedChestTemplate) {
+      const ch = cachedChestTemplate.clone(true);
+      ch.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+      g.add(ch);
+    } else {
+      const box = new THREE.Mesh(rpgPropGeos.box, matWood);
+      box.position.y = 0.29;
       g.add(box);
     }
-    const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-    glow.position.y = 0.88; glow.scale.set(1.5, 1.5, 1);
+    const glow = new THREE.Sprite(rpgWarmSpriteMat);
+    glow.position.y = 0.88; glow.scale.set(1.4, 1.4, 1);
     g.add(glow);
   } else if (k === 'ore_vein') {
-    const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.62, 0), matRuin);
-    rock.position.y = 0.35; rock.castShadow = true;
-    const vein = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), matCrystal);
-    vein.position.set(0.24, 0.62, 0.18);
-    g.add(rock, vein);
+    const rock = new THREE.Mesh(rpgPropGeos.ore, matCrystal);
+    rock.position.y = 0.36;
+    g.add(rock);
   } else if (k === 'herb_node') {
-    const stem = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.65, 7), new THREE.MeshStandardMaterial({ color: 0x38d890, emissive: 0x106848, emissiveIntensity: 0.45, roughness: 0.55 }));
+    const stem = new THREE.Mesh(rpgPropGeos.herb, rpgHerbMat);
     stem.position.y = 0.32;
     g.add(stem);
   } else if (k === 'lore_obelisk') {
-    const stele = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.38, 2.3, 6), matRuin);
+    const stele = new THREE.Mesh(rpgPropGeos.stele, matRuin);
     stele.position.y = 1.15; stele.castShadow = true;
-    const rune = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), matCrystal);
-    rune.position.y = 2.55;
-    g.add(stele, rune);
+    g.add(stele);
   } else if (k === 'crafting_station' || k === 'inn_hearth') {
-    const anvil = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.68, 0.85, 10), matGoldTrim);
-    anvil.position.y = 0.42; anvil.castShadow = true;
-    const gl = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-    gl.position.y = 1.25; gl.scale.set(2.0, 2.0, 1);
-    g.add(anvil, gl);
+    const anvil = new THREE.Mesh(rpgPropGeos.anvil, matGoldTrim);
+    anvil.position.y = 0.42;
+    g.add(anvil);
   } else {
-    const gate = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.12, 10, 24), matCrystal);
+    const gate = new THREE.Mesh(rpgPropGeos.gate, matCrystal);
     gate.position.y = 1.1;
     g.add(gate);
   }
@@ -2068,7 +2076,7 @@ async function refreshPlayersRoster(){
       }
     }
     const btn = document.getElementById('btnPlayers');
-    if (btn) btn.textContent = 'Social (' + (humans.length + ai.length) + ')';
+    if (btn) btn.textContent = window.__cereI18n.t('social') + ' (' + (humans.length + ai.length) + ')';
     const hh = document.getElementById('plHumHead'); if (hh) hh.textContent = 'HUMANS (' + humans.length + ')';
     const ah = document.getElementById('plAiHead'); if (ah) ah.textContent = 'AI CITIZENS (' + ai.length + ')';
     const hBox = document.getElementById('plHumans');

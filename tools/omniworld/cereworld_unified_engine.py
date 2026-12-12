@@ -510,7 +510,9 @@ body.mobile-mode #mobileTouchHud{display:block}
   #hudRes{display:none}
   #chatBox,#engagePanel,#gameDrawer,#playersPanel,#huddleDock{left:8px !important;right:8px !important;width:auto !important;max-width:calc(100vw - 16px) !important}
   #dialoguePortraitCard{bottom:196px;width:calc(100vw - 24px)}
+  #cereVoiceFbBtn,#cereBugSnapBtn{display:none !important}
 }
+body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !important}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
 }
