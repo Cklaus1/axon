@@ -188,6 +188,19 @@ const ATMOS_PRESETS = [
     hemiInt: 1.32,
     exposure: 1.28,
   },
+  {
+    name: 'Obsidian Boss Storm',
+    skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
+    fogCol: 0x1b0f22,
+    fogDensity: 0.0115,
+    sunCol: 0xff7b42,
+    sunInt: 3.6,
+    sunPos: [-32, 24, -36],
+    hemiSky: 0x7c3aed,
+    hemiGround: 0x24131c,
+    hemiInt: 0.92,
+    exposure: 1.18,
+  },
 ];
 let atmosIdx = 0;
 
@@ -920,25 +933,59 @@ function updateEquippedWeaponVisual(weaponId){
   if (wid === currentWeaponVisualId && playerHandWeapon.children.length) return;
   currentWeaponVisualId = wid;
   playerHandWeapon.clear();
-  const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.024, 0.20, 8), matWood);
-  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.036, 0.048), matGoldTrim);
-  guard.position.y = 0.11;
-  playerHandWeapon.add(hilt, guard);
-  if (wid === 'legendary_spire_blade') {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.068, 1.02, 0.022), new THREE.MeshStandardMaterial({ color: 0xffe484, emissive: 0xff8c1a, emissiveIntensity: 1.8, roughness: 0.14, metalness: 0.85 }));
-    blade.position.y = 0.62;
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.55 }));
-    halo.position.y = 0.66; halo.scale.set(0.65, 1.15, 1);
-    playerHandWeapon.add(blade, halo);
-  } else if (wid === 'aether_blade') {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.92, 0.018), matCrystal);
-    blade.position.y = 0.57;
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.45 }));
-    halo.position.y = 0.60; halo.scale.set(0.52, 0.96, 1);
-    playerHandWeapon.add(blade, halo);
+
+  // Ornate leather-wrapped hilt + faceted glowing pommel gem + winged golden crossguard
+  const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.22, 10), matWood);
+  const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(0.036, 0), wid === 'legendary_spire_blade' ? new THREE.MeshStandardMaterial({ color: 0xffb703, emissive: 0xff6b00, emissiveIntensity: 1.5, roughness: 0.15, metalness: 0.7 }) : matCrystal);
+  pommel.position.y = -0.125;
+  const guardCenter = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.036, 0.052), matGoldTrim);
+  guardCenter.position.y = 0.115;
+  const wingL = new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.11, 5), matGoldTrim);
+  wingL.position.set(-0.11, 0.145, 0); wingL.rotation.z = 1.15;
+  const wingR = wingL.clone();
+  wingR.position.x = 0.11; wingR.rotation.z = -1.15;
+  playerHandWeapon.add(hilt, pommel, guardCenter, wingL, wingR);
+
+  // Tapered beveled fantasy greatsword blade via THREE.Shape + ExtrudeGeometry
+  const isLeg = wid === 'legendary_spire_blade';
+  const isAether = wid === 'aether_blade';
+  const bladeLen = isLeg ? 1.06 : (isAether ? 0.96 : 0.84);
+  const halfW = isLeg ? 0.054 : (isAether ? 0.046 : 0.038);
+  const bShape = new THREE.Shape();
+  bShape.moveTo(-halfW, 0);
+  bShape.lineTo(halfW, 0);
+  bShape.lineTo(halfW * 0.74, bladeLen * 0.78);
+  bShape.lineTo(0, bladeLen);
+  bShape.lineTo(-halfW * 0.74, bladeLen * 0.78);
+  bShape.closePath();
+  const bladeGeo = new THREE.ExtrudeGeometry(bShape, {
+    depth: 0.014,
+    bevelEnabled: true,
+    bevelThickness: 0.008,
+    bevelSize: 0.007,
+    bevelSegments: 2,
+  });
+  bladeGeo.translate(0, 0, -0.007);
+
+  if (isLeg) {
+    const blade = new THREE.Mesh(bladeGeo, new THREE.MeshStandardMaterial({ color: 0xffe694, emissive: 0xff7b14, emissiveIntensity: 1.75, roughness: 0.14, metalness: 0.88 }));
+    blade.position.y = 0.13;
+    const runeSpine = new THREE.Mesh(new THREE.BoxGeometry(0.014, bladeLen * 0.74, 0.032), new THREE.MeshBasicMaterial({ color: 0xfff3b0 }));
+    runeSpine.position.y = 0.13 + bladeLen * 0.40;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.62 }));
+    halo.position.y = 0.68; halo.scale.set(0.72, 1.25, 1);
+    playerHandWeapon.add(blade, runeSpine, halo);
+  } else if (isAether) {
+    const blade = new THREE.Mesh(bladeGeo, new THREE.MeshStandardMaterial({ color: 0xd9f7ff, emissive: 0x14d4c4, emissiveIntensity: 0.95, roughness: 0.16, metalness: 0.86 }));
+    blade.position.y = 0.13;
+    const runeSpine = new THREE.Mesh(new THREE.BoxGeometry(0.012, bladeLen * 0.72, 0.030), new THREE.MeshBasicMaterial({ color: 0x5eead4 }));
+    runeSpine.position.y = 0.13 + bladeLen * 0.39;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.48 }));
+    halo.position.y = 0.62; halo.scale.set(0.56, 1.04, 1);
+    playerHandWeapon.add(blade, runeSpine, halo);
   } else {
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.82, 0.016), new THREE.MeshStandardMaterial({ color: 0xd0dce8, roughness: 0.24, metalness: 0.90 }));
-    blade.position.y = 0.52;
+    const blade = new THREE.Mesh(bladeGeo, new THREE.MeshStandardMaterial({ color: 0xd6e2ee, roughness: 0.22, metalness: 0.92 }));
+    blade.position.y = 0.13;
     playerHandWeapon.add(blade);
   }
 }
@@ -1198,15 +1245,15 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       });
     }
   });
-  // Grounded soft dark tire contact shadow + glowing LED headlights & rear crimson tail-lights
+  // Grounded matte dark asphalt shadow disc + glowing LED headlights & crimson rear tail-lights
   const carWrap = new THREE.Group();
   carWrap.add(m);
   const shMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(2.35, 4.45),
-    new THREE.MeshBasicMaterial({ color: 0x050810, transparent: true, opacity: 0.52, depthWrite: false })
+    new THREE.CircleGeometry(2.65, 36),
+    new THREE.MeshBasicMaterial({ color: 0x070a12, transparent: true, opacity: 0.78, depthWrite: false })
   );
   shMesh.rotation.x = -Math.PI / 2;
-  shMesh.position.y = 0.015;
+  shMesh.position.y = 0.022;
   carWrap.add(shMesh);
   const hlMat = new THREE.SpriteMaterial({ map: tealGlowTex, color: 0xe6f7ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
   for (const hx of [-0.62, 0.62]) {
@@ -1214,6 +1261,13 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
     hl.position.set(hx, 0.56, 2.02);
     hl.scale.set(0.75, 0.45, 1);
     carWrap.add(hl);
+  }
+  const tlMat = new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xff2a3c, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.9 });
+  for (const tx of [-0.58, 0.58]) {
+    const tl = new THREE.Sprite(tlMat);
+    tl.position.set(tx, 0.58, -1.98);
+    tl.scale.set(0.82, 0.36, 1);
+    carWrap.add(tl);
   }
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
@@ -1310,21 +1364,30 @@ function buildInteractiveObject3D(obj){
 
 function buildEnemy3D(enemy){
   const g = new THREE.Group();
+  const modelWrap = new THREE.Group();
+  if (enemy.is_boss) modelWrap.scale.setScalar(1.35);
+  g.add(modelWrap);
   const glbUrl = enemy.is_boss ? '/v1/media/files/boss_sentinel_3d.glb' : '/v1/media/files/orion_npc_3d.glb';
-  loadSkinnedCharacterGlb(glbUrl, g, 'Idle');
+  loadSkinnedCharacterGlb(glbUrl, modelWrap, 'Idle');
   const [ex, , ez] = enemy.pos || [10, 0, -8];
   const ey = groundHeightAt(ex, ez);
   g.position.set(ex, ey, ez);
   if (enemy.is_boss) {
-    // Pulsing red Boss Ground Telegraph Ring!
+    // Pulsing crimson Boss Ground Telegraph Ring + looming boss aura!
     const bossTelegraphRing = new THREE.Mesh(
-      new THREE.RingGeometry(1.75, 2.25, 36),
-      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.62, side: THREE.DoubleSide })
+      new THREE.RingGeometry(1.85, 2.45, 36),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.76, side: THREE.DoubleSide })
     );
     bossTelegraphRing.rotation.x = -Math.PI / 2;
-    bossTelegraphRing.position.y = 0.08;
+    bossTelegraphRing.position.y = 0.09;
     g.add(bossTelegraphRing);
     g.userData.telegraphRing = bossTelegraphRing;
+    const bossAura = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xff3b3b, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.52 })
+    );
+    bossAura.position.set(0, 1.85, 0);
+    bossAura.scale.set(3.2, 3.2, 1);
+    g.add(bossAura);
   }
   g.userData.rpgEnemy = enemy;
   g.userData.curHp = enemy.max_hp || 100;
@@ -2528,25 +2591,30 @@ window.__cereCameraPreset = (preset) => {
   autoOrbit = false;
   if (preset === 'wide_vista') {
     window.closeProximityPortrait();
+    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
     applyAtmosphere(0);
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
-    goalTarget = target = [playerX + 0.12, groundHeightAt(playerX, playerZ) + 1.24, playerZ - 0.12];
-    yaw = 0.06; pitch = 0.07; dist = 2.25;
+    updateEquippedWeaponVisual('aether_blade');
+    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.55;
+    goalTarget = target = [playerX, playerY + 1.24, playerZ];
+    yaw = -2.55; pitch = 0.08; dist = 2.25;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(1);
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.68, starterCar.z];
-    yaw = 0.92; pitch = 0.14; dist = 3.45;
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.65, starterCar.z];
+    yaw = -2.15; pitch = 0.10; dist = 3.25;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
-    applyAtmosphere(1);
+    applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    goalTarget = target = [playerX + 1.1, groundHeightAt(playerX, playerZ) + 1.15, playerZ - 1.2];
-    yaw = 0.68; pitch = 0.18; dist = 5.4;
-    window.rpgFight('boss_warden_vaelor', 'aether_slash');
+    playerX = 20.6; playerZ = -15.0; playerY = groundHeightAt(playerX, playerZ);
+    playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
+    goalTarget = target = [22.3, groundHeightAt(22.3, -16.5) + 1.25, -16.5];
+    yaw = 0.45; pitch = 0.16; dist = 5.8;
+    window.rpgFight('boss_arena_champion', 'aether_slash');
   }
 };
 
@@ -2909,6 +2977,11 @@ function animate(now){
 requestAnimationFrame(animate);
 })();
 """
+
+
+def build_three_pbr_js() -> str:
+    """Return the complete Three.js PBR engine script body (alias for render_three_pbr_engine_js)."""
+    return render_three_pbr_engine_js()
 
 
 def run_self_test() -> dict[str, Any]:
