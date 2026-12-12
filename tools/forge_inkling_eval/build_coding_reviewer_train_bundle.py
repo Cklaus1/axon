@@ -403,8 +403,18 @@ def _render_micode_trajectory(obj: dict[str, Any]) -> Optional[tuple[str, str]]:
                 continue
             kind = str(ev.get("kind") or "").strip()
             summary = str(ev.get("summary") or "").strip()
-            if kind:
-                parts.append(f"[{kind}] {summary}".rstrip())
+            args_preview = ev.get("args_preview")
+            output_preview = ev.get("output_preview")
+            line = f"[{kind}] {summary}".rstrip() if kind else summary
+            if isinstance(args_preview, str) and args_preview.strip():
+                line = (line + f" args={args_preview.strip()}").strip()
+            if isinstance(output_preview, str) and output_preview.strip():
+                line = (line + f" out={output_preview.strip()}").strip()
+            if line:
+                parts.append(line)
+    unified_diff = obj.get("unified_diff")
+    if isinstance(unified_diff, str) and unified_diff.strip():
+        parts.append(f"[unified_diff]\n{unified_diff.strip()}")
     attempts = obj.get("verify_attempts")
     if isinstance(attempts, list):
         for att in attempts:
@@ -1302,9 +1312,10 @@ class BuildBundleSelfTest(unittest.TestCase):
                 {"turn": 1, "text": "Adding _run_self_test() and re-running verify.", "input_tokens": 110, "output_tokens": 30},
             ],
             "events": [
-                {"kind": "tool_call", "summary": "bash"},
-                {"kind": "tool_result", "summary": "bash"},
+                {"kind": "tool_call", "summary": "bash", "args_preview": "grep -n self-test fusen_router.py"},
+                {"kind": "tool_result", "summary": "bash", "output_preview": "def main(): ..."},
             ],
+            "unified_diff": "--- a/fusen_router.py\n+++ b/fusen_router.py\n@@\n+def _run_self_test():\n+    return True\n",
             "verify_attempts": [
                 {"attempt": 0, "exit_code": 2, "ok": False, "output_tail": "unrecognized arguments: --self-test"},
                 {"attempt": 1, "exit_code": 0, "ok": True, "output_tail": "self_test_pass: true"},
@@ -1319,6 +1330,9 @@ class BuildBundleSelfTest(unittest.TestCase):
         self.assertIn("[turn 0] Reading fusen_router.py to locate main().", row["response"])
         self.assertIn("[tool_call] bash", row["response"])
         self.assertIn("[tool_result] bash", row["response"])
+        self.assertIn("args=grep -n self-test fusen_router.py", row["response"])
+        self.assertIn("out=def main(): ...", row["response"])
+        self.assertIn("[unified_diff]\n--- a/fusen_router.py", row["response"])
         self.assertIn("[verify attempt 0 exit=2 ok=False]\nunrecognized arguments: --self-test", row["response"])
         self.assertIn("self_test_pass: true", row["response"])
         self.assertEqual(row["wrong_acc"], 0)

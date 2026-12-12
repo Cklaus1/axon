@@ -529,8 +529,15 @@ def _micode_trajectory_messages(rec: dict[str, Any]) -> Optional[list[dict[str, 
                 continue
             kind = str(ev.get("kind") or "").strip()
             summary = str(ev.get("summary") or "").strip()
-            if kind:
-                tool_trace.append(f"[{kind}] {summary}".rstrip())
+            args_preview = ev.get("args_preview")
+            output_preview = ev.get("output_preview")
+            line = f"[{kind}] {summary}".rstrip() if kind else summary
+            if isinstance(args_preview, str) and args_preview.strip():
+                line = (line + f" args={args_preview.strip()}").strip()
+            if isinstance(output_preview, str) and output_preview.strip():
+                line = (line + f" out={output_preview.strip()}").strip()
+            if line:
+                tool_trace.append(line)
     turns = rec.get("turns")
     assistant_parts: list[str] = []
     if isinstance(turns, list):
@@ -566,7 +573,11 @@ def _micode_trajectory_messages(rec: dict[str, Any]) -> Optional[list[dict[str, 
                 for turn in turns:
                     if isinstance(turn, dict) and isinstance(turn.get("text"), str) and turn["text"].strip():
                         last_turn_text = turn["text"].strip()
-            messages.append({"role": "assistant", "content": (last_turn_text or "Repaired.")[0:1600] if last_turn_text else "Repaired."})
+            repair_text = last_turn_text or "Repaired."
+            unified_diff = rec.get("unified_diff")
+            if isinstance(unified_diff, str) and unified_diff.strip():
+                repair_text = (repair_text + "\n" + f"[unified_diff]\n{unified_diff.strip()}").strip()
+            messages.append({"role": "assistant", "content": repair_text[:2400]})
     return messages
 
 
@@ -1264,9 +1275,10 @@ class _SelfTest(unittest.TestCase):
                     {"turn": 1, "text": "Added _run_self_test(); verify passes.", "input_tokens": 12, "output_tokens": 8},
                 ],
                 "events": [
-                    {"kind": "tool_call", "summary": "bash"},
-                    {"kind": "tool_result", "summary": "bash"},
+                    {"kind": "tool_call", "summary": "bash", "args_preview": "grep -n self-test fusen_router.py"},
+                    {"kind": "tool_result", "summary": "bash", "output_preview": "def main(): ..."},
                 ],
+                "unified_diff": "--- a/fusen_router.py\n+++ b/fusen_router.py\n@@\n+def _run_self_test():\n+    return True\n",
                 "verify_attempts": [
                     {"attempt": 0, "exit_code": 2, "ok": False, "output_tail": "unrecognized arguments: --self-test"},
                     {"attempt": 1, "exit_code": 0, "ok": True, "output_tail": "self_test_pass: true"},
@@ -1290,11 +1302,15 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(msgs[1]["role"], "assistant")
             self.assertIn("[turn 0] Reading fusen_router.py.", msgs[1]["content"])
             self.assertIn("[tool_call] bash", msgs[1]["content"])
+            self.assertIn("args=grep -n self-test fusen_router.py", msgs[1]["content"])
+            self.assertIn("out=def main(): ...", msgs[1]["content"])
             self.assertEqual(msgs[2]["role"], "user")
             self.assertIn("Verify failed", msgs[2]["content"])
             self.assertIn("unrecognized arguments: --self-test", msgs[2]["content"])
             self.assertEqual(msgs[3]["role"], "assistant")
             self.assertIn("verify passes", msgs[3]["content"])
+            self.assertIn("[unified_diff]", msgs[3]["content"])
+            self.assertIn("+def _run_self_test():", msgs[3]["content"])
 
     def test_pad_packed_sequence_to_bucket(self) -> None:
         """Verify pad_packed_sequence_to_bucket pads 3864 -> 4096 with labels=-100 on all 232 padded tokens."""
