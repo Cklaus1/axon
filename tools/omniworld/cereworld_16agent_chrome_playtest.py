@@ -235,7 +235,7 @@ def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     cdp.eval_js("document.getElementById('cmd').value = 'invisible test toast';")
     cdp.click_selector("#btnBuild3D")
     time.sleep(0.4)
-    ov_ed = _check_visible_overlaps(cdp, ["#editorDock", "#buildToast"])
+    ov_ed = _check_visible_overlaps(cdp, ["#editorDock", "#buildToast", "#engagePanel", "#chatBox", "#playersPanel", "#huddleDock"])
     checks.update({"left_mutex": bool(left_mutex), "quests_chat_overlaps": ov_qc, "social_huddle_overlaps": ov_sh, "editor_toast_overlaps": ov_ed})
     if not left_mutex:
         p1.append("Left drawers failed mutual-exclusion invariant (Quests + Systems open simultaneously)")

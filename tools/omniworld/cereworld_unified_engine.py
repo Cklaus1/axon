@@ -443,6 +443,8 @@ body.editor-open #buildToast{top:102px}
 body.editor-open #chatBox{bottom:106px}
 #engagePanel{position:fixed;left:14px;top:56px;width:348px;max-height:calc(100vh - 130px);overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
 body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 375px)}
+body.editor-open #engagePanel,body.editor-open #gameDrawer{top:102px;max-height:calc(100vh - 210px)}
+body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{max-height:calc(100vh - 455px)}
 #engagePanel.open{display:block}
 .eg-sec{font-size:10.5px;color:#fcd34d;font-weight:800;letter-spacing:.05em;margin:10px 0 5px;text-transform:uppercase}
 .eg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;background:rgba(15,27,46,0.72);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
