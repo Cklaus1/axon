@@ -1965,5 +1965,110 @@ def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
             err_msg
         );
     }
+
+    #[test]
+    fn test_wave5_runtime_dispatch_admission_and_v5_v15_typing() {
+        use crate::ir::*;
+        use crate::machine::*;
+        use crate::verify::*;
+
+        // --- Part 1: admit_dispatch tests ---
+        let machine = MachineFile::evo_strix_halo_gfx1151();
+        let summary = StaticResourceSummary {
+            rounded_vgprs: 64, sgprs: 20, lds_bytes: 1024,
+            tmem_bytes: 0, kernarg_bytes: 64, required_features: vec!["wave32".into()],
+        };
+        // 1a: valid dispatch accepted
+        let r = machine.admit_dispatch(&summary, TargetArch::Gfx1151,
+            [1,1,1],[4,1,1], 0, 1, 19_185_664);
+        assert!(r.admitted, "valid dispatch should be admitted: {:?}", r.reject_reason);
+        assert!(r.reject_reason.is_none());
+        assert_eq!(r.schema, "axon.metal.dispatch_admission/1");
+        assert_eq!(r.live_node, "evo_strix_halo_gfx1151");
+        // 1b: reject undersized kfd_cwsr_backing_bytes
+        let r = machine.admit_dispatch(&summary, TargetArch::Gfx1151,
+            [1,1,1],[4,1,1], 0, 1, 100);
+        assert!(!r.admitted);
+        assert!(r.reject_reason.as_deref().unwrap().contains("CWSR"));
+        // 1c: reject lds_bytes + dynamic_shared_bytes > 65536
+        let r = machine.admit_dispatch(&summary, TargetArch::Gfx1151,
+            [1,1,1],[4,1,1], 65536, 1, 19_185_664);
+        assert!(!r.admitted);
+        assert!(r.reject_reason.as_deref().unwrap().contains("LDS overflow"));
+        // 1d: reject ISA mismatch
+        let r = machine.admit_dispatch(&summary, TargetArch::Sm120,
+            [1,1,1],[4,1,1], 0, 1, 19_185_664);
+        assert!(!r.admitted);
+        assert!(r.reject_reason.as_deref().unwrap().contains("ISA mismatch"));
+        // 1e: reject CTA register overflow
+        let big_summary = StaticResourceSummary {
+            rounded_vgprs: 256, sgprs: 20, lds_bytes: 0,
+            tmem_bytes: 0, kernarg_bytes: 0, required_features: vec![],
+        };
+        let r = machine.admit_dispatch(&big_summary, TargetArch::Gfx1151,
+            [1,1,1],[256,1,1], 0, 1, 19_185_664);
+        assert!(!r.admitted);
+        assert!(r.reject_reason.as_deref().unwrap().contains("CTA register overflow"));
+        // 1f: zero launch dimension
+        let r = machine.admit_dispatch(&summary, TargetArch::Gfx1151,
+            [0,1,1],[4,1,1], 0, 1, 19_185_664);
+        assert!(!r.admitted);
+        assert!(r.reject_reason.as_deref().unwrap().contains("zero launch"));
+
+        // --- Part 2: verify_module V15/V2 tightening ---
+        let ptr_global = || MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::I64,
+            layout: None, residency: None, noalias: false };
+        let mut mod_zero = MetalModule::new("test_zero_stack");
+        let k_zero = MetalKernel {
+            name: "k".into(), is_kernel: true, target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32, wave_size: 32, features: vec![],
+            refines: None, fast_math: false, domain: None, constant_time: false,
+            machine: None, no_frame: false, vgpr_limit: None, sgpr_limit: None,
+            lds_bytes: 0, tmem_bytes: 0,
+            params: vec![MetalParam { name: "p0".into(), ty: ptr_global(),
+                class: RegClass::Vgpr, pin: None }],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new("z0", MetalOp::ZeroStackSlot { slot: "p0".into() }),
+            ],
+        };
+        mod_zero.kernels.push(k_zero);
+        let rep = verify_module(&mod_zero, None, false);
+        assert!(!rep.passed);
+        assert!(rep.diagnostics.iter().any(|d|
+            d.rule == RuleId::V15 && d.message.contains("ZeroStackSlot requires ptr<stack")
+        ), "expected V15 ZeroStackSlot diagnostic, got: {:?}", rep.diagnostics);
+
+        // --- Part 3: DisjointBytes with float byte length ---
+        let mut mod_dj = MetalModule::new("test_disjoint");
+        let k_dj = MetalKernel {
+            name: "kd".into(), is_kernel: true, target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32, wave_size: 32, features: vec![],
+            refines: None, fast_math: false, domain: None, constant_time: false,
+            machine: None, no_frame: false, vgpr_limit: None, sgpr_limit: None,
+            lds_bytes: 0, tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "pa".into(), ty: ptr_global(), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "pb".into(), ty: ptr_global(), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "flen".into(), ty: MetalType::Scalar(ScalarType::F64),
+                    class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "blen".into(), ty: MetalType::Scalar(ScalarType::I64),
+                    class: RegClass::Vgpr, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new("dj", MetalOp::DisjointBytes {
+                    a: "pa".into(), a_bytes: "flen".into(),
+                    b: "pb".into(), b_bytes: "blen".into() }),
+            ],
+        };
+        mod_dj.kernels.push(k_dj);
+        let rep2 = verify_module(&mod_dj, None, false);
+        assert!(!rep2.passed);
+        assert!(rep2.diagnostics.iter().any(|d|
+            d.rule == RuleId::V2 && d.message.contains("DisjointBytes byte length")
+        ), "expected V2 DisjointBytes float diagnostic, got: {:?}", rep2.diagnostics);
+    }
+
 }
 

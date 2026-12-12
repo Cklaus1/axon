@@ -230,6 +230,88 @@ impl MachineFile {
         }
     }
 
+    pub fn admit_dispatch(
+        &self,
+        summary: &StaticResourceSummary,
+        live_isa: TargetArch,
+        grid_dim: [u32; 3],
+        wg_dim: [u32; 3],
+        dynamic_shared_bytes: u32,
+        bo_handles_verified: usize,
+        kfd_cwsr_backing_bytes: u32,
+    ) -> DispatchAdmissionReceipt {
+        let reject = |reason: &str| DispatchAdmissionReceipt {
+            schema: "axon.metal.dispatch_admission/1".into(),
+            live_node: self.node.clone(),
+            live_isa,
+            grid_dim,
+            wg_dim,
+            dynamic_shared_bytes,
+            bo_handles_verified,
+            kfd_cwsr_backing_bytes,
+            admitted: false,
+            reject_reason: Some(reason.to_string()),
+        };
+        // a) ISA mismatch
+        if live_isa != self.isa {
+            return reject(&format!(
+                "ISA mismatch: live_isa={:?} != machine isa={:?}",
+                live_isa, self.isa
+            ));
+        }
+        // b) Zero launch dimension
+        if grid_dim.contains(&0) || wg_dim.contains(&0) {
+            return reject("zero launch dimension: grid_dim and wg_dim must all be > 0");
+        }
+        // c) CTA register overflow
+        let threads_per_wg = wg_dim[0].saturating_mul(wg_dim[1]).saturating_mul(wg_dim[2]);
+        if !self.cta_regs_fit(summary.rounded_vgprs, threads_per_wg) {
+            return reject(&format!(
+                "CTA register overflow: rounded_vgprs={} threads_per_wg={} max_regs_per_cta={}",
+                summary.rounded_vgprs, threads_per_wg, self.max_regs_per_cta
+            ));
+        }
+        // d) LDS/shared memory overflow
+        if summary.lds_bytes.saturating_add(dynamic_shared_bytes) > self.lds_bytes_per_wg {
+            return reject(&format!(
+                "LDS overflow: lds_bytes={} + dynamic_shared_bytes={} > lds_bytes_per_wg={}",
+                summary.lds_bytes, dynamic_shared_bytes, self.lds_bytes_per_wg
+            ));
+        }
+        // e) TMEM overflow
+        if summary.tmem_bytes > self.tmem_bytes_per_cta {
+            return reject(&format!(
+                "TMEM overflow: tmem_bytes={} > tmem_bytes_per_cta={}",
+                summary.tmem_bytes, self.tmem_bytes_per_cta
+            ));
+        }
+        // f) Required features
+        for feat in &summary.required_features {
+            if !self.has_feature(feat) {
+                return reject(&format!("missing required feature: {feat}"));
+            }
+        }
+        // g) KFD CWSR backing
+        if self.kfd_cwsr_bytes > 0 && kfd_cwsr_backing_bytes < self.kfd_cwsr_bytes {
+            return reject(&format!(
+                "insufficient KFD CWSR backing: {} < required {}",
+                kfd_cwsr_backing_bytes, self.kfd_cwsr_bytes
+            ));
+        }
+        DispatchAdmissionReceipt {
+            schema: "axon.metal.dispatch_admission/1".into(),
+            live_node: self.node.clone(),
+            live_isa,
+            grid_dim,
+            wg_dim,
+            dynamic_shared_bytes,
+            bo_handles_verified,
+            kfd_cwsr_backing_bytes,
+            admitted: true,
+            reject_reason: None,
+        }
+    }
+
     pub fn from_preset(name: &str) -> Option<Self> {
         match name {
             "x86_64" | "host_x86_64_avx2" => Some(Self::x86_64_avx2()),

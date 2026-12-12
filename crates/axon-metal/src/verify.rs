@@ -2539,15 +2539,51 @@ fn verify_block(
                 continue;
             }
             MetalOp::DisjointBytes { a, a_bytes, b, b_bytes } => {
-                record_use(a, env, diags);
-                record_use(a_bytes, env, diags);
-                record_use(b, env, diags);
-                record_use(b_bytes, env, diags);
+                let a_info = record_use(a, env, diags);
+                let a_bytes_info = record_use(a_bytes, env, diags);
+                let b_info = record_use(b, env, diags);
+                let b_bytes_info = record_use(b_bytes, env, diags);
+                // V2: a and b must be pointer types
+                if let Some((ty, _, _)) = &a_info {
+                    if !matches!(ty.strip_secret(), MetalType::Ptr { .. }) {
+                        push_diag(diags, RuleId::V2, &k.name, &node.id,
+                            format!("DisjointBytes requires pointer bases, got {:?} for `{a}`", ty.strip_secret()));
+                    }
+                }
+                if let Some((ty, _, _)) = &b_info {
+                    if !matches!(ty.strip_secret(), MetalType::Ptr { .. }) {
+                        push_diag(diags, RuleId::V2, &k.name, &node.id,
+                            format!("DisjointBytes requires pointer bases, got {:?} for `{b}`", ty.strip_secret()));
+                    }
+                }
+                // V2: a_bytes and b_bytes must be non-float integer scalars
+                if let Some((ty, _, _)) = &a_bytes_info {
+                    if ty.is_float() {
+                        push_diag(diags, RuleId::V2, &k.name, &node.id,
+                            format!("DisjointBytes byte length `{a_bytes}` must be integer, got float {:?}", ty.strip_secret()));
+                    }
+                }
+                if let Some((ty, _, _)) = &b_bytes_info {
+                    if ty.is_float() {
+                        push_diag(diags, RuleId::V2, &k.name, &node.id,
+                            format!("DisjointBytes byte length `{b_bytes}` must be integer, got float {:?}", ty.strip_secret()));
+                    }
+                }
                 // Record the disjoint predicate for use by If conditions
                 env.disjoint_preds.insert(node.id.clone(), (a.clone(), b.clone()));
             }
             MetalOp::ZeroStackSlot { slot } => {
-                record_use(slot, env, diags);
+                let slot_info = record_use(slot, env, diags);
+                // V15: slot must be ptr<stack, T>
+                if let Some((ty, _, _)) = &slot_info {
+                    match ty.strip_secret() {
+                        MetalType::Ptr { space: AddrSpace::Stack, .. } => {}
+                        other => {
+                            push_diag(diags, RuleId::V15, &k.name, &node.id,
+                                format!("ZeroStackSlot requires ptr<stack, T> operand, got {:?} for `{slot}`", other));
+                        }
+                    }
+                }
                 // V15: Remove the slot from secret stack slots (it's been zeroed)
                 env.secret_stack_slots.remove(slot);
             }
