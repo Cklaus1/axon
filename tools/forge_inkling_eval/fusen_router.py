@@ -7597,6 +7597,22 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/engagement/dashboard" or self.path.startswith("/v1/engagement/dashboard?"):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_engagement_engine import EngagementEngineStore  # type: ignore[import-not-found]
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    uid = str((qs.get("user") or ["cklaus"])[0])
+                    wid = str((qs.get("world") or ["aethergate_frontier"])[0])
+                    sid = str((qs.get("shard") or ["shard_1"])[0])
+                    out = EngagementEngineStore().get_player_dashboard(uid, world_id=wid, shard_id=sid, tenant_store=WorldTenantStore())
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"engagement/dashboard: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds/lobby" or self.path.startswith("/v1/worlds/lobby?"):
                 try:
                     _ensure_omniworld_path()
@@ -8293,6 +8309,95 @@ def make_handler(engine: FusenRouterEngine):
                 shape = "anthropic"
             elif self.path.startswith("/v1/chat/completions"):
                 shape = "openai"
+            elif self.path in ("/v1/engagement/event", "/v1/engagement/streak/claim", "/v1/engagement/daily/claim", "/v1/engagement/friends"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    _ensure_omniworld_path()
+                    from cereworld_engagement_engine import EngagementEngineStore  # type: ignore[import-not-found]
+                    eng = EngagementEngineStore()
+                    if self.path == "/v1/engagement/event":
+                        res = eng.record_event(
+                            user_id=str(body.get("user_id") or "cklaus"),
+                            event=str(body.get("event") or ""),
+                            world_id=str(body.get("world_id") or "aethergate_frontier"),
+                            party_bonus=bool(body.get("party_bonus", False)),
+                        )
+                    elif self.path == "/v1/engagement/streak/claim":
+                        res = eng.claim_daily_streak(str(body.get("user_id") or "cklaus"))
+                    elif self.path == "/v1/engagement/daily/claim":
+                        res = eng.claim_daily_quest(str(body.get("user_id") or "cklaus"), str(body.get("quest_id") or ""))
+                    else:
+                        act = str(body.get("action") or "add").lower()
+                        if act == "remove":
+                            res = eng.remove_friend(str(body.get("user_id") or "cklaus"), str(body.get("friend_id") or ""))
+                        else:
+                            res = eng.add_friend(str(body.get("user_id") or "cklaus"), str(body.get("friend_id") or ""))
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"engagement: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and ("/community/" in self.path and self.path.endswith("/like")):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 6 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "community":
+                        self._send(400, "application/json", json.dumps({"error": "invalid community like path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_engagement_engine import EngagementEngineStore  # type: ignore[import-not-found]
+                    res = EngagementEngineStore().like_community_item(parts[2], parts[4], str(body.get("voter_id") or "cklaus"))
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"community/like: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and (self.path.endswith("/community") or self.path.endswith("/leaderboard") or self.path.endswith("/events")):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid engagement world path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_engagement_engine import EngagementEngineStore  # type: ignore[import-not-found]
+                    eng = EngagementEngineStore()
+                    if parts[3] == "community":
+                        item = eng.post_community_item(
+                            world_id=parts[2],
+                            author_id=str(body.get("author_id") or "cklaus"),
+                            kind=str(body.get("kind") or "blueprint"),
+                            title=str(body.get("title") or ""),
+                            image_url=str(body.get("image_url") or ""),
+                            blueprint_entities=body.get("blueprint_entities") if isinstance(body.get("blueprint_entities"), list) else [],
+                            description=str(body.get("description") or ""),
+                        )
+                        res = {"ok": True, "item": item}
+                    elif parts[3] == "leaderboard":
+                        res = eng.record_score(parts[2], str(body.get("board") or "architect_score"), str(body.get("user_id") or "cklaus"), float(body.get("score") or 0))
+                    else:
+                        ev = eng.schedule_event(
+                            world_id=parts[2],
+                            actor_id=str(body.get("actor_id") or "cklaus"),
+                            title=str(body.get("title") or ""),
+                            description=str(body.get("description") or ""),
+                            bonus_label=str(body.get("bonus_label") or "Live Event"),
+                            hours_duration=int(body.get("hours_duration") or 48),
+                        )
+                        res = {"ok": True, "event": ev}
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/engagement: {exc}"}).encode("utf-8"))
+                return
             elif self.path == "/v1/worlds/create":
                 try:
                     raw_in = self.rfile.read(length)

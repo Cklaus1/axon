@@ -1855,7 +1855,9 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
       <div class="prof-tabs">
         <button type="button" class="prof-tab active" id="tabBtnReviews" onclick="setProfTab('paneReviews',this)">Player Reviews</button>
         <button type="button" class="prof-tab" id="tabBtnServers" onclick="setProfTab('paneServers',this)">Servers &amp; Shards</button>
-        <button type="button" class="prof-tab" id="tabBtnUpdates" onclick="setProfTab('paneUpdates',this)">Updates &amp; Changelog</button>
+        <button type="button" class="prof-tab" id="tabBtnCommunity" onclick="setProfTab('paneCommunity',this)">Community &amp; Blueprints</button>
+        <button type="button" class="prof-tab" id="tabBtnLeaders" onclick="setProfTab('paneLeaders',this)">Leaderboards &amp; Events</button>
+        <button type="button" class="prof-tab" id="tabBtnUpdates" onclick="setProfTab('paneUpdates',this)">Updates</button>
       </div>
 
       <div class="tab-pane active" id="paneReviews">
@@ -1893,6 +1895,31 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
         </div>
         <p style="margin:0 0 12px;color:var(--muted);font-size:12.5px;">Join a public instance or spin up a private VIP shard for your squad. Human player counts and AI citizens are always displayed transparently.</p>
         <div id="shardList"></div>
+      </div>
+
+      <div class="tab-pane" id="paneCommunity">
+        <div class="sec-head">
+          <h2>Community Hub &amp; 3D Blueprint Workshop</h2>
+        </div>
+        <div class="review-form">
+          <div style="font-weight:700;margin-bottom:8px;font-size:13px;">Publish a 3D Blueprint or Screenshot</div>
+          <input id="commTitle" placeholder="Blueprint or Snapshot title (e.g. Obsidian Sky Bridge)"/>
+          <textarea id="commDesc" rows="2" placeholder="Describe your build or shot..."></textarea>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-weight:700;" onclick="publishCommunityItem()">Publish to Workshop</button>
+          </div>
+        </div>
+        <div id="communityList">Loading community blueprints &amp; screenshots...</div>
+      </div>
+
+      <div class="tab-pane" id="paneLeaders">
+        <div class="sec-head">
+          <h2>LiveOps Events, Leaderboards &amp; Rare Badges</h2>
+        </div>
+        <div id="eventsBox" style="margin-bottom:14px;"></div>
+        <div id="leaderboardsBox" style="margin-bottom:14px;"></div>
+        <div style="font-weight:700;font-size:13.5px;margin-bottom:8px;">Global Achievements &amp; Rarity %</div>
+        <div id="badgesBox"></div>
       </div>
 
       <div class="tab-pane" id="paneUpdates">
@@ -2222,10 +2249,88 @@ window.scrollToTeam = function(){{ document.getElementById('teamPanel').scrollIn
 const invTok = new URLSearchParams(window.location.search).get('invite');
 if (invTok) document.getElementById('inviteBanner').style.display = 'flex';
 
+async function loadEngagementForProfile(){{
+  try {{
+    const r = await fetch('/v1/engagement/dashboard?user=cklaus&world=' + encodeURIComponent(PROFILE.world_id));
+    if (!r.ok) return;
+    const d = await r.json();
+    const cBox = document.getElementById('communityList');
+    if (cBox) {{
+      const items = d.community_items || [];
+      cBox.innerHTML = items.length ? items.map(it => `
+        <div class="rev-card">
+          <div class="rev-head">
+            <strong>${{esc(it.title)}} <span class="role-tag" style="margin-left:5px">${{esc(it.kind)}}</span></strong>
+            <span class="rev-meta">by @${{esc(it.author_id)}}</span>
+          </div>
+          <img src="${{esc(it.image_url)}}" alt="${{esc(it.title)}}" style="width:100%;max-height:180px;object-fit:cover;border-radius:8px;margin-bottom:8px;"/>
+          <p class="rev-body" style="margin:0 0 10px">${{esc(it.description)}}</p>
+          <div class="rev-foot">
+            <button type="button" class="vote-btn" onclick="likeCommunityItem('${{esc(it.item_id)}}')">❤️ Like (${{it.likes || 0}})</button>
+            ${{it.kind==='blueprint' ? `<a class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-size:11.5px;padding:4px 10px;" href="/v1/media/omni-viewer?world=${{encodeURIComponent(PROFILE.world_id)}}&import_bp=${{encodeURIComponent(it.item_id)}}">Import Blueprint in 3D</a>` : ''}}
+          </div>
+        </div>
+      `).join('') : '<div style="color:#94a3b8;">No community items yet — publish the first blueprint!</div>';
+    }}
+    const evBox = document.getElementById('eventsBox');
+    if (evBox) {{
+      const evs = d.events || [];
+      evBox.innerHTML = evs.map(e => `
+        <div class="rev-card" style="border-color:rgba(245,158,11,.55);background:rgba(45,24,8,.45)">
+          <div class="rev-head"><strong style="color:#fcd34d">🔥 ${{esc(e.title)}}</strong><span class="role-tag owner">${{esc(e.bonus_label)}}</span></div>
+          <p class="rev-body" style="margin:0">${{esc(e.description)}}</p>
+        </div>
+      `).join('');
+    }}
+    const lbBox = document.getElementById('leaderboardsBox');
+    if (lbBox) {{
+      const lbs = d.leaderboards || {{}};
+      lbBox.innerHTML = Object.entries(lbs).map(([bn, rows]) => `
+        <div class="rev-card">
+          <strong style="color:var(--accent);text-transform:uppercase;font-size:12px;">🏆 ${{esc(bn.replace(/_/g,' '))}}</strong>
+          <div style="margin-top:8px">${{(rows||[]).map(rw => `<div class="member-row"><span>#${{rw.rank}} <strong>@${{esc(rw.user_id)}}</strong></span><strong style="color:#fde68a">${{rw.score}}</strong></div>`).join('')}}</div>
+        </div>
+      `).join('');
+    }}
+    const bBox = document.getElementById('badgesBox');
+    if (bBox) {{
+      bBox.innerHTML = (d.achievements || []).map(a => `
+        <div class="member-row">
+          <div><strong>${{esc(a.icon)}} ${{esc(a.name)}}</strong> <span style="color:#94a3b8;font-size:11.5px">— ${{esc(a.desc)}}</span></div>
+          <span class="role-tag">${{a.rarity_pct}}% of players</span>
+        </div>
+      `).join('');
+    }}
+  }} catch (_) {{}}
+}}
+
+window.likeCommunityItem = async function(itemId){{
+  const voter = (document.getElementById('revAuthor') && document.getElementById('revAuthor').value.trim()) || 'cklaus';
+  await fetch('/v1/worlds/' + encodeURIComponent(PROFILE.world_id) + '/community/' + encodeURIComponent(itemId) + '/like', {{
+    method: 'POST', headers: {{'Content-Type':'application/json'}}, body: JSON.stringify({{voter_id: voter}}),
+  }});
+  await loadEngagementForProfile();
+}};
+
+window.publishCommunityItem = async function(){{
+  const ttl = document.getElementById('commTitle').value.trim();
+  const desc = document.getElementById('commDesc').value.trim();
+  const author = (document.getElementById('revAuthor') && document.getElementById('revAuthor').value.trim()) || 'cklaus';
+  if (ttl.length < 3) return;
+  await fetch('/v1/worlds/' + encodeURIComponent(PROFILE.world_id) + '/community', {{
+    method: 'POST', headers: {{'Content-Type':'application/json'}},
+    body: JSON.stringify({{author_id: author, kind: 'blueprint', title: ttl, description: desc, image_url: PROFILE.thumbnail_url, blueprint_entities: [{{kind:'tower', label:ttl, x:0, z:9, scale:1.0}}]}}),
+  }});
+  document.getElementById('commTitle').value = '';
+  document.getElementById('commDesc').value = '';
+  await loadEngagementForProfile();
+}};
+
 renderHeader();
 renderThumbs();
 renderMembers();
 renderReviews();
+loadEngagementForProfile();
 </script>
 </body>
 </html>"""

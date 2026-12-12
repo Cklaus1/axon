@@ -393,7 +393,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 #gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
 #gameHudPill button{background:#0f2a3f;color:#c8f4ff;border:1px solid rgba(46,232,200,0.4);border-radius:6px;padding:2px 8px;font-size:10.5px;cursor:pointer}
 #gameHudPill button:hover{background:#184a5e;color:#fff}
-#minimapWrap{position:fixed;bottom:102px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
+#minimapWrap{position:fixed;top:54px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
 #minimapWrap.open{display:block}
 #minimapCv{width:152px;height:152px;border-radius:6px;display:block}
 #gameDrawer{position:fixed;top:60px;left:14px;width:332px;max-height:68vh;overflow-y:auto;z-index:24;display:none;background:rgba(6,14,26,0.94);border:1px solid rgba(46,232,200,0.45);border-radius:12px;padding:12px;font-size:11.5px;color:#dffbff;backdrop-filter:blur(10px);box-shadow:0 16px 42px rgba(0,0,0,0.58)}
@@ -430,7 +430,14 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .pl-acts button{background:#0b1a2e;color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer}
 .pl-acts button:hover{border-color:#2dd4bf;color:#fff}
 .pl-acts button.mod{border-color:rgba(248,113,113,0.45);color:#fca5a5}
-#chatBox{position:fixed;left:12px;bottom:58px;width:336px;z-index:20;display:none;flex-direction:column;background:rgba(8,14,26,0.84);border:1px solid rgba(45,212,191,0.32);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px}
+#chatBox{position:fixed;left:12px;bottom:108px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px}
+#engagePanel{position:fixed;left:12px;top:54px;width:348px;max-height:70vh;overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
+#engagePanel.open{display:block}
+.eg-sec{font-size:10.5px;color:#fcd34d;font-weight:800;letter-spacing:.05em;margin:10px 0 5px;text-transform:uppercase}
+.eg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;background:rgba(15,27,46,0.72);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
+.eg-cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:6px}
+.eg-day{text-align:center;padding:4px 2px;border-radius:6px;background:rgba(15,27,46,0.8);border:1px solid rgba(148,163,184,0.18);font-size:10px}
+.eg-day.done{border-color:#4ade80;background:rgba(34,197,94,0.2);color:#86efac}
 #chatBox.open{display:flex}
 #chatLog{max-height:150px;overflow-y:auto;margin-bottom:6px;display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:1.35}
 .ch-msg{padding:3px 6px;border-radius:6px;background:rgba(15,27,46,0.55)}
@@ -572,10 +579,32 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   </div>
 </div>
 <div id="minimapWrap"><canvas id="minimapCv"></canvas></div>
+<div id="engagePanel">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+    <strong style="color:#fcd34d;font-size:13px;" id="egHead">QUESTS, STREAK &amp; FRIENDS</strong>
+    <button type="button" class="btn" style="padding:2px 7px;" onclick="toggleEngagePanel(false)">✕</button>
+  </div>
+  <div id="egRecap" style="background:rgba(45,212,191,0.12);border:1px solid rgba(45,212,191,0.3);border-radius:8px;padding:7px 9px;font-size:11.5px;color:#ccfbf1;margin-bottom:6px;">Loading Melete recap...</div>
+  <div class="eg-sec">⚡ 30-SECOND STARTER QUEST</div>
+  <div id="egStarter"></div>
+  <div class="eg-sec" style="display:flex;justify-content:space-between;align-items:center;"><span>🔥 7-DAY LOGIN STREAK</span><button type="button" class="btn" id="btnClaimStreak" style="padding:2px 8px;font-size:10.5px;" onclick="claimDailyStreakNow()">Claim Today</button></div>
+  <div class="eg-cal" id="egStreakCal"></div>
+  <div class="eg-sec">🎯 DAILY QUESTS</div>
+  <div id="egDaily"></div>
+  <div class="eg-sec" id="egFriendsHead">🤝 FRIENDS &amp; PARTY BUFF</div>
+  <div id="egFriends"></div>
+  <div style="display:flex;gap:5px;margin-top:4px;">
+    <input id="egAddFriend" placeholder="Add friend handle..." style="flex:1;background:#07101d;color:#fff;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:4px 7px;font-size:11px;"/>
+    <button type="button" class="btn" style="padding:3px 8px;font-size:10.5px;" onclick="addFriendNow()">Add</button>
+  </div>
+  <div class="eg-sec">🏆 ACHIEVEMENTS (GLOBAL RARITY %)</div>
+  <div id="egBadges"></div>
+</div>
 <div id="gameHudPill">
   <span class="gh-hp" id="hudHp">HP 100</span>
   <span class="gh-gold" id="hudGold">Gold 250</span>
   <span id="hudRes">Stone 40 · Wood 32</span>
+  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>
   <button type="button" onclick="toggleMinimap()">Map (M)</button>
   <button id="btnWorldAudio" type="button" onclick="toggleWorldAudio()" title="Toggle 3D spatial footsteps, car engine & adaptive biome music">Audio: ON</button>
 </div>
@@ -2247,6 +2276,7 @@ function enterVehicle(obj){
   const nm = document.getElementById('driveName');
   if (nm) nm.textContent = obj.label || obj.archKind;
   showToast('Driving ' + (obj.label || obj.archKind) + '! W/S gas & reverse, A/D steer, Space brake, F/Esc exit.', {});
+  if (window.reportEngagementEvent) window.reportEngagementEvent('drive_vehicle');
 }
 function exitVehicle(){
   if (!driving || !driveObj) return;
@@ -2868,6 +2898,7 @@ window.sendWorldChat = async function(){
   });
   const d = await r.json();
   if (!r.ok) { showToast('Chat: ' + (d.error || 'blocked'), {warn:true}); return; }
+  if (window.reportEngagementEvent) window.reportEngagementEvent('chat_sent');
   pollWorldChat();
 };
 const _chatInp = document.getElementById('chatInput');
@@ -3156,10 +3187,131 @@ window.leaveHuddle = async function(){
       };
       sendPresence();
       setInterval(sendPresence, 45000);
+// Wave 7 Player Engagement Hub: 30s Starter Quest, 7-Day Streak, Daily Quests, Badges (% Rarity), Friends & Blueprint Import
+let lastEngageDash = null;
+window.toggleEngagePanel = function(force){
+  const el = document.getElementById('engagePanel');
+  if (!el) return;
+  const open = (typeof force === 'boolean') ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  if (open) refreshEngageDashboard();
+};
+
+async function refreshEngageDashboard(){
+  try {
+    const r = await fetch('/v1/engagement/dashboard?user=' + encodeURIComponent(activePlayerId) + '&world=' + encodeURIComponent(activeWorldId) + '&shard=' + encodeURIComponent(activeShardId));
+    if (!r.ok) return;
+    const d = await r.json();
+    lastEngageDash = d;
+    window.__engageDash = d;
+    const rec = document.getElementById('egRecap');
+    if (rec) rec.textContent = d.mel_welcome_recap || '';
+    const stBox = document.getElementById('egStarter');
+    if (stBox) {
+      stBox.innerHTML = (d.starter_quest || []).map(s =>
+        `<div class="eg-row"><span>${s.done ? '✅' : '⬜'} ${escHtml(s.title)}</span><span style="color:#fde68a;font-size:10.5px">+${s.reward_gold}g</span></div>`
+      ).join('');
+    }
+    const cal = document.getElementById('egStreakCal');
+    const stk = d.streak || {current_day:0, claimed_today:false, calendar:[]};
+    if (cal) {
+      cal.innerHTML = (stk.calendar || []).map(c =>
+        `<div class="eg-day ${c.day <= stk.current_day ? 'done' : ''}"><strong>D${c.day}</strong><br>${c.reward_gold}g</div>`
+      ).join('');
+    }
+    const csBtn = document.getElementById('btnClaimStreak');
+    if (csBtn) { csBtn.disabled = !!stk.claimed_today; csBtn.textContent = stk.claimed_today ? 'Claimed ✓' : 'Claim Today'; }
+    const dqBox = document.getElementById('egDaily');
+    if (dqBox) {
+      dqBox.innerHTML = (d.daily_quests || []).map(q =>
+        `<div class="eg-row"><span>${escHtml(q.title)} (${q.progress}/${q.target})</span>` +
+        (q.claimed ? '<span style="color:#4ade80;font-size:10.5px">Done ✓</span>' : (q.completed ? `<button type="button" class="btn" style="padding:2px 7px;font-size:10px;" data-qid="${escHtml(q.id)}" onclick="claimDailyQuestNow(this.dataset.qid)">Claim +${q.reward_gold}g</button>` : `<span style="color:#94a3b8;font-size:10px">+${q.reward_gold}g</span>`)) +
+        `</div>`
+      ).join('');
+    }
+    const fh = document.getElementById('egFriendsHead');
+    if (fh) fh.textContent = '🤝 FRIENDS ' + (d.party_active ? '(+15% PARTY BUFF ACTIVE!)' : '(& +15% PARTY BUFF)');
+    const frBox = document.getElementById('egFriends');
+    if (frBox) {
+      const fr = d.friends || [];
+      frBox.innerHTML = fr.length ? fr.map(f =>
+        `<div class="eg-row"><span>${f.online ? '🟢' : '⚫'} <strong>@${escHtml(f.user_id)}</strong> ${f.online ? ('· ' + escHtml(f.world_title)) : 'offline'}</span>` +
+        (f.online ? `<a class="btn" style="padding:2px 7px;font-size:10px;text-decoration:none" href="${escHtml(f.join_url)}">Join</a>` : '') +
+        `</div>`
+      ).join('') : '<div style="color:#64748b;font-size:11px;">Add a friend below to unlock +15% squad gold &amp; XP!</div>';
+    }
+    const bdBox = document.getElementById('egBadges');
+    if (bdBox) {
+      bdBox.innerHTML = (d.achievements || []).slice(0, 6).map(a =>
+        `<div class="eg-row" style="opacity:${a.unlocked ? 1 : 0.6}"><span>${escHtml(a.icon)} <strong>${escHtml(a.name)}</strong></span><span style="color:#5eead4;font-size:10px">${a.unlocked ? '✓ ' : ''}${a.rarity_pct}%</span></div>`
+      ).join('');
+    }
+    const impId = new URLSearchParams(window.location.search).get('import_bp');
+    if (impId && !window.__importedBpDone) {
+      window.__importedBpDone = true;
+      const bp = (d.community_items || []).find(it => it.item_id === impId);
+      if (bp && Array.isArray(bp.blueprint_entities)) {
+        for (const e of bp.blueprint_entities) {
+          addSpawnedMesh(e.kind || 'tower', Number(e.x || 0), Number(e.z || 8), [0.22, 0.96, 0.80], e.label || bp.title, e.kind || 'tower');
+        }
+        showToast('✓ Imported Community Blueprint: ' + bp.title + '!', {});
+      }
+    }
+  } catch (_) {}
+}
+
+window.reportEngagementEvent = async function(evName){
+  try {
+    const r = await fetch('/v1/engagement/event', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({user_id: activePlayerId, event: evName, world_id: activeWorldId, party_bonus: Boolean(lastEngageDash && lastEngageDash.party_active)}),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d.newly_unlocked_badges && d.newly_unlocked_badges.length) {
+      showToast('🏆 Achievement Unlocked: ' + d.newly_unlocked_badges.join(', ') + '!', {duration: 5000});
+      OmniAudio.playChime(659);
+    }
+    if (document.getElementById('engagePanel')?.classList.contains('open')) refreshEngageDashboard();
+  } catch (_) {}
+};
+
+window.claimDailyStreakNow = async function(){
+  const r = await fetch('/v1/engagement/streak/claim', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({user_id: activePlayerId}),
+  });
+  const d = await r.json();
+  if (r.ok) {
+    showToast(d.already_claimed ? "Already claimed today's login streak!" : ('🔥 Day ' + d.streak_day + ' Claimed: +' + d.reward.reward_gold + 'g & ' + d.reward.bonus_item + '!'), {});
+    refreshEngageDashboard();
+  }
+};
+
+window.claimDailyQuestNow = async function(qid){
+  const r = await fetch('/v1/engagement/daily/claim', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({user_id: activePlayerId, quest_id: qid}),
+  });
+  if (r.ok) { showToast('✓ Daily Quest reward claimed!', {}); refreshEngageDashboard(); }
+};
+
+window.addFriendNow = async function(){
+  const inp = document.getElementById('egAddFriend');
+  const fid = (inp && inp.value.trim()) || '';
+  if (!fid) return;
+  const r = await fetch('/v1/engagement/friends', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({user_id: activePlayerId, friend_id: fid, action: 'add'}),
+  });
+  if (r.ok) { inp.value = ''; showToast('🤝 Added @' + fid + ' as a friend!', {}); refreshEngageDashboard(); }
+};
+
       refreshPlayersRoster();
       setInterval(refreshPlayersRoster, 6000);
       pollWorldChat();
       setInterval(pollWorldChat, 2500);
+      refreshEngageDashboard();
     }
   } catch (_) {}
 })();
