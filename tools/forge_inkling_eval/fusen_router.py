@@ -8030,7 +8030,7 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", payload)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/state: {exc}"}).encode("utf-8"))
-            elif self.path in ("/omnisurface", "/omnisurface/", "/v1/omnisurface") or self.path.startswith("/omnisurface?"):
+            elif self.path in ("/omnisurface", "/omnisurface/", "/v1/omnisurface") or self.path.startswith("/omnisurface?") or self.path.startswith("/v1/omnisurface?"):
                 try:
                     _ensure_omniworld_path()
                     from omnisurface_web_app import render_omnisurface_html  # type: ignore[import-not-found]
