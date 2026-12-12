@@ -2500,6 +2500,7 @@ fn r51_t1d_compile_has_two_callers() {
         r51_fns(&calls),
         [
             "interp/vm/metal_tier.rs::try_compile",
+            "interp/vm/metal_tier.rs::try_compile_counted_acc",
             "interp/vm/mod.rs::compile_entry",
             "interp/vm/mod.rs::compile_lambda"
         ],

@@ -850,6 +850,124 @@ pub(in crate::interp) struct PureLoop<'p> {
     code: OnceCell<Option<LoopCode>>,
     /// The bulk path for a fill or a count shape (spec §4 S13).
     bulk: Option<Bulk<'p>>,
+    /// Wave S1: optional native `axon-metal` `CountedLoop` JIT tier for scalar
+    /// `i64` accumulator loops (`while` and `for`).
+    #[cfg(feature = "metal-jit")]
+    metal_acc: Option<MetalAccLoop<'p>>,
+    #[cfg(feature = "metal-jit")]
+    metal_tier: OnceCell<Option<super::metal_tier::MetalLoopTier>>,
+}
+
+#[cfg(feature = "metal-jit")]
+struct MetalAccLoop<'p> {
+    iv: Option<Var<'p>>,
+    end: Option<Leaf<'p>>,
+    acc: Var<'p>,
+    mul_k: i64,
+    add_c: i64,
+    step: i64,
+    is_sub: bool,
+}
+
+#[cfg(feature = "metal-jit")]
+impl<'p> MetalAccLoop<'p> {
+    /// Parse linear term in `iv`: `iv`, `const`, `iv * const`, `const * iv`,
+    /// `iv * const + const`, `iv + const`, `const + iv`.
+    fn parse_linear_term(p: &Pure<'p>, iv: &Var<'p>) -> Option<(i64, i64)> {
+        match p {
+            Pure::Int(c) => Some((0, *c)),
+            Pure::Local(v) if (v.s, v.slot) == (iv.s, iv.slot) => Some((1, 0)),
+            Pure::Bin(BinOp::Mul, args) => match (&args[0], &args[1]) {
+                (Pure::Local(v), Pure::Int(k)) | (Pure::Int(k), Pure::Local(v))
+                    if (v.s, v.slot) == (iv.s, iv.slot) =>
+                {
+                    Some((*k, 0))
+                }
+                _ => None,
+            },
+            Pure::Bin(BinOp::Add, args) => {
+                if let (Some((m0, c0)), Pure::Int(c1)) = (Self::parse_linear_term(&args[0], iv), &args[1]) {
+                    c0.checked_add(*c1).map(|c| (m0, c))
+                } else if let (Pure::Int(c0), Some((m1, c1))) = (&args[0], Self::parse_linear_term(&args[1], iv)) {
+                    c0.checked_add(c1).map(|c| (m1, c))
+                } else {
+                    None
+                }
+            }
+            Pure::Bin(BinOp::Sub, args) => {
+                if let (Some((m0, c0)), Pure::Int(c1)) = (Self::parse_linear_term(&args[0], iv), &args[1]) {
+                    c0.checked_sub(*c1).map(|c| (m0, c))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_acc_update(stmt: &PureStmt<'p>, iv: &Var<'p>) -> Option<(Var<'p>, i64, i64, bool)> {
+        let PureStmt::Set { var: acc, is_let: false, value: Pure::Bin(op, args) } = stmt else {
+            return None;
+        };
+        if (acc.s, acc.slot) == (iv.s, iv.slot) {
+            return None;
+        }
+        let is_sub = match op {
+            BinOp::Add => false,
+            BinOp::Sub => true,
+            _ => return None,
+        };
+        if is_local(&args[0], acc) {
+            let (mul_k, add_c) = Self::parse_linear_term(&args[1], iv)?;
+            return Some((*acc, mul_k, add_c, is_sub));
+        }
+        if !is_sub && is_local(&args[1], acc) {
+            let (mul_k, add_c) = Self::parse_linear_term(&args[0], iv)?;
+            return Some((*acc, mul_k, add_c, false));
+        }
+        None
+    }
+
+    fn recognise(
+        cond: Option<&Pure<'p>>,
+        for_: Option<(Var<'p>, bool)>,
+        body: &[PureStmt<'p>],
+    ) -> Option<Self> {
+        match (cond, for_, body) {
+            // `while iv < end { acc = acc +/- term; iv = iv + step }`
+            (Some(Pure::Bin(BinOp::Lt, test)), None, [s0, s1]) => {
+                let Pure::Local(iv) = &test[0] else {
+                    return None;
+                };
+                let (acc, mul_k, add_c, is_sub) = Self::parse_acc_update(s0, iv)?;
+                let PureStmt::Set { var: iv2, is_let: false, value: Pure::Bin(BinOp::Add, step_args) } = s1 else {
+                    return None;
+                };
+                if (iv2.s, iv2.slot) != (iv.s, iv.slot) {
+                    return None;
+                }
+                let step = match (&step_args[0], &step_args[1]) {
+                    (Pure::Local(v), Pure::Int(k)) | (Pure::Int(k), Pure::Local(v))
+                        if (v.s, v.slot) == (iv.s, iv.slot) && *k > 0 =>
+                    {
+                        *k
+                    }
+                    _ => return None,
+                };
+                let end = Leaf::of(&test[1], &[*iv, acc])?;
+                if matches!(end, Leaf::Lit(Scalar::Float(_) | Scalar::Bool(_))) {
+                    return None;
+                }
+                Some(Self { iv: Some(*iv), end: Some(end), acc, mul_k, add_c, step, is_sub })
+            }
+            // `for iv in lo..hi { acc = acc +/- term }` (non-inclusive)
+            (None, Some((iv, false)), [s0]) => {
+                let (acc, mul_k, add_c, is_sub) = Self::parse_acc_update(s0, &iv)?;
+                Some(Self { iv: None, end: None, acc, mul_k, add_c, step: 1, is_sub })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// R50 S13: a [`PureLoop`] shape with a bulk path, recognised when the op is
@@ -1321,12 +1439,18 @@ impl<'p> PureLoop<'p> {
         body: Vec<PureStmt<'p>>,
     ) -> PureLoop<'p> {
         let bulk = Bulk::recognise(cond.as_ref(), for_.map(|(v, _)| v), &body);
+        #[cfg(feature = "metal-jit")]
+        let metal_acc = MetalAccLoop::recognise(cond.as_ref(), for_, &body);
         PureLoop {
             cond,
             for_,
             body: body.into_boxed_slice(),
             code: OnceCell::new(),
             bulk,
+            #[cfg(feature = "metal-jit")]
+            metal_acc,
+            #[cfg(feature = "metal-jit")]
+            metal_tier: OnceCell::new(),
         }
     }
 
@@ -1357,6 +1481,40 @@ impl<'p> PureLoop<'p> {
                 return true;
             }
         }
+        #[cfg(feature = "metal-jit")]
+        if let Some(m) = &self.metal_acc {
+            if let (Some(iv), Some(end_leaf)) = (m.iv, m.end) {
+                if let (Some(start), Some(end), Some(init_acc)) = (
+                    local_int(env, &iv),
+                    end_leaf.int(env),
+                    local_int(env, &m.acc),
+                ) {
+                    if let Some(tier) = self
+                        .metal_tier
+                        .get_or_init(|| {
+                            super::metal_tier::MetalLoopTier::try_compile_counted_acc(
+                                m.mul_k, m.add_c, m.step, m.is_sub,
+                            )
+                        })
+                        .as_ref()
+                    {
+                        if let Some((final_acc, final_iv)) = tier.run_checked(start, end, init_acc) {
+                            if let Some(Value::Int(slot)) =
+                                env.get_var_mut_t::<VM_SEALED>(m.acc.s, m.acc.slot, VM_TAINT)
+                            {
+                                *slot = final_acc;
+                                if let Some(Value::Int(iv_slot)) =
+                                    env.get_var_mut_t::<VM_SEALED>(iv.s, iv.slot, VM_TAINT)
+                                {
+                                    *iv_slot = final_iv;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.drive(env, None)
     }
 
@@ -1368,6 +1526,32 @@ impl<'p> PureLoop<'p> {
         if let (Some(b), Some((_, inclusive))) = (&self.bulk, self.for_) {
             if b.run(env, Some((*i, e, inclusive))) {
                 return true;
+            }
+        }
+        #[cfg(feature = "metal-jit")]
+        if let Some(m) = &self.metal_acc {
+            if m.iv.is_none() {
+                if let Some(init_acc) = local_int(env, &m.acc) {
+                    if let Some(tier) = self
+                        .metal_tier
+                        .get_or_init(|| {
+                            super::metal_tier::MetalLoopTier::try_compile_counted_acc(
+                                m.mul_k, m.add_c, m.step, m.is_sub,
+                            )
+                        })
+                        .as_ref()
+                    {
+                        if let Some((final_acc, final_iv)) = tier.run_checked(*i, e, init_acc) {
+                            if let Some(Value::Int(slot)) =
+                                env.get_var_mut_t::<VM_SEALED>(m.acc.s, m.acc.slot, VM_TAINT)
+                            {
+                                *slot = final_acc;
+                                *i = final_iv;
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
         self.drive(env, Some((i, e)))

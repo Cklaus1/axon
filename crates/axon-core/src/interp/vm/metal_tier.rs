@@ -11,8 +11,8 @@
 //!   overflow traps and recursion budgets identically to the tree-walker.
 
 use axon_metal::ir::{
-    MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, PinSpec,
-    RegClass, ScalarType, TargetArch,
+    LoopCarry, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType,
+    PinSpec, RegClass, ScalarType, TargetArch,
 };
 use axon_metal::sandbox::{SandboxPolicy, VerifiedSandbox};
 
@@ -95,6 +95,199 @@ impl MetalPureTier {
 
     pub(super) fn external_tools_invoked(&self) -> &[String] {
         &self.sandbox.emission.artifact.external_tools_invoked
+    }
+}
+
+/// Wave S1: Native `axon-metal` `CountedLoop` JIT tier for counted `i64` accumulator
+/// `PureLoop`s (`while` and `for` loops), with exact `i128` closed-form overflow proof
+/// and transparent bailout to `pure.rs` on any overflow-prone or short trip.
+#[allow(dead_code)]
+pub(super) struct MetalLoopTier {
+    sandbox: VerifiedSandbox,
+    fn_name: String,
+    mul_k: i64,
+    add_c: i64,
+    step: i64,
+    is_sub: bool,
+}
+
+#[allow(dead_code)]
+impl MetalLoopTier {
+    pub(super) fn try_compile_counted_acc(
+        mul_k: i64,
+        add_c: i64,
+        step: i64,
+        is_sub: bool,
+    ) -> Option<Self> {
+        if step <= 0 {
+            return None;
+        }
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let fn_name = "counted_acc_loop".to_string();
+
+        let mut loop_body: Vec<MetalNode> = Vec::with_capacity(4);
+        let term_id: String = if mul_k == 0 {
+            loop_body.push(
+                MetalNode::new("term_c", MetalOp::IntConst { value: add_c })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            "term_c".into()
+        } else if mul_k == 1 && add_c == 0 {
+            "i".into()
+        } else if mul_k == 1 {
+            loop_body.push(
+                MetalNode::new("k_add", MetalOp::IntConst { value: add_c })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            loop_body.push(
+                MetalNode::new("term", MetalOp::Add { lhs: "i".into(), rhs: "k_add".into() })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            "term".into()
+        } else if add_c == 0 {
+            loop_body.push(
+                MetalNode::new("k_mul", MetalOp::IntConst { value: mul_k })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            loop_body.push(
+                MetalNode::new("term", MetalOp::Mul { lhs: "i".into(), rhs: "k_mul".into() })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            "term".into()
+        } else {
+            loop_body.push(
+                MetalNode::new("k_mul", MetalOp::IntConst { value: mul_k })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            loop_body.push(
+                MetalNode::new("prod", MetalOp::Mul { lhs: "i".into(), rhs: "k_mul".into() })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            loop_body.push(
+                MetalNode::new("k_add", MetalOp::IntConst { value: add_c })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            loop_body.push(
+                MetalNode::new("term", MetalOp::Add { lhs: "prod".into(), rhs: "k_add".into() })
+                    .with_ty(i64_ty.clone(), RegClass::Gp),
+            );
+            "term".into()
+        };
+
+        let acc_op = if is_sub {
+            MetalOp::Sub { lhs: "acc".into(), rhs: term_id }
+        } else {
+            MetalOp::Add { lhs: "acc".into(), rhs: term_id }
+        };
+        loop_body.push(MetalNode::new("acc_next", acc_op).with_ty(i64_ty.clone(), RegClass::Gp));
+
+        let mut module = MetalModule::new("axon_core_counted_loop_tier");
+        module.kernels.push(MetalKernel {
+            name: fn_name.clone(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam {
+                    name: "start".into(),
+                    ty: i64_ty.clone(),
+                    class: RegClass::Gp,
+                    pin: Some(PinSpec::Reg("rdi".into())),
+                },
+                MetalParam {
+                    name: "end".into(),
+                    ty: i64_ty.clone(),
+                    class: RegClass::Gp,
+                    pin: Some(PinSpec::Reg("rsi".into())),
+                },
+                MetalParam {
+                    name: "init_acc".into(),
+                    ty: i64_ty.clone(),
+                    class: RegClass::Gp,
+                    pin: Some(PinSpec::Reg("rdx".into())),
+                },
+            ],
+            ret_type: i64_ty.clone(),
+            body: vec![
+                MetalNode::new(
+                    "lp",
+                    MetalOp::CountedLoop {
+                        iv_id: "i".into(),
+                        start: "start".into(),
+                        end: "end".into(),
+                        step,
+                        carries: vec![LoopCarry {
+                            phi_id: "acc".into(),
+                            init_id: "init_acc".into(),
+                            next_id: "acc_next".into(),
+                            ty: i64_ty,
+                        }],
+                        body: loop_body,
+                    },
+                ),
+                MetalNode::new("ret", MetalOp::Return { value: Some("acc".into()) }),
+            ],
+        });
+
+        let sandbox = VerifiedSandbox::compile(&module, &SandboxPolicy::default()).ok()?;
+        Some(Self { sandbox, fn_name, mul_k, add_c, step, is_sub })
+    }
+
+    /// Execute the counted loop natively when mathematically proven overflow-free in `i128`
+    /// and `trips >= 64`. Returns `Some((final_acc, final_iv))`, or `None` to bail out cleanly.
+    pub(super) fn run_checked(&self, start: i64, end: i64, init_acc: i64) -> Option<(i64, i64)> {
+        if start >= end {
+            return None;
+        }
+        let s128 = start as i128;
+        let e128 = end as i128;
+        let step128 = self.step as i128;
+        let span = e128 - s128;
+        let trips = (span + step128 - 1) / step128;
+        if trips < 64 {
+            return None;
+        }
+        let final_iv = s128.checked_add(trips.checked_mul(step128)?)?;
+        let last_iv = final_iv - step128;
+        let lo64 = i64::MIN as i128;
+        let hi64 = i64::MAX as i128;
+        if final_iv < lo64 || final_iv > hi64 {
+            return None;
+        }
+        let mk = self.mul_k as i128;
+        let ac = self.add_c as i128;
+        let p_start = s128.checked_mul(mk)?;
+        let p_last = last_iv.checked_mul(mk)?;
+        if p_start < lo64 || p_start > hi64 || p_last < lo64 || p_last > hi64 {
+            return None;
+        }
+        let t_start = p_start.checked_add(ac)?;
+        let t_last = p_last.checked_add(ac)?;
+        if t_start < lo64 || t_start > hi64 || t_last < lo64 || t_last > hi64 {
+            return None;
+        }
+        let max_abs_term = t_start.abs().max(t_last.abs());
+        let max_excursion = trips.checked_mul(max_abs_term)?;
+        let acc128 = init_acc as i128;
+        let hi_bound = acc128.checked_add(max_excursion)?;
+        let lo_bound = acc128.checked_sub(max_excursion)?;
+        if hi_bound > hi64 || lo_bound < lo64 {
+            return None;
+        }
+        let final_acc = self.sandbox.call_i64_3(&self.fn_name, start, end, init_acc).ok()?;
+        Some((final_acc, final_iv as i64))
     }
 }
 
@@ -529,6 +722,80 @@ fn main() -> i64 {
         assert!(
             err.contains("overflow") || err.contains("arith"),
             "must be the exact checked-overflow panic, got {err}"
+        );
+    }
+
+    #[test]
+    fn test_wave_s1_pureloop_counted_metal_jit_parity_and_overflow_bailout() {
+        // 1. Real Axon `while` loop (500,000 iters: acc = acc + i * 3 + 1; i = i + 1)
+        //    Sum_{i=0..499_999} (3*i + 1) = 3 * 499_999 * 500_000 / 2 + 500_000
+        //                                 = 374_999_250_000 + 500_000 = 374_999_750_000
+        let src_while = "\
+fn main() -> i64 {
+    let i = 0
+    let acc = 0
+    while i < 500000 {
+        acc = acc + i * 3 + 1
+        i = i + 1
+    }
+    acc + i
+}
+";
+        let (got_w, _) = run_main_live(src_while);
+        let want_w: i64 = 374_999_750_000 + 500_000;
+        assert!(
+            matches!(got_w, crate::interp::Value::Int(v) if v == want_w),
+            "while CountedLoop JIT parity: got {got_w:?}, want {want_w}"
+        );
+
+        // 2. Real Axon `for` loop (200,000 iters: acc = acc + j)
+        //    Sum_{j=0..199_999} j = 199_999 * 200_000 / 2 = 19_999_900_000
+        let src_for = "\
+fn main() -> i64 {
+    let acc = 0
+    for j in 0..200000 {
+        acc = acc + j
+    }
+    acc
+}
+";
+        let (got_f, _) = run_main_live(src_for);
+        assert!(
+            matches!(got_f, crate::interp::Value::Int(19_999_900_000)),
+            "for CountedLoop JIT parity: got {got_f:?}"
+        );
+
+        // 3. Direct overflow-bailout verification on MetalLoopTier + full interpreter trap parity
+        let tier = MetalLoopTier::try_compile_counted_acc(1, 0, 1, false).expect("compile tier");
+        assert!(tier.run_checked(0, 100, i64::MAX - 5).is_none(), "overflow-prone loop must bail out");
+        assert!(tier.run_checked(0, 10, 0).is_none(), "short loop (< 64 trips) must stay on pure.rs");
+
+        let src_ovf = "\
+fn main() -> i64 {
+    let i = 0
+    let acc = 9223372036854775800
+    while i < 100 {
+        acc = acc + i
+        i = i + 1
+    }
+    acc
+}
+";
+        let prog = crate::parse_source(src_ovf).expect("parses");
+        let interp = crate::interp::Interp::build(&prog).expect("unsealed build");
+        let main_fn = &interp.fn_table[interp
+            .fn_table
+            .iter()
+            .position(|e| e.def.name == "main")
+            .expect("main")];
+        let err = interp
+            .call_fn_entry(main_fn, Vec::new())
+            .err()
+            .map(|e| format!("{e:?}"))
+            .unwrap_or_else(|| panic!("overflowing loop must error, not wrap"));
+        assert!(
+            err.contains("overflow") || err.contains("arith"),
+            "must trigger exact checked-overflow panic, got {err}"
         );
     }
 }
