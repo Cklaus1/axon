@@ -1371,6 +1371,12 @@ class WorldTenantStore:
         ]
         total_hrs = round(sum(float(v) for v in st.get("playtime_minutes", {}).values()) / 60.0, 1)
         presence = self._build_presence(st)
+        world_quality: dict[str, Any] | None = None
+        try:
+            from cereworld_world_design_bench import evaluate_seeded_world
+            world_quality = evaluate_seeded_world(wid)
+        except Exception:
+            world_quality = None
         return {
             "schema": SCHEMA,
             "world_id": wid,
@@ -1406,6 +1412,7 @@ class WorldTenantStore:
             "total_playtime_hours": total_hrs,
             "rating": rating,
             "reviews": visible_reviews,
+            "world_quality": world_quality,
             "play_url": f"/v1/media/omni-viewer?world={wid}",
             "config_url": f"/v1/worlds/{wid}/config.json",
         }
@@ -1956,6 +1963,8 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
   </section>
 
   <section class="trust-strip" id="trustStrip">
+    <div class="trust-item"><span>WORLD QUALITY</span><strong id="tsWorldQuality" style="color:#fbbf24">—</strong></div>
+    <div class="trust-item"><span>HONEST PLAYTIME</span><strong id="tsHonestHours" style="color:#5eead4">—</strong></div>
     <div class="trust-item"><span>ACTIVE NOW (HUMANS · AI)</span><strong id="tsActive" style="color:#4ade80">—</strong></div>
     <div class="trust-item"><span>TOTAL VISITS</span><strong id="tsVisits">—</strong></div>
     <div class="trust-item"><span>FAVORITES</span><strong id="tsFavs">—</strong></div>
@@ -2108,6 +2117,17 @@ function renderHeader(){{
   document.getElementById('wFeatures').innerHTML = (PROFILE.top_features || []).slice(0, 5).map(f => `<span class="feat-chip">${{esc(f)}}</span>`).join('');
   document.getElementById('btnPlayWorld').href = PROFILE.play_url;
   document.getElementById('btnConfigJson').href = PROFILE.config_url;
+  const wq = PROFILE.world_quality || null;
+  const elWq = document.getElementById('tsWorldQuality');
+  const elHh = document.getElementById('tsHonestHours');
+  if (wq && elWq && elHh) {{
+    const tierShort = String(wq.world_quality_tier || '').split('·')[0].trim();
+    elWq.textContent = Number(wq.world_quality_score || 0).toFixed(1) + '/100 · ' + tierShort;
+    const badge = ((wq.playtime || {{}}).anti_inflation_audit || {{}}).honest_badge_text || '—';
+    elHh.textContent = badge;
+    const ctx = wq.context || {{}};
+    elHh.title = 'NPC Cast: ' + (ctx.npc_cast_count || 0) + ' · Catalog Items: ' + (ctx.catalog_items_matching || 0) + ' · Levels 1-100: ' + (ctx.levels_enabled ? (ctx.progression_preset || 'ON') : 'OFF');
+  }}
   const p = PROFILE.presence || {{online_humans:0, online_ai:0, online_total:0, max_server_size:16, shards:[]}};
   document.getElementById('tsActive').textContent = p.online_total + ' (' + p.online_humans + ' Humans · ' + p.online_ai + ' AI)';
   document.getElementById('tsVisits').textContent = String(PROFILE.total_visits || 0);

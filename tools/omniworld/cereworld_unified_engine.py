@@ -612,9 +612,125 @@ body.mobile-mode #desktopSkillOrbs{display:none}
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
   <button id="btnCatalog" type="button" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
   <button id="btnThemeCatalog" type="button" onclick="toggleThemeCatalog(true)" title="Browse 450+ theme-gated props, outfits, weapons &amp; vehicles + Creator Workshop">Theme Catalog</button>
+  <button id="btnProgressionCfg" type="button" onclick="toggleProgressionModal(true)" title="Configure Level 1-100 XP Curve, Owner Leveling Toggle &amp; 6 Progression Systems">Progression</button>
+  <button id="btnNpcForge" type="button" onclick="toggleNpcForgeModal(true)" title="Browse Theme-Matched NPC Cast &amp; Forge Custom AI NPCs">NPC Forge</button>
   <button id="btnEditMode" type="button" onclick="toggleEditMode()" title="Select, drag, rotate, scale or delete 3D objects (Tab)">Edit: OFF</button>
   <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
   <button type="button" onclick="toggleEditorHub(false)">Close</button>
+</div>
+<div id="progressionModal" style="display:none;position:fixed;inset:0;z-index:63;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(860px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(251,191,36,0.42);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong style="color:#fbbf24;font-size:14px;">World Progression Studio (Levels 1&rarr;100 &amp; 6 Modular Systems)</strong>
+        <div id="pgMeta" style="font-size:11px;color:#94a3b8;">Loading world progression config...</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" onclick="grantTestXp()" style="background:#0f766e;border:none;color:#fff;border-radius:7px;padding:6px 11px;font-size:11.5px;font-weight:700;cursor:pointer;">+1,000 XP Test</button>
+        <button type="button" onclick="saveProgressionConfig()" style="background:linear-gradient(135deg,#d97706,#ea580c);border:none;color:#fff;border-radius:7px;padding:6px 12px;font-size:11.5px;font-weight:700;cursor:pointer;">Save Config (Owner)</button>
+        <button type="button" onclick="toggleProgressionModal(false)" style="background:#1e293b;border:1px solid rgba(148,163,184,0.3);color:#e2f1fa;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;">Close</button>
+      </div>
+    </div>
+    <div style="padding:14px 16px;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+      <div style="background:rgba(15,26,44,0.86);border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:9px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:12.5px;color:#5eead4;">1. Standard Level 1&rarr;100 XP Curve</strong>
+          <label style="font-size:11.5px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="pgLevelsOn" checked/> Enabled</label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:11.5px;">
+          <label>XP Curve Preset
+            <select id="pgPreset" style="width:100%;margin-top:3px;background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;">
+              <option value="casual">Casual / Cozy (3-6h)</option>
+              <option value="mmo_standard">MMO Standard (40-80h)</option>
+              <option value="hardcore">Hardcore Classic (150h+)</option>
+              <option value="flat_seasonal">Flat Seasonal (1k/lvl)</option>
+            </select>
+          </label>
+          <label>Max Level (1-100)
+            <input id="pgMaxLvl" type="number" min="1" max="100" value="100" style="width:100%;margin-top:3px;background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;"/>
+          </label>
+          <label>XP Multiplier (0.1-10x)
+            <input id="pgXpMult" type="number" step="0.1" min="0.1" max="10" value="1.0" style="width:100%;margin-top:3px;background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;"/>
+          </label>
+          <div style="display:flex;flex-direction:column;justify-content:flex-end;">
+            <div id="pgPlayerBadge" style="background:#07101f;border:1px solid rgba(45,212,191,0.3);border-radius:6px;padding:6px 8px;font-size:11px;color:#5eead4;">Lv 1 · 0 XP</div>
+          </div>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;font-weight:700;margin-top:2px;">XP Curve Milestones (Next Level / Total Cumulative)</div>
+        <div id="pgCurveTable" style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:10.5px;"></div>
+      </div>
+      <div style="background:rgba(15,26,44,0.86);border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+        <strong style="font-size:12.5px;color:#fbbf24;">2. Six Toggleable Progression Systems</strong>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>🌳 Skill Trees &amp; Talent Branches</span><input type="checkbox" id="pgSysSkills"/></label>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>⚒️ Gear Tiers &amp; Crafting Professions</span><input type="checkbox" id="pgSysGear"/></label>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>🏛️ Faction Reputation (Neutral&rarr;Exalted)</span><input type="checkbox" id="pgSysFactions"/></label>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>✨ Lv 100 Prestige / Rebirth Bonus</span><input type="checkbox" id="pgSysPrestige"/></label>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>🏆 Ranked Elo Ladders (Bronze&rarr;Mythic)</span><input type="checkbox" id="pgSysElo"/></label>
+        <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 9px;background:#07101f;border-radius:7px;font-size:11.5px;cursor:pointer;"><span>📜 Seasonal Track &amp; Collection Codex</span><input type="checkbox" id="pgSysSeason"/></label>
+        <div id="pgStatus" style="font-size:11px;color:#5eead4;min-height:16px;margin-top:2px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="npcForgeModal" style="display:none;position:fixed;inset:0;z-index:63;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(920px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(129,140,248,0.45);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong style="color:#a5b4fc;font-size:14px;">Theme-Matched NPC Cast (32 Starters) &amp; Creator NPC Forge</strong>
+        <div id="nfMeta" style="font-size:11px;color:#94a3b8;">Loading world NPC cast...</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="nfThemeFilter" onchange="loadWorldNpcs()" style="background:#0f1d33;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:7px;padding:5px 8px;font-size:11.5px;">
+          <option value="">World Theme Default</option>
+          <option value="high_fantasy">High Fantasy (8)</option>
+          <option value="modern_racing">Modern Racing (8)</option>
+          <option value="zen_historical">Zen Historical (8)</option>
+          <option value="cyberpunk_scifi">Cyberpunk Sci-Fi (8)</option>
+        </select>
+        <select id="nfRoleFilter" onchange="loadWorldNpcs()" style="background:#0f1d33;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:7px;padding:5px 8px;font-size:11.5px;">
+          <option value="">All Roles</option>
+          <option value="quest_giver">Quest Giver</option>
+          <option value="companion">Companion</option>
+          <option value="merchant">Merchant</option>
+          <option value="crafter">Crafter</option>
+          <option value="trainer">Trainer</option>
+          <option value="lorekeeper">Lorekeeper</option>
+          <option value="rival">Rival</option>
+          <option value="boss">Boss</option>
+        </select>
+        <input id="nfSearch" oninput="loadWorldNpcs()" placeholder="Search NPCs..." style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:7px;padding:5px 9px;font-size:11.5px;width:140px;"/>
+        <button type="button" onclick="toggleNpcForgeModal(false)" style="background:#1e293b;border:1px solid rgba(148,163,184,0.3);color:#e2f1fa;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;">Close</button>
+      </div>
+    </div>
+    <div id="nfGrid" style="padding:12px 16px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:10px;flex:1;min-height:220px;"></div>
+    <div style="padding:10px 16px;border-top:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.92);">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <strong style="font-size:11.5px;color:#c4b5fd;">+ Creator NPC Forge:</strong>
+        <input id="nfName" placeholder="NPC Name (e.g. Captain Lyra)" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 8px;font-size:11.5px;width:165px;"/>
+        <input id="nfTitle" placeholder="Title (e.g. Rift Scout)" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 8px;font-size:11.5px;width:130px;"/>
+        <select id="nfRole" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;">
+          <option value="quest_giver">Quest Giver</option>
+          <option value="merchant">Merchant</option>
+          <option value="companion">Companion</option>
+          <option value="crafter">Crafter</option>
+          <option value="trainer">Trainer</option>
+          <option value="rival">Rival</option>
+          <option value="boss">Boss</option>
+        </select>
+        <select id="nfVoice" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;">
+          <option value="af_heart">Voice: af_heart</option>
+          <option value="af_bella">Voice: af_bella</option>
+          <option value="bf_emma">Voice: bf_emma</option>
+          <option value="am_adam">Voice: am_adam</option>
+          <option value="am_michael">Voice: am_michael</option>
+          <option value="bm_george">Voice: bm_george</option>
+        </select>
+        <input id="nfPrimary" type="color" value="#38bdf8" title="Primary Outfit Color" style="width:28px;height:26px;border:none;background:transparent;cursor:pointer;"/>
+        <button type="button" onclick="forgeCustomNpc()" style="background:linear-gradient(135deg,#6366f1,#8b5cf6);border:none;color:#fff;border-radius:7px;padding:6px 12px;font-size:11.5px;font-weight:700;cursor:pointer;">Forge NPC</button>
+      </div>
+      <div id="nfStatus" style="font-size:11px;color:#5eead4;margin-top:4px;min-height:14px;"></div>
+    </div>
+  </div>
 </div>
 <div id="themeCatalogModal" style="display:none;position:fixed;inset:0;z-index:62;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
   <div style="width:min(920px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(45,212,191,0.42);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
@@ -986,6 +1102,177 @@ body.mobile-mode #desktopSkillOrbs{display:none}
       window.spawnThemeCatalogItem3D(it);
     }
     if (cw) cw.textContent = 'Activated "' + it.name + '" (' + it.theme + ') in 3D!';
+  };
+
+  window.toggleProgressionModal = function(open){
+    const m = document.getElementById('progressionModal');
+    if (!m) return;
+    const show = (open === undefined) ? (m.style.display === 'none') : !!open;
+    m.style.display = show ? 'flex' : 'none';
+    if (show) window.loadProgressionConfig();
+  };
+  window.loadProgressionConfig = async function(){
+    const wid = _curWid();
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/progression?user=' + encodeURIComponent(_curUser()));
+    const d = await r.json();
+    if (!r.ok || !d.ok) return;
+    const cfg = d.config || {};
+    const lvl = cfg.levels_and_xp || {};
+    const pl = d.player || {};
+    const li = pl.level_info || {level:1, max_level:100, xp_in_level:0, xp_to_next:100};
+    const meta = document.getElementById('pgMeta');
+    if (meta) meta.textContent = `World: ${wid} · Levels: ${lvl.enabled ? 'ON (1-' + (lvl.max_level||100) + ' · ' + (lvl.preset||'mmo_standard') + ')' : 'OFF'} · Active Systems: ${(cfg.enabled_systems||[]).length}`;
+    const setCk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+    setCk('pgLevelsOn', lvl.enabled);
+    setVal('pgPreset', lvl.preset || 'mmo_standard');
+    setVal('pgMaxLvl', lvl.max_level || 100);
+    setVal('pgXpMult', lvl.xp_multiplier || 1.0);
+    setCk('pgSysSkills', (cfg.skill_trees || {}).enabled);
+    setCk('pgSysGear', (cfg.gear_and_professions || {}).enabled);
+    setCk('pgSysFactions', (cfg.faction_reputation || {}).enabled);
+    setCk('pgSysPrestige', (cfg.prestige_rebirth || {}).enabled);
+    setCk('pgSysElo', (cfg.ranked_elo_ladders || {}).enabled);
+    setCk('pgSysSeason', (cfg.seasonal_track_and_codex || {}).enabled);
+    const pb = document.getElementById('pgPlayerBadge');
+    if (pb) pb.textContent = lvl.enabled
+      ? `Lv ${li.level}/${li.max_level} · ${Number(pl.total_xp||0).toLocaleString()} XP · Elo ${pl.elo_rating||1200}`
+      : `Levels OFF · Elo ${pl.elo_rating||1200} (${pl.elo_league||'Silver'}) · Season T${pl.season_tier||1}`;
+    const tbl = document.getElementById('pgCurveTable');
+    if (tbl) {
+      tbl.innerHTML = (cfg.curve_preview || []).map(row =>
+        `<div style="background:#07101f;border:1px solid rgba(148,184,218,0.16);border-radius:6px;padding:5px 7px;">
+          <div style="color:#fbbf24;font-weight:700;">Lv ${row.level}</div>
+          <div style="color:#cbd5e1;">Next: ${Number(row.xp_to_next||0).toLocaleString()}</div>
+          <div style="color:#64748b;">Cum: ${Number(row.cumulative_xp||0).toLocaleString()}</div>
+        </div>`
+      ).join('');
+    }
+  };
+  window.saveProgressionConfig = async function(){
+    const wid = _curWid();
+    const getCk = id => !!(document.getElementById(id) || {}).checked;
+    const getVal = id => (document.getElementById(id) || {}).value;
+    const payload = {
+      user: _curUser(),
+      levels_and_xp: {
+        enabled: getCk('pgLevelsOn'),
+        preset: getVal('pgPreset') || 'mmo_standard',
+        max_level: Number(getVal('pgMaxLvl') || 100),
+        xp_multiplier: Number(getVal('pgXpMult') || 1.0),
+      },
+      skill_trees: { enabled: getCk('pgSysSkills') },
+      gear_and_professions: { enabled: getCk('pgSysGear') },
+      faction_reputation: { enabled: getCk('pgSysFactions') },
+      prestige_rebirth: { enabled: getCk('pgSysPrestige') },
+      ranked_elo_ladders: { enabled: getCk('pgSysElo') },
+      seasonal_track_and_codex: { enabled: getCk('pgSysSeason') },
+    };
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/progression', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    const st = document.getElementById('pgStatus');
+    if (r.ok && d.ok) {
+      if (st) st.textContent = 'Saved progression config -> ' + (d.config.enabled_systems || []).join(', ');
+      window.loadProgressionConfig();
+    } else if (st) {
+      st.textContent = 'Save denied (' + r.status + '): ' + (d.error || 'owner required');
+    }
+  };
+  window.grantTestXp = async function(){
+    const wid = _curWid();
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/progression/grant-xp', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: _curUser(), amount: 1000, source: 'quests' })
+    });
+    const d = await r.json();
+    const st = document.getElementById('pgStatus');
+    if (st) {
+      st.textContent = d.xp_disabled
+        ? 'Levels/XP are toggled OFF for this world (Season Track XP still logged).'
+        : ('Granted +' + d.xp_granted + ' XP' + (d.leveled_up ? (' · LEVEL UP (+' + d.levels_gained + ')!') : ''));
+    }
+    window.loadProgressionConfig();
+  };
+
+  window.toggleNpcForgeModal = function(open){
+    const m = document.getElementById('npcForgeModal');
+    if (!m) return;
+    const show = (open === undefined) ? (m.style.display === 'none') : !!open;
+    m.style.display = show ? 'flex' : 'none';
+    if (show) window.loadWorldNpcs();
+  };
+  window.loadWorldNpcs = async function(){
+    const wid = _curWid();
+    const th = (document.getElementById('nfThemeFilter') || {}).value || '';
+    const rl = (document.getElementById('nfRoleFilter') || {}).value || '';
+    const q = (document.getElementById('nfSearch') || {}).value || '';
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs?theme=' + encodeURIComponent(th) + '&role=' + encodeURIComponent(rl) + '&q=' + encodeURIComponent(q));
+    const d = await r.json();
+    const meta = document.getElementById('nfMeta');
+    if (meta) meta.textContent = `World: ${wid} · Showing ${d.total || 0} NPCs (${d.starter_count || 0} Theme Starters + ${d.custom_count || 0} Custom Forged)`;
+    const grid = document.getElementById('nfGrid');
+    if (!grid) return;
+    const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    window._cereNpcCache = Object.create(null);
+    (d.npcs || []).forEach(n => { window._cereNpcCache[n.npc_id] = n; });
+    grid.innerHTML = (d.npcs || []).map(n => `
+      <div style="background:rgba(15,26,44,0.88);border:1px solid rgba(148,184,218,0.2);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:5px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span style="width:12px;height:12px;border-radius:999px;background:${esc(n.primary_hex)};border:2px solid ${esc(n.accent_hex)};display:inline-block;"></span>
+            <strong style="font-size:12.5px;color:#f1f5f9;">${esc(n.name)}</strong>
+          </div>
+          <span style="font-size:10px;padding:2px 6px;border-radius:999px;background:rgba(129,140,248,0.2);color:#c7d2fe;text-transform:uppercase;">${esc(n.role)}</span>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;">${esc(n.title)} · Lv ${Number(n.level||1)} · Voice: <code style="color:#5eead4;">${esc(n.kokoro_voice)}</code></div>
+        <div style="font-size:11px;color:#cbd5e1;font-style:italic;">"${esc(n.greeting)}"</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;padding-top:4px;">
+          <span style="font-size:10px;color:#64748b;">${esc(n.theme)} · ${esc(n.zone)}</span>
+          <button type="button" onclick="window.spawnForgedNpc3D('${esc(n.npc_id)}')" style="background:#4f46e5;border:none;color:#fff;border-radius:6px;padding:4px 9px;font-size:10.5px;font-weight:700;cursor:pointer;">Spawn in 3D</button>
+        </div>
+      </div>
+    `).join('') || '<div style="color:#94a3b8;font-size:12px;">No NPCs match that filter.</div>';
+  };
+  window.forgeCustomNpc = async function(){
+    const wid = _curWid();
+    const name = (document.getElementById('nfName') || {}).value || '';
+    const title = (document.getElementById('nfTitle') || {}).value || 'World Character';
+    const role = (document.getElementById('nfRole') || {}).value || 'quest_giver';
+    const kokoro_voice = (document.getElementById('nfVoice') || {}).value || 'af_heart';
+    const primary_hex = (document.getElementById('nfPrimary') || {}).value || '#38bdf8';
+    const st = document.getElementById('nfStatus');
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: _curUser(), name, title, role, kokoro_voice, primary_hex })
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      if (st) st.textContent = 'Forged custom NPC "' + d.npc.name + '" (' + d.npc.kokoro_voice + ' · ' + d.npc.merkle_id + ')!';
+      const inp = document.getElementById('nfName'); if (inp) inp.value = '';
+      window.loadWorldNpcs();
+    } else if (st) {
+      st.textContent = 'Forge error (' + r.status + '): ' + (d.error || 'failed');
+    }
+  };
+  window.spawnForgedNpc3D = function(npcOrId){
+    const npc = (typeof npcOrId === 'string') ? (window._cereNpcCache && window._cereNpcCache[npcOrId]) : npcOrId;
+    if (!npc) return;
+    const st = document.getElementById('nfStatus');
+    if (typeof window.spawnThemeCatalogItem3D === 'function') {
+      window.spawnThemeCatalogItem3D({
+        item_id: npc.npc_id,
+        name: npc.name + ' (' + npc.title + ')',
+        theme: npc.theme,
+        category: 'prop',
+        archetype_mesh: 'obelisk',
+        primary_hex: npc.primary_hex || '#38bdf8',
+        accent_hex: npc.accent_hex || '#fde047',
+        rarity: npc.role === 'boss' ? 'legendary' : 'epic',
+      });
+    }
+    if (st) st.textContent = 'Spawned NPC "' + npc.name + '" (' + npc.role + ' · ' + npc.kokoro_voice + ') in 3D!';
   };
 })();
 </script></body></html>"""

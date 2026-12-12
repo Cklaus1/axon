@@ -7925,6 +7925,50 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"catalog/get: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and any(
+                seg in self.path.split("?", 1)[0]
+                for seg in ("/progression", "/npcs", "/quality-bench")
+            ):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    qs = _up.parse_qs(sp.query)
+                    if sp.path == "/v1/worlds/quality-bench/all":
+                        from cereworld_world_design_bench import evaluate_all_worlds  # type: ignore[import-not-found]
+                        out = evaluate_all_worlds()
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "progression":
+                        from cereworld_progression_engine import get_progression_store  # type: ignore[import-not-found]
+                        wid = parts[2]
+                        user = str((qs.get("user") or ["cklaus"])[0]).strip().lstrip("@") or "cklaus"
+                        pstore = get_progression_store()
+                        out = {
+                            "ok": True,
+                            "world_id": wid,
+                            "config": pstore.get_world_config(wid),
+                            "player": pstore.get_player_state(wid, user),
+                        }
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "npcs":
+                        from cereworld_npc_cast_and_forge import get_npc_cast_store  # type: ignore[import-not-found]
+                        wid = parts[2]
+                        out = get_npc_cast_store().list_world_npcs(
+                            wid,
+                            theme=str((qs.get("theme") or [""])[0]),
+                            role=str((qs.get("role") or [""])[0]),
+                            q=str((qs.get("q") or [""])[0]),
+                        )
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "quality-bench":
+                        from cereworld_world_design_bench import evaluate_seeded_world  # type: ignore[import-not-found]
+                        out = evaluate_seeded_world(parts[2])
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": "unknown world systems endpoint"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"world_systems/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and len([p for p in self.path.split("?", 1)[0].split("/") if p]) == 3:
                 try:
                     import urllib.parse as _up
@@ -9043,6 +9087,63 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"catalog/post: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and any(
+                self.path.split("?", 1)[0].endswith(s)
+                for s in (
+                    "/progression",
+                    "/progression/grant-xp",
+                    "/progression/unlock-skill",
+                    "/progression/elo-match",
+                    "/progression/prestige",
+                    "/npcs",
+                    "/npcs/delete",
+                )
+            ):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("?", 1)[0].split("/") if p]
+                    if len(parts) not in (4, 5) or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid world systems path"}).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    sub = "/".join(parts[3:])
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    actor_user = str(body.get("user") or body.get("player_id") or body.get("actor_id") or "cklaus").strip().lstrip("@") or "cklaus"
+                    if sub.startswith("progression"):
+                        from cereworld_progression_engine import get_progression_store  # type: ignore[import-not-found]
+                        pstore = get_progression_store()
+                        if sub == "progression":
+                            perms = WorldTenantStore().get_viewer_permissions(wid, actor_user)
+                            out = pstore.update_world_config(wid, body, actor_role=str(perms.get("role") or "member"), actor_id=f"@{actor_user}")
+                        elif sub == "progression/grant-xp":
+                            out = pstore.grant_xp(wid, actor_user, int(body.get("amount", 500)), source=str(body.get("source") or "combat"))
+                        elif sub == "progression/unlock-skill":
+                            out = pstore.unlock_skill(wid, actor_user, str(body.get("branch") or ""), str(body.get("skill_id") or ""))
+                        elif sub == "progression/elo-match":
+                            out = pstore.record_elo_match(wid, actor_user, int(body.get("opponent_elo", 1200)), bool(body.get("won", True)))
+                        elif sub == "progression/prestige":
+                            out = pstore.trigger_prestige(wid, actor_user)
+                        else:
+                            out = {"ok": False, "status": 404, "error": "unknown_progression_action"}
+                    else:
+                        from cereworld_npc_cast_and_forge import get_npc_cast_store  # type: ignore[import-not-found]
+                        nstore = get_npc_cast_store()
+                        perms = WorldTenantStore().get_viewer_permissions(wid, actor_user)
+                        actor_role = str(perms.get("role") or "member")
+                        if sub == "npcs":
+                            out = nstore.create_custom_npc(wid, body, actor_id=f"@{actor_user}", actor_role=actor_role)
+                        elif sub == "npcs/delete":
+                            out = nstore.delete_custom_npc(wid, str(body.get("npc_id") or ""), actor_role=actor_role)
+                        else:
+                            out = {"ok": False, "status": 404, "error": "unknown_npc_action"}
+                    self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"world_systems/post: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/imagine":
                 try:
