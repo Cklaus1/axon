@@ -454,6 +454,95 @@ fn exec<const N: usize, M: Mem>(code: &[RIns], r: &mut [u64; N], mem: &mut M) ->
     Some(())
 }
 
+/// A straight-line body of only the ten integer/mov ops ([`TOp::AddI`],
+/// [`TOp::SubI`], [`TOp::MulI`], [`TOp::LtI`], [`TOp::LeI`], [`TOp::GtI`],
+/// [`TOp::GeI`], [`TOp::EqI`], [`TOp::NeI`], [`TOp::Mov`]): no `mem`, no
+/// branches, and the slice iterator needs no PC arithmetic or bounds
+/// checks. `None` where one of the other ops slipped through (the loop
+/// declines, as [`exec`] would).
+#[inline(always)]
+fn exec_int_linear<const N: usize>(code: &[RIns], r: &mut [u64; N]) -> Option<()> {
+    let m = N - 1;
+    for ins in code {
+        let a = r[ins.a as usize & m];
+        let b = r[ins.b as usize & m];
+        let (ai, bi) = (a as i64, b as i64);
+        let v = match ins.op {
+            TOp::AddI => ai.checked_add(bi)? as u64,
+            TOp::SubI => ai.checked_sub(bi)? as u64,
+            TOp::MulI => ai.checked_mul(bi)? as u64,
+            TOp::LtI => (ai < bi) as u64,
+            TOp::LeI => (ai <= bi) as u64,
+            TOp::GtI => (ai > bi) as u64,
+            TOp::GeI => (ai >= bi) as u64,
+            TOp::EqI => (a == b) as u64,
+            TOp::NeI => (a != b) as u64,
+            TOp::Mov => a,
+            _ => return None,
+        };
+        r[ins.dst as usize & m] = v;
+    }
+    Some(())
+}
+
+/// A straight-line body with no [`TOp::Br`]/[`TOp::Jmp`]/[`TOp::And`]/
+/// [`TOp::Or`]: the slice iterator needs no PC arithmetic or bounds checks,
+/// and the `mem` ops run in line. `None` where one of the other ops slipped
+/// through (the loop declines, as [`exec`] would).
+#[inline(always)]
+fn exec_linear<const N: usize, M: Mem>(
+    code: &[RIns],
+    r: &mut [u64; N],
+    mem: &mut M,
+) -> Option<()> {
+    let m = N - 1;
+    let f = f64::from_bits;
+    for ins in code {
+        let a = r[ins.a as usize & m];
+        let b = r[ins.b as usize & m];
+        let (ai, bi) = (a as i64, b as i64);
+        let v = match &ins.op {
+            TOp::AddI => ai.checked_add(bi)? as u64,
+            TOp::SubI => ai.checked_sub(bi)? as u64,
+            TOp::MulI => ai.checked_mul(bi)? as u64,
+            TOp::LtI => (ai < bi) as u64,
+            TOp::LeI => (ai <= bi) as u64,
+            TOp::GtI => (ai > bi) as u64,
+            TOp::GeI => (ai >= bi) as u64,
+            TOp::EqI => (a == b) as u64,
+            TOp::NeI => (a != b) as u64,
+            TOp::OtherI(op) => match int_fast(op, ai, bi)? {
+                Scalar::Int(n) => n as u64,
+                Scalar::Bool(x) => x as u64,
+                Scalar::Float(_) => return None,
+            },
+            TOp::AddF => (f(a) + f(b)).to_bits(),
+            TOp::SubF => (f(a) - f(b)).to_bits(),
+            TOp::MulF => (f(a) * f(b)).to_bits(),
+            TOp::DivF => (f(a) / f(b)).to_bits(),
+            TOp::LtF => (f(a) < f(b)) as u64,
+            TOp::LeF => (f(a) <= f(b)) as u64,
+            TOp::GtF => (f(a) > f(b)) as u64,
+            TOp::GeF => (f(a) >= f(b)) as u64,
+            TOp::EqF => (f(a) == f(b)) as u64,
+            TOp::NeF => (f(a) != f(b)) as u64,
+            TOp::OtherF(op) => match float_fast(op, f(a), f(b))? {
+                Scalar::Float(x) => x.to_bits(),
+                _ => return None,
+            },
+            TOp::Load(arr, k) => mem.load(*arr, a, *k)?,
+            TOp::Store(arr, k) => {
+                mem.store(*arr, a, b, *k)?;
+                continue;
+            }
+            TOp::Mov => a,
+            _ => return None,
+        };
+        r[ins.dst as usize & m] = v;
+    }
+    Some(())
+}
+
 /// A local's register in [`Typed`]: read and kind-checked on every run.
 struct Load {
     s: Sym,
@@ -1075,6 +1164,41 @@ struct LoopCode {
     cond: Box<[RIns]>,
     cres: u8,
     body: Box<[RIns]>,
+    /// Pre-computed fast dispatch for the `while` condition.
+    cond_fast: CondFast,
+    /// Pre-computed fast dispatch for the body executor.
+    body_fast: BodyFast,
+    /// True if any op in body or cond is `TOp::Store(..)`.
+    has_stores: bool,
+}
+
+/// Pre-computed condition dispatch for `PureLoop::iterate`.
+#[derive(Clone, Copy)]
+enum CondFast {
+    LtI(u8, u8),
+    LeI(u8, u8),
+    GtI(u8, u8),
+    GeI(u8, u8),
+    EqI(u8, u8),
+    NeI(u8, u8),
+    LtF(u8, u8),
+    LeF(u8, u8),
+    GtF(u8, u8),
+    GeF(u8, u8),
+    /// Single-register: `r[cres] != 0` means true.
+    Reg(u8),
+    Generic,
+}
+
+/// Pre-computed body classification for `PureLoop::iterate`.
+#[derive(Clone, Copy)]
+enum BodyFast {
+    /// Only int/mov ops — use `exec_int_linear`.
+    IntLinear,
+    /// No branches/and/or — use `exec_linear`.
+    Linear,
+    /// Full dispatch via `exec`.
+    General,
 }
 
 /// The arrays of a running [`PureLoop`], taken out of the env, and the
@@ -1129,10 +1253,7 @@ impl LoopMem {
     #[inline(always)]
     fn items_mut(&mut self, arr: u8) -> Option<&mut Elems> {
         let items = self.arrs[arr as usize % LOOP_ARRS].as_mut()?;
-        if Rc::get_mut(items).is_none() {
-            return Some(Rc::make_mut(items));
-        }
-        Rc::get_mut(items)
+        Some(Rc::make_mut(items))
     }
 }
 
@@ -1288,40 +1409,19 @@ impl<'p> PureLoop<'p> {
         &self,
         t: &LoopCode,
         r: &mut [u64; 32],
-        mut ctr: Option<(&mut i64, i64)>,
+        ctr: Option<(&mut i64, i64)>,
         mem: &mut M,
     ) -> bool {
-        let inclusive = matches!(self.for_, Some((_, true)));
-        loop {
-            if let Some((i, e)) = &ctr {
-                let i = **i;
-                if !(if inclusive { i <= *e } else { i < *e }) {
-                    return true;
-                }
-                // The generic `ForNext` increments past it.
-                if i == i64::MAX {
-                    return false;
-                }
-                r[LOOP_LETS as usize] = i as u64;
-            } else {
-                if exec(&t.cond, r, mem).is_none() {
-                    return false;
-                }
-                if r[t.cres as usize & 31] == 0 {
-                    return true;
-                }
+        match ctr {
+            // A `for` loop: the counter lives in a local register and the
+            // body runs through the specialised executor.
+            Some((i, e)) => {
+                let inclusive = matches!(self.for_, Some((_, true)));
+                iterate_for(t, r, i, e, inclusive, mem)
             }
-            let mut start = [0u64; LOOP_LETS as usize];
-            start.copy_from_slice(&r[..LOOP_LETS as usize]);
-            if exec(&t.body, r, mem).is_none() {
-                r[..LOOP_LETS as usize].copy_from_slice(&start);
-                mem.rollback();
-                return false;
-            }
-            mem.commit();
-            if let Some((i, _)) = &mut ctr {
-                **i += 1;
-            }
+            // A `while` loop: the condition's fast path is one register
+            // comparison, the body the specialised executor.
+            None => iterate_while(t, r, mem),
         }
     }
 
@@ -1440,6 +1540,55 @@ impl<'p> PureLoop<'p> {
         let mut body = Vec::new();
         b.lower_stmts(&self.body, &mut body)?;
         let init = b.init;
+
+        // Compute cond_fast
+        let cond_fast = if cond.is_empty() {
+            CondFast::Reg(cres)
+        } else if cond.len() == 1
+            && cond[0].dst == cres
+            && cond[0].dst >= LOOP_TEMPS
+            && cres >= LOOP_TEMPS
+        {
+            match cond[0].op {
+                TOp::LtI => CondFast::LtI(cond[0].a, cond[0].b),
+                TOp::LeI => CondFast::LeI(cond[0].a, cond[0].b),
+                TOp::GtI => CondFast::GtI(cond[0].a, cond[0].b),
+                TOp::GeI => CondFast::GeI(cond[0].a, cond[0].b),
+                TOp::EqI => CondFast::EqI(cond[0].a, cond[0].b),
+                TOp::NeI => CondFast::NeI(cond[0].a, cond[0].b),
+                TOp::LtF => CondFast::LtF(cond[0].a, cond[0].b),
+                TOp::LeF => CondFast::LeF(cond[0].a, cond[0].b),
+                TOp::GtF => CondFast::GtF(cond[0].a, cond[0].b),
+                TOp::GeF => CondFast::GeF(cond[0].a, cond[0].b),
+                _ => CondFast::Generic,
+            }
+        } else {
+            CondFast::Generic
+        };
+
+        // Compute body_fast
+        let all_int_or_mov = body.iter().all(|ins| {
+            matches!(
+                ins.op,
+                TOp::AddI | TOp::SubI | TOp::MulI | TOp::LtI | TOp::LeI
+                | TOp::GtI | TOp::GeI | TOp::EqI | TOp::NeI | TOp::Mov
+            )
+        });
+        let no_branches = body.iter().all(|ins| {
+            !matches!(ins.op, TOp::Br(_) | TOp::Jmp(_) | TOp::And(_) | TOp::Or(_))
+        });
+        let body_fast = if all_int_or_mov {
+            BodyFast::IntLinear
+        } else if no_branches {
+            BodyFast::Linear
+        } else {
+            BodyFast::General
+        };
+
+        // Compute has_stores
+        let has_stores = body.iter().any(|ins| matches!(ins.op, TOp::Store(..)))
+            || cond.iter().any(|ins| matches!(ins.op, TOp::Store(..)));
+
         Some(LoopCode {
             vars: vars.into_boxed_slice(),
             arrs: arrs.into_boxed_slice(),
@@ -1447,6 +1596,9 @@ impl<'p> PureLoop<'p> {
             cond: cond.into_boxed_slice(),
             cres,
             body: body.into_boxed_slice(),
+            cond_fast,
+            body_fast,
+            has_stores,
         })
     }
 }
@@ -1461,6 +1613,97 @@ fn put_arrays(env: &mut Env, arrs: &[LoopArr], mem: &mut LoopMem) {
                 // unbind it.
                 None => unreachable!("vm: a pure loop's array lost its binding"),
             }
+        }
+    }
+}
+
+/// Run a `for` loop's iterations in registers until the counter passes
+/// `e`, the body declines, or the counter would wrap.
+#[inline(always)]
+fn iterate_for<M: Mem>(
+    t: &LoopCode,
+    r: &mut [u64; 32],
+    i: &mut i64,
+    e: i64,
+    inclusive: bool,
+    mem: &mut M,
+) -> bool {
+    let mut iv = *i;
+    loop {
+        if !(if inclusive { iv <= e } else { iv < e }) {
+            *i = iv;
+            return true;
+        }
+        // The generic `ForNext` increments past it.
+        if iv == i64::MAX {
+            *i = iv;
+            return false;
+        }
+        r[LOOP_LETS as usize] = iv as u64;
+        let mut start = [0u64; LOOP_LETS as usize];
+        start.copy_from_slice(&r[..LOOP_LETS as usize]);
+        let step: Option<()> = match t.body_fast {
+            BodyFast::IntLinear => exec_int_linear(&t.body, r),
+            BodyFast::Linear => exec_linear(&t.body, r, mem),
+            BodyFast::General => exec(&t.body, r, mem),
+        };
+        if step.is_none() {
+            r[..LOOP_LETS as usize].copy_from_slice(&start);
+            mem.rollback();
+            *i = iv;
+            return false;
+        }
+        if t.has_stores {
+            mem.commit();
+        }
+        iv += 1;
+    }
+}
+
+/// Run a `while` loop's iterations in registers until its condition goes
+/// false or a step declines. The condition's fast path is one register
+/// comparison (no `exec` call, no per-iteration enum dispatch).
+#[inline(always)]
+fn iterate_while<M: Mem>(t: &LoopCode, r: &mut [u64; 32], mem: &mut M) -> bool {
+    loop {
+        let cond: Option<bool> = match t.cond_fast {
+            CondFast::LtI(a, b) => Some((r[a as usize & 31] as i64) < (r[b as usize & 31] as i64)),
+            CondFast::LeI(a, b) => Some((r[a as usize & 31] as i64) <= (r[b as usize & 31] as i64)),
+            CondFast::GtI(a, b) => Some((r[a as usize & 31] as i64) > (r[b as usize & 31] as i64)),
+            CondFast::GeI(a, b) => Some((r[a as usize & 31] as i64) >= (r[b as usize & 31] as i64)),
+            CondFast::EqI(a, b) => Some(r[a as usize & 31] == r[b as usize & 31]),
+            CondFast::NeI(a, b) => Some(r[a as usize & 31] != r[b as usize & 31]),
+            CondFast::LtF(a, b) => Some(f64::from_bits(r[a as usize & 31]) < f64::from_bits(r[b as usize & 31])),
+            CondFast::LeF(a, b) => Some(f64::from_bits(r[a as usize & 31]) <= f64::from_bits(r[b as usize & 31])),
+            CondFast::GtF(a, b) => Some(f64::from_bits(r[a as usize & 31]) > f64::from_bits(r[b as usize & 31])),
+            CondFast::GeF(a, b) => Some(f64::from_bits(r[a as usize & 31]) >= f64::from_bits(r[b as usize & 31])),
+            CondFast::Reg(c) => Some(r[c as usize & 31] != 0),
+            CondFast::Generic => {
+                if exec(&t.cond, r, mem).is_none() {
+                    return false;
+                }
+                Some(r[t.cres as usize & 31] != 0)
+            }
+        };
+        match cond {
+            Some(true) => {}
+            Some(false) => return true,
+            None => return false,
+        }
+        let mut start = [0u64; LOOP_LETS as usize];
+        start.copy_from_slice(&r[..LOOP_LETS as usize]);
+        let step: Option<()> = match t.body_fast {
+            BodyFast::IntLinear => exec_int_linear(&t.body, r),
+            BodyFast::Linear => exec_linear(&t.body, r, mem),
+            BodyFast::General => exec(&t.body, r, mem),
+        };
+        if step.is_none() {
+            r[..LOOP_LETS as usize].copy_from_slice(&start);
+            mem.rollback();
+            return false;
+        }
+        if t.has_stores {
+            mem.commit();
         }
     }
 }
