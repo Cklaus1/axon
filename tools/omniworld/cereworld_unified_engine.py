@@ -510,6 +510,7 @@ body.mobile-mode #mobileTouchHud{display:block}
   .topbar .brand{display:none}
   .action-dock{right:8px;top:52px;gap:4px;padding:3px 6px;max-width:calc(100vw - 16px);overflow-x:auto}
   .action-dock button{padding:5px 8px;font-size:11px;min-height:32px}
+  #buildToast{top:96px;min-width:220px;max-width:calc(100vw - 24px)}
   #gameHudPill{left:8px;right:8px;bottom:8px;transform:none;justify-content:space-between;padding:5px 9px;font-size:11px;gap:6px;flex-wrap:nowrap;overflow-x:auto}
   #hudRes{display:none}
   #chatBox,#engagePanel,#gameDrawer,#playersPanel,#huddleDock{left:8px !important;right:8px !important;width:auto !important;max-width:calc(100vw - 16px) !important}
@@ -610,9 +611,72 @@ body.mobile-mode #desktopSkillOrbs{display:none}
 <div id="editorDock">
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
   <button id="btnCatalog" type="button" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
+  <button id="btnThemeCatalog" type="button" onclick="toggleThemeCatalog(true)" title="Browse 450+ theme-gated props, outfits, weapons &amp; vehicles + Creator Workshop">Theme Catalog</button>
   <button id="btnEditMode" type="button" onclick="toggleEditMode()" title="Select, drag, rotate, scale or delete 3D objects (Tab)">Edit: OFF</button>
   <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
   <button type="button" onclick="toggleEditorHub(false)">Close</button>
+</div>
+<div id="themeCatalogModal" style="display:none;position:fixed;inset:0;z-index:62;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(920px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(45,212,191,0.42);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong style="color:#5eead4;font-size:14px;">Theme-Gated Item Catalog &amp; Creator Workshop</strong>
+        <div id="tcPolicyMeta" style="font-size:11px;color:#94a3b8;">Loading world theme policy...</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <label style="font-size:11px;color:#cbd5e1;display:flex;align-items:center;gap:6px;">
+          World Theme:
+          <select id="tcOwnerThemeSel" style="background:#102036;color:#f8fafc;border:1px solid rgba(45,212,191,0.4);border-radius:6px;padding:4px 8px;font-size:11.5px;">
+            <option value="high_fantasy">High Fantasy RPG (450)</option>
+            <option value="modern_racing">Modern City &amp; Racing (450)</option>
+            <option value="zen_historical">Zen Sanctuary (450)</option>
+            <option value="cyberpunk_scifi">Cyberpunk Sci-Fi (450)</option>
+            <option value="sandbox_all">Sandbox: All Themes (1,824)</option>
+          </select>
+        </label>
+        <button id="btnSaveWorldTheme" type="button" onclick="saveWorldThemePolicy()" style="background:linear-gradient(135deg,#0d9488,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 11px;font-size:11.5px;font-weight:700;cursor:pointer;">Apply Theme</button>
+        <button type="button" onclick="toggleThemeCatalog(false)" style="background:#16243a;color:#cbd5e1;border:1px solid rgba(148,184,218,0.25);border-radius:7px;padding:5px 9px;font-size:12px;cursor:pointer;">✕</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:6px;padding:10px 16px;border-bottom:1px solid rgba(148,184,218,0.12);flex-wrap:wrap;align-items:center;background:rgba(10,18,34,0.65);">
+      <button type="button" class="btn tc-cat active" data-cat="" onclick="selectThemeCat('')">All</button>
+      <button type="button" class="btn tc-cat" data-cat="prop" onclick="selectThemeCat('prop')">Props (150)</button>
+      <button type="button" class="btn tc-cat" data-cat="outfit" onclick="selectThemeCat('outfit')">Outfits (100)</button>
+      <button type="button" class="btn tc-cat" data-cat="weapon" onclick="selectThemeCat('weapon')">Weapons (100)</button>
+      <button type="button" class="btn tc-cat" data-cat="vehicle" onclick="selectThemeCat('vehicle')">Vehicles (100)</button>
+      <input id="tcSearch" type="text" placeholder="Search theme items..." oninput="loadThemeCatalogItems()" style="margin-left:auto;background:#0a1526;color:#f1f5f9;border:1px solid rgba(148,184,218,0.22);border-radius:7px;padding:5px 9px;font-size:11.5px;min-width:180px;" />
+      <select id="tcRarity" onchange="loadThemeCatalogItems()" style="background:#0a1526;color:#f1f5f9;border:1px solid rgba(148,184,218,0.22);border-radius:7px;padding:5px 7px;font-size:11.5px;">
+        <option value="">All Rarities</option>
+        <option value="common">Common</option>
+        <option value="uncommon">Uncommon</option>
+        <option value="rare">Rare</option>
+        <option value="epic">Epic</option>
+        <option value="legendary">Legendary</option>
+      </select>
+    </div>
+    <div id="tcGrid" style="flex:1;overflow-y:auto;padding:12px 16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:10px;"></div>
+    <details id="tcWorkshop" style="border-top:1px solid rgba(45,212,191,0.25);padding:9px 16px;background:rgba(7,13,26,0.9);">
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#5eead4;">+ Creator Item Workshop (Mint Custom Item for This World)</summary>
+      <div style="display:grid;grid-template-columns:1.5fr 1fr 1fr 0.7fr 0.7fr auto;gap:8px;margin-top:8px;align-items:center;">
+        <input id="cwName" type="text" placeholder="Custom item name (e.g. Aether Phoenix Blade)" style="background:#0f1d33;color:#fff;border:1px solid rgba(148,184,218,0.25);border-radius:6px;padding:6px 8px;font-size:11.5px;" />
+        <select id="cwCat" style="background:#0f1d33;color:#fff;border:1px solid rgba(148,184,218,0.25);border-radius:6px;padding:6px 7px;font-size:11.5px;">
+          <option value="prop">Prop / Item</option>
+          <option value="outfit">Outfit / Armor</option>
+          <option value="weapon">Weapon / Tool</option>
+          <option value="vehicle">Vehicle / Mount</option>
+        </select>
+        <select id="cwRarity" style="background:#0f1d33;color:#fff;border:1px solid rgba(148,184,218,0.25);border-radius:6px;padding:6px 7px;font-size:11.5px;">
+          <option value="rare">Rare</option>
+          <option value="epic">Epic</option>
+          <option value="legendary">Legendary</option>
+        </select>
+        <input id="cwPrimary" type="color" value="#2dd4bf" title="Primary Color" style="width:100%;height:30px;border:none;background:none;cursor:pointer;" />
+        <input id="cwAccent" type="color" value="#fde047" title="Accent Color" style="width:100%;height:30px;border:none;background:none;cursor:pointer;" />
+        <button id="btnMintCustomItem" type="button" onclick="createCustomWorkshopItem()" style="background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;border-radius:7px;padding:7px 12px;font-size:11.5px;font-weight:700;cursor:pointer;">Create</button>
+      </div>
+      <div id="cwStatus" style="font-size:11px;color:#94a3b8;margin-top:5px;"></div>
+    </details>
+  </div>
 </div>
 <div id="playersPanel">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -784,7 +848,129 @@ body.mobile-mode #desktopSkillOrbs{display:none}
         + render_three_pbr_importmap_html()
         + '<script type="module">\n'
         + render_three_pbr_engine_js()
-        + '\n</script></body></html>'
+        + '\n</script>'
+        + """<script>
+(function(){
+  let _tcCat = '';
+  function _curWid(){
+    const u = new URLSearchParams(window.location.search);
+    const sel = document.getElementById('worldSel');
+    return u.get('world') || (sel && sel.value) || 'aethergate_frontier';
+  }
+  function _curUser(){
+    const u = new URLSearchParams(window.location.search);
+    return u.get('user') || 'cklaus';
+  }
+  window.toggleThemeCatalog = function(open){
+    const m = document.getElementById('themeCatalogModal');
+    if (!m) return;
+    const show = (open === undefined) ? (m.style.display === 'none') : !!open;
+    m.style.display = show ? 'flex' : 'none';
+    if (show) window.loadThemeCatalogItems();
+  };
+  window.selectThemeCat = function(cat){
+    _tcCat = cat || '';
+    document.querySelectorAll('.tc-cat').forEach(b => b.classList.toggle('active', (b.getAttribute('data-cat')||'') === _tcCat));
+    window.loadThemeCatalogItems();
+  };
+  window.loadThemeCatalogItems = async function(){
+    const wid = _curWid();
+    const q = (document.getElementById('tcSearch') || {}).value || '';
+    const rar = (document.getElementById('tcRarity') || {}).value || '';
+    const grid = document.getElementById('tcGrid');
+    if (!grid) return;
+    const url = '/v1/catalog/items?world_id=' + encodeURIComponent(wid) + '&category=' + encodeURIComponent(_tcCat) + '&rarity=' + encodeURIComponent(rar) + '&q=' + encodeURIComponent(q) + '&limit=48';
+    try {
+      const r = await fetch(url);
+      const d = await r.json();
+      const pol = d.catalog_policy || {};
+      const meta = document.getElementById('tcPolicyMeta');
+      if (meta) meta.textContent = `World: ${wid} · Primary: ${pol.primary_theme || 'high_fantasy'} · Allowed: ${(pol.allowed_themes||[]).join(', ')} · Matching: ${d.total_matching || 0}`;
+      const sel = document.getElementById('tcOwnerThemeSel');
+      if (sel) {
+        sel.value = ((pol.allowed_themes||[]).length >= 4) ? 'sandbox_all' : (pol.primary_theme || 'high_fantasy');
+      }
+      grid.innerHTML = '';
+      (d.items || []).forEach(it => {
+        const card = document.createElement('div');
+        card.style.cssText = 'background:#101c31;border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:9px;display:flex;flex-direction:column;gap:5px;';
+        const sw = `<span style="display:inline-block;width:11px;height:11px;border-radius:50%;background:${it.primary_hex};border:1px solid ${it.accent_hex};margin-right:5px;vertical-align:middle;"></span>`;
+        const tag = it.is_custom ? '<span style="color:#fde047;font-size:9.5px;font-weight:700;">CUSTOM</span>' : `<span style="color:#7dd3fc;font-size:9.5px;text-transform:uppercase;">${it.rarity}</span>`;
+        card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><strong style="font-size:11.5px;color:#f8fafc;">${sw}${it.name}</strong>${tag}</div>`
+          + `<div style="font-size:10px;color:#94a3b8;">${it.theme.replace('_',' ')} · ${it.category} · ${it.sub_type}</div>`
+          + `<div style="font-size:10px;color:#cbd5e1;flex:1;">${it.lore}</div>`
+          + `<button type="button" style="background:rgba(45,212,191,0.16);color:#5eead4;border:1px solid rgba(45,212,191,0.45);border-radius:6px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer;">Use in World</button>`;
+        card.querySelector('button').onclick = () => window.useThemeCatalogItem(it);
+        grid.appendChild(card);
+      });
+    } catch(e) {
+      grid.innerHTML = '<div style="color:#f87171;font-size:12px;">Failed to load theme catalog: ' + e.message + '</div>';
+    }
+  };
+  window.saveWorldThemePolicy = async function(){
+    const wid = _curWid();
+    const sel = document.getElementById('tcOwnerThemeSel');
+    if (!sel) return;
+    const val = sel.value;
+    const payload = val === 'sandbox_all'
+      ? { user: _curUser(), allowed_themes: ['sandbox_all'] }
+      : { user: _curUser(), primary_theme: val, allowed_themes: [val, 'universal'] };
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/catalog-policy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    const cw = document.getElementById('cwStatus');
+    if (r.ok && d.ok) {
+      if (cw) cw.textContent = 'Updated world theme policy -> ' + (d.catalog_policy.allowed_themes || []).join(', ');
+      window.loadThemeCatalogItems();
+    } else if (cw) {
+      cw.textContent = 'Theme update denied (' + r.status + '): ' + (d.error || 'owner required');
+    }
+  };
+  window.createCustomWorkshopItem = async function(){
+    const wid = _curWid();
+    const name = (document.getElementById('cwName') || {}).value || '';
+    const category = (document.getElementById('cwCat') || {}).value || 'prop';
+    const rarity = (document.getElementById('cwRarity') || {}).value || 'rare';
+    const primary_hex = (document.getElementById('cwPrimary') || {}).value || '#2dd4bf';
+    const accent_hex = (document.getElementById('cwAccent') || {}).value || '#fde047';
+    const cw = document.getElementById('cwStatus');
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/custom-items', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: _curUser(), name, category, rarity, primary_hex, accent_hex })
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      if (cw) cw.textContent = 'Minted custom item "' + d.item.name + '" (' + d.item.merkle_id + ')!';
+      const inp = document.getElementById('cwName'); if (inp) inp.value = '';
+      window.loadThemeCatalogItems();
+    } else if (cw) {
+      cw.textContent = 'Workshop error (' + r.status + '): ' + (d.error || 'failed');
+    }
+  };
+  window.useThemeCatalogItem = async function(it){
+    const wid = _curWid();
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/validate-item', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ item_id: it.item_id })
+    });
+    const d = await r.json();
+    const cw = document.getElementById('cwStatus');
+    if (!r.ok || !d.ok) {
+      if (cw) cw.textContent = 'Blocked (' + r.status + '): ' + (d.reason || d.error);
+      return;
+    }
+    if (it.category === 'weapon' && typeof window.updateEquippedWeaponVisual === 'function') {
+      const widKey = it.rarity === 'legendary' ? 'legendary_spire_blade' : (it.rarity === 'epic' || it.rarity === 'rare' ? 'aether_blade' : 'apprentice_blade');
+      window.updateEquippedWeaponVisual(widKey);
+    } else if (typeof window.spawnFromCatalog === 'function') {
+      const kind = it.category === 'vehicle' ? 'car' : (['house','tower','arch','fountain','crystal'].includes(it.archetype_mesh) ? it.archetype_mesh : 'crystal');
+      window.spawnFromCatalog(kind, it.name);
+    }
+    if (cw) cw.textContent = 'Activated "' + it.name + '" (' + it.theme + ') in world!';
+  };
+})();
+</script></body></html>"""
     )
     return html.encode("utf-8")
 

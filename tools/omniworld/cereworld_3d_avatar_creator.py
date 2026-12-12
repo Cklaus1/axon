@@ -2211,6 +2211,9 @@ if (glbCv) {
   const fillLight = new THREE.PointLight(0xfbbf24, 2.2, 12, 1.5);
   fillLight.position.set(-1.8, 1.4, 2.2);
   scene.add(fillLight);
+  const chinFill = new THREE.PointLight(0xffe8cc, 1.45, 9, 1.4);
+  chinFill.position.set(0.2, 0.95, 2.1);
+  scene.add(chinFill);
 
   // Carved BG3/WoW golden-stone turntable dais + glowing rune ring
   const dais = new THREE.Mesh(
@@ -2237,8 +2240,8 @@ if (glbCv) {
   const heroRoot = new THREE.Group();
   scene.add(heroRoot);
   const weaponGroup = new THREE.Group();
-  weaponGroup.position.set(0.36, 0.96, 0.14);
-  weaponGroup.rotation.set(0.35, 0.15, -0.12);
+  weaponGroup.position.set(0.24, 0.88, 0.15);
+  weaponGroup.rotation.set(0.28, 0.10, -0.06);
   heroRoot.add(weaponGroup);
 
   function buildWeapon(wid){

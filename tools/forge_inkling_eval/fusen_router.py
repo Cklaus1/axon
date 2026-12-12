@@ -7871,6 +7871,37 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/social: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/catalog/") or (self.path.startswith("/v1/worlds/") and "/catalog-policy" in self.path):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_theme_catalog import get_theme_catalog_store  # type: ignore[import-not-found]
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    qs = _up.parse_qs(sp.query)
+                    cstore = get_theme_catalog_store()
+                    if sp.path == "/v1/catalog/themes":
+                        out = cstore.list_themes()
+                    elif sp.path == "/v1/catalog/items":
+                        out = cstore.query_items(
+                            world_id=str((qs.get("world_id") or ["aethergate_frontier"])[0]),
+                            theme=str((qs.get("theme") or [""])[0]),
+                            category=str((qs.get("category") or [""])[0]),
+                            rarity=str((qs.get("rarity") or [""])[0]),
+                            q=str((qs.get("q") or [""])[0]),
+                            limit=int((qs.get("limit") or ["60"])[0]),
+                            offset=int((qs.get("offset") or ["0"])[0]),
+                        )
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "catalog-policy":
+                        out = {"ok": True, "world_id": parts[2], "catalog_policy": cstore.get_world_policy(parts[2])}
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": "unknown catalog endpoint"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"catalog/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and len([p for p in self.path.split("?", 1)[0].split("/") if p]) == 3:
                 try:
                     import urllib.parse as _up
@@ -8959,6 +8990,36 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/save: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and (self.path.endswith("/catalog-policy") or self.path.endswith("/custom-items") or self.path.endswith("/validate-item")):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("?", 1)[0].split("/") if p]
+                    if len(parts) != 4 or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid catalog path"}).encode("utf-8"))
+                        return
+                    wid, action = parts[2], parts[3]
+                    _ensure_omniworld_path()
+                    from cereworld_theme_catalog import get_theme_catalog_store  # type: ignore[import-not-found]
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    cstore = get_theme_catalog_store()
+                    if action == "validate-item":
+                        out = cstore.validate_item_for_world(wid, str(body.get("item_id") or ""))
+                        self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                        return
+                    actor_user = str(body.get("user") or body.get("actor_id") or "cklaus").strip().lstrip("@")
+                    perms = WorldTenantStore().get_viewer_permissions(wid, actor_user)
+                    actor_role = str(perms.get("role") or "member")
+                    if action == "catalog-policy":
+                        out = cstore.update_world_policy(wid, body, actor_role=actor_role)
+                    else:
+                        out = cstore.create_custom_item(wid, body, actor_id=f"@{actor_user}", actor_role=actor_role)
+                    self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"catalog/post: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/imagine":
                 try:

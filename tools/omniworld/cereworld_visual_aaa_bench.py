@@ -645,13 +645,15 @@ def _stitch_4shot_sheet(tiles: list[tuple[str, bytes]], out_png: Path) -> None:
     sheet.save(out_png, format="PNG")
 
 
-def run_gpu0_vlm_art_critic(image_path: Path, *, device: str = "cuda:0") -> dict[str, Any]:
-    """Run local GPU-0 SmolVLM2-2.2B-Instruct perceptual critique (strictly CUDA_VISIBLE_DEVICES=0)."""
+def run_gpu0_vlm_art_critic(image_path: Path, *, closeup_sheet_path: Path | None = None, device: str = "cuda:0") -> dict[str, Any]:
+    """Run local GPU-0 SmolVLM2-2.2B-Instruct perceptual critique on 4-shot sheet + 1:1 close-up crops."""
     import os
     import subprocess
 
     assert_safe_device(device)
     assert_safe_path(image_path)
+    if closeup_sheet_path is not None:
+        assert_safe_path(closeup_sheet_path)
     model_dir = Path("/mnt/nas/Models/hf-research/HuggingFaceTB--SmolVLM2-2.2B-Instruct")
     venv_py = Path("/opt/cere-layerb-venv/bin/python")
     if not model_dir.exists() or not venv_py.exists():
@@ -662,23 +664,26 @@ def run_gpu0_vlm_art_critic(image_path: Path, *, device: str = "cuda:0") -> dict
         "import sys, json, re, torch; "
         "from PIL import Image; "
         "from transformers import AutoProcessor, AutoModelForImageTextToText; "
-        "m_dir, img_p = sys.argv[1], sys.argv[2]; "
+        "m_dir, img_p, crop_p = sys.argv[1], sys.argv[2], sys.argv[3]; "
         "proc = AutoProcessor.from_pretrained(m_dir, local_files_only=True); "
         "mdl = AutoModelForImageTextToText.from_pretrained(m_dir, dtype=torch.bfloat16, local_files_only=True).to('cuda:0'); "
-        "img = Image.open(img_p).convert('RGB').resize((960, 600)); "
-        "msgs = [{'role': 'user', 'content': [{'type': 'image'}, {'type': 'text', 'text': "
-        "'Act as a brutally honest game art director comparing this 4-panel browser 3D game sheet against Genshin Impact, World of Warcraft, Valheim, and Rocket League. "
-        "Give a numeric art score from 0 to 100 and list the top 2 concrete visual flaws in 2 short sentences.'}]}]; "
-        "prompt = proc.apply_chat_template(msgs, add_generation_prompt=True); "
-        "inp = proc(text=prompt, images=[img], return_tensors='pt').to('cuda:0', dtype=torch.bfloat16); "
-        "out = mdl.generate(**inp, max_new_tokens=120, do_sample=False); "
-        "txt = proc.batch_decode(out[:, inp['input_ids'].shape[1]:], skip_special_tokens=True)[0].strip(); "
+        "def ask(p, sz, q): "
+        "  im = Image.open(p).convert('RGB').resize(sz); "
+        "  msgs = [{'role': 'user', 'content': [{'type': 'image'}, {'type': 'text', 'text': q}]}]; "
+        "  pr = proc.apply_chat_template(msgs, add_generation_prompt=True); "
+        "  inp = proc(text=pr, images=[im], return_tensors='pt').to('cuda:0', dtype=torch.bfloat16); "
+        "  out = mdl.generate(**inp, max_new_tokens=120, do_sample=False); "
+        "  return proc.batch_decode(out[:, inp['input_ids'].shape[1]:], skip_special_tokens=True)[0].strip(); "
+        "txt = ask(img_p, (960, 600), 'Act as a brutally honest game art director comparing this 4-panel browser 3D game sheet against Genshin Impact, World of Warcraft, Valheim, and Rocket League. Give a numeric art score from 0 to 100 and list the top 2 concrete visual flaws in 2 short sentences.'); "
         "m = re.search(r'(\\d{1,3})\\s*/\\s*100|\\bscore[^0-9]{0,12}(\\d{1,3})', txt, re.I); "
         "sc = int(m.group(1) or m.group(2)) if m else 65; "
-        "print(json.dumps({'ok': True, 'vlm_model': 'SmolVLM2-2.2B-Instruct', 'vlm_score_100': max(0, min(100, sc)), 'critique': txt}))"
+        "crop_txt = '' ; "
+        "if crop_p: "
+        "  crop_txt = ask(crop_p, (1024, 512), 'Inspect these two 1:1 close-up crops (left: 3D hero head/shoulders, right: 3D sports car body/wheel). Specifically check for white paper-cutout halos, floating detached shards, crinkled plastic-wrap reflections, inside-out wheels, or geometry clipping. Report CLEAN or list exact defects in 2 short sentences.'); "
+        "print(json.dumps({'ok': True, 'vlm_model': 'SmolVLM2-2.2B-Instruct', 'vlm_score_100': max(0, min(100, sc)), 'critique': txt, 'closeup_crop_critique': crop_txt}))"
     )
     t0 = time.perf_counter()
-    cp = subprocess.run([str(venv_py), "-c", code, str(model_dir), str(image_path)], env=env, capture_output=True, text=True, timeout=120)
+    cp = subprocess.run([str(venv_py), "-c", code, str(model_dir), str(image_path), str(closeup_sheet_path or "")], env=env, capture_output=True, text=True, timeout=150)
     if cp.returncode != 0:
         return {"ok": False, "error": (cp.stderr or cp.stdout)[-300:]}
     try:
@@ -843,8 +848,9 @@ def run_digital_foundry_chrome_suite(
         "asset_mesh_uv_hygiene_ok": bool(asset_hygiene["ok"]),
     }
 
-    # 6. Optional Local GPU-0 VLM Art-Director Critic
-    vlm_res = run_gpu0_vlm_art_critic(sheet_path, device=device) if use_vlm else {"skipped": True}
+    # 6. Optional Local GPU-0 VLM Art-Director Critic (4-shot sheet + stitched 1:1 close-up crops!)
+    closeup_sheet_p = Path(closeup_crops["closeup_pair_sheet"]) if "closeup_pair_sheet" in closeup_crops else None
+    vlm_res = run_gpu0_vlm_art_critic(sheet_path, closeup_sheet_path=closeup_sheet_p, device=device) if use_vlm else {"skipped": True}
 
     out = {
         "schema": "cereworld.digital_foundry_visual_aaa.v1",
@@ -1082,6 +1088,14 @@ def save_closeup_inspection_crops(shot2_png: bytes, shot3_png: bytes, out_dir: P
             p = out_dir / fname
             crop.save(p, format="PNG")
             crops[key] = str(p)
+    if "hero_closeup" in crops and "vehicle_closeup" in crops:
+        pair = Image.new("RGB", (1024, 512), (8, 14, 24))
+        with Image.open(crops["hero_closeup"]) as h_im, Image.open(crops["vehicle_closeup"]) as v_im:
+            pair.paste(h_im.resize((512, 512), Image.Resampling.LANCZOS), (0, 0))
+            pair.paste(v_im.resize((512, 512), Image.Resampling.LANCZOS), (512, 0))
+        pp = out_dir / "crop_closeup_pair_sheet.png"
+        pair.save(pp, format="PNG")
+        crops["closeup_pair_sheet"] = str(pp)
     return crops
 
 

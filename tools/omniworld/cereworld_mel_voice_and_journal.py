@@ -1236,8 +1236,8 @@ def render_mel_voice_studio_html() -> str:
   .settings-box summary { cursor: pointer; font-size: 11px; color: #7ae8d8; user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center; }
   .settings-box summary::-webkit-details-marker { display: none; }
   .settings-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(46,232,200,0.18); }
-  .vid-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid #2ee8c8; background: #03070e; aspect-ratio: 16/9; }
-  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vid-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid #2ee8c8; background: #03070e; aspect-ratio: 4/3; }
+  video { width: 100%; height: 100%; object-fit: cover; object-position: center 15%; display: block; }
   .pill { position: absolute; bottom: 8px; left: 8px; background: rgba(6,12,22,0.82); color: #54ffe2; font-size: 11px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(46,232,200,0.4); }
   .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   button { background: #10283d; color: #e2fcff; border: 1px solid #2ee8c8; border-radius: 8px; padding: 9px 12px; font-size: 12px; cursor: pointer; }

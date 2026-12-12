@@ -707,7 +707,7 @@ const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, pha
     dummy.updateMatrix();
     grassInst.setMatrixAt(i, dummy.matrix);
     // Natural meadow greens + subtle golden wildflower tips
-    col.setHSL(0.26 + (rnd() - 0.5) * 0.09, 0.44 + rnd() * 0.22, 0.34 + rnd() * 0.16);
+    col.setHSL(0.24 + (rnd() - 0.5) * 0.07, 0.34 + rnd() * 0.15, 0.28 + rnd() * 0.12);
     grassInst.setColorAt(i, col);
   }
   grassInst.instanceMatrix.needsUpdate = true;
@@ -1264,7 +1264,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       } else if (nm.includes('rim')) {
         o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
       } else if (nm.includes('light')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 2.0, roughness: 0.12, metalness: 0.1 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.15, roughness: 0.12, metalness: 0.1 });
       } else {
         o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.24, metalness: 0.44, clearcoat: 0.82, clearcoatRoughness: 0.08, envMapIntensity: 1.05 });
       }
@@ -2706,7 +2706,7 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.56, starterCar.z];
-    yaw = 2.15; pitch = 0.18; dist = 3.40;
+    yaw = 2.08; pitch = 0.16; dist = 2.85;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
