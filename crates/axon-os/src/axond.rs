@@ -186,6 +186,7 @@ pub struct AxondState {
     pub kv_registry: crate::model_svc::KvPrefixRegistry,
     pub shadows: crate::model_svc::ShadowSlotRegistry,
     pub peer_sessions: HashMap<u32, String>,
+    pub compile_cache: crate::gpu_broker::CompileArtifactCache,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -431,7 +432,7 @@ impl AxondState {
         serde_json::to_value(&rec).map_err(|e| e.to_string())
     }
 
-    fn rpc_silicon_verify(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn rpc_silicon_verify(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         #[cfg(feature = "metal")]
         let source = params.get("source").and_then(|v| v.as_str()).ok_or("missing source")?;
@@ -439,9 +440,24 @@ impl AxondState {
         { let _ = params; }
         #[cfg(feature = "metal")]
         {
-            let m = axon_metal::parse_metal_source("axond_verify", source).map_err(|e| e.to_string())?;
-            let rep = axon_metal::verify::verify_module(&m, None, false);
-            serde_json::to_value(&rep).map_err(|e| e.to_string())
+            let (entry, cache_hit) = self.compile_cache.get_or_insert_with(
+                source,
+                "metal_verify",
+                "v1_v15",
+                || {
+                    let m = axon_metal::parse_metal_source("axond_verify", source)
+                        .map_err(|e| e.to_string())?;
+                    let rep = axon_metal::verify::verify_module(&m, None, false);
+                    let passed = rep.passed;
+                    let val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+                    Ok((passed, val))
+                },
+            )?;
+            let mut out = entry.payload_json;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("cache_hit".into(), serde_json::Value::Bool(cache_hit));
+            }
+            Ok(out)
         }
         #[cfg(not(feature = "metal"))]
         {
@@ -514,6 +530,7 @@ impl AxondState {
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
+            compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
         })
     }
 
@@ -724,6 +741,7 @@ mod tests {
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
+            compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
         }
     }
 

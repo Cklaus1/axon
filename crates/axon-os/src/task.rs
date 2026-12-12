@@ -358,7 +358,8 @@ pub fn run_sandboxed_task_with_limits(
     let out_handle = child.stdout.take().map(|r| read_capped(r, cap));
     let err_handle = child.stderr.take().map(|r| read_capped(r, cap));
 
-    let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms.max(10));
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(spec.timeout_ms.max(10));
     let mut exit_code = None;
     let mut timed_out = false;
     let mut killed = false;
@@ -386,7 +387,12 @@ pub fn run_sandboxed_task_with_limits(
                     let _ = child.wait();
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let sleep_dur = if start.elapsed() < Duration::from_millis(50) {
+                    Duration::from_micros(200)
+                } else {
+                    Duration::from_millis(2)
+                };
+                std::thread::sleep(sleep_dur);
             }
             Err(e) => {
                 #[cfg(unix)]

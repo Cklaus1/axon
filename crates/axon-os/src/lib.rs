@@ -16,6 +16,7 @@ pub mod cli;
 pub mod coalition;
 pub mod corrigible;
 pub mod gate;
+pub mod gpu_broker;
 pub mod grant;
 pub mod killchan;
 pub mod latch;
@@ -52,7 +53,7 @@ pub use record::{
 pub use repair_envelope::{ENVELOPE_SCHEMA, ENVELOPE_SEED_DOMAIN, ENVELOPE_SIG_DOMAIN};
 pub use runtime::{
     run_bounded_job, BoundedRun, CapturedRun, Isolation, IsolationRequirement, PrincipalHandle,
-    ProgramSource, RunOutcome, Runtime, SandboxOutcome,
+    ProgramSource, RunOutcome, SandboxOutcome, Runtime,
 };
 pub use supervisor::run as supervise;
 pub use supervisor::run_requiring as supervise_requiring;
