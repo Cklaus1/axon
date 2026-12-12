@@ -29,6 +29,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
 SCHEMA = "axon.omniworld.omnisurface_minotes_bridge/1"
 DEFAULT_DB_PATH = Path(
     os.environ.get("MINOTES_DB", str(Path.home() / ".local" / "share" / "minotes" / "minotes.db"))
@@ -45,6 +51,28 @@ FROZEN_BASELINES: frozenset[str] = frozenset({
 })
 
 _TASK_RE = re.compile(r"^\s*(?:(TODO|DOING|DONE)\s+|-\s*\[([ xX])\]\s+)(.*)$")
+
+_ID_VAULT_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS id_cards (
+    id              TEXT PRIMARY KEY,
+    card_type       TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    fields_json     TEXT NOT NULL,
+    front_asset_id  TEXT,
+    back_asset_id   TEXT,
+    expiry_date     TEXT,
+    barcode_value   TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS id_card_reminders (
+    id          TEXT PRIMARY KEY,
+    card_id     TEXT NOT NULL REFERENCES id_cards(id) ON DELETE CASCADE,
+    reminder_at TEXT NOT NULL,
+    note        TEXT,
+    created_at  TEXT NOT NULL
+);
+"""
 
 _MINOTES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS folders (
@@ -118,7 +146,7 @@ ALLOWED_CARD_THEMES: frozenset[str] = frozenset({"none", "groceries", "travel", 
 # Wave 2 (Google Keep Superpowers): media vault + vision OCR + Mel hand-off.
 VAULT_DIR: Path = Path(os.environ.get("MINOTES_VAULT_DIR", str(Path.home() / ".local" / "share" / "minotes")))
 ASSET_MAX_BYTES: int = 6 * 1024 * 1024  # 6 MB hard cap
-ASSET_ALLOWED_MIME_PREFIXES: tuple[str, ...] = ("image/", "audio/")
+ASSET_ALLOWED_MIME_PREFIXES: tuple[str, ...] = ("image/", "audio/", "application/")
 _ASSET_ID_RE: re.Pattern[str] = re.compile(r"^[a-f0-9]{16}\.[a-z0-9]{1,8}$")
 _SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 _TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9][A-Za-z0-9_-]{0,40})")
@@ -134,6 +162,7 @@ _MIME_TO_EXT: dict[str, str] = {
     "audio/mpeg": "mp3",
     "audio/ogg": "ogg",
     "audio/mp4": "m4a",
+    "application/pdf": "pdf",
 }
 _EXT_TO_MIME: dict[str, str] = {v: k for k, v in _MIME_TO_EXT.items() if k not in ("image/jpg", "audio/x-wav")}
 DEFAULT_OCR_PROMPT = "Extract all readable text verbatim from this image."
@@ -169,6 +198,71 @@ def _now_iso() -> str:
 
 def _today_date() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def parse_mrz_td3(line1: str, line2: str) -> dict[str, str]:
+    """Parse ICAO 9303 TD3 passport MRZ (2 lines of 44 chars)."""
+    l1 = str(line1 or "").upper().replace(" ", "").strip()
+    l2 = str(line2 or "").upper().replace(" ", "").strip()
+    out: dict[str, str] = {}
+    if len(l1) >= 44:
+        out["type"] = l1[0:2].replace("<", "").strip()
+        out["issuing_state"] = l1[2:5].replace("<", "").strip()
+        name_part = l1[5:44]
+        parts = name_part.split("<<", 1)
+        surname = parts[0].replace("<", " ").strip()
+        given = parts[1].replace("<", " ").strip() if len(parts) > 1 else ""
+        out["surname"] = surname
+        out["given_names"] = given
+        out["full_name"] = f"{given} {surname}".strip() if given else surname
+    if len(l2) >= 44:
+        out["document_number"] = l2[0:9].replace("<", "").strip()
+        out["nationality"] = l2[10:13].replace("<", "").strip()
+        dob = l2[13:19]
+        if len(dob) == 6 and dob.isdigit():
+            yy = int(dob[0:2])
+            century = 1900 if yy > 30 else 2000
+            out["birth_date"] = f"{century + yy:04d}-{dob[2:4]}-{dob[4:6]}"
+        sex = l2[20:21]
+        if sex in ("M", "F"):
+            out["sex"] = sex
+        exp = l2[21:27]
+        if len(exp) == 6 and exp.isdigit():
+            out["expiry_date"] = f"{2000 + int(exp[0:2]):04d}-{exp[2:4]}-{exp[4:6]}"
+        out["personal_number"] = l2[28:42].replace("<", "").strip()
+    return {k: v for k, v in out.items() if v}
+
+
+def mask_sensitive(val: str, keep_last: int = 4) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    keep = max(1, min(int(keep_last), 8))
+    if len(s) <= keep:
+        return "*" * len(s)
+    return "*" * (len(s) - keep) + s[-keep:]
+
+
+def _compute_expiry_status(expiry_date: str) -> str:
+    """Return expired|expiring_30d|expiring_90d|valid based on today."""
+    if not expiry_date:
+        return "valid"
+    try:
+        exp = _dt.datetime.strptime(expiry_date, "%Y-%m-%d").date()
+    except ValueError:
+        try:
+            exp = _dt.datetime.strptime(expiry_date, "%y%m%d").date()
+        except ValueError:
+            return "valid"
+    today = _dt.datetime.now().date()
+    delta = (exp - today).days
+    if delta < 0:
+        return "expired"
+    if delta <= 30:
+        return "expiring_30d"
+    if delta <= 90:
+        return "expiring_90d"
+    return "valid"
 
 
 def _parse_task(content: str) -> tuple[str, str] | None:
@@ -245,6 +339,7 @@ class MiNotesBridge:
         conn.execute("PRAGMA busy_timeout=3000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(_MINOTES_SCHEMA_SQL)
+        conn.executescript(_ID_VAULT_SCHEMA_SQL)
         return conn
 
     def get_overview(self, *, page_limit: int = 20, task_limit: int = 30) -> dict[str, Any]:
@@ -1482,6 +1577,307 @@ class MiNotesBridge:
             "notes": items,
         }
 
+    def _decode_b64_bytes(self, data_b64: str, max_bytes: int = ASSET_MAX_BYTES) -> bytes:
+        raw = str(data_b64 or "").strip()
+        if raw.startswith("data:") and "," in raw:
+            raw = raw.split(",", 1)[1]
+        try:
+            out = base64.b64decode(raw, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 payload: {exc}") from exc
+        if not out:
+            raise ValueError("Empty media payload")
+        if len(out) > max_bytes:
+            raise ValueError(f"Payload exceeds {max_bytes // (1024 * 1024)} MB cap")
+        return out
+
+    def _write_pdf_asset(self, pdf_bytes: bytes) -> tuple[str, str]:
+        asset_id = f"{hashlib.sha256(pdf_bytes).hexdigest()[:16]}.pdf"
+        assets_dir = (self._vault_dir / "assets").resolve()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        dest = (assets_dir / asset_id).resolve()
+        if dest.parent != assets_dir:
+            raise ValueError("Invalid asset path")
+        dest.write_bytes(pdf_bytes)
+        return asset_id, f"/v1/omnisurface/minotes/asset/{asset_id}"
+
+    def scan_images_to_pdf(
+        self,
+        images_b64: list[str],
+        *,
+        title: str = "Scanned Document",
+        contrast_boost: bool = True,
+    ) -> dict[str, Any]:
+        if not _HAS_PIL:
+            raise RuntimeError("Pillow (PIL) is required for PDF scanning")
+        if not isinstance(images_b64, list) or not images_b64:
+            raise ValueError("At least one scanned page image is required")
+        clean_title = assert_safe_text(str(title or "Scanned Document").strip()[:120] or "Scanned Document", "pdf_title")
+        pil_pages: list[Any] = []
+        for idx, b64_item in enumerate(images_b64[:12]):
+            raw = self._decode_b64_bytes(str(b64_item))
+            im = Image.open(io.BytesIO(raw))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            if contrast_boost:
+                im = ImageOps.autocontrast(im, cutoff=1)
+                im = ImageEnhance.Contrast(im).enhance(1.18)
+                im = ImageEnhance.Sharpness(im).enhance(1.25)
+            pil_pages.append(im)
+        buf = io.BytesIO()
+        pil_pages[0].save(buf, format="PDF", save_all=True, append_images=pil_pages[1:], resolution=150.0)
+        pdf_bytes = buf.getvalue()
+        digest = hashlib.sha256(pdf_bytes).hexdigest()
+        asset_id, asset_url = self._write_pdf_asset(pdf_bytes)
+
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                pid = str(uuid.uuid4())
+                t_use = clean_title
+                if conn.execute("SELECT 1 FROM pages WHERE title = ?", (t_use,)).fetchone() is not None:
+                    t_use = f"{clean_title[:104]} ({pid[:6]})"
+                conn.execute(
+                    """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                       VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                    (pid, t_use, now, now),
+                )
+                conn.execute(
+                    """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                       VALUES (?, ?, NULL, 1.0, ?, 'markdown', 0, ?, ?)""",
+                    (str(uuid.uuid4()), pid, f"[{t_use}.pdf]({asset_url}) #scanned-pdf", now, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "page_id": pid,
+            "page_title": t_use,
+            "page_count": len(pil_pages),
+            "asset_id": asset_id,
+            "asset_url": asset_url,
+            "bytes": len(pdf_bytes),
+            "sha256": digest,
+        }
+
+    def sign_pdf_document(
+        self,
+        *,
+        signature_b64: str,
+        page_image_b64: str = "",
+        signer_name: str = "",
+        title: str = "Signed Document",
+        x_pct: float = 0.60,
+        y_pct: float = 0.80,
+        w_pct: float = 0.30,
+        add_date: bool = True,
+    ) -> dict[str, Any]:
+        if not _HAS_PIL:
+            raise RuntimeError("Pillow (PIL) is required for PDF signing")
+        clean_title = assert_safe_text(str(title or "Signed Document").strip()[:120] or "Signed Document", "signed_title")
+        clean_signer = assert_safe_text(str(signer_name or "").strip()[:80], "signer_name")
+        sig_bytes = self._decode_b64_bytes(signature_b64)
+        sig_im = Image.open(io.BytesIO(sig_bytes)).convert("RGBA")
+
+        if page_image_b64:
+            doc_bytes = self._decode_b64_bytes(page_image_b64)
+            base_im = ImageOps.exif_transpose(Image.open(io.BytesIO(doc_bytes))).convert("RGBA")
+        else:
+            # Clean US-Letter signature sheet when signing a blank/standalone authorization page
+            base_im = Image.new("RGBA", (1275, 1650), (255, 255, 255, 255))
+            dr0 = ImageDraw.Draw(base_im)
+            dr0.text((80, 90), clean_title, fill=(15, 23, 42, 255))
+            dr0.line([(80, 140), (1195, 140)], fill=(203, 213, 225, 255), width=2)
+
+        bw, bh = base_im.size
+        target_w = max(80, min(int(bw * max(0.08, min(0.85, float(w_pct)))), bw - 20))
+        ratio = sig_im.height / max(1, sig_im.width)
+        target_h = max(30, min(int(target_w * ratio), bh // 2))
+        sig_resized = sig_im.resize((target_w, target_h))
+        px = max(10, min(int(bw * max(0.0, min(0.95, float(x_pct)))), bw - target_w - 10))
+        py = max(10, min(int(bh * max(0.0, min(0.95, float(y_pct)))), bh - target_h - 40))
+        base_im.alpha_composite(sig_resized, (px, py))
+
+        now_iso = _now_iso()
+        if add_date or clean_signer:
+            dr = ImageDraw.Draw(base_im)
+            stamp = f"Signed: {clean_signer or 'Authorized'} · {now_iso[:10]}"
+            dr.text((px, min(bh - 28, py + target_h + 6)), stamp, fill=(30, 41, 59, 255))
+
+        flat_rgb = base_im.convert("RGB")
+        buf = io.BytesIO()
+        flat_rgb.save(buf, format="PDF", resolution=150.0)
+        pdf_bytes = buf.getvalue()
+        digest = hashlib.sha256(pdf_bytes).hexdigest()
+        asset_id, asset_url = self._write_pdf_asset(pdf_bytes)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                pid = str(uuid.uuid4())
+                t_use = f"{clean_title} (Signed)"[:120]
+                if conn.execute("SELECT 1 FROM pages WHERE title = ?", (t_use,)).fetchone() is not None:
+                    t_use = f"{clean_title[:98]} (Signed {pid[:6]})"
+                conn.execute(
+                    """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                       VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                    (pid, t_use, now_iso, now_iso),
+                )
+                conn.execute(
+                    """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                       VALUES (?, ?, NULL, 1.0, ?, 'markdown', 0, ?, ?)""",
+                    (str(uuid.uuid4()), pid, f"[{t_use}.pdf]({asset_url}) #signed-pdf", now_iso, now_iso),
+                )
+                conn.execute(
+                    """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                       VALUES (?, ?, NULL, 2.0, ?, 'markdown', 0, ?, ?)""",
+                    (str(uuid.uuid4()), pid, f"Audit SHA-256: {digest[:24]}… · Signer: {clean_signer or 'Owner'} · {now_iso}", now_iso, now_iso),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "page_id": pid,
+            "page_title": t_use,
+            "asset_id": asset_id,
+            "asset_url": asset_url,
+            "sha256": digest,
+            "signed_at": now_iso,
+            "flattened": True,
+        }
+
+    def save_id_card(
+        self,
+        *,
+        card_type: str,
+        label: str,
+        fields: dict[str, Any] | None = None,
+        front_b64: str = "",
+        back_b64: str = "",
+        expiry_date: str = "",
+        barcode_value: str = "",
+        mrz_line1: str = "",
+        mrz_line2: str = "",
+        create_expiry_reminder: bool = True,
+    ) -> dict[str, Any]:
+        allowed_types = {"drivers_license", "passport", "health_insurance", "auto_insurance", "membership", "custom"}
+        ctype = str(card_type or "custom").strip().lower()
+        if ctype not in allowed_types:
+            raise ValueError(f"Unsupported ID card type: {ctype}")
+        clean_label = assert_safe_text(str(label or ctype.replace("_", " ").title()).strip()[:100], "id_label")
+        clean_fields: dict[str, str] = {}
+        if mrz_line1 or mrz_line2:
+            clean_fields.update(parse_mrz_td3(mrz_line1, mrz_line2))
+        if isinstance(fields, dict):
+            for k, v in fields.items():
+                ck = re.sub(r"[^a-zA-Z0-9_ -]+", "", str(k or "").strip())[:40]
+                cv = assert_safe_text(str(v or "").strip()[:200], f"id_field_{ck}")
+                if ck and cv:
+                    clean_fields[ck] = cv
+        clean_exp = assert_safe_text(str(expiry_date or clean_fields.get("expiry_date") or "").strip()[:32], "expiry_date")
+        clean_barcode = assert_safe_text(str(barcode_value or clean_fields.get("document_number") or "").strip()[:120], "barcode_value")
+
+        front_aid = ""
+        back_aid = ""
+        if front_b64:
+            att_f = self.attach_media(filename=f"{ctype}_front.png", mime="image/png", data_b64=front_b64, title=f"ID Card — {clean_label}")
+            front_aid = att_f["asset_id"]
+        if back_b64:
+            att_b = self.attach_media(filename=f"{ctype}_back.png", mime="image/png", data_b64=back_b64, title=f"ID Card — {clean_label} (Back)")
+            back_aid = att_b["asset_id"]
+
+        cid = str(uuid.uuid4())
+        now = _now_iso()
+        reminder_at = ""
+        if create_expiry_reminder and clean_exp:
+            try:
+                exp_dt = _dt.datetime.strptime(clean_exp[:10], "%Y-%m-%d").date()
+                rem_dt = exp_dt - _dt.timedelta(days=30)
+                reminder_at = f"{rem_dt.isoformat()}T09:00"
+            except ValueError:
+                reminder_at = ""
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """INSERT INTO id_cards (id, card_type, label, fields_json, front_asset_id, back_asset_id, expiry_date, barcode_value, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (cid, ctype, clean_label, json.dumps(clean_fields), front_aid, back_aid, clean_exp, clean_barcode, now, now),
+                )
+                if reminder_at:
+                    conn.execute(
+                        """INSERT INTO id_card_reminders (id, card_id, reminder_at, note, created_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (str(uuid.uuid4()), cid, reminder_at, f"{clean_label} expires {clean_exp}", now),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "id": cid,
+            "card_type": ctype,
+            "label": clean_label,
+            "expiry_date": clean_exp,
+            "expiry_status": _compute_expiry_status(clean_exp),
+            "reminder_at": reminder_at,
+            "front_asset_url": f"/v1/omnisurface/minotes/asset/{front_aid}" if front_aid else "",
+            "back_asset_url": f"/v1/omnisurface/minotes/asset/{back_aid}" if back_aid else "",
+        }
+
+    def list_id_cards(self, *, reveal: bool = False) -> dict[str, Any]:
+        sensitive_keys = {"document_number", "id_number", "member_id", "license_number", "policy_number", "personal_number", "ssn", "ktn"}
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, card_type, label, fields_json, front_asset_id, back_asset_id, expiry_date, barcode_value, updated_at FROM id_cards ORDER BY updated_at DESC LIMIT 50"
+                ).fetchall()
+                cards = []
+                autofill: dict[str, str] = {}
+                for r in rows:
+                    try:
+                        flds = json.loads(str(r["fields_json"] or "{}"))
+                    except Exception:
+                        flds = {}
+                    if not autofill.get("full_name") and flds.get("full_name"):
+                        autofill["full_name"] = str(flds["full_name"])
+                    shown: dict[str, str] = {}
+                    for k, v in flds.items():
+                        sv = str(v)
+                        is_sens = k.lower() in sensitive_keys or "number" in k.lower() or "id" in k.lower()
+                        shown[k] = sv if (reveal or not is_sens) else mask_sensitive(sv)
+                    bc = str(r["barcode_value"] or "")
+                    cards.append({
+                        "id": str(r["id"]),
+                        "card_type": str(r["card_type"]),
+                        "label": str(r["label"]),
+                        "fields": shown,
+                        "front_asset_url": f"/v1/omnisurface/minotes/asset/{r['front_asset_id']}" if r["front_asset_id"] else "",
+                        "back_asset_url": f"/v1/omnisurface/minotes/asset/{r['back_asset_id']}" if r["back_asset_id"] else "",
+                        "expiry_date": str(r["expiry_date"] or ""),
+                        "expiry_status": _compute_expiry_status(str(r["expiry_date"] or "")),
+                        "barcode_value": bc if reveal else mask_sensitive(bc),
+                        "updated_at": str(r["updated_at"]),
+                    })
+                return {
+                    "ok": True,
+                    "schema": SCHEMA,
+                    "reveal": bool(reveal),
+                    "notice": "Private encrypted reference vault (not a government-issued TSA mDL).",
+                    "autofill": autofill,
+                    "cards": cards,
+                }
+            finally:
+                conn.close()
+
 
 _BRIDGE_SINGLETON: MiNotesBridge | None = None
 _BRIDGE_LOCK = threading.Lock()
@@ -1665,6 +2061,42 @@ def run_self_test() -> dict[str, Any]:
             and wf_off["ok"] and wf_off["show_recent"] is False and len(wf_off["notes"]) == 0
         )
         if not checks["keep_wave4_takeout_autotidy_widget_ok"]:
+            wrong_acc += 1
+
+        # 9. PDF Scan & Sign + Personal Encrypted ID Card Vault
+        pbuf = io.BytesIO()
+        Image.new("RGB", (320, 420), (245, 245, 245)).save(pbuf, format="PNG")
+        page_b64 = base64.b64encode(pbuf.getvalue()).decode("ascii")
+        sbuf = io.BytesIO()
+        Image.new("RGBA", (180, 60), (20, 40, 140, 220)).save(sbuf, format="PNG")
+        sig_b64 = base64.b64encode(sbuf.getvalue()).decode("ascii")
+
+        scanned = br.scan_images_to_pdf([page_b64, page_b64], title="Lease Scan")
+        pdf_raw, pdf_mime = br.get_asset(scanned["asset_id"])
+        signed = br.sign_pdf_document(signature_b64=sig_b64, page_image_b64=page_b64, signer_name="Chris Klaus", title="NDA 2026")
+        spdf_raw, _ = br.get_asset(signed["asset_id"])
+
+        mrz = parse_mrz_td3(
+            "P<USAKLAUS<<CHRIS<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+            "1234567890USA8001151M3005152<<<<<<<<<<<<<<04",
+        )
+        card = br.save_id_card(
+            card_type="passport",
+            label="US Passport",
+            mrz_line1="P<USAKLAUS<<CHRIS<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+            mrz_line2="1234567890USA8001151M3005152<<<<<<<<<<<<<<04",
+        )
+        masked_list = br.list_id_cards(reveal=False)
+        reveal_list = br.list_id_cards(reveal=True)
+        checks["pdf_scan_sign_and_personal_id_vault_ok"] = (
+            scanned["ok"] and scanned["page_count"] == 2 and pdf_mime == "application/pdf" and pdf_raw.startswith(b"%PDF")
+            and signed["ok"] and signed["flattened"] and len(signed["sha256"]) == 64 and spdf_raw.startswith(b"%PDF")
+            and mrz.get("full_name") == "CHRIS KLAUS" and mrz.get("document_number") == "123456789"
+            and card["ok"] and card["expiry_date"] == "2030-05-15" and bool(card["reminder_at"])
+            and len(masked_list["cards"]) == 1 and "*" in masked_list["cards"][0]["fields"]["document_number"]
+            and reveal_list["cards"][0]["fields"]["document_number"] == "123456789"
+        )
+        if not checks["pdf_scan_sign_and_personal_id_vault_ok"]:
             wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

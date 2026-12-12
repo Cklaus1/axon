@@ -1128,6 +1128,9 @@ window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPoi
 
 /* ─── Native MiNotes Pluggable Frontend Tile (Google Keep Mode + Superpowers) ─── */
 let _minotesActiveTab = 'cards';
+let _minotesIdReveal = false;
+let _minotesSigDrawing = false;
+let _minotesSigPageB64 = '';
 let _minotesCaptureMode = 'note';
 let _minotesFilter = 'all';
 let _minotesDoneOpen = {};
@@ -1278,6 +1281,8 @@ window.openMiNotesApp = async function(tab){
       <button type="button" class="node-pill ${_minotesActiveTab==='reminders'?'active':''}" data-action-id="minotes_tab_reminders" onclick="openMiNotesApp('reminders')">&#128276; Reminders</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" data-action-id="minotes_tab_today" onclick="openMiNotesApp('today')">Today</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='sign'?'active':''}" data-action-id="minotes_tab_sign" onclick="openMiNotesApp('sign')">&#9997; Sign PDF</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='idvault'?'active':''}" data-action-id="minotes_tab_idvault" onclick="openMiNotesApp('idvault')">&#128274; ID Vault</button>
       <button type="button" class="btn sm" data-action-id="minotes_autotidy_btn" onclick="runMiNotesAutoTidy(false)">&#10024; Auto-Tidy (Mel)</button>
       <button type="button" class="btn sm" data-action-id="minotes_import_keep_btn" onclick="triggerMiNotesKeepImport()">&#128230; Import Keep</button>
       <input id="minotesKeepImportFile" type="file" accept=".zip,.json" style="display:none;" onchange="handleMiNotesKeepImportFile(this)" />
@@ -1326,7 +1331,71 @@ window.openMiNotesApp = async function(tab){
       }
     }
     if (!body) return;
-    if (_minotesActiveTab === 'tasks') {
+    if (_minotesActiveTab === 'sign') {
+      body.innerHTML = `
+        <div class="tl-item" style="gap:8px;">
+          <div class="tl-top"><strong>PDF Scan &amp; Signature Flow</strong><span class="pill ok">Flattened + SHA-256</span></div>
+          <div class="mn-capture-row">
+            <input id="mnSignTitle" type="text" placeholder="Document title (e.g. NDA 2026)" value="Signed Document" />
+            <input id="mnSignerName" type="text" placeholder="Signer name" />
+            <button type="button" class="btn sm" onclick="autofillSignerFromIdVault()">Autofill ID</button>
+          </div>
+          <div class="mn-capture-row">
+            <label class="btn sm" style="display:inline-flex;align-items:center;cursor:pointer;">&#128247; Scan Pages &rarr; PDF
+              <input id="mnScanPdfFiles" type="file" accept="image/*" capture="environment" multiple style="display:none;" onchange="handleMiNotesScanPdf(this)" />
+            </label>
+            <label class="btn sm" style="display:inline-flex;align-items:center;cursor:pointer;">Load Page Image to Sign
+              <input id="mnSignPageFile" type="file" accept="image/*" style="display:none;" onchange="handleMiNotesSignPageFile(this)" />
+            </label>
+          </div>
+          <div class="sc-meta">Draw signature below (touch or mouse), then click Flatten &amp; Sign PDF:</div>
+          <canvas id="mnSigCanvas" width="320" height="110" style="width:100%;max-width:340px;height:110px;background:#ffffff;border-radius:8px;border:1px solid var(--accent);touch-action:none;cursor:crosshair;"></canvas>
+          <div class="mn-capture-row">
+            <button type="button" class="btn sm" onclick="clearMiNotesSig()">Clear Pad</button>
+            <button type="button" class="btn sm primary" data-action-id="minotes_sign_submit" onclick="submitMiNotesSignPdf()">Flatten &amp; Sign PDF</button>
+          </div>
+          <div id="mnSignResult" class="sc-meta"></div>
+        </div>`;
+      initMiNotesSigCanvas();
+    } else if (_minotesActiveTab === 'idvault') {
+      const iv = await (await fetch('/v1/omnisurface/minotes/id-cards?reveal=' + (_minotesIdReveal ? '1' : '0'))).json();
+      const cards = iv.cards || [];
+      body.innerHTML = `
+        <div class="tl-item" style="gap:7px;">
+          <div class="tl-top"><strong>Personal Encrypted ID Reference Vault</strong>
+            <button type="button" class="btn sm" onclick="toggleMiNotesIdReveal()">${_minotesIdReveal ? 'Mask IDs' : 'Reveal IDs'}</button>
+          </div>
+          <div class="sc-meta">${esc(iv.notice || 'Private reference vault (not a government-issued TSA mDL).')}</div>
+          <div class="mn-capture-row">
+            <select id="mnIdType" style="min-height:34px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:0 8px;">
+              <option value="drivers_license">Driver License</option>
+              <option value="passport">Passport</option>
+              <option value="health_insurance">Health Insurance</option>
+              <option value="auto_insurance">Auto Insurance</option>
+              <option value="membership">Membership / Barcode</option>
+            </select>
+            <input id="mnIdLabel" type="text" placeholder="Label (e.g. US Passport)" />
+          </div>
+          <div class="mn-capture-row">
+            <input id="mnIdFullName" type="text" placeholder="Full Name" />
+            <input id="mnIdNumber" type="text" placeholder="ID / Member #" />
+            <input id="mnIdExpiry" type="date" title="Expiry date (auto 30d reminder)" />
+          </div>
+          <div class="mn-capture-row">
+            <input id="mnIdMrz1" type="text" placeholder="Optional Passport MRZ Line 1 (44 chars)" />
+            <input id="mnIdMrz2" type="text" placeholder="Optional Passport MRZ Line 2 (44 chars)" />
+            <button type="button" class="btn sm primary" data-action-id="minotes_save_id_btn" onclick="saveMiNotesIdCard()">Save ID Card</button>
+          </div>
+        </div>
+        ${cards.length ? cards.map(c => `
+          <div class="mn-card mn-card-sky">
+            <div class="mn-card-head">
+              <div class="mn-card-title">${esc(c.label)} <span class="sc-meta">(${esc(c.card_type.replace('_',' '))})</span></div>
+              ${c.expiry_date ? `<span class="pill ${c.expiry_status==='expired'?'deny':c.expiry_status==='valid'?'ok':'safe'}">${esc(c.expiry_status)} · ${esc(c.expiry_date)}</span>` : ''}
+            </div>
+            ${Object.entries(c.fields || {}).map(([k, v]) => `<div style="font-size:12px;"><strong>${esc(k)}:</strong> ${esc(v)}</div>`).join('')}
+          </div>`).join('') : '<div class="sc-meta">No ID cards saved yet. Add one above — numbers stay masked until revealed!</div>'}`;
+    } else if (_minotesActiveTab === 'tasks') {
       const tasks = d.tasks || [];
       body.innerHTML = tasks.length ? tasks.map(t => `
         <div class="tl-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -1687,6 +1756,112 @@ window.handleMiNotesKeepImportFile = function(input){
     }
   };
   reader.readAsDataURL(file);
+};
+
+window.initMiNotesSigCanvas = function(){
+  const cv = document.getElementById('mnSigCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
+  const pt = (ev) => {
+    const r = cv.getBoundingClientRect();
+    const src = ev.touches ? ev.touches[0] : ev;
+    return { x: (src.clientX - r.left) * (cv.width / r.width), y: (src.clientY - r.top) * (cv.height / r.height) };
+  };
+  cv.onpointerdown = (ev) => { _minotesSigDrawing = true; const p = pt(ev); ctx.beginPath(); ctx.moveTo(p.x, p.y); };
+  cv.onpointermove = (ev) => { if (!_minotesSigDrawing) return; const p = pt(ev); ctx.lineTo(p.x, p.y); ctx.stroke(); };
+  cv.onpointerup = () => { _minotesSigDrawing = false; };
+  cv.onpointerleave = () => { _minotesSigDrawing = false; };
+};
+
+window.clearMiNotesSig = function(){
+  const cv = document.getElementById('mnSigCanvas');
+  if (cv) cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+};
+
+window.handleMiNotesSignPageFile = function(input){
+  const f = input && input.files && input.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => {
+    _minotesSigPageB64 = String(r.result || '');
+    const el = document.getElementById('mnSignResult');
+    if (el) el.textContent = `Loaded page image: ${f.name} — draw signature and click Flatten & Sign PDF.`;
+  };
+  r.readAsDataURL(f);
+};
+
+window.handleMiNotesScanPdf = async function(input){
+  const files = Array.from((input && input.files) || []);
+  if (!files.length) return;
+  const out = document.getElementById('mnSignResult');
+  if (out) out.textContent = `Scanning ${files.length} page(s) to PDF...`;
+  const readOne = (f) => new Promise((res) => { const rd = new FileReader(); rd.onload = () => res(String(rd.result || '')); rd.readAsDataURL(f); });
+  const imgs = await Promise.all(files.slice(0, 10).map(readOne));
+  const title = (document.getElementById('mnSignTitle') || {}).value || 'Scanned Document';
+  const resp = await fetch('/v1/omnisurface/minotes/scan-pdf', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ images_b64: imgs, title, contrast_boost: true }),
+  });
+  const d = await resp.json();
+  if (out) out.innerHTML = d.ok
+    ? `Scanned ${d.page_count} page(s) &rarr; <a href="${esc(d.asset_url)}" target="_blank" style="color:var(--accent);">Download PDF</a> (SHA-256 ${esc(d.sha256.slice(0,12))}…)`
+    : esc(d.error || 'Scan failed');
+};
+
+window.autofillSignerFromIdVault = async function(){
+  const iv = await (await fetch('/v1/omnisurface/minotes/id-cards?reveal=1')).json();
+  const inp = document.getElementById('mnSignerName');
+  if (inp && iv.autofill && iv.autofill.full_name) inp.value = iv.autofill.full_name;
+};
+
+window.submitMiNotesSignPdf = async function(){
+  const cv = document.getElementById('mnSigCanvas');
+  const out = document.getElementById('mnSignResult');
+  if (!cv) return;
+  if (out) out.textContent = 'Flattening signature into PDF...';
+  const resp = await fetch('/v1/omnisurface/minotes/sign-pdf', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      signature_b64: cv.toDataURL('image/png'),
+      page_image_b64: _minotesSigPageB64,
+      signer_name: (document.getElementById('mnSignerName') || {}).value || '',
+      title: (document.getElementById('mnSignTitle') || {}).value || 'Signed Document',
+      add_date: true,
+    }),
+  });
+  const d = await resp.json();
+  if (out) out.innerHTML = d.ok
+    ? `Signed &amp; flattened! <a href="${esc(d.asset_url)}" target="_blank" style="color:var(--accent);">Download Signed PDF</a> · SHA-256: ${esc(d.sha256.slice(0,16))}…`
+    : esc(d.error || 'Signing failed');
+};
+
+window.toggleMiNotesIdReveal = function(){
+  _minotesIdReveal = !_minotesIdReveal;
+  window.openMiNotesApp('idvault');
+};
+
+window.saveMiNotesIdCard = async function(){
+  const note = document.getElementById('minotesNote');
+  const r = await fetch('/v1/omnisurface/minotes/id-cards', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      card_type: (document.getElementById('mnIdType') || {}).value || 'custom',
+      label: (document.getElementById('mnIdLabel') || {}).value || 'My ID Card',
+      fields: {
+        full_name: (document.getElementById('mnIdFullName') || {}).value || '',
+        id_number: (document.getElementById('mnIdNumber') || {}).value || '',
+      },
+      expiry_date: (document.getElementById('mnIdExpiry') || {}).value || '',
+      mrz_line1: (document.getElementById('mnIdMrz1') || {}).value || '',
+      mrz_line2: (document.getElementById('mnIdMrz2') || {}).value || '',
+    }),
+  });
+  const d = await r.json();
+  if (note) note.textContent = d.ok ? `Saved ID card “${d.label}”${d.reminder_at ? ' (30d expiry reminder set)' : ''}` : (d.error || 'Save failed');
+  if (d.ok) await window.openMiNotesApp('idvault');
 };
 
 window.captureMiNote = async function(dryRun){

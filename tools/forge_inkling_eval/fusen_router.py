@@ -8207,6 +8207,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/id-cards" or self.path.startswith("/v1/omnisurface/minotes/id-cards?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    rev = str((qs.get("reveal") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import get_minotes_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_bridge().list_id_cards(reveal=rev)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/id-cards: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/minotes/widget-feed" or self.path.startswith("/v1/omnisurface/minotes/widget-feed?"):
                 try:
                     import urllib.parse as _up
@@ -10096,6 +10106,9 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/omnisurface/minotes/share",
                 "/v1/omnisurface/minotes/import-keep",
                 "/v1/omnisurface/minotes/auto-tidy",
+                "/v1/omnisurface/minotes/scan-pdf",
+                "/v1/omnisurface/minotes/sign-pdf",
+                "/v1/omnisurface/minotes/id-cards",
             ):
                 raw_in = self.rfile.read(length)
                 try:
@@ -10188,6 +10201,37 @@ def make_handler(engine: FusenRouterEngine):
                         res = br.auto_tidy_with_mel(
                             days=int(body.get("days", 7)),
                             apply=bool(body.get("apply", False)),
+                        )
+                    elif self.path.endswith("/scan-pdf"):
+                        imgs = body.get("images_b64")
+                        res = br.scan_images_to_pdf(
+                            imgs if isinstance(imgs, list) else [],
+                            title=str(body.get("title") or "Scanned Document"),
+                            contrast_boost=bool(body.get("contrast_boost", True)),
+                        )
+                    elif self.path.endswith("/sign-pdf"):
+                        res = br.sign_pdf_document(
+                            signature_b64=str(body.get("signature_b64") or ""),
+                            page_image_b64=str(body.get("page_image_b64") or ""),
+                            signer_name=str(body.get("signer_name") or ""),
+                            title=str(body.get("title") or "Signed Document"),
+                            x_pct=float(body.get("x_pct", 0.60)),
+                            y_pct=float(body.get("y_pct", 0.80)),
+                            w_pct=float(body.get("w_pct", 0.30)),
+                            add_date=bool(body.get("add_date", True)),
+                        )
+                    elif self.path.endswith("/id-cards"):
+                        res = br.save_id_card(
+                            card_type=str(body.get("card_type") or "custom"),
+                            label=str(body.get("label") or ""),
+                            fields=body.get("fields") if isinstance(body.get("fields"), dict) else None,
+                            front_b64=str(body.get("front_b64") or ""),
+                            back_b64=str(body.get("back_b64") or ""),
+                            expiry_date=str(body.get("expiry_date") or ""),
+                            barcode_value=str(body.get("barcode_value") or ""),
+                            mrz_line1=str(body.get("mrz_line1") or ""),
+                            mrz_line2=str(body.get("mrz_line2") or ""),
+                            create_expiry_reminder=bool(body.get("create_expiry_reminder", True)),
                         )
                     else:
                         raw_items = body.get("items")
