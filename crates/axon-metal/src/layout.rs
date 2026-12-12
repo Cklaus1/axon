@@ -74,6 +74,8 @@ pub struct LayoutSpec {
     pub stride: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swizzle: Option<Swizzle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_bytes: Option<u64>,
 }
 
 impl LayoutSpec {
@@ -82,6 +84,7 @@ impl LayoutSpec {
             shape: vec![rows, cols],
             stride: vec![cols, 1],
             swizzle,
+            cap_bytes: None,
         }
     }
 
@@ -90,7 +93,13 @@ impl LayoutSpec {
             shape: vec![rows, cols],
             stride: vec![1, rows],
             swizzle,
+            cap_bytes: None,
         }
+    }
+
+    pub fn with_cap_bytes(mut self, cap_bytes: u64) -> Self {
+        self.cap_bytes = Some(cap_bytes);
+        self
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -204,6 +213,7 @@ impl LayoutSpec {
             shape: out_shape,
             stride: out_stride,
             swizzle: self.swizzle,
+            cap_bytes: self.cap_bytes,
         })
     }
 
@@ -226,6 +236,7 @@ impl LayoutSpec {
                 shape: tile_shape.to_vec(),
                 stride: self.stride.clone(),
                 swizzle: self.swizzle,
+                cap_bytes: None,
             },
             needs_tail,
         ))
@@ -251,6 +262,7 @@ impl LayoutSpec {
             shape: inner.shape.clone(),
             stride: strides,
             swizzle: self.swizzle.or(inner.swizzle),
+            cap_bytes: None,
         })
     }
 }

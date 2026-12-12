@@ -411,6 +411,22 @@ fn verify_kernel(
                     Err(e) => push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string()),
                     Ok(()) => {
                         let eb = elem.byte_size().max(1) as u64;
+                        // Wave 4A: ALWAYS check cap_bytes when present, even if lds_bytes == 0
+                        if let Some(cap) = lay.cap_bytes {
+                            match lay.fits_capacity_bytes(eb, cap) {
+                                Ok(true) => {}
+                                Ok(false) => push_diag(
+                                    diags,
+                                    RuleId::V14,
+                                    &k.name,
+                                    &p.name,
+                                    format!(
+                                        "layout footprint exceeds cap_bytes ({cap} bytes)"
+                                    ),
+                                ),
+                                Err(e) => push_diag(diags, RuleId::V14, &k.name, &p.name, e.to_string()),
+                            }
+                        }
                         let cap_opt = match space {
                             AddrSpace::Lds | AddrSpace::Shared if k.lds_bytes > 0 => {
                                 Some(("lds_bytes", k.lds_bytes as u64))

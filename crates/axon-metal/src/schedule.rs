@@ -63,8 +63,12 @@ pub fn apply_schedule_and_verify(
         .find(|k| k.name == kernel_name)
         .ok_or_else(|| MetalError::SchedulePrecondition(format!("kernel `{kernel_name}` not found")))?;
 
+    // Wave 4A: Track per-buffer staged byte footprint for per-buffer DoubleBuffer
+    let mut staged_bufs: std::collections::HashMap<String, (AddrSpace, u32)> =
+        std::collections::HashMap::new();
+
     for d in directives {
-        check_and_apply_directive(k, d)?;
+        check_and_apply_directive(k, d, machine, &mut staged_bufs)?;
     }
 
     // Layer-3 schedules are UNTRUSTED: always re-verify with V1–V15!
@@ -78,7 +82,7 @@ pub fn apply_schedule_and_verify(
     })
 }
 
-fn check_and_apply_directive(k: &mut MetalKernel, d: &ScheduleDirective) -> Result<()> {
+fn check_and_apply_directive(k: &mut MetalKernel, d: &ScheduleDirective, machine: &MachineFile, staged_bufs: &mut std::collections::HashMap<String, (AddrSpace, u32)>) -> Result<()> {
     match d {
         ScheduleDirective::Tile { factor, emit_tail, .. } => {
             if *factor == 0 {
@@ -123,9 +127,10 @@ fn check_and_apply_directive(k: &mut MetalKernel, d: &ScheduleDirective) -> Resu
                     )));
                 }
             }
+            staged_bufs.insert(buf.clone(), (*space, stage_bytes));
             Ok(())
         }
-        ScheduleDirective::DoubleBuffer { stages, war_free_proven, .. } => {
+        ScheduleDirective::DoubleBuffer { buf, stages, war_free_proven } => {
             if *stages < 2 {
                 return Err(MetalError::SchedulePrecondition("double_buffer requires stages >= 2".into()));
             }
@@ -134,7 +139,22 @@ fn check_and_apply_directive(k: &mut MetalKernel, d: &ScheduleDirective) -> Resu
                     "double_buffer precondition failed: WAR/aliasing freedom must be proven before pipelining".into(),
                 ));
             }
-            k.lds_bytes = k.lds_bytes.saturating_mul(*stages);
+            // Wave 4A: per-buffer staged footprint instead of blindly multiplying whole-kernel bytes
+            if let Some((sp, base_bytes)) = staged_bufs.get(buf) {
+                let extra = base_bytes.saturating_mul(*stages - 1);
+                match sp {
+                    AddrSpace::Lds | AddrSpace::Shared => {
+                        k.lds_bytes = k.lds_bytes.saturating_add(extra);
+                    }
+                    AddrSpace::Tmem => {
+                        k.tmem_bytes = k.tmem_bytes.saturating_add(extra);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Backwards-compatible fallback for callers not using StageMem
+                k.lds_bytes = k.lds_bytes.saturating_mul(*stages);
+            }
             Ok(())
         }
         ScheduleDirective::UnrollDualAccum { factor, is_fp_reduction, .. } => {
@@ -157,6 +177,20 @@ fn check_and_apply_directive(k: &mut MetalKernel, d: &ScheduleDirective) -> Resu
                 return Err(MetalError::SchedulePrecondition(
                     "warp_specialize requires >=1 producer warp, >=1 consumer warp, and bar_id in 0..=7".into(),
                 ));
+            }
+            // Wave 4A: V13 CTA aggregate register budget for warp-specialized producer+consumer warps
+            let total_threads = producer_warps
+                .saturating_add(*consumer_warps)
+                .saturating_mul(machine.wave_size);
+            let vgpr_demand = k.vgpr_limit.unwrap_or(64);
+            let rounded = machine.round_vgprs(vgpr_demand);
+            if !machine.cta_regs_fit(rounded, total_threads) {
+                return Err(MetalError::SchedulePrecondition(format!(
+                    "warp_specialize CTA register budget exceeded: {} rounded VGPRs * {} threads = {} > max_regs_per_cta ({})",
+                    rounded, total_threads,
+                    rounded.saturating_mul(total_threads),
+                    machine.max_regs_per_cta
+                )));
             }
             Ok(())
         }

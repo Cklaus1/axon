@@ -1773,5 +1773,100 @@ def add(a: int, b: int) -> int:
         let r_ct_ok = verify_module(&make_ct_spill(true, true), None, true);
         assert!(r_ct_ok.passed, "audited CT + ZeroStackSlot failed: {:?}", r_ct_ok.diagnostics);
     }
+
+    #[test]
+    fn test_wave4a_tile_cap_bytes_and_schedule_cta_budget() {
+        // 1. V14 per-tile cap_bytes check (even when kernel lds_bytes == 0!)
+        let make_cap_mod = |cap: u64| {
+            let mut m = MetalModule::new("cap_tile");
+            m.kernels.push(MetalKernel {
+                name: "k_cap".into(),
+                is_kernel: true,
+                target: TargetArch::Sm120,
+                abi: MetalAbi::PtxKernel,
+                wave_size: 32,
+                features: vec![],
+                refines: None,
+                fast_math: false,
+                domain: None,
+                constant_time: false,
+                machine: None,
+                no_frame: false,
+                vgpr_limit: Some(64),
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![MetalParam {
+                    name: "tile".into(),
+                    ty: std_tile::alloc_shared_capped(AddrSpace::Shared, ScalarType::F16, 16, 16, None, cap),
+                    class: RegClass::Sgpr,
+                    pin: None,
+                }],
+                ret_type: MetalType::Scalar(ScalarType::Void),
+                body: vec![],
+            });
+            m
+        };
+        let sm120 = MachineFile::rtx_pro_6000_sm120();
+        let r_bad_cap = verify_module(&make_cap_mod(256), Some(&sm120), false);
+        assert!(!r_bad_cap.passed);
+        assert!(r_bad_cap.diagnostics.iter().any(|d| d.rule == RuleId::V14 && d.message.contains("cap_bytes")));
+        let r_ok_cap = verify_module(&make_cap_mod(512), Some(&sm120), false);
+        assert!(r_ok_cap.passed, "valid cap_bytes failed: {:?}", r_ok_cap.diagnostics);
+
+        // 2. Per-buffer DoubleBuffer only doubles staged buffer `"a"`, NOT unrelated buffer `"b"`
+        let mut m_db = MetalModule::new("per_buf_db");
+        m_db.kernels.push(MetalKernel {
+            name: "k_db".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: Some(64),
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F16, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "b".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F16, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![],
+        });
+        let dirs = vec![
+            ScheduleDirective::StageMem { buf: "a".into(), space: AddrSpace::Lds, layout: LayoutSpec::row_major(16, 16, None) },
+            ScheduleDirective::StageMem { buf: "b".into(), space: AddrSpace::Lds, layout: LayoutSpec::row_major(16, 16, None) },
+            ScheduleDirective::DoubleBuffer { buf: "a".into(), stages: 2, war_free_proven: true },
+        ];
+        let sched_art = apply_schedule_and_verify(&m_db, "k_db", &dirs, &MachineFile::evo_strix_halo_gfx1151())
+            .expect("per-buffer double_buffer should succeed");
+        // a: 512B * 2 = 1024B; b: 512B * 1 = 512B -> total 1536B (NOT 2048B!)
+        assert_eq!(sched_art.module.kernels[0].lds_bytes, 1536);
+
+        // 3. WarpSpecialize CTA aggregate register budget check (V13)
+        let mut m_ws = make_cap_mod(512);
+        m_ws.kernels[0].vgpr_limit = Some(128);
+        let bad_ws = vec![ScheduleDirective::WarpSpecialize {
+            producer_warps: 16,
+            consumer_warps: 16,
+            bar_id: 0,
+        }];
+        assert!(apply_schedule_and_verify(&m_ws, "k_cap", &bad_ws, &sm120).is_err());
+
+        m_ws.kernels[0].vgpr_limit = Some(64);
+        let ok_ws = vec![ScheduleDirective::WarpSpecialize {
+            producer_warps: 1,
+            consumer_warps: 4,
+            bar_id: 0,
+        }];
+        assert!(apply_schedule_and_verify(&m_ws, "k_cap", &ok_ws, &sm120).is_ok());
+    }
 }
 

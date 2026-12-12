@@ -47,6 +47,30 @@ pub fn alloc_shared(space: AddrSpace, elem: ScalarType, rows: u64, cols: u64, sw
     }
 }
 
+/// TileLang-style shared memory allocation with per-tile `cap_bytes` V14 bounds check.
+pub fn alloc_shared_capped(
+    space: AddrSpace,
+    elem: ScalarType,
+    rows: u64,
+    cols: u64,
+    swizzle: Option<Swizzle>,
+    cap_bytes: u64,
+) -> MetalType {
+    let residency = match space {
+        AddrSpace::Lds => Some(Residency::Lds),
+        AddrSpace::Shared => Some(Residency::Smem),
+        AddrSpace::Tmem => Some(Residency::Tmem),
+        _ => None,
+    };
+    MetalType::Ptr {
+        space,
+        elem,
+        layout: Some(LayoutSpec::row_major(rows, cols, swizzle).with_cap_bytes(cap_bytes)),
+        residency,
+        noalias: true,
+    }
+}
+
 /// TileLang-style accumulator register fragment (`tile<M, N, T>`).
 pub fn alloc_fragment(m: u16, n: u16, elem: ScalarType) -> MetalType {
     MetalType::Tile { m, n, elem }
