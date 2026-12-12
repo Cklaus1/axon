@@ -12,13 +12,17 @@ Strictly CPU/GPU-0 only. Hard-refuses GPU-1 tokens and frozen baselines fail-clo
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -92,6 +96,30 @@ ALLOWED_CARD_COLORS: frozenset[str] = frozenset({
     "default", "butter", "sage", "sky", "lavender", "peach",
 })
 
+# Wave 2 (Google Keep Superpowers): media vault + vision OCR + Mel hand-off.
+VAULT_DIR: Path = Path(os.environ.get("MINOTES_VAULT_DIR", str(Path.home() / ".local" / "share" / "minotes")))
+ASSET_MAX_BYTES: int = 6 * 1024 * 1024  # 6 MB hard cap
+ASSET_ALLOWED_MIME_PREFIXES: tuple[str, ...] = ("image/", "audio/")
+_ASSET_ID_RE: re.Pattern[str] = re.compile(r"^[a-f0-9]{16}\.[a-z0-9]{1,8}$")
+_SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9][A-Za-z0-9_-]{0,40})")
+_MIME_TO_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "audio/webm": "webm",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/ogg": "ogg",
+    "audio/mp4": "m4a",
+}
+_EXT_TO_MIME: dict[str, str] = {v: k for k, v in _MIME_TO_EXT.items() if k not in ("image/jpg", "audio/x-wav")}
+DEFAULT_OCR_PROMPT = "Extract all readable text verbatim from this image."
+FUSEN_OCR_URL = os.environ.get("FUSEN_ROUTER_URL", "http://127.0.0.1:18496")
+
 
 class MiNotesPolicyError(PermissionError):
     """Raised when a MiNotes request references GPU-1 or frozen baselines."""
@@ -133,11 +161,42 @@ def _parse_task(content: str) -> tuple[str, str] | None:
     return ("DONE" if m.group(2).lower() == "x" else "TODO"), m.group(3).strip()
 
 
+def _extract_tags(text: str) -> list[str]:
+    """Extract #hashtags from note text."""
+    return [m.group(1) for m in _TAG_RE.finditer(str(text or ""))]
+
+
+def _detect_media_flags(blocks: list[dict[str, Any]]) -> dict[str, bool]:
+    """Scan block content for image/audio markdown references."""
+    has_img = any(re.search(r"!\[.*?\]\(.*?\)", b.get("content", "")) for b in blocks)
+    has_aud = any(
+        "audio" in b.get("content", "").lower()
+        or re.search(r"\.(mp3|wav|ogg|m4a)\b", b.get("content", ""), re.IGNORECASE)
+        for b in blocks
+    )
+    return {"has_image": has_img, "has_audio": has_aud}
+
+
+def _sanitize_filename(name: str) -> str:
+    """Strict filename sanitization: strip path components, keep safe chars only."""
+    raw = str(name or "").strip()
+    raw = raw.replace("\\", "/").split("/")[-1]  # take basename only
+    raw = _SAFE_FILENAME_CHARS.sub("_", raw)
+    raw = raw.strip("._-") or "untitled"
+    return raw[:120]
+
+
 class MiNotesBridge:
     """Thread-safe native MiNotes SQLite bridge (coexists cleanly with Tauri 2)."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        vault_dir: Path | str | None = None,
+    ) -> None:
         self._db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self._vault_dir = Path(vault_dir) if vault_dir is not None else self._db_path.parent
         self._lock = threading.RLock()
 
     def _connect(self) -> sqlite3.Connection:
@@ -157,14 +216,9 @@ class MiNotesBridge:
             try:
                 page_count = int(conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0])
                 block_count = int(conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0])
-                archived_ids = {
-                    str(r["entity_id"])
-                    for r in conn.execute(
-                        "SELECT entity_id FROM properties WHERE entity_type = 'page' AND key = 'archived' AND value = '1'"
-                    ).fetchall()
-                }
                 prop_rows = conn.execute(
-                    "SELECT entity_id, key, value FROM properties WHERE entity_type = 'page' AND key IN ('pinned', 'card_color')"
+                    """SELECT entity_id, key, value FROM properties
+                       WHERE entity_type = 'page' AND key IN ('pinned', 'card_color', 'reminder_at', 'reminder_recurring')"""
                 ).fetchall()
                 props_by_page: dict[str, dict[str, str]] = {}
                 for pr in prop_rows:
@@ -173,23 +227,29 @@ class MiNotesBridge:
                     """SELECT p.id, p.title, p.is_journal, p.journal_date, p.updated_at,
                               (SELECT COUNT(*) FROM blocks b WHERE b.page_id = p.id) AS block_count
                        FROM pages p
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM properties ap
+                           WHERE ap.entity_id = p.id AND ap.entity_type = 'page'
+                             AND ap.key = 'archived' AND ap.value = '1'
+                       )
                        ORDER BY p.updated_at DESC
                        LIMIT ?""",
                     (max(1, min(100, int(page_limit))),),
                 ).fetchall()
                 pages = []
+                all_tags: list[str] = []
                 for r in pages_rows:
                     pid = str(r["id"])
-                    if pid in archived_ids:
-                        continue
                     pp = props_by_page.get(pid, {})
                     brows = conn.execute(
                         "SELECT id, content FROM blocks WHERE page_id = ? ORDER BY position ASC LIMIT 10",
                         (pid,),
                     ).fetchall()
                     blocks_preview = []
+                    page_texts: list[str] = []
                     for b in brows:
                         bc = str(b["content"])
+                        page_texts.append(bc)
                         parsed = _parse_task(bc)
                         blocks_preview.append({
                             "id": str(b["id"]),
@@ -199,6 +259,10 @@ class MiNotesBridge:
                             "text": parsed[1][:240] if parsed is not None else bc[:240],
                             "checked": parsed is not None and parsed[0] == "DONE",
                         })
+                    media = _detect_media_flags(blocks_preview)
+                    tags = _extract_tags("\n".join(page_texts))
+                    all_tags.extend(tags)
+                    reminder_at = pp.get("reminder_at", "")
                     pages.append({
                         "id": pid,
                         "title": str(r["title"]),
@@ -208,6 +272,11 @@ class MiNotesBridge:
                         "block_count": int(r["block_count"] or 0),
                         "pinned": pp.get("pinned", "0") == "1",
                         "card_color": pp.get("card_color", "default"),
+                        "reminder_at": reminder_at,
+                        "reminder_recurring": pp.get("reminder_recurring", ""),
+                        "has_image": media["has_image"],
+                        "has_audio": media["has_audio"],
+                        "tags": tags,
                         "blocks": blocks_preview,
                     })
                 pages.sort(key=lambda p: p["updated_at"], reverse=True)
@@ -251,6 +320,14 @@ class MiNotesBridge:
                         {"id": str(b["id"]), "content": str(b["content"])[:600], "updated_at": str(b["updated_at"])}
                         for b in brows
                     ]
+                # Collect top-level reminders (pages with reminder_at set)
+                reminders = [
+                    {"page_id": p["id"], "page_title": p["title"], "reminder_at": p["reminder_at"],
+                     "reminder_recurring": p["reminder_recurring"]}
+                    for p in pages if p.get("reminder_at")
+                ]
+                # Deduplicate tags
+                unique_tags = sorted(set(all_tags))
                 return {
                     "ok": True,
                     "schema": SCHEMA,
@@ -263,6 +340,8 @@ class MiNotesBridge:
                     "block_count": block_count,
                     "pages": pages,
                     "tasks": tasks,
+                    "reminders": reminders,
+                    "tags": unique_tags,
                 }
             finally:
                 conn.close()
@@ -566,6 +645,232 @@ class MiNotesBridge:
             finally:
                 conn.close()
 
+    def set_reminder(self, page_id: str, reminder_at: str = "", recurring: str = "") -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        clean_at = assert_safe_text(str(reminder_at or "").strip()[:64], "reminder_at")
+        clean_rec = str(recurring or "").strip().lower()
+        if clean_rec not in ("", "daily", "weekly"):
+            raise ValueError(f"Unsupported recurring cadence: {clean_rec}")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "reminder_at", clean_at, now)
+                self._upsert_page_property(conn, pid, "reminder_recurring", clean_rec if clean_at else "", now)
+                conn.commit()
+                return {
+                    "ok": True,
+                    "schema": SCHEMA,
+                    "page_id": pid,
+                    "reminder_at": clean_at,
+                    "reminder_recurring": clean_rec if clean_at else "",
+                }
+            finally:
+                conn.close()
+
+    def attach_media(
+        self,
+        *,
+        filename: str,
+        mime: str,
+        data_b64: str,
+        page_id: str = "",
+        title: str = "",
+        caption: str = "",
+    ) -> dict[str, Any]:
+        clean_name = _sanitize_filename(filename)
+        clean_mime = str(mime or "").strip().lower().split(";")[0]
+        if not clean_mime.startswith(ASSET_ALLOWED_MIME_PREFIXES) or clean_mime not in _MIME_TO_EXT:
+            raise ValueError(f"Unsupported media MIME type: {clean_mime}")
+        raw_b64 = str(data_b64 or "").strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            payload = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 media payload: {exc}") from exc
+        if not payload:
+            raise ValueError("Empty media payload")
+        if len(payload) > ASSET_MAX_BYTES:
+            raise ValueError(f"Media exceeds {ASSET_MAX_BYTES // (1024 * 1024)} MB cap")
+        clean_caption = assert_safe_text(str(caption or "").strip()[:1000], "caption")
+        ext = _MIME_TO_EXT[clean_mime]
+        asset_id = f"{hashlib.sha256(payload).hexdigest()[:16]}.{ext}"
+        assets_dir = (self._vault_dir / "assets").resolve()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        dest = (assets_dir / asset_id).resolve()
+        if dest.parent != assets_dir:
+            raise ValueError("Invalid asset path")
+        dest.write_bytes(payload)
+        asset_url = f"/v1/omnisurface/minotes/asset/{asset_id}"
+        md_line = f"![{clean_name}]({asset_url})" if clean_mime.startswith("image/") else f"[{clean_name}]({asset_url})"
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if page_id:
+                    pid = _validate_id(page_id, "page_id")
+                    row = conn.execute("SELECT id, title FROM pages WHERE id = ?", (pid,)).fetchone()
+                    if row is None:
+                        raise ValueError(f"Page not found: {pid}")
+                    page_title = str(row["title"])
+                    conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                else:
+                    raw_title = str(title or "").strip() or (f"Photo {_today_date()}" if clean_mime.startswith("image/") else f"Voice {_today_date()}")
+                    page_title = assert_safe_text(raw_title[:120], "page_title")
+                    pid = str(uuid.uuid4())
+                    conn.execute(
+                        """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                           VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                        (pid, page_title, now, now),
+                    )
+                max_pos = float(conn.execute("SELECT COALESCE(MAX(position), 0.0) FROM blocks WHERE page_id = ?", (pid,)).fetchone()[0])
+                bid = str(uuid.uuid4())
+                conn.execute(
+                    """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                       VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                    (bid, pid, max_pos + 1.0, md_line, now, now),
+                )
+                if clean_caption:
+                    conn.execute(
+                        """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                           VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                        (str(uuid.uuid4()), pid, max_pos + 2.0, clean_caption, now, now),
+                    )
+                conn.commit()
+                return {
+                    "ok": True,
+                    "schema": SCHEMA,
+                    "page_id": pid,
+                    "page_title": page_title,
+                    "block_id": bid,
+                    "asset_id": asset_id,
+                    "asset_url": asset_url,
+                    "mime": clean_mime,
+                    "bytes": len(payload),
+                }
+            finally:
+                conn.close()
+
+    def get_asset(self, asset_id: str) -> tuple[bytes, str]:
+        aid = str(asset_id or "").strip().lower()
+        if not _ASSET_ID_RE.match(aid):
+            raise ValueError("Invalid asset_id")
+        assets_dir = (self._vault_dir / "assets").resolve()
+        target = (assets_dir / aid).resolve()
+        if target.parent != assets_dir or not target.is_file():
+            raise FileNotFoundError(f"Asset not found: {aid}")
+        ext = aid.rsplit(".", 1)[-1]
+        return target.read_bytes(), _EXT_TO_MIME.get(ext, "application/octet-stream")
+
+    def ocr_image(
+        self,
+        *,
+        image_b64: str = "",
+        asset_id: str = "",
+        page_id: str = "",
+        prompt: str = DEFAULT_OCR_PROMPT,
+    ) -> dict[str, Any]:
+        clean_prompt = assert_safe_text(str(prompt or DEFAULT_OCR_PROMPT).strip()[:400], "ocr_prompt")
+        data_uri = ""
+        if asset_id:
+            raw_bytes, mime = self.get_asset(asset_id)
+            if not mime.startswith("image/"):
+                raise ValueError("OCR requires an image asset")
+            data_uri = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+        else:
+            raw = str(image_b64 or "").strip()
+            if not raw:
+                raise ValueError("image_b64 or asset_id is required")
+            data_uri = raw if raw.startswith("data:image/") else f"data:image/png;base64,{raw}"
+
+        req_body = json.dumps({
+            "model": "auto",
+            "max_tokens": 512,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": clean_prompt},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            }],
+        }).encode("utf-8")
+        extracted = ""
+        backend = "fusen_vision_gpu0"
+        error_note = ""
+        try:
+            req = urllib.request.Request(
+                f"{FUSEN_OCR_URL.rstrip('/')}/v1/chat/completions",
+                data=req_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            choices = obj.get("choices") or []
+            if choices:
+                extracted = str((choices[0].get("message") or {}).get("content") or "").strip()
+        except Exception as exc:
+            error_note = str(exc)
+
+        appended_block_id = ""
+        if extracted and page_id:
+            pid = _validate_id(page_id, "page_id")
+            now = _now_iso()
+            with self._lock:
+                conn = self._connect()
+                try:
+                    if conn.execute("SELECT 1 FROM pages WHERE id = ?", (pid,)).fetchone() is not None:
+                        max_pos = float(conn.execute("SELECT COALESCE(MAX(position), 0.0) FROM blocks WHERE page_id = ?", (pid,)).fetchone()[0])
+                        appended_block_id = str(uuid.uuid4())
+                        conn.execute(
+                            """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                               VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                            (appended_block_id, pid, max_pos + 1.0, f"[OCR] {extracted[:3800]}", now, now),
+                        )
+                        conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                        conn.commit()
+                finally:
+                    conn.close()
+
+        return {
+            "ok": bool(extracted),
+            "schema": SCHEMA,
+            "backend": backend,
+            "text": extracted,
+            "appended_block_id": appended_block_id,
+            "error": error_note if not extracted else "",
+        }
+
+    def send_to_mel(self, page_id: str, *, room_slug: str = "general", dry_run: bool = False) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        clean_room = assert_safe_text(str(room_slug or "general").strip()[:64] or "general", "room_slug")
+        pg = self.get_page(pid)
+        lines = [f"Note from MiNotes — {pg['page']['title']}"]
+        for b in pg["blocks"][:20]:
+            lines.append(f"- {str(b['content'])[:300]}")
+        message = "\n".join(lines)[:3200]
+        if dry_run:
+            return {"ok": True, "schema": SCHEMA, "dry_run": True, "room_slug": clean_room, "message": message}
+        posted = False
+        post_note = "ready_for_mel"
+        try:
+            from omnisurface_mirooms_bridge import get_mirooms_bridge  # type: ignore[import-not-found]
+            mb = get_mirooms_bridge()
+            res = mb.post_message(clean_room, message)
+            posted = bool(res.get("ok"))
+            post_note = "posted_to_mirooms" if posted else str(res.get("error") or "mirooms_skipped")
+        except Exception as exc:
+            post_note = f"local_handoff_only: {exc}"
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "posted": posted,
+            "room_slug": clean_room,
+            "status": post_note,
+            "message": message,
+        }
+
 
 _BRIDGE_SINGLETON: MiNotesBridge | None = None
 _BRIDGE_LOCK = threading.Lock()
@@ -660,6 +965,27 @@ def run_self_test() -> dict[str, Any]:
             and bad_color_rejected
         )
         if not checks["keep_mode_checklist_pin_color_uncheck_archive_ok"]:
+            wrong_acc += 1
+
+        # 6. Keep Wave 2: reminders, photo attach + asset round-trip, tags, send-to-mel dry run
+        tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+        att = br.attach_media(filename="receipt.png", mime="image/png", data_b64=tiny_png, caption="Lunch #expenses")
+        raw_bytes, raw_mime = br.get_asset(att["asset_id"])
+        rem = br.set_reminder(att["page_id"], "2026-12-13T08:00:00", recurring="daily")
+        ov_w2 = br.get_overview()
+        photo_pg = next((p for p in ov_w2["pages"] if p["id"] == att["page_id"]), None)
+        mel_dry = br.send_to_mel(att["page_id"], dry_run=True)
+        rem_clr = br.set_reminder(att["page_id"], "")
+        checks["keep_wave2_media_reminder_tags_mel_ok"] = (
+            att["ok"] and raw_mime == "image/png" and raw_bytes.startswith(b"\x89PNG")
+            and rem["reminder_at"] == "2026-12-13T08:00:00" and rem["reminder_recurring"] == "daily"
+            and photo_pg is not None and photo_pg["has_image"] is True
+            and "expenses" in photo_pg["tags"]
+            and len(ov_w2["reminders"]) == 1
+            and mel_dry["ok"] and mel_dry["dry_run"] and "Lunch #expenses" in mel_dry["message"]
+            and rem_clr["reminder_at"] == ""
+        )
+        if not checks["keep_wave2_media_reminder_tags_mel_ok"]:
             wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

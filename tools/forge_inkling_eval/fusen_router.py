@@ -8207,6 +8207,19 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/omnisurface/minotes/asset/"):
+                try:
+                    aid = self.path.split("/v1/omnisurface/minotes/asset/", 1)[1].split("?", 1)[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import get_minotes_bridge  # type: ignore[import-not-found]
+                    payload, mime = get_minotes_bridge().get_asset(aid)
+                    self._send(200, mime, payload)
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except FileNotFoundError as exc:
+                    self._send(404, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/asset: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/telemetry/mi-summary" or self.path.startswith("/v1/omnisurface/telemetry/mi-summary?"):
                 try:
                     _ensure_omniworld_path()
@@ -10057,6 +10070,10 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/omnisurface/minotes/color",
                 "/v1/omnisurface/minotes/archive",
                 "/v1/omnisurface/minotes/uncheck-all",
+                "/v1/omnisurface/minotes/reminder",
+                "/v1/omnisurface/minotes/attach",
+                "/v1/omnisurface/minotes/ocr",
+                "/v1/omnisurface/minotes/send-to-mel",
             ):
                 raw_in = self.rfile.read(length)
                 try:
@@ -10081,6 +10098,34 @@ def make_handler(engine: FusenRouterEngine):
                         res = br.archive_page(str(body.get("page_id") or ""), bool(body.get("archived", True)))
                     elif self.path.endswith("/uncheck-all"):
                         res = br.uncheck_all_tasks(str(body.get("page_id") or ""))
+                    elif self.path.endswith("/reminder"):
+                        res = br.set_reminder(
+                            str(body.get("page_id") or ""),
+                            str(body.get("reminder_at") or ""),
+                            str(body.get("recurring") or ""),
+                        )
+                    elif self.path.endswith("/attach"):
+                        res = br.attach_media(
+                            filename=str(body.get("filename") or "photo.png"),
+                            mime=str(body.get("mime") or "image/png"),
+                            data_b64=str(body.get("data_b64") or ""),
+                            page_id=str(body.get("page_id") or ""),
+                            title=str(body.get("title") or ""),
+                            caption=str(body.get("caption") or ""),
+                        )
+                    elif self.path.endswith("/ocr"):
+                        res = br.ocr_image(
+                            image_b64=str(body.get("image_b64") or ""),
+                            asset_id=str(body.get("asset_id") or ""),
+                            page_id=str(body.get("page_id") or ""),
+                            prompt=str(body.get("prompt") or ""),
+                        )
+                    elif self.path.endswith("/send-to-mel"):
+                        res = br.send_to_mel(
+                            str(body.get("page_id") or ""),
+                            room_slug=str(body.get("room_slug") or "general"),
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
                     else:
                         raw_items = body.get("items")
                         items_arg = [str(x) for x in raw_items] if isinstance(raw_items, list) else None

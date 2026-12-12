@@ -247,6 +247,12 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .mn-swatch{width:15px;height:15px;border-radius:50%;border:1.5px solid rgba(255,255,255,.35);cursor:pointer;padding:0}
 .mn-swatch.active{border-color:#fff;transform:scale(1.15)}
 .mn-swatch-default{background:#0b1324}.mn-swatch-butter{background:#facc15}.mn-swatch-sage{background:#34d399}.mn-swatch-sky{background:#38bdf8}.mn-swatch-lavender{background:#a78bfa}.mn-swatch-peach{background:#fb923c}
+.mn-chips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.mn-chip{min-height:28px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:#091121;color:#cbd5e1;font-size:11px;font-weight:700;cursor:pointer}
+.mn-chip.active{border-color:var(--accent);background:rgba(13,148,136,.26);color:#fff}
+.mn-card-img{width:100%;max-height:140px;object-fit:cover;border-radius:8px;border:1px solid rgba(148,163,184,.22)}
+.mn-rem-pill{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(250,204,21,.16);color:#fde047;border:1px solid rgba(250,204,21,.4);width:fit-content}
+.mn-rem-menu{display:flex;gap:4px;flex-wrap:wrap;padding:5px 0 2px}
 .os-dock{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:40;display:grid;grid-template-columns:repeat(5,1fr);gap:4px;padding:6px;border-radius:18px;background:rgba(11,17,32,.94);backdrop-filter:blur(14px);border:1px solid rgba(94,234,212,.35);box-shadow:0 12px 34px rgba(0,0,0,.55);width:min(460px,calc(100vw - 16px));overflow:hidden}
 .dock-btn{min-height:48px;padding:5px 2px;border-radius:12px;border:1px solid transparent;background:transparent;color:#e2e8f0;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;white-space:nowrap;min-width:0}
 .dock-btn:hover{background:rgba(94,234,212,.14);border-color:rgba(94,234,212,.4);color:#ffffff}
@@ -1098,11 +1104,30 @@ document.addEventListener('click', ev => {
 
 window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPointOverlay(); });
 
-/* ─── Native MiNotes Pluggable Frontend Tile (Google Keep Mode + Native SQLite Vault) ─── */
+/* ─── Native MiNotes Pluggable Frontend Tile (Google Keep Mode + Superpowers) ─── */
 let _minotesActiveTab = 'cards';
 let _minotesCaptureMode = 'note';
+let _minotesFilter = 'all';
 let _minotesDoneOpen = {};
+let _minotesRemOpen = '';
+let _minotesSpeechRec = null;
 const _MN_COLORS = ['default', 'butter', 'sage', 'sky', 'lavender', 'peach'];
+
+function _mnPresetIso(preset){
+  const now = new Date();
+  const d = new Date(now.getTime());
+  if (preset === 'later_today') {
+    if (d.getHours() > 17 || (d.getHours() === 17 && d.getMinutes() >= 30)) {
+      d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0);
+    } else { d.setHours(18, 0, 0, 0); }
+  } else if (preset === 'tomorrow') {
+    d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0);
+  } else {
+    const days = ((8 - d.getDay()) % 7) || 7;
+    d.setDate(d.getDate() + days); d.setHours(8, 0, 0, 0);
+  }
+  return d.toISOString().slice(0, 16);
+}
 
 window.setMiNotesCaptureMode = function(mode){
   _minotesCaptureMode = mode === 'checklist' ? 'checklist' : 'note';
@@ -1111,15 +1136,83 @@ window.setMiNotesCaptureMode = function(mode){
   const bChk = document.getElementById('mnModeChecklist');
   if (inp) inp.placeholder = _minotesCaptureMode === 'checklist'
     ? 'One checklist item per line (auto-titled from first item)...'
-    : 'Take a note... (auto-saved to Today or title above)';
+    : 'Take a note... (add #tags, or use Photo / Voice)';
   if (bNote) bNote.classList.toggle('active', _minotesCaptureMode === 'note');
   if (bChk) bChk.classList.toggle('active', _minotesCaptureMode === 'checklist');
   if (inp) inp.focus();
 };
 
+window.setMiNotesFilter = function(flt){
+  _minotesFilter = flt || 'all';
+  window.openMiNotesApp('cards');
+};
+
 window.toggleMiNotesDoneBox = function(pageId){
   _minotesDoneOpen[pageId] = !_minotesDoneOpen[pageId];
   window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.toggleMiNotesRemMenu = function(pageId){
+  _minotesRemOpen = _minotesRemOpen === pageId ? '' : pageId;
+  window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.triggerMiNotesPhoto = function(){
+  const inp = document.getElementById('minotesPhotoFile');
+  if (inp) inp.click();
+};
+
+window.handleMiNotesPhotoFile = async function(input){
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const note = document.getElementById('minotesNote');
+  if (note) note.textContent = 'Uploading photo card...';
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const r = await fetch('/v1/omnisurface/minotes/attach', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ filename: file.name || 'photo.png', mime: file.type || 'image/png', data_b64: String(reader.result || ''), title: (document.getElementById('minotesTitleIn')||{}).value || '' }),
+      });
+      const d = await r.json();
+      if (note) note.textContent = d.ok ? `Photo card saved: ${d.page_title}` : (d.error || 'Photo upload failed');
+      if (d.ok) await window.openMiNotesApp('cards');
+    } catch (e) {
+      if (note) note.textContent = `Photo error: ${e.message || e}`;
+    }
+  };
+  reader.readAsDataURL(file);
+};
+
+window.toggleMiNotesVoice = function(){
+  const note = document.getElementById('minotesNote');
+  const btn = document.getElementById('mnVoiceBtn');
+  if (_minotesSpeechRec) {
+    try { _minotesSpeechRec.stop(); } catch (_) {}
+    _minotesSpeechRec = null;
+    if (btn) btn.classList.remove('active');
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    if (note) note.textContent = 'Browser Web Speech unavailable — type or paste voice transcript above.';
+    return;
+  }
+  const rec = new SR();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = (ev) => {
+    let txt = '';
+    for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + ' ';
+    const inp = document.getElementById('minotesCaptureIn');
+    if (inp) inp.value = txt.trim();
+  };
+  rec.onend = () => { _minotesSpeechRec = null; if (btn) btn.classList.remove('active'); };
+  rec.onerror = (ev) => { if (note) note.textContent = `Voice note: ${ev.error || 'stopped'}`; };
+  _minotesSpeechRec = rec;
+  if (btn) btn.classList.add('active');
+  if (note) note.textContent = 'Listening... tap Voice again to stop, then Save.';
+  rec.start();
 };
 
 window.openMiNotesApp = async function(tab){
@@ -1143,10 +1236,13 @@ window.openMiNotesApp = async function(tab){
       <div class="mn-capture-row">
         <button id="mnModeNote" type="button" class="node-pill ${_minotesCaptureMode==='note'?'active':''}" data-action-id="minotes_mode_note" onclick="setMiNotesCaptureMode('note')">&#128221; Note</button>
         <button id="mnModeChecklist" type="button" class="node-pill ${_minotesCaptureMode==='checklist'?'active':''}" data-action-id="minotes_mode_checklist" onclick="setMiNotesCaptureMode('checklist')">&#9745; Checklist</button>
-        <input id="minotesTitleIn" type="text" placeholder="Title (optional)" style="max-width:190px;min-height:36px;" />
+        <button type="button" class="node-pill" data-action-id="minotes_photo_btn" onclick="triggerMiNotesPhoto()">&#128247; Photo</button>
+        <button id="mnVoiceBtn" type="button" class="node-pill" data-action-id="minotes_voice_btn" onclick="toggleMiNotesVoice()">&#127908; Voice</button>
+        <input id="minotesPhotoFile" type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleMiNotesPhotoFile(this)" />
+        <input id="minotesTitleIn" type="text" placeholder="Title (optional)" style="max-width:165px;min-height:36px;" />
       </div>
       <div class="mn-capture-row">
-        <textarea id="minotesCaptureIn" rows="${_minotesCaptureMode==='checklist'?3:2}" placeholder="${_minotesCaptureMode==='checklist'?'One checklist item per line (auto-titled from first item)...':'Take a note... (auto-saved to Today or title above)'}"></textarea>
+        <textarea id="minotesCaptureIn" rows="${_minotesCaptureMode==='checklist'?3:2}" placeholder="${_minotesCaptureMode==='checklist'?'One checklist item per line (auto-titled from first item)...':'Take a note... (add #tags, or use Photo / Voice)'}"></textarea>
       </div>
       <div class="mn-capture-row" style="justify-content:flex-end;">
         <button type="button" class="btn sm" onclick="captureMiNote(true)">Ghost</button>
@@ -1155,10 +1251,12 @@ window.openMiNotesApp = async function(tab){
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;" id="minotesTabs">
       <button type="button" class="node-pill ${_minotesActiveTab==='cards'?'active':''}" data-action-id="minotes_tab_cards" onclick="openMiNotesApp('cards')">Cards</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='reminders'?'active':''}" data-action-id="minotes_tab_reminders" onclick="openMiNotesApp('reminders')">&#128276; Reminders</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" data-action-id="minotes_tab_today" onclick="openMiNotesApp('today')">Today</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
     </div>
-    <div id="minotesBody" style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto;">
+    <div id="mnFilterChips" class="mn-chips"></div>
+    <div id="minotesBody" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">
       <div class="sc-meta">Loading MiNotes vault...</div>
     </div>
     <div id="minotesNote" class="sc-meta"></div>
@@ -1168,7 +1266,19 @@ window.openMiNotesApp = async function(tab){
     const d = await (await fetch('/v1/omnisurface/minotes/overview')).json();
     const badge = document.getElementById('minotesStatusBadge');
     const body = document.getElementById('minotesBody');
-    if (badge) badge.textContent = `${(d.pages || []).length} notes · ${(d.tasks || []).length} tasks`;
+    const chips = document.getElementById('mnFilterChips');
+    if (badge) badge.textContent = `${(d.pages || []).length} notes · ${(d.tasks || []).length} tasks · ${(d.reminders || []).length} reminders`;
+    if (chips) {
+      if (_minotesActiveTab === 'cards') {
+        const baseChips = [['all','All'],['pinned','Pinned'],['checklists','Checklists'],['images','Images'],['reminders','Reminders']];
+        const tagChips = (d.tags || []).slice(0, 5).map(t => ['tag:' + t, '#' + t]);
+        chips.innerHTML = baseChips.concat(tagChips).map(([k, lbl]) =>
+          `<button type="button" class="mn-chip${_minotesFilter===k?' active':''}" data-flt="${esc(k)}" onclick="setMiNotesFilter(this.dataset.flt)">${esc(lbl)}</button>`
+        ).join('');
+      } else {
+        chips.innerHTML = '';
+      }
+    }
     if (!body) return;
     if (_minotesActiveTab === 'tasks') {
       const tasks = d.tasks || [];
@@ -1177,15 +1287,30 @@ window.openMiNotesApp = async function(tab){
           <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(t.status)}</strong> ${esc(t.text)} <span class="sc-meta">(${esc(t.page_title)})</span></div>
           <button type="button" class="btn sm" data-bid="${esc(t.block_id)}" onclick="toggleMiNoteTask(this.dataset.bid)">Cycle</button>
         </div>`).join('') : '<div class="sc-meta">No tasks yet. Tap Checklist above to add one in 1 click!</div>';
+    } else if (_minotesActiveTab === 'reminders') {
+      const rems = d.reminders || [];
+      body.innerHTML = rems.length ? rems.map(r => `
+        <div class="tl-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div><strong>${esc(r.page_title)}</strong><div class="sc-meta">&#128276; ${esc(r.reminder_at)}${r.reminder_recurring?' · '+esc(r.reminder_recurring):''}</div></div>
+          <button type="button" class="btn sm" data-pid="${esc(r.page_id)}" onclick="setMiNoteReminder(this.dataset.pid,'')">Clear</button>
+        </div>`).join('') : '<div class="sc-meta">No reminders set. Tap &#128276; on any card for Later today / Tomorrow 8 AM / Next week.</div>';
     } else if (_minotesActiveTab === 'today') {
       const blocks = d.today_blocks || [];
       body.innerHTML = blocks.length ? blocks.map(b => `
         <div class="tl-item"><div style="white-space:pre-wrap;font-size:12.5px;">${esc(b.content)}</div></div>`).join('')
         : `<div class="sc-meta">Today (${esc(d.today_date || '')}) is empty. Type above to capture!</div>`;
     } else {
-      const pages = d.pages || [];
+      let pages = d.pages || [];
+      if (_minotesFilter === 'pinned') pages = pages.filter(p => p.pinned);
+      else if (_minotesFilter === 'checklists') pages = pages.filter(p => (p.blocks || []).some(b => b.is_task));
+      else if (_minotesFilter === 'images') pages = pages.filter(p => p.has_image);
+      else if (_minotesFilter === 'reminders') pages = pages.filter(p => !!p.reminder_at);
+      else if (_minotesFilter.startsWith('tag:')) {
+        const want = _minotesFilter.slice(4);
+        pages = pages.filter(p => (p.tags || []).includes(want));
+      }
       if (!pages.length) {
-        body.innerHTML = '<div class="sc-meta">No notes yet. Use the Keep bar above to jot a note or checklist in 1 tap!</div>';
+        body.innerHTML = '<div class="sc-meta">No matching notes. Use the Keep bar above to jot a note, checklist, photo, or voice note!</div>';
       } else {
         const pinned = pages.filter(p => p.pinned);
         const others = pages.filter(p => !p.pinned);
@@ -1194,17 +1319,31 @@ window.openMiNotesApp = async function(tab){
           const blocks = p.blocks || [];
           const activeChecks = blocks.filter(b => b.is_task && !b.checked);
           const doneChecks = blocks.filter(b => b.is_task && b.checked);
-          const plain = blocks.filter(b => !b.is_task).slice(0, activeChecks.length ? 2 : 4);
+          let imgUrl = '';
+          let imgAssetId = '';
+          for (const b of blocks) {
+            const m = /!\[[^\]]*\]\(([^)]+)\)/.exec(b.content || '');
+            if (m) {
+              imgUrl = m[1];
+              const am = /\/asset\/([a-f0-9]{16}\.[a-z0-9]{1,8})$/i.exec(imgUrl);
+              if (am) imgAssetId = am[1];
+              break;
+            }
+          }
+          const plain = blocks.filter(b => !b.is_task && !/^!\[[^\]]*\]\(/.test(b.content || '')).slice(0, activeChecks.length ? 2 : 4);
           const doneOpen = !!_minotesDoneOpen[p.id];
+          const remOpen = _minotesRemOpen === p.id;
           const swatches = _MN_COLORS.map(c =>
             `<button type="button" class="mn-swatch mn-swatch-${c}${color===c?' active':''}" title="Color: ${c}" data-pid="${esc(p.id)}" data-col="${c}" onclick="setMiNoteColor(this.dataset.pid,this.dataset.col)"></button>`
           ).join('');
           return `
             <div class="mn-card mn-card-${color}" data-page-id="${esc(p.id)}">
+              ${imgUrl ? `<img class="mn-card-img" src="${esc(imgUrl)}" alt="${esc(p.title)}" />` : ''}
               <div class="mn-card-head">
                 <div class="mn-card-title">${esc(p.title)}</div>
                 <button type="button" class="btn sm" style="min-height:26px;padding:2px 7px;" title="${p.pinned?'Unpin':'Pin'}" data-pid="${esc(p.id)}" data-pin="${p.pinned?'0':'1'}" onclick="pinMiNotePage(this.dataset.pid,this.dataset.pin==='1')">${p.pinned?'&#128204;':'Pin'}</button>
               </div>
+              ${p.reminder_at ? `<div class="mn-rem-pill">&#128276; ${esc(p.reminder_at.replace('T',' '))}</div>` : ''}
               ${activeChecks.map(b => `
                 <label class="mn-check-row">
                   <input type="checkbox" data-bid="${esc(b.id)}" onchange="toggleMiNoteTask(this.dataset.bid)" />
@@ -1223,9 +1362,21 @@ window.openMiNotesApp = async function(tab){
                       <span>${esc(b.text || b.content)}</span>
                     </label>`).join('') : ''}
                 </div>` : ''}
+              ${remOpen ? `
+                <div class="mn-rem-menu">
+                  <button type="button" class="mn-chip" data-pid="${esc(p.id)}" onclick="setMiNoteReminder(this.dataset.pid,_mnPresetIso('later_today'))">Later today 6 PM</button>
+                  <button type="button" class="mn-chip" data-pid="${esc(p.id)}" onclick="setMiNoteReminder(this.dataset.pid,_mnPresetIso('tomorrow'))">Tomorrow 8 AM</button>
+                  <button type="button" class="mn-chip" data-pid="${esc(p.id)}" onclick="setMiNoteReminder(this.dataset.pid,_mnPresetIso('next_week'))">Next week</button>
+                  ${p.reminder_at ? `<button type="button" class="mn-chip" data-pid="${esc(p.id)}" onclick="setMiNoteReminder(this.dataset.pid,'')">Clear</button>` : ''}
+                </div>` : ''}
               <div class="mn-card-foot">
                 <div class="mn-swatches">${swatches}</div>
-                <button type="button" class="mn-link-btn" style="color:#94a3b8;" data-pid="${esc(p.id)}" onclick="archiveMiNotePage(this.dataset.pid)">Archive</button>
+                <div style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                  ${imgAssetId ? `<button type="button" class="mn-link-btn" data-pid="${esc(p.id)}" data-aid="${esc(imgAssetId)}" onclick="grabMiNoteOcr(this.dataset.pid,this.dataset.aid)">OCR</button>` : ''}
+                  <button type="button" class="mn-link-btn" title="Reminder presets" data-pid="${esc(p.id)}" onclick="toggleMiNotesRemMenu(this.dataset.pid)">&#128276;</button>
+                  <button type="button" class="mn-link-btn" title="Send to Mel / MiRooms" data-pid="${esc(p.id)}" onclick="sendMiNoteToMel(this.dataset.pid)">Mel</button>
+                  <button type="button" class="mn-link-btn" style="color:#94a3b8;" data-pid="${esc(p.id)}" onclick="archiveMiNotePage(this.dataset.pid)">Archive</button>
+                </div>
               </div>
             </div>`;
         };
@@ -1243,6 +1394,37 @@ window.openMiNotesApp = async function(tab){
     const body = document.getElementById('minotesBody');
     if (body) body.innerHTML = `<div class="sc-meta">MiNotes bridge error: ${esc(e.message || e)}</div>`;
   }
+};
+
+window.setMiNoteReminder = async function(pageId, reminderAt){
+  _minotesRemOpen = '';
+  await fetch('/v1/omnisurface/minotes/reminder', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, reminder_at: reminderAt }),
+  });
+  await window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.grabMiNoteOcr = async function(pageId, assetId){
+  const note = document.getElementById('minotesNote');
+  if (note) note.textContent = 'Running OCR (Grab image text)...';
+  const r = await fetch('/v1/omnisurface/minotes/ocr', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, asset_id: assetId }),
+  });
+  const d = await r.json();
+  if (note) note.textContent = d.ok ? `OCR extracted ${d.text.length} chars into card.` : (d.error || 'OCR unavailable right now');
+  if (d.ok) await window.openMiNotesApp('cards');
+};
+
+window.sendMiNoteToMel = async function(pageId){
+  const note = document.getElementById('minotesNote');
+  const r = await fetch('/v1/omnisurface/minotes/send-to-mel', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, room_slug: 'general' }),
+  });
+  const d = await r.json();
+  if (note) note.textContent = d.ok ? (d.posted ? 'Sent note to Mel / #general!' : `Prepared for Mel (${d.status})`) : (d.error || 'Send failed');
 };
 
 window.captureMiNote = async function(dryRun){
