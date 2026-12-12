@@ -1239,9 +1239,15 @@ def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool
 
 
 
-def _greenfield_bounded_hint(task_class: str, prompt: str) -> str:
+def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', verify_cmd: str = '') -> str:
     """Return a Stage-B greenfield guard hint when appropriate, else empty string."""
     if task_class == 'greenfield_large' and '300-400' not in prompt and 'concise' not in prompt.lower():
+        if domain.lower() == 'rust' or 'cargo' in verify_cmd.lower():
+            return (
+                '[CEREWORLD RUST SCAFFOLD CONTRACT] '
+                'Keep modules focused, avoid .unwrap() in non-test code, '
+                'and run cargo check/test after edits.'
+            )
         return (
             '[CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT] '
             '1) Write interface + safety-guard skeleton (<=120 LOC) and run py_compile. '
@@ -2197,7 +2203,10 @@ def run_micode_first(
     task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
     task_class = task_info['task_class']
     if auto_failfast and task_class == 'greenfield_large':
-        effective_timeout_s = min(timeout_s, greenfield_timeout_s)
+        if domain.lower() == 'rust' or 'cargo' in verify_cmd.lower():
+            effective_timeout_s = min(timeout_s, max(greenfield_timeout_s, 180))
+        else:
+            effective_timeout_s = min(timeout_s, greenfield_timeout_s)
     else:
         effective_timeout_s = timeout_s
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
@@ -2221,7 +2230,7 @@ def run_micode_first(
         super_tkg_block, super_tkg_hits, super_tkg_ms = _query_coding_super_tkg_v2(
             prompt, files, hot_db=coding_tkg_db
         )
-    greenfield_hint = _greenfield_bounded_hint(task_class, prompt) if enable_cereworld_prescreen else ''
+    greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if enable_cereworld_prescreen else ''
     impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
     ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
@@ -4476,6 +4485,64 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         for bad in ("http://127.0.0.1:18307/v1", "http://127.0.0.1:18308/v1"):
             with self.assertRaises(ValueError):
                 _build_micode_cereworld_env(base_env={"PATH": "/usr/bin", "MICODE_PROVIDER_BASE_URL": bad})
+
+    def test_greenfield_bounded_hint_rust_scaffold(self) -> None:
+        """Rust domain or cargo verify_cmd triggers the Rust-native scaffold hint."""
+        # domain='rust' triggers Rust hint
+        hint = _greenfield_bounded_hint('greenfield_large', 'Build a new parser', domain='rust')
+        self.assertIn('CEREWORLD RUST SCAFFOLD CONTRACT', hint)
+        self.assertIn('cargo check', hint)
+        self.assertNotIn('py_compile', hint)
+        self.assertNotIn('--self-test', hint)
+
+        # verify_cmd containing 'cargo' triggers Rust hint even when domain is not 'rust'
+        hint2 = _greenfield_bounded_hint('greenfield_large', 'Build a new parser', domain='coding', verify_cmd='cargo test')
+        self.assertIn('CEREWORLD RUST SCAFFOLD CONTRACT', hint2)
+        self.assertIn('cargo check', hint2)
+        self.assertNotIn('py_compile', hint2)
+
+        # Non-Rust domain with non-cargo verify_cmd still gets the Python hint
+        hint3 = _greenfield_bounded_hint('greenfield_large', 'Build a new module', domain='coding', verify_cmd='pytest -q')
+        self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint3)
+        self.assertIn('py_compile', hint3)
+
+        # Backward compat: calling without domain/verify_cmd still returns Python hint
+        hint4 = _greenfield_bounded_hint('greenfield_large', 'Build a new module')
+        self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint4)
+
+    def test_rust_greenfield_timeout_floor_180s(self) -> None:
+        """Rust greenfield_large tasks get effective_timeout_s >= 180s (cargo build starvation fix)."""
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / 'forge'
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            (repo / 'lib.rs').write_text('fn main() {}\n', encoding='utf-8')
+
+            captured_timeout = {'s': 0}
+
+            def capture_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                captured_timeout['s'] = to
+                return (0, 'diff --git a/lib.rs b/lib.rs\n+fn main() {}\n', '')
+
+            res = run_micode_first(
+                prompt='Build a new Rust module from scratch',
+                repo=repo,
+                verify_cmd='cargo check',
+                domain='rust',
+                files=['lib.rs'],
+                forge_dir=forge,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: 'diff --git a/lib.rs b/lib.rs\n+fn main() {}\n',
+                verify_fn=lambda vc, rp: (True, 'ok'),
+                review_fn=lambda df, vc: (True, 'APPROVE', {}),
+                auto_failfast=True,
+                greenfield_timeout_s=90,
+                timeout_s=300,
+                enable_cereworld_prescreen=False,
+            )
+            # The effective timeout for Rust greenfield must be >= 180
+            # (min(300, max(90, 180)) = 180)
+            self.assertGreaterEqual(captured_timeout['s'], 180)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1103,6 +1103,13 @@ def run_dual_review(
         lv = ndv.VERDICT_CHANGES_REQUESTED
         smallmodel_veto_applied = True
 
+    # Deterministic fail-closed floor: static blockers or verify failures override lv,
+    # so a local APPROVE on a statically-broken or verify-failed diff can never
+    # produce a false approval.  raw_lv is left untouched so disagreement distillation
+    # still harvests local LoRA errors for training.
+    if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')):
+        lv = ndv.VERDICT_CHANGES_REQUESTED
+
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
     raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
@@ -1885,6 +1892,41 @@ class _SelfTest(unittest.TestCase):
                 _is_lora_reviewer_primary_ready(cal_receipt, calibrated_tau_enforced=True),
                 "calibrated receipt must pass when calibrated_tau_enforced=True",
             )
+
+    def test_deterministic_fail_closed_floor_overrides_local_approve(self) -> None:
+        """Hermetic: when verify_ok=False and local raw response says APPROVE,
+        final_verdict and local_verdict are CHANGES_REQUESTED, false_approve is False,
+        and raw_lv stays APPROVE so distillation still fires."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hist = root / "dual_history.jsonl"
+            distill = root / "distill.jsonl"
+            summ_p = root / "summary.json"
+
+            # verify_cmds second command fails -> verify_ok=False
+            out = run_dual_review(
+                "+++ b/tools/ok.py\n@@ -1 +1 @@\n+x = 1\n",
+                "1/1 test",
+                history_path=hist,
+                distill_path=distill,
+                summary_json_path=summ_p,
+                verify_cmds=["echo ok", "exit 1"],  # second command fails
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 1100.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "CHANGES_REQUESTED", "response_text": "Bug found.\nVERDICT: CHANGES_REQUESTED", "latency_ms": 21000.0},
+            )
+            r = out["receipt"]
+            # verify_ok must be False
+            self.assertFalse(r["verify_ok"])
+            # raw_lv stays APPROVE (raw response untouched for distillation)
+            self.assertEqual(r["local_raw_verdict"], "APPROVE")
+            # lv (local_verdict) is forced to CHANGES_REQUESTED by the fail-closed floor
+            self.assertEqual(r["local_verdict"], "CHANGES_REQUESTED")
+            # final_verdict is CHANGES_REQUESTED (verify failure override)
+            self.assertEqual(r["final_verdict"], "CHANGES_REQUESTED")
+            # false_approve must be False (lv != APPROVE)
+            self.assertFalse(r["false_approve"])
+            # distillation must still fire (raw_lv != nv, and both ok)
+            self.assertTrue(r["distill_harvested"])
 
 
 def main(argv: list[str] | None = None) -> int:

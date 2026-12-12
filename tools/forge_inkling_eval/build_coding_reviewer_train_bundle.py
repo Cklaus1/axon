@@ -188,6 +188,7 @@ DPO_SOURCES: tuple[DpoSource, ...] = (
     DpoSource("os_sysadmin_net_containers_dpo.jsonl", "os_sysadmin_net_containers_dpo"),
     DpoSource("general_reasoning_ir_dpo.jsonl", "general_reasoning_ir_dpo"),
     DpoSource("ir_cot_reasoning_dpo.jsonl", "ir_cot_reasoning_dpo"),
+    DpoSource("tui_preference_dpo.jsonl", "tui_preference_dpo"),
 )
 
 SFT_OUT_NAME = "coding_reviewer_unified_sft.jsonl"
@@ -1260,7 +1261,7 @@ class BuildBundleSelfTest(unittest.TestCase):
         assert expected_sft.issubset(actual_sft), f"Missing SFT: {expected_sft - actual_sft}"
         assert expected_dpo.issubset(actual_dpo), f"Missing DPO: {expected_dpo - actual_dpo}"
         assert len(SFT_SOURCES) == 32, f"Expected 32 SFT sources, got {len(SFT_SOURCES)}"
-        assert len(DPO_SOURCES) == 29, f"Expected 29 DPO sources, got {len(DPO_SOURCES)}"
+        assert len(DPO_SOURCES) == 30, f"Expected 30 DPO sources, got {len(DPO_SOURCES)}"
 
     def test_pure_ir_reasoning_factories_registered(self) -> None:
         """The 2 newly built pure-IR reasoning factories appear in SFT_SOURCES and DPO_SOURCES."""
@@ -1271,7 +1272,7 @@ class BuildBundleSelfTest(unittest.TestCase):
         assert ("general_reasoning_ir_dpo.jsonl", "general_reasoning_ir_dpo") in actual_dpo
         assert ("ir_cot_reasoning_dpo.jsonl", "ir_cot_reasoning_dpo") in actual_dpo
         assert len(SFT_SOURCES) == 32, f"Expected 32 SFT sources, got {len(SFT_SOURCES)}"
-        assert len(DPO_SOURCES) == 29, f"Expected 29 DPO sources, got {len(DPO_SOURCES)}"
+        assert len(DPO_SOURCES) == 30, f"Expected 30 DPO sources, got {len(DPO_SOURCES)}"
 
     def test_at_prefix_prompt_counts_in_zero_english_core(self) -> None:
         """Rows whose prompt starts with '@' are counted in zero_english_core by _zone_breakdown."""
