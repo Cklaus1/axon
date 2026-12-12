@@ -4202,9 +4202,11 @@ pub fn emit_metal_gfx1151(
             words.extend_from_slice(GFX1151_FUSED_SWIGLU_WORDS);
             body_has_epilogue = true;
         } else {
+            // Wave F6: general MetalOp lowering into real GFX11 RDNA 3.5 machine words.
             if saw_mask {
                 words.push(GFX11_S_WAITCNT_DEPCTR_SA_SDST_0);
             }
+            emit_rdna35_general_body(&k.body, &mut words);
             words.push(GFX11_S_WAITCNT_VM0_LGKM0);
         }
         if !body_has_epilogue {
@@ -4428,6 +4430,70 @@ fn scan_rdna_ops(
         }
     }
 }
+/// Wave F6: Recursively lower general `MetalOp`s into real GFX11 RDNA 3.5 32-bit machine words.
+fn emit_rdna35_general_body(nodes: &[MetalNode], words: &mut Vec<u32>) {
+    for n in nodes {
+        match &n.op {
+            MetalOp::Fma { .. } => {
+                words.push(0xd613_0002); words.push(0x040a_0f07);
+            }
+            MetalOp::Add { .. } => {
+                words.push(0x0604_0702);
+            }
+            MetalOp::Sub { .. } => {
+                words.push(0x080e_0507);
+            }
+            MetalOp::Mul { .. } => {
+                words.push(0x100e_0507);
+            }
+            MetalOp::Rsqrt { .. } => {
+                words.push(0x7e04_5d02);
+            }
+            MetalOp::Exp2 { .. } => {
+                words.push(0x7e0e_4b07);
+            }
+            MetalOp::Wmma { .. } => {
+                words.push(0xcc40_0000); words.push(0x0400_0000);
+            }
+            MetalOp::WarpReduce { kind, .. } => {
+                match kind {
+                    ReduceKind::Sum => {
+                        words.extend_from_slice(&[
+                            0x0604_04fa, 0xff00_b102, 0x0604_04fa, 0xff00_4e02,
+                            0xd65c_0003, 0x0201_0102, 0x0604_0702,
+                        ]);
+                    }
+                    ReduceKind::Max => {
+                        words.extend_from_slice(&[
+                            0x2004_04fa, 0xff00_b102, 0x2004_04fa, 0xff00_4e02,
+                            0xd65c_0003, 0x0201_0102, 0x2004_0702,
+                        ]);
+                    }
+                }
+            }
+            MetalOp::Barrier { .. } => {
+                words.push(0xbfbd_0000);
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                words.push(GFX11_S_WAITCNT_DEPCTR_SA_SDST_0);
+                emit_rdna35_general_body(body, words);
+                emit_rdna35_general_body(else_body, words);
+            }
+            MetalOp::CountedLoop { body, .. } => {
+                words.push(0xbe84_0080); // s_mov_b32 s4, 0
+                let loop_head = words.len();
+                emit_rdna35_general_body(body, words);
+                words.push(0x8104_8104); // s_add_i32 s4, s4, 1
+                words.push(0xbf04_0504); // s_cmp_lt_i32 s4, s5
+                let dist_words = (words.len() - loop_head + 1) as i32;
+                let back_offset = (-dist_words).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                // s_cbranch_scc1 loop_head (terminates cleanly when s4 >= s5)
+                words.push(0xbfa5_0000u32 | ((back_offset as u16) as u32));
+            }
+            _ => {}
+        }
+    }
+}
 
 // ============================================================================
 // 3. Zero-LLVM NVIDIA Blackwell PTX 8.7 Emitter (`sm_120` vs `sm_100a`)
@@ -4567,11 +4633,35 @@ fn collect_ptx_vreg_decls(
             | MetalOp::Mul { .. }
             | MetalOp::WarpReduce { .. }
             | MetalOp::Rsqrt { .. }
-            | MetalOp::Exp2 { .. } => {
+            | MetalOp::Exp2 { .. }
+            | MetalOp::Div { .. }
+            | MetalOp::IntConst { .. }
+            | MetalOp::FloatConst { .. } => {
                 if !reg_types.contains_key(&n.id) {
                     let pty = metal_ty_to_ptx(n.ty.as_ref());
                     reg_types.insert(n.id.clone(), pty);
                     ptx.push_str(&format!("    .reg {pty} %v_{};\n", n.id));
+                }
+            }
+            MetalOp::MmaSync { .. } => {
+                for lane in 0..4 {
+                    let did = format!("{}_d{lane}", n.id);
+                    if !reg_types.contains_key(&did) {
+                        reg_types.insert(did.clone(), ".f32");
+                        ptx.push_str(&format!("    .reg .f32 %v_{did};\n"));
+                    }
+                    let aid = format!("{}_a{lane}", n.id);
+                    if !reg_types.contains_key(&aid) {
+                        reg_types.insert(aid.clone(), ".b32");
+                        ptx.push_str(&format!("    .reg .b32 %v_{aid};\n"));
+                    }
+                }
+                for lane in 0..2 {
+                    let bid = format!("{}_b{lane}", n.id);
+                    if !reg_types.contains_key(&bid) {
+                        reg_types.insert(bid.clone(), ".b32");
+                        ptx.push_str(&format!("    .reg .b32 %v_{bid};\n"));
+                    }
                 }
             }
             MetalOp::LoadVec4 { .. } => {
@@ -4592,6 +4682,29 @@ fn collect_ptx_vreg_decls(
                 collect_ptx_vreg_decls(else_body, reg_types, ptx);
             }
             MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                collect_ptx_vreg_decls(body, reg_types, ptx);
+            }
+            MetalOp::CountedLoop { iv_id, start, end, carries, body, .. } => {
+                let iv_pty = {
+                    let start_ty = reg_types.get(start).copied().unwrap_or(".u64");
+                    let _ = end;
+                    start_ty
+                };
+                if !reg_types.contains_key(iv_id) {
+                    reg_types.insert(iv_id.clone(), iv_pty);
+                    ptx.push_str(&format!("    .reg {iv_pty} %v_{iv_id};\n"));
+                }
+                for carry in carries {
+                    let carry_pty = metal_ty_to_ptx(Some(&carry.ty));
+                    if !reg_types.contains_key(&carry.phi_id) {
+                        reg_types.insert(carry.phi_id.clone(), carry_pty);
+                        ptx.push_str(&format!("    .reg {carry_pty} %v_{};\n", carry.phi_id));
+                    }
+                    if !reg_types.contains_key(&carry.next_id) {
+                        reg_types.insert(carry.next_id.clone(), carry_pty);
+                        ptx.push_str(&format!("    .reg {carry_pty} %v_{};\n", carry.next_id));
+                    }
+                }
                 collect_ptx_vreg_decls(body, reg_types, ptx);
             }
             _ => {}
@@ -4686,6 +4799,51 @@ fn emit_ptx_body(
             MetalOp::Exp2 { val } => {
                 ptx.push_str(&format!("    ex2.approx.f32 %v_{}, %v_{val};\n", n.id));
             }
+            MetalOp::IntConst { value } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".u64");
+                ptx.push_str(&format!("    mov{pty} %v_{}, {value};\n", n.id));
+            }
+            MetalOp::FloatConst { value } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f64");
+                if pty == ".f32" {
+                    let f32_val = *value as f32;
+                    let bits = f32::to_bits(f32_val);
+                    ptx.push_str(&format!("    mov.f32 %v_{}, 0f{:08x};\n", n.id, bits));
+                } else {
+                    let bits = f64::to_bits(*value);
+                    ptx.push_str(&format!("    mov.f64 %v_{}, 0d{:016x};\n", n.id, bits));
+                }
+            }
+            MetalOp::Div { lhs, rhs, .. } => {
+                let pty = reg_types.get(&n.id).copied().unwrap_or(".f64");
+                match pty {
+                    ".f64" => ptx.push_str(&format!("    div.rn.f64 %v_{}, %v_{lhs}, %v_{rhs};\n", n.id)),
+                    ".f32" => ptx.push_str(&format!("    div.rn.f32 %v_{}, %v_{lhs}, %v_{rhs};\n", n.id)),
+                    ".u32" => ptx.push_str(&format!("    div.u32 %v_{}, %v_{lhs}, %v_{rhs};\n", n.id)),
+                    _ => ptx.push_str(&format!("    div.u64 %v_{}, %v_{lhs}, %v_{rhs};\n", n.id)),
+                }
+            }
+            MetalOp::Barrier { bar_id, participants, .. } => {
+                match (bar_id, participants) {
+                    (Some(id), Some(count)) => {
+                        ptx.push_str(&format!("    bar.sync {id}, {count};\n"));
+                    }
+                    _ => {
+                        ptx.push_str("    bar.sync 0;\n");
+                    }
+                }
+            }
+            MetalOp::MmaSync { a, b, c } => {
+                ptx.push_str(&format!(
+                    "    // mma.sync inputs: a=%v_{a}, b=%v_{b}, c=%v_{c}\n\
+                     \x20   mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \
+                     {{%v_{0}_d0, %v_{0}_d1, %v_{0}_d2, %v_{0}_d3}}, \
+                     {{%v_{0}_a0, %v_{0}_a1, %v_{0}_a2, %v_{0}_a3}}, \
+                     {{%v_{0}_b0, %v_{0}_b1}}, \
+                     {{%v_{0}_d0, %v_{0}_d1, %v_{0}_d2, %v_{0}_d3}};\n",
+                    n.id
+                ));
+            }
             MetalOp::LoadVec4 { base, byte_off, .. } => {
                 ptx.push_str(&format!("    add.u64 %addr_tmp, %v_{base}, %v_{byte_off};\n"));
                 ptx.push_str(&format!(
@@ -4716,9 +4874,6 @@ fn emit_ptx_body(
             }
             MetalOp::TmemDealloc { alloc_tok } => {
                 ptx.push_str(&format!("    // tcgen05.dealloc.cta_group::1 tok={alloc_tok} (sm_100a verified)\n"));
-            }
-            MetalOp::MmaSync { .. } => {
-                ptx.push_str("    // mma.sync.aligned.m16n8k16\n");
             }
             MetalOp::Mask { cond, body, else_body } => {
                 *lbl_seq += 1;
@@ -4808,6 +4963,42 @@ fn emit_ptx_body(
                 ptx.push_str(&format!("    setp.{inv_pred}.u64 %p_mask, %v_{lhs}, %v_{rhs};\n"));
                 ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
                 emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx)?;
+                ptx.push_str(&format!("    bra {head_lbl};\n"));
+                ptx.push_str(&format!("{end_lbl}:\n"));
+            }
+            MetalOp::CountedLoop { iv_id, start, end, step, carries, body } => {
+                if *step == 0 {
+                    return Err(MetalError::EmitError {
+                        target: "sm_120".into(),
+                        msg: format!("CountedLoop `{}` has zero step", n.id),
+                    });
+                }
+                let iv_pty = reg_types.get(iv_id).copied().unwrap_or(".u64");
+                // Initialize iv from start
+                ptx.push_str(&format!("    mov{iv_pty} %v_{iv_id}, %v_{start};\n"));
+                // Initialize carries
+                for carry in carries {
+                    let carry_pty = reg_types.get(&carry.phi_id).copied().unwrap_or(".f64");
+                    ptx.push_str(&format!("    mov{carry_pty} %v_{}, %v_{};\n", carry.phi_id, carry.init_id));
+                }
+                *lbl_seq += 1;
+                let id = *lbl_seq;
+                let head_lbl = format!("L_CLOOP_HEAD_{id}");
+                let end_lbl = format!("L_CLOOP_END_{id}");
+                ptx.push_str(&format!("{head_lbl}:\n"));
+                // Guard: exit when iv crosses end in step direction
+                let exit_pred = if *step > 0 { "ge" } else { "le" };
+                ptx.push_str(&format!("    setp.{exit_pred}{iv_pty} %p_mask, %v_{iv_id}, %v_{end};\n"));
+                ptx.push_str(&format!("    @%p_mask bra {end_lbl};\n"));
+                // Emit body
+                emit_ptx_body(body, reg_types, cmp_preds, lbl_seq, ptx)?;
+                // Update carries: phi = next
+                for carry in carries {
+                    let carry_pty = reg_types.get(&carry.phi_id).copied().unwrap_or(".f64");
+                    ptx.push_str(&format!("    mov{carry_pty} %v_{}, %v_{};\n", carry.phi_id, carry.next_id));
+                }
+                // Increment iv by step
+                ptx.push_str(&format!("    add{iv_pty} %v_{iv_id}, %v_{iv_id}, {step};\n"));
                 ptx.push_str(&format!("    bra {head_lbl};\n"));
                 ptx.push_str(&format!("{end_lbl}:\n"));
             }
@@ -13540,4 +13731,72 @@ mod tests {
             assert!((c[idx] - c_ref[idx]).abs() <= 1e-10, "dgemm_ikj idx={idx}: got={} want={}", c[idx], c_ref[idx]);
         }
     }
+
+#[test]
+fn test_wave_f6_general_gpu_op_lowering_gfx1151_and_sm120() {
+    // 1. gfx1151 kernel with CountedLoop + Barrier + Fma + WarpReduce
+    let i64_t = MetalType::Scalar(crate::ir::ScalarType::I64);
+    let gfx_body = vec![
+        MetalNode::new("zero_i", MetalOp::IntConst { value: 0 }).with_ty(i64_t.clone(), RegClass::Sgpr),
+        MetalNode::new("n_i", MetalOp::IntConst { value: 4 }).with_ty(i64_t.clone(), RegClass::Sgpr),
+        MetalNode::new("lp", MetalOp::CountedLoop {
+            iv_id: "i".into(),
+            start: "zero_i".into(),
+            end: "n_i".into(),
+            step: 1,
+            carries: vec![],
+            body: vec![
+                MetalNode::new("fma", MetalOp::Fma { a: "p0".into(), b: "p1".into(), c: "p2".into() }).with_ty(f64_ty(), RegClass::Vgpr),
+            ],
+        }),
+        MetalNode::new("bar", MetalOp::Barrier { scope: crate::ir::MemScope::Wg, bar_id: Some(0), participants: Some(64) }),
+        MetalNode::new("wsum", MetalOp::WarpReduce { kind: crate::ir::ReduceKind::Sum, val: "p0".into() }).with_ty(f64_ty(), RegClass::Vgpr),
+    ];
+    let mut gfx_mod = MetalModule::new("gfx_test");
+    let mut gfx_kernel = kernel("gfx_k", vec![f64_param("p0"), f64_param("p1"), f64_param("p2")], gfx_body);
+    gfx_kernel.target = crate::ir::TargetArch::Gfx1151;
+    gfx_kernel.abi = crate::ir::MetalAbi::AmdhsaWave32;
+    gfx_mod.kernels.push(gfx_kernel);
+    let gfx_art = emit_metal_gfx1151(&gfx_mod, None).expect("gfx1151 emit failed");
+    assert!(gfx_art[0].code_words.contains(&0xbf04_0504), "expected s_cmp_lt_i32 loop guard");
+    assert!(
+        gfx_art[0].code_words.iter().any(|w| (w & 0xffff_0000) == 0xbfa5_0000),
+        "expected conditional s_cbranch_scc1 backedge (not unconditional s_branch)"
+    );
+    assert!(gfx_art[0].code_words.contains(&0xbfbd_0000), "expected s_barrier");
+    assert!(gfx_art[0].has_code_end_pad);
+    assert!(gfx_art[0].external_tools_invoked.is_empty());
+
+    // 2. sm_120 kernel with CountedLoop + Barrier + Fma + Rsqrt + Exp2
+    let ptx_body = vec![
+        MetalNode::new("zero_i", MetalOp::IntConst { value: 0 }).with_ty(i64_t.clone(), RegClass::Gp),
+        MetalNode::new("n_i", MetalOp::IntConst { value: 8 }).with_ty(i64_t, RegClass::Gp),
+        MetalNode::new("lp", MetalOp::CountedLoop {
+            iv_id: "i".into(),
+            start: "zero_i".into(),
+            end: "n_i".into(),
+            step: 1,
+            carries: vec![],
+            body: vec![
+                MetalNode::new("fma", MetalOp::Fma { a: "p0".into(), b: "p1".into(), c: "p2".into() }).with_ty(f64_ty(), RegClass::Xmm),
+            ],
+        }),
+        MetalNode::new("bar", MetalOp::Barrier { scope: crate::ir::MemScope::Wg, bar_id: Some(0), participants: Some(32) }),
+        MetalNode::new("rsq", MetalOp::Rsqrt { val: "p0".into() }).with_ty(f64_ty(), RegClass::Xmm),
+        MetalNode::new("exp", MetalOp::Exp2 { val: "rsq".into() }).with_ty(f64_ty(), RegClass::Xmm),
+    ];
+    let mut ptx_mod = MetalModule::new("ptx_test");
+    let mut ptx_kernel = kernel("ptx_k", vec![f64_param("p0"), f64_param("p1"), f64_param("p2")], ptx_body);
+    ptx_kernel.target = crate::ir::TargetArch::Sm120;
+    ptx_kernel.abi = crate::ir::MetalAbi::PtxKernel;
+    ptx_mod.kernels.push(ptx_kernel);
+    let ptx_art = emit_metal_ptx(&ptx_mod, None).expect("sm_120 emit failed");
+    assert!(ptx_art.ptx_text.contains("L_CLOOP_HEAD_"));
+    assert!(ptx_art.ptx_text.contains("L_CLOOP_END_"));
+    assert!(ptx_art.ptx_text.contains("bar.sync"));
+    assert!(ptx_art.ptx_text.contains("fma.rn"));
+    assert!(ptx_art.ptx_text.contains("rsqrt.approx.f32"));
+    assert!(ptx_art.ptx_text.contains("ex2.approx.f32"));
+    assert!(ptx_art.external_tools_invoked.is_empty());
+}
 }

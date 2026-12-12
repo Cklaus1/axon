@@ -207,3 +207,211 @@ pub fn run_rsi_kernels_bench() -> Result<RsiKernelsReport> {
         total_wrong_acc: total_wrong,
     })
 }
+
+/// Wave F6: Construct a pure `@metal` `x86_64` `CountedLoop` f64 dot-product `MetalModule`
+/// verified by `V1-V15` and executable directly inside `VerifiedSandbox::call_slice_f64_dot`
+/// (zero Python strings, zero `axon_polyglot::parse_python`, zero external tools).
+pub fn build_native_f64_dot_metal_module(kernel_name: &str) -> crate::ir::MetalModule {
+    use crate::ir::{
+        AddrSpace, LoopCarry, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode,
+        MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch,
+    };
+    let ptr_f64 = MetalType::Ptr {
+        space: AddrSpace::Global,
+        elem: ScalarType::F64,
+        layout: None,
+        residency: None,
+        noalias: true,
+    };
+    let mut m = MetalModule::new(format!("{kernel_name}_mod"));
+    m.kernels.push(MetalKernel {
+        name: kernel_name.to_string(),
+        is_kernel: false,
+        target: TargetArch::X86_64,
+        abi: MetalAbi::SysV64,
+        wave_size: 1,
+        features: vec![],
+        refines: None,
+        fast_math: false,
+        domain: None,
+        constant_time: false,
+        machine: None,
+        no_frame: false,
+        vgpr_limit: None,
+        sgpr_limit: None,
+        lds_bytes: 0,
+        tmem_bytes: 0,
+        params: vec![
+            MetalParam { name: "a".into(), ty: ptr_f64.clone(), class: RegClass::Gp, pin: None },
+            MetalParam { name: "b".into(), ty: ptr_f64, class: RegClass::Gp, pin: None },
+            MetalParam {
+                name: "n".into(),
+                ty: MetalType::Scalar(ScalarType::I64),
+                class: RegClass::Gp,
+                pin: None,
+            },
+        ],
+        ret_type: MetalType::Scalar(ScalarType::F64),
+        body: vec![
+            MetalNode::new("zero_i", MetalOp::IntConst { value: 0 })
+                .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+            MetalNode::new("acc0", MetalOp::FloatConst { value: 0.0 })
+                .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+            MetalNode::new(
+                "lp",
+                MetalOp::CountedLoop {
+                    iv_id: "i".into(),
+                    start: "zero_i".into(),
+                    end: "n".into(),
+                    step: 1,
+                    carries: vec![LoopCarry {
+                        phi_id: "acc".into(),
+                        init_id: "acc0".into(),
+                        next_id: "acc_next".into(),
+                        ty: MetalType::Scalar(ScalarType::F64),
+                    }],
+                    body: vec![
+                        MetalNode::new(
+                            "off",
+                            MetalOp::IndexBytes { idx: "i".into(), elem: ScalarType::F64 },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                        MetalNode::new(
+                            "av",
+                            MetalOp::Load {
+                                space: AddrSpace::Global,
+                                order: MemOrder::Relaxed,
+                                scope: MemScope::Lane,
+                                base: "a".into(),
+                                byte_off: "off".into(),
+                                async_op: false,
+                                align_bytes: 8,
+                                claim_conflict_free: false,
+                            },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+                        MetalNode::new(
+                            "bv",
+                            MetalOp::Load {
+                                space: AddrSpace::Global,
+                                order: MemOrder::Relaxed,
+                                scope: MemScope::Lane,
+                                base: "b".into(),
+                                byte_off: "off".into(),
+                                async_op: false,
+                                align_bytes: 8,
+                                claim_conflict_free: false,
+                            },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+                        MetalNode::new(
+                            "prod",
+                            MetalOp::Mul { lhs: "av".into(), rhs: "bv".into() },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+                        MetalNode::new(
+                            "acc_next",
+                            MetalOp::Add { lhs: "acc".into(), rhs: "prod".into() },
+                        )
+                        .with_ty(MetalType::Scalar(ScalarType::F64), RegClass::Xmm),
+                    ],
+                },
+            ),
+            MetalNode::new("ret", MetalOp::Return { value: Some("acc".into()) }),
+        ],
+    });
+    m
+}
+
+/// Wave F6: Compile and differentially verify (`WrongAcc == 0`) both `decision_head_dot_metal`
+/// (512-dim latent decision head) and `q4_0_gemv_dot_metal` (1024-dim unpacked Q4_0 GEMV)
+/// directly through pure `@metal` IR + slice-aware `VerifiedSandbox` (zero Python!).
+pub fn run_native_metal_rsi_kernels_check() -> Result<Vec<RsiKernelBenchEntry>> {
+    let mut entries = Vec::with_capacity(2);
+
+    // 1. Native @metal 512-dim decision head dot product
+    {
+        let m = build_native_f64_dot_metal_module("decision_head_dot_metal");
+        let sb = VerifiedSandbox::compile(&m, &SandboxPolicy::slice_compute())?;
+        let dim = 512usize;
+        let w: Vec<f64> = (0..dim).map(|i| ((i % 29) as f64) * 0.01 - 0.14).collect();
+        let h: Vec<f64> = (0..dim).map(|i| ((i % 31) as f64) * 0.02 - 0.30).collect();
+        let bias = 0.125f64;
+        let ref_dot: f64 = w.iter().zip(&h).map(|(&a, &b)| a * b).sum::<f64>() + bias;
+        let ref_prob = 1.0 / (1.0 + (-ref_dot).exp());
+
+        let t0 = Instant::now();
+        let got_dot = sb.call_slice_f64_dot("decision_head_dot_metal", &w, &h)? + bias;
+        let ns = t0.elapsed().as_nanos() as f64;
+        let got_prob = 1.0 / (1.0 + (-got_dot).exp());
+        let wrong = usize::from((got_prob - ref_prob).abs() > 1e-9);
+        if wrong != 0 {
+            return Err(MetalError::EquivalenceFailed {
+                wrong_acc: wrong,
+                msg: format!("decision_head_dot_metal mismatch: got={got_prob} want={ref_prob}"),
+            });
+        }
+        entries.push(RsiKernelBenchEntry {
+            kernel: "decision_head_dot_metal".into(),
+            compile_us: sb.emission.artifact.compile_us,
+            code_bytes: sb.emission.artifact.code.len(),
+            latency_ns_per_call: ns,
+            wrong_acc: wrong,
+            external_tools_invoked: sb.emission.artifact.external_tools_invoked.clone(),
+        });
+    }
+
+    // 2. Native @metal 1024-dim unpacked Q4_0 GEMV dot product
+    {
+        let m = build_native_f64_dot_metal_module("q4_0_gemv_dot_metal");
+        let sb = VerifiedSandbox::compile(&m, &SandboxPolicy::slice_compute())?;
+        let n_blocks = 32usize;
+        let packed: Vec<u8> = (0..n_blocks * 16).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let scales: Vec<f64> = (0..n_blocks).map(|b| 0.015 + (b as f64) * 0.001).collect();
+        let unpacked = unpack_q4_0_blocks(&packed, &scales);
+        let act: Vec<f64> = (0..unpacked.len()).map(|i| ((i % 41) as f64) * 0.025 - 0.5).collect();
+        let want: f64 = unpacked.iter().zip(&act).map(|(&a, &b)| a * b).sum();
+
+        let t0 = Instant::now();
+        let got = sb.call_slice_f64_dot("q4_0_gemv_dot_metal", &unpacked, &act)?;
+        let ns = t0.elapsed().as_nanos() as f64;
+        let wrong = usize::from((got - want).abs() > 1e-8);
+        if wrong != 0 {
+            return Err(MetalError::EquivalenceFailed {
+                wrong_acc: wrong,
+                msg: format!("q4_0_gemv_dot_metal mismatch: got={got} want={want}"),
+            });
+        }
+        entries.push(RsiKernelBenchEntry {
+            kernel: "q4_0_gemv_dot_metal".into(),
+            compile_us: sb.emission.artifact.compile_us,
+            code_bytes: sb.emission.artifact.code.len(),
+            latency_ns_per_call: ns,
+            wrong_acc: wrong,
+            external_tools_invoked: sb.emission.artifact.external_tools_invoked.clone(),
+        });
+    }
+
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_f6_native_metal_rsi_dot_kernels_zero_python() {
+        let entries = run_native_metal_rsi_kernels_check().expect("native @metal RSI dot check failed");
+        assert_eq!(entries.len(), 2, "expected decision_head_dot_metal and q4_0_gemv_dot_metal");
+        for entry in &entries {
+            assert_eq!(entry.wrong_acc, 0, "kernel {} had non-zero wrong_acc", entry.kernel);
+            assert!(
+                entry.external_tools_invoked.is_empty(),
+                "kernel {} invoked external tools: {:?}",
+                entry.kernel,
+                entry.external_tools_invoked
+            );
+            assert!(entry.code_bytes > 0);
+        }
+    }
+}
