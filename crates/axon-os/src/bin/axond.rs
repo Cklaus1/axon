@@ -36,6 +36,8 @@ fn main() -> ExitCode {
     let mut socket_path: Option<PathBuf> = None;
     let mut max_connections: Option<usize> = None;
     let mut self_check = false;
+    let mut pid1_mode = false;
+    let mut pid1_simulate = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -66,6 +68,13 @@ fn main() -> ExitCode {
             }
             "--self-check" => {
                 self_check = true;
+            }
+            "--pid1" => {
+                pid1_mode = true;
+            }
+            "--pid1-simulate" => {
+                pid1_mode = true;
+                pid1_simulate = true;
             }
             _ => {}
         }
@@ -101,6 +110,26 @@ fn main() -> ExitCode {
                 "ledger.harvest_clean",
                 "session.status",
             ],
+        };
+        println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    if pid1_mode {
+        let ab_state = root.as_ref().map(|r| r.join("boot_state.json")).unwrap_or_else(|| PathBuf::from("boot_state.json"));
+        let mut ab_mgr = axon_os::ab_boot::AbBootManager::open(&ab_state)
+            .map_err(|e| eprintln!("axond: pid1 ab_boot open: {e}"))
+            .ok();
+        let receipt = match axon_os::ab_boot::boot_pid1_plan(
+            pid1_simulate,
+            ab_mgr.as_mut(),
+            axon_os::ab_boot::BootSlot::A,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("axond: pid1 plan error: {e}");
+                return ExitCode::FAILURE;
+            }
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
         return ExitCode::SUCCESS;

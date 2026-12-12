@@ -9,6 +9,7 @@
 //! gate (S3), record (S4), supervisor over a `Runtime` seam (S5), the real
 //! `AxonCoreRuntime` (S6), and the CLI (S7).
 
+pub mod ab_boot;
 pub mod approval;
 pub mod axond;
 pub mod cli;

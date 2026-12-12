@@ -30,6 +30,11 @@ REQUIRED_ENABLED = {
     "CONFIG_NF_TABLES": "y",
     "CONFIG_WIREGUARD": "y",
     "CONFIG_USB_XHCI_HCD": "y",
+    # Stage 4: PID-1 axond needs ELF exec, /proc, /sys and a TTY to boot.
+    "CONFIG_BINFMT_ELF": "y",
+    "CONFIG_PROC_FS": "y",
+    "CONFIG_SYSFS": "y",
+    "CONFIG_TTY": "y",
 }
 
 BANNED_LEGACY = [
