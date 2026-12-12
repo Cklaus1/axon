@@ -41,6 +41,7 @@ DEFAULT_TOKENIZER_DIR = Path("/root/models/qwen38-flash-next/Qwen3.8-Flash-Next-
 DEFAULT_MICODE_TRACE_PATHS = (
     Path("/var/lib/axon-forge/trainloop-intake/micode_batching_rlvr.jsonl"),
     Path("/var/lib/axon-forge/trainloop-intake/neon_review_rlvr.jsonl"),
+    Path("/var/lib/axon-forge/trainloop-intake/micode_exec_trajectories.jsonl"),
 )
 SYMBOL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)"
@@ -503,6 +504,72 @@ def _file_profile_to_examples(prof: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _micode_trajectory_messages(rec: dict[str, Any]) -> Optional[list[dict[str, str]]]:
+    """Multi-turn messages from a native 'micode.trajectory/1' execution record.
+
+    Enforces WrongAcc == 0 at the source: ``passed`` must be exactly True.
+    Emits a multi-turn chat array so GPU-0 Repo-LoRA trains directly on
+    multi-turn tool-use recovery:
+      user prompt -> assistant turn 0 + tool trace
+      -> user verify-failure feedback -> assistant repair turn.
+    Returns None when the record must be dropped.
+    """
+    if rec.get("schema") != "micode.trajectory/1":
+        return None
+    if rec.get("passed") is not True:
+        return None
+    prompt = rec.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    tool_trace: list[str] = []
+    events = rec.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            kind = str(ev.get("kind") or "").strip()
+            summary = str(ev.get("summary") or "").strip()
+            if kind:
+                tool_trace.append(f"[{kind}] {summary}".rstrip())
+    turns = rec.get("turns")
+    assistant_parts: list[str] = []
+    if isinstance(turns, list):
+        for turn in turns:
+            if isinstance(turn, dict) and isinstance(turn.get("text"), str) and turn["text"].strip():
+                assistant_parts.append(f"[turn {turn.get('turn', '?')}] {turn['text'].strip()}")
+    if tool_trace:
+        assistant_parts.append("\n".join(tool_trace))
+    if not assistant_parts:
+        return None
+    messages: list[dict[str, str]] = [
+        {"role": "user", "content": prompt.strip()[:1200]},
+        {"role": "assistant", "content": "\n".join(assistant_parts)[:1600]},
+    ]
+    # Repair loop: first failing verify attempt becomes user feedback; the last
+    # assistant turn is the self-repair response.
+    attempts = rec.get("verify_attempts")
+    if isinstance(attempts, list):
+        failed = [
+            a for a in attempts
+            if isinstance(a, dict) and a.get("exit_code") not in (0, None) and not a.get("ok")
+        ]
+        if failed:
+            first_fail = failed[0]
+            tail = str(first_fail.get("output_tail") or "").strip()
+            feedback = (
+                f"Verify failed (exit_code={first_fail.get('exit_code')}, attempt {first_fail.get('attempt')}). "
+                f"Repair the code and re-run.\n{tail}"
+            )
+            messages.append({"role": "user", "content": feedback[:1200]})
+            last_turn_text = ""
+            if isinstance(turns, list):
+                for turn in turns:
+                    if isinstance(turn, dict) and isinstance(turn.get("text"), str) and turn["text"].strip():
+                        last_turn_text = turn["text"].strip()
+            messages.append({"role": "assistant", "content": (last_turn_text or "Repaired.")[0:1600] if last_turn_text else "Repaired."})
+    return messages
+
+
 def harvest_micode_and_neon_traces(
     trace_paths: tuple[Path, ...] = DEFAULT_MICODE_TRACE_PATHS,
     max_traces: int = 40,
@@ -526,6 +593,26 @@ def harvest_micode_and_neon_traces(
             try:
                 rec = json.loads(raw)
             except ValueError:
+                continue
+            # Native multi-turn execution trajectories (passed must be True).
+            if rec.get("schema") == "micode.trajectory/1":
+                traj_msgs = _micode_trajectory_messages(rec)
+                if traj_msgs is None:
+                    continue
+                traj_blob = "\n".join(str(m.get("content") or "") for m in traj_msgs)
+                if _is_contaminated(str(rec.get("prompt") or "")) or _is_contaminated(traj_blob):
+                    continue
+                h = hashlib.sha256((traj_blob[:500]).encode("utf-8")).hexdigest()[:16]
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+                examples.append({
+                    "id": f"trace/{h}",
+                    "kind": "verified_micode_exec_trajectory",
+                    "group_key": f"trace:{tp.stem}:{h}",
+                    "source_file": str(tp),
+                    "messages": traj_msgs,
+                })
                 continue
             prompt = str(rec.get("prompt") or rec.get("instruction") or "").strip()
             chosen = str(rec.get("chosen") or rec.get("response") or rec.get("fix") or "").strip()
@@ -1163,6 +1250,51 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertGreater(sc["arm_b_vs_a_turn_speedup"], 5.0)
             self.assertTrue(sc["promote_repo_lora"])
+
+    def test_harvest_micode_exec_trajectory_multi_turn(self) -> None:
+        """Native micode.trajectory/1 harvesting: passing multi-turn records emit
+        user->assistant->verify-feedback->repair messages; passed=False drops."""
+        with tempfile.TemporaryDirectory() as td:
+            trace_file = Path(td) / "traj.jsonl"
+            good = {
+                "schema": "micode.trajectory/1",
+                "prompt": "Fix the --self-test flag in fusen_router.py",
+                "turns": [
+                    {"turn": 0, "text": "Reading fusen_router.py.", "input_tokens": 10, "output_tokens": 5},
+                    {"turn": 1, "text": "Added _run_self_test(); verify passes.", "input_tokens": 12, "output_tokens": 8},
+                ],
+                "events": [
+                    {"kind": "tool_call", "summary": "bash"},
+                    {"kind": "tool_result", "summary": "bash"},
+                ],
+                "verify_attempts": [
+                    {"attempt": 0, "exit_code": 2, "ok": False, "output_tail": "unrecognized arguments: --self-test"},
+                    {"attempt": 1, "exit_code": 0, "ok": True, "output_tail": "self_test_pass: true"},
+                ],
+                "passed": True,
+            }
+            bad = dict(good, prompt="Contaminated 08-delegation-forced task", passed=True)
+            failed = dict(good, prompt="Dropping failed trajectory prompt", passed=False)
+            trace_file.write_text(
+                "\n".join(json.dumps(r) for r in (good, bad, failed)) + "\n",
+                encoding="utf-8",
+            )
+            examples = harvest_micode_and_neon_traces(trace_paths=(trace_file,))
+            # good kept; contaminated and passed=False dropped
+            self.assertEqual(len(examples), 1)
+            ex = examples[0]
+            self.assertEqual(ex["kind"], "verified_micode_exec_trajectory")
+            msgs = ex["messages"]
+            # multi-turn: user prompt -> assistant turn0+tool trace -> verify feedback -> repair
+            self.assertEqual(msgs[0]["role"], "user")
+            self.assertEqual(msgs[1]["role"], "assistant")
+            self.assertIn("[turn 0] Reading fusen_router.py.", msgs[1]["content"])
+            self.assertIn("[tool_call] bash", msgs[1]["content"])
+            self.assertEqual(msgs[2]["role"], "user")
+            self.assertIn("Verify failed", msgs[2]["content"])
+            self.assertIn("unrecognized arguments: --self-test", msgs[2]["content"])
+            self.assertEqual(msgs[3]["role"], "assistant")
+            self.assertIn("verify passes", msgs[3]["content"])
 
     def test_pad_packed_sequence_to_bucket(self) -> None:
         """Verify pad_packed_sequence_to_bucket pads 3864 -> 4096 with labels=-100 on all 232 padded tokens."""

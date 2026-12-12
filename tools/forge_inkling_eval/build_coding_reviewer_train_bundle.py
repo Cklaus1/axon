@@ -155,6 +155,7 @@ SFT_SOURCES: tuple[SftSource, ...] = (
     SftSource("os_sysadmin_net_containers_sft.jsonl", "os_sysadmin_net_containers"),
     SftSource("general_reasoning_ir_sft.jsonl", "general_reasoning_ir"),
     SftSource("ir_cot_reasoning_sft.jsonl", "ir_cot_reasoning"),
+    SftSource("micode_exec_trajectories.jsonl", "micode_exec_trajectory"),
 )
 
 DPO_SOURCES: tuple[DpoSource, ...] = (
@@ -368,6 +369,58 @@ def _physics_prompt(prompt_obj: Any) -> str:
     return f"State:\n{_render_payload(prompt_obj)}"
 
 
+def _render_micode_trajectory(obj: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """(prompt, response) from a native 'micode.trajectory/1' execution record.
+
+    Enforces WrongAcc == 0 at the source: only records whose ``passed`` field is
+    exactly True survive; anything else (missing, False, non-bool truthy) drops.
+    The response is a deterministic rendering of the full multi-turn trace:
+    turn texts with token counts, interleaved tool_call/tool_result events, and
+    verify_attempts with exit codes + output tails, so read -> edit ->
+    compiler-error -> self-repair sequences are preserved verbatim.
+    """
+    if obj.get("schema") != "micode.trajectory/1":
+        return None
+    if obj.get("passed") is not True:
+        return None
+    prompt = obj.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    parts: list[str] = []
+    turns = obj.get("turns")
+    if isinstance(turns, list):
+        for turn in turns:
+            if not isinstance(turn, dict):
+                continue
+            text = turn.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(f"[turn {turn.get('turn', '?')}] {text.strip()}")
+    events = obj.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            kind = str(ev.get("kind") or "").strip()
+            summary = str(ev.get("summary") or "").strip()
+            if kind:
+                parts.append(f"[{kind}] {summary}".rstrip())
+    attempts = obj.get("verify_attempts")
+    if isinstance(attempts, list):
+        for att in attempts:
+            if not isinstance(att, dict):
+                continue
+            tail = str(att.get("output_tail") or "").strip()
+            ok = bool(att.get("ok"))
+            parts.append(
+                f"[verify attempt {att.get('attempt', '?')} exit={att.get('exit_code', '?')} ok={ok}]"
+                + (f"\n{tail}" if tail else "")
+            )
+    response = "\n".join(p for p in parts if p.strip())
+    if not response:
+        return None
+    return prompt.strip(), response
+
+
 def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, Any]]:
     """Extract (prompt, response) from standard keys; drop empties / wrong_acc!=0 / secrets.
 
@@ -379,7 +432,15 @@ def normalize_sft_row(obj: dict[str, Any], domain: str) -> Optional[dict[str, An
     if _wrong_acc_violation(obj):
         return None
 
-    prompt = response = None
+    # Native 'micode.trajectory/1' records: passed must be True (WrongAcc == 0),
+    # and the multi-turn trace is rendered as a deterministic response string.
+    if obj.get("schema") == "micode.trajectory/1":
+        traj = _render_micode_trajectory(obj)
+        if traj is None:
+            return None
+        prompt, response = traj
+    else:
+        prompt = response = None
     for p_key, r_key in (("prompt", "response"), ("instruction", "output"), ("prompt", "completion"), ("prompt", "chosen"), ("formal_goal", "tactic_proof")):
         p, r = obj.get(p_key), obj.get(r_key)
         if isinstance(p, str) and p.strip() and isinstance(r, str) and r.strip():
@@ -1198,7 +1259,7 @@ class BuildBundleSelfTest(unittest.TestCase):
         actual_dpo = {(s.filename, s.domain) for s in DPO_SOURCES}
         assert expected_sft.issubset(actual_sft), f"Missing SFT: {expected_sft - actual_sft}"
         assert expected_dpo.issubset(actual_dpo), f"Missing DPO: {expected_dpo - actual_dpo}"
-        assert len(SFT_SOURCES) == 31, f"Expected 31 SFT sources, got {len(SFT_SOURCES)}"
+        assert len(SFT_SOURCES) == 32, f"Expected 32 SFT sources, got {len(SFT_SOURCES)}"
         assert len(DPO_SOURCES) == 29, f"Expected 29 DPO sources, got {len(DPO_SOURCES)}"
 
     def test_pure_ir_reasoning_factories_registered(self) -> None:
@@ -1209,7 +1270,7 @@ class BuildBundleSelfTest(unittest.TestCase):
         assert ("ir_cot_reasoning_sft.jsonl", "ir_cot_reasoning") in actual_sft
         assert ("general_reasoning_ir_dpo.jsonl", "general_reasoning_ir_dpo") in actual_dpo
         assert ("ir_cot_reasoning_dpo.jsonl", "ir_cot_reasoning_dpo") in actual_dpo
-        assert len(SFT_SOURCES) == 31, f"Expected 31 SFT sources, got {len(SFT_SOURCES)}"
+        assert len(SFT_SOURCES) == 32, f"Expected 32 SFT sources, got {len(SFT_SOURCES)}"
         assert len(DPO_SOURCES) == 29, f"Expected 29 DPO sources, got {len(DPO_SOURCES)}"
 
     def test_at_prefix_prompt_counts_in_zero_english_core(self) -> None:
@@ -1228,6 +1289,44 @@ class BuildBundleSelfTest(unittest.TestCase):
         # metal + reviewer_graduation = 2
         assert result["english_boundary_and_mixed"] == 2, result
         assert result["total"] == 4, result
+
+    def test_normalize_micode_trajectory_row(self) -> None:
+        """Native micode.trajectory/1 rows: passing multi-turn traces normalize
+        with tool events + verify repair attempts preserved; passed != True drops."""
+        good = {
+            "schema": "micode.trajectory/1",
+            "prompt": "Fix the --self-test flag in fusen_router.py",
+            "turns": [
+                {"turn": 0, "text": "Reading fusen_router.py to locate main().", "input_tokens": 100, "output_tokens": 20},
+                {"turn": 1, "text": "Adding _run_self_test() and re-running verify.", "input_tokens": 110, "output_tokens": 30},
+            ],
+            "events": [
+                {"kind": "tool_call", "summary": "bash"},
+                {"kind": "tool_result", "summary": "bash"},
+            ],
+            "verify_attempts": [
+                {"attempt": 0, "exit_code": 2, "ok": False, "output_tail": "unrecognized arguments: --self-test"},
+                {"attempt": 1, "exit_code": 0, "ok": True, "output_tail": "self_test_pass: true"},
+            ],
+            "passed": True,
+        }
+        row = normalize_sft_row(dict(good), "micode_exec_trajectory")
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["prompt"], "Fix the --self-test flag in fusen_router.py")
+        # read -> edit -> verify-error -> self-repair sequence preserved
+        self.assertIn("[turn 0] Reading fusen_router.py to locate main().", row["response"])
+        self.assertIn("[tool_call] bash", row["response"])
+        self.assertIn("[tool_result] bash", row["response"])
+        self.assertIn("[verify attempt 0 exit=2 ok=False]\nunrecognized arguments: --self-test", row["response"])
+        self.assertIn("self_test_pass: true", row["response"])
+        self.assertEqual(row["wrong_acc"], 0)
+        # ordering: turns before events before verify attempts (deterministic)
+        self.assertLess(row["response"].index("[tool_call]"), row["response"].index("[verify attempt 0"))
+        # failing trajectory is dropped (WrongAcc == 0 enforcement)
+        self.assertIsNone(normalize_sft_row({**good, "passed": False}, "micode_exec_trajectory"))
+        self.assertIsNone(normalize_sft_row({**good, "passed": "true"}, "micode_exec_trajectory"))
+        self.assertIsNone(normalize_sft_row({k: v for k, v in good.items() if k != "passed"}, "micode_exec_trajectory"))
 
 
 def main(argv: Optional[list[str]] = None) -> int:
