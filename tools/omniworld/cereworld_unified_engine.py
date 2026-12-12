@@ -514,6 +514,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
     <div class="btn-row">
       <button class="btn" onclick="toggleSpawnCatalog(true)">+ Spawn Catalog</button>
       <button class="btn" onclick="inspectAvatarFace()">Inspect Face</button>
+      <button class="btn" onclick="window.location.href='/v1/worlds/lobby'">World Lobby</button>
     </div>
     <div id="buildList"><div class="bl-title">RECENT 3D BUILDS (CLICK TO FOCUS)</div><div id="buildListItems" style="color:#7fb8cc;font-size:10px;">No builds yet — describe one below!</div></div>
     <details class="export-tools">
@@ -2650,6 +2651,15 @@ window.exportWorldPackJson = function(){
           event: 'load',
         }),
       }).catch(()=>{});
+      // Non-blocking verified playtime heartbeat (1 minute per tick) for World Profile reviews
+      setInterval(() => {
+        if (document.hidden) return;
+        fetch('/v1/worlds/' + encodeURIComponent(wp.world_id) + '/playtime', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({user_id: wp.player_id || 'anon', minutes: 1.0}),
+        }).catch(()=>{});
+      }, 60000);
     }
   } catch (_) {}
 })();

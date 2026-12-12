@@ -7597,6 +7597,23 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/worlds/lobby" or self.path.startswith("/v1/worlds/lobby?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore, render_world_lobby_html  # type: ignore[import-not-found]
+                    store = WorldTenantStore()
+                    html = render_world_lobby_html(store.list_lobby_worlds())
+                    self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/lobby: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/worlds/lobby.json":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    store = WorldTenantStore()
+                    self._send(200, "application/json", json.dumps({"worlds": store.list_lobby_worlds()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/lobby.json: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds" or self.path == "/v1/worlds/":
                 try:
                     _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
@@ -7644,6 +7661,38 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/config: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and ("/profile.json" in self.path):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    parts = [p for p in _up.urlsplit(self.path).path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "profile.json":
+                        self._send(400, "application/json", json.dumps({"error": "invalid profile path"}).encode("utf-8"))
+                        return
+                    prof = WorldTenantStore().get_world_profile(parts[2])
+                    self._send(200, "application/json", json.dumps(prof).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/profile.json: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and len([p for p in self.path.split("?", 1)[0].split("/") if p]) == 3:
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore, render_world_profile_html  # type: ignore[import-not-found]
+                    parts = [p for p in _up.urlsplit(self.path).path.split("/") if p]
+                    wid = parts[2]
+                    prof = WorldTenantStore().get_world_profile(wid)
+                    self._send(200, "text/html; charset=utf-8", render_world_profile_html(prof).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/profile: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omniworld/state":
                 try:
                     with _omniworld_lock:
@@ -8209,6 +8258,192 @@ def make_handler(engine: FusenRouterEngine):
                 shape = "anthropic"
             elif self.path.startswith("/v1/chat/completions"):
                 shape = "openai"
+            elif self.path == "/v1/worlds/create":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    prof = WorldTenantStore().create_tenant_world(
+                        world_id=str(body.get("world_id") or ""),
+                        title=str(body.get("title") or ""),
+                        owner_id=str(body.get("owner_id") or "cklaus"),
+                        gameplay_type=str(body.get("gameplay_type") or "Open-World Sandbox"),
+                        description=str(body.get("description") or ""),
+                        template_world_id=str(body.get("template_world_id") or "aethergate_frontier"),
+                        visibility=str(body.get("visibility") or "public"),
+                        accent=str(body.get("accent") or ""),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "profile": prof}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/create: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/members/role"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 5 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid role path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    member = WorldTenantStore().set_member_role(
+                        world_id=parts[2],
+                        actor_id=str(body.get("actor_id") or ""),
+                        target_user_id=str(body.get("target_user_id") or ""),
+                        new_role=str(body.get("role") or ""),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "member": member}).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/role: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/transfer-owner"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid transfer path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    res = WorldTenantStore().transfer_ownership(
+                        world_id=parts[2],
+                        actor_id=str(body.get("actor_id") or ""),
+                        new_owner_id=str(body.get("new_owner_id") or ""),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, **res}).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/transfer: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/invites/accept"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 5 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid invite accept path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    res = WorldTenantStore().accept_invite(
+                        world_id=parts[2],
+                        token=str(body.get("token") or ""),
+                        user_id=str(body.get("user_id") or ""),
+                        display_name=str(body.get("display_name") or ""),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, **res}).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/invites/accept: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/invites"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid invite path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    inv = WorldTenantStore().create_invite(
+                        world_id=parts[2],
+                        actor_id=str(body.get("actor_id") or ""),
+                        role=str(body.get("role") or "member"),
+                        max_uses=int(body.get("max_uses") or 5),
+                        expires_hours=int(body.get("expires_hours") or 168),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "invite": inv}).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/invites: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/playtime"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid playtime path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    res = WorldTenantStore().record_playtime(
+                        world_id=parts[2],
+                        user_id=str(body.get("user_id") or "anon"),
+                        minutes=float(body.get("minutes") or 1.0),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, **res}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/playtime: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and "/reviews/" in self.path and self.path.endswith("/vote"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 6 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "reviews":
+                        self._send(400, "application/json", json.dumps({"error": "invalid vote path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    rev = WorldTenantStore().vote_review(
+                        world_id=parts[2],
+                        review_id=parts[4],
+                        voter_id=str(body.get("voter_id") or "voter_1"),
+                        helpful=bool(body.get("helpful", True)),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "review": rev}).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/reviews/vote: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/reviews"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid reviews path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    rev = WorldTenantStore().submit_review(
+                        world_id=parts[2],
+                        author_id=str(body.get("author_id") or "guest"),
+                        recommended=bool(body.get("recommended", True)),
+                        body=str(body.get("body") or ""),
+                        author_name=str(body.get("author_name") or ""),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "review": rev}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/reviews: {exc}"}).encode("utf-8"))
+                return
             elif self.path == "/v1/worlds/experiments/exposure":
                 try:
                     raw_in = self.rfile.read(length)
