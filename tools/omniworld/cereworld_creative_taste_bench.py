@@ -179,7 +179,7 @@ def ensure_reference_anchors_dir(anchors_dir: Path = DEFAULT_ANCHORS_DIR) -> dic
     """Ensure drop-in Bronze/Silver/Gold Reference Anchor folders exist and return user Gold files."""
     assert_safe_target(anchors_dir)
     found: dict[str, list[str]] = {}
-    for sub in ("visuals", "music", "sfx", "voices", "hud", "combat_vfx", "mobile_hud"):
+    for sub in ("visuals", "music", "sfx", "voices", "hud", "combat_vfx", "mobile_hud", "char_creator"):
         d = anchors_dir / sub
         d.mkdir(parents=True, exist_ok=True)
         found[sub] = sorted(
@@ -488,6 +488,49 @@ def evaluate_combat_vfx_burst(
     }
 
 
+def evaluate_char_creator_craft(image_path: Path) -> dict[str, float]:
+    """Blind Character Creator UI & Hero Showcase scorer applied identically to CereWorld & Gold anchors."""
+    if not image_path.exists():
+        return {"center_hero_stage": 0.0, "flank_rail_balance": 0.0, "studio_contrast_clean": 0.0, "char_creator_score": 0.0}
+    with Image.open(image_path) as im:
+        rgb = np.asarray(im.convert("RGB").resize((640, 360), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    gx = np.abs(lum[:, 1:] - lum[:, :-1])
+    gy = np.abs(lum[1:, :] - lum[:-1, :])
+    edge = 0.5 * (gx[:-1, :] + gy[:, :-1])
+    lum_e = lum[:-1, :-1]
+    h, w = edge.shape
+
+    # 1. Center Hero Stage prominence (x in 26%..74%, y in 12%..88%)
+    cy0, cy1 = int(h * 0.12), int(h * 0.88)
+    cx0, cx1 = int(w * 0.26), int(w * 0.74)
+    center_lum = lum_e[cy0:cy1, cx0:cx1]
+    center_contrast = float(np.percentile(center_lum, 95) - np.percentile(center_lum, 5))
+    center_hero_stage = float(np.clip(center_contrast / 0.72, 0.0, 1.0))
+
+    # 2. Balanced Left/Right Customization Flank Rails (BG3 / WoW Character Creation layout!)
+    sharp = (edge > 0.14).astype(np.float32)
+    left_d = float(np.mean(sharp[:, : int(w * 0.26)]))
+    right_d = float(np.mean(sharp[:, int(w * 0.74) :]))
+    flank_density = 0.5 * (left_d + right_d)
+    flank_presence = min(1.0, flank_density / 0.055) if flank_density <= 0.22 else max(0.3, 1.0 - (flank_density - 0.22) * 2.5)
+    lr_sym = float(1.0 - min(1.0, abs(left_d - right_d) / (left_d + right_d + 0.025)))
+    flank_rail_balance = float(np.clip(0.55 * flank_presence + 0.45 * lr_sym, 0.0, 1.0))
+
+    # 3. Clean studio contrast with low white glare clipping
+    full_contrast = float(np.percentile(lum_e, 95) - np.percentile(lum_e, 5))
+    glare_clip = float(np.mean(lum_e > 0.985))
+    studio_contrast_clean = float(np.clip(full_contrast / 0.75 - glare_clip * 2.5, 0.0, 1.0))
+
+    score = round(0.45 * center_hero_stage + 0.35 * flank_rail_balance + 0.20 * studio_contrast_clean, 4)
+    return {
+        "center_hero_stage": round(center_hero_stage, 4),
+        "flank_rail_balance": round(flank_rail_balance, 4),
+        "studio_contrast_clean": round(studio_contrast_clean, 4),
+        "char_creator_score": score,
+    }
+
+
 def evaluate_writing_taste(samples: list[str]) -> dict[str, Any]:
     """Score dialogue/quest writing for zero AI-slop clichés, punchiness, and lexical diversity."""
     cleaned = [s.strip() for s in samples if s and s.strip()]
@@ -690,6 +733,8 @@ gold_hud_cls, _ = dino_features(cfg.get("gold_hud_images", []))
 cere_cb_cls, _ = dino_features(cfg.get("combat_burst_frames", []))
 mob_hud_cls, _ = dino_features(cfg.get("mobile_hud_images", []))
 gold_mob_hud_cls, _ = dino_features(cfg.get("gold_mobile_hud_images", []))
+cc_cls, _ = dino_features(cfg.get("char_creator_images", []))
+gold_cc_cls, _ = dino_features(cfg.get("gold_char_creator_images", []))
 
 def mean_pairwise_dist(embs):
     if len(embs) < 2:
@@ -729,6 +774,7 @@ out["dinov2"] = {
     "gold_combat_dino_vel_by_slug": gold_cb_vel,
     "gold_combat_vfx_cosine_sim": mean_cross_sim(cere_cb_cls, gold_cb_all_cls),
     "gold_mobile_hud_cosine_sim": mean_cross_sim(mob_hud_cls, gold_mob_hud_cls),
+    "gold_char_creator_cosine_sim": mean_cross_sim(cc_cls, gold_cc_cls),
     "wall_s": round(time.perf_counter() - t2, 2),
 }
 print(json.dumps(out))
@@ -972,6 +1018,10 @@ def run_live_taste_benchmark(
         cere_hud_path = out_dir / "cereworld_hud_desktop.png"
         cere_combat_frames: list[Path] = []
         cere_combat_strip_path = out_dir / "cereworld_combat_burst_strip.png"
+        cere_cc_photo_path = out_dir / "cereworld_char_creator_photo.png"
+        cere_cc_3d_path = out_dir / "cereworld_char_creator_3d.png"
+        cere_mel_settings_path = out_dir / "cereworld_mel_settings.png"
+        char_creator_qa: dict[str, Any] = {}
         cdp: MinimalCDPClient | None = None
         try:
             ws = ""
@@ -1036,6 +1086,155 @@ def run_live_taste_benchmark(
                       };
                     })()"""
                 ) or {}
+                # (d) Exhaustive Real-Chrome QA Playtest Agent on My Hero Studio (/v1/game/avatar-creator)
+                cdp.call("Page.navigate", {"url": f"{base_url}/v1/game/avatar-creator"})
+                for _ in range(30):
+                    if cdp.eval_js("Boolean(document.getElementById('heroNameInput') && window.__myHeroState)"):
+                        break
+                    time.sleep(0.2)
+                time.sleep(0.8)
+                sc_cc1 = cdp.call("Page.captureScreenshot", {"format": "png"})
+                if sc_cc1 and sc_cc1.get("data"):
+                    cere_cc_photo_path.write_bytes(base64.b64decode(sc_cc1["data"]))
+                qa_hero = cdp.eval_js(
+                    """(() => {
+                      const checks = {};
+                      const initSt = window.__myHeroState ? window.__myHeroState() : {};
+                      checks.defaults_to_player_hero = initSt.preset !== 'melete_emerald_guardian';
+                      // Tab 1: Hero Name, Archetype Presets, Starting Weapon, Gender, Armor Swatches
+                      const hn = document.getElementById('heroNameInput');
+                      hn.value = 'Aurelia'; hn.dispatchEvent(new Event('input', {bubbles:true}));
+                      checks.hero_name_updates = (document.getElementById('heroSummaryName')?.textContent || '').includes('Aurelia');
+                      const ps = document.getElementById('presetSel');
+                      for (const p of ['lyra_neon_alchemist', 'orion_cyber_scout', 'sable_bazaar_artisan', 'vega_starlight_synth', 'kael_obsidian_vanguard']) {
+                        ps.value = p; ps.dispatchEvent(new Event('change', {bubbles:true}));
+                      }
+                      checks.presets_cycle_ok = window.__myHeroState().preset === 'kael_obsidian_vanguard';
+                      const ws = document.getElementById('weaponSel');
+                      for (const w of ['apprentice_blade', 'legendary_spire_blade', 'aether_blade']) {
+                        ws.value = w; ws.dispatchEvent(new Event('change', {bubbles:true}));
+                      }
+                      checks.weapon_select_ok = window.__myHeroState().weapon === 'aether_blade';
+                      const gs = document.getElementById('genderSel');
+                      for (const g of ['feminine', 'androgynous', 'non_binary', 'masculine']) {
+                        gs.value = g; gs.dispatchEvent(new Event('change', {bubbles:true}));
+                      }
+                      checks.gender_select_ok = window.__myHeroState().gender === 'masculine';
+                      const aSw = document.querySelectorAll('#armorSwatches .swatch');
+                      if (aSw.length > 2) aSw[2].click();
+                      checks.armor_swatches_ok = aSw.length >= 6;
+                      // Tab 2: Face & Hair (Skin, Eye, Hair swatches, Hair Style, Hair Physics, Breeze, Fine Color)
+                      document.querySelector('[data-tab=\"tab-face\"]')?.click();
+                      const skSw = document.querySelectorAll('#skinSwatches .swatch');
+                      if (skSw.length > 3) skSw[3].click();
+                      const eySw = document.querySelectorAll('#eyeSwatches .swatch');
+                      if (eySw.length > 4) eySw[4].click();
+                      const hrSw = document.querySelectorAll('#hairSwatches .swatch');
+                      if (hrSw.length > 2) hrSw[2].click();
+                      const hs = document.getElementById('hairStyleSel');
+                      for (const st of ['twin_braids', 'ponytail', 'flowing_long', 'cropped']) {
+                        hs.value = st; hs.dispatchEvent(new Event('change', {bubbles:true}));
+                      }
+                      const hp = document.getElementById('hairPhysicsSel');
+                      hp.value = 'bouncy_spring'; hp.dispatchEvent(new Event('change', {bubbles:true}));
+                      const wr = document.getElementById('windRange');
+                      wr.value = '0.88'; wr.dispatchEvent(new Event('input', {bubbles:true}));
+                      const ac = document.getElementById('armorColor');
+                      ac.value = '#2c4e68'; ac.dispatchEvent(new Event('input', {bubbles:true}));
+                      checks.face_hair_options_ok = skSw.length >= 8 && eySw.length >= 9 && hrSw.length >= 8 && window.__myHeroState().hairStyle === 'cropped';
+                      // Tab 3: Body (Height, Build, Camera Framing -> 360° 3D Studio)
+                      document.querySelector('[data-tab=\"tab-body\"]')?.click();
+                      const hr = document.getElementById('hRange');
+                      hr.value = '1.92'; hr.dispatchEvent(new Event('input', {bubbles:true}));
+                      const br = document.getElementById('bRange');
+                      br.value = '1.14'; br.dispatchEvent(new Event('input', {bubbles:true}));
+                      window.setCameraView && window.setCameraView('threequarter');
+                      checks.body_and_3d_ok = document.getElementById('mode3D')?.classList.contains('active') === true;
+                      // Tab 4: Voice & Pose
+                      document.querySelector('[data-tab=\"tab-voice\"]')?.click();
+                      const vs = document.getElementById('voiceSel');
+                      vs.value = 'am_michael'; vs.dispatchEvent(new Event('change', {bubbles:true}));
+                      const vr = document.getElementById('vpRange');
+                      vr.value = '1.08'; vr.dispatchEvent(new Event('input', {bubbles:true}));
+                      window.setAction && window.setAction('wave', 'smirk');
+                      checks.voice_pose_ok = vs.value === 'am_michael';
+                      // Randomize, Undo, Redo, then set deterministic final hero + Save
+                      document.getElementById('btnRand')?.click();
+                      document.getElementById('btnUndo')?.click();
+                      document.getElementById('btnRedo')?.click();
+                      document.querySelector('[data-tab=\"tab-character\"]')?.click();
+                      hn.value = 'Aurelia'; hn.dispatchEvent(new Event('input', {bubbles:true}));
+                      ws.value = 'legendary_spire_blade'; ws.dispatchEvent(new Event('change', {bubbles:true}));
+                      document.getElementById('btnSave')?.click();
+                      return { checks, state_before_reload: window.__myHeroState() };
+                    })()"""
+                ) or {}
+                time.sleep(0.5)
+                cdp.eval_js("window.setViewMode && window.setViewMode('3d')")
+                time.sleep(0.6)
+                sc_cc2 = cdp.call("Page.captureScreenshot", {"format": "png"})
+                if sc_cc2 and sc_cc2.get("data"):
+                    cere_cc_3d_path.write_bytes(base64.b64decode(sc_cc2["data"]))
+                # Reload /v1/game/avatar-creator to confirm reload persistence
+                cdp.call("Page.reload")
+                for _ in range(25):
+                    if cdp.eval_js("Boolean(window.__myHeroState)"):
+                        break
+                    time.sleep(0.2)
+                st_after = cdp.eval_js("window.__myHeroState ? window.__myHeroState() : {}") or {}
+                hero_persisted = st_after.get("heroName") == "Aurelia" and st_after.get("weapon") == "legendary_spire_blade"
+
+                # (e) QA Playtest Agent on Melete Appearance Settings inside /v1/mel/talk#studioSettings
+                cdp.call("Page.navigate", {"url": f"{base_url}/v1/mel/talk#studioSettings"})
+                for _ in range(25):
+                    if cdp.eval_js("Boolean(document.getElementById('melOutfitSel') && document.getElementById('btnSaveMelLook'))"):
+                        break
+                    time.sleep(0.2)
+                time.sleep(0.6)
+                mel_qa = cdp.eval_js(
+                    """(() => {
+                      const det = document.getElementById('studioSettings');
+                      const auto_opened = Boolean(det && det.open);
+                      const o = document.getElementById('melOutfitSel');
+                      const h = document.getElementById('melHairSel');
+                      const e = document.getElementById('melEyeSel');
+                      o.value = '#5c3658'; o.dispatchEvent(new Event('change', {bubbles:true}));
+                      h.value = 'twin_braids'; h.dispatchEvent(new Event('change', {bubbles:true}));
+                      e.value = '#3b7097'; e.dispatchEvent(new Event('change', {bubbles:true}));
+                      document.getElementById('btnSaveMelLook')?.click();
+                      return { auto_opened, status: document.getElementById('melLookStatus')?.textContent || '' };
+                    })()"""
+                ) or {}
+                time.sleep(0.4)
+                sc_mel = cdp.call("Page.captureScreenshot", {"format": "png"})
+                if sc_mel and sc_mel.get("data"):
+                    cere_mel_settings_path.write_bytes(base64.b64decode(sc_mel["data"]))
+                cdp.call("Page.reload")
+                for _ in range(25):
+                    if cdp.eval_js("Boolean(document.getElementById('melOutfitSel'))"):
+                        break
+                    time.sleep(0.2)
+                mel_after = cdp.eval_js(
+                    "({outfit: document.getElementById('melOutfitSel')?.value, hair: document.getElementById('melHairSel')?.value, eye: document.getElementById('melEyeSel')?.value})"
+                ) or {}
+                mel_persisted = (
+                    mel_after.get("outfit") == "#5c3658"
+                    and mel_after.get("hair") == "twin_braids"
+                    and mel_after.get("eye") == "#3b7097"
+                )
+                qa_checks = dict(qa_hero.get("checks") or {})
+                qa_checks["hero_reload_persisted"] = hero_persisted
+                qa_checks["mel_settings_auto_opened"] = bool(mel_qa.get("auto_opened"))
+                qa_checks["mel_settings_persisted"] = mel_persisted
+                char_creator_qa = {
+                    "options_tested": len(qa_checks),
+                    "options_passed": sum(1 for v in qa_checks.values() if v),
+                    "all_options_passed": bool(qa_checks) and all(qa_checks.values()),
+                    "checks": qa_checks,
+                    "photo_png": str(cere_cc_photo_path) if cere_cc_photo_path.exists() else "",
+                    "studio_3d_png": str(cere_cc_3d_path) if cere_cc_3d_path.exists() else "",
+                    "mel_settings_png": str(cere_mel_settings_path) if cere_mel_settings_path.exists() else "",
+                }
                 console_errs = list(getattr(cdp, "console_errors", []) or [])
         finally:
             if cdp is not None:
@@ -1072,6 +1271,7 @@ def run_live_taste_benchmark(
             bench_base / "mobile_platform_v1" / "mobile_3d_portrait.png",
             bench_base / "mobile_platform_v1" / "mobile_3d_landscape.png",
         ] if p.exists()]
+        cere_cc_imgs = [str(p) for p in (cere_cc_photo_path, cere_cc_3d_path) if p.exists()]
 
         neural = run_gpu0_neural_judges(
             {
@@ -1088,6 +1288,8 @@ def run_live_taste_benchmark(
                 "gold_combat_bursts": gold_combat_bursts,
                 "mobile_hud_images": cere_mob_hud_imgs,
                 "gold_mobile_hud_images": gold_anchors.get("mobile_hud", []),
+                "char_creator_images": cere_cc_imgs,
+                "gold_char_creator_images": gold_anchors.get("char_creator", []),
             }
         )
         palette = evaluate_palette_harmony([Path(p) for p in v3_imgs])
@@ -1101,6 +1303,11 @@ def run_live_taste_benchmark(
         gold_mob_hud_evals = [evaluate_hud_craft(Path(p)) for p in gold_anchors.get("mobile_hud", [])]
         cere_mob_hud_mean = round(float(np.mean([e["hud_score"] for e in cere_mob_hud_evals])) if cere_mob_hud_evals else 0.0, 4)
         gold_mob_hud_mean = round(float(np.mean([e["hud_score"] for e in gold_mob_hud_evals])) if gold_mob_hud_evals else 0.0, 4)
+
+        cere_cc_evals = [evaluate_char_creator_craft(Path(p)) for p in cere_cc_imgs]
+        gold_cc_evals = [evaluate_char_creator_craft(Path(p)) for p in gold_anchors.get("char_creator", [])]
+        cere_cc_mean = round(float(np.mean([e["char_creator_score"] for e in cere_cc_evals])) if cere_cc_evals else 0.0, 4)
+        gold_cc_mean = round(float(np.mean([e["char_creator_score"] for e in gold_cc_evals])) if gold_cc_evals else 0.0, 4)
 
         cere_combat_eval = evaluate_combat_vfx_burst(
             cere_combat_frames,
@@ -1195,6 +1402,13 @@ def run_live_taste_benchmark(
             "gold_mobile_hud_cosine_sim": neural["dinov2"].get("gold_mobile_hud_cosine_sim"),
             "cereworld_per_shot": cere_mob_hud_evals,
         },
+        "char_creator": {
+            "cereworld_char_creator_score": cere_cc_mean,
+            "gold_char_creator_score": gold_cc_mean,
+            "gold_char_creator_cosine_sim": neural["dinov2"].get("gold_char_creator_cosine_sim"),
+            "cereworld_per_shot": cere_cc_evals,
+            "qa_playtest": char_creator_qa,
+        },
         "combat_vfx": {
             "cereworld_combat_vfx_score": cere_combat_eval["combat_vfx_score"],
             "cereworld_detail": cere_combat_eval,
@@ -1220,6 +1434,7 @@ def run_live_taste_benchmark(
     ratings.setdefault("gold_aaa_hud_1800", GOLD_ELO)
     ratings.setdefault("gold_aaa_combat_vfx_1800", GOLD_ELO)
     ratings.setdefault("gold_aaa_mobile_hud_1800", GOLD_ELO)
+    ratings.setdefault("gold_aaa_char_creator_1800", GOLD_ELO)
     ratings.setdefault("cereworld_musicgen_bgm", SILVER_ELO)
     ratings.setdefault("cereworld_layered_sfx", SILVER_ELO)
     ratings.setdefault("cereworld_mel_voice", SILVER_ELO)
@@ -1227,6 +1442,7 @@ def run_live_taste_benchmark(
     ratings.setdefault("cereworld_hud_ui", SILVER_ELO)
     ratings.setdefault("cereworld_combat_vfx", SILVER_ELO)
     ratings.setdefault("cereworld_mobile_hud", SILVER_ELO)
+    ratings.setdefault("cereworld_char_creator", SILVER_ELO)
 
     gold_music_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_music_")]
     gold_sfx_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_sfx_")]
@@ -1365,6 +1581,20 @@ def run_live_taste_benchmark(
                 seed=1010,
             )
         )
+    if gold_cc_evals and cere_cc_evals:
+        matches.append(
+            run_blind_ab_match(
+                domain="char_creator_vs_gold",
+                challenger_id="cereworld_char_creator",
+                challenger_score=cere_cc_mean,
+                anchor_id="gold_aaa_char_creator_1800",
+                anchor_score=gold_cc_mean,
+                challenger_elo=ratings["cereworld_char_creator"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=1111,
+            )
+        )
     for m in matches:
         ratings[m["challenger_id"]] = m["challenger_elo_after"]
     ladder["matches"].extend(matches)
@@ -1490,6 +1720,22 @@ def run_self_test() -> dict[str, Any]:
         cb_act = evaluate_combat_vfx_burst(f_action, dino_seq_velocity=0.18)
         checks["combat_vfx_prefers_animated_emissive"] = cb_act["combat_vfx_score"] > cb_st["combat_vfx_score"] + 0.35
         if not checks["combat_vfx_prefers_animated_emissive"]:
+            wrong_acc += 1
+
+        # Character Creator scorer prefers rich centered hero + balanced left/right rails over flat blank screen
+        cc_good = np.full((180, 320, 3), 14, dtype=np.uint8)
+        cc_good[24:156, 124:196] = [210, 175, 130]  # centered hero figure
+        for y in range(18, 162, 12):
+            cc_good[y : y + 4, 8:72] = 190
+            cc_good[y : y + 4, 248:312] = 190
+        cc_flat = np.full((180, 320, 3), 120, dtype=np.uint8)
+        p_cg, p_cf = st_dir / "cc_good.png", st_dir / "cc_flat.png"
+        Image.fromarray(cc_good).save(p_cg)
+        Image.fromarray(cc_flat).save(p_cf)
+        sc_cg = evaluate_char_creator_craft(p_cg)
+        sc_cf = evaluate_char_creator_craft(p_cf)
+        checks["char_creator_prefers_balanced_studio"] = sc_cg["char_creator_score"] > sc_cf["char_creator_score"] + 0.45
+        if not checks["char_creator_prefers_balanced_studio"]:
             wrong_acc += 1
 
     return {
