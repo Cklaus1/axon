@@ -16,6 +16,10 @@ path = "src/bin/axond.rs"
 name = "axonctl"
 path = "src/bin/axonctl.rs"
 
+[[bin]]
+name = "axon-install"
+path = "src/bin/axon_install.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"

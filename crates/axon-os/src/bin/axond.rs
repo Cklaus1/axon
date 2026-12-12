@@ -31,6 +31,20 @@ struct SelfCheckReceipt {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
+    // Option D: self-installing daemon (`axond install <subcommand> ...`)
+    if args.get(1).map(|s| s.as_str()) == Some("install") {
+        return match axon_os::installer::run_installer_cli(&args[2..]) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("axond install: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let mut root: Option<PathBuf> = None;
     let mut seed: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;

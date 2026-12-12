@@ -624,6 +624,12 @@ pub fn execute_overlay_install(
         fallback_boot_target: Some("ubuntu_host_in_place".into()),
         manifest_sha256: String::new(),
     };
+    if !is_strictly_within_prefix(&rb.worlds_dir, prefix_dir) {
+        return Err(format!(
+            "RollbackPathEscape: refusing worlds dir outside prefix: {}",
+            rb.worlds_dir.display()
+        ));
+    }
     rb.manifest_sha256 = rb.compute_digest();
     let rb_bytes = serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?;
     fs::write(&rollback_manifest_path, rb_bytes).map_err(|e| e.to_string())?;
@@ -715,6 +721,12 @@ pub fn replay_from_blueprint(
         fallback_boot_target: Some("ubuntu_host_in_place".into()),
         manifest_sha256: String::new(),
     };
+    if !is_strictly_within_prefix(&rb.worlds_dir, target_prefix) {
+        return Err(format!(
+            "RollbackPathEscape: refusing worlds dir outside prefix: {}",
+            rb.worlds_dir.display()
+        ));
+    }
     rb.manifest_sha256 = rb.compute_digest();
     let rb_bytes = serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?;
     fs::write(&rollback_manifest_path, rb_bytes).map_err(|e| e.to_string())?;
@@ -733,6 +745,15 @@ pub fn replay_from_blueprint(
     })
 }
 
+/// Verify that `path` is strictly contained within `prefix` and contains no
+/// parent-directory (`..`) traversal components.
+fn is_strictly_within_prefix(path: &Path, prefix: &Path) -> bool {
+    if !path.starts_with(prefix) {
+        return false;
+    }
+    !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Cleanly roll back a Mode 3 Overlay installation back to untouched Ubuntu.
 /// By default (`purge_worlds == false`), preserves user Worlds in `<prefix>/worlds.preserved`
 /// so no work is ever accidentally deleted; passing `purge_worlds == true` removes everything.
@@ -749,7 +770,7 @@ pub fn rollback_overlay_to_ubuntu(
 
     let mut removed_paths = 0usize;
     for path in &manifest.managed_paths {
-        if !path.starts_with(prefix_dir) {
+        if !is_strictly_within_prefix(path, prefix_dir) {
             return Err(format!(
                 "RollbackPathEscape: refusing to remove path outside prefix: {}",
                 path.display()
@@ -762,6 +783,13 @@ pub fn rollback_overlay_to_ubuntu(
             fs::remove_file(path).map_err(|e| format!("remove file {}: {e}", path.display()))?;
             removed_paths += 1;
         }
+    }
+
+    if !is_strictly_within_prefix(&manifest.worlds_dir, prefix_dir) {
+        return Err(format!(
+            "RollbackPathEscape: refusing to touch worlds_dir outside prefix: {}",
+            manifest.worlds_dir.display()
+        ));
     }
 
     let preserved_worlds_dir = if manifest.worlds_dir.exists() {
@@ -793,6 +821,262 @@ pub fn rollback_overlay_to_ubuntu(
         preserved_worlds_dir,
         host_ubuntu_restored: manifest.host_ubuntu_untouched,
     })
+}
+
+// ============================================================================
+// 4. Unified CLI & Interactive TUI Wizard (`axon-install` & `axond install`)
+// ============================================================================
+
+fn installer_usage() -> String {
+    "Usage: axon-install <subcommand> [options]  (or: axond install <subcommand> [options])\n\
+     Subcommands:\n\
+       probe\n\
+       plan --mode <workstation|dual-boot|overlay|compute|ram|fleet> [--disk <DEV>] [--prefix <DIR>]\n\
+       overlay --prefix <DIR> [--seed <DIR>] [--export-blueprint <FILE>]\n\
+       from-blueprint <BLUEPRINT_JSON> --prefix <DIR> [--source-store <DIR>]\n\
+       rollback-ubuntu --prefix <DIR> [--purge]\n\
+       wizard"
+        .to_string()
+}
+
+fn read_prompt_line<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    out: &mut W,
+    prompt: &str,
+) -> Result<String, String> {
+    write!(out, "{prompt}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(line.trim().to_string())
+}
+
+/// Interactive TUI installer wizard writing prompts to `prompt_out` (stderr) and returning
+/// structured JSON output for stdout. Disk modes ALWAYS produce a safe dry-run `InstallPlan`.
+pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    prompt_out: &mut W,
+) -> Result<String, String> {
+    let probe = HardwareProbe::probe_host();
+    writeln!(
+        prompt_out,
+        "=== Axon OS Installer Wizard ===\n\
+         Detected: {} CPU core(s), AVX2={}, AVX-512={}, RAM={} MiB, DRM GPUs={:?}, Landlock={:?}\n\
+         Recommended mode: {}\n\n\
+         Select install mode:\n\
+           1) Workstation (A/B immutable rootfs + Btrfs Worlds + Wayland + Ubuntu Compat)\n\
+           2) Dual-Boot (Side-by-side + Ubuntu preserved as automatic Slot B rollback)\n\
+           3) Zero-Reboot Overlay (Safe in-place prefix + rollback_manifest.json)\n\
+           4) Headless AI/RSI Compute Node (Dual-GPU gpu0 RSI ⊥ gpu1 Prod, zero desktop)\n\
+           5) Stateless RAM-Only Live USB (Zero disk writes)\n\
+           6) Fleet Blueprint Clone (SHA-256 content-addressed replication)",
+        probe.cpu_cores,
+        probe.has_avx2,
+        probe.has_avx512,
+        probe.total_ram_mib,
+        probe.drm_cards,
+        probe.landlock_abi,
+        probe.recommended_mode.as_str()
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mode_raw = read_prompt_line(
+        reader,
+        prompt_out,
+        &format!("Mode [1-6, default {}]: ", probe.recommended_mode.as_str()),
+    )?;
+    let mode = if mode_raw.is_empty() {
+        probe.recommended_mode
+    } else {
+        InstallMode::from_str_cli(&mode_raw)?
+    };
+
+    match mode {
+        InstallMode::Overlay => {
+            let prefix_raw = read_prompt_line(
+                reader,
+                prompt_out,
+                "Overlay prefix directory [default /tmp/axon_os_overlay]: ",
+            )?;
+            let prefix = if prefix_raw.is_empty() {
+                PathBuf::from("/tmp/axon_os_overlay")
+            } else {
+                PathBuf::from(prefix_raw)
+            };
+            let confirm = read_prompt_line(
+                reader,
+                prompt_out,
+                &format!(
+                    "Execute safe zero-reboot overlay install into `{}`? [y/N]: ",
+                    prefix.display()
+                ),
+            )?;
+            if matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
+                let rec = execute_overlay_install(&prefix, None, InstallMode::Overlay, &probe)?;
+                serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+            } else {
+                let plan = build_install_plan(InstallMode::Overlay, None, &prefix, &probe)?;
+                serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+            }
+        }
+        InstallMode::Workstation | InstallMode::DualBoot | InstallMode::ComputeNode => {
+            let disk_raw = read_prompt_line(
+                reader,
+                prompt_out,
+                "Target block device for dry-run plan [default /dev/nvme0n1]: ",
+            )?;
+            let disk = if disk_raw.is_empty() {
+                "/dev/nvme0n1".to_string()
+            } else {
+                disk_raw
+            };
+            let plan = build_install_plan(mode, Some(&disk), Path::new("/opt/axon-os"), &probe)?;
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+        }
+        InstallMode::StatelessRam | InstallMode::FleetBlueprint => {
+            let plan = build_install_plan(mode, None, Path::new("/opt/axon-os"), &probe)?;
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Shared CLI dispatcher powering both `axon-install <args...>` and `axond install <args...>`.
+pub fn run_installer_cli(args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(installer_usage());
+    }
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => Ok(installer_usage()),
+        "probe" => {
+            let probe = HardwareProbe::probe_host();
+            serde_json::to_string_pretty(&probe).map_err(|e| e.to_string())
+        }
+        "plan" => {
+            let mut mode = None;
+            let mut disk: Option<String> = None;
+            let mut prefix = PathBuf::from("/opt/axon-os");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" if i + 1 < args.len() => {
+                        i += 1;
+                        mode = Some(InstallMode::from_str_cli(&args[i])?);
+                    }
+                    "--disk" if i + 1 < args.len() => {
+                        i += 1;
+                        disk = Some(args[i].clone());
+                    }
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = PathBuf::from(&args[i]);
+                    }
+                    other => return Err(format!("plan: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let probe = HardwareProbe::probe_host();
+            let chosen = mode.unwrap_or(probe.recommended_mode);
+            let plan = build_install_plan(chosen, disk.as_deref(), &prefix, &probe)?;
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+        }
+        "overlay" => {
+            let mut prefix: Option<PathBuf> = None;
+            let mut seed: Option<PathBuf> = None;
+            let mut export_bp: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        i += 1;
+                        seed = Some(PathBuf::from(&args[i]));
+                    }
+                    "--export-blueprint" if i + 1 < args.len() => {
+                        i += 1;
+                        export_bp = Some(PathBuf::from(&args[i]));
+                    }
+                    other => return Err(format!("overlay: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let prefix_dir = prefix.ok_or("overlay requires --prefix <DIR>")?;
+            let probe = HardwareProbe::probe_host();
+            let rec = execute_overlay_install(
+                &prefix_dir,
+                seed.as_deref(),
+                InstallMode::Overlay,
+                &probe,
+            )?;
+            if let Some(bp_out) = export_bp {
+                if let Some(parent) = bp_out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                fs::copy(&rec.blueprint_path, &bp_out)
+                    .map_err(|e| format!("export blueprint to `{}` failed: {e}", bp_out.display()))?;
+            }
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
+        "from-blueprint" => {
+            if args.len() < 2 {
+                return Err(
+                    "usage: from-blueprint <BLUEPRINT_JSON> --prefix <DIR> [--source-store <DIR>]"
+                        .into(),
+                );
+            }
+            let bp_path = PathBuf::from(&args[1]);
+            let mut prefix: Option<PathBuf> = None;
+            let mut source_store: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    "--source-store" if i + 1 < args.len() => {
+                        i += 1;
+                        source_store = Some(PathBuf::from(&args[i]));
+                    }
+                    other => return Err(format!("from-blueprint: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let target_prefix = prefix.ok_or("from-blueprint requires --prefix <DIR>")?;
+            let rec = replay_from_blueprint(&bp_path, &target_prefix, source_store.as_deref())?;
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
+        "rollback-ubuntu" => {
+            let mut prefix: Option<PathBuf> = None;
+            let mut purge = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    "--purge" => purge = true,
+                    other => return Err(format!("rollback-ubuntu: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let prefix_dir = prefix.ok_or("rollback-ubuntu requires --prefix <DIR>")?;
+            let rec = rollback_overlay_to_ubuntu(&prefix_dir, purge)?;
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
+        "wizard" => {
+            let stdin = std::io::stdin();
+            let mut locked = stdin.lock();
+            let mut stderr = std::io::stderr();
+            run_installer_wizard(&mut locked, &mut stderr)
+        }
+        other => Err(format!("unknown installer subcommand `{other}`\n{}", installer_usage())),
+    }
 }
 
 #[cfg(test)]
@@ -920,6 +1204,93 @@ mod tests {
         assert!(rb_purge.host_ubuntu_restored);
         assert!(rb_purge.preserved_worlds_dir.is_none());
         assert!(!prefix_b.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_i2_installer_cli_and_wizard_dispatch() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_i2_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sv = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| s.to_string()).collect() };
+
+        // 1. CLI probe + plan
+        let probe_json = run_installer_cli(&sv(&["probe"])).expect("cli probe");
+        let probe_val: serde_json::Value = serde_json::from_str(&probe_json).unwrap();
+        assert!(probe_val["cpu_cores"].as_u64().unwrap() >= 1);
+
+        let plan_json = run_installer_cli(&sv(&["plan", "--mode", "compute", "--disk", "/dev/nvme9n1"]))
+            .expect("cli plan");
+        let plan_val: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan_val["mode"], "compute_node");
+        assert_eq!(plan_val["dry_run"], true);
+
+        // 2. CLI overlay + export blueprint + from-blueprint clone + rollback-ubuntu
+        let ov_dir = tmp.join("ov");
+        let bp_file = tmp.join("exported_bp.json");
+        let cl_dir = tmp.join("clone");
+
+        let ov_json = run_installer_cli(&sv(&[
+            "overlay",
+            "--prefix",
+            ov_dir.to_str().unwrap(),
+            "--export-blueprint",
+            bp_file.to_str().unwrap(),
+        ]))
+        .expect("cli overlay");
+        let ov_val: serde_json::Value = serde_json::from_str(&ov_json).unwrap();
+        assert!(bp_file.is_file());
+
+        let cl_json = run_installer_cli(&sv(&[
+            "from-blueprint",
+            bp_file.to_str().unwrap(),
+            "--prefix",
+            cl_dir.to_str().unwrap(),
+            "--source-store",
+            ov_dir.join("pkg_store").to_str().unwrap(),
+        ]))
+        .expect("cli from-blueprint");
+        let cl_val: serde_json::Value = serde_json::from_str(&cl_json).unwrap();
+        assert_eq!(
+            cl_val["blueprint"]["blueprint_sha256"],
+            ov_val["blueprint"]["blueprint_sha256"]
+        );
+
+        let rb_keep = run_installer_cli(&sv(&["rollback-ubuntu", "--prefix", ov_dir.to_str().unwrap()]))
+            .expect("cli rollback keep");
+        let rb_keep_val: serde_json::Value = serde_json::from_str(&rb_keep).unwrap();
+        assert_eq!(rb_keep_val["host_ubuntu_restored"], true);
+        assert!(ov_dir.join("worlds.preserved").is_dir());
+
+        let rb_purge = run_installer_cli(&sv(&[
+            "rollback-ubuntu",
+            "--prefix",
+            cl_dir.to_str().unwrap(),
+            "--purge",
+        ]))
+        .expect("cli rollback purge");
+        let rb_purge_val: serde_json::Value = serde_json::from_str(&rb_purge).unwrap();
+        assert_eq!(rb_purge_val["host_ubuntu_restored"], true);
+        assert!(!cl_dir.exists());
+
+        // 3. Scripted interactive TUI wizard choosing Mode 3 (overlay)
+        let wiz_dir = tmp.join("wiz_ov");
+        let script = format!("3\n{}\ny\n", wiz_dir.display());
+        let mut cursor = std::io::Cursor::new(script.into_bytes());
+        let mut prompt_buf = Vec::new();
+        let wiz_json = run_installer_wizard(&mut cursor, &mut prompt_buf).expect("wizard");
+        let wiz_val: serde_json::Value = serde_json::from_str(&wiz_json).unwrap();
+        assert_eq!(wiz_val["mode"], "overlay");
+        assert!(wiz_dir.join("blueprint.json").is_file());
+
+        // 4. Path-traversal guard rejects `..` components
+        assert!(!is_strictly_within_prefix(
+            &tmp.join("ov/../escape"),
+            &tmp.join("ov")
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }
