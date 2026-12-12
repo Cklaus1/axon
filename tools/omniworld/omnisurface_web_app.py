@@ -318,9 +318,116 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   .workspace{padding:6px 20px 96px;grid-template-columns:minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr);gap:15px}
   body[data-mob-zone] .zone-canvas,body[data-mob-zone] .zone-tl,body[data-mob-zone] .zone-insp{display:flex}
 }
+/* ─── Switchable OS Shell Skins: Windows 11, Linux GNOME, Android Material You, Command ─── */
+.skin-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.skin-btn{min-height:36px;padding:5px 11px;border-radius:9px;border:1px solid var(--border);background:#0c1428;color:var(--muted);font-size:12px;font-weight:700;cursor:pointer}
+.skin-btn.active{border-color:var(--accent);color:#fff;background:rgba(94,234,212,.18)}
+.desk-icons{display:none}
+.desk-ico-btn{width:84px;min-height:74px;padding:8px 4px;border-radius:10px;border:1px solid transparent;background:transparent;color:#f8fafc;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:11.5px;font-weight:600;text-shadow:0 1px 4px rgba(0,0,0,.85)}
+.desk-ico-btn:hover{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.24)}
+.desk-ico-btn .d-ico{font-size:24px;line-height:1}
+.shell-clock{font-size:11.5px;font-weight:700;color:#e2e8f0;padding:4px 7px;border-radius:8px;white-space:nowrap}
+@media(max-width:460px){.shell-clock{display:none}}
+.desk-only-btn{display:none}
+.win-btn-close:hover{background:#dc2626 !important;border-color:#ef4444 !important;color:#fff !important}
+
+/* Windows 11 Bloom & Mica Skin */
+body[data-shell-skin="windows"]{
+  --accent:#60cdff;--blue:#38bdf8;--border:rgba(255,255,255,.14);
+  background:radial-gradient(circle at 62% 38%, rgba(56,189,248,.42), transparent 44%),radial-gradient(circle at 30% 65%, rgba(37,99,235,.48), transparent 52%),linear-gradient(135deg,#071329 0%,#0c244f 48%,#081733 100%);
+  background-attachment:fixed;
+}
+body[data-shell-skin="windows"] .topbar{background:rgba(15,23,42,.72);border-bottom-color:rgba(255,255,255,.1)}
+body[data-shell-skin="windows"] .surface-card,body[data-shell-skin="windows"] .inline-drawer{
+  background:rgba(22,29,46,.88);backdrop-filter:blur(22px);border:1px solid rgba(255,255,255,.14);border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.48);
+}
+body[data-shell-skin="windows"] .os-dock{
+  background:rgba(18,24,38,.84);border-color:rgba(255,255,255,.14);
+}
+body[data-shell-skin="windows"] .dock-btn.running .dock-dot{width:16px;height:3px;border-radius:999px;background:#60cdff}
+body[data-shell-skin="windows"] .btn.primary{background:linear-gradient(135deg,#2563eb,#38bdf8);color:#fff}
+
+/* Linux GNOME / Ubuntu Adwaita Skin */
+body[data-shell-skin="gnome"]{
+  --accent:#e95420;--blue:#fb923c;--border:rgba(255,255,255,.13);
+  background:radial-gradient(circle at 72% 28%, rgba(233,84,32,.30), transparent 42%),radial-gradient(circle at 22% 72%, rgba(119,33,111,.55), transparent 55%),linear-gradient(135deg,#180c1c 0%,#2d1233 52%,#190e22 100%);
+  background-attachment:fixed;
+}
+body[data-shell-skin="gnome"] .topbar{background:#0d0d10;border-bottom:1px solid rgba(255,255,255,.08)}
+body[data-shell-skin="gnome"] .surface-card,body[data-shell-skin="gnome"] .inline-drawer{
+  background:rgba(30,27,36,.93);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.12);border-radius:14px;box-shadow:0 14px 36px rgba(0,0,0,.52);
+}
+body[data-shell-skin="gnome"] .surface-card .sc-head{padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.08)}
+body[data-shell-skin="gnome"] .os-dock{background:rgba(20,18,24,.90);border:1px solid rgba(233,84,32,.38);border-radius:20px}
+body[data-shell-skin="gnome"] .dock-btn.running .dock-dot{width:6px;height:6px;background:#e95420}
+body[data-shell-skin="gnome"] .btn.primary{background:linear-gradient(135deg,#e95420,#f97316);color:#fff}
+
+/* Android Material You (Pixel / One UI) Skin */
+body[data-shell-skin="android"]{
+  --bg:#141218;--panel:#211f26;--panel2:#2b2930;--accent:#d0bcff;--blue:#a8c7fa;--border:rgba(208,188,255,.18);
+  background:radial-gradient(circle at 50% 0%, rgba(208,188,255,.14), transparent 46%),#141218;
+}
+body[data-shell-skin="android"] .topbar{background:rgba(20,18,24,.94);border-bottom-color:rgba(208,188,255,.12)}
+body[data-shell-skin="android"] .intent-bar{border-radius:999px;padding:4px 8px;background:#2b2930;border-color:rgba(208,188,255,.22)}
+body[data-shell-skin="android"] .aff-primary .btn{border-radius:16px;background:#2b2930;border-color:rgba(208,188,255,.18)}
+body[data-shell-skin="android"] .surface-card,body[data-shell-skin="android"] .inline-drawer{background:#211f26;border-radius:22px;border-color:rgba(208,188,255,.16);padding:14px}
+body[data-shell-skin="android"] .btn.primary{background:#d0bcff;color:#381e72;border-radius:999px}
+body[data-shell-skin="android"] .zone{background:transparent;border:none;padding:0}
+body[data-shell-skin="android"] .os-dock{background:#211f26;border:1px solid rgba(208,188,255,.22);border-radius:28px}
+body[data-shell-skin="android"] .dock-btn.running{background:rgba(208,188,255,.22);color:#eaddff;border-radius:999px}
+body[data-shell-skin="android"] .dock-btn.running .dock-dot{opacity:0}
+@media(min-width:640px){
+  body[data-shell-skin="android"] .workspace{grid-template-columns:minmax(0,760px);justify-content:center}
+  body[data-shell-skin="android"] .zone-tabs{display:grid;max-width:760px;margin:0 auto 6px}
+  body[data-shell-skin="android"][data-mob-zone="canvas"] .zone-tl,body[data-shell-skin="android"][data-mob-zone="canvas"] .zone-insp{display:none}
+  body[data-shell-skin="android"][data-mob-zone="timeline"] .zone-canvas,body[data-shell-skin="android"][data-mob-zone="timeline"] .zone-insp{display:none}
+  body[data-shell-skin="android"][data-mob-zone="timeline"] .zone-tl{display:flex}
+  body[data-shell-skin="android"][data-mob-zone="inspector"] .zone-canvas,body[data-shell-skin="android"][data-mob-zone="inspector"] .zone-tl{display:none}
+  body[data-shell-skin="android"][data-mob-zone="inspector"] .zone-insp{display:flex}
+}
+
+/* Full Desktop Window Manager Mode for Windows 11 & Linux GNOME (>=900px) */
+@media(min-width:900px){
+  body[data-shell-skin="windows"] .desk-only-btn,body[data-shell-skin="gnome"] .desk-only-btn{display:inline-flex}
+  body[data-shell-skin="windows"] .workspace,body[data-shell-skin="gnome"] .workspace{
+    grid-template-columns:minmax(0,1fr);padding:8px 18px 84px;gap:12px;
+  }
+  body[data-shell-skin="windows"].show-desk-tl .workspace,body[data-shell-skin="gnome"].show-desk-tl .workspace,
+  body[data-shell-skin="windows"].show-desk-insp .workspace,body[data-shell-skin="gnome"].show-desk-insp .workspace{
+    grid-template-columns:minmax(0,1.7fr) minmax(300px,0.75fr);
+  }
+  body[data-shell-skin="windows"] .zone-tl,body[data-shell-skin="gnome"] .zone-tl,
+  body[data-shell-skin="windows"] .zone-insp,body[data-shell-skin="gnome"] .zone-insp{display:none}
+  body[data-shell-skin="windows"].show-desk-tl .zone-tl,body[data-shell-skin="gnome"].show-desk-tl .zone-tl{display:flex}
+  body[data-shell-skin="windows"].show-desk-insp .zone-insp,body[data-shell-skin="gnome"].show-desk-insp .zone-insp{display:flex}
+  body[data-shell-skin="windows"] .zone-canvas,body[data-shell-skin="gnome"] .zone-canvas{
+    background:transparent;border:none;padding:0;min-height:calc(100vh - 210px);position:relative;overflow:hidden;
+  }
+  body[data-shell-skin="windows"] .zone-canvas > h2,body[data-shell-skin="gnome"] .zone-canvas > h2{display:none}
+  body[data-shell-skin="windows"] .desk-icons,body[data-shell-skin="gnome"] .desk-icons{
+    display:flex;flex-direction:column;gap:6px;position:absolute;left:4px;top:6px;z-index:5;
+  }
+  body[data-shell-skin="windows"] #canvasArea,body[data-shell-skin="gnome"] #canvasArea{
+    position:relative;min-height:calc(100vh - 215px);width:100%;display:block !important;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card,body[data-shell-skin="gnome"] #canvasArea > .surface-card{
+    position:absolute;width:min(680px,calc(100% - 128px));max-height:510px;overflow:auto;resize:both;margin:0;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .sc-head,body[data-shell-skin="gnome"] #canvasArea > .surface-card .sc-head{
+    cursor:grab;user-select:none;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card.win-max,body[data-shell-skin="gnome"] #canvasArea > .surface-card.win-max{
+    left:98px !important;top:4px !important;width:calc(100% - 106px) !important;height:calc(100vh - 224px) !important;max-height:none !important;resize:none;
+  }
+  body[data-shell-skin="windows"] .os-dock{
+    left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;border-radius:0;border-left:none;border-right:none;border-bottom:none;
+    display:flex;justify-content:center;gap:8px;padding:4px 16px;
+  }
+  body[data-shell-skin="windows"] .os-dock .dock-btn{min-width:74px;padding:4px 12px}
+}
 </style>
 </head>
-<body data-mob-zone="canvas">
+<body data-mob-zone="canvas" data-shell-skin="windows">
 <header class="topbar">
   <div class="tb-left">
     <span class="brand-dot"></span>
@@ -329,10 +436,13 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   </div>
   <div class="tb-center">
     <button type="button" class="tb-btn" id="deskMenuBtn" data-action-id="act_desk_menu" onclick="toggleDrawer('deskDrawer')">D1 &#9662;</button>
+    <span id="shellClock" class="shell-clock"></span>
     <button type="button" class="tb-btn live" id="liveSsePill" data-action-id="act_sse_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Telemetry')">LIVE GPU-0</button>
   </div>
   <div class="tb-right">
-    <button type="button" class="tb-btn" id="ccBtn" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')" title="Control Center, Focus, Alerts &amp; Lock">&#9881;<span id="ccBadge" style="font-size:10.5px;color:var(--accent);"></span></button>
+    <button type="button" class="tb-btn desk-only-btn" id="deskTlToggle" data-action-id="act_desk_tl_toggle" onclick="toggleDesktopSidePanel('tl')" title="Toggle Timeline &amp; Undo History">History</button>
+    <button type="button" class="tb-btn desk-only-btn" id="deskInspToggle" data-action-id="act_desk_insp_toggle" onclick="toggleDesktopSidePanel('insp')" title="Toggle Semantic Action Graph">Graph</button>
+    <button type="button" class="tb-btn" id="ccBtn" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')" title="Settings, Shell Style, Focus &amp; Lock">&#9881;<span id="ccBadge" style="font-size:10.5px;color:var(--accent);"></span></button>
   </div>
 </header>
 
@@ -414,6 +524,16 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <button type="button" class="btn sm" onclick="showCcTab('ccRsi');loadRsiSummary()">RSI Telemetry</button>
     </div>
     <div id="ccDisplay" class="cc-pane active">
+      <div class="form-row">
+        <label><strong>Desktop / Shell Style:</strong></label>
+        <div class="skin-bar" id="shellSkinBar" role="group" aria-label="Shell Style">
+          <button type="button" class="skin-btn active" data-skin="auto" onclick="setShellSkin('auto')">Auto</button>
+          <button type="button" class="skin-btn" data-skin="windows" onclick="setShellSkin('windows')">Windows 11</button>
+          <button type="button" class="skin-btn" data-skin="gnome" onclick="setShellSkin('gnome')">Linux GNOME</button>
+          <button type="button" class="skin-btn" data-skin="android" onclick="setShellSkin('android')">Android</button>
+          <button type="button" class="skin-btn" data-skin="command" onclick="setShellSkin('command')">Command</button>
+        </div>
+      </div>
       <div class="form-row">
         <label>Volume: <strong id="volVal">80%</strong></label>
         <input type="range" id="volSlider" min="0" max="100" value="80" oninput="document.getElementById('volVal').textContent=this.value+'%'" onchange="applyAudioVolume()" />
@@ -596,6 +716,15 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   <section class="zone zone-canvas" aria-label="Fluid Canvas">
     <h2>1. Fluid Canvas <span id="canvasCount" class="pill">0 surfaces</span></h2>
     <div id="ghostBanner" style="display:none;"></div>
+    <nav id="desktopIcons" class="desk-icons" aria-label="Desktop Shortcuts">
+      <button type="button" class="desk-ico-btn" onclick="openFileExplorer('/home/cklaus/projects/axon/tools/omniworld')"><span class="d-ico">&#128193;</span><span>Files</span></button>
+      <button type="button" class="desk-ico-btn" onclick="openMiNotesApp()"><span class="d-ico">&#128221;</span><span>MiNotes</span></button>
+      <button type="button" class="desk-ico-btn" onclick="openMiRoomsApp()"><span class="d-ico">&#128172;</span><span>MiRooms</span></button>
+      <button type="button" class="desk-ico-btn" onclick="openTerminalTile()"><span class="d-ico">&#128421;</span><span>Terminal</span></button>
+      <button type="button" class="desk-ico-btn" onclick="openQuickFileEditor()"><span class="d-ico">&#9999;</span><span>Editor</span></button>
+      <button type="button" class="desk-ico-btn" onclick="openRemoteStreamCard()"><span class="d-ico">&#128250;</span><span>Remote</span></button>
+      <button type="button" class="desk-ico-btn" onclick="toggleDrawer('controlCenterPanel',true)"><span class="d-ico">&#9881;</span><span>Settings</span></button>
+    </nav>
     <div id="canvasArea" style="display:flex;flex-direction:column;gap:12px;"></div>
   </section>
 
@@ -763,6 +892,8 @@ function mountDesktopCards(deskId){
   if (cc) cc.textContent = area.children.length + ' active cards';
   updateDockIndicators();
   updateActionGraph();
+  layoutDesktopWindows();
+  if (area.firstElementChild) focusFloatingWindow(area.firstElementChild);
 }
 
 function updateDockIndicators(){
@@ -773,15 +904,125 @@ function updateDockIndicators(){
   });
 }
 
+let _topWinZ = 12;
+let _shellSkinPref = 'auto';
+
+function resolveEffectiveSkin(pref){
+  const p = ['auto','windows','gnome','android','command'].includes(pref) ? pref : 'auto';
+  if (p === 'auto') return (window.innerWidth < 768) ? 'android' : 'windows';
+  return p;
+}
+
+window.setShellSkin = function(skin, skipPersist){
+  _shellSkinPref = ['auto','windows','gnome','android','command'].includes(skin) ? skin : 'auto';
+  if (!skipPersist) {
+    try { localStorage.setItem('omnisurface_shell_skin', _shellSkinPref); } catch (e) {}
+  }
+  const eff = resolveEffectiveSkin(_shellSkinPref);
+  document.body.setAttribute('data-shell-skin', eff);
+  document.querySelectorAll('#shellSkinBar .skin-btn').forEach(b => {
+    b.classList.toggle('active', b.getAttribute('data-skin') === _shellSkinPref);
+  });
+  layoutDesktopWindows();
+  updateShellClock();
+};
+
+window.toggleDesktopSidePanel = function(which){
+  if (which === 'tl') {
+    document.body.classList.toggle('show-desk-tl');
+    document.body.classList.remove('show-desk-insp');
+  } else {
+    document.body.classList.toggle('show-desk-insp');
+    document.body.classList.remove('show-desk-tl');
+  }
+};
+
+function updateShellClock(){
+  const el = document.getElementById('shellClock');
+  if (!el) return;
+  const now = new Date();
+  const skin = document.body.getAttribute('data-shell-skin') || 'windows';
+  const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const dateStr = now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  el.textContent = (skin === 'android' || window.innerWidth < 640) ? timeStr : (dateStr + ' · ' + timeStr);
+}
+
+function layoutDesktopWindows(){
+  const skin = document.body.getAttribute('data-shell-skin') || 'windows';
+  const area = document.getElementById('canvasArea');
+  if (!area) return;
+  const isFloat = (skin === 'windows' || skin === 'gnome') && window.innerWidth >= 900;
+  const cards = Array.from(area.children);
+  cards.forEach((card, idx) => {
+    if (!isFloat) {
+      card.style.left = '';
+      card.style.top = '';
+      card.style.zIndex = '';
+      delete card.dataset.winPositioned;
+      card.classList.remove('win-max');
+      return;
+    }
+    if (!card.dataset.winPositioned) {
+      const slot = cards.length - 1 - idx;
+      card.style.left = (108 + (slot % 5) * 34) + 'px';
+      card.style.top = (8 + (slot % 5) * 28) + 'px';
+      card.dataset.winPositioned = '1';
+    }
+    if (!card.style.zIndex) card.style.zIndex = String(_topWinZ + (cards.length - idx));
+  });
+}
+
+function focusFloatingWindow(card){
+  if (!card) return;
+  _topWinZ += 1;
+  card.style.zIndex = String(_topWinZ);
+}
+
 function attachWindowChrome(card, appKind){
   card.setAttribute('data-app-kind', appKind || 'card');
   const head = card.querySelector('.sc-head');
   if (!head) return;
   const ctrl = document.createElement('div');
   ctrl.className = 'win-ctrl';
-  ctrl.innerHTML = `<button type="button" class="btn sm" title="Minimize" onclick="minimizeCard(this)">&#95;</button><button type="button" class="btn sm" title="Close" onclick="closeCard(this)">&times;</button>`;
+  ctrl.innerHTML = `<button type="button" class="btn sm" title="Minimize" onclick="minimizeCard(this)">&#95;</button><button type="button" class="btn sm" title="Maximize / Restore" onclick="toggleMaximizeCard(this)">&#9633;</button><button type="button" class="btn sm win-btn-close" title="Close" onclick="closeCard(this)">&times;</button>`;
   head.appendChild(ctrl);
+  card.addEventListener('pointerdown', () => focusFloatingWindow(card));
+  head.addEventListener('dblclick', e => {
+    if (e.target && e.target.closest('button')) return;
+    const maxBtn = ctrl.querySelector('[title="Maximize / Restore"]');
+    if (maxBtn) window.toggleMaximizeCard(maxBtn);
+  });
+  head.addEventListener('pointerdown', e => {
+    if (e.target && e.target.closest('button')) return;
+    const skin = document.body.getAttribute('data-shell-skin') || 'windows';
+    if ((skin !== 'windows' && skin !== 'gnome') || window.innerWidth < 900 || card.classList.contains('win-max')) return;
+    focusFloatingWindow(card);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origLeft = parseFloat(card.style.left || card.offsetLeft || 108);
+    const origTop = parseFloat(card.style.top || card.offsetTop || 10);
+    const onMove = ev => {
+      card.style.left = Math.max(0, origLeft + (ev.clientX - startX)) + 'px';
+      card.style.top = Math.max(0, origTop + (ev.clientY - startY)) + 'px';
+      card.dataset.winPositioned = '1';
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
 }
+
+window.toggleMaximizeCard = function(btn){
+  const card = btn.closest('.surface-card');
+  if (!card) return;
+  focusFloatingWindow(card);
+  card.classList.toggle('win-max');
+};
 
 window.minimizeCard = function(btn){
   const card = btn.closest('.surface-card');
@@ -808,6 +1049,8 @@ function prependCanvasCard(card, appKind){
   if (cc) cc.textContent = area.children.length + ' active cards';
   updateDockIndicators();
   updateActionGraph();
+  layoutDesktopWindows();
+  focusFloatingWindow(card);
 }
 
 function addCanvasCard(title, capability, dataObj, metaText, isDenied, appKind){
@@ -3335,12 +3578,21 @@ if ('serviceWorker' in navigator) {
 }
 
 (async function boot(){
+  const qs = new URLSearchParams(window.location.search);
+  const urlSkin = qs.get('skin');
+  let savedSkin = 'auto';
+  try { savedSkin = localStorage.getItem('omnisurface_shell_skin') || 'auto'; } catch (e) {}
+  window.setShellSkin(urlSkin || savedSkin, Boolean(urlSkin));
+  setInterval(updateShellClock, 15000);
+  window.addEventListener('resize', () => {
+    if (_shellSkinPref === 'auto') window.setShellSkin('auto', true);
+    else layoutDesktopWindows();
+  });
   startLiveEventStream();
   await window.refreshFleet();
   await window.refreshBridgeStatus();
   await window.dispatchFleet('desktop.windows', 'list', {}, 'UI-Level Desktop Mirror');
   await window.openFileExplorer('/home/cklaus/projects/axon/tools/omniworld');
-  const qs = new URLSearchParams(window.location.search);
   const kAct = qs.get('action');
   const sTitle = qs.get('share_title') || '';
   const sText = qs.get('share_text') || '';
