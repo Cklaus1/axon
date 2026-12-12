@@ -55,6 +55,10 @@ smt = ["dep:z3"]
 # lavapipe). Codegen path is unchanged (it links the axon-rt mock symbols).
 #   cargo build -p axon-core --no-default-features --features gfx-wgpu --bin axon-run
 gfx-wgpu = ["dep:axon-gfx"]
+# Wave F7: optional Metal-JIT pure-fn acceleration tier. Off by default, so
+# `cargo build -p axon-core --no-default-features` stays completely free of
+# axon-metal (no LLVM, no JIT, no native codegen anywhere in the tree).
+metal-jit = ["dep:axon-metal"]
 
 [dependencies]
 logos = { workspace = true }
@@ -84,6 +88,9 @@ axon-audit = { path = "../axon-audit" }
 axon-gfx-mock = { path = "../axon-gfx-mock" }
 # R13 slice 5: the REAL wgpu offscreen renderer (the `gfx-wgpu` feature only).
 axon-gfx = { path = "../axon-gfx", optional = true }
+# Wave F7: the zero-LLVM Metal sandbox (V1-V15 verified in-process JIT), only
+# ever pulled in by the `metal-jit` feature.
+axon-metal = { path = "../axon-metal", optional = true }
 
 # R22 — domain-interop native modules (`native::modbus`/`fhir`/`fix`). These are
 # INTERP-SIDE only (codegen E0910-refuses the network ones), so axon-domain is a

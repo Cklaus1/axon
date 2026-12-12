@@ -29,6 +29,9 @@ use crate::ast::{AxonType, UnaryOp};
 mod compile;
 mod pure;
 mod purefn;
+/// Wave F7: optional Metal-JIT pure-fn acceleration tier (feature-gated).
+#[cfg(feature = "metal-jit")]
+pub(super) mod metal_tier;
 pub(in crate::interp) use purefn::{PFrame, PureSlot};
 #[cfg(test)]
 pub(super) mod tests;
