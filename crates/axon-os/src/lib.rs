@@ -24,6 +24,7 @@ pub mod model_svc;
 pub mod monitor;
 pub mod private_path;
 pub mod profile;
+pub mod pkg_store;
 pub mod promote;
 pub mod record;
 pub mod repair_envelope;

@@ -195,6 +195,8 @@ fn build_landlock_ruleset(rw_dirs: &[&Path], ro_dirs: &[&Path]) -> std::io::Resu
     for dir in ro_dirs {
         landlock_add_path_rule(fd, dir, LANDLOCK_ACCESS_FS_RO_EXEC);
     }
+    // Standard POSIX tools (e.g., git) open `/dev/null` O_RDWR; allow read+write on `/dev/null` only.
+    landlock_add_path_rule(fd, Path::new("/dev/null"), 0x0006); // READ_FILE | WRITE_FILE
     for dir in rw_dirs {
         landlock_add_path_rule(fd, dir, LANDLOCK_ACCESS_FS_ALL_V1);
     }
