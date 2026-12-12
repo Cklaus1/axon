@@ -769,7 +769,7 @@ def render_avatar_creator_html() -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CereWorld Avatar Studio</title>
+<title>My Hero Studio</title>
 <style>
   :root {
     --bg: #070b14;
@@ -918,6 +918,34 @@ def render_avatar_creator_html() -> str:
     position: relative; width: 100%; height: 100vh; overflow: hidden;
     background: radial-gradient(circle at 50% 38%, #162238 0%, #090f1d 55%, #050810 100%);
   }
+  #heroSummaryCard {
+    position: absolute; top: 62px; right: 18px; width: 236px; z-index: 20;
+    background: rgba(10, 16, 28, 0.88); border: 1px solid rgba(45, 212, 191, 0.34);
+    border-radius: 14px; padding: 12px 14px; backdrop-filter: blur(12px);
+    color: #e6f0fa; font-size: 12px; line-height: 1.45;
+    box-shadow: 0 18px 48px rgba(0,0,0,0.55), 0 0 28px rgba(45,212,191,0.18);
+  }
+  #heroSummaryCard h3 {
+    font-size: 14px; font-weight: 700; color: #fff; margin: 0 0 8px 0;
+    letter-spacing: 0.4px;
+  }
+  #heroSummaryCard .hs-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px dashed rgba(148,184,218,0.14); }
+  #heroSummaryCard .hs-row:last-of-type { border-bottom: none; }
+  #heroSummaryCard .hs-label { color: #8ea3be; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  #heroSummaryCard .hs-value { color: #edf4fb; font-weight: 600; font-size: 11.5px; text-align: right; }
+  #heroSummaryCard #btnPlayHero {
+    display: block; width: 100%; margin-top: 10px; padding: 8px 10px;
+    background: linear-gradient(135deg, #2dd4bf 0%, #1a8d84 100%);
+    border: none; border-radius: 8px; color: #05131a; font-weight: 700; font-size: 12px;
+    cursor: pointer; letter-spacing: 0.3px;
+  }
+  #heroSummaryCard #btnPlayHero:hover { filter: brightness(1.08); }
+  #heroNameInput, #weaponSel {
+    width: 100%; padding: 7px 9px; background: rgba(8,14,24,0.85);
+    border: 1px solid var(--border); border-radius: 7px; color: var(--text);
+    font-size: 12.5px; font-family: inherit;
+  }
+  #heroNameInput:focus, #weaponSel:focus { outline: none; border-color: var(--accent); }
   #stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
   #stage:active { cursor: grabbing; }
 
@@ -985,14 +1013,14 @@ def render_avatar_creator_html() -> str:
 <aside class="sidebar">
   <div class="sb-header">
     <div>
-      <div class="sb-title">Avatar Studio</div>
-      <div class="sb-sub">Photoreal Live &amp; 360° 3D Sculpt</div>
+      <div class="sb-title">My Hero Studio</div>
+      <div class="sb-sub">Customize Your Playable 3D Hero</div>
     </div>
     <div class="nav-links">
       <a href="/v1/worlds/lobby">Worlds</a>
       <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/mel/talk">Mel</a>
       <a href="/v1/mel/journal">Journal</a>
+      <a href="/v1/mel/talk#studioSettings">Mel Settings</a>
     </div>
   </div>
 
@@ -1007,14 +1035,28 @@ def render_avatar_creator_html() -> str:
     <!-- TAB 1: CHARACTER -->
     <div class="tab-pane active" id="tab-character">
       <div class="field">
+        <div class="field-head"><span class="field-label">Hero Name</span></div>
+        <input id="heroNameInput" type="text" value="Kael" placeholder="Enter your hero name..." />
+      </div>
+
+      <div class="field">
         <div class="field-head"><span class="field-label">Character Preset</span></div>
         <select id="presetSel">
-          <option value="melete_emerald_guardian">Melete — Emerald Guardian</option>
           <option value="kael_obsidian_vanguard">Kael — Obsidian Vanguard</option>
-          <option value="lyra_neon_alchemist">Lyra — Alchemist</option>
-          <option value="orion_cyber_scout">Orion — Field Scout</option>
-          <option value="sable_bazaar_artisan">Sable — Artisan</option>
-          <option value="vega_starlight_synth">Vega — Starlight Envoy</option>
+          <option value="lyra_neon_alchemist">Lyra — Neon Alchemist</option>
+          <option value="orion_cyber_scout">Orion — Cyber Scout</option>
+          <option value="sable_bazaar_artisan">Sable — Bazaar Artisan</option>
+          <option value="vega_starlight_synth">Vega — Starlight Synth</option>
+          <option value="melete_emerald_guardian">Melete — Companion Preset</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><span class="field-label">Starting Weapon</span></div>
+        <select id="weaponSel">
+          <option value="aether_blade">Runed Aetherblade</option>
+          <option value="apprentice_blade">Apprentice Steel Blade</option>
+          <option value="legendary_spire_blade">Dawnbreaker Spireblade</option>
         </select>
       </div>
 
@@ -1207,6 +1249,15 @@ def render_avatar_creator_html() -> str:
 </aside>
 
 <main class="viewport">
+  <div id="heroSummaryCard" aria-live="polite">
+    <h3 id="heroSummaryName">Kael</h3>
+    <div class="hs-row"><span class="hs-label">Archetype</span><span class="hs-value" id="heroSummaryClass">Kael — Obsidian Vanguard</span></div>
+    <div class="hs-row"><span class="hs-label">Weapon</span><span class="hs-value" id="heroSummaryWeapon">Runed Aetherblade</span></div>
+    <div class="hs-row"><span class="hs-label">Outfit</span><span class="hs-value" id="heroSummaryOutfit">Obsidian Navy</span></div>
+    <div class="hs-row"><span class="hs-label">Hair &amp; Eyes</span><span class="hs-value" id="heroSummaryLook">Cropped · Steel Blue Eyes</span></div>
+    <div class="hs-row"><span class="hs-label">Voice</span><span class="hs-value" id="heroSummaryVoice">am_adam</span></div>
+    <button id="btnPlayHero" class="btn-primary" type="button" style="width:100%;margin-top:10px;">Save &amp; Enter 3D World →</button>
+  </div>
   <div class="mode-bar">
     <button class="mode-pill active" id="modePhoto" type="button" onclick="setViewMode('photo')">Photoreal Live</button>
     <button class="mode-pill" id="mode3D" type="button" onclick="setViewMode('3d')">360° 3D Studio</button>
@@ -1316,11 +1367,19 @@ def render_avatar_creator_html() -> str:
   };
 
   let viewMode = 'photo';
-  let curPreset = 'melete_emerald_guardian';
-  let curGender = 'feminine', curHair = 'flowing_long', curPhys = 'wind_flow';
+  let curPreset = 'kael_obsidian_vanguard';
+  let curGender = 'masculine', curHair = 'cropped', curPhys = 'wind_flow';
   let curPose = 'idle', curExpr = 'listening';
-  let skinHex = '#e4b89c', eyeHex = '#2f7d57', hairHex = '#1c2226', armorHex = '#1a6256';
+  let skinHex = '#ba8b63', eyeHex = '#3b7097', hairHex = '#181515', armorHex = '#2a3242';
   let hScale = 1.0, bScale = 1.0, windSpeed = 0.38;
+  let heroName = 'Kael';
+  let curWeapon = 'aether_blade';
+  const WEAPON_MAP = {
+    aether_blade: 'Runed Aetherblade',
+    apprentice_blade: 'Apprentice Steel Blade',
+    legendary_spire_blade: 'Dawnbreaker Spireblade',
+  };
+  const HERO_STORAGE_KEY = 'cere_my_hero';
   let yaw = 0.22, pitch = 0.08, camDist = 2.75, camY = 1.02, autoSpin = true;
   let dragging = false, lx = 0, ly = 0;
 
@@ -1337,6 +1396,40 @@ def render_avatar_creator_html() -> str:
     return hit ? hit.name : hex;
   }
   let traitsDirtyForPhoto = false;
+
+  function myHeroState(){
+    return {
+      name: heroName, preset: curPreset, weapon: curWeapon,
+      gender: curGender, skinHex: skinHex, eyeHex: eyeHex,
+      hairHex: hairHex, hairStyle: curHair, armorHex: armorHex,
+      hScale: hScale, bScale: bScale,
+      voice: (document.getElementById('voiceSel') || {}).value || (PRESET_MAP[curPreset] || {}).voice || 'am_adam',
+    };
+  }
+  window.__myHeroState = function(){ return myHeroState(); };
+
+  function persistMyHeroState(){
+    try { localStorage.setItem(HERO_STORAGE_KEY, JSON.stringify(myHeroState())); } catch(_){}
+  }
+  function loadMyHeroState(){
+    try {
+      const raw = localStorage.getItem(HERO_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch(_){ return null; }
+  }
+
+  function updateHeroSummaryCard(outfitName){
+    const pm = PRESET_MAP[curPreset] || PRESET_MAP.kael_obsidian_vanguard;
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    const voiceVal = (document.getElementById('voiceSel') || {}).value || pm.voice;
+    setTxt('heroSummaryName', heroName);
+    setTxt('heroSummaryClass', pm.name);
+    setTxt('heroSummaryWeapon', WEAPON_MAP[curWeapon] || 'Runed Aetherblade');
+    setTxt('heroSummaryOutfit', outfitName || findName(ARMOR_PRESETS, armorHex));
+    setTxt('heroSummaryLook', `${curHair.replace('_',' ')} · ${findName(EYE_PRESETS, eyeHex)} Eyes`);
+    setTxt('heroSummaryVoice', voiceVal);
+  }
   function updatePhotoMeta(markDirty){
     const pm = PRESET_MAP[curPreset] || PRESET_MAP.melete_emerald_guardian;
     const tEl = document.getElementById('photoTitle');
@@ -1347,12 +1440,15 @@ def render_avatar_creator_html() -> str:
     const stage = document.getElementById('photoStage');
     const rbtn = document.getElementById('btnRenderPhoto');
     const outfitName = findName(ARMOR_PRESETS, armorHex);
-    if (tEl) tEl.textContent = pm.name;
+    const _pmSuffix = pm.name.indexOf('—') >= 0 ? pm.name.split('—').slice(1).join('—').trim() : pm.name;
+    if (tEl) tEl.textContent = `${heroName} — ${_pmSuffix}`;
     if (mEl) mEl.textContent = `${findName(SKIN_PRESETS, skinHex)} · ${findName(EYE_PRESETS, eyeHex)} Eyes · ${curHair.replace('_',' ')}`;
     if (dot) dot.style.background = armorHex;
     if (otxt) otxt.textContent = 'Outfit: ' + outfitName;
     if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 46px ${armorHex}66`; }
     if (stage) stage.style.background = `radial-gradient(circle at 50% 42%, ${armorHex}48 0%, #070c16 68%)`;
+    updateHeroSummaryCard(outfitName);
+    persistMyHeroState();
     if (markDirty) {
       traitsDirtyForPhoto = true;
       if (rbtn) rbtn.textContent = `Render "${outfitName}" Look (GPU 0)`;
@@ -1553,18 +1649,33 @@ def render_avatar_creator_html() -> str:
     applyPreset(e.target.value);
     postCustom({op:'select_preset', avatar_id: e.target.value});
   };
-  document.getElementById('genderSel').onchange = e => { curGender = e.target.value; rebuildCharacter(); postCustom({op:'tweak', patch:{gender: e.target.value}}); };
+  document.getElementById('heroNameInput').oninput = e => {
+    heroName = e.target.value || 'Kael';
+    updatePhotoMeta(false);
+  };
+  document.getElementById('weaponSel').onchange = e => {
+    curWeapon = e.target.value;
+    updateHeroSummaryCard();
+    persistMyHeroState();
+    postCustom({op:'tweak', patch:{weapon: curWeapon}});
+  };
+  document.getElementById('btnPlayHero').onclick = () => {
+    persistMyHeroState();
+    postCustom({op:'save', name: heroName || 'Hero'});
+    window.location.href = '/v1/media/omni-viewer';
+  };
+  document.getElementById('genderSel').onchange = e => { curGender = e.target.value; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); postCustom({op:'tweak', patch:{gender: e.target.value}}); };
   document.getElementById('hairStyleSel').onchange = e => { curHair = e.target.value; rebuildCharacter(); updatePhotoMeta(); postCustom({op:'tweak', patch:{hair_style: e.target.value}}); };
   document.getElementById('hairPhysicsSel').onchange = e => { curPhys = e.target.value; postCustom({op:'tweak', patch:{hair_physics_mode: e.target.value}}); };
   document.getElementById('windRange').oninput = e => { windSpeed = parseFloat(e.target.value); document.getElementById('windVal').textContent = windSpeed.toFixed(2); };
-  document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = parseFloat(e.target.value).toFixed(2); rebuildCharacter(); };
-  document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = bScale.toFixed(2); rebuildCharacter(); };
+  document.getElementById('hRange').oninput = e => { hScale = parseFloat(e.target.value) / 1.72; document.getElementById('hVal').textContent = parseFloat(e.target.value).toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
+  document.getElementById('bRange').oninput = e => { bScale = parseFloat(e.target.value); document.getElementById('bVal').textContent = bScale.toFixed(2); rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
   document.getElementById('vpRange').oninput = e => { document.getElementById('vpVal').textContent = parseFloat(e.target.value).toFixed(2); };
-  document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); };
-  document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); };
-  document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); };
-  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; rebuildCharacter(); };
-  document.getElementById('voiceSel').onchange = e => postCustom({voice_id: e.target.value});
+  document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
+  document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
+  document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
+  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; updatePhotoMeta(false); };
+  document.getElementById('voiceSel').onchange = e => { updateHeroSummaryCard(); persistMyHeroState(); postCustom({voice_id: e.target.value}); };
   document.getElementById('btnAuditionVoice').onclick = async () => {
     const vs = document.getElementById('voiceSel').value;
     const aud = document.getElementById('voiceAud');
@@ -1588,12 +1699,13 @@ def render_avatar_creator_html() -> str:
     document.getElementById('hairStyleSel').value = curHair;
     refreshAllSwatches();
     rebuildCharacter();
+    updatePhotoMeta(false);
     window.setViewMode('3d');
     postCustom({op:'randomize', seed: Date.now() % 99999});
   };
-  document.getElementById('btnSave').onclick = () => postCustom({op:'save', name: document.getElementById('customName').value || 'Custom Hero'});
-  document.getElementById('btnUndo').onclick = () => postCustom({op:'undo'});
-  document.getElementById('btnRedo').onclick = () => postCustom({op:'redo'});
+  document.getElementById('btnSave').onclick = () => { persistMyHeroState(); postCustom({op:'save', name: document.getElementById('customName').value || heroName || 'Custom Hero'}); };
+  document.getElementById('btnUndo').onclick = () => { updatePhotoMeta(false); postCustom({op:'undo'}); };
+  document.getElementById('btnRedo').onclick = () => { updatePhotoMeta(false); postCustom({op:'redo'}); };
 
   // =========================================================================
   // Real WebGL2 PBR 360° Smooth-Shaded Human Character Studio Renderer
@@ -1936,7 +2048,42 @@ def render_avatar_creator_html() -> str:
 
   refreshAllSwatches();
   rebuildCharacter();
-  updatePhotoMeta();
+
+  // Apply the default Hero preset (Kael) so state matches the markup,
+  // then restore any previously saved hero from localStorage.
+  applyPreset(curPreset);
+  (function restoreMyHeroState(){
+    const saved = loadMyHeroState();
+    if (!saved) { updateHeroSummaryCard(); persistMyHeroState(); return; }
+    try {
+      if (saved.preset && PRESET_MAP[saved.preset]) applyPreset(saved.preset);
+      if (saved.name) heroName = saved.name;
+      if (saved.weapon && WEAPON_MAP[saved.weapon]) curWeapon = saved.weapon;
+      if (typeof saved.skinHex === 'string') skinHex = saved.skinHex;
+      if (typeof saved.eyeHex === 'string') eyeHex = saved.eyeHex;
+      if (typeof saved.hairHex === 'string') hairHex = saved.hairHex;
+      if (typeof saved.armorHex === 'string') armorHex = saved.armorHex;
+      if (typeof saved.hairStyle === 'string') curHair = saved.hairStyle;
+      if (typeof saved.gender === 'string') curGender = saved.gender;
+      if (typeof saved.hScale === 'number') hScale = saved.hScale;
+      if (typeof saved.bScale === 'number') bScale = saved.bScale;
+      const hn = document.getElementById('heroNameInput'); if (hn) hn.value = heroName;
+      const ws = document.getElementById('weaponSel'); if (ws) ws.value = curWeapon;
+      const gsel = document.getElementById('genderSel'); if (gsel) gsel.value = curGender;
+      const hsel = document.getElementById('hairStyleSel'); if (hsel) hsel.value = curHair;
+      const hr = document.getElementById('hRange'); if (hr) { hr.value = (hScale * 1.72).toFixed(2); document.getElementById('hVal').textContent = (hScale * 1.72).toFixed(2); }
+      const br = document.getElementById('bRange'); if (br) { br.value = bScale.toFixed(2); document.getElementById('bVal').textContent = bScale.toFixed(2); }
+      const sk = document.getElementById('skinColor'); if (sk) sk.value = skinHex;
+      const ey = document.getElementById('eyeColor'); if (ey) ey.value = eyeHex;
+      const hc = document.getElementById('hairColor'); if (hc) hc.value = hairHex;
+      const ac = document.getElementById('armorColor'); if (ac) ac.value = armorHex;
+      if (saved.voice) { const vs = document.getElementById('voiceSel'); if (vs) vs.value = saved.voice; }
+      refreshAllSwatches();
+      rebuildCharacter();
+      updatePhotoMeta(false);
+    } catch(_){}
+    updateHeroSummaryCard();
+  })();
 
   function frame(now){
     const t = now * 0.001;
