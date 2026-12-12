@@ -8050,6 +8050,48 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(bridge.get_status()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/os/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/fleet/nodes" or self.path.startswith("/v1/omnisurface/fleet/nodes?"):
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    out = hub.discover_fleet(probe_agents=True)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/nodes: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/fleet/agent.py":
+                try:
+                    agent_path = Path(__file__).resolve().parent.parent / "omniworld" / "omnisurface_node_agent.py"
+                    src = agent_path.read_text(encoding="utf-8")
+                    self._send(200, "text/x-python; charset=utf-8", src.encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/agent.py: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/fleet/events" or self.path.startswith("/v1/omnisurface/fleet/events?"):
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/events: {exc}"}).encode("utf-8"))
+                    return
+                once_only = "once=1" in self.path
+                ticks = 1 if once_only else 30
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                for tick in range(ticks):
+                    try:
+                        snap = hub.get_live_event_snapshot()
+                        payload = b"data: " + json.dumps(snap).encode("utf-8") + b"\n\n"
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
+                    if once_only or tick >= ticks - 1:
+                        break
+                    time.sleep(2.0)
             elif self.path == "/v1/omniworld/worlds":
                 try:
                     reg = _get_multiworld_registry()
@@ -9485,6 +9527,91 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/os/intent: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/fleet/intent":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    from omnisurface_node_agent import NodePolicyError  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    res = hub.dispatch_fleet_intent(
+                        target_node=str(body.get("target_node") or "local"),
+                        surface_id=str(body.get("surface_id") or "surf_agent_hud"),
+                        capability=str(body.get("capability") or ""),
+                        action=str(body.get("action") or ""),
+                        payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except NodePolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/intent: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/fleet/compile-intent":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    from omnisurface_node_agent import NodePolicyError  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    res = hub.compile_intent_with_loopgate(
+                        goal_text=str(body.get("goal_text") or body.get("goal") or ""),
+                        target_node=str(body.get("target_node") or "local"),
+                        use_llm=bool(body.get("use_llm", True)),
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except NodePolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/compile-intent: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/fleet/register":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    from omnisurface_node_agent import NodePolicyError  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    res = hub.register_node(
+                        node_id=str(body.get("node_id") or ""),
+                        ip=str(body.get("ip") or ""),
+                        port=int(body.get("port") or 18499),
+                        os_name=str(body.get("os_name") or body.get("os") or "linux"),
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except NodePolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/register: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/worlds/update":
                 raw_in = self.rfile.read(length)

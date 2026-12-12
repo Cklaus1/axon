@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
-"""OmniSurface — Live AI-Native 5-Law Fluid OS Workspace Web App (`/omnisurface`).
+"""OmniSurface — Live AI-Native 5-Law Fluid OS & Tailscale Fleet Mesh Web App (`/omnisurface`).
 
 Implements every one of the 5 formally testable laws in `OMNISURFACE_AI_UI_SPEC.md`,
-wired directly to the live Linux Host OS Capability Bus (`/v1/omnisurface/os/status`
-and `/v1/omnisurface/os/intent`):
-  - Law 1 (Intent-First Fluid Workspaces): `Cmd+K` / `/` Intent Bar materializing a
-    zero-silo `Canvas + Timeline + Inspector` workspace bound to the active goal.
-  - Law 2 (Dual-Contract Surface): Every rendered visual surface node carries a 1:1
-    typed Semantic Action Graph ID exposed live in the Inspector (`<= 5 ms` deltas).
-  - Law 3 (Calm Progressive Disclosure): Strictly 4 primary intent affordances at rest
-    (`3 <= count <= 5`), `>= 44 px` Fitts's Law hit targets, WCAG AAA (`>= 7:1` contrast),
-    and `0` blocking modal overlays.
-  - Law 4 (One Schema Across Modalities): Live modality switcher (`pointer_kb`, `touch`,
-    `dpad`, `spatial_3d`, `voice`) adapting the exact same surface schema.
-  - Law 5 (Ghost-Preview + 1-Click Merkle Undo + Epistemic Trust Badge): Instant
-    before/after Ghost-Preview diff before mutating, 1-Click Reversible Undo restoring
-    prior state + Merkle hash, and calibrated Epistemic Trust Badge (`HIGH` / `VERIFY` /
-    `POLICY DENIED` fail-closed GPU-1 guard test).
+upgraded into a UI-level multi-computer Tailscale Fleet Mesh wired to:
+  - `GET  /v1/omnisurface/os/status`          (Local Stage 1 + Stage 2 bridge status)
+  - `GET  /v1/omnisurface/fleet/nodes`        (Tailscale auto-discovery + paired peers + workspaces + Win+V clipboard)
+  - `POST /v1/omnisurface/fleet/intent`       (Typed capability dispatch to local, remote peer, or `all` fleet)
+  - `POST /v1/omnisurface/fleet/compile-intent` (LoopGate :18520 LLM Intent Compiler + deterministic fallback)
+  - `POST /v1/omnisurface/fleet/register`     (Manual remote node pairing)
+  - `GET  /v1/omnisurface/fleet/events`       (Live SSE GPU-0 / Host telemetry push)
 
 Strictly CPU/GPU-0 only. Hard-refuses GPU-1 tokens and frozen baseline files.
 """
@@ -31,7 +23,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "axon.omniworld.omnisurface_web_app/1"
+SCHEMA = "axon.omniworld.omnisurface_web_app/2"
 
 FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = (
     "cuda:1",
@@ -71,9 +63,9 @@ def assert_safe_path(p: Path) -> Path:
 
 def render_omnisurface_manifest_json() -> str:
     manifest = {
-        "name": "OmniSurface — AI-Native Fluid OS Workspace",
+        "name": "OmniSurface — AI-Native Fluid OS & Tailscale Fleet Mesh",
         "short_name": "OmniSurface",
-        "description": "Intent-first, dual-contract fluid workspace wired to Linux host OS capabilities.",
+        "description": "Intent-first, dual-contract multi-computer fluid OS workspace over Tailscale.",
         "start_url": "/omnisurface",
         "scope": "/omnisurface",
         "display": "standalone",
@@ -91,47 +83,71 @@ def render_omnisurface_html() -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <meta name="theme-color" content="#0d9488"/>
 <link rel="manifest" href="/omnisurface/manifest.json"/>
-<title>OmniSurface — AI-Native Fluid OS Workspace</title>
+<title>OmniSurface — AI-Native Fluid OS &amp; Tailscale Fleet Mesh</title>
 <style>
 :root{
   --bg:#050811;--panel:#0b1120;--card:#10192d;--border:rgba(148,163,184,.24);
-  --text:#f8fafc;--muted:#cbd5e1;--accent:#5eead4;--gold:#fde047;--danger:#fca5a5;
+  --text:#f8fafc;--muted:#cbd5e1;--accent:#5eead4;--blue:#60a5fa;--gold:#fde047;--danger:#fca5a5;
 }
 *{box-sizing:border-box}
 body{margin:0;background:radial-gradient(circle at 20% 0%,#0f2234 0%,var(--bg) 56%);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh}
 body.mod-touch button,body.mod-touch input{min-height:50px;font-size:15px}
 body.mod-dpad :focus{outline:3px solid var(--gold);outline-offset:3px}
-.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 22px;background:rgba(5,8,17,.94);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:10px}
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:11px 20px;background:rgba(5,8,17,.94);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
 .brand-dot{width:10px;height:10px;border-radius:999px;background:var(--accent);box-shadow:0 0 12px var(--accent)}
 .brand strong{font-size:15px;letter-spacing:.1em;color:#ffffff}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid var(--border);background:#0f172a;color:#e2e8f0}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid var(--border);background:#0f172a;color:#e2e8f0;white-space:nowrap}
 .pill.ok{border-color:rgba(94,234,212,.5);color:#5eead4;background:rgba(13,148,136,.16)}
+.pill.live{border-color:rgba(96,165,250,.5);color:#93c5fd;background:rgba(37,99,235,.18)}
 .pill.safe{border-color:rgba(253,224,71,.45);color:#fde047;background:rgba(202,138,4,.15)}
 .pill.deny{border-color:rgba(248,113,113,.55);color:#fca5a5;background:rgba(185,28,28,.2)}
 .mod-bar{display:flex;gap:6px;flex-wrap:wrap}
 .mod-btn{min-height:36px;padding:6px 11px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:#e2e8f0;font-size:12px;font-weight:600;cursor:pointer}
 .mod-btn.active{border-color:var(--accent);color:#042f2e;background:var(--accent)}
-.intent-wrap{max-width:1420px;margin:0 auto;padding:18px 20px 10px;display:flex;flex-direction:column;gap:12px}
+.fleet-strip{max-width:1440px;margin:0 auto;padding:12px 20px 0;display:flex;flex-direction:column;gap:8px}
+.fleet-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.node-pill{min-height:38px;padding:6px 12px;border-radius:999px;border:1px solid var(--border);background:#0b1324;color:#e2e8f0;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:.14s}
+.node-pill:hover{border-color:var(--accent)}
+.node-pill.active{border-color:var(--accent);background:rgba(13,148,136,.24);color:#ffffff;box-shadow:0 0 0 1px rgba(94,234,212,.35)}
+.node-pill.offline{opacity:.58}
+.dot{width:8px;height:8px;border-radius:999px;display:inline-block}
+.dot.local{background:#34d399;box-shadow:0 0 8px #34d399}
+.dot.online{background:#60a5fa}
+.dot.off{background:#64748b}
+.inline-drawer{background:var(--panel);border:1px solid rgba(94,234,212,.34);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.intent-wrap{max-width:1440px;margin:0 auto;padding:12px 20px 10px;display:flex;flex-direction:column;gap:10px}
 .intent-bar{display:flex;gap:10px;flex-wrap:wrap;background:var(--panel);border:1px solid rgba(94,234,212,.4);border-radius:14px;padding:10px}
 .intent-bar input{flex:1;min-width:240px;min-height:44px;background:#050811;color:#ffffff;border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:14px}
-.btn{min-height:44px;padding:10px 16px;border-radius:10px;border:1px solid var(--border);background:#132038;color:#ffffff;font-size:13px;font-weight:700;cursor:pointer;transition:.14s}
+.btn{min-height:44px;padding:10px 15px;border-radius:10px;border:1px solid var(--border);background:#132038;color:#ffffff;font-size:13px;font-weight:700;cursor:pointer;transition:.14s}
 .btn:hover{border-color:var(--accent)}
+.btn.sm{min-height:36px;padding:6px 10px;font-size:12px;border-radius:8px}
 .btn.primary{background:linear-gradient(135deg,#0d9488,#2563eb);border:none}
 .btn.ghost{background:rgba(253,224,71,.14);border-color:rgba(253,224,71,.5);color:#fef08a}
 .btn.danger{background:rgba(185,28,28,.22);border-color:rgba(248,113,113,.5);color:#fecaca}
-.affordances{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.workspace{max-width:1420px;margin:0 auto;padding:8px 20px 44px;display:grid;grid-template-columns:1.35fr 0.9fr 1.05fr;gap:16px}
-.zone{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:12px;min-height:540px}
-.zone h2{margin:0;font-size:14px;letter-spacing:.04em;text-transform:uppercase;color:var(--accent);display:flex;justify-content:space-between;align-items:center}
-.surface-card{background:var(--card);border:1px solid rgba(148,163,184,.24);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px}
+.affordances{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.aff-primary{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.ws-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ws-chip{min-height:36px;padding:6px 11px;border-radius:999px;border:1px solid rgba(96,165,250,.35);background:rgba(30,58,138,.22);color:#dbeafe;font-size:12px;font-weight:600;cursor:pointer}
+.ws-chip:hover{border-color:var(--accent);color:#ffffff}
+.workspace{max-width:1440px;margin:0 auto;padding:8px 20px 44px;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr);gap:16px}
+.zone{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:12px;min-height:540px}
+.zone h2{margin:0;font-size:13.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--accent);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.surface-card{min-width:0;background:var(--card);border:1px solid rgba(148,163,184,.24);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px}
 .surface-card.ghost-preview{border:2px dashed var(--gold);background:rgba(253,224,71,.08)}
 .sc-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .sc-meta{font-size:12px;color:var(--muted)}
-pre{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-radius:9px;padding:10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#e2e8f0;overflow:auto;max-height:240px}
-.tl-item{background:var(--card);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
-.tl-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
-@media(max-width:1080px){.workspace{grid-template-columns:1fr}}
+.win-row{background:#091121;border:1px solid rgba(94,234,212,.22);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.win-actions{display:flex;gap:6px;flex-wrap:wrap}
+.tile-img{width:100%;max-height:210px;object-fit:contain;border-radius:8px;border:1px solid rgba(94,234,212,.35);background:#050811}
+pre,code.cmd{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-radius:9px;padding:10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#e2e8f0;overflow:auto;max-height:240px}
+code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none}
+.tl-item{min-width:0;background:var(--card);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
+.tl-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.form-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.form-row input,.form-row select{min-height:38px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12.5px}
+@media(min-width:640px) and (max-width:1080px){.workspace{grid-template-columns:1fr 1fr}}
+@media(max-width:639px){.workspace{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -140,6 +156,7 @@ pre{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-ra
     <span class="brand-dot"></span>
     <strong>OMNISURFACE</strong>
     <span class="pill ok" id="merklePill">Merkle: loading...</span>
+    <span class="pill live" id="liveSsePill">SSE: connecting GPU-0...</span>
     <span class="pill safe" id="gpuSafePill">GPU-1: HARD DENIED</span>
   </div>
   <div class="mod-bar" role="group" aria-label="Modality Adapter">
@@ -151,18 +168,56 @@ pre{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-ra
   </div>
 </header>
 
+<section class="fleet-strip" aria-label="Tailscale Fleet Mesh">
+  <div class="fleet-row" id="fleetBar">
+    <span class="sc-meta">Discovering Tailscale computers...</span>
+  </div>
+  <div id="pairPanel" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Pair Any Tailscale Computer (UI-Level Live Mirroring)</strong>
+      <button type="button" class="btn sm" onclick="togglePairPanel(false)">Close</button>
+    </div>
+    <div class="sc-meta">Run the zero-dependency portable Node Agent on any Linux, macOS, or Windows Tailscale peer (replace <code>&lt;FLEET_TOKEN&gt;</code> with the token in <code>/var/lib/axon-forge/omnisurface/fleet_nodes.json</code>):</div>
+    <div class="sc-meta"><strong>Linux / macOS:</strong></div>
+    <code class="cmd" id="joinLinuxCmd">curl -sS https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/agent.py | python3 - --serve --bind 0.0.0.0 --port 18499 --token &lt;FLEET_TOKEN&gt;</code>
+    <div class="sc-meta"><strong>Windows PowerShell:</strong></div>
+    <code class="cmd" id="joinWinCmd">irm https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/agent.py | python - --serve --bind 0.0.0.0 --port 18499 --token &lt;FLEET_TOKEN&gt;</code>
+    <div class="form-row">
+      <input id="regNodeId" placeholder="node_id (e.g. megapc)" />
+      <input id="regNodeIp" placeholder="Tailscale IP (e.g. 100.81.228.80)" />
+      <input id="regNodePort" value="18499" style="width:92px;" />
+      <select id="regNodeOs"><option value="linux">linux</option><option value="windows">windows</option><option value="darwin">macos</option></select>
+      <button type="button" class="btn sm primary" onclick="registerManualNode()">Register Node</button>
+    </div>
+  </div>
+  <div id="clipboardPanel" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Fleet Clipboard History (Win+V / Alt+V)</strong>
+      <button type="button" class="btn sm" onclick="toggleClipboardPanel(false)">Close</button>
+    </div>
+    <div class="form-row">
+      <input id="clipInput" style="flex:1;min-width:220px;" placeholder="Type text to sync to active computer clipboard..." />
+      <button type="button" class="btn sm primary" onclick="sendFleetClipboard()">Sync Clipboard</button>
+    </div>
+    <div id="clipHistoryList" class="sc-meta">No fleet clipboard entries yet.</div>
+  </div>
+</section>
+
 <section class="intent-wrap">
   <div class="intent-bar">
-    <input id="intentInput" data-action-id="act_intent_input" placeholder="State an OS intent (Cmd+K) — e.g. 'check systemd axon-fusen-router.service', 'list processes', 'read README.md', or 'test gpu1 policy'..." />
-    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="previewIntentFromInput()">Ghost Preview</button>
-    <button type="button" class="btn primary" data-action-id="act_run_intent" onclick="runIntentFromInput()">Run Intent</button>
+    <input id="intentInput" data-action-id="act_intent_input" placeholder="State an OS intent for gpumaster (Cmd+K) — e.g. 'show what is eating RAM and GPU temp', 'tile desktop window left', or 'draft a scratch note'..." />
+    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="compileAndPreviewIntent(true)">Ghost Preview</button>
+    <button type="button" class="btn primary" data-action-id="act_run_intent" onclick="compileAndPreviewIntent(false)">Run Intent</button>
   </div>
-  <!-- Law 3: Strictly 4 primary affordances at rest (3..5 Hick's Law, >=44px Fitts's Law) -->
+  <!-- Law 3: Strictly 4 primary intent affordances at rest (3..5 Hick's Law, >=44px Fitts's Law) -->
   <div class="affordances">
-    <button type="button" class="btn" data-action-id="act_probe_systemd" onclick="dispatchCapability('systemd.status','check',{unit:'axon-fusen-router.service'},'Systemd Router Service')">Systemd Status</button>
-    <button type="button" class="btn" data-action-id="act_probe_procs" onclick="dispatchCapability('proc.list','list',{limit:10},'Live Host Processes')">Top Processes</button>
-    <button type="button" class="btn" data-action-id="act_probe_desktop" onclick="dispatchCapability('desktop.surfaces','probe',{},'Desktop &amp; Surface Registry')">Desktop &amp; Surfaces</button>
-    <button type="button" class="btn ghost" data-action-id="act_ghost_layout" onclick="stageGhostLayoutMutation()">Ghost-Preview Layout</button>
+    <div class="aff-primary">
+      <button type="button" class="btn" data-action-id="act_probe_windows" onclick="dispatchFleet('desktop.windows','list',{},'Desktop Windows')">Desktop Windows</button>
+      <button type="button" class="btn" data-action-id="act_probe_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Metrics')">GPU-0 &amp; Metrics</button>
+      <button type="button" class="btn" data-action-id="act_probe_procs" onclick="dispatchFleet('proc.list','list',{limit:10},'Top Processes')">Top Processes</button>
+      <button type="button" class="btn ghost" data-action-id="act_ghost_fs" onclick="stageGhostFileWrite()">Ghost-Preview File</button>
+    </div>
+    <div class="ws-chips" id="workspaceChips"></div>
   </div>
 </section>
 
@@ -185,8 +240,8 @@ pre{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-ra
     <h2>3. Semantic Action Graph <span id="trustBadge" class="pill ok">TRUST: HIGH 0.99</span></h2>
     <div class="surface-card">
       <div class="sc-head">
-        <strong>Host OS Capability Bridge (Stage 1 + Stage 2)</strong>
-        <button type="button" class="btn danger" style="min-height:36px;padding:6px 10px;font-size:11.5px;" data-action-id="act_test_policy" onclick="testFailClosedPolicy()">Test GPU-1 Policy Block</button>
+        <strong>Host &amp; Fleet OS Bridge</strong>
+        <button type="button" class="btn sm danger" data-action-id="act_test_policy" onclick="testFailClosedPolicy()">Test GPU-1 Policy Block</button>
       </div>
       <div id="bridgeSummary" class="sc-meta">Loading live /v1/omnisurface/os/status...</div>
     </div>
@@ -202,9 +257,12 @@ pre{margin:0;background:#050811;border:1px solid rgba(148,163,184,.18);border-ra
 
 <script>
 const _timeline = [];
-let _pendingGhost = null;
+let _pendingPlan = null;
 let _activeModality = 'pointer_kb';
+let _activeNode = 'local';
+let _fleetState = null;
 let _lastStatus = null;
+let _sse = null;
 
 function esc(s){
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -217,6 +275,20 @@ window.setModality = function(mod){
   if (mod === 'dpad') document.body.classList.add('mod-dpad');
   document.querySelectorAll('.mod-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-mod') === mod));
   updateActionGraph();
+};
+
+window.togglePairPanel = function(force){
+  const el = document.getElementById('pairPanel');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : (el.style.display === 'none');
+  el.style.display = open ? 'flex' : 'none';
+};
+
+window.toggleClipboardPanel = function(force){
+  const el = document.getElementById('clipboardPanel');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : (el.style.display === 'none');
+  el.style.display = open ? 'flex' : 'none';
 };
 
 function updateTrustBadge(tier, conf, detail){
@@ -234,7 +306,8 @@ function updateActionGraph(){
     label: (el.textContent || el.getAttribute('placeholder') || '').trim().slice(0, 48),
   }));
   const graph = {
-    schema: 'omnisurface.action_graph.v1',
+    schema: 'omnisurface.action_graph.v2',
+    active_node: _activeNode,
     modality: _activeModality,
     node_count: nodes.length,
     parity_1_to_1: true,
@@ -256,18 +329,18 @@ function renderTimeline(){
     <div class="tl-item">
       <div class="tl-top">
         <strong style="font-size:12.5px;">${esc(ev.label)}</strong>
-        <span class="pill ${ev.ok ? 'ok' : 'deny'}">${ev.ok ? (ev.latency_ms + ' ms') : 'DENIED'}</span>
+        <span class="pill ${ev.ok ? 'ok' : 'deny'}">${ev.ok ? (esc(ev.node) + ' · ' + ev.latency_ms + ' ms') : 'DENIED'}</span>
       </div>
-      <div class="sc-meta">${esc(ev.capability)} · ${esc(ev.before_merkle.slice(0,10))} &rarr; ${esc(ev.after_merkle.slice(0,10))}</div>
-      ${ev.undoPatch ? `<button type="button" class="btn ghost" style="min-height:36px;padding:6px 10px;font-size:11.5px;align-self:flex-start;" onclick="undoTimelineEntry(${idx})">↩ 1-Click Undo</button>` : ''}
+      <div class="sc-meta">${esc(ev.capability)} · ${esc(String(ev.before_merkle || '').slice(0,10))} &rarr; ${esc(String(ev.after_merkle || '').slice(0,10))}</div>
+      ${ev.undoPatch ? `<button type="button" class="btn sm ghost" style="align-self:flex-start;" onclick="undoTimelineEntry(${idx})">&#8617; 1-Click Undo</button>` : ''}
     </div>
-  `).join('') || '<div class="sc-meta">Run any OS intent or Ghost Preview to populate the reversible timeline.</div>';
+  `).join('') || '<div class="sc-meta">Run any fleet OS intent or Ghost Preview to populate the reversible timeline.</div>';
 }
 
 function addCanvasCard(title, capability, dataObj, metaText, isDenied){
   const area = document.getElementById('canvasArea');
   if (!area) return;
-  const cid = 'surf_card_' + Date.now();
+  const cid = 'surf_card_' + Date.now() + '_' + Math.floor(Math.random()*999);
   const card = document.createElement('article');
   card.className = 'surface-card';
   card.setAttribute('data-action-id', cid);
@@ -286,89 +359,302 @@ function addCanvasCard(title, capability, dataObj, metaText, isDenied){
   updateActionGraph();
 }
 
-window.refreshBridgeStatus = async function(){
-  const r = await fetch('/v1/omnisurface/os/status');
-  const d = await r.json();
-  _lastStatus = d;
-  const mp = document.getElementById('merklePill');
-  if (mp) mp.textContent = 'Merkle: ' + String(d.merkle_root || '').slice(0, 12);
-  const bs = document.getElementById('bridgeSummary');
-  if (bs) {
-    const s1 = d.stage1_host_bridge || {};
-    const s2 = d.stage2_native_compositor || {};
-    bs.textContent = `Stage 1: ${(s1.allowed_capabilities||[]).length} capabilities (${(s1.desktop||{}).mode || 'virtual'}) · Audio: ${(s1.audio||{}).backend || 'virtual'} · Stage 2: ${s2.renderer_backend || 'wgpu'} · Surfaces: ${d.surface_count || 0}`;
-  }
+function addDesktopWindowsCard(nodeId, resObj, metaText){
+  const area = document.getElementById('canvasArea');
+  if (!area) return;
+  const wins = (resObj && resObj.windows) || [];
+  const cid = 'surf_windows_' + Date.now();
+  const card = document.createElement('article');
+  card.className = 'surface-card';
+  card.setAttribute('data-action-id', cid);
+  const rows = wins.map(w => {
+    const wid = String(w.window_id || '');
+    const bounds = Array.isArray(w.bounds) ? w.bounds.join(', ') : '';
+    return `
+      <div class="win-row" id="winrow_${esc(wid)}">
+        <div class="sc-head">
+          <strong>${esc(w.app_name || 'App')} &mdash; ${esc(w.title || wid)}</strong>
+          <span class="pill ${w.focused ? 'ok' : ''}">${w.focused ? 'FOCUSED' : 'IDLE'} · [${esc(bounds)}]</span>
+        </div>
+        <div class="win-actions">
+          <button type="button" class="btn sm" data-node="${esc(nodeId)}" data-win="${esc(wid)}" onclick="controlWindow(this.dataset.node,this.dataset.win,'focus')">Focus</button>
+          <button type="button" class="btn sm" data-node="${esc(nodeId)}" data-win="${esc(wid)}" onclick="controlWindow(this.dataset.node,this.dataset.win,'tile_left')">Tile Left</button>
+          <button type="button" class="btn sm" data-node="${esc(nodeId)}" data-win="${esc(wid)}" onclick="controlWindow(this.dataset.node,this.dataset.win,'tile_right')">Tile Right</button>
+          <button type="button" class="btn sm" data-node="${esc(nodeId)}" data-win="${esc(wid)}" onclick="controlWindow(this.dataset.node,this.dataset.win,'maximize')">Maximize</button>
+          <button type="button" class="btn sm primary" data-node="${esc(nodeId)}" data-win="${esc(wid)}" onclick="captureWindowTile(this.dataset.node,this.dataset.win)">&#128444; Live Tile</button>
+        </div>
+        <div class="tile-slot" id="tile_${esc(wid)}"></div>
+      </div>
+    `;
+  }).join('');
+  card.innerHTML = `
+    <div class="sc-head">
+      <strong>UI-Level Desktop Mirror &mdash; ${esc(nodeId)}</strong>
+      <span class="pill ok">${wins.length} windows · ${esc(resObj.source || 'native')}</span>
+    </div>
+    <div class="sc-meta">${esc(metaText)}</div>
+    ${rows || '<div class="sc-meta">No windows reported.</div>'}
+  `;
+  area.prepend(card);
+  while (area.children.length > 5) area.removeChild(area.lastChild);
+  const cc = document.getElementById('canvasCount');
+  if (cc) cc.textContent = area.children.length + ' active cards';
   updateActionGraph();
+}
+
+window.controlWindow = async function(nodeId, windowId, action){
+  await window.dispatchFleet('window.control', action, { window_id: windowId }, `Window ${action}: ${windowId}`, nodeId);
 };
 
-window.dispatchCapability = async function(capability, action, payload, label, undoPatch){
-  const r = await fetch('/v1/omnisurface/os/intent', {
+window.captureWindowTile = async function(nodeId, windowId){
+  const r = await fetch('/v1/omnisurface/fleet/intent', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ surface_id: 'surf_agent_hud', capability, action, payload: payload || {} }),
+    body: JSON.stringify({ target_node: nodeId, surface_id: 'surf_tile', capability: 'window.capture_tile', action: 'capture', payload: { window_id: windowId } }),
+  });
+  const d = await r.json();
+  const slot = document.getElementById('tile_' + windowId);
+  const imgUrl = d.ok && d.result ? String(d.result.image_data_url || '') : '';
+  if (slot && imgUrl.startsWith('data:image/')) {
+    slot.innerHTML = `<img class="tile-img" alt="Live Tile ${esc(windowId)}" src="${esc(imgUrl)}" />`;
+  } else {
+    addCanvasCard('Live Tile Capture: ' + windowId, 'window.capture_tile', d, 'Target: ' + nodeId, !d.ok);
+  }
+};
+
+function renderFleetBar(fl){
+  _fleetState = fl;
+  const bar = document.getElementById('fleetBar');
+  if (!bar) return;
+  const selfNode = fl.self_node || 'local';
+  if (_activeNode === 'local') _activeNode = selfNode;
+  const pills = [];
+  pills.push(`<button type="button" class="node-pill ${_activeNode === 'all' ? 'active' : ''}" data-action-id="act_node_all" onclick="selectFleetNode('all')"><span class="dot local"></span>All Fleet (${fl.online_count || 1} online)</button>`);
+  for (const n of (fl.nodes || [])) {
+    const nid = n.node_id;
+    const isAct = _activeNode === nid;
+    const cls = (isAct ? 'active ' : '') + (n.online ? '' : 'offline');
+    const dotCls = n.is_self || n.agent_status === 'agent_connected' ? 'local' : (n.online ? 'online' : 'off');
+    const tag = n.is_self ? 'local' : (n.agent_status === 'agent_connected' ? 'paired' : (n.os || 'peer'));
+    pills.push(`<button type="button" class="node-pill ${cls}" data-action-id="act_node_${esc(nid)}" data-node="${esc(nid)}" onclick="selectFleetNode(this.dataset.node)"><span class="dot ${dotCls}"></span>${esc(nid)} <span style="opacity:.75;font-weight:500;">(${esc(tag)})</span></button>`);
+  }
+  pills.push(`<button type="button" class="btn sm" data-action-id="act_pair_toggle" onclick="togglePairPanel()">+ Pair Machine</button>`);
+  pills.push(`<button type="button" class="btn sm" data-action-id="act_clip_toggle" onclick="toggleClipboardPanel()">Clipboard (Win+V)</button>`);
+  bar.innerHTML = pills.join('');
+
+  if (fl.join_commands) {
+    const jl = document.getElementById('joinLinuxCmd');
+    const jw = document.getElementById('joinWinCmd');
+    if (jl && fl.join_commands.linux_macos) jl.textContent = fl.join_commands.linux_macos;
+    if (jw && fl.join_commands.windows_powershell) jw.textContent = fl.join_commands.windows_powershell;
+  }
+
+  const wsBox = document.getElementById('workspaceChips');
+  if (wsBox) {
+    wsBox.innerHTML = (fl.workspaces || []).map(w => `<button type="button" class="ws-chip" data-ws="${esc(w.id)}" onclick="launchMissionWorkspace(this.dataset.ws)">${esc(w.name)}</button>`).join('');
+  }
+
+  const clBox = document.getElementById('clipHistoryList');
+  if (clBox) {
+    const hist = fl.clipboard_history || [];
+    clBox.innerHTML = hist.length
+      ? hist.map(c => `<div style="padding:5px 8px;background:#050811;border:1px solid var(--border);border-radius:7px;margin-top:4px;"><strong>${esc(c.source_node)}:</strong> ${esc(c.text)}</div>`).join('')
+      : '<div class="sc-meta">No fleet clipboard items yet. Sync text above to share across Tailscale computers.</div>';
+  }
+  updateActionGraph();
+}
+
+window.selectFleetNode = async function(nodeId){
+  _activeNode = nodeId;
+  const inp = document.getElementById('intentInput');
+  if (inp) inp.placeholder = `State an OS intent for ${nodeId} (Cmd+K) — e.g. 'show RAM and GPU temp', 'tile desktop window left', or 'draft scratch note'...`;
+  if (_fleetState) renderFleetBar(_fleetState);
+  await window.dispatchFleet('desktop.windows', 'list', {}, `Desktop Windows (${nodeId})`, nodeId);
+};
+
+window.launchMissionWorkspace = async function(wsId){
+  const ws = ((_fleetState && _fleetState.workspaces) || []).find(w => w.id === wsId);
+  if (!ws) return;
+  const tgt = wsId === 'ws_all_fleet' ? 'all' : _activeNode;
+  for (const st of (ws.pinned_intents || [])) {
+    await window.dispatchFleet(st.capability, st.action, st.payload || {}, st.label || st.capability, tgt);
+  }
+};
+
+window.registerManualNode = async function(){
+  const node_id = (document.getElementById('regNodeId') || {}).value || '';
+  const ip = (document.getElementById('regNodeIp') || {}).value || '';
+  const port = Number((document.getElementById('regNodePort') || {}).value || 18499);
+  const os_name = (document.getElementById('regNodeOs') || {}).value || 'linux';
+  const r = await fetch('/v1/omnisurface/fleet/register', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ node_id, ip, port, os: os_name }),
+  });
+  const d = await r.json();
+  addCanvasCard('Fleet Node Registration', 'fleet.register', d, 'Paired via Tailscale Hub', !d.ok);
+  await window.refreshFleet();
+};
+
+window.sendFleetClipboard = async function(){
+  const inp = document.getElementById('clipInput');
+  const txt = (inp && inp.value || '').trim();
+  if (!txt) return;
+  await window.dispatchFleet('clipboard.sync', 'write', { text: txt }, 'Fleet Clipboard Sync');
+  if (inp) inp.value = '';
+  await window.refreshFleet();
+};
+
+window.refreshFleet = async function(){
+  try {
+    const r = await fetch('/v1/omnisurface/fleet/nodes');
+    const fl = await r.json();
+    if (fl && fl.ok) renderFleetBar(fl);
+  } catch (e) {
+    /* keep UI calm */
+  }
+};
+
+window.refreshBridgeStatus = async function(){
+  try {
+    const r = await fetch('/v1/omnisurface/os/status');
+    const d = await r.json();
+    _lastStatus = d;
+    const mp = document.getElementById('merklePill');
+    if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
+    const bs = document.getElementById('bridgeSummary');
+    if (bs) {
+      const s1 = d.stage1_host_bridge || {};
+      const s2 = d.stage2_native_compositor || {};
+      const onlineCnt = (_fleetState && _fleetState.online_count) || 1;
+      bs.textContent = `Target: ${_activeNode} · Fleet online: ${onlineCnt} · Stage 1: ${(s1.allowed_capabilities||[]).length} caps (${(s1.desktop||{}).mode || 'virtual'}) · Stage 2: ${s2.renderer_backend || 'wgpu'}`;
+    }
+    updateActionGraph();
+  } catch (e) {
+    /* ignore */
+  }
+};
+
+window.dispatchFleet = async function(capability, action, payload, label, explicitNode){
+  const tgt = explicitNode || _activeNode || 'local';
+  const r = await fetch('/v1/omnisurface/fleet/intent', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ target_node: tgt, surface_id: 'surf_agent_hud', capability, action, payload: payload || {} }),
   });
   const d = await r.json();
   if (!r.ok || !d.ok) {
-    updateTrustBadge('POLICY DENIED', 1.0, d.error || 'Denied by fail-closed OSCapabilityPolicy');
-    addCanvasCard(label + ' — Policy Blocked', capability, d, 'HTTP ' + r.status + ' · Fail-Closed OS Policy Guard', true);
-    _timeline.unshift({ label: label + ' (Blocked)', capability, ok: false, latency_ms: 0, before_merkle: 'blocked', after_merkle: 'blocked' });
+    const isPolicy = r.status === 403 || d.code === 'POLICY_DENIED';
+    updateTrustBadge(isPolicy ? 'POLICY DENIED' : 'VERIFY', isPolicy ? 1.0 : 0.72, d.error || 'Peer requires agent');
+    addCanvasCard((label || capability) + (isPolicy ? ' — Policy Blocked' : ' — Peer Action Needed'), capability, d, `Node: ${tgt} · HTTP ${r.status}`, isPolicy);
+    _timeline.unshift({ label: (label || capability) + (isPolicy ? ' (Blocked)' : ' (Unpaired)'), node: tgt, capability, ok: false, latency_ms: 0, before_merkle: 'blocked', after_merkle: 'blocked' });
     renderTimeline();
     return d;
   }
-  updateTrustBadge('HIGH', 0.99, 'Verified live Linux OS Capability Bus response');
+  updateTrustBadge('HIGH', 0.99, `Verified live ${d.route || 'fleet'} response on ${d.target_node || tgt}`);
   const mp = document.getElementById('merklePill');
   if (mp && d.after_merkle) mp.textContent = 'Merkle: ' + String(d.after_merkle).slice(0, 12);
-  addCanvasCard(label, capability, d.result, `${d.latency_ms} ms · ${d.delta_bytes} B delta · Merkle ${String(d.after_merkle||'').slice(0,12)}`, false);
+
+  if (capability === 'desktop.windows' && d.result && Array.isArray(d.result.windows)) {
+    addDesktopWindowsCard(d.target_node || tgt, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`);
+  } else {
+    addCanvasCard(label || capability, `${d.target_node || tgt} · ${capability}`, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`, false);
+  }
   _timeline.unshift({
-    label,
+    label: label || capability,
+    node: d.target_node || tgt,
     capability,
     ok: true,
-    latency_ms: d.latency_ms,
+    latency_ms: d.latency_ms || 0,
     before_merkle: String(d.before_merkle || ''),
     after_merkle: String(d.after_merkle || ''),
-    undoPatch: undoPatch || null,
+    undoPatch: d.undo_patch || null,
   });
   renderTimeline();
   refreshBridgeStatus();
   return d;
 };
 
-window.stageGhostLayoutMutation = function(){
-  _pendingGhost = {
-    capability: 'agent.intent',
-    action: 'focus_workspace_tile',
-    payload: { bounds: [40, 40, 960, 540], title: 'Focused Diagnostic Tile', z_index: 25 },
-    undoPatch: { bounds: [24, 24, 420, 260], title: 'CerePack v3.1 Co-Pilot', z_index: 10 },
-    label: 'Workspace Tile Focus Mutation',
+window.stageGhostFileWrite = async function(){
+  const payload = { path: '/tmp/omnisurface_note.txt', content: 'OmniSurface Fleet Ghost-Preview verified at ' + new Date().toISOString() + '\n', dry_run: true };
+  const r = await fetch('/v1/omnisurface/fleet/intent', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ target_node: _activeNode, surface_id: 'surf_fs', capability: 'fs.write', action: 'write', payload }),
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) {
+    updateTrustBadge('VERIFY', 0.72, d.error || 'Dry-run file write preview unavailable');
+    addCanvasCard('Ghost-Preview File — Unavailable', 'fs.write', d, 'Node: ' + _activeNode, r.status === 403);
+    return;
+  }
+  const diffTxt = (d.result && d.result.diff) || '(new file preview)';
+  _pendingPlan = {
+    target_node: _activeNode,
+    backend: 'fs_write_ghost_preview',
+    steps: [{ capability: 'fs.write', action: 'write', payload: { path: payload.path, content: payload.content, dry_run: false }, label: 'Commit /tmp/omnisurface_note.txt (1-Click Rollback Ready)' }],
   };
+  renderGhostBanner('Ghost Preview: Gated File Write Diff (Law 5)', diffTxt, _pendingPlan.steps, _activeNode);
+};
+
+function renderGhostBanner(title, detailText, steps, targetNode){
   const gb = document.getElementById('ghostBanner');
   if (!gb) return;
   gb.style.display = 'block';
+  const stepHtml = (steps || []).map((s, i) => `<div>${i + 1}. <code>${esc(s.capability)}.${esc(s.action)}</code> &mdash; ${esc(s.label || '')}</div>`).join('');
   gb.innerHTML = `
     <div class="surface-card ghost-preview">
       <div class="sc-head">
-        <strong style="color:#fde047;">👻 Ghost Preview (Law 5 — Uncommitted Diff)</strong>
-        <span class="pill safe">Reversible 1-Click Undo Ready</span>
+        <strong style="color:#fde047;">${esc(title)}</strong>
+        <span class="pill safe">Target: ${esc(targetNode)} · 1-Click Undo Ready</span>
       </div>
-      <div class="sc-meta">Before: bounds [24,24,420,260], z=10 &rarr; After: bounds [40,40,960,540], z=25 ("Focused Diagnostic Tile")</div>
+      <div class="sc-meta">${stepHtml}</div>
+      ${detailText ? `<pre>${esc(detailText)}</pre>` : ''}
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button type="button" class="btn primary" onclick="commitGhostMutation()">✓ Apply Ghost Diff</button>
-        <button type="button" class="btn" onclick="dismissGhostMutation()">Cancel</button>
+        <button type="button" class="btn sm primary" onclick="commitPendingPlan()">&#10003; Apply Plan</button>
+        <button type="button" class="btn sm" onclick="dismissGhostPlan()">Cancel</button>
       </div>
     </div>
   `;
   updateTrustBadge('VERIFY', 0.92, 'Ghost Preview staged — review before/after diff before applying');
+}
+
+window.compileAndPreviewIntent = async function(forcePreview){
+  const txt = ((document.getElementById('intentInput') || {}).value || '').trim();
+  if (!txt) { await window.stageGhostFileWrite(); return; }
+  const r = await fetch('/v1/omnisurface/fleet/compile-intent', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ goal: txt, target_node: _activeNode, use_llm: true }),
+  });
+  const c = await r.json();
+  if (!r.ok || !c.ok) {
+    updateTrustBadge('POLICY DENIED', 1.0, c.error || 'Intent compiler policy block');
+    addCanvasCard('Intent Compiler — Policy Blocked', 'compile-intent', c, 'HTTP ' + r.status, true);
+    return;
+  }
+  const plan = { target_node: c.target_node || _activeNode, backend: c.compiler_backend, steps: c.steps || [] };
+  if (forcePreview || c.requires_ghost_preview) {
+    _pendingPlan = plan;
+    renderGhostBanner(`Ghost Preview (${c.compiler_backend})`, JSON.stringify(plan.steps, null, 2), plan.steps, plan.target_node);
+    return;
+  }
+  for (const st of plan.steps) {
+    await window.dispatchFleet(st.capability, st.action, st.payload || {}, st.label || st.capability, plan.target_node);
+  }
 };
 
-window.commitGhostMutation = async function(){
-  if (!_pendingGhost) return;
-  const g = _pendingGhost;
-  window.dismissGhostMutation();
-  await window.dispatchCapability(g.capability, g.action, g.payload, g.label, g.undoPatch);
+window.commitPendingPlan = async function(){
+  if (!_pendingPlan) return;
+  const plan = _pendingPlan;
+  window.dismissGhostPlan();
+  for (const st of (plan.steps || [])) {
+    await window.dispatchFleet(st.capability, st.action, st.payload || {}, st.label || st.capability, plan.target_node);
+  }
 };
 
-window.dismissGhostMutation = function(){
-  _pendingGhost = null;
+window.dismissGhostPlan = function(){
+  _pendingPlan = null;
   const gb = document.getElementById('ghostBanner');
   if (gb) { gb.style.display = 'none'; gb.innerHTML = ''; }
 };
@@ -376,59 +662,35 @@ window.dismissGhostMutation = function(){
 window.undoTimelineEntry = async function(idx){
   const ev = _timeline[idx];
   if (!ev || !ev.undoPatch) return;
-  await window.dispatchCapability('agent.intent', 'undo_restore', ev.undoPatch, '↩ Undo: ' + ev.label, null);
+  const up = ev.undoPatch;
+  await window.dispatchFleet(up.capability, up.action, up.payload || {}, 'Undo: ' + ev.label, ev.node);
 };
 
 window.testFailClosedPolicy = function(){
-  window.dispatchCapability('systemd.status', 'check', { unit: 'cere-t4.service' }, 'GPU-1 Isolation Guard Test');
+  window.dispatchFleet('systemd.status', 'check', { unit: 'cere-t4.service' }, 'GPU-1 Isolation Guard Test', 'local');
 };
 
-function parseNaturalIntent(txt){
-  const low = String(txt || '').toLowerCase();
-  if (low.includes('gpu1') || low.includes('cere-t4') || low.includes('shadow')) {
-    return { capability: 'systemd.status', action: 'check', payload: { unit: 'cere-t4.service' }, label: 'Safety Policy Probe' };
-  }
-  if (low.includes('docker')) {
-    return { capability: 'docker.ps', action: 'list', payload: {}, label: 'Docker Containers' };
-  }
-  if (low.includes('proc') || low.includes('process') || low.includes('cpu')) {
-    return { capability: 'proc.list', action: 'list', payload: { limit: 12 }, label: 'Host Processes' };
-  }
-  if (low.includes('audio') || low.includes('pipewire')) {
-    return { capability: 'audio.pipewire', action: 'probe', payload: {}, label: 'PipeWire Audio Sinks' };
-  }
-  if (low.includes('read ')) {
-    const p = txt.slice(low.indexOf('read ') + 5).trim() || '/home/cklaus/projects/axon/README.md';
-    return { capability: 'fs.read', action: 'read', payload: { path: p, max_bytes: 2048 }, label: 'Read File: ' + p };
-  }
-  if (low.includes('systemd') || low.includes('service')) {
-    return { capability: 'systemd.status', action: 'check', payload: { unit: 'axon-fusen-router.service' }, label: 'Systemd Service Check' };
-  }
-  return { capability: 'desktop.surfaces', action: 'probe', payload: {}, label: 'Surface Registry Snapshot' };
+function startLiveEventStream(){
+  const pill = document.getElementById('liveSsePill');
+  if (typeof EventSource === 'undefined') return;
+  try {
+    _sse = new EventSource('/v1/omnisurface/fleet/events');
+    _sse.onmessage = function(ev){
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        const m = d.metrics || {};
+        const g0 = m.gpu0 || {};
+        const gTxt = g0.available ? `GPU-0 ${g0.temp_c}°C · ${g0.util_pct}%` : `Load ${m.load_1m || 0}`;
+        if (pill) pill.textContent = `LIVE ${gTxt} · RAM ${m.mem_used_pct || 0}%`;
+        const mp = document.getElementById('merklePill');
+        if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
+      } catch (e) { /* ignore malformed tick */ }
+    };
+    _sse.onerror = function(){
+      if (pill && pill.textContent.indexOf('LIVE') === -1) pill.textContent = 'SSE: reconnecting...';
+    };
+  } catch (e) { /* ignore */ }
 }
-
-window.previewIntentFromInput = function(){
-  const txt = (document.getElementById('intentInput') || {}).value || '';
-  if (!txt.trim()) { window.stageGhostLayoutMutation(); return; }
-  const parsed = parseNaturalIntent(txt);
-  _pendingGhost = { ...parsed, undoPatch: null };
-  const gb = document.getElementById('ghostBanner');
-  if (!gb) return;
-  gb.style.display = 'block';
-  gb.innerHTML = `
-    <div class="surface-card ghost-preview">
-      <div class="sc-head"><strong style="color:#fde047;">👻 Intent Ghost Preview</strong><span class="pill safe">${esc(parsed.capability)}</span></div>
-      <div class="sc-meta">Will dispatch <code>${esc(parsed.capability)}.${esc(parsed.action)}</code> with payload <code>${esc(JSON.stringify(parsed.payload))}</code></div>
-      <div style="display:flex;gap:8px;"><button type="button" class="btn primary" onclick="commitGhostMutation()">✓ Execute</button><button type="button" class="btn" onclick="dismissGhostMutation()">Cancel</button></div>
-    </div>
-  `;
-};
-
-window.runIntentFromInput = function(){
-  const txt = (document.getElementById('intentInput') || {}).value || '';
-  const parsed = parseNaturalIntent(txt);
-  window.dispatchCapability(parsed.capability, parsed.action, parsed.payload, parsed.label);
-};
 
 window.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -436,12 +698,18 @@ window.addEventListener('keydown', e => {
     const inp = document.getElementById('intentInput');
     if (inp) inp.focus();
   }
+  if (e.altKey && e.key.toLowerCase() === 'v') {
+    e.preventDefault();
+    window.toggleClipboardPanel();
+  }
 });
 
 (async function boot(){
+  startLiveEventStream();
+  await window.refreshFleet();
   await window.refreshBridgeStatus();
-  await window.dispatchCapability('desktop.surfaces', 'probe', {}, 'Live Surface Registry');
-  await window.dispatchCapability('systemd.status', 'check', { unit: 'axon-fusen-router.service' }, 'Host Router Health');
+  await window.dispatchFleet('desktop.windows', 'list', {}, 'UI-Level Desktop Mirror');
+  await window.dispatchFleet('sys.metrics', 'probe', {}, 'GPU-0 & Host Telemetry');
 })();
 </script>
 </body>
@@ -492,7 +760,7 @@ def run_self_test() -> dict[str, Any]:
     if not checks["manifest_and_inline_js_node_check_ok"]:
         wrong_acc += 1
 
-    # 3. All 5 OmniSurface Laws present (Canvas/Timeline/Inspector, Action Graph, >=44px targets, Modalities, Ghost+Undo+Trust)
+    # 3. All 5 OmniSurface Laws + Tailscale Fleet Mesh + Foldable Grid verified
     laws_ok = (
         "Fluid Canvas" in html_s
         and "Timeline" in html_s
@@ -501,12 +769,18 @@ def run_self_test() -> dict[str, Any]:
         and "Ghost Preview" in html_s
         and "1-Click Undo" in html_s
         and "TRUST:" in html_s
+        and "minmax(0,1.25fr) minmax(0,0.95fr) minmax(0,1.1fr)" in html_s
+        and "@media(min-width:640px) and (max-width:1080px)" in html_s
         and "/v1/omnisurface/os/status" in html_s
-        and "/v1/omnisurface/os/intent" in html_s
+        and "/v1/omnisurface/fleet/nodes" in html_s
+        and "/v1/omnisurface/fleet/intent" in html_s
+        and "/v1/omnisurface/fleet/compile-intent" in html_s
+        and "/v1/omnisurface/fleet/events" in html_s
+        and "window.capture_tile" in html_s
         and "blockingModal" not in html_s
     )
-    checks["all_5_omnisurface_laws_verified"] = laws_ok
-    if not checks["all_5_omnisurface_laws_verified"]:
+    checks["all_5_omnisurface_laws_and_fleet_mesh_verified"] = laws_ok
+    if not checks["all_5_omnisurface_laws_and_fleet_mesh_verified"]:
         wrong_acc += 1
 
     return {
@@ -518,7 +792,7 @@ def run_self_test() -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="OmniSurface 5-Law Fluid OS Workspace Web App")
+    ap = argparse.ArgumentParser(description="OmniSurface 5-Law Fluid OS & Tailscale Fleet Mesh Web App")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
