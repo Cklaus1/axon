@@ -8,6 +8,10 @@ description = "Axon OS containment supervisor — run untrusted programs under a
 name = "axon-os"
 path = "src/main.rs"
 
+[[bin]]
+name = "axond"
+path = "src/bin/axond.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"

@@ -10,6 +10,7 @@
 //! `AxonCoreRuntime` (S6), and the CLI (S7).
 
 pub mod approval;
+pub mod axond;
 pub mod cli;
 pub mod coalition;
 pub mod corrigible;
