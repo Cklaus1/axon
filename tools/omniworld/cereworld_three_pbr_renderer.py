@@ -370,8 +370,8 @@ function groundHeightAt(x, z){
   const hill = Math.max(0, (d - 16.0) * 0.075);
   const wave = Math.sin(x * 0.065) * Math.cos(z * 0.065) * 1.45 + Math.sin(x * 0.13 - z * 0.09) * 0.55;
   const yBase = Math.max(-0.2, Math.min(7.5, hill + wave * Math.min(1.0, (d - 15.0) / 14.0)));
-  if (dBoss < 11.8) return 1.05;
-  if (dBoss < 15.8) { const t = (dBoss - 11.8) / 4.0; return 1.05 * (1 - t) + yBase * t; }
+  if (dBoss < 16.0) return 1.05;
+  if (dBoss < 19.5) { const t = (dBoss - 16.0) / 3.5; return 1.05 * (1 - t) + yBase * t; }
   return yBase;
 }
 
@@ -631,7 +631,7 @@ function buildMedievalLodge(x, z, rotY, label){
   return g;
 }
 buildMedievalLodge(-20.5, -14.5, 0.65, 'Emerald Sanctum Hearth Inn');
-buildMedievalLodge(18.5, 16.5, -2.35, 'Sanctum Blacksmith Forge');
+buildMedievalLodge(23.5, 5.5, -1.55, 'Sanctum Blacksmith Forge');
 buildMedievalLodge(-21.0, 18.0, 2.4, 'Ironhaven Bazaar Pavilion');
 buildMedievalLodge(22.0, 19.0, -2.35, 'Starlight Observatory Spire');
 
@@ -690,9 +690,9 @@ const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, pha
       const rad = 17.5 + rnd() * 44.0;
       x = Math.cos(ang) * rad;
       z = Math.sin(ang) * rad;
-      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0 && Math.hypot(x - 24.0, z + 18.0) > 15.5 && Math.hypot(x - 5.4, z - 7.6) > 8.5) break;
+      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0 && Math.hypot(x - 24.0, z + 18.0) > 19.5 && Math.hypot(x - 5.4, z - 7.6) > 8.5) break;
     }
-    if (Math.hypot(x - 24.0, z + 18.0) < 15.5 || Math.hypot(x - 5.4, z - 7.6) < 8.5) { x = -34.0; z = 26.0; }
+    if (Math.hypot(x - 24.0, z + 18.0) < 19.5 || Math.hypot(x - 5.4, z - 7.6) < 8.5) { x = -34.0; z = 26.0; }
     const y = groundHeightAt(x, z);
     const sc = 0.75 + rnd() * 0.95;
     const ph = rnd() * Math.PI * 2;
@@ -1404,14 +1404,14 @@ function buildEnemy3D(enemy){
 {
   const arenaY = groundHeightAt(24.0, -18.0) + 0.02;
   const arenaFloor = new THREE.Mesh(
-    new THREE.CircleGeometry(11.6, 48),
+    new THREE.CircleGeometry(15.8, 48),
     new THREE.MeshStandardMaterial({ color: 0x16121d, roughness: 0.85, metalness: 0.25 })
   );
   arenaFloor.rotation.x = -Math.PI / 2;
   arenaFloor.position.set(24.0, arenaY, -18.0);
   scene.add(arenaFloor);
   const lavaRing = new THREE.Mesh(
-    new THREE.RingGeometry(10.6, 11.35, 48),
+    new THREE.RingGeometry(14.6, 15.4, 48),
     new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0xff5a1f, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.1, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
   );
   lavaRing.rotation.x = -Math.PI / 2;
@@ -2723,8 +2723,8 @@ window.__cereCameraPreset = (preset) => {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.95;
-    goalTarget = target = [playerX + 0.06, playerY + 1.44, playerZ];
-    yaw = -2.95; pitch = -0.16; dist = 1.28;
+    goalTarget = target = [playerX + 0.05, playerY + 1.50, playerZ];
+    yaw = -2.95; pitch = -0.18; dist = 1.12;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
