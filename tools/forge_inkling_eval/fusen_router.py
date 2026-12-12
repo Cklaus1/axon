@@ -8207,6 +8207,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/telemetry/mi-summary" or self.path.startswith("/v1/omnisurface/telemetry/mi-summary?"):
+                try:
+                    _ensure_omniworld_path()
+                    from mi_telemetry_sdk import get_mi_telemetry_collector  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mi_telemetry_collector().summarize()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"telemetry/mi-summary: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mirooms/messages" or self.path.startswith("/v1/omnisurface/mirooms/messages?"):
                 try:
                     import urllib.parse as _up
@@ -10073,6 +10080,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"{self.path}: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/telemetry/ingest":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from mi_telemetry_sdk import MiTelemetryPolicyError, get_mi_telemetry_collector  # type: ignore[import-not-found]
+                    res = get_mi_telemetry_collector().ingest(body)
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except MiTelemetryPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"telemetry/ingest: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omnisurface/mimouse/config":
                 raw_in = self.rfile.read(length)

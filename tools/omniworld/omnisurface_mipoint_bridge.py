@@ -297,9 +297,28 @@ class MiPointEngine:
                 ):
                     ans_point_xy = [int(round(float(raw_pxy[0]))), int(round(float(raw_pxy[1])))]
                 self._ask_point["answer"] = {"action_id": ans_aid, "label": ans_lbl, "rect": ans_rect, "point_xy": ans_point_xy, "ts": round(time.time(), 3)}
+                # Auto-harvest UI-grounding DPO when user points at a different element than highlighted
+                active_aids = [str(m.get("target", {}).get("action_id") or "") for m in self._marks.values() if m.get("target", {}).get("action_id")]
                 self._rev += 1
                 out = copy.deepcopy(self._ask_point)
                 rev = self._rev
+            if active_aids and ans_aid and ans_aid not in active_aids and not cmd.get("_skip_telemetry"):
+                try:
+                    import os as _os
+                    if _os.environ.get("MI_TELEMETRY", "local").strip().lower() != "off":
+                        from mi_telemetry_sdk import get_mi_telemetry_collector  # type: ignore[import-not-found]
+                        get_mi_telemetry_collector().ingest({
+                            "app": "mipoint",
+                            "event": "tap_override",
+                            "latency_ms": 0.0,
+                            "outcome": "override",
+                            "predicted": active_aids[-1],
+                            "user_override": ans_aid,
+                            "chosen": ans_aid,
+                            "rejected": active_aids[-1],
+                        })
+                except Exception:
+                    pass
             return {"ok": True, "id": req_id, "protocol": PROTOCOL, "rev": rev, "ask_point": out}
 
         raise ValueError(f"Unsupported mp/1 action {action!r}")
