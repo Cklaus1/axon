@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{fence, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -533,15 +533,21 @@ pub unsafe fn submit_aql_packet_and_ring_doorbell_with_mode(
     let slot = (pkt_idx as usize) & (ring_len_packets - 1);
     let dst = ring_base.add(slot);
 
-    // Copy packet body with header initially invalid, then publish header with Release ordering
-    // (per HSA AQL specification so the CP never observes a partially written packet!).
+    // Copy packet body with header initially invalid, then publish header+setup together
+    // via a single atomic 32-bit Release store so the CP never sees a partially-written packet
+    // (per HSA AQL spec & Axon Metal v0.4 V11).
     let mut staged = *packet;
     let final_header = staged.header;
+    let final_setup = staged.setup;
     staged.header = HSA_PACKET_TYPE_INVALID;
+    staged.setup = 0;
     std::ptr::write_volatile(dst, staged);
-    fence(Ordering::Release);
-    let hdr_atomic = &*(dst as *const AtomicU16);
-    hdr_atomic.store(final_header, Ordering::Release);
+    // Atomic 32-bit store: low 16 bits = header, high 16 bits = setup
+    let hdr_setup_atomic = &*(dst as *const AtomicU32);
+    hdr_setup_atomic.store(
+        (final_header as u32) | ((final_setup as u32) << 16),
+        Ordering::Release,
+    );
     // Hardware store fence before MMIO doorbell so WC/coherent memory writes are globally visible to CP
     fence(Ordering::SeqCst);
     #[cfg(target_arch = "x86_64")]
@@ -557,6 +563,12 @@ pub unsafe fn submit_aql_packet_and_ring_doorbell_with_mode(
         pkt_idx
     };
     std::ptr::write_volatile(doorbell_reg, db_val);
+    // Flush write-combining doorbell MMIO immediately so the CP sees the ring update.
+    fence(Ordering::SeqCst);
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_sfence();
+    }
     Ok(pkt_idx)
 }
 

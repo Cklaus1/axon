@@ -39,8 +39,8 @@ pub struct AmdHsaKernelDescriptor {
 const _: () = assert!(std::mem::size_of::<AmdHsaKernelDescriptor>() == 64);
 
 impl AmdHsaKernelDescriptor {
-    /// Construct a valid `gfx1151` (RDNA 3.5 Wave32) kernel descriptor with `kernel_code_entry_byte_offset = 64`
-    /// so raw machine code placed immediately after this 64-byte header can be dispatched directly via AQL.
+    /// Construct a valid `gfx1151` (RDNA 3.5 Wave32) kernel descriptor with `kernel_code_entry_byte_offset = 256`
+    /// so raw machine code placed after the 256-byte aligned entry PC can be dispatched directly via AQL.
     pub fn new_gfx1151_wave32(
         kernarg_size: u32,
         vgpr_count: u32,
@@ -188,9 +188,65 @@ impl Rdna35Asm {
         self.emit(0xBF89_03F7);
     }
 
-    /// `s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)` -> `0xBF890000`
+    /// `s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)` -> `0xBF890000` followed by `s_waitcnt_vscnt null, 0`
+    /// so VMEM stores are always drained before `s_endpgm`.
     pub fn s_waitcnt_all(&mut self) {
         self.emit(0xBF89_0000);
+        self.s_waitcnt_vscnt0();
+    }
+
+    /// `s_waitcnt_vscnt null, cnt` -> `0xBC7C_0000 | (cnt & 0x3F)`
+    pub fn s_waitcnt_vscnt(&mut self, cnt: u8) {
+        self.emit(0xBC7C_0000u32 | ((cnt as u32) & 0x3F));
+    }
+
+    /// `s_waitcnt_vscnt null, 0` (drain all VMEM stores)
+    pub fn s_waitcnt_vscnt0(&mut self) {
+        self.s_waitcnt_vscnt(0);
+    }
+
+    /// `s_waitcnt_depctr imm16` -> `0xBF88_0000 | imm16`
+    pub fn s_waitcnt_depctr(&mut self, imm16: u16) {
+        self.emit(0xBF88_0000u32 | (imm16 as u32));
+    }
+
+    /// `s_waitcnt_depctr vmcnt(0) vsrc0` -> depctr encoding `0xFF83`
+    pub fn s_waitcnt_depctr_vm_vsrc0(&mut self) {
+        self.s_waitcnt_depctr(0xFF83);
+    }
+
+    /// `s_waitcnt_depctr smemcnt(0) sdst0` -> depctr encoding `0xFF9E`
+    pub fn s_waitcnt_depctr_sa_sdst0(&mut self) {
+        self.s_waitcnt_depctr(0xFF9E);
+    }
+
+    /// `s_waitcnt_depctr vmcnt(0) vdst0` -> depctr encoding `0x0F9F`
+    pub fn s_waitcnt_depctr_va_vdst0(&mut self) {
+        self.s_waitcnt_depctr(0x0F9F);
+    }
+
+    /// `s_code_end` -> `0xBF9F_0000` (terminates SQ I-cache prefetch; prevents fault past `s_endpgm`)
+    pub fn s_code_end(&mut self) {
+        self.emit(0xBF9F_0000);
+    }
+
+    /// Emit at least 16 `s_code_end` words (64 bytes) then pad `self.words.len()` to a multiple
+    /// of 16 words (64-byte cacheline boundary) so SQ I-cache prefetch past `s_endpgm` never faults.
+    /// All padding words are also `s_code_end` so the last word is always `0xBF9F_0000`.
+    pub fn emit_icache_pad(&mut self) {
+        // Emit 16 s_code_end words unconditionally.
+        for _ in 0..16 {
+            self.s_code_end();
+        }
+        // Pad to the next 64-byte (16-word) cacheline boundary using s_code_end words
+        // so the final word is always s_code_end (0xBF9F_0000).
+        let remainder = self.words.len() % 16;
+        if remainder != 0 {
+            let pad = 16 - remainder;
+            for _ in 0..pad {
+                self.s_code_end();
+            }
+        }
     }
 
     /// `s_endpgm` -> `0xBFB00000`
@@ -883,6 +939,7 @@ impl RdnaFnCompiler {
         }
         fc.asm.s_waitcnt_all();
         fc.asm.s_endpgm();
+        fc.asm.emit_icache_pad();
 
         let code_bytes = fc.asm.to_bytes();
         // RDNA 3.5 CP requires 256-byte alignment for kernel instruction entry PC:
@@ -1350,6 +1407,11 @@ fn finalize_rdna35_artifact_lds(
     enable_wg_id_y: bool,
     t0: Instant,
 ) -> Rdna35KernelArtifact {
+    // If the last emitted word is `s_endpgm` (0xBFB0_0000), append the icache padding.
+    let mut asm = asm;
+    if asm.words.last().copied() == Some(0xBFB0_0000) {
+        asm.emit_icache_pad();
+    }
     let code_bytes = asm.to_bytes();
     let desc = AmdHsaKernelDescriptor::new_gfx1151_wave32_nd(
         kernarg_size,
@@ -8210,7 +8272,11 @@ def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
         assert!(art.external_tools_invoked.is_empty());
         assert_eq!(art.target_gpu, "gfx1151");
         assert_eq!(art.kfd_kernel_object_bytes.len(), 256 + art.instruction_words.len() * 4);
-        assert_eq!(*art.instruction_words.last().unwrap(), 0xBFB0_0000); // s_endpgm
+        // After icache padding, the last word is s_code_end (0xBF9F_0000)
+        assert_eq!(*art.instruction_words.last().unwrap(), 0xBF9F_0000); // s_code_end
+        // s_endpgm and s_waitcnt_vscnt null, 0 must be present
+        assert!(art.instruction_words.contains(&0xBFB0_0000), "missing s_endpgm");
+        assert!(art.instruction_words.contains(&0xBC7C_0000), "missing s_waitcnt_vscnt null, 0");
 
         // Fail-closed check: mixed I32 * F64 must be rejected rather than silently miscompiled
         let bad_py = r#"
@@ -8243,6 +8309,8 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             assert!(dis.contains("v_fma_f64"), "missing fused hardware v_fma_f64 in:\n{dis}");
             assert!(dis.contains("global_store_b64"), "missing global_store_b64 in:\n{dis}");
             assert!(dis.contains("s_endpgm"), "missing s_endpgm in:\n{dis}");
+            assert!(dis.contains("s_waitcnt_vscnt null, 0x0"), "missing s_waitcnt_vscnt null, 0x0 in:\n{dis}");
+            assert!(dis.contains("s_code_end"), "missing s_code_end in:\n{dis}");
             assert!(!dis.contains("<unknown>"), "invalid gfx1151 opcode in:\n{dis}");
             // Verify Fix #4: 2 batched global_load_b64 before ONE s_waitcnt vmcnt(0) + CSE'd single v_lshlrev_b32!
             assert_eq!(dis.matches("global_load_b64").count(), 2, "expected 2 global_load_b64:\n{dis}");
@@ -8255,6 +8323,18 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             let last_load = dis.rfind("global_load_b64").unwrap();
             let vm_wait = dis.find("s_waitcnt vmcnt(0)").unwrap();
             assert!(last_load < vm_wait, "both global_load_b64 must issue before s_waitcnt vmcnt(0):\n{dis}");
+            // Bit-exact check of s_waitcnt_depctr variants
+            {
+                let mut asm = Rdna35Asm::default();
+                asm.s_waitcnt_depctr_vm_vsrc0();
+                assert_eq!(asm.words[0], 0xBF88_0000u32 | 0xFF83u32, "s_waitcnt_depctr_vm_vsrc0 encoding");
+                asm.words.clear();
+                asm.s_waitcnt_depctr_sa_sdst0();
+                assert_eq!(asm.words[0], 0xBF88_0000u32 | 0xFF9Eu32, "s_waitcnt_depctr_sa_sdst0 encoding");
+                asm.words.clear();
+                asm.s_waitcnt_depctr_va_vdst0();
+                assert_eq!(asm.words[0], 0xBF88_0000u32 | 0x0F9Fu32, "s_waitcnt_depctr_va_vdst0 encoding");
+            }
         }
     }
 
@@ -8312,7 +8392,10 @@ def bad_mix(x: list[float], y: list[float], n: int) -> None:
             &int4_m4_sk4, &int4_m4_sk8, &int4_k256_m4_r4, &int4_r2, &nvfp4_gu_swi_dyn, &argmax_top2_m,
         ] {
             assert!(a.external_tools_invoked.is_empty());
-            assert_eq!(*a.instruction_words.last().unwrap(), 0xBFB0_0000);
+            // After icache padding, the last word is s_code_end (0xBF9F_0000)
+            assert_eq!(*a.instruction_words.last().unwrap(), 0xBF9F_0000); // s_code_end
+            assert!(a.instruction_words.contains(&0xBFB0_0000), "missing s_endpgm");
+            assert!(a.instruction_words.contains(&0xBC7C_0000), "missing s_waitcnt_vscnt null, 0");
         }
 
         if Path::new("/usr/bin/llvm-objdump-21").is_file() {
