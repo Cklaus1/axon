@@ -2719,10 +2719,10 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 21.6; playerZ = -16.8; playerY = groundHeightAt(playerX, playerZ);
+    playerX = 22.2; playerZ = -19.8; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [22.9, groundHeightAt(22.9, -17.4) + 1.35, -17.4];
-    yaw = -1.08; pitch = 0.14; dist = 5.1;
+    goalTarget = target = [23.1, groundHeightAt(23.1, -18.9) + 1.35, -18.9];
+    yaw = -2.45; pitch = 0.14; dist = 5.1;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }

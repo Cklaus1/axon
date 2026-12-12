@@ -870,13 +870,18 @@ def run_live_taste_benchmark(
 
         # 1. Fetch live Mel Kokoro-82M voice WAV
         voice_wav = tmp_dir / "mel_live_kokoro.wav"
-        v_code, v_bytes = _http_json(
-            f"{base_url}/v1/audio/speech",
-            method="POST",
-            body={"input": "Welcome back to the Emerald Sanctum. Watch the eastern ridge, the wraiths are stirring.", "voice": "af_heart", "response_format": "wav"},
-            timeout=25.0,
-        )
-        if v_code == 200 and v_bytes[:4] == b"RIFF":
+        try:
+            v_code, v_bytes = _http_json(
+                f"{base_url}/v1/audio/speech",
+                method="POST",
+                body={"model": "kokoro", "input": "Welcome back to the Emerald Sanctum. Watch the eastern ridge, the wraiths are stirring.", "voice": "af_heart", "response_format": "wav"},
+                timeout=25.0,
+            )
+            speech_ok = v_code == 200 and v_bytes[:4] == b"RIFF"
+        except Exception:
+            # Transient speech timeout/connection error falls back cleanly.
+            speech_ok = False
+        if speech_ok:
             voice_wav.write_bytes(v_bytes)
         else:
             # Fallback to existing Kokoro sample on media dir if speech endpoint unavailable
