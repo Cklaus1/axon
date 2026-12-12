@@ -8118,6 +8118,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, **get_rsi_telemetry().summary()}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/summary: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mipoint/state":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mipoint_bridge import get_mipoint_engine  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({"ok": True, **get_mipoint_engine().get_snapshot()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mipoint/state: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mirooms/overview":
                 try:
                     _ensure_omniworld_path()
@@ -9910,6 +9917,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/feedback: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/mipoint/mp1":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mipoint_bridge import MiPointPolicyError, get_mipoint_engine  # type: ignore[import-not-found]
+                    res = get_mipoint_engine().handle_mp1(body)
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except MiPointPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mipoint/mp1: {exc}"}).encode("utf-8"))
                 return
             elif self.path in ("/v1/omnisurface/mirooms/send", "/v1/omnisurface/mirooms/ack"):
                 raw_in = self.rfile.read(length)

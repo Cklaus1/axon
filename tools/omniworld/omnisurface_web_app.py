@@ -232,6 +232,13 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .dropzone{border:2px dashed rgba(96,165,250,.5);border-radius:10px;padding:14px;text-align:center;background:#070d1c;color:var(--muted);cursor:pointer}
 .lock-screen{position:fixed;inset:0;z-index:90;display:none;align-items:center;justify-content:center;background:rgba(5,8,17,.96);backdrop-filter:blur(18px)}
 .lock-card{background:var(--panel);border:1px solid var(--accent);border-radius:16px;padding:24px;width:min(380px,92vw);display:flex;flex-direction:column;gap:12px;text-align:center}
+/* MiPoint mp/1 Click-Through Visual Co-Pilot Overlay (never steals focus or blocks clicks) */
+.mp-layer{position:fixed;inset:0;z-index:80;pointer-events:none;overflow:hidden}
+.mp-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.mp-ring{position:absolute;border-radius:14px;border:3px solid var(--accent);box-shadow:0 0 0 4px rgba(94,234,212,.22),0 0 22px rgba(94,234,212,.55);pointer-events:none;animation:mpPulse 1.4s ease-in-out infinite}
+@keyframes mpPulse{0%,100%{transform:scale(1);opacity:.95}50%{transform:scale(1.03);opacity:1}}
+.mp-callout{position:absolute;max-width:min(310px,calc(100vw - 24px));background:rgba(11,17,32,.96);border:1.5px solid var(--gold);border-radius:12px;padding:10px 12px;color:#fff;font-size:12.5px;box-shadow:0 12px 30px rgba(0,0,0,.6);pointer-events:auto;display:flex;flex-direction:column;gap:6px}
+.mp-ask-bar{position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:85;background:rgba(11,17,32,.97);border:2px solid var(--accent);border-radius:999px;padding:8px 16px;display:none;align-items:center;gap:10px;box-shadow:0 10px 28px rgba(0,0,0,.6);pointer-events:auto}
 @media(min-width:640px) and (max-width:1079px){
   .brand-word{display:inline}
   .workspace{grid-template-columns:minmax(0,1.2fr) minmax(0,0.95fr);padding:6px 16px 96px}
@@ -300,6 +307,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <button type="button" class="btn sm" onclick="toggleDrawer('appGridPanel', false)">Close</button>
     </div>
     <div class="app-grid">
+      <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);startMiPointTour()"><span class="app-ico">&#127919;</span><span>MiPoint Tour</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);setMobileZone('canvas');openMiRoomsApp()"><span class="app-ico">&#128172;</span><span>MiRooms</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFileExplorer('/home/cklaus/projects/axon')"><span class="app-ico">&#128193;</span><span>Files Explorer</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFullTextSearch()"><span class="app-ico">&#128269;</span><span>FTS5 Search</span></button>
@@ -327,6 +335,8 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     <div class="form-row">
       <button type="button" class="pill clickable" id="focusPill" data-action-id="act_focus_toggle" onclick="toggleDrawer('focusPanel')">Focus: available</button>
       <button type="button" class="pill clickable" id="notifPill" data-action-id="act_notif_toggle" onclick="toggleDrawer('notifPanel')">Alerts: 0</button>
+      <button type="button" class="pill clickable ok" id="mpTourPill" data-action-id="act_mipoint_tour" onclick="toggleDrawer('controlCenterPanel',false);startMiPointTour()">&#127919; MiPoint Tour</button>
+      <button type="button" class="pill clickable" id="mpAskPill" data-action-id="act_mipoint_ask" onclick="toggleDrawer('controlCenterPanel',false);triggerAskUserToPoint('Tap any button or card to point it out to AI')">Point to AI</button>
       <button type="button" class="pill clickable" id="lockPill" data-action-id="act_lock_screen" onclick="lockSessionNow()">Lock Session</button>
     </div>
     <div class="mod-bar" role="group" aria-label="Modality Adapter">
@@ -563,6 +573,13 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
 </nav>
+
+<!-- Built-In MiPoint mp/1 Click-Through Visual Co-Pilot Layer -->
+<div id="mpOverlayLayer" class="mp-layer" aria-hidden="true"></div>
+<div id="mpAskBanner" class="mp-ask-bar">
+  <span style="color:var(--accent);font-weight:700;" id="mpAskPromptText">Tap any control...</span>
+  <button type="button" class="btn sm" onclick="clearMiPointOverlay()">Cancel</button>
+</div>
 
 <!-- Explicit User-Initiated Lock Screen (Never Shown on Rest) -->
 <div id="lockScreenOverlay" class="lock-screen" aria-label="Session Lock Screen">
@@ -817,6 +834,158 @@ window.createVirtualDesktop = async function(){
   }
   await window.refreshFleet();
 };
+
+/* ─── Built-In MiPoint mp/1 Click-Through Visual Co-Pilot Overlay ───── */
+let _mpLastRev = -1;
+let _mpActiveMarks = [];
+let _mpAskRequest = null;
+let _mpTourIdx = -1;
+const _mpTourSteps = [
+  { action_id: 'act_fleet_menu', instruction: 'Step 1 of 3: Tap here anytime to switch between gpumaster, megapc, evo, or pair a new Tailscale computer.' },
+  { action_id: 'dock_mirooms', instruction: 'Step 2 of 3: Tap Rooms to open your live MiRooms hub (#axon, #cere, #buildify, Mel proposals) right inside OmniSurface.' },
+  { action_id: 'act_cc_toggle', instruction: 'Step 3 of 3: Tap Control Center for Focus/DND, KVM/MiMouse screen-edge settings, Audio/Displays, Security & RSI Telemetry.' },
+];
+
+function _mpResolveRect(target){
+  if (!target) return null;
+  if (target.action_id) {
+    const el = document.querySelector(`[data-action-id="${CSS.escape(target.action_id)}"]`);
+    if (el) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return { x: r.left, y: r.top, w: r.width, h: r.height };
+    }
+  }
+  if (Array.isArray(target.rect) && target.rect.length === 4) {
+    return { x: Number(target.rect[0]), y: Number(target.rect[1]), w: Number(target.rect[2]), h: Number(target.rect[3]) };
+  }
+  return null;
+}
+
+function renderMiPointOverlay(){
+  const layer = document.getElementById('mpOverlayLayer');
+  const askBar = document.getElementById('mpAskBanner');
+  if (!layer) return;
+  layer.innerHTML = '';
+
+  if (askBar) {
+    const waiting = _mpAskRequest && _mpAskRequest.status === 'waiting';
+    askBar.style.display = waiting ? 'flex' : 'none';
+    if (waiting) {
+      const pt = document.getElementById('mpAskPromptText');
+      if (pt) pt.textContent = _mpAskRequest.prompt || 'Tap any control to point it out';
+    }
+  }
+
+  if (!_mpActiveMarks.length) return;
+  const svgParts = [];
+  for (const m of _mpActiveMarks) {
+    const rect = _mpResolveRect(m.target);
+    if (!rect) continue;
+    const col = String(m.color || '#5eead4');
+    if (m.kind === 'spotlight') {
+      svgParts.push(`<defs><mask id="spot_${esc(m.id)}"><rect width="100%" height="100%" fill="white"/><rect x="${rect.x - 6}" y="${rect.y - 6}" width="${rect.w + 12}" height="${rect.h + 12}" rx="12" fill="black"/></mask></defs><rect width="100%" height="100%" fill="rgba(5,8,17,0.58)" mask="url(#spot_${esc(m.id)})"/>`);
+    }
+    const ring = document.createElement('div');
+    ring.className = 'mp-ring';
+    ring.style.left = Math.max(2, rect.x - 5) + 'px';
+    ring.style.top = Math.max(2, rect.y - 5) + 'px';
+    ring.style.width = (rect.w + 10) + 'px';
+    ring.style.height = (rect.h + 10) + 'px';
+    ring.style.borderColor = col;
+    layer.appendChild(ring);
+
+    const preferBelow = (rect.y + rect.h + 130) < window.innerHeight;
+    const callTop = preferBelow ? (rect.y + rect.h + 16) : Math.max(60, rect.y - 118);
+    const callLeft = Math.max(12, Math.min(window.innerWidth - 322, rect.x));
+    const ax1 = callLeft + 44;
+    const ay1 = preferBelow ? callTop : (callTop + 70);
+    const ax2 = rect.x + rect.w / 2;
+    const ay2 = preferBelow ? (rect.y + rect.h + 6) : (rect.y - 6);
+    if (m.kind === 'arrow' || m.kind === 'guide_step') {
+      svgParts.push(`<line x1="${ax1}" y1="${ay1}" x2="${ax2}" y2="${ay2}" stroke="${esc(col)}" stroke-width="2.5" stroke-dasharray="5 4"/><circle cx="${ax2}" cy="${ay2}" r="4.5" fill="${esc(col)}"/>`);
+    }
+    if (m.label) {
+      const box = document.createElement('div');
+      box.className = 'mp-callout';
+      box.style.left = callLeft + 'px';
+      box.style.top = callTop + 'px';
+      box.style.borderColor = col;
+      const stepTag = m.kind === 'guide_step' ? `<span class="pill safe">MiPoint ${m.n}/${m.of}</span>` : `<span class="pill ok">mp/1 ${esc(m.kind)}</span>`;
+      const nextBtn = (_mpTourIdx >= 0 && _mpTourIdx < _mpTourSteps.length - 1)
+        ? `<button type="button" class="btn sm primary" onclick="advanceMiPointTour()">Next Step &rarr;</button>`
+        : '';
+      box.innerHTML = `<div class="sc-head">${stepTag}<button type="button" class="btn sm" onclick="clearMiPointOverlay()">Done</button></div><div>${esc(m.label)}</div>${nextBtn ? `<div class="form-row">${nextBtn}</div>` : ''}`;
+      layer.appendChild(box);
+    }
+  }
+  if (svgParts.length) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'mp-svg');
+    svg.innerHTML = svgParts.join('');
+    layer.prepend(svg);
+  }
+}
+
+window.sendMp1Command = async function(cmd){
+  const r = await fetch('/v1/omnisurface/mipoint/mp1', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(cmd),
+  });
+  const d = await r.json();
+  if (d.ok) {
+    const st = await (await fetch('/v1/omnisurface/mipoint/state')).json();
+    _mpLastRev = st.rev || _mpLastRev;
+    _mpActiveMarks = st.marks || [];
+    _mpAskRequest = st.ask_point || null;
+    renderMiPointOverlay();
+  }
+  return d;
+};
+
+window.startMiPointTour = async function(){
+  _mpTourIdx = 0;
+  const s = _mpTourSteps[0];
+  await window.sendMp1Command({ action: 'overlay-guide-step', target: { action_id: s.action_id }, instruction: s.instruction, n: 1, of: _mpTourSteps.length, color: '#fde047' });
+};
+
+window.advanceMiPointTour = async function(){
+  _mpTourIdx += 1;
+  if (_mpTourIdx >= _mpTourSteps.length) { _mpTourIdx = -1; await window.clearMiPointOverlay(); return; }
+  const s = _mpTourSteps[_mpTourIdx];
+  await window.sendMp1Command({ action: 'overlay-guide-step', target: { action_id: s.action_id }, instruction: s.instruction, n: _mpTourIdx + 1, of: _mpTourSteps.length, color: '#5eead4' });
+};
+
+window.triggerAskUserToPoint = async function(promptText){
+  _mpTourIdx = -1;
+  await window.sendMp1Command({ action: 'overlay-ask-point', prompt: promptText || 'Tap any control to point it out' });
+};
+
+window.clearMiPointOverlay = async function(){
+  _mpTourIdx = -1;
+  _mpActiveMarks = [];
+  _mpAskRequest = null;
+  renderMiPointOverlay();
+  try { await fetch('/v1/omnisurface/mipoint/mp1', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'overlay-clear' }) }); } catch (e) {}
+};
+
+document.addEventListener('click', ev => {
+  if (_mpAskRequest && _mpAskRequest.status === 'waiting') {
+    const tgt = ev.target && ev.target.closest ? ev.target.closest('[data-action-id]') : null;
+    if (tgt && !ev.target.closest('#mpAskBanner')) {
+      const r = tgt.getBoundingClientRect();
+      const aid = tgt.getAttribute('data-action-id') || '';
+      const lbl = (tgt.textContent || '').trim().slice(0, 64);
+      window.sendMp1Command({ action: 'overlay-answer-point', request_id: _mpAskRequest.id, action_id: aid, label: lbl, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)] });
+      addCanvasCard('MiPoint User Selection', 'mp/1 ask_user_to_point', { action_id: aid, label: lbl }, 'Pointed by user');
+    }
+  } else if (_mpTourIdx >= 0 && _mpTourIdx < _mpTourSteps.length) {
+    const expected = _mpTourSteps[_mpTourIdx].action_id;
+    const hit = ev.target && ev.target.closest ? ev.target.closest(`[data-action-id="${CSS.escape(expected)}"]`) : null;
+    if (hit) setTimeout(() => window.advanceMiPointTour(), 350);
+  }
+}, true);
+
+window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPointOverlay(); });
 
 /* ─── Native MiRooms Pluggable Frontend Tile (Headless MiRelay API) ─── */
 let _miroomsActiveSlug = '';
@@ -1830,6 +1999,12 @@ function startLiveEventStream(){
         const mp = document.getElementById('merklePill');
         if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
         if (d.focus) applyFocusUiState(d.focus);
+        if (d.mipoint && typeof d.mipoint.rev === 'number' && d.mipoint.rev !== _mpLastRev) {
+          _mpLastRev = d.mipoint.rev;
+          _mpActiveMarks = Array.isArray(d.mipoint.marks) ? d.mipoint.marks : [];
+          _mpAskRequest = d.mipoint.ask_point || null;
+          renderMiPointOverlay();
+        }
         if (typeof d.unread_notifications === 'number') {
           const np = document.getElementById('notifPill');
           if (np) np.textContent = 'Alerts: ' + d.unread_notifications;
@@ -2014,6 +2189,8 @@ def run_self_test() -> dict[str, Any]:
         and "/v1/omnisurface/fleet/install.sh" in html_s
         and "/v1/omnisurface/telemetry/beacon" in html_s
         and "/v1/omnisurface/rsi/feedback" in html_s
+        and "/v1/omnisurface/mipoint/mp1" in html_s
+        and "mpOverlayLayer" in html_s
         and "/v1/omnisurface/mirooms/overview" in html_s
         and "/v1/omnisurface/mimouse/config" in html_s
         and "/v1/omnisurface/os-depth/search" in html_s

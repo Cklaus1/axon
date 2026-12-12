@@ -743,6 +743,12 @@ class OmniSurfaceFleetHub:
         vd = self.get_desktops()
         notifs = self.list_notifications()
         unread = len([n for n in notifs if not n.get("read", False) and not n.get("suppressed_by_focus", False)])
+        mp_snap: dict[str, Any] = {"protocol": "mp/1", "rev": 0, "marks": [], "ask_point": None}
+        try:
+            from omnisurface_mipoint_bridge import get_mipoint_engine  # type: ignore[import-not-found]
+            mp_snap = get_mipoint_engine().get_snapshot()
+        except Exception:
+            pass
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -753,6 +759,7 @@ class OmniSurfaceFleetHub:
             "focus": self.get_focus_state(),
             "active_desktop_id": vd.get("active_id", "desk_1"),
             "unread_notifications": unread,
+            "mipoint": mp_snap,
         }
 
     def render_installer_script(self, kind: str) -> str:
