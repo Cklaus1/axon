@@ -314,6 +314,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     <div class="app-grid">
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);startMiPointTour()"><span class="app-ico">&#127919;</span><span>MiPoint Tour</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);setMobileZone('canvas');openMiRoomsApp()"><span class="app-ico">&#128172;</span><span>MiRooms</span></button>
+      <button type="button" class="app-tile" data-action-id="app_minotes" onclick="toggleDrawer('appGridPanel',false);setMobileZone('canvas');openMiNotesApp()"><span class="app-ico">&#128221;</span><span>MiNotes</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFileExplorer('/home/cklaus/projects/axon')"><span class="app-ico">&#128193;</span><span>Files Explorer</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFullTextSearch()"><span class="app-ico">&#128269;</span><span>FTS5 Search</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openTerminalTile()"><span class="app-ico">&#128421;</span><span>Terminal Tile</span></button>
@@ -1073,6 +1074,99 @@ document.addEventListener('click', ev => {
 }, true);
 
 window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPointOverlay(); });
+
+/* ─── Native MiNotes Pluggable Frontend Tile (Native SQLite Vault) ─── */
+let _minotesActiveTab = 'today';
+
+window.openMiNotesApp = async function(tab){
+  _minotesActiveTab = tab || _minotesActiveTab || 'today';
+  const existing = document.querySelector('#canvasArea [data-app-kind="minotes"]');
+  if (existing) existing.remove();
+  const cid = 'surf_minotes_' + Date.now();
+  const card = document.createElement('article');
+  card.className = 'surface-card';
+  card.setAttribute('data-action-id', cid);
+  card.innerHTML = `
+    <div class="sc-head">
+      <strong>MiNotes &mdash; Native Vault Tile</strong>
+      <span id="minotesStatusBadge" class="pill ok">Local SQLite</span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn sm" onclick="minimizeCard(this.closest('article'))">_</button>
+        <button type="button" class="btn sm" onclick="this.closest('article').remove()">&times;</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;" id="minotesTabs">
+      <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" onclick="openMiNotesApp('today')">Today</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" onclick="openMiNotesApp('tasks')">Tasks</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='pages'?'active':''}" onclick="openMiNotesApp('pages')">Pages</button>
+    </div>
+    <div id="minotesBody" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;">
+      <div class="sc-meta">Loading MiNotes vault...</div>
+    </div>
+    <div class="form-row">
+      <input id="minotesCaptureIn" type="text" placeholder="Quick capture to Today (or start with TODO ...)" style="flex:1;min-height:40px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:0 10px;" />
+      <button type="button" class="btn sm" onclick="captureMiNote(true)">Ghost</button>
+      <button type="button" class="btn sm primary" onclick="captureMiNote(false)">Save</button>
+    </div>
+    <div id="minotesNote" class="sc-meta"></div>
+  `;
+  prependCanvasCard(card, 'minotes');
+  try {
+    const d = await (await fetch('/v1/omnisurface/minotes/overview')).json();
+    const badge = document.getElementById('minotesStatusBadge');
+    const body = document.getElementById('minotesBody');
+    if (badge) badge.textContent = `${d.page_count || 0} pages · ${(d.tasks || []).length} tasks`;
+    if (!body) return;
+    if (_minotesActiveTab === 'tasks') {
+      const tasks = d.tasks || [];
+      body.innerHTML = tasks.length ? tasks.map(t => `
+        <div class="tl-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(t.status)}</strong> ${esc(t.text)} <span class="sc-meta">(${esc(t.page_title)})</span></div>
+          <button type="button" class="btn sm" data-bid="${esc(t.block_id)}" onclick="toggleMiNoteTask(this.dataset.bid)">Cycle</button>
+        </div>`).join('') : '<div class="sc-meta">No TODO/DOING/DONE tasks yet. Type "TODO ..." below!</div>';
+    } else if (_minotesActiveTab === 'pages') {
+      const pages = d.pages || [];
+      body.innerHTML = pages.length ? pages.map(p => `
+        <div class="tl-item"><div class="tl-top"><strong>${esc(p.title)}</strong><span class="pill">${p.block_count} blocks</span></div></div>`).join('')
+        : '<div class="sc-meta">No pages yet. Capture a note below to create Today.</div>';
+    } else {
+      const blocks = d.today_blocks || [];
+      body.innerHTML = blocks.length ? blocks.map(b => `
+        <div class="tl-item"><div style="white-space:pre-wrap;font-size:12.5px;">${esc(b.content)}</div></div>`).join('')
+        : `<div class="sc-meta">Today (${esc(d.today_date || '')}) is empty. Quick-capture below!</div>`;
+    }
+  } catch (e) {
+    const body = document.getElementById('minotesBody');
+    if (body) body.innerHTML = `<div class="sc-meta">MiNotes bridge error: ${esc(e.message || e)}</div>`;
+  }
+};
+
+window.captureMiNote = async function(dryRun){
+  const inp = document.getElementById('minotesCaptureIn');
+  const note = document.getElementById('minotesNote');
+  const content = (inp && inp.value || '').trim();
+  if (!content) return;
+  const r = await fetch('/v1/omnisurface/minotes/capture', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ content, is_journal: true, dry_run: !!dryRun }),
+  });
+  const d = await r.json();
+  if (note) note.textContent = d.ok
+    ? (dryRun ? `[Ghost Preview] Ready to append to ${d.page_title}: "${content.slice(0, 80)}"` : `Saved to ${d.page_title}`)
+    : (d.error || 'Capture failed');
+  if (!dryRun && d.ok) {
+    if (inp) inp.value = '';
+    await window.openMiNotesApp(_minotesActiveTab);
+  }
+};
+
+window.toggleMiNoteTask = async function(blockId){
+  await fetch('/v1/omnisurface/minotes/toggle-task', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ block_id: blockId }),
+  });
+  await window.openMiNotesApp('tasks');
+};
 
 /* ─── Native MiRooms Pluggable Frontend Tile (Headless MiRelay API) ─── */
 let _miroomsActiveSlug = '';

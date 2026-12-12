@@ -8172,6 +8172,41 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"tkg/query: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/overview":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import MiNotesPolicyError, get_minotes_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_bridge().get_overview()).encode("utf-8"))
+                except MiNotesPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/overview: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/page" or self.path.startswith("/v1/omnisurface/minotes/page?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    pid = (qs.get("id") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import MiNotesPolicyError, get_minotes_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_bridge().get_page(pid)).encode("utf-8"))
+                except MiNotesPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/page: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/search" or self.path.startswith("/v1/omnisurface/minotes/search?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    q = (qs.get("q") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import MiNotesPolicyError, get_minotes_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_bridge().search(q)).encode("utf-8"))
+                except MiNotesPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mirooms/messages" or self.path.startswith("/v1/omnisurface/mirooms/messages?"):
                 try:
                     import urllib.parse as _up
@@ -10007,6 +10042,37 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(502, "application/json", json.dumps({"ok": False, "error": f"{self.path}: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/omnisurface/minotes/capture", "/v1/omnisurface/minotes/toggle-task"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import MiNotesPolicyError, get_minotes_bridge  # type: ignore[import-not-found]
+                    br = get_minotes_bridge()
+                    if self.path.endswith("/toggle-task"):
+                        res = br.toggle_task(str(body.get("block_id") or ""))
+                    else:
+                        res = br.quick_capture(
+                            content=str(body.get("content") or ""),
+                            title=str(body.get("title") or ""),
+                            is_journal=bool(body.get("is_journal", False)),
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except MiNotesPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"{self.path}: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omnisurface/mimouse/config":
                 raw_in = self.rfile.read(length)
