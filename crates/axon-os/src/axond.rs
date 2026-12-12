@@ -95,6 +95,23 @@ pub struct AxondState {
     pub slices: SlicePolicy,
     pub promote: PromotionGate,
     pub artifacts: ArtifactStore,
+    pub router: crate::route::CalibrationRouter,
+    pub kv_registry: crate::model_svc::KvPrefixRegistry,
+    pub shadows: crate::model_svc::ShadowSlotRegistry,
+}
+
+fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
+    let model_id = params.get("model_id").and_then(|v| v.as_str()).ok_or("missing model_id")?;
+    let model_rev = params.get("model_rev").and_then(|v| v.as_str()).ok_or("missing model_rev")?;
+    let task_class = params.get("task_class").and_then(|v| v.as_str()).ok_or("missing task_class")?;
+    let policy_epoch = params.get("policy_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(crate::route::CalibrationKey { model_id: model_id.to_string(), model_rev: model_rev.to_string(), task_class: task_class.to_string(), policy_epoch })
+}
+
+fn build_kv_scope(sess: &crate::promote::SessionRecord, params: &serde_json::Value) -> Result<crate::model_svc::KvScopeKey, String> {
+    let taint = match params.get("taint").and_then(|v| v.as_str()) { Some("clean") => TaintClass::Clean, _ => TaintClass::UntrustedExternal };
+    let model_rev = params.get("model_rev").and_then(|v| v.as_str()).ok_or("missing model_rev")?;
+    Ok(crate::model_svc::KvScopeKey { security_domain: sess.tenant.clone(), lineage_root: sess.lineage_root.clone(), taint, model_rev: model_rev.to_string() })
 }
 
 impl AxondState {
@@ -131,6 +148,16 @@ impl AxondState {
             "ledger.get_artifact" => self.rpc_get_artifact(sid, &req.params),
             "ledger.harvest_clean" => self.rpc_harvest_clean(sid, &req.params),
             "session.status" => self.rpc_session_status(sid),
+            "task.run" => self.rpc_task_run(sid, &req.params),
+            "route.decide" => self.rpc_route_decide(sid, &req.params),
+            "route.record_outcome" => self.rpc_route_record_outcome(sid, &req.params),
+            "route.calibration" => self.rpc_route_calibration(sid, &req.params),
+            "model.kv_pin" => self.rpc_model_kv_pin(sid, &req.params, now_ms),
+            "model.kv_lookup" => self.rpc_model_kv_lookup(sid, &req.params, now_ms),
+            "model.shadow_attach" => self.rpc_model_shadow_attach(sid, &req.params),
+            "model.shadow_sample" => self.rpc_model_shadow_sample(sid, &req.params),
+            "silicon.verify" => self.rpc_silicon_verify(sid, &req.params),
+            "silicon.repair" => self.rpc_silicon_repair(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -226,6 +253,155 @@ impl AxondState {
             "budget_remaining": sess.budget_remaining,
             "current_gen": self.worlds.current_gen(),
         }))
+    }
+
+    fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {
+        let rec = self.sessions.get(sid).ok_or_else(|| format!("unknown session `{sid}`"))?;
+        if rec.revoked { return Err(format!("session `{sid}` is revoked")); }
+        Ok(rec)
+    }
+
+    fn rpc_task_run(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let world_id = params.get("world_id").and_then(|v| v.as_str()).ok_or("missing world_id")?;
+        let world = self.worlds.get_world(world_id).cloned().ok_or(format!("unknown world `{world_id}`"))?;
+        if world.session_id != sid { return Err("cross-session world access denied".into()); }
+        let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
+        let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let timeout_ms = params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+        let max_output_bytes = params.get("max_output_bytes").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
+        let exit = crate::task::run_sandboxed_task(&mut self.worlds, &crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms, max_output_bytes })?;
+        serde_json::to_value(&exit).map_err(|e| e.to_string())
+    }
+
+    fn rpc_route_decide(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let sess = self.require_active_session(sid)?;
+        let lineage = sess.lineage_root.clone();
+        let key = parse_calibration_key(params)?;
+        let daemon_confidence = params.get("daemon_confidence").and_then(|v| v.as_f64()).ok_or("missing daemon_confidence")?;
+        let dec = self.router.decide(&lineage, key, daemon_confidence);
+        serde_json::to_value(&dec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_route_record_outcome(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let sess = self.sessions.authorize(sid, Right::PromoteEvaluate)?;
+        let lineage = sess.lineage_root.clone();
+        let decision_id = params.get("decision_id").and_then(|v| v.as_str()).ok_or("missing decision_id")?;
+        let ground_truth_ok = params.get("ground_truth_ok").and_then(|v| v.as_bool()).ok_or("missing ground_truth_ok")?;
+        self.router.record_outcome(decision_id, &lineage, ground_truth_ok)?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn rpc_route_calibration(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let key = parse_calibration_key(params)?;
+        let rep = self.router.calibration(&key);
+        serde_json::to_value(&rep).map_err(|e| e.to_string())
+    }
+
+    fn rpc_model_kv_pin(&mut self, sid: &str, params: &serde_json::Value, now_ms: u64) -> Result<serde_json::Value, String> {
+        let sess = self.require_active_session(sid)?;
+        let scope = build_kv_scope(sess, params)?;
+        let raw_tokens = params.get("prefix_tokens").and_then(|v| v.as_array()).ok_or("missing prefix_tokens")?;
+        let mut prefix_tokens = Vec::with_capacity(raw_tokens.len());
+        for v in raw_tokens {
+            let n = v.as_u64().ok_or("prefix_tokens elements must be unsigned integers")?;
+            let tok = u32::try_from(n).map_err(|_| "prefix_tokens element exceeds u32")?;
+            prefix_tokens.push(tok);
+        }
+        let ttl_ms = params.get("ttl_ms").and_then(|v| v.as_u64()).unwrap_or(60_000);
+        let rec = self.kv_registry.pin(scope, &prefix_tokens, now_ms, ttl_ms);
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_model_kv_lookup(&self, sid: &str, params: &serde_json::Value, now_ms: u64) -> Result<serde_json::Value, String> {
+        let sess = self.require_active_session(sid)?;
+        let scope = build_kv_scope(sess, params)?;
+        let raw_tokens = params.get("prefix_tokens").and_then(|v| v.as_array()).ok_or("missing prefix_tokens")?;
+        let mut prefix_tokens = Vec::with_capacity(raw_tokens.len());
+        for v in raw_tokens {
+            let n = v.as_u64().ok_or("prefix_tokens elements must be unsigned integers")?;
+            let tok = u32::try_from(n).map_err(|_| "prefix_tokens element exceeds u32")?;
+            prefix_tokens.push(tok);
+        }
+        Ok(serde_json::to_value(self.kv_registry.lookup(&scope, &prefix_tokens, now_ms).cloned()).map_err(|e| e.to_string())?)
+    }
+
+    fn rpc_model_shadow_attach(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let slot_name = params.get("slot_name").and_then(|v| v.as_str()).ok_or("missing slot_name")?;
+        let candidate_model_id = params.get("candidate_model_id").and_then(|v| v.as_str()).ok_or("missing candidate_model_id")?;
+        let min_samples = params.get("min_samples").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let max_diff = params.get("max_diff").and_then(|v| v.as_f64()).unwrap_or(1e-6);
+        let rec = self.shadows.attach(&self.sessions, sid, slot_name, candidate_model_id, min_samples, max_diff)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_model_shadow_sample(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let slot_name = params.get("slot_name").and_then(|v| v.as_str()).ok_or("missing slot_name")?;
+        let observed_diff = params.get("observed_diff").and_then(|v| v.as_f64()).ok_or("missing observed_diff")?;
+        let rec = self.shadows.record_shadow_sample(&self.sessions, sid, slot_name, observed_diff)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_silicon_verify(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        #[cfg(feature = "metal")]
+        let source = params.get("source").and_then(|v| v.as_str()).ok_or("missing source")?;
+        #[cfg(not(feature = "metal"))]
+        { let _ = params; }
+        #[cfg(feature = "metal")]
+        {
+            let m = axon_metal::parse_metal_source("axond_verify", source).map_err(|e| e.to_string())?;
+            let rep = axon_metal::verify::verify_module(&m, None, false);
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            Err("MetalFeatureDisabled: rebuild axon-os with --features metal".into())
+        }
+    }
+
+    fn rpc_silicon_repair(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        #[cfg(feature = "metal")]
+        let source = params.get("source").and_then(|v| v.as_str()).ok_or("missing source")?;
+        #[cfg(not(feature = "metal"))]
+        { let _ = params; }
+        #[cfg(feature = "metal")]
+        {
+            let max_steps = params.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            let max_steps = max_steps.clamp(1, 16);
+            let mut m = axon_metal::parse_metal_source("axond_repair", source).map_err(|e| e.to_string())?;
+            let initial_rep = axon_metal::verify::verify_module(&m, None, false);
+            let initial_diagnostics = initial_rep.diagnostics.len();
+            let mut steps_applied = 0usize;
+            let mut final_rep = initial_rep;
+            if !final_rep.passed {
+                for _ in 0..max_steps {
+                    if final_rep.passed { break; }
+                    let mut applied = false;
+                    for diag in &final_rep.diagnostics {
+                        if let Ok(true) = axon_metal::verify::auto_apply_fix_hint(&mut m, diag) {
+                            steps_applied += 1;
+                            final_rep = axon_metal::verify::verify_module(&m, None, false);
+                            applied = true;
+                            break;
+                        }
+                    }
+                    if !applied { break; }
+                }
+            }
+            serde_json::to_value(serde_json::json!({
+                "initial_diagnostics": initial_diagnostics,
+                "steps_applied": steps_applied,
+                "passed": final_rep.passed,
+                "final_report": final_rep
+            })).map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            Err("MetalFeatureDisabled: rebuild axon-os with --features metal".into())
+        }
     }
 }
 
@@ -355,6 +531,204 @@ mod tests {
             slices: SlicePolicy::default(),
             promote,
             artifacts: ArtifactStore::new(),
+            router: crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default()),
+            kv_registry: crate::model_svc::KvPrefixRegistry::new(),
+            shadows: crate::model_svc::ShadowSlotRegistry::new(),
         }
+    }
+
+    #[test]
+    fn test_wave_os6_axond_phase2_task_route_model_and_metal_rpc() {
+        use std::os::unix::net::UnixStream;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_os6_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut state = build_state(&tmp);
+        let rights_a: std::collections::BTreeSet<Right> = [
+            Right::WorldFork,
+            Right::PromoteEvaluate,
+            Right::ShadowObserve,
+            Right::HarvestDataset,
+        ]
+        .into_iter()
+        .collect();
+        let sess_a = state.sessions.mint_root("rsi_agent_a", "tenant_a", rights_a, 500);
+        let sess_eval = state.sessions.mint_root(
+            "neon_oracle_b",
+            "tenant_b",
+            [Right::WorldFork, Right::PromoteEvaluate, Right::ShadowObserve].into_iter().collect(),
+            500,
+        );
+        let sid_a = sess_a.session_id.clone();
+        let sid_eval = sess_eval.session_id.clone();
+
+        // 1. Over real AF_UNIX UnixStream::pair(), run world.fork -> task.run -> route -> model -> silicon
+        let (mut client_a, mut server_a) = UnixStream::pair().expect("socketpair a");
+        let client_handle = std::thread::spawn(move || {
+            // 1a. Fork world + run sandboxed task verifying NoNewPrivs: 1
+            let r_fork = rpc_call(&mut client_a, &req(1, "world.fork", serde_json::json!({
+                "base_gen": 0,
+                "label": "os6_task_world"
+            }))).unwrap();
+            assert!(r_fork.ok, "world.fork failed: {:?}", r_fork.error);
+            let world_id = r_fork.result.unwrap()["world_id"].as_str().unwrap().to_string();
+
+            let r_task = rpc_call(&mut client_a, &req(2, "task.run", serde_json::json!({
+                "world_id": world_id,
+                "program": "/bin/sh",
+                "args": ["-c", "grep NoNewPrivs /proc/self/status"],
+                "timeout_ms": 5000
+            }))).unwrap();
+            assert!(r_task.ok, "task.run failed: {:?}", r_task.error);
+            let stdout = r_task.result.unwrap()["stdout"].as_str().unwrap().to_string();
+            assert!(stdout.contains("NoNewPrivs:\t1"), "expected NoNewPrivs=1, got: {stdout}");
+
+            // 2a. Route decide + self-grading MUST fail closed
+            let r_dec = rpc_call(&mut client_a, &req(3, "route.decide", serde_json::json!({
+                "model_id": "axon-small-reviewer",
+                "model_rev": "rev1",
+                "task_class": "rust_os",
+                "policy_epoch": 1,
+                "daemon_confidence": 0.95
+            }))).unwrap();
+            assert!(r_dec.ok);
+            let decision_id = r_dec.result.unwrap()["decision_id"].as_str().unwrap().to_string();
+
+            let r_self = rpc_call(&mut client_a, &req(4, "route.record_outcome", serde_json::json!({
+                "decision_id": decision_id,
+                "ground_truth_ok": true
+            }))).unwrap();
+            assert!(!r_self.ok);
+            assert!(r_self.error.as_deref().unwrap_or("").starts_with("SelfGradingDenied"));
+
+            // 3a. KV pin + same-tenant lookup hits
+            let r_pin = rpc_call(&mut client_a, &req(5, "model.kv_pin", serde_json::json!({
+                "taint": "clean",
+                "model_rev": "rev1",
+                "prefix_tokens": [10, 20, 30],
+                "ttl_ms": 10000
+            }))).unwrap();
+            assert!(r_pin.ok);
+            let r_hit = rpc_call(&mut client_a, &req(6, "model.kv_lookup", serde_json::json!({
+                "taint": "clean",
+                "model_rev": "rev1",
+                "prefix_tokens": [10, 20, 30]
+            }))).unwrap();
+            assert!(r_hit.ok);
+            assert!(r_hit.result.as_ref().unwrap().is_object(), "same-tenant KV lookup must hit");
+
+            // 4. Shadow slot attach -> promote -> rollback on drift
+            let r_att = rpc_call(&mut client_a, &req(7, "model.shadow_attach", serde_json::json!({
+                "slot_name": "router_head",
+                "candidate_model_id": "cand_v2",
+                "min_samples": 2,
+                "max_diff": 1e-5
+            }))).unwrap();
+            assert!(r_att.ok);
+            let s1 = rpc_call(&mut client_a, &req(8, "model.shadow_sample", serde_json::json!({
+                "slot_name": "router_head",
+                "observed_diff": 1e-7
+            }))).unwrap();
+            assert_eq!(s1.result.unwrap()["state"], "shadowing");
+            let s2 = rpc_call(&mut client_a, &req(9, "model.shadow_sample", serde_json::json!({
+                "slot_name": "router_head",
+                "observed_diff": 2e-7
+            }))).unwrap();
+            assert_eq!(s2.result.unwrap()["state"], "promoted");
+            let s3 = rpc_call(&mut client_a, &req(10, "model.shadow_sample", serde_json::json!({
+                "slot_name": "router_head",
+                "observed_diff": 0.25
+            }))).unwrap();
+            assert_eq!(s3.result.unwrap()["state"], "rolled_back");
+
+            // 5. silicon.verify & silicon.repair (metal feature vs non-metal fail-closed)
+            let good_src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = collatz_step)
+fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let odd: gp<i64> = lea_affine(x, 3, 1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+            let r_ver = rpc_call(&mut client_a, &req(11, "silicon.verify", serde_json::json!({
+                "source": good_src
+            }))).unwrap();
+            #[cfg(feature = "metal")]
+            {
+                assert!(r_ver.ok, "silicon.verify failed: {:?}", r_ver.error);
+                assert_eq!(r_ver.result.unwrap()["passed"], true);
+
+                let bad_raw_src = r#"
+@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32)
+kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), n: sgpr<u64> @kernarg(16)) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f64>(gid);
+        let (xv, t0) = load.global.async<f64>(x, off);
+        let st = store.global<f64>(y, off, xv);
+        await(st);
+    }
+}
+"#;
+                let r_rep = rpc_call(&mut client_a, &req(12, "silicon.repair", serde_json::json!({
+                    "source": bad_raw_src,
+                    "max_steps": 4
+                }))).unwrap();
+                assert!(r_rep.ok, "silicon.repair failed: {:?}", r_rep.error);
+                let body = r_rep.result.unwrap();
+                assert!(body["steps_applied"].as_u64().unwrap() >= 1, "expected >=1 repair step: {body}");
+                assert_eq!(body["passed"], true, "expected V4 auto-repair to pass: {body}");
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                assert!(!r_ver.ok);
+                assert!(r_ver.error.as_deref().unwrap_or("").starts_with("MetalFeatureDisabled"));
+            }
+
+            (world_id, decision_id)
+        });
+
+        let served_a = serve_authenticated_stream(&mut state, &sid_a, &mut server_a, 1000).unwrap();
+        assert!(served_a >= 11);
+        let (world_id, decision_id) = client_handle.join().expect("client_a thread");
+
+        // 6. Disjoint session/tenant (sess_eval): cross-session task.run DENIED,
+        //    cross-tenant KV lookup MISSES, disjoint route.record_outcome SUCCEEDS!
+        let r_xtask = state.dispatch(&sid_eval, &req(20, "task.run", serde_json::json!({
+            "world_id": world_id,
+            "program": "/bin/true",
+            "args": []
+        })), 1500);
+        assert!(!r_xtask.ok, "cross-session task.run must fail closed");
+
+        let r_xkv = state.dispatch(&sid_eval, &req(21, "model.kv_lookup", serde_json::json!({
+            "taint": "clean",
+            "model_rev": "rev1",
+            "prefix_tokens": [10, 20, 30]
+        })), 1500);
+        assert!(r_xkv.ok);
+        assert!(r_xkv.result.unwrap().is_null(), "cross-tenant KV lookup MUST miss");
+
+        let r_adj = state.dispatch(&sid_eval, &req(22, "route.record_outcome", serde_json::json!({
+            "decision_id": decision_id,
+            "ground_truth_ok": true
+        })), 1500);
+        assert!(r_adj.ok, "disjoint-lineage adjudicator should succeed: {:?}", r_adj.error);
+
+        let r_cal = state.dispatch(&sid_eval, &req(23, "route.calibration", serde_json::json!({
+            "model_id": "axon-small-reviewer",
+            "model_rev": "rev1",
+            "task_class": "rust_os",
+            "policy_epoch": 1
+        })), 1500);
+        assert!(r_cal.ok);
+        assert_eq!(r_cal.result.unwrap()["samples"], 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -17,9 +17,8 @@ name = "axon_os"
 path = "src/lib.rs"
 
 [features]
-# Exposes `MockRuntime` to integration tests / external callers (the unit
-# tests get it via cfg(test) automatically).
 mock = []
+metal = ["dep:axon-metal"]
 
 [dependencies]
 sha2 = "0.10"
@@ -44,5 +43,6 @@ ring = "0.17"
 # admission-axes table (`builtins::builtin_admission_axes`) instead of keeping
 # a second, hand-written list. The interpreter build: no codegen.
 axon-core = { path = "../axon-core", default-features = false }
+axon-metal = { path = "../axon-metal", optional = true }
 
 [dev-dependencies]

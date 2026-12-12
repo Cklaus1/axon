@@ -72,6 +72,9 @@ impl KvPrefixRegistry {
             token_count: prefix_tokens.len(),
             expires_at_ms: now_ms.saturating_add(ttl_ms),
         };
+        if self.pins.len() >= 1024 {
+            self.pins.retain(|_, v| now_ms <= v.expires_at_ms);
+        }
         self.pins.insert((scope, prefix_sha256), rec.clone());
         rec
     }

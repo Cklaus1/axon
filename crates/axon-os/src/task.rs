@@ -129,6 +129,10 @@ pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
+                #[cfg(unix)]
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
                 break;
             }
             Ok(None) => {

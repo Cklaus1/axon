@@ -156,6 +156,14 @@ impl CalibrationRouter {
                 break;
             }
         }
+        // Drain already-adjudicated front entries so pending_order stays bounded
+        while let Some(front) = self.pending_order.front() {
+            if !self.pending.contains_key(front.as_str()) {
+                self.pending_order.pop_front();
+            } else {
+                break;
+            }
+        }
 
         RouteDecision {
             decision_id,
