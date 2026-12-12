@@ -745,7 +745,9 @@ def run_live_gameworld_bench(
         after_walk_png = cdp.screenshot_png()
         walk_diff = compute_pixel_diff_pct(omni_png, after_walk_png)
 
-        # Human test: click "+ Spawn" catalog -> measure visible pixel-diff %
+        # Human test: Owner opens Editor Hub -> clicks "+ Spawn" catalog -> measure visible pixel-diff %
+        cdp.click_selector("#btnEditorHub")
+        time.sleep(0.25)
         cdp.click_selector("#btnCatalog")
         time.sleep(0.45)
         cat_png = cdp.screenshot_png()

@@ -7678,6 +7678,41 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/profile.json: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and ("/me" in self.path or "/players" in self.path or "/chat" in self.path or "/huddle/state" in self.path):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    qs = _up.parse_qs(sp.query)
+                    store = WorldTenantStore()
+                    if len(parts) == 4 and parts[3] == "me":
+                        uid = str((qs.get("user") or ["cklaus"])[0])
+                        out = store.get_viewer_permissions(parts[2], uid)
+                    elif len(parts) == 4 and parts[3] == "players":
+                        sid = str((qs.get("shard") or ["shard_1"])[0])
+                        out = store.list_world_players(parts[2], shard_id=sid)
+                    elif len(parts) == 4 and parts[3] == "chat":
+                        uid = str((qs.get("user") or ["cklaus"])[0])
+                        px = float((qs.get("x") or ["0"])[0])
+                        py = float((qs.get("y") or ["0"])[0])
+                        pz = float((qs.get("z") or ["0"])[0])
+                        since = int((qs.get("since") or ["0"])[0])
+                        sid = str((qs.get("shard") or ["shard_1"])[0])
+                        out = store.get_chat_messages(parts[2], uid, pos=(px, py, pz), since_id=since, shard_id=sid)
+                    elif len(parts) == 5 and parts[3] == "huddle" and parts[4] == "state":
+                        uid = str((qs.get("user") or ["cklaus"])[0])
+                        since = int((qs.get("since") or ["0"])[0])
+                        out = store.huddle_state(parts[2], uid, since_id=since)
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": "unknown worlds social endpoint"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/social: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and len([p for p in self.path.split("?", 1)[0].split("/") if p]) == 3:
                 try:
                     import urllib.parse as _up
@@ -8386,16 +8421,120 @@ def make_handler(engine: FusenRouterEngine):
                         return
                     _ensure_omniworld_path()
                     from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    raw_pos = body.get("pos")
+                    pos_t = (float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2])) if isinstance(raw_pos, list) and len(raw_pos) == 3 else None
                     pres = WorldTenantStore().record_presence(
                         world_id=parts[2],
-                        user_id=str(body.get("user_id") or "anon"),
+                        user_id=str(body.get("user_id") or "cklaus"),
                         shard_id=str(body.get("shard_id") or "shard_1"),
+                        pos=pos_t,
                     )
                     self._send(200, "application/json", json.dumps({"ok": True, "presence": pres}).encode("utf-8"))
                 except ValueError as exc:
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/presence: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and (self.path.endswith("/moderate/mute") or self.path.endswith("/moderate/kick")):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 5 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid moderation path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    store = WorldTenantStore()
+                    if parts[4] == "mute":
+                        res = store.mute_player(
+                            world_id=parts[2],
+                            actor_id=str(body.get("actor_id") or ""),
+                            target_user_id=str(body.get("target_user_id") or ""),
+                            minutes=int(body.get("minutes") or 15),
+                            reason=str(body.get("reason") or ""),
+                            unmute=bool(body.get("unmute", False)),
+                        )
+                    else:
+                        res = store.kick_player(
+                            world_id=parts[2],
+                            actor_id=str(body.get("actor_id") or ""),
+                            target_user_id=str(body.get("target_user_id") or ""),
+                            reason=str(body.get("reason") or ""),
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/moderate: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/chat"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid chat path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    rp = body.get("pos") or [0.0, 0.0, 0.0]
+                    pos_t = (float(rp[0]), float(rp[1]), float(rp[2])) if isinstance(rp, list) and len(rp) == 3 else (0.0, 0.0, 0.0)
+                    res = WorldTenantStore().post_chat_message(
+                        world_id=parts[2],
+                        sender_id=str(body.get("sender_id") or "cklaus"),
+                        text=str(body.get("text") or ""),
+                        channel=str(body.get("channel") or "local"),
+                        pos=pos_t,
+                        target_user=str(body.get("target_user") or ""),
+                        shard_id=str(body.get("shard_id") or "shard_1"),
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/chat: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and ("/huddle/join" in self.path or "/huddle/leave" in self.path or "/huddle/signal" in self.path):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 5 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "huddle":
+                        self._send(400, "application/json", json.dumps({"error": "invalid huddle path"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    store = WorldTenantStore()
+                    if parts[4] == "join":
+                        res = store.huddle_join(
+                            world_id=parts[2],
+                            user_id=str(body.get("user_id") or "cklaus"),
+                            audio=bool(body.get("audio", True)),
+                            video=bool(body.get("video", True)),
+                            screen=bool(body.get("screen", False)),
+                        )
+                    elif parts[4] == "leave":
+                        res = store.huddle_leave(parts[2], str(body.get("user_id") or "cklaus"))
+                    else:
+                        res = store.huddle_signal(
+                            world_id=parts[2],
+                            from_user=str(body.get("from_user") or "cklaus"),
+                            to_user=str(body.get("to_user") or ""),
+                            kind=str(body.get("kind") or "ice"),
+                            payload=dict(body.get("payload") or {}),
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/huddle: {exc}"}).encode("utf-8"))
                 return
             elif self.path.startswith("/v1/worlds/") and self.path.endswith("/favorite"):
                 try:

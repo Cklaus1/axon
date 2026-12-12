@@ -53,6 +53,20 @@ DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     "adaptive_music": True,
     "roaming_npcs": True,
     "camera_occlusion_avoidance": True,
+    "huddle_voice_video": True,
+    "public_sandbox_editor": False,
+}
+
+DEFAULT_CHAT_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "proximity_radius_m": 25.0,
+    "allow_shout": True,
+    "shout_cooldown_s": 10,
+    "allow_dm": True,
+    "chat_bubbles": True,
+    "bubble_duration_s": 6,
+    "ai_proximity_replies": True,
+    "slow_mode_s": 0,
 }
 
 DEFAULT_EXPERIMENTS: list[dict[str, Any]] = [
@@ -161,6 +175,15 @@ def validate_worldpack(pack: dict[str, Any]) -> dict[str, Any]:
         if VALID_FLAG_KEY.fullmatch(str(fk)):
             merged_flags[str(fk)] = bool(fv)
     canon["feature_flags"] = merged_flags
+    # Merge missing default chat config cleanly (preserve booleans/numbers explicitly)
+    canon_chat = dict(DEFAULT_CHAT_CONFIG)
+    if isinstance(canon.get("chat"), dict):
+        for ck, cv in canon["chat"].items():
+            if ck in DEFAULT_CHAT_CONFIG and isinstance(DEFAULT_CHAT_CONFIG[ck], bool):
+                canon_chat[ck] = bool(cv)
+            elif ck in DEFAULT_CHAT_CONFIG and isinstance(DEFAULT_CHAT_CONFIG[ck], (int, float)):
+                canon_chat[ck] = float(cv) if isinstance(DEFAULT_CHAT_CONFIG[ck], float) else int(cv)
+    canon["chat"] = canon_chat
     # Strip transient hash keys before computing idempotent merkle_root
     canon.pop("merkle_root", None)
     canon.pop("resolved_merkle_root", None)

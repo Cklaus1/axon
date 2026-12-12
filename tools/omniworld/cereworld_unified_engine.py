@@ -417,8 +417,46 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 #buildList .bl-title{color:#4fffe0;font-size:10px;letter-spacing:.5px;margin-bottom:4px}
 #buildList .bl-item{display:block;background:#0b1c2c;border:1px solid rgba(46,232,200,0.3);border-radius:6px;padding:4px 7px;margin-bottom:4px;font-size:10px;color:#c8f4ff;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #buildList .bl-item:hover{background:#123a4a;border-color:#54ffe2;color:#fff}
+#editorDock{position:fixed;top:52px;left:12px;z-index:21;display:none;align-items:center;gap:6px;flex-wrap:wrap;background:rgba(10,18,32,0.94);border:1px solid rgba(245,158,11,0.55);border-radius:10px;padding:6px 10px;backdrop-filter:blur(10px);box-shadow:0 8px 24px rgba(0,0,0,0.45)}
+#editorDock.open{display:flex}
+#editorDock .ed-tag{color:#fcd34d;font-weight:800;font-size:11px;letter-spacing:.05em;margin-right:4px}
+#editorDock button{background:#132338;color:#e6eef8;border:1px solid rgba(245,158,11,0.35);border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:600;cursor:pointer}
+#editorDock button:hover{border-color:#fcd34d;color:#fff}
+#playersPanel{position:fixed;top:54px;right:12px;width:276px;max-height:62vh;overflow-y:auto;z-index:22;display:none;background:rgba(9,16,28,0.94);border:1px solid rgba(45,212,191,0.4);border-radius:12px;padding:10px 12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 10px 28px rgba(0,0,0,0.5)}
+#playersPanel.open{display:block}
+.pl-sec{font-size:10.5px;color:#94a3b8;font-weight:700;letter-spacing:.06em;margin:8px 0 5px;text-transform:uppercase}
+.pl-row{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;background:rgba(15,27,46,0.75);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
+.pl-acts{display:flex;gap:4px}
+.pl-acts button{background:#0b1a2e;color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer}
+.pl-acts button:hover{border-color:#2dd4bf;color:#fff}
+.pl-acts button.mod{border-color:rgba(248,113,113,0.45);color:#fca5a5}
+#chatBox{position:fixed;left:12px;bottom:58px;width:336px;z-index:20;display:none;flex-direction:column;background:rgba(8,14,26,0.84);border:1px solid rgba(45,212,191,0.32);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px}
+#chatBox.open{display:flex}
+#chatLog{max-height:150px;overflow-y:auto;margin-bottom:6px;display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:1.35}
+.ch-msg{padding:3px 6px;border-radius:6px;background:rgba(15,27,46,0.55)}
+.ch-msg.shout{background:rgba(245,158,11,0.16);border-left:2px solid #f59e0b}
+.ch-msg.dm{background:rgba(168,85,247,0.18);border-left:2px solid #c084fc}
+.ch-msg.ai{background:rgba(45,212,191,0.14);border-left:2px solid #2dd4bf}
+.ch-msg.system{color:#fde68a;font-style:italic}
+.ch-form{display:flex;gap:5px}
+.ch-form input{flex:1;background:#07101d;color:#fff;border:1px solid rgba(148,163,184,0.28);border-radius:7px;padding:5px 8px;font-size:11.5px}
+.ch-form button{background:linear-gradient(135deg,#0d9488,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer}
+#bubbleLayer{position:fixed;inset:0;pointer-events:none;z-index:14;overflow:hidden}
+.chat-bubble{position:absolute;transform:translate(-50%,-100%);max-width:220px;background:rgba(9,16,28,0.92);color:#f8fafc;border:1px solid rgba(45,212,191,0.65);border-radius:11px;padding:5px 9px;font-size:11.5px;line-height:1.3;box-shadow:0 6px 18px rgba(0,0,0,0.45);white-space:normal;text-align:center}
+.chat-bubble strong{display:block;font-size:10px;color:#5eead4;margin-bottom:1px}
+#huddleDock{position:fixed;right:12px;bottom:62px;width:304px;z-index:23;display:none;flex-direction:column;gap:8px;background:rgba(8,14,26,0.94);border:1px solid rgba(56,189,248,0.5);border-radius:12px;padding:10px;backdrop-filter:blur(12px);color:#e6eef8;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
+#huddleDock.open{display:flex}
+.hud-tiles{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.hud-tile{position:relative;aspect-ratio:4/3;background:#060c17;border-radius:8px;overflow:hidden;border:1px solid rgba(45,212,191,0.4);display:flex;align-items:center;justify-content:center;font-size:11px;color:#94a3b8}
+.hud-tile video{width:100%;height:100%;object-fit:cover;display:block}
+.hud-tile .ht-name{position:absolute;left:5px;bottom:4px;background:rgba(0,0,0,0.72);color:#fff;font-size:10px;padding:1px 5px;border-radius:4px}
+.hud-ctrls{display:flex;gap:5px;justify-content:space-between}
+.hud-ctrls button{flex:1;background:#132338;color:#e6eef8;border:1px solid rgba(148,163,184,0.28);border-radius:7px;padding:5px 6px;font-size:11px;font-weight:700;cursor:pointer}
+.hud-ctrls button.on{border-color:#2dd4bf;color:#5eead4}
+.hud-ctrls button.leave{background:rgba(220,38,38,0.28);border-color:#f87171;color:#fecaca}
 </style></head><body>
 <canvas id="canvas"></canvas>
+<div id="bubbleLayer"></div>
 <div id="buildToast">
   <div class="bt-row"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnDriveNow" style="display:none" onclick="driveLastBuilt()">Drive Now</button><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
   <div id="buildProgressWrap"><div id="buildProgressTrack"><div id="buildProgress"></div></div><span id="buildProgressPct">0%</span></div>
@@ -442,11 +480,56 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button id="btnAtmos" onclick="cycleAtmos()">Sky: Night</button>
   <button id="btnAuto" onclick="toggleAuto()">Orbit: ON</button>
   <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
-  <button id="btnEditMode" onclick="toggleEditMode()" title="Switch to Edit World Mode (Tab) to pick up and move 3D objects">Edit: OFF</button>
-  <button id="btnCatalog" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
+  <button id="btnEditorHub" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
+  <button id="btnPlayers" onclick="togglePlayersPanel()" title="View Humans &amp; AI in world, DM, or Mute/Kick">Players</button>
+  <button id="btnChatToggle" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)">Chat</button>
+  <button id="btnHuddle" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay">Huddle</button>
   <button id="btnGameDrawer" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon & Ghost Futures">Gameplay</button>
-  <a href="/v1/mel/talk" target="_blank">Talk to Mel</a>
-  <a href="/v1/game/avatar-creator" target="_blank">Avatars</a>
+  <a href="/v1/worlds/lobby">Lobby</a>
+</div>
+<div id="editorDock">
+  <span class="ed-tag" id="editorRoleTag">EDITOR</span>
+  <button id="btnCatalog" type="button" onclick="toggleSpawnCatalog(true)" title="Open visual categorized 3D object catalog">+ Spawn</button>
+  <button id="btnEditMode" type="button" onclick="toggleEditMode()" title="Select, drag, rotate, scale or delete 3D objects (Tab)">Edit: OFF</button>
+  <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
+  <button type="button" onclick="toggleEditorHub(false)">Close</button>
+</div>
+<div id="playersPanel">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+    <strong style="color:#4fffe0;font-size:12.5px;" id="plTitle">PLAYERS IN WORLD</strong>
+    <button type="button" class="btn" style="padding:2px 7px;" onclick="togglePlayersPanel(false)">✕</button>
+  </div>
+  <div class="pl-sec" id="plHumHead">HUMANS (0)</div>
+  <div id="plHumans"></div>
+  <div class="pl-sec" id="plAiHead">AI CITIZENS (0)</div>
+  <div id="plAi"></div>
+</div>
+<div id="chatBox">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+    <strong style="color:#5eead4;font-size:11.5px;" id="chatHead">PROXIMITY CHAT (25m) · /shout · /w @user</strong>
+    <button type="button" class="btn" style="padding:1px 6px;font-size:10px;" onclick="toggleChatBox(false)">✕</button>
+  </div>
+  <div id="chatLog"></div>
+  <div class="ch-form">
+    <input id="chatInput" type="text" placeholder="Say nearby, /shout msg, or /w @user msg..."/>
+    <button type="button" id="btnSendChat" onclick="sendWorldChat()">Send</button>
+  </div>
+</div>
+<div id="huddleDock">
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <strong style="color:#7dd3fc;font-size:12px;" id="huddleHead">LIVE VOICE &amp; VIDEO HUDDLE</strong>
+    <button type="button" class="btn" style="padding:1px 6px;font-size:10px;" onclick="toggleHuddleDock(false)">✕</button>
+  </div>
+  <div class="hud-tiles" id="huddleTiles">
+    <div class="hud-tile" id="localHuddleTile"><video id="localHuddleVid" autoplay muted playsinline></video><span class="ht-name" id="localHuddleName">You</span></div>
+    <div class="hud-tile" id="remoteHuddleEmpty">Waiting for peers...</div>
+  </div>
+  <div class="hud-ctrls">
+    <button type="button" id="btnHudMic" class="on" onclick="toggleHuddleMic()">Mic: ON</button>
+    <button type="button" id="btnHudCam" class="on" onclick="toggleHuddleCam()">Cam: ON</button>
+    <button type="button" id="btnHudScr" onclick="shareHuddleScreen()">Screen</button>
+    <button type="button" class="leave" onclick="leaveHuddle()">Leave</button>
+  </div>
 </div>
 <div id="gameDrawer">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
@@ -544,7 +627,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <button type="button" onclick="exitVehicle()">Exit Vehicle</button>
 </div>
 <div class="hud-hint" id="hudHint" style="display:none">Drag: Orbit 360° · Scroll: Zoom · W/A/S/D: Fly · Tab: Edit World Mode</div>
-<div id="prompt">
+<div id="prompt" style="display:none">
   <input id="cmd" type="text" placeholder="Add to 3D world: 'red sports car', 'my avatar Mel', 'house', 'tree', 'portal', 'boat', 'fountain', 'tower'..." />
   <button id="btnBuild3D" onclick="sendCmd()">Build in 3D</button>
 </div>
@@ -2208,6 +2291,10 @@ function updateEditHud(){
 }
 function selectObject(obj){ selectedObj = obj || null; updateEditHud(); }
 window.toggleEditMode = function(){
+  if (viewerPerms && !viewerPerms.can_edit) {
+    showToast('Editor mode requires Owner, Admin, or Contributor role.', {warn:true});
+    return;
+  }
   if (driving) exitVehicle();
   editMode = !editMode;
   if (!editMode) { selectedObj = null; draggingObj = false; }
@@ -2472,6 +2559,7 @@ C.addEventListener('wheel', e => { dist = Math.max(4.5, Math.min(42, dist + e.de
 window.addEventListener('keydown', e => {
   if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
   if (e.key === 'Tab') { e.preventDefault(); window.toggleEditMode(); return; }
+  if (e.key === 'Enter' || e.key === '/') { e.preventDefault(); window.toggleChatBox(true); return; }
   if (e.key.toLowerCase() === 'm') { window.toggleMinimap(); return; }
   if (e.key.toLowerCase() === 'g' && !editMode) { window.triggerGhostFuture(); return; }
   if (e.key === 'Escape' && editMode) { window.toggleEditMode(); return; }
@@ -2547,7 +2635,15 @@ function applyWorldPackConfig(wp){
     if (pill) pill.style.opacity = '0.78';
   }
   const promptEl = document.getElementById('prompt');
-  if (promptEl) promptEl.style.display = WF.prompt_bar ? '' : 'none';
+  if (promptEl) promptEl.style.display = (WF.prompt_bar && editorHubOpen && viewerPerms.can_edit) ? '' : 'none';
+  const hudBtn = document.getElementById('btnHuddle');
+  if (hudBtn) hudBtn.style.display = WF.huddle_voice_video === false ? 'none' : '';
+  const chatCfg = (wp && wp.chat) ? wp.chat : {};
+  window.__chatCfg = chatCfg;
+  const chatBtn = document.getElementById('btnChatToggle');
+  if (chatBtn) chatBtn.style.display = chatCfg.enabled === false ? 'none' : '';
+  const chatHead = document.getElementById('chatHead');
+  if (chatHead) chatHead.textContent = 'PROXIMITY CHAT (' + (chatCfg.proximity_radius_m || 25) + 'm) · /shout · /w @user';
   const gdBtn = document.getElementById('btnGameDrawer');
   if (gdBtn) gdBtn.style.display = WF.gameplay_drawer ? '' : 'none';
   const mmWrap = document.getElementById('minimapWrap');
@@ -2614,19 +2710,402 @@ window.exportWorldPackJson = function(){
   showToast('Exported portable WorldPack JSON (' + base.entities.length + ' entities)!', {});
 };
 
+// Role-Gated Editor Hub, Live Players Roster (DM/Mute/Kick), Spatial Chat + 3D Bubbles & WebRTC Huddle
+let viewerPerms = {user_id: 'cklaus', role: 'owner', can_edit: true, can_moderate_players: true, muted: false, kicked: false};
+window.__viewerPerms = viewerPerms;
+let editorHubOpen = false;
+let activeWorldId = 'aethergate_frontier';
+let activePlayerId = 'cklaus';
+let activeShardId = 'shard_1';
+let lastChatId = 0;
+const liveBubbles = []; // {id, sender_id, sender_name, text, pos, expires}
+
+function applyEditorPermissionUi(){
+  const btn = document.getElementById('btnEditorHub');
+  const dock = document.getElementById('editorDock');
+  const pr = document.getElementById('prompt');
+  const tag = document.getElementById('editorRoleTag');
+  if (btn) btn.style.display = viewerPerms.can_edit ? '' : 'none';
+  if (tag) tag.textContent = 'EDITOR (' + String(viewerPerms.role || 'owner').toUpperCase() + ')';
+  if (!viewerPerms.can_edit) {
+    editorHubOpen = false;
+    if (editMode) { editMode = false; selectedObj = null; updateEditHud(); }
+  }
+  if (dock) dock.classList.toggle('open', editorHubOpen && viewerPerms.can_edit);
+  if (pr) pr.style.display = (editorHubOpen && viewerPerms.can_edit && WF.prompt_bar) ? '' : 'none';
+  if (btn) btn.classList.toggle('active', editorHubOpen && viewerPerms.can_edit);
+}
+
+window.toggleEditorHub = function(force){
+  if (!viewerPerms.can_edit) {
+    showToast('World Editor is restricted to Owner, Admin, and Contributors.', {warn:true});
+    return;
+  }
+  editorHubOpen = (typeof force === 'boolean') ? force : !editorHubOpen;
+  if (!editorHubOpen && editMode) { editMode = false; selectedObj = null; updateEditHud(); }
+  applyEditorPermissionUi();
+};
+
+function escHtml(s){ return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+window.togglePlayersPanel = function(force){
+  const el = document.getElementById('playersPanel');
+  if (!el) return;
+  const open = (typeof force === 'boolean') ? force : !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  const b = document.getElementById('btnPlayers');
+  if (b) b.classList.toggle('active', open);
+  if (open) refreshPlayersRoster();
+};
+
+async function refreshPlayersRoster(){
+  try {
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/players?shard=' + encodeURIComponent(activeShardId));
+    if (!r.ok) return;
+    const d = await r.json();
+    const humans = d.humans || [];
+    const ai = d.ai_citizens || [];
+    const btn = document.getElementById('btnPlayers');
+    if (btn) btn.textContent = 'Players (' + (humans.length + ai.length) + ')';
+    const hh = document.getElementById('plHumHead');
+    if (hh) hh.textContent = 'HUMANS (' + humans.length + ')';
+    const ah = document.getElementById('plAiHead');
+    if (ah) ah.textContent = 'AI CITIZENS (' + ai.length + ')';
+    const hBox = document.getElementById('plHumans');
+    if (hBox) {
+      hBox.innerHTML = humans.length ? humans.map(p => {
+        const canMod = viewerPerms.can_moderate_players && p.user_id !== activePlayerId && p.role !== 'owner';
+        const uidAttr = escHtml(p.user_id);
+        return `<div class="pl-row"><div><strong>${escHtml(p.display_name || p.user_id)}</strong> <span style="color:#94a3b8;font-size:10px">${escHtml(p.role)}${p.muted ? ' · MUTED' : ''}</span></div>` +
+          `<div class="pl-acts"><button type="button" data-uid="${uidAttr}" onclick="dmPlayer(this.dataset.uid)">DM</button>` +
+          (canMod ? `<button type="button" class="mod" data-uid="${uidAttr}" onclick="moderateUser('mute',this.dataset.uid)">Mute</button><button type="button" class="mod" data-uid="${uidAttr}" onclick="moderateUser('kick',this.dataset.uid)">Kick</button>` : '') +
+          `</div></div>`;
+      }).join('') : '<div style="color:#64748b;font-size:11px;padding:4px 0;">You are exploring solo right now.</div>';
+    }
+    const aBox = document.getElementById('plAi');
+    if (aBox) {
+      aBox.innerHTML = ai.map(a => '<div class="pl-row"><div><strong>' + escHtml(a.display_name || a.user_id) + '</strong> <span style="color:#5eead4;font-size:10px">AI</span></div>' +
+        '<div class="pl-acts"><button type="button" onclick="focusChatTarget(' + Number((a.pos||[0,0,0])[0]) + ',' + Number((a.pos||[0,0,0])[2]) + ')">Focus</button></div></div>').join('');
+    }
+  } catch (_) {}
+}
+
+window.dmPlayer = function(uid){
+  window.toggleChatBox(true);
+  const inp = document.getElementById('chatInput');
+  if (inp) { inp.value = '/w @' + uid + ' '; inp.focus(); }
+};
+window.focusChatTarget = function(x, z){
+  goalTarget = [x, 2.0, z];
+  autoOrbit = false;
+};
+window.moderateUser = async function(kind, targetUid){
+  const url = '/v1/worlds/' + encodeURIComponent(activeWorldId) + '/moderate/' + kind;
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({actor_id: activePlayerId, target_user_id: targetUid, minutes: 15, reason: 'In-world moderation'}),
+  });
+  const d = await r.json();
+  if (!r.ok) { showToast('Moderation blocked: ' + (d.error || 'permission denied'), {warn:true}); return; }
+  showToast('✓ ' + (kind === 'mute' ? 'Muted' : 'Kicked') + ' @' + targetUid, {});
+  refreshPlayersRoster();
+};
+
+window.toggleChatBox = function(force){
+  const box = document.getElementById('chatBox');
+  if (!box) return;
+  const open = (typeof force === 'boolean') ? force : !box.classList.contains('open');
+  box.classList.toggle('open', open);
+  const b = document.getElementById('btnChatToggle');
+  if (b) b.classList.toggle('active', open);
+  if (open) { const inp = document.getElementById('chatInput'); if (inp) inp.focus(); }
+};
+
+function appendChatMessage(m){
+  const log = document.getElementById('chatLog');
+  if (!log) return;
+  const ch = m.channel || 'local';
+  const cls = 'ch-msg ' + (m.is_ai ? 'ai' : ch);
+  const prefix = ch === 'shout' ? '[SHOUT] ' : (ch === 'dm' ? '[DM] ' : '');
+  const div = document.createElement('div');
+  div.className = cls;
+  div.innerHTML = '<strong>' + escHtml(prefix + (m.sender_name || m.sender_id)) + ':</strong> ' + escHtml(m.text);
+  log.appendChild(div);
+  while (log.children.length > 40) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight;
+  const cfg = window.__chatCfg || {};
+  if (cfg.chat_bubbles !== false && ch !== 'system' && ch !== 'dm') {
+    const durMs = Math.max(2, Number(cfg.bubble_duration_s || 6)) * 1000;
+    liveBubbles.push({
+      id: m.id,
+      sender_id: m.sender_id,
+      sender_name: m.sender_name || m.sender_id,
+      text: m.text,
+      pos: Array.isArray(m.pos) && m.pos.length === 3 ? m.pos : [playerX, playerY, playerZ],
+      expires: performance.now() + durMs,
+    });
+    while (liveBubbles.length > 10) liveBubbles.shift();
+  }
+}
+
+window.sendWorldChat = async function(){
+  const inp = document.getElementById('chatInput');
+  if (!inp) return;
+  const txt = inp.value.trim();
+  if (!txt) return;
+  inp.value = '';
+  const r = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/chat', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      sender_id: activePlayerId,
+      text: txt,
+      channel: 'local',
+      pos: [playerX, playerY, playerZ],
+      shard_id: activeShardId,
+    }),
+  });
+  const d = await r.json();
+  if (!r.ok) { showToast('Chat: ' + (d.error || 'blocked'), {warn:true}); return; }
+  pollWorldChat();
+};
+const _chatInp = document.getElementById('chatInput');
+if (_chatInp) _chatInp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); window.sendWorldChat(); } });
+
+async function pollWorldChat(){
+  try {
+    const url = '/v1/worlds/' + encodeURIComponent(activeWorldId) + '/chat?user=' + encodeURIComponent(activePlayerId) +
+      '&x=' + playerX.toFixed(1) + '&y=' + playerY.toFixed(1) + '&z=' + playerZ.toFixed(1) +
+      '&since=' + lastChatId + '&shard=' + encodeURIComponent(activeShardId);
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d.perms) {
+      viewerPerms = d.perms;
+      window.__viewerPerms = viewerPerms;
+      if (d.perms.kicked) {
+        showToast('You were kicked from this world: ' + (d.perms.kick_reason || 'Moderation'), {warn:true, duration:9000});
+      }
+    }
+    for (const m of (d.messages || [])) {
+      if (typeof m.id === 'number' && m.id > lastChatId) lastChatId = m.id;
+      appendChatMessage(m);
+    }
+  } catch (_) {}
+}
+
+function updateChatBubbles(vpMat){
+  const layer = document.getElementById('bubbleLayer');
+  if (!layer) return;
+  const nowMs = performance.now();
+  for (let i = liveBubbles.length - 1; i >= 0; i--) {
+    if (liveBubbles[i].expires <= nowMs) liveBubbles.splice(i, 1);
+  }
+  if (!liveBubbles.length) { if (layer.childNodes.length) layer.innerHTML = ''; return; }
+  const w = window.innerWidth, h = window.innerHeight;
+  let html = '';
+  for (const b of liveBubbles) {
+    let wx = b.pos[0], wy = (b.pos[1] || 0) + 2.35, wz = b.pos[2];
+    if (b.sender_id === activePlayerId) { wx = playerX; wy = playerY + 2.35; wz = playerZ; }
+    else if (b.sender_id === 'melete_ai') { wx = melActor.x; wy = melActor.y + 2.35; wz = melActor.z; }
+    const cx = vpMat[0]*wx + vpMat[4]*wy + vpMat[8]*wz + vpMat[12];
+    const cy = vpMat[1]*wx + vpMat[5]*wy + vpMat[9]*wz + vpMat[13];
+    const cw = vpMat[3]*wx + vpMat[7]*wy + vpMat[11]*wz + vpMat[15];
+    if (cw <= 0.2) continue;
+    const sx = (cx / cw * 0.5 + 0.5) * w;
+    const sy = (1.0 - (cy / cw * 0.5 + 0.5)) * h;
+    if (sx < -80 || sx > w + 80 || sy < 40 || sy > h - 40) continue;
+    html += '<div class="chat-bubble" style="left:' + Math.round(sx) + 'px;top:' + Math.round(sy) + 'px;"><strong>' + escHtml(b.sender_name) + '</strong>' + escHtml(b.text) + '</div>';
+  }
+  layer.innerHTML = html;
+}
+
+// Opt-in Real-Time Voice / Webcam / Screen-Share Huddle Overlay (WebRTC + HTTP Signaling)
+let huddleActive = false, huddleStream = null, huddleMicOn = true, huddleCamOn = true, huddleSinceSig = 0, huddleTimer = null;
+const huddlePcs = {};
+
+window.toggleHuddleDock = async function(force){
+  const dock = document.getElementById('huddleDock');
+  if (!dock) return;
+  const open = (typeof force === 'boolean') ? force : !dock.classList.contains('open');
+  if (open) {
+    dock.classList.add('open');
+    const b = document.getElementById('btnHuddle');
+    if (b) b.classList.add('active');
+    if (!huddleActive) await joinHuddle();
+  } else {
+    await window.leaveHuddle();
+  }
+};
+
+async function joinHuddle(){
+  huddleActive = true;
+  const nameEl = document.getElementById('localHuddleName');
+  if (nameEl) nameEl.textContent = activePlayerId + ' (You)';
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      huddleStream = await navigator.mediaDevices.getUserMedia({audio: !viewerPerms.muted, video: {width: 320, height: 240}});
+    } catch (_) {
+      try { huddleStream = await navigator.mediaDevices.getUserMedia({audio: !viewerPerms.muted, video: false}); huddleCamOn = false; } catch (__) { huddleStream = null; }
+    }
+  }
+  const lv = document.getElementById('localHuddleVid');
+  if (lv && huddleStream) lv.srcObject = huddleStream;
+  await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/join', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({user_id: activePlayerId, audio: huddleMicOn && !viewerPerms.muted, video: huddleCamOn, screen: false}),
+  }).catch(()=>{});
+  if (huddleTimer) clearInterval(huddleTimer);
+  huddleTimer = setInterval(pollHuddleState, 2500);
+  pollHuddleState();
+}
+
+function attachRemoteTile(peerId, stream){
+  const empty = document.getElementById('remoteHuddleEmpty');
+  if (empty) empty.style.display = 'none';
+  let tile = document.getElementById('htile_' + peerId);
+  if (!tile) {
+    tile = document.createElement('div');
+    tile.className = 'hud-tile';
+    tile.id = 'htile_' + peerId;
+    tile.innerHTML = '<video autoplay playsinline></video><span class="ht-name">' + escHtml(peerId) + '</span>';
+    const box = document.getElementById('huddleTiles');
+    if (box) box.appendChild(tile);
+  }
+  const v = tile.querySelector('video');
+  if (v && stream) v.srcObject = stream;
+}
+
+function getOrCreatePeerPc(peerId){
+  if (huddlePcs[peerId]) return huddlePcs[peerId];
+  const pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}]});
+  huddlePcs[peerId] = pc;
+  if (huddleStream) {
+    for (const tr of huddleStream.getTracks()) pc.addTrack(tr, huddleStream);
+  }
+  pc.ontrack = (ev) => { if (ev.streams && ev.streams[0]) attachRemoteTile(peerId, ev.streams[0]); };
+  pc.onicecandidate = (ev) => {
+    if (!ev.candidate) return;
+    fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/signal', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({from_user: activePlayerId, to_user: peerId, kind: 'ice', payload: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate}),
+    }).catch(()=>{});
+  };
+  return pc;
+}
+
+async function pollHuddleState(){
+  if (!huddleActive) return;
+  try {
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/state?user=' + encodeURIComponent(activePlayerId) + '&since=' + huddleSinceSig);
+    if (!r.ok) return;
+    const d = await r.json();
+    const peers = d.peers || [];
+    const hd = document.getElementById('huddleHead');
+    if (hd) hd.textContent = 'LIVE HUDDLE · ' + (peers.length + 1) + ' IN ROOM';
+    for (const p of peers) {
+      if (!huddlePcs[p.user_id] && activePlayerId < p.user_id && typeof RTCPeerConnection !== 'undefined') {
+        const pc = getOrCreatePeerPc(p.user_id);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/signal', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({from_user: activePlayerId, to_user: p.user_id, kind: 'offer', payload: {type: offer.type, sdp: offer.sdp}}),
+        }).catch(()=>{});
+      }
+    }
+    for (const s of (d.signals || [])) {
+      if (s.id > huddleSinceSig) huddleSinceSig = s.id;
+      if (typeof RTCPeerConnection === 'undefined') continue;
+      const pc = getOrCreatePeerPc(s.from_user);
+      if (s.kind === 'offer' && s.payload && s.payload.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(s.payload));
+        const ans = await pc.createAnswer();
+        await pc.setLocalDescription(ans);
+        await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/signal', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({from_user: activePlayerId, to_user: s.from_user, kind: 'answer', payload: {type: ans.type, sdp: ans.sdp}}),
+        }).catch(()=>{});
+      } else if (s.kind === 'answer' && s.payload && s.payload.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(s.payload));
+      } else if (s.kind === 'ice' && s.payload) {
+        await pc.addIceCandidate(new RTCIceCandidate(s.payload)).catch(()=>{});
+      }
+    }
+  } catch (_) {}
+}
+
+window.toggleHuddleMic = function(){
+  huddleMicOn = !huddleMicOn;
+  if (huddleStream) huddleStream.getAudioTracks().forEach(t => { t.enabled = huddleMicOn && !viewerPerms.muted; });
+  const b = document.getElementById('btnHudMic');
+  if (b) { b.textContent = 'Mic: ' + (huddleMicOn ? 'ON' : 'OFF'); b.classList.toggle('on', huddleMicOn); }
+};
+window.toggleHuddleCam = function(){
+  huddleCamOn = !huddleCamOn;
+  if (huddleStream) huddleStream.getVideoTracks().forEach(t => { t.enabled = huddleCamOn; });
+  const b = document.getElementById('btnHudCam');
+  if (b) { b.textContent = 'Cam: ' + (huddleCamOn ? 'ON' : 'OFF'); b.classList.toggle('on', huddleCamOn); }
+};
+window.shareHuddleScreen = async function(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) { showToast('Screen sharing requires HTTPS browser support.', {warn:true}); return; }
+  try {
+    const scr = await navigator.mediaDevices.getDisplayMedia({video: true});
+    const track = scr.getVideoTracks()[0];
+    const lv = document.getElementById('localHuddleVid');
+    if (lv) lv.srcObject = scr;
+    for (const pc of Object.values(huddlePcs)) {
+      const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+      if (sender && track) sender.replaceTrack(track);
+    }
+    showToast('Sharing screen into live Huddle!', {});
+  } catch (_) {}
+};
+window.leaveHuddle = async function(){
+  huddleActive = false;
+  if (huddleTimer) { clearInterval(huddleTimer); huddleTimer = null; }
+  if (huddleStream) { huddleStream.getTracks().forEach(t => t.stop()); huddleStream = null; }
+  for (const [k, pc] of Object.entries(huddlePcs)) { try { pc.close(); } catch(_){} delete huddlePcs[k]; }
+  const dock = document.getElementById('huddleDock');
+  if (dock) dock.classList.remove('open');
+  const b = document.getElementById('btnHuddle');
+  if (b) b.classList.remove('active');
+  fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/huddle/leave', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({user_id: activePlayerId}),
+  }).catch(()=>{});
+};
+
 (async function bootWorldPackConfig(){
   try {
     const qs = new URLSearchParams(window.location.search);
     const wid = (qs.get('world') || 'aethergate_frontier').trim();
+    activeWorldId = wid;
+    activePlayerId = (qs.get('player') || 'cklaus').trim();
+    activeShardId = (qs.get('shard') || 'shard_1').trim();
     const qOut = new URLSearchParams();
     if (qs.get('player')) qOut.set('player', qs.get('player'));
     if (qs.get('flag')) qOut.set('flag', qs.get('flag'));
     if (qs.get('exp')) qOut.set('exp', qs.get('exp'));
     const cfgUrl = '/v1/worlds/' + encodeURIComponent(wid) + '/config.json' + (qOut.toString() ? ('?' + qOut.toString()) : '');
-    const r = await fetch(cfgUrl);
+    const [r, permResp] = await Promise.all([
+      fetch(cfgUrl),
+      fetch('/v1/worlds/' + encodeURIComponent(wid) + '/me?user=' + encodeURIComponent(activePlayerId)).catch(() => null),
+    ]);
+    if (permResp && permResp.ok) {
+      viewerPerms = await permResp.json();
+      window.__viewerPerms = viewerPerms;
+    }
     if (r.ok) {
       const wp = await r.json();
       applyWorldPackConfig(wp);
+      applyEditorPermissionUi();
       // Populate world selector with any saved custom worlds
       fetch('/v1/worlds').then(wr => wr.ok ? wr.json() : null).then(wl => {
         const sel = document.getElementById('worldSel');
@@ -2646,7 +3125,7 @@ window.exportWorldPackJson = function(){
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           world_id: wp.world_id,
-          player_id: wp.player_id || 'anon',
+          player_id: activePlayerId,
           assignments: wp.experiment_assignments || {},
           event: 'load',
         }),
@@ -2657,7 +3136,7 @@ window.exportWorldPackJson = function(){
         fetch('/v1/worlds/' + encodeURIComponent(wp.world_id) + '/playtime', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({user_id: wp.player_id || 'anon', minutes: 1.0}),
+          body: JSON.stringify({user_id: activePlayerId, minutes: 1.0}),
         }).catch(()=>{});
       }, 60000);
       // Record Continue-Playing history + live Online Human Presence heartbeat (every 45s)
@@ -2667,17 +3146,20 @@ window.exportWorldPackJson = function(){
         const next = [wp.world_id].concat(prev.filter(x => x !== wp.world_id)).slice(0, 8);
         localStorage.setItem(recKey, JSON.stringify(next));
       } catch (_) {}
-      const shardId = (qs.get('shard') || 'shard_1').trim();
       const sendPresence = () => {
         if (document.hidden) return;
         fetch('/v1/worlds/' + encodeURIComponent(wp.world_id) + '/presence', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({user_id: wp.player_id || 'anon', shard_id: shardId}),
+          body: JSON.stringify({user_id: activePlayerId, shard_id: activeShardId, pos: [playerX, playerY, playerZ]}),
         }).catch(()=>{});
       };
       sendPresence();
       setInterval(sendPresence, 45000);
+      refreshPlayersRoster();
+      setInterval(refreshPlayersRoster, 6000);
+      pollWorldChat();
+      setInterval(pollWorldChat, 2500);
     }
   } catch (_) {}
 })();
@@ -2929,8 +3411,10 @@ function frame(now){
   gl.uniform1i(loc.uShadowMap, 0);
   gl.uniform1f(loc.uShadowEnabled, useShadows ? 1.0 : 0.0);
   gl.uniformMatrix4fv(loc.uLightVP, false, lightVP);
-  gl.uniformMatrix4fv(loc.uProj, false, mat4Persp(0.92, C.width / Math.max(1, C.height), 0.2, 160));
-  gl.uniformMatrix4fv(loc.uView, false, mat4LookAt(eye, target));
+  const projMat = mat4Persp(0.92, C.width / Math.max(1, C.height), 0.2, 160);
+  const viewMat = mat4LookAt(eye, target);
+  gl.uniformMatrix4fv(loc.uProj, false, projMat);
+  gl.uniformMatrix4fv(loc.uView, false, viewMat);
   gl.uniform3fv(loc.uCam, eye);
   gl.uniform3fv(loc.uFogCol, at.fog);
   gl.uniform3fv(loc.uSkyTop, at.sky);
@@ -2959,6 +3443,7 @@ function frame(now){
     gl.enable(gl.DEPTH_TEST);
   }
   drawLiveMinimap();
+  updateChatBubbles(mat4Mul(projMat, viewMat));
 
   requestAnimationFrame(frame);
 }

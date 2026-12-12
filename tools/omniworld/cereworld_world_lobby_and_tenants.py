@@ -26,7 +26,7 @@ from typing import Any
 
 try:
     from cereworld_worldpack_config import (  # type: ignore[import-not-found]
-        DEFAULT_WORLDPACKS,
+        DEFAULT_CHAT_CONFIG, DEFAULT_WORLDPACKS,
         WorldPackStore,
         _is_forbidden_text,
         sanitize_world_id,
@@ -36,7 +36,7 @@ except ImportError:
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
     from cereworld_worldpack_config import (  # type: ignore[import-not-found]
-        DEFAULT_WORLDPACKS,
+        DEFAULT_CHAT_CONFIG, DEFAULT_WORLDPACKS,
         WorldPackStore,
         _is_forbidden_text,
         sanitize_world_id,
@@ -54,14 +54,14 @@ ROLE_RANK: dict[str, int] = {
 }
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "member": frozenset({"play", "review", "vote"}),
-    "moderator": frozenset({"play", "review", "vote", "moderate_reviews"}),
-    "contributor": frozenset({"play", "review", "vote", "edit_world"}),
+    "moderator": frozenset({"play", "review", "vote", "moderate_reviews", "moderate_players"}),
+    "contributor": frozenset({"play", "review", "vote", "edit_world", "moderate_players"}),
     "admin": frozenset({
-        "play", "review", "vote", "edit_world", "moderate_reviews",
+        "play", "review", "vote", "edit_world", "moderate_reviews", "moderate_players",
         "edit_config", "create_invite", "manage_members",
     }),
     "owner": frozenset({
-        "play", "review", "vote", "edit_world", "moderate_reviews",
+        "play", "review", "vote", "edit_world", "moderate_reviews", "moderate_players",
         "edit_config", "create_invite", "manage_members",
         "manage_admins", "transfer_ownership", "delete_world",
     }),
@@ -427,7 +427,10 @@ class WorldTenantStore:
         wid = sanitize_world_id(world_id)
         fp = self._safe_state_path(wid)
         if fp.exists():
-            return json.loads(fp.read_text(encoding="utf-8"))
+            loaded = json.loads(fp.read_text(encoding="utf-8"))
+            if "chat" not in loaded or not isinstance(loaded.get("chat"), dict):
+                loaded["chat"] = dict(DEFAULT_CHAT_CONFIG)
+            return loaded
         if wid in DEFAULT_TENANTS:
             return copy.deepcopy(DEFAULT_TENANTS[wid])
         # Synthesize tenant record if a custom WorldPack exists without a tenant file yet
@@ -452,6 +455,12 @@ class WorldTenantStore:
             "playtime_minutes": {},
             "invites": {},
             "reviews": [],
+            "chat": dict(DEFAULT_CHAT_CONFIG),
+            "chat_messages": [],
+            "muted_users": {},
+            "kicked_users": {},
+            "huddle_peers": {},
+            "huddle_signals": [],
         }
 
     def _save_state(self, state: dict[str, Any]) -> None:
@@ -709,7 +718,13 @@ class WorldTenantStore:
             "shards": shard_list,
         }
 
-    def record_presence(self, world_id: str, user_id: str, shard_id: str = "shard_1") -> dict[str, Any]:
+    def record_presence(
+        self,
+        world_id: str,
+        user_id: str,
+        shard_id: str = "shard_1",
+        pos: tuple[float, float, float] | None = None,
+    ) -> dict[str, Any]:
         wid = sanitize_world_id(world_id)
         uid = sanitize_user_id(user_id)
         sid = sanitize_world_id(shard_id or "shard_1")
@@ -720,7 +735,9 @@ class WorldTenantStore:
         for k in [k for k, v in sessions.items() if not isinstance(v, dict) or (now - float(v.get("last_seen_ts", 0.0))) > 120.0]:
             sessions.pop(k, None)
         is_new_visit = uid not in sessions
-        sessions[uid] = {"shard_id": sid, "last_seen_ts": now}
+        prev_pos = (sessions.get(uid) or {}).get("pos", [0.0, 0.0, 5.2])
+        cur_pos = [round(float(pos[0]), 2), round(float(pos[1]), 2), round(float(pos[2]), 2)] if pos and len(pos) == 3 else prev_pos
+        sessions[uid] = {"shard_id": sid, "last_seen_ts": now, "pos": cur_pos}
         if is_new_visit:
             st["total_visits"] = int(st.get("total_visits", 0)) + 1
         shards = st.setdefault("shards", {})
@@ -767,6 +784,325 @@ class WorldTenantStore:
         shards[sid] = shard
         self._save_state(st)
         return copy.deepcopy(shard)
+
+    def get_viewer_permissions(self, world_id: str, user_id: str) -> dict[str, Any]:
+        """Return active viewer permissions with expired mute/kick pruning."""
+        wid = sanitize_world_id(world_id)
+        st = self._load_state(wid)
+        uid = sanitize_user_id(user_id)
+        now = time.time()
+        mutes = st.get("muted_users", {})
+        kicks = st.get("kicked_users", {})
+        pruned_mutes = {k: v for k, v in mutes.items() if v.get("until_ts", 0) > now}
+        pruned_kicks = {k: v for k, v in kicks.items() if v.get("until_ts", 0) > now}
+        if len(pruned_mutes) != len(mutes) or len(pruned_kicks) != len(kicks):
+            st["muted_users"] = pruned_mutes
+            st["kicked_users"] = pruned_kicks
+            self._save_state(st)
+        role = st.get("members", {}).get(uid, {}).get("role", "member")
+        try:
+            wp = self.worldpack_store.get_worldpack(wid)
+        except KeyError:
+            wp = DEFAULT_WORLDPACKS["aethergate_frontier"]
+        pub_editor = bool((wp.get("feature_flags") or {}).get("public_sandbox_editor", False))
+        return {
+            "world_id": wid,
+            "user_id": uid,
+            "role": role,
+            "can_edit": (role in ("owner", "admin", "contributor")) or pub_editor,
+            "can_moderate_players": role in ("owner", "admin", "contributor", "moderator"),
+            "muted": uid in pruned_mutes,
+            "muted_until": pruned_mutes.get(uid, {}).get("until_ts", 0),
+            "kicked": uid in pruned_kicks,
+            "kick_reason": pruned_kicks.get(uid, {}).get("reason", ""),
+        }
+
+    def mute_player(self, world_id: str, actor_id: str, target_user_id: str, minutes: int = 15, reason: str = "", unmute: bool = False) -> dict[str, Any]:
+        """Enforce hierarchy & mute/unmute player in tenant world."""
+        wid = sanitize_world_id(world_id)
+        aid = sanitize_user_id(actor_id)
+        tid = sanitize_user_id(target_user_id)
+        if not self.has_permission(wid, aid, "moderate_players"):
+            raise PermissionError("actor lacks moderate_players permission")
+        st = self._load_state(wid)
+        owner_id = st.get("owner_id", "")
+        a_role = st.get("members", {}).get(aid, {}).get("role", "member")
+        t_role = st.get("members", {}).get(tid, {}).get("role", "member")
+        if aid == tid:
+            raise PermissionError("cannot mute/kick self")
+        if tid == owner_id:
+            raise PermissionError("cannot mute owner")
+        if aid != owner_id and ROLE_RANK.get(a_role, 0) <= ROLE_RANK.get(t_role, 0):
+            raise PermissionError("cannot mute equal or higher rank")
+        if unmute:
+            st.get("muted_users", {}).pop(tid, None)
+        else:
+            st.setdefault("muted_users", {})[tid] = {
+                "until_ts": time.time() + max(1, int(minutes)) * 60,
+                "reason": str(reason or "Moderation")[:120],
+            }
+            if tid in st.get("huddle_peers", {}):
+                st["huddle_peers"][tid]["audio"] = False
+        self._save_state(st)
+        return {"ok": True, "muted": not unmute, "target": tid, "unmuted": unmute}
+
+    def kick_player(self, world_id: str, actor_id: str, target_user_id: str, reason: str = "") -> dict[str, Any]:
+        """Kick player, enforce hierarchy & remove active session."""
+        wid = sanitize_world_id(world_id)
+        aid = sanitize_user_id(actor_id)
+        tid = sanitize_user_id(target_user_id)
+        if not self.has_permission(wid, aid, "moderate_players"):
+            raise PermissionError("actor lacks moderate_players permission")
+        st = self._load_state(wid)
+        owner_id = st.get("owner_id", "")
+        a_role = st.get("members", {}).get(aid, {}).get("role", "member")
+        t_role = st.get("members", {}).get(tid, {}).get("role", "member")
+        if aid == tid:
+            raise PermissionError("cannot mute/kick self")
+        if tid == owner_id:
+            raise PermissionError("cannot kick owner")
+        if aid != owner_id and ROLE_RANK.get(a_role, 0) <= ROLE_RANK.get(t_role, 0):
+            raise PermissionError("cannot kick equal or higher rank")
+        st.get("active_sessions", {}).pop(tid, None)
+        st.get("huddle_peers", {}).pop(tid, None)
+        st.setdefault("kicked_users", {})[tid] = {
+            "until_ts": time.time() + 120,
+            "reason": str(reason or "Kicked by moderator")[:120],
+        }
+        self._save_state(st)
+        return {"ok": True, "kicked": True, "target": tid}
+
+    def list_world_players(self, world_id: str, shard_id: str = "shard_1") -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        st = self._load_state(wid)
+        now = time.time()
+        humans: list[dict[str, Any]] = []
+        for uid, s in (st.get("active_sessions") or {}).items():
+            if not isinstance(s, dict):
+                continue
+            if s.get("shard_id", "shard_1") == shard_id and (now - float(s.get("last_seen_ts", 0))) <= 120.0:
+                humans.append({
+                    "user_id": uid,
+                    "display_name": st.get("members", {}).get(uid, {}).get("display_name", uid),
+                    "role": st.get("members", {}).get(uid, {}).get("role", "member"),
+                    "muted": uid in st.get("muted_users", {}) and st["muted_users"][uid].get("until_ts", 0) > now,
+                    "pos": s.get("pos", [0.0, 0.0, 5.2]),
+                })
+        ai_citizens = [
+            {"user_id": "melete_ai", "display_name": "Melete (Guardian AI)", "role": "ai_guardian", "pos": [2.6, 0.0, 2.2]},
+            {"user_id": "npc_bazaar_1", "display_name": "Bazaar Merchant", "role": "ai_citizen", "pos": [-21.0, 0.0, 3.0]},
+            {"user_id": "npc_arena_1", "display_name": "Arena Warden", "role": "ai_citizen", "pos": [22.0, 0.0, 2.0]},
+            {"user_id": "npc_obs_1", "display_name": "Starlight Scholar", "role": "ai_citizen", "pos": [2.0, 0.0, -21.0]},
+        ]
+        ai_cap = max(1, int(st.get("ai_agents_count", 4)))
+        return {"humans": humans, "ai_citizens": ai_citizens[:ai_cap], "shard_id": shard_id}
+
+    def post_chat_message(
+        self,
+        world_id: str,
+        sender_id: str,
+        text: str,
+        channel: str = "local",
+        pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        target_user: str = "",
+        shard_id: str = "shard_1",
+    ) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        sid = sanitize_user_id(sender_id)
+        perms = self.get_viewer_permissions(wid, sid)
+        if perms["muted"]:
+            raise PermissionError("sender is currently muted")
+        try:
+            wp = self.worldpack_store.get_worldpack(wid)
+        except KeyError:
+            wp = DEFAULT_WORLDPACKS["aethergate_frontier"]
+        chat_cfg = dict(DEFAULT_CHAT_CONFIG)
+        chat_cfg.update(wp.get("chat") or {})
+        if not chat_cfg.get("enabled", True):
+            raise PermissionError("chat is disabled for this world")
+
+        txt = str(text or "").strip()[:400]
+        if not txt:
+            raise ValueError("empty chat message")
+
+        if txt.startswith("/shout ") or txt.startswith("/s "):
+            if not chat_cfg.get("allow_shout", True):
+                raise PermissionError("shout disabled for this world")
+            channel = "shout"
+            txt = txt.split(maxsplit=1)[1].strip()
+        elif txt.startswith("/w ") or txt.startswith("/dm "):
+            if not chat_cfg.get("allow_dm", True):
+                raise PermissionError("direct messages disabled for this world")
+            parts = txt.split(maxsplit=2)
+            if len(parts) < 3:
+                raise ValueError("usage: /w @user <message>")
+            target_user = sanitize_user_id(parts[1].lstrip("@"))
+            txt = parts[2].strip()
+            channel = "dm"
+        elif txt.startswith("/mute ") or txt.startswith("/kick "):
+            parts = txt.split(maxsplit=2)
+            if len(parts) < 2:
+                raise ValueError("usage: /mute @user [mins] or /kick @user [reason]")
+            tgt = sanitize_user_id(parts[1].lstrip("@"))
+            act = "mute" if txt.startswith("/mute") else "kick"
+            if act == "mute":
+                mins = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 15
+                self.mute_player(wid, sid, tgt, minutes=mins, reason=f"muted by @{sid}")
+            else:
+                self.kick_player(wid, sid, tgt, reason=parts[2] if len(parts) > 2 else f"kicked by @{sid}")
+            # Reload fresh state after mute/kick so we don't clobber moderation write!
+            st = self._load_state(wid)
+            msgs = st.setdefault("chat_messages", [])
+            next_id = (int(msgs[-1]["id"]) + 1) if msgs and isinstance(msgs[-1].get("id"), int) else (len(msgs) + 1)
+            msg = {
+                "id": next_id,
+                "ts": time.time(),
+                "sender_id": "system",
+                "sender_name": "System",
+                "channel": "system",
+                "text": f"@{tgt} was {act}ed by @{sid}",
+                "pos": [0.0, 0.0, 0.0],
+                "target_user": "",
+                "shard_id": shard_id,
+                "is_ai": False,
+            }
+            msgs.append(msg)
+            st["chat_messages"] = msgs[-120:]
+            self._save_state(st)
+            return {"ok": True, "message": msg}
+
+        if channel == "dm" and target_user:
+            target_user = sanitize_user_id(target_user.lstrip("@"))
+
+        st = self._load_state(wid)
+        msgs = st.setdefault("chat_messages", [])
+        next_id = (int(msgs[-1]["id"]) + 1) if msgs and isinstance(msgs[-1].get("id"), int) else (len(msgs) + 1)
+        user_msg = {
+            "id": next_id,
+            "ts": time.time(),
+            "sender_id": sid,
+            "sender_name": st.get("members", {}).get(sid, {}).get("display_name", sid),
+            "channel": channel,
+            "text": txt,
+            "pos": [round(float(pos[0]), 2), round(float(pos[1]), 2), round(float(pos[2]), 2)],
+            "target_user": target_user,
+            "shard_id": shard_id,
+            "is_ai": False,
+        }
+        msgs.append(user_msg)
+        ai_msg = None
+        if channel == "local" and chat_cfg.get("ai_proximity_replies", True):
+            d = ((float(pos[0]) - 2.6) ** 2 + (float(pos[2]) - 2.2) ** 2) ** 0.5
+            if d <= 18.0 or "mel" in txt.lower():
+                ai_msg = {
+                    "id": next_id + 1,
+                    "ts": time.time(),
+                    "sender_id": "melete_ai",
+                    "sender_name": "Melete (Guardian AI)",
+                    "channel": "local",
+                    "text": f"I hear you, {user_msg['sender_name']}! Sanctum skies are clear tonight — let me know if you want to explore or build.",
+                    "pos": [2.6, 0.0, 2.2],
+                    "target_user": "",
+                    "shard_id": shard_id,
+                    "is_ai": True,
+                }
+                msgs.append(ai_msg)
+        st["chat_messages"] = msgs[-120:]
+        self._save_state(st)
+        return {"ok": True, "message": user_msg, "ai_reply": ai_msg}
+
+    def get_chat_messages(
+        self,
+        world_id: str,
+        viewer_id: str,
+        pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        since_id: int = 0,
+        shard_id: str = "shard_1",
+    ) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        vid = sanitize_user_id(viewer_id)
+        st = self._load_state(wid)
+        try:
+            wp = self.worldpack_store.get_worldpack(wid)
+        except KeyError:
+            wp = DEFAULT_WORLDPACKS["aethergate_frontier"]
+        radius = float((wp.get("chat") or {}).get("proximity_radius_m", DEFAULT_CHAT_CONFIG["proximity_radius_m"]))
+        out: list[dict[str, Any]] = []
+        for m in st.get("chat_messages", []):
+            mid = int(m.get("id", 0)) if isinstance(m.get("id"), int) else 0
+            if mid <= int(since_id):
+                continue
+            if m.get("shard_id", "shard_1") != shard_id:
+                continue
+            ch = m.get("channel", "local")
+            if ch == "dm" and m.get("sender_id") != vid and m.get("target_user") != vid:
+                continue
+            if ch == "local" and m.get("sender_id") != vid:
+                mp = m.get("pos") or [0.0, 0.0, 0.0]
+                if len(mp) != 3:
+                    continue
+                d = ((float(mp[0]) - float(pos[0])) ** 2 + (float(mp[2]) - float(pos[2])) ** 2) ** 0.5
+                if d > radius:
+                    continue
+            out.append(m)
+        return {"messages": out, "perms": self.get_viewer_permissions(wid, vid)}
+
+    def huddle_join(self, world_id: str, user_id: str, audio: bool = True, video: bool = True, screen: bool = False) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        uid = sanitize_user_id(user_id)
+        try:
+            wp = self.worldpack_store.get_worldpack(wid)
+        except KeyError:
+            wp = DEFAULT_WORLDPACKS["aethergate_frontier"]
+        if not (wp.get("feature_flags") or {}).get("huddle_voice_video", True):
+            raise PermissionError("huddle voice & video disabled for world")
+        perms = self.get_viewer_permissions(wid, uid)
+        if perms["muted"]:
+            audio = False
+        st = self._load_state(wid)
+        st.setdefault("huddle_peers", {})[uid] = {
+            "user_id": uid,
+            "display_name": st.get("members", {}).get(uid, {}).get("display_name", uid),
+            "audio": bool(audio),
+            "video": bool(video),
+            "screen": bool(screen),
+            "ts": time.time(),
+        }
+        self._save_state(st)
+        return {"ok": True, "peer": st["huddle_peers"][uid]}
+
+    def huddle_leave(self, world_id: str, user_id: str) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        st = self._load_state(wid)
+        st.get("huddle_peers", {}).pop(sanitize_user_id(user_id), None)
+        self._save_state(st)
+        return {"ok": True}
+
+    def huddle_signal(self, world_id: str, from_user: str, to_user: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        st = self._load_state(wid)
+        existing = st.get("huddle_signals", [])
+        next_id = (int(existing[-1]["id"]) + 1) if existing else 1
+        st.setdefault("huddle_signals", []).append({
+            "id": next_id,
+            "from_user": sanitize_user_id(from_user),
+            "to_user": sanitize_user_id(to_user),
+            "kind": str(kind)[:32],
+            "payload": payload if isinstance(payload, dict) else {},
+            "ts": time.time(),
+        })
+        st["huddle_signals"] = st["huddle_signals"][-80:]
+        self._save_state(st)
+        return {"ok": True, "signal_id": next_id}
+
+    def huddle_state(self, world_id: str, user_id: str, since_id: int = 0) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        uid = sanitize_user_id(user_id)
+        st = self._load_state(wid)
+        now = time.time()
+        peers = [p for pid, p in st.get("huddle_peers", {}).items() if pid != uid and (now - float(p.get("ts", 0))) <= 60.0]
+        sigs = [s for s in st.get("huddle_signals", []) if s.get("to_user") == uid and int(s.get("id", 0)) > int(since_id)]
+        return {"peers": peers, "signals": sigs}
 
     def toggle_favorite(self, world_id: str, user_id: str) -> dict[str, Any]:
         wid = sanitize_world_id(world_id)
@@ -2018,6 +2354,59 @@ def run_self_test() -> dict[str, Any]:
             and "Fork / Remix" in prof_html
             and "Was this review helpful?" in prof_html
             and "<video" in prof_html
+        )
+
+        # 8. Chat proximity radius & AI reply, /shout & DM privacy, Mute/Kick hierarchy, Huddle signaling
+        store2 = WorldTenantStore(state_dir=Path(td) / "tenants_chat", worldpack_store=wp_store)
+        store2.create_tenant_world(world_id="chat_sandbox", title="Chat Sandbox", owner_id="alice")
+        store2.set_member_role("chat_sandbox", "alice", "bob", "admin")
+        store2.set_member_role("chat_sandbox", "alice", "carol", "contributor")
+        store2.set_member_role("chat_sandbox", "alice", "dave", "moderator")
+        store2.set_member_role("chat_sandbox", "alice", "eve", "member")
+        store2.record_presence("chat_sandbox", "alice", pos=(2.0, 0.0, 2.0))
+        store2.post_chat_message("chat_sandbox", "alice", "Hello town!", pos=(2.0, 0.0, 2.0))
+        store2.post_chat_message("chat_sandbox", "bob", "Far away chat", pos=(500.0, 0.0, 500.0))
+        store2.post_chat_message("chat_sandbox", "bob", "/shout World announcement!", pos=(500.0, 0.0, 500.0))
+        store2.post_chat_message("chat_sandbox", "alice", "/w @bob Secret dm for bob")
+        bob_chat = store2.get_chat_messages("chat_sandbox", "bob", pos=(2.0, 0.0, 2.0))
+        carol_chat = store2.get_chat_messages("chat_sandbox", "carol", pos=(2.0, 0.0, 2.0))
+        dm_visible_bob = any(m["text"] == "Secret dm for bob" for m in bob_chat["messages"])
+        dm_hidden_carol = all(m["text"] != "Secret dm for bob" for m in carol_chat["messages"])
+        ai_reply = any(m.get("sender_id") == "melete_ai" for m in carol_chat["messages"])
+        far_blocked = all(m["text"] != "Far away chat" for m in carol_chat["messages"])
+        shout_seen = any(m["text"] == "World announcement!" and m["channel"] == "shout" for m in carol_chat["messages"])
+        edit_rbac_ok = bool(
+            store2.get_viewer_permissions("chat_sandbox", "alice")["can_edit"]
+            and store2.get_viewer_permissions("chat_sandbox", "carol")["can_edit"]
+            and not store2.get_viewer_permissions("chat_sandbox", "dave")["can_edit"]
+            and not store2.get_viewer_permissions("chat_sandbox", "eve")["can_edit"]
+        )
+        try:
+            store2.mute_player("chat_sandbox", "dave", "alice")
+            mute_admin_block = False
+        except PermissionError:
+            mute_admin_block = True
+        try:
+            store2.mute_player("chat_sandbox", "dave", "bob")
+            mute_eq_block = False
+        except PermissionError:
+            mute_eq_block = True
+        store2.mute_player("chat_sandbox", "dave", "eve")
+        eve_muted_ok = store2.get_viewer_permissions("chat_sandbox", "eve")["muted"]
+        store2.kick_player("chat_sandbox", "dave", "eve", reason="spam")
+        eve_kicked_ok = store2.get_viewer_permissions("chat_sandbox", "eve")["kicked"]
+        pl = store2.list_world_players("chat_sandbox")
+
+        hj = store2.huddle_join("chat_sandbox", "alice")
+        store2.huddle_join("chat_sandbox", "bob")
+        hs = store2.huddle_signal("chat_sandbox", "alice", "bob", "sdp", {"sdp": "test"})
+        hst = store2.huddle_state("chat_sandbox", "bob")
+        store2.huddle_leave("chat_sandbox", "bob")
+        checks["chat_rbac_ai_huddle_ok"] = bool(
+            dm_visible_bob and dm_hidden_carol and far_blocked and shout_seen and ai_reply
+            and edit_rbac_ok and mute_admin_block and mute_eq_block and eve_muted_ok and eve_kicked_ok
+            and len(pl["humans"]) >= 1 and len(pl["ai_citizens"]) >= 1
+            and hj["ok"] and hs["ok"] and len(hst["peers"]) == 1 and len(hst["signals"]) == 1
         )
 
     wrong_acc = sum(1 for ok in checks.values() if not ok)
