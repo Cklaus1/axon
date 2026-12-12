@@ -17,8 +17,11 @@ import io
 import json
 import math
 import re
+import struct
 import sys
+import tempfile
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -820,7 +823,14 @@ def run_digital_foundry_chrome_suite(
         },
     )
 
-    # 5. Digital Foundry Gate Checks
+    # 4b. Close-Up 3D Asset Mesh & UV Hygiene Gate + 1:1 Inspection Crops
+    asset_hygiene = lint_glb_assets(Path("/var/lib/axon-forge/media"))
+    closeup_crops = save_closeup_inspection_crops(shots[1][1], shots[2][1], d)
+    honest_score = float(base_rep["honest_3d_visual_aaa_score_100"])
+    if not asset_hygiene["ok"]:
+        honest_score = min(honest_score, 68.0)
+
+    # 5. Digital Foundry Gate Checks (9/9 Hard Gates incl. Close-Up Asset Hygiene!)
     df_gates = {
         "streaming_budget_le_8mb": float(df_metrics.get("transfer_mb", 99)) <= 8.0,
         "draw_calls_le_150": int(df_metrics.get("draw_calls", 999)) <= 150,
@@ -830,6 +840,7 @@ def run_digital_foundry_chrome_suite(
         "all_4_zones_distinct": zones_distinct,
         "laptop_1280x720_clean": int(laptop_ui.get("overlaps", 1)) == 0 and float(laptop_ui.get("occ_pct", 99)) <= 6.5,
         "zero_console_errors": len(console_errs) == 0,
+        "asset_mesh_uv_hygiene_ok": bool(asset_hygiene["ok"]),
     }
 
     # 6. Optional Local GPU-0 VLM Art-Director Critic
@@ -838,11 +849,13 @@ def run_digital_foundry_chrome_suite(
     out = {
         "schema": "cereworld.digital_foundry_visual_aaa.v1",
         "ok": all(df_gates.values()),
-        "honest_3d_visual_aaa_score_100": base_rep["honest_3d_visual_aaa_score_100"],
+        "honest_3d_visual_aaa_score_100": round(honest_score, 1),
         "honest_3d_tier": base_rep["honest_3d_tier"],
         "object_categories": base_rep["renderer_reality_audit"]["object_categories"],
         "digital_foundry_metrics": df_metrics,
         "digital_foundry_gates": df_gates,
+        "asset_mesh_uv_hygiene": asset_hygiene,
+        "closeup_inspection_crops": closeup_crops,
         "zone_distinctness_diffs_pct": zone_diffs,
         "laptop_1280x720_ui": laptop_ui,
         "console_errors": console_errs,
@@ -851,6 +864,225 @@ def run_digital_foundry_chrome_suite(
     }
     (d / "digital_foundry_report.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Close-Up 3D Asset Mesh & UV Hygiene Gate (Anti-Halo / Anti-Seam / Anti-Inversion)
+# ---------------------------------------------------------------------------
+
+CORE_HYGIENE_GLBS: tuple[str, ...] = (
+    "kael_hero_3d.glb",
+    "melete_guardian_hero.glb",
+    "lyra_npc_3d.glb",
+    "orion_npc_3d.glb",
+    "sable_npc_3d.glb",
+    "boss_sentinel_3d.glb",
+    "crimson_coupe_hero.glb",
+)
+
+
+def _exterior_white_pct(img: Image.Image, thresh: int = 220) -> float:
+    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    h, w, _ = arr.shape
+    is_w = (arr[:, :, 0] >= thresh) & (arr[:, :, 1] >= thresh) & (arr[:, :, 2] >= thresh)
+    vis = np.zeros((h, w), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_w[y, x] and not vis[y, x]:
+                vis[y, x] = True
+                q.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_w[y, x] and not vis[y, x]:
+                vis[y, x] = True
+                q.append((y, x))
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not vis[ny, nx] and is_w[ny, nx]:
+                vis[ny, nx] = True
+                q.append((ny, nx))
+    return round(float(vis.mean() * 100.0), 2)
+
+
+def _read_glb_accessor(gltf: dict[str, Any], bin_data: bytes, acc_idx: int) -> np.ndarray:
+    acc = gltf["accessors"][acc_idx]
+    bv = gltf["bufferViews"][acc["bufferView"]]
+    off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    cnt = int(acc["count"])
+    ctype = int(acc["componentType"])
+    dt_map = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+    comp_map = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+    dt = dt_map[ctype]
+    nc = comp_map[acc["type"]]
+    arr = np.frombuffer(bin_data, dtype=dt, count=cnt * nc, offset=off)
+    return arr.reshape(cnt, nc) if nc > 1 else arr
+
+
+def lint_single_glb(glb_path: Path) -> dict[str, Any]:
+    raw = glb_path.read_bytes()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        return {"ok": False, "defects": ["invalid_glb_header"]}
+    jlen, _ = struct.unpack_from("<I4s", raw, 12)
+    gltf = json.loads(raw[20 : 20 + jlen].decode("utf-8"))
+    bin_hdr = 20 + jlen
+    blen, _ = struct.unpack_from("<I4s", raw, bin_hdr)
+    bin_data = raw[bin_hdr + 8 : bin_hdr + 8 + blen]
+
+    is_vehicle = "coupe" in glb_path.name.lower() or "car" in glb_path.name.lower()
+    defects: list[str] = []
+
+    # 1. Exterior white UV background bleed check on baseColor textures
+    max_white_pct = 0.0
+    base_img_indices: set[int] = set()
+    has_sobel_normal = False
+    for mat in gltf.get("materials", []):
+        pbr = mat.get("pbrMetallicRoughness", {})
+        if "baseColorTexture" in pbr:
+            t_idx = int(pbr["baseColorTexture"]["index"])
+            src = gltf.get("textures", [])[t_idx].get("source")
+            if src is not None:
+                base_img_indices.add(int(src))
+        if "normalTexture" in mat:
+            has_sobel_normal = True
+    for img_idx in sorted(base_img_indices):
+        im_def = gltf.get("images", [])[img_idx]
+        if "bufferView" in im_def:
+            bv = gltf["bufferViews"][int(im_def["bufferView"])]
+            off = int(bv.get("byteOffset", 0))
+            im_bytes = bin_data[off : off + int(bv["byteLength"])]
+            with Image.open(io.BytesIO(im_bytes)) as im:
+                max_white_pct = max(max_white_pct, _exterior_white_pct(im, thresh=220))
+    if max_white_pct > 1.0:
+        defects.append(f"exterior_white_uv_bleed_{max_white_pct:.1f}pct")
+    if has_sobel_normal:
+        defects.append("noisy_sobel_normal_map_present")
+
+    # 2. UV-seam stretch, floating orphan islands, and inverted winding checks
+    uv_seam_tris = 0
+    orphan_islands = 0
+    inverted_submeshes: list[str] = []
+    max_islands = 0
+    for m_idx, mesh in enumerate(gltf.get("meshes", [])):
+        m_name = str(mesh.get("name") or f"mesh_{m_idx}")
+        for pr in mesh.get("primitives", []):
+            attrs = pr.get("attributes", {})
+            if "POSITION" not in attrs or "indices" not in pr:
+                continue
+            pos = _read_glb_accessor(gltf, bin_data, int(attrs["POSITION"])).astype(np.float64)
+            idx = _read_glb_accessor(gltf, bin_data, int(pr["indices"])).astype(np.int64).reshape(-1, 3)
+
+            # Check UV seam stretch across front/back atlas split (du > 0.35 on humanoid)
+            if (not is_vehicle) and "TEXCOORD_0" in attrs:
+                uv = _read_glb_accessor(gltf, bin_data, int(attrs["TEXCOORD_0"])).astype(np.float64)
+                tri_u = uv[idx, 0]
+                du = tri_u.max(axis=1) - tri_u.min(axis=1)
+                uv_seam_tris += int(np.sum(du > 0.35))
+
+            # Connected components in 3D space (weld UV-seam duplicates at identical 3D coordinates!)
+            quant = np.round(pos, 4)
+            coord_map: dict[tuple[float, float, float], int] = {}
+            v_to_spatial = np.empty(int(pos.shape[0]), dtype=np.int64)
+            for vi in range(int(pos.shape[0])):
+                k = (float(quant[vi, 0]), float(quant[vi, 1]), float(quant[vi, 2]))
+                si = coord_map.get(k)
+                if si is None:
+                    si = len(coord_map)
+                    coord_map[k] = si
+                v_to_spatial[vi] = si
+            n_sp = len(coord_map)
+            parent = list(range(n_sp))
+
+            def _find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            for a, b, c in idx:
+                ra = _find(int(v_to_spatial[int(a)]))
+                rb = _find(int(v_to_spatial[int(b)]))
+                rc = _find(int(v_to_spatial[int(c)]))
+                if ra != rb:
+                    parent[rb] = ra
+                if ra != rc:
+                    parent[rc] = ra
+            comp_counts: dict[int, int] = {}
+            for si in range(n_sp):
+                r = _find(si)
+                comp_counts[r] = comp_counts.get(r, 0) + 1
+            sizes = sorted(comp_counts.values(), reverse=True)
+            max_islands = max(max_islands, len(sizes))
+            if not is_vehicle:
+                orphan_islands += max(0, len(sizes) - 1)
+
+            # Signed volume check for closed meshes/tires/hulls (>= 24 tris)
+            if len(idx) >= 24:
+                v0, v1, v2 = pos[idx[:, 0]], pos[idx[:, 1]], pos[idx[:, 2]]
+                signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+                if signed_vol < -1e-4:
+                    inverted_submeshes.append(f"{m_name}(vol={signed_vol:.4f})")
+
+    if uv_seam_tris > 0:
+        defects.append(f"uv_seam_stretch_tris_{uv_seam_tris}")
+    if orphan_islands > 0:
+        defects.append(f"orphan_floating_islands_{orphan_islands}")
+    if inverted_submeshes:
+        defects.append(f"inverted_winding_{','.join(inverted_submeshes)}")
+
+    return {
+        "ok": len(defects) == 0,
+        "size_kb": round(len(raw) / 1024.0, 1),
+        "exterior_white_uv_pct": max_white_pct,
+        "has_sobel_normal_map": has_sobel_normal,
+        "uv_seam_stretch_tris": uv_seam_tris,
+        "orphan_islands": orphan_islands,
+        "max_islands": max_islands,
+        "inverted_submeshes": inverted_submeshes,
+        "defects": defects,
+    }
+
+
+def lint_glb_assets(media_dir: Path = Path("/var/lib/axon-forge/media"), filenames: tuple[str, ...] = CORE_HYGIENE_GLBS) -> dict[str, Any]:
+    per_asset: dict[str, Any] = {}
+    failed: list[str] = []
+    for fname in filenames:
+        p = media_dir / fname
+        if not p.exists():
+            continue
+        rep = lint_single_glb(p)
+        per_asset[fname] = rep
+        if not rep["ok"]:
+            failed.append(fname)
+    return {
+        "ok": len(per_asset) > 0 and len(failed) == 0,
+        "assets_checked": len(per_asset),
+        "failed_assets": failed,
+        "per_asset": per_asset,
+    }
+
+
+def save_closeup_inspection_crops(shot2_png: bytes, shot3_png: bytes, out_dir: Path) -> dict[str, str]:
+    """Save 1:1 512x512 close-up inspection crops of Hero Head/Shoulders & Vehicle Body/Wheel."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    crops: dict[str, str] = {}
+    specs = [
+        ("hero_closeup", shot2_png, 0.56, 0.34, "crop_hero_closeup.png"),
+        ("vehicle_closeup", shot3_png, 0.48, 0.60, "crop_vehicle_closeup.png"),
+    ]
+    for key, png_bytes, cx_frac, cy_frac, fname in specs:
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            side = min(512, w, h)
+            x0 = max(0, min(w - side, int(w * cx_frac - side * 0.5)))
+            y0 = max(0, min(h - side, int(h * cy_frac - side * 0.5)))
+            crop = im.crop((x0, y0, x0 + side, y0 + side))
+            p = out_dir / fname
+            crop.save(p, format="PNG")
+            crops[key] = str(p)
+    return crops
 
 
 # ---------------------------------------------------------------------------
@@ -974,6 +1206,83 @@ def run_self_test() -> dict[str, Any]:
         live_px_score = live_px["pixel_score_100"]
         checks["archived_wave3_pixels_honestly_below_48"] = live_px_score < 48.0
         if not checks["archived_wave3_pixels_honestly_below_48"]:
+            wrong_acc += 1
+
+    # 6. Close-Up 3D Asset Mesh & UV Hygiene Gate calibration (must catch white halo + UV seam + inverted winding!)
+    def _write_test_glb(path: Path, *, white_bg: bool, invert_box: bool, seam_uv: bool) -> None:
+        # 24-tri subdivided cube so signed_vol check (>=24 tris) triggers
+        pts = np.array([
+            [-1,-1, 1],[ 1,-1, 1],[ 1, 1, 1],[-1, 1, 1],
+            [-1,-1,-1],[ 1,-1,-1],[ 1, 1,-1],[-1, 1,-1],
+            [ 0, 0, 1],[ 0, 0,-1],[ 0, 1, 0],[ 0,-1, 0],[ 1, 0, 0],[-1, 0, 0],
+        ], dtype=np.float32)
+        faces = [
+            (8,0,1),(8,1,2),(8,2,3),(8,3,0),
+            (9,5,4),(9,4,7),(9,7,6),(9,6,5),
+            (10,3,2),(10,2,6),(10,6,7),(10,7,3),
+            (11,4,5),(11,5,1),(11,1,0),(11,0,4),
+            (12,1,5),(12,5,6),(12,6,2),(12,2,1),
+            (13,4,0),(13,0,3),(13,3,7),(13,7,4),
+        ]
+        if invert_box:
+            faces = [(a, c, b) for a, b, c in faces]
+        idx_a = np.array(faces, dtype=np.uint32).reshape(-1)
+        uv_a = np.full((len(pts), 2), 0.25, dtype=np.float32)
+        if seam_uv:
+            uv_a[0, 0] = 0.05
+            uv_a[1, 0] = 0.90
+        im_col = (250, 250, 250) if white_bg else (48, 84, 72)
+        im_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), im_col).save(im_buf, format="JPEG")
+        im_bytes = im_buf.getvalue()
+        bin_b = bytearray()
+        bvs: list[dict[str, Any]] = []
+        for chunk in (pts.tobytes(), uv_a.tobytes(), idx_a.tobytes(), im_bytes):
+            while len(bin_b) % 4 != 0:
+                bin_b.append(0)
+            bvs.append({"buffer": 0, "byteOffset": len(bin_b), "byteLength": len(chunk)})
+            bin_b.extend(chunk)
+        while len(bin_b) % 4 != 0:
+            bin_b.append(0)
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"name": "test_body", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "textures": [{"source": 0}],
+            "images": [{"bufferView": 3, "mimeType": "image/jpeg"}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": len(pts), "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": len(pts), "type": "VEC2"},
+                {"bufferView": 2, "componentType": 5125, "count": len(idx_a), "type": "SCALAR"},
+            ],
+            "bufferViews": bvs,
+            "buffers": [{"byteLength": len(bin_b)}],
+        }
+        jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+        while len(jb) % 4 != 0:
+            jb += b" "
+        tot = 12 + 8 + len(jb) + 8 + len(bin_b)
+        path.write_bytes(struct.pack("<4sII", b"glTF", 2, tot) + struct.pack("<I4s", len(jb), b"JSON") + jb + struct.pack("<I4s", len(bin_b), b"BIN\x00") + bytes(bin_b))
+
+    with tempfile.TemporaryDirectory(prefix="cere_glb_hygiene_") as td:
+        tp = Path(td)
+        bad_p = tp / "bad_hero.glb"
+        good_p = tp / "good_hero.glb"
+        _write_test_glb(bad_p, white_bg=True, invert_box=True, seam_uv=True)
+        _write_test_glb(good_p, white_bg=False, invert_box=False, seam_uv=False)
+        bad_r = lint_single_glb(bad_p)
+        good_r = lint_single_glb(good_p)
+        checks["glb_hygiene_catches_defects_and_passes_clean"] = (
+            (not bad_r["ok"])
+            and bad_r["exterior_white_uv_pct"] > 50.0
+            and bad_r["uv_seam_stretch_tris"] > 0
+            and len(bad_r["inverted_submeshes"]) == 1
+            and bool(good_r["ok"])
+        )
+        if not checks["glb_hygiene_catches_defects_and_passes_clean"]:
             wrong_acc += 1
 
     return {

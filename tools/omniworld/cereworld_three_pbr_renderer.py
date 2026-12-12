@@ -690,9 +690,9 @@ const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, pha
       const rad = 17.5 + rnd() * 44.0;
       x = Math.cos(ang) * rad;
       z = Math.sin(ang) * rad;
-      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0 && Math.hypot(x - 24.0, z + 18.0) > 19.5 && Math.hypot(x - 5.4, z - 7.6) > 8.5) break;
+      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0 && Math.hypot(x - 24.0, z + 18.0) > 19.5 && Math.hypot(x - 7.3, z - 7.3) > 8.5) break;
     }
-    if (Math.hypot(x - 24.0, z + 18.0) < 19.5 || Math.hypot(x - 5.4, z - 7.6) < 8.5) { x = -34.0; z = 26.0; }
+    if (Math.hypot(x - 24.0, z + 18.0) < 19.5 || Math.hypot(x - 7.3, z - 7.3) < 8.5) { x = -34.0; z = 26.0; }
     const y = groundHeightAt(x, z);
     const sc = 0.75 + rnd() * 0.95;
     const ph = rnd() * Math.PI * 2;
@@ -947,8 +947,8 @@ function playHeroClip(clipName){
 
 // Visible Equipped Weapon in Hand (swaps live by gear tier: apprentice_blade -> aether_blade -> legendary_spire_blade!)
 const playerHandWeapon = new THREE.Group();
-playerHandWeapon.position.set(0.27, 0.90, 0.16);
-playerHandWeapon.rotation.set(0.52, 0.12, -0.08);
+playerHandWeapon.position.set(0.24, 0.88, 0.14);
+playerHandWeapon.rotation.set(0.32, 0.10, -0.05);
 let currentWeaponVisualId = '';
 function updateEquippedWeaponVisual(weaponId){
   const wid = String(weaponId || 'apprentice_blade');
@@ -994,7 +994,7 @@ function updateEquippedWeaponVisual(weaponId){
     halo.position.y = 0.68; halo.scale.set(0.72, 1.25, 1);
     playerHandWeapon.add(blade, runeSpine, halo);
   } else if (isAether) {
-    const blade = new THREE.Mesh(bladeGeo, new THREE.MeshStandardMaterial({ color: 0xd9f7ff, emissive: 0x14d4c4, emissiveIntensity: 0.95, roughness: 0.16, metalness: 0.86 }));
+    const blade = new THREE.Mesh(bladeGeo, new THREE.MeshStandardMaterial({ color: 0xc2f0ff, emissive: 0x0ea5a4, emissiveIntensity: 0.55, roughness: 0.16, metalness: 0.88 }));
     blade.position.y = 0.13;
     const runeSpine = new THREE.Mesh(new THREE.BoxGeometry(0.012, bladeLen * 0.72, 0.030), new THREE.MeshBasicMaterial({ color: 0x5eead4 }));
     runeSpine.position.y = 0.13 + bladeLen * 0.39;
@@ -1237,10 +1237,10 @@ function addSpawnedMesh(archKind, x, z, col, label, kind, skipSave){
   return ent;
 }
 
-// Starter Crimson GT Coupe parked cleanly beside the Sanctum dais
-const starterCar = addSpawnedMesh('car', 5.4, 7.6, [0.86, 0.14, 0.18], 'Crimson Sports Car (Starter)', 'car', true);
+// Starter Crimson GT Coupe parked cleanly at the 0.04m Sanctum courtyard (over 3.9m clear of every stone pillar)
+const starterCar = addSpawnedMesh('car', 7.3, 7.3, [0.86, 0.14, 0.18], 'Crimson Sports Car (Starter)', 'car', true);
 starterCar.isStarter = true;
-starterCar.rotY = -0.58;
+starterCar.rotY = 0.785;
 starterCar.obj3d.rotation.y = starterCar.rotY;
 lastBuiltEnt = starterCar;
 
@@ -1259,16 +1259,12 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       const nm = String(o.name || srcMat.name || '').toLowerCase();
       if (nm.includes('glass')) {
         o.material = new THREE.MeshPhysicalMaterial({ color: 0x0a1120, roughness: 0.08, metalness: 0.85, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.25 });
-      } else if (nm.includes('tire')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0x16171b, roughness: 0.92, metalness: 0.02 });
-      } else if (nm.includes('carbon')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0x1c1e24, roughness: 0.52, metalness: 0.20 });
+      } else if (nm.includes('tire') || nm.includes('carbon')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.04 });
       } else if (nm.includes('rim')) {
         o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
-      } else if (nm.includes('lights_head')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xdbeeff, emissiveIntensity: 2.2, roughness: 0.12, metalness: 0.1 });
-      } else if (nm.includes('lights_tail')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xff2233, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.15, metalness: 0.1 });
+      } else if (nm.includes('light')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 2.0, roughness: 0.12, metalness: 0.1 });
       } else {
         o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.24, metalness: 0.44, clearcoat: 0.82, clearcoatRoughness: 0.08, envMapIntensity: 1.05 });
       }
@@ -1416,25 +1412,6 @@ function buildEnemy3D(enemy){
   lavaRing.rotation.x = -Math.PI / 2;
   lavaRing.position.set(24.0, arenaY + 0.015, -18.0);
   scene.add(lavaRing);
-}
-
-// Midnight Speedway tarmac showroom pad under the Crimson GT Coupe
-{
-  const padY = groundHeightAt(5.4, 7.6) + 0.03;
-  const padFloor = new THREE.Mesh(
-    new THREE.CircleGeometry(6.8, 40),
-    new THREE.MeshStandardMaterial({ color: 0x0b101d, roughness: 0.42, metalness: 0.35 })
-  );
-  padFloor.rotation.x = -Math.PI / 2;
-  padFloor.position.set(5.4, padY, 7.6);
-  scene.add(padFloor);
-  const accentRing = new THREE.Mesh(
-    new THREE.RingGeometry(6.2, 6.55, 40),
-    new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x22d3ee, emissiveIntensity: 1.8, roughness: 0.25, metalness: 0.1, transparent: true, opacity: 0.88, side: THREE.DoubleSide })
-  );
-  accentRing.rotation.x = -Math.PI / 2;
-  accentRing.position.set(5.4, padY + 0.02, 7.6);
-  scene.add(accentRing);
 }
 
 // Live 3D Combat Special FX Engine (Slash Arcs, Spell Projectiles, Hit Sparks, Floating Damage Numbers & Camera Shake)
@@ -2728,8 +2705,8 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.58, starterCar.z];
-    yaw = 0.26; pitch = 0.22; dist = 3.65;
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.56, starterCar.z];
+    yaw = 1.55; pitch = 0.20; dist = 3.85;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
