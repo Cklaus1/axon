@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,78 @@ def compute_calibration_metrics(samples: list[tuple[float, int]], num_bins: int 
         "roc_auc": compute_roc_auc(samples),
         "max_coverage_at_2pct_risk_pct": round(best_cov * 100.0, 2),
         "recommended_approve_threshold": best_thr,
+    }
+
+
+def apply_temperature_scaling(p: float, temperature: float) -> float:
+    """Apply temperature scaling to a probability value.
+
+    Clamps p to [1e-6, 1.0 - 1e-6], computes logit, scales by 1/max(T, 1e-3),
+    and returns the calibrated sigmoid probability.
+    """
+    p = max(1e-6, min(1.0 - 1e-6, p))
+    logit = math.log(p / (1.0 - p))
+    scaled_logit = logit / max(temperature, 1e-3)
+    return 1.0 / (1.0 + math.exp(-scaled_logit))
+
+
+def fit_temperature_scaling(samples: list[tuple[float, int]]) -> dict[str, Any]:
+    """Fit a temperature parameter to minimize NLL on samples.
+
+    Returns dict with keys: temperature, pre_ece, post_ece, pre_brier, post_brier,
+    roc_auc, samples.
+    """
+    if not samples:
+        return {
+            "temperature": 1.0,
+            "pre_ece": None,
+            "post_ece": None,
+            "pre_brier": None,
+            "post_brier": None,
+            "roc_auc": None,
+            "samples": 0,
+        }
+
+    # Grid search over temperature values
+    best_t = 1.0
+    best_nll = float("inf")
+    n = len(samples)
+
+    # Deterministic log-spaced grid in [0.25, 8.0]
+    import math as m
+    t_min, t_max = 0.25, 8.0
+    for i in range(60):
+        t = t_min * (t_max / t_min) ** (i / 59.0)
+
+        # Compute NLL for this temperature
+        nll = 0.0
+        for p, y in samples:
+            p_clamped = apply_temperature_scaling(p, t)
+            p_clamped = max(1e-9, min(1.0 - 1e-9, p_clamped))
+            if y == 1:
+                nll -= m.log(p_clamped)
+            else:
+                nll -= m.log(1.0 - p_clamped)
+
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+
+    # Compute metrics before and after calibration
+    pre_metrics = compute_calibration_metrics(samples)
+
+    # Apply temperature scaling to all samples
+    calibrated_samples = [(apply_temperature_scaling(p, best_t), y) for p, y in samples]
+    post_metrics = compute_calibration_metrics(calibrated_samples)
+
+    return {
+        "temperature": round(best_t, 4),
+        "pre_ece": pre_metrics["ece"],
+        "post_ece": post_metrics["ece"],
+        "pre_brier": pre_metrics["brier_score"],
+        "post_brier": post_metrics["brier_score"],
+        "roc_auc": post_metrics["roc_auc"],
+        "samples": len(samples),
     }
 
 
@@ -218,6 +291,7 @@ def run_calibration_bench(
             "version": latest_version,
             **active_metrics,
         },
+        "temperature_calibration": fit_temperature_scaling(latest_samples) if latest_samples else None,
         "gate_pass": gate_pass,
     }
     if out_dir is not None:

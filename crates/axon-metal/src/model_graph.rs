@@ -1700,4 +1700,70 @@ mod tests {
         assert_eq!(router2.state(), ShadowRouterState::RolledBack);
         assert_eq!(out2.len(), 32); // baseline returned input.to_vec()
     }
+
+    #[test]
+    fn test_wave_s3_real_served_reviewer_checkpoint_shadow_parity_if_present() {
+        use std::path::Path;
+        let served = Path::new("/var/lib/axon-forge/smallmodel_served/axon-small-reviewer/model.safetensors");
+        let (graph, archive) = if served.exists() {
+            let a = SafeTensorsArchive::from_file(served).unwrap();
+            assert_eq!(a.get_tensor("decision_head.weight").unwrap().shape, vec![2, 128]);
+            assert_eq!(a.get_tensor("decision_head.bias").unwrap().shape, vec![2]);
+            assert_eq!(a.get_tensor("blocks.0.mlp.fc.weight").unwrap().shape, vec![512, 128]);
+            let g = ModelGraph { schema: MODEL_GRAPH_SCHEMA.into(), name: "served".into(), input_name: "x".into(), input_dim: 128, nodes: vec![GraphNode { id: "l".into(), op: GraphOp::Linear { input: "x".into(), weight: "decision_head.weight".into(), bias: Some("decision_head.bias".into()), in_dim: 128, out_dim: 2 } }, GraphNode { id: "p".into(), op: GraphOp::Softmax { input: "l".into() } }], output_node: "p".into() };
+            (g, a)
+        } else {
+            make_128to2_fixture()
+        };
+        let x: Vec<f64> = (0..128).map(|i| i as f64 * 0.01).collect();
+        let cr = CompiledModelGraph::compile(graph.clone(), archive.clone()).unwrap();
+        let mut rt = ModelGraphShadowRouter::new(cr, 4, 1e-10);
+        let cr2 = CompiledModelGraph::compile(graph.clone(), archive.clone()).unwrap();
+        for _ in 0..4 {
+            rt.call_with_baseline(&x, |i| cr2.forward(i)).unwrap();
+        }
+        assert_eq!(rt.state(), ShadowRouterState::Promoted);
+        assert_eq!(rt.receipt().rollbacks, 0);
+        assert!(rt.receipt().max_observed_diff < 1e-10);
+        let cb = CompiledModelGraph::compile(graph, archive).unwrap();
+        assert_eq!(benchmark_model_graph_abba(&cb, &x, 10).unwrap().wrong_acc, 0);
+    }
+
+    fn make_128to2_fixture() -> (ModelGraph, SafeTensorsArchive) {
+        let in_dim = 128usize;
+        let out_dim = 2usize;
+        let mut raw = BTreeMap::new();
+        let w: Vec<f64> = (0..out_dim * in_dim)
+            .map(|i| (((i * 31 + 7) % 29) as f64 - 14.0) * 0.02)
+            .collect();
+        let b = vec![0.1, -0.1];
+        raw.insert("decision_head.weight".into(), (vec![out_dim, in_dim], w));
+        raw.insert("decision_head.bias".into(), (vec![out_dim], b));
+        let bytes = SafeTensorsArchive::encode_f64_bytes(&raw);
+        let archive = SafeTensorsArchive::parse_bytes(&bytes).expect("parse 128->2 archive");
+        let graph = ModelGraph {
+            schema: MODEL_GRAPH_SCHEMA.into(),
+            name: "decision_head_128x2".into(),
+            input_name: "x".into(),
+            input_dim: in_dim,
+            nodes: vec![
+                GraphNode {
+                    id: "logits".into(),
+                    op: GraphOp::Linear {
+                        input: "x".into(),
+                        weight: "decision_head.weight".into(),
+                        bias: Some("decision_head.bias".into()),
+                        in_dim,
+                        out_dim,
+                    },
+                },
+                GraphNode {
+                    id: "probs".into(),
+                    op: GraphOp::Softmax { input: "logits".into() },
+                },
+            ],
+            output_node: "probs".into(),
+        };
+        (graph, archive)
+    }
 }
