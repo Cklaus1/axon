@@ -43,6 +43,33 @@ impl Swizzle {
         max_bit <= 63
     }
 
+    /// Verify swizzle involution: apply(self.apply(x)) == x for all x in 0..domain_limit.
+    pub fn verify_involution(&self, domain_limit: u64) -> Result<bool> {
+        if !self.is_bijective() {
+            return Err(MetalError::LayoutError(format!(
+                "non-bijective swizzle<{}, {}, {}>: cannot verify involution",
+                self.b, self.m, self.s
+            )));
+        }
+        for x in 0..domain_limit {
+            let once = self.apply(x)?;
+            let twice = self.apply(once)?;
+            if twice != x {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns true iff `b == 0` OR `(1 << m) >= atom_bytes` (matching v0.4 §5.4 M >= log2(atom_bytes)).
+    pub fn satisfies_atom_alignment(&self, atom_bytes: u32) -> bool {
+        if self.b == 0 {
+            return true;
+        }
+        let atom = atom_bytes.max(1) as u64;
+        (1u64 << self.m) >= atom
+    }
+
     /// Apply exact CuTe swizzle to a byte/element offset.
     pub fn apply(&self, offset: u64) -> Result<u64> {
         if !self.is_bijective() {
@@ -242,6 +269,61 @@ impl LayoutSpec {
         ))
     }
 
+    /// Compute byte offset: linear element offset * elem_bytes, THEN apply swizzle to the byte value.
+    pub fn eval_byte_offset(&self, coords: &[u64], elem_bytes: u64) -> Result<u64> {
+        self.validate()?;
+        if coords.len() != self.shape.len() {
+            return Err(MetalError::LayoutError(format!(
+                "coord rank {} != layout rank {}",
+                coords.len(),
+                self.shape.len()
+            )));
+        }
+        let mut elem_off: u64 = 0;
+        for ((&c, &dim), &st) in coords.iter().zip(&self.shape).zip(&self.stride) {
+            if c >= dim {
+                return Err(MetalError::LayoutError(format!(
+                    "coordinate {c} out of bounds for dim {dim}"
+                )));
+            }
+            let term = c
+                .checked_mul(st)
+                .ok_or_else(|| MetalError::LayoutError("offset multiply overflow".into()))?;
+            elem_off = elem_off
+                .checked_add(term)
+                .ok_or_else(|| MetalError::LayoutError("offset add overflow".into()))?;
+        }
+        let byte_off = elem_off
+            .checked_mul(elem_bytes.max(1))
+            .ok_or_else(|| MetalError::LayoutError("byte offset overflow".into()))?;
+        match self.swizzle {
+            Some(sw) => sw.apply(byte_off),
+            None => Ok(byte_off),
+        }
+    }
+
+    /// Verify byte-level bijection for 2D layouts: all `shape[0] * shape[1]` byte offsets are distinct.
+    pub fn verify_bijection_2d(&self, elem_bytes: u64) -> Result<bool> {
+        self.validate()?;
+        if self.shape.len() != 2 {
+            return Err(MetalError::LayoutError(
+                "verify_bijection_2d requires rank-2 layout".into(),
+            ));
+        }
+        let rows = self.shape[0];
+        let cols = self.shape[1];
+        let mut seen = std::collections::HashSet::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let bo = self.eval_byte_offset(&[r, c], elem_bytes)?;
+                if !seen.insert(bo) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Compose two rank-matching layouts `outer(inner)` by scaling strides (`outer.stride * inner.stride`).
     pub fn compose(&self, inner: &Self) -> Result<Self> {
         self.validate()?;
@@ -328,4 +410,26 @@ pub fn verify_phase_bank_conflicts(
     phase_lanes: usize,
 ) -> BankConflictReport {
     verify_phase_bank_conflicts_wide(lane_byte_addrs, bank_bytes, lds_banks, bank_bytes, phase_lanes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave9_cute_byte_swizzle_involution_and_bijection() {
+        // 128B TMA atom: M=4 -> 16B atom, |S|=3 >= B=3
+        let sw = Swizzle::new(3, 4, 3);
+        assert!(sw.verify_involution(2048).unwrap());
+        assert!(sw.satisfies_atom_alignment(16));
+        assert!(!sw.satisfies_atom_alignment(32));
+
+        // Non-bijective swizzle: |S|=2 < B=3
+        let bad_sw = Swizzle::new(3, 4, 2);
+        assert!(bad_sw.verify_involution(16).is_err());
+
+        // 2D tile: row_major(16, 16, Swizzle::new(3, 3, 3)) with elem_bytes=2 (f16)
+        let layout = LayoutSpec::row_major(16, 16, Some(Swizzle::new(3, 3, 3)));
+        assert!(layout.verify_bijection_2d(2).unwrap());
+    }
 }
