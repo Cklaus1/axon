@@ -651,7 +651,11 @@ def build_master_summary(bench_root: Path) -> dict[str, Any]:
         except Exception:
             return {}
 
-    df_v2 = _load("digital_foundry_v2/digital_foundry_report.json") or _load("digital_foundry_v1/digital_foundry_report.json")
+    df_v2 = (
+        _load("digital_foundry_v3/digital_foundry_report.json")
+        or _load("digital_foundry_v2/digital_foundry_report.json")
+        or _load("digital_foundry_v1/digital_foundry_report.json")
+    )
     gp = _load("pbr_v4_gameplay/report.json") or _load("pbr_v4_gameplay/gameplay_depth_report.json")
     comm = _load("comm_narrative_v1/comm_narrative_report.json")
     mob = _load("mobile_platform_v1/mobile_platform_report.json")

@@ -469,29 +469,38 @@ scene.add(crystalGroup);
 // Wide-spaced Gothic Carved Stone Columns + Overhead Arches (placed at r=10.6 — NEVER obstructing center camera!)
 const staticColliders = [];
 const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
-for (let i = 0; i < archAngles.length; i++) {
-  const ang = archAngles[i];
-  const px = Math.cos(ang) * 10.6;
-  const pz = Math.sin(ang) * 10.6;
-  staticColliders.push({ x: px, z: pz, r: 0.72 });
-  const colG = new THREE.Group();
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.78, 0.65, 12), matRuin);
-  base.position.y = 0.32; base.castShadow = true; base.receiveShadow = true;
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.54, 4.6, 16), matRuin);
-  shaft.position.y = 2.9; shaft.castShadow = true; shaft.receiveShadow = true;
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.76, 0.50, 0.55, 12), matRuin);
-  cap.position.y = 5.4; cap.castShadow = true;
-  colG.add(base, shaft, cap);
-  // Warm bronze lantern sconce with soft additive glow (no blocky white diamond!)
-  const lanternBody = new THREE.Mesh(new THREE.SphereGeometry(0.20, 12, 12), new THREE.MeshStandardMaterial({ color: 0xffd788, emissive: 0xffa638, emissiveIntensity: 1.8, roughness: 0.2 }));
-  lanternBody.position.set(-Math.cos(ang) * 0.62, 3.1, -Math.sin(ang) * 0.62);
-  colG.add(lanternBody);
-  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-  sp.position.copy(lanternBody.position);
-  sp.scale.set(2.2, 2.2, 1);
-  colG.add(sp);
-  colG.position.set(px, 0, pz);
-  scene.add(colG);
+{
+  const nCols = archAngles.length;
+  const colBaseInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.68, 0.78, 0.65, 12), matRuin, nCols);
+  const colShaftInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.46, 0.54, 4.6, 16), matRuin, nCols);
+  const colCapInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.76, 0.50, 0.55, 12), matRuin, nCols);
+  const lanternMat = new THREE.MeshStandardMaterial({ color: 0xffd788, emissive: 0xffa638, emissiveIntensity: 1.8, roughness: 0.2 });
+  const colLanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.20, 12, 12), lanternMat, nCols);
+  const lanternGlowMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  colBaseInst.receiveShadow = true;
+  colShaftInst.castShadow = true; colShaftInst.receiveShadow = true;
+  const d = new THREE.Object3D();
+  for (let i = 0; i < nCols; i++) {
+    const ang = archAngles[i];
+    const px = Math.cos(ang) * 10.6;
+    const pz = Math.sin(ang) * 10.6;
+    staticColliders.push({ x: px, z: pz, r: 0.72 });
+    d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1);
+    d.position.set(px, 0.32, pz); d.updateMatrix(); colBaseInst.setMatrixAt(i, d.matrix);
+    d.position.set(px, 2.90, pz); d.updateMatrix(); colShaftInst.setMatrixAt(i, d.matrix);
+    d.position.set(px, 5.40, pz); d.updateMatrix(); colCapInst.setMatrixAt(i, d.matrix);
+    const lx = px - Math.cos(ang) * 0.62, lz = pz - Math.sin(ang) * 0.62;
+    d.position.set(lx, 3.10, lz); d.updateMatrix(); colLanternInst.setMatrixAt(i, d.matrix);
+    const sp = new THREE.Sprite(lanternGlowMat);
+    sp.position.set(lx, 3.10, lz);
+    sp.scale.set(2.2, 2.2, 1);
+    scene.add(sp);
+  }
+  colBaseInst.instanceMatrix.needsUpdate = true;
+  colShaftInst.instanceMatrix.needsUpdate = true;
+  colCapInst.instanceMatrix.needsUpdate = true;
+  colLanternInst.instanceMatrix.needsUpdate = true;
+  scene.add(colBaseInst, colShaftInst, colCapInst, colLanternInst);
 }
 
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
