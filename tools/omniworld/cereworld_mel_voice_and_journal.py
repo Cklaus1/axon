@@ -318,9 +318,10 @@ body.show-tech .tech-meta{display:block}
       <p>Reflections, conversations, and dreams from CereWorld</p>
     </div>
     <nav class="nav">
-      <a href="/v1/mel/talk">Talk With Mel</a>
-      <a href="/v1/media/omni-viewer">3D World</a>
-      <a href="/v1/game/avatar-creator">Avatar Studio</a>
+      <a href="/v1/worlds/lobby">Worlds</a>
+      <a href="/v1/media/omni-viewer">Play 3D</a>
+      <a href="/v1/game/avatar-creator">Avatars</a>
+      <a href="/v1/mel/talk">Mel Voice</a>
     </nav>
   </header>
   <div class="controls">
@@ -1309,9 +1310,10 @@ def render_mel_voice_studio_html() -> str:
   <div class="topbar">
     <span style="font-size:13px;color:#54ffe2;">CONVERSATION &amp; INNER VOICE</span>
     <div style="display:flex;gap:8px;">
-      <a href="/v1/mel/journal" target="_blank">Open Thought Journal</a>
-      <a href="/v1/game/avatar-creator" target="_blank">360° Avatar Creator</a>
-      <a href="/v1/media/omni-viewer" target="_blank">Omni Browser</a>
+      <a href="/v1/worlds/lobby">Worlds</a>
+      <a href="/v1/media/omni-viewer">Play 3D</a>
+      <a href="/v1/game/avatar-creator">Avatars</a>
+      <a href="/v1/mel/journal">Journal</a>
     </div>
   </div>
   <div id="feed"></div>

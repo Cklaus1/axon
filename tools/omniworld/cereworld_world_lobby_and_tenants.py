@@ -1458,6 +1458,12 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 .shelf h3{{margin:0 0 8px;font-size:13px;letter-spacing:.03em;color:#e2e8f0}}
 .shelf-row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;border-radius:8px;background:rgba(7,12,22,.55);margin-bottom:6px;text-decoration:none;color:var(--text);border:1px solid transparent}}
 .shelf-row:hover{{border-color:var(--accent)}}
+.spotlight{{position:relative;border-radius:16px;overflow:hidden;border:1px solid rgba(45,212,191,.35);margin-bottom:20px;min-height:210px;display:flex;align-items:flex-end;background:#0a1424}}
+.spotlight-bg{{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.38;filter:saturate(1.15)}}
+.spotlight-grad{{position:absolute;inset:0;background:linear-gradient(90deg,rgba(7,12,22,.95) 0%,rgba(7,12,22,.74) 55%,rgba(7,12,22,.28) 100%)}}
+.spotlight-body{{position:relative;z-index:2;padding:22px 24px;max-width:680px}}
+.player-pill{{background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.38);color:#fde68a;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:700;white-space:nowrap}}
+.nav-links a.active{{background:rgba(45,212,191,.16);border-color:var(--accent);color:#fff}}
 .owner-btn{{background:none;border:none;color:#7dd3fc;font:inherit;font-weight:700;padding:0;cursor:pointer;text-decoration:underline}}
 .card-body{{padding:15px 16px 16px;display:flex;flex-direction:column;gap:9px;flex:1}}
 .card-top{{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}}
@@ -1481,12 +1487,18 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 </head>
 <body>
 <nav class="nav">
-  <a class="brand" href="/v1/worlds/lobby">CEREWORLD LOBBY</a>
+  <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+    <a class="brand" href="/v1/worlds/lobby">CEREWORLD</a>
+    <div class="nav-links">
+      <a class="active" href="/v1/worlds/lobby">Worlds</a>
+      <a href="/v1/media/omni-viewer">Play 3D</a>
+      <a href="/v1/game/avatar-creator">Avatars</a>
+      <a href="/v1/mel/talk">Mel</a>
+      <a href="/v1/mel/journal">Journal</a>
+    </div>
+  </div>
   <div class="nav-links">
-    <a href="/v1/media/omni-viewer">3D World</a>
-    <a href="/v1/game/avatar-creator">Avatar Studio</a>
-    <a href="/v1/mel/talk">Talk to Mel</a>
-    <a href="/v1/mel/journal">Journal</a>
+    <span class="player-pill" id="navPlayerPill">🔥 @cklaus</span>
     <button class="btn btn-primary" id="btnOpenCreate" onclick="openCreateModal(true)">+ Create World</button>
   </div>
 </nav>
@@ -1509,6 +1521,7 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
       <input id="qSearch" type="search" placeholder="Search worlds or owners..." oninput="renderCards()"/>
       <select id="sortSel" onchange="renderCards()">
         <option value="active">Most Active Now</option>
+        <option value="ai">Most Alive AI Worlds</option>
         <option value="rating">Top Rated</option>
         <option value="playtime">Most Played</option>
         <option value="visits">Most Visited</option>
@@ -1550,21 +1563,6 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
   </div>
 </div>
 
-<div class="modal-bg" id="forkModal" onclick="if(event.target===this)openForkModal(false)">
-  <div class="modal">
-    <h3 style="margin:0 0 10px;">Fork &amp; Remix WorldPack</h3>
-    <p style="margin:0 0 10px;color:#94a3b8;font-size:12.5px;">Clone this world's config &amp; feature flags into your own multi-tenant world where you are the sole Owner.</p>
-    <input id="fkTitle" placeholder="New World Title (e.g. My Midnight Speedway)"/>
-    <input id="fkId" placeholder="URL Slug (e.g. my_midnight_speedway)"/>
-    <input id="fkOwner" value="alex_explorer" placeholder="Your Owner Handle"/>
-    <div id="fkErr" style="color:#f87171;font-size:12px;margin-bottom:8px;"></div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;">
-      <button class="btn" onclick="openForkModal(false)">Cancel</button>
-      <button class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-weight:700;" onclick="submitForkWorld()">Fork &amp; Open World</button>
-    </div>
-  </div>
-</div>
-
 <script>
 const WORLDS = {worlds_json};
 let activeGenre = 'ALL';
@@ -1592,28 +1590,45 @@ window.clearOwnerFilter = function(){{ window.filterByOwner(''); }};
 function renderShelves(){{
   const box = document.getElementById('discoveryShelves');
   if (!box) return;
+  const topWorld = WORLDS.slice().sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0))[0];
   let recentIds = [];
   try {{ recentIds = JSON.parse(localStorage.getItem('cereworld_recent_worlds_v1') || '[]'); }} catch (_) {{}}
   const recentWorlds = recentIds.map(id => WORLDS.find(w => w.world_id === id)).filter(Boolean).slice(0, 3);
-  const mostActive = WORLDS.slice().sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0)).slice(0, 3);
-  const mostAi = WORLDS.slice().sort((a,b) => ((b.presence||{{}}).online_ai||0) - ((a.presence||{{}}).online_ai||0)).slice(0, 3);
-
-  const mkRows = (arr) => arr.map(w => {{
-    const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
-    return `<a class="shelf-row" href="${{esc(w.profile_url)}}">
-      <span><strong>${{esc(w.title)}}</strong> <span style="color:#94a3b8;font-size:11.5px">· ${{esc(w.gameplay_type)}}</span></span>
-      <span style="color:#4ade80;font-size:11.5px;font-weight:700">● ${{p.online_total}} (${{p.online_humans}}H · ${{p.online_ai}} AI)</span>
-    </a>`;
-  }}).join('');
 
   let html = '';
-  if (recentWorlds.length) {{
-    html += `<div class="shelf"><h3>▶ Continue Playing</h3>${{mkRows(recentWorlds)}}</div>`;
+  if (topWorld) {{
+    const p = topWorld.presence || {{online_humans:0, online_ai:0, online_total:0}};
+    html += `<div class="spotlight" style="grid-column:1/-1;">
+      <img class="spotlight-bg" src="${{esc(topWorld.thumbnail_url)}}" alt="${{esc(topWorld.title)}}"/>
+      <div class="spotlight-grad"></div>
+      <div class="spotlight-body">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+          <span style="background:rgba(45,212,191,.18);color:#5eead4;border:1px solid rgba(45,212,191,.45);border-radius:999px;padding:2px 10px;font-size:11px;font-weight:800;">FEATURED SPOTLIGHT</span>
+          <span style="background:rgba(6,13,24,.85);border:1px solid rgba(74,222,128,.45);color:#dcfce7;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;">● ${{p.online_total}} Active · ${{p.online_humans}} Humans · ${{p.online_ai}} AI</span>
+        </div>
+        <h2 style="margin:0 0 6px;font-size:26px;font-weight:800;color:#fff;">${{esc(topWorld.title)}}</h2>
+        <p style="margin:0 0 12px;color:#cbd5e1;font-size:13.5px;">${{esc(topWorld.description)}}</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <a class="btn btn-primary" href="${{esc(topWorld.play_url)}}">▶ Play Now</a>
+          <a class="btn" href="${{esc(topWorld.profile_url)}}">Watch Trailer &amp; Profile</a>
+        </div>
+      </div>
+    </div>`;
   }}
-  html += `<div class="shelf"><h3>🔥 Most Active Now</h3>${{mkRows(mostActive)}}</div>`;
-  html += `<div class="shelf"><h3>🤖 Most Alive AI Worlds</h3>${{mkRows(mostAi)}}</div>`;
+  if (recentWorlds.length) {{
+    const rows = recentWorlds.map(w => {{
+      const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
+      return `<a class="shelf-row" href="${{esc(w.play_url)}}"><span><strong>${{esc(w.title)}}</strong> · ${{esc(w.gameplay_type)}}</span><span style="color:#4ade80;font-size:11.5px;font-weight:700">▶ Resume · ${{p.online_total}} Active</span></a>`;
+    }}).join('');
+    html += `<div class="shelf" style="grid-column:1/-1;"><h3>▶ Continue Playing</h3>${{rows}}</div>`;
+  }}
   box.innerHTML = html;
 }}
+
+fetch('/v1/engagement/dashboard?user=cklaus').then(r => r.ok ? r.json() : null).then(d => {{
+  const el = document.getElementById('navPlayerPill');
+  if (el && d) el.textContent = '🔥 Day ' + ((d.streak||{{}}).current_day || 1) + ' · @' + d.user_id + ' · ' + d.gold + 'g';
+}}).catch(()=>{{}});
 
 function renderCards(){{
   const q = (document.getElementById('qSearch').value || '').trim().toLowerCase();
@@ -1625,6 +1640,7 @@ function renderCards(){{
     return true;
   }});
   if (sort === 'active') items.sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0));
+  else if (sort === 'ai') items.sort((a,b) => ((b.presence||{{}}).online_ai||0) - ((a.presence||{{}}).online_ai||0));
   else if (sort === 'rating') items.sort((a,b) => (b.rating.positive_pct - a.rating.positive_pct) || (b.rating.total_reviews - a.rating.total_reviews));
   else if (sort === 'playtime') items.sort((a,b) => b.total_playtime_hours - a.total_playtime_hours);
   else if (sort === 'visits') items.sort((a,b) => (b.total_visits||0) - (a.total_visits||0));
@@ -1787,12 +1803,17 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
 </head>
 <body>
 <nav class="nav">
-  <a class="brand" href="/v1/worlds/lobby">← WORLD LOBBY</a>
-  <div class="nav-links">
-    <a href="/v1/media/omni-viewer">3D World</a>
-    <a href="/v1/game/avatar-creator">Avatar Studio</a>
-    <a href="/v1/mel/talk">Talk to Mel</a>
+  <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+    <a class="brand" href="/v1/worlds/lobby">CEREWORLD</a>
+    <div class="nav-links">
+      <a href="/v1/worlds/lobby">Worlds</a>
+      <a href="/v1/media/omni-viewer">Play 3D</a>
+      <a href="/v1/game/avatar-creator">Avatars</a>
+      <a href="/v1/mel/talk">Mel</a>
+      <a href="/v1/mel/journal">Journal</a>
+    </div>
   </div>
+  <span style="background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.38);color:#fde68a;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:700;" id="profPlayerPill">🔥 @cklaus</span>
 </nav>
 
 <main class="wrap">
@@ -1816,10 +1837,12 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
     </div>
 
     <aside class="info-card">
-      <img class="cover-mini" id="coverMini" alt="{title_esc}"/>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <span class="type-pill" id="wType" style="margin:0;"></span>
+        <span id="wLiveBadge" style="background:rgba(6,13,24,.88);border:1px solid rgba(74,222,128,.45);color:#86efac;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;">● Live</span>
+      </div>
       <h1 class="world-title" id="wTitle">{title_esc}</h1>
-      <span class="type-pill" id="wType"></span>
-      <p id="wDesc" style="margin:0 0 8px;color:#cbd5e1;font-size:13.5px;"></p>
+      <p id="wDesc" style="margin:6px 0 10px;color:#cbd5e1;font-size:13.5px;"></p>
 
       <div class="meta-grid">
         <div><span>OVERALL REVIEWS</span><strong id="mRating" style="color:#4ade80"></strong></div>
@@ -1977,10 +2000,14 @@ let activeSlide = 0; // 0 = trailer video, 1..N = photos
 function esc(s){{ return String(s||'').replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])); }}
 
 function renderHeader(){{
-  document.getElementById('coverMini').src = PROFILE.thumbnail_url;
+  const cm = document.getElementById('coverMini');
+  if (cm) cm.src = PROFILE.thumbnail_url;
   document.getElementById('wTitle').textContent = PROFILE.title;
   document.getElementById('wType').textContent = PROFILE.gameplay_type;
   document.getElementById('wDesc').textContent = PROFILE.description;
+  const lb = document.getElementById('wLiveBadge');
+  const pr = PROFILE.presence || {{online_humans:0, online_ai:0, online_total:0}};
+  if (lb) lb.textContent = '● ' + pr.online_total + ' Active (' + pr.online_humans + 'H · ' + pr.online_ai + ' AI)';
   const r = PROFILE.rating || {{}};
   document.getElementById('mRating').textContent = r.total_reviews ? (r.positive_pct + '% ' + r.rating_label + ' (' + r.total_reviews + ')') : 'New Release';
   document.getElementById('mRelease').textContent = PROFILE.release_date + ' · ' + (PROFILE.version || 'v1.0');
@@ -2254,6 +2281,8 @@ async function loadEngagementForProfile(){{
     const r = await fetch('/v1/engagement/dashboard?user=cklaus&world=' + encodeURIComponent(PROFILE.world_id));
     if (!r.ok) return;
     const d = await r.json();
+    const pp = document.getElementById('profPlayerPill');
+    if (pp && d) pp.textContent = '🔥 Day ' + ((d.streak||{{}}).current_day || 1) + ' · @' + d.user_id + ' · ' + d.gold + 'g';
     const cBox = document.getElementById('communityList');
     if (cBox) {{
       const items = d.community_items || [];

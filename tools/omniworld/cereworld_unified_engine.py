@@ -327,12 +327,19 @@ def render_omni_browser_html() -> bytes:
 html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 #canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;cursor:grab}
 #canvas:active{cursor:grabbing}
-.topbar{position:fixed;top:12px;left:14px;max-width:calc(100vw - 235px);display:flex;gap:5px;flex-wrap:wrap;align-items:center;z-index:20;background:rgba(5,12,24,0.84);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:6px 10px;backdrop-filter:blur(8px)}
-.topbar .brand{color:#4fffe0;font-weight:700;font-size:12.5px;letter-spacing:0.5px;margin-right:4px}
-.topbar button,.topbar a{background:#0d2236;color:#d8f8ff;border:1px solid rgba(46,232,200,0.5);border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer;text-decoration:none;white-space:nowrap}
-.topbar button:hover,.topbar a:hover,.topbar button.active{background:#154a5c;border-color:#54ffe2;color:#fff}
-.panel{position:fixed;top:12px;right:14px;width:296px;max-height:74vh;overflow-y:auto;z-index:20;background:rgba(5,12,24,0.86);border:1px solid rgba(46,232,200,0.35);border-radius:10px;padding:10px 12px;font-size:11px;backdrop-filter:blur(8px);transition:width .18s ease,padding .18s ease}
-.panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:6px 10px}
+.topbar{position:fixed;top:12px;left:14px;display:flex;gap:6px;align-items:center;z-index:22;background:rgba(8,14,26,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:11px;padding:5px 9px;backdrop-filter:blur(12px)}
+.topbar .brand{color:#4fffe0;font-weight:800;font-size:12px;letter-spacing:0.6px;margin:0 3px}
+.topbar button,.topbar a,.topbar select,.action-dock button{background:rgba(15,27,46,0.86);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);border-radius:7px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s}
+.topbar button:hover,.topbar a:hover,.topbar button.active,.action-dock button:hover,.action-dock button.active{background:rgba(20,74,92,0.88);border-color:#2dd4bf;color:#fff}
+.action-dock{position:fixed;top:12px;right:14px;display:flex;gap:6px;align-items:center;z-index:22;background:rgba(8,14,26,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:11px;padding:5px 9px;backdrop-filter:blur(12px)}
+#btnEditorHub{border-color:rgba(251,191,36,0.45);color:#fde68a}
+#btnEditorHub.active{background:rgba(180,83,9,0.75);border-color:#fbbf24;color:#fff}
+#viewPopover{position:fixed;top:54px;left:14px;z-index:28;display:none;flex-direction:column;gap:6px;min-width:210px;background:rgba(9,16,28,0.95);border:1px solid rgba(45,212,191,0.4);border-radius:11px;padding:10px;backdrop-filter:blur(12px);box-shadow:0 12px 30px rgba(0,0,0,0.55)}
+#viewPopover.open{display:flex}
+#viewPopover button{background:#0f2035;color:#e2e8f0;border:1px solid rgba(148,163,184,0.25);border-radius:7px;padding:6px 10px;font-size:11.5px;text-align:left;cursor:pointer}
+#viewPopover button:hover{border-color:#2dd4bf;color:#fff}
+.panel{position:fixed;top:56px;right:14px;width:296px;max-height:72vh;overflow-y:auto;z-index:21;background:rgba(8,14,26,0.88);border:1px solid rgba(148,163,184,0.24);border-radius:11px;padding:10px 12px;font-size:11px;backdrop-filter:blur(12px);transition:width .18s ease,padding .18s ease}
+.panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:4px 9px;opacity:0.86}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none}
 .panel-head h3{color:#4fffe0;font-size:11.5px;margin:0;letter-spacing:0.5px}
 .panel-mini{color:#9ed8ec;font-size:10px;white-space:nowrap}
@@ -388,11 +395,12 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:62px;left:14px;z-index:21;display:flex;align-items:center;gap:10px;background:rgba(5,12,24,0.82);border:1px solid rgba(46,232,200,0.34);border-radius:9px;padding:6px 11px;font-size:11px;color:#dffbff;backdrop-filter:blur(8px)}
-#gameHudPill .gh-hp{color:#34d399;font-weight:700}
+#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;gap:9px;background:rgba(8,14,26,0.84);border:1px solid rgba(148,163,184,0.24);border-radius:10px;padding:6px 11px;font-size:11px;color:#dffbff;backdrop-filter:blur(10px);transition:bottom .16s ease}
+body.editor-open #gameHudPill{bottom:62px}
+#gameHudPill .gh-hp{color:#4ade80;font-weight:700}
 #gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
-#gameHudPill button{background:#0f2a3f;color:#c8f4ff;border:1px solid rgba(46,232,200,0.4);border-radius:6px;padding:2px 8px;font-size:10.5px;cursor:pointer}
-#gameHudPill button:hover{background:#184a5e;color:#fff}
+#gameHudPill button{background:rgba(15,34,54,0.9);color:#d8f8ff;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer}
+#gameHudPill button:hover,#gameHudPill button.active{border-color:#2dd4bf;color:#fff}
 #minimapWrap{position:fixed;top:54px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
 #minimapWrap.open{display:block}
 #minimapCv{width:152px;height:152px;border-radius:6px;display:block}
@@ -430,8 +438,10 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .pl-acts button{background:#0b1a2e;color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer}
 .pl-acts button:hover{border-color:#2dd4bf;color:#fff}
 .pl-acts button.mod{border-color:rgba(248,113,113,0.45);color:#fca5a5}
-#chatBox{position:fixed;left:12px;bottom:108px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px}
-#engagePanel{position:fixed;left:12px;top:54px;width:348px;max-height:70vh;overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
+#chatBox{position:fixed;left:14px;bottom:56px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px;transition:bottom .16s ease}
+body.editor-open #chatBox{bottom:106px}
+#engagePanel{position:fixed;left:14px;top:56px;width:348px;max-height:calc(100vh - 130px);overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
+body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 300px)}
 #engagePanel.open{display:block}
 .eg-sec{font-size:10.5px;color:#fcd34d;font-weight:800;letter-spacing:.05em;margin:10px 0 5px;text-transform:uppercase}
 .eg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;background:rgba(15,27,46,0.72);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
@@ -479,20 +489,30 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   </div>
 </div>
 <div class="topbar">
+  <a href="/v1/worlds/lobby" title="Back to CereWorld Lobby">← Worlds</a>
   <span class="brand">CEREWORLD 3D</span>
-  <button class="active" onclick="goRoom('sanctum',this)">Sanctum</button>
-  <button onclick="goRoom('observatory',this)">Observatory</button>
-  <button onclick="goRoom('arena',this)">Arena</button>
-  <button onclick="goRoom('bazaar',this)">Bazaar</button>
-  <button id="btnAtmos" onclick="cycleAtmos()">Sky: Night</button>
-  <button id="btnAuto" onclick="toggleAuto()">Orbit: ON</button>
-  <button id="btnPlayAvatar" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
-  <button id="btnEditorHub" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
-  <button id="btnPlayers" onclick="togglePlayersPanel()" title="View Humans &amp; AI in world, DM, or Mute/Kick">Players</button>
-  <button id="btnChatToggle" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)">Chat</button>
-  <button id="btnHuddle" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay">Huddle</button>
-  <button id="btnGameDrawer" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon & Ghost Futures">Gameplay</button>
-  <a href="/v1/worlds/lobby">Lobby</a>
+  <select id="zoneSel" aria-label="Fast Travel Zone" onchange="goRoom(this.value)">
+    <option value="sanctum">Sanctum</option>
+    <option value="observatory">Observatory</option>
+    <option value="arena">Arena</option>
+    <option value="bazaar">Bazaar</option>
+  </select>
+  <button id="btnViewMenu" type="button" onclick="toggleViewPopover()">View ▾</button>
+</div>
+<div id="viewPopover">
+  <button id="btnAtmos" type="button" onclick="cycleAtmos()">Sky: Emerald Night</button>
+  <button id="btnAuto" type="button" onclick="toggleAuto()">Orbit: ON</button>
+  <button id="btnPlayAvatar" type="button" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
+  <button type="button" onclick="toggleInspector();toggleViewPopover(false)">Renderer Inspector</button>
+  <a class="btn" style="text-align:center;text-decoration:none" href="/v1/game/avatar-creator">Avatar Studio</a>
+  <a class="btn" style="text-align:center;text-decoration:none" href="/v1/mel/talk">Talk to Mel</a>
+</div>
+<div class="action-dock">
+  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>
+  <button id="btnPlayers" type="button" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick">Social</button>
+  <button id="btnHuddle" type="button" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay">Huddle</button>
+  <button id="btnGameDrawer" type="button" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures">Systems</button>
+  <button id="btnEditorHub" type="button" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
 </div>
 <div id="editorDock">
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
@@ -604,7 +624,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
   <span class="gh-hp" id="hudHp">HP 100</span>
   <span class="gh-gold" id="hudGold">Gold 250</span>
   <span id="hudRes">Stone 40 · Wood 32</span>
-  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>
+  <button id="btnChatToggle" type="button" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)">Chat</button>
   <button type="button" onclick="toggleMinimap()">Map (M)</button>
   <button id="btnWorldAudio" type="button" onclick="toggleWorldAudio()" title="Toggle 3D spatial footsteps, car engine & adaptive biome music">Audio: ON</button>
 </div>
@@ -1635,7 +1655,10 @@ window.toggleGameDrawer = function(force){
   const el = document.getElementById('gameDrawer');
   if (!el) return;
   const open = (force === undefined) ? !el.classList.contains('open') : !!force;
+  if (open && typeof closeLeftDrawers === 'function') closeLeftDrawers('gameDrawer');
   el.classList.toggle('open', open);
+  const b = document.getElementById('btnGameDrawer');
+  if (b) b.classList.toggle('active', open);
   if (open) refreshGameplayState();
 };
 window.setGameTab = function(paneId, btn){
@@ -1647,7 +1670,10 @@ window.setGameTab = function(paneId, btn){
 };
 window.toggleMinimap = function(){
   const el = document.getElementById('minimapWrap');
-  if (el) el.classList.toggle('open');
+  if (!el) return;
+  const open = !el.classList.contains('open');
+  if (open && typeof closeLeftDrawers === 'function') closeLeftDrawers('minimapWrap');
+  el.classList.toggle('open', open);
 };
 
 function renderGameplayHud(g){
@@ -1834,6 +1860,7 @@ window.toggleInspector = function(){
   const lbl = document.getElementById('inspToggleLabel');
   if (!p) return;
   const col = p.classList.toggle('collapsed');
+  if (!col && typeof closeRightDrawers === 'function') closeRightDrawers('inspector');
   if (lbl) lbl.textContent = col ? 'Inspector ▾' : 'Inspector ▴';
 };
 
@@ -2402,7 +2429,8 @@ window.goRoom = function(id, btn){
   const rm = ROOMS[id]; if (!rm) return;
   goalTarget = rm.t.slice(); yaw = rm.yaw; pitch = rm.pitch; dist = rm.dist;
   document.getElementById('zoneStat').textContent = rm.name;
-  document.querySelectorAll('.topbar button').forEach(b=>{if(['Sanctum','Observatory','Arena','Bazaar'].includes(b.textContent))b.classList.remove('active');});
+  const zs = document.getElementById('zoneSel');
+  if (zs) zs.value = id;
   if (btn) btn.classList.add('active');
 };
 window.cycleAtmos = function(){
@@ -2750,6 +2778,40 @@ let activeShardId = 'shard_1';
 let lastChatId = 0;
 const liveBubbles = []; // {id, sender_id, sender_name, text, pos, expires}
 
+// Mutual-exclusion Drawer Manager (AAA invariant: max 1 Left Drawer & max 1 Right Drawer open at once)
+window.toggleViewPopover = function(force){
+  const el = document.getElementById('viewPopover');
+  if (!el) return;
+  const open = (typeof force === 'boolean') ? force : !el.classList.contains('open');
+  if (open) closeLeftDrawers('viewPopover');
+  el.classList.toggle('open', open);
+};
+function closeLeftDrawers(exceptId){
+  const btnMap = {engagePanel: 'btnQuests', gameDrawer: 'btnGameDrawer', viewPopover: 'btnViewMenu'};
+  for (const id of ['viewPopover', 'engagePanel', 'gameDrawer', 'minimapWrap']) {
+    if (id === exceptId) continue;
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('open');
+    if (btnMap[id]) { const b = document.getElementById(btnMap[id]); if (b) b.classList.remove('active'); }
+  }
+}
+function closeRightDrawers(exceptId){
+  if (exceptId !== 'playersPanel') {
+    const pp = document.getElementById('playersPanel');
+    if (pp) pp.classList.remove('open');
+    const pb = document.getElementById('btnPlayers');
+    if (pb) pb.classList.remove('active');
+  }
+  if (exceptId !== 'inspector') {
+    const insp = document.getElementById('inspector');
+    if (insp && !insp.classList.contains('collapsed')) {
+      insp.classList.add('collapsed');
+      const lbl = document.getElementById('inspToggleLabel');
+      if (lbl) lbl.textContent = 'Inspector ▾';
+    }
+  }
+}
+
 function applyEditorPermissionUi(){
   const btn = document.getElementById('btnEditorHub');
   const dock = document.getElementById('editorDock');
@@ -2761,9 +2823,11 @@ function applyEditorPermissionUi(){
     editorHubOpen = false;
     if (editMode) { editMode = false; selectedObj = null; updateEditHud(); }
   }
-  if (dock) dock.classList.toggle('open', editorHubOpen && viewerPerms.can_edit);
-  if (pr) pr.style.display = (editorHubOpen && viewerPerms.can_edit && WF.prompt_bar) ? '' : 'none';
-  if (btn) btn.classList.toggle('active', editorHubOpen && viewerPerms.can_edit);
+  const showEd = editorHubOpen && viewerPerms.can_edit;
+  if (dock) dock.classList.toggle('open', showEd);
+  if (pr) pr.style.display = (showEd && WF.prompt_bar) ? '' : 'none';
+  if (btn) btn.classList.toggle('active', showEd);
+  document.body.classList.toggle('editor-open', showEd && WF.prompt_bar);
 }
 
 window.toggleEditorHub = function(force){
@@ -2782,6 +2846,7 @@ window.togglePlayersPanel = function(force){
   const el = document.getElementById('playersPanel');
   if (!el) return;
   const open = (typeof force === 'boolean') ? force : !el.classList.contains('open');
+  if (open) closeRightDrawers('playersPanel');
   el.classList.toggle('open', open);
   const b = document.getElementById('btnPlayers');
   if (b) b.classList.toggle('active', open);
@@ -2796,7 +2861,7 @@ async function refreshPlayersRoster(){
     const humans = d.humans || [];
     const ai = d.ai_citizens || [];
     const btn = document.getElementById('btnPlayers');
-    if (btn) btn.textContent = 'Players (' + (humans.length + ai.length) + ')';
+    if (btn) btn.textContent = 'Social (' + (humans.length + ai.length) + ')';
     const hh = document.getElementById('plHumHead');
     if (hh) hh.textContent = 'HUMANS (' + humans.length + ')';
     const ah = document.getElementById('plAiHead');
@@ -2847,6 +2912,7 @@ window.toggleChatBox = function(force){
   if (!box) return;
   const open = (typeof force === 'boolean') ? force : !box.classList.contains('open');
   box.classList.toggle('open', open);
+  document.body.classList.toggle('chat-open', open);
   const b = document.getElementById('btnChatToggle');
   if (b) b.classList.toggle('active', open);
   if (open) { const inp = document.getElementById('chatInput'); if (inp) inp.focus(); }
@@ -3193,7 +3259,10 @@ window.toggleEngagePanel = function(force){
   const el = document.getElementById('engagePanel');
   if (!el) return;
   const open = (typeof force === 'boolean') ? force : !el.classList.contains('open');
+  if (open) closeLeftDrawers('engagePanel');
   el.classList.toggle('open', open);
+  const b = document.getElementById('btnQuests');
+  if (b) b.classList.toggle('active', open);
   if (open) refreshEngageDashboard();
 };
 
