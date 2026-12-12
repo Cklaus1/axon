@@ -24,6 +24,7 @@ Hard Safety Invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import collections
 from collections import OrderedDict
@@ -35,6 +36,7 @@ import gzip
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import re
@@ -7285,6 +7287,8 @@ _MEDIA_MIME = {
     ".mpg": "video/mpeg",
     ".png": "image/png",
     ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
     ".usda": "text/plain; charset=utf-8",
     ".glb": "model/gltf-binary",
     ".jpg": "image/jpeg",
@@ -7611,7 +7615,7 @@ def make_handler(engine: FusenRouterEngine):
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Accept-Ranges", "bytes")
-                if not partial and ext in {".glb", ".jpg", ".jpeg", ".png", ".webp", ".wasm", ".js"}:
+                if not partial and ext in {".glb", ".jpg", ".jpeg", ".png", ".webp", ".wasm", ".js", ".ogg"}:
                     self.send_header("Cache-Control", "public, max-age=86400")
                 if use_gzip:
                     self.send_header("Content-Encoding", "gzip")
@@ -9687,6 +9691,143 @@ def make_handler(engine: FusenRouterEngine):
     return Handler
 
 
+def _run_self_test() -> int:
+    _SELF_OK = True
+    _wrong_acc = 0
+
+    def _check(name: str, cond: bool) -> None:
+        nonlocal _SELF_OK
+        if not cond:
+            _SELF_OK = False
+            print(f"[self-test] FAIL: {name}", file=sys.stderr)
+
+    # --- Check 1: AST structural check on Handler.do_POST ---
+    src_path = Path(__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+
+    def _find_make_handler(node: ast.AST):
+        for n in ast.walk(node):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "make_handler":
+                return n
+        return None
+
+    mh = _find_make_handler(tree)
+    _check("make_handler found in AST", mh is not None)
+    handler_cls = None
+    do_post_fn = None
+    if mh is not None:
+        for n in ast.walk(mh):
+            if isinstance(n, ast.ClassDef) and n.name == "Handler":
+                handler_cls = n
+                for m in n.body:
+                    if isinstance(m, ast.FunctionDef) and m.name == "do_POST":
+                        do_post_fn = m
+                        break
+                break
+    _check("Handler.do_POST found in AST", do_post_fn is not None)
+    if do_post_fn is not None:
+        # Locate the main inference dispatch chain starting at `/v1/messages` and verify:
+        #   1) It terminates in a final `else:` block calling `self._send(404, ...)` and returning.
+        #   2) There is NO stray `if` statement between this chain and `raw_in = self.rfile.read(length)`
+        #      (which would split the `if/elif/else` chain and send `/v1/messages` + `/v1/chat/completions` to 404).
+        msg_idx = -1
+        for idx, stmt in enumerate(do_post_fn.body):
+            if isinstance(stmt, ast.If) and "/v1/messages" in ast.unparse(stmt.test):
+                msg_idx = idx
+                break
+        chain_found = False
+        no_stray_after = False
+        if msg_idx >= 0:
+            cur = do_post_fn.body[msg_idx]
+            while isinstance(cur, ast.If) and cur.orelse:
+                if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                    cur = cur.orelse[0]
+                else:
+                    else_src = "\n".join(ast.unparse(s) for s in cur.orelse)
+                    if "404" in else_src and isinstance(cur.orelse[-1], ast.Return):
+                        chain_found = True
+                    break
+            next_stmt = do_post_fn.body[msg_idx + 1] if (msg_idx + 1) < len(do_post_fn.body) else None
+            no_stray_after = (next_stmt is not None) and (not isinstance(next_stmt, ast.If)) and ("rfile.read" in ast.unparse(next_stmt))
+        _check("dispatch chain terminates with final else/404", chain_found)
+        _check("no stray top-level If splitting dispatch chain", no_stray_after)
+
+    # --- Check 2: in-process dispatch check with mock engine ---
+    class _MockEngine:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def handle_inference(self, api_shape: str, body: dict, incoming_headers: dict, stream_writer=None):
+            self.calls.append((api_shape, json.dumps(body)))
+            payload = json.dumps({"ok": True, "shape": api_shape}).encode("utf-8")
+            return (200, "application/json", payload, {})
+
+    _mock = _MockEngine()
+    Handler = make_handler(_mock)
+
+    def _dispatch(path: str, body: dict):
+        body_bytes = json.dumps(body).encode("utf-8")
+
+        class _Handler(Handler):
+            def __init__(self) -> None:
+                self.rfile = io.BytesIO(body_bytes)
+                self.wfile = io.BytesIO()
+                self.request_version = "HTTP/1.0"
+                self._response_code = 0
+                self._headers_out: list[tuple[str, str]] = []
+
+            def handle(self) -> None:
+                self.path = path
+                self.headers = {
+                    "Content-Length": str(len(body_bytes)),
+                    "Content-Type": "application/json",
+                }
+                try:
+                    self.do_POST()
+                except Exception as exc:  # noqa: BLE001
+                    self._response_code = 500
+                    self._headers_out.append(("X-Self-Error", str(exc)))
+                    self.wfile.write(str(exc).encode("utf-8"))
+
+            def send_response(self, code: int) -> None:
+                self._response_code = code
+
+            def send_header(self, k: str, v: str) -> None:
+                self._headers_out.append((k, v))
+
+            def end_headers(self) -> None:
+                pass
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        h = _Handler()
+        h.handle()
+        return h
+
+    _check("POST /v1/messages dispatches to engine", _dispatch("/v1/messages", {"model": "fusen", "messages": []})._response_code == 200)
+    _check("POST /v1/chat/completions dispatches to engine", _dispatch("/v1/chat/completions", {"model": "fusen", "messages": []})._response_code == 200)
+    _unknown = _dispatch("/v1/unknown-route", {"model": "fusen"})
+    _check("POST /v1/unknown-route returns 404", _unknown._response_code == 404)
+    _check("unknown-route body says unsupported endpoint", b"unsupported endpoint" in _unknown.wfile.getvalue())
+
+    # wrong acceptance: only two inference endpoints should hit handle_inference
+    _wrong_acc = max(0, len(_mock.calls) - 2)
+
+    print(json.dumps({
+        "self_test_pass": _SELF_OK,
+        "WrongAcc": _wrong_acc,
+        "checks": {
+            "ast_structural": _SELF_OK,
+            "messages_dispatched": len(_mock.calls) >= 1,
+            "chat_completions_dispatched": len(_mock.calls) == 2,
+            "unknown_route_404": _unknown._response_code == 404,
+        },
+    }, indent=2), flush=True)
+
+    return 0 if _SELF_OK else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fusen Virtual Meta-Model Router (:18496)")
     ap.add_argument("--host", default=DEFAULT_HOST)
@@ -9698,7 +9839,15 @@ def main() -> int:
         default=os.environ.get("FUSEN_UNIX_SOCKET", ""),
         help="Optional AF_UNIX Unix Domain Socket path (e.g. /run/axon/fusen.sock); disabled by default.",
     )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run hermetic self-test (AST + in-process dispatch checks) and exit.",
+    )
     args = ap.parse_args()
+
+    if args.self_test:
+        return _run_self_test()
 
     engine = FusenRouterEngine(gpu0_url=args.gpu0_url, loopgate_url=args.loopgate_url, start_poller=True)
     unix_server: ThreadingUnixHTTPServer | None = None
