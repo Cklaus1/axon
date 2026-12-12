@@ -60,6 +60,12 @@ import {
   applyOutfitArchetype3D,
   renderItemThumbSvg,
 } from '/v1/media/vendor/cereworld_archetypes.js';
+import {
+  mountWorldBiomeMap,
+  updateWorldBiomeMap,
+  resolveBiomeTheme,
+  getActiveRaceState,
+} from '/v1/media/vendor/cereworld_biome_maps.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -510,7 +516,11 @@ crystalGroup.add(orbRingA, orbRingB);
 const crystalHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
 crystalHalo.scale.set(5.2, 5.2, 1);
 crystalGroup.add(crystalHalo);
+const fantasyBiomeRefs = [];
+const _urlBiomeParams = new URLSearchParams(window.location.search);
+let activeBiomeTheme = resolveBiomeTheme(_urlBiomeParams.get('world') || 'aethergate_frontier', _urlBiomeParams.get('theme') || '');
 scene.add(crystalGroup);
+fantasyBiomeRefs.push(crystalGroup, daisMid, daisTop, sanctumRing);
 
 // Wide-spaced Gothic Carved Stone Columns + Overhead Arches (placed at r=10.6 — NEVER obstructing center camera!)
 const staticColliders = [];
@@ -547,6 +557,7 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
   colCapInst.instanceMatrix.needsUpdate = true;
   colLanternInst.instanceMatrix.needsUpdate = true;
   scene.add(colBaseInst, colShaftInst, colCapInst, colLanternInst);
+  fantasyBiomeRefs.push(colBaseInst, colShaftInst, colCapInst, colLanternInst);
 }
 
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
@@ -559,7 +570,9 @@ function placeGothicCastle(x, z, rotY, sc){
     castleKeep.scale.setScalar(sc || 1.0);
     castleKeep.position.set(x, groundHeightAt(x, z) - 0.35, z);
     castleKeep.rotation.y = rotY || 0;
+    castleKeep.visible = (activeBiomeTheme === 'high_fantasy');
     scene.add(castleKeep);
+    fantasyBiomeRefs.push(castleKeep);
   };
   if (cachedCastleTemplate) { mount(cachedCastleTemplate); return; }
   gltfLoader.load('/v1/media/files/gothic_castle_keep.glb', (gltf) => {
@@ -577,7 +590,9 @@ function placeGothicCastle(x, z, rotY, sc){
     obsKeep.scale.setScalar(0.88);
     obsKeep.position.set(38.0, groundHeightAt(38.0, 30.0) - 0.35, 30.0);
     obsKeep.rotation.y = -2.35;
+    obsKeep.visible = (activeBiomeTheme === 'high_fantasy');
     scene.add(obsKeep);
+    fantasyBiomeRefs.push(obsKeep);
   });
 }
 placeGothicCastle(0.0, -48.0, 0.0, 1.15);
@@ -634,6 +649,7 @@ function buildMedievalLodge(x, z, rotY, label){
   g.rotation.y = rotY;
   g.userData.label = label;
   scene.add(g);
+  fantasyBiomeRefs.push(g);
   staticColliders.push({ x, z, r: 3.4 });
   return g;
 }
@@ -1811,6 +1827,8 @@ window.addEventListener('pointerup', (e) => {
     for (const h of hits) {
       let cur = h.object;
       while (cur) {
+        if (cur.userData?.livingNpc) { window.openLivingNpcDialogue(cur.userData.livingNpc); return; }
+        if (cur.userData?.lootDrop) { window.pickupLootBeam3D(cur.userData.lootDrop); return; }
         if (cur.userData?.rpgObj) { window.rpgInteract(cur.userData.rpgObj.object_id); return; }
         if (cur.userData?.rpgEnemy) { window.rpgFight(cur.userData.rpgEnemy.enemy_id, 'aether_slash'); return; }
         if (cur.userData?.spawnEnt) {
@@ -1835,6 +1853,7 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   const k = e.key.toLowerCase();
   if (k === 'm') { window.toggleMinimap(); return; }
+  if (k === 'i') { window.toggleGearPaperDoll && window.toggleGearPaperDoll(); return; }
   if (k === 'g') { window.triggerGhostFuture(); return; }
   if (k === 'e') { window.rpgInteractNearest(); return; }
   if (k === '1') { window.rpgFight('sanctum_wraith', 'basic_strike'); return; }
@@ -2343,7 +2362,15 @@ window.rpgFight = async function(enemyId, skillId){
       em.rotation.y += 0.28;
     }
     if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.6, playerZ), '★ LEVEL UP!', 'crit'); }
-    if (d.victory) showToast('⚔ Victory vs ' + d.enemy_name + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (d.loot?.length ? (' · Loot: ' + d.loot.join(', ')) : ''), {});
+    if (d.victory) {
+      showToast('⚔ Victory vs ' + d.enemy_name + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (d.loot?.length ? (' · Loot: ' + d.loot.join(', ')) : ''), {});
+      const lx = em ? em.position.x : (playerX + Math.sin(playerRotY) * 2.8);
+      const lz = em ? em.position.z : (playerZ + Math.cos(playerRotY) * 2.8);
+      const lName = (d.loot && d.loot[0]) ? String(d.loot[0]) : (d.enemy_name + ' Relic');
+      const lRar = String(enemyId || '').includes('boss') ? 'legendary' : (isCrit ? 'epic' : 'rare');
+      window.spawnLootBeam3D(lx, lz, lName, lRar, { name: lName, category: 'weapon', archetype_mesh: 'greatsword', rarity: lRar, primary_hex: lRar === 'legendary' ? '#fbbf24' : '#38bdf8', accent_hex: '#fde047', stats: { atk: lRar === 'legendary' ? 88 : 54, defense: 18, speed: 24 } });
+      if (String(enemyId || '').includes('boss')) window.fireCreatorRuleEvent('on_defeat_boss', { boss: d.enemy_name || enemyId });
+    }
     else showToast('⚔ ' + d.skill_used + ' hit ' + d.enemy_name + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
     window.refreshRpgPanel();
   }
@@ -2972,6 +2999,341 @@ window.addEventListener('resize', () => {
 // 11. Real-Time 60 FPS Animation Loop
 // ---------------------------------------------------------------------------
 let lastT = performance.now(), fpsFrames = 0, fpsLast = lastT, lastStepHalf = 0;
+// ---------------------------------------------------------------------------
+// 11. Waves 1-6: Biome Maps, Living GLB NPCs + !/? + Voice, Loot Beams,
+//     Multiplayer 20Hz Sync, Creator Rules Runtime, Gamepad & Audio Mix
+// ---------------------------------------------------------------------------
+const _audioMixState = { master: 0.85, music: 0.65, sfx: 0.85, voice: 1.0 };
+window.setAudioMix = function(patch){
+  if (patch && typeof patch === 'object') {
+    for (const k of ['master', 'music', 'sfx', 'voice']) {
+      if (typeof patch[k] === 'number' && Number.isFinite(patch[k])) {
+        _audioMixState[k] = Math.max(0, Math.min(1, patch[k]));
+      }
+    }
+  }
+  window.__cereAudioMix = { ..._audioMixState };
+  try { localStorage.setItem('cere_audio_mix', JSON.stringify(_audioMixState)); } catch(_){}
+  if (typeof window.__applyMusicGain === 'function') window.__applyMusicGain(_audioMixState.master * _audioMixState.music);
+};
+try {
+  const savedMix = JSON.parse(localStorage.getItem('cere_audio_mix') || 'null');
+  if (savedMix) window.setAudioMix(savedMix);
+} catch(_){}
+
+// Wave 1: Mount Biome Map matching ?world=<wid> (High Fantasy / Modern Racing / Zen / Cyberpunk)
+function _handleRaceEvent(ev){
+  if (!ev) return;
+  const pill = document.getElementById('raceHudPill');
+  if (pill) pill.style.display = 'flex';
+  if (ev.type === 'race_start') {
+    showToast('🏁 RACE STARTED — Hit all 6 glowing checkpoints!', { duration: 3000 });
+  } else if (ev.type === 'checkpoint') {
+    playFootstep();
+    showToast('🏁 Checkpoint ' + ev.checkpoint + '/' + ev.total + ' · ' + ev.lapTimeSec + 's', { duration: 1800 });
+  } else if (ev.type === 'lap_complete') {
+    playLevelUpFanfare();
+    showToast('🏆 LAP ' + ev.lap + ' COMPLETE: ' + ev.lapTimeSec + 's (Best: ' + ev.bestLapSec + 's · Drift: ' + ev.driftScore + ')!', { duration: 4800 });
+    const wid = new URLSearchParams(window.location.search).get('world') || 'sunset_speedway';
+    fetch('/v1/worlds/' + encodeURIComponent(wid) + '/leaderboard', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player_id: activePlayerId, score: Math.max(100, Math.round(10000 - ev.lapTimeSec * 100) + ev.driftScore), metric: 'lap_score' }),
+    }).catch(() => {});
+    window.fireCreatorRuleEvent('on_finish_lap', { lap: ev.lap, lap_sec: ev.lapTimeSec });
+  }
+}
+window.switchWorldBiome = function(themeId){
+  const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
+  const info = mountWorldBiomeMap(THREE, scene, groundHeightAt, wid, themeId || '', fantasyBiomeRefs);
+  activeBiomeTheme = info.theme;
+  const pill = document.getElementById('raceHudPill');
+  if (pill) pill.style.display = info.hasRaceCheckpoints ? 'flex' : 'none';
+  if (info.theme === 'modern_racing' && typeof starterCar !== 'undefined' && starterCar && starterCar.obj3d) {
+    starterCar.x = 0; starterCar.z = 24;
+    starterCar.obj3d.position.set(0, groundHeightAt(0, 24), 24);
+  }
+  return info;
+};
+window.switchWorldBiome(activeBiomeTheme);
+
+// Wave 2: Living 3D GLB NPCs with Overhead ! / ? / ★ / ⚔ Quest Markers & Live Kokoro Voice
+const RIG_GLB_MAP = {
+  melete: '/v1/media/files/melete_guardian_hero.glb',
+  kael: '/v1/media/files/kael_hero_3d.glb',
+  lyra: '/v1/media/files/lyra_npc_3d.glb',
+  orion: '/v1/media/files/orion_npc_3d.glb',
+  sable: '/v1/media/files/sable_npc_3d.glb',
+  boss_sentinel: '/v1/media/files/boss_sentinel_3d.glb',
+};
+const _livingNpcs3D = [];
+function _makeQuestBadgeSprite(symbol, bgHex, label){
+  const cv = document.createElement('canvas');
+  cv.width = 256; cv.height = 112;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = 'rgba(7,14,28,0.84)';
+  ctx.beginPath(); ctx.roundRect(14, 56, 228, 42, 12); ctx.fill();
+  ctx.strokeStyle = bgHex || '#fbbf24'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 20px system-ui,sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(String(label || 'NPC').slice(0, 18), 128, 84);
+  ctx.fillStyle = bgHex || '#fbbf24';
+  ctx.beginPath(); ctx.arc(128, 28, 22, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#07101f'; ctx.font = '900 28px system-ui,sans-serif';
+  ctx.fillText(symbol || '!', 128, 38);
+  const tex = new THREE.CanvasTexture(cv);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(2.0, 0.88, 1);
+  return sp;
+}
+window.speakNpcVoice = async function(text, voiceId){
+  try {
+    const r = await fetch('/v1/mel/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: String(text || '').slice(0, 260), voice: String(voiceId || 'af_heart') }),
+    });
+    if (!r.ok) return;
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const au = new Audio(url);
+    au.volume = Math.max(0, Math.min(1, _audioMixState.master * _audioMixState.voice));
+    au.onended = () => URL.revokeObjectURL(url);
+    au.play().catch(() => {});
+  } catch(_) {}
+};
+window._activeDialogueNpc = null;
+window.openLivingNpcDialogue = function(npc){
+  if (!npc) return;
+  window._activeDialogueNpc = npc;
+  const card = document.getElementById('dialoguePortraitCard');
+  if (!card) return;
+  const rigKey = String(npc.rig_preset || 'melete');
+  const pFallback = PORTRAIT_MAP[rigKey] || PORTRAIT_MAP.melete;
+  const im = document.getElementById('dpImg'); if (im) im.src = pFallback.img;
+  const nm = document.getElementById('dpName'); if (nm) nm.textContent = npc.name + ' · ' + (npc.title || npc.role || 'NPC');
+  const rl = document.getElementById('dpRole'); if (rl) rl.textContent = (npc.role || 'NPC').toUpperCase() + ' · Lv ' + (npc.level || 1) + ' · Voice: ' + (npc.kokoro_voice || 'af_heart');
+  const ln = document.getElementById('dpLine'); if (ln) ln.textContent = (npc.greeting || '') + (npc.quest_hook ? (' — Quest: ' + npc.quest_hook) : '');
+  card.classList.add('open');
+  window.fireCreatorRuleEvent('on_interact_npc', { npc_id: npc.npc_id, name: npc.name, role: npc.role });
+};
+window.spawnLivingNpc3D = function(npc, optPos){
+  if (!npc || typeof npc !== 'object') return null;
+  const existing = _livingNpcs3D.find(n => n.npc.npc_id === npc.npc_id);
+  if (existing) {
+    focusEntity({ x: existing.group.position.x, z: existing.group.position.z });
+    return existing.group;
+  }
+  const g = new THREE.Group();
+  const rigUrl = RIG_GLB_MAP[String(npc.rig_preset || 'melete')] || RIG_GLB_MAP.melete;
+  let x, z;
+  if (optPos && typeof optPos.x === 'number' && typeof optPos.z === 'number') {
+    x = optPos.x; z = optPos.z;
+  } else if (Array.isArray(npc.pos) && npc.pos.length >= 2 && optPos !== 'near_player') {
+    x = Number(npc.pos[0]); z = Number(npc.pos[1]);
+  } else {
+    const a = _livingNpcs3D.length * 0.9 + 0.4;
+    x = playerX + Math.sin(playerRotY + a * 0.25) * 4.2;
+    z = playerZ + Math.cos(playerRotY + a * 0.25) * 4.2;
+  }
+  g.position.set(x, groundHeightAt(x, z), z);
+  g.userData.livingNpc = npc;
+  loadSkinnedCharacterGlb(rigUrl, g, 'Idle');
+  const sym = npc.role === 'quest_giver' ? '!' : (npc.role === 'boss' ? '⚔' : (npc.role === 'merchant' || npc.role === 'crafter' ? '★' : '?'));
+  const col = npc.role === 'quest_giver' ? '#fbbf24' : (npc.role === 'boss' ? '#ef4444' : (npc.role === 'merchant' ? '#38bdf8' : '#34d399'));
+  const badge = _makeQuestBadgeSprite(sym, col, npc.name);
+  badge.position.set(0, 2.45, 0);
+  badge.userData.livingNpc = npc;
+  g.add(badge);
+  scene.add(g);
+  _livingNpcs3D.push({ npc, group: g, baseX: x, baseZ: z, phase: _livingNpcs3D.length * 1.1 });
+  return g;
+};
+// Hydrate theme NPCs for non-fantasy worlds; on High Fantasy attach !/? badges to existing townNpcs to stay <=150 draw calls!
+(async function hydrateWorldLivingNpcs(){
+  try {
+    const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs');
+    if (!r.ok) return;
+    const d = await r.json();
+    const list = d.npcs || [];
+    if (activeBiomeTheme === 'high_fantasy') {
+      const melNpc = list.find(n => n.npc_id === 'npc_hf_melete') || list[0];
+      if (melNpc && melGroup) {
+        melGroup.userData.livingNpc = melNpc;
+      }
+      const townRoleMap = [list.find(n => n.npc_id === 'npc_hf_sable'), list.find(n => n.npc_id === 'npc_hf_orion'), list.find(n => n.npc_id === 'npc_hf_lyra')];
+      townNpcs.forEach((tn, idx) => {
+        const spec = townRoleMap[idx];
+        if (!spec || !tn.rig) return;
+        tn.rig.userData.livingNpc = spec;
+      });
+      // Single lightweight gold '!' Quest Beacon floating above Melete's Sanctum dais (keeps total draw calls <= 150!)
+      if (melNpc) {
+        const mb = _makeQuestBadgeSprite('!', '#fbbf24', melNpc.name);
+        mb.position.set(melActor.x, melActor.y + 2.45, melActor.z);
+        mb.userData.livingNpc = melNpc;
+        scene.add(mb);
+      }
+    } else {
+      list.slice(0, 4).forEach((n, idx) => {
+        const ang = (idx / 4) * Math.PI * 1.3 - 0.65;
+        const rad = activeBiomeTheme === 'modern_racing' ? 12.5 : 8.8;
+        window.spawnLivingNpc3D(n, { x: Math.sin(ang) * rad, z: Math.cos(ang) * rad });
+      });
+    }
+  } catch(_) {}
+})();
+
+// Wave 4: Diegetic 3D Glowing Loot Beams + Inventory Backpack
+window.__cereInventory = [
+  { item_id: 'starter_aether_blade', name: 'Runed Aetherblade', category: 'weapon', archetype_mesh: 'greatsword', rarity: 'rare', primary_hex: '#0f766e', accent_hex: '#5eead4', stats: { atk: 42, defense: 8, speed: 12 } },
+  { item_id: 'starter_vanguard_armor', name: 'Sanctum Vanguard Plate', category: 'outfit', archetype_mesh: 'armor', rarity: 'rare', primary_hex: '#1e3a8a', accent_hex: '#fde047', stats: { atk: 6, defense: 38, speed: 6 } },
+  { item_id: 'starter_crimson_coupe', name: 'Crimson GT Coupe', category: 'vehicle', archetype_mesh: 'supercar', rarity: 'epic', primary_hex: '#dc2626', accent_hex: '#facc15', stats: { atk: 0, defense: 20, speed: 120 } },
+];
+window.__cereEquipped = { weapon: window.__cereInventory[0], outfit: window.__cereInventory[1], vehicle: window.__cereInventory[2] };
+const _activeLootBeams = [];
+const RARITY_HEX = { common: 0xe2e8f0, uncommon: 0x4ade80, rare: 0x38bdf8, epic: 0xc084fc, legendary: 0xfbbf24 };
+window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){
+  const col = RARITY_HEX[String(rarity || 'rare').toLowerCase()] || 0x38bdf8;
+  const g = new THREE.Group();
+  const y = groundHeightAt(x, z);
+  g.position.set(x, y, z);
+  const beam = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.36, 6.2, 10, 1, true),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+  );
+  beam.position.y = 3.1;
+  const gem = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.32, 0),
+    new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.9, roughness: 0.2, metalness: 0.7 })
+  );
+  gem.position.y = 0.72;
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.45, 0.72, 20),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
+  );
+  ring.rotation.x = -Math.PI / 2; ring.position.y = 0.08;
+  g.add(beam, gem, ring);
+  const drop = { id: 'loot_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5), x, z, label, rarity: rarity || 'rare', itemSpec: itemSpec || { name: label, category: 'weapon', rarity: rarity || 'rare', stats: { atk: 55, defense: 12, speed: 14 } }, group: g, gem };
+  g.traverse(o => { o.userData.lootDrop = drop; });
+  scene.add(g);
+  _activeLootBeams.push(drop);
+  return drop;
+};
+window.pickupLootBeam3D = function(drop){
+  if (!drop) return;
+  const idx = _activeLootBeams.indexOf(drop);
+  if (idx >= 0) _activeLootBeams.splice(idx, 1);
+  if (drop.group) scene.remove(drop.group);
+  if (drop.itemSpec) {
+    window.__cereInventory.unshift(drop.itemSpec);
+  }
+  playLevelUpFanfare();
+  showToast('✨ Looted [' + String(drop.rarity || 'rare').toUpperCase() + '] ' + drop.label + ' — Press [I] to equip!', { duration: 4000 });
+  if (typeof window.renderGearPaperDoll === 'function') window.renderGearPaperDoll();
+  window.fireCreatorRuleEvent('on_loot_pickup', { item: drop.label, rarity: drop.rarity });
+};
+
+// Wave 3: Real-Time Multiplayer Avatar Sync (Live Peer Poses)
+const _remotePeers = new Map();
+let _lastSyncSend = 0;
+async function _tickMultiplayerSync(nowMs){
+  if (nowMs - _lastSyncSend < 1100) return;
+  _lastSyncSend = nowMs;
+  const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
+  const px = drivingEnt ? drivingEnt.x : playerX;
+  const pz = drivingEnt ? drivingEnt.z : playerZ;
+  const py = groundHeightAt(px, pz);
+  const pyaw = drivingEnt ? drivingEnt.rotY : playerRotY;
+  try {
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/sync/state', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shard: 'shard_1', player_id: activePlayerId, display_name: activePlayerId,
+        x: px, y: py, z: pz, yaw: pyaw, anim: drivingEnt ? 'drive' : (keys['w'] || keys['s'] ? 'run' : 'idle'),
+        speed: drivingEnt ? driveSpeed : 0, in_vehicle: !!drivingEnt,
+        weapon_id: currentWeaponVisualId || '', primary_hex: '#2dd4bf',
+      }),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    const seen = new Set();
+    for (const p of (d.peers || [])) {
+      seen.add(p.player_id);
+      let entry = _remotePeers.get(p.player_id);
+      if (!entry) {
+        const g = new THREE.Group();
+        loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb', g, 'Idle');
+        const tag = _makeQuestBadgeSprite('●', '#4ade80', p.display_name || p.player_id);
+        tag.position.set(0, 2.38, 0);
+        g.add(tag);
+        g.position.set(p.x, groundHeightAt(p.x, p.z), p.z);
+        scene.add(g);
+        entry = { group: g, tx: p.x, tz: p.z, tyaw: p.yaw };
+        _remotePeers.set(p.player_id, entry);
+      }
+      entry.tx = Number(p.x || 0); entry.tz = Number(p.z || 0); entry.tyaw = Number(p.yaw || 0);
+    }
+    for (const [pid, ent] of _remotePeers.entries()) {
+      if (!seen.has(pid)) { scene.remove(ent.group); _remotePeers.delete(pid); }
+    }
+  } catch(_) {}
+}
+
+// Wave 6: No-Code Creator Trigger Rules Runtime Executor
+window.fireCreatorRuleEvent = async function(trigger, payload){
+  try {
+    const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/rules/evaluate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trigger, payload: payload || {} }),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    for (const act of (d.actions || [])) {
+      if (act.action === 'show_toast') {
+        showToast('⚡ Rule [' + act.rule_name + ']: ' + act.action_value, { duration: 4000 });
+      } else if (act.action === 'play_sfx') {
+        playLevelUpFanfare();
+      } else if (act.action === 'grant_xp') {
+        const amt = Math.max(10, parseInt(act.action_value, 10) || 150);
+        fetch('/v1/worlds/' + encodeURIComponent(wid) + '/progression/grant-xp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user: activePlayerId, amount: amt, source: 'quests' }),
+        }).catch(() => {});
+        showToast('⚡ Rule [' + act.rule_name + ']: +' + amt + ' XP!', { duration: 3200 });
+      } else if (act.action === 'spawn_loot') {
+        const parts = String(act.action_value || 'rare:Relic').split(':');
+        const rar = parts.length > 1 ? parts[0] : 'rare';
+        const nm = parts.length > 1 ? parts.slice(1).join(':') : parts[0];
+        window.spawnLootBeam3D(playerX + 2.5, playerZ + 2.5, nm, rar, null);
+      } else if (act.action === 'teleport_zone' && ROOMS[act.action_value]) {
+        window.jumpRoom && window.jumpRoom(act.action_value);
+      }
+    }
+  } catch(_) {}
+};
+
+// Wave 6: Xbox/PlayStation Gamepad API Poller
+let _gpPrevBtns = {};
+function _pollGamepad(dt){
+  const pads = (navigator.getGamepads && navigator.getGamepads()) || [];
+  const gp = Array.from(pads).find(p => p && p.connected);
+  if (!gp) return;
+  const dead = v => Math.abs(v) > 0.16 ? v : 0;
+  const lx = dead(gp.axes[0] || 0), ly = dead(gp.axes[1] || 0);
+  const rx = dead(gp.axes[2] || 0), ry = dead(gp.axes[3] || 0);
+  if (rx || ry) {
+    yaw -= rx * 2.1 * dt;
+    pitch = Math.max(0.06, Math.min(1.15, pitch + ry * 1.4 * dt));
+  }
+  touchMoveX = lx; touchMoveY = ly;
+  const pressed = i => !!(gp.buttons[i] && gp.buttons[i].pressed);
+  const edge = i => { const cur = pressed(i); const was = !!_gpPrevBtns[i]; _gpPrevBtns[i] = cur; return cur && !was; };
+  if (edge(0) && !drivingEnt) { playHeroClip('DodgeJump'); playFootstep(); }
+  if (edge(2)) { window.rpgFight('sanctum_wraith', 'aether_slash'); }
+  if (edge(3)) { window.rpgFight('sanctum_wraith', 'star_bolt'); }
+  if (edge(1)) { if (drivingEnt) window.exitVehicle(); else window.rpgInteractNearest(); }
+}
+
 const tmpCam = new THREE.Vector3(), tmpLook = new THREE.Vector3();
 
 function animate(now){
@@ -3004,6 +3366,32 @@ function animate(now){
     fArr[i * 3 + 1] += Math.sin(tSec * 1.6 + ffPhase[i]) * dt * 0.25;
   }
   ffGeo.attributes.position.needsUpdate = true;
+
+  // Waves 1-6 per-frame updates: Biome maps & racing checkpoints, Loot beams, Living NPCs, Remote Multiplayer Peers, Gamepad
+  _pollGamepad(dt);
+  const activePos = drivingEnt ? { x: drivingEnt.x, z: drivingEnt.z } : { x: playerX, z: playerZ };
+  updateWorldBiomeMap(dt, tSec, activePos, drivingEnt ? driveSpeed : 0, !!drivingEnt, _handleRaceEvent);
+  const rState = getActiveRaceState();
+  if (rState) {
+    const rEl = document.getElementById('raceHudText');
+    if (rEl) rEl.textContent = `LAP ${rState.lap} · CP ${rState.checkpointIndex}/${rState.totalCheckpoints} · ${rState.lapTimeSec.toFixed(1)}s · DRIFT ${rState.driftScore}`;
+  }
+  for (let i = _activeLootBeams.length - 1; i >= 0; i--) {
+    const lb = _activeLootBeams[i];
+    if (lb.gem) { lb.gem.rotation.y = tSec * 2.4; lb.gem.position.y = 0.72 + Math.sin(tSec * 3.0 + i) * 0.14; }
+    const dx = activePos.x - lb.x, dz = activePos.z - lb.z;
+    if (dx * dx + dz * dz < 4.4) window.pickupLootBeam3D(lb);
+  }
+  for (const ln of _livingNpcs3D) {
+    ln.group.rotation.y = Math.sin(tSec * 0.45 + ln.phase) * 0.35;
+  }
+  for (const ent of _remotePeers.values()) {
+    ent.group.position.x += (ent.tx - ent.group.position.x) * Math.min(1, dt * 8);
+    ent.group.position.z += (ent.tz - ent.group.position.z) * Math.min(1, dt * 8);
+    ent.group.position.y = groundHeightAt(ent.group.position.x, ent.group.position.z);
+    ent.group.rotation.y = ent.tyaw;
+  }
+  _tickMultiplayerSync(now);
 
   // Update all skeletal AnimationMixers (Hero, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);

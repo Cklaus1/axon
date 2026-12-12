@@ -7646,11 +7646,15 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel == "cereworld_archetypes.js":
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js"):
                     try:
                         _ensure_omniworld_path()
-                        from cereworld_3d_archetype_library import render_archetypes_module_js  # type: ignore[import-not-found]
-                        raw_js = render_archetypes_module_js().encode("utf-8")
+                        if rel == "cereworld_archetypes.js":
+                            from cereworld_3d_archetype_library import render_archetypes_module_js  # type: ignore[import-not-found]
+                            raw_js = render_archetypes_module_js().encode("utf-8")
+                        else:
+                            from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
+                            raw_js = render_biome_maps_js().encode("utf-8")
                         ae = str(self.headers.get("Accept-Encoding") or "").lower()
                         if "gzip" in ae:
                             import gzip as _gz
@@ -7667,7 +7671,7 @@ def make_handler(engine: FusenRouterEngine):
                             self._send(200, "application/javascript; charset=utf-8", raw_js)
                         return
                     except Exception as exc:
-                        self._send(500, "application/json", json.dumps({"error": f"archetypes.js: {exc}"}).encode("utf-8"))
+                        self._send(500, "application/json", json.dumps({"error": f"{rel}: {exc}"}).encode("utf-8"))
                         return
                 ok_seg = all(_MEDIA_SAFE_RE.match(seg) for seg in rel.split("/") if seg)
                 if not ok_seg:
@@ -7925,6 +7929,40 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"catalog/get: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/auth/") or (
+                self.path.startswith("/v1/worlds/")
+                and any(seg in self.path.split("?", 1)[0] for seg in ("/sync/snapshot", "/rules"))
+            ):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    qs = _up.parse_qs(sp.query)
+                    if sp.path == "/v1/auth/me":
+                        from cereworld_realtime_sync import get_session_store  # type: ignore[import-not-found]
+                        tok = str((qs.get("token") or [self.headers.get("X-Cere-Token") or ""])[0])
+                        out = get_session_store().get_session(tok)
+                        self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                        return
+                    elif len(parts) == 5 and parts[1] == "worlds" and parts[3] == "sync" and parts[4] == "snapshot":
+                        from cereworld_realtime_sync import get_realtime_sync_hub  # type: ignore[import-not-found]
+                        out = get_realtime_sync_hub().get_snapshot(
+                            parts[2],
+                            shard=str((qs.get("shard") or ["shard_1"])[0]),
+                            exclude_player=str((qs.get("exclude") or [""])[0]),
+                        )
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "rules":
+                        from cereworld_creator_rules_engine import get_creator_rules_store  # type: ignore[import-not-found]
+                        out = get_creator_rules_store().list_rules(parts[2])
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": "unknown sync/auth/rules endpoint"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sync_auth_rules/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and any(
                 seg in self.path.split("?", 1)[0]
                 for seg in ("/progression", "/npcs", "/quality-bench")
@@ -9144,6 +9182,69 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"world_systems/post: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/auth/") or (
+                self.path.startswith("/v1/worlds/")
+                and any(
+                    self.path.split("?", 1)[0].endswith(s)
+                    for s in ("/sync/state", "/rules", "/rules/delete", "/rules/evaluate")
+                )
+            ):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    p0 = self.path.split("?", 1)[0]
+                    parts = [p for p in p0.split("/") if p]
+                    _ensure_omniworld_path()
+                    if p0.startswith("/v1/auth/"):
+                        from cereworld_realtime_sync import get_session_store  # type: ignore[import-not-found]
+                        ss = get_session_store()
+                        tok = str(body.get("token") or self.headers.get("X-Cere-Token") or "")
+                        if p0 == "/v1/auth/session":
+                            out = ss.create_session(
+                                str(body.get("handle") or ""),
+                                display_name=str(body.get("display_name") or ""),
+                                prefs=body.get("preferences") if isinstance(body.get("preferences"), dict) else None,
+                            )
+                        elif p0 == "/v1/auth/preferences":
+                            out = ss.update_preferences(tok, body.get("preferences") if isinstance(body.get("preferences"), dict) else body)
+                        elif p0 == "/v1/auth/logout":
+                            out = ss.logout(tok)
+                        else:
+                            out = {"ok": False, "status": 404, "error": "unknown_auth_endpoint"}
+                        self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    sub = "/".join(parts[3:])
+                    if sub == "sync/state":
+                        from cereworld_realtime_sync import get_realtime_sync_hub  # type: ignore[import-not-found]
+                        out = get_realtime_sync_hub().upsert_state(
+                            wid,
+                            str(body.get("shard") or "shard_1"),
+                            str(body.get("player_id") or body.get("user") or "guest"),
+                            body,
+                        )
+                    else:
+                        from cereworld_creator_rules_engine import get_creator_rules_store  # type: ignore[import-not-found]
+                        rstore = get_creator_rules_store()
+                        if sub == "rules/evaluate":
+                            out = rstore.evaluate_event(wid, str(body.get("trigger") or ""), body.get("payload") if isinstance(body.get("payload"), dict) else body)
+                        else:
+                            from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                            actor_user = str(body.get("user") or body.get("actor_id") or "cklaus").strip().lstrip("@") or "cklaus"
+                            perms = WorldTenantStore().get_viewer_permissions(wid, actor_user)
+                            actor_role = str(perms.get("role") or "member")
+                            if sub == "rules":
+                                out = rstore.create_rule(wid, body, actor_id=f"@{actor_user}", actor_role=actor_role)
+                            elif sub == "rules/delete":
+                                out = rstore.delete_rule(wid, str(body.get("rule_id") or ""), actor_role=actor_role)
+                            else:
+                                out = {"ok": False, "status": 404, "error": "unknown_rules_endpoint"}
+                    self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sync_auth_rules/post: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/imagine":
                 try:

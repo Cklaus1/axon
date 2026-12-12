@@ -539,6 +539,7 @@ body.mobile-mode #desktopSkillOrbs{display:none}
     <div class="dp-acts">
       <button type="button" onclick="toggleChatBox(true)">Chat</button>
       <button type="button" onclick="toggleGameDrawer(true);setGameTab('gd-rpg')">Quests &amp; Trade</button>
+      <button type="button" id="btnDpSpeak" onclick="window.speakNpcVoice && window.speakNpcVoice(document.getElementById('dpLine')?.textContent || '', (window._activeDialogueNpc && window._activeDialogueNpc.kokoro_voice) || 'af_heart')">🔊 Speak</button>
       <button type="button" onclick="closeProximityPortrait()">Close</button>
     </div>
   </div>
@@ -577,11 +578,23 @@ body.mobile-mode #desktopSkillOrbs{display:none}
   </select>
   <button id="btnViewMenu" type="button" aria-label="View and Quality Settings" onclick="toggleViewPopover()">View ▾</button>
 </div>
+<div id="raceHudPill" style="display:none;position:fixed;top:56px;left:50%;transform:translateX(-50%);z-index:26;align-items:center;gap:10px;background:rgba(7,14,26,0.88);border:1px solid rgba(250,204,21,0.55);border-radius:999px;padding:6px 16px;color:#fef08a;font:700 12px/1.2 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
+  <span>🏁</span><span id="raceHudText">LAP 1 · CP 0/6 · 0.0s · DRIFT 0</span>
+</div>
 <div id="viewPopover">
   <button id="btnQuality" type="button" onclick="cycleQualityTier()">Quality: Auto</button>
   <button id="btnAtmos" type="button" onclick="cycleAtmos()">Sky: Emerald Night</button>
   <button id="btnAuto" type="button" onclick="toggleAuto()">Orbit: ON</button>
   <button id="btnPlayAvatar" type="button" class="on" onclick="togglePlayAvatar()">Avatar: ON</button>
+  <button type="button" onclick="toggleGearPaperDoll(true);toggleViewPopover(false)">Gear &amp; Inventory [I]</button>
+  <div style="padding:6px 4px;border-top:1px solid rgba(148,184,218,0.16);border-bottom:1px solid rgba(148,184,218,0.16);display:flex;flex-direction:column;gap:4px;font-size:10.5px;color:#94a3b8;">
+    <strong style="color:#5eead4;font-size:10.5px;">Audio Mix &amp; Account</strong>
+    <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">Master <input id="mixMaster" type="range" min="0" max="1" step="0.05" value="0.85" oninput="updateAudioMixSlider()" style="width:92px;"/></label>
+    <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">Music <input id="mixMusic" type="range" min="0" max="1" step="0.05" value="0.65" oninput="updateAudioMixSlider()" style="width:92px;"/></label>
+    <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">SFX <input id="mixSfx" type="range" min="0" max="1" step="0.05" value="0.85" oninput="updateAudioMixSlider()" style="width:92px;"/></label>
+    <label style="display:flex;justify-content:space-between;align-items:center;gap:6px;">Voice <input id="mixVoice" type="range" min="0" max="1" step="0.05" value="1.0" oninput="updateAudioMixSlider()" style="width:92px;"/></label>
+    <button type="button" id="btnAuthSignIn" onclick="signInPersistentSession()" style="margin-top:2px;">Sign In / Save Prefs</button>
+  </div>
   <button type="button" onclick="toggleInspector();toggleViewPopover(false)">Renderer Inspector</button>
   <a class="btn" style="text-align:center;text-decoration:none" href="/v1/game/avatar-creator">Avatar Studio</a>
   <a class="btn" style="text-align:center;text-decoration:none" href="/v1/mel/talk">Talk to Mel</a>
@@ -614,9 +627,69 @@ body.mobile-mode #desktopSkillOrbs{display:none}
   <button id="btnThemeCatalog" type="button" onclick="toggleThemeCatalog(true)" title="Browse 450+ theme-gated props, outfits, weapons &amp; vehicles + Creator Workshop">Theme Catalog</button>
   <button id="btnProgressionCfg" type="button" onclick="toggleProgressionModal(true)" title="Configure Level 1-100 XP Curve, Owner Leveling Toggle &amp; 6 Progression Systems">Progression</button>
   <button id="btnNpcForge" type="button" onclick="toggleNpcForgeModal(true)" title="Browse Theme-Matched NPC Cast &amp; Forge Custom AI NPCs">NPC Forge</button>
+  <button id="btnCreatorRules" type="button" onclick="toggleCreatorRulesModal(true)" title="No-Code Visual Trigger Rules (When X -> Do Y)">Rules</button>
   <button id="btnEditMode" type="button" onclick="toggleEditMode()" title="Select, drag, rotate, scale or delete 3D objects (Tab)">Edit: OFF</button>
   <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
   <button type="button" onclick="toggleEditorHub(false)">Close</button>
+</div>
+<div id="gearPaperDollModal" style="display:none;position:fixed;inset:0;z-index:64;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(820px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(56,189,248,0.45);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);">
+      <div>
+        <strong style="color:#38bdf8;font-size:14px;">Hero Equipment Paper-Doll &amp; Loot Backpack [I]</strong>
+        <div id="gpStatsSummary" style="font-size:11px;color:#94a3b8;">HP · ATK · DEF · SPD</div>
+      </div>
+      <button type="button" onclick="toggleGearPaperDoll(false)" style="background:#1e293b;border:1px solid rgba(148,163,184,0.3);color:#e2f1fa;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;">Close</button>
+    </div>
+    <div style="padding:14px 16px;overflow-y:auto;display:grid;grid-template-columns:280px 1fr;gap:14px;">
+      <div style="background:rgba(15,26,44,0.86);border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+        <strong style="font-size:12px;color:#5eead4;">Equipped Slots</strong>
+        <div id="gpEquippedSlots" style="display:flex;flex-direction:column;gap:8px;font-size:11.5px;"></div>
+        <div id="gpStatBars" style="margin-top:6px;display:flex;flex-direction:column;gap:5px;font-size:11px;"></div>
+      </div>
+      <div style="background:rgba(15,26,44,0.86);border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+        <strong style="font-size:12px;color:#fbbf24;">Loot Backpack (Click Equip to Update 3D Hero Live)</strong>
+        <div id="gpBackpackList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="creatorRulesModal" style="display:none;position:fixed;inset:0;z-index:64;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(860px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(52,211,153,0.45);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);">
+      <div>
+        <strong style="color:#34d399;font-size:14px;">No-Code Creator Trigger Rules (When X &rarr; Do Y)</strong>
+        <div id="crMeta" style="font-size:11px;color:#94a3b8;">Loading world rules...</div>
+      </div>
+      <button type="button" onclick="toggleCreatorRulesModal(false)" style="background:#1e293b;border:1px solid rgba(148,163,184,0.3);color:#e2f1fa;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;">Close</button>
+    </div>
+    <div id="crList" style="padding:12px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;flex:1;min-height:180px;"></div>
+    <div style="padding:10px 16px;border-top:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.92);">
+      <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;">
+        <strong style="font-size:11.5px;color:#34d399;">+ New Rule:</strong>
+        <input id="crName" placeholder="Rule Name" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 8px;font-size:11.5px;width:130px;"/>
+        <select id="crTrigger" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;">
+          <option value="on_enter_zone">When Enter Zone</option>
+          <option value="on_defeat_boss">When Defeat Boss</option>
+          <option value="on_finish_lap">When Finish Lap</option>
+          <option value="on_interact_npc">When Talk to NPC</option>
+          <option value="on_loot_pickup">When Pickup Loot</option>
+          <option value="on_chat_keyword">When Chat Keyword</option>
+        </select>
+        <input id="crCond" placeholder="Filter (optional)" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 8px;font-size:11.5px;width:110px;"/>
+        <select id="crAction" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 7px;font-size:11.5px;">
+          <option value="show_toast">Do: Show Toast</option>
+          <option value="grant_xp">Do: Grant XP</option>
+          <option value="spawn_loot">Do: Spawn Loot Beam</option>
+          <option value="play_sfx">Do: Play Fanfare SFX</option>
+          <option value="teleport_zone">Do: Teleport Zone</option>
+        </select>
+        <input id="crActVal" placeholder="Value (e.g. 250)" style="background:#07101f;color:#e2f1fa;border:1px solid rgba(148,184,218,0.28);border-radius:6px;padding:5px 8px;font-size:11.5px;width:130px;"/>
+        <button type="button" onclick="createCreatorRule()" style="background:linear-gradient(135deg,#059669,#0d9488);border:none;color:#fff;border-radius:7px;padding:6px 11px;font-size:11.5px;font-weight:700;cursor:pointer;">Add Rule</button>
+      </div>
+      <div id="crStatus" style="font-size:11px;color:#5eead4;margin-top:4px;min-height:14px;"></div>
+    </div>
+  </div>
 </div>
 <div id="progressionModal" style="display:none;position:fixed;inset:0;z-index:63;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
   <div style="width:min(860px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(251,191,36,0.42);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
@@ -1260,19 +1333,147 @@ body.mobile-mode #desktopSkillOrbs{display:none}
     const npc = (typeof npcOrId === 'string') ? (window._cereNpcCache && window._cereNpcCache[npcOrId]) : npcOrId;
     if (!npc) return;
     const st = document.getElementById('nfStatus');
-    if (typeof window.spawnThemeCatalogItem3D === 'function') {
-      window.spawnThemeCatalogItem3D({
-        item_id: npc.npc_id,
-        name: npc.name + ' (' + npc.title + ')',
-        theme: npc.theme,
-        category: 'prop',
-        archetype_mesh: 'obelisk',
-        primary_hex: npc.primary_hex || '#38bdf8',
-        accent_hex: npc.accent_hex || '#fde047',
-        rarity: npc.role === 'boss' ? 'legendary' : 'epic',
-      });
+    if (typeof window.spawnLivingNpc3D === 'function') {
+      window.spawnLivingNpc3D(npc, 'near_player');
     }
-    if (st) st.textContent = 'Spawned NPC "' + npc.name + '" (' + npc.role + ' · ' + npc.kokoro_voice + ') in 3D!';
+    if (st) st.textContent = 'Spawned animated 3D GLB NPC "' + npc.name + '" (' + npc.role + ' · ' + npc.kokoro_voice + ') in world!';
+  };
+
+  window.toggleGearPaperDoll = function(open){
+    const m = document.getElementById('gearPaperDollModal');
+    if (!m) return;
+    const show = (open === undefined) ? (m.style.display === 'none') : !!open;
+    m.style.display = show ? 'flex' : 'none';
+    if (show) window.renderGearPaperDoll();
+  };
+  window.renderGearPaperDoll = function(){
+    const eq = window.__cereEquipped || {};
+    const inv = window.__cereInventory || [];
+    const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const sumStat = k => ['weapon','outfit','vehicle'].reduce((a, sl) => a + Number(((eq[sl] && eq[sl].stats) || {})[k] || 0), 0);
+    const atk = 20 + sumStat('atk'), def = 15 + sumStat('defense'), spd = 10 + sumStat('speed'), hp = 200 + def * 6;
+    const sm = document.getElementById('gpStatsSummary');
+    if (sm) sm.textContent = `HP ${hp} · ATK ${atk} · DEF ${def} · SPD ${spd} · Backpack: ${inv.length} items`;
+    const slotBox = document.getElementById('gpEquippedSlots');
+    if (slotBox) {
+      slotBox.innerHTML = [['weapon','⚔ Weapon'],['outfit','🛡 Armor / Outfit'],['vehicle','🏎 Vehicle / Mount']].map(([k, lbl]) => {
+        const it = eq[k];
+        return `<div style="background:#07101f;border:1px solid rgba(56,189,248,0.28);border-radius:8px;padding:8px;">
+          <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">${lbl}</div>
+          <div style="font-weight:700;color:#f1f5f9;">${esc(it ? it.name : 'Empty')}</div>
+          <div style="font-size:10.5px;color:#5eead4;">${it && it.stats ? ('ATK +' + (it.stats.atk||0) + ' · DEF +' + (it.stats.defense||0) + ' · SPD +' + (it.stats.speed||0)) : '—'}</div>
+        </div>`;
+      }).join('');
+    }
+    const barBox = document.getElementById('gpStatBars');
+    if (barBox) {
+      const mkBar = (n, v, mx, col) => `<div><div style="display:flex;justify-content:space-between;"><span>${n}</span><strong>${v}</strong></div><div style="height:6px;background:#07101f;border-radius:4px;overflow:hidden;"><div style="height:100%;width:${Math.min(100, Math.round((v/mx)*100))}%;background:${col};"></div></div></div>`;
+      barBox.innerHTML = mkBar('Max HP', hp, 800, '#4ade80') + mkBar('Attack', atk, 180, '#f97316') + mkBar('Defense', def, 140, '#38bdf8') + mkBar('Speed', spd, 180, '#fbbf24');
+    }
+    const bp = document.getElementById('gpBackpackList');
+    if (bp) {
+      bp.innerHTML = inv.map((it, idx) => `<div style="background:#07101f;border:1px solid rgba(148,184,218,0.2);border-radius:8px;padding:9px;display:flex;flex-direction:column;gap:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:12px;">${esc(it.name)}</strong><span style="font-size:9.5px;color:#fbbf24;text-transform:uppercase;">${esc(it.rarity||'rare')}</span></div>
+        <div style="font-size:10.5px;color:#94a3b8;">${esc(it.category)} · ATK +${(it.stats&&it.stats.atk)||0} · DEF +${(it.stats&&it.stats.defense)||0}</div>
+        <button type="button" onclick="window.equipInventoryIdx(${idx})" style="margin-top:auto;background:#0284c7;border:none;color:#fff;border-radius:6px;padding:4px 8px;font-size:10.5px;font-weight:700;cursor:pointer;">Equip on 3D Hero</button>
+      </div>`).join('');
+    }
+  };
+  window.equipInventoryIdx = function(idx){
+    const it = (window.__cereInventory || [])[idx];
+    if (!it) return;
+    window.__cereEquipped = window.__cereEquipped || {};
+    const slot = (it.category === 'weapon' || it.category === 'outfit' || it.category === 'vehicle') ? it.category : 'weapon';
+    window.__cereEquipped[slot] = it;
+    if (typeof window.spawnThemeCatalogItem3D === 'function') window.spawnThemeCatalogItem3D(it);
+    window.renderGearPaperDoll();
+  };
+
+  window.toggleCreatorRulesModal = function(open){
+    const m = document.getElementById('creatorRulesModal');
+    if (!m) return;
+    const show = (open === undefined) ? (m.style.display === 'none') : !!open;
+    m.style.display = show ? 'flex' : 'none';
+    if (show) window.loadCreatorRules();
+  };
+  window.loadCreatorRules = async function(){
+    const wid = _curWid();
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/rules');
+    const d = await r.json();
+    const meta = document.getElementById('crMeta');
+    if (meta) meta.textContent = `World: ${wid} · ${d.total || 0} Active No-Code Trigger Rules`;
+    const box = document.getElementById('crList');
+    if (!box) return;
+    const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    box.innerHTML = (d.rules || []).map(rl => `
+      <div style="background:rgba(15,26,44,0.88);border:1px solid rgba(52,211,153,0.24);border-radius:9px;padding:9px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:12.5px;color:#f1f5f9;">${esc(rl.name)}</strong>
+          <div style="font-size:11px;color:#94a3b8;">WHEN <code style="color:#fbbf24;">${esc(rl.trigger)}</code> ${rl.condition_value ? ('matching <code>' + esc(rl.condition_value) + '</code>') : ''} &rarr; DO <code style="color:#34d399;">${esc(rl.action)}</code> (<span>${esc(rl.action_value)}</span>)</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" onclick="window.fireCreatorRuleEvent && window.fireCreatorRuleEvent('${esc(rl.trigger)}', {test:'${esc(rl.condition_value||'')}'})" style="background:#0f766e;border:none;color:#fff;border-radius:6px;padding:4px 9px;font-size:10.5px;font-weight:700;cursor:pointer;">Test</button>
+          <button type="button" onclick="window.deleteCreatorRule('${esc(rl.rule_id)}')" style="background:#7f1d1d;border:none;color:#fff;border-radius:6px;padding:4px 8px;font-size:10.5px;cursor:pointer;">Delete</button>
+        </div>
+      </div>
+    `).join('') || '<div style="color:#94a3b8;font-size:12px;">No rules defined yet.</div>';
+  };
+  window.createCreatorRule = async function(){
+    const wid = _curWid();
+    const body = {
+      user: _curUser(),
+      name: (document.getElementById('crName') || {}).value || '',
+      trigger: (document.getElementById('crTrigger') || {}).value || 'on_enter_zone',
+      condition_value: (document.getElementById('crCond') || {}).value || '',
+      action: (document.getElementById('crAction') || {}).value || 'show_toast',
+      action_value: (document.getElementById('crActVal') || {}).value || '',
+    };
+    const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/rules', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    const st = document.getElementById('crStatus');
+    if (r.ok && d.ok) {
+      if (st) st.textContent = 'Added rule "' + d.rule.name + '"!';
+      const inp = document.getElementById('crName'); if (inp) inp.value = '';
+      window.loadCreatorRules();
+    } else if (st) {
+      st.textContent = 'Rule error (' + r.status + '): ' + (d.error || 'failed');
+    }
+  };
+  window.deleteCreatorRule = async function(ruleId){
+    const wid = _curWid();
+    await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/rules/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: _curUser(), rule_id: ruleId })
+    });
+    window.loadCreatorRules();
+  };
+
+  window.updateAudioMixSlider = function(){
+    const g = id => Number((document.getElementById(id) || {}).value || 0.8);
+    const mix = { master: g('mixMaster'), music: g('mixMusic'), sfx: g('mixSfx'), voice: g('mixVoice') };
+    if (typeof window.setAudioMix === 'function') window.setAudioMix(mix);
+    const tok = localStorage.getItem('cere_auth_token') || '';
+    if (tok) {
+      fetch('/v1/auth/preferences', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tok, preferences: { audio_mix: mix } })
+      }).catch(() => {});
+    }
+  };
+  window.signInPersistentSession = async function(){
+    const handle = _curUser();
+    const r = await fetch('/v1/auth/session', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handle, display_name: handle })
+    });
+    const d = await r.json();
+    if (r.ok && d.ok && d.token) {
+      try { localStorage.setItem('cere_auth_token', d.token); } catch(_){}
+      const b = document.getElementById('btnAuthSignIn');
+      if (b) b.textContent = '✓ Signed in @' + d.session.handle;
+    }
   };
 })();
 </script></body></html>"""
