@@ -18,7 +18,7 @@ use crate::builtins::{BuiltinFn, BUILTINS};
 /// rule 4). It increases by 1 whenever [`card`]'s text changes, and
 /// `crates/axon-core/card-versions.txt` gets one appended line
 /// `<N> <sha256 of the card>`; a test holds the last line to this card.
-pub const CARD_VERSION: u32 = 4;
+pub const CARD_VERSION: u32 = 5;
 
 /// Sections 1 and 2: syntax and program rules. Every ```` ```axon ```` block
 /// is a whole program that `axon check` accepts (tested).
@@ -535,6 +535,11 @@ pub const GROUPS: &[(&str, bool, &[&str])] = &[
             "uncertain_dyn_i64",
             "uncertain_new",
             "uncertain_new_f64",
+            "rsi_route_uncertain",
+            "adaptive_checkpoint_save",
+            "adaptive_checkpoint_restore",
+            "metal_verify_source",
+            "metal_smt_equiv",
         ],
     ),
     (

@@ -269,6 +269,8 @@ pub(crate) const WORLD_BUILTINS: &[&str] = &[
     "tee_unseal",
     "tee_in_enclave",
     "tee_attest_measurement",
+    "adaptive_checkpoint_save",
+    "adaptive_checkpoint_restore",
 ];
 
 /// Kernel builtins that draw from the RNG stream a World-class `srand` seeds and
@@ -515,6 +517,9 @@ pub(crate) const PURE_BUILTINS: &[&str] = &[
     "E",
     "Var",
     "P",
+    "rsi_route_uncertain",
+    "metal_verify_source",
+    "metal_smt_equiv",
 ];
 
 /// Builtins that WRITE into a dict they are given (argument 0). Every other

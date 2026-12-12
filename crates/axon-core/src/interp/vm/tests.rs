@@ -2499,10 +2499,11 @@ fn r51_t1d_compile_has_two_callers() {
     assert_eq!(
         r51_fns(&calls),
         [
+            "interp/vm/metal_tier.rs::try_compile",
             "interp/vm/mod.rs::compile_entry",
             "interp/vm/mod.rs::compile_lambda"
         ],
-        "DRIFT: a new caller of vm::compile::compile builds a VM body outside the two gated paths"
+        "DRIFT: a new caller of vm::compile::compile builds a VM body outside the gated paths"
     );
     let src = r51_source("vm/compile.rs");
     let fn_body = |head: &str| -> String {
