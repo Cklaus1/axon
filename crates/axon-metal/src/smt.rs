@@ -21,6 +21,16 @@ pub struct SmtExportResult {
     pub smt_sha256: String,
 }
 
+/// Proof certificate for BV64 symbolic equivalence between two kernels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmtCertificate {
+    pub ref_sha256: String,
+    pub cand_sha256: String,
+    pub equivalent: bool,
+    pub counterexample: Option<Vec<i64>>,
+    pub prover: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum BvExpr {
     Const(u64),
@@ -39,6 +49,41 @@ enum BvExpr {
 }
 
 impl BvExpr {
+    /// Evaluate this BV64 expression over concrete 64-bit parameter values.
+    pub fn eval(&self, params: &[i64]) -> u64 {
+        match self {
+            BvExpr::Const(v) => *v,
+            BvExpr::Param(idx) => params.get(*idx).map_or(0, |v| *v as u64),
+            BvExpr::Add(a, b) => a.eval(params).wrapping_add(b.eval(params)),
+            BvExpr::Sub(a, b) => a.eval(params).wrapping_sub(b.eval(params)),
+            BvExpr::Mul(a, b) => a.eval(params).wrapping_mul(b.eval(params)),
+            BvExpr::And(a, b) => a.eval(params) & b.eval(params),
+            BvExpr::Or(a, b) => a.eval(params) | b.eval(params),
+            BvExpr::Xor(a, b) => a.eval(params) ^ b.eval(params),
+            BvExpr::Shl(a, s) => a.eval(params).wrapping_shl(u32::from(*s & 63)),
+            BvExpr::Lshr(a, s) => a.eval(params).wrapping_shr(u32::from(*s & 63)),
+            BvExpr::Ashr(a, s) => ((a.eval(params) as i64).wrapping_shr(u32::from(*s & 63))) as u64,
+            BvExpr::Cmp(tag, a, b) => {
+                let av = a.eval(params);
+                let bv = b.eval(params);
+                let result = match *tag {
+                    0 => av == bv,       // Eq
+                    1 => av != bv,       // Ne
+                    2 => (av as i64) < (bv as i64),  // Lt (bvslt)
+                    3 => (av as i64) <= (bv as i64), // Le (bvsle)
+                    4 => (av as i64) > (bv as i64),  // Gt (bvsgt)
+                    5 => (av as i64) >= (bv as i64), // Ge (bvsge)
+                    6 => (av & bv) == 0, // TestZero
+                    _ => false,
+                };
+                u64::from(result)
+            }
+            BvExpr::Ite(c, t, e) => {
+                if c.eval(params) != 0 { t.eval(params) } else { e.eval(params) }
+            }
+        }
+    }
+
     fn cmp_tag(op: CmpOp) -> u8 {
         match op {
             CmpOp::Eq => 0,
@@ -426,6 +471,150 @@ pub fn prove_bv64_equivalence_pure(
     let a = build_canonical_bv_expr(ref_kernel)?;
     let b = build_canonical_bv_expr(cand_kernel)?;
     Ok(a == b)
+}
+
+/// CEGIS counterexample finder over pure BV64 kernels: returns `Ok(None)` when symbolically
+/// equivalent, or `Ok(Some(inputs))` with a concrete input vector where `ref != cand`.
+pub fn find_bv64_counterexample(
+    ref_kernel: &MetalKernel,
+    cand_kernel: &MetalKernel,
+) -> Result<Option<Vec<i64>>> {
+    if ref_kernel.params.len() != cand_kernel.params.len() {
+        return Ok(Some(vec![0i64; ref_kernel.params.len()]));
+    }
+    let e_ref = build_canonical_bv_expr(ref_kernel)?;
+    let e_cand = build_canonical_bv_expr(cand_kernel)?;
+    if e_ref == e_cand {
+        return Ok(None);
+    }
+    let arity = ref_kernel.params.len();
+    let boundary: &[i64] = &[
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        7,
+        -7,
+        i64::MAX,
+        i64::MIN,
+        0x5555_5555_5555_5555_u64 as i64,
+        0xAAAA_AAAA_AAAA_AAAA_u64 as i64,
+    ];
+    for &b in boundary {
+        let inputs = vec![b; arity];
+        if e_ref.eval(&inputs) != e_cand.eval(&inputs) {
+            return Ok(Some(inputs));
+        }
+    }
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for _ in 0..128 {
+        let mut inputs = Vec::with_capacity(arity);
+        for _ in 0..arity {
+            inputs.push(next_u64() as i64);
+        }
+        if e_ref.eval(&inputs) != e_cand.eval(&inputs) {
+            return Ok(Some(inputs));
+        }
+    }
+    Ok(None)
+}
+
+/// Content-addressed BV64 SMT proof certificate cache with JSONL persistence.
+#[derive(Debug, Default, Clone)]
+pub struct SmtProofCache {
+    entries: HashMap<(String, String), SmtCertificate>,
+}
+
+impl SmtProofCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, ref_sha256: &str, cand_sha256: &str) -> Option<&SmtCertificate> {
+        self.entries
+            .get(&(ref_sha256.to_string(), cand_sha256.to_string()))
+    }
+
+    /// Prove or retrieve cached BV64 equivalence certificate (zero external tools required).
+    pub fn verify_or_cache(
+        &mut self,
+        ref_kernel: &MetalKernel,
+        cand_kernel: &MetalKernel,
+    ) -> Result<SmtCertificate> {
+        let ref_sha = export_kernel_bv64_smtlib2(ref_kernel)?.smt_sha256;
+        let cand_sha = export_kernel_bv64_smtlib2(cand_kernel)?.smt_sha256;
+        let key = (ref_sha.clone(), cand_sha.clone());
+        if let Some(cert) = self.entries.get(&key) {
+            return Ok(cert.clone());
+        }
+        let eq = prove_bv64_equivalence_pure(ref_kernel, cand_kernel)?;
+        let counterexample = if eq {
+            None
+        } else {
+            find_bv64_counterexample(ref_kernel, cand_kernel)?
+        };
+        let cert = SmtCertificate {
+            ref_sha256: ref_sha,
+            cand_sha256: cand_sha,
+            equivalent: eq,
+            counterexample,
+            prover: "axon_metal_bv64_pure".into(),
+        };
+        self.entries.insert(key, cert.clone());
+        Ok(cert)
+    }
+
+    pub fn save_jsonl(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut keys: Vec<_> = self.entries.keys().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            if let Some(cert) = self.entries.get(k) {
+                if let Ok(line) = serde_json::to_string(cert) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+        }
+        std::fs::write(path, buf)
+    }
+
+    pub fn load_jsonl(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut cache = Self::new();
+        if !path.exists() {
+            return Ok(cache);
+        }
+        let text = std::fs::read_to_string(path)?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(cert) = serde_json::from_str::<SmtCertificate>(trimmed) {
+                cache
+                    .entries
+                    .insert((cert.ref_sha256.clone(), cert.cand_sha256.clone()), cert);
+            }
+        }
+        Ok(cache)
+    }
 }
 
 #[cfg(test)]

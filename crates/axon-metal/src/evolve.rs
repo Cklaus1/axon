@@ -526,3 +526,265 @@ where
         best_module: best_mod,
     })
 }
+
+/// Multi-objective Pareto gate preventing latency-only wins that cause code-bloat or compile-time
+/// regressions (e.g., I-cache blowups).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ParetoGate {
+    pub min_speedup_x: f64,
+    pub max_code_growth_ratio: f64,
+    pub max_compile_us: u64,
+}
+
+impl Default for ParetoGate {
+    fn default() -> Self {
+        Self {
+            min_speedup_x: 1.03,
+            max_code_growth_ratio: 1.5,
+            max_compile_us: 50_000,
+        }
+    }
+}
+
+impl ParetoGate {
+    pub fn accepts(
+        &self,
+        speedup_x: f64,
+        base_code_bytes: usize,
+        cand_code_bytes: usize,
+        compile_us: u64,
+        wrong_acc: usize,
+    ) -> bool {
+        if wrong_acc != 0 || !speedup_x.is_finite() {
+            return false;
+        }
+        let max_bytes = (base_code_bytes.max(1) as f64) * self.max_code_growth_ratio;
+        speedup_x >= self.min_speedup_x
+            && (cand_code_bytes as f64) <= max_bytes
+            && compile_us <= self.max_compile_us
+    }
+}
+
+fn estimate_nodes_cycle_cost(nodes: &[MetalNode]) -> f64 {
+    let mut cost = 0.0f64;
+    for n in nodes {
+        cost += match &n.op {
+            MetalOp::IntConst { .. } | MetalOp::FloatConst { .. } | MetalOp::Return { .. } => 0.25,
+            MetalOp::Mul { .. } => 3.0,
+            MetalOp::Div { .. } | MetalOp::Rem { .. } => 18.0,
+            MetalOp::Fma { .. } => 4.0,
+            MetalOp::Select { .. } => 2.0,
+            MetalOp::LeaAffine { .. }
+            | MetalOp::Shl { .. }
+            | MetalOp::Sar { .. }
+            | MetalOp::Shr { .. }
+            | MetalOp::Add { .. }
+            | MetalOp::Sub { .. }
+            | MetalOp::BitAnd { .. }
+            | MetalOp::BitOr { .. }
+            | MetalOp::BitXor { .. }
+            | MetalOp::Cmp { .. } => 1.0,
+            MetalOp::If { then_body, else_body, .. } => {
+                1.0 + estimate_nodes_cycle_cost(then_body) + estimate_nodes_cycle_cost(else_body)
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                1.0 + estimate_nodes_cycle_cost(body) + estimate_nodes_cycle_cost(else_body)
+            }
+            MetalOp::Loop { body, .. }
+            | MetalOp::CountedLoop { body, .. }
+            | MetalOp::WhileMask { body, .. } => 2.0 + 4.0 * estimate_nodes_cycle_cost(body),
+            _ => 1.5,
+        };
+    }
+    cost
+}
+
+fn estimate_module_cost(m: &MetalModule) -> f64 {
+    m.kernels
+        .iter()
+        .map(|k| {
+            let frame_pen = if k.no_frame { 0.0 } else { 2.0 };
+            frame_pen + estimate_nodes_cycle_cost(&k.body)
+        })
+        .sum()
+}
+
+/// Fast analytical DAG cost pre-screener (`> 1.0` predicts latency reduction before paying ABBA).
+pub fn prescreen_dag_cost_gain(before: &MetalModule, cand: &MetalModule) -> f64 {
+    let b = estimate_module_cost(before);
+    let c = estimate_module_cost(cand).max(1.0);
+    b / c
+}
+
+/// Promoted rewrite entry stored in the persistent [`SuperoptKnowledgeBase`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromotedRewrite {
+    pub schema: String,
+    pub before_dag_sha256: String,
+    pub target: String,
+    pub mutation_chain: Vec<String>,
+    pub chosen_module: MetalModule,
+    pub speedup_x: f64,
+    pub smt_proven: bool,
+    pub code_bytes: usize,
+}
+
+/// Persistent content-addressed Superopt Knowledge Base indexed by `(before_dag_sha256, target)`.
+#[derive(Debug, Default, Clone)]
+pub struct SuperoptKnowledgeBase {
+    entries: HashMap<(String, String), PromotedRewrite>,
+}
+
+impl SuperoptKnowledgeBase {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, entry: PromotedRewrite) {
+        let key = (entry.before_dag_sha256.clone(), entry.target.clone());
+        let should_replace = self
+            .entries
+            .get(&key)
+            .map_or(true, |old| entry.speedup_x > old.speedup_x);
+        if should_replace {
+            self.entries.insert(key, entry);
+        }
+    }
+
+    pub fn lookup(&self, before_dag_sha256: &str, target: &str) -> Option<&PromotedRewrite> {
+        self.entries
+            .get(&(before_dag_sha256.to_string(), target.to_string()))
+    }
+
+    pub fn save_jsonl(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut keys: Vec<_> = self.entries.keys().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            if let Some(entry) = self.entries.get(k) {
+                if let Ok(line) = serde_json::to_string(entry) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+        }
+        std::fs::write(path, buf)
+    }
+
+    pub fn load_jsonl(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut kb = Self::new();
+        if !path.exists() {
+            return Ok(kb);
+        }
+        let text = std::fs::read_to_string(path)?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<PromotedRewrite>(trimmed) {
+                kb.insert(entry);
+            }
+        }
+        Ok(kb)
+    }
+}
+
+#[cfg(test)]
+mod wave_f3_tests {
+    use super::*;
+    use crate::gym::evaluate_gym_submission;
+    use crate::parse::parse_metal_source;
+    use crate::smt::{find_bv64_counterexample, SmtProofCache};
+
+    #[test]
+    fn test_wave_f3_smt_cache_cegis_superopt_kb_pareto_and_trajectory() {
+        let base_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn affine3(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c3: gp<i64> = 3;
+    let c1: gp<i64> = 1;
+    let m: gp<i64> = mul(x, c3);
+    let r: gp<i64> = add(m, c1);
+    return r;
+}
+"#;
+        let bad_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn affine3(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let r: gp<i64> = lea_affine(x, 3, 2);
+    return r;
+}
+"#;
+        let m_base = parse_metal_source("base", base_src).unwrap();
+        let (m_lea, hits) = apply_evolve_op(&m_base, &EvolveOp::StrengthReduceMulToLea).unwrap();
+        assert!(hits >= 1);
+        let (m_opt, _) = apply_evolve_op(&m_lea, &EvolveOp::EliminateLeafFrame).unwrap();
+        let m_bad = parse_metal_source("bad", bad_src).unwrap();
+
+        // 1. SMT proof cache + CEGIS counterexample finder
+        let mut cache = SmtProofCache::new();
+        let cert_ok = cache
+            .verify_or_cache(&m_base.kernels[0], &m_opt.kernels[0])
+            .unwrap();
+        assert!(cert_ok.equivalent);
+        assert!(cert_ok.counterexample.is_none());
+        assert_eq!(cache.len(), 1);
+        // Second call hits cache
+        let cert_hit = cache
+            .verify_or_cache(&m_base.kernels[0], &m_opt.kernels[0])
+            .unwrap();
+        assert_eq!(cert_hit, cert_ok);
+
+        let cex = find_bv64_counterexample(&m_base.kernels[0], &m_bad.kernels[0]).unwrap();
+        assert!(cex.is_some(), "CEGIS must find counterexample for 3x+1 vs 3x+2");
+        let cert_bad = cache
+            .verify_or_cache(&m_base.kernels[0], &m_bad.kernels[0])
+            .unwrap();
+        assert!(!cert_bad.equivalent);
+        assert!(cert_bad.counterexample.is_some());
+
+        // 2. ParetoGate + analytical DAG pre-screener
+        let gate = ParetoGate::default();
+        assert!(gate.accepts(1.15, 64, 48, 35, 0));
+        assert!(!gate.accepts(1.01, 64, 48, 35, 0)); // below min_speedup_x
+        assert!(!gate.accepts(1.25, 64, 128, 35, 0)); // code bloat > 1.5x
+        assert!(!gate.accepts(1.25, 64, 48, 35, 1)); // wrong_acc != 0
+        assert!(prescreen_dag_cost_gain(&m_base, &m_opt) > 1.0);
+
+        // 3. SuperoptKnowledgeBase JSONL roundtrip + lookup
+        let tmp = std::env::temp_dir().join("axon_wave_f3_kb_test.jsonl");
+        let mut kb = SuperoptKnowledgeBase::new();
+        let before_sha = m_base.dag_sha256();
+        kb.insert(PromotedRewrite {
+            schema: "axon.superopt.rewrite/1".into(),
+            before_dag_sha256: before_sha.clone(),
+            target: "x86_64".into(),
+            mutation_chain: vec!["StrengthReduceMulToLea".into(), "EliminateLeafFrame".into()],
+            chosen_module: m_opt.clone(),
+            speedup_x: 1.42,
+            smt_proven: true,
+            code_bytes: 24,
+        });
+        kb.save_jsonl(&tmp).unwrap();
+        let kb2 = SuperoptKnowledgeBase::load_jsonl(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let found = kb2.lookup(&before_sha, "x86_64").expect("KB lookup hit");
+        assert!(found.smt_proven);
+        assert!((found.speedup_x - 1.42).abs() < 1e-9);
+
+        // 4. Standardized axon.rsi.trajectory/1 receipt from MetalGym
+        let step = evaluate_gym_submission("collatz_step_x86", crate::rsi_kernels::SPEC_DECODE_ACCEPT_METAL_SRC, 100);
+        let traj = step.to_trajectory_receipt(&before_sha, false);
+        assert_eq!(traj.schema, "axon.rsi.trajectory/1");
+        assert!(traj.external_tools_invoked.is_empty());
+    }
+}

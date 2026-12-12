@@ -673,3 +673,43 @@ pub fn evaluate_gym_submission(
         },
     }
 }
+
+/// Standardized RSI trajectory receipt emitted from MetalGym evaluations for DPO/SFT/RLVR harvesting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RsiTrajectoryReceipt {
+    pub schema: String,
+    pub task_id: String,
+    pub dag_sha256: String,
+    pub passed_v1_v15: bool,
+    pub smt_proven: bool,
+    pub wrong_acc: usize,
+    pub speedup_x: f64,
+    pub reward: f64,
+    pub code_bytes: usize,
+    pub fix_hints_count: usize,
+    pub external_tools_invoked: Vec<String>,
+}
+
+impl GymStepResult {
+    /// Convert a `GymStepResult` into a standardized `axon.rsi.trajectory/1` receipt.
+    pub fn to_trajectory_receipt(&self, dag_sha256: &str, smt_proven: bool) -> RsiTrajectoryReceipt {
+        let fix_hints_count = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.fix_hint.is_some())
+            .count();
+        RsiTrajectoryReceipt {
+            schema: "axon.rsi.trajectory/1".into(),
+            task_id: self.task_id.clone(),
+            dag_sha256: dag_sha256.to_string(),
+            passed_v1_v15: self.passed_v1_v15,
+            smt_proven,
+            wrong_acc: self.wrong_acc,
+            speedup_x: self.speedup_x,
+            reward: self.reward,
+            code_bytes: self.code_bytes,
+            fix_hints_count,
+            external_tools_invoked: self.external_tools_invoked.clone(),
+        }
+    }
+}
