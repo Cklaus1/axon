@@ -138,7 +138,22 @@ fn main() -> ExitCode {
     }
 
     if pid1_mode {
+        use std::io::Write as _;
+
         let is_real_pid1 = std::process::id() == 1;
+        let emit_pid1 = |text: &str| {
+            let _ = writeln!(std::io::stdout(), "{text}");
+            let _ = std::io::stdout().flush();
+            if is_real_pid1 {
+                if let Ok(mut kmsg) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+                    for line in text.lines() {
+                        let msg = format!("<3>{line}\n");
+                        let _ = kmsg.write_all(msg.as_bytes());
+                    }
+                }
+            }
+        };
+
         let sim = pid1_simulate || (pid1_smoke && !is_real_pid1);
         let receipt = match axon_os::ab_boot::boot_pid1_plan(
             sim,
@@ -147,7 +162,7 @@ fn main() -> ExitCode {
         ) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("axond: pid1 plan error: {e}");
+                emit_pid1(&format!("axond: pid1 plan error: {e}"));
                 if is_real_pid1 {
                     let _ = axon_os::ab_boot::poweroff_if_pid1();
                 }
@@ -164,10 +179,22 @@ fn main() -> ExitCode {
         if let Ok(mut ab_mgr) = axon_os::ab_boot::AbBootManager::open(&ab_state) {
             let _ = ab_mgr.commit_boot_healthy(axon_os::ab_boot::BootSlot::A);
         }
-        println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+        if is_real_pid1 {
+            emit_pid1(&format!(
+                "{} pid={} simulated={} slot={:?} mounts={} services={}",
+                receipt.ready_marker,
+                receipt.pid,
+                receipt.simulated,
+                receipt.active_slot,
+                receipt.mounts_planned.len(),
+                receipt.services_planned.len()
+            ));
+        } else {
+            let receipt_json = serde_json::to_string_pretty(&receipt).unwrap_or_default();
+            emit_pid1(&receipt_json);
+        }
 
         if pid1_smoke {
-            use std::io::Write as _;
             use std::os::unix::net::UnixStream;
             use std::sync::Arc;
 
@@ -192,7 +219,7 @@ fn main() -> ExitCode {
             let listener = match axon_os::axond::bind_secure_socket(&smoke_sock) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("axond: pid1-smoke bind failed: {e}");
+                    emit_pid1(&format!("axond: pid1-smoke bind failed: {e}"));
                     if is_real_pid1 {
                         let _ = axon_os::ab_boot::poweroff_if_pid1();
                     }
@@ -202,7 +229,7 @@ fn main() -> ExitCode {
             let mut state = match axon_os::axond::AxondState::new_for_root(&smoke_root, None) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("axond: pid1-smoke state init failed: {e}");
+                    emit_pid1(&format!("axond: pid1-smoke state init failed: {e}"));
                     if is_real_pid1 {
                         let _ = axon_os::ab_boot::poweroff_if_pid1();
                     }
@@ -271,15 +298,13 @@ fn main() -> ExitCode {
 
             let exit_code = match rpc_res {
                 Ok((world_id, merkle)) => {
-                    println!(
+                    emit_pid1(&format!(
                         "AXOND_VM_SMOKE_PASS proc=\"{proc_pid}\" world={world_id} merkle={merkle}"
-                    );
-                    let _ = std::io::stdout().flush();
+                    ));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("AXOND_VM_SMOKE_FAIL: {e}");
-                    let _ = std::io::stderr().flush();
+                    emit_pid1(&format!("AXOND_VM_SMOKE_FAIL: {e}"));
                     ExitCode::FAILURE
                 }
             };

@@ -249,19 +249,28 @@ pub fn reap_zombies_once() -> usize {
     count
 }
 
-/// Safe PID-1 poweroff guard.
+/// Safe PID-1 poweroff / Firecracker exit guard.
 ///
 /// STRICT invariant: if `std::process::id() != 1`, MUST return `Err` and NEVER
 /// call `libc::reboot`. Only when we genuinely are PID 1 on Linux does it invoke
-/// `sync()` + `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
+/// `sync()` + `reboot(...)` (`LINUX_REBOOT_CMD_RESTART` on Firecracker `reboot=k`
+/// so the VMM exits cleanly with code 0, or `LINUX_REBOOT_CMD_POWER_OFF` on ACPI hosts).
 #[cfg(target_os = "linux")]
 pub fn poweroff_if_pid1() -> Result<(), String> {
     if std::process::id() != 1 {
         return Err("RefusingPoweroff: not PID 1".into());
     }
+    let use_kbd_reset = std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|tok| tok == "reboot=k"))
+        .unwrap_or(false);
+    let cmd = if use_kbd_reset {
+        libc::LINUX_REBOOT_CMD_RESTART
+    } else {
+        libc::LINUX_REBOOT_CMD_POWER_OFF
+    };
     unsafe {
         libc::sync();
-        let ret = libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+        let ret = libc::reboot(cmd);
         if ret != 0 {
             let e = std::io::Error::last_os_error();
             return Err(format!("RefusingPoweroff: reboot syscall failed: {e}"));
@@ -316,6 +325,20 @@ pub fn boot_pid1_plan(
                 if errno == EBUSY {
                     continue;
                 }
+                // ENODEV on devtmpfs = minimal microVM kernel; fall back to tmpfs on /dev.
+                if errno == ENODEV && m.fstype == "devtmpfs" {
+                    let c_tmp = std::ffi::CString::new("tmpfs").unwrap();
+                    let _ = unsafe {
+                        libc::mount(
+                            c_tmp.as_ptr(),
+                            c_target.as_ptr(),
+                            c_tmp.as_ptr(),
+                            0 as libc::c_ulong,
+                            std::ptr::null(),
+                        )
+                    };
+                    continue;
+                }
                 // ENODEV on cgroup2 = guest kernel lacks it, non-fatal
                 if errno == ENODEV && m.fstype == "cgroup2" {
                     continue;
@@ -324,6 +347,39 @@ pub fn boot_pid1_plan(
                     "mount {} on {} failed: errno {}",
                     m.fstype, m.target, errno
                 ));
+            }
+        }
+        // Ensure essential character devices (/dev/console, /dev/null, /dev/urandom) exist
+        // and attach fd 0/1/2 to /dev/console if the kernel did not open an initial console.
+        let devices: [(&str, u32, u32, libc::mode_t); 4] = [
+            ("/dev/console", 5, 1, 0o600),
+            ("/dev/null", 1, 3, 0o666),
+            ("/dev/urandom", 1, 9, 0o666),
+            ("/dev/kmsg", 1, 11, 0o666),
+        ];
+        for (path, major, minor, perm) in devices {
+            if !Path::new(path).exists() {
+                if let Ok(c_path) = std::ffi::CString::new(path) {
+                    let dev = libc::makedev(major, minor);
+                    unsafe {
+                        let _ = libc::mknod(c_path.as_ptr(), libc::S_IFCHR | perm, dev);
+                    }
+                }
+            }
+        }
+        if unsafe { libc::fcntl(1, libc::F_GETFD) } < 0 {
+            if let Ok(c_con) = std::ffi::CString::new("/dev/console") {
+                let fd = unsafe { libc::open(c_con.as_ptr(), libc::O_RDWR) };
+                if fd >= 0 {
+                    unsafe {
+                        libc::dup2(fd, 0);
+                        libc::dup2(fd, 1);
+                        libc::dup2(fd, 2);
+                        if fd > 2 {
+                            libc::close(fd);
+                        }
+                    }
+                }
             }
         }
     }
