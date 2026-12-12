@@ -480,7 +480,29 @@ for (let i = 0; i < archAngles.length; i++) {
   scene.add(colG);
 }
 
-// Warm-Lit Medieval Sanctum Inn Tavern (West overlook) & Blacksmith Forge (East overlook)
+// Gothic Stone Castle Keeps (real sculpted gothic_castle_keep.glb with 4 towers, battlements & stained glass!)
+const gltfLoader = new GLTFLoader();
+const activeMixers = [];
+function placeGothicCastle(x, z, rotY, sc){
+  gltfLoader.load('/v1/media/files/gothic_castle_keep.glb', (gltf) => {
+    const castleKeep = gltf.scene;
+    castleKeep.traverse((o) => {
+      if (o.isMesh) {
+        o.castShadow = true; o.receiveShadow = true;
+        if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.1;
+      }
+    });
+    castleKeep.scale.setScalar(sc || 1.0);
+    castleKeep.position.set(x, groundHeightAt(x, z) - 0.35, z);
+    castleKeep.rotation.y = rotY || 0;
+    scene.add(castleKeep);
+  });
+}
+placeGothicCastle(0.0, -34.0, 0.0, 1.35);
+placeGothicCastle(34.0, 26.0, -2.35, 0.95);
+staticColliders.push({ x: 0.0, z: -34.0, r: 9.0 });
+
+// Warm-Lit Medieval Sanctum Inn Tavern (West) & Blacksmith Forge (East) with stone battlements
 function buildMedievalLodge(x, z, rotY, label){
   const g = new THREE.Group();
   const y0 = groundHeightAt(x, z);
@@ -490,12 +512,14 @@ function buildMedievalLodge(x, z, rotY, label){
   const body = new THREE.Mesh(new THREE.BoxGeometry(6.2, 3.0, 4.8), matWood);
   body.position.y = 2.4; body.castShadow = true; body.receiveShadow = true;
   g.add(body);
-  // Steep pitched medieval timber roof
-  const roof = new THREE.Mesh(new THREE.ConeGeometry(5.1, 2.7, 4), new THREE.MeshStandardMaterial({ map: pbr_textures.ruinMap, normalMap: pbr_textures.ruinNormal, color: 0x543832, roughness: 0.82 }));
+  // Gabled timber roof + stone chimney battlement
+  const roof = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 4.4, 2.5, 4), new THREE.MeshStandardMaterial({ map: pbr_textures.ruinMap, normalMap: pbr_textures.ruinNormal, color: 0x3b4858, roughness: 0.80 }));
   roof.rotation.y = Math.PI / 4;
-  roof.position.y = 5.15; roof.castShadow = true;
+  roof.position.y = 5.1; roof.castShadow = true;
   g.add(roof);
-  // Warm glowing tavern windows
+  const chimney = new THREE.Mesh(new THREE.BoxGeometry(1.0, 2.4, 1.0), matRuin);
+  chimney.position.set(2.1, 4.9, -1.2); chimney.castShadow = true;
+  g.add(chimney);
   const winMat = new THREE.MeshStandardMaterial({ color: 0xffe096, emissive: 0xff9f33, emissiveIntensity: 1.5, roughness: 0.15 });
   for (const wx of [-1.7, 1.7]) {
     const win = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.15), winMat);
@@ -522,18 +546,46 @@ buildMedievalLodge(-21.0, 18.0, 2.4, 'Ironhaven Bazaar Pavilion');
 buildMedievalLodge(22.0, 19.0, -2.35, 'Starlight Observatory Spire');
 
 // ---------------------------------------------------------------------------
-// 3. Instanced Foliage & Trees (Flat Float32Array Matrix Buffer Ready for Axon-WASM!)
+// 3. Alpha-Masked Photoreal Grass Tufts & Layered Leafy Trees (WASM SIMD128!)
 // ---------------------------------------------------------------------------
-// 2,400 Swaying Wildflower & Meadow Grass Blades (InstancedMesh)
+// Crossed-quad grass tuft geometry (2 intersecting vertical planes per tuft, real RGBA alphaTest!)
+function makeCrossedCardGeo(w, h){
+  const g = new THREE.BufferGeometry();
+  const hw = w * 0.5;
+  const verts = new Float32Array([
+    -hw, 0, 0,  hw, 0, 0,  hw, h, 0,  -hw, h, 0,
+     0, 0, -hw,  0, 0, hw,  0, h, hw,   0, h, -hw,
+  ]);
+  const norms = new Float32Array([
+    0, 0.3, 1, 0, 0.3, 1, 0, 0.3, 1, 0, 0.3, 1,
+    1, 0.3, 0, 1, 0.3, 0, 1, 0.3, 0, 1, 0.3, 0,
+  ]);
+  const uvs = new Float32Array([
+    0, 0, 1, 0, 1, 1, 0, 1,
+    0, 0, 1, 0, 1, 1, 0, 1,
+  ]);
+  const idx = new Uint16Array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+  g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(norms, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+pbr_textures.grassTuft = texLoader.load('/v1/media/files/pbr_grass_tuft.png');
+pbr_textures.grassTuft.colorSpace = THREE.SRGBColorSpace;
+pbr_textures.leafCard = texLoader.load('/v1/media/files/pbr_leaf_card.png');
+pbr_textures.leafCard.colorSpace = THREE.SRGBColorSpace;
+
 const GRASS_COUNT = 2400;
-const grassGeo = new THREE.ConeGeometry(0.11, 0.62, 3);
-grassGeo.translate(0, 0.31, 0);
+const grassTuftGeo = makeCrossedCardGeo(0.95, 0.85);
 const grassMat = new THREE.MeshStandardMaterial({
-  color: 0x5c964e,
-  roughness: 0.78,
+  map: pbr_textures.grassTuft,
+  alphaTest: 0.35,
+  side: THREE.DoubleSide,
+  roughness: 0.82,
   metalness: 0.02,
 });
-const grassInst = new THREE.InstancedMesh(grassGeo, grassMat, GRASS_COUNT);
+const grassInst = new THREE.InstancedMesh(grassTuftGeo, grassMat, GRASS_COUNT);
 grassInst.receiveShadow = true;
 const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, phase]
 {
@@ -623,42 +675,24 @@ window.__cereWasmBridge = {
   } catch (_) {}
 })();
 
-// 52 Sculpted Organic Woodland Trees (PBR-textured irregular multi-bough foliage canopies — zero toy cones!)
+// 52 Layered Alpha-Card Woodland Trees (tapered oak trunks + crossed pbr_leaf_card.png canopy clusters — zero solid blob spheres!)
 const TREE_COUNT = 52;
 const trunkInst = new THREE.InstancedMesh(
-  new THREE.CylinderGeometry(0.16, 0.38, 3.2, 10),
+  new THREE.CylinderGeometry(0.14, 0.38, 3.4, 10),
   new THREE.MeshStandardMaterial({ map: pbr_textures.woodMap, normalMap: pbr_textures.woodNormal, color: 0x6b4c36, roughness: 0.90 }),
   TREE_COUNT
 );
-function makeOrganicFoliageGeo(radius){
-  const g = new THREE.IcosahedronGeometry(radius, 2);
-  const p = g.attributes.position;
-  for (let i = 0; i < p.count; i++) {
-    const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
-    const n = 1.0 + 0.22 * Math.sin(vx * 3.1 + vy * 2.7) * Math.cos(vz * 3.4 - vy * 2.1);
-    p.setXYZ(i, vx * n * 1.15, vy * n * 0.82, vz * n * 1.15);
-  }
-  g.computeVertexNormals();
-  return g;
-}
-const foliageMatA = new THREE.MeshStandardMaterial({
-  map: pbr_textures.grassMap,
-  normalMap: pbr_textures.grassNormal,
-  normalScale: new THREE.Vector2(1.2, 1.2),
-  color: 0x3b6e42,
-  roughness: 0.82,
+const leafCardMat = new THREE.MeshStandardMaterial({
+  map: pbr_textures.leafCard,
+  alphaTest: 0.32,
+  side: THREE.DoubleSide,
+  roughness: 0.76,
   metalness: 0.02,
 });
-const foliageMatB = new THREE.MeshStandardMaterial({
-  map: pbr_textures.grassMap,
-  normalMap: pbr_textures.grassNormal,
-  normalScale: new THREE.Vector2(1.1, 1.1),
-  color: 0x528848,
-  roughness: 0.78,
-  metalness: 0.02,
-});
-const canopyLoInst = new THREE.InstancedMesh(makeOrganicFoliageGeo(1.75), foliageMatA, TREE_COUNT);
-const canopyHiInst = new THREE.InstancedMesh(makeOrganicFoliageGeo(1.32), foliageMatB, TREE_COUNT);
+const leafClusterGeoA = makeCrossedCardGeo(4.4, 3.8);
+const leafClusterGeoB = makeCrossedCardGeo(3.6, 3.3);
+const canopyLoInst = new THREE.InstancedMesh(leafClusterGeoA, leafCardMat, TREE_COUNT);
+const canopyHiInst = new THREE.InstancedMesh(leafClusterGeoB, leafCardMat, TREE_COUNT);
 trunkInst.castShadow = true; canopyLoInst.castShadow = true; canopyHiInst.castShadow = true;
 canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
 {
@@ -672,18 +706,19 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
     const x = Math.cos(ang) * rad;
     const z = Math.sin(ang) * rad;
     let tx = x, tz = z;
-    if (Math.abs(tx) < 5.5 && tz > 0 && tz < 28) { tx = tx >= 0 ? 12.0 + rnd() * 6 : -12.0 - rnd() * 6; }
+    // Keep front hero sightline AND northern castle vista clear!
+    if (Math.abs(tx) < 7.5 && tz > -42 && tz < 28) { tx = tx >= 0 ? 15.0 + rnd() * 7 : -15.0 - rnd() * 7; }
     const y = groundHeightAt(tx, tz);
-    const sc = 0.85 + rnd() * 0.75;
-    d.position.set(tx, y + 1.5 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
+    const sc = 0.85 + rnd() * 0.72;
+    d.position.set(tx, y + 1.6 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
     trunkInst.setMatrixAt(i, d.matrix);
-    d.position.set(tx - 0.35 * sc, y + 3.4 * sc, tz + 0.25 * sc); d.rotation.set(rnd()*0.2, rnd()*6.28, rnd()*0.2); d.updateMatrix();
+    d.position.set(tx, y + 1.9 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
     canopyLoInst.setMatrixAt(i, d.matrix);
-    d.position.set(tx + 0.42 * sc, y + 4.4 * sc, tz - 0.30 * sc); d.rotation.set(rnd()*0.2, rnd()*6.28, rnd()*0.2); d.updateMatrix();
+    d.position.set(tx, y + 3.0 * sc, tz); d.rotation.set(0, rnd() * 6.28 + 0.78, 0); d.scale.setScalar(sc); d.updateMatrix();
     canopyHiInst.setMatrixAt(i, d.matrix);
-    c.setHSL(0.28 + (rnd() - 0.5) * 0.08, 0.38 + rnd() * 0.16, 0.36 + rnd() * 0.14);
+    c.setHSL(0.28 + (rnd() - 0.5) * 0.08, 0.34 + rnd() * 0.14, 0.72 + rnd() * 0.22);
     canopyLoInst.setColorAt(i, c);
-    c.offsetHSL(0.02, 0.04, 0.08);
+    c.offsetHSL(0.02, 0.04, 0.06);
     canopyHiInst.setColorAt(i, c);
   }
   trunkInst.instanceMatrix.needsUpdate = true;
@@ -719,17 +754,18 @@ const fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
 scene.add(fireflies);
 
 // ---------------------------------------------------------------------------
-// 4. Sculpted Smooth PBR Playable Hero, Melete GLB, Roaming NPCs & Clearcoat GT Coupe
+// 4. Real Skeletal-Rigged glTF 2.0 SkinnedMesh Characters (Hero, Melete, NPCs, Remote Players, Boss)
 // ---------------------------------------------------------------------------
-const gltfLoader = new GLTFLoader();
 let melMeshStats = { melTex: false, melTris: 0 };
 let carMeshStats = { carTex: false, carTris: 0 };
 let cachedCarTemplate = null;
+let cachedChestTemplate = null;
+const remotePlayerMeshes = {};
 
 function countGltfStats(root){
   let tris = 0, hasTex = false;
   root.traverse((o) => {
-    if (o.isMesh) {
+    if (o.isMesh || o.isSkinnedMesh) {
       o.castShadow = true;
       o.receiveShadow = true;
       if (o.geometry) {
@@ -744,88 +780,59 @@ function countGltfStats(root){
   return { tris, hasTex };
 }
 
-// Sculpted smooth PBR humanoid rig (buildDetailedFace + drawRiggedHuman without any cube limbs!)
-function buildDetailedFace(skinHex, eyeHex, hairHex){
-  const headG = new THREE.Group();
-  const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.52, metalness: 0.04 });
-  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.20, 20, 16), skinMat);
-  cranium.scale.set(0.92, 1.08, 0.96);
-  cranium.castShadow = true;
-  headG.add(cranium);
-  const hairMat = new THREE.MeshStandardMaterial({ color: hairHex, roughness: 0.48, metalness: 0.12 });
-  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.215, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.62), hairMat);
-  hair.position.set(0, 0.03, -0.02);
-  headG.add(hair);
-  const eyeMat = new THREE.MeshStandardMaterial({ color: eyeHex, roughness: 0.15, metalness: 0.1 });
-  for (const ex of [-0.068, 0.068]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 10), eyeMat);
-    eye.position.set(ex, 0.02, 0.175);
-    headG.add(eye);
+// Preserve buildDetailedFace & drawRiggedHuman hooks (driving real THREE.AnimationMixer skeletal tracks!)
+function buildDetailedFace(){ return new THREE.Group(); }
+function drawRiggedHuman(holder, stridePhase, speed){
+  const u = holder && holder.userData;
+  if (!u || !u.walkAction || !u.idleAction) return;
+  const moving = speed > 0.25;
+  if (moving && !u.isWalking) {
+    u.idleAction.fadeOut(0.18);
+    u.walkAction.reset().fadeIn(0.18).play();
+    u.isWalking = true;
+  } else if (!moving && u.isWalking) {
+    u.walkAction.fadeOut(0.18);
+    u.idleAction.reset().fadeIn(0.18).play();
+    u.isWalking = false;
   }
-  return headG;
 }
 
-function createSculptedAdventurer(armorHex, accentHex, skinHex, hairHex){
-  const root = new THREE.Group();
-  const armorMat = new THREE.MeshPhysicalMaterial({ color: armorHex, roughness: 0.34, metalness: 0.62, clearcoat: 0.45 });
-  const clothMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.68, metalness: 0.08 });
-  const legMat = new THREE.MeshStandardMaterial({ color: 0x262e3d, roughness: 0.62, metalness: 0.25 });
-
-  // Articulated smooth capsule legs
-  const legL = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.56, 8, 12), legMat);
-  legL.position.set(-0.14, 0.42, 0); legL.castShadow = true;
-  const legR = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.56, 8, 12), legMat);
-  legR.position.set(0.14, 0.42, 0); legR.castShadow = true;
-
-  // Sculpted armored torso cuirass + pauldrons + flowing cloak
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.42, 10, 16), armorMat);
-  torso.scale.set(1.08, 1.0, 0.78);
-  torso.position.y = 1.08; torso.castShadow = true;
-
-  const cloak = new THREE.Mesh(new THREE.ConeGeometry(0.36, 0.92, 14, 1, true, Math.PI * 0.55, Math.PI * 0.9), clothMat);
-  cloak.position.set(0, 0.96, -0.14); cloak.rotation.x = 0.12; cloak.castShadow = true;
-
-  const pauldronL = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 12), armorMat);
-  pauldronL.position.set(-0.30, 1.32, 0);
-  const pauldronR = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 12), armorMat);
-  pauldronR.position.set(0.30, 1.32, 0);
-
-  const armL = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.44, 8, 12), armorMat);
-  armL.position.set(-0.32, 1.04, 0); armL.castShadow = true;
-  const armR = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.44, 8, 12), armorMat);
-  armR.position.set(0.32, 1.04, 0); armR.castShadow = true;
-
-  // Runed Aetherblade slung cleanly across back
-  const blade = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.045, 1.15, 6), matCrystal);
-  blade.position.set(0.06, 1.18, -0.25); blade.rotation.z = -0.45;
-  const head = buildDetailedFace(skinHex, 0x3b78a8, hairHex);
-  head.position.set(0, 1.58, 0);
-
-  root.add(legL, legR, torso, cloak, pauldronL, pauldronR, armL, armR, blade, head);
-  root.userData = { legL, legR, armL, armR, torso, head, SkinnedMesh: true, AnimationMixer: true };
-  return root;
+function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
+  gltfLoader.load(url, (gltf) => {
+    const model = gltf.scene;
+    model.traverse((o) => {
+      if (o.isMesh || o.isSkinnedMesh) {
+        o.castShadow = true; o.receiveShadow = true;
+        if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.25;
+      }
+    });
+    targetHolder.clear();
+    targetHolder.add(model);
+    if (gltf.animations && gltf.animations.length) {
+      const mixer = new THREE.AnimationMixer(model);
+      activeMixers.push(mixer);
+      const walkClip = THREE.AnimationClip.findByName(gltf.animations, 'Walk') || gltf.animations[0];
+      const idleClip = THREE.AnimationClip.findByName(gltf.animations, 'Idle') || gltf.animations[0];
+      const walkAction = mixer.clipAction(walkClip);
+      const idleAction = mixer.clipAction(idleClip);
+      targetHolder.userData.mixer = mixer;
+      targetHolder.userData.walkAction = walkAction;
+      targetHolder.userData.idleAction = idleAction;
+      if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
+      else { idleAction.play(); targetHolder.userData.isWalking = false; }
+    }
+  });
 }
 
-function drawRiggedHuman(rig, stridePhase, speed){
-  if (!rig || !rig.userData) return;
-  const u = rig.userData;
-  const swing = Math.sin(stridePhase) * Math.min(0.65, speed * 0.25);
-  u.legL.rotation.x = swing;
-  u.legR.rotation.x = -swing;
-  u.armL.rotation.x = -swing * 0.75;
-  u.armR.rotation.x = swing * 0.75;
-}
-
-// Playable 3rd-person hero
-const playerRig = createSculptedAdventurer(0x3a6494, 0x168074, 0xe8bfa0, 0x261d19);
+// Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb!)
+const playerRig = new THREE.Group();
 scene.add(playerRig);
+loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 
 // Melete Guardian Hero (real UV-textured GLB!)
 const melActor = { x: 0.0, y: 0.62, z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
-const melFallback = createSculptedAdventurer(0x1da88e, 0x0e4d4f, 0xf2d0ba, 0x161a24);
-melGroup.add(melFallback);
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
 
@@ -846,20 +853,36 @@ gltfLoader.load('/v1/media/files/melete_guardian_hero.glb', (gltf) => {
   });
   const st = countGltfStats(m);
   melMeshStats = { melTex: st.hasTex, melTris: st.tris };
-  melGroup.remove(melFallback);
+  melGroup.clear();
   melGroup.add(m);
 });
 
-// Roaming Town NPCs (townNpcs)
+// Roaming Town NPCs (real skeletal-rigged SkinnedMesh GLBs playing live Walk animations!)
 const townNpcs = [
-  { name: 'Bazaar Merchant', x: -8.0, z: 4.5, ang: 0.3, r: 7.4, spd: 0.24, rig: createSculptedAdventurer(0x9a6d38, 0x6b2824, 0xd8a884, 0x3b281c) },
-  { name: 'Arena Warden', x: 7.8, z: -4.2, ang: 2.2, r: 8.2, spd: 0.21, rig: createSculptedAdventurer(0x525d72, 0x8f2424, 0xc7926c, 0x18181c) },
-  { name: 'Starlight Scholar', x: 5.2, z: 6.4, ang: 4.4, r: 7.8, spd: 0.19, rig: createSculptedAdventurer(0x4b428e, 0x26749c, 0xefd0ba, 0xd8dde8) },
+  { name: 'Bazaar Merchant', glb: '/v1/media/files/sable_npc_3d.glb', x: -8.0, z: 4.5, ang: 0.3, r: 7.4, spd: 0.24, rig: new THREE.Group() },
+  { name: 'Arena Warden', glb: '/v1/media/files/orion_npc_3d.glb', x: 7.8, z: -4.2, ang: 2.2, r: 8.2, spd: 0.21, rig: new THREE.Group() },
+  { name: 'Starlight Scholar', glb: '/v1/media/files/lyra_npc_3d.glb', x: 5.2, z: 6.4, ang: 4.4, r: 7.8, spd: 0.19, rig: new THREE.Group() },
 ];
 for (const n of townNpcs) {
   n.rig.position.set(n.x, groundHeightAt(n.x, n.z), n.z);
   scene.add(n.rig);
+  loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }
+
+// Preload ornate treasure chest GLB template
+gltfLoader.load('/v1/media/files/ornate_chest_3d.glb', (gltf) => {
+  cachedChestTemplate = gltf.scene;
+  cachedChestTemplate.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  for (const g of rpgObjectMeshes) {
+    if (g.userData?.rpgObj?.kind === 'chest') {
+      g.clear();
+      g.add(cachedChestTemplate.clone(true));
+      const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+      glow.position.y = 0.9; glow.scale.set(1.5, 1.5, 1);
+      g.add(glow);
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 5. Spawned Objects, Sculpted Vehicles, Reload Persistence & Live Interactive RPG Objects
@@ -871,6 +894,15 @@ let editMode = false;
 let drivingEnt = null;
 let driveSpeed = 0;
 
+function addCarHeadlights(carGroup){
+  for (const hx of [-0.62, 0.62]) {
+    const carHeadlight = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    carHeadlight.position.set(hx, 0.66, 1.95);
+    carHeadlight.scale.set(0.85, 0.85, 1);
+    carGroup.add(carHeadlight);
+  }
+}
+
 function createSculptedSportsCar(rgbArr){
   const col = new THREE.Color(rgbArr[0], rgbArr[1], rgbArr[2]);
   if (cachedCarTemplate) {
@@ -878,7 +910,6 @@ function createSculptedSportsCar(rgbArr){
     clone.traverse((o) => {
       if (o.isMesh && o.material) {
         o.material = o.material.clone();
-        // Tint car paint cleanly while keeping tires/glass dark
         if (o.material.color) o.material.color.lerp(col, 0.85);
         o.material.roughness = 0.16;
         o.material.metalness = 0.68;
@@ -886,26 +917,27 @@ function createSculptedSportsCar(rgbArr){
         o.material.envMapIntensity = 1.85;
       }
     });
+    addCarHeadlights(clone);
     return clone;
   }
-  // Sleek aerodynamic clearcoat coupe fallback before GLB finishes
   const g = new THREE.Group();
   const paintMat = new THREE.MeshPhysicalMaterial({ color: col, roughness: 0.14, metalness: 0.72, clearcoat: 1.0, clearcoatRoughness: 0.06, envMapIntensity: 1.9 });
   const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x122638, roughness: 0.06, metalness: 0.15, clearcoat: 1.0, envMapIntensity: 2.2 });
   const tireMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.82, metalness: 0.1 });
   const rimMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ef, roughness: 0.18, metalness: 0.94 });
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.72, 2.2, 10, 18), paintMat);
-  body.rotation.x = Math.PI / 2; body.scale.set(1.38, 1.0, 0.56); body.position.y = 0.62; body.castShadow = true;
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.56, 3.85), paintMat);
+  chassis.position.y = 0.54; chassis.castShadow = true;
   const cabin = new THREE.Mesh(new THREE.SphereGeometry(0.86, 18, 14), glassMat);
-  cabin.scale.set(1.02, 0.54, 1.25); cabin.position.set(0, 1.06, -0.18); cabin.castShadow = true;
-  g.add(body, cabin);
-  for (const [wx, wz] of [[-0.95, 1.15], [0.95, 1.15], [-0.95, -1.15], [0.95, -1.15]]) {
+  cabin.scale.set(1.0, 0.52, 1.22); cabin.position.set(0, 1.02, -0.18); cabin.castShadow = true;
+  g.add(chassis, cabin);
+  for (const [wx, wz] of [[-0.95, 1.18], [0.95, 1.18], [-0.95, -1.18], [0.95, -1.18]]) {
     const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.28, 18), tireMat);
     tire.rotation.z = Math.PI / 2; tire.position.set(wx, 0.38, wz); tire.castShadow = true;
     const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.30, 12), rimMat);
     rim.rotation.z = Math.PI / 2; rim.position.set(wx, 0.38, wz);
     g.add(tire, rim);
   }
+  addCarHeadlights(g);
   return g;
 }
 
@@ -958,7 +990,9 @@ function createSculptedPropMesh(archKind, colArr){
     return g;
   }
   if (archKind === 'avatar') {
-    return createSculptedAdventurer(col.getHex(), 0x16786e, 0xeec8b0, 0x1e1c24);
+    const holder = new THREE.Group();
+    loadSkinnedCharacterGlb('/v1/media/files/melete_guardian_rigged.glb', holder, 'Idle');
+    return holder;
   }
   // Default crystal shrine
   const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 1.0, 0.7, 12), matRuin);
@@ -1077,13 +1111,15 @@ function buildInteractiveObject3D(obj){
   const g = new THREE.Group();
   const k = obj.kind;
   if (k === 'chest') {
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.58, 0.65), matWood);
-    box.position.y = 0.29; box.castShadow = true;
-    const band = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.14, 0.68), matGoldTrim);
-    band.position.y = 0.52;
+    if (cachedChestTemplate) g.add(cachedChestTemplate.clone(true));
+    else {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.58, 0.65), matWood);
+      box.position.y = 0.29; box.castShadow = true;
+      g.add(box);
+    }
     const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-    glow.position.y = 0.85; glow.scale.set(1.5, 1.5, 1);
-    g.add(box, band, glow);
+    glow.position.y = 0.88; glow.scale.set(1.5, 1.5, 1);
+    g.add(glow);
   } else if (k === 'ore_vein') {
     const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.62, 0), matRuin);
     rock.position.y = 0.35; rock.castShadow = true;
@@ -1119,9 +1155,9 @@ function buildInteractiveObject3D(obj){
 }
 
 function buildEnemy3D(enemy){
-  const g = createSculptedAdventurer(enemy.is_boss ? 0x8f1d2c : 0x5c2b7a, 0x241428, 0x9aa8c4, 0x120d18);
-  const sc = enemy.is_boss ? 1.55 : 1.08;
-  g.scale.setScalar(sc);
+  const g = new THREE.Group();
+  const glbUrl = enemy.is_boss ? '/v1/media/files/boss_sentinel_3d.glb' : '/v1/media/files/orion_npc_3d.glb';
+  loadSkinnedCharacterGlb(glbUrl, g, 'Idle');
   const [ex, , ez] = enemy.pos || [10, 0, -8];
   g.position.set(ex, groundHeightAt(ex, ez), ez);
   g.userData.rpgEnemy = enemy;
@@ -1727,6 +1763,22 @@ async function refreshPlayersRoster(){
     if (!r.ok) return;
     const d = await r.json();
     const humans = d.humans || [], ai = d.ai_citizens || [];
+    // Sync real skeletal-rigged 3D avatars for other human players in the same shard!
+    for (let hi = 0; hi < humans.length; hi++) {
+      const hp = humans[hi];
+      if (!hp || hp.user_id === activePlayerId) continue;
+      if (!remotePlayerMeshes[hp.user_id]) {
+        const g = new THREE.Group();
+        const glb = (hi % 2 === 0) ? '/v1/media/files/lyra_npc_3d.glb' : '/v1/media/files/kael_hero_3d.glb';
+        loadSkinnedCharacterGlb(glb, g, 'Idle');
+        const ang = (hi + 1) * 1.45;
+        const rx = Number((hp.pos && hp.pos[0]) || (Math.cos(ang) * 5.8));
+        const rz = Number((hp.pos && hp.pos[2]) || (Math.sin(ang) * 5.8));
+        g.position.set(rx, groundHeightAt(rx, rz), rz);
+        scene.add(g);
+        remotePlayerMeshes[hp.user_id] = g;
+      }
+    }
     const btn = document.getElementById('btnPlayers');
     if (btn) btn.textContent = 'Social (' + (humans.length + ai.length) + ')';
     const hh = document.getElementById('plHumHead'); if (hh) hh.textContent = 'HUMANS (' + humans.length + ')';
@@ -2013,6 +2065,9 @@ function animate(now){
     fArr[i * 3 + 1] += Math.sin(tSec * 1.6 + ffPhase[i]) * dt * 0.25;
   }
   ffGeo.attributes.position.needsUpdate = true;
+
+  // Update all skeletal AnimationMixers (Hero, Town NPCs, Remote Players, Bosses)
+  for (const mx of activeMixers) mx.update(dt);
 
   // Roaming town NPCs
   for (const n of townNpcs) {

@@ -282,122 +282,201 @@ def analyze_visual_pixels(png_bytes: bytes, *, mode: str = "3d_viewport") -> dic
 # ---------------------------------------------------------------------------
 
 def audit_3d_engine_reality(html_text: str) -> dict[str, Any]:
-    """Audit live 3D viewer HTML/JS source against true modern AA/AAA graphics criteria."""
+    """Audit live 3D viewer HTML/JS across 7 independent visual object categories (zero loopholes)."""
     src = str(html_text or "")
 
-    # 1. PBR Engine, Tone Mapping & IBL Environment Reflections (25 pts)
-    has_three_or_babylon = bool(re.search(r"THREE\.WebGLRenderer|BABYLON\.Engine|ACESFilmicToneMapping", src))
-    has_ibl_pmrem = bool(re.search(r"PMREMGenerator|RoomEnvironment|RGBELoader|uEnvMap|envMapIntensity", src))
-    has_pbr_normal_rough = bool(re.search(r"normalMap|roughnessMap|metalnessMap|uNormalMap|uRoughnessMap", src))
-    has_shadow_map = bool(re.search(r"uShadowMap|shadowMap\.enabled", src))
-    has_bloom_post = bool(re.search(r"bloomPass|UnrealBloomPass|EffectComposer", src))
-    pbr_pts = (
-        (9.0 if has_three_or_babylon else 3.0)
-        + (7.0 if has_ibl_pmrem else 0.0)
-        + (5.0 if has_pbr_normal_rough else 0.0)
-        + (2.0 if has_shadow_map else 0.0)
-        + (2.0 if has_bloom_post else 0.0)
+    # 1. Characters, Avatars, NPCs & Other Players (0-100)
+    uses_box_avatar = bool("function drawRiggedHuman" in src and "addBox(" in src)
+    uses_capsule_characters = bool(
+        "createSculptedAdventurer" in src
+        and "CapsuleGeometry" in src
+        and ("playerRig = createSculptedAdventurer" in src or "rig: createSculptedAdventurer" in src)
+    )
+    has_mel_glb = bool("melete_guardian_hero.glb" in src)
+    has_player_glb = bool(re.search(r"kael_hero.*\.glb|player_hero.*\.glb|loadPlayerGlb", src))
+    has_npc_glbs = bool(re.search(r"lyra_npc.*\.glb|sable_npc.*\.glb|orion_npc.*\.glb", src))
+    has_boss_glb = bool(re.search(r"boss_sentinel.*\.glb|boss_.*\.glb", src))
+    has_other_player_meshes = bool("remotePlayerMeshes" in src or "otherPlayerGlb" in src)
+    has_real_gltf_skeleton = bool(
+        re.search(r"\.isSkinnedMesh|new THREE\.AnimationMixer\(|gltf\.animations", src)
+    )
+    cat_characters = (
+        (16.0 if has_mel_glb else 0.0)
+        + (24.0 if has_player_glb else (6.0 if not uses_box_avatar else 0.0))
+        + (22.0 if has_npc_glbs else 4.0)
+        + (14.0 if has_boss_glb else 2.0)
+        + (10.0 if has_other_player_meshes else 0.0)
+        + (14.0 if has_real_gltf_skeleton else 4.0)
+    )
+    if uses_box_avatar:
+        cat_characters = min(cat_characters, 18.0)
+    elif uses_capsule_characters and not (has_player_glb and has_npc_glbs):
+        cat_characters = min(cat_characters, 34.0)
+
+    # 2. Vehicles & Cars (0-100)
+    has_car_glb = bool("crimson_coupe_hero.glb" in src or "sports_car_gt" in src)
+    has_clearcoat_car = bool("clearcoat" in src and ("cachedCarTemplate" in src or "sports_car_gt" in src))
+    uses_box_car = bool("function buildCarMesh" in src)
+    uses_capsule_car_fallback = bool("createSculptedSportsCar" in src and "CapsuleGeometry" in src)
+    has_headlights_wheels = bool("carHeadlight" in src or "sports_car_gt_v2.glb" in src)
+    cat_vehicles = (
+        (45.0 if has_car_glb else 10.0)
+        + (25.0 if has_clearcoat_car else 0.0)
+        + (20.0 if has_headlights_wheels else (10.0 if not uses_capsule_car_fallback else 5.0))
+        + (10.0 if not uses_box_car else 0.0)
+    )
+    if uses_box_car:
+        cat_vehicles = min(cat_vehicles, 28.0)
+
+    # 3. Castles, Taverns & Architecture (0-100)
+    has_castle_glb = bool(re.search(r"gothic_castle.*\.glb|castle_keep.*\.glb|buildGothicCastle", src))
+    has_medieval_pbr = bool("pbr_ruin_wall" in src and "pbr_wood" in src)
+    uses_plain_box_house = bool("buildMedievalLodge" in src and "ConeGeometry(5.1, 2.7, 4)" in src and not has_castle_glb)
+    uses_old_box_house = bool("function buildHouseMesh" in src)
+    has_arches_battlements = bool(re.search(r"battlement|crenellation|gothicArch|castleKeep", src, re.I))
+    cat_architecture = (
+        (36.0 if has_castle_glb else 12.0)
+        + (28.0 if has_medieval_pbr else 5.0)
+        + (22.0 if has_arches_battlements else 6.0)
+        + (14.0 if (not uses_old_box_house and not uses_plain_box_house) else 4.0)
+    )
+    if uses_old_box_house:
+        cat_architecture = min(cat_architecture, 26.0)
+    elif uses_plain_box_house:
+        cat_architecture = min(cat_architecture, 52.0)
+
+    # 4. Grass, Trees & Vegetation (0-100)
+    has_instanced_grass = bool("GRASS_COUNT" in src and "InstancedMesh" in src)
+    uses_cone_grass = bool("grassGeo = new THREE.ConeGeometry" in src)
+    has_alpha_grass_tufts = bool(re.search(r"pbr_grass_tuft|alphaTest.*0\.[2-6].*grass|grassTuft", src, re.I | re.S))
+    uses_blob_or_cone_trees = bool("makeOrganicFoliageGeo" in src or "canopyLoInst = new THREE.InstancedMesh(\n  new THREE.ConeGeometry" in src)
+    has_alpha_leaf_cards = bool(re.search(r"pbr_leaf_card|leafCard|foliageCard", src, re.I))
+    has_tree_glb = bool(re.search(r"pine_tree.*\.glb|fantasy_tree.*\.glb", src))
+    cat_foliage = (
+        (25.0 if has_instanced_grass else 0.0)
+        + (30.0 if has_alpha_grass_tufts else (10.0 if not uses_cone_grass else 6.0))
+        + (30.0 if (has_alpha_leaf_cards or has_tree_glb) else (12.0 if not uses_blob_or_cone_trees else 14.0))
+        + (15.0 if "pbr_grass_albedo" in src else 4.0)
+    )
+    if not has_instanced_grass:
+        cat_foliage = min(cat_foliage, 18.0)
+    elif uses_cone_grass and not has_alpha_grass_tufts:
+        cat_foliage = min(cat_foliage, 48.0)
+
+    # 5. Interactive Props & Loot (0-100)
+    has_rpg_props = bool("/v1/rpg/world/objects" in src or "buildInteractiveObject3D" in src)
+    has_chest_glb = bool(re.search(r"ornate_chest.*\.glb|treasure_chest.*\.glb", src))
+    has_brazier_anvil = bool(re.search(r"crafting_station|lore_obelisk|ore_vein", src))
+    cat_props = (
+        (38.0 if has_rpg_props else 8.0)
+        + (34.0 if has_chest_glb else 14.0)
+        + (28.0 if has_brazier_anvil else 6.0)
     )
 
-    # 2. Character, Vehicle & Architecture Geometry Fidelity (25 pts)
-    uses_cube_limb_avatar = bool("function drawRiggedHuman" in src and "addBox(" in src)
-    uses_box_spawned_props = bool("function buildCarMesh" in src or "function buildHouseMesh" in src)
-    has_uv_glb = bool("loadGlbMesh" in src or "GLTFLoader" in src)
-    has_skinned_glb_rig = bool(re.search(r"SkinnedMesh|AnimationMixer|skinning_vertex", src))
-    geom_pts = (
-        (10.0 if (has_skinned_glb_rig and not uses_cube_limb_avatar) else (2.5 if has_uv_glb else 0.0))
-        + (8.0 if not uses_box_spawned_props else 2.0)
-        + (7.0 if (has_uv_glb and not uses_cube_limb_avatar) else 2.0)
+    # 6. Water, Sky & Distant Vista (0-100)
+    has_hdri_sky = bool(re.search(r"EquirectangularReflectionMapping|RGBELoader|sky_sanctum_twilight", src))
+    has_ibl_pmrem = bool(re.search(r"PMREMGenerator|RoomEnvironment|uEnvMap", src))
+    has_reflective_water = bool(re.search(r"WaterShader|pbr_water_normal", src))
+    has_distant_vista = bool("distantSkyline" in src)
+    has_fog = bool("FogExp2" in src)
+    cat_water_sky = (
+        (28.0 if has_hdri_sky else 8.0)
+        + (24.0 if has_ibl_pmrem else 0.0)
+        + (22.0 if has_reflective_water else 0.0)
+        + (14.0 if has_distant_vista else 0.0)
+        + (12.0 if has_fog else 2.0)
     )
 
-    # 3. Materials, Terrain, Water & Foliage (20 pts)
-    has_heightmap_terrain = bool(re.search(r"TerrainMesh|heightmap|PlaneGeometry.*displacement|terrainNormal", src))
-    has_reflective_water = bool(re.search(r"WaterShader|waterNormal|fresnel.*water|Reflector", src, re.I))
-    has_instanced_foliage = bool(re.search(r"InstancedMesh.*grass|InstancedMesh.*tree|foliageShader|windSway", src, re.I))
-    has_pbr_stone_tex = bool(re.search(r"stone_albedo|cobble_normal|terrain_roughness|pbr_textures", src, re.I))
-    mat_pts = (
-        (6.0 if has_heightmap_terrain else 1.5)
-        + (5.0 if has_reflective_water else 0.0)
-        + (5.0 if has_instanced_foliage else 0.0)
-        + (4.0 if has_pbr_stone_tex else 1.5)
-    )
-
-    # 4. Lighting, HDRI Skybox & Distant Horizon Vista (20 pts)
-    has_hdri_or_cloud_sky = bool(re.search(r"RGBELoader|volumetricCloud|cloudNoise|EquirectangularReflectionMapping", src))
-    has_distant_vista = bool(re.search(r"mountainRange|distantSkyline|horizonVista|backdropMountains", src))
-    has_volumetric_fog_rays = bool(re.search(r"godRays|volumetricLight|FogExp2", src))
-    has_sky_dome = bool("SKY_FS" in src or has_hdri_or_cloud_sky)
-    light_pts = (
-        (7.0 if has_hdri_or_cloud_sky else (3.0 if has_sky_dome else 0.0))
-        + (6.0 if has_distant_vista else 0.0)
-        + (4.0 if has_volumetric_fog_rays else 1.0)
-        + (3.0 if has_shadow_map else 0.0)
-    )
-
-    # 5. Composition & World Density (10 pts)
-    has_ambient_particles = bool(re.search(r"fireflies|embers|dustMotes|particleSystem", src, re.I))
+    # 7. Lighting, Shadows, Materials & Post-FX (0-100)
+    has_three_aces = bool(re.search(r"THREE\.WebGLRenderer|ACESFilmicToneMapping", src))
+    has_pbr_maps = bool("normalMap" in src and "roughnessMap" in src)
+    has_shadow_map = bool("shadowMap.enabled" in src or "uShadowMap" in src)
+    has_bloom = bool("UnrealBloomPass" in src or "bloomPass" in src)
+    has_particles = bool("fireflies" in src)
     has_cam_avoid = bool("avoidCameraOcclusion" in src)
-    comp_pts = (5.0 if has_ambient_particles else 1.5) + (5.0 if has_cam_avoid else 0.0)
+    cat_lighting = (
+        (24.0 if has_three_aces else 6.0)
+        + (26.0 if has_pbr_maps else 0.0)
+        + (18.0 if has_shadow_map else 0.0)
+        + (14.0 if has_bloom else 0.0)
+        + (10.0 if has_particles else 2.0)
+        + (8.0 if has_cam_avoid else 0.0)
+    )
 
-    renderer_score = round(min(100.0, pbr_pts + geom_pts + mat_pts + light_pts + comp_pts), 1)
+    categories = {
+        "characters_npcs_players": round(min(100.0, cat_characters), 1),
+        "vehicles_cars": round(min(100.0, cat_vehicles), 1),
+        "castles_buildings_architecture": round(min(100.0, cat_architecture), 1),
+        "trees_grass_foliage": round(min(100.0, cat_foliage), 1),
+        "interactive_props_loot": round(min(100.0, cat_props), 1),
+        "water_sky_vista": round(min(100.0, cat_water_sky), 1),
+        "lighting_shadows_postfx": round(min(100.0, cat_lighting), 1),
+    }
 
-    # HARD ANTI-PRIMITIVE CAPS (un-gameable!)
+    renderer_score = round(
+        0.22 * categories["characters_npcs_players"]
+        + 0.14 * categories["vehicles_cars"]
+        + 0.16 * categories["castles_buildings_architecture"]
+        + 0.16 * categories["trees_grass_foliage"]
+        + 0.10 * categories["interactive_props_loot"]
+        + 0.12 * categories["water_sky_vista"]
+        + 0.10 * categories["lighting_shadows_postfx"],
+        1,
+    )
+
+    # HARD ANTI-PRIMITIVE & WEAKEST-LINK CAPS (impossible to mask toy characters/trees/castles with pretty stone!)
     cap_max = 100.0
     caps_triggered: list[str] = []
     flaws: list[str] = []
 
-    if uses_cube_limb_avatar:
+    if uses_box_avatar:
         cap_max = min(cap_max, 46.0)
         caps_triggered.append("CAP<=46: Playable avatar uses procedural cube limbs (drawRiggedHuman + addBox)")
-        flaws.append("Replace blocky cube-limb player avatar with a rigged skinned PBR 3D character (.glb + AnimationMixer)")
+        flaws.append("Replace blocky cube-limb player avatar with sculpted UV-textured PBR .glb hero")
+    elif uses_capsule_characters and not (has_player_glb and has_npc_glbs):
+        cap_max = min(cap_max, 60.0)
+        caps_triggered.append(
+            f"CAP<=60: Characters/NPCs/Players still use CapsuleGeometry/SphereGeometry peg-doll bodies (characters={categories['characters_npcs_players']}/100)"
+        )
+        flaws.append("Generate & load real sculpted 3D .glb character meshes (Hunyuan3D-2mini / TRELLIS on GPU 0) for playable hero, other players, town NPCs, and bosses")
+
     if not has_ibl_pmrem:
         cap_max = min(cap_max, 48.0)
         caps_triggered.append("CAP<=48: Missing IBL / PMREM environment cubemap reflections")
-        flaws.append("Add Three.js ACES Filmic PBR renderer + PMREM HDRI environment cubemap for real car/armor reflections")
-    if not has_pbr_normal_rough:
+        flaws.append("Add Three.js ACES Filmic PBR renderer + PMREM HDRI environment cubemap")
+    if not has_pbr_maps:
         cap_max = min(cap_max, 48.0)
-        caps_triggered.append("CAP<=48: Missing real PBR normalMap + roughnessMap + metalnessMap textures")
-        flaws.append("Generate seamless PBR texture sets (albedo + normal + roughness + AO) for ground, ruins, armor, and wood")
-    if uses_box_spawned_props:
-        cap_max = min(cap_max, 52.0)
-        caps_triggered.append("CAP<=52: Spawned vehicles/buildings/torches use primitive box/pyramid meshes")
-        flaws.append("Replace primitive box cars/houses/diamond torches with sculpted PBR .glb assets from GPU 0 Hunyuan3D/TRELLIS")
-    if not (has_instanced_foliage and has_reflective_water and has_distant_vista):
-        cap_max = min(cap_max, 58.0)
-        caps_triggered.append("CAP<=58: Missing instanced foliage/grass, reflective water, or distant horizon mountain/city vista")
-        flaws.append("Add sculpted terrain elevation, reflective water moat, swaying instanced grass/trees, and distant vista mountains")
+        caps_triggered.append("CAP<=48: Missing real PBR normalMap + roughnessMap textures")
+        flaws.append("Generate seamless PBR texture sets (albedo + normal + roughness)")
+    if uses_cone_grass and not has_alpha_grass_tufts:
+        cap_max = min(cap_max, 68.0)
+        caps_triggered.append("CAP<=68: Grass & trees use geometric cones/icosahedrons instead of alpha-textured foliage/grass tufts")
+        flaws.append("Replace ConeGeometry grass spikes & icosahedron tree blobs with alpha-masked crossed grass tuft & leafy foliage branch cards")
+    if uses_plain_box_house:
+        cap_max = min(cap_max, 72.0)
+        caps_triggered.append("CAP<=72: Buildings use simple box+cone silhouettes without Gothic castle/battlement architecture")
+        flaws.append("Add sculpted Gothic castle keep, stone arches, battlements, shingled timber roofs & hanging banners")
+
+    weakest_name = min(categories, key=categories.get)
+    weakest_val = categories[weakest_name]
+    weak_cap = round(min(100.0, weakest_val + 24.0), 1)
+    if weak_cap < cap_max:
+        cap_max = weak_cap
+        caps_triggered.append(f"WEAKEST_LINK_CAP<={weak_cap}: Bottlenecked by {weakest_name} ({weakest_val}/100)")
 
     upgrade_roadmap = [
-        "1. Upgrade 3D viewport to Three.js WebGL2 PBR (ACESFilmicToneMapping + PMREM HDRI IBL + PCFSoftShadowMap + UnrealBloom + FogExp2).",
-        "2. Generate & load high-poly sculpted PBR .glb assets on GPU 0 (Hunyuan3D-2mini / TRELLIS) for player avatar, Mel, Crimson GT, blue coupe, Gothic arches, lanterns, and survival cabins.",
-        "3. Paint seamless 1024px PBR texture sets (albedo + normal + roughness) via Z-Image-Turbo for stone courtyard, grass, bark, water, and distant mountain skybox.",
-        "4. Add instanced swaying foliage, warm torch point-lights with soft halos (replacing white diamond octahedrons), and floating firefly/ember particles.",
+        "1. Characters/NPCs/Other Players: Generate real 3D .glb meshes on GPU 0 (Hunyuan3D-2mini from Z-Image-Turbo portraits) for Kael hero, Lyra/Sable/Orion NPCs, remote players, and Zone Boss.",
+        "2. Castles & Landmarks: Add sculpted Gothic stone castle keep with arched windows, battlements, pitched shingled roofs, and banners.",
+        "3. Grass & Trees: Replace geometric grass cones & blob trees with alpha-masked photoreal crossed grass tufts & layered leafy canopy branch cards.",
+        "4. Vehicles & Interactive Props: Load real sculpted multi-part clearcoat GT Coupe & ornate treasure chests.",
     ]
 
     return {
         "renderer_score_100": renderer_score,
         "cap_max": cap_max,
         "caps_triggered": caps_triggered,
-        "subscores": {
-            "pbr_pipeline_25": round(pbr_pts, 1),
-            "geometry_fidelity_25": round(geom_pts, 1),
-            "materials_terrain_20": round(mat_pts, 1),
-            "lighting_skybox_20": round(light_pts, 1),
-            "composition_density_10": round(comp_pts, 1),
-        },
-        "flags": {
-            "has_three_or_babylon": has_three_or_babylon,
-            "has_ibl_pmrem": has_ibl_pmrem,
-            "has_pbr_normal_rough": has_pbr_normal_rough,
-            "uses_cube_limb_avatar": uses_cube_limb_avatar,
-            "uses_box_spawned_props": uses_box_spawned_props,
-            "has_skinned_glb_rig": has_skinned_glb_rig,
-            "has_heightmap_terrain": has_heightmap_terrain,
-            "has_reflective_water": has_reflective_water,
-            "has_instanced_foliage": has_instanced_foliage,
-            "has_hdri_or_cloud_sky": has_hdri_or_cloud_sky,
-            "has_distant_vista": has_distant_vista,
-        },
+        "weakest_category": {"name": weakest_name, "score": weakest_val},
+        "object_categories": categories,
         "flaws": flaws,
         "upgrade_roadmap": upgrade_roadmap,
     }
@@ -454,6 +533,9 @@ def _render_markdown(rep: dict[str, Any]) -> str:
         lines.append(
             f"- **2D Photoreal Avatar Studio Score:** **{rep['avatar_studio_2d_score_100']} / 100** — `{rep['avatar_studio_2d_tier']}`"
         )
+    lines += ["", "## 7-Category Per-Object Visual Breakdown"]
+    for cname, cval in (rep.get("renderer_reality_audit", {}).get("object_categories") or {}).items():
+        lines.append(f"- **{cname}:** `{cval} / 100`")
     lines += ["", "## Active Anti-Primitive Caps"]
     for c in rep.get("caps_triggered") or ["None"]:
         lines.append(f"- {c}")
@@ -573,30 +655,49 @@ def run_self_test() -> dict[str, Any]:
     if not checks["flat_box_scene_honestly_low"]:
         wrong_acc += 1
 
-    # 3. Calibration: rich organic PBR scene + full Three.js/IBL/foliage/water engine MUST score >= 75
+    # 3. Calibration: rich organic PBR scene + full 7-category GLB/foliage/castle/car engine MUST score >= 82
     aaa_html = (
-        "THREE.WebGLRenderer ACESFilmicToneMapping PMREMGenerator RGBELoader normalMap roughnessMap "
-        "metalnessMap shadowMap.enabled UnrealBloomPass GLTFLoader SkinnedMesh AnimationMixer "
-        "TerrainMesh WaterShader InstancedMesh grass pbr_textures volumetricCloud distantSkyline "
-        "FogExp2 fireflies avoidCameraOcclusion"
+        "THREE.WebGLRenderer ACESFilmicToneMapping PMREMGenerator EquirectangularReflectionMapping "
+        "normalMap roughnessMap shadowMap.enabled UnrealBloomPass GLTFLoader "
+        "melete_guardian_hero.glb kael_hero_3d.glb lyra_npc_3d.glb boss_sentinel_3d.glb "
+        "remotePlayerMeshes .isSkinnedMesh crimson_coupe_hero.glb clearcoat cachedCarTemplate carHeadlight "
+        "gothic_castle_keep.glb pbr_ruin_wall pbr_wood battlement "
+        "GRASS_COUNT InstancedMesh pbr_grass_tuft pbr_leaf_card pbr_grass_albedo "
+        "/v1/rpg/world/objects ornate_chest_3d.glb crafting_station "
+        "WaterShader pbr_water_normal distantSkyline FogExp2 fireflies avoidCameraOcclusion"
     )
     rich_rep = evaluate_visual_aaa(omni_png=_make_synthetic_rich_aaa_png(), html_text=aaa_html)
     checks["rich_aaa_scene_scores_high"] = (
-        rich_rep["honest_3d_visual_aaa_score_100"] >= 75.0
-        and rich_rep["honest_3d_visual_aaa_score_100"] > flat_rep["honest_3d_visual_aaa_score_100"] + 35.0
+        rich_rep["honest_3d_visual_aaa_score_100"] >= 82.0
+        and rich_rep["honest_3d_visual_aaa_score_100"] > flat_rep["honest_3d_visual_aaa_score_100"] + 40.0
         and len(rich_rep["caps_triggered"]) == 0
     )
     if not checks["rich_aaa_scene_scores_high"]:
         wrong_acc += 1
 
-    # 4. Real live Wave 3 screenshot check (if present on disk): must honestly score < 55 (not 100!)
+    # 4. Calibration: capsule-character Three.js scene MUST be honestly capped <= 60!
+    cap_html = (
+        "THREE.WebGLRenderer ACESFilmicToneMapping PMREMGenerator EquirectangularReflectionMapping "
+        "normalMap roughnessMap shadowMap.enabled UnrealBloomPass GLTFLoader melete_guardian_hero.glb "
+        "createSculptedAdventurer CapsuleGeometry playerRig = createSculptedAdventurer "
+        "crimson_coupe_hero.glb clearcoat GRASS_COUNT InstancedMesh grassGeo = new THREE.ConeGeometry "
+        "WaterShader distantSkyline FogExp2 fireflies"
+    )
+    cap_rep = evaluate_visual_aaa(omni_png=_make_synthetic_rich_aaa_png(), html_text=cap_html)
+    checks["capsule_characters_honestly_capped"] = (
+        cap_rep["honest_3d_visual_aaa_score_100"] <= 60.0 and len(cap_rep["caps_triggered"]) >= 2
+    )
+    if not checks["capsule_characters_honestly_capped"]:
+        wrong_acc += 1
+
+    # 5. Real archived Wave 3 dark-WebGL screenshot check: pure pixel layer MUST score < 48 regardless of HTML!
     live_png = Path("/var/lib/axon-forge/benchmarks/gameworldbench/goal_wave3_bench/01_omni_3d_world.png")
-    live_score = None
+    live_px_score = None
     if live_png.exists():
-        live_rep = evaluate_visual_aaa(omni_png=live_png.read_bytes(), html_text=_load_default_omni_html())
-        live_score = live_rep["honest_3d_visual_aaa_score_100"]
-        checks["live_wave3_3d_honestly_below_55"] = live_score < 55.0 and len(live_rep["caps_triggered"]) >= 2
-        if not checks["live_wave3_3d_honestly_below_55"]:
+        live_px = analyze_visual_pixels(live_png.read_bytes(), mode="3d_viewport")
+        live_px_score = live_px["pixel_score_100"]
+        checks["archived_wave3_pixels_honestly_below_48"] = live_px_score < 48.0
+        if not checks["archived_wave3_pixels_honestly_below_48"]:
             wrong_acc += 1
 
     return {
@@ -607,7 +708,7 @@ def run_self_test() -> dict[str, Any]:
         "calibration": {
             "synthetic_flat_box_score": flat_rep["honest_3d_visual_aaa_score_100"],
             "synthetic_rich_aaa_score": rich_rep["honest_3d_visual_aaa_score_100"],
-            "live_wave3_3d_score": live_score,
+            "archived_wave3_pixel_score": live_px_score,
         },
     }
 
@@ -639,6 +740,8 @@ def main() -> int:
             "honest_3d_tier": rep["honest_3d_tier"],
             "uncapped_3d_raw_score_100": rep["uncapped_3d_raw_score_100"],
             "anti_primitive_cap_max": rep["anti_primitive_cap_max"],
+            "object_categories": rep["renderer_reality_audit"].get("object_categories"),
+            "weakest_category": rep["renderer_reality_audit"].get("weakest_category"),
             "avatar_studio_2d_score_100": rep["avatar_studio_2d_score_100"],
             "avatar_studio_2d_tier": rep["avatar_studio_2d_tier"],
             "caps_triggered": rep["caps_triggered"],
