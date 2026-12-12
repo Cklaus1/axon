@@ -631,7 +631,7 @@ function buildMedievalLodge(x, z, rotY, label){
   return g;
 }
 buildMedievalLodge(-20.5, -14.5, 0.65, 'Emerald Sanctum Hearth Inn');
-buildMedievalLodge(21.5, -13.5, -0.72, 'Sanctum Blacksmith Forge');
+buildMedievalLodge(18.5, 16.5, -2.35, 'Sanctum Blacksmith Forge');
 buildMedievalLodge(-21.0, 18.0, 2.4, 'Ironhaven Bazaar Pavilion');
 buildMedievalLodge(22.0, 19.0, -2.35, 'Starlight Observatory Spire');
 
