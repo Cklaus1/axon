@@ -1253,29 +1253,29 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   box.setFromObject(m);
   m.position.y -= box.min.y;
   m.traverse((o) => {
+    if (o.geometry) o.geometry.computeVertexNormals();
     if (o.isMesh && o.material) {
       o.castShadow = true; o.receiveShadow = true;
       const srcMat = o.material;
       o.material = new THREE.MeshPhysicalMaterial({
         map: srcMat.map || null,
-        normalMap: srcMat.normalMap || null,
         color: 0xffffff,
-        roughness: 0.18,
-        metalness: 0.58,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.07,
-        envMapIntensity: 2.0,
+        roughness: 0.42,
+        metalness: 0.22,
+        clearcoat: 0.28,
+        clearcoatRoughness: 0.28,
+        envMapIntensity: 0.65,
       });
     }
   });
-  // Grounded clearcoat coupe + glowing LED headlights (dark Midnight Speedway pad sits cleanly underneath!)
+  // Grounded satin coupe + crisp warm-white LED headlight lamps
   const carWrap = new THREE.Group();
   carWrap.add(m);
-  const hlMat = new THREE.SpriteMaterial({ map: tealGlowTex, color: 0xe6f7ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const hlMat = new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xfff8e6, opacity: 0.65, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
   for (const hx of [-0.62, 0.62]) {
     const hl = new THREE.Sprite(hlMat);
     hl.position.set(hx, 0.56, 2.02);
-    hl.scale.set(0.75, 0.45, 1);
+    hl.scale.set(0.32, 0.22, 1);
     carWrap.add(hl);
   }
   const st = countGltfStats(m);
@@ -2718,7 +2718,7 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
     applyAtmosphere(0);
-    goalTarget = target = [0, 1.5, -1.5]; yaw = -0.28; pitch = 0.34; dist = 18.5;
+    goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
@@ -2738,7 +2738,7 @@ window.__cereCameraPreset = (preset) => {
     playerX = 22.4; playerZ = -17.2; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
     goalTarget = target = [23.3, groundHeightAt(23.3, -17.6) + 1.38, -17.6];
-    yaw = -1.32; pitch = 0.24; dist = 4.6;
+    yaw = -1.48; pitch = 0.14; dist = 4.4;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
