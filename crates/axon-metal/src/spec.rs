@@ -5,7 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{AddrSpace, MemOrder, MemScope, MetalOp, TargetArch};
 
+/// Explicit hardware state side effects (`V3` implicit reads/writes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HwState {
+    Flags,
+    Vcc,
+    ExecLo,
+    RdxRax,
+    Rcx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct MetalOpSpec {
     pub target: TargetArch,
     pub mnemonic: &'static str,
@@ -15,6 +25,8 @@ pub struct MetalOpSpec {
     pub latency_cycles: u8,
     pub min_stall: u8,
     pub required_align_bytes: u32,
+    pub implicit_reads: &'static [HwState],
+    pub implicit_writes: &'static [HwState],
 }
 
 /// ISLE-style zero-allocation instruction matcher mapping `(TargetArch, &MetalOp)` to `MetalOpSpec`.
@@ -30,6 +42,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Sub { .. }) => MetalOpSpec {
             target,
@@ -40,6 +54,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Mul { .. }) => MetalOpSpec {
             target,
@@ -50,6 +66,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 3,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Div { .. } | MetalOp::Rem { .. }) => MetalOpSpec {
             target,
@@ -60,6 +78,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 25,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Fma { .. }) => MetalOpSpec {
             target,
@@ -70,6 +90,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Sqrt { .. }) => MetalOpSpec {
             target,
@@ -80,6 +102,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 14,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::CountedLoop { .. }) => MetalOpSpec {
             target,
@@ -90,6 +114,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::IntToFloat { .. }) => MetalOpSpec {
             target,
@@ -100,6 +126,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::FloatToInt { .. }) => MetalOpSpec {
             target,
@@ -110,6 +138,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::FloatToFloat { .. }) => MetalOpSpec {
             target,
@@ -120,6 +150,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Round { .. }) => MetalOpSpec {
             target,
@@ -130,6 +162,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 6,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Abs { .. }) => MetalOpSpec {
             target,
@@ -140,6 +174,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 2,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::SignExtend { .. }) => MetalOpSpec {
             target,
@@ -150,6 +186,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::LeaAffine { .. }) => MetalOpSpec {
             target,
@@ -160,6 +198,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Select { .. }) => MetalOpSpec {
             target,
@@ -170,6 +210,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Load { align_bytes, .. }) => MetalOpSpec {
             target,
@@ -180,6 +222,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 0,
             required_align_bytes: if *align_bytes >= 32 { 32 } else { 1 },
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         // ---- AMD RDNA 3.5 (gfx1151) ----
         (TargetArch::Gfx1151, MetalOp::Fma { .. }) => MetalOpSpec {
@@ -191,6 +235,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 8,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Gfx1151, MetalOp::Select { .. }) => MetalOpSpec {
             target,
@@ -201,6 +247,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Gfx1151, MetalOp::Load { space: AddrSpace::Global | AddrSpace::Flat, .. }) => MetalOpSpec {
             target,
@@ -211,6 +259,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 80,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Gfx1151, MetalOp::Store { space: AddrSpace::Global | AddrSpace::Flat, .. }) => MetalOpSpec {
             target,
@@ -221,6 +271,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 40,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Gfx1151, MetalOp::Wmma { .. }) => MetalOpSpec {
             target,
@@ -231,6 +283,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 16,
             min_stall: 0,
             required_align_bytes: 16,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         // ---- NVIDIA Blackwell (sm_120 / sm_100a) ----
         (TargetArch::Sm120 | TargetArch::Sm100a, MetalOp::Fma { .. }) => MetalOpSpec {
@@ -242,6 +296,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 4,
             min_stall: 1,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Sm120 | TargetArch::Sm100a, MetalOp::Select { .. }) => MetalOpSpec {
             target,
@@ -252,6 +308,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 2,
             min_stall: 1,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Sm120 | TargetArch::Sm100a, MetalOp::TmaLoad { .. }) => MetalOpSpec {
             target,
@@ -262,6 +320,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 120,
             min_stall: 1,
             required_align_bytes: 16,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Sm100a, MetalOp::Tcgen05Mma { .. }) => MetalOpSpec {
             target,
@@ -272,6 +332,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 32,
             min_stall: 1,
             required_align_bytes: 128,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Sm120 | TargetArch::Sm100a, MetalOp::MmaSync { .. }) => MetalOpSpec {
             target,
@@ -282,6 +344,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 16,
             min_stall: 1,
             required_align_bytes: 16,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (TargetArch::Sm120 | TargetArch::Sm100a, MetalOp::Div { .. } | MetalOp::Rem { .. })
         | (TargetArch::Gfx1151, MetalOp::Div { .. } | MetalOp::Rem { .. }) => MetalOpSpec {
@@ -293,6 +357,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 24,
             min_stall: if matches!(target, TargetArch::Sm120 | TargetArch::Sm100a) { 1 } else { 0 },
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         (
             _,
@@ -322,6 +388,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
         // Fail-closed default: unknown / side-effecting / call / transfer ops are NOT ct_safe!
         _ => MetalOpSpec {
@@ -333,6 +401,8 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[],
         },
     }
 }
