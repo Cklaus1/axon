@@ -201,6 +201,19 @@ const ATMOS_PRESETS = [
     hemiInt: 0.92,
     exposure: 1.18,
   },
+  {
+    name: 'Midnight Neon Speedway',
+    skyUrl: '/v1/media/files/sky_aethergate_twilight_opt.jpg',
+    fogCol: 0x091024,
+    fogDensity: 0.0155,
+    sunCol: 0x60efff,
+    sunInt: 3.1,
+    sunPos: [-28, 18, 22],
+    hemiSky: 0x38bdf8,
+    hemiGround: 0x160f28,
+    hemiInt: 0.65,
+    exposure: 1.12,
+  },
 ];
 let atmosIdx = 0;
 
@@ -272,6 +285,9 @@ function applyAtmosphere(idx){
   }
 }
 applyAtmosphere(0);
+
+const combatFlashLight = new THREE.PointLight(0xffb703, 0, 18, 1.5);
+scene.add(combatFlashLight);
 
 // ---------------------------------------------------------------------------
 // Shared PBR Materials
@@ -1387,48 +1403,105 @@ function buildEnemy3D(enemy){
   rpgEnemyMeshes.push(g);
 }
 
+// Obsidian Volcanic Boss Arena combat floor
+{
+  const arenaY = groundHeightAt(24.0, -18.0) + 0.04;
+  const arenaFloor = new THREE.Mesh(
+    new THREE.CircleGeometry(8.8, 36),
+    new THREE.MeshStandardMaterial({ color: 0x1a1522, roughness: 0.85, metalness: 0.25 })
+  );
+  arenaFloor.rotation.x = -Math.PI / 2;
+  arenaFloor.position.set(24.0, arenaY, -18.0);
+  scene.add(arenaFloor);
+  const lavaRing = new THREE.Mesh(
+    new THREE.RingGeometry(7.9, 8.5, 40),
+    new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0xff5a1f, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.1, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
+  );
+  lavaRing.rotation.x = -Math.PI / 2;
+  lavaRing.position.set(24.0, arenaY + 0.02, -18.0);
+  scene.add(lavaRing);
+}
+
 // Live 3D Combat Special FX Engine (Slash Arcs, Spell Projectiles, Hit Sparks, Floating Damage Numbers & Camera Shake)
 const activeVfx = [];
 let camShake = 0.0;
 
 function spawnSlashArcVfx(origin, rotY, colorHex){
-  const arc = new THREE.Mesh(
-    new THREE.RingGeometry(0.75, 1.55, 24, 1, -0.95, 1.9),
-    new THREE.MeshBasicMaterial({ color: colorHex || 0x4fffe0, transparent: true, opacity: 0.92, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
-  );
-  arc.position.set(origin.x, origin.y + 1.15, origin.z);
-  arc.rotation.set(-Math.PI / 2 + 0.25, rotY, 0);
-  scene.add(arc);
-  activeVfx.push({ kind: 'slash', mesh: arc, age: 0, maxAge: 0.32 });
+  const g = new THREE.Group();
+  g.position.set(origin.x, origin.y + 1.15, origin.z);
+  g.rotation.set(-Math.PI / 2 + 0.25, rotY, 0);
+  const outerMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x4fffe0, transparent: true, opacity: 0.96, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const outer = new THREE.Mesh(new THREE.RingGeometry(1.05, 2.65, 28, 1, -1.25, 2.5), outerMat);
+  g.add(outer);
+  const coreMat = new THREE.MeshBasicMaterial({ color: 0xfff0c0, transparent: true, opacity: 1.0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const core = new THREE.Mesh(new THREE.RingGeometry(0.85, 1.65, 24, 1, -1.1, 2.2), coreMat);
+  core.position.z = 0.04;
+  g.add(core);
+  g.scale.set(0.45, 0.45, 0.45);
+  scene.add(g);
+  activeVfx.push({ kind: 'slash', mesh: g, age: 0, maxAge: 0.42 });
 }
 
 function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
-  const orb = new THREE.Mesh(
-    new THREE.SphereGeometry(0.24, 12, 12),
-    new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending })
-  );
-  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-  halo.scale.set(1.6, 1.6, 1);
-  orb.add(halo);
-  orb.position.copy(fromPos);
-  scene.add(orb);
-  activeVfx.push({ kind: 'proj', mesh: orb, from: fromPos.clone(), to: toPos.clone(), age: 0, maxAge: 0.36 });
+  const g = new THREE.Group();
+  const coreMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending });
+  const core = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 12), coreMat);
+  g.add(core);
+  const haloMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.42, depthWrite: false, blending: THREE.AdditiveBlending });
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.36 * 2.6, 12, 12), haloMat);
+  g.add(halo);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.62, 16), ringMat);
+  ring.rotation.x = -Math.PI * 0.5;
+  ring.position.z = -0.18;
+  g.add(ring);
+  g.position.copy(fromPos);
+  scene.add(g);
+  activeVfx.push({ kind: 'proj', mesh: g, from: fromPos.clone(), to: toPos.clone(), age: 0, maxAge: 0.44 });
 }
 
 function spawnHitSparksVfx(pos, colorHex){
-  const N = 22;
+  const col = colorHex || 0xfde047;
+  const N = 48;
   const arr = new Float32Array(N * 3);
   const vels = [];
   for (let i = 0; i < N; i++) {
-    arr[i * 3] = pos.x; arr[i * 3 + 1] = pos.y + 1.1; arr[i * 3 + 2] = pos.z;
-    const a = (i / N) * Math.PI * 2;
-    vels.push([Math.cos(a) * (2.5 + Math.random() * 2.5), 1.8 + Math.random() * 2.8, Math.sin(a) * (2.5 + Math.random() * 2.5)]);
+    arr[i * 3] = pos.x + (Math.random() - 0.5) * 0.4;
+    arr[i * 3 + 1] = pos.y + 1.0 + Math.random() * 0.7;
+    arr[i * 3 + 2] = pos.z + (Math.random() - 0.5) * 0.4;
+    const a = (i / N) * Math.PI * 2 + Math.random() * 0.25;
+    vels.push([Math.cos(a) * (3.2 + Math.random() * 4.2), 2.2 + Math.random() * 4.6, Math.sin(a) * (3.2 + Math.random() * 4.2)]);
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: colorHex || 0xfde047, size: 0.26, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: 0.56, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.48 });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.52 });
+
+  // Expanding ground impact shockwave ring (Elden Ring / Hades hit feedback!)
+  const shock = new THREE.Mesh(
+    new THREE.RingGeometry(0.45, 2.55, 32),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.94, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+  );
+  shock.rotation.x = -Math.PI / 2;
+  shock.position.set(pos.x, pos.y + 0.16, pos.z);
+  shock.scale.setScalar(0.35);
+  scene.add(shock);
+  activeVfx.push({ kind: 'shockwave', mesh: shock, age: 0, maxAge: 0.45 });
+
+  // Towering radiant vertical arcane/lightning impact pillar
+  const pillar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.95, 5.4, 14, 1, true),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+  );
+  pillar.position.set(pos.x, pos.y + 2.7, pos.z);
+  scene.add(pillar);
+  activeVfx.push({ kind: 'pillar', mesh: pillar, age: 0, maxAge: 0.44 });
+
+  // Dynamic arena flash light illuminating boss armor & obsidian stone!
+  combatFlashLight.color.setHex(col);
+  combatFlashLight.position.set(pos.x, pos.y + 2.2, pos.z);
+  combatFlashLight.intensity = 15.0;
 }
 
 function spawnFloatingDamage(worldPos, text, cls){
@@ -2166,10 +2239,28 @@ window.rpgFight = async function(enemyId, skillId){
   if (isSpell) playSpellCast(); else playSwordSlash();
   if (String(enemyId).startsWith('boss_')) startZoneMusic('arena');
   const em = rpgEnemyMeshes.find(m => m.userData?.rpgEnemy?.enemy_id === enemyId);
-  const fromV = new THREE.Vector3(playerX, playerY + 1.1, playerZ);
   const toV = em ? em.position.clone() : new THREE.Vector3(playerX + 2.5, playerY, playerZ - 2.5);
-  spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, sk === 'aether_slash' ? 0x38ffd8 : 0xfde047);
-  spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.1, 0)), isSpell ? 0x60a5fa : 0x4fffe0);
+  // Visceral melee dash-lunge toward boss + dynamic action follow-cam sweep!
+  const dx = toV.x - playerX, dz = toV.z - playerZ;
+  const dLen = Math.hypot(dx, dz);
+  if (dLen > 2.2) {
+    const step = Math.min(0.65, dLen - 1.85);
+    playerX += (dx / dLen) * step;
+    playerZ += (dz / dLen) * step;
+    playerY = groundHeightAt(playerX, playerZ);
+    playerRotY = Math.atan2(dx, dz);
+  }
+  if (String(enemyId).startsWith('boss_')) {
+    yaw += 0.34;
+    dist = Math.max(4.1, Math.min(5.8, dist + (isSpell ? 0.35 : -0.45)));
+    goalTarget = [0.5 * (playerX + toV.x), Math.max(playerY, toV.y) + 1.35, 0.5 * (playerZ + toV.z)];
+  }
+  const fromV = new THREE.Vector3(playerX, playerY + 1.15, playerZ);
+  const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0xfacc15 : 0xff7b1a);
+  spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, vfxCol);
+  spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), isSpell ? 0x38f8ff : 0xffaa2b);
+  spawnHitSparksVfx(toV, vfxCol);
+  camShake = 0.24;
   const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: sk }) });
   const d = await r.json();
   if (d.ok) {
@@ -2178,8 +2269,12 @@ window.rpgFight = async function(enemyId, skillId){
     playHitImpact(isCrit);
     spawnHitSparksVfx(toV, isCrit ? 0xfde047 : 0x4fffe0);
     spawnFloatingDamage(toV, '-' + d.damage_dealt + (isCrit ? ' CRIT!' : ''), isCrit ? 'crit' : '');
-    camShake = isCrit ? 0.24 : 0.12;
-    if (em) { em.userData.curHp = d.victory ? d.enemy_max_hp : d.enemy_hp; em.userData.maxHp = d.enemy_max_hp; }
+    camShake = isCrit ? 0.30 : 0.16;
+    if (em) {
+      em.userData.curHp = d.victory ? d.enemy_max_hp : d.enemy_hp;
+      em.userData.maxHp = d.enemy_max_hp;
+      em.rotation.y += 0.28;
+    }
     if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.6, playerZ), '★ LEVEL UP!', 'crit'); }
     if (d.victory) showToast('⚔ Victory vs ' + d.enemy_name + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (d.loot?.length ? (' · Loot: ' + d.loot.join(', ')) : ''), {});
     else showToast('⚔ ' + d.skill_used + ' hit ' + d.enemy_name + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
@@ -2594,19 +2689,19 @@ window.__cereCameraPreset = (preset) => {
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
-    applyAtmosphere(1);
+    applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.65, starterCar.z];
-    yaw = -2.15; pitch = 0.10; dist = 3.25;
+    yaw = -2.35; pitch = 0.07; dist = 3.05;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 22.6; playerZ = -21.2; playerY = groundHeightAt(playerX, playerZ);
-    playerRotY = Math.atan2(24.0 - 22.6, -18.0 - (-21.2));
-    goalTarget = target = [23.3, groundHeightAt(23.3, -19.6) + 1.28, -19.6];
-    yaw = 2.68; pitch = 0.16; dist = 5.4;
+    playerX = 22.4; playerZ = -21.4; playerY = groundHeightAt(playerX, playerZ);
+    playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
+    goalTarget = target = [23.2, groundHeightAt(23.2, -19.6) + 1.35, -19.6];
+    yaw = 2.62; pitch = 0.15; dist = 5.2;
     window.rpgFight('boss_arena_champion', 'aether_slash');
-    setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 350);
+    setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
 };
 
@@ -2894,18 +2989,30 @@ function animate(now){
   camera.position.copy(tmpCam);
   camera.lookAt(tmpLook);
 
-  // Animate active 3D Combat VFX (Slash Arcs, Spell Projectiles, Hit Sparks) & Boss Telegraph Rings
+  // Animate active 3D Combat VFX (Slash Arcs, Spell Projectiles, Shockwaves, Pillars, Sparks) & Boss Telegraph Rings
+  if (combatFlashLight.intensity > 0.05) {
+    combatFlashLight.intensity *= Math.pow(0.015, dt);
+  } else {
+    combatFlashLight.intensity = 0;
+  }
   for (let i = activeVfx.length - 1; i >= 0; i--) {
     const fx = activeVfx[i];
     fx.age += dt;
     const u = Math.min(1, fx.age / fx.maxAge);
     if (fx.kind === 'slash') {
-      fx.mesh.rotation.y += dt * 11.0;
-      fx.mesh.scale.setScalar(1.0 + u * 0.55);
-      fx.mesh.material.opacity = (1.0 - u) * 0.92;
+      fx.mesh.rotation.y += dt * 11.5;
+      fx.mesh.scale.setScalar(0.55 + u * 1.15);
+      fx.mesh.traverse((ch) => { if (ch.material && 'opacity' in ch.material) ch.material.opacity = (1.0 - u) * 0.96; });
     } else if (fx.kind === 'proj') {
       fx.mesh.position.lerpVectors(fx.from, fx.to, u);
-      fx.mesh.scale.setScalar(1.0 + Math.sin(u * Math.PI) * 0.45);
+      fx.mesh.scale.setScalar(1.0 + Math.sin(u * Math.PI) * 0.55);
+    } else if (fx.kind === 'shockwave') {
+      fx.mesh.scale.setScalar(0.35 + u * 1.85);
+      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.94;
+    } else if (fx.kind === 'pillar') {
+      const sXZ = 0.65 + u * 1.15;
+      fx.mesh.scale.set(sXZ, 1.0 + u * 0.35, sXZ);
+      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.88;
     } else if (fx.kind === 'sparks') {
       const pa = fx.mesh.geometry.attributes.position.array;
       for (let k = 0; k < fx.vels.length; k++) {
