@@ -1198,7 +1198,7 @@ def run_live_taste_benchmark(
                       const o = document.getElementById('melOutfitSel');
                       const h = document.getElementById('melHairSel');
                       const e = document.getElementById('melEyeSel');
-                      o.value = '#5c3658'; o.dispatchEvent(new Event('change', {bubbles:true}));
+                      o.value = 'plum_starlight'; o.dispatchEvent(new Event('change', {bubbles:true}));
                       h.value = 'twin_braids'; h.dispatchEvent(new Event('change', {bubbles:true}));
                       e.value = '#3b7097'; e.dispatchEvent(new Event('change', {bubbles:true}));
                       document.getElementById('btnSaveMelLook')?.click();
@@ -1218,7 +1218,7 @@ def run_live_taste_benchmark(
                     "({outfit: document.getElementById('melOutfitSel')?.value, hair: document.getElementById('melHairSel')?.value, eye: document.getElementById('melEyeSel')?.value})"
                 ) or {}
                 mel_persisted = (
-                    mel_after.get("outfit") == "#5c3658"
+                    mel_after.get("outfit") == "plum_starlight"
                     and mel_after.get("hair") == "twin_braids"
                     and mel_after.get("eye") == "#3b7097"
                 )

@@ -1412,19 +1412,38 @@ function buildEnemy3D(enemy){
 {
   const arenaY = groundHeightAt(24.0, -18.0) + 0.04;
   const arenaFloor = new THREE.Mesh(
-    new THREE.CircleGeometry(8.8, 36),
-    new THREE.MeshStandardMaterial({ color: 0x1a1522, roughness: 0.85, metalness: 0.25 })
+    new THREE.CircleGeometry(14.5, 48),
+    new THREE.MeshStandardMaterial({ color: 0x16121d, roughness: 0.85, metalness: 0.25 })
   );
   arenaFloor.rotation.x = -Math.PI / 2;
   arenaFloor.position.set(24.0, arenaY, -18.0);
   scene.add(arenaFloor);
   const lavaRing = new THREE.Mesh(
-    new THREE.RingGeometry(7.9, 8.5, 40),
+    new THREE.RingGeometry(13.2, 14.1, 48),
     new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0xff5a1f, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.1, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
   );
   lavaRing.rotation.x = -Math.PI / 2;
   lavaRing.position.set(24.0, arenaY + 0.02, -18.0);
   scene.add(lavaRing);
+}
+
+// Midnight Speedway tarmac showroom pad under the Crimson GT Coupe
+{
+  const padY = groundHeightAt(5.4, 7.6) + 0.03;
+  const padFloor = new THREE.Mesh(
+    new THREE.CircleGeometry(6.8, 40),
+    new THREE.MeshStandardMaterial({ color: 0x0b101d, roughness: 0.42, metalness: 0.35 })
+  );
+  padFloor.rotation.x = -Math.PI / 2;
+  padFloor.position.set(5.4, padY, 7.6);
+  scene.add(padFloor);
+  const accentRing = new THREE.Mesh(
+    new THREE.RingGeometry(6.2, 6.55, 40),
+    new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x22d3ee, emissiveIntensity: 1.8, roughness: 0.25, metalness: 0.1, transparent: true, opacity: 0.88, side: THREE.DoubleSide })
+  );
+  accentRing.rotation.x = -Math.PI / 2;
+  accentRing.position.set(5.4, padY + 0.02, 7.6);
+  scene.add(accentRing);
 }
 
 // Live 3D Combat Special FX Engine (Slash Arcs, Spell Projectiles, Hit Sparks, Floating Damage Numbers & Camera Shake)
