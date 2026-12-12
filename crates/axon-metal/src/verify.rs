@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MetalError, Result};
 use crate::ir::{
-    AddrSpace, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, PinSpec, RegClass,
-    ScalarType, TokenKind,
+    AddrSpace, IrPatch, MetalKernel, MetalModule, MetalNode, MetalOp, MetalType, PinSpec,
+    RegClass, ScalarType, TokenKind,
 };
 use crate::layout::verify_phase_bank_conflicts_wide;
 use crate::machine::{MachineFile, StaticResourceSummary};
@@ -35,12 +35,28 @@ pub enum RuleId {
     V15,
 }
 
+/// Machine-actionable repair suggestion attached to a [`VerifyDiagnostic`] (Wave F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum FixHint {
+    InsertAwait { token: String, before_node: String },
+    InsertVZeroUpper { before_node: String },
+    AddDisjointGuard { base_a: String, base_b: String, before_node: String },
+    RemovePin { node_id: String },
+    ClearNoFrame { kernel: String },
+    ZeroStackSlot { slot: String, before_node: String },
+    AddRefinesContract { kernel: String },
+    ReplaceTarget { suggested_target: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyDiagnostic {
     pub rule: RuleId,
     pub kernel: String,
     pub node_id: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<FixHint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +203,24 @@ fn push_diag(
         kernel: kernel.to_string(),
         node_id: node_id.to_string(),
         message: msg.into(),
+        fix_hint: None,
+    });
+}
+
+fn push_diag_hint(
+    diags: &mut Vec<VerifyDiagnostic>,
+    rule: RuleId,
+    kernel: &str,
+    node_id: &str,
+    msg: impl Into<String>,
+    hint: FixHint,
+) {
+    diags.push(VerifyDiagnostic {
+        rule,
+        kernel: kernel.to_string(),
+        node_id: node_id.to_string(),
+        message: msg.into(),
+        fix_hint: Some(hint),
     });
 }
 
@@ -507,13 +541,30 @@ fn verify_kernel(
         } else {
             RuleId::V4
         };
-        push_diag(
-            diags,
-            rule,
-            &k.name,
-            "<exit>",
-            format!("unconsumed async resource token(s) at kernel/function exit: {leaked:?}"),
-        );
+        let hint = if matches!(rule, RuleId::V4 | RuleId::V10) {
+            leaked
+                .first()
+                .map(|tok| FixHint::InsertAwait { token: tok.clone(), before_node: "<exit>".to_string() })
+        } else {
+            None
+        };
+        match hint {
+            Some(h) => push_diag_hint(
+                diags,
+                rule,
+                &k.name,
+                "<exit>",
+                format!("unconsumed async resource token(s) at kernel/function exit: {leaked:?}"),
+                h,
+            ),
+            None => push_diag(
+                diags,
+                rule,
+                &k.name,
+                "<exit>",
+                format!("unconsumed async resource token(s) at kernel/function exit: {leaked:?}"),
+            ),
+        }
     }
 
     // V8: On x86_64, `avx_upper_dirty` must be Clean at return unless return type itself is a 256/512b vector
@@ -521,12 +572,13 @@ fn verify_kernel(
         && env.avx_state == AvxState::Dirty
         && k.ret_type.byte_size() < 32
     {
-        push_diag(
+        push_diag_hint(
             diags,
             RuleId::V8,
             &k.name,
             "<exit>",
             "avx_upper_dirty is Dirty at non-vector exit: emit `vzeroupper` before return",
+            FixHint::InsertVZeroUpper { before_node: "<exit>".to_string() },
         );
     }
 
@@ -534,13 +586,28 @@ fn verify_kernel(
     // (explicit `Return` nodes already report this check to avoid duplicate diagnostics).
     let ends_with_return = matches!(k.body.last().map(|n| &n.op), Some(MetalOp::Return { .. }));
     if k.constant_time && !ends_with_return && !env.secret_stack_slots.is_empty() {
-        push_diag(
-            diags,
-            RuleId::V15,
-            &k.name,
-            "<exit>",
-            format!("constant_time kernel exits with unzeroed secret stack slots: {:?}", env.secret_stack_slots),
-        );
+        let mut slots: Vec<String> = env.secret_stack_slots.iter().cloned().collect();
+        slots.sort();
+        let hint = slots
+            .first()
+            .map(|slot| FixHint::ZeroStackSlot { slot: slot.clone(), before_node: "<exit>".to_string() });
+        match hint {
+            Some(h) => push_diag_hint(
+                diags,
+                RuleId::V15,
+                &k.name,
+                "<exit>",
+                format!("constant_time kernel exits with unzeroed secret stack slots: {slots:?}"),
+                h,
+            ),
+            None => push_diag(
+                diags,
+                RuleId::V15,
+                &k.name,
+                "<exit>",
+                format!("constant_time kernel exits with unzeroed secret stack slots: {slots:?}"),
+            ),
+        }
     }
 
     // V10 / V13: Rounded register limits & occupancy check
@@ -695,12 +762,13 @@ fn check_use<'a>(
     // V4: Pending async RAW hazard check (skip SipHash when nothing is pending)
     if !env.pending_vals.is_empty() {
         if let Some(tok) = env.pending_vals.get(use_id) {
-            push_diag(
+            push_diag_hint(
                 diags,
                 RuleId::V4,
                 &k.name,
                 node_id,
                 format!("RAW hazard: reading `{use_id}` while async token `{tok}` is unconsumed"),
+                FixHint::InsertAwait { token: tok.clone(), before_node: node_id.to_string() },
             );
         }
     }
@@ -2639,13 +2707,21 @@ fn verify_block(
                 }
                 // V15: Check for unzeroed secret stack slots at return
                 if k.constant_time && !env.secret_stack_slots.is_empty() {
-                    push_diag(
-                        diags,
-                        RuleId::V15,
-                        &k.name,
-                        &node.id,
-                        format!("constant_time kernel returns with unzeroed secret stack slots: {:?}", env.secret_stack_slots),
-                    );
+                    let mut slots: Vec<String> = env.secret_stack_slots.iter().cloned().collect();
+                    slots.sort();
+                    if let Some(first_slot) = slots.first() {
+                        push_diag_hint(
+                            diags,
+                            RuleId::V15,
+                            &k.name,
+                            &node.id,
+                            format!("constant_time kernel returns with unzeroed secret stack slots: {:?}", slots),
+                            FixHint::ZeroStackSlot {
+                                slot: first_slot.clone(),
+                                before_node: node.id.clone(),
+                            },
+                        );
+                    }
                 }
                 continue;
             }
@@ -3033,4 +3109,227 @@ pub fn compute_gfx11_waitcnt_plan(
     };
 
     Ok(Gfx11WaitPlan { vmcnt, vscnt, lgkmcnt, forced_lgkm_zero_mixed })
+}
+
+fn collect_node_ids(nodes: &[MetalNode], out: &mut HashSet<String>) {
+    for n in nodes {
+        out.insert(n.id.clone());
+        match &n.op {
+            MetalOp::If { then_body, else_body, .. } => {
+                collect_node_ids(then_body, out);
+                collect_node_ids(else_body, out);
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                collect_node_ids(body, out);
+                collect_node_ids(else_body, out);
+            }
+            MetalOp::Loop { body, .. }
+            | MetalOp::CountedLoop { body, .. }
+            | MetalOp::WhileMask { body, .. } => {
+                collect_node_ids(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unique_node_id(module: &MetalModule, kernel: &str, base: &str) -> String {
+    let mut existing = HashSet::new();
+    if let Some(k) = module.kernels.iter().find(|k| k.name == kernel) {
+        collect_node_ids(&k.body, &mut existing);
+    }
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut idx = 1usize;
+    loop {
+        let cand = format!("{base}_{idx}");
+        if !existing.contains(&cand) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+fn exit_or_before_patch(module: &MetalModule, kernel: &str, before_node: &str, node: MetalNode) -> IrPatch {
+    if before_node == "<exit>" {
+        if let Some(ret_id) = module
+            .kernels
+            .iter()
+            .find(|k| k.name == kernel)
+            .and_then(|k| k.body.last())
+            .filter(|n| matches!(n.op, MetalOp::Return { .. }))
+            .map(|n| n.id.clone())
+        {
+            IrPatch::InsertBefore {
+                kernel: kernel.to_string(),
+                before_node_id: ret_id,
+                new_node: node,
+            }
+        } else {
+            IrPatch::InsertAtEnd {
+                kernel: kernel.to_string(),
+                new_node: node,
+            }
+        }
+    } else {
+        IrPatch::InsertBefore {
+            kernel: kernel.to_string(),
+            before_node_id: before_node.to_string(),
+            new_node: node,
+        }
+    }
+}
+
+/// Convert a [`FixHint`] into an [`IrPatch`] and apply it to `module`.
+///
+/// Returns `Ok(true)` if a patch was applied, `Ok(false)` if no auto-applicable hint exists.
+pub fn auto_apply_fix_hint(
+    module: &mut MetalModule,
+    diag: &VerifyDiagnostic,
+) -> std::result::Result<bool, String> {
+    let hint = match &diag.fix_hint {
+        Some(h) => h,
+        None => return Ok(false),
+    };
+    let kernel = &diag.kernel;
+    let patch = match hint {
+        FixHint::InsertAwait { token, before_node } => {
+            let id = unique_node_id(module, kernel, &format!("{token}_auto_await"));
+            let node = MetalNode::new(id, MetalOp::Await { tokens: vec![token.clone()] });
+            exit_or_before_patch(module, kernel, before_node, node)
+        }
+        FixHint::InsertVZeroUpper { before_node } => {
+            let id = unique_node_id(module, kernel, "auto_vzero_upper");
+            let node = MetalNode::new(id, MetalOp::VZeroUpper);
+            exit_or_before_patch(module, kernel, before_node, node)
+        }
+        FixHint::ClearNoFrame { kernel: k } => {
+            IrPatch::SetKernelAttr { kernel: k.clone(), no_frame: Some(false), constant_time: None, refines: None }
+        }
+        FixHint::ZeroStackSlot { slot, before_node } => {
+            let id = unique_node_id(module, kernel, &format!("auto_zero_{slot}"));
+            let node = MetalNode::new(id, MetalOp::ZeroStackSlot { slot: slot.clone() });
+            exit_or_before_patch(module, kernel, before_node, node)
+        }
+        FixHint::AddRefinesContract { kernel: k } => {
+            let refines_val = format!("{k}_spec");
+            IrPatch::SetKernelAttr { kernel: k.clone(), no_frame: None, constant_time: None, refines: Some(refines_val) }
+        }
+        // Hints that cannot be auto-applied via IR patch.
+        FixHint::AddDisjointGuard { .. }
+        | FixHint::RemovePin { .. }
+        | FixHint::ReplaceTarget { .. } => return Ok(false),
+    };
+    module.apply_ir_patch(&patch)?;
+    Ok(true)
+}
+
+
+#[cfg(test)]
+mod wave_f1_tests {
+    use super::*;
+    use crate::ir::{MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, IrPatch, TargetArch, MemOrder, MemScope, AddrSpace, MetalType, ScalarType, RegClass, TokenKind};
+
+    fn i64_ptr(space: AddrSpace) -> MetalType {
+        MetalType::Ptr { space, elem: ScalarType::I64, layout: None, residency: None, noalias: false }
+    }
+
+    fn make_test_kernel() -> MetalKernel {
+        MetalKernel {
+            name: "test_k".into(),
+            is_kernel: true,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "ptr".into(), ty: i64_ptr(AddrSpace::Global), class: RegClass::Gp, pin: None },
+                MetalParam { name: "off".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![],
+        }
+    }
+
+    fn make_raw_hazard_kernel() -> MetalModule {
+        let mut m = MetalModule::new("raw_hazard");
+        let mut k = make_test_kernel();
+        k.body = vec![
+            // Async load with out_token -> puts "ld1" into pending_vals
+            MetalNode::new("ld1", MetalOp::Load {
+                base: "ptr".into(), byte_off: "off".into(), space: AddrSpace::Global,
+                async_op: true, order: MemOrder::Relaxed, scope: MemScope::Device,
+                align_bytes: 8, claim_conflict_free: false,
+            })
+            .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp)
+            .with_token("t_ld1", TokenKind::Vm { seq: 0 }),
+            // Store reads "ld1" without awaiting "t_ld1" -> V4 RAW
+            MetalNode::new("st1", MetalOp::Store {
+                base: "ptr".into(), byte_off: "off".into(), val: "ld1".into(),
+                space: AddrSpace::Global, order: MemOrder::Relaxed, scope: MemScope::Device,
+                align_bytes: 8, lane_injective: false,
+            }),
+            MetalNode::new("ret1", MetalOp::Return { value: Some("ld1".into()) }),
+        ];
+        m.kernels.push(k);
+        m
+    }
+
+    #[test]
+    fn test_wave_f1_fix_hints_and_ir_patch_one_shot_repair() {
+        // (a) V4 RAW hazard: FixHint::InsertAwait + auto repair
+        let mut module = make_raw_hazard_kernel();
+        let report = verify_module(&module, None, false);
+        let raw_diag = report.diagnostics.iter().find(|d| d.rule == RuleId::V4 && d.message.contains("RAW hazard"));
+        assert!(raw_diag.is_some(), "expected V4 RAW hazard, got: {:?}", report.diagnostics);
+        let raw_diag = raw_diag.unwrap();
+        assert!(matches!(raw_diag.fix_hint, Some(FixHint::InsertAwait { .. })));
+
+        let applied = auto_apply_fix_hint(&mut module, raw_diag).unwrap();
+        assert!(applied, "auto_apply should return true for InsertAwait");
+
+        let report2 = verify_module(&module, None, false);
+        let still_raw = report2.diagnostics.iter().find(|d| d.rule == RuleId::V4 && d.message.contains("RAW hazard"));
+        assert!(still_raw.is_none(), "V4 RAW should be resolved, got: {:?}", report2.diagnostics);
+
+        // (c) apply_ir_patch basic operations
+        let mut m2 = MetalModule::new("patch_test");
+        let mut k2 = make_test_kernel();
+        k2.body = vec![
+            MetalNode::new("n1", MetalOp::Return { value: None }),
+            MetalNode::new("n2", MetalOp::IntConst { value: 0 }),
+        ];
+        m2.kernels.push(k2);
+
+        // ReplaceNode
+        let rep = MetalNode::new("n1", MetalOp::IntConst { value: 0 });
+        m2.apply_ir_patch(&IrPatch::ReplaceNode { kernel: "test_k".into(), node_id: "n1".into(), new_node: rep }).unwrap();
+        assert_eq!(m2.kernels[0].body[0].op, MetalOp::IntConst { value: 0 });
+
+        // InsertBefore
+        let ins = MetalNode::new("n0", MetalOp::IntConst { value: 0 });
+        m2.apply_ir_patch(&IrPatch::InsertBefore { kernel: "test_k".into(), before_node_id: "n2".into(), new_node: ins }).unwrap();
+        assert_eq!(m2.kernels[0].body[1].id, "n0");
+
+        // RemoveNode
+        m2.apply_ir_patch(&IrPatch::RemoveNode { kernel: "test_k".into(), node_id: "n0".into() }).unwrap();
+        assert!(m2.kernels[0].body.iter().all(|n| n.id != "n0"));
+
+        // ReplaceKernelBody
+        let new_body = vec![MetalNode::new("only", MetalOp::Return { value: None })];
+        m2.apply_ir_patch(&IrPatch::ReplaceKernelBody { kernel: "test_k".into(), new_body: new_body.clone() }).unwrap();
+        assert_eq!(m2.kernels[0].body.len(), 1);
+        assert_eq!(m2.kernels[0].body[0].id, "only");
+    }
 }

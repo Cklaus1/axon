@@ -608,6 +608,29 @@ pub struct MetalKernel {
     pub body: Vec<MetalNode>,
 }
 
+/// Machine-actionable structured patch applied to a [`MetalModule`] (Wave F1).
+///
+/// Patches address kernels and (nested) SSA nodes by name so verifier `FixHint`s can be
+/// converted into deterministic IR mutations for one-shot repair loops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "patch_kind", rename_all = "snake_case")]
+pub enum IrPatch {
+    ReplaceNode { kernel: String, node_id: String, new_node: MetalNode },
+    InsertBefore { kernel: String, before_node_id: String, new_node: MetalNode },
+    InsertAtEnd { kernel: String, new_node: MetalNode },
+    RemoveNode { kernel: String, node_id: String },
+    ReplaceKernelBody { kernel: String, new_body: Vec<MetalNode> },
+    SetKernelAttr {
+        kernel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_frame: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        constant_time: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refines: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetalModule {
     pub schema: String,
@@ -624,6 +647,78 @@ impl MetalModule {
         }
     }
 
+    /// Apply a machine-actionable [`IrPatch`], returning `Err` when the target kernel or
+    /// `node_id` is not found. Node-addressed patches recurse into nested `If`/`Mask`/`Loop`/
+    /// `CountedLoop`/`WhileMask` bodies (outermost match wins).
+    pub fn apply_ir_patch(&mut self, patch: &IrPatch) -> std::result::Result<(), String> {
+        let ki = self
+            .kernels
+            .iter()
+            .position(|k| k.name == *match patch {
+                IrPatch::ReplaceNode { kernel, .. }
+                | IrPatch::InsertBefore { kernel, .. }
+                | IrPatch::InsertAtEnd { kernel, .. }
+                | IrPatch::RemoveNode { kernel, .. }
+                | IrPatch::ReplaceKernelBody { kernel, .. }
+                | IrPatch::SetKernelAttr { kernel, .. } => kernel,
+            })
+            .ok_or_else(|| match patch {
+                IrPatch::ReplaceNode { kernel, .. }
+                | IrPatch::InsertBefore { kernel, .. }
+                | IrPatch::InsertAtEnd { kernel, .. }
+                | IrPatch::RemoveNode { kernel, .. }
+                | IrPatch::ReplaceKernelBody { kernel, .. }
+                | IrPatch::SetKernelAttr { kernel, .. } => {
+                    format!("kernel `{kernel}` not found in module `{}`", self.name)
+                }
+            })?;
+        match patch {
+            IrPatch::ReplaceNode { node_id, new_node, .. } => {
+                if !replace_node_in_body(&mut self.kernels[ki].body, node_id, new_node.clone()) {
+                    return Err(format!(
+                        "node `{node_id}` not found in kernel `{}`",
+                        self.kernels[ki].name
+                    ));
+                }
+            }
+            IrPatch::InsertBefore { before_node_id, new_node, .. } => {
+                if !insert_before_in_body(&mut self.kernels[ki].body, before_node_id, new_node.clone()) {
+                    return Err(format!(
+                        "node `{before_node_id}` not found in kernel `{}`",
+                        self.kernels[ki].name
+                    ));
+                }
+            }
+            IrPatch::InsertAtEnd { new_node, .. } => {
+                self.kernels[ki].body.push(new_node.clone());
+            }
+            IrPatch::RemoveNode { node_id, .. } => {
+                if !remove_node_from_body(&mut self.kernels[ki].body, node_id) {
+                    return Err(format!(
+                        "node `{node_id}` not found in kernel `{}`",
+                        self.kernels[ki].name
+                    ));
+                }
+            }
+            IrPatch::ReplaceKernelBody { new_body, .. } => {
+                self.kernels[ki].body = new_body.clone();
+            }
+            IrPatch::SetKernelAttr { no_frame, constant_time, refines, .. } => {
+                let k = &mut self.kernels[ki];
+                if let Some(v) = no_frame {
+                    k.no_frame = *v;
+                }
+                if let Some(v) = constant_time {
+                    k.constant_time = *v;
+                }
+                if let Some(v) = refines {
+                    k.refines = Some(v.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Deterministic canonical SHA-256 digest of the serialized SSA-DAG.
     pub fn dag_sha256(&self) -> String {
         let bytes = serde_json::to_vec(self).unwrap_or_default();
@@ -636,5 +731,65 @@ impl MetalModule {
             let _ = write!(&mut hex, "{b:02x}");
         }
         hex
+    }
+}
+
+/// Recursively replace the node with id `node_id` in `body` (nested block bodies included).
+fn replace_node_in_body(body: &mut Vec<MetalNode>, node_id: &str, new_node: MetalNode) -> bool {
+    if let Some(pos) = body.iter().position(|n| n.id == node_id) {
+        body[pos] = new_node;
+        return true;
+    }
+    for n in body.iter_mut() {
+        if block_bodies_mut(&mut n.op).into_iter().any(|bb| {
+            replace_node_in_body(bb, node_id, new_node.clone())
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursively insert `new_node` immediately before the node with id `before_node_id`.
+fn insert_before_in_body(body: &mut Vec<MetalNode>, before_node_id: &str, new_node: MetalNode) -> bool {
+    if let Some(pos) = body.iter().position(|n| n.id == before_node_id) {
+        body.insert(pos, new_node);
+        return true;
+    }
+    for n in body.iter_mut() {
+        if block_bodies_mut(&mut n.op).into_iter().any(|bb| {
+            insert_before_in_body(bb, before_node_id, new_node.clone())
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursively remove the node with id `node_id` from `body`.
+fn remove_node_from_body(body: &mut Vec<MetalNode>, node_id: &str) -> bool {
+    if let Some(pos) = body.iter().position(|n| n.id == node_id) {
+        body.remove(pos);
+        return true;
+    }
+    for n in body.iter_mut() {
+        if block_bodies_mut(&mut n.op).into_iter().any(|bb| {
+            remove_node_from_body(bb, node_id)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mutable references to all nested block bodies inside `op` (for recursive patch traversal).
+fn block_bodies_mut(op: &mut MetalOp) -> Vec<&mut Vec<MetalNode>> {
+    match op {
+        MetalOp::If { then_body, else_body, .. } => vec![then_body, else_body],
+        MetalOp::Mask { body, else_body, .. } => vec![body, else_body],
+        MetalOp::Loop { body, .. }
+        | MetalOp::CountedLoop { body, .. }
+        | MetalOp::WhileMask { body, .. } => vec![body],
+        _ => Vec::new(),
     }
 }
