@@ -1285,8 +1285,15 @@ def render_mel_voice_studio_html() -> str:
   <span id="delegateBadge"></span>
 
   <details class="settings-box" id="studioSettings">
-    <summary><span>&#9881; Voice &amp; Studio Options</span><span style="opacity:0.7;">&#9662;</span></summary>
+    <summary><span>&#9881; Melete Voice &amp; Appearance Settings</span><span style="opacity:0.7;">&#9662;</span></summary>
     <div class="settings-body">
+      <div style="margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgba(46,232,200,0.18);">
+        <div style="font-size:11px;color:#7ae8d8;margin-bottom:6px;font-weight:700;">Melete Appearance</div>
+        <div class="voice-row"><label style="flex:1;">Outfit Theme <select id="melOutfitSel" style="width:100%;margin-top:3px;"><option value="emerald_guardian">Emerald Guardian #1a6256</option><option value="obsidian_velvet">Obsidian Velvet #2a3242</option><option value="plum_starlight">Plum Starlight #5c3658</option><option value="cobalt_scholar">Cobalt Scholar #2c4e68</option><option value="warm_leather">Warm Leather #7a5030</option></select></label></div>
+        <div class="voice-row"><label style="flex:1;">Hair Style <select id="melHairSel" style="width:100%;margin-top:3px;"><option value="flowing_long">flowing_long</option><option value="wavy_shoulder">wavy_shoulder</option><option value="ponytail">ponytail</option><option value="twin_braids">twin_braids</option><option value="bob_cut">bob_cut</option></select></label></div>
+        <div class="voice-row"><label style="flex:1;">Eye Color <select id="melEyeSel" style="width:100%;margin-top:3px;"><option value="#2f7d57">Deep Emerald #2f7d57</option><option value="#3b7097">Ocean Blue #3b7097</option><option value="#a86f2d">Warm Amber #a86f2d</option><option value="#7a6838">Hazel #7a6838</option><option value="#6d7a84">Steel Grey #6d7a84</option></select></label></div>
+        <div class="voice-row" style="gap:6px;"><button id="btnSaveMelLook" style="padding:4px 8px;font-size:11px;">Save Melete Look</button><span id="melLookStatus" style="font-size:10px;color:#7ae8d8;"></span></div>
+      </div>
       <div class="voice-row">
         <label style="width:100%;">Engine <select id="selEngine" style="width:100%;margin-top:3px;"><option value="kokoro_82m">Kokoro-82M</option><option value="venus_duplex">Venus Duplex</option><option value="chatterbox">Chatterbox</option></select></label>
       </div>
@@ -1312,7 +1319,7 @@ def render_mel_voice_studio_html() -> str:
     <div style="display:flex;gap:8px;">
       <a href="/v1/worlds/lobby">Worlds</a>
       <a href="/v1/media/omni-viewer">Play 3D</a>
-      <a href="/v1/game/avatar-creator">Avatars</a>
+      <a href="/v1/game/avatar-creator">My Hero</a>
       <a href="/v1/mel/journal">Journal</a>
     </div>
   </div>
@@ -1576,6 +1583,44 @@ document.getElementById('btnBarge').onclick = async () => {
   const d = await r.json();
   document.getElementById('delegateBadge').textContent = (d.ok ? 'Interrupted · Cancelled ' + (d.cancelled||[]).length + ' task(s)' : 'Barge-in failed');
 };
+
+// Melete Appearance wiring
+(function(){
+  const OUTFIT_COLORS = {emerald_guardian:'#1a6256',obsidian_velvet:'#2a3242',plum_starlight:'#5c3658',cobalt_scholar:'#2c4e68',warm_leather:'#7a5030'};
+  const LS_KEY = 'cere_mel_appearance';
+  function applyAccent(color) {
+    const wrap = document.querySelector('.vid-wrap');
+    if (wrap) { wrap.style.borderColor = color; wrap.style.boxShadow = '0 0 12px ' + color + '44'; }
+  }
+  function saveLook() {
+    const outfit = document.getElementById('melOutfitSel').value;
+    const hair = document.getElementById('melHairSel').value;
+    const eye = document.getElementById('melEyeSel').value;
+    const data = {outfit, hair, eye, ts: Date.now()};
+    try { localStorage.setItem(LS_KEY, JSON.stringify(data)); } catch(_) {}
+    applyAccent(OUTFIT_COLORS[outfit] || '#2ee8c8');
+    document.getElementById('melLookStatus').textContent = 'Saved!';
+    setTimeout(() => { document.getElementById('melLookStatus').textContent = ''; }, 2000);
+    fetch('/v1/game/avatar/customize', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:'melete',outfit,hair,eye_color:eye})}).catch(()=>{});
+  }
+  function restoreLook() {
+    let data;
+    try { data = JSON.parse(localStorage.getItem(LS_KEY)); } catch(_) {}
+    if (!data) return;
+    if (data.outfit) document.getElementById('melOutfitSel').value = data.outfit;
+    if (data.hair) document.getElementById('melHairSel').value = data.hair;
+    if (data.eye) document.getElementById('melEyeSel').value = data.eye;
+    applyAccent(OUTFIT_COLORS[data.outfit] || '#2ee8c8');
+  }
+  document.getElementById('melOutfitSel').onchange = saveLook;
+  document.getElementById('melHairSel').onchange = saveLook;
+  document.getElementById('melEyeSel').onchange = saveLook;
+  document.getElementById('btnSaveMelLook').onclick = saveLook;
+  restoreLook();
+  if (location.hash === '#studioSettings') {
+    document.getElementById('studioSettings').open = true;
+  }
+})();
 </script>
 </body>
 </html>
