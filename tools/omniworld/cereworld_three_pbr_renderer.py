@@ -1185,17 +1185,42 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   m.traverse((o) => {
     if (o.isMesh && o.material) {
       o.castShadow = true; o.receiveShadow = true;
-      if ('roughness' in o.material) o.material.roughness = 0.22;
-      if ('metalness' in o.material) o.material.metalness = 0.62;
-      if ('envMapIntensity' in o.material) o.material.envMapIntensity = 1.75;
+      const srcMat = o.material;
+      o.material = new THREE.MeshPhysicalMaterial({
+        map: srcMat.map || null,
+        normalMap: srcMat.normalMap || null,
+        color: 0xffffff,
+        roughness: 0.18,
+        metalness: 0.58,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.07,
+        envMapIntensity: 2.0,
+      });
     }
   });
+  // Grounded soft dark tire contact shadow + glowing LED headlights & rear crimson tail-lights
+  const carWrap = new THREE.Group();
+  carWrap.add(m);
+  const shMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.35, 4.45),
+    new THREE.MeshBasicMaterial({ color: 0x050810, transparent: true, opacity: 0.52, depthWrite: false })
+  );
+  shMesh.rotation.x = -Math.PI / 2;
+  shMesh.position.y = 0.015;
+  carWrap.add(shMesh);
+  const hlMat = new THREE.SpriteMaterial({ map: tealGlowTex, color: 0xe6f7ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  for (const hx of [-0.62, 0.62]) {
+    const hl = new THREE.Sprite(hlMat);
+    hl.position.set(hx, 0.56, 2.02);
+    hl.scale.set(0.75, 0.45, 1);
+    carWrap.add(hl);
+  }
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
-  cachedCarTemplate = m.clone(true);
-  // Swap starterCar's visual mesh with real UV-textured GLB!
+  cachedCarTemplate = carWrap.clone(true);
+  // Swap starterCar's visual mesh with real UV-textured clearcoat GLB!
   scene.remove(starterCar.obj3d);
-  starterCar.obj3d = m;
+  starterCar.obj3d = carWrap;
   starterCar.obj3d.position.set(starterCar.x, groundHeightAt(starterCar.x, starterCar.z), starterCar.z);
   starterCar.obj3d.rotation.y = starterCar.rotY;
   starterCar.obj3d.userData.spawnEnt = starterCar;
@@ -2503,20 +2528,25 @@ window.__cereCameraPreset = (preset) => {
   autoOrbit = false;
   if (preset === 'wide_vista') {
     window.closeProximityPortrait();
+    applyAtmosphere(0);
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
   } else if (preset === 'closeup_face_weapon') {
-    goalTarget = target = [playerX + 0.35, groundHeightAt(playerX, playerZ) + 1.25, playerZ - 0.6];
-    yaw = 0.18; pitch = 0.12; dist = 3.0;
+    applyAtmosphere(2);
+    goalTarget = target = [playerX + 0.12, groundHeightAt(playerX, playerZ) + 1.24, playerZ - 0.12];
+    yaw = 0.06; pitch = 0.07; dist = 2.25;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.85, starterCar.z];
-    yaw = 0.85; pitch = 0.24; dist = 4.5;
+    applyAtmosphere(1);
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.68, starterCar.z];
+    yaw = 0.92; pitch = 0.14; dist = 3.45;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
-    goalTarget = target = [playerX + 1.4, groundHeightAt(playerX, playerZ) + 1.2, playerZ - 1.4];
-    yaw = 0.35; pitch = 0.24; dist = 6.2;
-    window.rpgFight('sanctum_wraith', 'aether_slash');
+    applyAtmosphere(1);
+    updateEquippedWeaponVisual('legendary_spire_blade');
+    goalTarget = target = [playerX + 1.1, groundHeightAt(playerX, playerZ) + 1.15, playerZ - 1.2];
+    yaw = 0.68; pitch = 0.18; dist = 5.4;
+    window.rpgFight('boss_warden_vaelor', 'aether_slash');
   }
 };
 
