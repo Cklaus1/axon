@@ -8,10 +8,13 @@
 //! Dependencies: `std` + `serde_json` only. Hot kernels use runtime-detected
 //! AVX-512F / AVX2+FMA with a scalar fallback (no build-time ISA requirement).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
 // Error surface
@@ -738,6 +741,252 @@ pub fn tokenize_bytes(bytes: &[u8], vocab_size: usize, limit: usize) -> Vec<usiz
     }
 }
 
+// ---------------------------------------------------------------------------
+// Persistent scoped worker pool (zero OS thread spawns per matmul / SDPA)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct MutF32Ptr(*mut f32);
+impl MutF32Ptr {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut f32 {
+        self.0
+    }
+}
+// SAFETY: Callers only dereference strictly disjoint index ranges per worker task,
+// and `parallel_for` joins all workers before returning to the owner of the buffer.
+unsafe impl Send for MutF32Ptr {}
+unsafe impl Sync for MutF32Ptr {}
+
+struct SmallPool {
+    dispatch_lock: Mutex<()>,
+    state: Arc<PoolState>,
+}
+
+struct PoolState {
+    /// Packed `(epoch: u48) << 16 | (next_idx: u16)`. `0xFFFF` in the low 16 bits
+    /// marks a closed/setup epoch so stale workers can never claim from a new job.
+    epoch_idx: AtomicU64,
+    remaining: AtomicUsize,
+    active_n: AtomicUsize,
+    job_fn: AtomicUsize,
+    job_ctx: AtomicUsize,
+    panicked: AtomicBool,
+    park_mu: Mutex<u64>,
+    park_cv: Condvar,
+}
+
+const CLOSED_IDX: u64 = 0xFFFF;
+
+static SMALL_POOL: OnceLock<SmallPool> = OnceLock::new();
+
+fn claim_task(st: &PoolState, expected_epoch: u64, n: usize) -> Option<usize> {
+    let mut cur = st.epoch_idx.load(Ordering::Acquire);
+    loop {
+        if (cur >> 16) != expected_epoch {
+            return None;
+        }
+        let idx = (cur & 0xFFFF) as usize;
+        if idx >= n || (cur & 0xFFFF) == CLOSED_IDX {
+            return None;
+        }
+        let next = (expected_epoch << 16) | ((idx + 1) as u64);
+        match st
+            .epoch_idx
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Some(idx),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn small_pool() -> &'static SmallPool {
+    SMALL_POOL.get_or_init(|| {
+        let state = Arc::new(PoolState {
+            epoch_idx: AtomicU64::new(CLOSED_IDX),
+            remaining: AtomicUsize::new(0),
+            active_n: AtomicUsize::new(0),
+            job_fn: AtomicUsize::new(0),
+            job_ctx: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            park_mu: Mutex::new(0),
+            park_cv: Condvar::new(),
+        });
+        let num_workers = 7usize;
+        for _ in 0..num_workers {
+            let st = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("axon-sm-pool".into())
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let mut packed = st.epoch_idx.load(Ordering::Acquire);
+                        let mut cur_epoch = packed >> 16;
+                        if cur_epoch == seen_epoch || (packed & 0xFFFF) == CLOSED_IDX {
+                            // Brief spin so back-to-back matmul/SDPA layers within one
+                            // forward pass dispatch in <1 us without futex wakeups.
+                            for _ in 0..4096 {
+                                std::hint::spin_loop();
+                                packed = st.epoch_idx.load(Ordering::Acquire);
+                                cur_epoch = packed >> 16;
+                                if cur_epoch != seen_epoch && (packed & 0xFFFF) != CLOSED_IDX {
+                                    break;
+                                }
+                            }
+                        }
+                        if cur_epoch == seen_epoch || (packed & 0xFFFF) == CLOSED_IDX {
+                            let mut g = st.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            while *g == seen_epoch {
+                                g = st.park_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            cur_epoch = *g;
+                        }
+                        seen_epoch = cur_epoch;
+                        let n = st.active_n.load(Ordering::Acquire);
+                        let f_addr = st.job_fn.load(Ordering::Acquire);
+                        let ctx = st.job_ctx.load(Ordering::Acquire);
+                        if f_addr == 0 || n == 0 {
+                            continue;
+                        }
+                        // SAFETY: `claim_task` only succeeds while `epoch_idx >> 16 == cur_epoch`
+                        // and `idx < n`; the caller closes `epoch_idx` only after `remaining == 0`,
+                        // so `f_addr`/`ctx` are guaranteed valid for every claimed `idx`.
+                        let invoke: unsafe fn(usize, usize) =
+                            unsafe { std::mem::transmute(f_addr) };
+                        while let Some(idx) = claim_task(&st, cur_epoch, n) {
+                            if panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                                invoke(ctx, idx);
+                            }))
+                            .is_err()
+                            {
+                                st.panicked.store(true, Ordering::Release);
+                            }
+                            st.remaining.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+        }
+        SmallPool {
+            dispatch_lock: Mutex::new(()),
+            state,
+        }
+    })
+}
+
+/// Run `f(0..n_tasks)` in parallel on the persistent worker pool plus caller thread.
+/// Falls back to serial execution if the pool is already busy (deadlock-free).
+fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, f: &F) {
+    if n_tasks <= 1 {
+        if n_tasks == 1 {
+            f(0);
+        }
+        return;
+    }
+    if n_tasks >= CLOSED_IDX as usize {
+        for i in 0..n_tasks {
+            f(i);
+        }
+        return;
+    }
+    let pool = small_pool();
+    let Ok(_guard) = pool.dispatch_lock.try_lock() else {
+        for i in 0..n_tasks {
+            f(i);
+        }
+        return;
+    };
+
+    unsafe fn invoke<F: Fn(usize) + Sync>(ctx: usize, idx: usize) {
+        let f_ref = &*(ctx as *const F);
+        f_ref(idx);
+    }
+
+    let st = &pool.state;
+    let prev_epoch = st.epoch_idx.load(Ordering::Relaxed) >> 16;
+    let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+    let next_epoch = if next_epoch == 0 { 1 } else { next_epoch };
+
+    // Close the slot under `next_epoch` BEFORE publishing metadata so any straggling
+    // worker from `prev_epoch` fails its CAS immediately.
+    st.epoch_idx
+        .store((next_epoch << 16) | CLOSED_IDX, Ordering::Release);
+    st.job_fn
+        .store(invoke::<F> as *const () as usize, Ordering::Relaxed);
+    st.job_ctx
+        .store(f as *const F as usize, Ordering::Relaxed);
+    st.active_n.store(n_tasks, Ordering::Relaxed);
+    st.panicked.store(false, Ordering::Relaxed);
+    st.remaining.store(n_tasks, Ordering::Release);
+
+    // Open `next_epoch` at `idx = 0` (Release pairs with worker Acquire on `epoch_idx`).
+    st.epoch_idx.store(next_epoch << 16, Ordering::Release);
+    {
+        let mut g = st.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = next_epoch;
+        st.park_cv.notify_all();
+    }
+
+    // Caller participates in work stealing.
+    while let Some(idx) = claim_task(st, next_epoch, n_tasks) {
+        if panic::catch_unwind(AssertUnwindSafe(|| f(idx))).is_err() {
+            st.panicked.store(true, Ordering::Release);
+        }
+        st.remaining.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    // Wait for all workers that claimed a task in `next_epoch` to finish before `&F` drops.
+    while st.remaining.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
+    st.epoch_idx
+        .store((next_epoch << 16) | CLOSED_IDX, Ordering::Release);
+    st.job_fn.store(0, Ordering::Relaxed);
+    st.job_ctx.store(0, Ordering::Relaxed);
+    st.active_n.store(0, Ordering::Release);
+    if st.panicked.swap(false, Ordering::AcqRel) {
+        panic!("SmallPool worker task panicked");
+    }
+}
+
+#[derive(Default)]
+struct ForwardScratch {
+    x: Vec<f32>,
+    ve_low: Vec<f32>,
+    xn: Vec<f32>,
+    qkv: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    vbuf: Vec<f32>,
+    y: Vec<f32>,
+    attn_out: Vec<f32>,
+    h: Vec<f32>,
+    mlp_out: Vec<f32>,
+    ve_proj: Vec<f32>,
+    pooled: Vec<f32>,
+    skips: Vec<Vec<f32>>,
+}
+
+#[derive(Default)]
+struct SdpaHeadScratch {
+    scores: Vec<f32>,
+    kh: Vec<f32>,
+    vh: Vec<f32>,
+    y_heads: Vec<f32>,
+}
+
+thread_local! {
+    static FWD_SCRATCH: RefCell<ForwardScratch> = RefCell::new(ForwardScratch::default());
+    static SDPA_SCRATCH: RefCell<SdpaHeadScratch> = RefCell::new(SdpaHeadScratch::default());
+}
+
+#[inline]
+fn ensure_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    }
+}
+
 /// Run the exact `forward_decision` graph. Returns `num_decision_classes` probabilities.
 pub fn forward_probs(
     cfg: &SmallModelConfig,
@@ -747,56 +996,89 @@ pub fn forward_probs(
     bytes: &[u8],
     max_tokens: usize,
 ) -> Vec<f32> {
+    FWD_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            forward_probs_with_scratch(cfg, w, cal, rope, bytes, max_tokens, &mut sc)
+        } else {
+            let mut sc = ForwardScratch::default();
+            forward_probs_with_scratch(cfg, w, cal, rope, bytes, max_tokens, &mut sc)
+        }
+    })
+}
+
+fn forward_probs_with_scratch(
+    cfg: &SmallModelConfig,
+    w: &SmallModelWeights,
+    cal: &Calibration,
+    rope: &RopeTables,
+    bytes: &[u8],
+    max_tokens: usize,
+    sc: &mut ForwardScratch,
+) -> Vec<f32> {
     let c = cfg.n_embd;
     let nh = cfg.n_head;
     let hd = cfg.head_dim;
     let t_max = max_tokens.min(cfg.max_seq_len).max(1);
     let ids = tokenize_bytes(bytes, cfg.vocab_size, t_max);
     let t_len = ids.len();
+    let tc = t_len * c;
 
     // --- Token embeddings (rms_norm per token) ---
-    let mut x = vec![0.0f32; t_len * c];
+    ensure_len(&mut sc.x, tc);
+    let x = &mut sc.x[..tc];
     for t in 0..t_len {
         x[t * c..(t + 1) * c].copy_from_slice(&w.wte[ids[t] * c..(ids[t] + 1) * c]);
         rms_norm(&mut x[t * c..(t + 1) * c], c);
     }
 
     // --- Low-rank value embeddings (raw rows; rms_norm'd later per VE layer) ---
-    let ve_low: Vec<f32> = if cfg.use_value_embeds {
-        let mut v = vec![0.0f32; t_len * cfg.ve_rank];
+    let ve_len = if cfg.use_value_embeds { t_len * cfg.ve_rank } else { 0 };
+    if cfg.use_value_embeds {
+        ensure_len(&mut sc.ve_low, ve_len);
         for t in 0..t_len {
-            v[t * cfg.ve_rank..(t + 1) * cfg.ve_rank]
+            sc.ve_low[t * cfg.ve_rank..(t + 1) * cfg.ve_rank]
                 .copy_from_slice(&w.ve_emb[ids[t] * cfg.ve_rank..(ids[t] + 1) * cfg.ve_rank]);
         }
-        v
-    } else {
-        Vec::new()
-    };
+    }
+    let ve_low = &sc.ve_low[..ve_len];
 
-    // --- U-Net skip stack ---
-    let mut skips: Vec<Vec<f32>> = Vec::with_capacity(cfg.half);
+    // --- U-Net skip stack (reuse per-slot Vecs across calls) ---
+    let mut skip_depth = 0usize;
+    if sc.skips.len() < cfg.half {
+        sc.skips.resize_with(cfg.half, Vec::new);
+    }
 
-    // Scratch buffers reused across layers (row-major [T, width]).
-    let mut xn = vec![0.0f32; t_len * c];
-    let mut qkv = vec![0.0f32; t_len * 3 * c];
-    let mut q = vec![0.0f32; t_len * c];
-    let mut k = vec![0.0f32; t_len * c];
-    let mut vbuf = vec![0.0f32; t_len * c];
-    let mut y = vec![0.0f32; t_len * c];
-    let mut attn_out = vec![0.0f32; t_len * c];
-    let mut h = vec![0.0f32; t_len * 4 * c];
-    let mut mlp_out = vec![0.0f32; t_len * c];
-    let mut ve_h = vec![0.0f32; t_len * c];
-    let mut ve_proj = vec![0.0f32; t_len * c];
+    // Scratch buffers reused across layers and calls (row-major [T, width]).
+    ensure_len(&mut sc.xn, tc);
+    ensure_len(&mut sc.qkv, t_len * 3 * c);
+    ensure_len(&mut sc.q, tc);
+    ensure_len(&mut sc.k, tc);
+    ensure_len(&mut sc.vbuf, tc);
+    ensure_len(&mut sc.y, tc);
+    ensure_len(&mut sc.attn_out, tc);
+    ensure_len(&mut sc.h, t_len * 4 * c);
+    ensure_len(&mut sc.mlp_out, tc);
+    ensure_len(&mut sc.ve_proj, tc);
+
+    let xn = &mut sc.xn[..tc];
+    let qkv = &mut sc.qkv[..t_len * 3 * c];
+    let q = &mut sc.q[..tc];
+    let k = &mut sc.k[..tc];
+    let vbuf = &mut sc.vbuf[..tc];
+    let y = &mut sc.y[..tc];
+    let attn_out = &mut sc.attn_out[..tc];
+    let h = &mut sc.h[..t_len * 4 * c];
+    let mlp_out = &mut sc.mlp_out[..tc];
+    let ve_proj = &mut sc.ve_proj[..tc];
 
     for idx in 0..cfg.n_layer {
         // U-Net skip add (pop most recent skip, scale by skip_weights[idx - half]).
-        if cfg.use_unet_skips && cfg.half > 0 && idx >= cfg.half && !skips.is_empty() {
-            if let Some(skip) = skips.pop() {
-                let sw = w.skip_weights.get(idx - cfg.half).copied().unwrap_or(1.0);
-                for i in 0..t_len * c {
-                    x[i] += sw * skip[i];
-                }
+        if cfg.use_unet_skips && cfg.half > 0 && idx >= cfg.half && skip_depth > 0 {
+            skip_depth -= 1;
+            let skip = &sc.skips[skip_depth][..tc];
+            let sw = w.skip_weights.get(idx - cfg.half).copied().unwrap_or(1.0);
+            for i in 0..tc {
+                x[i] += sw * skip[i];
             }
         }
 
@@ -808,7 +1090,7 @@ pub fn forward_probs(
             rms_norm(&mut xn[tt * c..(tt + 1) * c], c);
         }
         // qkv = xn @ qkv -> [T, 3C]
-        linear_fast_f32(&xn, &bw.qkv, 3 * c, c, t_len, &mut qkv);
+        linear_fast_f32(xn, &bw.qkv, 3 * c, c, t_len, qkv);
         // Split per token into q/k/v, each laid out row-major [T, C].
         for tt in 0..t_len {
             let base = tt * 3 * c;
@@ -817,19 +1099,19 @@ pub fn forward_probs(
             vbuf[tt * c..(tt + 1) * c].copy_from_slice(&qkv[base + 2 * c..base + 3 * c]);
         }
 
-        // Low-rank VE blend into v.
+        // Low-rank VE blend into v (in-place, no extra ve_h copy).
         if cfg.use_value_embeds && cfg.layer_uses_ve(idx) {
             if let Some(vu) = &bw.ve_up {
                 // ve_proj = ve_low @ ve_up -> [T, C]
-                linear_fast_f32(&ve_low, vu, c, cfg.ve_rank, t_len, &mut ve_proj);
+                linear_fast_f32(ve_low, vu, c, cfg.ve_rank, t_len, ve_proj);
                 for tt in 0..t_len {
                     rms_norm(&mut ve_proj[tt * c..(tt + 1) * c], c);
                 }
                 let lam = 1.0 / (1.0 + (-bw.ve_lambda).exp());
-                for i in 0..t_len * c {
-                    ve_h[i] = (1.0 - lam) * vbuf[i] + lam * ve_proj[i];
+                let one_minus = 1.0 - lam;
+                for i in 0..tc {
+                    vbuf[i] = one_minus * vbuf[i] + lam * ve_proj[i];
                 }
-                vbuf[..t_len * c].copy_from_slice(&ve_h[..t_len * c]);
             }
         }
 
@@ -865,11 +1147,11 @@ pub fn forward_probs(
         }
 
         // Causal SDPA per head; scale = 1/sqrt(head_dim).
-        sdpa_causal_f32(&q, &k, &vbuf, t_len, nh, hd, &mut y);
+        sdpa_causal_f32(q, k, vbuf, t_len, nh, hd, y);
 
         // attn_out = y @ o_proj; x += attn_out
-        linear_fast_f32(&y, &bw.o_proj, c, c, t_len, &mut attn_out);
-        simd_add_inplace_f32(&mut x, &attn_out);
+        linear_fast_f32(y, &bw.o_proj, c, c, t_len, attn_out);
+        simd_add_inplace_f32(x, attn_out);
 
         // --- MLP block: x += mlp(rms_norm(x)) ---
         for tt in 0..t_len {
@@ -877,10 +1159,10 @@ pub fn forward_probs(
             rms_norm(&mut xn[tt * c..(tt + 1) * c], c);
         }
         // h = xn @ fc -> [T, 4C]
-        linear_fast_f32(&xn, &bw.fc, 4 * c, c, t_len, &mut h);
+        linear_fast_f32(xn, &bw.fc, 4 * c, c, t_len, h);
         let inner = 4 * c;
         if cfg.use_relu_squared {
-            simd_relu_squared_inplace_f32(&mut h);
+            simd_relu_squared_inplace_f32(h);
         } else {
             // Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
             for i in 0..t_len * inner {
@@ -888,12 +1170,15 @@ pub fn forward_probs(
             }
         }
         // mlp_out = h @ proj -> [T, C]; x += mlp_out
-        linear_fast_f32(&h, &bw.proj, c, inner, t_len, &mut mlp_out);
-        simd_add_inplace_f32(&mut x, &mlp_out);
+        linear_fast_f32(h, &bw.proj, c, inner, t_len, mlp_out);
+        simd_add_inplace_f32(x, mlp_out);
 
-        // U-Net skip push (first half of layers).
+        // U-Net skip push (first half of layers, reusing allocated skip buffer).
         if cfg.use_unet_skips && cfg.half > 0 && idx < cfg.half {
-            skips.push(x.clone());
+            let slot = &mut sc.skips[skip_depth];
+            ensure_len(slot, tc);
+            slot[..tc].copy_from_slice(x);
+            skip_depth += 1;
         }
     }
 
@@ -901,7 +1186,9 @@ pub fn forward_probs(
     for tt in 0..t_len {
         rms_norm(&mut x[tt * c..(tt + 1) * c], c);
     }
-    let mut pooled = vec![0.0f32; c];
+    ensure_len(&mut sc.pooled, c);
+    let pooled = &mut sc.pooled[..c];
+    pooled.fill(0.0);
     let inv_t = 1.0 / t_len as f32;
     for tt in 0..t_len {
         for i in 0..c {
@@ -912,7 +1199,7 @@ pub fn forward_probs(
     let mut logits = vec![0.0f32; nc];
     for r in 0..nc {
         logits[r] =
-            simd_dot_f32(&w.decision_weight[r * c..(r + 1) * c], &pooled, c) + w.decision_bias[r];
+            simd_dot_f32(&w.decision_weight[r * c..(r + 1) * c], pooled, c) + w.decision_bias[r];
     }
     for r in 0..nc {
         logits[r] = (logits[r] + cal.bias[r]) / cal.temperature;
@@ -952,51 +1239,66 @@ fn sdpa_causal_f32(
 ) {
     let c = nh * hd;
     debug_assert!(y.len() >= t_len * c);
-    if nh >= 2 && t_len >= 64 {
-        // One flat output per head, tightly packed `[t_len, hd]`, then gathered into `y`.
-        let mut y_heads = vec![0.0f32; nh * t_len * hd];
-        let mut rest: &mut [f32] = &mut y_heads;
-        std::thread::scope(|s| {
-            // Split the flat output into `nh` disjoint head slices. Each worker writes
-            // only its own slice; the last head runs on the current thread.
-            let mut handles = Vec::with_capacity(nh - 1);
-            for hh in 0..nh - 1 {
-                let (head, tail) = rest.split_at_mut(t_len * hd);
-                let piece: &mut [f32] = head;
-                handles.push(s.spawn(move || {
-                    sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, piece);
-                }));
-                rest = tail;
-            }
-            sdpa_causal_single_head_f32(q, k, v, t_len, c, (nh - 1) * hd, hd, rest);
-            for h in handles {
-                h.join().unwrap();
-            }
-        });
-        // Borrow of `y_heads` has ended; gather the packed per-head results into `y`.
-        for tt in 0..t_len {
-            for hh in 0..nh {
-                let src_off = hh * t_len * hd + tt * hd;
-                let dst_off = tt * c + hh * hd;
-                y[dst_off..dst_off + hd]
-                    .copy_from_slice(&y_heads[src_off..src_off + hd]);
-            }
-        }
-        return;
-    }
-    // Serial path: heads are independent; write head `hh` straight into its strided
-    // `y` columns via a tightly packed scratch row, then scatter per token.
     if nh == 0 || t_len == 0 {
         return;
     }
-    let mut head_buf = vec![0.0f32; t_len * hd];
+    let head_stride = t_len * hd;
+    if nh >= 2 && t_len >= 32 {
+        // One flat output per head, tightly packed `[nh, t_len, hd]`, then gathered into `y`.
+        // Reuses thread-local scratch on the caller thread to avoid per-layer heap allocs.
+        let total = nh * head_stride;
+        let mut y_heads = SDPA_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut sc| std::mem::take(&mut sc.y_heads))
+                .unwrap_or_default()
+        });
+        ensure_len(&mut y_heads, total);
+        let y_slice = &mut y_heads[..total];
+        let base = MutF32Ptr(y_slice.as_mut_ptr());
+        parallel_for(nh, &|hh| {
+            // SAFETY: Each `hh` owns the strictly disjoint slice
+            // `[hh * head_stride .. (hh + 1) * head_stride]` within `y_slice`,
+            // and `parallel_for` joins all workers before returning.
+            let piece = unsafe {
+                std::slice::from_raw_parts_mut(base.as_ptr().add(hh * head_stride), head_stride)
+            };
+            sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, piece);
+        });
+        for tt in 0..t_len {
+            for hh in 0..nh {
+                let src_off = hh * head_stride + tt * hd;
+                let dst_off = tt * c + hh * hd;
+                y[dst_off..dst_off + hd]
+                    .copy_from_slice(&y_slice[src_off..src_off + hd]);
+            }
+        }
+        SDPA_SCRATCH.with(|cell| {
+            if let Ok(mut sc) = cell.try_borrow_mut() {
+                sc.y_heads = y_heads;
+            }
+        });
+        return;
+    }
+    // Serial path: reuse `y_heads` scratch buffer (taking it out so `SDPA_SCRATCH` is free
+    // inside `sdpa_causal_single_head_f32`).
+    let mut head_buf = SDPA_SCRATCH.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut sc| std::mem::take(&mut sc.y_heads))
+            .unwrap_or_default()
+    });
+    ensure_len(&mut head_buf, head_stride);
     for hh in 0..nh {
-        sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, &mut head_buf);
+        sdpa_causal_single_head_f32(q, k, v, t_len, c, hh * hd, hd, &mut head_buf[..head_stride]);
         for tt in 0..t_len {
             y[tt * c + hh * hd..tt * c + hh * hd + hd]
                 .copy_from_slice(&head_buf[tt * hd..(tt + 1) * hd]);
         }
     }
+    SDPA_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            sc.y_heads = head_buf;
+        }
+    });
 }
 
 /// Causal SDPA for a single head: reads `q, k, v` at stride `c` starting at column `h_off`,
@@ -1102,9 +1404,23 @@ unsafe fn sdpa_causal_single_head_avx512(
     debug_assert!(y_head.len() >= t_len * hd);
     use std::arch::x86_64::*;
     let scale = 1.0 / (hd as f32).sqrt();
-    let mut scores = vec![0.0f32; t_len];
-    let mut kh = vec![0.0f32; t_len * hd];
-    let mut vh = vec![0.0f32; t_len * hd];
+    let (mut scores_guard, mut kh_guard, mut vh_guard) = SDPA_SCRATCH.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut sc| {
+                (
+                    std::mem::take(&mut sc.scores),
+                    std::mem::take(&mut sc.kh),
+                    std::mem::take(&mut sc.vh),
+                )
+            })
+            .unwrap_or_default()
+    });
+    ensure_len(&mut scores_guard, t_len);
+    ensure_len(&mut kh_guard, t_len * hd);
+    ensure_len(&mut vh_guard, t_len * hd);
+    let scores = &mut scores_guard[..t_len];
+    let kh = &mut kh_guard[..t_len * hd];
+    let vh = &mut vh_guard[..t_len * hd];
     for st in 0..t_len {
         kh[st * hd..(st + 1) * hd].copy_from_slice(&k[st * c + h_off..st * c + h_off + hd]);
         vh[st * hd..(st + 1) * hd].copy_from_slice(&v[st * c + h_off..st * c + h_off + hd]);
@@ -1188,6 +1504,13 @@ unsafe fn sdpa_causal_single_head_avx512(
             }
         }
     }
+    SDPA_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            sc.scores = scores_guard;
+            sc.kh = kh_guard;
+            sc.vh = vh_guard;
+        }
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1402,48 +1725,31 @@ pub fn linear_packed32_f32(
     let x = &x[..m * k];
     let packed = &packed[..n * k];
 
-    // Split large work across up to 4 threads over disjoint output-row chunks. Each thread reads
-    // the shared `packed` weight and writes only its own `out[..]` slice, so there is no sharing.
+    // Split large work across up to 4 persistent worker tasks over disjoint output-row chunks.
     let m_k_n = m.saturating_mul(k).saturating_mul(n);
-    if m >= 48 && m_k_n >= 2_000_000 {
-        // Chunk sizes rounded to multiples of 6 (the AVX-512 token tile); last chunk takes remainder.
+    if m >= 32 && m_k_n >= 512_000 {
         let mut t0 = 0usize;
-        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(4);
+        let mut chunks = [(0usize, 0usize); 4];
+        let mut n_chunks = 0usize;
         let base = (m + 3) / 4; // aim for ~4 chunks
-        let chunk = ((base + 5) / 6) * 6; // round up to a multiple of 6
-        let chunk = chunk.max(6);
-        while t0 < m {
-            let t1 = (t0 + chunk).min(m);
-            chunks.push((t0, t1));
+        let chunk = (((base + 5) / 6) * 6).max(6); // round up to a multiple of 6
+        while t0 < m && n_chunks < 4 {
+            let t1 = if n_chunks == 3 { m } else { (t0 + chunk).min(m) };
+            chunks[n_chunks] = (t0, t1);
+            n_chunks += 1;
             t0 = t1;
         }
-        if chunks.len() > 1 {
-            // Split `out` into `chunks.len()` contiguous slices via split_at_mut so each thread
-            // owns a disjoint output region; borrows are proven disjoint at the split sites.
-            let mut pieces: Vec<&mut [f32]> = Vec::with_capacity(chunks.len());
-            let mut rest: &mut [f32] = out;
-            for &(a, b) in &chunks {
-                let len = (b - a) * n;
-                let (head, tail) = rest.split_at_mut(len);
-                pieces.push(head);
-                rest = tail;
-            }
-            let last_range = chunks.pop().unwrap();
-            let last_piece = pieces.pop().unwrap();
-            std::thread::scope(|s| {
-                for (&(a, b), piece) in chunks.iter().zip(pieces.into_iter()) {
-                    s.spawn(move || {
-                        linear_packed32_chunk(&x[a * k..b * k], packed, n, k, b - a, piece);
-                    });
-                }
-                linear_packed32_chunk(
-                    &x[last_range.0 * k..last_range.1 * k],
-                    packed,
-                    n,
-                    k,
-                    last_range.1 - last_range.0,
-                    last_piece,
-                );
+        if n_chunks > 1 {
+            let out_base = MutF32Ptr(out.as_mut_ptr());
+            parallel_for(n_chunks, &|ci| {
+                let (a, b) = chunks[ci];
+                // SAFETY: `chunks[..n_chunks]` partition `0..m` into strictly disjoint
+                // row ranges `[a..b)`, so `[a * n .. b * n]` slices never overlap, and
+                // `parallel_for` joins all workers before returning.
+                let piece = unsafe {
+                    std::slice::from_raw_parts_mut(out_base.as_ptr().add(a * n), (b - a) * n)
+                };
+                linear_packed32_chunk(&x[a * k..b * k], packed, n, k, b - a, piece);
             });
             return;
         }
