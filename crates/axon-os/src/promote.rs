@@ -485,7 +485,7 @@ impl PromotionGate {
 // 4. Taint-Gated ACL Artifact Store (`OS-I9`)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintClass {
     Clean,
