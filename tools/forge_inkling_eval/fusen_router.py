@@ -8030,6 +8030,20 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", payload)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omniworld/state: {exc}"}).encode("utf-8"))
+            elif self.path in ("/omnisurface", "/omnisurface/", "/v1/omnisurface") or self.path.startswith("/omnisurface?"):
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_web_app import render_omnisurface_html  # type: ignore[import-not-found]
+                    self._send(200, "text/html; charset=utf-8", render_omnisurface_html().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/html: {exc}"}).encode("utf-8"))
+            elif self.path == "/omnisurface/manifest.json":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_web_app import render_omnisurface_manifest_json  # type: ignore[import-not-found]
+                    self._send(200, "application/manifest+json; charset=utf-8", render_omnisurface_manifest_json().encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/manifest: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/os/status":
                 try:
                     bridge = _get_omnisurface_os_bridge()
