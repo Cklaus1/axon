@@ -2314,7 +2314,7 @@ def run_micode_first(
             top_m=top_m_sandbox,
             max_traceback_repairs=max_traceback_repairs,
             graft_url=active_graft_url,
-            timeout_s=effective_timeout_s,
+            timeout_s=compute_parallel_worker_timeout_s(effective_timeout_s, k_eff),
             candidate_gen_fn=candidate_gen_fn,
             invoker_fn=invoker if candidate_gen_fn is None else None,
             diff_fn=differ,
@@ -2843,6 +2843,14 @@ def should_auto_enable_parallel_search(
     if domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS or task_class == "greenfield_large":
         return 2
     return cli_k_candidates
+
+
+def compute_parallel_worker_timeout_s(effective_timeout_s: int, k_candidates: int = 2) -> int:
+    """Cap per-worker parallel-search timeout so sequential fallback always retains >=50% budget."""
+    eff = max(1, int(effective_timeout_s))
+    if eff < 30:
+        return max(1, eff // 2)
+    return max(15, min(120, eff // 2))
 
 
 def classify_micode_task(
@@ -4633,6 +4641,63 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertEqual(full_cmd[full_cmd.index("--verify-timeout-secs") + 1], "180")
             self.assertIn("--retrieve-lessons", full_cmd)
             self.assertEqual(full_cmd[full_cmd.index("--retrieve-lessons") + 1], "2")
+
+    def test_parallel_worker_timeout_reserves_fallback_budget(self) -> None:
+        """compute_parallel_worker_timeout_s caps worker timeout to <=50% budget."""
+        self.assertEqual(compute_parallel_worker_timeout_s(300, 2), 120)
+        self.assertEqual(compute_parallel_worker_timeout_s(180, 2), 90)
+        self.assertEqual(compute_parallel_worker_timeout_s(60, 4), 30)
+        self.assertEqual(compute_parallel_worker_timeout_s(10, 2), 5)
+
+        # Verify that run_micode_first passes the capped timeout to parallel search.
+        # Use candidate_gen_fn to return 0 candidates so only parallel path runs.
+        captured_timeouts: list[int] = []
+
+        def capture_gen(**kwargs: Any) -> list[str]:
+            # candidate_gen_fn doesn't receive timeout directly, but we can
+            # verify the helper function logic; instead we patch run_parallel_test_time_search
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            forge = Path(td) / "forge"
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / 'lib.rs').write_text('fn main() {}\n', encoding='utf-8')
+
+            # Patch run_parallel_test_time_search in the current module's globals
+            import sys
+            _this_mod = sys.modules[__name__]
+            orig_fn = _this_mod.run_parallel_test_time_search
+            def patched_search(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                captured_timeouts.append(kwargs.get('timeout_s', 0))
+                return orig_fn(*args, **kwargs)
+            _this_mod.run_parallel_test_time_search = patched_search
+            try:
+                res = run_micode_first(
+                    prompt='Build a new Rust module from scratch',
+                    repo=repo,
+                    verify_cmd='cargo check',
+                    domain='rust',
+                    files=['lib.rs'],
+                    forge_dir=forge,
+                    invoke_fn=lambda pr, rp, to: (0, '', ''),
+                    diff_fn=lambda rp, fl: '',
+                    verify_fn=lambda vc, rp: (False, 'fail'),
+                    review_fn=lambda df, vc: (False, 'REJECT', {}),
+                    auto_failfast=True,
+                    greenfield_timeout_s=90,
+                    timeout_s=300,
+                    enable_parallel_search=True,
+                    enable_cereworld_prescreen=False,
+                    enable_coding_super_tkg=False,
+                    candidate_gen_fn=capture_gen,
+                )
+            finally:
+                _this_mod.run_parallel_test_time_search = orig_fn
+            # The timeout passed to parallel search must be <= 120 (capped), not 300
+            self.assertGreater(len(captured_timeouts), 0)
+            for t in captured_timeouts:
+                self.assertLessEqual(t, 120)
 
 
 def main(argv: list[str] | None = None) -> int:
