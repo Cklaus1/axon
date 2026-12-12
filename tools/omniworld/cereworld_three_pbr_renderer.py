@@ -799,6 +799,7 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
     let tx = x, tz = z;
     // Keep front hero sightline AND northern castle vista clear!
     if (Math.abs(tx) < 7.5 && tz > -42 && tz < 28) { tx = tx >= 0 ? 15.0 + rnd() * 7 : -15.0 - rnd() * 7; }
+    if (Math.hypot(tx - 24.0, tz + 18.0) < 18.5) { tx = -tx; tz = -tz; }
     const y = groundHeightAt(tx, tz);
     const sc = 0.85 + rnd() * 0.72;
     d.position.set(tx, y + 1.6 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
@@ -2721,9 +2722,9 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
-    playerX = -19.5; playerZ = 2.0; playerY = groundHeightAt(playerX, playerZ); playerRotY = 1.65;
-    goalTarget = target = [playerX, playerY + 1.28, playerZ];
-    yaw = 1.65; pitch = 0.02; dist = 1.85;
+    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.95;
+    goalTarget = target = [playerX + 0.06, playerY + 1.44, playerZ];
+    yaw = -2.95; pitch = -0.16; dist = 1.28;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
@@ -2734,10 +2735,10 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 25.4; playerZ = -16.6; playerY = groundHeightAt(playerX, playerZ);
+    playerX = 22.4; playerZ = -17.2; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [24.7, groundHeightAt(24.7, -17.3) + 1.35, -17.3];
-    yaw = 0.52; pitch = 0.14; dist = 5.0;
+    goalTarget = target = [23.3, groundHeightAt(23.3, -17.6) + 1.38, -17.6];
+    yaw = -1.05; pitch = 0.08; dist = 4.2;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
