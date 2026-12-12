@@ -155,6 +155,37 @@ impl DeterministicSynthesizer {
 
         out
     }
+
+    /// Synthesize candidates with learned rewrite store prepended.
+    pub fn synthesize_with_store(
+        ticket: &ExperimentTicket,
+        sig: KernelSignature,
+        target_arch: &str,
+        store: &LearnedRewriteStore,
+    ) -> Vec<Candidate> {
+        let mut out = Vec::new();
+        let orig_sha = sha256_hex(ticket.source_code.as_bytes());
+        let mut seen = HashSet::new();
+
+        // If store has a learned rewrite, prepend it.
+        if let Some(entry) = store.lookup(&orig_sha, target_arch) {
+            let sha = sha256_hex(entry.candidate.source_code.as_bytes());
+            if seen.insert(sha) {
+                let mut c = entry.candidate.clone();
+                c.strategy = format!("LearnedKB:{}", c.strategy);
+                out.push(c);
+            }
+        }
+
+        // Then append deterministic candidates, deduped.
+        for c in DeterministicSynthesizer::synthesize(ticket, sig) {
+            if seen.insert(c.candidate_sha256.clone()) {
+                out.push(c);
+            }
+        }
+
+        out
+    }
 }
 
 // ============================================================================
@@ -1242,4 +1273,181 @@ pub fn replace_ident(src: &str, ident: &str, replacement: &str) -> String {
         i += 1;
     }
     out
+}
+
+// ============================================================================
+// Wave F4: Persistent Learned Rewrite Store with Pareto Gating
+// ============================================================================
+
+/// A promoted rewrite entry from the learned knowledge base.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnedRewriteEntry {
+    pub schema: String,
+    pub orig_sha256: String,
+    pub target_arch: String,
+    pub candidate: Candidate,
+    pub speedup_x: f64,
+    pub code_bytes: usize,
+    pub wrong_acc: usize,
+}
+
+/// Persistent store of verified, speedup-gated rewrites keyed by (orig_sha256, target_arch).
+#[derive(Debug, Default, Clone)]
+pub struct LearnedRewriteStore {
+    entries: std::collections::HashMap<(String, String), LearnedRewriteEntry>,
+}
+
+impl LearnedRewriteStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Promote an entry only if it passes Pareto gating: wrong_acc == 0,
+    /// finite speedup >= min_speedup_x, and strictly faster than any existing entry
+    /// for the same (orig_sha256, target_arch) key.
+    pub fn promote(&mut self, entry: LearnedRewriteEntry, min_speedup_x: f64) -> bool {
+        if entry.wrong_acc != 0 || !entry.speedup_x.is_finite() || entry.speedup_x < min_speedup_x {
+            return false;
+        }
+        let key = (entry.orig_sha256.clone(), entry.target_arch.clone());
+        let should_replace = match self.entries.get(&key) {
+            Some(existing) => entry.speedup_x > existing.speedup_x,
+            None => true,
+        };
+        if should_replace {
+            self.entries.insert(key, entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn lookup(&self, orig_sha256: &str, target_arch: &str) -> Option<&LearnedRewriteEntry> {
+        self.entries.get(&(orig_sha256.to_string(), target_arch.to_string()))
+    }
+
+    /// Save all entries as JSONL, deterministically sorted by (orig_sha256, target_arch).
+    pub fn save_jsonl(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut keys: Vec<&(String, String)> = self.entries.keys().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for key in keys {
+            let entry = &self.entries[key];
+            let line = serde_json::to_string(entry)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        std::fs::write(path, buf)
+    }
+
+    /// Load entries from a JSONL file.
+    pub fn load_jsonl(path: &std::path::Path) -> std::io::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        let mut store = Self::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let entry: LearnedRewriteEntry = serde_json::from_str(trimmed)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let key = (entry.orig_sha256.clone(), entry.target_arch.clone());
+            store.entries.insert(key, entry);
+        }
+        Ok(store)
+    }
+}
+
+#[cfg(test)]
+mod wave_f4_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_f4_learned_rewrite_store_roundtrip_and_priority() {
+        let orig_src = "int64_t f(int64_t x) { return x * 3 + 1; }";
+        let orig_sha = sha256_hex(orig_src.as_bytes());
+        let cand_fast = Candidate::new(
+            "LeaStrengthReduce",
+            "int64_t f(int64_t x) { return (x << 1) + x + 1; }",
+            SourceLang::C,
+            "learned rewrite",
+        );
+
+        let mut store = LearnedRewriteStore::new();
+        // Fail-closed on wrong_acc > 0 or speedup < min_speedup_x
+        assert!(!store.promote(
+            LearnedRewriteEntry {
+                schema: "axon.superopt.learned_rewrite/1".into(),
+                orig_sha256: orig_sha.clone(),
+                target_arch: "x86_64".into(),
+                candidate: cand_fast.clone(),
+                speedup_x: 1.50,
+                code_bytes: 32,
+                wrong_acc: 1,
+            },
+            1.03,
+        ));
+        assert!(!store.promote(
+            LearnedRewriteEntry {
+                schema: "axon.superopt.learned_rewrite/1".into(),
+                orig_sha256: orig_sha.clone(),
+                target_arch: "x86_64".into(),
+                candidate: cand_fast.clone(),
+                speedup_x: 1.01,
+                code_bytes: 32,
+                wrong_acc: 0,
+            },
+            1.03,
+        ));
+        assert!(store.is_empty());
+
+        // Promote valid win
+        assert!(store.promote(
+            LearnedRewriteEntry {
+                schema: "axon.superopt.learned_rewrite/1".into(),
+                orig_sha256: orig_sha.clone(),
+                target_arch: "x86_64".into(),
+                candidate: cand_fast.clone(),
+                speedup_x: 1.35,
+                code_bytes: 28,
+                wrong_acc: 0,
+            },
+            1.03,
+        ));
+        assert_eq!(store.len(), 1);
+
+        // Save/load JSONL roundtrip with PID-unique path
+        let path = std::env::temp_dir().join(format!("axon_wave_f4_store_{}.jsonl", std::process::id()));
+        store.save_jsonl(&path).unwrap();
+        let loaded = LearnedRewriteStore::load_jsonl(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let hit = loaded.lookup(&orig_sha, "x86_64").expect("KB hit");
+        assert!((hit.speedup_x - 1.35).abs() < 1e-9);
+
+        // synthesize_with_store prepends the learned rewrite first
+        let ticket: ExperimentTicket = serde_json::from_value(serde_json::json!({
+            "fn_name": "f",
+            "source_code": orig_src,
+            "c_signature": "int64_t f(int64_t)"
+        }))
+        .unwrap();
+        let cands = DeterministicSynthesizer::synthesize_with_store(
+            &ticket,
+            KernelSignature::ScalarI64,
+            "x86_64",
+            &loaded,
+        );
+        assert!(!cands.is_empty());
+        assert!(cands[0].strategy.starts_with("LearnedKB:"));
+        assert_eq!(cands[0].candidate_sha256, cand_fast.candidate_sha256);
+    }
 }

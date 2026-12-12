@@ -121,7 +121,7 @@ pub struct CubinAudit {
 }
 
 /// Scheduling control-code mutation strategy for Blackwell `sm_120` binary superoptimization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SassCtrlStrategy {
     /// Toggle yield bit (`no_yield = false`) on high-stall instructions (`stall >= 4`) to improve latency hiding.
@@ -430,6 +430,69 @@ pub fn patch_cubin_control_codes(
     Ok((patched, reports))
 }
 
+// ============================================================================
+// Wave F4: Telemetry-Guided SASS Schedule Selection
+// ============================================================================
+
+/// GPU hardware stall telemetry counters (sampled from Nsight Compute or similar).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SassStallTelemetry {
+    pub long_scoreboard_pct: f64,
+    pub short_scoreboard_pct: f64,
+    pub lds_bank_conflict_pct: f64,
+    pub math_pipe_throttle_pct: f64,
+    pub reg_spill_bytes: u32,
+    pub occupancy_pct: f64,
+}
+
+/// Map stall telemetry to prioritized SASS control-code strategies.
+/// Always deduplicates while preserving priority order.
+pub fn propose_strategies_from_telemetry(t: &SassStallTelemetry) -> Vec<SassCtrlStrategy> {
+    let mut candidates: Vec<SassCtrlStrategy> = Vec::new();
+
+    if t.long_scoreboard_pct >= 20.0 || t.occupancy_pct < 50.0 {
+        candidates.push(SassCtrlStrategy::YieldOnLongStall);
+        candidates.push(SassCtrlStrategy::SchedExtOnIndependent);
+    } else if t.short_scoreboard_pct >= 15.0 {
+        candidates.push(SassCtrlStrategy::TightenStallByOne);
+        candidates.push(SassCtrlStrategy::NoYieldTightAlu);
+    } else if t.math_pipe_throttle_pct >= 20.0 {
+        candidates.push(SassCtrlStrategy::NoYieldTightAlu);
+        candidates.push(SassCtrlStrategy::TightenStallByOne);
+    } else {
+        // Default/neutral fallback.
+        candidates.push(SassCtrlStrategy::YieldOnLongStall);
+        candidates.push(SassCtrlStrategy::NoYieldTightAlu);
+    }
+
+    // Deduplicate preserving order.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|s| seen.insert(*s));
+    candidates
+}
+
+/// Telemetry-guided cubin patching: picks the primary strategy from telemetry,
+/// runs `patch_cubin_control_codes`, and enforces V12 fail-closed verification.
+pub fn patch_cubin_telemetry_guided(
+    cubin: &[u8],
+    telemetry: &SassStallTelemetry,
+    kernel_filter: Option<&str>,
+) -> Result<(SassCtrlStrategy, Vec<u8>, Vec<SassPatchReport>), String> {
+    let strategies = propose_strategies_from_telemetry(telemetry);
+    let primary = strategies
+        .first()
+        .copied()
+        .ok_or("no strategies proposed from telemetry")?;
+
+    let (patched, reports) = patch_cubin_control_codes(cubin, primary, kernel_filter)?;
+
+    // V12 fail-closed gate.
+    verify_cubin_v12_control_codes(&patched)
+        .map_err(|violations| format!("V12 post-patch verification failed: {}", violations.join("; ")))?;
+
+    Ok((primary, patched, reports))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,4 +657,45 @@ $L_done:
         assert!(cc.validate_v12().is_ok());
     }
 
+    #[test]
+    fn test_wave_f4_telemetry_guided_sass_strategies() {
+        // Long scoreboard dominates -> YieldOnLongStall first
+        let t = SassStallTelemetry {
+            long_scoreboard_pct: 25.0,
+            occupancy_pct: 80.0,
+            ..Default::default()
+        };
+        let strategies = propose_strategies_from_telemetry(&t);
+        assert_eq!(strategies[0], SassCtrlStrategy::YieldOnLongStall);
+
+        // Short scoreboard -> TightenStallByOne first
+        let t = SassStallTelemetry {
+            short_scoreboard_pct: 20.0,
+            occupancy_pct: 80.0,
+            ..Default::default()
+        };
+        let strategies = propose_strategies_from_telemetry(&t);
+        assert_eq!(strategies[0], SassCtrlStrategy::TightenStallByOne);
+
+        // Math pipe throttle -> NoYieldTightAlu first
+        let t = SassStallTelemetry {
+            math_pipe_throttle_pct: 30.0,
+            occupancy_pct: 80.0,
+            ..Default::default()
+        };
+        let strategies = propose_strategies_from_telemetry(&t);
+        assert_eq!(strategies[0], SassCtrlStrategy::NoYieldTightAlu);
+
+        // V12 validation on synthetic control word
+        let cc = SassControlCode {
+            stall: 1,
+            no_yield: true,
+            write_barrier: 7,
+            read_barrier: 7,
+            wait_mask: 0,
+            reuse_flags: 0,
+            sched_ext: 0,
+        };
+        assert!(cc.validate_v12().is_ok());
+    }
 }
