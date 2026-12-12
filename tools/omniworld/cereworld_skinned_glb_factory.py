@@ -201,6 +201,8 @@ def _pack_glb(
     albedo_png: bytes,
     *,
     normal_png: bytes | None = None,
+    albedo_mime: str = "image/png",
+    normal_mime: str = "image/png",
     roughness: float = 0.52,
     metallic: float = 0.25,
     skeleton_joints: list[dict[str, Any]] | None = None,
@@ -253,7 +255,7 @@ def _pack_glb(
     images: list[dict[str, Any]] = []
     textures: list[dict[str, Any]] = []
     alb_bv = add_bv(albedo_png)
-    images.append({"bufferView": alb_bv, "mimeType": "image/png"})
+    images.append({"bufferView": alb_bv, "mimeType": albedo_mime})
     textures.append({"source": 0})
 
     mat: dict[str, Any] = {
@@ -267,7 +269,7 @@ def _pack_glb(
     }
     if normal_png:
         nrm_bv = add_bv(normal_png)
-        images.append({"bufferView": nrm_bv, "mimeType": "image/png"})
+        images.append({"bufferView": nrm_bv, "mimeType": normal_mime})
         textures.append({"source": 1})
         mat["normalTexture"] = {"index": 1, "scale": 1.0}
 
@@ -351,7 +353,7 @@ def _pack_glb(
     return bytes(out)
 
 
-def _derive_normal_png(img: Image.Image, strength: float = 2.4) -> bytes:
+def _derive_normal_png(img: Image.Image, strength: float = 2.4, fmt: str = "PNG", quality: int = 86) -> bytes:
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     gray = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
     gx = (np.roll(gray, -1, axis=1) - np.roll(gray, 1, axis=1)) * strength
@@ -360,7 +362,10 @@ def _derive_normal_png(img: Image.Image, strength: float = 2.4) -> bytes:
     norm = np.sqrt(gx * gx + gy * gy + nz * nz) + 1e-6
     nimg = np.clip(np.stack([(-gx / norm) * 0.5 + 0.5, (-gy / norm) * 0.5 + 0.5, (nz / norm) * 0.5 + 0.5], axis=-1) * 255.0, 0, 255).astype(np.uint8)
     buf = io.BytesIO()
-    Image.fromarray(nimg).save(buf, format="PNG")
+    if fmt.upper() == "JPEG":
+        Image.fromarray(nimg).save(buf, format="JPEG", quality=quality, optimize=True)
+    else:
+        Image.fromarray(nimg).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -387,15 +392,18 @@ def _build_character_atlas(
     atlas = Image.new("RGB", (512, 512), armor_rgb)
     dr = ImageDraw.Draw(atlas)
 
-    # Quadrant 1 (0..256, 0..256): Head/Face UV projected from real Z-Image-Turbo portrait!
+    # Quadrant 1 (0..256, 0..256): Head/Face UV projected from real Z-Image-Turbo portrait with feathered blend!
     dr.rectangle([0, 0, 256, 256], fill=hair_rgb)
     if portrait_path and portrait_path.exists():
         with Image.open(portrait_path) as pim:
             rgb = pim.convert("RGB")
             pw, ph = rgb.size
-            # Crop central face & hair region and map cleanly onto front face UV band (u=0.25..0.75 of Q1)
-            crop = rgb.crop((int(pw * 0.16), int(ph * 0.08), int(pw * 0.84), int(ph * 0.62))).resize((156, 200), Image.Resampling.LANCZOS)
-            atlas.paste(crop, (50, 28))
+            crop = rgb.crop((int(pw * 0.16), int(ph * 0.08), int(pw * 0.84), int(ph * 0.62))).resize((164, 204), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (164, 204), 0)
+            mdr = ImageDraw.Draw(mask)
+            mdr.ellipse([10, 10, 154, 194], fill=255)
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=10))
+            atlas.paste(crop, (46, 26), mask)
             # Also sample chest/armor from lower half of real portrait into Quadrant 2!
             chest = rgb.crop((int(pw * 0.12), int(ph * 0.55), int(pw * 0.88), int(ph * 0.96))).resize((256, 256), Image.Resampling.LANCZOS)
             atlas.paste(chest, (256, 0))
@@ -404,25 +412,29 @@ def _build_character_atlas(
         dr.rectangle([256, 0, 512, 256], fill=armor_rgb)
 
     # Keep Quadrant 2 (256..512, 0..256) clean from real Z-Image-Turbo outfit/armor with subtle vertical piping
-    dr.line([(384, 16), (384, 240)], fill=trim_rgb, width=3)
-    dr.rectangle([256, 232, 512, 248], fill=trim_rgb)
+    dr.line([(384, 16), (384, 240)], fill=trim_rgb, width=2)
+    dr.rectangle([256, 236, 512, 248], fill=trim_rgb)
 
     # Quadrant 3 (0..256, 256..512): Woven cape/tunic cloth with golden hem embroidery
     dr.rectangle([0, 256, 256, 512], fill=cloth_rgb)
     for x in range(0, 256, 12):
-        c2 = tuple(max(0, min(255, v + (12 if (x // 12) % 2 == 0 else -10))) for v in cloth_rgb)
+        c2 = tuple(max(0, min(255, v + (10 if (x // 12) % 2 == 0 else -8))) for v in cloth_rgb)
         dr.line([(x, 256), (x, 512)], fill=c2, width=4)
-    dr.rectangle([0, 476, 256, 502], fill=trim_rgb)
+    dr.rectangle([0, 480, 256, 502], fill=trim_rgb)
 
-    # Quadrant 4 (256..512, 256..512): Leather greaves, boots & weapon blade
-    boot = tuple(max(0, v // 2) for v in armor_rgb)
-    dr.rectangle([256, 256, 512, 512], fill=boot)
-    for y in range(280, 512, 36):
-        dr.line([(256, y), (512, y)], fill=trim_rgb, width=4)
+    # Quadrant 4 (256..512, 256..512): Tailored dark leather trousers, clean metallic knee guard & stitched boots (zero stripes)
+    trouser = tuple(max(14, int(v * 0.58)) for v in armor_rgb)
+    boot = tuple(max(10, int(v * 0.34)) for v in armor_rgb)
+    knee_plate = tuple(min(255, int(v * 0.82 + 28)) for v in armor_rgb)
+    dr.rectangle([256, 256, 512, 386], fill=trouser)
+    dr.rectangle([256, 386, 512, 404], fill=knee_plate)
+    dr.line([(256, 386), (512, 386)], fill=trim_rgb, width=2)
+    dr.rectangle([256, 404, 512, 512], fill=boot)
+    dr.line([(384, 260), (384, 508)], fill=tuple(max(0, v - 14) for v in boot), width=2)
 
     buf = io.BytesIO()
-    atlas.save(buf, format="PNG")
-    return buf.getvalue(), _derive_normal_png(atlas, strength=2.2)
+    atlas.save(buf, format="JPEG", quality=86, optimize=True)
+    return buf.getvalue(), _derive_normal_png(atlas, strength=1.9, fmt="JPEG", quality=84)
 
 
 def generate_skinned_humanoid_glb(
@@ -483,18 +495,18 @@ def generate_skinned_humanoid_glb(
         uv_box=(0.0, 0.0, 0.50, 0.50),
         joint_id=2,
     )
-    # Armored Pauldrons + Sculpted Tapered Arms + Gauntlets (Joints 3 & 4)
+    # Armored Pauldrons + Sculpted Tapered Arms + Gauntlets (Joints 3 & 4, tucked cleanly into shoulders)
     for side, jid in [(-1.0, 3), (1.0, 4)]:
         mb.add_lathe(
             [
                 (0.84 * S, 0.042 * S, 0.045 * S),  # hand/gauntlet
                 (0.96 * S, 0.056 * S, 0.056 * S),  # wrist bracer
                 (1.14 * S, 0.068 * S, 0.068 * S),  # forearm
-                (1.32 * S, 0.078 * S, 0.078 * S),  # bicep
-                (1.45 * S, 0.115 * S, 0.108 * S),  # sculpted pauldron
-                (1.51 * S, 0.040 * S, 0.040 * S),
+                (1.32 * S, 0.082 * S, 0.080 * S),  # bicep
+                (1.45 * S, 0.124 * S, 0.114 * S),  # sculpted overlapping pauldron
+                (1.52 * S, 0.045 * S, 0.045 * S),
             ],
-            center=(side * 0.275 * S, 0.0, 0.0),
+            center=(side * 0.242 * S, 0.0, 0.0),
             segs=16,
             uv_box=(0.50, 0.0, 1.0, 0.50),
             joint_id=jid,
@@ -592,6 +604,8 @@ def generate_skinned_humanoid_glb(
         arrays,
         albedo_png,
         normal_png=normal_png,
+        albedo_mime="image/jpeg",
+        normal_mime="image/jpeg",
         roughness=0.46,
         metallic=0.35,
         skeleton_joints=joints,

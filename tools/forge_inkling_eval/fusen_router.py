@@ -31,6 +31,7 @@ import concurrent.futures
 import copy
 import email.parser
 import email.policy
+import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -7596,9 +7597,23 @@ def make_handler(engine: FusenRouterEngine):
                             fh.seek(start)
                         payload = fh.read(length)
                 code = 206 if partial else 200
+                _gzip_exts = {".js", ".wasm", ".glb", ".json", ".css", ".html"}
+                use_gzip = (
+                    (not partial)
+                    and ext in _gzip_exts
+                    and len(payload) > 1024
+                    and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+                )
+                if use_gzip:
+                    payload = gzip.compress(payload, compresslevel=6)
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Accept-Ranges", "bytes")
+                if not partial and ext in {".glb", ".jpg", ".jpeg", ".png", ".webp", ".wasm", ".js"}:
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 if partial:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                 self.send_header("Content-Length", str(len(payload)))
@@ -7623,12 +7638,23 @@ def make_handler(engine: FusenRouterEngine):
                 if not resolved.is_file():
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                ctype = _MEDIA_MIME.get(resolved.suffix.lower(), "application/octet-stream")
+                ext_v = resolved.suffix.lower()
+                ctype = _MEDIA_MIME.get(ext_v, "application/octet-stream")
                 with resolved.open("rb") as fh:
                     payload = fh.read()
+                use_gzip = (
+                    ext_v in {".js", ".wasm", ".glb", ".json", ".css", ".html"}
+                    and len(payload) > 1024
+                    and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+                )
+                if use_gzip:
+                    payload = gzip.compress(payload, compresslevel=6)
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "public, max-age=86400")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
