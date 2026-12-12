@@ -1,15 +1,23 @@
-//! `axond` v0.1 — Authenticated AF_UNIX Length-Prefixed JSON-RPC Daemon binary.
+//! `axond` v0.2 — Authenticated AF_UNIX Length-Prefixed JSON-RPC Daemon binary.
 //!
 //! Supports:
-//!   --root <DIR>       Root directory for world state
-//!   --seed <DIR>       Seed directory for initial world generation
-//!   --socket <PATH>    AF_UNIX socket path to listen on
-//!   --self-check       Print JSON health/capabilities receipt and exit 0
+//!   --root <DIR>              Root directory for world state
+//!   --seed <DIR>              Seed directory for initial world generation
+//!   --socket <PATH>           AF_UNIX socket path to listen on (`0600`)
+//!   --max-connections <N>     Optional connection cap (useful for smoke tests)
+//!   --self-check              Print JSON health/capabilities receipt and exit 0
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
 
 #[derive(Serialize)]
 struct SelfCheckReceipt {
@@ -24,8 +32,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
     let mut root: Option<PathBuf> = None;
-    let mut _seed: Option<PathBuf> = None;
+    let mut seed: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;
+    let mut max_connections: Option<usize> = None;
     let mut self_check = false;
 
     let mut i = 1;
@@ -40,13 +49,19 @@ fn main() -> ExitCode {
             "--seed" => {
                 i += 1;
                 if i < args.len() {
-                    _seed = Some(PathBuf::from(&args[i]));
+                    seed = Some(PathBuf::from(&args[i]));
                 }
             }
             "--socket" => {
                 i += 1;
                 if i < args.len() {
                     socket_path = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--max-connections" => {
+                i += 1;
+                if i < args.len() {
+                    max_connections = args[i].parse::<usize>().ok();
                 }
             }
             "--self-check" => {
@@ -91,7 +106,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Daemon mode: requires --socket
     let sock = match socket_path {
         Some(p) => p,
         None => {
@@ -100,12 +114,42 @@ fn main() -> ExitCode {
         }
     };
 
-    let _root = root.unwrap_or_else(|| PathBuf::from("."));
+    let root_dir = root.unwrap_or_else(|| PathBuf::from("./axond_state"));
 
-    eprintln!("axond: listening on {}", sock.display());
+    // Install async-signal-safe SIGTERM & SIGINT shutdown handlers.
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as libc::sighandler_t);
+    }
 
-    // For v0.1 we just exit — the actual AF_UNIX listener loop
-    // is exercised via serve_authenticated_stream in tests.
-    // A production daemon would bind the socket and accept connections here.
-    ExitCode::SUCCESS
+    let mut state = match axon_os::axond::AxondState::new_for_root(&root_dir, seed.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("axond: failed to open root `{}`: {e}", root_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let listener = match axon_os::axond::bind_secure_socket(&sock) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("axond: failed to bind `{}`: {e}", sock.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!("axond: listening on {} (mode 0600)", sock.display());
+    let res = axon_os::axond::run_server_loop(&listener, &mut state, &SHUTDOWN, max_connections);
+    let _ = std::fs::remove_file(&sock);
+
+    match res {
+        Ok(n) => {
+            eprintln!("axond: shutdown cleanly after {n} connection(s)");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("axond: server error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

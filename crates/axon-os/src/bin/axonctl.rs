@@ -1,0 +1,246 @@
+//! `axonctl` — Thin CLI client for `axond` over authenticated `AF_UNIX` JSON-RPC (`axon.os.rpc/1`).
+
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use axon_os::axond::{rpc_call, RpcRequest, AXOND_RPC_SCHEMA};
+
+fn usage() {
+    eprintln!(
+        "Usage: axonctl [--socket <PATH>] <command> [args...]\n\
+         Commands:\n\
+           status\n\
+           world fork <base_gen> <label>\n\
+           world seal <world_id> <tag>\n\
+           world rollback <world_id>\n\
+           world destroy <world_id>\n\
+           task run <world_id> <program> [args...]\n\
+           route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
+           route calibration <model_id> <model_rev> <task_class> <epoch>\n\
+           silicon verify <path_or_inline_src>\n\
+           silicon repair <path_or_inline_src> [max_steps]"
+    );
+}
+
+fn load_source(arg: &str) -> Result<String, String> {
+    let p = std::path::Path::new(arg);
+    if p.is_file() {
+        std::fs::read_to_string(p).map_err(|e| format!("failed to read `{arg}`: {e}"))
+    } else {
+        Ok(arg.to_string())
+    }
+}
+
+fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> {
+    if cmd.is_empty() {
+        return Err("missing command".into());
+    }
+    match cmd[0].as_str() {
+        "status" => Ok(("session.status".into(), serde_json::json!({}))),
+        "world" => {
+            if cmd.len() < 2 {
+                return Err("world requires subcommand: fork|seal|rollback|destroy".into());
+            }
+            match cmd[1].as_str() {
+                "fork" => {
+                    if cmd.len() < 4 {
+                        return Err("usage: world fork <base_gen> <label>".into());
+                    }
+                    let base_gen: u64 = cmd[2].parse().map_err(|_| "invalid base_gen")?;
+                    Ok((
+                        "world.fork".into(),
+                        serde_json::json!({ "base_gen": base_gen, "label": cmd[3] }),
+                    ))
+                }
+                "seal" => {
+                    if cmd.len() < 4 {
+                        return Err("usage: world seal <world_id> <tag>".into());
+                    }
+                    Ok((
+                        "world.seal".into(),
+                        serde_json::json!({ "world_id": cmd[2], "tag": cmd[3] }),
+                    ))
+                }
+                "rollback" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: world rollback <world_id>".into());
+                    }
+                    Ok((
+                        "world.rollback".into(),
+                        serde_json::json!({ "world_id": cmd[2] }),
+                    ))
+                }
+                "destroy" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: world destroy <world_id>".into());
+                    }
+                    Ok((
+                        "world.destroy".into(),
+                        serde_json::json!({ "world_id": cmd[2] }),
+                    ))
+                }
+                other => Err(format!("unknown world subcommand `{other}`")),
+            }
+        }
+        "task" => {
+            if cmd.len() < 4 || cmd[1] != "run" {
+                return Err("usage: task run <world_id> <program> [args...]".into());
+            }
+            let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
+            Ok((
+                "task.run".into(),
+                serde_json::json!({
+                    "world_id": cmd[2],
+                    "program": cmd[3],
+                    "args": args,
+                }),
+            ))
+        }
+        "route" => {
+            if cmd.len() < 2 {
+                return Err("route requires subcommand: decide|calibration".into());
+            }
+            match cmd[1].as_str() {
+                "decide" => {
+                    if cmd.len() < 7 {
+                        return Err(
+                            "usage: route decide <model_id> <model_rev> <task_class> <epoch> <conf>"
+                                .into(),
+                        );
+                    }
+                    let epoch: u64 = cmd[5].parse().map_err(|_| "invalid epoch")?;
+                    let conf: f64 = cmd[6].parse().map_err(|_| "invalid conf")?;
+                    Ok((
+                        "route.decide".into(),
+                        serde_json::json!({
+                            "model_id": cmd[2],
+                            "model_rev": cmd[3],
+                            "task_class": cmd[4],
+                            "policy_epoch": epoch,
+                            "daemon_confidence": conf,
+                        }),
+                    ))
+                }
+                "calibration" => {
+                    if cmd.len() < 6 {
+                        return Err(
+                            "usage: route calibration <model_id> <model_rev> <task_class> <epoch>"
+                                .into(),
+                        );
+                    }
+                    let epoch: u64 = cmd[5].parse().map_err(|_| "invalid epoch")?;
+                    Ok((
+                        "route.calibration".into(),
+                        serde_json::json!({
+                            "model_id": cmd[2],
+                            "model_rev": cmd[3],
+                            "task_class": cmd[4],
+                            "policy_epoch": epoch,
+                        }),
+                    ))
+                }
+                other => Err(format!("unknown route subcommand `{other}`")),
+            }
+        }
+        "silicon" => {
+            if cmd.len() < 3 {
+                return Err("usage: silicon verify|repair <path_or_inline_src> [max_steps]".into());
+            }
+            match cmd[1].as_str() {
+                "verify" => {
+                    let source = load_source(&cmd[2])?;
+                    Ok(("silicon.verify".into(), serde_json::json!({ "source": source })))
+                }
+                "repair" => {
+                    let source = load_source(&cmd[2])?;
+                    let max_steps: u64 = cmd
+                        .get(3)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(4);
+                    Ok((
+                        "silicon.repair".into(),
+                        serde_json::json!({ "source": source, "max_steps": max_steps }),
+                    ))
+                }
+                other => Err(format!("unknown silicon subcommand `{other}`")),
+            }
+        }
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut socket_path: Option<PathBuf> = std::env::var_os("AXOND_SOCKET").map(PathBuf::from);
+    let mut cmd: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "--socket" && cmd.is_empty() {
+            i += 1;
+            if i < raw.len() {
+                socket_path = Some(PathBuf::from(&raw[i]));
+            }
+        } else if (raw[i] == "-h" || raw[i] == "--help") && cmd.is_empty() {
+            usage();
+            return ExitCode::SUCCESS;
+        } else {
+            cmd.push(raw[i].clone());
+        }
+        i += 1;
+    }
+
+    let Some(sock) = socket_path else {
+        eprintln!("axonctl: --socket <PATH> or AXOND_SOCKET env required");
+        usage();
+        return ExitCode::FAILURE;
+    };
+
+    let (method, params) = match parse_request(&cmd) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("axonctl: {e}");
+            usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut stream = match UnixStream::connect(&sock) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("axonctl: failed to connect to `{}`: {e}", sock.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let req = RpcRequest {
+        schema: AXOND_RPC_SCHEMA.to_string(),
+        id: 1,
+        method,
+        params,
+    };
+
+    match rpc_call(&mut stream, &req) {
+        Ok(resp) => {
+            if resp.ok {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.result.unwrap_or(serde_json::Value::Null))
+                        .unwrap()
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "axonctl: rpc error: {}",
+                    resp.error.unwrap_or_else(|| "unknown error".into())
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("axonctl: transport error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

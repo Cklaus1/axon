@@ -1,7 +1,11 @@
 //! `axond` v0.1 — Authenticated AF_UNIX Length-Prefixed JSON-RPC Daemon
 //! (`docs/AXON_OS_AI_RSI_SPEC.md` OS-I1..I9).
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +16,89 @@ use crate::promote::{
 use crate::world::WorldManager;
 
 pub const AXOND_RPC_SCHEMA: &str = "axon.os.rpc/1";
+
+// ============================================================================
+// Peer credentials (SO_PEERCRED)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCredentials {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Retrieve peer credentials from a connected Unix stream via `SO_PEERCRED` (Linux).
+pub fn get_peer_credentials(stream: &std::os::unix::net::UnixStream) -> io::Result<PeerCredentials> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Ucred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        let mut ucred = Ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len: libc::socklen_t = std::mem::size_of::<Ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut ucred as *mut Ucred as *mut libc::c_void,
+                &mut len as *mut libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PeerCredentials {
+            pid: ucred.pid as u32,
+            uid: ucred.uid,
+            gid: ucred.gid,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SO_PEERCRED is only supported on Linux",
+        ))
+    }
+}
+
+// ============================================================================
+// Secure socket binding
+// ============================================================================
+
+/// Bind a Unix domain listener at `socket_path` with `0o600` permissions.
+/// Creates parent directories if needed; removes stale socket file if present.
+pub fn bind_secure_socket(socket_path: &std::path::Path) -> io::Result<std::os::unix::net::UnixListener> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Remove stale socket file
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = std::os::unix::net::UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+// ============================================================================
+// Epoch time helper
+// ============================================================================
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -98,6 +185,7 @@ pub struct AxondState {
     pub router: crate::route::CalibrationRouter,
     pub kv_registry: crate::model_svc::KvPrefixRegistry,
     pub shadows: crate::model_svc::ShadowSlotRegistry,
+    pub peer_sessions: HashMap<u32, String>,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -403,6 +491,58 @@ impl AxondState {
             Err("MetalFeatureDisabled: rebuild axon-os with --features metal".into())
         }
     }
+
+    /// Open a fresh `AxondState` rooted at `root_dir` with optional seed.
+    pub fn new_for_root(
+        root_dir: &std::path::Path,
+        seed_dir: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let worlds = WorldManager::open(root_dir, seed_dir)?;
+        let mut key_bytes = [0u8; 32];
+        let rng = SystemRandom::new();
+        rng.fill(&mut key_bytes)
+            .map_err(|_| io::Error::other("SystemRandom failed to generate PromotionGate key"))?;
+        let promote = PromotionGate::new(&key_bytes);
+        Ok(Self {
+            worlds,
+            sessions: SessionTable::new(),
+            slices: SlicePolicy::default(),
+            promote,
+            artifacts: ArtifactStore::new(),
+            router: crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default()),
+            kv_registry: crate::model_svc::KvPrefixRegistry::new(),
+            shadows: crate::model_svc::ShadowSlotRegistry::new(),
+            peer_sessions: HashMap::new(),
+        })
+    }
+
+    /// Return the active session for `uid`, or mint a new root session via SO_PEERCRED continuity.
+    pub fn session_for_peer_uid(&mut self, uid: u32) -> String {
+        if let Some(sid) = self.peer_sessions.get(&uid) {
+            // Verify session still exists and is active
+            if self.sessions.get(sid).map(|r| !r.revoked).unwrap_or(false) {
+                return sid.clone();
+            }
+        }
+        let lineage = format!("uid_{uid}");
+        let tenant = format!("uid_{uid}");
+        let rights: std::collections::BTreeSet<Right> = [
+            Right::WorldFork,
+            Right::SiliconGpu0,
+            Right::ShadowObserve,
+            Right::PromoteEvaluate,
+            Right::PromoteActivate,
+            Right::HarvestDataset,
+            Right::Delegate,
+        ]
+        .into_iter()
+        .collect();
+        let sess = self.sessions.mint_root(&lineage, &tenant, rights, 100_000);
+        let sid = sess.session_id.clone();
+        self.peer_sessions.insert(uid, sid.clone());
+        sid
+    }
 }
 
 // ============================================================================
@@ -456,6 +596,52 @@ pub fn rpc_call(
     let resp: RpcResponse = serde_json::from_slice(&frame)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(resp)
+}
+
+// ============================================================================
+// Server loop (Stage 1A)
+// ============================================================================
+
+/// Run the axond accept loop. Sets listener nonblocking, polls for shutdown,
+/// authenticates each peer via SO_PEERCRED, and dispatches RPC frames.
+/// Returns the number of connections handled.
+pub fn run_server_loop(
+    listener: &std::os::unix::net::UnixListener,
+    state: &mut AxondState,
+    shutdown: &AtomicBool,
+    max_connections: Option<usize>,
+) -> io::Result<usize> {
+    listener.set_nonblocking(true)?;
+    let mut handled = 0usize;
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(max) = max_connections {
+            if handled >= max {
+                break;
+            }
+        }
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                handled += 1;
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let Ok(cred) = get_peer_credentials(&stream) else {
+                    continue;
+                };
+                let sid = state.session_for_peer_uid(cred.uid);
+                // Ignore per-client disconnect or malformed-frame errors so one bad client cannot crash axond.
+                let _ = serve_authenticated_stream(state, &sid, &mut stream, now_epoch_ms());
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(handled)
 }
 
 #[cfg(test)]
@@ -534,6 +720,7 @@ mod tests {
             router: crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default()),
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
+            peer_sessions: HashMap::new(),
         }
     }
 
@@ -729,6 +916,91 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         assert!(r_cal.ok);
         assert_eq!(r_cal.result.unwrap()["samples"], 1);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_stage1a_live_af_unix_listener_so_peercred_and_shutdown() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_stage1a_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let sock = tmp.join("axond.sock");
+
+        let listener = bind_secure_socket(&sock).expect("bind_secure_socket");
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket permissions must be 0600, got {mode:o}");
+
+        let mut state = AxondState::new_for_root(&root, None).expect("new_for_root");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        let srv = std::thread::spawn(move || {
+            run_server_loop(&listener, &mut state, &shutdown_srv, None).expect("server loop")
+        });
+
+        // Client 1: authenticate via SO_PEERCRED, check status, and fork a world
+        let world_id = {
+            let mut c1 = UnixStream::connect(&sock).expect("connect client 1");
+            let st = rpc_call(&mut c1, &req(1, "session.status", serde_json::json!({}))).unwrap();
+            assert!(st.ok, "session.status failed: {:?}", st.error);
+            let fork = rpc_call(
+                &mut c1,
+                &req(
+                    2,
+                    "world.fork",
+                    serde_json::json!({ "base_gen": 0, "label": "stage1a_live" }),
+                ),
+            )
+            .unwrap();
+            assert!(fork.ok, "world.fork failed: {:?}", fork.error);
+            fork.result.unwrap()["world_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Client 2: separate connection from same UID inherits session ownership and runs task + seal
+        {
+            let mut c2 = UnixStream::connect(&sock).expect("connect client 2");
+            let tr = rpc_call(
+                &mut c2,
+                &req(
+                    3,
+                    "task.run",
+                    serde_json::json!({
+                        "world_id": world_id,
+                        "program": "/bin/sh",
+                        "args": ["-c", "grep NoNewPrivs /proc/self/status"],
+                        "timeout_ms": 5000
+                    }),
+                ),
+            )
+            .unwrap();
+            assert!(tr.ok, "task.run failed: {:?}", tr.error);
+            assert!(tr.result.unwrap()["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("NoNewPrivs:\t1"));
+
+            let seal = rpc_call(
+                &mut c2,
+                &req(
+                    4,
+                    "world.seal",
+                    serde_json::json!({ "world_id": world_id, "tag": "v1" }),
+                ),
+            )
+            .unwrap();
+            assert!(seal.ok, "world.seal failed: {:?}", seal.error);
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        let handled = srv.join().expect("server thread join");
+        assert_eq!(handled, 2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
