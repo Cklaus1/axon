@@ -2206,6 +2206,8 @@ function updateRpgHudBadges(ch){
   if (!ch) return;
   const hp = document.getElementById('hudHp');
   if (hp) hp.textContent = 'Lv ' + ch.level + ' · HP ' + ch.hp + '/' + ch.max_hp;
+  const hpf = document.getElementById('hudHpFill');
+  if (hpf) { const pct = ch.max_hp > 0 ? Math.max(0, Math.min(100, Math.round(ch.hp / ch.max_hp * 100))) : 0; hpf.style.width = pct + '%'; }
   const hg = document.getElementById('hudGold');
   if (hg) hg.textContent = 'Gold ' + ch.gold;
   if (ch.equipment && ch.equipment.weapon) updateEquippedWeaponVisual(ch.equipment.weapon);
@@ -2711,18 +2713,17 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.65, starterCar.z];
-    yaw = -2.35; pitch = 0.07; dist = 3.05;
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.62, starterCar.z];
+    yaw = -2.95; pitch = 0.06; dist = 3.05;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 22.4; playerZ = -21.4; playerY = groundHeightAt(playerX, playerZ);
+    playerX = 21.6; playerZ = -16.8; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [23.2, groundHeightAt(23.2, -19.6) + 1.35, -19.6];
-    yaw = 2.62; pitch = 0.15; dist = 5.2;
+    goalTarget = target = [22.9, groundHeightAt(22.9, -17.4) + 1.35, -17.4];
+    yaw = -1.08; pitch = 0.14; dist = 5.1;
     window.rpgFight('boss_arena_champion', 'aether_slash');
-    __cereSyncCameraPresetSync();
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
   __cereSyncCameraPresetSync();
