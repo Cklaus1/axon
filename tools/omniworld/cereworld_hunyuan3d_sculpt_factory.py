@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""CereWorld Hunyuan3D-2mini-Turbo + Z-Image-Turbo Sculpted PBR 3D Asset Factory (GPU 0 Only).
+
+Upgrades CereWorld's hero, companion, NPC, boss, and GT coupe `.glb` assets from procedural
+lathe geometry to true sculpted watertight 3D meshes generated strictly on GPU 0:
+  - Stage A (`Tongyi-MAI/Z-Image-Turbo`, bfloat16, GPU 0): Renders crisp 1024x1024 full-body
+    A-pose / profile studio concept sheets on a pure white background.
+  - Stage B (`tencent/Hunyuan3D-2mini` `hunyuan3d-dit-v2-mini-turbo`, fp16, GPU 0): Sculpts
+    watertight 3D meshes in ~5s each, cleans floaters, decimates cleanly to ~4,200 triangles
+    via `fast_simplification` (~160-240 KB/GLB), aligns feet/tires flush at `y = 0.0` facing
+    `+Z`, projects orthographic front/back (or side-symmetric for vehicles) JPEG PBR textures
+    + derived normal maps, and auto-skins all 6 humanoid meshes onto our 9-bone skeleton
+    with 5 embedded `AnimationClip`s (`Walk`, `Idle`, `AttackSlash`, `SpellCast`, `DodgeJump`).
+
+Strictly GPU 0 / CPU only. Hard-refuses GPU-1 tokens and frozen baseline files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+# Reuse verified glTF 2.0 binary packer & quaternion helpers from our existing GLB factory
+_OMNI_DIR = str(Path(__file__).resolve().parent)
+if _OMNI_DIR not in sys.path:
+    sys.path.insert(0, _OMNI_DIR)
+from cereworld_skinned_glb_factory import _derive_normal_png, _pack_glb, _quat_x, _quat_y  # type: ignore[import-not-found]
+
+FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = ("cuda:1", "gpu1", "gpu-1", "cere-t4", "prod-t4", ":18307", ":18308")
+FROZEN_BASELINES: frozenset[str] = frozenset(
+    {"axon_tools_perf_baseline.json", "trainbench_baseline.json", "trainbench_track_b_baseline.json"}
+)
+
+DEFAULT_MEDIA_DIR = Path("/var/lib/axon-forge/media")
+DEFAULT_ZIMAGE_DIR = Path("/mnt/nas/Models/hf-research/Tongyi-MAI--Z-Image-Turbo")
+DEFAULT_HY3D_DIR = Path("/mnt/nas/Models/hf-research/tencent--Hunyuan3D-2mini")
+DEFAULT_VENV_PY = Path("/opt/cere-layerb-venv/bin/python")
+DEFAULT_HY3D_REPO = Path("/opt/cere-hunyuan3d")
+
+ASSET_SPECS: list[dict[str, Any]] = [
+    {
+        "id": "kael_hero_3d",
+        "kind": "humanoid",
+        "target_height": 1.82,
+        "target_tris": 4200,
+        "seed": 4101,
+        "back_rgb": (20, 68, 56),
+        "hair_rgb": (34, 28, 26),
+        "roughness": 0.44,
+        "metallic": 0.28,
+        "prompt": (
+            "Full body character turnaround front view in clean A-pose, stylized AAA fantasy RPG adventurer hero "
+            "in Genshin Impact and World of Warcraft Dragonflight art style, handsome detailed face, dark windswept hair, "
+            "sculpted midnight-navy and gold filigree leather cuirass, emerald green traveler cloak, armored gauntlets, "
+            "tall dark leather boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "melete_guardian_hero",
+        "kind": "humanoid",
+        "target_height": 1.88,
+        "target_tris": 4500,
+        "seed": 4202,
+        "back_rgb": (24, 96, 88),
+        "hair_rgb": (175, 212, 218),
+        "roughness": 0.38,
+        "metallic": 0.32,
+        "prompt": (
+            "Full body character front view in clean A-pose, ethereal stylized AAA fantasy guardian heroine "
+            "in Genshin Impact and Zelda art style, serene expressive female face, flowing silver-teal hair, "
+            "luminous emerald crystal chest crest, sculpted teal silver and gold layered ceremonial robes and mantle, "
+            "standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "crimson_coupe_hero",
+        "kind": "vehicle",
+        "target_length": 4.15,
+        "target_tris": 5200,
+        "seed": 4303,
+        "back_rgb": (178, 22, 28),
+        "hair_rgb": (24, 34, 48),
+        "roughness": 0.16,
+        "metallic": 0.65,
+        "prompt": (
+            "Clean pure side profile view of a sleek stylized AAA crimson red GT sports car coupe "
+            "in Rocket League and Forza Horizon stylized art direction, glossy cherry red metallic paint, "
+            "sculpted aerodynamic fenders, dark tinted sapphire glass cockpit canopy, carbon fiber rear GT wing spoiler, "
+            "two detailed 5-spoke silver alloy wheels with black rubber tires visible in side profile, "
+            "centered horizontally, isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "lyra_npc_3d",
+        "kind": "humanoid",
+        "target_height": 1.76,
+        "target_tris": 3800,
+        "seed": 4404,
+        "back_rgb": (36, 56, 114),
+        "hair_rgb": (64, 42, 34),
+        "roughness": 0.48,
+        "metallic": 0.22,
+        "prompt": (
+            "Full body character front view in clean A-pose, stylized AAA fantasy astronomer sage woman "
+            "in Genshin Impact art style, warm friendly face, sapphire blue and starlight gold embroidered scholar coat, "
+            "brown leather boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "sable_npc_3d",
+        "kind": "humanoid",
+        "target_height": 1.80,
+        "target_tris": 3800,
+        "seed": 4505,
+        "back_rgb": (118, 42, 36),
+        "hair_rgb": (40, 32, 28),
+        "roughness": 0.50,
+        "metallic": 0.25,
+        "prompt": (
+            "Full body character front view in clean A-pose, stylized AAA medieval fantasy bazaar merchant artisan "
+            "in World of Warcraft Dragonflight art style, expressive face, rich crimson-burgundy and warm brass trimmed coat, "
+            "leather satchel belt, sturdy adventurer boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "orion_npc_3d",
+        "kind": "humanoid",
+        "target_height": 1.85,
+        "target_tris": 3800,
+        "seed": 4606,
+        "back_rgb": (38, 72, 48),
+        "hair_rgb": (54, 44, 34),
+        "roughness": 0.42,
+        "metallic": 0.45,
+        "prompt": (
+            "Full body character front view in clean A-pose, stylized AAA fantasy town sentinel ranger knight "
+            "in World of Warcraft Dragonflight art style, bronze and forest-green sculpted steel pauldrons and breastplate, "
+            "sturdy armored greaves and boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "boss_sentinel_3d",
+        "kind": "humanoid",
+        "target_height": 2.32,
+        "target_tris": 4600,
+        "seed": 4707,
+        "back_rgb": (36, 22, 30),
+        "hair_rgb": (24, 24, 30),
+        "roughness": 0.34,
+        "metallic": 0.62,
+        "prompt": (
+            "Full body character front view in clean A-pose, towering stylized AAA dark fantasy raid boss knight "
+            "in World of Warcraft art style, obsidian black plate armor with glowing crimson-amber runes, "
+            "crowned horned steel helm, massive jagged shoulder pauldrons, heavy armored gauntlets and greaves, "
+            "standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+]
+
+
+class HunyuanFactorySafetyError(ValueError):
+    """Raised when a forbidden GPU-1 device/path or frozen baseline file is passed."""
+
+
+def assert_safe_target(value: str | Path) -> str:
+    s = str(value)
+    low = s.lower()
+    for tok in FORBIDDEN_GPU1_TOKENS:
+        if tok in low:
+            raise HunyuanFactorySafetyError(f"Refusing forbidden GPU-1 target {s!r}")
+    if Path(s).name in FROZEN_BASELINES:
+        raise HunyuanFactorySafetyError(f"Refusing frozen baseline file {s!r}")
+    return s
+
+
+def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Flood-fill remove pure white studio background from image borders and return RGBA + tight bbox."""
+    arr = np.asarray(rgb_img.convert("RGB"), dtype=np.uint8)
+    h, w, _ = arr.shape
+    is_white = (arr[:, :, 0] >= thresh) & (arr[:, :, 1] >= thresh) & (arr[:, :, 2] >= thresh)
+    bg = np.zeros((h, w), dtype=bool)
+    # Seed BFS from all 4 image edges
+    stack: list[tuple[int, int]] = []
+    for x in range(w):
+        if is_white[0, x]:
+            bg[0, x] = True
+            stack.append((0, x))
+        if is_white[h - 1, x]:
+            bg[h - 1, x] = True
+            stack.append((h - 1, x))
+    for y in range(h):
+        if is_white[y, 0] and not bg[y, 0]:
+            bg[y, 0] = True
+            stack.append((y, 0))
+        if is_white[y, w - 1] and not bg[y, w - 1]:
+            bg[y, w - 1] = True
+            stack.append((y, w - 1))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_white[ny, nx]:
+                bg[ny, nx] = True
+                stack.append((ny, nx))
+
+    alpha = np.where(bg, 0, 255).astype(np.uint8)
+    # Soft 1px edge feathering
+    alpha_img = Image.fromarray(alpha, mode="L").filter(ImageFilter.GaussianBlur(radius=0.8))
+    rgba = Image.merge("RGBA", (*rgb_img.convert("RGB").split(), alpha_img))
+    ys, xs = np.where(~bg)
+    if xs.size == 0 or ys.size == 0:
+        bbox = (0, 0, w, h)
+    else:
+        bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    return rgba, bbox
+
+
+def build_front_back_atlas(
+    front_crop: Image.Image,
+    *,
+    back_rgb: tuple[int, int, int],
+    hair_rgb: tuple[int, int, int],
+    is_vehicle: bool = False,
+) -> tuple[bytes, bytes]:
+    """Create a compact 1024x512 JPEG PBR atlas (left=front/side studio render, right=clean back cloak/body)."""
+    atlas = Image.new("RGB", (1024, 512), back_rgb)
+    f_res = front_crop.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    atlas.paste(f_res, (0, 0))
+    if is_vehicle:
+        # Mirror sleek vehicle profile cleanly for opposite side
+        atlas.paste(f_res.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (512, 0))
+    else:
+        # Clean back half: hair on top 22%, cloak/armor gradient below — zero face printed on back!
+        dr = ImageDraw.Draw(atlas)
+        dr.rectangle([512, 0, 1024, 118], fill=hair_rgb)
+        dr.rectangle([512, 118, 1024, 410], fill=back_rgb)
+        boot = tuple(max(12, int(c * 0.42)) for c in back_rgb)
+        dr.rectangle([512, 410, 1024, 512], fill=boot)
+        # Subtle woven vertical fold shading on back cape
+        for x in range(512, 1024, 16):
+            delta = 9 if ((x - 512) // 16) % 2 == 0 else -8
+            col = tuple(max(0, min(255, c + delta)) for c in back_rgb)
+            dr.line([(x, 118), (x, 410)], fill=col, width=5)
+        atlas = atlas.filter(ImageFilter.SMOOTH_MORE)
+        # Restore crisp unblurred front half
+        atlas.paste(f_res, (0, 0))
+
+    alb_buf = io.BytesIO()
+    atlas.save(alb_buf, format="JPEG", quality=86, optimize=True)
+    nrm_bytes = _derive_normal_png(atlas, strength=1.8, fmt="JPEG", quality=82)
+    return alb_buf.getvalue(), nrm_bytes
+
+
+def project_uvs_and_autoskin(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    *,
+    is_humanoid: bool,
+    target_size: float,
+) -> tuple[dict[str, np.ndarray], list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+    """Normalize sculpted mesh, compute smooth normals, front/back UVs, and 9-bone humanoid skinning."""
+    v = np.asarray(verts, dtype=np.float32).copy()
+    f = np.asarray(faces, dtype=np.uint32).copy()
+
+    # Center X/Z and place bottom flush at y=0.0
+    vmin = v.min(axis=0)
+    vmax = v.max(axis=0)
+    ext = np.maximum(vmax - vmin, 1e-5)
+
+    if is_humanoid:
+        # Ensure tallest axis is Y; if Hunyuan output is slightly Z-up, rotate cleanly
+        if ext[2] > ext[1] * 1.15:
+            v = v[:, [0, 2, 1]]
+            v[:, 2] *= -1.0
+            vmin, vmax = v.min(axis=0), v.max(axis=0)
+            ext = np.maximum(vmax - vmin, 1e-5)
+        sc = float(target_size) / float(ext[1])
+    else:
+        # Vehicle: longest horizontal axis becomes Z (forward/back), shortest vertical is Y
+        if ext[0] > ext[2] * 1.05:
+            # Rotate +90 deg around Y so car length aligns along +Z
+            v = np.stack([-v[:, 2], v[:, 1], v[:, 0]], axis=-1)
+            vmin, vmax = v.min(axis=0), v.max(axis=0)
+            ext = np.maximum(vmax - vmin, 1e-5)
+        sc = float(target_size) / float(max(ext[2], 1e-5))
+
+    v = v * sc
+    vmin = v.min(axis=0)
+    vmax = v.max(axis=0)
+    cx = 0.5 * (vmin[0] + vmax[0])
+    cz = 0.5 * (vmin[2] + vmax[2])
+    v[:, 0] -= cx
+    v[:, 1] -= vmin[1]  # Feet / tires flush at y = 0.0!
+    v[:, 2] -= cz
+
+    # Smooth vertex normals
+    nrm = np.zeros_like(v, dtype=np.float32)
+    v0p, v1p, v2p = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    fn = np.cross(v1p - v0p, v2p - v0p)
+    for col in range(3):
+        np.add.at(nrm, f[:, col], fn)
+    nlen = np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-6
+    nrm = (nrm / nlen).astype(np.float32)
+
+    # Orthographic front/back (or left/right for vehicle) UV projection into 1024x512 atlas!
+    vmin2, vmax2 = v.min(axis=0), v.max(axis=0)
+    span_x = max(float(vmax2[0] - vmin2[0]), 1e-4)
+    span_y = max(float(vmax2[1] - vmin2[1]), 1e-4)
+    span_z = max(float(vmax2[2] - vmin2[2]), 1e-4)
+    uv = np.zeros((v.shape[0], 2), dtype=np.float32)
+
+    if is_humanoid:
+        u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
+        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
+        is_back = nrm[:, 2] < -0.18
+        uv[:, 0] = np.where(is_back, 0.52 + u_local * 0.46, 0.02 + u_local * 0.46)
+        uv[:, 1] = v_local
+    else:
+        # Side-profile projection along Z (length) & Y (height)
+        u_local = np.clip((v[:, 2] - vmin2[2]) / span_z, 0.02, 0.98)
+        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
+        is_right = nrm[:, 0] >= 0.0
+        uv[:, 0] = np.where(is_right, 0.02 + u_local * 0.46, 0.52 + (1.0 - u_local) * 0.46)
+        uv[:, 1] = v_local
+
+    arrays: dict[str, np.ndarray] = {
+        "pos": v.astype(np.float32),
+        "nrm": nrm.astype(np.float32),
+        "uv": uv.astype(np.float32),
+        "idx": f.reshape(-1).astype(np.uint32),
+    }
+
+    if not is_humanoid:
+        return arrays, None, None
+
+    # Automatic smooth 9-bone skeletal skinning for humanoid meshes!
+    H = float(vmax2[1])
+    S = H / 1.88
+    joints = [
+        {"name": "Pelvis", "world": (0.0, 0.49 * H, 0.0), "rel": (0.0, 0.49 * H, 0.0), "children": [1, 5, 6, 7]},
+        {"name": "Torso", "world": (0.0, 0.66 * H, 0.0), "rel": (0.0, 0.17 * H, 0.0), "children": [2, 3, 4, 8]},
+        {"name": "Head", "world": (0.0, 0.85 * H, 0.0), "rel": (0.0, 0.19 * H, 0.0), "children": []},
+        {"name": "ArmL", "world": (-0.18 * H, 0.76 * H, 0.0), "rel": (-0.18 * H, 0.10 * H, 0.0), "children": []},
+        {"name": "ArmR", "world": (0.18 * H, 0.76 * H, 0.0), "rel": (0.18 * H, 0.10 * H, 0.0), "children": []},
+        {"name": "LegL", "world": (-0.07 * H, 0.47 * H, 0.0), "rel": (-0.07 * H, -0.02 * H, 0.0), "children": []},
+        {"name": "LegR", "world": (0.07 * H, 0.47 * H, 0.0), "rel": (0.07 * H, -0.02 * H, 0.0), "children": []},
+        {"name": "Cape", "world": (0.0, 0.72 * H, -0.10 * H), "rel": (0.0, 0.23 * H, -0.10 * H), "children": []},
+        {"name": "Weapon", "world": (0.08 * H, 0.68 * H, -0.12 * H), "rel": (0.08 * H, 0.02 * H, -0.12 * H), "children": []},
+    ]
+
+    yn = v[:, 1] / max(H, 1e-4)
+    xn = v[:, 0] / max(0.5 * span_x, 1e-4)
+    j_arr = np.zeros((v.shape[0], 4), dtype=np.uint8)
+    w_arr = np.zeros((v.shape[0], 4), dtype=np.float32)
+
+    for i in range(v.shape[0]):
+        yi = float(yn[i])
+        xi = float(xn[i])
+        if yi >= 0.82:
+            # Head blended smoothly with Torso at neck
+            t = min(1.0, max(0.0, (yi - 0.82) / 0.07))
+            j_arr[i, 0], j_arr[i, 1] = 2, 1
+            w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
+        elif yi < 0.47:
+            # Left / Right leg with smooth hip blend near pelvis
+            leg = 5 if xi < 0.0 else 6
+            t = min(1.0, max(0.0, (0.47 - yi) / 0.08))
+            j_arr[i, 0], j_arr[i, 1] = leg, 0
+            w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
+        elif abs(xi) > 0.42 and yi >= 0.47:
+            # Left / Right arms blended cleanly into shoulders
+            arm = 3 if xi < 0.0 else 4
+            t = min(1.0, max(0.0, (abs(xi) - 0.42) / 0.18))
+            j_arr[i, 0], j_arr[i, 1] = arm, 1
+            w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
+        else:
+            # Torso / Pelvis core
+            t = min(1.0, max(0.0, (yi - 0.47) / 0.14))
+            j_arr[i, 0], j_arr[i, 1] = 1, 0
+            w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
+
+    arrays["joints"] = j_arr
+    arrays["weights"] = w_arr
+
+    animations = [
+        {
+            "name": "Walk",
+            "times": [0.0, 0.25, 0.50, 0.75, 1.0],
+            "tracks": [
+                {"joint": 5, "quats": [_quat_x(0.0), _quat_x(0.42), _quat_x(0.0), _quat_x(-0.42), _quat_x(0.0)]},
+                {"joint": 6, "quats": [_quat_x(0.0), _quat_x(-0.42), _quat_x(0.0), _quat_x(0.42), _quat_x(0.0)]},
+                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(-0.32), _quat_x(0.0), _quat_x(0.32), _quat_x(0.0)]},
+                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(0.32), _quat_x(0.0), _quat_x(-0.32), _quat_x(0.0)]},
+            ],
+        },
+        {
+            "name": "Idle",
+            "times": [0.0, 1.2, 2.4],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(0.025), _quat_x(0.0)]},
+                {"joint": 2, "quats": [_quat_y(-0.07), _quat_y(0.07), _quat_y(-0.07)]},
+            ],
+        },
+        {
+            "name": "AttackSlash",
+            "times": [0.0, 0.14, 0.28, 0.50],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_y(0.0), _quat_y(-0.38), _quat_y(0.48), _quat_y(0.0)]},
+                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(-1.65), _quat_x(0.85), _quat_x(0.0)]},
+                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(0.35), _quat_x(-0.28), _quat_x(0.0)]},
+            ],
+        },
+        {
+            "name": "SpellCast",
+            "times": [0.0, 0.22, 0.45, 0.72],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(-0.15), _quat_x(0.12), _quat_x(0.0)]},
+                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(-1.35), _quat_x(-0.95), _quat_x(0.0)]},
+                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(-1.35), _quat_x(-0.95), _quat_x(0.0)]},
+            ],
+        },
+        {
+            "name": "DodgeJump",
+            "times": [0.0, 0.18, 0.38, 0.58],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(0.28), _quat_x(-0.12), _quat_x(0.0)]},
+                {"joint": 5, "quats": [_quat_x(0.0), _quat_x(-0.62), _quat_x(0.28), _quat_x(0.0)]},
+                {"joint": 6, "quats": [_quat_x(0.0), _quat_x(-0.45), _quat_x(-0.18), _quat_x(0.0)]},
+            ],
+        },
+    ]
+    _ = S
+    return arrays, joints, animations
+
+
+def _run_gpu0_sculpt_worker(
+    specs: list[dict[str, Any]],
+    work_dir: Path,
+    *,
+    zimage_dir: Path = DEFAULT_ZIMAGE_DIR,
+    hy3d_dir: Path = DEFAULT_HY3D_DIR,
+    venv_py: Path = DEFAULT_VENV_PY,
+    hy3d_repo: Path = DEFAULT_HY3D_REPO,
+) -> dict[str, Any]:
+    """Run Stage A (Z-Image-Turbo) then Stage B (Hunyuan3D-2mini-Turbo) strictly on GPU 0."""
+    for p in (zimage_dir, hy3d_dir, work_dir):
+        assert_safe_target(p)
+
+    worker_code = r"""
+import gc, json, os, sys, time
+from pathlib import Path
+import numpy as np
+from PIL import Image
+import torch
+import fast_simplification
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+cfg = json.loads(sys.argv[1])
+work_dir = Path(cfg["work_dir"])
+device = "cuda:0"
+
+# Stage A: Z-Image-Turbo Studio Concept Renders (bfloat16 on GPU 0)
+t0 = time.perf_counter()
+from diffusers import ZImagePipeline
+zpipe = ZImagePipeline.from_pretrained(cfg["zimage_dir"], torch_dtype=torch.bfloat16, local_files_only=True).to(device)
+z_times = {}
+for sp in cfg["specs"]:
+    out_png = work_dir / f"{sp['id']}_studio.png"
+    if not out_png.exists():
+        st = time.perf_counter()
+        gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
+        img = zpipe(
+            prompt=sp["prompt"],
+            height=1024,
+            width=1024,
+            num_inference_steps=9,
+            guidance_scale=0.0,
+            generator=gen,
+        ).images[0]
+        img.save(out_png)
+        z_times[sp["id"]] = round(time.perf_counter() - st, 2)
+del zpipe
+gc.collect()
+torch.cuda.empty_cache()
+
+# Stage B: Hunyuan3D-2mini-Turbo Watertight Sculpted Mesh Generation (fp16 on GPU 0)
+t1 = time.perf_counter()
+from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline, FloaterRemover, DegenerateFaceRemover
+hpipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+    cfg["hy3d_dir"],
+    subfolder="hunyuan3d-dit-v2-mini-turbo",
+    device=device,
+    dtype=torch.float16,
+    use_safetensors=True,
+    variant="fp16",
+)
+floater_rm = FloaterRemover()
+degen_rm = DegenerateFaceRemover()
+
+def make_rgba_cutout(path):
+    im = Image.open(path).convert("RGB")
+    arr = np.asarray(im, dtype=np.uint8)
+    h, w, _ = arr.shape
+    is_w = (arr[:, :, 0] >= 232) & (arr[:, :, 1] >= 232) & (arr[:, :, 2] >= 232)
+    bg = np.zeros((h, w), dtype=bool)
+    st = []
+    for x in range(w):
+        if is_w[0, x]: bg[0, x] = True; st.append((0, x))
+        if is_w[h-1, x]: bg[h-1, x] = True; st.append((h-1, x))
+    for y in range(h):
+        if is_w[y, 0] and not bg[y, 0]: bg[y, 0] = True; st.append((y, 0))
+        if is_w[y, w-1] and not bg[y, w-1]: bg[y, w-1] = True; st.append((y, w-1))
+    while st:
+        cy, cx = st.pop()
+        for ny, nx in ((cy-1,cx),(cy+1,cx),(cy,cx-1),(cy,cx+1)):
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_w[ny, nx]:
+                bg[ny, nx] = True; st.append((ny, nx))
+    alpha = np.where(bg, 0, 255).astype(np.uint8)
+    ys, xs = np.where(~bg)
+    if xs.size > 100 and ys.size > 100:
+        pad = 24
+        x0, y0 = max(0, int(xs.min())-pad), max(0, int(ys.min())-pad)
+        x1, y1 = min(w, int(xs.max())+pad), min(h, int(ys.max())+pad)
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+    rgba = Image.merge("RGBA", (*im.split(), Image.fromarray(alpha, mode="L"))).crop((x0, y0, x1, y1))
+    # Pad to square for clean Hunyuan3D conditioning
+    side = max(rgba.width, rgba.height)
+    sq = Image.new("RGBA", (side, side), (255, 255, 255, 0))
+    sq.paste(rgba, ((side - rgba.width)//2, (side - rgba.height)//2))
+    return sq.resize((518, 518), Image.Resampling.LANCZOS), (x0, y0, x1, y1)
+
+mesh_info = []
+for sp in cfg["specs"]:
+    st = time.perf_counter()
+    studio_png = work_dir / f"{sp['id']}_studio.png"
+    rgba_sq, bbox = make_rgba_cutout(studio_png)
+    rgba_sq.save(work_dir / f"{sp['id']}_cutout.png")
+    gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
+    mesh = hpipe(
+        image=rgba_sq,
+        num_inference_steps=10,
+        guidance_scale=5.0,
+        octree_resolution=256,
+        num_chunks=8000,
+        generator=gen,
+        output_type="trimesh",
+        enable_pbar=False,
+    )[0]
+    mesh = floater_rm(mesh)
+    mesh = degen_rm(mesh)
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    raw_tris = int(faces.shape[0])
+    target_tris = int(sp["target_tris"])
+    if raw_tris > target_tris:
+        ratio = max(0.05, min(0.98, 1.0 - (target_tris / float(raw_tris))))
+        verts, faces = fast_simplification.simplify(verts, faces, target_reduction=ratio)
+    np.savez_compressed(work_dir / f"{sp['id']}_mesh.npz", verts=verts.astype(np.float32), faces=faces.astype(np.uint32))
+    mesh_info.append({
+        "id": sp["id"],
+        "bbox": list(bbox),
+        "raw_tris": raw_tris,
+        "decimated_tris": int(faces.shape[0]),
+        "verts": int(verts.shape[0]),
+        "wall_s": round(time.perf_counter() - st, 2),
+    })
+
+print(json.dumps({
+    "ok": True,
+    "zimage_wall_s": round(t1 - t0, 2),
+    "hy3d_wall_s": round(time.perf_counter() - t1, 2),
+    "meshes": mesh_info,
+}))
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env["PYTHONPATH"] = f"{hy3d_repo}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    cp = subprocess.run(
+        [
+            str(venv_py),
+            "-c",
+            worker_code,
+            json.dumps({"zimage_dir": str(zimage_dir), "hy3d_dir": str(hy3d_dir), "work_dir": str(work_dir), "specs": specs}),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=420,
+    )
+    if cp.returncode != 0:
+        raise RuntimeError(f"GPU-0 Hunyuan3D worker failed rc={cp.returncode}: {cp.stderr[-1500:]}")
+    lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError(f"GPU-0 Hunyuan3D worker produced no JSON: {cp.stderr[-800:]}")
+    return json.loads(lines[-1])
+
+
+def build_sculpted_glbs(
+    media_dir: Path = DEFAULT_MEDIA_DIR,
+    *,
+    only_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    assert_safe_target(media_dir)
+    media_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = media_dir / "glb_backup_lathe"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    refs_dir = media_dir / "sculpt_refs"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+
+    specs = [s for s in ASSET_SPECS if not only_ids or s["id"] in only_ids]
+    t0 = time.perf_counter()
+    worker_out = _run_gpu0_sculpt_worker(specs, refs_dir)
+    bbox_map = {m["id"]: tuple(m["bbox"]) for m in worker_out["meshes"]}
+
+    built: list[dict[str, Any]] = []
+    for sp in specs:
+        aid = sp["id"]
+        npz = np.load(refs_dir / f"{aid}_mesh.npz")
+        verts, faces = npz["verts"], npz["faces"]
+        studio_img = Image.open(refs_dir / f"{aid}_studio.png").convert("RGB")
+        bx0, by0, bx1, by1 = bbox_map.get(aid, (0, 0, studio_img.width, studio_img.height))
+        crop = studio_img.crop((bx0, by0, bx1, by1))
+
+        is_hum = sp["kind"] == "humanoid"
+        target_sz = float(sp["target_height"] if is_hum else sp["target_length"])
+        arrays, joints, anims = project_uvs_and_autoskin(verts, faces, is_humanoid=is_hum, target_size=target_sz)
+        alb_jpg, nrm_jpg = build_front_back_atlas(
+            crop,
+            back_rgb=sp["back_rgb"],
+            hair_rgb=sp["hair_rgb"],
+            is_vehicle=not is_hum,
+        )
+        glb_bytes = _pack_glb(
+            arrays,
+            alb_jpg,
+            normal_png=nrm_jpg,
+            albedo_mime="image/jpeg",
+            normal_mime="image/jpeg",
+            roughness=float(sp["roughness"]),
+            metallic=float(sp["metallic"]),
+            skeleton_joints=joints,
+            animations=anims,
+        )
+        out_glb = media_dir / f"{aid}.glb"
+        if out_glb.exists() and not (backup_dir / out_glb.name).exists():
+            shutil.copy2(out_glb, backup_dir / out_glb.name)
+        out_glb.write_bytes(glb_bytes)
+
+        # Also update melete_guardian_rigged.glb alongside melete_guardian_hero.glb
+        if aid == "melete_guardian_hero":
+            rig_glb = media_dir / "melete_guardian_rigged.glb"
+            if rig_glb.exists() and not (backup_dir / rig_glb.name).exists():
+                shutil.copy2(rig_glb, backup_dir / rig_glb.name)
+            rig_glb.write_bytes(glb_bytes)
+
+        built.append({
+            "id": aid,
+            "kind": sp["kind"],
+            "glb_kb": round(len(glb_bytes) / 1024.0, 1),
+            "tris": int(faces.shape[0]),
+            "skinned": is_hum,
+            "path": str(out_glb),
+        })
+
+    # Stitch studio reference contact sheet
+    sheet_path = refs_dir / "studio_refs_contact_sheet.png"
+    cols = 4
+    rows = (len(specs) + cols - 1) // cols
+    tw, th = 320, 350
+    sheet = Image.new("RGB", (cols * tw, rows * th), (12, 18, 30))
+    dr = ImageDraw.Draw(sheet)
+    for i, sp in enumerate(specs):
+        r, c = divmod(i, cols)
+        p = refs_dir / f"{sp['id']}_studio.png"
+        if p.exists():
+            with Image.open(p) as im:
+                rgb = im.convert("RGB").resize((tw - 16, tw - 16), Image.Resampling.LANCZOS)
+                sheet.paste(rgb, (c * tw + 8, r * th + 28))
+        dr.rectangle([c * tw, r * th, (c + 1) * tw, r * th + 24], fill=(15, 29, 48))
+        dr.text((c * tw + 8, r * th + 6), sp["id"], fill=(94, 234, 212))
+    sheet.save(sheet_path)
+
+    return {
+        "schema": "cereworld.hunyuan3d_sculpt_factory.v1",
+        "ok": True,
+        "total_wall_s": round(time.perf_counter() - t0, 2),
+        "zimage_wall_s": worker_out["zimage_wall_s"],
+        "hy3d_wall_s": worker_out["hy3d_wall_s"],
+        "total_glb_kb": round(sum(b["glb_kb"] for b in built), 1),
+        "studio_contact_sheet_png": str(sheet_path),
+        "assets": built,
+    }
+
+
+def run_self_test() -> dict[str, Any]:
+    wrong_acc = 0
+    checks: dict[str, bool] = {}
+
+    # 1. GPU-1 and frozen baseline refusal
+    refused = True
+    for bad in ("cuda:1", "/opt/cere/prod-t4/x.glb", "trainbench_track_b_baseline.json"):
+        try:
+            assert_safe_target(bad)
+            refused = False
+        except HunyuanFactorySafetyError:
+            pass
+    checks["gpu1_and_baseline_refused"] = refused
+    if not refused:
+        wrong_acc += 1
+
+    # 2. Pure white border flood-fill segmentation
+    img = Image.new("RGB", (128, 128), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle([32, 16, 96, 112], fill=(40, 120, 100))
+    rgba, bbox = remove_white_studio_background(img)
+    checks["white_bg_cutout_ok"] = rgba.mode == "RGBA" and bbox == (32, 16, 97, 113)
+    if not checks["white_bg_cutout_ok"]:
+        wrong_acc += 1
+
+    # 3. Synthetic mesh UV projection, 9-bone auto-skinning weights sum to 1.0, and valid GLB pack
+    verts = np.array(
+        [
+            [-0.4, 0.0, 0.1], [0.4, 0.0, 0.1], [0.0, 1.8, 0.1],
+            [-0.4, 0.0, -0.1], [0.4, 0.0, -0.1], [0.0, 1.8, -0.1],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2], [4, 3, 5], [0, 3, 2], [1, 2, 4]], dtype=np.uint32)
+    arrays, joints, anims = project_uvs_and_autoskin(verts, faces, is_humanoid=True, target_size=1.82)
+    w_sums = arrays["weights"].sum(axis=1)
+    alb, nrm = build_front_back_atlas(img, back_rgb=(20, 70, 60), hair_rgb=(30, 25, 25), is_vehicle=False)
+    glb = _pack_glb(arrays, alb, normal_png=nrm, albedo_mime="image/jpeg", normal_mime="image/jpeg", skeleton_joints=joints, animations=anims)
+    checks["autoskin_and_glb_valid"] = (
+        abs(float(arrays["pos"][:, 1].min())) < 1e-4
+        and np.allclose(w_sums, 1.0, atol=1e-4)
+        and joints is not None and len(joints) == 9
+        and anims is not None and len(anims) == 5
+        and glb[:4] == b"glTF"
+    )
+    if not checks["autoskin_and_glb_valid"]:
+        wrong_acc += 1
+
+    return {
+        "schema": "cereworld.hunyuan3d_sculpt_factory.selftest.v1",
+        "self_test_pass": wrong_acc == 0,
+        "WrongAcc": wrong_acc,
+        "checks": checks,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CereWorld Hunyuan3D-2mini-Turbo Sculpted PBR 3D Factory (GPU 0)")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument("--media-dir", default=str(DEFAULT_MEDIA_DIR))
+    ap.add_argument("--only", nargs="*", default=None)
+    args = ap.parse_args()
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res["self_test_pass"] else 1
+    if args.build:
+        res = build_sculpted_glbs(Path(args.media_dir), only_ids=args.only)
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
