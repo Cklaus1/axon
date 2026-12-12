@@ -69,6 +69,28 @@ DEFAULT_CHAT_CONFIG: dict[str, Any] = {
     "slow_mode_s": 0,
 }
 
+DEFAULT_I18N_CONFIG: dict[str, Any] = {
+    "default_locale": "en",
+    "supported_locales": ["en", "es", "ja", "pt", "ko", "de", "fr"],
+    "auto_translate_chat": True,
+    "regional_affinity": {"NA": 1.0, "EU": 1.0, "LATAM": 1.0, "APAC": 1.0, "JP": 1.0, "KR": 1.0},
+    "strings": {
+        "en": {"play_cta": "Play Now", "zone_sanctum": "Sanctum", "quests": "Quests"},
+        "es": {"play_cta": "Jugar Ahora", "zone_sanctum": "Santuario", "quests": "Misiones"},
+        "ja": {"play_cta": "今すぐプレイ", "zone_sanctum": "聖域", "quests": "クエスト"},
+        "pt": {"play_cta": "Jogar Agora", "zone_sanctum": "Santuário", "quests": "Missões"},
+        "ko": {"play_cta": "지금 플레이", "zone_sanctum": "성소", "quests": "퀘스트"},
+        "de": {"play_cta": "Jetzt Spielen", "zone_sanctum": "Sanktum", "quests": "Quests"},
+        "fr": {"play_cta": "Jouer", "zone_sanctum": "Sanctuaire", "quests": "Quêtes"},
+    },
+}
+
+DEFAULT_WORLD_REGION_AFFINITY: dict[str, dict[str, float]] = {
+    "aethergate_frontier": {"NA": 1.35, "EU": 1.25, "LATAM": 1.05, "APAC": 1.15, "JP": 1.05, "KR": 1.40},
+    "sunset_speedway": {"NA": 1.20, "EU": 1.20, "LATAM": 1.45, "APAC": 1.10, "JP": 0.95, "KR": 1.05},
+    "zen_sanctuary": {"NA": 1.00, "EU": 1.10, "LATAM": 0.95, "APAC": 1.30, "JP": 1.55, "KR": 1.20},
+}
+
 DEFAULT_EXPERIMENTS: list[dict[str, Any]] = [
     {
         "id": "exp_opening_atmos",
@@ -184,6 +206,13 @@ def validate_worldpack(pack: dict[str, Any]) -> dict[str, Any]:
             elif ck in DEFAULT_CHAT_CONFIG and isinstance(DEFAULT_CHAT_CONFIG[ck], (int, float)):
                 canon_chat[ck] = float(cv) if isinstance(DEFAULT_CHAT_CONFIG[ck], float) else int(cv)
     canon["chat"] = canon_chat
+    # Merge portable i18n & regional discovery affinity metadata
+    base_i18n = copy.deepcopy(DEFAULT_I18N_CONFIG)
+    if wid in DEFAULT_WORLD_REGION_AFFINITY:
+        base_i18n["regional_affinity"] = dict(DEFAULT_WORLD_REGION_AFFINITY[wid])
+    if isinstance(canon.get("i18n"), dict):
+        base_i18n = _deep_merge(base_i18n, canon["i18n"])
+    canon["i18n"] = base_i18n
     # Strip transient hash keys before computing idempotent merkle_root
     canon.pop("merkle_root", None)
     canon.pop("resolved_merkle_root", None)

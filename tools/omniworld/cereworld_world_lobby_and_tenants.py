@@ -1483,6 +1483,16 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 .field{{margin-bottom:10px}}
 .field label{{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}}
 .field input,.field select,.field textarea{{width:100%;background:#08111e;color:#fff;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit}}
+.nav-sel{{background:#0d1a2d;color:#e6eef8;border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:12px;font-weight:700;cursor:pointer}}
+@media(max-width:760px){{
+  .nav{{padding:10px 12px;flex-wrap:wrap}}
+  .wrap{{padding:16px 12px 48px}}
+  .hero h1{{font-size:22px}}
+  .grid{{grid-template-columns:1fr}}
+  .shelves{{grid-template-columns:1fr}}
+  .search-row{{width:100%;flex-wrap:wrap}}
+  .search-row input,.search-row select{{flex:1;min-width:120px}}
+}}
 </style>
 </head>
 <body>
@@ -1498,6 +1508,24 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
     </div>
   </div>
   <div class="nav-links">
+    <select id="lobbyLangSel" class="nav-sel" aria-label="Language" onchange="setLobbyLocale(this.value)">
+      <option value="en">🌐 EN</option>
+      <option value="es">🌐 ES</option>
+      <option value="ja">🌐 JA</option>
+      <option value="pt">🌐 PT</option>
+      <option value="ko">🌐 KO</option>
+      <option value="de">🌐 DE</option>
+      <option value="fr">🌐 FR</option>
+    </select>
+    <select id="lobbyRegionSel" class="nav-sel" aria-label="Region" onchange="setLobbyRegion(this.value)">
+      <option value="GLOBAL">🌍 Global</option>
+      <option value="NA">🇺🇸 NA</option>
+      <option value="EU">🇪🇺 EU</option>
+      <option value="LATAM">🇧🇷 LATAM</option>
+      <option value="APAC">🌏 APAC</option>
+      <option value="JP">🇯🇵 JP</option>
+      <option value="KR">🇰🇷 KR</option>
+    </select>
     <span class="player-pill" id="navPlayerPill">🔥 @cklaus</span>
     <button class="btn btn-primary" id="btnOpenCreate" onclick="openCreateModal(true)">+ Create World</button>
   </div>
@@ -1506,8 +1534,8 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 <main class="wrap">
   <section class="hero">
     <div>
-      <h1>Explore Multi-Tenant 3D Worlds</h1>
-      <p>Every world is owned by its creator, configured by a portable Merkle WorldPack, and playable instantly in WebGL2. Click any world to watch its trailer, inspect features, read player reviews, or join.</p>
+      <h1 id="lobbyHeroTitle">Explore Multi-Tenant 3D Worlds</h1>
+      <p id="lobbyHeroDesc">Every world is owned by its creator, configured by a portable Merkle WorldPack, and playable instantly in WebGL2. Click any world to watch its trailer, inspect features, read player reviews, or join.</p>
     </div>
     <div id="lobbyCount" style="color:#94a3b8;font-size:13px;font-weight:600;"></div>
   </section>
@@ -1519,8 +1547,9 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
     <div class="search-row">
       <span id="ownerChip" style="display:none;background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:4px 10px;font-size:11.5px;font-weight:700;cursor:pointer;" onclick="clearOwnerFilter()"></span>
       <input id="qSearch" type="search" placeholder="Search worlds or owners..." oninput="renderCards()"/>
-      <select id="sortSel" onchange="renderCards()">
+      <select id="sortSel" aria-label="Sort Worlds" onchange="renderCards()">
         <option value="active">Most Active Now</option>
+        <option value="regional">Trending in My Region</option>
         <option value="ai">Most Alive AI Worlds</option>
         <option value="rating">Top Rated</option>
         <option value="playtime">Most Played</option>
@@ -1630,28 +1659,77 @@ fetch('/v1/engagement/dashboard?user=cklaus').then(r => r.ok ? r.json() : null).
   if (el && d) el.textContent = '🔥 Day ' + ((d.streak||{{}}).current_day || 1) + ' · @' + d.user_id + ' · ' + d.gold + 'g';
 }}).catch(()=>{{}});
 
+const LOBBY_I18N = {{
+  en: {{ h1: 'Explore Multi-Tenant 3D Worlds', desc: 'Every world is owned by its creator, configured by a portable Merkle WorldPack, and playable instantly in WebGL2.', create: '+ Create World', search: 'Search worlds or owners...', profile: 'World Profile', play: '▶ Play Now', unit: 'playable world' }},
+  es: {{ h1: 'Explora Mundos 3D Multiusuario', desc: 'Cada mundo pertenece a su creador, funciona con un WorldPack Merkle portátil y se juega al instante en WebGL2.', create: '+ Crear Mundo', search: 'Buscar mundos o creadores...', profile: 'Ver Perfil', play: '▶ Jugar Ahora', unit: 'mundo jugable' }},
+  ja: {{ h1: 'マルチテナント3Dワールドを探索', desc: 'すべてのワールドはクリエイターが所有し、ポータブルなWorldPackで設定され、WebGL2で即座にプレイできます。', create: '+ ワールド作成', search: 'ワールドや作成者を検索...', profile: 'プロフィール', play: '▶ 今すぐプレイ', unit: '件のワールド' }},
+  pt: {{ h1: 'Explore Mundos 3D Multiusuário', desc: 'Cada mundo pertence ao seu criador, usa um WorldPack Merkle portátil e roda instantaneamente em WebGL2.', create: '+ Criar Mundo', search: 'Buscar mundos ou criadores...', profile: 'Ver Perfil', play: '▶ Jogar Agora', unit: 'mundo jogável' }},
+  ko: {{ h1: '멀티테넌트 3D 월드 탐험', desc: '모든 월드는 크리에이터가 소유하며, 휴대용 WorldPack으로 구성되어 WebGL2에서 즉시 플레이할 수 있습니다.', create: '+ 월드 만들기', search: '월드 또는 제작자 검색...', profile: '월드 프로필', play: '▶ 지금 플레이', unit: '개의 월드' }},
+  de: {{ h1: 'Entdecke Multi-Tenant 3D-Welten', desc: 'Jede Welt gehört ihrem Ersteller, nutzt ein portables WorldPack und ist sofort in WebGL2 spielbar.', create: '+ Welt Erstellen', search: 'Welten oder Ersteller suchen...', profile: 'Weltprofil', play: '▶ Jetzt Spielen', unit: 'spielbare Welt' }},
+  fr: {{ h1: 'Explorez des Mondes 3D Multi-Locataires', desc: 'Chaque monde appartient à son créateur, est configuré par un WorldPack portable et jouable instantanément en WebGL2.', create: '+ Créer un Monde', search: 'Rechercher mondes ou créateurs...', profile: 'Profil du Monde', play: '▶ Jouer', unit: 'monde jouable' }},
+}};
+const REGION_AFFINITY = {{
+  aethergate_frontier: {{ GLOBAL: 1.25, NA: 1.38, EU: 1.28, LATAM: 1.02, APAC: 1.15, JP: 1.02, KR: 1.48 }},
+  sunset_speedway: {{ GLOBAL: 1.15, NA: 1.22, EU: 1.22, LATAM: 1.52, APAC: 1.08, JP: 0.94, KR: 1.04 }},
+  zen_sanctuary: {{ GLOBAL: 1.05, NA: 0.98, EU: 1.12, LATAM: 0.92, APAC: 1.36, JP: 1.62, KR: 1.24 }},
+}};
+let activeLang = 'en';
+let activeRegion = 'GLOBAL';
+function regionScore(w, reg){{
+  const m = REGION_AFFINITY[w.world_id] || {{}};
+  const mult = m[reg] || 1.0;
+  const base = ((w.presence||{{}}).online_total || 10) + (w.rating ? w.rating.positive_pct : 80) * 0.25;
+  return base * mult;
+}}
+window.setLobbyLocale = function(lang){{
+  activeLang = LOBBY_I18N[lang] ? lang : 'en';
+  try {{ localStorage.setItem('cere_lang', activeLang); }} catch (_) {{}}
+  const d = LOBBY_I18N[activeLang];
+  const s = document.getElementById('lobbyLangSel'); if (s) s.value = activeLang;
+  const h1 = document.getElementById('lobbyHeroTitle'); if (h1) h1.textContent = d.h1;
+  const ds = document.getElementById('lobbyHeroDesc'); if (ds) ds.textContent = d.desc;
+  const bc = document.getElementById('btnOpenCreate'); if (bc) bc.textContent = d.create;
+  const qs = document.getElementById('qSearch'); if (qs) qs.placeholder = d.search;
+  document.documentElement.lang = activeLang;
+  renderCards();
+}};
+window.setLobbyRegion = function(reg){{
+  activeRegion = reg || 'GLOBAL';
+  try {{ localStorage.setItem('cere_region', activeRegion); }} catch (_) {{}}
+  const s = document.getElementById('lobbyRegionSel'); if (s) s.value = activeRegion;
+  if (activeRegion !== 'GLOBAL') {{
+    const ss = document.getElementById('sortSel');
+    if (ss) ss.value = 'regional';
+  }}
+  renderCards();
+}};
+window.__cereLobbyState = () => ({{ lang: activeLang, region: activeRegion, orderedWorldIds: Array.from(document.querySelectorAll('#worldGrid .card')).map(el => el.dataset.worldId || '') }});
+
 function renderCards(){{
   const q = (document.getElementById('qSearch').value || '').trim().toLowerCase();
   const sort = document.getElementById('sortSel').value;
+  const tr = LOBBY_I18N[activeLang] || LOBBY_I18N.en;
   let items = WORLDS.filter(w => {{
     if (activeGenre !== 'ALL' && w.gameplay_type !== activeGenre) return false;
     if (activeOwner && w.owner_id !== activeOwner) return false;
     if (q && !(w.title.toLowerCase().includes(q) || w.owner_id.toLowerCase().includes(q) || w.gameplay_type.toLowerCase().includes(q) || w.description.toLowerCase().includes(q))) return false;
     return true;
   }});
-  if (sort === 'active') items.sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0));
+  if (sort === 'regional') items.sort((a,b) => regionScore(b, activeRegion) - regionScore(a, activeRegion));
+  else if (sort === 'active') items.sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0));
   else if (sort === 'ai') items.sort((a,b) => ((b.presence||{{}}).online_ai||0) - ((a.presence||{{}}).online_ai||0));
   else if (sort === 'rating') items.sort((a,b) => (b.rating.positive_pct - a.rating.positive_pct) || (b.rating.total_reviews - a.rating.total_reviews));
   else if (sort === 'playtime') items.sort((a,b) => b.total_playtime_hours - a.total_playtime_hours);
   else if (sort === 'visits') items.sort((a,b) => (b.total_visits||0) - (a.total_visits||0));
   else items.sort((a,b) => String(b.release_date).localeCompare(String(a.release_date)));
 
-  document.getElementById('lobbyCount').textContent = items.length + ' playable world' + (items.length===1?'':'s');
+  document.getElementById('lobbyCount').textContent = items.length + ' ' + tr.unit + (activeLang==='en' && items.length!==1 ? 's' : '') + (activeRegion!=='GLOBAL' ? ' · ' + activeRegion : '');
   const grid = document.getElementById('worldGrid');
   grid.innerHTML = items.map(w => {{
     const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
+    const playHref = w.play_url + (w.play_url.includes('?') ? '&' : '?') + 'lang=' + encodeURIComponent(activeLang);
     return `
-    <article class="card" onclick="window.location.href='${{esc(w.profile_url)}}'">
+    <article class="card" data-world-id="${{esc(w.world_id)}}" onclick="window.location.href='${{esc(w.profile_url)}}'">
       <div class="thumb-wrap">
         <img src="${{esc(w.thumbnail_url)}}" alt="${{esc(w.title)}}"/>
         <span class="badge-type">${{esc(w.gameplay_type)}}</span>
@@ -1672,8 +1750,8 @@ function renderCards(){{
         </div>
         <div class="feats">${{(w.top_features||[]).slice(0,3).map(f => `<span class="feat">${{esc(f)}}</span>`).join('')}}</div>
         <div class="card-actions" onclick="event.stopPropagation()">
-          <a class="btn" href="${{esc(w.profile_url)}}">World Profile</a>
-          <a class="btn btn-primary" href="${{esc(w.play_url)}}">▶ Play Now</a>
+          <a class="btn" href="${{esc(w.profile_url)}}">${{esc(tr.profile)}}</a>
+          <a class="btn btn-primary" href="${{esc(playHref)}}">${{esc(tr.play)}}</a>
         </div>
       </div>
     </article>
@@ -1710,7 +1788,16 @@ window.submitCreateWorld = async function(){{
 
 initPills();
 renderShelves();
-renderCards();
+{{
+  const qp = new URLSearchParams(window.location.search);
+  const urlLang = qp.get('lang') || '';
+  const urlReg = qp.get('region') || '';
+  let savedLang = '';
+  try {{ savedLang = localStorage.getItem('cere_lang') || ''; }} catch (_) {{}}
+  activeLang = LOBBY_I18N[urlLang] ? urlLang : (LOBBY_I18N[savedLang] ? savedLang : 'en');
+  if (urlReg) {{ activeRegion = urlReg.toUpperCase(); const rs = document.getElementById('lobbyRegionSel'); if (rs) rs.value = activeRegion; const ss = document.getElementById('sortSel'); if (ss && activeRegion !== 'GLOBAL') ss.value = 'regional'; }}
+  window.setLobbyLocale(activeLang);
+}}
 </script>
 </body>
 </html>"""
@@ -1761,7 +1848,12 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
 .trust-strip{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:16px;padding:12px 14px;background:var(--card);border:1px solid var(--border);border-radius:12px;font-size:12px}}
 .trust-item span{{display:block;color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em}}
 .trust-item strong{{color:#fff;font-size:13.5px}}
-.prof-tabs{{display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px}}
+.prof-tabs{{display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;overflow-x:auto;flex-wrap:nowrap}}
+@media(max-width:760px){{
+  .nav{{padding:10px 12px;flex-wrap:wrap}}
+  .wrap{{padding:14px 12px 48px}}
+  .world-title{{font-size:20px}}
+}}
 .prof-tab{{background:#0d1a2d;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 14px;font-size:12.5px;font-weight:700;cursor:pointer}}
 .prof-tab.active{{background:rgba(45,212,191,.16);border-color:var(--accent);color:#fff}}
 .tab-pane{{display:none}}
