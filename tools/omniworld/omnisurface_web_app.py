@@ -387,49 +387,183 @@ body[data-shell-skin="android"] .dock-btn.running .dock-dot{opacity:0}
 }
 
 /* Full Desktop Window Manager Mode for Windows 11 & Linux GNOME (>=900px) */
+.win-tb-left,.win-tb-right,.win-only-btn,.gnome-act-btn{display:none}
+.win-tb-center{display:contents}
 @media(min-width:900px){
+  body[data-shell-skin="windows"] #cereBugSnapBtn,body[data-shell-skin="windows"] #cereVoiceFbBtn,
+  body[data-shell-skin="gnome"] #cereBugSnapBtn,body[data-shell-skin="gnome"] #cereVoiceFbBtn{display:none !important}
   body[data-shell-skin="windows"] .desk-only-btn,body[data-shell-skin="gnome"] .desk-only-btn{display:inline-flex}
-  body[data-shell-skin="windows"] .workspace,body[data-shell-skin="gnome"] .workspace{
-    grid-template-columns:minmax(0,1fr);padding:8px 18px 84px;gap:12px;
+  body[data-shell-skin="windows"],body[data-shell-skin="gnome"]{
+    font-family:'Segoe UI Variable','Segoe UI',system-ui,-apple-system,sans-serif;
+  }
+
+  /* Strip web chrome from top of desktop in Windows 11 (pure edge-to-edge wallpaper) */
+  body[data-shell-skin="windows"] .topbar{display:none}
+  body[data-shell-skin="windows"] .intent-wrap,body[data-shell-skin="gnome"] .intent-wrap{display:none}
+  body[data-shell-skin="windows"].win-search-open .intent-wrap{
+    display:flex;position:fixed;left:50%;bottom:58px;transform:translateX(-50%);width:min(620px,90vw);z-index:70;
+    background:rgba(24,29,42,.95);backdrop-filter:blur(28px) saturate(160%);border:1px solid rgba(255,255,255,.15);
+    border-radius:12px;padding:14px;box-shadow:0 24px 64px rgba(0,0,0,.68);
+  }
+  body[data-shell-skin="gnome"].win-search-open .intent-wrap{
+    display:flex;position:fixed;left:50%;top:44px;transform:translateX(-50%);width:min(620px,90vw);z-index:70;
+    background:rgba(28,25,34,.96);backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.14);
+    border-radius:14px;padding:14px;box-shadow:0 24px 64px rgba(0,0,0,.68);
+  }
+
+  /* Authentic 32px GNOME matte top bar */
+  body[data-shell-skin="gnome"] .topbar{height:32px;padding:0 12px;background:#0c0c0e;border-bottom:1px solid rgba(255,255,255,.07)}
+  body[data-shell-skin="gnome"] .brand-dot,body[data-shell-skin="gnome"] .brand-word{display:none}
+  body[data-shell-skin="gnome"] .gnome-act-btn{display:inline-flex;min-height:24px;padding:2px 10px;border-radius:999px;background:transparent;border:none;color:#f1f5f9;font-size:12px;font-weight:600;cursor:pointer}
+  body[data-shell-skin="gnome"] .gnome-act-btn:hover{background:rgba(255,255,255,.12)}
+  body[data-shell-skin="gnome"] .tb-btn{min-height:24px;padding:2px 8px;border:none;background:transparent;font-size:12px}
+  body[data-shell-skin="gnome"] .tb-btn:hover{background:rgba(255,255,255,.11)}
+
+  /* Floating Win11 Start Menu & Quick Settings flyouts */
+  body[data-shell-skin="windows"] .drawer-host{position:fixed;inset:0;pointer-events:none;z-index:65;padding:0}
+  body[data-shell-skin="windows"] .drawer-host .inline-drawer{
+    pointer-events:auto;position:fixed;bottom:58px;right:12px;width:min(460px,92vw);max-height:calc(100vh - 80px);overflow:auto;
+    background:rgba(26,31,44,.94);backdrop-filter:blur(28px) saturate(160%);border:1px solid rgba(255,255,255,.14);border-radius:12px;
+    box-shadow:0 24px 64px rgba(0,0,0,.65);
+  }
+  body[data-shell-skin="windows"] #appGridPanel{left:50%;right:auto;transform:translateX(-50%);width:min(600px,92vw)}
+
+  /* Full-screen desktop workspace */
+  body[data-shell-skin="windows"] .workspace{
+    grid-template-columns:minmax(0,1fr);padding:0 0 48px;gap:0;min-height:100vh;
+  }
+  body[data-shell-skin="gnome"] .workspace{
+    grid-template-columns:minmax(0,1fr);padding:0 0 66px;gap:0;min-height:calc(100vh - 32px);
   }
   body[data-shell-skin="windows"].show-desk-tl .workspace,body[data-shell-skin="gnome"].show-desk-tl .workspace,
   body[data-shell-skin="windows"].show-desk-insp .workspace,body[data-shell-skin="gnome"].show-desk-insp .workspace{
-    grid-template-columns:minmax(0,1.7fr) minmax(300px,0.75fr);
+    grid-template-columns:minmax(0,1.75fr) minmax(320px,0.72fr);
   }
   body[data-shell-skin="windows"] .zone-tl,body[data-shell-skin="gnome"] .zone-tl,
-  body[data-shell-skin="windows"] .zone-insp,body[data-shell-skin="gnome"] .zone-insp{display:none}
+  body[data-shell-skin="windows"] .zone-insp,body[data-shell-skin="gnome"] .zone-insp{display:none;margin:10px 10px 10px 0}
   body[data-shell-skin="windows"].show-desk-tl .zone-tl,body[data-shell-skin="gnome"].show-desk-tl .zone-tl{display:flex}
   body[data-shell-skin="windows"].show-desk-insp .zone-insp,body[data-shell-skin="gnome"].show-desk-insp .zone-insp{display:flex}
-  body[data-shell-skin="windows"] .zone-canvas,body[data-shell-skin="gnome"] .zone-canvas{
-    background:transparent;border:none;padding:0;min-height:calc(100vh - 210px);position:relative;overflow:hidden;
+  body[data-shell-skin="windows"] .zone-canvas{
+    background:transparent;border:none;padding:0;min-height:calc(100vh - 48px);position:relative;overflow:hidden;
+  }
+  body[data-shell-skin="gnome"] .zone-canvas{
+    background:transparent;border:none;padding:0;min-height:calc(100vh - 32px);position:relative;overflow:hidden;
   }
   body[data-shell-skin="windows"] .zone-canvas > h2,body[data-shell-skin="gnome"] .zone-canvas > h2{display:none}
   body[data-shell-skin="windows"] .desk-icons,body[data-shell-skin="gnome"] .desk-icons{
-    display:flex;flex-direction:column;gap:6px;position:absolute;left:4px;top:6px;z-index:5;
+    display:flex;flex-direction:column;gap:4px;position:absolute;left:10px;top:12px;z-index:5;
   }
-  body[data-shell-skin="windows"] #canvasArea,body[data-shell-skin="gnome"] #canvasArea{
-    position:relative;min-height:calc(100vh - 215px);width:100%;display:block !important;
-  }
+  body[data-shell-skin="windows"] #canvasArea{position:relative;min-height:calc(100vh - 48px);width:100%;display:block !important}
+  body[data-shell-skin="gnome"] #canvasArea{position:relative;min-height:calc(100vh - 32px);width:100%;display:block !important}
+
+  /* Native Flush Window Chrome (Windows 11 & GNOME Adwaita) */
   body[data-shell-skin="windows"] #canvasArea > .surface-card,body[data-shell-skin="gnome"] #canvasArea > .surface-card{
-    position:absolute;width:min(680px,calc(100% - 128px));max-height:510px;overflow:auto;resize:both;margin:0;
+    position:absolute;width:min(760px,calc(100% - 148px));max-height:calc(100vh - 110px);overflow:auto;resize:both;margin:0;padding:0;gap:0;
   }
-  body[data-shell-skin="windows"] #canvasArea > .surface-card .sc-head,body[data-shell-skin="gnome"] #canvasArea > .surface-card .sc-head{
-    cursor:grab;user-select:none;
+  body[data-shell-skin="windows"] #canvasArea > .surface-card{
+    border-radius:8px;background:rgba(26,30,42,.92);backdrop-filter:blur(28px) saturate(155%);
+    border:1px solid rgba(255,255,255,.13);box-shadow:0 24px 64px rgba(0,0,0,.58);
   }
-  body[data-shell-skin="windows"] #canvasArea > .surface-card.win-max,body[data-shell-skin="gnome"] #canvasArea > .surface-card.win-max{
-    left:98px !important;top:4px !important;width:calc(100% - 106px) !important;height:calc(100vh - 224px) !important;max-height:none !important;resize:none;
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card{
+    border-radius:12px;background:rgba(30,27,36,.95);backdrop-filter:blur(20px);
+    border:1px solid rgba(255,255,255,.12);box-shadow:0 22px 58px rgba(0,0,0,.6);
   }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card > :not(.sc-head),
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card > :not(.sc-head){
+    padding-left:14px;padding-right:14px;margin-top:8px;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card > :last-child,
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card > :last-child{padding-bottom:12px}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .sc-head{
+    height:34px;padding:0 0 0 12px;background:rgba(16,20,30,.9);border-bottom:1px solid rgba(255,255,255,.07);
+    cursor:grab;user-select:none;font-size:12px;flex-wrap:nowrap;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .sc-head strong{font-size:12px;font-weight:500;color:#e2e8f0}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .sc-head .pill{display:none}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .win-ctrl{gap:0;height:34px;align-items:stretch}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .win-ctrl .btn{
+    min-height:34px;height:34px;width:46px;padding:0;border:none;border-radius:0;background:transparent;color:#e2e8f0;font-size:13px;font-weight:400;
+  }
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .win-ctrl .btn:hover{background:rgba(255,255,255,.09)}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card .win-ctrl .win-btn-close:hover{background:#c42b1c !important;color:#fff !important}
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card .sc-head{
+    height:38px;padding:0 10px 0 14px;background:rgba(22,20,27,.95);border-bottom:1px solid rgba(255,255,255,.08);
+    cursor:grab;user-select:none;font-size:12.5px;flex-wrap:nowrap;
+  }
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card .win-ctrl .btn{
+    min-height:24px;height:24px;width:24px;padding:0;border-radius:999px;border:none;background:rgba(255,255,255,.08);color:#e2e8f0;font-size:11px;
+  }
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card .win-ctrl .btn:hover{background:rgba(255,255,255,.18)}
+  body[data-shell-skin="windows"] #canvasArea > .surface-card.win-max{
+    left:0 !important;top:0 !important;width:100% !important;height:calc(100vh - 48px) !important;max-height:none !important;border-radius:0;resize:none;
+  }
+  body[data-shell-skin="gnome"] #canvasArea > .surface-card.win-max{
+    left:0 !important;top:0 !important;width:100% !important;height:calc(100vh - 96px) !important;max-height:none !important;border-radius:0;resize:none;
+  }
+
+  /* Native File Explorer Address Bar & Flat List Rows (no boxy web cards) */
+  body[data-shell-skin="windows"] .crumbs,body[data-shell-skin="gnome"] .crumbs{
+    background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);border-radius:6px;padding:2px 8px;gap:2px;margin-left:14px;margin-right:14px;
+  }
+  body[data-shell-skin="windows"] .crumbs .btn,body[data-shell-skin="gnome"] .crumbs .btn{
+    min-height:24px;padding:2px 6px;border:none;background:transparent;color:#cbd5e1;font-size:12px;font-weight:400;border-radius:4px;
+  }
+  body[data-shell-skin="windows"] .crumbs .btn:hover,body[data-shell-skin="gnome"] .crumbs .btn:hover{background:rgba(255,255,255,.1);color:#fff}
+  body[data-shell-skin="windows"] .fe-item-row,body[data-shell-skin="gnome"] .fe-item-row{
+    background:transparent;border:none;border-radius:5px;padding:5px 10px;font-size:12.5px;
+  }
+  body[data-shell-skin="windows"] .fe-item-row:hover,body[data-shell-skin="gnome"] .fe-item-row:hover{background:rgba(255,255,255,.07)}
+  body[data-shell-skin="windows"] .fe-list,body[data-shell-skin="gnome"] .fe-list{gap:1px}
+  body[data-shell-skin="windows"] #canvasArea .form-row .btn.sm,body[data-shell-skin="gnome"] #canvasArea .form-row .btn.sm{
+    min-height:28px;padding:3px 10px;border-radius:5px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.08);font-weight:500;
+  }
+  body[data-shell-skin="windows"] #canvasArea .form-row input,body[data-shell-skin="gnome"] #canvasArea .form-row input{
+    min-height:28px;padding:4px 10px;border-radius:5px;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.1);color:#f1f5f9;font-size:12px;
+  }
+
+  /* Authentic 48px Windows 11 Taskbar (#osDock) */
   body[data-shell-skin="windows"] .os-dock{
-    left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;border-radius:0;border-left:none;border-right:none;border-bottom:none;
-    display:flex;justify-content:center;gap:8px;padding:4px 16px;
+    left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;height:48px;border-radius:0;border:none;
+    border-top:1px solid rgba(255,255,255,.09);background:rgba(22,26,36,.84);backdrop-filter:blur(28px) saturate(165%);
+    display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 12px;gap:8px;box-shadow:none;
   }
-  body[data-shell-skin="windows"] .os-dock .dock-btn{min-width:74px;padding:4px 12px}
+  body[data-shell-skin="windows"] .win-tb-left{display:flex;align-items:center;gap:6px;justify-self:start}
+  body[data-shell-skin="windows"] .win-tb-center{display:flex;align-items:center;gap:4px;justify-self:center}
+  body[data-shell-skin="windows"] .win-tb-right{display:flex;align-items:center;gap:4px;justify-self:end}
+  body[data-shell-skin="windows"] .win-only-btn{display:inline-flex}
+  body[data-shell-skin="windows"] .os-dock .dock-btn[data-action-id="dock_apps"]{display:none}
+  body[data-shell-skin="windows"] .os-dock .dock-btn{
+    min-height:40px;height:40px;min-width:42px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:500;gap:3px;
+  }
+  body[data-shell-skin="windows"] .os-dock .dock-btn:hover{background:rgba(255,255,255,.09);border-color:transparent}
+  body[data-shell-skin="windows"] .os-dock .dock-btn.running{background:rgba(255,255,255,.07)}
+  body[data-shell-skin="windows"] .win-start-btn{
+    width:40px;height:40px;border:none;border-radius:6px;background:transparent;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  }
+  body[data-shell-skin="windows"] .win-start-btn:hover{background:rgba(255,255,255,.1)}
+  body[data-shell-skin="windows"] .win-search-pill{
+    height:32px;padding:0 14px 0 11px;border-radius:999px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);
+    color:#cbd5e1;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;margin:0 4px;
+  }
+  body[data-shell-skin="windows"] .win-search-pill:hover{background:rgba(255,255,255,.14);color:#fff}
+  body[data-shell-skin="windows"] .win-tray-btn{
+    height:36px;padding:0 8px;border:none;border-radius:5px;background:transparent;color:#e2e8f0;font-size:11.5px;font-weight:500;cursor:pointer;
+    display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+  }
+  body[data-shell-skin="windows"] .win-tray-btn:hover{background:rgba(255,255,255,.09)}
+  body[data-shell-skin="windows"] .win-tray-clock{
+    display:flex;flex-direction:column;align-items:flex-end;justify-content:center;line-height:1.2;padding:2px 8px;border-radius:5px;cursor:pointer;
+    font-size:11.5px;color:#f1f5f9;font-weight:500;
+  }
+  body[data-shell-skin="windows"] .win-tray-clock:hover{background:rgba(255,255,255,.09)}
+  body[data-shell-skin="windows"] .win-tray-date{font-size:10.5px;color:#cbd5e1}
 }
 </style>
 </head>
 <body data-mob-zone="canvas" data-shell-skin="windows">
 <header class="topbar">
   <div class="tb-left">
+    <button type="button" class="gnome-act-btn" onclick="toggleWinSearch()" title="Activities &amp; Search">Activities</button>
     <span class="brand-dot"></span>
     <span class="brand-word">OMNISURFACE</span>
     <button type="button" class="tb-btn" id="nodeMenuBtn" data-action-id="act_fleet_menu" onclick="toggleDrawer('fleetDrawer')"><span class="dot local"></span><span id="nodeMenuLabel">gpumaster</span> &#9662;</button>
@@ -754,13 +888,36 @@ body[data-shell-skin="android"] .dock-btn.running .dock-dot{opacity:0}
   </section>
 </main>
 
-<!-- True Mobile-First 5-Button Thumb Dock (>=48px targets, zero clip on 390px) -->
+<!-- True Mobile-First 5-Button Thumb Dock & Native Windows 11 48px Taskbar -->
 <nav id="osDock" class="os-dock" aria-label="OmniSurface App Dock">
-  <button type="button" class="dock-btn" data-action-id="dock_apps" onclick="toggleDrawer('appGridPanel')"><span>&#8862; Apps</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="files" data-action-id="dock_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')"><span>&#128193; Files</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="mirooms" data-action-id="dock_mirooms" onclick="setMobileZone('canvas');openMiRoomsApp()"><span>&#128172; Rooms</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
+  <div class="win-tb-left">
+    <button type="button" class="win-tray-btn" id="winWidgetBtn" onclick="toggleDrawer('fleetDrawer')" title="Fleet Nodes &amp; Live GPU Telemetry"><span class="dot local"></span><span id="winWidgetLabel">gpumaster · LIVE</span></button>
+  </div>
+  <div class="win-tb-center">
+    <button type="button" class="win-start-btn win-only-btn" id="winStartBtn" onclick="toggleDrawer('appGridPanel')" title="Start" aria-label="Start Menu">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="8.2" height="8.2" rx="1.2" fill="#4cc2ff"/>
+        <rect x="10.8" y="1" width="8.2" height="8.2" rx="1.2" fill="#4cc2ff"/>
+        <rect x="1" y="10.8" width="8.2" height="8.2" rx="1.2" fill="#0078d4"/>
+        <rect x="10.8" y="10.8" width="8.2" height="8.2" rx="1.2" fill="#0078d4"/>
+      </svg>
+    </button>
+    <button type="button" class="win-search-pill win-only-btn" id="winSearchBtn" onclick="toggleWinSearch()" title="Search apps, files, or ask AI (Ctrl+K)">&#128269; Search</button>
+    <button type="button" class="dock-btn" data-action-id="dock_apps" onclick="toggleDrawer('appGridPanel')"><span>&#8862; Apps</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="files" data-action-id="dock_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')"><span>&#128193; Files</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="mirooms" data-action-id="dock_mirooms" onclick="setMobileZone('canvas');openMiRoomsApp()"><span>&#128172; Rooms</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
+  </div>
+  <div class="win-tb-right">
+    <button type="button" class="win-tray-btn" id="winTrayDesk" onclick="toggleDrawer('deskDrawer')" title="Virtual Desktops">D1</button>
+    <button type="button" class="win-tray-btn" onclick="toggleDesktopSidePanel('tl')" title="Timeline &amp; 1-Click Undo">History</button>
+    <button type="button" class="win-tray-btn" onclick="toggleDrawer('controlCenterPanel')" title="Quick Settings &amp; Shell Style">&#128266; &#9881;</button>
+    <div class="win-tray-clock" onclick="toggleDrawer('notifPanel')" title="Notifications &amp; Calendar">
+      <span id="winTrayTime">5:00 PM</span>
+      <span id="winTrayDate" class="win-tray-date">12/12/2026</span>
+    </div>
+  </div>
 </nav>
 
 <div id="undoToast" class="undo-toast" role="status" aria-live="polite" style="display:none;">
@@ -937,14 +1094,27 @@ window.toggleDesktopSidePanel = function(which){
   }
 };
 
+window.toggleWinSearch = function(force){
+  const open = typeof force === 'boolean' ? force : !document.body.classList.contains('win-search-open');
+  document.body.classList.toggle('win-search-open', open);
+  if (open) {
+    const inp = document.getElementById('intentInput');
+    if (inp) setTimeout(() => inp.focus(), 40);
+  }
+};
+
 function updateShellClock(){
-  const el = document.getElementById('shellClock');
-  if (!el) return;
   const now = new Date();
   const skin = document.body.getAttribute('data-shell-skin') || 'windows';
   const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const dateStr = now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
-  el.textContent = (skin === 'android' || window.innerWidth < 640) ? timeStr : (dateStr + ' · ' + timeStr);
+  const numDate = now.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: 'numeric' });
+  const el = document.getElementById('shellClock');
+  if (el) el.textContent = (skin === 'android' || window.innerWidth < 640) ? timeStr : (dateStr + ' · ' + timeStr);
+  const wt = document.getElementById('winTrayTime');
+  const wd = document.getElementById('winTrayDate');
+  if (wt) wt.textContent = timeStr;
+  if (wd) wd.textContent = numDate;
 }
 
 function layoutDesktopWindows(){
@@ -964,8 +1134,8 @@ function layoutDesktopWindows(){
     }
     if (!card.dataset.winPositioned) {
       const slot = cards.length - 1 - idx;
-      card.style.left = (108 + (slot % 5) * 34) + 'px';
-      card.style.top = (8 + (slot % 5) * 28) + 'px';
+      card.style.left = (132 + (slot % 5) * 38) + 'px';
+      card.style.top = (28 + (slot % 5) * 32) + 'px';
       card.dataset.winPositioned = '1';
     }
     if (!card.style.zIndex) card.style.zIndex = String(_topWinZ + (cards.length - idx));
@@ -1103,6 +1273,8 @@ function renderDesktopStrip(vd){
   const dIdx = Math.max(0, vd.desktops.findIndex(d => d.id === _activeDesktopId));
   const db = document.getElementById('deskMenuBtn');
   if (db) db.textContent = `D${dIdx + 1} ▾`;
+  const wtd = document.getElementById('winTrayDesk');
+  if (wtd) wtd.textContent = `D${dIdx + 1}`;
   bar.innerHTML = pills.join('');
 }
 
@@ -2869,7 +3041,10 @@ function renderFleetBar(fl){
   const selfNode = fl.self_node || 'local';
   if (_activeNode === 'local') _activeNode = selfNode;
   const nlbl = document.getElementById('nodeMenuLabel');
-  if (nlbl) nlbl.textContent = _activeNode === 'all' ? `All (${fl.online_count || 1})` : _activeNode;
+  const nodeTxt = _activeNode === 'all' ? `All (${fl.online_count || 1})` : _activeNode;
+  if (nlbl) nlbl.textContent = nodeTxt;
+  const wwl = document.getElementById('winWidgetLabel');
+  if (wwl && !wwl.dataset.hasLive) wwl.textContent = nodeTxt + ' · LIVE';
   const pills = [];
   pills.push(`<button type="button" class="node-pill ${_activeNode === 'all' ? 'active' : ''}" data-action-id="act_node_all" onclick="selectFleetNode('all')"><span class="dot local"></span>All Fleet (${fl.online_count || 1} online)</button>`);
   for (const n of (fl.nodes || [])) {
@@ -3457,6 +3632,11 @@ function startLiveEventStream(){
         const g0 = m.gpu0 || {};
         const gTxt = g0.available ? `${g0.temp_c}°C · ${g0.util_pct}%` : `L${m.load_1m || 0}`;
         if (pill) pill.textContent = window.innerWidth < 640 ? `LIVE ${gTxt}` : `LIVE GPU-0 ${gTxt} · RAM ${m.mem_used_pct || 0}%`;
+        const wwl = document.getElementById('winWidgetLabel');
+        if (wwl) {
+          wwl.dataset.hasLive = '1';
+          wwl.textContent = `${g0.available ? (g0.temp_c + '°C') : 'LIVE'} · ${_activeNode || 'gpumaster'}`;
+        }
         const mp = document.getElementById('merklePill');
         if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
         if (d.focus) applyFocusUiState(d.focus);
@@ -3507,8 +3687,11 @@ function sendBrowserTelemetryBeacon(){
 window.addEventListener('error', () => { _consoleErrCount += 1; });
 
 window.addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  if (e.key === 'Escape') {
+    window.toggleWinSearch(false);
+  } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
+    window.toggleWinSearch(true);
     const inp = document.getElementById('intentInput');
     if (inp) inp.focus();
   } else if (e.altKey && e.key.toLowerCase() === 'a') {
