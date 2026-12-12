@@ -1518,11 +1518,83 @@ def _prm_diff_completeness_score(diff_text: str) -> float:
     return round(max(0.05, min(0.99, score)), 4)
 
 
+def _run_metal_fix_hint_probe(
+    repo: Path,
+    target_files: list[str] | None,
+    metal_bin: str | None = None,
+    timeout_s: int = 10,
+) -> list[dict[str, Any]]:
+    """Run `axon-metal repair` on each .metal file under *repo* and collect FixHint receipts.
+
+    Returns a list of compact dicts, one per successfully-probed .metal file.
+    Returns ``[]`` immediately when no .metal files exist (zero overhead on Rust/Python waves).
+    Never crashes the runner — all subprocess / JSON errors are swallowed.
+    """
+    candidates = [f for f in (target_files or []) if f.endswith(".metal")]
+    if not candidates:
+        # Also scan for any .metal files in the repo working tree
+        try:
+            changed = _git_changed_files(repo)
+            untracked = _git_untracked_files(repo)
+            candidates = sorted(
+                f for f in (changed | untracked) if f.endswith(".metal")
+            )
+        except Exception:
+            pass
+    if not candidates:
+        return []
+
+    # Resolve axon-metal binary
+    bin_path: str | None = metal_bin
+    if bin_path is None:
+        bin_path = os.environ.get("AXON_METAL_BIN")
+    if bin_path is None:
+        bin_path = shutil.which("axon-metal")
+    if bin_path is None:
+        fallback = repo / "target" / "release" / "axon-metal"
+        if fallback.is_file():
+            bin_path = str(fallback)
+    if bin_path is None:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for rel in candidates:
+        fpath = repo / rel
+        if not fpath.is_file():
+            continue
+        try:
+            proc = subprocess.run(
+                [bin_path, "repair", str(fpath)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            stdout = (proc.stdout or "").strip()
+            if not stdout:
+                continue
+            data = json.loads(stdout)
+            if data.get("schema") != "axon.metal.repair_receipt/1":
+                continue
+            diag = data.get("diagnostics") or []
+            results.append({
+                "file": rel,
+                "ok": bool(data.get("ok", False)),
+                "repairs_applied": data.get("repairs_applied", 0),
+                "remaining_diagnostics": data.get("remaining_diagnostics", len(diag)),
+                "diagnostics": diag[:3],
+            })
+        except Exception:
+            # Never crash the runner on metal probe failures
+            continue
+    return results
+
+
 def _extract_exact_traceback_repair_prompt(
     prompt: str,
     attempt: int,
     verify_cmd: str,
     verify_out: str,
+    metal_fix_hints: list[dict[str, Any]] | None = None,
 ) -> str:
     """Extract exact failing File/line/Exception/Rust error lines for targeted repair."""
     lines = (verify_out or "").splitlines()
@@ -1563,6 +1635,8 @@ def _extract_exact_traceback_repair_prompt(
     if tail.strip():
         parts.append("Verification output tail:")
         parts.append(tail)
+    if metal_fix_hints:
+        parts.append(f"METAL_FIX_HINTS: {json.dumps(metal_fix_hints)}")
     parts.append(
         "Fix ONLY the exact failure above without breaking passing behavior or leaving stubs."
     )
@@ -2096,8 +2170,17 @@ def run_parallel_test_time_search(
         current_vout = best_failed_out
         for rep_idx in range(1, max_repairs + 1):
             repairs_done = rep_idx
+            ws, is_wt = _create_isolated_workspace(repo, f"rep{rep_idx}")
+            try:
+                if candidate_gen_fn is None and current_diff.strip():
+                    _apply_unified_diff(ws, current_diff)
+                # Wave S2: probe axon-metal repair hints inside the repair workspace
+                metal_fix_hints = _run_metal_fix_hint_probe(ws, target_files)
+            except Exception:
+                metal_fix_hints = []
+            _cleanup_isolated_workspace(repo, ws, is_wt)
             repair_prompt = _extract_exact_traceback_repair_prompt(
-                prompt, rep_idx, verify_cmd, current_vout
+                prompt, rep_idx, verify_cmd, current_vout, metal_fix_hints=metal_fix_hints
             )
             ws, is_wt = _create_isolated_workspace(repo, f"rep{rep_idx}")
             try:
