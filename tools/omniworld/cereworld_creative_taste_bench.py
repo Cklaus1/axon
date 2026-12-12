@@ -179,7 +179,7 @@ def ensure_reference_anchors_dir(anchors_dir: Path = DEFAULT_ANCHORS_DIR) -> dic
     """Ensure drop-in Bronze/Silver/Gold Reference Anchor folders exist and return user Gold files."""
     assert_safe_target(anchors_dir)
     found: dict[str, list[str]] = {}
-    for sub in ("visuals", "music", "sfx", "voices", "hud", "combat_vfx"):
+    for sub in ("visuals", "music", "sfx", "voices", "hud", "combat_vfx", "mobile_hud"):
         d = anchors_dir / sub
         d.mkdir(parents=True, exist_ok=True)
         found[sub] = sorted(
@@ -688,6 +688,8 @@ gold_cls, gold_sal = dino_features(cfg.get("gold_images", []))
 hud_cls, _ = dino_features(cfg.get("hud_images", []))
 gold_hud_cls, _ = dino_features(cfg.get("gold_hud_images", []))
 cere_cb_cls, _ = dino_features(cfg.get("combat_burst_frames", []))
+mob_hud_cls, _ = dino_features(cfg.get("mobile_hud_images", []))
+gold_mob_hud_cls, _ = dino_features(cfg.get("gold_mobile_hud_images", []))
 
 def mean_pairwise_dist(embs):
     if len(embs) < 2:
@@ -726,6 +728,7 @@ out["dinov2"] = {
     "cere_combat_dino_vel": mean_seq_velocity(cere_cb_cls),
     "gold_combat_dino_vel_by_slug": gold_cb_vel,
     "gold_combat_vfx_cosine_sim": mean_cross_sim(cere_cb_cls, gold_cb_all_cls),
+    "gold_mobile_hud_cosine_sim": mean_cross_sim(mob_hud_cls, gold_mob_hud_cls),
     "wall_s": round(time.perf_counter() - t2, 2),
 }
 print(json.dumps(out))
@@ -1060,6 +1063,11 @@ def run_live_taste_benchmark(
         if mob_hud_p.exists():
             cere_hud_imgs.append(str(mob_hud_p))
 
+        cere_mob_hud_imgs = [str(p) for p in [
+            bench_base / "mobile_platform_v1" / "mobile_3d_portrait.png",
+            bench_base / "mobile_platform_v1" / "mobile_3d_landscape.png",
+        ] if p.exists()]
+
         neural = run_gpu0_neural_judges(
             {
                 "clap_dir": str(CLAP_DIR),
@@ -1073,6 +1081,8 @@ def run_live_taste_benchmark(
                 "gold_hud_images": gold_anchors.get("hud", []),
                 "combat_burst_frames": [str(p) for p in cere_combat_frames],
                 "gold_combat_bursts": gold_combat_bursts,
+                "mobile_hud_images": cere_mob_hud_imgs,
+                "gold_mobile_hud_images": gold_anchors.get("mobile_hud", []),
             }
         )
         palette = evaluate_palette_harmony([Path(p) for p in v3_imgs])
@@ -1081,6 +1091,11 @@ def run_live_taste_benchmark(
         gold_hud_evals = [evaluate_hud_craft(Path(p)) for p in gold_anchors.get("hud", [])]
         cere_hud_mean = round(float(np.mean([e["hud_score"] for e in cere_hud_evals])) if cere_hud_evals else 0.0, 4)
         gold_hud_mean = round(float(np.mean([e["hud_score"] for e in gold_hud_evals])) if gold_hud_evals else 0.0, 4)
+
+        cere_mob_hud_evals = [evaluate_hud_craft(Path(p)) for p in cere_mob_hud_imgs]
+        gold_mob_hud_evals = [evaluate_hud_craft(Path(p)) for p in gold_anchors.get("mobile_hud", [])]
+        cere_mob_hud_mean = round(float(np.mean([e["hud_score"] for e in cere_mob_hud_evals])) if cere_mob_hud_evals else 0.0, 4)
+        gold_mob_hud_mean = round(float(np.mean([e["hud_score"] for e in gold_mob_hud_evals])) if gold_mob_hud_evals else 0.0, 4)
 
         cere_combat_eval = evaluate_combat_vfx_burst(
             cere_combat_frames,
@@ -1169,6 +1184,12 @@ def run_live_taste_benchmark(
             "gold_hud_cosine_sim": neural["dinov2"].get("gold_hud_cosine_sim"),
             "hud_desktop_png": str(cere_hud_path) if cere_hud_path.exists() else "",
         },
+        "mobile_hud": {
+            "cereworld_mobile_hud_score": cere_mob_hud_mean,
+            "gold_mobile_hud_score": gold_mob_hud_mean,
+            "gold_mobile_hud_cosine_sim": neural["dinov2"].get("gold_mobile_hud_cosine_sim"),
+            "cereworld_per_shot": cere_mob_hud_evals,
+        },
         "combat_vfx": {
             "cereworld_combat_vfx_score": cere_combat_eval["combat_vfx_score"],
             "cereworld_detail": cere_combat_eval,
@@ -1193,12 +1214,14 @@ def run_live_taste_benchmark(
     ratings.setdefault("gold_aaa_visuals_1800", GOLD_ELO)
     ratings.setdefault("gold_aaa_hud_1800", GOLD_ELO)
     ratings.setdefault("gold_aaa_combat_vfx_1800", GOLD_ELO)
+    ratings.setdefault("gold_aaa_mobile_hud_1800", GOLD_ELO)
     ratings.setdefault("cereworld_musicgen_bgm", SILVER_ELO)
     ratings.setdefault("cereworld_layered_sfx", SILVER_ELO)
     ratings.setdefault("cereworld_mel_voice", SILVER_ELO)
     ratings.setdefault("cereworld_visual_v3", SILVER_ELO)
     ratings.setdefault("cereworld_hud_ui", SILVER_ELO)
     ratings.setdefault("cereworld_combat_vfx", SILVER_ELO)
+    ratings.setdefault("cereworld_mobile_hud", SILVER_ELO)
 
     gold_music_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_music_")]
     gold_sfx_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_sfx_")]
@@ -1321,6 +1344,20 @@ def run_live_taste_benchmark(
                 anchor_elo=GOLD_ELO,
                 anchor_frozen=True,
                 seed=909,
+            )
+        )
+    if gold_mob_hud_evals and cere_mob_hud_evals:
+        matches.append(
+            run_blind_ab_match(
+                domain="mobile_hud_vs_gold",
+                challenger_id="cereworld_mobile_hud",
+                challenger_score=cere_mob_hud_mean,
+                anchor_id="gold_aaa_mobile_hud_1800",
+                anchor_score=gold_mob_hud_mean,
+                challenger_elo=ratings["cereworld_mobile_hud"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=1010,
             )
         )
     for m in matches:
