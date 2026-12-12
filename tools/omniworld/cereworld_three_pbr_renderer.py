@@ -191,28 +191,28 @@ const ATMOS_PRESETS = [
   {
     name: 'Obsidian Boss Storm',
     skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
-    fogCol: 0x160718,
-    fogDensity: 0.022,
-    sunCol: 0xff6b2b,
-    sunInt: 2.35,
+    fogCol: 0x120514,
+    fogDensity: 0.024,
+    sunCol: 0xff5a1f,
+    sunInt: 2.25,
     sunPos: [-32, 24, -36],
     hemiSky: 0x4c1d95,
     hemiGround: 0x180710,
     hemiInt: 0.55,
-    exposure: 1.08,
+    exposure: 1.04,
   },
   {
     name: 'Midnight Neon Speedway',
     skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
-    fogCol: 0x050918,
-    fogDensity: 0.024,
+    fogCol: 0x040714,
+    fogDensity: 0.030,
     sunCol: 0x90e0ff,
-    sunInt: 1.85,
+    sunInt: 1.75,
     sunPos: [-28, 18, 22],
     hemiSky: 0x1e3a8a,
     hemiGround: 0x0b0818,
     hemiInt: 0.45,
-    exposure: 0.98,
+    exposure: 0.94,
   },
 ];
 let atmosIdx = 0;
@@ -1445,11 +1445,11 @@ function spawnSlashArcVfx(origin, rotY, colorHex){
   const g = new THREE.Group();
   g.position.set(origin.x, origin.y + 1.15, origin.z);
   g.rotation.set(-Math.PI / 2 + 0.25, rotY, 0);
-  const outerMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x4fffe0, transparent: true, opacity: 0.96, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
-  const outer = new THREE.Mesh(new THREE.RingGeometry(1.05, 2.65, 28, 1, -1.25, 2.5), outerMat);
+  const outerMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x4fffe0, transparent: true, opacity: 0.78, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const outer = new THREE.Mesh(new THREE.RingGeometry(0.82, 1.48, 28, 1, -1.15, 2.3), outerMat);
   g.add(outer);
-  const coreMat = new THREE.MeshBasicMaterial({ color: 0xfff0c0, transparent: true, opacity: 1.0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
-  const core = new THREE.Mesh(new THREE.RingGeometry(0.85, 1.65, 24, 1, -1.1, 2.2), coreMat);
+  const coreMat = new THREE.MeshBasicMaterial({ color: 0xffc857, transparent: true, opacity: 0.88, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const core = new THREE.Mesh(new THREE.RingGeometry(0.76, 1.12, 24, 1, -1.0, 2.0), coreMat);
   core.position.z = 0.04;
   g.add(core);
   g.scale.set(0.45, 0.45, 0.45);
@@ -2721,15 +2721,15 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
-    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.15;
-    goalTarget = target = [playerX, playerY + 1.26, playerZ];
-    yaw = -2.15; pitch = 0.05; dist = 2.05;
+    playerX = -19.5; playerZ = 2.0; playerY = groundHeightAt(playerX, playerZ); playerRotY = 1.65;
+    goalTarget = target = [playerX, playerY + 1.28, playerZ];
+    yaw = 1.65; pitch = 0.02; dist = 1.85;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.62, starterCar.z];
-    yaw = -2.65; pitch = 0.05; dist = 2.70;
+    yaw = -2.42; pitch = 0.05; dist = 2.40;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
@@ -2737,7 +2737,7 @@ window.__cereCameraPreset = (preset) => {
     playerX = 25.4; playerZ = -16.6; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
     goalTarget = target = [24.7, groundHeightAt(24.7, -17.3) + 1.35, -17.3];
-    yaw = 0.52; pitch = 0.12; dist = 4.6;
+    yaw = 0.52; pitch = 0.14; dist = 5.0;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
@@ -3040,8 +3040,8 @@ function animate(now){
     const u = Math.min(1, fx.age / fx.maxAge);
     if (fx.kind === 'slash') {
       fx.mesh.rotation.y += dt * 11.5;
-      fx.mesh.scale.setScalar(0.55 + u * 1.15);
-      fx.mesh.traverse((ch) => { if (ch.material && 'opacity' in ch.material) ch.material.opacity = (1.0 - u) * 0.96; });
+      fx.mesh.scale.setScalar(0.55 + u * 0.65);
+      fx.mesh.traverse((ch) => { if (ch.material && 'opacity' in ch.material) ch.material.opacity = (1.0 - u) * 0.82; });
     } else if (fx.kind === 'proj') {
       fx.mesh.position.lerpVectors(fx.from, fx.to, u);
       fx.mesh.scale.setScalar(1.0 + Math.sin(u * Math.PI) * 0.55);
