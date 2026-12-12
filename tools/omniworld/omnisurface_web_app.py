@@ -337,6 +337,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     </div>
     <div class="cc-tabs">
       <button type="button" class="btn sm primary" onclick="showCcTab('ccDisplay')">Audio &amp; Displays</button>
+      <button type="button" class="btn sm" onclick="showCcTab('ccMiMouse');loadMiMouseConfig()">KVM / MiMouse</button>
       <button type="button" class="btn sm" onclick="showCcTab('ccHardware');loadHardwareState()">Hardware &amp; Power</button>
       <button type="button" class="btn sm" onclick="showCcTab('ccSecurity');loadSecurityState()">Security &amp; Portals</button>
       <button type="button" class="btn sm" onclick="showCcTab('ccRsi');loadRsiSummary()">RSI Telemetry</button>
@@ -357,6 +358,33 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
         <button type="button" class="btn sm primary" onclick="applyDisplaySettings()">Apply Display</button>
       </div>
       <div id="displayTopoSummary" class="sc-meta">Shortcuts: Cmd+K Intent &middot; Alt+1..4 Desktops &middot; Alt+A App Grid &middot; Alt+Tab Cycle Windows &middot; Alt+V Clipboard &middot; Alt+L Lock</div>
+    </div>
+    <div id="ccMiMouse" class="cc-pane">
+      <div class="sc-meta" id="mmStatusLine">Loading live MiMouse SDK &amp; ~/.config/mimouse/config.toml...</div>
+      <div class="form-row">
+        <label>Port:</label><input id="mmPort" type="number" value="4242" style="width:82px;" />
+        <label><input type="checkbox" id="mmClip" /> Shared Clipboard</label>
+        <label><input type="checkbox" id="mmDoubleCtrl" /> Double-Tap Ctrl</label>
+        <label><input type="checkbox" id="mmNotify" /> Notify Switch</label>
+        <label><input type="checkbox" id="mmIdle" /> Prevent Idle</label>
+      </div>
+      <div class="form-row">
+        <label>AI Agent Grants (self):</label>
+        <select id="mmGrantInput"><option value="deny">input: deny</option><option value="allow">input: allow</option></select>
+        <select id="mmGrantScreen"><option value="allow">screen: allow</option><option value="deny">screen: deny</option></select>
+        <select id="mmGrantClip"><option value="allow">clipboard: allow</option><option value="deny">clipboard: deny</option></select>
+        <button type="button" class="btn sm ghost" onclick="saveMiMouseSettings(true)">Ghost Diff</button>
+        <button type="button" class="btn sm primary" onclick="saveMiMouseSettings(false)">Save &amp; Hot-Reload</button>
+        <button type="button" class="btn sm" onclick="rollbackMiMouse()">&#8617; Rollback</button>
+      </div>
+      <div id="mmEdgeMap" class="sc-meta"></div>
+      <div class="form-row">
+        <input id="mmPeerHost" placeholder="Peer hostname (e.g. megapc)" style="width:165px;" />
+        <select id="mmPeerPos"><option value="left">Left Edge</option><option value="right">Right Edge</option><option value="top">Top Edge</option><option value="bottom">Bottom Edge</option></select>
+        <input id="mmPeerIp" placeholder="Tailscale IP (optional)" style="width:140px;" />
+        <button type="button" class="btn sm" onclick="upsertMiMousePeer()">Save Edge Peer</button>
+      </div>
+      <pre id="mmDiffPre" style="display:none;"></pre>
     </div>
     <div id="ccHardware" class="cc-pane">
       <div class="form-row">
@@ -1232,6 +1260,99 @@ window.applyDisplaySettings = async function(){
   if (el && d.ok) el.textContent = `Display updated: ${scale}x scale · Night Light ${nl ? (kelvin + 'K') : 'OFF'} · ${(d.monitors || []).length} monitors`;
 };
 
+let _lastMiMouseBackupId = '';
+
+window.loadMiMouseConfig = async function(){
+  try {
+    const r = await fetch('/v1/omnisurface/mimouse/config');
+    const d = await r.json();
+    const st = document.getElementById('mmStatusLine');
+    const cfg = d.config || {};
+    if (st) {
+      const ver = String(d.version || '').split('\n')[0] || 'config-only';
+      st.textContent = `${d.binary_found ? 'Active SDK: ' + ver : 'Config Bridge'} · ${d.license || ''} · ${d.config_path || ''}`;
+    }
+    const pEl = document.getElementById('mmPort');
+    if (pEl) pEl.value = cfg.port || 4242;
+    const cEl = document.getElementById('mmClip');
+    if (cEl) cEl.checked = !!cfg.clipboard;
+    const dcEl = document.getElementById('mmDoubleCtrl');
+    if (dcEl) dcEl.checked = cfg.release_double_tap_ctrl !== false;
+    const nEl = document.getElementById('mmNotify');
+    if (nEl) nEl.checked = cfg.notify_switch !== false;
+    const iEl = document.getElementById('mmIdle');
+    if (iEl) iEl.checked = cfg.idle_inhibit !== false;
+    const sg = (cfg.agent && cfg.agent.self) || {};
+    const gi = document.getElementById('mmGrantInput');
+    const gs = document.getElementById('mmGrantScreen');
+    const gc = document.getElementById('mmGrantClip');
+    if (gi) gi.value = sg.input === 'allow' ? 'allow' : 'deny';
+    if (gs) gs.value = sg.screen === 'allow' ? 'allow' : 'deny';
+    if (gc) gc.value = sg.clipboard === 'allow' ? 'allow' : 'deny';
+    const em = d.edge_map || {};
+    const box = document.getElementById('mmEdgeMap');
+    if (box) {
+      box.innerHTML = `<strong>Screen-Edge Topology:</strong> Left=[${esc((em.left||[]).join(', ') || 'none')}] &middot; Top=[${esc((em.top||[]).join(', ') || 'none')}] &middot; Right=[${esc((em.right||[]).join(', ') || 'none')}] &middot; Bottom=[${esc((em.bottom||[]).join(', ') || 'none')}]`;
+    }
+  } catch (e) {}
+};
+
+window.saveMiMouseSettings = async function(dryRun){
+  const patch = {
+    port: Number((document.getElementById('mmPort') || {}).value || 4242),
+    clipboard: !!(document.getElementById('mmClip') || {}).checked,
+    release_double_tap_ctrl: !!(document.getElementById('mmDoubleCtrl') || {}).checked,
+    notify_switch: !!(document.getElementById('mmNotify') || {}).checked,
+    idle_inhibit: !!(document.getElementById('mmIdle') || {}).checked,
+    agent: {
+      self: {
+        input: (document.getElementById('mmGrantInput') || {}).value || 'deny',
+        screen: (document.getElementById('mmGrantScreen') || {}).value || 'allow',
+        clipboard: (document.getElementById('mmGrantClip') || {}).value || 'allow',
+      },
+    },
+  };
+  const r = await fetch('/v1/omnisurface/mimouse/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ action: 'update', patch, dry_run: !!dryRun }),
+  });
+  const d = await r.json();
+  if (d.backup_id) _lastMiMouseBackupId = d.backup_id;
+  const pre = document.getElementById('mmDiffPre');
+  if (pre) {
+    pre.style.display = 'block';
+    pre.textContent = d.ok ? ((dryRun ? '[Ghost Preview Diff]\n' : '[Saved & Hot-Reloaded]\n') + (d.diff || '(no changes)')) : ('Error: ' + JSON.stringify(d));
+  }
+  if (!dryRun && d.ok) await window.loadMiMouseConfig();
+};
+
+window.upsertMiMousePeer = async function(){
+  const hostname = ((document.getElementById('mmPeerHost') || {}).value || '').trim();
+  if (!hostname) return;
+  const position = (document.getElementById('mmPeerPos') || {}).value || 'left';
+  const ip = ((document.getElementById('mmPeerIp') || {}).value || '').trim();
+  const r = await fetch('/v1/omnisurface/mimouse/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ action: 'upsert_client', hostname, position, ips: ip ? [ip] : null }),
+  });
+  const d = await r.json();
+  if (d.backup_id) _lastMiMouseBackupId = d.backup_id;
+  const pre = document.getElementById('mmDiffPre');
+  if (pre) { pre.style.display = 'block'; pre.textContent = d.ok ? ('[Edge Peer Updated]\n' + (d.diff || '')) : JSON.stringify(d); }
+  await window.loadMiMouseConfig();
+};
+
+window.rollbackMiMouse = async function(){
+  const r = await fetch('/v1/omnisurface/mimouse/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ action: 'rollback', backup_id: _lastMiMouseBackupId }),
+  });
+  const d = await r.json();
+  const pre = document.getElementById('mmDiffPre');
+  if (pre) { pre.style.display = 'block'; pre.textContent = d.ok ? '[Rolled Back to Prior MiMouse Config]' : JSON.stringify(d); }
+  await window.loadMiMouseConfig();
+};
+
 window.loadHardwareState = async function(){
   const r = await fetch('/v1/omnisurface/os-depth/hardware');
   const d = await r.json();
@@ -1773,6 +1894,7 @@ def run_self_test() -> dict[str, Any]:
         and "/v1/omnisurface/fleet/install.sh" in html_s
         and "/v1/omnisurface/telemetry/beacon" in html_s
         and "/v1/omnisurface/rsi/feedback" in html_s
+        and "/v1/omnisurface/mimouse/config" in html_s
         and "/v1/omnisurface/os-depth/search" in html_s
         and "/v1/omnisurface/os-depth/remote-input" in html_s
         and "/omnisurface/sw.js" in html_s

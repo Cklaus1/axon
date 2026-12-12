@@ -8118,6 +8118,15 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, **get_rsi_telemetry().summary()}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/summary: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mimouse/config":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mimouse_bridge import get_mimouse_sdk  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mimouse_sdk().probe_status()).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mimouse/config: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/os-depth/display":
                 try:
                     _ensure_omniworld_path()
@@ -9861,6 +9870,60 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/feedback: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/mimouse/config":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mimouse_bridge import get_mimouse_sdk  # type: ignore[import-not-found]
+                    sdk = get_mimouse_sdk()
+                    act = str(body.get("action") or "update").strip().lower()
+                    dry_run = bool(body.get("dry_run", False))
+                    if act == "rollback":
+                        res = sdk.rollback_config(str(body.get("backup_id") or ""))
+                    elif act == "upsert_client":
+                        rng = body.get("range")
+                        rng_clean = [int(rng[0]), int(rng[1])] if isinstance(rng, list) and len(rng) == 2 else None
+                        ips_in = body.get("ips")
+                        ips_clean = [str(x).strip() for x in ips_in if str(x).strip()] if isinstance(ips_in, list) else None
+                        res = sdk.upsert_client(
+                            hostname=str(body.get("hostname") or "").strip(),
+                            position=str(body.get("position") or "left").strip().lower(),
+                            ips=ips_clean,
+                            range_pct=rng_clean,
+                            activate_on_startup=bool(body.get("activate_on_startup", True)),
+                            port=int(body.get("port") or 4242),
+                            dry_run=dry_run,
+                        )
+                    elif act == "set_agent_grants":
+                        it_raw = body.get("idle_timeout")
+                        res = sdk.set_agent_grants(
+                            target=str(body.get("target") or "self"),
+                            input_g=str(body["input"]) if body.get("input") else None,
+                            screen_g=str(body["screen"]) if body.get("screen") else None,
+                            clipboard_g=str(body["clipboard"]) if body.get("clipboard") else None,
+                            idle_timeout=int(it_raw) if it_raw is not None and str(it_raw) != "" else None,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
+                        res = sdk.update_config(patch, dry_run=dry_run)
+                    code = 200 if res.get("ok") else 400
+                    self._send(code, "application/json", json.dumps(res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mimouse/config: {exc}"}).encode("utf-8"))
                 return
             elif self.path in (
                 "/v1/omnisurface/os-depth/remote-input",
