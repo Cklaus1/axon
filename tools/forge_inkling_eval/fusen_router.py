@@ -8118,6 +8118,46 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, **get_rsi_telemetry().summary()}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/summary: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mirooms/overview":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mirooms_bridge import MiRoomsPolicyError, get_mirooms_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mirooms_bridge().get_overview()).encode("utf-8"))
+                except MiRoomsPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mirooms/overview: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mirooms/messages" or self.path.startswith("/v1/omnisurface/mirooms/messages?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    room = str((qs.get("room") or [""])[0])
+                    try:
+                        lim = int((qs.get("limit") or ["30"])[0])
+                    except ValueError:
+                        self._send(400, "application/json", b'{"ok":false,"error":"invalid limit integer"}')
+                        return
+                    _ensure_omniworld_path()
+                    from omnisurface_mirooms_bridge import MiRoomsPolicyError, get_mirooms_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mirooms_bridge().get_room_messages(room, limit=lim)).encode("utf-8"))
+                except MiRoomsPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(502, "application/json", json.dumps({"ok": False, "error": f"omnisurface/mirooms/messages: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mirooms/search" or self.path.startswith("/v1/omnisurface/mirooms/search?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    q = str((qs.get("q") or [""])[0])
+                    _ensure_omniworld_path()
+                    from omnisurface_mirooms_bridge import MiRoomsPolicyError, get_mirooms_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mirooms_bridge().search_rooms(q)).encode("utf-8"))
+                except MiRoomsPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(502, "application/json", json.dumps({"ok": False, "error": f"omnisurface/mirooms/search: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mimouse/config":
                 try:
                     _ensure_omniworld_path()
@@ -9870,6 +9910,36 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/feedback: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/omnisurface/mirooms/send", "/v1/omnisurface/mirooms/ack"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mirooms_bridge import MiRoomsPolicyError, get_mirooms_bridge  # type: ignore[import-not-found]
+                    br = get_mirooms_bridge()
+                    if self.path.endswith("/ack"):
+                        res = br.ack_escalation(str(body.get("id") or ""))
+                    else:
+                        res = br.post_room_message(
+                            slug=str(body.get("room") or ""),
+                            body=str(body.get("body") or ""),
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except MiRoomsPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(502, "application/json", json.dumps({"ok": False, "error": f"{self.path}: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omnisurface/mimouse/config":
                 raw_in = self.rfile.read(length)

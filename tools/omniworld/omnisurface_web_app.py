@@ -300,6 +300,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <button type="button" class="btn sm" onclick="toggleDrawer('appGridPanel', false)">Close</button>
     </div>
     <div class="app-grid">
+      <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);setMobileZone('canvas');openMiRoomsApp()"><span class="app-ico">&#128172;</span><span>MiRooms</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFileExplorer('/home/cklaus/projects/axon')"><span class="app-ico">&#128193;</span><span>Files Explorer</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openFullTextSearch()"><span class="app-ico">&#128269;</span><span>FTS5 Search</span></button>
       <button type="button" class="app-tile" onclick="toggleDrawer('appGridPanel',false);openTerminalTile()"><span class="app-ico">&#128421;</span><span>Terminal Tile</span></button>
@@ -558,9 +559,9 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 <nav id="osDock" class="os-dock" aria-label="OmniSurface App Dock">
   <button type="button" class="dock-btn" data-action-id="dock_apps" onclick="toggleDrawer('appGridPanel')"><span>&#8862; Apps</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="files" data-action-id="dock_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')"><span>&#128193; Files</span><span class="dock-dot"></span></button>
+  <button type="button" class="dock-btn" data-app-dock="mirooms" data-action-id="dock_mirooms" onclick="setMobileZone('canvas');openMiRoomsApp()"><span>&#128172; Rooms</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
-  <button type="button" class="dock-btn" data-app-dock="beam" data-action-id="dock_beam" onclick="toggleDrawer('beamPanel')"><span>&#128225; Beam</span><span class="dock-dot"></span></button>
 </nav>
 
 <!-- Explicit User-Initiated Lock Screen (Never Shown on Rest) -->
@@ -815,6 +816,125 @@ window.createVirtualDesktop = async function(){
     mountDesktopCards(d.desktop_id);
   }
   await window.refreshFleet();
+};
+
+/* ─── Native MiRooms Pluggable Frontend Tile (Headless MiRelay API) ─── */
+let _miroomsActiveSlug = '';
+
+window.openMiRoomsApp = async function(preferredSlug){
+  const existing = document.querySelector('#canvasArea [data-app-kind="mirooms"]');
+  if (existing) existing.remove();
+  const cid = 'surf_mirooms_' + Date.now();
+  const card = document.createElement('article');
+  card.className = 'surface-card';
+  card.setAttribute('data-action-id', cid);
+  card.innerHTML = `
+    <div class="sc-head">
+      <strong>MiRooms &mdash; Pluggable Hub Frontend</strong>
+      <span class="pill live" id="mrStatusBadge">Connecting...</span>
+    </div>
+    <div id="mrEscBox"></div>
+    <div id="mrRoomPills" class="fleet-row"></div>
+    <div id="mrTopicLine" class="sc-meta">Loading rooms from MiRelay API...</div>
+    <div id="mrMsgList" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
+    <div class="form-row">
+      <input id="mrReplyInput" style="flex:1;min-width:140px;" placeholder="Message room..." />
+      <button type="button" class="btn sm ghost" onclick="sendMiRoomsMessage(true)">Ghost</button>
+      <button type="button" class="btn sm primary" onclick="sendMiRoomsMessage(false)">Send</button>
+      <button type="button" class="btn sm" onclick="loadMiRoomsThread(_miroomsActiveSlug)">Refresh</button>
+    </div>
+    <div id="mrComposeNote" class="sc-meta"></div>
+  `;
+  prependCanvasCard(card, 'mirooms');
+
+  try {
+    const r = await fetch('/v1/omnisurface/mirooms/overview');
+    const d = await r.json();
+    const badge = document.getElementById('mrStatusBadge');
+    const rooms = d.rooms || [];
+    const escs = d.escalations || [];
+    if (badge) {
+      badge.className = 'pill ' + (d.hub_online ? 'ok' : 'deny');
+      badge.textContent = d.hub_online ? `Live · ${rooms.length} rooms` : 'Hub Offline';
+    }
+    const escBox = document.getElementById('mrEscBox');
+    if (escBox) {
+      escBox.innerHTML = escs.length
+        ? escs.slice(0, 3).map(e => `<div class="fe-item-row" style="border-color:rgba(253,224,71,.45);"><span><strong style="color:var(--gold);">Escalation:</strong> ${esc(e.summary)}</span><button type="button" class="btn sm ghost" data-eid="${esc(e.id)}" onclick="ackMiRoomsEsc(this.dataset.eid)">Ack</button></div>`).join('')
+        : '';
+    }
+    if (rooms.length) {
+      _miroomsActiveSlug = preferredSlug || _miroomsActiveSlug || rooms[0].slug;
+      const pills = document.getElementById('mrRoomPills');
+      if (pills) {
+        pills.innerHTML = rooms.map(rm => `<button type="button" class="node-pill ${rm.slug === _miroomsActiveSlug ? 'active' : ''}" data-slug="${esc(rm.slug)}" data-topic="${esc(rm.topic || '')}" onclick="selectMiRoomsSlug(this.dataset.slug,this.dataset.topic)">#${esc(rm.slug)}</button>`).join('');
+      }
+      const cur = rooms.find(x => x.slug === _miroomsActiveSlug) || rooms[0];
+      await window.selectMiRoomsSlug(cur.slug, cur.topic || '');
+    } else {
+      const tl = document.getElementById('mrTopicLine');
+      if (tl) tl.textContent = d.error ? ('Upstream: ' + d.error) : 'No rooms available.';
+    }
+  } catch (e) {
+    const tl = document.getElementById('mrTopicLine');
+    if (tl) tl.textContent = 'Could not reach MiRooms bridge.';
+  }
+};
+
+window.selectMiRoomsSlug = async function(slug, topic){
+  _miroomsActiveSlug = slug;
+  document.querySelectorAll('#mrRoomPills .node-pill').forEach(b => b.classList.toggle('active', b.dataset.slug === slug));
+  const tl = document.getElementById('mrTopicLine');
+  if (tl) tl.textContent = `#${slug}` + (topic ? ` — ${topic}` : '');
+  const inp = document.getElementById('mrReplyInput');
+  if (inp) inp.placeholder = `Message #${slug}...`;
+  await window.loadMiRoomsThread(slug);
+};
+
+window.loadMiRoomsThread = async function(slug){
+  if (!slug) return;
+  const list = document.getElementById('mrMsgList');
+  if (!list) return;
+  try {
+    const r = await fetch('/v1/omnisurface/mirooms/messages?room=' + encodeURIComponent(slug) + '&limit=20');
+    const d = await r.json();
+    const msgs = d.messages || [];
+    list.innerHTML = msgs.length
+      ? msgs.map(m => `<div class="win-row"><div class="sc-head"><strong>${esc(m.from_nick || m.from || 'member')}</strong><span class="pill ${m.from_kind === 'agent' ? 'live' : 'ok'}">${esc(m.from_kind || 'human')}</span></div><div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;">${esc(m.body)}</div></div>`).join('')
+      : '<div class="sc-meta">No messages yet in #' + esc(slug) + '.</div>';
+    list.scrollTop = list.scrollHeight;
+  } catch (e) {
+    list.innerHTML = '<div class="sc-meta">Failed to load messages.</div>';
+  }
+};
+
+window.sendMiRoomsMessage = async function(dryRun){
+  const inp = document.getElementById('mrReplyInput');
+  const note = document.getElementById('mrComposeNote');
+  const body = ((inp && inp.value) || '').trim();
+  if (!body || !_miroomsActiveSlug) return;
+  const r = await fetch('/v1/omnisurface/mirooms/send', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ room: _miroomsActiveSlug, body, dry_run: !!dryRun }),
+  });
+  const d = await r.json();
+  if (note) {
+    note.textContent = d.ok
+      ? (dryRun ? `[Ghost Preview] Ready to post to #${_miroomsActiveSlug}: "${body.slice(0, 80)}"` : `Sent to #${_miroomsActiveSlug}`)
+      : ('Blocked: ' + (d.error || r.status));
+  }
+  if (!dryRun && d.ok) {
+    if (inp) inp.value = '';
+    await window.loadMiRoomsThread(_miroomsActiveSlug);
+  }
+};
+
+window.ackMiRoomsEsc = async function(eid){
+  await fetch('/v1/omnisurface/mirooms/ack', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ id: eid }),
+  });
+  await window.openMiRoomsApp(_miroomsActiveSlug);
 };
 
 /* ─── Visual Multi-Machine File Explorer & FTS5 Search ─────────────── */
@@ -1894,6 +2014,7 @@ def run_self_test() -> dict[str, Any]:
         and "/v1/omnisurface/fleet/install.sh" in html_s
         and "/v1/omnisurface/telemetry/beacon" in html_s
         and "/v1/omnisurface/rsi/feedback" in html_s
+        and "/v1/omnisurface/mirooms/overview" in html_s
         and "/v1/omnisurface/mimouse/config" in html_s
         and "/v1/omnisurface/os-depth/search" in html_s
         and "/v1/omnisurface/os-depth/remote-input" in html_s
