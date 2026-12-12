@@ -398,6 +398,8 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 #gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;gap:9px;background:rgba(8,14,26,0.84);border:1px solid rgba(148,163,184,0.24);border-radius:10px;padding:6px 11px;font-size:11px;color:#dffbff;backdrop-filter:blur(10px);transition:bottom .16s ease}
 body.editor-open #gameHudPill{bottom:62px}
 #gameHudPill .gh-hp{color:#4ade80;font-weight:700}
+#gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto}
+#gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#22c55e,#4ade80);border-radius:999px;transition:width .18s ease}
 #gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
 #gameHudPill button{background:rgba(15,34,54,0.9);color:#d8f8ff;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer}
 #gameHudPill button:hover,#gameHudPill button.active{border-color:#2dd4bf;color:#fff}
@@ -494,13 +496,15 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
 #dialoguePortraitCard .dp-acts button:hover{border-color:#5eead4;color:#fff}
 #mobileTouchHud{position:fixed;inset:0;pointer-events:none;z-index:24;display:none}
 body.mobile-mode #mobileTouchHud{display:block}
-#mobileJoy{position:fixed;left:18px;bottom:74px;width:112px;height:112px;border-radius:50%;background:rgba(8,16,30,0.58);border:2px solid rgba(45,212,191,0.55);backdrop-filter:blur(6px);pointer-events:auto;touch-action:none;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 20px rgba(0,0,0,0.45)}
-#mobileJoyKnob{width:46px;height:46px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#5eead4,#0d9488);border:2px solid rgba(255,255,255,0.65);box-shadow:0 3px 10px rgba(0,0,0,0.45);transition:transform 0.04s linear}
-#mobileActions{position:fixed;right:14px;bottom:74px;display:grid;grid-template-columns:52px 52px;gap:10px;pointer-events:auto;touch-action:manipulation}
-#mobileActions button{min-width:48px;min-height:48px;border-radius:50%;border:1.5px solid rgba(45,212,191,0.6);background:rgba(10,20,36,0.82);color:#f8fafc;font-size:13px;font-weight:800;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.48);backdrop-filter:blur(6px);padding:0}
+#mobileJoy{position:fixed;left:18px;bottom:74px;width:116px;height:116px;border-radius:50%;background:rgba(8,16,30,0.42);border:2px solid rgba(255,255,255,0.28);backdrop-filter:blur(8px);pointer-events:auto;touch-action:none;display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 18px rgba(45,212,191,0.25),0 6px 20px rgba(0,0,0,0.45)}
+#mobileJoyKnob{width:48px;height:48px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#5eead4,#0d9488);border:2px solid rgba(255,255,255,0.65);box-shadow:0 0 14px rgba(52,211,153,0.55),0 3px 10px rgba(0,0,0,0.45);transition:transform 0.04s linear}
+#mobileActions{position:fixed;right:14px;bottom:74px;display:grid;grid-template-columns:58px 56px;grid-template-rows:52px 50px;gap:10px;pointer-events:auto;touch-action:manipulation}
+#mobileActions button{min-width:50px;min-height:50px;border-radius:50%;border:1.5px solid rgba(45,212,191,0.6);background:rgba(10,20,36,0.82);color:#f8fafc;font-size:13px;font-weight:800;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.48);backdrop-filter:blur(6px);padding:0}
 #mobileActions button span{font-size:9px;font-weight:700;color:#99f6e4;margin-top:1px}
 #mobileActions button.act-atk{background:linear-gradient(135deg,rgba(239,68,68,0.86),rgba(217,119,6,0.86));border-color:#fde047}
 #mobileActions button.act-spl{background:linear-gradient(135deg,rgba(14,165,233,0.86),rgba(124,58,237,0.86));border-color:#7dd3fc}
+#mobileActions button.act-jmp{grid-column:2;grid-row:1;width:58px;height:58px;background:linear-gradient(135deg,rgba(20,184,166,0.9),rgba(56,189,248,0.85));border-color:rgba(255,255,255,0.7)}
+#mobileActions button.act-act{grid-column:1;grid-row:2;width:50px;height:50px;background:linear-gradient(135deg,rgba(16,185,129,0.88),rgba(5,150,105,0.88));border-color:#6ee7b7}
 @media (max-width:900px){
   .topbar{left:8px;top:8px;max-width:calc(100vw - 16px);padding:4px 8px;gap:5px;flex-wrap:nowrap;overflow-x:auto}
   .topbar .brand{display:none}
@@ -513,6 +517,12 @@ body.mobile-mode #mobileTouchHud{display:block}
   #cereVoiceFbBtn,#cereBugSnapBtn{display:none !important}
 }
 body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !important}
+#desktopSkillOrbs{position:fixed;right:14px;bottom:52px;z-index:22;display:flex;gap:7px}
+#desktopSkillOrbs button{position:relative;width:38px;height:38px;border-radius:50%;border:1.5px solid rgba(255,255,255,0.22);background:rgba(10,20,36,0.62);backdrop-filter:blur(8px);color:#e0f2fe;font-size:14px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 3px 10px rgba(0,0,0,0.4);transition:box-shadow .12s,border-color .12s,transform .1s}
+#desktopSkillOrbs button:hover{border-color:#5eead4;box-shadow:0 0 12px rgba(94,234,212,0.6);transform:translateY(-2px)}
+#desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
+body.mobile-mode #desktopSkillOrbs{display:none}
+@media (max-width:900px){#desktopSkillOrbs{display:none}}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
 }
@@ -578,11 +588,17 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 <div id="mobileTouchHud" aria-label="Mobile Touch Controls">
   <div id="mobileJoy" role="slider" aria-label="Virtual Movement Joystick" tabindex="0"><div id="mobileJoyKnob"></div></div>
   <div id="mobileActions">
+    <button type="button" id="mobBtnJmp" class="act-jmp" aria-label="Dodge or Jump" onclick="window.triggerMobileJump && window.triggerMobileJump()">▲<span>JMP</span></button>
     <button type="button" id="mobBtnAtk" class="act-atk" aria-label="Melee Attack" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')">⚔<span>ATK</span></button>
     <button type="button" id="mobBtnSpl" class="act-spl" aria-label="Cast Spell" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')">✨<span>SPL</span></button>
-    <button type="button" id="mobBtnJmp" aria-label="Dodge or Jump" onclick="window.triggerMobileJump && window.triggerMobileJump()">▲<span>JMP</span></button>
-    <button type="button" id="mobBtnAct" aria-label="Interact or Drive" onclick="window.triggerMobileInteract && window.triggerMobileInteract()">💬<span>ACT</span></button>
+    <button type="button" id="mobBtnAct" class="act-act" aria-label="Interact or Drive" onclick="window.triggerMobileInteract && window.triggerMobileInteract()">💬<span>ACT</span></button>
   </div>
+</div>
+<div id="desktopSkillOrbs" aria-label="Skill Orbs">
+  <button type="button" title="Slash" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')">⚔<span class="ds-key">1</span></button>
+  <button type="button" title="Bolt" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')">✨<span class="ds-key">2</span></button>
+  <button type="button" title="Mend" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','emerald_mend')">💚<span class="ds-key">3</span></button>
+  <button type="button" title="Act / Interact" onclick="window.rpgInteractNearest && window.rpgInteractNearest()">💬<span class="ds-key">E</span></button>
 </div>
 <div class="action-dock">
   <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>
@@ -702,7 +718,7 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
   <div id="egBadges"></div>
 </div>
 <div id="gameHudPill">
-  <span class="gh-hp" id="hudHp">HP 100</span>
+  <span class="gh-hp" id="hudHp">HP 100</span><span class="gh-hp-bar" aria-label="Health"><i id="hudHpFill"></i></span>
   <span class="gh-gold" id="hudGold">Gold 250</span>
   <span id="hudRes">Stone 40 · Wood 32</span>
   <button id="btnChatToggle" type="button" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)">Chat</button>
