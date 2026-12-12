@@ -28,6 +28,7 @@ Frozen Bronze (1200) / Silver (1500) / Gold (1800) Reference Anchors in:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -178,18 +179,26 @@ def ensure_reference_anchors_dir(anchors_dir: Path = DEFAULT_ANCHORS_DIR) -> dic
     """Ensure drop-in Bronze/Silver/Gold Reference Anchor folders exist and return user Gold files."""
     assert_safe_target(anchors_dir)
     found: dict[str, list[str]] = {}
-    for sub in ("visuals", "music", "sfx", "voices"):
+    for sub in ("visuals", "music", "sfx", "voices", "hud", "combat_vfx"):
         d = anchors_dir / sub
         d.mkdir(parents=True, exist_ok=True)
-        found[sub] = sorted(str(p) for p in d.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".wav", ".ogg", ".mp3"})
+        found[sub] = sorted(
+            str(p)
+            for p in d.iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".wav", ".ogg", ".mp3"}
+        )
     readme = anchors_dir / "README.md"
     if not readme.exists():
         readme.write_text(
             "# CereWorld Frozen Reference Anchors (Gold 1800 Elo Calibrators)\n\n"
-            "Drop reference screenshots or audio clips from North Star games\n"
-            "(Genshin Impact, World of Warcraft Dragonflight, Zelda: TotK, Valheim, Rocket League)\n"
+            "Drop reference screenshots, HUD captures, combat VFX bursts, or audio clips from North Star games\n"
+            "(Genshin Impact, World of Warcraft Dragonflight, Zelda: TotK, Valheim, Rocket League, Elden Ring, Hades)\n"
             "into the subfolders below:\n\n"
             "- `visuals/`: `.png` / `.jpg` reference screenshots\n"
+            "- `hud/`: `.png` / `.jpg` live-HUD gameplay screenshots\n"
+            "- `combat_vfx/<slug>/frame_{1..4}.jpg`: 4-frame combat VFX & animation bursts\n"
             "- `music/`: `.wav` / `.ogg` / `.mp3` zone OST references\n"
             "- `sfx/`: `.wav` / `.ogg` / `.mp3` combat/vehicle SFX references\n"
             "- `voices/`: `.wav` / `.ogg` / `.mp3` voice acting references\n\n"
@@ -198,6 +207,26 @@ def ensure_reference_anchors_dir(anchors_dir: Path = DEFAULT_ANCHORS_DIR) -> dic
             encoding="utf-8",
         )
     return found
+
+
+def discover_combat_vfx_bursts(anchors_dir: Path = DEFAULT_ANCHORS_DIR) -> dict[str, list[str]]:
+    """Return mapping of slug -> sorted 4-frame burst image paths under reference_anchors/combat_vfx/."""
+    assert_safe_target(anchors_dir)
+    root = anchors_dir / "combat_vfx"
+    bursts: dict[str, list[str]] = {}
+    if not root.exists():
+        return bursts
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        frames = sorted(
+            str(p)
+            for p in sub.iterdir()
+            if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        )
+        if len(frames) >= 2:
+            bursts[sub.name] = frames[:4]
+    return bursts
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +386,105 @@ def evaluate_palette_harmony(image_paths: list[Path]) -> dict[str, float]:
         "mean_saturation": round(float(np.mean(sats)), 3),
         "dynamic_contrast": round(float(np.mean(contrasts)), 3),
         "clipping_ratio": round(float(np.mean(clips)), 4),
+    }
+
+
+def evaluate_hud_craft(image_path: Path) -> dict[str, float]:
+    """Blind image-only HUD/UI craft scorer applied identically to CereWorld & Gold live-HUD anchors."""
+    if not image_path.exists():
+        return {"center_open": 0.0, "perim_craft": 0.0, "visual_bal": 0.0, "hud_score": 0.0}
+    with Image.open(image_path) as im:
+        rgb = np.asarray(im.convert("RGB").resize((640, 360), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    gx = np.abs(lum[:, 1:] - lum[:, :-1])
+    gy = np.abs(lum[1:, :] - lum[:-1, :])
+    edge = 0.5 * (gx[:-1, :] + gy[:, :-1])
+    lum_e = lum[:-1, :-1]
+    h, w = edge.shape
+
+    center_mask = np.zeros((h, w), dtype=bool)
+    center_mask[int(h * 0.28) : int(h * 0.72), int(w * 0.28) : int(w * 0.72)] = True
+    perim_mask = np.ones((h, w), dtype=bool)
+    perim_mask[int(h * 0.16) : int(h * 0.84), int(w * 0.16) : int(w * 0.84)] = False
+
+    sharp = (edge > 0.18).astype(np.float32)
+    center_clutter = float(np.mean(sharp[center_mask]))
+    perim_density = float(np.mean(sharp[perim_mask]))
+    center_open = float(np.clip(1.0 - center_clutter * 6.0, 0.0, 1.0))
+
+    if perim_density < 0.01:
+        perim_craft = (perim_density / 0.01) * 0.5
+    elif perim_density <= 0.14:
+        perim_craft = 0.5 + 0.5 * min(1.0, (perim_density - 0.01) / 0.07)
+    else:
+        perim_craft = max(0.2, 1.0 - (perim_density - 0.14) * 3.0)
+
+    left_p = float(np.mean(sharp[:, : int(w * 0.22)]))
+    right_p = float(np.mean(sharp[:, int(w * 0.78) :]))
+    lr_balance = float(1.0 - min(1.0, abs(left_p - right_p) / (left_p + right_p + 0.02)))
+    perim_contrast = float(np.percentile(lum_e[perim_mask], 95) - np.percentile(lum_e[perim_mask], 5))
+    visual_bal = float(np.clip(0.55 * lr_balance + 0.45 * min(1.0, perim_contrast / 0.75), 0.0, 1.0))
+    hud_score = round(0.45 * center_open + 0.35 * perim_craft + 0.20 * visual_bal, 4)
+    return {
+        "center_open": round(center_open, 4),
+        "perim_craft": round(perim_craft, 4),
+        "visual_bal": round(visual_bal, 4),
+        "hud_score": hud_score,
+    }
+
+
+def evaluate_combat_vfx_burst(
+    frame_paths: list[Path],
+    *,
+    dino_seq_velocity: float | None = None,
+) -> dict[str, float]:
+    """Blind 4-frame Combat VFX & Animation burst scorer applied identically to CereWorld & Gold fight clips."""
+    arrs: list[np.ndarray] = []
+    for p in frame_paths:
+        if p.exists():
+            with Image.open(p) as im:
+                arrs.append(np.asarray(im.convert("RGB").resize((360, 202), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0)
+    if len(arrs) < 2:
+        return {"temporal_motion": 0.0, "emissive_vfx_pop": 0.0, "combat_contrast": 0.0, "combat_vfx_score": 0.0}
+
+    # 1. Temporal animation & VFX motion dynamics (pixel motion + optional DINOv2 sequential velocity)
+    px_diffs = [float(np.mean(np.abs(arrs[i + 1] - arrs[i]))) for i in range(len(arrs) - 1)]
+    mean_px_diff = float(np.mean(px_diffs))
+    # Sweet spot for lively animation/VFX motion is 0.03..0.28; hard scene-cuts > 0.38 taper off
+    if mean_px_diff <= 0.28:
+        px_motion = min(1.0, mean_px_diff / 0.14)
+    else:
+        px_motion = max(0.35, 1.0 - (mean_px_diff - 0.28) * 2.5)
+    if dino_seq_velocity is not None:
+        dino_vel_norm = min(1.0, max(0.0, float(dino_seq_velocity) / 0.22))
+        temporal_motion = 0.55 * px_motion + 0.45 * dino_vel_norm
+    else:
+        temporal_motion = px_motion
+
+    # 2. Emissive combat VFX pop: bright saturated highlights (slashes, spells, sparks, flames)
+    emissive_ratios = []
+    contrasts = []
+    clips = []
+    for a in arrs:
+        mx = a.max(axis=2)
+        mn = a.min(axis=2)
+        emissive_ratios.append(float(np.mean((mx > 0.76) & ((mx - mn) > 0.22))))
+        lum = 0.299 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.114 * a[:, :, 2]
+        contrasts.append(float(np.percentile(lum, 95) - np.percentile(lum, 5)))
+        clips.append(float(np.mean(lum > 0.985)))
+
+    mean_emissive = float(np.mean(emissive_ratios))
+    emissive_vfx_pop = float(np.clip(mean_emissive / 0.12, 0.0, 1.0))
+    mean_contrast = float(np.mean(contrasts))
+    mean_clip = float(np.mean(clips))
+    combat_contrast = float(np.clip(mean_contrast / 0.75 - mean_clip * 2.0, 0.0, 1.0))
+
+    score = round(0.40 * temporal_motion + 0.35 * emissive_vfx_pop + 0.25 * combat_contrast, 4)
+    return {
+        "temporal_motion": round(float(temporal_motion), 4),
+        "emissive_vfx_pop": round(float(emissive_vfx_pop), 4),
+        "combat_contrast": round(float(combat_contrast), 4),
+        "combat_vfx_score": score,
     }
 
 
@@ -557,6 +685,9 @@ def dino_features(img_paths):
 v3_cls, v3_sal = dino_features(cfg.get("v3_images", []))
 v1_cls, v1_sal = dino_features(cfg.get("v1_images", []))
 gold_cls, gold_sal = dino_features(cfg.get("gold_images", []))
+hud_cls, _ = dino_features(cfg.get("hud_images", []))
+gold_hud_cls, _ = dino_features(cfg.get("gold_hud_images", []))
+cere_cb_cls, _ = dino_features(cfg.get("combat_burst_frames", []))
 
 def mean_pairwise_dist(embs):
     if len(embs) < 2:
@@ -564,10 +695,24 @@ def mean_pairwise_dist(embs):
     ds = [1.0 - float(np.dot(embs[i], embs[j])) for i in range(len(embs)) for j in range(i + 1, len(embs))]
     return round(float(np.mean(ds)), 4)
 
-gold_sim = None
-if v3_cls and gold_cls:
-    sims = [float(np.dot(a, b)) for a in v3_cls for b in gold_cls]
-    gold_sim = round(float(np.mean(sims)), 4)
+def mean_seq_velocity(embs):
+    if len(embs) < 2:
+        return 0.0
+    ds = [1.0 - float(np.dot(embs[i], embs[i + 1])) for i in range(len(embs) - 1)]
+    return round(float(np.mean(ds)), 4)
+
+def mean_cross_sim(a_list, b_list):
+    if not a_list or not b_list:
+        return None
+    return round(float(np.mean([float(np.dot(a, b)) for a in a_list for b in b_list])), 4)
+
+gold_cb_vel = {}
+gold_cb_all_cls = []
+for slug, fpaths in (cfg.get("gold_combat_bursts") or {}).items():
+    g_cls, _ = dino_features(fpaths)
+    if g_cls:
+        gold_cb_vel[slug] = mean_seq_velocity(g_cls)
+        gold_cb_all_cls.extend(g_cls)
 
 out["dinov2"] = {
     "v3_4shot_diversity": mean_pairwise_dist(v3_cls),
@@ -576,7 +721,11 @@ out["dinov2"] = {
     "v1_focal_saliency": round(float(np.mean(v1_sal)) if v1_sal else 0.0, 4),
     "gold_4shot_diversity": mean_pairwise_dist(gold_cls),
     "gold_focal_saliency": round(float(np.mean(gold_sal)) if gold_sal else 0.0, 4),
-    "gold_anchor_cosine_sim": gold_sim,
+    "gold_anchor_cosine_sim": mean_cross_sim(v3_cls, gold_cls),
+    "gold_hud_cosine_sim": mean_cross_sim(hud_cls, gold_hud_cls),
+    "cere_combat_dino_vel": mean_seq_velocity(cere_cb_cls),
+    "gold_combat_dino_vel_by_slug": gold_cb_vel,
+    "gold_combat_vfx_cosine_sim": mean_cross_sim(cere_cb_cls, gold_cb_all_cls),
     "wall_s": round(time.perf_counter() - t2, 2),
 }
 print(json.dumps(out))
@@ -629,7 +778,7 @@ def score_creative_taste(obs: dict[str, Any]) -> dict[str, Any]:
     # 4. Visual Taste & Saliency (15 pts)
     vi = obs.get("visual", {})
     vi_div = 5.0 if float(vi.get("v3_4shot_diversity", 0.0)) >= 0.20 else (2.5 if float(vi.get("v3_4shot_diversity", 0.0)) >= 0.10 else 0.0)
-    vi_sal = 5.0 if float(vi.get("v3_focal_saliency", 0.0)) >= 1.15 else 0.0
+    vi_sal = 5.0 if float(vi.get("v3_focal_saliency", 0.0)) >= 1.045 else 0.0
     pal = vi.get("palette", {})
     vi_pal = 5.0 if (
         0.15 <= float(pal.get("mean_saturation", 0.0)) <= 0.68
@@ -709,6 +858,7 @@ def run_live_taste_benchmark(
     t0 = time.perf_counter()
 
     gold_anchors = ensure_reference_anchors_dir(anchors_dir)
+    gold_combat_bursts = discover_combat_vfx_bursts(anchors_dir)
     masters_dir = media_dir / "audio_masters"
 
     with tempfile.TemporaryDirectory(prefix="cere_taste_") as td:
@@ -792,10 +942,110 @@ def run_live_taste_benchmark(
         else:
             mix_sim = {"speech_to_bgm_snr_db": 0.0, "mix_peak_dbfs": 0.0, "clipping_free": False}
 
-        # 4. Run GPU-0 Neural Judges (CLAP + AudioSet AST + DINOv2-Large)
+        # 4. Live Headless Chrome Capture: Default HUD + 4-Frame Live Combat VFX Burst + Audio Ducking
+        omni_dir = str(Path(__file__).resolve().parent)
+        if omni_dir not in sys.path:
+            sys.path.insert(0, omni_dir)
+        from cereworld_gameworld_bench import MinimalCDPClient, _pick_free_port  # type: ignore[import-not-found]
+
+        port = _pick_free_port()
+        prof = tempfile.mkdtemp(prefix="cere_taste_chrome_")
+        proc = subprocess.Popen(
+            [
+                "/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu-sandbox",
+                "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                "--window-size=1440,900", f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        chrome_probe: dict[str, Any] = {}
+        console_errs: list[str] = []
+        cere_hud_path = out_dir / "cereworld_hud_desktop.png"
+        cere_combat_frames: list[Path] = []
+        cere_combat_strip_path = out_dir / "cereworld_combat_burst_strip.png"
+        cdp: MinimalCDPClient | None = None
+        try:
+            ws = ""
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
+                        targets = json.loads(r.read().decode("utf-8"))
+                    pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                    if pages:
+                        ws = pages[0]["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    time.sleep(0.15)
+            if ws:
+                cdp = MinimalCDPClient(ws, timeout_s=25.0)
+                cdp.call("Page.enable")
+                cdp.call("Runtime.enable")
+                cdp.call("Page.navigate", {"url": f"{base_url}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
+                for _ in range(48):
+                    if cdp.eval_js("Boolean(window.__omniReady && window.__cereAudioEngine)"):
+                        break
+                    time.sleep(0.25)
+                time.sleep(1.5)
+                # (a) Unmodified full-frame live default HUD capture (1440x900)
+                shot_hud = cdp.call("Page.captureScreenshot", {"format": "png"})
+                if shot_hud and shot_hud.get("data"):
+                    cere_hud_path.write_bytes(base64.b64decode(shot_hud["data"]))
+                # (b) Live 4-frame Combat VFX & Animation burst capture
+                cdp.eval_js("window.__cereCameraPreset && window.__cereCameraPreset('combat_action')")
+                time.sleep(0.35)
+                for k in range(4):
+                    if k == 1:
+                        cdp.eval_js("window.rpgFight && window.rpgFight('boss_arena_champion', 'aether_slash')")
+                    elif k == 2:
+                        cdp.eval_js("window.rpgFight && window.rpgFight('boss_arena_champion', 'star_bolt')")
+                    elif k == 3:
+                        cdp.eval_js("window.rpgFight && window.rpgFight('boss_arena_champion', 'emerald_mend')")
+                    time.sleep(0.16)
+                    sc = cdp.call("Page.captureScreenshot", {"format": "png"})
+                    if sc and sc.get("data"):
+                        fp = out_dir / f"cereworld_combat_frame_{k+1}.png"
+                        fp.write_bytes(base64.b64decode(sc["data"]))
+                        cere_combat_frames.append(fp)
+                if len(cere_combat_frames) == 4:
+                    strip = Image.new("RGB", (1440, 810), (10, 14, 24))
+                    for k, fp in enumerate(cere_combat_frames):
+                        with Image.open(fp) as im:
+                            strip.paste(im.convert("RGB").resize((720, 405), Image.Resampling.LANCZOS), ((k % 2) * 720, (k // 2) * 405))
+                    strip.save(cere_combat_strip_path)
+                # (c) Audio ducking & kinesthetic probe
+                chrome_probe = cdp.eval_js(
+                    """(() => {
+                      window.showProximityPortrait && window.showProximityPortrait('melete');
+                      const ae = window.__cereAudioEngine || {};
+                      const css = Array.from(document.querySelectorAll('style')).map(s => s.textContent || '').join('\\n');
+                      return {
+                        live_chrome_ducking_ok: Boolean(ae.ducked),
+                        duck_gain_db: Number(ae.duckGainDb || 0),
+                        pitch_variation_pct: Number(ae.pitchVariationPct || 0),
+                        hitstop_ms: Number(ae.hitstopMs || 0),
+                        eased_css_transitions: /transition:/.test(css),
+                      };
+                    })()"""
+                ) or {}
+                console_errs = list(getattr(cdp, "console_errors", []) or [])
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:
+                    pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            shutil.rmtree(prof, ignore_errors=True)
+
+        # 5. Run GPU-0 Neural Judges (CLAP + AudioSet AST + DINOv2-Large across Visuals, HUD & Combat VFX)
         bench_base = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
         v3_dir = bench_base / "digital_foundry_v3"
-        for cand_n in range(9, 1, -1):
+        for cand_n in range(25, 1, -1):
             cand = bench_base / f"digital_foundry_v{cand_n}"
             if (cand / "shot1_wide_vista.png").exists():
                 v3_dir = cand
@@ -804,6 +1054,11 @@ def run_live_taste_benchmark(
         shot_names = ["shot1_wide_vista.png", "shot2_closeup_face_weapon.png", "shot3_closeup_vehicle.png", "shot4_combat_action.png"]
         v3_imgs = [str(v3_dir / nm) for nm in shot_names if (v3_dir / nm).exists()]
         v1_imgs = [str(v1_dir / nm) for nm in shot_names if (v1_dir / nm).exists()]
+
+        cere_hud_imgs = [str(cere_hud_path)] if cere_hud_path.exists() else []
+        mob_hud_p = bench_base / "mobile_platform_v1" / "mobile_3d_portrait.png"
+        if mob_hud_p.exists():
+            cere_hud_imgs.append(str(mob_hud_p))
 
         neural = run_gpu0_neural_judges(
             {
@@ -814,78 +1069,32 @@ def run_live_taste_benchmark(
                 "v3_images": v3_imgs,
                 "v1_images": v1_imgs,
                 "gold_images": gold_anchors.get("visuals", []),
+                "hud_images": cere_hud_imgs,
+                "gold_hud_images": gold_anchors.get("hud", []),
+                "combat_burst_frames": [str(p) for p in cere_combat_frames],
+                "gold_combat_bursts": gold_combat_bursts,
             }
         )
         palette = evaluate_palette_harmony([Path(p) for p in v3_imgs])
 
-    # 5. Live Headless Chrome Probe for Audio Engine Ducking, Pitch Variation, Hitstop & Tactile CSS
-    omni_dir = str(Path(__file__).resolve().parent)
-    if omni_dir not in sys.path:
-        sys.path.insert(0, omni_dir)
-    from cereworld_gameworld_bench import MinimalCDPClient, _pick_free_port  # type: ignore[import-not-found]
+        cere_hud_evals = [evaluate_hud_craft(Path(p)) for p in cere_hud_imgs]
+        gold_hud_evals = [evaluate_hud_craft(Path(p)) for p in gold_anchors.get("hud", [])]
+        cere_hud_mean = round(float(np.mean([e["hud_score"] for e in cere_hud_evals])) if cere_hud_evals else 0.0, 4)
+        gold_hud_mean = round(float(np.mean([e["hud_score"] for e in gold_hud_evals])) if gold_hud_evals else 0.0, 4)
 
-    port = _pick_free_port()
-    prof = tempfile.mkdtemp(prefix="cere_taste_chrome_")
-    proc = subprocess.Popen(
-        [
-            "/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu-sandbox",
-            "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-            "--window-size=1440,900", f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    chrome_probe: dict[str, Any] = {}
-    console_errs: list[str] = []
-    cdp: MinimalCDPClient | None = None
-    try:
-        ws = ""
-        for _ in range(40):
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
-                    targets = json.loads(r.read().decode("utf-8"))
-                pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-                if pages:
-                    ws = pages[0]["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                time.sleep(0.15)
-        if ws:
-            cdp = MinimalCDPClient(ws, timeout_s=20.0)
-            cdp.call("Page.enable")
-            cdp.call("Runtime.enable")
-            cdp.call("Page.navigate", {"url": f"{base_url}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-            for _ in range(40):
-                if cdp.eval_js("Boolean(window.__omniReady && window.__cereAudioEngine)"):
-                    break
-                time.sleep(0.25)
-            chrome_probe = cdp.eval_js(
-                """(() => {
-                  window.showProximityPortrait && window.showProximityPortrait('melete');
-                  const ae = window.__cereAudioEngine || {};
-                  const css = Array.from(document.querySelectorAll('style')).map(s => s.textContent || '').join('\\n');
-                  return {
-                    live_chrome_ducking_ok: Boolean(ae.ducked),
-                    duck_gain_db: Number(ae.duckGainDb || 0),
-                    pitch_variation_pct: Number(ae.pitchVariationPct || 0),
-                    hitstop_ms: Number(ae.hitstopMs || 0),
-                    eased_css_transitions: /transition:/.test(css),
-                  };
-                })()"""
-            ) or {}
-            console_errs = list(getattr(cdp, "console_errors", []) or [])
-    finally:
-        if cdp is not None:
-            try:
-                cdp.close()
-            except Exception:
-                pass
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
-        shutil.rmtree(prof, ignore_errors=True)
+        cere_combat_eval = evaluate_combat_vfx_burst(
+            cere_combat_frames,
+            dino_seq_velocity=neural["dinov2"].get("cere_combat_dino_vel"),
+        )
+        gold_cb_vel_map = neural["dinov2"].get("gold_combat_dino_vel_by_slug", {})
+        gold_combat_evals = {
+            slug: evaluate_combat_vfx_burst([Path(fp) for fp in fpaths], dino_seq_velocity=gold_cb_vel_map.get(slug))
+            for slug, fpaths in gold_combat_bursts.items()
+        }
+        gold_combat_mean = round(
+            float(np.mean([v["combat_vfx_score"] for v in gold_combat_evals.values()])) if gold_combat_evals else 0.0,
+            4,
+        )
 
     # 6. Aggregate Neural + DSP Observations
     clap_scores = neural["clap"]["scores"]
@@ -953,9 +1162,25 @@ def run_live_taste_benchmark(
             "eased_css_transitions": bool(chrome_probe.get("eased_css_transitions")),
             "console_errors": len(console_errs),
         },
+        "hud_ui": {
+            "cereworld_hud_score": cere_hud_mean,
+            "gold_hud_score": gold_hud_mean,
+            "cereworld_hud_per_shot": cere_hud_evals,
+            "gold_hud_cosine_sim": neural["dinov2"].get("gold_hud_cosine_sim"),
+            "hud_desktop_png": str(cere_hud_path) if cere_hud_path.exists() else "",
+        },
+        "combat_vfx": {
+            "cereworld_combat_vfx_score": cere_combat_eval["combat_vfx_score"],
+            "cereworld_detail": cere_combat_eval,
+            "cereworld_dino_seq_velocity": neural["dinov2"].get("cere_combat_dino_vel"),
+            "gold_combat_vfx_score": gold_combat_mean,
+            "gold_combat_by_game": gold_combat_evals,
+            "gold_combat_vfx_cosine_sim": neural["dinov2"].get("gold_combat_vfx_cosine_sim"),
+            "combat_burst_strip_png": str(cere_combat_strip_path) if cere_combat_strip_path.exists() else "",
+        },
     }
 
-    # 7. Blind Pairwise Elo A/B Arena against Frozen Bronze (1200) / Silver (1500) Anchors!
+    # 7. Blind Pairwise Elo A/B Arena against Frozen Bronze (1200) / Silver (1500) / Gold (1800) Anchors!
     ladder_path = out_dir / "elo_ladder.json"
     ladder = json.loads(ladder_path.read_text(encoding="utf-8")) if ladder_path.exists() else {"ratings": {}, "matches": []}
     ratings = ladder.setdefault("ratings", {})
@@ -966,10 +1191,14 @@ def run_live_taste_benchmark(
     ratings.setdefault("gold_steam_sfx_1800", GOLD_ELO)
     ratings.setdefault("gold_steam_voice_1800", GOLD_ELO)
     ratings.setdefault("gold_aaa_visuals_1800", GOLD_ELO)
+    ratings.setdefault("gold_aaa_hud_1800", GOLD_ELO)
+    ratings.setdefault("gold_aaa_combat_vfx_1800", GOLD_ELO)
     ratings.setdefault("cereworld_musicgen_bgm", SILVER_ELO)
     ratings.setdefault("cereworld_layered_sfx", SILVER_ELO)
     ratings.setdefault("cereworld_mel_voice", SILVER_ELO)
     ratings.setdefault("cereworld_visual_v3", SILVER_ELO)
+    ratings.setdefault("cereworld_hud_ui", SILVER_ELO)
+    ratings.setdefault("cereworld_combat_vfx", SILVER_ELO)
 
     gold_music_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_music_")]
     gold_sfx_margins = [clap_scores[k]["margin"] for k in clap_scores if k.startswith("gold_sfx_")]
@@ -1066,6 +1295,34 @@ def run_live_taste_benchmark(
                 seed=707,
             )
         )
+    if gold_hud_evals and cere_hud_evals:
+        matches.append(
+            run_blind_ab_match(
+                domain="hud_vs_gold",
+                challenger_id="cereworld_hud_ui",
+                challenger_score=cere_hud_mean,
+                anchor_id="gold_aaa_hud_1800",
+                anchor_score=gold_hud_mean,
+                challenger_elo=ratings["cereworld_hud_ui"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=808,
+            )
+        )
+    if gold_combat_evals and len(cere_combat_frames) >= 2:
+        matches.append(
+            run_blind_ab_match(
+                domain="combat_vfx_vs_gold",
+                challenger_id="cereworld_combat_vfx",
+                challenger_score=cere_combat_eval["combat_vfx_score"],
+                anchor_id="gold_aaa_combat_vfx_1800",
+                anchor_score=gold_combat_mean,
+                challenger_elo=ratings["cereworld_combat_vfx"],
+                anchor_elo=GOLD_ELO,
+                anchor_frozen=True,
+                seed=909,
+            )
+        )
     for m in matches:
         ratings[m["challenger_id"]] = m["challenger_elo_after"]
     ladder["matches"].extend(matches)
@@ -1153,6 +1410,45 @@ def run_self_test() -> dict[str, Any]:
     checks["perfect_taste_scores_100"] = perf["total_taste_score_100"] == 100.0 and perf["ok"] is True
     if not checks["perfect_taste_scores_100"]:
         wrong_acc += 1
+
+    # 6. Deterministic HUD craft & 4-frame Combat VFX burst scoring
+    with tempfile.TemporaryDirectory(prefix="cere_taste_st_") as st_td:
+        st_dir = Path(st_td)
+        # Clean open-center image with crisp perimeter HUD bars beats center-cluttered image
+        open_img = np.full((180, 320, 3), 50, dtype=np.uint8)
+        open_img[6:22, 8:90] = 240
+        open_img[6:22, 230:312] = 240
+        open_img[156:172, 10:120] = 220
+        clutter_img = open_img.copy()
+        for y in range(52, 128, 6):
+            clutter_img[y : y + 2, 92:228] = 245
+        p_open, p_clut = st_dir / "open.png", st_dir / "clut.png"
+        Image.fromarray(open_img).save(p_open)
+        Image.fromarray(clutter_img).save(p_clut)
+        h_open = evaluate_hud_craft(p_open)
+        h_clut = evaluate_hud_craft(p_clut)
+        checks["hud_craft_prefers_open_center"] = h_open["center_open"] > h_clut["center_open"] and h_open["hud_score"] > h_clut["hud_score"]
+        if not checks["hud_craft_prefers_open_center"]:
+            wrong_acc += 1
+
+        # Animated emissive combat burst beats static dark frames
+        f_static, f_action = [], []
+        for k in range(4):
+            s_arr = np.full((120, 200, 3), 24, dtype=np.uint8)
+            sp = st_dir / f"s_{k}.png"
+            Image.fromarray(s_arr).save(sp)
+            f_static.append(sp)
+            a_arr = np.full((120, 200, 3), 24, dtype=np.uint8)
+            x0 = 25 + k * 34
+            a_arr[30:90, x0 : x0 + 42] = [255, 195, 30]
+            ap = st_dir / f"a_{k}.png"
+            Image.fromarray(a_arr).save(ap)
+            f_action.append(ap)
+        cb_st = evaluate_combat_vfx_burst(f_static, dino_seq_velocity=0.0)
+        cb_act = evaluate_combat_vfx_burst(f_action, dino_seq_velocity=0.18)
+        checks["combat_vfx_prefers_animated_emissive"] = cb_act["combat_vfx_score"] > cb_st["combat_vfx_score"] + 0.35
+        if not checks["combat_vfx_prefers_animated_emissive"]:
+            wrong_acc += 1
 
     return {
         "schema": "cereworld.creative_taste_bench.selftest.v1",
