@@ -3642,7 +3642,145 @@ function sendBrowserTelemetryBeacon(){
   } catch (e) {}
 }
 
-window.addEventListener('error', () => { _consoleErrCount += 1; });
+/* ─── Silent Background OmniSurface Session / Flight Recorder (zero visible UI chrome) ─── */
+const _osFrSid = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : ('os_' + Math.random().toString(36).slice(2, 10));
+const _osFrActions = [];
+let _osFrLastSent = 0;
+let _osFrMouse = { x: 0, y: 0 };
+
+document.addEventListener('pointermove', e => {
+  _osFrMouse = { x: Math.round(e.clientX), y: Math.round(e.clientY) };
+}, { passive: true });
+
+document.addEventListener('click', e => {
+  const t = e.target && e.target.closest ? (e.target.closest('button,a,input,select,[data-action-id]') || e.target) : e.target;
+  if (!t) return;
+  _osFrActions.push({
+    kind: 'click',
+    ts: Date.now(),
+    tag: String(t.tagName || '').toLowerCase(),
+    id: String(t.id || '').slice(0, 60),
+    action_id: String((t.getAttribute && t.getAttribute('data-action-id')) || '').slice(0, 60),
+    text: String(t.textContent || '').trim().slice(0, 80),
+  });
+  if (_osFrActions.length > 35) _osFrActions.shift();
+  scheduleOmniSurfaceFlightRecord('click', false);
+}, true);
+
+window.captureOmniSurfaceState = function(){
+  const drawers = ['fleetDrawer','deskDrawer','appGridPanel','controlCenterPanel','notifPanel','pairPanel','clipboardPanel','focusPanel','beamPanel']
+    .filter(id => { const el = document.getElementById(id); return !!(el && el.style.display && el.style.display !== 'none'); });
+  const area = document.getElementById('canvasArea');
+  const windows = Array.from(area ? area.children : []).map(card => {
+    const r = card.getBoundingClientRect();
+    const head = card.querySelector('.sc-head strong');
+    return {
+      kind: card.getAttribute('data-app-kind') || 'card',
+      title: (head ? head.textContent : '').trim().slice(0, 80),
+      left: Math.round(r.left),
+      top: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      z: parseInt(card.style.zIndex || '0', 10) || 0,
+      maximized: card.classList.contains('win-max'),
+      hidden: card.style.display === 'none',
+    };
+  });
+  return {
+    skin: document.body.getAttribute('data-shell-skin') || 'desktop',
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    active_node: _activeNode,
+    active_desktop: _activeDesktopId,
+    modality: _activeModality,
+    search_open: document.body.classList.contains('win-search-open'),
+    open_drawers: drawers,
+    windows,
+    timeline_count: _timeline.length,
+    console_errors: _consoleErrCount,
+    mouse: _osFrMouse,
+    url: location.href,
+  };
+};
+
+window.captureOmniSurfaceVisualSnapshot = function(){
+  try {
+    const vw = Math.max(320, window.innerWidth || 1440);
+    const vh = Math.max(320, window.innerHeight || 900);
+    const scale = Math.min(1, 960 / vw);
+    const cw = Math.round(vw * scale);
+    const ch = Math.round(vh * scale);
+    const cv = document.createElement('canvas');
+    cv.width = cw;
+    cv.height = ch;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return '';
+    ctx.scale(scale, scale);
+    const st = window.captureOmniSurfaceState();
+    const g = ctx.createLinearGradient(0, 0, vw, vh);
+    if (st.skin === 'mobile') { g.addColorStop(0, '#141218'); g.addColorStop(1, '#211f26'); }
+    else { g.addColorStop(0, '#071329'); g.addColorStop(0.5, '#0c244f'); g.addColorStop(1, '#081733'); }
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, vw, vh);
+    const sortedWins = (st.windows || []).slice().sort((a, b) => (a.z || 0) - (b.z || 0));
+    sortedWins.forEach(w => {
+      if (w.hidden || w.width < 10 || w.height < 10) return;
+      ctx.fillStyle = 'rgba(24,30,44,0.95)';
+      ctx.strokeStyle = 'rgba(96,205,255,0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(w.left, w.top, w.width, w.height);
+      ctx.strokeRect(w.left, w.top, w.width, w.height);
+      ctx.fillStyle = 'rgba(14,19,30,0.95)';
+      ctx.fillRect(w.left, w.top, w.width, 30);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '600 13px system-ui,sans-serif';
+      ctx.fillText((w.title || w.kind).slice(0, 60), w.left + 10, w.top + 20);
+    });
+    const dk = document.getElementById('osDock');
+    if (dk) {
+      const dr = dk.getBoundingClientRect();
+      ctx.fillStyle = 'rgba(20,25,36,0.92)';
+      ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 12px system-ui,sans-serif';
+      ctx.fillText(`OmniSurface (${st.skin}) · ${st.active_node} · ${st.active_desktop} · ${sortedWins.length} win`, dr.left + 12, dr.top + Math.min(28, dr.height - 10));
+    }
+    if (_osFrMouse.x > 0 || _osFrMouse.y > 0) {
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(_osFrMouse.x, _osFrMouse.y, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    return cv.toDataURL('image/jpeg', 0.72);
+  } catch (e) {
+    return '';
+  }
+};
+
+function scheduleOmniSurfaceFlightRecord(trigger, includeImage){
+  const now = Date.now();
+  const force = trigger === 'boot' || trigger === 'error' || trigger === 'skin' || trigger === 'feedback';
+  if (!force && now - _osFrLastSent < 5000) return;
+  _osFrLastSent = now;
+  try {
+    const state = window.captureOmniSurfaceState();
+    const img = (includeImage || force) ? window.captureOmniSurfaceVisualSnapshot() : '';
+    fetch('/v1/omnisurface/flight-recorder/record', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: !img,
+      body: JSON.stringify({
+        session_id: _osFrSid,
+        trigger: trigger || 'auto',
+        state,
+        recent_actions: _osFrActions.slice(-30),
+        image_data_url: img,
+      }),
+    }).catch(() => {});
+  } catch (e) {}
+}
+
+window.addEventListener('error', () => { _consoleErrCount += 1; scheduleOmniSurfaceFlightRecord('error', true); });
 
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
@@ -3750,6 +3888,7 @@ if ('serviceWorker' in navigator) {
     if (bi && (sText || sUrl)) bi.value = [sText, sUrl].filter(Boolean).join('\n');
   }
   sendBrowserTelemetryBeacon();
+  scheduleOmniSurfaceFlightRecord('boot', true);
 })();
 </script>
 </body>

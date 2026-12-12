@@ -8111,6 +8111,27 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "notifications": get_fleet_hub().list_notifications()}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/notifications: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/flight-recorder/latest" or self.path.startswith("/v1/omnisurface/flight-recorder/latest?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    sid = (qs.get("session_id") or [None])[0]
+                    try:
+                        lim = int((qs.get("limit") or ["30"])[0])
+                    except ValueError:
+                        lim = 30
+                    _ensure_omniworld_path()
+                    from omnisurface_flight_recorder import get_omnisurface_flight_recorder  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_omnisurface_flight_recorder().get_latest(session_id=sid, limit=lim)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/latest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/flight-recorder/sessions":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_flight_recorder import get_omnisurface_flight_recorder  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_omnisurface_flight_recorder().list_sessions()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/sessions: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/rsi/summary":
                 try:
                     _ensure_omniworld_path()
@@ -10469,6 +10490,33 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/mimouse/config: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/flight-recorder/record":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_flight_recorder import FlightRecorderSafetyError, get_omnisurface_flight_recorder  # type: ignore[import-not-found]
+                    client_ip = str(self.client_address[0]) if self.client_address else ""
+                    res = get_omnisurface_flight_recorder().record_snapshot(
+                        session_id=str(body.get("session_id") or "anon"),
+                        state=body.get("state") if isinstance(body.get("state"), dict) else {},
+                        recent_actions=body.get("recent_actions") if isinstance(body.get("recent_actions"), list) else [],
+                        image_data_url=str(body.get("image_data_url") or ""),
+                        trigger=str(body.get("trigger") or "auto"),
+                        client_ip=client_ip,
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except FlightRecorderSafetyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/record: {exc}"}).encode("utf-8"))
                 return
             elif self.path in (
                 "/v1/omnisurface/os-depth/remote-input",
