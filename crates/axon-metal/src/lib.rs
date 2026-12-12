@@ -34,7 +34,7 @@ pub use emit::{
     emit_sm120_ai_kernel_ptx, MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission,
 };
 pub use error::{MetalError, Result};
-pub use evolve::{apply_evolve_op, evolve_i64_module, EvolveOp, EvolveReport, MetalDpoPair};
+pub use evolve::{apply_evolve_op, evolve_i64_module, evolve_i64_module_with_kb, EvolveOp, EvolveReport, MetalDpoPair};
 pub use gym::{builtin_gym_tasks, evaluate_gym_submission, GymStepResult, GymTaskSpec};
 pub use ir::{
     AddrSpace, CmpOp, MemOrder, MemScope, MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp,
