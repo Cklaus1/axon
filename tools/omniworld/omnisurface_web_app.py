@@ -224,6 +224,29 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .cc-tabs{display:flex;gap:6px;flex-wrap:wrap}
 .cc-pane{display:none;flex-direction:column;gap:8px}
 .cc-pane.active{display:flex}
+.mn-capture{display:flex;flex-direction:column;gap:6px;padding:9px 10px;border-radius:11px;border:1px solid rgba(94,234,212,.32);background:#071020}
+.mn-capture-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.mn-capture textarea,.mn-capture input{flex:1;min-width:140px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:7px 10px;font:inherit;font-size:12.5px}
+.mn-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:9px;align-items:start}
+.mn-card{display:flex;flex-direction:column;gap:6px;padding:10px 11px;border-radius:11px;border:1px solid rgba(148,163,184,.24);background:#0b1324;color:#f8fafc}
+.mn-card-butter{background:rgba(250,204,21,.14);border-color:rgba(250,204,21,.45)}
+.mn-card-sage{background:rgba(52,211,153,.13);border-color:rgba(52,211,153,.42)}
+.mn-card-sky{background:rgba(56,189,248,.13);border-color:rgba(56,189,248,.42)}
+.mn-card-lavender{background:rgba(167,139,250,.15);border-color:rgba(167,139,250,.44)}
+.mn-card-peach{background:rgba(251,146,60,.14);border-color:rgba(251,146,60,.45)}
+.mn-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}
+.mn-card-title{font-size:13px;font-weight:700;word-break:break-word}
+.mn-check-row{display:flex;align-items:flex-start;gap:7px;font-size:12px;cursor:pointer;line-height:1.4}
+.mn-check-row input{margin-top:2px;cursor:pointer}
+.mn-check-done span{text-decoration:line-through;opacity:.62}
+.mn-done-box{margin-top:3px;padding-top:5px;border-top:1px dashed rgba(148,163,184,.3);display:flex;flex-direction:column;gap:4px}
+.mn-done-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
+.mn-link-btn{background:transparent;border:none;color:var(--accent);font-size:11px;font-weight:600;cursor:pointer;padding:2px 4px}
+.mn-card-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding-top:4px;border-top:1px solid rgba(148,163,184,.14)}
+.mn-swatches{display:inline-flex;gap:4px;align-items:center}
+.mn-swatch{width:15px;height:15px;border-radius:50%;border:1.5px solid rgba(255,255,255,.35);cursor:pointer;padding:0}
+.mn-swatch.active{border-color:#fff;transform:scale(1.15)}
+.mn-swatch-default{background:#0b1324}.mn-swatch-butter{background:#facc15}.mn-swatch-sage{background:#34d399}.mn-swatch-sky{background:#38bdf8}.mn-swatch-lavender{background:#a78bfa}.mn-swatch-peach{background:#fb923c}
 .os-dock{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:40;display:grid;grid-template-columns:repeat(5,1fr);gap:4px;padding:6px;border-radius:18px;background:rgba(11,17,32,.94);backdrop-filter:blur(14px);border:1px solid rgba(94,234,212,.35);box-shadow:0 12px 34px rgba(0,0,0,.55);width:min(460px,calc(100vw - 16px));overflow:hidden}
 .dock-btn{min-height:48px;padding:5px 2px;border-radius:12px;border:1px solid transparent;background:transparent;color:#e2e8f0;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;white-space:nowrap;min-width:0}
 .dock-btn:hover{background:rgba(94,234,212,.14);border-color:rgba(94,234,212,.4);color:#ffffff}
@@ -1075,11 +1098,32 @@ document.addEventListener('click', ev => {
 
 window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPointOverlay(); });
 
-/* ─── Native MiNotes Pluggable Frontend Tile (Native SQLite Vault) ─── */
-let _minotesActiveTab = 'today';
+/* ─── Native MiNotes Pluggable Frontend Tile (Google Keep Mode + Native SQLite Vault) ─── */
+let _minotesActiveTab = 'cards';
+let _minotesCaptureMode = 'note';
+let _minotesDoneOpen = {};
+const _MN_COLORS = ['default', 'butter', 'sage', 'sky', 'lavender', 'peach'];
+
+window.setMiNotesCaptureMode = function(mode){
+  _minotesCaptureMode = mode === 'checklist' ? 'checklist' : 'note';
+  const inp = document.getElementById('minotesCaptureIn');
+  const bNote = document.getElementById('mnModeNote');
+  const bChk = document.getElementById('mnModeChecklist');
+  if (inp) inp.placeholder = _minotesCaptureMode === 'checklist'
+    ? 'One checklist item per line (auto-titled from first item)...'
+    : 'Take a note... (auto-saved to Today or title above)';
+  if (bNote) bNote.classList.toggle('active', _minotesCaptureMode === 'note');
+  if (bChk) bChk.classList.toggle('active', _minotesCaptureMode === 'checklist');
+  if (inp) inp.focus();
+};
+
+window.toggleMiNotesDoneBox = function(pageId){
+  _minotesDoneOpen[pageId] = !_minotesDoneOpen[pageId];
+  window.openMiNotesApp(_minotesActiveTab);
+};
 
 window.openMiNotesApp = async function(tab){
-  _minotesActiveTab = tab || _minotesActiveTab || 'today';
+  _minotesActiveTab = tab || _minotesActiveTab || 'cards';
   const existing = document.querySelector('#canvasArea [data-app-kind="minotes"]');
   if (existing) existing.remove();
   const cid = 'surf_minotes_' + Date.now();
@@ -1088,25 +1132,34 @@ window.openMiNotesApp = async function(tab){
   card.setAttribute('data-action-id', cid);
   card.innerHTML = `
     <div class="sc-head">
-      <strong>MiNotes &mdash; Native Vault Tile</strong>
+      <strong>MiNotes &mdash; Keep Mode Vault</strong>
       <span id="minotesStatusBadge" class="pill ok">Local SQLite</span>
       <div style="display:flex;gap:6px;">
         <button type="button" class="btn sm" onclick="minimizeCard(this.closest('article'))">_</button>
         <button type="button" class="btn sm" onclick="this.closest('article').remove()">&times;</button>
       </div>
     </div>
+    <div class="mn-capture" data-action-id="minotes_keep_capture">
+      <div class="mn-capture-row">
+        <button id="mnModeNote" type="button" class="node-pill ${_minotesCaptureMode==='note'?'active':''}" data-action-id="minotes_mode_note" onclick="setMiNotesCaptureMode('note')">&#128221; Note</button>
+        <button id="mnModeChecklist" type="button" class="node-pill ${_minotesCaptureMode==='checklist'?'active':''}" data-action-id="minotes_mode_checklist" onclick="setMiNotesCaptureMode('checklist')">&#9745; Checklist</button>
+        <input id="minotesTitleIn" type="text" placeholder="Title (optional)" style="max-width:190px;min-height:36px;" />
+      </div>
+      <div class="mn-capture-row">
+        <textarea id="minotesCaptureIn" rows="${_minotesCaptureMode==='checklist'?3:2}" placeholder="${_minotesCaptureMode==='checklist'?'One checklist item per line (auto-titled from first item)...':'Take a note... (auto-saved to Today or title above)'}"></textarea>
+      </div>
+      <div class="mn-capture-row" style="justify-content:flex-end;">
+        <button type="button" class="btn sm" onclick="captureMiNote(true)">Ghost</button>
+        <button type="button" class="btn sm primary" data-action-id="minotes_save_btn" onclick="captureMiNote(false)">Save</button>
+      </div>
+    </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;" id="minotesTabs">
-      <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" onclick="openMiNotesApp('today')">Today</button>
-      <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" onclick="openMiNotesApp('tasks')">Tasks</button>
-      <button type="button" class="node-pill ${_minotesActiveTab==='pages'?'active':''}" onclick="openMiNotesApp('pages')">Pages</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='cards'?'active':''}" data-action-id="minotes_tab_cards" onclick="openMiNotesApp('cards')">Cards</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" data-action-id="minotes_tab_today" onclick="openMiNotesApp('today')">Today</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
     </div>
-    <div id="minotesBody" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;">
+    <div id="minotesBody" style="display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto;">
       <div class="sc-meta">Loading MiNotes vault...</div>
-    </div>
-    <div class="form-row">
-      <input id="minotesCaptureIn" type="text" placeholder="Quick capture to Today (or start with TODO ...)" style="flex:1;min-height:40px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:0 10px;" />
-      <button type="button" class="btn sm" onclick="captureMiNote(true)">Ghost</button>
-      <button type="button" class="btn sm primary" onclick="captureMiNote(false)">Save</button>
     </div>
     <div id="minotesNote" class="sc-meta"></div>
   `;
@@ -1115,7 +1168,7 @@ window.openMiNotesApp = async function(tab){
     const d = await (await fetch('/v1/omnisurface/minotes/overview')).json();
     const badge = document.getElementById('minotesStatusBadge');
     const body = document.getElementById('minotesBody');
-    if (badge) badge.textContent = `${d.page_count || 0} pages · ${(d.tasks || []).length} tasks`;
+    if (badge) badge.textContent = `${(d.pages || []).length} notes · ${(d.tasks || []).length} tasks`;
     if (!body) return;
     if (_minotesActiveTab === 'tasks') {
       const tasks = d.tasks || [];
@@ -1123,17 +1176,68 @@ window.openMiNotesApp = async function(tab){
         <div class="tl-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;"><strong>${esc(t.status)}</strong> ${esc(t.text)} <span class="sc-meta">(${esc(t.page_title)})</span></div>
           <button type="button" class="btn sm" data-bid="${esc(t.block_id)}" onclick="toggleMiNoteTask(this.dataset.bid)">Cycle</button>
-        </div>`).join('') : '<div class="sc-meta">No TODO/DOING/DONE tasks yet. Type "TODO ..." below!</div>';
-    } else if (_minotesActiveTab === 'pages') {
-      const pages = d.pages || [];
-      body.innerHTML = pages.length ? pages.map(p => `
-        <div class="tl-item"><div class="tl-top"><strong>${esc(p.title)}</strong><span class="pill">${p.block_count} blocks</span></div></div>`).join('')
-        : '<div class="sc-meta">No pages yet. Capture a note below to create Today.</div>';
-    } else {
+        </div>`).join('') : '<div class="sc-meta">No tasks yet. Tap Checklist above to add one in 1 click!</div>';
+    } else if (_minotesActiveTab === 'today') {
       const blocks = d.today_blocks || [];
       body.innerHTML = blocks.length ? blocks.map(b => `
         <div class="tl-item"><div style="white-space:pre-wrap;font-size:12.5px;">${esc(b.content)}</div></div>`).join('')
-        : `<div class="sc-meta">Today (${esc(d.today_date || '')}) is empty. Quick-capture below!</div>`;
+        : `<div class="sc-meta">Today (${esc(d.today_date || '')}) is empty. Type above to capture!</div>`;
+    } else {
+      const pages = d.pages || [];
+      if (!pages.length) {
+        body.innerHTML = '<div class="sc-meta">No notes yet. Use the Keep bar above to jot a note or checklist in 1 tap!</div>';
+      } else {
+        const pinned = pages.filter(p => p.pinned);
+        const others = pages.filter(p => !p.pinned);
+        const renderCard = (p) => {
+          const color = _MN_COLORS.includes(p.card_color) ? p.card_color : 'default';
+          const blocks = p.blocks || [];
+          const activeChecks = blocks.filter(b => b.is_task && !b.checked);
+          const doneChecks = blocks.filter(b => b.is_task && b.checked);
+          const plain = blocks.filter(b => !b.is_task).slice(0, activeChecks.length ? 2 : 4);
+          const doneOpen = !!_minotesDoneOpen[p.id];
+          const swatches = _MN_COLORS.map(c =>
+            `<button type="button" class="mn-swatch mn-swatch-${c}${color===c?' active':''}" title="Color: ${c}" data-pid="${esc(p.id)}" data-col="${c}" onclick="setMiNoteColor(this.dataset.pid,this.dataset.col)"></button>`
+          ).join('');
+          return `
+            <div class="mn-card mn-card-${color}" data-page-id="${esc(p.id)}">
+              <div class="mn-card-head">
+                <div class="mn-card-title">${esc(p.title)}</div>
+                <button type="button" class="btn sm" style="min-height:26px;padding:2px 7px;" title="${p.pinned?'Unpin':'Pin'}" data-pid="${esc(p.id)}" data-pin="${p.pinned?'0':'1'}" onclick="pinMiNotePage(this.dataset.pid,this.dataset.pin==='1')">${p.pinned?'&#128204;':'Pin'}</button>
+              </div>
+              ${activeChecks.map(b => `
+                <label class="mn-check-row">
+                  <input type="checkbox" data-bid="${esc(b.id)}" onchange="toggleMiNoteTask(this.dataset.bid)" />
+                  <span>${esc(b.text || b.content)}</span>
+                </label>`).join('')}
+              ${plain.map(b => `<div style="font-size:12px;color:#cbd5e1;white-space:pre-wrap;word-break:break-word;">${esc((b.content || '').slice(0, 180))}</div>`).join('')}
+              ${doneChecks.length ? `
+                <div class="mn-done-box">
+                  <div class="mn-done-head">
+                    <button type="button" class="mn-link-btn" data-pid="${esc(p.id)}" onclick="toggleMiNotesDoneBox(this.dataset.pid)">${doneOpen?'&#9662;':'&#9656;'} Completed (${doneChecks.length})</button>
+                    <button type="button" class="mn-link-btn" data-pid="${esc(p.id)}" onclick="uncheckAllMiNoteTasks(this.dataset.pid)">Uncheck all</button>
+                  </div>
+                  ${doneOpen ? doneChecks.map(b => `
+                    <label class="mn-check-row mn-check-done">
+                      <input type="checkbox" checked data-bid="${esc(b.id)}" onchange="toggleMiNoteTask(this.dataset.bid)" />
+                      <span>${esc(b.text || b.content)}</span>
+                    </label>`).join('') : ''}
+                </div>` : ''}
+              <div class="mn-card-foot">
+                <div class="mn-swatches">${swatches}</div>
+                <button type="button" class="mn-link-btn" style="color:#94a3b8;" data-pid="${esc(p.id)}" onclick="archiveMiNotePage(this.dataset.pid)">Archive</button>
+              </div>
+            </div>`;
+        };
+        let html = '';
+        if (pinned.length) {
+          html += `<div class="sc-meta" style="font-weight:700;letter-spacing:.06em;">PINNED</div><div class="mn-grid">${pinned.map(renderCard).join('')}</div>`;
+        }
+        if (others.length) {
+          html += `${pinned.length ? '<div class="sc-meta" style="font-weight:700;letter-spacing:.06em;">OTHERS</div>' : ''}<div class="mn-grid">${others.map(renderCard).join('')}</div>`;
+        }
+        body.innerHTML = html;
+      }
     }
   } catch (e) {
     const body = document.getElementById('minotesBody');
@@ -1143,19 +1247,28 @@ window.openMiNotesApp = async function(tab){
 
 window.captureMiNote = async function(dryRun){
   const inp = document.getElementById('minotesCaptureIn');
+  const titleInp = document.getElementById('minotesTitleIn');
   const note = document.getElementById('minotesNote');
   const content = (inp && inp.value || '').trim();
+  const title = (titleInp && titleInp.value || '').trim();
   if (!content) return;
   const r = await fetch('/v1/omnisurface/minotes/capture', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ content, is_journal: true, dry_run: !!dryRun }),
+    body: JSON.stringify({
+      content,
+      title,
+      mode: _minotesCaptureMode,
+      is_journal: _minotesCaptureMode === 'note' && !title,
+      dry_run: !!dryRun,
+    }),
   });
   const d = await r.json();
   if (note) note.textContent = d.ok
-    ? (dryRun ? `[Ghost Preview] Ready to append to ${d.page_title}: "${content.slice(0, 80)}"` : `Saved to ${d.page_title}`)
+    ? (dryRun ? `[Ghost Preview] Ready to save (${_minotesCaptureMode}) to ${d.page_title}` : `Saved to ${d.page_title}`)
     : (d.error || 'Capture failed');
   if (!dryRun && d.ok) {
     if (inp) inp.value = '';
+    if (titleInp) titleInp.value = '';
     await window.openMiNotesApp(_minotesActiveTab);
   }
 };
@@ -1165,7 +1278,39 @@ window.toggleMiNoteTask = async function(blockId){
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ block_id: blockId }),
   });
-  await window.openMiNotesApp('tasks');
+  await window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.pinMiNotePage = async function(pageId, pinned){
+  await fetch('/v1/omnisurface/minotes/pin', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, pinned: !!pinned }),
+  });
+  await window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.setMiNoteColor = async function(pageId, color){
+  await fetch('/v1/omnisurface/minotes/color', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, color }),
+  });
+  await window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.archiveMiNotePage = async function(pageId){
+  await fetch('/v1/omnisurface/minotes/archive', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, archived: true }),
+  });
+  await window.openMiNotesApp(_minotesActiveTab);
+};
+
+window.uncheckAllMiNoteTasks = async function(pageId){
+  await fetch('/v1/omnisurface/minotes/uncheck-all', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId }),
+  });
+  await window.openMiNotesApp(_minotesActiveTab);
 };
 
 /* ─── Native MiRooms Pluggable Frontend Tile (Headless MiRelay API) ─── */

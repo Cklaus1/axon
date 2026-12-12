@@ -75,7 +75,22 @@ CREATE TABLE IF NOT EXISTS blocks (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS properties (
+    id          TEXT PRIMARY KEY,
+    entity_id   TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       TEXT,
+    value_type  TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE(entity_id, key)
+);
 """
+
+ALLOWED_CARD_COLORS: frozenset[str] = frozenset({
+    "default", "butter", "sage", "sky", "lavender", "peach",
+})
 
 
 class MiNotesPolicyError(PermissionError):
@@ -142,6 +157,18 @@ class MiNotesBridge:
             try:
                 page_count = int(conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0])
                 block_count = int(conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0])
+                archived_ids = {
+                    str(r["entity_id"])
+                    for r in conn.execute(
+                        "SELECT entity_id FROM properties WHERE entity_type = 'page' AND key = 'archived' AND value = '1'"
+                    ).fetchall()
+                }
+                prop_rows = conn.execute(
+                    "SELECT entity_id, key, value FROM properties WHERE entity_type = 'page' AND key IN ('pinned', 'card_color')"
+                ).fetchall()
+                props_by_page: dict[str, dict[str, str]] = {}
+                for pr in prop_rows:
+                    props_by_page.setdefault(str(pr["entity_id"]), {})[str(pr["key"])] = str(pr["value"] or "")
                 pages_rows = conn.execute(
                     """SELECT p.id, p.title, p.is_journal, p.journal_date, p.updated_at,
                               (SELECT COUNT(*) FROM blocks b WHERE b.page_id = p.id) AS block_count
@@ -150,17 +177,41 @@ class MiNotesBridge:
                        LIMIT ?""",
                     (max(1, min(100, int(page_limit))),),
                 ).fetchall()
-                pages = [
-                    {
-                        "id": str(r["id"]),
+                pages = []
+                for r in pages_rows:
+                    pid = str(r["id"])
+                    if pid in archived_ids:
+                        continue
+                    pp = props_by_page.get(pid, {})
+                    brows = conn.execute(
+                        "SELECT id, content FROM blocks WHERE page_id = ? ORDER BY position ASC LIMIT 10",
+                        (pid,),
+                    ).fetchall()
+                    blocks_preview = []
+                    for b in brows:
+                        bc = str(b["content"])
+                        parsed = _parse_task(bc)
+                        blocks_preview.append({
+                            "id": str(b["id"]),
+                            "content": bc[:600],
+                            "is_task": parsed is not None,
+                            "status": parsed[0] if parsed is not None else "",
+                            "text": parsed[1][:240] if parsed is not None else bc[:240],
+                            "checked": parsed is not None and parsed[0] == "DONE",
+                        })
+                    pages.append({
+                        "id": pid,
                         "title": str(r["title"]),
                         "is_journal": bool(r["is_journal"]),
                         "journal_date": r["journal_date"],
                         "updated_at": str(r["updated_at"]),
                         "block_count": int(r["block_count"] or 0),
-                    }
-                    for r in pages_rows
-                ]
+                        "pinned": pp.get("pinned", "0") == "1",
+                        "card_color": pp.get("card_color", "default"),
+                        "blocks": blocks_preview,
+                    })
+                pages.sort(key=lambda p: p["updated_at"], reverse=True)
+                pages.sort(key=lambda p: not p["pinned"])
                 task_rows = conn.execute(
                     """SELECT b.id, b.page_id, p.title AS page_title, b.content, b.updated_at
                        FROM blocks b
@@ -302,24 +353,56 @@ class MiNotesBridge:
         *,
         title: str = "",
         is_journal: bool = False,
+        mode: str = "note",
+        items: list[str] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         clean_content = assert_safe_text(str(content or "").strip()[:4000], "note_content")
-        if not clean_content:
-            raise ValueError("Note content is required")
+        mode = str(mode or "note").strip().lower() or "note"
+        lines: list[str] = []
+        if mode == "checklist":
+            raw_items: list[str]
+            if items is not None:
+                raw_items = [assert_safe_text(str(x).strip()[:400], "checklist_item") for x in items]
+            else:
+                raw_items = [ln.strip() for ln in clean_content.splitlines()]
+            for ln in raw_items:
+                if not ln:
+                    continue
+                low = ln.lower()
+                if low.startswith(("todo ", "doing ", "done ", "- [ ] ", "- [x] ", "- [X] ")):
+                    lines.append(ln)
+                else:
+                    lines.append("- [ ] " + ln)
+            clean_content = "\n".join(lines)
+            if not clean_content:
+                raise ValueError("Note content is required")
+            if not str(title or "").strip():
+                first = lines[0]
+                first = re.sub(r"^(?:TODO|DOING|DONE)\s+|^\s*-\s*\[[ xX]\]\s+", "", first).strip()
+                clean_title = assert_safe_text(first[:120] or f"Checklist {_today_date()}", "page_title")
+                target_is_journal = False
+            else:
+                clean_title = assert_safe_text(str(title).strip()[:120], "page_title")
+                target_is_journal = False
+        else:
+            if not clean_content:
+                raise ValueError("Note content is required")
+            clean_title = assert_safe_text(str(title or "").strip()[:120], "page_title")
+            target_is_journal = bool(is_journal or not clean_title)
         today = _today_date()
-        clean_title = assert_safe_text(str(title or "").strip()[:120], "page_title")
-        target_is_journal = bool(is_journal or not clean_title)
-        target_title = today if target_is_journal else clean_title
+        target_title = today if (mode != "checklist" and target_is_journal) else clean_title
 
         if dry_run:
             return {
                 "ok": True,
                 "schema": SCHEMA,
                 "dry_run": True,
+                "mode": mode,
                 "page_title": target_title,
                 "is_journal": target_is_journal,
                 "preview_content": clean_content,
+                "item_count": len(lines) if mode == "checklist" else 1,
             }
 
         now = _now_iso()
@@ -337,21 +420,27 @@ class MiNotesBridge:
                            VALUES (?, ?, ?, ?, 0, ?, ?)""",
                         (pid, target_title, 1 if target_is_journal else 0, today if target_is_journal else None, now, now),
                     )
-                max_pos = conn.execute("SELECT COALESCE(MAX(position), 0.0) FROM blocks WHERE page_id = ?", (pid,)).fetchone()[0]
-                bid = str(uuid.uuid4())
-                conn.execute(
-                    """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
-                       VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
-                    (bid, pid, float(max_pos) + 1.0, clean_content, now, now),
-                )
+                max_pos = float(conn.execute("SELECT COALESCE(MAX(position), 0.0) FROM blocks WHERE page_id = ?", (pid,)).fetchone()[0])
+                block_payloads = lines if (mode == "checklist" and lines) else [clean_content]
+                created_block_ids: list[str] = []
+                for idx, payload in enumerate(block_payloads, start=1):
+                    bid = str(uuid.uuid4())
+                    conn.execute(
+                        """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                           VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                        (bid, pid, max_pos + float(idx), payload, now, now),
+                    )
+                    created_block_ids.append(bid)
                 conn.commit()
                 return {
                     "ok": True,
                     "schema": SCHEMA,
                     "saved": True,
+                    "mode": mode,
                     "page_id": pid,
                     "page_title": target_title,
-                    "block_id": bid,
+                    "block_id": created_block_ids[0],
+                    "block_ids": created_block_ids,
                     "content": clean_content,
                 }
             finally:
@@ -395,6 +484,85 @@ class MiNotesBridge:
                     "status": new_status,
                     "content": new_content,
                 }
+            finally:
+                conn.close()
+
+    def _upsert_page_property(self, conn: sqlite3.Connection, page_id: str, key: str, value: str, now: str) -> None:
+        exists = conn.execute("SELECT 1 FROM pages WHERE id = ?", (page_id,)).fetchone()
+        if exists is None:
+            raise ValueError(f"Page not found: {page_id}")
+        conn.execute(
+            """INSERT INTO properties (id, entity_id, entity_type, key, value, value_type, created_at, updated_at)
+               VALUES (?, ?, 'page', ?, ?, 'text', ?, ?)
+               ON CONFLICT(entity_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+            (str(uuid.uuid4()), page_id, key, value, now, now),
+        )
+        conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, page_id))
+
+    def pin_page(self, page_id: str, pinned: bool = True) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "pinned", "1" if pinned else "0", now)
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "pinned": bool(pinned)}
+            finally:
+                conn.close()
+
+    def set_card_color(self, page_id: str, color: str) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        clean_color = str(color or "default").strip().lower()
+        if clean_color not in ALLOWED_CARD_COLORS:
+            raise ValueError(f"Unsupported card color: {clean_color}")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "card_color", clean_color, now)
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "card_color": clean_color}
+            finally:
+                conn.close()
+
+    def archive_page(self, page_id: str, archived: bool = True) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "archived", "1" if archived else "0", now)
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "archived": bool(archived)}
+            finally:
+                conn.close()
+
+    def uncheck_all_tasks(self, page_id: str) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                exists = conn.execute("SELECT 1 FROM pages WHERE id = ?", (pid,)).fetchone()
+                if exists is None:
+                    raise ValueError(f"Page not found: {pid}")
+                rows = conn.execute("SELECT id, content FROM blocks WHERE page_id = ?", (pid,)).fetchall()
+                updated = 0
+                for r in rows:
+                    old = str(r["content"])
+                    if old.startswith("DONE "):
+                        nxt = "TODO " + old[5:]
+                    elif old.startswith("- [x] ") or old.startswith("- [X] "):
+                        nxt = "- [ ] " + old[6:]
+                    else:
+                        continue
+                    conn.execute("UPDATE blocks SET content = ?, updated_at = ? WHERE id = ?", (nxt, now, str(r["id"])))
+                    updated += 1
+                if updated:
+                    conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "unchecked": updated}
             finally:
                 conn.close()
 
@@ -462,6 +630,36 @@ def run_self_test() -> dict[str, Any]:
             refused_base = True
         checks["gpu1_and_baseline_refused"] = refused_gpu1 and refused_base
         if not checks["gpu1_and_baseline_refused"]:
+            wrong_acc += 1
+
+        # 5. Keep Mode: checklist capture, pin, color, uncheck-all, archive
+        chk = br.quick_capture("Milk\nEggs", mode="checklist")
+        pin_res = br.pin_page(chk["page_id"], True)
+        col_res = br.set_card_color(chk["page_id"], "sage")
+        t_chk = br.toggle_task(chk["block_ids"][0])
+        ov_k = br.get_overview()
+        chk_page = next((p for p in ov_k["pages"] if p["id"] == chk["page_id"]), None)
+        unchk = br.uncheck_all_tasks(chk["page_id"])
+        arch = br.archive_page(chk["page_id"], True)
+        ov_after = br.get_overview()
+        bad_color_rejected = False
+        try:
+            br.set_card_color(cap["page_id"], "neon-rainbow")
+        except ValueError:
+            bad_color_rejected = True
+        checks["keep_mode_checklist_pin_color_uncheck_archive_ok"] = (
+            chk["ok"] and len(chk["block_ids"]) == 2
+            and pin_res["pinned"] is True
+            and col_res["card_color"] == "sage"
+            and t_chk["status"] == "DONE"
+            and chk_page is not None and chk_page["pinned"] is True and chk_page["card_color"] == "sage"
+            and ov_k["pages"][0]["id"] == chk["page_id"]
+            and unchk["unchecked"] == 1
+            and arch["archived"] is True
+            and all(p["id"] != chk["page_id"] for p in ov_after["pages"])
+            and bad_color_rejected
+        )
+        if not checks["keep_mode_checklist_pin_color_uncheck_archive_ok"]:
             wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

@@ -10050,7 +10050,14 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(502, "application/json", json.dumps({"ok": False, "error": f"{self.path}: {exc}"}).encode("utf-8"))
                 return
-            elif self.path in ("/v1/omnisurface/minotes/capture", "/v1/omnisurface/minotes/toggle-task"):
+            elif self.path in (
+                "/v1/omnisurface/minotes/capture",
+                "/v1/omnisurface/minotes/toggle-task",
+                "/v1/omnisurface/minotes/pin",
+                "/v1/omnisurface/minotes/color",
+                "/v1/omnisurface/minotes/archive",
+                "/v1/omnisurface/minotes/uncheck-all",
+            ):
                 raw_in = self.rfile.read(length)
                 try:
                     body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
@@ -10066,11 +10073,23 @@ def make_handler(engine: FusenRouterEngine):
                     br = get_minotes_bridge()
                     if self.path.endswith("/toggle-task"):
                         res = br.toggle_task(str(body.get("block_id") or ""))
+                    elif self.path.endswith("/pin"):
+                        res = br.pin_page(str(body.get("page_id") or ""), bool(body.get("pinned", True)))
+                    elif self.path.endswith("/color"):
+                        res = br.set_card_color(str(body.get("page_id") or ""), str(body.get("color") or "default"))
+                    elif self.path.endswith("/archive"):
+                        res = br.archive_page(str(body.get("page_id") or ""), bool(body.get("archived", True)))
+                    elif self.path.endswith("/uncheck-all"):
+                        res = br.uncheck_all_tasks(str(body.get("page_id") or ""))
                     else:
+                        raw_items = body.get("items")
+                        items_arg = [str(x) for x in raw_items] if isinstance(raw_items, list) else None
                         res = br.quick_capture(
                             content=str(body.get("content") or ""),
                             title=str(body.get("title") or ""),
                             is_journal=bool(body.get("is_journal", False)),
+                            mode=str(body.get("mode") or "note"),
+                            items=items_arg,
                             dry_run=bool(body.get("dry_run", False)),
                         )
                     self._send(200, "application/json", json.dumps(res).encode("utf-8"))
