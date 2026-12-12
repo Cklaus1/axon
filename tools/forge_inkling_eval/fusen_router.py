@@ -7646,6 +7646,29 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
+                if rel == "cereworld_archetypes.js":
+                    try:
+                        _ensure_omniworld_path()
+                        from cereworld_3d_archetype_library import render_archetypes_module_js  # type: ignore[import-not-found]
+                        raw_js = render_archetypes_module_js().encode("utf-8")
+                        ae = str(self.headers.get("Accept-Encoding") or "").lower()
+                        if "gzip" in ae:
+                            import gzip as _gz
+                            gz_js = _gz.compress(raw_js, compresslevel=5)
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                            self.send_header("Content-Encoding", "gzip")
+                            self.send_header("Vary", "Accept-Encoding")
+                            self.send_header("Cache-Control", "public, max-age=300")
+                            self.send_header("Content-Length", str(len(gz_js)))
+                            self.end_headers()
+                            self.wfile.write(gz_js)
+                        else:
+                            self._send(200, "application/javascript; charset=utf-8", raw_js)
+                        return
+                    except Exception as exc:
+                        self._send(500, "application/json", json.dumps({"error": f"archetypes.js: {exc}"}).encode("utf-8"))
+                        return
                 ok_seg = all(_MEDIA_SAFE_RE.match(seg) for seg in rel.split("/") if seg)
                 if not ok_seg:
                     self._send(404, "application/json", b'{"error":"not found"}')
@@ -8991,7 +9014,7 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/save: {exc}"}).encode("utf-8"))
                 return
-            elif self.path.startswith("/v1/worlds/") and (self.path.endswith("/catalog-policy") or self.path.endswith("/custom-items") or self.path.endswith("/validate-item")):
+            elif self.path.startswith("/v1/worlds/") and any(self.path.split("?", 1)[0].endswith(s) for s in ("/catalog-policy", "/custom-items", "/validate-item")):
                 try:
                     raw_in = self.rfile.read(length)
                     body = json.loads(raw_in.decode("utf-8")) if raw_in else {}

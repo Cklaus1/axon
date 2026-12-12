@@ -53,6 +53,13 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {
+  buildWeaponArchetype3D,
+  buildVehicleArchetype3D,
+  buildPropArchetype3D,
+  applyOutfitArchetype3D,
+  renderItemThumbSvg,
+} from '/v1/media/vendor/cereworld_archetypes.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -2052,6 +2059,72 @@ window.spawnCatalogItem = function(idx){
   if (!it) return;
   window.toggleSpawnCatalog(false);
   window.buildPromptIn3D(it.prompt, it.name);
+};
+
+window.__renderItemThumbSvg = renderItemThumbSvg;
+const _themeShowcaseObjs = [];
+window.__clearThemeCatalogSpawns = function(){
+  while (_themeShowcaseObjs.length) {
+    const o = _themeShowcaseObjs.pop();
+    scene.remove(o);
+  }
+};
+window.spawnThemeCatalogItem3D = function(spec, optPos){
+  if (!spec || typeof spec !== 'object') return null;
+  const cat = String(spec.category || 'prop').toLowerCase();
+  if (cat === 'weapon') {
+    const wMesh = buildWeaponArchetype3D(spec);
+    wMesh.userData.isWeapon = true;
+    playerHandWeapon.clear();
+    playerHandWeapon.add(wMesh);
+    currentWeaponVisualId = String(spec.item_id || spec.name || 'custom_weapon');
+    try { localStorage.setItem('cere_equipped_theme_weapon', JSON.stringify(spec)); } catch(_){}
+    showToast('⚔ Equipped ' + (spec.name || 'Weapon') + ' (' + (spec.theme || '') + ')!', { duration: 3600 });
+    return wMesh;
+  }
+  if (cat === 'outfit') {
+    applyOutfitArchetype3D(playerRig, spec);
+    try { localStorage.setItem('cere_equipped_theme_outfit', JSON.stringify(spec)); } catch(_){}
+    showToast('🛡 Wore ' + (spec.name || 'Outfit') + ' (' + (spec.theme || '') + ')!', { duration: 3600 });
+    return playerRig;
+  }
+  const obj3d = (cat === 'vehicle') ? buildVehicleArchetype3D(spec) : buildPropArchetype3D(spec);
+  let x, z, rotY = 0;
+  if (optPos && typeof optPos.x === 'number' && typeof optPos.z === 'number') {
+    x = optPos.x; z = optPos.z; rotY = Number(optPos.rotY || 0);
+  } else {
+    const ang = spawned.length * 1.15 + 0.55;
+    x = playerX + Math.sin(playerRotY) * 4.5 + Math.cos(ang) * 1.4;
+    z = playerZ + Math.cos(playerRotY) * 4.5 + Math.sin(ang) * 1.4;
+    rotY = playerRotY + Math.PI * 0.25;
+  }
+  const y = groundHeightAt(x, z);
+  obj3d.position.set(x, y, z);
+  obj3d.rotation.y = rotY;
+  scene.add(obj3d);
+  _themeShowcaseObjs.push(obj3d);
+  const ent = {
+    id: 'tc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    label: String(spec.name || 'Theme Item'),
+    kind: cat === 'vehicle' ? 'car' : String(spec.archetype_mesh || 'prop'),
+    archKind: cat === 'vehicle' ? 'car' : String(spec.archetype_mesh || 'prop'),
+    x, y, z, rotY, scale: 1.0,
+    col: [1, 1, 1],
+    obj3d,
+    isStarter: false,
+    isThemeCatalog: true,
+    itemSpec: spec,
+    birth: performance.now(),
+  };
+  obj3d.userData.spawnEnt = ent;
+  spawned.push(ent);
+  lastBuiltEnt = ent;
+  updateEntStat();
+  if (!optPos) {
+    focusEntity(ent);
+    showToast('✓ Spawned ' + ent.label + ' (' + (spec.theme || '') + ')!', { focus: true, drive: cat === 'vehicle' });
+  }
+  return ent;
 };
 
 // Prompt-to-3D Builder

@@ -893,14 +893,36 @@ body.mobile-mode #desktopSkillOrbs{display:none}
       grid.innerHTML = '';
       (d.items || []).forEach(it => {
         const card = document.createElement('div');
-        card.style.cssText = 'background:#101c31;border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:9px;display:flex;flex-direction:column;gap:5px;';
-        const sw = `<span style="display:inline-block;width:11px;height:11px;border-radius:50%;background:${it.primary_hex};border:1px solid ${it.accent_hex};margin-right:5px;vertical-align:middle;"></span>`;
-        const tag = it.is_custom ? '<span style="color:#fde047;font-size:9.5px;font-weight:700;">CUSTOM</span>' : `<span style="color:#7dd3fc;font-size:9.5px;text-transform:uppercase;">${it.rarity}</span>`;
-        card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><strong style="font-size:11.5px;color:#f8fafc;">${sw}${it.name}</strong>${tag}</div>`
-          + `<div style="font-size:10px;color:#94a3b8;">${it.theme.replace('_',' ')} · ${it.category} · ${it.sub_type}</div>`
-          + `<div style="font-size:10px;color:#cbd5e1;flex:1;">${it.lore}</div>`
-          + `<button type="button" style="background:rgba(45,212,191,0.16);color:#5eead4;border:1px solid rgba(45,212,191,0.45);border-radius:6px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer;">Use in World</button>`;
-        card.querySelector('button').onclick = () => window.useThemeCatalogItem(it);
+        card.style.cssText = 'background:#101c31;border:1px solid rgba(148,184,218,0.18);border-radius:10px;padding:9px;display:flex;flex-direction:column;gap:6px;';
+        const head = document.createElement('div');
+        head.style.cssText = 'display:flex;align-items:center;gap:8px;';
+        if (typeof window.__renderItemThumbSvg === 'function') {
+          const thumbWrap = document.createElement('div');
+          thumbWrap.innerHTML = window.__renderItemThumbSvg(it);
+          head.appendChild(thumbWrap);
+        }
+        const titles = document.createElement('div');
+        titles.style.cssText = 'flex:1;min-width:0;';
+        const nameEl = document.createElement('strong');
+        nameEl.style.cssText = 'display:block;font-size:11.5px;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        nameEl.textContent = it.name || '';
+        const subEl = document.createElement('div');
+        subEl.style.cssText = 'font-size:9.5px;color:#7dd3fc;text-transform:uppercase;';
+        subEl.textContent = (it.is_custom ? 'CUSTOM · ' : (it.rarity + ' · ')) + (it.sub_type || it.category);
+        titles.appendChild(nameEl);
+        titles.appendChild(subEl);
+        head.appendChild(titles);
+        const loreEl = document.createElement('div');
+        loreEl.style.cssText = 'font-size:10px;color:#cbd5e1;flex:1;line-height:1.35;';
+        loreEl.textContent = it.lore || '';
+        const actBtn = document.createElement('button');
+        actBtn.type = 'button';
+        actBtn.style.cssText = 'background:rgba(45,212,191,0.16);color:#5eead4;border:1px solid rgba(45,212,191,0.45);border-radius:6px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer;';
+        actBtn.textContent = it.category === 'weapon' ? 'Equip 3D Weapon' : (it.category === 'outfit' ? 'Wear 3D Outfit' : (it.category === 'vehicle' ? 'Spawn & Drive' : 'Spawn in 3D'));
+        actBtn.onclick = () => window.useThemeCatalogItem(it);
+        card.appendChild(head);
+        card.appendChild(loreEl);
+        card.appendChild(actBtn);
         grid.appendChild(card);
       });
     } catch(e) {
@@ -960,14 +982,10 @@ body.mobile-mode #desktopSkillOrbs{display:none}
       if (cw) cw.textContent = 'Blocked (' + r.status + '): ' + (d.reason || d.error);
       return;
     }
-    if (it.category === 'weapon' && typeof window.updateEquippedWeaponVisual === 'function') {
-      const widKey = it.rarity === 'legendary' ? 'legendary_spire_blade' : (it.rarity === 'epic' || it.rarity === 'rare' ? 'aether_blade' : 'apprentice_blade');
-      window.updateEquippedWeaponVisual(widKey);
-    } else if (typeof window.spawnFromCatalog === 'function') {
-      const kind = it.category === 'vehicle' ? 'car' : (['house','tower','arch','fountain','crystal'].includes(it.archetype_mesh) ? it.archetype_mesh : 'crystal');
-      window.spawnFromCatalog(kind, it.name);
+    if (typeof window.spawnThemeCatalogItem3D === 'function') {
+      window.spawnThemeCatalogItem3D(it);
     }
-    if (cw) cw.textContent = 'Activated "' + it.name + '" (' + it.theme + ') in world!';
+    if (cw) cw.textContent = 'Activated "' + it.name + '" (' + it.theme + ') in 3D!';
   };
 })();
 </script></body></html>"""
