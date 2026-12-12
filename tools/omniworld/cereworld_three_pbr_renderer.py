@@ -329,12 +329,16 @@ terrainGeo.rotateX(-Math.PI / 2);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i);
     const d = Math.hypot(x, z);
-    // Carve gentle water moat channel between r=12.4 and r=16.6 (except along cardinal bridges)
-    const onBridge = (Math.abs(x) < 2.5 || Math.abs(z) < 2.5);
+    // Keep terrain cleanly below the carved stone courtyard & dais (zero Z-fighting!)
+    if (d < 12.5) {
+      pos.setY(i, -0.38);
+      continue;
+    }
+    const onBridge = (Math.abs(x) < 2.6 || Math.abs(z) < 2.6);
     let y = groundHeightAt(x, z);
-    if (!onBridge && d > 12.2 && d < 16.8) {
-      const m = Math.sin(((d - 12.2) / 4.6) * Math.PI);
-      y -= m * 1.25;
+    if (!onBridge && d >= 12.5 && d < 16.9) {
+      const m = Math.sin(((d - 12.5) / 4.4) * Math.PI);
+      y -= m * 1.35;
     }
     pos.setY(i, y);
   }
@@ -344,18 +348,19 @@ const TerrainMesh = new THREE.Mesh(terrainGeo, matGrass);
 TerrainMesh.receiveShadow = true;
 scene.add(TerrainMesh);
 
-// Carved Stone Sanctum Courtyard + Stepped Dais + Cardinal Stone Bridges
-const courtyard = new THREE.Mesh(new THREE.CylinderGeometry(12.4, 12.9, 0.24, 48), matStone);
-courtyard.position.set(0, -0.05, 0);
+// Carved Stone Sanctum Courtyard + Stepped Dais + Cardinal Stone Bridges (masonry sides + flagstone top!)
+const matStoneSide = new THREE.MeshStandardMaterial({ map: pbr_textures.ruinMap, normalMap: pbr_textures.ruinNormal, roughnessMap: pbr_textures.ruinRough, roughness: 0.78, metalness: 0.06 });
+const courtyard = new THREE.Mesh(new THREE.CylinderGeometry(12.4, 12.9, 0.36, 48), [matStoneSide, matStone, matStone]);
+courtyard.position.set(0, -0.10, 0);
 courtyard.receiveShadow = true;
 scene.add(courtyard);
 
-const daisMid = new THREE.Mesh(new THREE.CylinderGeometry(7.7, 8.1, 0.32, 40), matStone);
+const daisMid = new THREE.Mesh(new THREE.CylinderGeometry(7.7, 8.1, 0.34, 40), [matStoneSide, matStone, matStone]);
 daisMid.position.set(0, 0.14, 0);
 daisMid.receiveShadow = true; daisMid.castShadow = true;
 scene.add(daisMid);
 
-const daisTop = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.5, 0.34, 36), matStone);
+const daisTop = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.5, 0.36, 36), [matStoneSide, matStone, matStone]);
 daisTop.position.set(0, 0.45, 0);
 daisTop.receiveShadow = true; daisTop.castShadow = true;
 scene.add(daisTop);
@@ -401,33 +406,31 @@ WaterShader.position.y = -0.22;
 WaterShader.receiveShadow = true;
 scene.add(WaterShader);
 
-// Distant 360-deg Alpine Mountain Range Silhouette (distantSkyline)
+// Distant Organic Rocky Valley Rim (distantSkyline — blends seamlessly into the real 360 Z-Image-Turbo HDRI Mountain Skybox!)
 const distantSkyline = new THREE.Group();
-const mtnMat = new THREE.MeshStandardMaterial({
-  color: 0x3b4f66,
+const ridgeGeo = new THREE.CylinderGeometry(118, 126, 18, 96, 6, true);
+{
+  const rp = ridgeGeo.attributes.position;
+  for (let i = 0; i < rp.count; i++) {
+    const x = rp.getX(i), y = rp.getY(i), z = rp.getZ(i);
+    if (y > 0) {
+      const a = Math.atan2(z, x);
+      const crag = Math.sin(a * 7.0) * 4.5 + Math.cos(a * 13.0) * 2.8 + Math.sin(a * 23.0) * 1.5;
+      rp.setY(i, y + crag);
+    }
+  }
+  ridgeGeo.computeVertexNormals();
+}
+const ridgeMesh = new THREE.Mesh(ridgeGeo, new THREE.MeshStandardMaterial({
+  map: pbr_textures.ruinMap,
+  normalMap: pbr_textures.ruinNormal,
+  color: 0x5c6d7e,
   roughness: 0.92,
   metalness: 0.04,
-  flatShading: false,
-});
-const snowCapMat = new THREE.MeshStandardMaterial({
-  color: 0xdbe9f6,
-  roughness: 0.75,
-  metalness: 0.02,
-});
-for (let i = 0; i < 28; i++) {
-  const ang = (i / 28) * Math.PI * 2;
-  const distM = 96 + (i % 3) * 18;
-  const hM = 24 + ((i * 19) % 26);
-  const rM = 18 + ((i * 11) % 14);
-  const peak = new THREE.Mesh(new THREE.ConeGeometry(rM, hM, 9), mtnMat);
-  peak.position.set(Math.cos(ang) * distM, hM * 0.42 - 2.0, Math.sin(ang) * distM);
-  peak.rotation.y = i * 0.7;
-  distantSkyline.add(peak);
-  const cap = new THREE.Mesh(new THREE.ConeGeometry(rM * 0.34, hM * 0.34, 9), snowCapMat);
-  cap.position.set(peak.position.x, peak.position.y + hM * 0.34, peak.position.z);
-  cap.rotation.y = peak.rotation.y;
-  distantSkyline.add(cap);
-}
+  side: THREE.BackSide,
+}));
+ridgeMesh.position.y = 4.5;
+distantSkyline.add(ridgeMesh);
 scene.add(distantSkyline);
 
 // ---------------------------------------------------------------------------
@@ -589,23 +592,42 @@ window.__cereWasmBridge = {
   },
 };
 
-// 52 Sculpted Multi-Tiered Alpine Pine & Emerald Blossom Trees (InstancedMesh)
+// 52 Sculpted Organic Woodland Trees (PBR-textured irregular multi-bough foliage canopies — zero toy cones!)
 const TREE_COUNT = 52;
 const trunkInst = new THREE.InstancedMesh(
-  new THREE.CylinderGeometry(0.18, 0.34, 2.8, 8),
-  new THREE.MeshStandardMaterial({ map: pbr_textures.woodMap, normalMap: pbr_textures.woodNormal, color: 0x6b4c36, roughness: 0.88 }),
+  new THREE.CylinderGeometry(0.16, 0.38, 3.2, 10),
+  new THREE.MeshStandardMaterial({ map: pbr_textures.woodMap, normalMap: pbr_textures.woodNormal, color: 0x6b4c36, roughness: 0.90 }),
   TREE_COUNT
 );
-const canopyLoInst = new THREE.InstancedMesh(
-  new THREE.ConeGeometry(2.1, 3.6, 10),
-  new THREE.MeshStandardMaterial({ color: 0x2b6240, roughness: 0.78 }),
-  TREE_COUNT
-);
-const canopyHiInst = new THREE.InstancedMesh(
-  new THREE.ConeGeometry(1.45, 3.0, 10),
-  new THREE.MeshStandardMaterial({ color: 0x3b7c4e, roughness: 0.74 }),
-  TREE_COUNT
-);
+function makeOrganicFoliageGeo(radius){
+  const g = new THREE.IcosahedronGeometry(radius, 2);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
+    const n = 1.0 + 0.22 * Math.sin(vx * 3.1 + vy * 2.7) * Math.cos(vz * 3.4 - vy * 2.1);
+    p.setXYZ(i, vx * n * 1.15, vy * n * 0.82, vz * n * 1.15);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const foliageMatA = new THREE.MeshStandardMaterial({
+  map: pbr_textures.grassMap,
+  normalMap: pbr_textures.grassNormal,
+  normalScale: new THREE.Vector2(1.2, 1.2),
+  color: 0x3b6e42,
+  roughness: 0.82,
+  metalness: 0.02,
+});
+const foliageMatB = new THREE.MeshStandardMaterial({
+  map: pbr_textures.grassMap,
+  normalMap: pbr_textures.grassNormal,
+  normalScale: new THREE.Vector2(1.1, 1.1),
+  color: 0x528848,
+  roughness: 0.78,
+  metalness: 0.02,
+});
+const canopyLoInst = new THREE.InstancedMesh(makeOrganicFoliageGeo(1.75), foliageMatA, TREE_COUNT);
+const canopyHiInst = new THREE.InstancedMesh(makeOrganicFoliageGeo(1.32), foliageMatB, TREE_COUNT);
 trunkInst.castShadow = true; canopyLoInst.castShadow = true; canopyHiInst.castShadow = true;
 canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
 {
@@ -615,28 +637,29 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
   const c = new THREE.Color();
   for (let i = 0; i < TREE_COUNT; i++) {
     const ang = (i / TREE_COUNT) * Math.PI * 2 + (rnd() - 0.5) * 0.14;
-    const rad = 20.5 + rnd() * 34.0;
+    const rad = 22.0 + rnd() * 34.0;
     const x = Math.cos(ang) * rad;
     const z = Math.sin(ang) * rad;
-    // Keep cardinal bridges & front hero sightline clear (push aside instead of leaving identity matrix at 0,0,0!)
     let tx = x, tz = z;
-    if (Math.abs(tx) < 5.2 && tz > 0 && tz < 28) { tx = tx >= 0 ? 11.5 + rnd() * 6 : -11.5 - rnd() * 6; }
+    if (Math.abs(tx) < 5.5 && tz > 0 && tz < 28) { tx = tx >= 0 ? 12.0 + rnd() * 6 : -12.0 - rnd() * 6; }
     const y = groundHeightAt(tx, tz);
     const sc = 0.85 + rnd() * 0.75;
-    d.position.set(tx, y + 1.3 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
+    d.position.set(tx, y + 1.5 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
     trunkInst.setMatrixAt(i, d.matrix);
-    d.position.set(tx, y + 3.4 * sc, tz); d.updateMatrix();
+    d.position.set(tx - 0.35 * sc, y + 3.4 * sc, tz + 0.25 * sc); d.rotation.set(rnd()*0.2, rnd()*6.28, rnd()*0.2); d.updateMatrix();
     canopyLoInst.setMatrixAt(i, d.matrix);
-    d.position.set(tx, y + 5.2 * sc, tz); d.updateMatrix();
+    d.position.set(tx + 0.42 * sc, y + 4.4 * sc, tz - 0.30 * sc); d.rotation.set(rnd()*0.2, rnd()*6.28, rnd()*0.2); d.updateMatrix();
     canopyHiInst.setMatrixAt(i, d.matrix);
-    c.setHSL(0.32 + (rnd() - 0.5) * 0.08, 0.44, 0.25 + rnd() * 0.10);
+    c.setHSL(0.28 + (rnd() - 0.5) * 0.08, 0.38 + rnd() * 0.16, 0.36 + rnd() * 0.14);
     canopyLoInst.setColorAt(i, c);
-    c.offsetHSL(0.02, 0.04, 0.06);
+    c.offsetHSL(0.02, 0.04, 0.08);
     canopyHiInst.setColorAt(i, c);
   }
   trunkInst.instanceMatrix.needsUpdate = true;
   canopyLoInst.instanceMatrix.needsUpdate = true;
   canopyHiInst.instanceMatrix.needsUpdate = true;
+  if (canopyLoInst.instanceColor) canopyLoInst.instanceColor.needsUpdate = true;
+  if (canopyHiInst.instanceColor) canopyHiInst.instanceColor.needsUpdate = true;
 }
 scene.add(trunkInst, canopyLoInst, canopyHiInst);
 
@@ -1461,25 +1484,29 @@ window.sendCmd = async function(){
 // ---------------------------------------------------------------------------
 // 9. Survival, Rumor, WFC Dungeon, Ghost Futures, RPG 7-Day Campaign & Economy
 // ---------------------------------------------------------------------------
+let survivalSeq = 0;
 function updateHudResFromGameplay(gp){
   if (!gp) return;
   const inv = gp.inventory || {};
   const hr = document.getElementById('hudRes');
   if (hr) hr.textContent = 'Stone ' + (inv.stone ?? 48) + ' · Wood ' + (inv.wood ?? 32);
   const gi = document.getElementById('gdInv');
-  if (gi) gi.textContent = 'Stone ' + (inv.stone ?? 48) + ' · Obsidian ' + (inv.obsidian ?? 42) + ' · Wood ' + (inv.wood ?? 32) + ' · Glass ' + (inv.glass ?? 24) + ' · Shards ' + (inv.emerald_shard ?? 16);
+  if (gi) gi.textContent = 'Stone ' + (inv.stone ?? 48) + ' · Obsidian ' + (inv.obsidian ?? 42) + ' · Wood ' + (inv.wood ?? 32) + ' · Glass ' + (inv.crystal_glass ?? inv.glass ?? 24) + ' · Shards ' + (inv.emerald_shard ?? 16);
   const hg = document.getElementById('hudGold');
   if (hg && gp.gold !== undefined) hg.textContent = 'Gold ' + gp.gold;
+  const bsObj = gp.base_stats || gp.base || {};
   const bs = document.getElementById('gdBaseStats');
-  if (bs && gp.base) bs.textContent = 'Base Pieces: ' + (gp.base.piece_count || 0) + ' · Stability: ' + Math.round((gp.base.avg_stability || 1) * 100) + '%';
+  if (bs) bs.textContent = 'Base Pieces: ' + (bsObj.piece_count || 0) + ' · Stability: ' + Math.round(((bsObj.avg_stability ?? 1)) * 100) + '% · Comfort: ' + (bsObj.comfort_level || 0);
 }
 window.survivalPlace = async function(pieceId){
-  const px = Math.round(playerX + 6 + Math.random() * 4), pz = Math.round(playerZ + 2 + Math.random() * 4);
+  survivalSeq++;
+  const px = 20 + ((survivalSeq * 7 + Math.floor(Date.now() / 1000) % 23) % 40);
+  const pz = 20 + ((survivalSeq * 11) % 40);
   const r = await fetch('/v1/omniworld/survival/build', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ piece_id: pieceId, x: px, z: pz }) });
   const d = await r.json();
   if (d.gameplay) updateHudResFromGameplay(d.gameplay);
   if (d.ok) {
-    addSpawnedMesh('house', px, pz, [0.76, 0.64, 0.44], pieceId.replace(/_/g, ' '), 'house');
+    addSpawnedMesh('house', Math.cos(survivalSeq) * 9.5, Math.sin(survivalSeq) * 9.5, [0.76, 0.64, 0.44], pieceId.replace(/_/g, ' '), 'house');
     showToast('✓ Placed ' + pieceId.replace(/_/g, ' ') + '!', {});
   } else {
     showToast('Cannot place ' + pieceId + ': ' + (d.error || 'blocked'), { warn: true });
@@ -1492,7 +1519,10 @@ window.triggerRumor = async function(action){
   if (rl) rl.textContent = d.summary || d.message || ('Rumor event: ' + action);
   const st = document.getElementById('gdStances');
   if (st && d.gameplay && d.gameplay.town_stances) {
-    st.innerHTML = Object.entries(d.gameplay.town_stances).map(([t, s]) => `<div class="gd-stance"><span>${t}</span><span>${s}</span></div>`).join('');
+    st.innerHTML = Object.entries(d.gameplay.town_stances).map(([t, s]) => {
+      const label = (typeof s === 'object' && s) ? (String(s.stance || 'neutral').toUpperCase() + ' (' + Number(s.effective_reputation || 0).toFixed(2) + ')') : String(s);
+      return `<div class="gd-stance"><span>${escHtml(t)}</span><span>${escHtml(label)}</span></div>`;
+    }).join('');
   }
   showToast('✓ ' + (d.summary || ('Rumor: ' + action)), {});
 };
@@ -1819,13 +1849,14 @@ async function refreshEngageDashboard(){
     const d = await r.json();
     const rec = document.getElementById('egRecap'); if (rec) rec.textContent = d.welcome_back_recap || 'Welcome back to AetherGate Frontier!';
     const st = document.getElementById('egStarter');
-    if (st) st.innerHTML = (d.starter_quest?.steps || []).map(s => `<div class="eg-row"><span>${s.done ? '✅' : '⬜'} ${escHtml(s.title)}</span><span style="color:#fcd34d">+${s.reward_gold}g</span></div>`).join('');
+    const stList = Array.isArray(d.starter_quest) ? d.starter_quest : (d.starter_quest?.steps || []);
+    if (st) st.innerHTML = stList.map(s => `<div class="eg-row"><span>${s.done ? '✅' : '⬜'} ${escHtml(s.title)}</span><span style="color:#fcd34d">+${s.reward_gold}g</span></div>`).join('');
     const cal = document.getElementById('egStreakCal');
     if (cal) cal.innerHTML = (d.streak?.calendar || []).map(day => `<div class="eg-day ${day.claimed ? 'done' : ''}">D${day.day}<br>${day.reward_gold}g</div>`).join('');
     const dq = document.getElementById('egDaily');
     if (dq) dq.innerHTML = (d.daily_quests || []).map(q => `<div class="eg-row"><span>${escHtml(q.title)} (${q.progress}/${q.target})</span>${q.completed && !q.claimed ? `<button onclick="claimDailyQuestNow('${q.quest_id}')">Claim</button>` : `<span style="color:#94a3b8">+${q.reward_gold}g</span>`}</div>`).join('');
     const ac = document.getElementById('egBadges') || document.getElementById('egAch');
-    if (ac) ac.innerHTML = (d.achievements || []).map(a => `<div class="eg-row"><span>${a.unlocked ? '🏆' : '🔒'} ${escHtml(a.title)}</span><span style="color:#5eead4">${a.global_rarity_pct}%</span></div>`).join('');
+    if (ac) ac.innerHTML = (d.achievements || []).map(a => `<div class="eg-row"><span>${a.unlocked ? '🏆' : '🔒'} ${escHtml(a.title || a.name || a.id)}</span><span style="color:#5eead4">${a.rarity_pct ?? a.global_rarity_pct ?? 20}%</span></div>`).join('');
     const fr = document.getElementById('egFriends');
     if (fr) fr.innerHTML = (d.friends || []).length ? d.friends.map(f => `<div class="eg-row"><span>🤝 ${escHtml(f.display_name || f.user_id)}</span><span style="color:#86efac">${f.online ? 'Online' : 'Offline'}</span></div>`).join('') : '<div style="font-size:10.5px;color:#94a3b8;">Add a friend below to unlock +15% squad gold &amp; XP!</div>';
   } catch(_){}
@@ -1879,8 +1910,12 @@ window.switchWorldPack = function(wid){
     const rm = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/me?user=' + encodeURIComponent(activePlayerId));
     if (rm.ok) {
       const me = await rm.json();
-      viewerPerms = me.permissions || viewerPerms;
-      viewerPerms.role = me.role || viewerPerms.role;
+      const pObj = me.permissions || me;
+      viewerPerms = {
+        role: me.role || pObj.role || 'member',
+        can_edit: Boolean(pObj.can_edit),
+        can_moderate_players: Boolean(pObj.can_moderate_players),
+      };
       window.__viewerPerms = viewerPerms;
     }
     applyEditorPermissionUi();
