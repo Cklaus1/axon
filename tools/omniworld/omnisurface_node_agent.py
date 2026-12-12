@@ -42,6 +42,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -105,6 +106,8 @@ ALLOWED_CAPABILITIES: frozenset[str] = frozenset({
     "audio.pipewire",
     "clipboard.sync",
     "terminal.exec",
+    "file.beam",
+    "terminal.session",
     "agent.intent",
     "world.delta",
 })
@@ -123,6 +126,22 @@ ALLOWED_DIAGNOSTIC_CMDS: dict[str, list[str]] = {
     ],
     "git_status": ["git", "-C", "/home/cklaus/projects/axon", "status", "--short"],
 }
+
+BEAM_FILENAME_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+MAX_BEAM_BYTES = 512 * 1024
+TERMINAL_SESSION_SAFE_BINARIES: frozenset[str] = frozenset({
+    "ls", "pwd", "whoami", "hostname", "date", "uptime", "uname",
+    "df", "free", "ps", "wc", "head", "tail", "cat", "stat",
+    "git", "nvidia-smi", "systemctl", "docker", "tailscale",
+})
+TERMINAL_SESSION_SUBCOMMAND_ALLOWLIST: dict[str, frozenset[str]] = {
+    "git": frozenset({"status", "log", "diff", "branch", "rev-parse", "show"}),
+    "systemctl": frozenset({"status", "is-active", "list-units"}),
+    "docker": frozenset({"ps", "images", "version"}),
+    "tailscale": frozenset({"status", "ip", "version"}),
+}
+TERMINAL_SESSION_PATH_ARG_BINARIES: frozenset[str] = frozenset({"cat", "head", "tail", "stat"})
+TERMINAL_SESSION_REFUSED_META: tuple[str, ...] = (";", "|", "&&", "||", "`", "$(", ">", "<")
 
 MAX_FS_BYTES = 32768
 DEFAULT_WRITE_ROOTS: tuple[Path, ...] = (
@@ -388,10 +407,12 @@ def probe_desktop_windows(virtual_fallback: list[dict[str, Any]]) -> dict[str, A
 # ---------------------------------------------------------------------------
 
 class OmniSurfaceNodeEngine:
-    def __init__(self, *, extra_write_roots: tuple[Path, ...] = ()) -> None:
+    def __init__(self, *, extra_write_roots: tuple[Path, ...] = (), beam_dir: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._rev = 1
         self._extra_write_roots = extra_write_roots
+        self._beam_dir = Path(beam_dir) if beam_dir is not None else Path("/tmp/omnisurface_beam")
+        self._beamed_files: dict[str, dict[str, Any]] = {}
         self._audio_state: dict[str, Any] = {"backend": "virtual_pipewire", "volume_pct": 80, "muted": False, "active_sink": "omnisurface-stereo-0"}
         self._clipboard_text: str = ""
         self._file_backups: dict[str, dict[str, Any]] = {}
@@ -670,6 +691,140 @@ class OmniSurfaceNodeEngine:
                     "rc": int(p.returncode),
                     "stdout": (p.stdout or p.stderr or "").strip()[:3000],
                 }
+        elif cap == "file.beam":
+            self._beam_dir.mkdir(parents=True, exist_ok=True)
+            beam_root = self._beam_dir.resolve()
+            if act == "list":
+                with self._lock:
+                    items = list(self._beamed_files.values())
+                result = {"beam_dir": str(beam_root), "count": len(items), "files": items}
+            elif act == "delete":
+                raw_name = str(pl.get("filename") or "").strip()
+                if not BEAM_FILENAME_RE.match(raw_name) or ".." in raw_name or raw_name in FROZEN_BASELINES:
+                    raise NodePolicyError(f"Invalid beam filename {raw_name!r}")
+                target = (beam_root / raw_name).resolve()
+                if target.parent != beam_root:
+                    raise NodePolicyError(f"Path escape denied for {raw_name!r}")
+                existed = target.exists()
+                target.unlink(missing_ok=True)
+                with self._lock:
+                    self._beamed_files.pop(raw_name, None)
+                    self._rev += 1
+                result = {"deleted": True, "existed": existed, "filename": raw_name}
+            else:
+                raw_name = str(pl.get("filename") or "").strip()
+                assert_safe_text(raw_name, "beam_filename")
+                if not BEAM_FILENAME_RE.match(raw_name) or ".." in raw_name or raw_name in FROZEN_BASELINES:
+                    raise NodePolicyError(f"Invalid beam filename {raw_name!r}")
+                b64_in = str(pl.get("content_b64") or "")
+                try:
+                    raw_bytes = base64.b64decode(b64_in.encode("ascii"), validate=True)
+                except Exception as exc:
+                    raise ValueError(f"Invalid base64 content_b64: {exc}") from exc
+                if len(raw_bytes) > MAX_BEAM_BYTES:
+                    raise NodePolicyError(f"Beamed file exceeds {MAX_BEAM_BYTES} bytes")
+                try:
+                    decoded_txt = raw_bytes.decode("utf-8")
+                    assert_safe_text(decoded_txt[:8192], "beam_content")
+                except UnicodeDecodeError:
+                    pass
+                target = (beam_root / raw_name).resolve()
+                if target.parent != beam_root:
+                    raise NodePolicyError(f"Path escape denied for {raw_name!r}")
+                sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+                src_node = str(pl.get("source_node") or socket.gethostname())[:48]
+                dry_run = bool(pl.get("dry_run", False))
+                if dry_run:
+                    result = {
+                        "dry_run": True,
+                        "filename": raw_name,
+                        "bytes": len(raw_bytes),
+                        "sha256": sha,
+                        "dest_path": str(target),
+                        "source_node": src_node,
+                    }
+                else:
+                    tmp = beam_root / f".{raw_name}.{os.getpid()}.omnitmp"
+                    tmp.write_bytes(raw_bytes)
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                    tmp.replace(target)
+                    meta = {
+                        "filename": raw_name,
+                        "bytes": len(raw_bytes),
+                        "sha256": sha,
+                        "path": str(target),
+                        "source_node": src_node,
+                        "ts": round(time.time(), 3),
+                    }
+                    with self._lock:
+                        self._beamed_files[raw_name] = meta
+                        self._rev += 1
+                    result = {"received": True, **meta}
+                    undo_patch = {
+                        "capability": "file.beam",
+                        "action": "delete",
+                        "payload": {"filename": raw_name},
+                    }
+        elif cap == "terminal.session":
+            raw_cmd = str(pl.get("command") or "").strip()
+            if not raw_cmd:
+                raise ValueError("command is required")
+            assert_safe_text(raw_cmd, "terminal.session")
+            for meta_tok in TERMINAL_SESSION_REFUSED_META:
+                if meta_tok in raw_cmd:
+                    raise NodePolicyError(f"Refused shell metacharacter {meta_tok!r} in terminal.session")
+            try:
+                argv = shlex.split(raw_cmd)
+            except ValueError as exc:
+                raise ValueError(f"Malformed command: {exc}") from exc
+            if not argv:
+                raise ValueError("Empty command")
+            binary = Path(argv[0]).name
+            if binary != argv[0] or binary not in TERMINAL_SESSION_SAFE_BINARIES:
+                raise NodePolicyError(f"Binary {argv[0]!r} not in safe terminal.session allowlist")
+            if binary in TERMINAL_SESSION_SUBCOMMAND_ALLOWLIST:
+                sub_args = [a for a in argv[1:] if not a.startswith("-")]
+                sub = sub_args[0] if sub_args else ""
+                if sub not in TERMINAL_SESSION_SUBCOMMAND_ALLOWLIST[binary]:
+                    raise NodePolicyError(f"Subcommand {sub!r} not allowed for {binary}")
+            if binary == "nvidia-smi":
+                for idx, tok in enumerate(argv[1:], start=1):
+                    low_t = tok.lower()
+                    if low_t in ("-i", "--id"):
+                        if idx + 1 >= len(argv) or argv[idx + 1] != "0":
+                            raise NodePolicyError("nvidia-smi strictly restricted to GPU 0 (-i 0)")
+                    elif low_t.startswith("--id=") and low_t != "--id=0":
+                        raise NodePolicyError("nvidia-smi strictly restricted to GPU 0 (--id=0)")
+                    elif low_t.startswith("-i") and low_t != "-i" and low_t != "-i0":
+                        raise NodePolicyError("nvidia-smi strictly restricted to GPU 0 (-i 0)")
+                if "-i" not in argv and not any(a.startswith("--id=") or a == "-i0" for a in argv[1:]):
+                    argv = [argv[0], "-i", "0", *argv[1:]]
+            if binary in TERMINAL_SESSION_PATH_ARG_BINARIES:
+                for tok in argv[1:]:
+                    if not tok.startswith("-"):
+                        assert_safe_path(Path(tok))
+            default_cwd = Path("/home/cklaus/projects/axon") if Path("/home/cklaus/projects/axon").exists() else Path.cwd()
+            raw_cwd = str(pl.get("cwd") or "").strip()
+            safe_cwd = assert_safe_path(Path(raw_cwd)) if raw_cwd else default_cwd
+            if not safe_cwd.is_dir():
+                safe_cwd = default_cwd
+            if not shutil.which(binary):
+                result = {"command": raw_cmd, "argv": argv, "cwd": str(safe_cwd), "rc": 127, "stdout": "", "stderr": f"{binary}: not found", "elapsed_ms": 0.0}
+            else:
+                t_cmd = time.perf_counter()
+                p = subprocess.run(argv, cwd=str(safe_cwd), capture_output=True, text=True, check=False, timeout=5)
+                result = {
+                    "command": raw_cmd,
+                    "argv": argv,
+                    "cwd": str(safe_cwd),
+                    "rc": int(p.returncode),
+                    "stdout": (p.stdout or "")[:4096],
+                    "stderr": (p.stderr or "")[:1024],
+                    "elapsed_ms": round((time.perf_counter() - t_cmd) * 1000.0, 2),
+                }
         elif cap in ("agent.intent", "world.delta"):
             with self._lock:
                 self._rev += 1
@@ -864,6 +1019,41 @@ def run_self_test() -> dict[str, Any]:
         finally:
             srv.shutdown()
             srv.server_close()
+
+        # 5. Universal File Beam (AirDrop) + Safe Interactive Terminal Session
+        eng_beam = OmniSurfaceNodeEngine(extra_write_roots=(Path(td).resolve(),), beam_dir=Path(td) / "beam")
+        b64_payload = base64.b64encode(b"hello tailscale airdrop\n").decode("ascii")
+        b_dry = eng_beam.dispatch_intent("s1", "file.beam", "receive", {"filename": "note.txt", "content_b64": b64_payload, "dry_run": True})
+        b_rx = eng_beam.dispatch_intent("s1", "file.beam", "receive", {"filename": "note.txt", "content_b64": b64_payload, "source_node": "megapc"})
+        b_ls = eng_beam.dispatch_intent("s1", "file.beam", "list", {})
+        b_del = eng_beam.dispatch_intent("s1", "file.beam", "delete", {"filename": "note.txt"})
+        b_trav = False
+        try:
+            eng_beam.dispatch_intent("s1", "file.beam", "receive", {"filename": "../escape.txt", "content_b64": b64_payload})
+        except NodePolicyError:
+            b_trav = True
+        t_pwd = eng_beam.dispatch_intent("s1", "terminal.session", "run", {"command": "pwd"})
+        t_g1 = t_inj = t_c4 = False
+        try:
+            eng_beam.dispatch_intent("s1", "terminal.session", "run", {"command": "nvidia-smi -i 1"})
+        except NodePolicyError:
+            t_g1 = True
+        try:
+            eng_beam.dispatch_intent("s1", "terminal.session", "run", {"command": "uptime; id"})
+        except NodePolicyError:
+            t_inj = True
+        try:
+            eng_beam.dispatch_intent("s1", "terminal.session", "run", {"command": "systemctl status cere-t4.service"})
+        except NodePolicyError:
+            t_c4 = True
+        checks["file_beam_and_terminal_session_ok"] = (
+            b_dry["result"]["dry_run"] and b_rx["result"]["received"]
+            and b_ls["result"]["count"] == 1 and b_del["result"]["deleted"]
+            and b_trav and t_pwd["ok"] and t_pwd["result"]["rc"] == 0
+            and t_g1 and t_inj and t_c4
+        )
+        if not checks["file_beam_and_terminal_session_ok"]:
+            wrong_acc += 1
 
     return {
         "schema": SCHEMA,

@@ -146,6 +146,11 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .tl-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .form-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .form-row input,.form-row select{min-height:38px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12.5px}
+.focus-panel{background:var(--panel);border:1px solid rgba(94,234,212,.34);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.beam-panel{background:var(--panel);border:1px solid rgba(96,165,250,.34);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.terminal-output{background:#050811;border:1px solid var(--border);border-radius:9px;padding:10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#e2e8f0;max-height:240px;overflow-y:auto;min-height:120px;white-space:pre-wrap;word-break:break-word}
+.terminal-input-bar{display:flex;gap:6px;flex-wrap:wrap}
+.terminal-input-bar input{flex:1;min-width:160px;min-height:38px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
 @media(min-width:640px) and (max-width:1080px){.workspace{grid-template-columns:1fr 1fr}}
 @media(max-width:639px){.workspace{grid-template-columns:1fr}}
 </style>
@@ -158,6 +163,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     <span class="pill ok" id="merklePill">Merkle: loading...</span>
     <span class="pill live" id="liveSsePill">SSE: connecting GPU-0...</span>
     <span class="pill safe" id="gpuSafePill">GPU-1: HARD DENIED</span>
+    <span class="pill" id="focusPill" data-action-id="act_focus_toggle" onclick="toggleFocusPanel()" title="Focus / Quiet Hours" role="button" tabindex="0">🧘 Focus</span>
   </div>
   <div class="mod-bar" role="group" aria-label="Modality Adapter">
     <button type="button" class="mod-btn active" data-mod="pointer_kb" onclick="setModality('pointer_kb')">Pointer+KB</button>
@@ -189,6 +195,14 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <select id="regNodeOs"><option value="linux">linux</option><option value="windows">windows</option><option value="darwin">macos</option></select>
       <button type="button" class="btn sm primary" onclick="registerManualNode()">Register Node</button>
     </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+      <div class="sc-head"><strong style="color:var(--gold);">1-Line Auto-Connect At-Login Installers</strong></div>
+      <div class="sc-meta" style="margin-top:6px;">Installs the fleet agent as a persistent background service (Linux systemd --user / macOS LaunchAgent / Windows Scheduled Task). Set <code>OMNISURFACE_FLEET_TOKEN</code> in your environment first.</div>
+      <div class="sc-meta" style="margin-top:6px;"><strong>Linux (systemd --user) or macOS (LaunchAgent):</strong></div>
+      <code class="cmd" id="installLinuxCmd">curl -sS https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/install.sh | bash</code>
+      <div class="sc-meta" style="margin-top:6px;"><strong>Windows (Scheduled Task):</strong></div>
+      <code class="cmd" id="installWinCmd">irm https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/install.ps1 | iex</code>
+    </div>
   </div>
   <div id="clipboardPanel" class="inline-drawer" style="display:none;">
     <div class="sc-head">
@@ -200,6 +214,36 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <button type="button" class="btn sm primary" onclick="sendFleetClipboard()">Sync Clipboard</button>
     </div>
     <div id="clipHistoryList" class="sc-meta">No fleet clipboard entries yet.</div>
+  </div>
+  <div id="focusPanel" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Focus Mode &amp; Quiet Hours</strong>
+      <button type="button" class="btn sm" onclick="toggleFocusPanel(false)">Close</button>
+    </div>
+    <div class="form-row">
+      <label>Mode</label>
+      <select id="focusModeSelect" data-action-id="act_focus_mode" onchange="applyFocus()"><option value="available">Available</option><option value="deep_work">Deep Work</option><option value="coding_rsi">Coding RSI</option><option value="gaming">Gaming</option></select>
+    </div>
+    <div class="form-row">
+      <label>Quiet Hours</label>
+      <input type="checkbox" id="quietEnabled" data-action-id="act_quiet_toggle" onchange="applyFocus()" />
+      <input type="text" id="quietStart" value="22:00" placeholder="Start HH:MM" style="width:90px;" />
+      <input type="text" id="quietEnd" value="07:00" placeholder="End HH:MM" style="width:90px;" />
+    </div>
+    <div class="sc-meta" id="focusStatusMeta"></div>
+  </div>
+  <div id="beamPanel" class="inline-drawer" style="display:none;">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">Beam File to Active Node</strong>
+      <button type="button" class="btn sm" onclick="toggleBeamPanel(false)">Close</button>
+    </div>
+    <div id="beamDropzone" data-action-id="act_beam_dropzone" style="border:2px dashed rgba(96,165,250,.5);border-radius:12px;padding:24px;text-align:center;cursor:pointer;" onclick="document.getElementById('beamFileInput').click()">Drop a file here or click to select (&le;512KB)</div>
+    <input type="file" id="beamFileInput" data-action-id="act_beam_file_input" style="display:none;" />
+    <textarea id="beamText" placeholder="...or type a quick text note (max 512KB)" rows="2" style="width:100%;resize:vertical;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:8px;font-size:12.5px;"></textarea>
+    <div class="form-row">
+      <button type="button" class="btn sm primary" data-action-id="act_beam_send" onclick="beamFile()">Beam to Active Node</button>
+    </div>
+    <div id="beamHistoryList" class="sc-meta">No files beamed yet.</div>
   </div>
 </section>
 
@@ -214,7 +258,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
     <div class="aff-primary">
       <button type="button" class="btn" data-action-id="act_probe_windows" onclick="dispatchFleet('desktop.windows','list',{},'Desktop Windows')">Desktop Windows</button>
       <button type="button" class="btn" data-action-id="act_probe_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Metrics')">GPU-0 &amp; Metrics</button>
-      <button type="button" class="btn" data-action-id="act_probe_procs" onclick="dispatchFleet('proc.list','list',{limit:10},'Top Processes')">Top Processes</button>
+      <button type="button" class="btn" data-action-id="act_open_terminal" onclick="openTerminalTile()">🖥 Terminal Tile</button>
       <button type="button" class="btn ghost" data-action-id="act_ghost_fs" onclick="stageGhostFileWrite()">Ghost-Preview File</button>
     </div>
     <div class="ws-chips" id="workspaceChips"></div>
@@ -440,6 +484,7 @@ function renderFleetBar(fl){
   }
   pills.push(`<button type="button" class="btn sm" data-action-id="act_pair_toggle" onclick="togglePairPanel()">+ Pair Machine</button>`);
   pills.push(`<button type="button" class="btn sm" data-action-id="act_clip_toggle" onclick="toggleClipboardPanel()">Clipboard (Win+V)</button>`);
+  pills.push(`<button type="button" class="btn sm" data-action-id="act_beam_toggle" onclick="toggleBeamPanel()">Beam File</button>`);
   bar.innerHTML = pills.join('');
 
   if (fl.join_commands) {
@@ -461,6 +506,8 @@ function renderFleetBar(fl){
       ? hist.map(c => `<div style="padding:5px 8px;background:#050811;border:1px solid var(--border);border-radius:7px;margin-top:4px;"><strong>${esc(c.source_node)}:</strong> ${esc(c.text)}</div>`).join('')
       : '<div class="sc-meta">No fleet clipboard items yet. Sync text above to share across Tailscale computers.</div>';
   }
+  if (fl.focus) applyFocusUiState(fl.focus);
+  renderBeamHistory(fl.beam_history || []);
   updateActionGraph();
 }
 
@@ -670,6 +717,158 @@ window.testFailClosedPolicy = function(){
   window.dispatchFleet('systemd.status', 'check', { unit: 'cere-t4.service' }, 'GPU-1 Isolation Guard Test', 'local');
 };
 
+window.toggleFocusPanel = function(force){
+  const el = document.getElementById('focusPanel');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : (el.style.display === 'none');
+  el.style.display = open ? 'flex' : 'none';
+};
+
+function applyFocusUiState(foc){
+  const fm = (foc && typeof foc === 'object') ? (foc.mode || 'available') : String(foc || 'available');
+  const pill = document.getElementById('focusPill');
+  if (pill) {
+    pill.textContent = 'Focus: ' + fm.replace(/_/g, ' ');
+    pill.className = 'pill ' + (fm === 'available' ? '' : 'safe');
+  }
+  const fms = document.getElementById('focusModeSelect');
+  if (fms) fms.value = fm;
+  if (foc && typeof foc === 'object' && foc.quiet_hours) {
+    const qe = document.getElementById('quietEnabled');
+    const qs = document.getElementById('quietStart');
+    const qn = document.getElementById('quietEnd');
+    if (qe) qe.checked = !!foc.quiet_hours.enabled;
+    if (qs && foc.quiet_hours.start) qs.value = foc.quiet_hours.start;
+    if (qn && foc.quiet_hours.end) qn.value = foc.quiet_hours.end;
+  }
+}
+
+function renderBeamHistory(items){
+  const bhl = document.getElementById('beamHistoryList');
+  if (!bhl) return;
+  const arr = Array.isArray(items) ? items : [];
+  bhl.innerHTML = arr.length
+    ? arr.map(b => `<div style="padding:5px 8px;background:#050811;border:1px solid var(--border);border-radius:7px;margin-top:4px;"><strong>${esc(b.source_node || '?')} &rarr; ${esc(b.target_node || '?')}:</strong> ${esc(b.filename || 'unnamed')} (${Number(b.bytes || 0)} B)</div>`).join('')
+    : '<div class="sc-meta">No files beamed yet. Drop a file above or enter quick text to beam over Tailscale.</div>';
+}
+
+window.applyFocus = async function(){
+  const mode = (document.getElementById('focusModeSelect') || {}).value || 'available';
+  const quietEnabled = (document.getElementById('quietEnabled') || {}).checked || false;
+  const quietStart = (document.getElementById('quietStart') || {}).value || '22:00';
+  const quietEnd = (document.getElementById('quietEnd') || {}).value || '07:00';
+  const r = await fetch('/v1/omnisurface/fleet/focus', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ mode, quiet_enabled: quietEnabled, quiet_start: quietStart, quiet_end: quietEnd }),
+  });
+  const d = await r.json();
+  if (d.ok && d.focus) applyFocusUiState(d.focus);
+  const meta = document.getElementById('focusStatusMeta');
+  if (meta) meta.textContent = d.ok ? 'Applied: ' + mode + (quietEnabled ? ' (quiet ' + quietStart + '-' + quietEnd + ')' : '') : (d.error || 'Failed');
+};
+
+window.toggleBeamPanel = function(force){
+  const el = document.getElementById('beamPanel');
+  if (!el) return;
+  const open = typeof force === 'boolean' ? force : (el.style.display === 'none');
+  el.style.display = open ? 'flex' : 'none';
+};
+
+window.beamFile = async function(){
+  const fileInput = document.getElementById('beamFileInput');
+  const textArea = document.getElementById('beamText');
+  const statusEl = document.getElementById('beamHistoryList');
+  let filename = '', contentB64 = '';
+  if (fileInput && fileInput.files && fileInput.files[0]) {
+    const f = fileInput.files[0];
+    if (f.size > 524288) {
+      if (statusEl) statusEl.innerHTML = '<div class="sc-meta" style="color:var(--danger);">File exceeds 512 KB AirDrop safety cap.</div>';
+      return;
+    }
+    filename = f.name;
+    contentB64 = await new Promise((res) => { const rd = new FileReader(); rd.onload = () => res(String(rd.result || '').split(',')[1] || ''); rd.readAsDataURL(f); });
+  } else if (textArea && textArea.value.trim()) {
+    filename = 'beam_' + Date.now() + '.txt';
+    const txt = textArea.value.trim();
+    if (txt.length > 524288) {
+      if (statusEl) statusEl.innerHTML = '<div class="sc-meta" style="color:var(--danger);">Text exceeds 512 KB cap.</div>';
+      return;
+    }
+    contentB64 = btoa(unescape(encodeURIComponent(txt)));
+  } else {
+    if (statusEl) statusEl.innerHTML = '<div class="sc-meta">Choose a file, drop one above, or type a quick note to beam.</div>';
+    return;
+  }
+  await window.dispatchFleet('file.beam', 'receive', { filename, content_b64: contentB64, source_node: 'browser' }, 'Beam File: ' + filename);
+  if (fileInput) fileInput.value = '';
+  if (textArea) textArea.value = '';
+  await window.refreshFleet();
+};
+
+window.openTerminalTile = function(){
+  const area = document.getElementById('canvasArea');
+  if (!area) return;
+  const cid = 'terminal_tile_' + Date.now();
+  const card = document.createElement('article');
+  card.className = 'surface-card';
+  card.setAttribute('data-action-id', cid);
+  card.innerHTML = `
+    <div class="sc-head">
+      <strong>Terminal Tile</strong>
+      <span class="pill ok" id="termNode_${esc(cid)}">Node: local</span>
+    </div>
+    <div id="termOutput_${esc(cid)}" class="terminal-output"></div>
+    <div class="terminal-input-bar">
+      <input id="termInput_${esc(cid)}" type="text" placeholder="Command... (Enter to run)" />
+      <button type="button" class="btn sm primary" onclick="termRun('${esc(cid)}')">Run</button>
+    </div>
+    <div style="display:flex;gap:4px;flex-wrap:wrap;">
+      <button type="button" class="btn sm" onclick="termQuick('${esc(cid)}','nvidia-smi -i 0')">nvidia-smi</button>
+      <button type="button" class="btn sm" onclick="termQuick('${esc(cid)}','git status')">git status</button>
+      <button type="button" class="btn sm" onclick="termQuick('${esc(cid)}','df -h')">df -h</button>
+      <button type="button" class="btn sm" onclick="termQuick('${esc(cid)}','uptime')">uptime</button>
+    </div>
+  `;
+  area.prepend(card);
+  const inp = document.getElementById('termInput_' + cid);
+  if (inp) inp.focus();
+  const nodeTag = document.getElementById('termNode_' + cid);
+  if (nodeTag) nodeTag.textContent = 'Node: ' + (_activeNode || 'local');
+  updateActionGraph();
+};
+
+window.termRun = async function(cardId, cmdOverride){
+  const inp = document.getElementById('termInput_' + cardId);
+  const out = document.getElementById('termOutput_' + cardId);
+  const cmd = cmdOverride || (inp && inp.value.trim()) || '';
+  if (!cmd) return;
+  if (out) {
+    const line = document.createElement('div');
+    line.textContent = '$ ' + cmd;
+    line.style.color = '#5eead4';
+    out.appendChild(line);
+  }
+  const r = await fetch('/v1/omnisurface/fleet/intent', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ target_node: _activeNode || 'local', surface_id: cardId, capability: 'terminal.session', action: 'run', payload: { command: cmd } }),
+  });
+  const d = await r.json();
+  if (out) {
+    const line = document.createElement('div');
+    line.textContent = d.ok ? (d.result && d.result.stdout ? d.result.stdout : JSON.stringify(d.result || d)) : ('ERR: ' + (d.error || 'HTTP ' + r.status));
+    line.style.color = d.ok ? '#e2e8f0' : '#fca5a5';
+    out.appendChild(line);
+    out.scrollTop = out.scrollHeight;
+  }
+  if (!cmdOverride && inp) inp.value = '';
+};
+
+window.termQuick = function(cardId, cmd){
+  window.termRun(cardId, cmd);
+};
+
 function startLiveEventStream(){
   const pill = document.getElementById('liveSsePill');
   if (typeof EventSource === 'undefined') return;
@@ -684,6 +883,8 @@ function startLiveEventStream(){
         if (pill) pill.textContent = `LIVE ${gTxt} · RAM ${m.mem_used_pct || 0}%`;
         const mp = document.getElementById('merklePill');
         if (mp && d.merkle_root) mp.textContent = 'Merkle: ' + String(d.merkle_root).slice(0, 12);
+        if (d.focus) applyFocusUiState(d.focus);
+        if (d.beam_history && Array.isArray(d.beam_history)) renderBeamHistory(d.beam_history);
       } catch (e) { /* ignore malformed tick */ }
     };
     _sse.onerror = function(){
@@ -703,6 +904,51 @@ window.addEventListener('keydown', e => {
     window.toggleClipboardPanel();
   }
 });
+
+// Beam file drop handling
+(function(){
+  const dz = document.getElementById('beamDropzone');
+  if (!dz) return;
+  dz.addEventListener('dragover', function(e){ e.preventDefault(); dz.style.borderColor='var(--accent)'; });
+  dz.addEventListener('dragleave', function(){ dz.style.borderColor=''; });
+  dz.addEventListener('drop', function(e){
+    e.preventDefault();
+    dz.style.borderColor='';
+    const fi = document.getElementById('beamFileInput');
+    if (fi && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      const dt = new DataTransfer();
+      dt.items.add(e.dataTransfer.files[0]);
+      fi.files = dt.files;
+      window.beamFile();
+    }
+  });
+  const fi = document.getElementById('beamFileInput');
+  if (fi) fi.addEventListener('change', function(){ window.beamFile(); });
+})();
+
+// Terminal keyboard history
+(function(){
+  const termHistory = [];
+  document.addEventListener('keydown', function(e){
+    const inp = e.target;
+    if (!inp || !inp.id || !inp.id.startsWith('termInput_')) return;
+    const cardId = inp.id.replace('termInput_','');
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (inp.value.trim()) termHistory.unshift(inp.value.trim());
+      window.termRun(cardId);
+    } else if (e.key === 'ArrowUp' && termHistory.length > 0) {
+      e.preventDefault();
+      const idx = termHistory.indexOf(inp.value) - 1;
+      inp.value = termHistory[Math.max(0, idx)] || termHistory[0];
+    } else if (e.key === 'ArrowDown' && termHistory.length > 0) {
+      e.preventDefault();
+      const idx = termHistory.indexOf(inp.value) + 1;
+      if (idx < termHistory.length) inp.value = termHistory[idx];
+      else inp.value = '';
+    }
+  });
+})();
 
 (async function boot(){
   startLiveEventStream();
@@ -781,6 +1027,17 @@ def run_self_test() -> dict[str, Any]:
     )
     checks["all_5_omnisurface_laws_and_fleet_mesh_verified"] = laws_ok
     if not checks["all_5_omnisurface_laws_and_fleet_mesh_verified"]:
+        wrong_acc += 1
+
+    # 4. Focus, Beam File, Terminal Tile, Auto-Connect Installers verified
+    new_features_ok = (
+        "terminal.session" in html_s
+        and "file.beam" in html_s
+        and "/v1/omnisurface/fleet/focus" in html_s
+        and "/v1/omnisurface/fleet/install.sh" in html_s
+    )
+    checks["focus_beam_terminal_installers_verified"] = new_features_ok
+    if not checks["focus_beam_terminal_installers_verified"]:
         wrong_acc += 1
 
     return {

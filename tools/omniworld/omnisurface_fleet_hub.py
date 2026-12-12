@@ -22,11 +22,13 @@ Strictly CPU/GPU-0 only. Hard-refuses GPU-1 tokens and frozen baseline files.
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -58,6 +60,27 @@ SCHEMA = "axon.omniworld.omnisurface_fleet_hub/1"
 DEFAULT_STATE_DIR = Path("/var/lib/axon-forge/omnisurface")
 DEFAULT_AGENT_PORT = 18499
 PUBLIC_AGENT_URL = "https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/agent.py"
+
+ALLOWED_FOCUS_MODES = ("available", "deep_work", "coding_rsi", "gaming")
+_BEAM_HISTORY_CAP = 20
+_INSTALL_URL_UNIX = "https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/install.sh"
+_INSTALL_URL_WINDOWS = "https://gpumaster.tail6765ef.ts.net/v1/omnisurface/fleet/install.ps1"
+
+
+def _default_focus_state() -> dict[str, Any]:
+    return {
+        "mode": "available",
+        "quiet_hours": {"enabled": False, "start": "22:00", "end": "07:00"},
+        "suppress_non_critical": False,
+        "updated_at": 0.0,
+    }
+
+
+def _safe_hhmm(s: Any) -> bool:
+    if not isinstance(s, str) or not re.fullmatch(r"\d{2}:\d{2}", s):
+        return False
+    h, m = int(s[:2]), int(s[3:5])
+    return 0 <= h <= 23 and 0 <= m <= 59
 
 DEFAULT_MISSION_WORKSPACES: list[dict[str, Any]] = [
     {
@@ -110,6 +133,10 @@ class OmniSurfaceFleetHub:
                     raw.setdefault("nodes", {})
                     raw.setdefault("clipboard_history", [])
                     raw.setdefault("workspaces", copy.deepcopy(DEFAULT_MISSION_WORKSPACES))
+                    if not isinstance(raw.get("focus"), dict) or raw["focus"].get("mode") not in ALLOWED_FOCUS_MODES:
+                        raw["focus"] = _default_focus_state()
+                    if not isinstance(raw.get("beam_history"), list):
+                        raw["beam_history"] = []
                     return raw
             except (OSError, ValueError):
                 pass
@@ -119,6 +146,8 @@ class OmniSurfaceFleetHub:
             "nodes": {},
             "clipboard_history": [],
             "workspaces": copy.deepcopy(DEFAULT_MISSION_WORKSPACES),
+            "focus": _default_focus_state(),
+            "beam_history": [],
         }
         self._data = init
         self._save_locked()
@@ -133,6 +162,57 @@ class OmniSurfaceFleetHub:
         except OSError:
             pass
         tmp.replace(self.config_path)
+
+    def get_focus_state(self) -> dict[str, Any]:
+        """Return a defensive copy of the persisted Focus/Do-Not-Disturb state."""
+        with self._lock:
+            return copy.deepcopy(self._data.get("focus") or _default_focus_state())
+
+    def set_focus_mode(
+        self,
+        mode: str,
+        quiet_enabled: bool | None = None,
+        quiet_start: str | None = None,
+        quiet_end: str | None = None,
+    ) -> dict[str, Any]:
+        """Set the Focus mode (validated against ALLOWED_FOCUS_MODES) plus quiet-hours fields."""
+        m = str(mode or "").strip()
+        if m not in ALLOWED_FOCUS_MODES:
+            raise ValueError(f"Invalid focus mode {mode!r}; allowed: {ALLOWED_FOCUS_MODES}")
+        with self._lock:
+            state = copy.deepcopy(self._data.get("focus") or _default_focus_state())
+            qh = state.setdefault("quiet_hours", {"enabled": False, "start": "22:00", "end": "07:00"})
+            if quiet_enabled is not None:
+                qh["enabled"] = bool(quiet_enabled)
+            if quiet_start is not None:
+                if not _safe_hhmm(quiet_start):
+                    raise ValueError(f"Invalid quiet-hours start {quiet_start!r}; expected HH:MM")
+                qh["start"] = quiet_start
+            if quiet_end is not None:
+                if not _safe_hhmm(quiet_end):
+                    raise ValueError(f"Invalid quiet-hours end {quiet_end!r}; expected HH:MM")
+                qh["end"] = quiet_end
+            state["mode"] = m
+            state["suppress_non_critical"] = (m != "available")
+            state["updated_at"] = round(time.time(), 3)
+            self._data["focus"] = state
+            self._save_locked()
+        return copy.deepcopy(state)
+
+    def _record_beam_history(self, result: dict[str, Any], target_node: str, source_node: str) -> None:
+        """Cap the file.beam receive history at _BEAM_HISTORY_CAP entries."""
+        with self._lock:
+            hist = self._data.setdefault("beam_history", [])
+            hist.insert(0, {
+                "filename": str(result.get("filename") or "")[:256],
+                "bytes": int(result.get("bytes") or 0),
+                "sha256": str(result.get("sha256") or "")[:64],
+                "target_node": str(target_node)[:48],
+                "source_node": str(source_node)[:48],
+                "ts": round(time.time(), 3),
+            })
+            self._data["beam_history"] = hist[:_BEAM_HISTORY_CAP]
+            self._save_locked()
 
     def _probe_remote_health(self, ip: str, port: int, timeout_s: float = 0.65) -> dict[str, Any] | None:
         url = assert_safe_text(f"http://{ip}:{int(port)}/v1/node/health", "remote_url")
@@ -221,6 +301,8 @@ class OmniSurfaceFleetHub:
             tok_prefix = str(self._data.get("fleet_token") or "")[:6]
             clip_hist = list(self._data.get("clipboard_history") or [])[:20]
             workspaces = copy.deepcopy(self._data.get("workspaces") or DEFAULT_MISSION_WORKSPACES)
+            focus = copy.deepcopy(self._data.get("focus") or _default_focus_state())
+            beam_hist = list(self._data.get("beam_history") or [])[:_BEAM_HISTORY_CAP]
 
         for nid, rec in manual.items():
             if nid not in by_id:
@@ -262,6 +344,12 @@ class OmniSurfaceFleetHub:
             },
             "clipboard_history": clip_hist,
             "workspaces": workspaces,
+            "focus": focus,
+            "beam_history": beam_hist,
+            "install_urls": {
+                "unix": _INSTALL_URL_UNIX,
+                "windows": _INSTALL_URL_WINDOWS,
+            },
         }
 
     def add_clipboard_entry(self, text: str, source_node: str = "") -> dict[str, Any]:
@@ -300,22 +388,35 @@ class OmniSurfaceFleetHub:
         if cap == "clipboard.sync" and act == "write" and pl.get("text"):
             self.add_clipboard_entry(str(pl.get("text")), source_node=tgt)
 
+        # Record real (non-dry-run) file.beam receives into the Fleet Beam History
+        def _maybe_record_beam(res: dict[str, Any], route: str, res_node: str) -> dict[str, Any]:
+            inner = res.get("result") if isinstance(res.get("result"), dict) else {}
+            if (
+                cap == "file.beam"
+                and act == "receive"
+                and not pl.get("dry_run")
+                and res.get("ok") and inner.get("received")
+            ):
+                self._record_beam_history(inner, target_node=res_node, source_node=str(inner.get("source_node") or pl.get("source_node") or ""))
+            res["target_node"] = res_node
+            res["route"] = route
+            return res
+
         if tgt in ("local", self.local_host):
             res = self.local_engine.dispatch_intent(surface_id, cap, act, pl)
-            res["target_node"] = self.local_host
-            res["route"] = "local_native"
-            return res
+            return _maybe_record_beam(res, "local_native", self.local_host)
 
         if tgt == "all":
             fleet = self.discover_fleet(probe_agents=True)
             results: dict[str, Any] = {}
-            local_res = self.local_engine.dispatch_intent(surface_id, cap, act, pl)
+            local_res = _maybe_record_beam(self.local_engine.dispatch_intent(surface_id, cap, act, pl), "local_native", self.local_host)
             results[self.local_host] = local_res
             for n in fleet["nodes"]:
                 if n.get("is_self"):
                     continue
                 if n.get("agent_status") == "agent_connected":
-                    results[n["node_id"]] = self._proxy_remote(n, surface_id, cap, act, pl)
+                    rem_out = self._proxy_remote(n, surface_id, cap, act, pl)
+                    results[n["node_id"]] = _maybe_record_beam(rem_out, str(rem_out.get("route") or "tailscale_proxy"), n["node_id"])
                 elif n.get("online"):
                     results[n["node_id"]] = {
                         "ok": False,
@@ -342,10 +443,9 @@ class OmniSurfaceFleetHub:
             raise ValueError(f"Unknown fleet node {tgt!r}")
         if node.get("is_self"):
             res = self.local_engine.dispatch_intent(surface_id, cap, act, pl)
-            res["target_node"] = self.local_host
-            res["route"] = "local_native"
-            return res
-        return self._proxy_remote(node, surface_id, cap, act, pl)
+            return _maybe_record_beam(res, "local_native", self.local_host)
+        rem_out = self._proxy_remote(node, surface_id, cap, act, pl)
+        return _maybe_record_beam(rem_out, str(rem_out.get("route") or "tailscale_proxy"), node["node_id"])
 
     def _proxy_remote(
         self,
@@ -504,7 +604,153 @@ class OmniSurfaceFleetHub:
             "ts": round(time.time(), 3),
             "merkle_root": self.local_engine.merkle_root(),
             "metrics": metrics,
+            "focus": self.get_focus_state(),
         }
+
+    def render_installer_script(self, kind: str) -> str:
+        """Convenience wrapper around the module-level render_installer_script()."""
+        return render_installer_script(kind)
+
+
+def render_installer_script(kind: str) -> str:
+    """Render an installer script for the OmniSurface Node Agent.
+
+    kind == 'unix':    bash script — systemd --user service on Linux, LaunchAgent plist on macOS.
+    kind == 'windows': PowerShell script — downloads agent.py to LOCALAPPDATA and registers an
+                       AtLogOn Scheduled Task.
+    Both read the fleet token from the OMNISURFACE_FLEET_TOKEN environment variable; there are
+    zero hardcoded secrets.
+    """
+    k = str(kind or "").strip().lower()
+    if k == "unix":
+        tpl = _RENDER_UNIX_INSTALLER()
+    elif k == "windows":
+        tpl = _RENDER_WINDOWS_INSTALLER()
+    else:
+        raise ValueError(f"Invalid installer kind {kind!r}; expected 'unix' or 'windows'")
+    return (
+        tpl
+        .replace("__AGENT_URL__", PUBLIC_AGENT_URL)
+        .replace("__AGENT_PORT__", str(DEFAULT_AGENT_PORT))
+    )
+
+
+def _RENDER_UNIX_INSTALLER() -> str:
+    return """#!/usr/bin/env bash
+# OmniSurface Node Agent installer (Linux: systemd --user | macOS: LaunchAgent).
+# The fleet token is read from the OMNISURFACE_FLEET_TOKEN environment variable.
+# Zero hardcoded secrets: nothing token-shaped is embedded in this script.
+set -euo pipefail
+
+AGENT_URL="__AGENT_URL__"
+AGENT_PORT="__AGENT_PORT__"
+INSTALL_DIR="$HOME/.local/share/omnisurface"
+INSTALL_SH="$INSTALL_DIR/agent.py"
+
+if [ -z "${OMNISURFACE_FLEET_TOKEN:-}" ]; then
+  echo "error: OMNISURFACE_FLEET_TOKEN must be set in the environment" >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+curl -fsSL "$AGENT_URL" -o "$INSTALL_SH"
+chmod 700 "$INSTALL_SH"
+
+case "$(uname -s)" in
+  Linux)
+    UNIT_DIR="$HOME/.config/systemd/user"
+    mkdir -p "$UNIT_DIR"
+    cat > "$UNIT_DIR/omnisurface-agent.service" <<EOF
+[Unit]
+Description=OmniSurface Node Agent
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env python3 $INSTALL_SH --serve --bind 0.0.0.0 --port $AGENT_PORT --token "$OMNISURFACE_FLEET_TOKEN"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable --now omnisurface-agent.service
+    echo "omnisurface-agent installed as systemd --user service"
+    ;;
+  Darwin)
+    PLIST="$HOME/Library/LaunchAgents/com.omnisurface.agent.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.omnisurface.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>python3</string>
+    <string>$INSTALL_SH</string>
+    <string>--serve</string>
+    <string>--bind</string><string>0.0.0.0</string>
+    <string>--port</string><string>$AGENT_PORT</string>
+    <string>--token</string><string>${OMNISURFACE_FLEET_TOKEN}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OMNISURFACE_FLEET_TOKEN</key>
+    <string>${OMNISURFACE_FLEET_TOKEN}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+EOF
+    launchctl unload "$PLIST" 2>/dev/null || true
+    launchctl load "$PLIST"
+    echo "omnisurface-agent installed as macOS LaunchAgent"
+    ;;
+  *)
+    echo "error: unsupported platform $(uname -s) (use install.ps1 on Windows)" >&2
+    exit 1
+    ;;
+esac
+"""
+
+
+def _RENDER_WINDOWS_INSTALLER() -> str:
+    return r"""
+# OmniSurface Node Agent installer (Windows PowerShell, AtLogOn Scheduled Task).
+# The fleet token is read from the OMNISURFACE_FLEET_TOKEN environment variable.
+# Zero hardcoded secrets: nothing token-shaped is embedded in this script.
+$ErrorActionPreference = 'Stop'
+
+if (-not $env:OMNISURFACE_FLEET_TOKEN) {
+    Write-Error 'OMNISURFACE_FLEET_TOKEN must be set in the environment'
+    exit 1
+}
+
+$AgentUrl = '__AGENT_URL__'
+$AgentPort = '__AGENT_PORT__'
+$InstallDir = Join-Path $env:LOCALAPPDATA 'omnisurface'
+$AgentPy = Join-Path $InstallDir 'agent.py'
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Invoke-WebRequest -Uri $AgentUrl -OutFile $AgentPy -UseBasicParsing
+
+$Python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $Python) { $Python = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+if (-not $Python) { Write-Error 'python not found on PATH'; exit 1 }
+
+$Arg = '"' + $AgentPy + '" --serve --bind 0.0.0.0 --port ' + $AgentPort + ' --token "' + $env:OMNISURFACE_FLEET_TOKEN + '"'
+$Action = New-ScheduledTaskAction -Execute $Python -Argument $Arg -WorkingDirectory $InstallDir
+$Trigger = New-ScheduledTaskTrigger -AtLogOn
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+
+Register-ScheduledTask -TaskName 'OmniSurfaceAgent' -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+Start-ScheduledTask -TaskName 'OmniSurfaceAgent'
+Write-Host 'omnisurface-agent installed as AtLogOn Scheduled Task'
+"""
 
 
 _HUB_SINGLETON: OmniSurfaceFleetHub | None = None
@@ -587,6 +833,25 @@ def run_self_test() -> dict[str, Any]:
             and snap["ok"] and "gpu0" in snap["metrics"]
         )
         if not checks["intent_compiler_and_live_telemetry_ok"]:
+            wrong_acc += 1
+
+        # 5. Focus/DND mode persistence, File Beam history, and native startup installers
+        foc = hub.set_focus_mode("deep_work", quiet_enabled=True, quiet_start="22:00", quiet_end="07:00")
+        foc_read = hub.get_focus_state()
+        b64 = base64.b64encode(b"fleet-beam-self-test\n").decode("ascii")
+        hub.local_engine = OmniSurfaceNodeEngine(beam_dir=Path(td) / "beam_hub")
+        bm = hub.dispatch_fleet_intent("local", "s1", "file.beam", "receive", {"filename": "airdrop.txt", "content_b64": b64, "source_node": "evo"})
+        fl_bm = hub.discover_fleet(probe_agents=False)
+        sh_u = hub.render_installer_script("unix")
+        sh_w = hub.render_installer_script("windows")
+        checks["focus_beam_history_and_installers_ok"] = (
+            foc["mode"] == "deep_work" and foc["suppress_non_critical"] is True
+            and foc_read["quiet_hours"]["enabled"] is True
+            and bm["ok"] and len(fl_bm.get("beam_history") or []) == 1
+            and "systemd" in sh_u and "LaunchAgents" in sh_u
+            and "Register-ScheduledTask" in sh_w and "$AgentPy" in sh_w
+        )
+        if not checks["focus_beam_history_and_installers_ok"]:
             wrong_acc += 1
 
     return {
