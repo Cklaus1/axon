@@ -572,25 +572,56 @@ const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, pha
 }
 scene.add(grassInst);
 
-// Expose flat Float32Array WASM bridge for drop-in Axon-WASM SIMD128 acceleration!
+// Expose flat Float32Array WASM bridge & live-mount cere_sim_core.wasm (SIMD128)!
 window.__cereWasmBridge = {
   instanceCount: GRASS_COUNT,
   grassBaseData,
   instanceMatrices: grassInst.instanceMatrix.array,
   wasmActive: false,
+  wasmExports: null,
+  wasmBaseOff: 65536,
+  wasmMatOff: 65536 + GRASS_COUNT * 5 * 4,
+  wasmMatView: null,
   stepWindSway(timeSec) {
-    // Fast flat Float32Array sway update on subset per frame (0 GC allocations)
+    if (this.wasmActive && this.wasmExports && this.wasmMatView) {
+      this.wasmExports.step_foliage_matrices_simd(GRASS_COUNT, timeSec, this.wasmBaseOff, this.wasmMatOff);
+      grassInst.instanceMatrix.array.set(this.wasmMatView);
+      grassInst.instanceMatrix.needsUpdate = true;
+      return;
+    }
     const m = grassInst.instanceMatrix.array;
     for (let i = 0; i < GRASS_COUNT; i++) {
       const ph = grassBaseData[i * 5 + 4];
       const sc = grassBaseData[i * 5 + 3];
       const tilt = Math.sin(timeSec * 1.9 + ph) * 0.16;
-      const off = i * 16;
-      m[off + 4] = tilt * sc;
+      m[i * 16 + 4] = tilt * sc;
     }
     grassInst.instanceMatrix.needsUpdate = true;
   },
 };
+(async function mountAxonWasmSimd128(){
+  try {
+    const resp = await fetch('/v1/media/vendor/cere_sim_core.wasm');
+    if (!resp.ok) return;
+    const bytes = await resp.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    if (!exp || !exp.memory || !exp.step_foliage_matrices_simd) return;
+    const baseOff = window.__cereWasmBridge.wasmBaseOff;
+    const matOff = window.__cereWasmBridge.wasmMatOff;
+    const soa = new Float32Array(exp.memory.buffer, baseOff, GRASS_COUNT * 5);
+    for (let i = 0; i < GRASS_COUNT; i++) {
+      soa[i] = grassBaseData[i * 5 + 0];
+      soa[GRASS_COUNT + i] = grassBaseData[i * 5 + 1];
+      soa[GRASS_COUNT * 2 + i] = grassBaseData[i * 5 + 2];
+      soa[GRASS_COUNT * 3 + i] = grassBaseData[i * 5 + 3];
+      soa[GRASS_COUNT * 4 + i] = grassBaseData[i * 5 + 4];
+    }
+    window.__cereWasmBridge.wasmExports = exp;
+    window.__cereWasmBridge.wasmMatView = new Float32Array(exp.memory.buffer, matOff, GRASS_COUNT * 16);
+    window.__cereWasmBridge.wasmActive = true;
+  } catch (_) {}
+})();
 
 // 52 Sculpted Organic Woodland Trees (PBR-textured irregular multi-bough foliage canopies — zero toy cones!)
 const TREE_COUNT = 52;
