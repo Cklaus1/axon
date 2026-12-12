@@ -1253,31 +1253,30 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   box.setFromObject(m);
   m.position.y -= box.min.y;
   m.traverse((o) => {
-    if (o.geometry) o.geometry.computeVertexNormals();
     if (o.isMesh && o.material) {
       o.castShadow = true; o.receiveShadow = true;
       const srcMat = o.material;
-      o.material = new THREE.MeshPhysicalMaterial({
-        map: srcMat.map || null,
-        color: 0xffffff,
-        roughness: 0.42,
-        metalness: 0.22,
-        clearcoat: 0.28,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.65,
-      });
+      const nm = String(o.name || srcMat.name || '').toLowerCase();
+      if (nm.includes('glass')) {
+        o.material = new THREE.MeshPhysicalMaterial({ color: 0x0a1120, roughness: 0.08, metalness: 0.85, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.25 });
+      } else if (nm.includes('tire')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0x16171b, roughness: 0.92, metalness: 0.02 });
+      } else if (nm.includes('carbon')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0x1c1e24, roughness: 0.52, metalness: 0.20 });
+      } else if (nm.includes('rim')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
+      } else if (nm.includes('lights_head')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xdbeeff, emissiveIntensity: 2.2, roughness: 0.12, metalness: 0.1 });
+      } else if (nm.includes('lights_tail')) {
+        o.material = new THREE.MeshStandardMaterial({ color: 0xff2233, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.15, metalness: 0.1 });
+      } else {
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.24, metalness: 0.44, clearcoat: 0.82, clearcoatRoughness: 0.08, envMapIntensity: 1.05 });
+      }
     }
   });
-  // Grounded satin coupe + crisp warm-white LED headlight lamps
+  // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
   const carWrap = new THREE.Group();
   carWrap.add(m);
-  const hlMat = new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xfff8e6, opacity: 0.65, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
-  for (const hx of [-0.62, 0.62]) {
-    const hl = new THREE.Sprite(hlMat);
-    hl.position.set(hx, 0.56, 2.02);
-    hl.scale.set(0.32, 0.22, 1);
-    carWrap.add(hl);
-  }
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
   cachedCarTemplate = carWrap.clone(true);
@@ -2729,8 +2728,8 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
-    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.62, starterCar.z];
-    yaw = -2.42; pitch = 0.05; dist = 2.40;
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.58, starterCar.z];
+    yaw = 0.26; pitch = 0.22; dist = 3.65;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
