@@ -360,11 +360,14 @@ def collect_command_center(
                 f"{expected_router_url}/v1/chat/completions",
                 data=json.dumps({
                     "model": expected_model,
-                    "messages": [{"role": "user", "content": "ok"}],
-                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 16,
                     "stream": False,
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer cereworld-canary",
+                },
                 method="POST",
             )
             with urllib.request.urlopen(probe_req, timeout=8) as resp:
