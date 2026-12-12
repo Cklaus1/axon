@@ -115,6 +115,28 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Export loop-free BV64 SMT-LIB2 (`QF_BV`) proof artifact for a `.metal`/`.json` kernel
+    SmtExport {
+        input: PathBuf,
+        #[arg(long)]
+        kernel: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run Runtime Dispatch Admission (`axon.metal.dispatch_admission/1`) against a MachineFile preset
+    AdmitDispatch {
+        input: PathBuf,
+        #[arg(long, default_value = "gfx1151")]
+        machine: String,
+        #[arg(long, default_value_t = 1)]
+        grid_x: u32,
+        #[arg(long, default_value_t = 64)]
+        wg_x: u32,
+        #[arg(long, default_value_t = 0)]
+        dynamic_shared_bytes: u32,
+        #[arg(long, default_value_t = 19_185_664)]
+        kfd_cwsr_bytes: u32,
+    },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -127,6 +149,60 @@ fn load_metal_module(path: &PathBuf) -> Result<MetalModule, Box<dyn std::error::
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("metal_mod");
         Ok(parse_metal_source(name, &text)?)
     }
+}
+
+fn run_smt_export(m: &MetalModule, kernel_opt: Option<&str>) -> Result<axon_metal::smt::SmtExportResult, Box<dyn std::error::Error>> {
+    let k = if let Some(name) = kernel_opt {
+        m.kernels
+            .iter()
+            .find(|k| k.name == name)
+            .ok_or_else(|| format!("kernel `{name}` not found"))?
+    } else {
+        m.kernels
+            .first()
+            .ok_or_else(|| "module has no kernels".to_string())?
+    };
+    Ok(axon_metal::smt::export_kernel_bv64_smtlib2(k)?)
+}
+
+fn run_admit_dispatch(
+    m: &MetalModule,
+    machine_preset: &str,
+    grid_x: u32,
+    wg_x: u32,
+    dynamic_shared_bytes: u32,
+    kfd_cwsr_bytes: u32,
+) -> Result<axon_metal::DispatchAdmissionReceipt, Box<dyn std::error::Error>> {
+    let mf = MachineFile::from_preset(machine_preset)
+        .ok_or_else(|| format!("unknown machine preset: {machine_preset}"))?;
+
+    // Verify against the machine preset to populate resource summaries
+    let rep = verify_module(m, Some(&mf), false);
+    if !rep.passed {
+        let msgs: Vec<String> = rep
+            .diagnostics
+            .iter()
+            .map(|d| format!("{:?}: {}", d.rule, d.message))
+            .collect();
+        return Err(format!("verification failed: {}", msgs.join("; ")).into());
+    }
+
+    let summary = rep
+        .resources
+        .values()
+        .next()
+        .ok_or_else(|| "no kernel resources found in verification report".to_string())?;
+
+    // Admit dispatch checks against machine ISA
+    Ok(mf.admit_dispatch(
+        summary,
+        mf.isa,
+        [grid_x, 1, 1],
+        [wg_x, 1, 1],
+        dynamic_shared_bytes,
+        1,
+        kfd_cwsr_bytes,
+    ))
 }
 
 /// Convert a `SourceUnit` into a `PolyModule` using the same parsing logic as `LowerPoly`.
@@ -490,6 +566,23 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 );
             }
         }
+        Commands::SmtExport { input, kernel, json } => {
+            let m = load_metal_module(&input)?;
+            let res = run_smt_export(&m, kernel.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{}", res.smtlib2);
+            }
+        }
+        Commands::AdmitDispatch { input, machine, grid_x, wg_x, dynamic_shared_bytes, kfd_cwsr_bytes } => {
+            let m = load_metal_module(&input)?;
+            let receipt = run_admit_dispatch(&m, &machine, grid_x, wg_x, dynamic_shared_bytes, kfd_cwsr_bytes)?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            if !receipt.admitted {
+                std::process::exit(1);
+            }
+        }
         Commands::SelfTest => {
             let src = r#"
 @metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = collatz_step)
@@ -514,4 +607,55 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave10_cli_smt_export_and_admit_dispatch() {
+        let src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = collatz_step)
+fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let odd: gp<i64> = lea_affine(x, 3, 1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+        let m = parse_metal_source("test_metal", src).expect("parse metal");
+
+        // 1. SMT Export checks
+        let res = run_smt_export(&m, Some("collatz_step_metal")).expect("smt export");
+        assert!(res.smtlib2.contains("(set-logic QF_BV)"));
+        assert!(res.smtlib2.contains("bvashr"));
+
+        let gfx_src = r#"
+@metal(target = "gfx1151", abi = "amdhsa_wave32", wave = 32, machine = "evo_strix_halo_gfx1151")
+kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8), a: sgpr<f64> @kernarg(16), n: sgpr<u64> @kernarg(24)) {
+    let gid: vgpr<u64> = gid_x();
+    mask (gid < n) {
+        let off: vgpr<u64> = index<f64>(gid);
+        let (xv, t0) = load.global.async<f64>(x, off);
+        let (yv, t1) = load.global.async<f64>(y, off);
+        await(t0, t1);
+        let out: vgpr<f64> = fma<f64>(a, xv, yv);
+        let t_st = store.global<f64>(y, off, out);
+        await(t_st);
+    }
+}
+"#;
+        let m_gfx = parse_metal_source("gfx_kernel", gfx_src).expect("parse gfx1151 metal");
+
+        // 2. Admit Dispatch: Admitted with large kfd_cwsr
+        let receipt_ok = run_admit_dispatch(&m_gfx, "gfx1151", 1, 64, 0, 19_185_664).expect("admit dispatch");
+        assert!(receipt_ok.admitted);
+
+        // 3. Admit Dispatch: Rejected with small kfd_cwsr
+        let receipt_bad = run_admit_dispatch(&m_gfx, "gfx1151", 1, 64, 0, 1024).expect("admit dispatch bad");
+        assert!(!receipt_bad.admitted);
+        assert!(receipt_bad.reject_reason.is_some());
+    }
 }
