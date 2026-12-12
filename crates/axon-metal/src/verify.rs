@@ -137,6 +137,10 @@ struct VerifyEnv {
     vgpr_used: u32,
     sgpr_used: u32,
     required_features: BTreeSet<String>,
+    /// V12: Last completed phase parity (0 or 1) of each mbarrier id (0..=7)
+    mbar_last_phase: HashMap<u8, u8>,
+    /// V12: Pending async proxy tokens (dst_smem base name -> pending TokenKind::AsyncProxy token name)
+    pending_async_proxy_smem: HashMap<String, String>,
 }
 
 impl VerifyEnv {
@@ -162,6 +166,8 @@ impl VerifyEnv {
             vgpr_used: 0,
             sgpr_used: 0,
             required_features: BTreeSet::new(),
+            mbar_last_phase: HashMap::new(),
+            pending_async_proxy_smem: HashMap::new(),
         }
     }
 
@@ -1399,6 +1405,16 @@ fn verify_block(
                         "async LoadVec4 must bind a linear hazard token in `out_token`",
                     );
                 }
+                // V12: reading TMA destination before fence.proxy.async consumes its token
+                if let Some(tok) = env.pending_async_proxy_smem.get(base) {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("reading TMA destination `{base}` before `fence.proxy.async` consumes `{tok}`"),
+                    );
+                }
             }
             MetalOp::StoreVec4 { base, byte_off, vals, space, align_bytes } => {
                 let base_info = record_use(base, env, diags);
@@ -1618,6 +1634,16 @@ fn verify_block(
                         "async load must bind a linear hazard token in `out_token`",
                     );
                 }
+                // V12: reading TMA destination before fence.proxy.async consumes its token
+                if let Some(tok) = env.pending_async_proxy_smem.get(base) {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("reading TMA destination `{base}` before `fence.proxy.async` consumes `{tok}`"),
+                    );
+                }
             }
             MetalOp::Store {
                 base,
@@ -1812,6 +1838,8 @@ fn verify_block(
                             if let Some(gv) = g {
                                 env.pending_vals.remove(&gv);
                             }
+                            // V12: Clear pending async proxy smem tracking
+                            env.pending_async_proxy_smem.retain(|_, tok| tok != t);
                         }
                         Some((other, _)) => {
                             push_diag(
@@ -1860,7 +1888,7 @@ fn verify_block(
                     }
                 }
             }
-            MetalOp::TmaLoad { src, dst_smem, mbar_id, tx_bytes, .. } => {
+            MetalOp::TmaLoad { src, dst_smem, mbar_id, tx_bytes, phase } => {
                 record_use(src, env, diags);
                 record_use(dst_smem, env, diags);
                 env.required_features.insert("tma".into());
@@ -1875,6 +1903,32 @@ fn verify_block(
                         &node.id,
                         format!("invalid TMA mbarrier id={mbar_id} or unaligned tx_bytes={tx_bytes} (must be 16B-aligned > 0)"),
                     );
+                }
+                // V12: mbarrier phase parity check
+                if *phase > 1 {
+                    push_diag(
+                        diags,
+                        RuleId::V12,
+                        &k.name,
+                        &node.id,
+                        format!("TMA mbarrier phase must be parity bit 0 or 1, got {phase}"),
+                    );
+                }
+                if let Some(&prev_phase) = env.mbar_last_phase.get(mbar_id) {
+                    if prev_phase == *phase {
+                        push_diag(
+                            diags,
+                            RuleId::V12,
+                            &k.name,
+                            &node.id,
+                            format!("TMA mbarrier {mbar_id} reused same phase parity {phase} without flipping (phase ^ 1)"),
+                        );
+                    }
+                }
+                env.mbar_last_phase.insert(*mbar_id, *phase);
+                // V12: Track pending async proxy tokens
+                if let Some((tok_name, TokenKind::AsyncProxy)) = &node.out_token {
+                    env.pending_async_proxy_smem.insert(dst_smem.clone(), tok_name.clone());
                 }
                 if !matches!(node.out_token, Some((_, TokenKind::Mbar { .. } | TokenKind::AsyncProxy))) {
                     push_diag(diags, RuleId::V12, &k.name, &node.id, "TMA load must bind `token<mbar>` or `token<async_proxy>`");
@@ -2140,6 +2194,8 @@ fn verify_block(
                     .collect();
                 env.pending_src_reads = then_env.pending_src_reads;
                 env.pending_src_reads.extend(else_env.pending_src_reads);
+                env.pending_async_proxy_smem = then_env.pending_async_proxy_smem;
+                env.pending_async_proxy_smem.extend(else_env.pending_async_proxy_smem);
                 env.live_hw_state.clear();
                 if then_env.avx_state == AvxState::Dirty || else_env.avx_state == AvxState::Dirty {
                     env.avx_state = AvxState::Dirty;

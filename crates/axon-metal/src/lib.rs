@@ -2332,3 +2332,92 @@ mod test_wave7 {
     }
 }
 
+#[cfg(test)]
+mod test_wave8 {
+    use super::*;
+
+    /// Helper: build a minimal sm_120 kernel for TMA mbarrier / async-proxy testing.
+    fn sm120_kernel(nodes: Vec<MetalNode>) -> MetalModule {
+        let mut m = MetalModule::new("wave8_mbar");
+        m.kernels.push(MetalKernel {
+            name: "k_mbar".into(),
+            is_kernel: true,
+            target: TargetArch::Sm120,
+            abi: MetalAbi::PtxKernel,
+            wave_size: 32,
+            features: vec!["tma".into(), "mbarrier".into()],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "src_ptr".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "dst_ptr".into(), ty: MetalType::Ptr { space: AddrSpace::Shared, elem: ScalarType::F32, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "zero".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Vgpr, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: nodes,
+        });
+        m
+    }
+
+    #[test]
+    fn test_wave8_blackwell_mbarrier_phase_and_async_proxy() {
+        let sm120 = MachineFile::rtx_pro_6000_sm120();
+
+        // 1. Reusing same mbarrier phase parity (0 -> 0) MUST fail V12
+        let m_same_phase = sm120_kernel(vec![
+            MetalNode::new("tma0", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 0, phase: 0, tx_bytes: 128 })
+                .with_token("tm0", TokenKind::Mbar { id: 0, phase: 0, tx_bytes: 128 }),
+            MetalNode::new("aw0", MetalOp::Await { tokens: vec!["tm0".into()] }),
+            MetalNode::new("tma1", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 0, phase: 0, tx_bytes: 128 })
+                .with_token("tm1", TokenKind::Mbar { id: 0, phase: 0, tx_bytes: 128 }),
+            MetalNode::new("aw1", MetalOp::Await { tokens: vec!["tm1".into()] }),
+        ]);
+        let r_same = verify_module(&m_same_phase, Some(&sm120), false);
+        assert!(!r_same.passed);
+        assert!(r_same.diagnostics.iter().any(|d| d.rule == RuleId::V12 && d.message.contains("phase parity")));
+
+        // 2. Flipping mbarrier phase parity (0 -> 1) passes V12
+        let m_flip_ok = sm120_kernel(vec![
+            MetalNode::new("tma0", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 0, phase: 0, tx_bytes: 128 })
+                .with_token("tm0", TokenKind::Mbar { id: 0, phase: 0, tx_bytes: 128 }),
+            MetalNode::new("aw0", MetalOp::Await { tokens: vec!["tm0".into()] }),
+            MetalNode::new("tma1", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 0, phase: 1, tx_bytes: 128 })
+                .with_token("tm1", TokenKind::Mbar { id: 0, phase: 1, tx_bytes: 128 }),
+            MetalNode::new("aw1", MetalOp::Await { tokens: vec!["tm1".into()] }),
+        ]);
+        let r_flip = verify_module(&m_flip_ok, Some(&sm120), false);
+        assert!(r_flip.passed, "flipped mbarrier phase failed: {:?}", r_flip.diagnostics);
+
+        // 3. Reading TMA dst_ptr BEFORE FenceProxyAsync consumes token<async_proxy> MUST fail V12
+        let m_proxy_bad = sm120_kernel(vec![
+            MetalNode::new("tma0", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 1, phase: 0, tx_bytes: 128 })
+                .with_token("tp0", TokenKind::AsyncProxy),
+            MetalNode::new("ld_early", MetalOp::Load { base: "dst_ptr".into(), byte_off: "zero".into(), space: AddrSpace::Shared, async_op: false, order: MemOrder::Relaxed, scope: MemScope::Wg, align_bytes: 4, claim_conflict_free: false })
+                .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr),
+            MetalNode::new("fp0", MetalOp::FenceProxyAsync { tokens: vec!["tp0".into()] }),
+        ]);
+        let r_proxy_bad = verify_module(&m_proxy_bad, Some(&sm120), false);
+        assert!(!r_proxy_bad.passed);
+        assert!(r_proxy_bad.diagnostics.iter().any(|d| d.rule == RuleId::V12 && d.message.contains("fence.proxy.async")));
+
+        // 4. Issuing FenceProxyAsync BEFORE Load from dst_ptr passes V12
+        let m_proxy_ok = sm120_kernel(vec![
+            MetalNode::new("tma0", MetalOp::TmaLoad { src: "src_ptr".into(), dst_smem: "dst_ptr".into(), mbar_id: 1, phase: 0, tx_bytes: 128 })
+                .with_token("tp0", TokenKind::AsyncProxy),
+            MetalNode::new("fp0", MetalOp::FenceProxyAsync { tokens: vec!["tp0".into()] }),
+            MetalNode::new("ld_ok", MetalOp::Load { base: "dst_ptr".into(), byte_off: "zero".into(), space: AddrSpace::Shared, async_op: false, order: MemOrder::Relaxed, scope: MemScope::Wg, align_bytes: 4, claim_conflict_free: false })
+                .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr),
+        ]);
+        let r_proxy_ok = verify_module(&m_proxy_ok, Some(&sm120), false);
+        assert!(r_proxy_ok.passed, "fenced TMA load failed: {:?}", r_proxy_ok.diagnostics);
+    }
+}
+
