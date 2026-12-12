@@ -8044,6 +8044,19 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/manifest+json; charset=utf-8", render_omnisurface_manifest_json().encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/omnisurface/sw.js":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_web_app import render_omnisurface_sw_js  # type: ignore[import-not-found]
+                    raw_sw = render_omnisurface_sw_js().encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Service-Worker-Allowed", "/omnisurface")
+                    self.send_header("Content-Length", str(len(raw_sw)))
+                    self.end_headers()
+                    self.wfile.write(raw_sw)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/sw: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/os/status":
                 try:
                     bridge = _get_omnisurface_os_bridge()
@@ -8084,6 +8097,77 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/plain; charset=utf-8", script.encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/install.ps1: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/fleet/desktops":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({"ok": True, **get_fleet_hub().get_desktops()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/desktops: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/fleet/notifications":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({"ok": True, "notifications": get_fleet_hub().list_notifications()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/notifications: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/rsi/summary":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_rsi_telemetry import get_rsi_telemetry  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({"ok": True, **get_rsi_telemetry().summary()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/summary: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os-depth/display":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import get_os_depth  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_os_depth().get_display_topology()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os-depth/display: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os-depth/hardware":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import get_os_depth  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_os_depth().probe_hardware()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os-depth/hardware: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os-depth/security":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import get_os_depth  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_os_depth().get_security_summary()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os-depth/security: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os-depth/search" or self.path.startswith("/v1/omnisurface/os-depth/search?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    q = str((qs.get("q") or [""])[0])
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import OSDepthPolicyError, get_os_depth  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_os_depth().index_and_search(q)).encode("utf-8"))
+                except OSDepthPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os-depth/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/os-depth/webrtc" or self.path.startswith("/v1/omnisurface/os-depth/webrtc?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    sid = str((qs.get("session_id") or ["default"])[0])
+                    try:
+                        since = int((qs.get("since") or ["0"])[0])
+                    except ValueError:
+                        self._send(400, "application/json", b'{"ok":false,"error":"invalid since integer"}')
+                        return
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import OSDepthPolicyError, get_os_depth  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_os_depth().webrtc_poll_signals(sid, since=since)).encode("utf-8"))
+                except OSDepthPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/os-depth/webrtc: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/fleet/events" or self.path.startswith("/v1/omnisurface/fleet/events?"):
                 try:
                     _ensure_omniworld_path()
@@ -9669,6 +9753,189 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/focus: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/fleet/desktops":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    from omnisurface_node_agent import NodePolicyError  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    act = str(body.get("action") or "switch").strip().lower()
+                    if act == "create":
+                        res = hub.create_desktop(str(body.get("name") or ""))
+                    elif act == "rename":
+                        res = hub.rename_desktop(str(body.get("desktop_id") or ""), str(body.get("name") or ""))
+                    elif act == "move_app":
+                        res = hub.move_app_to_desktop(str(body.get("app_id") or ""), str(body.get("desktop_id") or ""))
+                    else:
+                        res = hub.switch_desktop(str(body.get("desktop_id") or "desk_1"))
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except NodePolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/desktops: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/fleet/notifications":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    from omnisurface_node_agent import NodePolicyError  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    act = str(body.get("action") or "push").strip().lower()
+                    if act == "clear":
+                        res = hub.clear_notifications()
+                    else:
+                        res = hub.push_notification(
+                            title=str(body.get("title") or "OmniSurface"),
+                            body=str(body.get("body") or ""),
+                            level=str(body.get("level") or "info"),
+                            source=str(body.get("source") or "system"),
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except NodePolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/fleet/notifications: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/telemetry/beacon":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_rsi_telemetry import TelemetryPolicyError, get_rsi_telemetry  # type: ignore[import-not-found]
+                    rec = get_rsi_telemetry().record_browser_beacon(body)
+                    self._send(200, "application/json", json.dumps({"ok": True, "record": rec}).encode("utf-8"))
+                except TelemetryPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/telemetry/beacon: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/rsi/feedback":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_rsi_telemetry import TelemetryPolicyError, get_rsi_telemetry  # type: ignore[import-not-found]
+                    rec = get_rsi_telemetry().harvest_intent_feedback(
+                        goal=str(body.get("goal") or ""),
+                        target_node=str(body.get("target_node") or "local"),
+                        compiler_backend=str(body.get("compiler_backend") or "omnisurface"),
+                        compiled_steps=body.get("compiled_steps") if isinstance(body.get("compiled_steps"), list) else [],
+                        outcome=str(body.get("outcome") or "applied"),
+                        corrected_steps=body.get("corrected_steps") if isinstance(body.get("corrected_steps"), list) else None,
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "record": rec}).encode("utf-8"))
+                except TelemetryPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/rsi/feedback: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in (
+                "/v1/omnisurface/os-depth/remote-input",
+                "/v1/omnisurface/os-depth/webrtc",
+                "/v1/omnisurface/os-depth/display",
+                "/v1/omnisurface/os-depth/hardware",
+                "/v1/omnisurface/os-depth/security",
+            ):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_os_depth import OSDepthPolicyError, get_os_depth  # type: ignore[import-not-found]
+                    od = get_os_depth()
+                    if self.path.endswith("/remote-input"):
+                        res = od.handle_remote_input(
+                            event_type=str(body.get("event_type") or "click"),
+                            x=int(body.get("x") or 0),
+                            y=int(body.get("y") or 0),
+                            button=str(body.get("button") or "left"),
+                            text=str(body.get("text") or ""),
+                            key=str(body.get("key") or ""),
+                        )
+                    elif self.path.endswith("/webrtc"):
+                        res = od.webrtc_post_signal(
+                            session_id=str(body.get("session_id") or "default"),
+                            sender=str(body.get("sender") or "peer"),
+                            kind=str(body.get("kind") or "offer"),
+                            payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                        )
+                    elif self.path.endswith("/display"):
+                        res = od.set_display_config(
+                            scale=float(body["scale"]) if "scale" in body and body["scale"] is not None else None,
+                            night_light_enabled=bool(body["night_light_enabled"]) if "night_light_enabled" in body else None,
+                            night_light_kelvin=int(body["night_light_kelvin"]) if "night_light_kelvin" in body and body["night_light_kelvin"] is not None else None,
+                            arrangement=str(body["arrangement"]) if body.get("arrangement") else None,
+                        )
+                    elif self.path.endswith("/hardware"):
+                        res = od.set_hardware_control(
+                            power_profile=str(body["power_profile"]) if body.get("power_profile") else None,
+                            cam_enabled=bool(body["cam_enabled"]) if "cam_enabled" in body else None,
+                            mic_enabled=bool(body["mic_enabled"]) if "mic_enabled" in body else None,
+                        )
+                    else:
+                        act = str(body.get("action") or "").strip().lower()
+                        if act == "set_pin":
+                            res = od.set_lock_pin(str(body.get("pin") or ""))
+                        elif act == "lock":
+                            res = od.lock_session()
+                        elif act == "unlock":
+                            res = od.unlock_session(str(body.get("pin") or ""))
+                        elif act == "keyring_set":
+                            res = od.keyring_set(str(body.get("name") or ""), str(body.get("secret") or ""), str(body.get("passphrase") or ""))
+                        elif act == "keyring_get":
+                            res = od.keyring_get(str(body.get("name") or ""), str(body.get("passphrase") or ""))
+                        elif act == "keyring_delete":
+                            res = od.keyring_delete(str(body.get("name") or ""))
+                        elif act == "set_permission":
+                            res = od.set_permission(str(body.get("app_id") or ""), str(body.get("capability") or ""), str(body.get("decision") or "ask"))
+                        else:
+                            raise ValueError(f"Unsupported security action {act!r}")
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except OSDepthPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except (ValueError, PermissionError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"{self.path}: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/omniworld/worlds/update":
                 raw_in = self.rfile.read(length)

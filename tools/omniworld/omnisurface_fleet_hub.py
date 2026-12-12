@@ -82,6 +82,19 @@ def _safe_hhmm(s: Any) -> bool:
     h, m = int(s[:2]), int(s[3:5])
     return 0 <= h <= 23 and 0 <= m <= 59
 
+def _default_desktops() -> dict[str, Any]:
+    return {
+        "active_id": "desk_1",
+        "desktops": [
+            {"id": "desk_1", "name": "Desktop 1 · Core", "pinned_apps": ["app_files", "app_mirror"]},
+            {"id": "desk_2", "name": "Desktop 2 · Dev & RSI", "pinned_apps": ["app_terminal", "app_metrics"]},
+            {"id": "desk_3", "name": "Desktop 3 · Comms & AI", "pinned_apps": ["app_beam", "app_clipboard"]},
+        ],
+    }
+
+_NOTIFICATION_CAP = 30
+
+
 DEFAULT_MISSION_WORKSPACES: list[dict[str, Any]] = [
     {
         "id": "ws_rsi_ops",
@@ -168,6 +181,74 @@ class OmniSurfaceFleetHub:
         with self._lock:
             return copy.deepcopy(self._data.get("focus") or _default_focus_state())
 
+    # ─── Virtual Desktops ────────────────────────────────────────────────
+    def _get_vd(self) -> dict[str, Any]:
+        if "virtual_desktops" not in self._data:
+            self._data["virtual_desktops"] = _default_desktops()
+            self._save_locked()
+        return self._data["virtual_desktops"]
+
+    def get_desktops(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._get_vd())
+
+    def switch_desktop(self, desktop_id: str) -> dict[str, Any]:
+        did = assert_safe_text(str(desktop_id).strip(), "desktop_id")
+        with self._lock:
+            vd = self._get_vd()
+            if not any(d["id"] == did for d in vd["desktops"]):
+                return {"ok": False, "error": f"Desktop not found: {did}"}
+            vd["active_id"] = did
+            self._save_locked()
+            return {"ok": True, "active_desktop_id": did}
+
+    def create_desktop(self, name: str) -> dict[str, Any]:
+        nm = assert_safe_text(str(name).strip(), "name")
+        if not nm:
+            return {"ok": False, "error": "empty name"}
+        with self._lock:
+            vd = self._get_vd()
+            if len(vd["desktops"]) >= 8:
+                return {"ok": False, "error": "Max 8 virtual desktops"}
+            idx = len(vd["desktops"]) + 1
+            new_id = f"desk_{idx}"
+            while any(d["id"] == new_id for d in vd["desktops"]):
+                idx += 1
+                new_id = f"desk_{idx}"
+            vd["desktops"].append({"id": new_id, "name": nm, "pinned_apps": []})
+            vd["active_id"] = new_id
+            self._save_locked()
+            return {"ok": True, "desktop_id": new_id, "name": nm}
+
+    def rename_desktop(self, desktop_id: str, name: str) -> dict[str, Any]:
+        did = assert_safe_text(str(desktop_id).strip(), "desktop_id")
+        nm = assert_safe_text(str(name).strip(), "name")
+        if not nm:
+            return {"ok": False, "error": "empty name"}
+        with self._lock:
+            vd = self._get_vd()
+            for d in vd["desktops"]:
+                if d["id"] == did:
+                    d["name"] = nm
+                    self._save_locked()
+                    return {"ok": True, "desktop_id": did, "name": nm}
+            return {"ok": False, "error": f"Desktop not found: {did}"}
+
+    def move_app_to_desktop(self, app_id: str, desktop_id: str) -> dict[str, Any]:
+        aid = assert_safe_text(str(app_id).strip(), "app_id")
+        did = assert_safe_text(str(desktop_id).strip(), "desktop_id")
+        with self._lock:
+            vd = self._get_vd()
+            target = next((d for d in vd["desktops"] if d["id"] == did), None)
+            if target is None:
+                return {"ok": False, "error": f"Desktop not found: {did}"}
+            for d in vd["desktops"]:
+                if aid in d.get("pinned_apps", []):
+                    d["pinned_apps"].remove(aid)
+            target.setdefault("pinned_apps", []).append(aid)
+            self._save_locked()
+            return {"ok": True, "app_id": aid, "desktop_id": did}
+
     def set_focus_mode(
         self,
         mode: str,
@@ -198,6 +279,52 @@ class OmniSurfaceFleetHub:
             self._data["focus"] = state
             self._save_locked()
         return copy.deepcopy(state)
+
+    # ─── Notification Center ──────────────────────────────────────────────
+    def _get_notifications(self) -> list[dict[str, Any]]:
+        if "notifications" not in self._data:
+            self._data["notifications"] = []
+            self._save_locked()
+        return self._data["notifications"]
+
+    def push_notification(self, title: str, body: str, level: str = "info", source: str = "system") -> dict[str, Any]:
+        t = html.escape(assert_safe_text(str(title).strip()[:120], "title"))
+        b = html.escape(assert_safe_text(str(body).strip()[:500], "body"))
+        lv = assert_safe_text(str(level).strip().lower(), "level")
+        if lv not in ("info", "warn", "critical"):
+            lv = "info"
+        src = assert_safe_text(str(source).strip()[:48], "source") or "system"
+        with self._lock:
+            suppressed = False
+            if lv != "critical":
+                focus = self._data.get("focus") or _default_focus_state()
+                if focus.get("suppress_non_critical") is True:
+                    suppressed = True
+            note: dict[str, Any] = {
+                "id": "ntf_" + hashlib.sha256(f"{t}:{b}:{time.time_ns()}".encode()).hexdigest()[:8],
+                "title": t,
+                "body": b,
+                "level": lv,
+                "source": src,
+                "ts": round(time.time(), 3),
+                "read": False,
+                "suppressed_by_focus": suppressed,
+            }
+            notes = self._get_notifications()
+            notes.insert(0, note)
+            self._data["notifications"] = notes[:_NOTIFICATION_CAP]
+            self._save_locked()
+        return {"ok": True, "notification": note}
+
+    def list_notifications(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._get_notifications())
+
+    def clear_notifications(self) -> dict[str, Any]:
+        with self._lock:
+            self._data["notifications"] = []
+            self._save_locked()
+            return {"ok": True}
 
     def _record_beam_history(self, result: dict[str, Any], target_node: str, source_node: str) -> None:
         """Cap the file.beam receive history at _BEAM_HISTORY_CAP entries."""
@@ -350,6 +477,8 @@ class OmniSurfaceFleetHub:
                 "unix": _INSTALL_URL_UNIX,
                 "windows": _INSTALL_URL_WINDOWS,
             },
+            "virtual_desktops": self.get_desktops(),
+            "notifications": self.list_notifications(),
         }
 
     def add_clipboard_entry(self, text: str, source_node: str = "") -> dict[str, Any]:
@@ -388,7 +517,7 @@ class OmniSurfaceFleetHub:
         if cap == "clipboard.sync" and act == "write" and pl.get("text"):
             self.add_clipboard_entry(str(pl.get("text")), source_node=tgt)
 
-        # Record real (non-dry-run) file.beam receives into the Fleet Beam History
+        # Record real (non-dry-run) file.beam receives into the Fleet Beam History + RSI Telemetry Ledger
         def _maybe_record_beam(res: dict[str, Any], route: str, res_node: str) -> dict[str, Any]:
             inner = res.get("result") if isinstance(res.get("result"), dict) else {}
             if (
@@ -400,6 +529,20 @@ class OmniSurfaceFleetHub:
                 self._record_beam_history(inner, target_node=res_node, source_node=str(inner.get("source_node") or pl.get("source_node") or ""))
             res["target_node"] = res_node
             res["route"] = route
+            try:
+                from omnisurface_rsi_telemetry import get_rsi_telemetry  # type: ignore[import-not-found]
+                get_rsi_telemetry().record_capability_event(
+                    node=res_node,
+                    capability=cap,
+                    action=act,
+                    ok=bool(res.get("ok")),
+                    latency_ms=float(res.get("latency_ms") or 0.0),
+                    route=route,
+                    code="OK" if res.get("ok") else str(res.get("error") or "ERR")[:40],
+                    undo_used=(act in ("restore_bounds", "rollback", "restore_trash", "delete")),
+                )
+            except Exception:
+                pass
             return res
 
         if tgt in ("local", self.local_host):
@@ -597,6 +740,9 @@ class OmniSurfaceFleetHub:
 
     def get_live_event_snapshot(self, target_node: str = "") -> dict[str, Any]:
         metrics = probe_sys_metrics()
+        vd = self.get_desktops()
+        notifs = self.list_notifications()
+        unread = len([n for n in notifs if not n.get("read", False) and not n.get("suppressed_by_focus", False)])
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -605,6 +751,8 @@ class OmniSurfaceFleetHub:
             "merkle_root": self.local_engine.merkle_root(),
             "metrics": metrics,
             "focus": self.get_focus_state(),
+            "active_desktop_id": vd.get("active_id", "desk_1"),
+            "unread_notifications": unread,
         }
 
     def render_installer_script(self, kind: str) -> str:
@@ -852,6 +1000,26 @@ def run_self_test() -> dict[str, Any]:
             and "Register-ScheduledTask" in sh_w and "$AgentPy" in sh_w
         )
         if not checks["focus_beam_history_and_installers_ok"]:
+            wrong_acc += 1
+
+        # 6. Virtual Desktops & Notification Center
+        cd = hub.create_desktop("Test Desk 4")
+        sw = hub.switch_desktop(cd["desktop_id"])
+        rn = hub.rename_desktop(cd["desktop_id"], "Renamed Desk")
+        mv = hub.move_app_to_desktop("app_files", cd["desktop_id"])
+        desk_ok = (cd["ok"] and sw["ok"] and rn["ok"] and mv["ok"])
+        # Notification under deep_work: non-critical suppressed, critical not
+        hub.set_focus_mode("deep_work")
+        n_norm = hub.push_notification("Normal", "body", level="info")
+        n_crit = hub.push_notification("Critical", "body", level="critical")
+        n_suppressed = n_norm["notification"]["suppressed_by_focus"]
+        n_crit_not = n_crit["notification"]["suppressed_by_focus"]
+        hub.set_focus_mode("available")
+        hub.clear_notifications()
+        clr = hub.list_notifications()
+        notif_ok = (n_suppressed is True and n_crit_not is False and clr == [])
+        checks["virtual_desktops_and_notifications_ok"] = desk_ok and notif_ok
+        if not checks["virtual_desktops_and_notifications_ok"]:
             wrong_acc += 1
 
     return {

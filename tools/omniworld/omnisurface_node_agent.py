@@ -98,6 +98,8 @@ ALLOWED_CAPABILITIES: frozenset[str] = frozenset({
     "fs.read",
     "fs.write",
     "fs.rollback",
+    "fs.list",
+    "fs.manage",
     "desktop.windows",
     "desktop.surfaces",
     "window.control",
@@ -129,6 +131,10 @@ ALLOWED_DIAGNOSTIC_CMDS: dict[str, list[str]] = {
 
 BEAM_FILENAME_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 MAX_BEAM_BYTES = 512 * 1024
+MAX_SCREENSHOT_BYTES = 350 * 1024
+SENSITIVE_FILENAMES: frozenset[str] = frozenset({
+    ".env", "oob_tokens.json", "id_rsa", "id_ed25519", "fleet_nodes.json", "shadow",
+})
 TERMINAL_SESSION_SAFE_BINARIES: frozenset[str] = frozenset({
     "ls", "pwd", "whoami", "hostname", "date", "uptime", "uname",
     "df", "free", "ps", "wc", "head", "tail", "cat", "stat",
@@ -413,6 +419,7 @@ class OmniSurfaceNodeEngine:
         self._extra_write_roots = extra_write_roots
         self._beam_dir = Path(beam_dir) if beam_dir is not None else Path("/tmp/omnisurface_beam")
         self._beamed_files: dict[str, dict[str, Any]] = {}
+        self._trash_entries: dict[str, dict[str, Any]] = {}
         self._audio_state: dict[str, Any] = {"backend": "virtual_pipewire", "volume_pct": 80, "muted": False, "active_sink": "omnisurface-stereo-0"}
         self._clipboard_text: str = ""
         self._file_backups: dict[str, dict[str, Any]] = {}
@@ -467,6 +474,31 @@ class OmniSurfaceNodeEngine:
             "window_count": len(self._windows),
             "metrics": probe_sys_metrics(),
         }
+
+    def _try_capture_live_display_png(self) -> str | None:
+        """Attempt live pixel screenshot capture when a physical display is present; returns None on headless hosts."""
+        sys_name = platform.system().lower()
+        cmd: list[str] | None = None
+        with tempfile.TemporaryDirectory(prefix="omni_shot_") as td:
+            out_png = Path(td) / "tile.png"
+            if sys_name == "linux":
+                if os.environ.get("WAYLAND_DISPLAY") and shutil.which("grim"):
+                    cmd = ["grim", "-s", "0.35", str(out_png)]
+                elif os.environ.get("DISPLAY") and shutil.which("scrot"):
+                    cmd = ["scrot", "-z", str(out_png)]
+            elif sys_name == "darwin" and shutil.which("screencapture"):
+                cmd = ["screencapture", "-x", "-t", "png", str(out_png)]
+            if not cmd:
+                return None
+            try:
+                p = subprocess.run(cmd, capture_output=True, check=False, timeout=3)
+                if p.returncode == 0 and out_png.exists():
+                    raw = out_png.read_bytes()
+                    if 0 < len(raw) <= MAX_SCREENSHOT_BYTES:
+                        return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            except Exception:
+                return None
+        return None
 
     def _render_window_wireframe_svg(self, win: dict[str, Any]) -> str:
         title = html.escape(str(win.get("title") or "Window")[:46])
@@ -600,6 +632,123 @@ class OmniSurfaceNodeEngine:
             with self._lock:
                 self._rev += 1
             result = {"rolled_back": True, "path": str(target), "restored_existed": bk["existed"]}
+        elif cap == "fs.list":
+            raw_dir = str(pl.get("path") or "").strip()
+            if not raw_dir:
+                self._beam_dir.mkdir(parents=True, exist_ok=True)
+                raw_dir = str(self._beam_dir)
+            show_hidden = bool(pl.get("show_hidden", False))
+            limit = max(1, min(200, int(pl.get("limit") or 100)))
+            target_dir = assert_safe_path(Path(raw_dir)).resolve()
+            if not target_dir.exists() or not target_dir.is_dir():
+                raise ValueError(f"Directory not found: {target_dir}")
+            entries: list[dict[str, Any]] = []
+            for child in target_dir.iterdir():
+                name = child.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                low_n = name.lower()
+                if name in FROZEN_BASELINES or low_n in SENSITIVE_FILENAMES or low_n.endswith(".pem") or low_n.endswith(".key"):
+                    continue
+                if any(tok in low_n for tok in FORBIDDEN_GPU1_TOKENS):
+                    continue
+                try:
+                    st = child.stat()
+                    is_dir = child.is_dir()
+                    entries.append({
+                        "name": name,
+                        "path": str(child),
+                        "kind": "dir" if is_dir else "file",
+                        "size": 0 if is_dir else int(st.st_size),
+                        "mtime": round(st.st_mtime, 1),
+                        "ext": "" if is_dir else child.suffix.lower()[:12],
+                    })
+                except OSError:
+                    continue
+            entries.sort(key=lambda e: (e["kind"] != "dir", e["name"].lower()))
+            crumbs: list[dict[str, str]] = []
+            acc = Path("/")
+            crumbs.append({"name": "/", "path": "/"})
+            for part in target_dir.parts[1:]:
+                acc = acc / part
+                crumbs.append({"name": part, "path": str(acc)})
+            result = {
+                "path": str(target_dir),
+                "parent": str(target_dir.parent) if target_dir.parent != target_dir else str(target_dir),
+                "breadcrumbs": crumbs,
+                "count": len(entries[:limit]),
+                "total": len(entries),
+                "entries": entries[:limit],
+            }
+        elif cap == "fs.manage":
+            self._beam_dir.mkdir(parents=True, exist_ok=True)
+            write_roots = self._extra_write_roots + (self._beam_dir.resolve(),)
+            trash_dir = (self._beam_dir.resolve() / ".omnisurface_trash")
+            if act == "mkdir":
+                raw_p = str(pl.get("path") or "").strip()
+                if not raw_p:
+                    raise ValueError("path is required for mkdir")
+                target = assert_safe_path(Path(raw_p), for_write=True, extra_write_roots=write_roots)
+                target.mkdir(parents=True, exist_ok=True)
+                with self._lock:
+                    self._rev += 1
+                result = {"created": True, "path": str(target), "kind": "dir"}
+                undo_patch = {"capability": "fs.manage", "action": "trash", "payload": {"path": str(target)}}
+            elif act == "rename":
+                old_p = str(pl.get("old_path") or pl.get("path") or "").strip()
+                new_name = str(pl.get("new_name") or "").strip()
+                if not old_p or not new_name:
+                    raise ValueError("old_path and new_name are required")
+                assert_safe_text(new_name, "rename")
+                if not BEAM_FILENAME_RE.match(new_name) or ".." in new_name or new_name in FROZEN_BASELINES or new_name.lower() in SENSITIVE_FILENAMES:
+                    raise NodePolicyError(f"Invalid new_name {new_name!r}")
+                src = assert_safe_path(Path(old_p), for_write=True, extra_write_roots=write_roots)
+                if not src.exists():
+                    raise ValueError(f"Source path not found: {src}")
+                dst = assert_safe_path(src.parent / new_name, for_write=True, extra_write_roots=write_roots)
+                if dst.exists():
+                    raise ValueError(f"Destination already exists: {dst}")
+                old_name = src.name
+                src.rename(dst)
+                with self._lock:
+                    self._rev += 1
+                result = {"renamed": True, "old_path": str(src), "new_path": str(dst)}
+                undo_patch = {"capability": "fs.manage", "action": "rename", "payload": {"old_path": str(dst), "new_name": old_name}}
+            elif act == "trash":
+                raw_p = str(pl.get("path") or "").strip()
+                if not raw_p:
+                    raise ValueError("path is required for trash")
+                src = assert_safe_path(Path(raw_p), for_write=True, extra_write_roots=write_roots)
+                if not src.exists():
+                    raise ValueError(f"Path not found: {src}")
+                if src == self._beam_dir.resolve() or src == trash_dir:
+                    raise NodePolicyError("Cannot trash root beam or trash directory")
+                trash_dir.mkdir(parents=True, exist_ok=True)
+                tid = "tr_" + hashlib.sha256(f"{src}:{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
+                dst = trash_dir / f"{tid}_{src.name}"
+                shutil.move(str(src), str(dst))
+                with self._lock:
+                    self._trash_entries[tid] = {"orig_path": str(src), "trash_path": str(dst), "name": src.name, "ts": round(time.time(), 3)}
+                    self._rev += 1
+                result = {"trashed": True, "trash_id": tid, "orig_path": str(src), "name": src.name}
+                undo_patch = {"capability": "fs.manage", "action": "restore_trash", "payload": {"trash_id": tid}}
+            elif act == "restore_trash":
+                tid = str(pl.get("trash_id") or "").strip()
+                with self._lock:
+                    rec = self._trash_entries.pop(tid, None)
+                if not rec:
+                    raise ValueError(f"Unknown trash_id {tid!r}")
+                t_src = Path(rec["trash_path"])
+                orig = assert_safe_path(Path(rec["orig_path"]), for_write=True, extra_write_roots=write_roots)
+                if not t_src.exists():
+                    raise ValueError(f"Trashed item missing: {tid}")
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(t_src), str(orig))
+                with self._lock:
+                    self._rev += 1
+                result = {"restored": True, "trash_id": tid, "path": str(orig)}
+            else:
+                raise ValueError(f"Unsupported fs.manage action {act!r}")
         elif cap in ("desktop.windows", "desktop.surfaces"):
             with self._lock:
                 fallback = [dict(self._windows[k]) for k in sorted(self._windows)]
@@ -643,12 +792,22 @@ class OmniSurfaceNodeEngine:
             wid = str(pl.get("window_id") or next(iter(self._windows)))
             with self._lock:
                 w = dict(self._windows.get(wid) or next(iter(self._windows.values())))
-            result = {
-                "window_id": w["window_id"],
-                "title": w["title"],
-                "tile_mode": "semantic_wireframe_svg",
-                "image_data_url": self._render_window_wireframe_svg(w),
-            }
+            prefer_real = bool(pl.get("prefer_real_screenshot", True))
+            live_url = self._try_capture_live_display_png() if prefer_real else None
+            if live_url:
+                result = {
+                    "window_id": w["window_id"],
+                    "title": w["title"],
+                    "tile_mode": "live_display_png",
+                    "image_data_url": live_url,
+                }
+            else:
+                result = {
+                    "window_id": w["window_id"],
+                    "title": w["title"],
+                    "tile_mode": "semantic_wireframe_svg",
+                    "image_data_url": self._render_window_wireframe_svg(w),
+                }
         elif cap in ("audio.route", "audio.pipewire"):
             with self._lock:
                 prev_audio = dict(self._audio_state)
@@ -800,7 +959,7 @@ class OmniSurfaceNodeEngine:
                         raise NodePolicyError("nvidia-smi strictly restricted to GPU 0 (--id=0)")
                     elif low_t.startswith("-i") and low_t != "-i" and low_t != "-i0":
                         raise NodePolicyError("nvidia-smi strictly restricted to GPU 0 (-i 0)")
-                if "-i" not in argv and not any(a.startswith("--id=") or a == "-i0" for a in argv[1:]):
+                if "-i" not in argv and "--id" not in argv and not any(a.startswith("--id=") or a == "-i0" for a in argv[1:]):
                     argv = [argv[0], "-i", "0", *argv[1:]]
             if binary in TERMINAL_SESSION_PATH_ARG_BINARIES:
                 for tok in argv[1:]:
@@ -885,10 +1044,37 @@ def create_node_http_server(
                 return False
             return True
 
+        def _send_bytes(self, code: int, content_type: str, raw: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_loopback_client(self) -> bool:
+            host = str((self.client_address or ("", 0))[0] or "")
+            return host in ("127.0.0.1", "::1", "localhost")
+
         def do_GET(self) -> None:
+            p0 = self.path.split("?", 1)[0]
+            # Offline-First Local Boot: serve OmniSurface shell directly on 127.0.0.1 with zero internet
+            if p0 in ("/", "/omnisurface", "/omnisurface/manifest.json", "/omnisurface/sw.js") and self._is_loopback_client():
+                try:
+                    import omnisurface_web_app as _owa  # type: ignore[import-not-found]
+                    if p0 == "/omnisurface/manifest.json":
+                        self._send_bytes(200, "application/manifest+json; charset=utf-8", _owa.render_omnisurface_manifest_json().encode("utf-8"))
+                        return
+                    if p0 == "/omnisurface/sw.js":
+                        self._send_bytes(200, "application/javascript; charset=utf-8", _owa.render_omnisurface_sw_js().encode("utf-8"))
+                        return
+                    self._send_bytes(200, "text/html; charset=utf-8", _owa.render_omnisurface_html().encode("utf-8"))
+                    return
+                except Exception:
+                    fallback = f"<!doctype html><html><body style='background:#050811;color:#5eead4;font-family:sans-serif;padding:24px'><h1>OmniSurface Offline Local Node ({html.escape(socket.gethostname())})</h1><p>Local agent running offline on 127.0.0.1:{port}.</p></body></html>"
+                    self._send_bytes(200, "text/html; charset=utf-8", fallback.encode("utf-8"))
+                    return
             if not self._check_auth():
                 return
-            p0 = self.path.split("?", 1)[0]
             if p0 == "/v1/node/health":
                 self._send_json(200, engine.get_health())
             elif p0 == "/v1/node/telemetry":
@@ -1013,7 +1199,9 @@ def run_self_test() -> dict[str, Any]:
             )
             with urllib.request.urlopen(req_ok, timeout=3) as r:
                 d_ok = json.loads(r.read().decode("utf-8"))
-            checks["http_bearer_auth_401_and_200_ok"] = unauth_401 and bool(d_ok.get("ok"))
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/omnisurface", timeout=3) as r_off:
+                off_html = r_off.read().decode("utf-8")
+            checks["http_bearer_auth_401_and_200_ok"] = unauth_401 and bool(d_ok.get("ok")) and ("OmniSurface" in off_html)
             if not checks["http_bearer_auth_401_and_200_ok"]:
                 wrong_acc += 1
         finally:
@@ -1053,6 +1241,35 @@ def run_self_test() -> dict[str, Any]:
             and t_g1 and t_inj and t_c4
         )
         if not checks["file_beam_and_terminal_session_ok"]:
+            wrong_acc += 1
+
+        # 6. Visual File Explorer (fs.list) & Reversible Trash Manager (fs.manage)
+        fs_dir = Path(td) / "explorer_root"
+        fs_dir.mkdir(parents=True, exist_ok=True)
+        (fs_dir / "hello.txt").write_text("hi\n", encoding="utf-8")
+        eng_fs = OmniSurfaceNodeEngine(extra_write_roots=(Path(td).resolve(),), beam_dir=Path(td) / "beam_fs")
+        r_ls1 = eng_fs.dispatch_intent("s1", "fs.list", "list", {"path": str(fs_dir)})
+        new_sub = fs_dir / "projects_folder"
+        r_mk = eng_fs.dispatch_intent("s1", "fs.manage", "mkdir", {"path": str(new_sub)})
+        r_rn = eng_fs.dispatch_intent("s1", "fs.manage", "rename", {"old_path": str(new_sub), "new_name": "renamed_folder"})
+        renamed_p = fs_dir / "renamed_folder"
+        r_tr = eng_fs.dispatch_intent("s1", "fs.manage", "trash", {"path": str(renamed_p)})
+        gone_after_trash = not renamed_p.exists()
+        r_rs = eng_fs.dispatch_intent("s1", "fs.manage", "restore_trash", {"trash_id": r_tr["result"]["trash_id"]})
+        back_after_restore = renamed_p.exists()
+        fs_outside_denied = False
+        try:
+            eng_fs.dispatch_intent("s1", "fs.manage", "trash", {"path": "/etc/hosts"})
+        except NodePolicyError:
+            fs_outside_denied = True
+        checks["file_explorer_list_manage_and_trash_undo_ok"] = (
+            r_ls1["ok"] and r_ls1["result"]["count"] == 1
+            and r_mk["result"]["created"] and r_rn["result"]["renamed"]
+            and r_tr["result"]["trashed"] and gone_after_trash
+            and r_rs["result"]["restored"] and back_after_restore
+            and fs_outside_denied
+        )
+        if not checks["file_explorer_list_manage_and_trash_undo_ok"]:
             wrong_acc += 1
 
     return {

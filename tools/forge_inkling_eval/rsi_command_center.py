@@ -186,7 +186,6 @@ def audit_failed_rsi_systemd_units(check_systemd: bool = True) -> dict[str, Any]
         )
     except Exception:
         return {"checked": False, "failed_count": 0, "failed_units": [], "ok": True}
-    
     lines = [l.strip() for l in p.stdout.strip().splitlines() if l.strip()]
     # RSI/Axon/CERE prefixes to match; ignore root session-*.scope / plocate / apport
     prefixes = ("axon-", "cere-", "loopgate-", "weightlab", "fusen-")
@@ -338,7 +337,30 @@ def collect_command_center(
     cereworld_gate["config_aligned"] = cfg_checked > 0 and cfg_hits == cfg_checked
     cereworld_gate["configs_aligned_count"] = f"{cfg_hits}/{cfg_checked}"
 
+    omnisurface_info: dict[str, Any] = {
+        "present": False,
+        "bench_score": None,
+        "live_ok": False,
+        "p95_ms": None,
+        "sft_harvested": 0,
+        "dpo_harvested": 0,
+    }
+    os_bench = _read_json(forge_dir / "benchmarks" / "omnisurface_bench_latest.json")
+    if isinstance(os_bench, dict):
+        omnisurface_info["present"] = True
+        omnisurface_info["bench_score"] = os_bench.get("total_score")
+        omnisurface_info["caps_triggered"] = os_bench.get("caps_triggered") or []
+
     if check_live_http:
+        try:
+            with urllib.request.urlopen(f"{expected_router_url}/v1/omnisurface/rsi/summary", timeout=2) as resp:
+                os_sum = json.loads(resp.read().decode("utf-8"))
+            omnisurface_info["live_ok"] = bool(os_sum.get("ok"))
+            omnisurface_info["p95_ms"] = os_sum.get("p95_ms")
+            omnisurface_info["sft_harvested"] = int(os_sum.get("sft_harvested") or 0)
+            omnisurface_info["dpo_harvested"] = int(os_sum.get("dpo_harvested") or 0)
+        except Exception as exc:
+            omnisurface_info["error"] = str(exc)[:100]
         try:
             with urllib.request.urlopen(f"{expected_router_url}/v1/fusen/tool-canary", timeout=2) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
@@ -453,6 +475,7 @@ def collect_command_center(
         "trainbench": trainbench_info,
         "dual_review": dual_review_info,
         "smallmodels": smallmodel_reg,
+        "omnisurface": omnisurface_info,
         "metal_rsi": metal_rsi_info,
     }
 
@@ -479,6 +502,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
     cw_badge = "OK" if cw.get("ok") else ("WARN" if cw.get("checked") else "UNCHECKED")
     mp = snap.get("micode_perf_bench") or {}
     mp_badge = mp.get("status", "INFO") if mp.get("present") else "INFO"
+    os_i = snap.get("omnisurface") or {}
     lines = [
         "# Axon & CERE RSI Command Center",
         "",
@@ -504,6 +528,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Dual Code Review (Fusen vs Neon) | `reviews={dr.get('total_reviews', 0)}` `agree={dr.get('agreement_rate_pct')}%` `false_approve={dr.get('false_approve_count', 0)}` `distill={dr.get('distill_pairs_harvested', 0)}` `grad={dr.get('ready_for_local_graduation', False)}` | `{'WARN' if (dr.get('false_approve_count') or 0) > 0 else ('OK' if dr.get('present') else 'INFO')}` |",
         f"| Repo-LoRA & Canary | `repo_lora_ex={rlo.get('example_count', '—')}` `canary={cg.get('decision', '—')}` | `{'ALERT' if (cg and cg.get('decision') != 'PROMOTE') else ('OK' if rlo else 'MISSING')}` |",
         f"| Axon Small Models | `served={len((snap.get('smallmodels') or {}).get('models') or {})}` `types={','.join(sorted(((snap.get('smallmodels') or {}).get('models') or {}).keys())) or 'none'}` | `{'OK' if ((snap.get('smallmodels') or {}).get('models')) else 'INFO'}` |",
+        f"| OmniSurface OS Shell & RSI | `bench={os_i.get('bench_score', '—')}/100` `live={os_i.get('live_ok')}` `p95={os_i.get('p95_ms')}ms` `sft={os_i.get('sft_harvested', 0)}` `dpo={os_i.get('dpo_harvested', 0)}` | `{'OK' if (os_i.get('live_ok') or (os_i.get('bench_score') or 0) >= 85) else ('INFO' if not os_i.get('present') else 'WARN')}` |",
         f"| Axon Metal RSI (GPU 0 + Evo) | `holdout_v3={((snap.get('metal_rsi') or {}).get('holdout_v3_pass_at_1'))}` `saxpy_v4={((snap.get('metal_rsi') or {}).get('saxpy_v4_gb_s'))}GB/s` `sm_step={((snap.get('metal_rsi') or {}).get('smallmodel_step_ms'))}ms` `evo_dpo={((snap.get('metal_rsi') or {}).get('evo_dpo_pairs'))}` `wrong_acc={((snap.get('metal_rsi') or {}).get('wrong_acc', 0))}` | `{'OK' if ((snap.get('metal_rsi') or {}).get('present') and (snap.get('metal_rsi') or {}).get('wrong_acc', 0) == 0 and (snap.get('metal_rsi') or {}).get('status') == 'PASS') else ('ALERT' if ((snap.get('metal_rsi') or {}).get('wrong_acc', 0) != 0 or (snap.get('metal_rsi') or {}).get('status') == 'FAIL') else 'INFO')}` |",
         "",
         f"- **RLVR Contamination & Causal Dispatch:** `clean={rl.get('clean')}` | `hits={rl.get('contamination_hits')}` | `causal_dispatched={cd.get('dispatched_count', cd.get('dispatched', '—'))}`",
