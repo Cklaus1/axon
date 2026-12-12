@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -636,6 +637,309 @@ fn eval_graph_with_dot<F>(
 where
     F: FnMut(&[f64], &[f64]) -> Result<f64>,
 {
+    eval_graph_with_matvec(graph, weights, input, |w, x, in_dim, out_dim, bias| {
+        let mut y = Vec::with_capacity(out_dim);
+        for row_idx in 0..out_dim {
+            let row = &w[row_idx * in_dim..(row_idx + 1) * in_dim];
+            let mut acc = dot_fn(row, x)?;
+            if let Some(b) = bias {
+                acc += b[row_idx];
+            }
+            y.push(acc);
+        }
+        Ok(y)
+    })
+}
+
+/// Pure scalar Rust reference evaluator for `ModelGraph` (differential oracle for `WrongAcc == 0`).
+pub fn eval_model_graph_reference(
+    graph: &ModelGraph,
+    weights: &SafeTensorsArchive,
+    input: &[f64],
+) -> Result<Vec<f64>> {
+    eval_graph_with_dot(graph, weights, input, |row, x| {
+        Ok(row.iter().zip(x).map(|(&a, &b)| a * b).sum())
+    })
+}
+
+/// A `ModelGraph` lowered to `@metal` IR, statically verified (`V1-V15`), and JIT-compiled into
+/// an in-process `VerifiedSandbox` with zero external tools.
+pub struct CompiledModelGraph {
+    pub graph: ModelGraph,
+    pub weights: SafeTensorsArchive,
+    pub sandbox: VerifiedSandbox,
+    pub dot_kernel: String,
+}
+
+impl CompiledModelGraph {
+    pub fn compile(graph: ModelGraph, weights: SafeTensorsArchive) -> Result<Self> {
+        let module = lower_model_graph_to_metal(&graph, TargetArch::X86_64)?;
+        let dot_kernel = module.kernels[0].name.clone();
+        let sandbox = VerifiedSandbox::compile(&module, &SandboxPolicy::slice_compute())?;
+        Ok(Self { graph, weights, sandbox, dot_kernel })
+    }
+
+    pub fn forward(&self, input: &[f64]) -> Result<Vec<f64>> {
+        eval_graph_with_dot(&self.graph, &self.weights, input, |row, x| {
+            self.sandbox.call_slice_f64_dot(&self.dot_kernel, row, x)
+        })
+    }
+
+    /// Wave W1: Execute the forward graph using 4-row-unrolled AVX-512F / AVX2+FMA
+    /// register-hoisted GEMV (4x input reuse in ZMM/YMM registers, exact parity `< 1e-10`).
+    pub fn forward_simd_fast(&self, input: &[f64]) -> Result<Vec<f64>> {
+        eval_graph_with_matvec(&self.graph, &self.weights, input, matvec_f64_simd)
+    }
+
+    pub fn external_tools_invoked(&self) -> &[String] {
+        &self.sandbox.emission.artifact.external_tools_invoked
+    }
+}
+
+// ============================================================================
+// 6. Wave W1: 4-Row-Unrolled AVX-512F / AVX2+FMA GEMV + Interleaved ABBA Bench
+// ============================================================================
+
+pub fn active_simd_backend() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            return "avx512f";
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return "avx2_fma";
+        }
+    }
+    "scalar"
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_f64_avx512(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm512_setzero_pd();
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 8 <= n {
+        let va = _mm512_loadu_pd(ap.add(i));
+        let vb = _mm512_loadu_pd(bp.add(i));
+        acc = _mm512_fmadd_pd(va, vb, acc);
+        i += 8;
+    }
+    let mut sum = _mm512_reduce_add_pd(acc);
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn matvec4_f64_avx512(
+    r0: &[f64],
+    r1: &[f64],
+    r2: &[f64],
+    r3: &[f64],
+    x: &[f64],
+) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let mut acc0 = _mm512_setzero_pd();
+    let mut acc1 = _mm512_setzero_pd();
+    let mut acc2 = _mm512_setzero_pd();
+    let mut acc3 = _mm512_setzero_pd();
+    let mut i = 0usize;
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let p2 = r2.as_ptr();
+    let p3 = r3.as_ptr();
+    let xp = x.as_ptr();
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        acc0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0.add(i)), vx, acc0);
+        acc1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1.add(i)), vx, acc1);
+        acc2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2.add(i)), vx, acc2);
+        acc3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3.add(i)), vx, acc3);
+        i += 8;
+    }
+    let mut s0 = _mm512_reduce_add_pd(acc0);
+    let mut s1 = _mm512_reduce_add_pd(acc1);
+    let mut s2 = _mm512_reduce_add_pd(acc2);
+    let mut s3 = _mm512_reduce_add_pd(acc3);
+    while i < n {
+        let xi = *xp.add(i);
+        s0 += *p0.add(i) * xi;
+        s1 += *p1.add(i) * xi;
+        s2 += *p2.add(i) * xi;
+        s3 += *p3.add(i) * xi;
+        i += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn hsum256_pd(v: std::arch::x86_64::__m256d) -> f64 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd(v, 1);
+    let lo = _mm256_castpd256_pd128(v);
+    let sum2 = _mm_add_pd(lo, hi);
+    let hi64 = _mm_unpackhi_pd(sum2, sum2);
+    _mm_cvtsd_f64(_mm_add_sd(sum2, hi64))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f64_avx2(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_pd();
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 4 <= n {
+        acc = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), acc);
+        i += 4;
+    }
+    let mut sum = hsum256_pd(acc);
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn matvec4_f64_avx2(
+    r0: &[f64],
+    r1: &[f64],
+    r2: &[f64],
+    r3: &[f64],
+    x: &[f64],
+) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut acc2 = _mm256_setzero_pd();
+    let mut acc3 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let p2 = r2.as_ptr();
+    let p3 = r3.as_ptr();
+    let xp = x.as_ptr();
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(i)), vx, acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(i)), vx, acc1);
+        acc2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(i)), vx, acc2);
+        acc3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(i)), vx, acc3);
+        i += 4;
+    }
+    let mut s0 = hsum256_pd(acc0);
+    let mut s1 = hsum256_pd(acc1);
+    let mut s2 = hsum256_pd(acc2);
+    let mut s3 = hsum256_pd(acc3);
+    while i < n {
+        let xi = *xp.add(i);
+        s0 += *p0.add(i) * xi;
+        s1 += *p1.add(i) * xi;
+        s2 += *p2.add(i) * xi;
+        s3 += *p3.add(i) * xi;
+        i += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+#[inline]
+fn dot_f64_simd(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            return unsafe { dot_f64_avx512(a, b) };
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot_f64_avx2(a, b) };
+        }
+    }
+    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+}
+
+fn matvec_f64_simd(
+    weights: &[f64],
+    x: &[f64],
+    in_dim: usize,
+    out_dim: usize,
+    bias: Option<&[f64]>,
+) -> Result<Vec<f64>> {
+    let mut y = Vec::with_capacity(out_dim);
+    let mut row = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = std::is_x86_feature_detected!("avx512f");
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = !use_avx512
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma");
+
+    while row + 4 <= out_dim {
+        let r0 = &weights[row * in_dim..(row + 1) * in_dim];
+        let r1 = &weights[(row + 1) * in_dim..(row + 2) * in_dim];
+        let r2 = &weights[(row + 2) * in_dim..(row + 3) * in_dim];
+        let r3 = &weights[(row + 3) * in_dim..(row + 4) * in_dim];
+        #[cfg(target_arch = "x86_64")]
+        let mut vals = if use_avx512 {
+            unsafe { matvec4_f64_avx512(r0, r1, r2, r3, x) }
+        } else if use_avx2 {
+            unsafe { matvec4_f64_avx2(r0, r1, r2, r3, x) }
+        } else {
+            [
+                dot_f64_simd(r0, x),
+                dot_f64_simd(r1, x),
+                dot_f64_simd(r2, x),
+                dot_f64_simd(r3, x),
+            ]
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut vals = [
+            dot_f64_simd(r0, x),
+            dot_f64_simd(r1, x),
+            dot_f64_simd(r2, x),
+            dot_f64_simd(r3, x),
+        ];
+        if let Some(b) = bias {
+            for k in 0..4 {
+                vals[k] += b[row + k];
+            }
+        }
+        y.extend_from_slice(&vals);
+        row += 4;
+    }
+    while row < out_dim {
+        let r = &weights[row * in_dim..(row + 1) * in_dim];
+        let mut acc = dot_f64_simd(r, x);
+        if let Some(b) = bias {
+            acc += b[row];
+        }
+        y.push(acc);
+        row += 1;
+    }
+    Ok(y)
+}
+
+fn eval_graph_with_matvec<F>(
+    graph: &ModelGraph,
+    weights: &SafeTensorsArchive,
+    input: &[f64],
+    mut matvec_fn: F,
+) -> Result<Vec<f64>>
+where
+    F: FnMut(&[f64], &[f64], usize, usize, Option<&[f64]>) -> Result<Vec<f64>>,
+{
     validate_graph(graph)?;
     if input.len() != graph.input_dim {
         return Err(MetalError::LayoutError(format!(
@@ -698,16 +1002,7 @@ where
                     }
                     None => None,
                 };
-                let mut y = Vec::with_capacity(*out_dim);
-                for row_idx in 0..*out_dim {
-                    let row = &w.data[row_idx * in_dim..(row_idx + 1) * in_dim];
-                    let mut acc = dot_fn(row, x)?;
-                    if let Some(b) = bias_vec {
-                        acc += b[row_idx];
-                    }
-                    y.push(acc);
-                }
-                y
+                matvec_fn(&w.data, x, *in_dim, *out_dim, bias_vec)?
             }
             GraphOp::FusedRmsNormLinear {
                 input: inp,
@@ -756,16 +1051,7 @@ where
                     }
                     None => None,
                 };
-                let mut y = Vec::with_capacity(*out_dim);
-                for row_idx in 0..*out_dim {
-                    let row = &lw.data[row_idx * in_dim..(row_idx + 1) * in_dim];
-                    let mut acc = dot_fn(row, &x_norm)?;
-                    if let Some(b) = bias_vec {
-                        acc += b[row_idx];
-                    }
-                    y.push(acc);
-                }
-                y
+                matvec_fn(&lw.data, &x_norm, *in_dim, *out_dim, bias_vec)?
             }
             GraphOp::Q4Linear { input: inp, packed_weights, scales, bias, in_dim, out_dim } => {
                 let x = get_act(&env, inp)?;
@@ -804,16 +1090,7 @@ where
                     }
                     None => None,
                 };
-                let mut y = Vec::with_capacity(*out_dim);
-                for row_idx in 0..*out_dim {
-                    let row = &unpacked[row_idx * in_dim..(row_idx + 1) * in_dim];
-                    let mut acc = dot_fn(row, x)?;
-                    if let Some(b) = bias_vec {
-                        acc += b[row_idx];
-                    }
-                    y.push(acc);
-                }
-                y
+                matvec_fn(&unpacked, x, *in_dim, *out_dim, bias_vec)?
             }
             GraphOp::Silu { input: inp } => {
                 let x = get_act(&env, inp)?;
@@ -864,43 +1141,109 @@ where
     })
 }
 
-/// Pure scalar Rust reference evaluator for `ModelGraph` (differential oracle for `WrongAcc == 0`).
-pub fn eval_model_graph_reference(
-    graph: &ModelGraph,
-    weights: &SafeTensorsArchive,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelGraphAbbaReport {
+    pub schema: String,
+    pub model_name: String,
+    pub iters: usize,
+    pub ref_median_us: f64,
+    pub fast_median_us: f64,
+    pub speedup_x: f64,
+    pub max_abs_diff: f64,
+    pub wrong_acc: usize,
+    pub simd_backend: String,
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+/// Run interleaved A-B-B-A hardware timing (`ref -> fast -> fast -> ref`, 3 rounds)
+/// verifying `WrongAcc == 0` (`max_abs_diff < 1e-9`) between `eval_model_graph_reference`
+/// and `CompiledModelGraph::forward_simd_fast`.
+pub fn benchmark_model_graph_abba(
+    compiled: &CompiledModelGraph,
     input: &[f64],
-) -> Result<Vec<f64>> {
-    eval_graph_with_dot(graph, weights, input, |row, x| {
-        Ok(row.iter().zip(x).map(|(&a, &b)| a * b).sum())
+    iters: usize,
+) -> Result<ModelGraphAbbaReport> {
+    if iters == 0 {
+        return Err(MetalError::LayoutError("benchmark_model_graph_abba requires iters > 0".into()));
+    }
+    let ref_out = eval_model_graph_reference(&compiled.graph, &compiled.weights, input)?;
+    let fast_out = compiled.forward_simd_fast(input)?;
+    let mut max_abs_diff = 0.0f64;
+    let mut wrong_acc = 0usize;
+    if ref_out.len() != fast_out.len() {
+        wrong_acc = 1;
+    } else {
+        for (&r, &f) in ref_out.iter().zip(&fast_out) {
+            let d = (r - f).abs();
+            if d > max_abs_diff {
+                max_abs_diff = d;
+            }
+            if !d.is_finite() || d >= 1e-9 {
+                wrong_acc += 1;
+            }
+        }
+    }
+    if wrong_acc != 0 {
+        return Err(MetalError::EquivalenceFailed {
+            wrong_acc,
+            msg: format!("forward_simd_fast drifted from reference (max_abs_diff={max_abs_diff:.3e})"),
+        });
+    }
+
+    let mut ref_us = Vec::with_capacity(6);
+    let mut fast_us = Vec::with_capacity(6);
+    let mut sink = 0.0f64;
+    for _round in 0..3 {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let out = eval_model_graph_reference(&compiled.graph, &compiled.weights, input)?;
+            sink += out[0];
+        }
+        ref_us.push(t0.elapsed().as_secs_f64() * 1e6 / (iters as f64));
+
+        for _ in 0..2 {
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let out = compiled.forward_simd_fast(input)?;
+                sink += out[0];
+            }
+            fast_us.push(t1.elapsed().as_secs_f64() * 1e6 / (iters as f64));
+        }
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let out = eval_model_graph_reference(&compiled.graph, &compiled.weights, input)?;
+            sink += out[0];
+        }
+        ref_us.push(t2.elapsed().as_secs_f64() * 1e6 / (iters as f64));
+    }
+    std::hint::black_box(sink);
+
+    let ref_median_us = median_f64(&mut ref_us);
+    let fast_median_us = median_f64(&mut fast_us);
+    let speedup_x = ref_median_us / fast_median_us.max(1e-9);
+    Ok(ModelGraphAbbaReport {
+        schema: "axon.metal.model_graph_abba/1".into(),
+        model_name: compiled.graph.name.clone(),
+        iters,
+        ref_median_us,
+        fast_median_us,
+        speedup_x,
+        max_abs_diff,
+        wrong_acc,
+        simd_backend: active_simd_backend().into(),
     })
-}
-
-/// A `ModelGraph` lowered to `@metal` IR, statically verified (`V1-V15`), and JIT-compiled into
-/// an in-process `VerifiedSandbox` with zero external tools.
-pub struct CompiledModelGraph {
-    pub graph: ModelGraph,
-    pub weights: SafeTensorsArchive,
-    pub sandbox: VerifiedSandbox,
-    pub dot_kernel: String,
-}
-
-impl CompiledModelGraph {
-    pub fn compile(graph: ModelGraph, weights: SafeTensorsArchive) -> Result<Self> {
-        let module = lower_model_graph_to_metal(&graph, TargetArch::X86_64)?;
-        let dot_kernel = module.kernels[0].name.clone();
-        let sandbox = VerifiedSandbox::compile(&module, &SandboxPolicy::slice_compute())?;
-        Ok(Self { graph, weights, sandbox, dot_kernel })
-    }
-
-    pub fn forward(&self, input: &[f64]) -> Result<Vec<f64>> {
-        eval_graph_with_dot(&self.graph, &self.weights, input, |row, x| {
-            self.sandbox.call_slice_f64_dot(&self.dot_kernel, row, x)
-        })
-    }
-
-    pub fn external_tools_invoked(&self) -> &[String] {
-        &self.sandbox.emission.artifact.external_tools_invoked
-    }
 }
 
 #[cfg(test)]
@@ -1054,5 +1397,93 @@ mod tests {
         for (&r, &q) in ref_out.iter().zip(&q_out) {
             assert!((r - q).abs() <= 0.15, "Q4 forward error too high: got={q} want={r}");
         }
+    }
+
+    #[test]
+    fn test_wave_w1_model_graph_packed_avx512_parity_and_abba() {
+        let in_dim = 512usize;
+        let hid_dim = 128usize;
+        let out_dim = 2usize;
+
+        let mut raw = BTreeMap::new();
+        let norm_w: Vec<f64> = (0..in_dim).map(|i| 0.75 + ((i % 9) as f64) * 0.05).collect();
+        let w1: Vec<f64> = (0..hid_dim * in_dim)
+            .map(|i| (((i * 29 + 11) % 31) as f64 - 15.0) * 0.015)
+            .collect();
+        let b1: Vec<f64> = (0..hid_dim).map(|i| ((i as f64) - 64.0) * 0.005).collect();
+        let w2: Vec<f64> = (0..out_dim * hid_dim)
+            .map(|i| (((i * 19 + 5) % 23) as f64 - 11.0) * 0.02)
+            .collect();
+        let b2 = vec![0.04, -0.04];
+
+        raw.insert("norm.weight".into(), (vec![in_dim], norm_w));
+        raw.insert("fc1.weight".into(), (vec![hid_dim, in_dim], w1));
+        raw.insert("fc1.bias".into(), (vec![hid_dim], b1));
+        raw.insert("fc2.weight".into(), (vec![out_dim, hid_dim], w2));
+        raw.insert("fc2.bias".into(), (vec![out_dim], b2));
+
+        let bytes = SafeTensorsArchive::encode_f64_bytes(&raw);
+        let archive = SafeTensorsArchive::parse_bytes(&bytes).expect("parse 512x128 archive");
+        let mut graph = ModelGraph {
+            schema: MODEL_GRAPH_SCHEMA.into(),
+            name: "decision_head_512x128".into(),
+            input_name: "x".into(),
+            input_dim: in_dim,
+            nodes: vec![
+                GraphNode {
+                    id: "norm".into(),
+                    op: GraphOp::RmsNorm {
+                        input: "x".into(),
+                        weight: "norm.weight".into(),
+                        eps: 1e-6,
+                    },
+                },
+                GraphNode {
+                    id: "fc1".into(),
+                    op: GraphOp::Linear {
+                        input: "norm".into(),
+                        weight: "fc1.weight".into(),
+                        bias: Some("fc1.bias".into()),
+                        in_dim,
+                        out_dim: hid_dim,
+                    },
+                },
+                GraphNode {
+                    id: "act".into(),
+                    op: GraphOp::Silu { input: "fc1".into() },
+                },
+                GraphNode {
+                    id: "logits".into(),
+                    op: GraphOp::Linear {
+                        input: "act".into(),
+                        weight: "fc2.weight".into(),
+                        bias: Some("fc2.bias".into()),
+                        in_dim: hid_dim,
+                        out_dim,
+                    },
+                },
+                GraphNode {
+                    id: "probs".into(),
+                    op: GraphOp::Softmax { input: "logits".into() },
+                },
+            ],
+            output_node: "probs".into(),
+        };
+        assert_eq!(fuse_rmsnorm_linear(&mut graph), 1);
+
+        let compiled = CompiledModelGraph::compile(graph, archive).expect("compile 512x128");
+        let x: Vec<f64> = (0..in_dim).map(|i| (((i % 37) as f64) - 18.0) * 0.04).collect();
+        let sb_out = compiled.forward(&x).expect("sandbox forward");
+        let fast_out = compiled.forward_simd_fast(&x).expect("simd fast forward");
+        for (&s, &f) in sb_out.iter().zip(&fast_out) {
+            assert!((s - f).abs() < 1e-10, "sandbox vs simd_fast mismatch: {s} vs {f}");
+        }
+
+        let report = benchmark_model_graph_abba(&compiled, &x, 40).expect("ABBA bench");
+        assert_eq!(report.schema, "axon.metal.model_graph_abba/1");
+        assert_eq!(report.wrong_acc, 0);
+        assert!(report.max_abs_diff < 1e-10);
+        assert!(report.ref_median_us > 0.0 && report.fast_median_us > 0.0);
+        assert!(report.speedup_x > 0.0);
     }
 }
