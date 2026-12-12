@@ -106,6 +106,17 @@ pub(in crate::interp) struct PureFn {
 pub(in crate::interp) struct PureSlot {
     pub(super) code: std::cell::OnceCell<Option<PureFn>>,
     tries: Cell<u32>,
+    /// Wave W2: the slot's lazily-compiled `MetalPureTier` (None: it does
+    /// not qualify), and the hot-call counters gating its use.
+    #[cfg(feature = "metal-jit")]
+    pub(super) metal: std::cell::OnceCell<Option<super::metal_tier::MetalPureTier>>,
+    /// Pure-code calls through this slot; at `METAL_HOT_THRESHOLD` the slot
+    /// may be promoted to the Metal tier.
+    #[cfg(feature = "metal-jit")]
+    pub(super) metal_calls: Cell<u32>,
+    /// Calls the promoted tier answered (promotion observability).
+    #[cfg(feature = "metal-jit")]
+    pub(super) metal_hits: Cell<u32>,
 }
 
 impl PureSlot {
@@ -685,23 +696,63 @@ impl<'p> Interp<'p> {
             Some(match self.max_depth.checked_sub(depth0 + 1) {
                 None => None,
                 Some(budget) => {
-                    let mut frames = self.pure_frames.take();
-                    frames.clear();
-                    let v = run(
-                        &self.pure_slots,
-                        idx,
-                        &f.code,
-                        &mut regs,
-                        &mut frames,
-                        budget,
-                    );
-                    self.pure_frames.set(frames);
-                    v
+                    // Wave W2: live hot-call auto-tiering, after the depth
+                    // check so depth-limit parity is preserved; any tier
+                    // failure falls straight through to `run`.
+                    #[cfg(feature = "metal-jit")]
+                    let metal_val = self.pure_metal_try(idx, &regs);
+                    #[cfg(not(feature = "metal-jit"))]
+                    let metal_val: Option<i64> = None;
+
+                    if let Some(v) = metal_val {
+                        Some(v)
+                    } else {
+                        let mut frames = self.pure_frames.take();
+                        frames.clear();
+                        let v = run(
+                            &self.pure_slots,
+                            idx,
+                            &f.code,
+                            &mut regs,
+                            &mut frames,
+                            budget,
+                        );
+                        self.pure_frames.set(frames);
+                        v
+                    }
                 }
             })
         };
         self.pure_regs.set(regs);
         out
+    }
+
+    /// Wave W2: live `PureSlot` hot-call auto-tiering. Count the pure-code
+    /// calls through this slot; once past the hot threshold, lazily compile
+    /// the slot's code into a `MetalPureTier` and answer from it when all
+    /// arguments are statically proven overflow-free. `None` (never
+    /// promoted, tier did not compile, or arguments outside the safe bound):
+    /// fall through to `run`, which stays the reference semantics.
+    #[cfg(feature = "metal-jit")]
+    fn pure_metal_try(&self, idx: u32, regs: &[i64]) -> Option<i64> {
+        const METAL_HOT_THRESHOLD: u32 = 64;
+        let slot = &self.pure_slots[idx as usize];
+        slot.metal_calls.set(slot.metal_calls.get().saturating_add(1));
+        if slot.metal_calls.get() < METAL_HOT_THRESHOLD {
+            return None;
+        }
+        let tier = slot.metal.get_or_init(|| {
+            let entry = &self.fn_table[idx as usize];
+            super::metal_tier::MetalPureTier::try_compile(
+                &entry.def.name,
+                entry.params.len(),
+                &super::purefn::pure_code(&self.pure_slots, idx)?.code,
+            )
+        });
+        let np = self.fn_table[idx as usize].params.len();
+        let val = tier.as_ref()?.call_checked(&regs[..np])?;
+        slot.metal_hits.set(slot.metal_hits.get().saturating_add(1));
+        Some(val)
     }
 }
 

@@ -384,6 +384,28 @@ fn lower_purefn_to_metal(name: &str, nparams: usize, code: &[FIns]) -> Option<Me
     Some(module)
 }
 
+/// Wave W2 (live auto-tiering): run `src`'s `main` on the VM engine and
+/// return its value plus the interp (the test reads the promotion counters
+/// off `interp.pure_slots` afterwards).
+#[cfg(all(test, feature = "metal-jit"))]
+fn run_main_live(src: &'static str) -> (crate::interp::Value, crate::interp::Interp<'static>) {
+    let parsed = crate::parse_source(src).expect("parses");
+    let prog: &'static crate::ast::Program = Box::leak(Box::new(parsed));
+    let interp = crate::interp::Interp::build(prog).expect("unsealed build");
+    let got = run_main_on(&interp);
+    (got, interp)
+}
+
+#[cfg(all(test, feature = "metal-jit"))]
+fn run_main_on(interp: &crate::interp::Interp<'_>) -> crate::interp::Value {
+    let main = &interp.fn_table[interp
+        .fn_table
+        .iter()
+        .position(|e| e.def.name == "main")
+        .expect("main is in the fn table")];
+    interp.call_fn_entry(main, Vec::new()).expect("main runs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +456,79 @@ mod tests {
             ins(FOp::Ret, 0, 0, 0, 0),
         ];
         assert!(MetalPureTier::try_compile("looping", 1, &looping).is_none());
+    }
+
+    /// Wave W2: live `PureSlot` hot-call auto-tiering end-to-end through the
+    /// real Axon interpreter — promotion fires past the 64-call threshold,
+    /// `metal_hits` proves it, and an overflow-prone argument bails out to
+    /// the tree-walker with the exact panic (never silent wraparound).
+    #[test]
+    #[cfg(feature = "metal-jit")]
+    fn test_wave_w2_live_purefn_auto_tiering_parity_and_overflow_bailout() {
+        let src = "\
+fn fma_sub(a: i64, b: i64, c: i64) -> i64 { a * b + c - 7 }
+fn main() -> i64 {
+    let s = 0
+    let i = 0
+    while i < 100 {
+        s = s + fma_sub(3, 4, 5)
+        i = i + 1
+    }
+    s
+}
+";
+        let (got, interp) = run_main_live(src);
+        let crate::interp::Value::Int(sum) = got else {
+            panic!("main returned {got:?}");
+        };
+        // Calls 1..=63 run on the tree-walker pure code (counter only); the
+        // tier compiles on call 64 and answers 64..=100.
+        assert_eq!(sum, 1000, "live tier sum must match exact math");
+
+        let fma = interp
+            .fn_table
+            .iter()
+            .position(|e| e.def.name == "fma_sub")
+            .expect("fma_sub is in the fn table");
+        let slot = &interp.pure_slots[fma];
+        assert!(
+            (98..=100).contains(&slot.metal_calls.get()),
+            "expected ~100 counted pure calls, got {}",
+            slot.metal_calls.get()
+        );
+        assert!(
+            slot.metal_hits.get() > 0,
+            "live auto-tier promotion never fired (metal_hits == 0)"
+        );
+
+        // Overflow-prone argument: the tier declines, `run` traps exactly.
+        let src2 = "\
+fn fma_sub(a: i64, b: i64, c: i64) -> i64 { a * b + c - 7 }
+fn main() -> i64 {
+    let s = 0
+    let i = 0
+    while i < 70 {
+        s = s + fma_sub(3, 4, 5)
+        i = i + 1
+    }
+    s + fma_sub(9223372036854775807, 2, 0)
+}
+";
+        let prog = crate::parse_source(src2).expect("parses");
+        let interp2 = crate::interp::Interp::build(&prog).expect("unsealed build");
+        let main2 = &interp2.fn_table[interp2
+            .fn_table
+            .iter()
+            .position(|e| e.def.name == "main")
+            .expect("main")];
+        let err = interp2
+            .call_fn_entry(main2, Vec::new())
+            .err()
+            .map(|e| format!("{e:?}"))
+            .unwrap_or_else(|| panic!("overflowing call must error, not wrap"));
+        assert!(
+            err.contains("overflow") || err.contains("arith"),
+            "must be the exact checked-overflow panic, got {err}"
+        );
     }
 }
