@@ -614,6 +614,9 @@ body[data-shell-skin="mobile"] .dock-btn.running .dock-dot{opacity:0}
         </div>
       </div>
       <div class="form-row">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="frEnabledChk" checked onchange="setSessionRecordEnabled(this.checked)" /> Session Record (auto-capture clicks &amp; screen changes for AI review)</label>
+      </div>
+      <div class="form-row">
         <label>Volume: <strong id="volVal">80%</strong></label>
         <input type="range" id="volSlider" min="0" max="100" value="80" oninput="document.getElementById('volVal').textContent=this.value+'%'" onchange="applyAudioVolume()" />
         <button type="button" class="btn sm" id="muteBtn" onclick="toggleAudioMute()">Mute</button>
@@ -3647,6 +3650,17 @@ const _osFrSid = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.r
 const _osFrActions = [];
 let _osFrLastSent = 0;
 let _osFrMouse = { x: 0, y: 0 };
+let _osFrEnabled = true;
+try { if (localStorage.getItem('omnisurface_fr_enabled') === '0') _osFrEnabled = false; } catch(e) {}
+let _osFrLastSig = '';
+
+window.setSessionRecordEnabled = function(on) {
+  _osFrEnabled = !!on;
+  try { localStorage.setItem('omnisurface_fr_enabled', on ? '1' : '0'); } catch(e) {}
+  const chk = document.getElementById('frEnabledChk');
+  if (chk) chk.checked = !!on;
+};
+(function syncFrChk(){ const c = document.getElementById('frEnabledChk'); if (c) c.checked = _osFrEnabled; })();
 
 document.addEventListener('pointermove', e => {
   _osFrMouse = { x: Math.round(e.clientX), y: Math.round(e.clientY) };
@@ -3722,18 +3736,61 @@ window.captureOmniSurfaceVisualSnapshot = function(){
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, vw, vh);
     const sortedWins = (st.windows || []).slice().sort((a, b) => (a.z || 0) - (b.z || 0));
+    const areaEl = document.getElementById('canvasArea');
+    const cardEls = Array.from(areaEl ? areaEl.children : []);
     sortedWins.forEach(w => {
       if (w.hidden || w.width < 10 || w.height < 10) return;
+      ctx.save();
       ctx.fillStyle = 'rgba(24,30,44,0.95)';
       ctx.strokeStyle = 'rgba(96,205,255,0.45)';
       ctx.lineWidth = 1.5;
       ctx.fillRect(w.left, w.top, w.width, w.height);
       ctx.strokeRect(w.left, w.top, w.width, w.height);
+      ctx.beginPath();
+      ctx.rect(w.left, w.top, w.width, w.height);
+      ctx.clip();
       ctx.fillStyle = 'rgba(14,19,30,0.95)';
       ctx.fillRect(w.left, w.top, w.width, 30);
       ctx.fillStyle = '#e2e8f0';
       ctx.font = '600 13px system-ui,sans-serif';
-      ctx.fillText((w.title || w.kind).slice(0, 60), w.left + 10, w.top + 20);
+      ctx.fillText((w.title || w.kind).slice(0, 64), w.left + 10, w.top + 20);
+      const matchEl = cardEls.find(el => (el.getAttribute('data-app-kind') || 'card') === w.kind && ((el.querySelector('.sc-head strong') || {}).textContent || '').trim().slice(0, 80) === w.title);
+      if (matchEl) {
+        const lines = String(matchEl.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(1, 14);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '11.5px system-ui,sans-serif';
+        lines.forEach((ln, li) => {
+          const y = w.top + 48 + li * 18;
+          if (y < w.top + w.height - 8) ctx.fillText(ln.slice(0, 88), w.left + 12, y);
+        });
+      }
+      ctx.restore();
+    });
+    (st.open_drawers || []).forEach(did => {
+      const de = document.getElementById(did);
+      if (!de) return;
+      const dr = de.getBoundingClientRect();
+      if (dr.width < 10 || dr.height < 10) return;
+      ctx.save();
+      ctx.fillStyle = 'rgba(26,31,46,0.96)';
+      ctx.strokeStyle = 'rgba(56,189,248,0.6)';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
+      ctx.strokeRect(dr.left, dr.top, dr.width, dr.height);
+      ctx.beginPath();
+      ctx.rect(dr.left, dr.top, dr.width, dr.height);
+      ctx.clip();
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '600 12px system-ui,sans-serif';
+      ctx.fillText('Drawer: ' + did, dr.left + 10, dr.top + 20);
+      const dlines = String(de.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 10);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '11px system-ui,sans-serif';
+      dlines.forEach((ln, li) => {
+        const y = dr.top + 38 + li * 16;
+        if (y < dr.top + dr.height - 6) ctx.fillText(ln.slice(0, 68), dr.left + 10, y);
+      });
+      ctx.restore();
     });
     const dk = document.getElementById('osDock');
     if (dk) {
@@ -3758,9 +3815,11 @@ window.captureOmniSurfaceVisualSnapshot = function(){
 };
 
 function scheduleOmniSurfaceFlightRecord(trigger, includeImage){
+  if (!_osFrEnabled && trigger !== 'feedback') return;
   const now = Date.now();
   const force = trigger === 'boot' || trigger === 'error' || trigger === 'skin' || trigger === 'feedback';
-  if (!force && now - _osFrLastSent < 5000) return;
+  const minGap = trigger === 'screen_change' ? 2000 : 2500;
+  if (!force && now - _osFrLastSent < minGap) return;
   _osFrLastSent = now;
   try {
     const state = window.captureOmniSurfaceState();
@@ -3781,6 +3840,54 @@ function scheduleOmniSurfaceFlightRecord(trigger, includeImage){
 }
 
 window.addEventListener('error', () => { _consoleErrCount += 1; scheduleOmniSurfaceFlightRecord('error', true); });
+
+/* ─── Screen-change detector ─── */
+function computeOsFrSignature() {
+  try {
+    const st = window.captureOmniSurfaceState();
+    const drawers = (st.open_drawers || []).join(',');
+    const wins = (st.windows || []).map(w => (w.kind||'') + ':' + (w.title||'') + ':' + Math.round(w.left) + ',' + Math.round(w.top) + ',' + Math.round(w.width) + ',' + Math.round(w.height) + (w.maximized?'M':'') + (w.hidden?'H':'')).join('|');
+    const canvas = document.getElementById('canvasArea');
+    const visTextLen = canvas ? (canvas.innerText || '').length : 0;
+    const undoToast = document.getElementById('undoToast');
+    const undoVis = undoToast && undoToast.style.display !== 'none' ? 1 : 0;
+    const ghostBanner = document.getElementById('ghostBanner');
+    const ghostVis = ghostBanner && ghostBanner.style.display !== 'none' ? 1 : 0;
+    return [st.skin, st.active_node, st.active_desktop, drawers, wins, visTextLen, undoVis, ghostVis, st.console_errors].join('::');
+  } catch(e) { return ''; }
+}
+
+let _osFrSigTimer = null;
+function _osFrCheckSigChange() {
+  if (!_osFrEnabled) return;
+  const sig = computeOsFrSignature();
+  if (sig !== _osFrLastSig) {
+    _osFrLastSig = sig;
+    scheduleOmniSurfaceFlightRecord('screen_change', true);
+  }
+}
+
+(function initOsFrScreenWatch() {
+  const obs = new MutationObserver(() => {
+    if (_osFrSigTimer) clearTimeout(_osFrSigTimer);
+    _osFrSigTimer = setTimeout(_osFrCheckSigChange, 300);
+  });
+  const targets = ['#canvasArea','.drawer-host','#ghostBanner','#undoToast','#controlCenterPanel','#appGridPanel','#fleetDrawer','#deskDrawer','#notifPanel'];
+  targets.forEach(sel => {
+    const el = document.querySelector(sel);
+    if (el) obs.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['style','class'] });
+  });
+  window.addEventListener('resize', () => {
+    if (_osFrSigTimer) clearTimeout(_osFrSigTimer);
+    _osFrSigTimer = setTimeout(_osFrCheckSigChange, 400);
+  });
+  document.addEventListener('dragend', () => setTimeout(_osFrCheckSigChange, 500), true);
+  const bodyObs = new MutationObserver(() => {
+    if (_osFrSigTimer) clearTimeout(_osFrSigTimer);
+    _osFrSigTimer = setTimeout(_osFrCheckSigChange, 400);
+  });
+  bodyObs.observe(document.body, { attributes: true, attributeFilter: ['data-shell-skin'] });
+})();
 
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
