@@ -32,6 +32,8 @@ pub enum InstallMode {
     ComputeNode,
     StatelessRam,
     FleetBlueprint,
+    #[serde(rename = "kvm_microvm")]
+    KvmMicroVm,
 }
 
 impl InstallMode {
@@ -45,8 +47,11 @@ impl InstallMode {
             "6" | "fleet" | "blueprint" | "fleet-blueprint" | "fleet_blueprint" => {
                 Ok(Self::FleetBlueprint)
             }
+            "7" | "vm" | "microvm" | "kvm" | "kvm-microvm" | "kvm_microvm" => {
+                Ok(Self::KvmMicroVm)
+            }
             other => Err(format!(
-                "unknown install mode `{other}` (expected workstation|dual-boot|overlay|compute|ram|fleet)"
+                "unknown install mode `{other}` (expected workstation|dual-boot|overlay|compute|ram|fleet|vm)"
             )),
         }
     }
@@ -59,6 +64,7 @@ impl InstallMode {
             Self::ComputeNode => "compute_node",
             Self::StatelessRam => "stateless_ram",
             Self::FleetBlueprint => "fleet_blueprint",
+            Self::KvmMicroVm => "kvm_microvm",
         }
     }
 }
@@ -79,6 +85,10 @@ pub struct HardwareProbe {
     pub drm_cards: Vec<String>,
     pub recommended_mode: InstallMode,
     pub metal_target_hint: String,
+    pub has_kvm: bool,
+    pub has_firecracker: bool,
+    pub has_qemu: bool,
+    pub recommended_hypervisor: String,
 }
 
 impl HardwareProbe {
@@ -141,6 +151,29 @@ impl HardwareProbe {
             "x86_64-base".to_string()
         };
 
+        let has_kvm = Path::new("/dev/kvm").exists();
+        let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let which_in_path = |bin: &str| -> bool {
+            path_dirs.iter().any(|dir| dir.join(bin).is_file())
+        };
+        let has_firecracker = ["/usr/local/bin/firecracker", "/usr/bin/firecracker"]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+            || which_in_path("firecracker");
+        let has_qemu = ["/usr/bin/qemu-system-x86_64", "/usr/local/bin/qemu-system-x86_64"]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+            || which_in_path("qemu-system-x86_64");
+        let recommended_hypervisor = if has_firecracker {
+            "firecracker"
+        } else if has_qemu {
+            "qemu"
+        } else {
+            "none"
+        };
+
         Self {
             cpu_cores,
             has_avx2,
@@ -152,6 +185,10 @@ impl HardwareProbe {
             drm_cards,
             recommended_mode,
             metal_target_hint,
+            has_kvm,
+            has_firecracker,
+            has_qemu,
+            recommended_hypervisor: recommended_hypervisor.to_string(),
         }
     }
 }
@@ -335,6 +372,12 @@ pub fn build_install_plan(
             ],
             true,
             None,
+        ),
+        InstallMode::KvmMicroVm => (
+            Vec::new(),
+            vec!["axond".into(), "firecracker-or-qemu-vm".into()],
+            false,
+            Some("vm_bundle_prefix_delete".into()),
         ),
         InstallMode::FleetBlueprint => {
             let parts = if clean_disk.is_some() {
@@ -745,6 +788,144 @@ pub fn replay_from_blueprint(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmInstallReceipt {
+    pub prefix_dir: PathBuf,
+    pub hypervisor: String,
+    pub has_kvm: bool,
+    pub kernel_path: String,
+    pub vm_config_path: PathBuf,
+    pub launcher_path: PathBuf,
+    pub rollback_manifest_path: PathBuf,
+}
+
+/// Resolve the hypervisor to use for a KVM MicroVM install.
+fn resolve_vm_hypervisor(
+    override_raw: Option<&str>,
+    probe: &HardwareProbe,
+) -> Result<String, String> {
+    let normalized = override_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
+        None | Some("auto") => Ok(probe.recommended_hypervisor.clone()),
+        Some("firecracker") => Ok("firecracker".into()),
+        Some("qemu") => Ok("qemu".into()),
+        Some(other) => Err(format!(
+            "vm: unknown hypervisor `{other}` (expected auto|firecracker|qemu)"
+        )),
+    }
+}
+
+/// Execute a Mode 7 isolated KVM MicroVM install (zero host disk changes).
+/// Writes `<prefix>/vm/vm_config.json`, `<prefix>/vm/launch_vm.sh` (0o755), and a valid
+/// `rollback_manifest.json` so `rollback_overlay_to_ubuntu` cleanly removes the bundle.
+pub fn execute_vm_install(
+    prefix_dir: &Path,
+    hypervisor_override: Option<&str>,
+    kernel_path: Option<&str>,
+    probe: &HardwareProbe,
+) -> Result<VmInstallReceipt, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hypervisor = resolve_vm_hypervisor(hypervisor_override, probe)?;
+    let default_kernel = if hypervisor == "firecracker" {
+        "dist/guest-linux/vmlinux"
+    } else {
+        "target/axon-os-kernel/arch/x86/boot/bzImage"
+    };
+    let kernel = kernel_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_kernel)
+        .to_string();
+
+    let vm_dir = prefix_dir.join("vm");
+    let worlds_dir = prefix_dir.join("worlds");
+    fs::create_dir_all(&vm_dir)
+        .map_err(|e| format!("create vm dir `{}` failed: {e}", vm_dir.display()))?;
+
+    let vm_config_path = vm_dir.join("vm_config.json");
+    let launcher_path = vm_dir.join("launch_vm.sh");
+    let rollback_manifest_path = prefix_dir.join("rollback_manifest.json");
+
+    let vm_cfg = if hypervisor == "firecracker" {
+        serde_json::json!({
+            "hypervisor": "firecracker",
+            "has_kvm": probe.has_kvm,
+            "boot-source": {
+                "kernel_image_path": kernel,
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/axond -- --pid1-smoke"
+            },
+            "machine-config": {
+                "vcpu_count": 2,
+                "mem_size_mib": 256
+            }
+        })
+    } else {
+        serde_json::json!({
+            "hypervisor": "qemu",
+            "has_kvm": probe.has_kvm,
+            "kernel_image_path": kernel,
+            "vcpu_count": 2,
+            "mem_size_mib": 2048,
+            "boot_args": "console=ttyS0 quiet init=/sbin/axond --pid1-smoke"
+        })
+    };
+    fs::write(
+        &vm_config_path,
+        serde_json::to_vec_pretty(&vm_cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write vm_config.json failed: {e}"))?;
+
+    let launcher_script = if hypervisor == "firecracker" {
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nexec bash os/tests/boot_firecracker.sh --kernel '{}' \"$@\"\n",
+            kernel.replace('\'', "'\\''")
+        )
+    } else {
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nexec bash os/tests/boot_qemu.sh --kernel '{}' \"$@\"\n",
+            kernel.replace('\'', "'\\''")
+        )
+    };
+    fs::write(&launcher_path, launcher_script)
+        .map_err(|e| format!("write launch_vm.sh failed: {e}"))?;
+    fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod launch_vm.sh failed: {e}"))?;
+
+    let mut rb = RollbackManifest {
+        schema: ROLLBACK_SCHEMA.into(),
+        mode: InstallMode::KvmMicroVm,
+        prefix_dir: prefix_dir.to_path_buf(),
+        worlds_dir,
+        managed_paths: vec![vm_dir, rollback_manifest_path.clone()],
+        host_ubuntu_untouched: true,
+        fallback_boot_target: Some("vm_bundle_prefix_delete".into()),
+        manifest_sha256: String::new(),
+    };
+    if !is_strictly_within_prefix(&rb.worlds_dir, prefix_dir) {
+        return Err("RollbackPathEscape: worlds_dir outside prefix".into());
+    }
+    rb.manifest_sha256 = rb.compute_digest();
+    fs::write(
+        &rollback_manifest_path,
+        serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write rollback_manifest.json failed: {e}"))?;
+
+    Ok(VmInstallReceipt {
+        prefix_dir: prefix_dir.to_path_buf(),
+        hypervisor,
+        has_kvm: probe.has_kvm,
+        kernel_path: kernel,
+        vm_config_path,
+        launcher_path,
+        rollback_manifest_path,
+    })
+}
+
 /// Verify that `path` is strictly contained within `prefix` and contains no
 /// parent-directory (`..`) traversal components.
 fn is_strictly_within_prefix(path: &Path, prefix: &Path) -> bool {
@@ -831,10 +1012,11 @@ fn installer_usage() -> String {
     "Usage: axon-install <subcommand> [options]  (or: axond install <subcommand> [options])\n\
      Subcommands:\n\
        probe\n\
-       plan --mode <workstation|dual-boot|overlay|compute|ram|fleet> [--disk <DEV>] [--prefix <DIR>]\n\
+       plan --mode <workstation|dual-boot|overlay|compute|ram|fleet|vm> [--disk <DEV>] [--prefix <DIR>]\n\
        overlay --prefix <DIR> [--seed <DIR>] [--export-blueprint <FILE>]\n\
        from-blueprint <BLUEPRINT_JSON> --prefix <DIR> [--source-store <DIR>]\n\
        rollback-ubuntu --prefix <DIR> [--purge]\n\
+       vm --prefix <DIR> [--hypervisor auto|firecracker|qemu] [--kernel <PATH>]\n\
        wizard"
         .to_string()
 }
@@ -869,7 +1051,8 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
            3) Zero-Reboot Overlay (Safe in-place prefix + rollback_manifest.json)\n\
            4) Headless AI/RSI Compute Node (Dual-GPU gpu0 RSI ⊥ gpu1 Prod, zero desktop)\n\
            5) Stateless RAM-Only Live USB (Zero disk writes)\n\
-           6) Fleet Blueprint Clone (SHA-256 content-addressed replication)",
+           6) Fleet Blueprint Clone (SHA-256 content-addressed replication)\n\
+           7) Isolated KVM MicroVM (Firecracker ~200ms / QEMU UEFI, zero host disk changes)",
         probe.cpu_cores,
         probe.has_avx2,
         probe.has_avx512,
@@ -883,7 +1066,7 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
     let mode_raw = read_prompt_line(
         reader,
         prompt_out,
-        &format!("Mode [1-6, default {}]: ", probe.recommended_mode.as_str()),
+        &format!("Mode [1-7, default {}]: ", probe.recommended_mode.as_str()),
     )?;
     let mode = if mode_raw.is_empty() {
         probe.recommended_mode
@@ -936,6 +1119,34 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
         InstallMode::StatelessRam | InstallMode::FleetBlueprint => {
             let plan = build_install_plan(mode, None, Path::new("/opt/axon-os"), &probe)?;
             serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+        }
+        InstallMode::KvmMicroVm => {
+            let prefix_raw = read_prompt_line(
+                reader,
+                prompt_out,
+                "VM bundle prefix directory [default /tmp/axon_os_vm]: ",
+            )?;
+            let prefix = if prefix_raw.is_empty() {
+                PathBuf::from("/tmp/axon_os_vm")
+            } else {
+                PathBuf::from(prefix_raw)
+            };
+            let confirm = read_prompt_line(
+                reader,
+                prompt_out,
+                &format!(
+                    "Execute isolated KVM MicroVM install into `{}` (zero host disk changes)? [y/N]: ",
+                    prefix.display()
+                ),
+            )?;
+            if matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
+                let rec = execute_vm_install(&prefix, None, None, &probe)?;
+                serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+            } else {
+                let plan =
+                    build_install_plan(InstallMode::KvmMicroVm, None, &prefix, &probe)?;
+                serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -1048,6 +1259,39 @@ pub fn run_installer_cli(args: &[String]) -> Result<String, String> {
             }
             let target_prefix = prefix.ok_or("from-blueprint requires --prefix <DIR>")?;
             let rec = replay_from_blueprint(&bp_path, &target_prefix, source_store.as_deref())?;
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
+        "vm" => {
+            let mut prefix: Option<PathBuf> = None;
+            let mut hypervisor: Option<String> = None;
+            let mut kernel: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    "--hypervisor" if i + 1 < args.len() => {
+                        i += 1;
+                        hypervisor = Some(args[i].clone());
+                    }
+                    "--kernel" if i + 1 < args.len() => {
+                        i += 1;
+                        kernel = Some(args[i].clone());
+                    }
+                    other => return Err(format!("vm: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let prefix_dir = prefix.ok_or("vm requires --prefix <DIR>")?;
+            let probe = HardwareProbe::probe_host();
+            let rec = execute_vm_install(
+                &prefix_dir,
+                hypervisor.as_deref(),
+                kernel.as_deref(),
+                &probe,
+            )?;
             serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
         }
         "rollback-ubuntu" => {
@@ -1291,6 +1535,72 @@ mod tests {
             &tmp.join("ov/../escape"),
             &tmp.join("ov")
         ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_vm2_kvm_microvm_mode_and_hypervisor_probe() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_vm2_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sv = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| s.to_string()).collect() };
+
+        // 1. Hardware probe detects KVM / Firecracker / QEMU cleanly
+        let probe = HardwareProbe::probe_host();
+        assert!(matches!(
+            probe.recommended_hypervisor.as_str(),
+            "firecracker" | "qemu" | "none"
+        ));
+
+        // 2. Mode 7 (`vm` / `7`) parses and plans with zero host partitions
+        assert_eq!(InstallMode::from_str_cli("vm").unwrap(), InstallMode::KvmMicroVm);
+        assert_eq!(InstallMode::from_str_cli("7").unwrap(), InstallMode::KvmMicroVm);
+        let plan_json = run_installer_cli(&sv(&["plan", "--mode", "vm"])).expect("plan vm");
+        let plan_val: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan_val["mode"], "kvm_microvm");
+        assert_eq!(plan_val["dry_run"], true);
+        assert!(plan_val["partitions"].as_array().unwrap().is_empty());
+
+        // 3. CLI `vm` install creates config, executable launcher, rollback manifest; `--purge` removes it
+        let vm_prefix = tmp.join("vm_bundle");
+        let vm_json = run_installer_cli(&sv(&[
+            "vm",
+            "--prefix",
+            vm_prefix.to_str().unwrap(),
+            "--hypervisor",
+            "firecracker",
+        ]))
+        .expect("cli vm install");
+        let vm_val: serde_json::Value = serde_json::from_str(&vm_json).unwrap();
+        assert_eq!(vm_val["hypervisor"], "firecracker");
+        assert!(vm_prefix.join("vm/vm_config.json").is_file());
+        assert!(vm_prefix.join("vm/launch_vm.sh").is_file());
+        assert!(vm_prefix.join("rollback_manifest.json").is_file());
+
+        // Scripted wizard choosing Mode 7 (KvmMicroVm)
+        let wiz_vm = tmp.join("wiz_vm");
+        let script = format!("7\n{}\ny\n", wiz_vm.display());
+        let mut cursor = std::io::Cursor::new(script.into_bytes());
+        let mut prompt_buf = Vec::new();
+        let wiz_json = run_installer_wizard(&mut cursor, &mut prompt_buf).expect("wizard vm");
+        let wiz_val: serde_json::Value = serde_json::from_str(&wiz_json).unwrap();
+        assert!(wiz_val["vm_config_path"].is_string());
+        assert!(wiz_vm.join("vm/vm_config.json").is_file());
+
+        // Clean rollback purge deletes VM bundle completely
+        let rb = run_installer_cli(&sv(&[
+            "rollback-ubuntu",
+            "--prefix",
+            vm_prefix.to_str().unwrap(),
+            "--purge",
+        ]))
+        .expect("rollback vm bundle");
+        let rb_val: serde_json::Value = serde_json::from_str(&rb).unwrap();
+        assert_eq!(rb_val["host_ubuntu_restored"], true);
+        assert!(!vm_prefix.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
