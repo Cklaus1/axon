@@ -2706,7 +2706,7 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.56, starterCar.z];
-    yaw = 1.55; pitch = 0.20; dist = 3.85;
+    yaw = 2.15; pitch = 0.18; dist = 3.40;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
