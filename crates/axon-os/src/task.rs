@@ -10,6 +10,7 @@
 //! - Bounded non-blocking pipe draining to prevent 64 KiB pipe-buffer deadlocks
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,6 +36,26 @@ pub struct TaskExit {
     pub killed: bool,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Stage 1B confinement limits applied to a sandboxed task worker.
+///
+/// All fields are optional / default-off so that callers that don't need
+/// confinement can simply pass `&TaskLimits::default()`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskLimits {
+    /// RLIMIT_AS (virtual address space) ceiling in bytes. `None` = unlimited.
+    pub rlimit_as_bytes: Option<u64>,
+    /// RLIMIT_NPROC (max processes for the effective UID) ceiling. `None` = unlimited.
+    pub rlimit_nproc: Option<u64>,
+    /// If true, apply Landlock ABI v1 filesystem access control.
+    pub enable_landlock: bool,
+    /// Directories that should be read-only under Landlock.
+    pub landlock_read_only_roots: Vec<std::path::PathBuf>,
+    /// Root of the cgroups v2 hierarchy (e.g. `/sys/fs/cgroup`). `None` = skip cgroup limits.
+    pub cgroup_root: Option<std::path::PathBuf>,
+    /// Memory max in bytes for the cgroup. Requires `cgroup_root` to be set.
+    pub cgroup_memory_max_bytes: Option<u64>,
 }
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -63,10 +84,159 @@ fn read_capped<R: Read + Send + 'static>(
     })
 }
 
-/// Spawn and run a sandboxed worker inside `spec.world_id` with `PR_SET_NO_NEW_PRIVS`,
-/// isolated process-group `killpg` timeout enforcement, stripped environment, and
-/// per-world `CARGO_TARGET_DIR`.
+// ============================================================================
+// Linux Landlock ABI v1 & cgroups v2 helpers (Stage 1B)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_ALL_V1: u64 = 0x1FFF;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_RO_EXEC: u64 = 0x000D; // EXECUTE | READ_FILE | READ_DIR
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// Query the Linux kernel's Landlock ABI version (`Some(ver >= 1)` if active, `None` otherwise).
+pub fn landlock_abi_version() -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<LandlockRulesetAttr>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if rc >= 1 {
+            Some(rc as i32)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_add_path_rule(ruleset_fd: i32, path: &Path, allowed_access: u64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if !path.exists() {
+        return;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let attr = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd: fd,
+    };
+    let _ = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    };
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_landlock_ruleset(rw_dirs: &[&Path], ro_dirs: &[&Path]) -> std::io::Result<Option<i32>> {
+    if landlock_abi_version().is_none() {
+        return Ok(None);
+    }
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: LANDLOCK_ACCESS_FS_ALL_V1,
+    };
+    let ruleset_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+            0u32,
+        )
+    };
+    if ruleset_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = ruleset_fd as i32;
+    for dir in ro_dirs {
+        landlock_add_path_rule(fd, dir, LANDLOCK_ACCESS_FS_RO_EXEC);
+    }
+    for dir in rw_dirs {
+        landlock_add_path_rule(fd, dir, LANDLOCK_ACCESS_FS_ALL_V1);
+    }
+    Ok(Some(fd))
+}
+
+/// Best-effort cgroups v2 memory limit attachment (returns `true` if applied, `false` when unprivileged).
+pub fn try_apply_cgroup_v2_limits(
+    cgroup_root: &Path,
+    task_id: &str,
+    pid: u32,
+    mem_max_bytes: u64,
+) -> bool {
+    let cg_dir = cgroup_root.join(task_id);
+    if std::fs::create_dir_all(&cg_dir).is_err() {
+        return false;
+    }
+    if std::fs::write(cg_dir.join("memory.max"), format!("{mem_max_bytes}\n")).is_err() {
+        let _ = std::fs::remove_dir(&cg_dir);
+        return false;
+    }
+    if std::fs::write(cg_dir.join("cgroup.procs"), format!("{pid}\n")).is_err() {
+        let _ = std::fs::remove_dir(&cg_dir);
+        return false;
+    }
+    true
+}
+
+/// Spawn and run a sandboxed worker inside `spec.world_id` with default limits.
 pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<TaskExit, String> {
+    run_sandboxed_task_with_limits(worlds, spec, &TaskLimits::default())
+}
+
+/// Spawn and run a sandboxed worker inside `spec.world_id` with `PR_SET_NO_NEW_PRIVS`,
+/// isolated process-group `killpg` timeout enforcement, stripped environment, per-world
+/// `CARGO_TARGET_DIR`, optional Linux Landlock FS confinement, `RLIMIT_AS`/`RLIMIT_NPROC`,
+/// and best-effort cgroups v2 memory caps.
+pub fn run_sandboxed_task_with_limits(
+    worlds: &mut WorldManager,
+    spec: &TaskSpec,
+    limits: &TaskLimits,
+) -> Result<TaskExit, String> {
     if spec.program.trim().is_empty() {
         return Err("TaskSpec.program cannot be empty".into());
     }
@@ -78,6 +248,33 @@ pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<
     let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
     let task_id = format!("task_{}_{}", std::process::id(), seq);
     worlds.register_world_handle(&spec.world_id, &task_id)?;
+
+    // Build Landlock ruleset FD in parent BEFORE spawn so `pre_exec` remains strictly async-signal-safe.
+    #[cfg(target_os = "linux")]
+    let landlock_fd: i32 = if limits.enable_landlock {
+        let mut ro_owned: Vec<PathBuf> = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+        ];
+        ro_owned.extend(limits.landlock_read_only_roots.iter().cloned());
+        let ro_refs: Vec<&Path> = ro_owned.iter().map(|p| p.as_path()).collect();
+        let rw_refs: Vec<&Path> = vec![world.work_dir.as_path(), world.target_dir.as_path()];
+        match build_landlock_ruleset(&rw_refs, &ro_refs) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => -1,
+            Err(e) => return Err(format!("failed to create Landlock ruleset: {e}")),
+        }
+    } else {
+        -1
+    };
+
+    let rlimit_as = limits.rlimit_as_bytes;
+    let rlimit_nproc = limits.rlimit_nproc;
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -94,9 +291,9 @@ pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `pre_exec` only calls async-signal-safe syscalls (`setpgid`, `prctl`).
+        // SAFETY: `pre_exec` only calls async-signal-safe syscalls (`setpgid`, `prctl`, `setrlimit`, `syscall`, `close`).
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -105,16 +302,55 @@ pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    if let Some(bytes) = rlimit_as {
+                        let rl = libc::rlimit {
+                            rlim_cur: bytes as libc::rlim_t,
+                            rlim_max: bytes as libc::rlim_t,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_AS, &rl) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if let Some(procs) = rlimit_nproc {
+                        let rl = libc::rlimit {
+                            rlim_cur: procs as libc::rlim_t,
+                            rlim_max: procs as libc::rlim_t,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_NPROC, &rl) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if landlock_fd >= 0 {
+                        let rc = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, landlock_fd, 0u32);
+                        let saved_err = std::io::Error::last_os_error();
+                        libc::close(landlock_fd);
+                        if rc != 0 {
+                            return Err(saved_err);
+                        }
+                    }
                 }
                 Ok(())
             });
         }
     }
 
-    let mut child = cmd
-        .spawn()
+    let spawn_res = cmd.spawn();
+    #[cfg(target_os = "linux")]
+    if landlock_fd >= 0 {
+        unsafe {
+            libc::close(landlock_fd);
+        }
+    }
+    let mut child = spawn_res
         .map_err(|e| format!("failed to spawn sandboxed task `{}`: {e}", spec.program))?;
     let pid = child.id();
+
+    let mut applied_cgroup_dir: Option<PathBuf> = None;
+    if let (Some(cg_root), Some(mem_max)) = (&limits.cgroup_root, limits.cgroup_memory_max_bytes) {
+        if try_apply_cgroup_v2_limits(cg_root, &task_id, pid, mem_max) {
+            applied_cgroup_dir = Some(cg_root.join(&task_id));
+        }
+    }
     let cap = spec.max_output_bytes.max(1024);
 
     let out_handle = child.stdout.take().map(|r| read_capped(r, cap));
@@ -168,6 +404,9 @@ pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<
     let stderr_bytes = err_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    if let Some(cg_dir) = applied_cgroup_dir {
+        let _ = std::fs::remove_dir(&cg_dir);
+    }
 
     Ok(TaskExit {
         task_id,
@@ -263,6 +502,89 @@ mod tests {
         assert!(store.harvest_clean_digests("tenant_b").is_empty());
         assert!(store.get(&d_a, "tenant_a").is_ok());
         assert!(store.get(&d_a, "tenant_c").unwrap_err().starts_with("AccessDenied"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_stage1b_reflink_landlock_and_rlimit_confinement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_stage1b_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let seed = tmp.join("seed");
+        let root = tmp.join("root");
+        fs::create_dir_all(&seed).unwrap();
+        let src_file = seed.join("payload.bin");
+        fs::write(&src_file, b"axon-os-stage1b-reflink-payload").unwrap();
+
+        // 1. Verify copy_file_reflink_or_copy produces an independent file (never a hardlink)
+        let dst_file = tmp.join("payload_copy.bin");
+        let _reflinked = crate::world::copy_file_reflink_or_copy(&src_file, &dst_file)
+            .expect("copy_file_reflink_or_copy");
+        assert_eq!(fs::read(&src_file).unwrap(), fs::read(&dst_file).unwrap());
+        let src_meta = fs::metadata(&src_file).unwrap();
+        let dst_meta = fs::metadata(&dst_file).unwrap();
+        assert_eq!(dst_meta.nlink(), 1, "must never create hardlinks");
+        assert_ne!(src_meta.ino(), dst_meta.ino(), "must have distinct inode");
+
+        // 2. Verify Landlock FS confinement + RLIMIT_AS in real Linux kernel
+        let mut worlds = WorldManager::open(&root, Some(&seed)).expect("open worlds");
+        let w = worlds.fork(0, "landlock_test", "sess_ll").expect("fork");
+        let outside_probe = tmp.join("outside_forbidden.txt");
+
+        let limits = TaskLimits {
+            rlimit_as_bytes: Some(512 * 1024 * 1024),
+            rlimit_nproc: None,
+            enable_landlock: true,
+            landlock_read_only_roots: vec![],
+            cgroup_root: None,
+            cgroup_memory_max_bytes: None,
+        };
+
+        // Writing inside world.work_dir MUST succeed under Landlock + RLIMIT_AS
+        let inside_exit = run_sandboxed_task_with_limits(
+            &mut worlds,
+            &TaskSpec {
+                world_id: w.world_id.clone(),
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo inside_ok > inside.txt && cat inside.txt".into()],
+                timeout_ms: 5000,
+                max_output_bytes: 4096,
+            },
+            &limits,
+        )
+        .expect("inside write under landlock");
+        assert_eq!(inside_exit.exit_code, Some(0), "stderr: {}", inside_exit.stderr);
+        assert!(inside_exit.stdout.contains("inside_ok"));
+
+        // Writing outside world.work_dir MUST be blocked by Linux Landlock when active
+        if landlock_abi_version().is_some() {
+            let outside_exit = run_sandboxed_task_with_limits(
+                &mut worlds,
+                &TaskSpec {
+                    world_id: w.world_id.clone(),
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        format!("echo escaped > '{}'", outside_probe.display()),
+                    ],
+                    timeout_ms: 5000,
+                    max_output_bytes: 4096,
+                },
+                &limits,
+            )
+            .expect("outside probe run");
+            assert_ne!(
+                outside_exit.exit_code,
+                Some(0),
+                "Landlock MUST block writes outside world.work_dir! stdout={} stderr={}",
+                outside_exit.stdout,
+                outside_exit.stderr
+            );
+            assert!(!outside_probe.exists(), "outside file must not have been created");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

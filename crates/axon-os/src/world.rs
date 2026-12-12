@@ -17,7 +17,7 @@
 //!   reconciles/cleans orphaned active `worlds/*` directories.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -493,7 +493,66 @@ impl WorldManager {
     }
 }
 
+/// Copy a single file using FICLONE reflink CoW on Linux, falling back to byte copy.
+///
+/// On Linux with a reflink-capable filesystem (Btrfs, XFS, APFS via fuse), this issues
+/// `FICLONE` ioctl which creates a copy-on-write clone at zero extra disk cost.
+/// If the filesystem doesn't support reflinks, falls back to `fs::copy`.
+/// NEVER creates hardlinks — enforces `OS-I3` (independent byte isolation).
+///
+/// Returns `Ok(true)` if a reflink clone was created, `Ok(false)` if byte-copied.
+pub fn copy_file_reflink_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        // Open source read-only
+        let src_file = File::open(src)?;
+        let src_fd = src_file.as_raw_fd();
+
+        // Create destination read-write
+        let dst_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dst)?;
+        let dst_fd = dst_file.as_raw_fd();
+
+        // Linux FICLONE ioctl number: _IOW(0x94, 0x09, int) = 0x4004_9409
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+
+        let rc = unsafe { libc::ioctl(dst_fd, FICLONE, src_fd) };
+
+        if rc == 0 {
+            // Reflink clone succeeded: copy permissions from source
+            let src_meta = fs::metadata(src)?;
+            fs::set_permissions(dst, src_meta.permissions())?;
+            // Close both files cleanly (drop handles)
+            drop(dst_file);
+            drop(src_file);
+            return Ok(true);
+        }
+
+        // FICLONE failed (e.g. not a reflink-capable fs): close dst, remove partial, fall back
+        drop(dst_file);
+        drop(src_file);
+        let _ = fs::remove_file(dst); // Clean up empty/partial file from failed FICLONE
+
+        // Fall back to independent byte copy
+        fs::copy(src, dst)?;
+        return Ok(false);
+    }
+
+    // Non-Linux: always fall back to byte copy
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::copy(src, dst)?;
+        Ok(false)
+    }
+}
+
 /// Independent byte-copy tree replication (NEVER uses hardlinks — enforces `OS-I3`).
+/// Uses FICLONE reflink CoW on Linux where available for zero-copy file duplication.
 fn copy_tree_independent(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     if !src.exists() {
@@ -517,7 +576,7 @@ fn copy_tree_independent(src: &Path, dst: &Path) -> io::Result<()> {
         if meta.is_dir() {
             copy_tree_independent(&src_path, &dst_path)?;
         } else if meta.is_file() {
-            fs::copy(&src_path, &dst_path)?;
+            copy_file_reflink_or_copy(&src_path, &dst_path)?;
         }
     }
     Ok(())

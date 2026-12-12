@@ -628,6 +628,9 @@ pub fn run_server_loop(
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                let io_timeout = Some(std::time::Duration::from_secs(30));
+                let _ = stream.set_read_timeout(io_timeout);
+                let _ = stream.set_write_timeout(io_timeout);
                 let Ok(cred) = get_peer_credentials(&stream) else {
                     continue;
                 };
