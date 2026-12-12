@@ -1,5 +1,7 @@
 //! Declarative Machine File (`axon.metal.machine/1`) & Static-vs-Runtime Capacity Admission (`V13`).
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{Residency, TargetArch};
@@ -230,6 +232,28 @@ impl MachineFile {
         }
     }
 
+    /// `OnceLock`-cached static preset for each `TargetArch` variant (zero allocation after first call).
+    pub fn for_target_ref(target: TargetArch) -> &'static Self {
+        match target {
+            TargetArch::X86_64 => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                CACHE.get_or_init(|| Self::x86_64_avx2())
+            }
+            TargetArch::Gfx1151 => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                CACHE.get_or_init(|| Self::evo_strix_halo_gfx1151())
+            }
+            TargetArch::Sm120 => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                CACHE.get_or_init(|| Self::rtx_pro_6000_sm120())
+            }
+            TargetArch::Sm100a => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                CACHE.get_or_init(|| Self::blackwell_b200_sm100a())
+            }
+        }
+    }
+
     pub fn admit_dispatch(
         &self,
         summary: &StaticResourceSummary,
@@ -318,6 +342,29 @@ impl MachineFile {
             "gfx1151" | "evo" | "evo_strix_halo_gfx1151" => Some(Self::evo_strix_halo_gfx1151()),
             "sm_120" | "rtx_pro_6000_sm120" => Some(Self::rtx_pro_6000_sm120()),
             "sm_100a" | "blackwell_b200_sm100a" => Some(Self::blackwell_b200_sm100a()),
+            _ => None,
+        }
+    }
+
+    /// `OnceLock`-cached variant of `from_preset` — returns `&'static Self` after first call (zero allocation).
+    pub fn from_preset_ref(name: &str) -> Option<&'static Self> {
+        match name {
+            "x86_64" | "host_x86_64_avx2" => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                Some(CACHE.get_or_init(|| Self::x86_64_avx2()))
+            }
+            "gfx1151" | "evo" | "evo_strix_halo_gfx1151" => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                Some(CACHE.get_or_init(|| Self::evo_strix_halo_gfx1151()))
+            }
+            "sm_120" | "rtx_pro_6000_sm120" => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                Some(CACHE.get_or_init(|| Self::rtx_pro_6000_sm120()))
+            }
+            "sm_100a" | "blackwell_b200_sm100a" => {
+                static CACHE: OnceLock<MachineFile> = OnceLock::new();
+                Some(CACHE.get_or_init(|| Self::blackwell_b200_sm100a()))
+            }
             _ => None,
         }
     }

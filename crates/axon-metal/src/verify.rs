@@ -60,10 +60,9 @@ pub fn verify_module(
     let mut diagnostics = Vec::new();
     let mut resources = BTreeMap::new();
     for k in &module.kernels {
-        let machine = machine_override
-            .cloned()
-            .or_else(|| k.machine.as_deref().and_then(MachineFile::from_preset))
-            .unwrap_or_else(|| MachineFile::for_target(k.target));
+        let machine: &MachineFile = machine_override
+            .or_else(|| k.machine.as_deref().and_then(MachineFile::from_preset_ref))
+            .unwrap_or_else(|| MachineFile::for_target_ref(k.target));
         let res = verify_kernel(k, &machine, post_isel, &mut diagnostics);
         resources.insert(k.name.clone(), res);
     }
@@ -686,25 +685,27 @@ fn check_reg_pin(
     }
 }
 
-fn check_use(
+fn check_use<'a>(
     k: &MetalKernel,
     node_id: &str,
     use_id: &str,
-    env: &VerifyEnv,
+    env: &'a VerifyEnv,
     diags: &mut Vec<VerifyDiagnostic>,
-) -> Option<(MetalType, RegClass, bool)> {
-    // V4: Pending async RAW hazard check
-    if let Some(tok) = env.pending_vals.get(use_id) {
-        push_diag(
-            diags,
-            RuleId::V4,
-            &k.name,
-            node_id,
-            format!("RAW hazard: reading `{use_id}` while async token `{tok}` is unconsumed"),
-        );
+) -> Option<&'a (MetalType, RegClass, bool)> {
+    // V4: Pending async RAW hazard check (skip SipHash when nothing is pending)
+    if !env.pending_vals.is_empty() {
+        if let Some(tok) = env.pending_vals.get(use_id) {
+            push_diag(
+                diags,
+                RuleId::V4,
+                &k.name,
+                node_id,
+                format!("RAW hazard: reading `{use_id}` while async token `{tok}` is unconsumed"),
+            );
+        }
     }
     match env.vals.get(use_id) {
-        Some(info) => Some(info.clone()),
+        Some(info) => Some(info),
         None => {
             push_diag(
                 diags,
@@ -854,6 +855,7 @@ fn verify_block(
     env: &mut VerifyEnv,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
+    let mut operand_infos: Vec<(&str, MetalType, RegClass, bool)> = Vec::with_capacity(4);
     for (node_idx, node) in nodes.iter().enumerate() {
         let spec = select_op_spec(k.target, &node.op);
 
@@ -865,6 +867,7 @@ fn verify_block(
             && matches!(node.op, MetalOp::Add { .. } | MetalOp::Sub { .. } | MetalOp::Mul { .. })
             && (matches!(node.class, Some(RegClass::Xmm | RegClass::Ymm | RegClass::Zmm))
                 || node.ty.as_ref().is_some_and(MetalType::is_float));
+        if !spec.implicit_writes.is_empty() && (!env.live_hw_state.is_empty() || !env.val_pins.is_empty()) {
         for hw in spec.implicit_writes {
             if is_x86_fp_alu && *hw == crate::spec::HwState::Flags {
                 continue;
@@ -922,6 +925,7 @@ fn verify_block(
             // Remove clobbered hw state (it's now overwritten by this op)
             env.live_hw_state.remove(hw);
         }
+        } // end implicit_writes guard
 
         // V12: Static SASS sched(...) field legality (purely static, zero runtime checks!)
         if let Some(sc) = &node.sched {
@@ -1006,17 +1010,16 @@ fn verify_block(
         }
 
         // Track operands used by this node for V1/V2/V3/V4/V15
-        let mut operand_infos: Vec<(String, MetalType, RegClass, bool)> = Vec::new();
-        let mut record_use = |uid: &str,
-                              env: &VerifyEnv,
-                              diags: &mut Vec<VerifyDiagnostic>|
-         -> Option<(MetalType, RegClass, bool)> {
-            let info = check_use(k, &node.id, uid, env, diags);
-            if let Some((ref t, c, s)) = info {
-                operand_infos.push((uid.to_string(), t.clone(), c, s));
-            }
-            info
-        };
+        operand_infos.clear();
+        macro_rules! record_use_and_push {
+            ($uid:expr) => {{
+                let info = check_use(k, &node.id, $uid, env, diags);
+                if let Some((ref t, ref c, ref s)) = info {
+                    operand_infos.push(($uid, t.clone(), *c, *s));
+                }
+                info.map(|(t, c, s)| (t.clone(), *c, *s))
+            }};
+        }
 
         let mut inferred_secret = false;
 
@@ -1029,8 +1032,8 @@ fn verify_block(
             | MetalOp::BitOr { lhs, rhs }
             | MetalOp::BitXor { lhs, rhs }
             | MetalOp::Cmp { lhs, rhs, .. } => {
-                record_use(lhs, env, diags);
-                record_use(rhs, env, diags);
+                record_use_and_push!(lhs);
+                record_use_and_push!(rhs);
                 if operand_infos.len() == 2
                     && operand_infos[0].1.strip_secret() != operand_infos[1].1.strip_secret()
                 {
@@ -1059,8 +1062,8 @@ fn verify_block(
                 }
             }
             MetalOp::Div { lhs, rhs, proven_safe } | MetalOp::Rem { lhs, rhs, proven_safe } => {
-                record_use(lhs, env, diags);
-                record_use(rhs, env, diags);
+                record_use_and_push!(lhs);
+                record_use_and_push!(rhs);
                 if !proven_safe && env.in_mask_depth > 0 {
                     push_diag(
                         diags,
@@ -1093,9 +1096,9 @@ fn verify_block(
                 }
             }
             MetalOp::Fma { a, b, c } => {
-                record_use(a, env, diags);
-                record_use(b, env, diags);
-                record_use(c, env, diags);
+                record_use_and_push!(a);
+                record_use_and_push!(b);
+                record_use_and_push!(c);
             }
             MetalOp::Sar { val, .. }
             | MetalOp::Shl { val, .. }
@@ -1103,13 +1106,13 @@ fn verify_block(
             | MetalOp::LeaAffine { base: val, .. }
             | MetalOp::IndexBytes { idx: val, .. }
             | MetalOp::VMov { val } => {
-                record_use(val, env, diags);
+                record_use_and_push!(val);
             }
             MetalOp::ReadFirstLane { val } => {
-                record_use(val, env, diags);
+                record_use_and_push!(val);
             }
             MetalOp::Declassify { val } => {
-                record_use(val, env, diags);
+                record_use_and_push!(val);
                 // V15: Constant-time kernels require refines proof for declassification
                 if k.constant_time && k.refines.is_none() {
                     push_diag(
@@ -1122,9 +1125,9 @@ fn verify_block(
                 }
             }
             MetalOp::Select { cond, then_val, else_val } => {
-                record_use(cond, env, diags);
-                record_use(then_val, env, diags);
-                record_use(else_val, env, diags);
+                record_use_and_push!(cond);
+                record_use_and_push!(then_val);
+                record_use_and_push!(else_val);
                 if k.constant_time && post_isel && !spec.ct_safe {
                     push_diag(
                         diags,
@@ -1139,11 +1142,11 @@ fn verify_block(
                 env.avx_state = AvxState::Clean;
             }
             MetalOp::WarpReduce { val, .. } | MetalOp::Rsqrt { val } | MetalOp::Exp2 { val } => {
-                let _ = record_use(val, env, diags);
+                let _ = record_use_and_push!(val);
             }
             MetalOp::Sqrt { val } => {
                 let mut in_scalar: Option<ScalarType> = None;
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     match ty.strip_secret() {
                         MetalType::Scalar(s @ (ScalarType::F64 | ScalarType::F32)) => {
                             in_scalar = Some(*s);
@@ -1187,7 +1190,7 @@ fn verify_block(
                 }
             }
             MetalOp::IntToFloat { val } => {
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64)) {
                         push_diag(
                             diags,
@@ -1217,7 +1220,7 @@ fn verify_block(
                 }
             }
             MetalOp::FloatToInt { val } => {
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         push_diag(
                             diags,
@@ -1247,7 +1250,7 @@ fn verify_block(
                 }
             }
             MetalOp::FloatToFloat { val } => {
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::F64 | ScalarType::F32)) {
                         push_diag(
                             diags,
@@ -1278,7 +1281,7 @@ fn verify_block(
             }
             MetalOp::Round { val, .. } | MetalOp::Abs { val } => {
                 let mut in_scalar: Option<ScalarType> = None;
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     match ty.strip_secret() {
                         MetalType::Scalar(s @ (ScalarType::F64 | ScalarType::F32)) => {
                             in_scalar = Some(*s);
@@ -1322,7 +1325,7 @@ fn verify_block(
                 }
             }
             MetalOp::SignExtend { val } => {
-                if let Some((ty, _, _)) = record_use(val, env, diags) {
+                if let Some((ty, _, _)) = record_use_and_push!(val) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I32)) {
                         push_diag(
                             diags,
@@ -1346,8 +1349,8 @@ fn verify_block(
                 }
             }
             MetalOp::LoadVec4 { base, byte_off, space, align_bytes, async_op } => {
-                let base_info = record_use(base, env, diags);
-                let off_info = record_use(byte_off, env, diags);
+                let base_info = record_use_and_push!(base);
+                let off_info = record_use_and_push!(byte_off);
                 if k.constant_time {
                     if base_info.as_ref().is_some_and(|(_, _, s)| *s) {
                         push_diag(
@@ -1417,8 +1420,8 @@ fn verify_block(
                 }
             }
             MetalOp::StoreVec4 { base, byte_off, vals, space, align_bytes } => {
-                let base_info = record_use(base, env, diags);
-                let off_info = record_use(byte_off, env, diags);
+                let base_info = record_use_and_push!(base);
+                let off_info = record_use_and_push!(byte_off);
                 if k.constant_time {
                     if base_info.as_ref().is_some_and(|(_, _, s)| *s) {
                         push_diag(
@@ -1440,7 +1443,7 @@ fn verify_block(
                     }
                 }
                 for v in vals {
-                    if let Some((_, _, v_sec)) = record_use(v, env, diags) {
+                    if let Some((_, _, v_sec)) = record_use_and_push!(v) {
                         if v_sec {
                             env.secret_mem_bases.insert(base.clone());
                             // V15: Track secret stack slots for ZeroStackSlot cleanup
@@ -1533,8 +1536,8 @@ fn verify_block(
                 align_bytes,
                 claim_conflict_free,
             } => {
-                let base_info = record_use(base, env, diags);
-                let off_info = record_use(byte_off, env, diags);
+                let base_info = record_use_and_push!(base);
+                let off_info = record_use_and_push!(byte_off);
                 if k.constant_time && base_info.as_ref().is_some_and(|(_, _, s)| *s) {
                     push_diag(
                         diags,
@@ -1655,9 +1658,9 @@ fn verify_block(
                 align_bytes,
                 lane_injective,
             } => {
-                let base_info = record_use(base, env, diags);
-                let off_info = record_use(byte_off, env, diags);
-                let val_info = record_use(val, env, diags);
+                let base_info = record_use_and_push!(base);
+                let off_info = record_use_and_push!(byte_off);
+                let val_info = record_use_and_push!(val);
                 if k.constant_time && base_info.as_ref().is_some_and(|(_, _, s)| *s) {
                     push_diag(
                         diags,
@@ -1889,8 +1892,8 @@ fn verify_block(
                 }
             }
             MetalOp::TmaLoad { src, dst_smem, mbar_id, tx_bytes, phase } => {
-                record_use(src, env, diags);
-                record_use(dst_smem, env, diags);
+                record_use_and_push!(src);
+                record_use_and_push!(dst_smem);
                 env.required_features.insert("tma".into());
                 if !machine.has_feature("tma") {
                     push_diag(diags, RuleId::V13, &k.name, &node.id, "TMA load requires `tma` feature in MachineFile");
@@ -1935,9 +1938,9 @@ fn verify_block(
                 }
             }
             MetalOp::Tcgen05Mma { a, b, acc_tmem } => {
-                record_use(a, env, diags);
-                record_use(b, env, diags);
-                record_use(acc_tmem, env, diags);
+                record_use_and_push!(a);
+                record_use_and_push!(b);
+                record_use_and_push!(acc_tmem);
                 env.required_features.insert("tcgen05".into());
                 if env.in_mask_depth > 0 && !node.wave_uniform_effect {
                     push_diag(
@@ -1998,9 +2001,9 @@ fn verify_block(
                 }
             }
             MetalOp::MmaSync { a, b, c } => {
-                record_use(a, env, diags);
-                record_use(b, env, diags);
-                record_use(c, env, diags);
+                record_use_and_push!(a);
+                record_use_and_push!(b);
+                record_use_and_push!(c);
                 env.required_features.insert("mma_sync".into());
                 if env.in_mask_depth > 0 && !node.wave_uniform_effect {
                     push_diag(
@@ -2016,9 +2019,9 @@ fn verify_block(
                 }
             }
             MetalOp::Wmma { a, b, c } => {
-                record_use(a, env, diags);
-                record_use(b, env, diags);
-                record_use(c, env, diags);
+                record_use_and_push!(a);
+                record_use_and_push!(b);
+                record_use_and_push!(c);
                 env.required_features.insert("wmma_f16".into());
                 if env.in_mask_depth > 0 && !node.wave_uniform_effect {
                     push_diag(
@@ -2069,7 +2072,7 @@ fn verify_block(
                 }
             }
             MetalOp::DoorbellRing64 { queue, ticket, pub_tok, new_wptr } => {
-                record_use(new_wptr, env, diags);
+                record_use_and_push!(new_wptr);
                 match env.live_tokens.remove(pub_tok) {
                     Some((TokenKind::AqlPub { queue: q, ticket: t }, _)) if &q == queue && t == *ticket => {}
                     _ => push_diag(
@@ -2082,7 +2085,7 @@ fn verify_block(
                 }
             }
             MetalOp::ViewCoherent { src, src_res, dst_res } => {
-                record_use(src, env, diags);
+                record_use_and_push!(src);
                 if !machine.supports_zero_copy(src_res, dst_res) {
                     push_diag(
                         diags,
@@ -2099,11 +2102,11 @@ fn verify_block(
                 }
             }
             MetalOp::TransferDma { src, .. } => {
-                record_use(src, env, diags);
+                record_use_and_push!(src);
             }
             MetalOp::Call { args, .. } => {
                 for a in args {
-                    record_use(a, env, diags);
+                    record_use_and_push!(a);
                 }
                 let passes_wide_ymm = operand_infos
                     .iter()
@@ -2147,7 +2150,7 @@ fn verify_block(
                 }
             }
             MetalOp::If { cond, then_body, else_body } => {
-                if let Some((_, c_cls, c_sec)) = record_use(cond, env, diags) {
+                if let Some((_, c_cls, c_sec)) = record_use_and_push!(cond) {
                     if k.target.is_gpu() && c_cls == RegClass::Vgpr {
                         push_diag(
                             diags,
@@ -2215,7 +2218,7 @@ fn verify_block(
                 continue;
             }
             MetalOp::Mask { cond, body, else_body } => {
-                if let Some((_, _, c_sec)) = record_use(cond, env, diags) {
+                if let Some((_, _, c_sec)) = record_use_and_push!(cond) {
                     if k.constant_time && c_sec {
                         push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `mask` condition violates V15");
                     }
@@ -2269,7 +2272,7 @@ fn verify_block(
                 continue;
             }
             MetalOp::Loop { cond, iter_tokens, exit_tokens, body } => {
-                if let Some((_, c_cls, c_sec)) = record_use(cond, env, diags) {
+                if let Some((_, c_cls, c_sec)) = record_use_and_push!(cond) {
                     if k.target.is_gpu() && c_cls == RegClass::Vgpr {
                         push_diag(
                             diags,
@@ -2358,7 +2361,7 @@ fn verify_block(
                         "CountedLoop step must be non-zero",
                     );
                 }
-                if let Some((ty, cls, sec)) = record_use(start, env, diags) {
+                if let Some((ty, cls, sec)) = record_use_and_push!(start) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
@@ -2381,7 +2384,7 @@ fn verify_block(
                         push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent CountedLoop start violates V15");
                     }
                 }
-                if let Some((ty, cls, sec)) = record_use(end, env, diags) {
+                if let Some((ty, cls, sec)) = record_use_and_push!(end) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
@@ -2418,7 +2421,7 @@ fn verify_block(
                             format!("CountedLoop carry `{}` must be plain Scalar(I64|F64|F32), got {:?}", c.phi_id, c.ty),
                         );
                     }
-                    if let Some((ity, _, isec)) = record_use(&c.init_id, env, diags) {
+                    if let Some((ity, _, isec)) = record_use_and_push!(&c.init_id) {
                         if ity.strip_secret() != c.ty.strip_secret() {
                             push_diag(
                                 diags,
@@ -2544,7 +2547,7 @@ fn verify_block(
                 continue;
             }
             MetalOp::WhileMask { cond, body } => {
-                if let Some((_, _, c_sec)) = record_use(cond, env, diags) {
+                if let Some((_, _, c_sec)) = record_use_and_push!(cond) {
                     if k.constant_time && c_sec {
                         push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `while.mask` violates V15");
                     }
@@ -2611,7 +2614,7 @@ fn verify_block(
                     );
                 }
                 if let Some(v) = value {
-                    record_use(v, env, diags);
+                    record_use_and_push!(v);
                 }
                 if !env.live_tokens.is_empty() {
                     push_diag(
@@ -2647,10 +2650,10 @@ fn verify_block(
                 continue;
             }
             MetalOp::DisjointBytes { a, a_bytes, b, b_bytes } => {
-                let a_info = record_use(a, env, diags);
-                let a_bytes_info = record_use(a_bytes, env, diags);
-                let b_info = record_use(b, env, diags);
-                let b_bytes_info = record_use(b_bytes, env, diags);
+                let a_info = record_use_and_push!(a);
+                let a_bytes_info = record_use_and_push!(a_bytes);
+                let b_info = record_use_and_push!(b);
+                let b_bytes_info = record_use_and_push!(b_bytes);
                 // V2: a and b must be pointer types
                 if let Some((ty, _, _)) = &a_info {
                     if !matches!(ty.strip_secret(), MetalType::Ptr { .. }) {
@@ -2681,7 +2684,7 @@ fn verify_block(
                 env.disjoint_preds.insert(node.id.clone(), (a.clone(), b.clone()));
             }
             MetalOp::ZeroStackSlot { slot } => {
-                let slot_info = record_use(slot, env, diags);
+                let slot_info = record_use_and_push!(slot);
                 // V15: slot must be ptr<stack, T>
                 if let Some((ty, _, _)) = &slot_info {
                     match ty.strip_secret() {
@@ -2930,7 +2933,7 @@ fn verify_block(
                 }
                 if matches!(tok_kind, TokenKind::SbRd { .. }) {
                     for (uid, _, _, _) in &operand_infos {
-                        if let Some(slots) = env.val_pins.get(uid) {
+                        if let Some(slots) = env.val_pins.get(*uid) {
                             for slot in slots {
                                 env.pending_src_reads.insert(slot.clone(), tok_name.clone());
                             }
