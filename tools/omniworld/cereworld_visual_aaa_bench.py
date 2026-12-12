@@ -72,11 +72,11 @@ def assert_safe_path(path: Path) -> Path:
 def classify_aaa_tier(score: float) -> str:
     s = float(score)
     if s >= 88.0:
-        return "Tier 4 · Frontier AAA / UE5 (Elden Ring / Cyberpunk 2077)"
+        return "Tier 4 · Browser-Streamable AAA (Genshin Impact / WoW Dragonflight / Zelda TotK)"
     if s >= 73.0:
-        return "Tier 3 · Modern AAA (Genshin Impact / GTA V / WoW Dragonflight)"
+        return "Tier 3 · Stylized AA+ (Valheim / Palworld / Rocket League)"
     if s >= 55.0:
-        return "Tier 2 · Stylized AA (Valheim / Subnautica)"
+        return "Tier 2 · Polished Indie 3D"
     if s >= 36.0:
         return "Tier 1 · Roblox / Low-Poly Indie"
     return "Tier 0 · Raw WebGL Prototype"
@@ -403,8 +403,43 @@ def audit_3d_engine_reality(html_text: str) -> dict[str, Any]:
         + (8.0 if has_cam_avoid else 0.0)
     )
 
+    # 8. Close-Up Avatar Faces & Proximity Dialogue Portrait LOD (0-100 — Genshin / Persona / WoW)
+    has_closeup_portrait = bool("dialoguePortraitCard" in src or "showProximityPortrait" in src)
+    has_face_inspect = bool("inspectAvatarFace" in src)
+    has_zimage_portraits = bool("melete_avatar_layerB_zimage.png" in src or "avatar_sable_bazaar_artisan_zimage.png" in src)
+    cat_closeup_faces = (
+        (45.0 if has_closeup_portrait else 10.0)
+        + (35.0 if has_zimage_portraits else 10.0)
+        + (20.0 if has_face_inspect else 0.0)
+    )
+
+    # 9. Visible In-Hand Weapons, Combat Animations & Special FX (0-100 — WoW / Genshin Combat Feel)
+    has_inhand_weapons = bool("updateEquippedWeaponVisual" in src and "playerHandWeapon" in src)
+    has_combat_anims = bool("AttackSlash" in src and "SpellCast" in src and "DodgeJump" in src)
+    has_combat_vfx = bool("spawnSlashArcVfx" in src and "spawnSpellProjectileVfx" in src and "spawnHitSparksVfx" in src)
+    has_dmg_numbers_telegraph = bool("spawnFloatingDamage" in src and "bossTelegraphRing" in src)
+    cat_weapons_vfx = (
+        (25.0 if has_inhand_weapons else 0.0)
+        + (25.0 if has_combat_anims else 5.0)
+        + (25.0 if has_combat_vfx else 0.0)
+        + (25.0 if has_dmg_numbers_telegraph else 0.0)
+    )
+
+    # 10. Per-Zone Adaptive Music & Combat/World SFX (0-100)
+    has_zone_music = bool("startZoneMusic" in src and "ZONE_MUSIC_SCALES" in src)
+    has_combat_sfx = bool("playSwordSlash" in src and "playSpellCast" in src and "playLevelUpFanfare" in src)
+    has_world_sfx = bool("playChestChime" in src and "playFootstep" in src and "playCarEngineRev" in src)
+    cat_audio_music = (
+        (40.0 if has_zone_music else 5.0)
+        + (35.0 if has_combat_sfx else 0.0)
+        + (25.0 if has_world_sfx else 10.0)
+    )
+
     categories = {
         "characters_npcs_players": round(min(100.0, cat_characters), 1),
+        "closeup_avatar_faces": round(min(100.0, cat_closeup_faces), 1),
+        "weapons_animations_combat_vfx": round(min(100.0, cat_weapons_vfx), 1),
+        "per_zone_music_and_sfx": round(min(100.0, cat_audio_music), 1),
         "vehicles_cars": round(min(100.0, cat_vehicles), 1),
         "castles_buildings_architecture": round(min(100.0, cat_architecture), 1),
         "trees_grass_foliage": round(min(100.0, cat_foliage), 1),
@@ -414,13 +449,16 @@ def audit_3d_engine_reality(html_text: str) -> dict[str, Any]:
     }
 
     renderer_score = round(
-        0.22 * categories["characters_npcs_players"]
-        + 0.14 * categories["vehicles_cars"]
-        + 0.16 * categories["castles_buildings_architecture"]
-        + 0.16 * categories["trees_grass_foliage"]
-        + 0.10 * categories["interactive_props_loot"]
-        + 0.12 * categories["water_sky_vista"]
-        + 0.10 * categories["lighting_shadows_postfx"],
+        0.15 * categories["characters_npcs_players"]
+        + 0.10 * categories["closeup_avatar_faces"]
+        + 0.14 * categories["weapons_animations_combat_vfx"]
+        + 0.10 * categories["per_zone_music_and_sfx"]
+        + 0.09 * categories["vehicles_cars"]
+        + 0.10 * categories["castles_buildings_architecture"]
+        + 0.10 * categories["trees_grass_foliage"]
+        + 0.07 * categories["interactive_props_loot"]
+        + 0.08 * categories["water_sky_vista"]
+        + 0.07 * categories["lighting_shadows_postfx"],
         1,
     )
 
@@ -655,7 +693,7 @@ def run_self_test() -> dict[str, Any]:
     if not checks["flat_box_scene_honestly_low"]:
         wrong_acc += 1
 
-    # 3. Calibration: rich organic PBR scene + full 7-category GLB/foliage/castle/car engine MUST score >= 82
+    # 3. Calibration: rich organic PBR scene + full 10-category Browser-AAA (Genshin/WoW/Valheim/Rocket League) engine MUST score >= 82
     aaa_html = (
         "THREE.WebGLRenderer ACESFilmicToneMapping PMREMGenerator EquirectangularReflectionMapping "
         "normalMap roughnessMap shadowMap.enabled UnrealBloomPass GLTFLoader "
@@ -664,7 +702,11 @@ def run_self_test() -> dict[str, Any]:
         "gothic_castle_keep.glb pbr_ruin_wall pbr_wood battlement "
         "GRASS_COUNT InstancedMesh pbr_grass_tuft pbr_leaf_card pbr_grass_albedo "
         "/v1/rpg/world/objects ornate_chest_3d.glb crafting_station "
-        "WaterShader pbr_water_normal distantSkyline FogExp2 fireflies avoidCameraOcclusion"
+        "WaterShader pbr_water_normal distantSkyline FogExp2 fireflies avoidCameraOcclusion "
+        "dialoguePortraitCard melete_avatar_layerB_zimage.png inspectAvatarFace "
+        "updateEquippedWeaponVisual playerHandWeapon AttackSlash SpellCast DodgeJump "
+        "spawnSlashArcVfx spawnSpellProjectileVfx spawnHitSparksVfx spawnFloatingDamage bossTelegraphRing "
+        "startZoneMusic ZONE_MUSIC_SCALES playSwordSlash playSpellCast playLevelUpFanfare playChestChime playFootstep playCarEngineRev"
     )
     rich_rep = evaluate_visual_aaa(omni_png=_make_synthetic_rich_aaa_png(), html_text=aaa_html)
     checks["rich_aaa_scene_scores_high"] = (

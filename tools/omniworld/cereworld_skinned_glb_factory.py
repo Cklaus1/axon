@@ -403,10 +403,9 @@ def _build_character_atlas(
         dr.ellipse([64, 48, 192, 208], fill=(224, 184, 158))
         dr.rectangle([256, 0, 512, 256], fill=armor_rgb)
 
-    # Enhance Quadrant 2 (256..512, 0..256) with riveted plate seams & metallic trim
-    for y in range(24, 256, 44):
-        dr.line([(256, y), (512, y)], fill=trim_rgb, width=3)
-    dr.rectangle([368, 40, 400, 120], fill=trim_rgb)
+    # Keep Quadrant 2 (256..512, 0..256) clean from real Z-Image-Turbo outfit/armor with subtle vertical piping
+    dr.line([(384, 16), (384, 240)], fill=trim_rgb, width=3)
+    dr.rectangle([256, 232, 512, 248], fill=trim_rgb)
 
     # Quadrant 3 (0..256, 256..512): Woven cape/tunic cloth with golden hem embroidery
     dr.rectangle([0, 256, 256, 512], fill=cloth_rgb)
@@ -533,7 +532,7 @@ def generate_skinned_humanoid_glb(
     # Scabbarded Greatsword / Staff across back (Joint 8)
     mb.add_box((0.12 * S, 1.24 * S, -0.25 * S), (0.055 * S, 1.05 * S, 0.025 * S), uv_box=(0.55, 0.55, 0.95, 0.95), joint_id=8)
 
-    # Embedded Walk & Idle AnimationClips!
+    # Embedded 5-Clip Skeletal Animation Set: Walk, Idle, AttackSlash, SpellCast, DodgeJump!
     animations = [
         {
             "name": "Walk",
@@ -553,6 +552,36 @@ def generate_skinned_humanoid_glb(
                 {"joint": 1, "quats": [_quat_x(0.0), _quat_x(0.03), _quat_x(0.0)]},
                 {"joint": 2, "quats": [_quat_y(-0.08), _quat_y(0.08), _quat_y(-0.08)]},
                 {"joint": 7, "quats": [_quat_x(0.04), _quat_x(0.10), _quat_x(0.04)]},
+            ],
+        },
+        {
+            "name": "AttackSlash",
+            "times": [0.0, 0.14, 0.28, 0.50],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_y(0.0), _quat_y(-0.42), _quat_y(0.55), _quat_y(0.0)]},
+                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(-1.85), _quat_x(0.95), _quat_x(0.0)]},
+                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(0.45), _quat_x(-0.35), _quat_x(0.0)]},
+                {"joint": 7, "quats": [_quat_x(0.06), _quat_x(0.22), _quat_x(0.42), _quat_x(0.06)]},
+            ],
+        },
+        {
+            "name": "SpellCast",
+            "times": [0.0, 0.22, 0.45, 0.72],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(-0.18), _quat_x(0.14), _quat_x(0.0)]},
+                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(-1.55), _quat_x(-1.15), _quat_x(0.0)]},
+                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(-1.55), _quat_x(-1.15), _quat_x(0.0)]},
+                {"joint": 7, "quats": [_quat_x(0.06), _quat_x(0.38), _quat_x(0.28), _quat_x(0.06)]},
+            ],
+        },
+        {
+            "name": "DodgeJump",
+            "times": [0.0, 0.18, 0.38, 0.58],
+            "tracks": [
+                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(0.32), _quat_x(-0.15), _quat_x(0.0)]},
+                {"joint": 5, "quats": [_quat_x(0.0), _quat_x(-0.75), _quat_x(0.35), _quat_x(0.0)]},
+                {"joint": 6, "quats": [_quat_x(0.0), _quat_x(-0.55), _quat_x(-0.25), _quat_x(0.0)]},
+                {"joint": 7, "quats": [_quat_x(0.08), _quat_x(0.55), _quat_x(0.42), _quat_x(0.08)]},
             ],
         },
     ]
@@ -816,7 +845,7 @@ def run_self_test() -> dict[str, Any]:
             magic == b"glTF"
             and ver == 2
             and len(g.get("skins", [])) == 1
-            and len(g.get("animations", [])) == 2
+            and len(g.get("animations", [])) == 5
             and len(g.get("images", [])) == 2
         )
         checks["castle_and_chest_and_foliage_ok"] = (

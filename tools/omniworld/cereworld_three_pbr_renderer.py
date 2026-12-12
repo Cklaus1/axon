@@ -480,27 +480,39 @@ for (let i = 0; i < archAngles.length; i++) {
   scene.add(colG);
 }
 
-// Gothic Stone Castle Keeps (real sculpted gothic_castle_keep.glb with 4 towers, battlements & stained glass!)
+// Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
 const gltfLoader = new GLTFLoader();
 const activeMixers = [];
+let cachedCastleTemplate = null;
 function placeGothicCastle(x, z, rotY, sc){
+  const mount = (tpl) => {
+    const castleKeep = tpl.clone(true);
+    castleKeep.scale.setScalar(sc || 1.0);
+    castleKeep.position.set(x, groundHeightAt(x, z) - 0.35, z);
+    castleKeep.rotation.y = rotY || 0;
+    scene.add(castleKeep);
+  };
+  if (cachedCastleTemplate) { mount(cachedCastleTemplate); return; }
   gltfLoader.load('/v1/media/files/gothic_castle_keep.glb', (gltf) => {
-    const castleKeep = gltf.scene;
-    castleKeep.traverse((o) => {
+    const m = gltf.scene;
+    m.traverse((o) => {
       if (o.isMesh) {
         o.castShadow = true; o.receiveShadow = true;
         if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.1;
       }
     });
-    castleKeep.scale.setScalar(sc || 1.0);
-    castleKeep.position.set(x, groundHeightAt(x, z) - 0.35, z);
-    castleKeep.rotation.y = rotY || 0;
-    scene.add(castleKeep);
+    cachedCastleTemplate = m;
+    mount(m);
+    // Secondary Observatory Citadel Keep
+    const obsKeep = m.clone(true);
+    obsKeep.scale.setScalar(0.88);
+    obsKeep.position.set(38.0, groundHeightAt(38.0, 30.0) - 0.35, 30.0);
+    obsKeep.rotation.y = -2.35;
+    scene.add(obsKeep);
   });
 }
-placeGothicCastle(0.0, -34.0, 0.0, 1.35);
-placeGothicCastle(34.0, 26.0, -2.35, 0.95);
-staticColliders.push({ x: 0.0, z: -34.0, r: 9.0 });
+placeGothicCastle(0.0, -48.0, 0.0, 1.15);
+staticColliders.push({ x: 0.0, z: -48.0, r: 8.5 });
 
 // Warm-Lit Medieval Sanctum Inn Tavern (West) & Blacksmith Forge (East) with stone battlements
 function buildMedievalLodge(x, z, rotY, label){
@@ -808,24 +820,78 @@ function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
     });
     targetHolder.clear();
     targetHolder.add(model);
+    if (targetHolder === playerRig) {
+      targetHolder.add(playerHandWeapon);
+    }
     if (gltf.animations && gltf.animations.length) {
       const mixer = new THREE.AnimationMixer(model);
       activeMixers.push(mixer);
-      const walkClip = THREE.AnimationClip.findByName(gltf.animations, 'Walk') || gltf.animations[0];
-      const idleClip = THREE.AnimationClip.findByName(gltf.animations, 'Idle') || gltf.animations[0];
-      const walkAction = mixer.clipAction(walkClip);
-      const idleAction = mixer.clipAction(idleClip);
+      const getClip = (nm) => THREE.AnimationClip.findByName(gltf.animations, nm) || gltf.animations[0];
+      const walkAction = mixer.clipAction(getClip('Walk'));
+      const idleAction = mixer.clipAction(getClip('Idle'));
+      const attackAction = mixer.clipAction(getClip('AttackSlash'));
+      const spellAction = mixer.clipAction(getClip('SpellCast'));
+      const dodgeAction = mixer.clipAction(getClip('DodgeJump'));
+      for (const a of [attackAction, spellAction, dodgeAction]) {
+        a.setLoop(THREE.LoopOnce, 1);
+        a.clampWhenFinished = false;
+      }
       targetHolder.userData.mixer = mixer;
       targetHolder.userData.walkAction = walkAction;
       targetHolder.userData.idleAction = idleAction;
+      targetHolder.userData.attackAction = attackAction;
+      targetHolder.userData.spellAction = spellAction;
+      targetHolder.userData.dodgeAction = dodgeAction;
       if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
       else { idleAction.play(); targetHolder.userData.isWalking = false; }
     }
   });
 }
 
-// Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb!)
+function playHeroClip(clipName){
+  const u = playerRig.userData || {};
+  const map = { AttackSlash: u.attackAction, SpellCast: u.spellAction, DodgeJump: u.dodgeAction };
+  const act = map[clipName];
+  if (act) act.reset().fadeIn(0.06).play();
+}
+
+// Visible Equipped Weapon in Hand (swaps live by gear tier: apprentice_blade -> aether_blade -> legendary_spire_blade!)
+const playerHandWeapon = new THREE.Group();
+playerHandWeapon.position.set(0.36, 1.02, 0.28);
+playerHandWeapon.rotation.set(0.45, 0.0, -0.18);
+let currentWeaponVisualId = '';
+function updateEquippedWeaponVisual(weaponId){
+  const wid = String(weaponId || 'apprentice_blade');
+  if (wid === currentWeaponVisualId && playerHandWeapon.children.length) return;
+  currentWeaponVisualId = wid;
+  playerHandWeapon.clear();
+  const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 0.24, 8), matWood);
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.045, 0.06), matGoldTrim);
+  guard.position.y = 0.13;
+  playerHandWeapon.add(hilt, guard);
+  if (wid === 'legendary_spire_blade') {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.095, 1.25, 0.028), new THREE.MeshStandardMaterial({ color: 0xffe484, emissive: 0xff8c1a, emissiveIntensity: 1.9, roughness: 0.14, metalness: 0.85 }));
+    blade.position.y = 0.78;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    halo.position.y = 0.82; halo.scale.set(1.4, 1.8, 1);
+    playerHandWeapon.add(blade, halo);
+  } else if (wid === 'aether_blade') {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.082, 1.12, 0.024), matCrystal);
+    blade.position.y = 0.72;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    halo.position.y = 0.75; halo.scale.set(1.1, 1.5, 1);
+    playerHandWeapon.add(blade, halo);
+  } else {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.96, 0.022), new THREE.MeshStandardMaterial({ color: 0xd0dce8, roughness: 0.24, metalness: 0.90 }));
+    blade.position.y = 0.64;
+    playerHandWeapon.add(blade);
+  }
+}
+updateEquippedWeaponVisual('aether_blade');
+
+// Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const playerRig = new THREE.Group();
+playerRig.add(playerHandWeapon);
 scene.add(playerRig);
 loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
@@ -1159,11 +1225,109 @@ function buildEnemy3D(enemy){
   const glbUrl = enemy.is_boss ? '/v1/media/files/boss_sentinel_3d.glb' : '/v1/media/files/orion_npc_3d.glb';
   loadSkinnedCharacterGlb(glbUrl, g, 'Idle');
   const [ex, , ez] = enemy.pos || [10, 0, -8];
-  g.position.set(ex, groundHeightAt(ex, ez), ez);
+  const ey = groundHeightAt(ex, ez);
+  g.position.set(ex, ey, ez);
+  if (enemy.is_boss) {
+    // Pulsing red Boss Ground Telegraph Ring!
+    const bossTelegraphRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.75, 2.25, 36),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.62, side: THREE.DoubleSide })
+    );
+    bossTelegraphRing.rotation.x = -Math.PI / 2;
+    bossTelegraphRing.position.y = 0.08;
+    g.add(bossTelegraphRing);
+    g.userData.telegraphRing = bossTelegraphRing;
+  }
   g.userData.rpgEnemy = enemy;
+  g.userData.curHp = enemy.max_hp || 100;
+  g.userData.maxHp = enemy.max_hp || 100;
   scene.add(g);
   rpgEnemyMeshes.push(g);
 }
+
+// Live 3D Combat Special FX Engine (Slash Arcs, Spell Projectiles, Hit Sparks, Floating Damage Numbers & Camera Shake)
+const activeVfx = [];
+let camShake = 0.0;
+
+function spawnSlashArcVfx(origin, rotY, colorHex){
+  const arc = new THREE.Mesh(
+    new THREE.RingGeometry(0.75, 1.55, 24, 1, -0.95, 1.9),
+    new THREE.MeshBasicMaterial({ color: colorHex || 0x4fffe0, transparent: true, opacity: 0.92, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+  );
+  arc.position.set(origin.x, origin.y + 1.15, origin.z);
+  arc.rotation.set(-Math.PI / 2 + 0.25, rotY, 0);
+  scene.add(arc);
+  activeVfx.push({ kind: 'slash', mesh: arc, age: 0, maxAge: 0.32 });
+}
+
+function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
+  const orb = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 12, 12),
+    new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending })
+  );
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: tealGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  halo.scale.set(1.6, 1.6, 1);
+  orb.add(halo);
+  orb.position.copy(fromPos);
+  scene.add(orb);
+  activeVfx.push({ kind: 'proj', mesh: orb, from: fromPos.clone(), to: toPos.clone(), age: 0, maxAge: 0.36 });
+}
+
+function spawnHitSparksVfx(pos, colorHex){
+  const N = 22;
+  const arr = new Float32Array(N * 3);
+  const vels = [];
+  for (let i = 0; i < N; i++) {
+    arr[i * 3] = pos.x; arr[i * 3 + 1] = pos.y + 1.1; arr[i * 3 + 2] = pos.z;
+    const a = (i / N) * Math.PI * 2;
+    vels.push([Math.cos(a) * (2.5 + Math.random() * 2.5), 1.8 + Math.random() * 2.8, Math.sin(a) * (2.5 + Math.random() * 2.5)]);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: colorHex || 0xfde047, size: 0.26, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  scene.add(pts);
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.48 });
+}
+
+function spawnFloatingDamage(worldPos, text, cls){
+  const layer = document.getElementById('combatVfxLayer'); if (!layer) return;
+  const p = new THREE.Vector3(worldPos.x, worldPos.y + 2.0, worldPos.z).project(camera);
+  if (p.z >= 1.0) return;
+  const sx = (p.x * 0.5 + 0.5) * window.innerWidth;
+  const sy = (-p.y * 0.5 + 0.5) * window.innerHeight;
+  const el = document.createElement('div');
+  el.className = 'dmg-float ' + (cls || '');
+  el.style.left = sx.toFixed(0) + 'px';
+  el.style.top = sy.toFixed(0) + 'px';
+  el.textContent = text;
+  layer.appendChild(el);
+  requestAnimationFrame(() => { el.style.transform = 'translate(-50%,-160%) scale(1.12)'; el.style.opacity = '0'; });
+  setTimeout(() => el.remove(), 700);
+}
+
+// Close-Up Avatar Face & Proximity Dialogue Portrait Card (Genshin / Persona LOD!)
+const PORTRAIT_MAP = {
+  melete: { name: 'Melete', role: 'Guardian AI', img: '/v1/media/files/melete_avatar_layerB_zimage.png', line: 'The Sanctum gates are open. Challenge Warden Vaelor or explore the 7-day campaign!' },
+  sable:  { name: 'Sable · Bazaar Merchant', role: 'Merchant Guild', img: '/v1/media/files/avatar_sable_bazaar_artisan_zimage.png', line: 'Ironhaven prices shift with every town rumor—check our Auction House spreads!' },
+  lyra:   { name: 'Lyra · Starlight Scholar', role: 'Observatory Conclave', img: '/v1/media/files/avatar_lyra_neon_alchemist_zimage.png', line: 'Six ancient obelisks hold the cipher to the Sunken Rift.' },
+  orion:  { name: 'Orion · Arena Warden', role: 'Obsidian Vanguard', img: '/v1/media/files/avatar_orion_cyber_scout_zimage.png', line: 'Press 1/2/3 to test your weapon & combat skills against the Sanctum Wraiths!' },
+};
+let portraitDismissedAt = 0;
+window.showProximityPortrait = function(key){
+  const p = PORTRAIT_MAP[key] || PORTRAIT_MAP.melete;
+  const card = document.getElementById('dialoguePortraitCard');
+  if (!card) return;
+  const im = document.getElementById('dpImg'); if (im) im.src = p.img;
+  const nm = document.getElementById('dpName'); if (nm) nm.textContent = p.name;
+  const rl = document.getElementById('dpRole'); if (rl) rl.textContent = p.role;
+  const ln = document.getElementById('dpLine'); if (ln) ln.textContent = p.line;
+  card.classList.add('open');
+};
+window.closeProximityPortrait = function(){
+  portraitDismissedAt = performance.now();
+  const card = document.getElementById('dialoguePortraitCard');
+  if (card) card.classList.remove('open');
+};
 
 // ---------------------------------------------------------------------------
 // 7. Camera, Orbit, Spring-Arm Occlusion Avoidance, WASD Movement & Vehicle Driving
@@ -1211,14 +1375,36 @@ function avoidCameraOcclusion(camPos, lookAt){
   return out;
 }
 
-// Procedural Spatial WebAudio Foley & Biome Ambience (AudioContext + playFootstep + updateBiomeAmbience)
-let audioCtx = null, audioMuted = false;
+// 4 Distinct Per-Zone Adaptive Music Soundtracks + Full Combat & World SFX (WebAudio)
+let audioCtx = null, audioMuted = false, activeMusicZone = 'sanctum', musicTimer = null, musicStep = 0;
+const ZONE_MUSIC_SCALES = {
+  sanctum:     { tempoMs: 680, wave: 'sine',     notes: [261.6, 329.6, 392.0, 493.9, 587.3, 493.9, 392.0, 329.6] }, // C Lydian twilight harp
+  observatory: { tempoMs: 760, wave: 'triangle', notes: [293.7, 349.2, 440.0, 523.3, 659.3, 523.3, 440.0, 329.6] }, // D Dorian cosmic bells
+  bazaar:      { tempoMs: 460, wave: 'triangle', notes: [392.0, 440.0, 493.9, 587.3, 659.3, 587.3, 493.9, 440.0] }, // G Major tavern lute
+  arena:       { tempoMs: 320, wave: 'sawtooth', notes: [146.8, 146.8, 174.6, 146.8, 220.0, 196.0, 174.6, 130.8] }, // D Minor battle drums
+};
 function ensureAudio(){
   if (audioMuted) return null;
   if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
     try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(_){}
   }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
   return audioCtx;
+}
+function startZoneMusic(zoneId){
+  activeMusicZone = ZONE_MUSIC_SCALES[zoneId] ? zoneId : 'sanctum';
+  if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+  const cfg = ZONE_MUSIC_SCALES[activeMusicZone];
+  musicTimer = setInterval(() => {
+    if (audioMuted || !audioCtx || audioCtx.state !== 'running') return;
+    const freq = cfg.notes[musicStep % cfg.notes.length];
+    musicStep++;
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = cfg.wave; o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    g.gain.setValueAtTime(0.014, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0005, audioCtx.currentTime + (cfg.tempoMs / 1000) * 0.9);
+    o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + cfg.tempoMs / 1000);
+  }, cfg.tempoMs);
 }
 function playFootstep(){
   const ctx = ensureAudio();
@@ -1228,12 +1414,63 @@ function playFootstep(){
   g.gain.setValueAtTime(0.025, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.0008, ctx.currentTime + 0.06);
   o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.065);
 }
-function updateBiomeAmbience(){ /* spatial biome filter hook */ }
+function playSwordSlash(){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'sawtooth'; o.frequency.setValueAtTime(520, ctx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(140, ctx.currentTime + 0.14);
+  g.gain.setValueAtTime(0.06, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
+  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.16);
+}
+function playSpellCast(){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(340, ctx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(980, ctx.currentTime + 0.24);
+  g.gain.setValueAtTime(0.05, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.26);
+  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.27);
+}
+function playHitImpact(isCrit){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'square'; o.frequency.setValueAtTime(isCrit ? 220 : 140, ctx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(48, ctx.currentTime + 0.12);
+  g.gain.setValueAtTime(isCrit ? 0.08 : 0.05, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.13);
+  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.14);
+}
+function playChestChime(){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  [523.3, 659.3, 784.0].forEach((f, idx) => {
+    const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.07;
+    o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+    g.gain.setValueAtTime(0.04, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.24);
+  });
+}
+function playLevelUpFanfare(){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  [392.0, 523.3, 659.3, 784.0, 1046.5].forEach((f, idx) => {
+    const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + idx * 0.08;
+    o.type = 'triangle'; o.frequency.setValueAtTime(f, t);
+    g.gain.setValueAtTime(0.055, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
+    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.32);
+  });
+}
+function playCarEngineRev(spd){
+  const ctx = ensureAudio(); if (!ctx || ctx.state !== 'running') return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'sawtooth'; o.frequency.setValueAtTime(62 + Math.abs(spd) * 7.5, ctx.currentTime);
+  g.gain.setValueAtTime(0.016, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
+  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.09);
+}
+function updateBiomeAmbience(z){ startZoneMusic(z || activeMusicZone); }
 window.toggleWorldAudio = function(){
   audioMuted = !audioMuted;
+  if (!audioMuted) startZoneMusic(activeMusicZone);
   const b = document.getElementById('btnWorldAudio') || document.getElementById('btnAudio');
   if (b) b.textContent = audioMuted ? 'Audio: OFF' : 'Audio: ON';
 };
+startZoneMusic('sanctum');
 
 // Pointer orbit + click-to-drive / click-to-interact raycaster
 const raycaster = new THREE.Raycaster();
@@ -1277,6 +1514,10 @@ window.addEventListener('keydown', (e) => {
   if (k === 'm') { window.toggleMinimap(); return; }
   if (k === 'g') { window.triggerGhostFuture(); return; }
   if (k === 'e') { window.rpgInteractNearest(); return; }
+  if (k === '1') { window.rpgFight('sanctum_wraith', 'basic_strike'); return; }
+  if (k === '2') { window.rpgFight('sanctum_wraith', 'aether_slash'); return; }
+  if (k === '3') { window.rpgFight('sanctum_wraith', 'emerald_mend'); return; }
+  if (k === ' ' && !drivingEnt) { playHeroClip('DodgeJump'); playFootstep(); return; }
   if ((k === 'f' || k === 'escape') && drivingEnt) { window.exitVehicle(); return; }
   if (k === 'tab') { e.preventDefault(); window.toggleEditMode(); return; }
   keys[k] = true;
@@ -1365,7 +1606,8 @@ window.goRoom = function(id){
   playerX = r.px; playerZ = r.pz;
   const sel = document.getElementById('zoneSel');
   if (sel) sel.value = id;
-  showToast('Traveled to ' + r.name, {});
+  startZoneMusic(id);
+  showToast('Traveled to ' + r.name + ' (adaptive soundtrack active)', {});
 };
 window.cycleAtmos = function(){
   applyAtmosphere(atmosIdx + 1);
@@ -1462,6 +1704,7 @@ window.resetSavedWorld = function(){
 window.inspectAvatarFace = function(){
   goalTarget = [melActor.x, melActor.y + 1.52, melActor.z];
   yaw = 0; pitch = 0.08; dist = 2.6;
+  window.showProximityPortrait('melete');
   showToast('Close-up camera framed on Mel Guardian face!', {});
 };
 
@@ -1641,12 +1884,16 @@ function updateRpgHudBadges(ch){
   if (hp) hp.textContent = 'Lv ' + ch.level + ' · HP ' + ch.hp + '/' + ch.max_hp;
   const hg = document.getElementById('hudGold');
   if (hg) hg.textContent = 'Gold ' + ch.gold;
+  if (ch.equipment && ch.equipment.weapon) updateEquippedWeaponVisual(ch.equipment.weapon);
 }
 window.rpgInteract = async function(objectId){
   const r = await fetch('/v1/rpg/world/interact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, object_id: objectId }) });
   const d = await r.json();
   if (d.ok) {
     updateRpgHudBadges(d.character);
+    playChestChime();
+    spawnFloatingDamage(new THREE.Vector3(playerX, playerY, playerZ), '+' + d.xp_gained + ' XP', 'xp');
+    if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.5, playerZ), '★ LEVEL UP!', 'crit'); }
     const rw = d.rewards || {};
     showToast('✓ ' + d.name + ' · +' + d.xp_gained + ' XP' + (rw.gold ? (' +' + rw.gold + 'g') : '') + (rw.item ? (' [' + rw.item + ']') : '') + (rw.buff ? (' · ' + rw.buff) : ''), {});
     window.refreshRpgPanel();
@@ -1662,10 +1909,27 @@ window.rpgInteractNearest = function(){
   else showToast('Walk closer to a glowing chest, ore vein, herb, obelisk, or inn hearth and press E!', {});
 };
 window.rpgFight = async function(enemyId, skillId){
-  const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: skillId || 'aether_slash' }) });
+  const sk = skillId || 'aether_slash';
+  const isSpell = sk === 'emerald_mend' || sk.includes('bolt') || sk.includes('nova') || sk.includes('comet');
+  playHeroClip(isSpell ? 'SpellCast' : 'AttackSlash');
+  if (isSpell) playSpellCast(); else playSwordSlash();
+  if (String(enemyId).startsWith('boss_')) startZoneMusic('arena');
+  const em = rpgEnemyMeshes.find(m => m.userData?.rpgEnemy?.enemy_id === enemyId);
+  const fromV = new THREE.Vector3(playerX, playerY + 1.1, playerZ);
+  const toV = em ? em.position.clone() : new THREE.Vector3(playerX + 2.5, playerY, playerZ - 2.5);
+  spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, sk === 'aether_slash' ? 0x38ffd8 : 0xfde047);
+  spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.1, 0)), isSpell ? 0x60a5fa : 0x4fffe0);
+  const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: sk }) });
   const d = await r.json();
   if (d.ok) {
     updateRpgHudBadges(d.character);
+    const isCrit = d.damage_dealt >= 30;
+    playHitImpact(isCrit);
+    spawnHitSparksVfx(toV, isCrit ? 0xfde047 : 0x4fffe0);
+    spawnFloatingDamage(toV, '-' + d.damage_dealt + (isCrit ? ' CRIT!' : ''), isCrit ? 'crit' : '');
+    camShake = isCrit ? 0.24 : 0.12;
+    if (em) { em.userData.curHp = d.victory ? d.enemy_max_hp : d.enemy_hp; em.userData.maxHp = d.enemy_max_hp; }
+    if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.6, playerZ), '★ LEVEL UP!', 'crit'); }
     if (d.victory) showToast('⚔ Victory vs ' + d.enemy_name + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (d.loot?.length ? (' · Loot: ' + d.loot.join(', ')) : ''), {});
     else showToast('⚔ ' + d.skill_used + ' hit ' + d.enemy_name + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
     window.refreshRpgPanel();
@@ -1975,11 +2239,14 @@ window.switchWorldPack = function(wid){
   location.href = '/v1/media/omni-viewer?world=' + encodeURIComponent(wid) + '&player=' + encodeURIComponent(activePlayerId);
 };
 
-// Boot WorldPack v1 + RBAC + Presence + Chat + RPG Objects
+// Priority Boot: resolve WorldPack v1 + RBAC FIRST before setting __omniReady (zero concurrency race!)
 (async function bootWorld(){
   try {
     const flagQ = urlParams.get('flag') || '';
-    const r = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/config.json?player=' + encodeURIComponent(activePlayerId) + (flagQ ? '&flag=' + encodeURIComponent(flagQ) : ''));
+    const [r, rm] = await Promise.all([
+      fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/config.json?player=' + encodeURIComponent(activePlayerId) + (flagQ ? '&flag=' + encodeURIComponent(flagQ) : '')),
+      fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/me?user=' + encodeURIComponent(activePlayerId)),
+    ]);
     if (r.ok) {
       const wp = await r.json();
       window.__worldPack = wp;
@@ -1990,7 +2257,6 @@ window.switchWorldPack = function(wid){
       const brand = document.getElementById('tbBrand');
       if (brand && wp.name) brand.textContent = wp.name.toUpperCase();
     }
-    const rm = await fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/me?user=' + encodeURIComponent(activePlayerId));
     if (rm.ok) {
       const me = await rm.json();
       const pObj = me.permissions || me;
@@ -2002,6 +2268,10 @@ window.switchWorldPack = function(wid){
       window.__viewerPerms = viewerPerms;
     }
     applyEditorPermissionUi();
+  } catch(_){} finally {
+    window.__omniReady = true;
+  }
+  try {
     fetch('/v1/worlds/' + encodeURIComponent(activeWorldId) + '/presence', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ user_id: activePlayerId, shard_id: activeShardId, pos: [playerX, playerY, playerZ] }),
@@ -2016,8 +2286,7 @@ window.switchWorldPack = function(wid){
   } catch(_){}
 })();
 
-// Expose readiness & GLB stats hooks
-window.__omniReady = true;
+// Expose GLB stats hook
 window.__omniGlbStats = () => ({
   melTex: Boolean(melMeshStats.melTex),
   carTex: Boolean(carMeshStats.carTex),
@@ -2134,6 +2403,46 @@ function animate(now){
   tmpCam.copy(avoidCameraOcclusion(new THREE.Vector3(cx, cy, cz), tmpLook));
   camera.position.copy(tmpCam);
   camera.lookAt(tmpLook);
+
+  // Animate active 3D Combat VFX (Slash Arcs, Spell Projectiles, Hit Sparks) & Boss Telegraph Rings
+  for (let i = activeVfx.length - 1; i >= 0; i--) {
+    const fx = activeVfx[i];
+    fx.age += dt;
+    const u = Math.min(1, fx.age / fx.maxAge);
+    if (fx.kind === 'slash') {
+      fx.mesh.rotation.y += dt * 11.0;
+      fx.mesh.scale.setScalar(1.0 + u * 0.55);
+      fx.mesh.material.opacity = (1.0 - u) * 0.92;
+    } else if (fx.kind === 'proj') {
+      fx.mesh.position.lerpVectors(fx.from, fx.to, u);
+      fx.mesh.scale.setScalar(1.0 + Math.sin(u * Math.PI) * 0.45);
+    } else if (fx.kind === 'sparks') {
+      const pa = fx.mesh.geometry.attributes.position.array;
+      for (let k = 0; k < fx.vels.length; k++) {
+        pa[k * 3] += fx.vels[k][0] * dt;
+        pa[k * 3 + 1] += fx.vels[k][1] * dt;
+        pa[k * 3 + 2] += fx.vels[k][2] * dt;
+        fx.vels[k][1] -= 7.5 * dt;
+      }
+      fx.mesh.geometry.attributes.position.needsUpdate = true;
+      fx.mesh.material.opacity = 1.0 - u;
+    }
+    if (fx.age >= fx.maxAge) { scene.remove(fx.mesh); activeVfx.splice(i, 1); }
+  }
+  for (const em of rpgEnemyMeshes) {
+    if (em.userData?.telegraphRing) {
+      const pulse = 0.88 + Math.sin(tSec * 5.2) * 0.14;
+      em.userData.telegraphRing.scale.setScalar(pulse);
+    }
+  }
+  if (drivingEnt && Math.abs(driveSpeed) > 1.2 && Math.floor(tSec * 12) !== Math.floor((tSec - dt) * 12)) {
+    playCarEngineRev(driveSpeed);
+  }
+  if (camShake > 0.005) {
+    camera.position.x += (Math.random() - 0.5) * camShake;
+    camera.position.y += (Math.random() - 0.5) * camShake;
+    camShake *= Math.pow(0.02, dt);
+  }
 
   if (composer && WF.bloom_postfx) composer.render();
   else renderer.render(scene, camera);

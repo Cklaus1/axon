@@ -474,9 +474,40 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
 .hud-ctrls button{flex:1;background:#132338;color:#e6eef8;border:1px solid rgba(148,163,184,0.28);border-radius:7px;padding:5px 6px;font-size:11px;font-weight:700;cursor:pointer}
 .hud-ctrls button.on{border-color:#2dd4bf;color:#5eead4}
 .hud-ctrls button.leave{background:rgba(220,38,38,0.28);border-color:#f87171;color:#fecaca}
+#combatVfxLayer{position:fixed;inset:0;pointer-events:none;z-index:18;overflow:hidden}
+.dmg-float{position:absolute;transform:translate(-50%,-50%);font-weight:900;font-size:16px;text-shadow:0 2px 8px rgba(0,0,0,0.9);pointer-events:none;transition:transform .65s ease-out,opacity .65s ease-out}
+.dmg-float.crit{color:#fde047;font-size:21px}
+.dmg-float.xp{color:#5eead4;font-size:14px}
+.enemy-hpbar{position:absolute;transform:translate(-50%,-100%);width:96px;background:rgba(6,12,22,0.86);border:1px solid rgba(248,113,113,0.65);border-radius:6px;padding:2px 4px;text-align:center}
+.enemy-hpbar .eh-name{font-size:9px;color:#fecaca;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.enemy-hpbar .eh-track{height:5px;background:#1f2937;border-radius:3px;overflow:hidden;margin-top:2px}
+.enemy-hpbar .eh-fill{height:100%;background:linear-gradient(90deg,#ef4444,#f59e0b)}
+#dialoguePortraitCard{position:fixed;left:50%;bottom:62px;transform:translateX(-50%);z-index:27;display:none;align-items:center;gap:12px;width:min(460px,92vw);background:rgba(7,14,26,0.94);border:1px solid rgba(45,212,191,0.55);border-radius:14px;padding:10px 12px;backdrop-filter:blur(12px);box-shadow:0 12px 32px rgba(0,0,0,0.6);color:#e6eef8}
+#dialoguePortraitCard.open{display:flex}
+#dialoguePortraitCard img{width:68px;height:82px;object-fit:cover;border-radius:10px;border:1px solid rgba(45,212,191,0.6);flex:0 0 auto}
+#dialoguePortraitCard .dp-body{flex:1;min-width:0}
+#dialoguePortraitCard .dp-name{font-weight:800;font-size:13px;color:#5eead4}
+#dialoguePortraitCard .dp-role{font-size:10px;color:#fcd34d;margin-left:6px;text-transform:uppercase}
+#dialoguePortraitCard .dp-line{font-size:11.5px;color:#cbd5e1;margin:4px 0 7px;line-height:1.35}
+#dialoguePortraitCard .dp-acts{display:flex;gap:6px;flex-wrap:wrap}
+#dialoguePortraitCard .dp-acts button{background:#132338;color:#e6eef8;border:1px solid rgba(45,212,191,0.4);border-radius:7px;padding:4px 9px;font-size:11px;font-weight:600;cursor:pointer}
+#dialoguePortraitCard .dp-acts button:hover{border-color:#5eead4;color:#fff}
 </style></head><body>
 <canvas id="canvas"></canvas>
+<div id="combatVfxLayer"></div>
 <div id="bubbleLayer"></div>
+<div id="dialoguePortraitCard">
+  <img id="dpImg" src="/v1/media/files/melete_avatar_layerB_zimage.png" alt="Character portrait"/>
+  <div class="dp-body">
+    <div><span class="dp-name" id="dpName">Melete</span><span class="dp-role" id="dpRole">Guardian AI</span></div>
+    <div class="dp-line" id="dpLine">The Sanctum gates are open. Ready to explore, forge, or challenge Warden Vaelor?</div>
+    <div class="dp-acts">
+      <button type="button" onclick="toggleChatBox(true)">Chat</button>
+      <button type="button" onclick="toggleGameDrawer(true);setGameTab('gd-rpg')">Quests &amp; Trade</button>
+      <button type="button" onclick="closeProximityPortrait()">Close</button>
+    </div>
+  </div>
+</div>
 <div id="buildToast">
   <div class="bt-row"><span class="bt-dot"></span><span id="buildToastMsg">Building in 3D...</span><button id="btnDriveNow" style="display:none" onclick="driveLastBuilt()">Drive Now</button><button id="btnBuildFocus" style="display:none" onclick="focusBuildToast()">Focus</button></div>
   <div id="buildProgressWrap"><div id="buildProgressTrack"><div id="buildProgress"></div></div><span id="buildProgressPct">0%</span></div>
@@ -515,7 +546,7 @@ body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{m
   <button id="btnPlayers" type="button" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick">Social</button>
   <button id="btnHuddle" type="button" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay">Huddle</button>
   <button id="btnGameDrawer" type="button" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures">Systems</button>
-  <button id="btnEditorHub" type="button" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
+  <button id="btnEditorHub" type="button" style="display:none" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
 </div>
 <div id="editorDock">
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
