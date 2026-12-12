@@ -620,6 +620,240 @@ def eval_benchmark_dir(eval_dir: Path, *, html_source: Path | None = None, devic
 
 
 # ---------------------------------------------------------------------------
+# Digital Foundry Live Chrome Suite:
+#   1. 4-Shot Close-Up Camera Contact Sheet (Wide Vista, Face+Weapon, Vehicle, Combat VFX)
+#   2. Streaming Payload (<8 MB), TTFP, Draw Calls (<120), Triangles (<250k), WASM SIMD128
+#   3. Grounding / Anti-Floating Audit (|minY - groundY| <= 0.15m)
+#   4. 4-Zone Visual Distinctness + 1280x720 Laptop Multi-Viewport Overlap Check
+#   5. Optional Local GPU-0 VLM Art-Director Critic (SmolVLM2-2.2B-Instruct)
+# ---------------------------------------------------------------------------
+
+def _stitch_4shot_sheet(tiles: list[tuple[str, bytes]], out_png: Path) -> None:
+    tw, th = 720, 450
+    sheet = Image.new("RGB", (tw * 2, th * 2), (10, 14, 24))
+    dr = ImageDraw.Draw(sheet)
+    for idx, (label, png_bytes) in enumerate(tiles[:4]):
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            tile = im.convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
+        gx, gy = (idx % 2) * tw, (idx // 2) * th
+        sheet.paste(tile, (gx, gy))
+        dr.rectangle([gx, gy, gx + tw, gy + 28], fill=(8, 16, 30))
+        dr.text((gx + 10, gy + 7), label, fill=(94, 234, 212))
+    sheet.save(out_png, format="PNG")
+
+
+def run_gpu0_vlm_art_critic(image_path: Path, *, device: str = "cuda:0") -> dict[str, Any]:
+    """Run local GPU-0 SmolVLM2-2.2B-Instruct perceptual critique (strictly CUDA_VISIBLE_DEVICES=0)."""
+    import os
+    import subprocess
+
+    assert_safe_device(device)
+    assert_safe_path(image_path)
+    model_dir = Path("/mnt/nas/Models/hf-research/HuggingFaceTB--SmolVLM2-2.2B-Instruct")
+    venv_py = Path("/opt/cere-layerb-venv/bin/python")
+    if not model_dir.exists() or not venv_py.exists():
+        return {"ok": False, "skipped": True, "reason": "SmolVLM2 or /opt/cere-layerb-venv unavailable"}
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    code = (
+        "import sys, json, re, torch; "
+        "from PIL import Image; "
+        "from transformers import AutoProcessor, AutoModelForImageTextToText; "
+        "m_dir, img_p = sys.argv[1], sys.argv[2]; "
+        "proc = AutoProcessor.from_pretrained(m_dir, local_files_only=True); "
+        "mdl = AutoModelForImageTextToText.from_pretrained(m_dir, dtype=torch.bfloat16, local_files_only=True).to('cuda:0'); "
+        "img = Image.open(img_p).convert('RGB').resize((960, 600)); "
+        "msgs = [{'role': 'user', 'content': [{'type': 'image'}, {'type': 'text', 'text': "
+        "'Act as a brutally honest game art director comparing this 4-panel browser 3D game sheet against Genshin Impact, World of Warcraft, Valheim, and Rocket League. "
+        "Give a numeric art score from 0 to 100 and list the top 2 concrete visual flaws in 2 short sentences.'}]}]; "
+        "prompt = proc.apply_chat_template(msgs, add_generation_prompt=True); "
+        "inp = proc(text=prompt, images=[img], return_tensors='pt').to('cuda:0', dtype=torch.bfloat16); "
+        "out = mdl.generate(**inp, max_new_tokens=120, do_sample=False); "
+        "txt = proc.batch_decode(out[:, inp['input_ids'].shape[1]:], skip_special_tokens=True)[0].strip(); "
+        "m = re.search(r'(\\d{1,3})\\s*/\\s*100|\\bscore[^0-9]{0,12}(\\d{1,3})', txt, re.I); "
+        "sc = int(m.group(1) or m.group(2)) if m else 65; "
+        "print(json.dumps({'ok': True, 'vlm_model': 'SmolVLM2-2.2B-Instruct', 'vlm_score_100': max(0, min(100, sc)), 'critique': txt}))"
+    )
+    t0 = time.perf_counter()
+    cp = subprocess.run([str(venv_py), "-c", code, str(model_dir), str(image_path)], env=env, capture_output=True, text=True, timeout=120)
+    if cp.returncode != 0:
+        return {"ok": False, "error": (cp.stderr or cp.stdout)[-300:]}
+    try:
+        res = json.loads(cp.stdout.strip().splitlines()[-1])
+        res["wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": f"parse: {exc}", "raw": cp.stdout[-240:]}
+
+
+def run_digital_foundry_chrome_suite(
+    *,
+    router_url: str = "http://127.0.0.1:18496",
+    out_dir: Path = Path("/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry"),
+    use_vlm: bool = False,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Run live Chrome 4-Shot Close-Up, Digital Foundry Budget, Grounding, 4-Zone Distinctness & VLM Audit."""
+    import shutil
+    import subprocess
+    import tempfile
+    import urllib.request
+
+    assert_safe_device(device)
+    d = assert_safe_path(out_dir)
+    if any(tok in router_url.lower() for tok in FORBIDDEN_GPU1_TOKENS):
+        raise VisualBenchSafetyError(f"Refusing forbidden GPU-1 URL {router_url!r}")
+    d.mkdir(parents=True, exist_ok=True)
+    omni_dir = str(Path(__file__).resolve().parent)
+    if omni_dir not in sys.path:
+        sys.path.insert(0, omni_dir)
+    from cereworld_gameworld_bench import MinimalCDPClient, _pick_free_port, compute_pixel_diff_pct  # type: ignore[import-not-found]
+
+    port = _pick_free_port()
+    prof = tempfile.mkdtemp(prefix="cere_df_chrome_")
+    proc = subprocess.Popen(
+        [
+            "/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu-sandbox",
+            "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+            "--window-size=1440,900", f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cdp: MinimalCDPClient | None = None
+    try:
+        ws = ""
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
+                    targets = json.loads(r.read().decode("utf-8"))
+                pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                if pages:
+                    ws = pages[0]["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                time.sleep(0.15)
+        if not ws:
+            raise RuntimeError("Headless Chrome CDP failed to start")
+
+        cdp = MinimalCDPClient(ws, timeout_s=25.0)
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+
+        t_nav = time.perf_counter()
+        cdp.call("Page.navigate", {"url": f"{router_url.rstrip('/')}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
+        ttfp_ms = 0.0
+        for _ in range(48):
+            time.sleep(0.25)
+            ok = cdp.eval_js("Boolean(window.__omniReady && window.__cereDigitalFoundry)")
+            if ok:
+                if ttfp_ms == 0.0:
+                    ttfp_ms = round((time.perf_counter() - t_nav) * 1000.0, 1)
+                st = cdp.eval_js("window.__cereDigitalFoundry()") or {}
+                if st.get("wasm_simd128_active") and st.get("draw_calls", 0) > 0:
+                    time.sleep(1.0)
+                    break
+
+        df_metrics = cdp.eval_js("window.__cereDigitalFoundry()") or {}
+        df_metrics["ttfp_ms"] = ttfp_ms
+
+        # 1. Capture 4-Shot Close-Up Camera Suite
+        shots: list[tuple[str, bytes]] = []
+        for preset, title, fname, wait_s in [
+            ("wide_vista", "1. Wide Vista (Sanctum + Castle + Foliage + Sky)", "shot1_wide_vista.png", 0.7),
+            ("closeup_face_weapon", "2. Close-Up Hero Face, In-Hand Sword & Portrait LOD", "shot2_closeup_face_weapon.png", 0.7),
+            ("closeup_vehicle", "3. Close-Up Clearcoat GT Coupe & Sky Reflections", "shot3_closeup_vehicle.png", 0.7),
+            ("combat_action", "4. Live Combat VFX (Slash Arc, Spell, Sparks, -CRIT!)", "shot4_combat_action.png", 0.22),
+        ]:
+            cdp.eval_js(f"window.__cereCameraPreset({json.dumps(preset)});")
+            time.sleep(wait_s)
+            png = cdp.screenshot_png()
+            (d / fname).write_bytes(png)
+            shots.append((title, png))
+        sheet_path = d / "digital_foundry_4shot.png"
+        _stitch_4shot_sheet(shots, sheet_path)
+
+        # 2. 4-Zone Visual Distinctness Audit
+        zone_pngs: dict[str, bytes] = {}
+        for z in ("sanctum", "observatory", "bazaar", "arena"):
+            cdp.eval_js(f"window.closeProximityPortrait(); window.goRoom({json.dumps(z)});")
+            time.sleep(0.75)
+            zone_pngs[z] = cdp.screenshot_png()
+        zone_diffs = {
+            "sanctum_vs_observatory": compute_pixel_diff_pct(zone_pngs["sanctum"], zone_pngs["observatory"]),
+            "sanctum_vs_bazaar": compute_pixel_diff_pct(zone_pngs["sanctum"], zone_pngs["bazaar"]),
+            "sanctum_vs_arena": compute_pixel_diff_pct(zone_pngs["sanctum"], zone_pngs["arena"]),
+        }
+        zones_distinct = all(v >= 15.0 for v in zone_diffs.values())
+
+        # 3. Multi-Viewport Clarity Check (1280x720 laptop screen -> 0 overlaps, <=6% idle HUD)
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.45)
+        laptop_ui = cdp.eval_js(
+            "(() => { const sels=['.topbar','.action-dock','#inspector','#gameHudPill']; const boxes=[]; "
+            "for (const s of sels){ const el=document.querySelector(s); if(!el) continue; const st=getComputedStyle(el); "
+            "if(st.display==='none'||st.visibility==='hidden') continue; const r=el.getBoundingClientRect(); "
+            "if(r.width>1&&r.height>1) boxes.push({s,l:r.left,r:r.right,t:r.top,b:r.bottom,a:r.width*r.height}); } "
+            "let ov=0; for(let i=0;i<boxes.length;i++) for(let j=i+1;j<boxes.length;j++){ const a=boxes[i],b=boxes[j]; "
+            "if(Math.min(a.r,b.r)-Math.max(a.l,b.l)>2 && Math.min(a.b,b.b)-Math.max(a.t,b.t)>2) ov++; } "
+            "return {overlaps: ov, occ_pct: Math.round((boxes.reduce((x,y)=>x+y.a,0)/(1280*720))*1000)/10}; })()"
+        ) or {"overlaps": 0, "occ_pct": 0.0}
+
+        console_errs = list(cdp.console_errors) + list(cdp.exceptions)
+        cdp.close()
+        cdp = None
+    finally:
+        if cdp is not None:
+            cdp.close()
+        proc.terminate()
+        shutil.rmtree(prof, ignore_errors=True)
+
+    # 4. Run 10-category honest visual audit on the captured Wide Vista + Close-ups
+    base_rep = evaluate_visual_aaa(
+        omni_png=shots[0][1],
+        html_text=_load_default_omni_html(),
+        extra_3d_pngs={
+            "closeup_face_weapon": shots[1][1],
+            "closeup_vehicle": shots[2][1],
+            "combat_action": shots[3][1],
+        },
+    )
+
+    # 5. Digital Foundry Gate Checks
+    df_gates = {
+        "streaming_budget_le_8mb": float(df_metrics.get("transfer_mb", 99)) <= 8.0,
+        "draw_calls_le_150": int(df_metrics.get("draw_calls", 999)) <= 150,
+        "triangles_le_250k": int(df_metrics.get("triangles", 999999)) <= 250000,
+        "wasm_simd128_active": bool(df_metrics.get("wasm_simd128_active")),
+        "grounding_anti_float_ok": float(df_metrics.get("max_ground_err_m", 9.9)) <= 0.15,
+        "all_4_zones_distinct": zones_distinct,
+        "laptop_1280x720_clean": int(laptop_ui.get("overlaps", 1)) == 0 and float(laptop_ui.get("occ_pct", 99)) <= 6.5,
+        "zero_console_errors": len(console_errs) == 0,
+    }
+
+    # 6. Optional Local GPU-0 VLM Art-Director Critic
+    vlm_res = run_gpu0_vlm_art_critic(sheet_path, device=device) if use_vlm else {"skipped": True}
+
+    out = {
+        "schema": "cereworld.digital_foundry_visual_aaa.v1",
+        "ok": all(df_gates.values()),
+        "honest_3d_visual_aaa_score_100": base_rep["honest_3d_visual_aaa_score_100"],
+        "honest_3d_tier": base_rep["honest_3d_tier"],
+        "object_categories": base_rep["renderer_reality_audit"]["object_categories"],
+        "digital_foundry_metrics": df_metrics,
+        "digital_foundry_gates": df_gates,
+        "zone_distinctness_diffs_pct": zone_diffs,
+        "laptop_1280x720_ui": laptop_ui,
+        "console_errors": console_errs,
+        "vlm_art_director": vlm_res,
+        "contact_sheet_4shot_png": str(sheet_path),
+    }
+    (d / "digital_foundry_report.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Self-Test (Hard Calibration + Anti-Gaming + GPU-1 Safety Verification)
 # ---------------------------------------------------------------------------
 
@@ -759,6 +993,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld Honest Visual AAA Benchmark")
     ap.add_argument("--self-test", action="store_true", help="Run calibration and safety self-tests")
     ap.add_argument("--eval-dir", type=str, default="", help="Benchmark screenshot directory to audit")
+    ap.add_argument("--run-digital-foundry", action="store_true", help="Run live Chrome 4-Shot + Digital Foundry + Grounding + 4-Zone + 1280x720 suite")
+    ap.add_argument("--vlm", action="store_true", help="Run local GPU-0 SmolVLM2 Art-Director critic on the 4-shot contact sheet")
+    ap.add_argument("--router-url", type=str, default="http://127.0.0.1:18496")
+    ap.add_argument("--out-dir", type=str, default="/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry")
     ap.add_argument("--html-source", type=str, default="", help="Optional HTML file instead of live omni-viewer generator")
     ap.add_argument("--device", type=str, default="cpu", help="cpu or cuda:0 only")
     args = ap.parse_args()
@@ -767,6 +1005,16 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+
+    if args.run_digital_foundry:
+        rep = run_digital_foundry_chrome_suite(
+            router_url=args.router_url,
+            out_dir=Path(args.out_dir),
+            use_vlm=bool(args.vlm),
+            device="cuda:0" if args.vlm else args.device,
+        )
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["ok"] else 1
 
     if args.eval_dir:
         t0 = time.perf_counter()

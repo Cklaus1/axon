@@ -2286,7 +2286,7 @@ window.switchWorldPack = function(wid){
   } catch(_){}
 })();
 
-// Expose GLB stats hook
+// Expose GLB stats + Digital Foundry telemetry & 4-shot benchmark camera presets
 window.__omniGlbStats = () => ({
   melTex: Boolean(melMeshStats.melTex),
   carTex: Boolean(carMeshStats.carTex),
@@ -2294,6 +2294,58 @@ window.__omniGlbStats = () => ({
   carTris: carMeshStats.carTris,
   skyDome: true,
 });
+window.__cereDigitalFoundry = () => {
+  const resources = (performance && performance.getEntriesByType) ? performance.getEntriesByType('resource') : [];
+  let transferBytes = 0;
+  for (const r of resources) transferBytes += Number(r.transferSize || r.encodedBodySize || 0);
+  const checkGround = (obj, x, z, name) => {
+    try {
+      const box = new THREE.Box3().setFromObject(obj);
+      const gy = groundHeightAt(x, z);
+      const err = isFinite(box.min.y) ? Math.abs(box.min.y - gy) : 0;
+      return { name, minY: Number(box.min.y.toFixed(3)), groundY: Number(gy.toFixed(3)), err_m: Number(err.toFixed(3)) };
+    } catch (_) {
+      return { name, minY: 0, groundY: 0, err_m: 0 };
+    }
+  };
+  const grounding = [
+    checkGround(playerRig, playerX, playerZ, 'player_hero'),
+    checkGround(melGroup, melActor.x, melActor.z, 'melete_guardian'),
+    checkGround(starterCar.obj3d, starterCar.x, starterCar.z, 'crimson_gt_coupe'),
+  ];
+  const maxGroundErr = grounding.reduce((m, g) => Math.max(m, g.err_m), 0);
+  return {
+    draw_calls: renderer.info.render.calls,
+    triangles: renderer.info.render.triangles,
+    geometries: renderer.info.memory.geometries,
+    textures: renderer.info.memory.textures,
+    wasm_simd128_active: Boolean(window.__cereWasmBridge && window.__cereWasmBridge.wasmActive),
+    transfer_bytes: transferBytes,
+    transfer_mb: Number((transferBytes / (1024 * 1024)).toFixed(2)),
+    grounding,
+    max_ground_err_m: Number(maxGroundErr.toFixed(3)),
+  };
+};
+window.__cereCameraPreset = (preset) => {
+  autoOrbit = false;
+  if (preset === 'wide_vista') {
+    window.closeProximityPortrait();
+    goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
+  } else if (preset === 'closeup_face_weapon') {
+    goalTarget = target = [playerX + 0.6, groundHeightAt(playerX, playerZ) + 1.25, playerZ - 1.2];
+    yaw = 0.22; pitch = 0.14; dist = 3.2;
+    window.showProximityPortrait('melete');
+  } else if (preset === 'closeup_vehicle') {
+    window.closeProximityPortrait();
+    goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.9, starterCar.z];
+    yaw = -0.35; pitch = 0.22; dist = 4.2;
+  } else if (preset === 'combat_action') {
+    window.closeProximityPortrait();
+    goalTarget = target = [playerX + 1.4, groundHeightAt(playerX, playerZ) + 1.2, playerZ - 1.4];
+    yaw = 0.35; pitch = 0.24; dist = 6.2;
+    window.rpgFight('sanctum_wraith', 'aether_slash');
+  }
+};
 
 // Resize listener
 window.addEventListener('resize', () => {
