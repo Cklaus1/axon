@@ -22,6 +22,7 @@ pub mod manifest;
 pub mod monitor;
 pub mod private_path;
 pub mod profile;
+pub mod promote;
 pub mod record;
 pub mod repair_envelope;
 pub mod replay;
