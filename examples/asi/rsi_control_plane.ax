@@ -1,0 +1,58 @@
+// rsi_control_plane.ax
+//
+// End-to-end Axon RSI Control-Plane dogfood script combining:
+//   1. Hot pure scalar scoring function (auto-tiers into MetalPureTier
+//      VerifiedSandbox after 64 calls under `--features metal-jit`).
+//   2. Atomic checkpoint save/restore (`adaptive_checkpoint_save` / `restore`).
+//   3. Calibration-gated local-vs-frontier routing (`rsi_route_uncertain`).
+//   4. In-process Axon Metal V1-V15 verification (`metal_verify_source`).
+//   5. Mechanical BV64 SMT equivalence checking (`metal_smt_equiv`).
+//
+// Run:
+//   cargo run -p axon-core --no-default-features --features metal-jit --bin axon -- run examples/asi/rsi_control_plane.ax
+
+fn score_candidate(a: i64, b: i64, c: i64) -> i64 {
+    a * b + c - 7
+}
+
+fn main() {
+    // 1. Run 80 pure calls (crosses the 64-call hot threshold into MetalPureTier under `metal-jit`)
+    let mut i = 0
+    let mut total = 0
+    while i < 80 {
+        total = total + score_candidate(i, 3, 11)
+        i = i + 1
+    }
+    println("hot_score_sum={to_str(total)}")
+
+    // 2. Atomic checkpoint save & restore before an RSI mutation wave
+    let saved_tag = adaptive_checkpoint_save("wave_0", "baseline_v1")
+    let restored = adaptive_checkpoint_restore(saved_tag)
+    let ckpt_state = match restored {
+        Some(s) => s,
+        None => "missing",
+    }
+    println("checkpoint={ckpt_state}")
+
+    // 3. Calibration-gated routing (high confidence + low ECE -> local; drift -> escalate)
+    let route_local = rsi_route_uncertain(0.91, 0.05, 0.80, 0.12)
+    let route_drift = rsi_route_uncertain(0.55, 0.25, 0.80, 0.12)
+    println("route_local={route_local}")
+    println("route_drift={route_drift}")
+
+    // 4. Static V1-V15 verification & BV64 SMT equivalence check on candidate @metal kernels
+    let ref_kernel = "@metal(target = \"x86_64\", abi = \"sysv64\", no_frame = true)\nfn add_i64(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi)) -> gp<i64> {{\n    let s: gp<i64> = add(a, b);\n    return s;\n}}\n"
+    let comm_kernel = "@metal(target = \"x86_64\", abi = \"sysv64\", no_frame = true)\nfn add_i64(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi)) -> gp<i64> {{\n    let s: gp<i64> = add(b, a);\n    return s;\n}}\n"
+    let diff_kernel = "@metal(target = \"x86_64\", abi = \"sysv64\", no_frame = true)\nfn add_i64(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi)) -> gp<i64> {{\n    let s: gp<i64> = sub(a, b);\n    return s;\n}}\n"
+
+    let verify_json = metal_verify_source(ref_kernel)
+    println("metal_verify={verify_json}")
+
+    let smt_comm = metal_smt_equiv(ref_kernel, comm_kernel)
+    let smt_diff = metal_smt_equiv(ref_kernel, diff_kernel)
+    let smt_comm_str = if smt_comm { "true" } else { "false" }
+    let smt_diff_str = if smt_diff { "true" } else { "false" }
+    println("smt_comm={smt_comm_str}")
+    println("smt_diff={smt_diff_str}")
+    println("RSI_CONTROL_PLANE_OK")
+}

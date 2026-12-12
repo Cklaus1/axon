@@ -4504,7 +4504,7 @@ impl<'p> Interp<'p> {
                         axon_metal::parse::parse_metal_source("cand", cand_src)
                     ) {
                         (Ok(m_ref), Ok(m_cand)) if !m_ref.kernels.is_empty() && !m_cand.kernels.is_empty() => {
-                            axon_metal::smt::prove_bv64_equivalence_pure(&m_ref.kernels[0], &m_cand.kernels[0]).is_ok()
+                            axon_metal::smt::prove_bv64_equivalence_pure(&m_ref.kernels[0], &m_cand.kernels[0]).unwrap_or(false)
                         }
                         _ => false,
                     };

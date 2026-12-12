@@ -11619,4 +11619,55 @@ fn main() {
         assert_eq!(code4, 0, "exit code should be 0");
         assert!(output4.trim() == "false", "without metal-jit should return false");
     }
+
+    #[test]
+    fn test_wave_w5_rsi_control_plane_example_end_to_end() {
+        let src = include_str!("../../../examples/asi/rsi_control_plane.ax");
+        let diags = crate::check_pipeline(src, "examples/asi/rsi_control_plane.ax");
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == "error")
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "rsi_control_plane.ax failed check_pipeline: {errors:?}"
+        );
+        let program = crate::parse_source(src).expect("parse rsi_control_plane.ax");
+
+        let (code, output) = run_program_capturing(&program);
+        assert_eq!(code, 0, "rsi_control_plane.ax exited non-zero: {output}");
+        // Sum_{i=0..79} (3*i + 4) = 3 * (79*80/2) + 80*4 = 9480 + 320 = 9800
+        assert!(output.contains("hot_score_sum=9800"), "unexpected hot_score_sum in:\n{output}");
+        assert!(output.contains("checkpoint=baseline_v1"), "missing checkpoint in:\n{output}");
+        assert!(output.contains("route_local=local"), "missing route_local in:\n{output}");
+        assert!(output.contains("route_drift=escalate"), "missing route_drift in:\n{output}");
+        assert!(output.contains("RSI_CONTROL_PLANE_OK"), "missing sentinel in:\n{output}");
+
+        #[cfg(feature = "metal-jit")]
+        {
+            assert!(
+                output.contains("\"passed\":true"),
+                "metal-jit build must verify ref_kernel passed:true:\n{output}"
+            );
+            assert!(
+                output.contains("smt_comm=true"),
+                "metal-jit build must prove a+b == b+a:\n{output}"
+            );
+            assert!(
+                output.contains("smt_diff=false"),
+                "metal-jit build must reject a+b == a-b:\n{output}"
+            );
+        }
+        #[cfg(not(feature = "metal-jit"))]
+        {
+            assert!(
+                output.contains("\"ok\":false"),
+                "non-metal-jit build must fail closed on metal_verify_source:\n{output}"
+            );
+            assert!(
+                output.contains("smt_comm=false"),
+                "non-metal-jit build must fail closed on metal_smt_equiv:\n{output}"
+            );
+        }
+    }
 }
