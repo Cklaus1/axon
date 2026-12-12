@@ -986,7 +986,7 @@ def render_avatar_creator_html() -> str:
     position: absolute; inset: 0; z-index: 12;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 68px 24px 56px;
-    background: radial-gradient(ellipse at 50% 42%, rgba(251,191,36,0.14) 0%, rgba(45,212,191,0.10) 34%, #070c16 78%);
+    background: linear-gradient(180deg, rgba(16,24,42,0.16) 0%, rgba(16,24,42,0.34) 58%, rgba(8,13,24,0.68) 100%), url('/v1/media/files/sky_zen_sanctuary_opt.jpg') center/cover no-repeat;
   }
   #photoStage.hidden { display: none; }
   .photo-frame {
@@ -1486,7 +1486,7 @@ def render_avatar_creator_html() -> str:
     if (dot) dot.style.background = armorHex;
     if (otxt) otxt.textContent = 'Outfit: ' + outfitName;
     if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 54px ${armorHex}88, 0 0 110px rgba(251,191,36,0.35)`; }
-    if (stage) stage.style.background = `radial-gradient(ellipse at 50% 22%, rgba(254,243,199,0.52) 0%, rgba(251,191,36,0.28) 28%, ${armorHex}66 56%, #0c172b 88%)`;
+    if (stage) stage.style.background = `linear-gradient(180deg, rgba(16,24,42,0.14) 0%, ${armorHex}38 52%, rgba(8,13,24,0.66) 100%), url('/v1/media/files/sky_zen_sanctuary_opt.jpg') center/cover no-repeat`;
     updateHeroSummaryCard(outfitName);
     persistMyHeroState();
     if (markDirty) {
@@ -2233,14 +2233,6 @@ if (glbCv) {
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.y = 0.0;
   scene.add(goldTrim);
-
-  // Subtle sunlit atmospheric studio halo behind hero
-  const haloGlow = new THREE.Mesh(
-    new THREE.CircleGeometry(2.6, 40),
-    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.24, depthWrite: false })
-  );
-  haloGlow.position.set(0, 1.55, -3.5);
-  scene.add(haloGlow);
 
   const heroRoot = new THREE.Group();
   scene.add(heroRoot);

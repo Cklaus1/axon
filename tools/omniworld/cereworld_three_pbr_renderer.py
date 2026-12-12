@@ -191,28 +191,28 @@ const ATMOS_PRESETS = [
   {
     name: 'Obsidian Boss Storm',
     skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
-    fogCol: 0x1b0f22,
-    fogDensity: 0.0115,
-    sunCol: 0xff7b42,
-    sunInt: 3.6,
+    fogCol: 0x160718,
+    fogDensity: 0.022,
+    sunCol: 0xff6b2b,
+    sunInt: 2.35,
     sunPos: [-32, 24, -36],
-    hemiSky: 0x7c3aed,
-    hemiGround: 0x24131c,
-    hemiInt: 0.92,
-    exposure: 1.18,
+    hemiSky: 0x4c1d95,
+    hemiGround: 0x180710,
+    hemiInt: 0.55,
+    exposure: 1.08,
   },
   {
     name: 'Midnight Neon Speedway',
-    skyUrl: '/v1/media/files/sky_aethergate_twilight_opt.jpg',
-    fogCol: 0x091024,
-    fogDensity: 0.0155,
-    sunCol: 0x60efff,
-    sunInt: 3.1,
+    skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
+    fogCol: 0x050918,
+    fogDensity: 0.024,
+    sunCol: 0x90e0ff,
+    sunInt: 1.85,
     sunPos: [-28, 18, 22],
-    hemiSky: 0x38bdf8,
-    hemiGround: 0x160f28,
-    hemiInt: 0.65,
-    exposure: 1.12,
+    hemiSky: 0x1e3a8a,
+    hemiGround: 0x0b0818,
+    hemiInt: 0.45,
+    exposure: 0.98,
   },
 ];
 let atmosIdx = 0;
@@ -365,10 +365,14 @@ function groundHeightAt(x, z){
   if (d < 4.2) return 0.62;
   if (d < 7.8) return 0.30;
   if (d < 15.5) return 0.04;
-  // Gentle organic rolling hills beyond the Sanctum valley
+  // Volcanic plateau around Obsidian Boss Arena
+  const dBoss = Math.hypot(x - 24.0, z + 18.0);
   const hill = Math.max(0, (d - 16.0) * 0.075);
   const wave = Math.sin(x * 0.065) * Math.cos(z * 0.065) * 1.45 + Math.sin(x * 0.13 - z * 0.09) * 0.55;
-  return Math.max(-0.2, Math.min(7.5, hill + wave * Math.min(1.0, (d - 15.0) / 14.0)));
+  const yBase = Math.max(-0.2, Math.min(7.5, hill + wave * Math.min(1.0, (d - 15.0) / 14.0)));
+  if (dBoss < 11.8) return 1.05;
+  if (dBoss < 15.8) { const t = (dBoss - 11.8) / 4.0; return 1.05 * (1 - t) + yBase * t; }
+  return yBase;
 }
 
 const terrainGeo = new THREE.PlaneGeometry(240, 240, 96, 96);
@@ -681,13 +685,14 @@ const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, pha
   const col = new THREE.Color();
   for (let i = 0; i < GRASS_COUNT; i++) {
     let x = 0, z = 0;
-    for (let tries = 0; tries < 10; tries++) {
+    for (let tries = 0; tries < 24; tries++) {
       const ang = rnd() * Math.PI * 2;
       const rad = 17.5 + rnd() * 44.0;
       x = Math.cos(ang) * rad;
       z = Math.sin(ang) * rad;
-      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0) break;
+      if (Math.abs(x) > 3.0 && Math.abs(z) > 3.0 && Math.hypot(x - 24.0, z + 18.0) > 15.5 && Math.hypot(x - 5.4, z - 7.6) > 8.5) break;
     }
+    if (Math.hypot(x - 24.0, z + 18.0) < 15.5 || Math.hypot(x - 5.4, z - 7.6) < 8.5) { x = -34.0; z = 26.0; }
     const y = groundHeightAt(x, z);
     const sc = 0.75 + rnd() * 0.95;
     const ph = rnd() * Math.PI * 2;
@@ -1396,20 +1401,20 @@ function buildEnemy3D(enemy){
 
 // Obsidian Volcanic Boss Arena combat floor
 {
-  const arenaY = groundHeightAt(24.0, -18.0) + 0.04;
+  const arenaY = groundHeightAt(24.0, -18.0) + 0.02;
   const arenaFloor = new THREE.Mesh(
-    new THREE.CircleGeometry(14.5, 48),
+    new THREE.CircleGeometry(11.6, 48),
     new THREE.MeshStandardMaterial({ color: 0x16121d, roughness: 0.85, metalness: 0.25 })
   );
   arenaFloor.rotation.x = -Math.PI / 2;
   arenaFloor.position.set(24.0, arenaY, -18.0);
   scene.add(arenaFloor);
   const lavaRing = new THREE.Mesh(
-    new THREE.RingGeometry(13.2, 14.1, 48),
+    new THREE.RingGeometry(10.6, 11.35, 48),
     new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: 0xff5a1f, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.1, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
   );
   lavaRing.rotation.x = -Math.PI / 2;
-  lavaRing.position.set(24.0, arenaY + 0.02, -18.0);
+  lavaRing.position.set(24.0, arenaY + 0.015, -18.0);
   scene.add(lavaRing);
 }
 
@@ -2716,23 +2721,23 @@ window.__cereCameraPreset = (preset) => {
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
-    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.55;
-    goalTarget = target = [playerX, playerY + 1.24, playerZ];
-    yaw = -2.55; pitch = 0.08; dist = 2.25;
+    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.15;
+    goalTarget = target = [playerX, playerY + 1.26, playerZ];
+    yaw = -2.15; pitch = 0.05; dist = 2.05;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.62, starterCar.z];
-    yaw = -2.95; pitch = 0.08; dist = 2.85;
+    yaw = -2.65; pitch = 0.05; dist = 2.70;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
-    playerX = 22.2; playerZ = -19.8; playerY = groundHeightAt(playerX, playerZ);
+    playerX = 25.4; playerZ = -16.6; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [23.1, groundHeightAt(23.1, -18.9) + 1.35, -18.9];
-    yaw = -2.45; pitch = 0.14; dist = 5.1;
+    goalTarget = target = [24.7, groundHeightAt(24.7, -17.3) + 1.35, -17.3];
+    yaw = 0.52; pitch = 0.12; dist = 4.6;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
@@ -3113,6 +3118,11 @@ requestAnimationFrame(animate);
 
 
 def build_three_pbr_js() -> str:
+    """Return the complete Three.js PBR engine script body (alias for render_three_pbr_engine_js)."""
+    return render_three_pbr_engine_js()
+
+
+def render_three_pbr_module_js() -> str:
     """Return the complete Three.js PBR engine script body (alias for render_three_pbr_engine_js)."""
     return render_three_pbr_engine_js()
 
