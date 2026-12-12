@@ -53,7 +53,10 @@ pub use sandbox::{SandboxPolicy, VerifiedSandbox};
 pub use schedule::{apply_schedule_and_verify, parametric_fuzz_lengths, ScheduleDirective, ScheduledArtifact};
 pub use spec::{lower_memory_model, select_op_spec, MetalOpSpec};
 pub use unified_abi::AxonVal;
-pub use verify::{verify_module, verify_module_strict, RuleId, VerifyDiagnostic, VerifyReport};
+pub use verify::{
+    compute_gfx11_waitcnt_plan, verify_module, verify_module_strict, Gfx11WaitPlan, RuleId,
+    VerifyDiagnostic, VerifyReport,
+};
 
 /// Compile a PolyIR module through V1–V15 static verification and zero-LLVM RDNA 3.5 gfx1151 emission.
 ///
@@ -2231,5 +2234,101 @@ def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
         );
     }
 
+}
+
+#[cfg(test)]
+mod test_wave7 {
+    use super::*;
+    use crate::ir::TokenKind;
+
+    #[test]
+    fn test_wave7_gfx11_fifo_waitcnt_depth_planner() {
+        // --- Vm tests ---
+        let vmtokens = vec![
+            ("t0".to_string(), TokenKind::Vm { seq: 0 }),
+            ("t1".to_string(), TokenKind::Vm { seq: 1 }),
+        ];
+        // Await only t0: one younger unawaited Vm -> vmcnt = 1
+        let plan = compute_gfx11_waitcnt_plan(&vmtokens, &["t0".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(1), "awaiting t0 should leave vmcnt=1");
+
+        // Await both t0,t1 -> vmcnt = 0
+        let plan = compute_gfx11_waitcnt_plan(&vmtokens, &["t0".to_string(), "t1".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(0), "awaiting both should yield vmcnt=0");
+
+        // Await t1 alone -> vmcnt = 0 (t0 is older, not counted)
+        let plan = compute_gfx11_waitcnt_plan(&vmtokens, &["t1".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(0), "awaiting t1 alone should yield vmcnt=0");
+
+        // --- Vs tests ---
+        let vstokens = vec![
+            ("s0".to_string(), TokenKind::Vs { seq: 0 }),
+            ("s1".to_string(), TokenKind::Vs { seq: 1 }),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&vstokens, &["s0".to_string()]).unwrap();
+        assert_eq!(plan.vscnt, Some(1), "awaiting s0 should leave vscnt=1");
+
+        let plan = compute_gfx11_waitcnt_plan(&vstokens, &["s1".to_string()]).unwrap();
+        assert_eq!(plan.vscnt, Some(0), "awaiting s1 should yield vscnt=0");
+
+        // --- Pure Lds FIFO ---
+        let ldtokens = vec![
+            ("l0".to_string(), TokenKind::Lds { seq: 0 }),
+            ("l1".to_string(), TokenKind::Lds { seq: 1 }),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&ldtokens, &["l0".to_string()]).unwrap();
+        assert_eq!(plan.lgkmcnt, Some(1), "awaiting l0 pure-Lds should leave lgkmcnt=1");
+        assert!(!plan.forced_lgkm_zero_mixed, "pure Lds should not force mixed zero");
+
+        // --- Mixed Lds + Smem ---
+        let mixed = vec![
+            ("l0".to_string(), TokenKind::Lds { seq: 0 }),
+            ("sm0".to_string(), TokenKind::Smem),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&mixed, &["l0".to_string()]).unwrap();
+        assert_eq!(plan.lgkmcnt, Some(0), "mixed Lds+Smem should force lgkmcnt=0");
+        assert!(plan.forced_lgkm_zero_mixed, "mixed should set forced_lgkm_zero_mixed=true");
+
+        // --- Unknown awaited token returns Err ---
+        let result = compute_gfx11_waitcnt_plan(&vmtokens, &["unknown".to_string()]);
+        assert!(result.is_err(), "unknown awaited token should return Err");
+
+        // --- Non-contiguous awaits (review finding #1) ---
+        // live = [t0(Vm,0), t1(Vm,1), t2(Vm,2)], awaited = ["t0", "t2"]
+        // max_awaited_seq=2, t1 has seq=1 which is NOT > 2, so vmcnt=0
+        let noncontig = vec![
+            ("t0".to_string(), TokenKind::Vm { seq: 0 }),
+            ("t1".to_string(), TokenKind::Vm { seq: 1 }),
+            ("t2".to_string(), TokenKind::Vm { seq: 2 }),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&noncontig, &["t0".to_string(), "t2".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(0), "non-contiguous awaits: t1 not younger than max awaited");
+
+        // --- Unsorted live_tokens ---
+        // live = [t2(Vm,2), t0(Vm,0), t1(Vm,1)], awaited = ["t0", "t2"]
+        // max_awaited_seq=2, only unawaited token is t1 with seq=1 (not > 2), vmcnt=0
+        let unsorted = vec![
+            ("t2".to_string(), TokenKind::Vm { seq: 2 }),
+            ("t0".to_string(), TokenKind::Vm { seq: 0 }),
+            ("t1".to_string(), TokenKind::Vm { seq: 1 }),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&unsorted, &["t0".to_string(), "t2".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(0), "unsorted tokens: t1 not younger than max awaited seq=2");
+
+        // --- Mixed live token classes: only one class awaited ---
+        // live = [t0(Vm), l0(Lds)], awaited = ["l0"] -> vmcnt=None, lgkmcnt=Some(0) (pure Lds)
+        let mixed_classes = vec![
+            ("t0".to_string(), TokenKind::Vm { seq: 0 }),
+            ("l0".to_string(), TokenKind::Lds { seq: 0 }),
+        ];
+        let plan = compute_gfx11_waitcnt_plan(&mixed_classes, &["l0".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, None, "Vm not awaited: vmcnt should be None");
+        assert_eq!(plan.lgkmcnt, Some(0), "Lds awaited alone: lgkmcnt should be Some(0)");
+
+        // Same but await the Vm instead: vmcnt=Some(0), lgkmcnt=None
+        let plan = compute_gfx11_waitcnt_plan(&mixed_classes, &["t0".to_string()]).unwrap();
+        assert_eq!(plan.vmcnt, Some(0), "Vm awaited: vmcnt should be Some(0)");
+        assert_eq!(plan.lgkmcnt, None, "Lds not awaited: lgkmcnt should be None");
+    }
 }
 

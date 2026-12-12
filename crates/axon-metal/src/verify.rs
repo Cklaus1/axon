@@ -2886,3 +2886,92 @@ fn verify_block(
         }
     }
 }
+
+/// GFX11 static FIFO waitcnt depth plan (Wave 7, §5.3 / V4 / V10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gfx11WaitPlan {
+    pub vmcnt: Option<u8>,
+    pub vscnt: Option<u8>,
+    pub lgkmcnt: Option<u8>,
+    pub forced_lgkm_zero_mixed: bool,
+}
+
+fn fifo_depth(tokens: &[(String, TokenKind)], awaited: &[String], kind: u8) -> Option<u8> {
+    // Pass 1: find the maximum seq among all awaited tokens of the given kind.
+    let mut max_awaited_seq: Option<u32> = None;
+    for (name, tok) in tokens {
+        let seq = match (kind, tok) {
+            (0, TokenKind::Vm { seq }) => *seq,
+            (1, TokenKind::Vs { seq }) => *seq,
+            (2, TokenKind::Lds { seq }) => *seq,
+            _ => continue,
+        };
+        if awaited.iter().any(|a| a == name) {
+            if max_awaited_seq.map_or(true, |m| seq > m) {
+                max_awaited_seq = Some(seq);
+            }
+        }
+    }
+
+    // If no awaited token of this kind exists, return None (caller handles it).
+    let max_seq = max_awaited_seq?;
+
+    // Pass 2: count unawaited tokens whose seq > max_awaited_seq.
+    let mut unawaited_younger: u32 = 0;
+    for (name, tok) in tokens {
+        let seq = match (kind, tok) {
+            (0, TokenKind::Vm { seq }) => *seq,
+            (1, TokenKind::Vs { seq }) => *seq,
+            (2, TokenKind::Lds { seq }) => *seq,
+            _ => continue,
+        };
+        if !awaited.iter().any(|a| a == name) && seq > max_seq {
+            unawaited_younger += 1;
+        }
+    }
+
+    if unawaited_younger > 63 {
+        Some(0)
+    } else {
+        Some(unawaited_younger as u8)
+    }
+}
+
+pub fn compute_gfx11_waitcnt_plan(
+    live_tokens: &[(String, TokenKind)],
+    awaited: &[String],
+) -> Result<Gfx11WaitPlan> {
+    for name in awaited {
+        if !live_tokens.iter().any(|(n, _)| n == name) {
+            return Err(MetalError::EmitError {
+                target: "gfx1151".into(),
+                msg: format!("awaited token `{name}` not found in live_tokens"),
+            });
+        }
+    }
+
+    let vmcnt = fifo_depth(live_tokens, awaited, 0);
+
+    let vscnt = fifo_depth(live_tokens, awaited, 1);
+
+    let (lgkmcnt, forced_lgkm_zero_mixed) = {
+        let has_lds = live_tokens.iter().any(|(_, t)| matches!(t, TokenKind::Lds { .. }));
+        let has_smem = live_tokens.iter().any(|(_, t)| matches!(t, TokenKind::Smem));
+        let any_awaited_lds_smem = awaited.iter().any(|a|
+            live_tokens.iter().any(|(n, t)|
+                n == a && matches!(t, TokenKind::Lds { .. } | TokenKind::Smem)
+            )
+        );
+        if !any_awaited_lds_smem {
+            (None, false)
+        } else if has_smem && has_lds {
+            (Some(0), true)
+        } else if has_smem {
+            (Some(0), false)
+        } else {
+            (fifo_depth(live_tokens, awaited, 2), false)
+        }
+    };
+
+    Ok(Gfx11WaitPlan { vmcnt, vscnt, lgkmcnt, forced_lgkm_zero_mixed })
+}
