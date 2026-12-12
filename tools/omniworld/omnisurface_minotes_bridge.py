@@ -15,6 +15,8 @@ import argparse
 import base64
 import datetime as _dt
 import hashlib
+import io
+import zipfile
 import json
 import os
 import re
@@ -95,6 +97,22 @@ CREATE TABLE IF NOT EXISTS properties (
 ALLOWED_CARD_COLORS: frozenset[str] = frozenset({
     "default", "butter", "sage", "sky", "lavender", "peach",
 })
+
+# Google Keep Takeout color mapping (user-friendly names -> MiNotes card_color)
+KEEP_COLOR_MAP: dict[str, str] = {
+    "YELLOW": "butter",
+    "GREEN": "sage",
+    "TEAL": "sage",
+    "BLUE": "sky",
+    "CERULEAN": "sky",
+    "PURPLE": "lavender",
+    "PINK": "lavender",
+    "RED": "peach",
+    "ORANGE": "peach",
+    "BROWN": "peach",
+    "GRAY": "peach",
+    "DEFAULT": "default",
+}
 ALLOWED_CARD_THEMES: frozenset[str] = frozenset({"none", "groceries", "travel", "food", "notes"})
 
 # Wave 2 (Google Keep Superpowers): media vault + vision OCR + Mel hand-off.
@@ -1156,6 +1174,314 @@ class MiNotesBridge:
                     conn.close()
         raise ValueError(f"Unsupported batch action: {act}")
 
+    def import_google_keep_takeout(
+        self,
+        *,
+        data_b64: str,
+        filename: str = "takeout.zip",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        raw_b64 = str(data_b64 or "").strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 takeout payload: {exc}") from exc
+        if not raw_bytes:
+            raise ValueError("Empty takeout file")
+        if len(raw_bytes) > 25 * 1024 * 1024:
+            raise ValueError("Takeout file exceeds 25 MB limit")
+
+        notes_json: list[dict[str, Any]] = []
+        attachments_map: dict[str, bytes] = {}
+        fname_low = str(filename or "").lower()
+
+        if fname_low.endswith(".zip") or raw_bytes[:2] == b"PK":
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"Invalid ZIP archive: {exc}") from exc
+            total_uncompressed = 0
+            with zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    norm = info.filename.replace("\\", "/")
+                    if norm.startswith("/") or ".." in norm.split("/"):
+                        continue
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > 25 * 1024 * 1024:
+                        raise ValueError("Uncompressed archive exceeds 25 MB safety cap")
+                    base = norm.rsplit("/", 1)[-1]
+                    if not base:
+                        continue
+                    content = zf.read(info)
+                    if base.lower().endswith(".json"):
+                        try:
+                            parsed = json.loads(content.decode("utf-8"))
+                            if isinstance(parsed, dict):
+                                notes_json.append(parsed)
+                            elif isinstance(parsed, list):
+                                notes_json.extend([x for x in parsed if isinstance(x, dict)])
+                        except Exception:
+                            continue
+                    else:
+                        attachments_map[base] = content
+        else:
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Invalid Keep JSON: {exc}") from exc
+            if isinstance(parsed, dict):
+                notes_json.append(parsed)
+            elif isinstance(parsed, list):
+                notes_json.extend([x for x in parsed if isinstance(x, dict)])
+            else:
+                raise ValueError("Expected Google Keep JSON object or array")
+
+        valid_notes = [n for n in notes_json if not n.get("isTrashed")]
+        if dry_run:
+            checklist_count = sum(1 for n in valid_notes if isinstance(n.get("listContent"), list) and n["listContent"])
+            att_count = sum(len(n.get("attachments") or []) for n in valid_notes)
+            return {
+                "ok": True,
+                "schema": SCHEMA,
+                "dry_run": True,
+                "note_count": len(valid_notes),
+                "checklist_count": checklist_count,
+                "attachment_count": att_count,
+                "sample_titles": [str(n.get("title") or "(Untitled)")[:60] for n in valid_notes[:8]],
+            }
+
+        imported_ids: list[str] = []
+        imported_attachments = 0
+        for n in valid_notes[:500]:
+            raw_title = str(n.get("title") or "").strip()
+            blocks_to_add: list[str] = []
+            list_items = n.get("listContent")
+            if isinstance(list_items, list) and list_items:
+                for item in list_items:
+                    if not isinstance(item, dict):
+                        continue
+                    txt = str(item.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    mark = "x" if item.get("isChecked") else " "
+                    blocks_to_add.append(f"- [{mark}] {txt}")
+            text_body = str(n.get("textContent") or "").strip()
+            if text_body:
+                for ln in text_body.splitlines():
+                    if ln.strip():
+                        blocks_to_add.append(ln.strip())
+            for ann in (n.get("annotations") or []):
+                if isinstance(ann, dict) and ann.get("url"):
+                    url = str(ann["url"]).strip()
+                    if url.startswith(("http://", "https://")) and not any(url in b for b in blocks_to_add):
+                        blocks_to_add.append(url)
+            labels = [
+                re.sub(r"[^A-Za-z0-9_-]+", "", str(lb.get("name") or "").strip())
+                for lb in (n.get("labels") or [])
+                if isinstance(lb, dict) and lb.get("name")
+            ]
+            labels = [lb for lb in labels if lb]
+            if labels:
+                blocks_to_add.append(" ".join(f"#{lb}" for lb in labels))
+
+            first_text = blocks_to_add[0] if blocks_to_add else f"Keep Note {len(imported_ids) + 1}"
+            clean_title = assert_safe_text(
+                (raw_title or re.sub(r"^- \[[ xX]\] ", "", first_text))[:110] or "Keep Note",
+                "keep_title",
+            )
+            now = _now_iso()
+            with self._lock:
+                conn = self._connect()
+                try:
+                    pid = str(uuid.uuid4())
+                    title_use = clean_title
+                    if conn.execute("SELECT 1 FROM pages WHERE title = ?", (title_use,)).fetchone() is not None:
+                        title_use = f"{clean_title[:98]} ({pid[:6]})"
+                    conn.execute(
+                        """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                           VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                        (pid, title_use, now, now),
+                    )
+                    for idx, btxt in enumerate(blocks_to_add, start=1):
+                        safe_b = assert_safe_text(btxt[:3800], "keep_block")
+                        conn.execute(
+                            """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                               VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                            (str(uuid.uuid4()), pid, float(idx), safe_b, now, now),
+                        )
+                    color_mapped = KEEP_COLOR_MAP.get(str(n.get("color") or "DEFAULT").upper(), "default")
+                    if color_mapped != "default":
+                        self._upsert_page_property(conn, pid, "card_color", color_mapped, now)
+                    if n.get("isPinned"):
+                        self._upsert_page_property(conn, pid, "pinned", "1", now)
+                    if n.get("isArchived"):
+                        self._upsert_page_property(conn, pid, "archived", "1", now)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            for att in (n.get("attachments") or []):
+                if not isinstance(att, dict):
+                    continue
+                fp = str(att.get("filePath") or "").replace("\\", "/").rsplit("/", 1)[-1]
+                mime = str(att.get("mimetype") or "image/png").lower()
+                if fp and fp in attachments_map and mime in _MIME_TO_EXT:
+                    try:
+                        self.attach_media(
+                            filename=fp,
+                            mime=mime,
+                            data_b64=base64.b64encode(attachments_map[fp]).decode("ascii"),
+                            page_id=pid,
+                        )
+                        imported_attachments += 1
+                    except Exception:
+                        pass
+            imported_ids.append(pid)
+
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "imported_notes": len(imported_ids),
+            "imported_attachments": imported_attachments,
+            "page_ids": imported_ids,
+        }
+
+    def auto_tidy_with_mel(self, *, days: int = 7, apply: bool = False) -> dict[str, Any]:
+        ov = self.get_overview(page_limit=100, task_limit=50)
+        pages = list(ov.get("pages") or [])
+        if int(days) > 0:
+            cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent = [p for p in pages if str(p.get("updated_at") or "") >= cutoff]
+            if recent:
+                pages = recent
+
+        def _toks(p: dict[str, Any]) -> set[str]:
+            raw = f"{p.get('title', '')} " + " ".join(str(b.get("content", "")) for b in (p.get("blocks") or [])[:6])
+            return {w for w in re.findall(r"[a-z0-9]{3,}", raw.lower()) if w not in ("todo", "done", "doing", "the", "and", "for", "with")}
+
+        tok_map = {p["id"]: _toks(p) for p in pages}
+        duplicates: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for i, a in enumerate(pages):
+            ta = tok_map[a["id"]]
+            if not ta:
+                continue
+            for b in pages[i + 1:]:
+                tb = tok_map[b["id"]]
+                if not tb:
+                    continue
+                inter = len(ta & tb)
+                union = len(ta | tb)
+                sim = (inter / union) if union else 0.0
+                if sim >= 0.65:
+                    pair = (a["id"], b["id"])
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        duplicates.append({
+                            "a_id": a["id"],
+                            "a_title": a["title"],
+                            "b_id": b["id"],
+                            "b_title": b["title"],
+                            "similarity": round(sim, 2),
+                        })
+
+        cluster_buckets: dict[str, list[dict[str, str]]] = {}
+        topic_keywords = {
+            "travel": ("flight", "passport", "hotel", "pack", "trip", "airport"),
+            "groceries": ("milk", "eggs", "bread", "grocery", "coffee", "fruit"),
+            "engineering": ("deploy", "repo", "bug", "test", "code", "api", "build", "android"),
+            "planning": ("meeting", "agenda", "roadmap", "review", "sprint", "budget"),
+        }
+        for p in pages:
+            assigned = ""
+            if p.get("tags"):
+                assigned = str(p["tags"][0]).lower()
+            else:
+                ptoks = tok_map[p["id"]]
+                for topic, kws in topic_keywords.items():
+                    if any(k in ptoks for k in kws):
+                        assigned = topic
+                        break
+            if assigned:
+                cluster_buckets.setdefault(assigned, []).append({"id": p["id"], "title": p["title"]})
+        clusters = [
+            {"topic": topic, "count": len(items), "pages": items}
+            for topic, items in sorted(cluster_buckets.items(), key=lambda kv: -len(kv[1]))
+            if len(items) >= 2
+        ]
+
+        checklist_candidates: list[dict[str, Any]] = []
+        for p in pages:
+            blks = p.get("blocks") or []
+            if any(b.get("is_task") for b in blks):
+                continue
+            plain_short = [b for b in blks if len(str(b.get("content", "")).strip()) <= 120 and not str(b.get("content", "")).startswith("![")]
+            if len(plain_short) >= 3:
+                checklist_candidates.append({"page_id": p["id"], "title": p["title"], "line_count": len(plain_short)})
+
+        applied_actions: list[str] = []
+        if apply:
+            for cand in checklist_candidates[:10]:
+                self.toggle_checkboxes(cand["page_id"])
+                applied_actions.append(f"checklist:{cand['title']}")
+            for cl in clusters[:8]:
+                untagged = [
+                    it["id"] for it in cl["pages"]
+                    if cl["topic"] not in [t.lower() for t in (next((p.get("tags", []) for p in pages if p["id"] == it["id"]), []))]
+                ]
+                if untagged:
+                    self.batch_action(untagged, "tag", cl["topic"])
+                    applied_actions.append(f"tag:#{cl['topic']}({len(untagged)})")
+
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "dry_run": not apply,
+            "applied": bool(apply),
+            "scanned_notes": len(pages),
+            "duplicates": duplicates[:15],
+            "clusters": clusters[:10],
+            "checklist_candidates": checklist_candidates[:10],
+            "applied_actions": applied_actions,
+            "summary": f"Scanned {len(pages)} notes: {len(duplicates)} duplicate pair(s), {len(clusters)} topic cluster(s), {len(checklist_candidates)} checklist candidate(s).",
+        }
+
+    def get_widget_feed(self, *, limit: int = 5, show_recent: bool = True) -> dict[str, Any]:
+        capped = max(1, min(15, int(limit)))
+        if not show_recent:
+            return {
+                "ok": True,
+                "schema": SCHEMA,
+                "show_recent": False,
+                "limit": capped,
+                "notes": [],
+            }
+        ov = self.get_overview(page_limit=capped, task_limit=5)
+        items = []
+        for p in (ov.get("pages") or [])[:capped]:
+            blks = p.get("blocks") or []
+            snippet = str(blks[0].get("text") or blks[0].get("content") or "")[:90] if blks else ""
+            items.append({
+                "id": p["id"],
+                "title": p["title"],
+                "snippet": snippet,
+                "pinned": bool(p.get("pinned")),
+                "card_color": p.get("card_color", "default"),
+                "reminder_at": p.get("reminder_at", ""),
+                "deep_link": f"minotes://note?id={p['id']}",
+            })
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "show_recent": True,
+            "limit": capped,
+            "notes": items,
+        }
+
 
 _BRIDGE_SINGLETON: MiNotesBridge | None = None
 _BRIDGE_LOCK = threading.Lock()
@@ -1301,6 +1627,44 @@ def run_self_test() -> dict[str, Any]:
             and "sprint" in trip_pg["tags"]
         )
         if not checks["keep_wave3_all_6_features_ok"]:
+            wrong_acc += 1
+
+        # 8. Keep Wave 4: Google Keep Takeout .zip import, Mel Auto-Tidy, Android Widget Feed
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            keep_note = {
+                "title": "Costco Run",
+                "color": "GREEN",
+                "isPinned": True,
+                "isArchived": False,
+                "isTrashed": False,
+                "listContent": [
+                    {"text": "Coffee beans", "isChecked": False},
+                    {"text": "Almond milk", "isChecked": True},
+                ],
+                "labels": [{"name": "groceries"}],
+                "attachments": [{"filePath": "photo.png", "mimetype": "image/png"}],
+            }
+            zf.writestr("Takeout/Keep/Costco.json", json.dumps(keep_note))
+            zf.writestr("Takeout/Keep/photo.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        z_b64 = base64.b64encode(zbuf.getvalue()).decode("ascii")
+        tk_dry = br.import_google_keep_takeout(data_b64=z_b64, filename="takeout.zip", dry_run=True)
+        tk_real = br.import_google_keep_takeout(data_b64=z_b64, filename="takeout.zip", dry_run=False)
+        br.quick_capture("Milk\nEggs\nBread", title="Pantry List", mode="note")
+        tidy_dry = br.auto_tidy_with_mel(days=30, apply=False)
+        tidy_apply = br.auto_tidy_with_mel(days=30, apply=True)
+        wf_on = br.get_widget_feed(limit=3, show_recent=True)
+        wf_off = br.get_widget_feed(limit=3, show_recent=False)
+        checks["keep_wave4_takeout_autotidy_widget_ok"] = (
+            tk_dry["ok"] and tk_dry["dry_run"] and tk_dry["note_count"] == 1
+            and tk_real["ok"] and tk_real["imported_notes"] == 1 and tk_real["imported_attachments"] == 1
+            and tidy_dry["ok"] and tidy_dry["dry_run"] and len(tidy_dry["duplicates"]) >= 1
+            and tidy_apply["ok"] and tidy_apply["applied"]
+            and wf_on["ok"] and wf_on["show_recent"] is True and 1 <= len(wf_on["notes"]) <= 3
+            and wf_on["notes"][0]["deep_link"].startswith("minotes://note?id=")
+            and wf_off["ok"] and wf_off["show_recent"] is False and len(wf_off["notes"]) == 0
+        )
+        if not checks["keep_wave4_takeout_autotidy_widget_ok"]:
             wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

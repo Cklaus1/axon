@@ -8207,6 +8207,18 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/widget-feed" or self.path.startswith("/v1/omnisurface/minotes/widget-feed?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    lim = int((qs.get("limit") or ["5"])[0])
+                    show_raw = str((qs.get("show_recent") or ["1"])[0]).strip().lower()
+                    show_recent = show_raw not in ("0", "false", "no", "off")
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_bridge import get_minotes_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_bridge().get_widget_feed(limit=lim, show_recent=show_recent)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/widget-feed: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/omnisurface/minotes/asset/"):
                 try:
                     aid = self.path.split("/v1/omnisurface/minotes/asset/", 1)[1].split("?", 1)[0]
@@ -10082,6 +10094,8 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/omnisurface/minotes/toggle-checkboxes",
                 "/v1/omnisurface/minotes/batch",
                 "/v1/omnisurface/minotes/share",
+                "/v1/omnisurface/minotes/import-keep",
+                "/v1/omnisurface/minotes/auto-tidy",
             ):
                 raw_in = self.rfile.read(length)
                 try:
@@ -10163,6 +10177,17 @@ def make_handler(engine: FusenRouterEngine):
                             pids if isinstance(pids, list) else [],
                             str(body.get("action") or ""),
                             str(body.get("value") or ""),
+                        )
+                    elif self.path.endswith("/import-keep"):
+                        res = br.import_google_keep_takeout(
+                            data_b64=str(body.get("data_b64") or ""),
+                            filename=str(body.get("filename") or "takeout.zip"),
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
+                    elif self.path.endswith("/auto-tidy"):
+                        res = br.auto_tidy_with_mel(
+                            days=int(body.get("days", 7)),
+                            apply=bool(body.get("apply", False)),
                         )
                     else:
                         raw_items = body.get("items")

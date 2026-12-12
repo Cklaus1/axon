@@ -1273,12 +1273,16 @@ window.openMiNotesApp = async function(tab){
         <button type="button" class="btn sm primary" data-action-id="minotes_save_btn" onclick="captureMiNote(false)">Save</button>
       </div>
     </div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;" id="minotesTabs">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" id="minotesTabs">
       <button type="button" class="node-pill ${_minotesActiveTab==='cards'?'active':''}" data-action-id="minotes_tab_cards" onclick="openMiNotesApp('cards')">Cards</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='reminders'?'active':''}" data-action-id="minotes_tab_reminders" onclick="openMiNotesApp('reminders')">&#128276; Reminders</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" data-action-id="minotes_tab_today" onclick="openMiNotesApp('today')">Today</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
+      <button type="button" class="btn sm" data-action-id="minotes_autotidy_btn" onclick="runMiNotesAutoTidy(false)">&#10024; Auto-Tidy (Mel)</button>
+      <button type="button" class="btn sm" data-action-id="minotes_import_keep_btn" onclick="triggerMiNotesKeepImport()">&#128230; Import Keep</button>
+      <input id="minotesKeepImportFile" type="file" accept=".zip,.json" style="display:none;" onchange="handleMiNotesKeepImportFile(this)" />
     </div>
+    <div id="mnAutoTidyPanel"></div>
     <div id="mnFilterChips" class="mn-chips"></div>
     <div id="mnBatchBar"></div>
     <div id="minotesBody" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">
@@ -1614,6 +1618,75 @@ window.mnCardTouchEnd = function(ev, pageId){
   const dx = ev.changedTouches[0].clientX - _minotesSwipeStartX;
   _minotesSwipeCardId = '';
   if (Math.abs(dx) >= 96) window.archiveMiNotePage(pageId);
+};
+
+window.runMiNotesAutoTidy = async function(apply){
+  const panel = document.getElementById('mnAutoTidyPanel');
+  const note = document.getElementById('minotesNote');
+  if (panel && !apply) panel.innerHTML = '<div class="sc-meta">Mel is scanning recent notes for duplicates, clusters &amp; checklists...</div>';
+  try {
+    const r = await fetch('/v1/omnisurface/minotes/auto-tidy', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ days: 14, apply: !!apply }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      if (note) note.textContent = d.error || 'Auto-Tidy failed';
+      return;
+    }
+    if (apply) {
+      if (note) note.textContent = `Auto-Tidy applied (${(d.applied_actions || []).length} actions): ${d.summary}`;
+      await window.openMiNotesApp('cards');
+      return;
+    }
+    if (panel) {
+      const dups = (d.duplicates || []).slice(0, 4).map(x => `<div>&bull; Duplicate: <strong>${esc(x.a_title)}</strong> &harr; <strong>${esc(x.b_title)}</strong> (${Math.round(x.similarity*100)}%)</div>`).join('');
+      const cls = (d.clusters || []).slice(0, 4).map(c => `<div>&bull; Cluster <strong>#${esc(c.topic)}</strong>: ${c.count} notes</div>`).join('');
+      const cands = (d.checklist_candidates || []).slice(0, 4).map(c => `<div>&bull; Convert to checklist: <strong>${esc(c.title)}</strong> (${c.line_count} lines)</div>`).join('');
+      panel.innerHTML = `<div class="mn-batch-bar" style="flex-direction:column;align-items:stretch;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>&#10024; Mel Auto-Tidy Ghost Preview</strong>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn sm primary" onclick="runMiNotesAutoTidy(true)">Apply Plan</button>
+            <button type="button" class="btn sm" onclick="document.getElementById('mnAutoTidyPanel').innerHTML=''">Close</button>
+          </div>
+        </div>
+        <div class="sc-meta">${esc(d.summary)}</div>
+        ${dups || cls || cands ? `<div style="font-size:11.5px;display:flex;flex-direction:column;gap:3px;">${dups}${cls}${cands}</div>` : '<div class="sc-meta">Your board is already spotless!</div>'}
+      </div>`;
+    }
+  } catch (e) {
+    if (note) note.textContent = `Auto-Tidy error: ${e.message || e}`;
+  }
+};
+
+window.triggerMiNotesKeepImport = function(){
+  const inp = document.getElementById('minotesKeepImportFile');
+  if (inp) inp.click();
+};
+
+window.handleMiNotesKeepImportFile = function(input){
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const note = document.getElementById('minotesNote');
+  if (note) note.textContent = `Importing Google Keep Takeout (${file.name})...`;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const r = await fetch('/v1/omnisurface/minotes/import-keep', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ filename: file.name || 'takeout.zip', data_b64: String(reader.result || ''), dry_run: false }),
+      });
+      const d = await r.json();
+      if (note) note.textContent = d.ok
+        ? `Imported ${d.imported_notes} Google Keep note(s) + ${d.imported_attachments} attachment(s)!`
+        : (d.error || 'Import failed');
+      if (d.ok) await window.openMiNotesApp('cards');
+    } catch (e) {
+      if (note) note.textContent = `Keep import error: ${e.message || e}`;
+    }
+  };
+  reader.readAsDataURL(file);
 };
 
 window.captureMiNote = async function(dryRun){
