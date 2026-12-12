@@ -1128,6 +1128,7 @@ window.addEventListener('resize', () => { if (_mpActiveMarks.length) renderMiPoi
 
 /* ─── Native MiNotes Pluggable Frontend Tile (Google Keep Mode + Superpowers) ─── */
 let _minotesActiveTab = 'cards';
+let _minotesSuiteSub = 'ask';
 let _minotesIdReveal = false;
 let _minotesSigDrawing = false;
 let _minotesSigPageB64 = '';
@@ -1283,6 +1284,7 @@ window.openMiNotesApp = async function(tab){
       <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='sign'?'active':''}" data-action-id="minotes_tab_sign" onclick="openMiNotesApp('sign')">&#9997; Sign PDF</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='idvault'?'active':''}" data-action-id="minotes_tab_idvault" onclick="openMiNotesApp('idvault')">&#128274; ID Vault</button>
+      <button type="button" class="node-pill ${_minotesActiveTab==='suite'?'active':''}" data-action-id="minotes_tab_suite" onclick="openMiNotesApp('suite')">&#128640; Suite</button>
       <button type="button" class="btn sm" data-action-id="minotes_autotidy_btn" onclick="runMiNotesAutoTidy(false)">&#10024; Auto-Tidy (Mel)</button>
       <button type="button" class="btn sm" data-action-id="minotes_import_keep_btn" onclick="triggerMiNotesKeepImport()">&#128230; Import Keep</button>
       <input id="minotesKeepImportFile" type="file" accept=".zip,.json" style="display:none;" onchange="handleMiNotesKeepImportFile(this)" />
@@ -1331,7 +1333,108 @@ window.openMiNotesApp = async function(tab){
       }
     }
     if (!body) return;
-    if (_minotesActiveTab === 'sign') {
+    if (_minotesActiveTab === 'suite') {
+      const subs = [['ask','Ask Vault'],['meeting','Meeting'],['receipts','Receipts'],['clipper','Clip / Email'],['history','History & Sync'],['export','Export / SignReq']];
+      let subHtml = `<div class="mn-chips">${subs.map(([k, lbl]) =>
+        `<button type="button" class="mn-chip${_minotesSuiteSub===k?' active':''}" onclick="openMiNotesSuiteSub('${k}')">${lbl}</button>`
+      ).join('')}</div>`;
+      if (_minotesSuiteSub === 'ask') {
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <strong>Universal Search (PDFs, OCR, Voice, Notes) + Ask My Vault (Mel)</strong>
+            <div class="mn-capture-row">
+              <input id="mnAskVaultIn" type="text" placeholder="Ask Mel anything across notes, PDFs, receipts &amp; OCR..." />
+              <button type="button" class="btn sm primary" onclick="askMiNotesVault()">Ask Mel</button>
+            </div>
+            <div id="mnAskVaultOut" class="sc-meta">Indexes notes, attached PDFs, OCR captions, receipts &amp; voice transcripts via FTS5.</div>
+          </div>`;
+      } else if (_minotesSuiteSub === 'meeting') {
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <strong>1-Click Meeting Mode (Transcript &rarr; Summary + Action Items)</strong>
+            <div class="mn-capture-row">
+              <input id="mnMtgTitle" type="text" placeholder="Meeting title (e.g. Weekly Sync)" />
+              <input id="mnMtgAtt" type="text" placeholder="Attendees" />
+            </div>
+            <textarea id="mnMtgText" rows="3" style="background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:7px;" placeholder="Paste or dictate transcript / rough bullets..."></textarea>
+            <div class="mn-capture-row">
+              <button type="button" class="btn sm primary" onclick="submitMiNotesMeeting()">Generate Summary &amp; Action Items</button>
+            </div>
+            <div id="mnMtgOut" class="sc-meta"></div>
+          </div>`;
+      } else if (_minotesSuiteSub === 'receipts') {
+        const led = await (await fetch('/v1/omnisurface/minotes/ledger')).json();
+        const rows = led.entries || [];
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <div class="tl-top"><strong>Smart Receipts &amp; Warranties Ledger</strong><span class="pill ok">Total $${Number(led.total_amount || 0).toFixed(2)} (${led.count || 0})</span></div>
+            <div class="mn-capture-row">
+              <input id="mnLedVendor" type="text" placeholder="Vendor (or paste receipt text below)" />
+              <input id="mnLedAmt" type="number" step="0.01" placeholder="Amount $" style="max-width:110px;" />
+              <input id="mnLedCat" type="text" placeholder="Category" value="general" style="max-width:110px;" />
+              <input id="mnLedWar" type="date" title="Warranty expiry" />
+            </div>
+            <div class="mn-capture-row">
+              <input id="mnLedRaw" type="text" placeholder="Optional raw OCR receipt text (auto-parses vendor, date &amp; total)" />
+              <button type="button" class="btn sm primary" onclick="saveMiNotesLedger()">Add Row</button>
+              <a class="btn sm" href="/v1/omnisurface/minotes/ledger-csv" download="minotes_ledger.csv" style="text-decoration:none;display:inline-flex;align-items:center;">CSV</a>
+            </div>
+            ${rows.slice(0, 6).map(r => `<div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;"><span><strong>${esc(r.vendor)}</strong> · ${esc(r.entry_date)} · ${esc(r.category)}</span><span>$${Number(r.amount).toFixed(2)}</span></div>`).join('') || '<div class="sc-meta">No ledger entries yet.</div>'}
+          </div>`;
+      } else if (_minotesSuiteSub === 'clipper') {
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <strong>Web Clipper &amp; Email-to-MiNotes Inbox</strong>
+            <div class="mn-capture-row">
+              <input id="mnClipUrl" type="url" placeholder="https://... article URL to clip" />
+              <input id="mnClipTitle" type="text" placeholder="Title (optional)" />
+              <button type="button" class="btn sm primary" onclick="clipMiNotesUrl()">Clip</button>
+            </div>
+            <textarea id="mnEmailRaw" rows="3" style="background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:7px;" placeholder="Paste confirmation email or raw RFC-822 .eml to extract confirmation codes, dates &amp; totals..."></textarea>
+            <div class="mn-capture-row">
+              <button type="button" class="btn sm primary" onclick="ingestMiNotesEmail()">Ingest Email</button>
+            </div>
+            <div id="mnClipOut" class="sc-meta"></div>
+          </div>`;
+      } else if (_minotesSuiteSub === 'history') {
+        const delta = await (await fetch('/v1/omnisurface/minotes/sync-delta')).json();
+        const pgs = d.pages || [];
+        const firstId = pgs[0] ? pgs[0].id : '';
+        const revData = firstId ? await (await fetch('/v1/omnisurface/minotes/revisions?page_id=' + encodeURIComponent(firstId))).json() : { revisions: [] };
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <div class="tl-top"><strong>Real-Time Sync &amp; Version History</strong><span class="pill live">Cursor ${esc((delta.cursor || '').slice(11,19))} UTC</span></div>
+            <div class="mn-capture-row">
+              ${firstId ? `<button type="button" class="btn sm primary" onclick="snapshotMiNotesRevision('${esc(firstId)}')">Snapshot Top Note</button>` : ''}
+              <span class="sc-meta">${(delta.changed_pages || []).length} synced pages</span>
+            </div>
+            ${(revData.revisions || []).slice(0, 5).map(rv => `
+              <div style="font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span>v${rv.version_num} · ${esc(rv.title)} (${rv.block_count} blocks)</span>
+                <button type="button" class="btn sm" onclick="restoreMiNotesRevision('${esc(firstId)}','${esc(rv.revision_id)}')">Restore</button>
+              </div>`).join('') || '<div class="sc-meta">Click Snapshot Top Note to save a restore point.</div>'}
+          </div>`;
+      } else {
+        const sreqs = await (await fetch('/v1/omnisurface/minotes/sign-requests')).json();
+        const firstId = (d.pages || [])[0] ? d.pages[0].id : '';
+        subHtml += `
+          <div class="tl-item" style="gap:7px;">
+            <strong>Styled Export (.docx / Print HTML / PDF) &amp; Counterparty Sign Requests</strong>
+            ${firstId ? `<div class="mn-capture-row">
+              <a class="btn sm" href="/v1/omnisurface/minotes/export-doc?page_id=${encodeURIComponent(firstId)}&fmt=docx" download style="text-decoration:none;display:inline-flex;align-items:center;">Export .docx</a>
+              <a class="btn sm" href="/v1/omnisurface/minotes/export-doc?page_id=${encodeURIComponent(firstId)}&fmt=html" target="_blank" style="text-decoration:none;display:inline-flex;align-items:center;">Print HTML</a>
+              <a class="btn sm" href="/v1/omnisurface/minotes/export-doc?page_id=${encodeURIComponent(firstId)}&fmt=pdf" target="_blank" style="text-decoration:none;display:inline-flex;align-items:center;">Styled PDF</a>
+            </div>` : ''}
+            <div class="mn-capture-row">
+              <input id="mnSreqTitle" type="text" placeholder="Contract title (e.g. Mutual NDA)" />
+              <input id="mnSreqEmail" type="email" placeholder="Counterparty email" />
+              <button type="button" class="btn sm primary" onclick="createMiNotesSignReq()">Send Sign Link</button>
+            </div>
+            ${(sreqs.requests || []).slice(0, 4).map(sr => `<div style="font-size:11.5px;"><strong>${esc(sr.title)}</strong> (${esc(sr.signer_email)}) · <span class="pill ${sr.status==='signed'?'ok':'safe'}">${esc(sr.status)}</span></div>`).join('') || '<div class="sc-meta">No counterparty signature requests yet.</div>'}
+          </div>`;
+      }
+      body.innerHTML = subHtml;
+    } else if (_minotesActiveTab === 'sign') {
       body.innerHTML = `
         <div class="tl-item" style="gap:8px;">
           <div class="tl-top"><strong>PDF Scan &amp; Signature Flow</strong><span class="pill ok">Flattened + SHA-256</span></div>
@@ -1862,6 +1965,104 @@ window.saveMiNotesIdCard = async function(){
   const d = await r.json();
   if (note) note.textContent = d.ok ? `Saved ID card “${d.label}”${d.reminder_at ? ' (30d expiry reminder set)' : ''}` : (d.error || 'Save failed');
   if (d.ok) await window.openMiNotesApp('idvault');
+};
+
+window.openMiNotesSuiteSub = function(sub){
+  _minotesSuiteSub = sub || 'ask';
+  window.openMiNotesApp('suite');
+};
+
+window.askMiNotesVault = async function(){
+  const q = ((document.getElementById('mnAskVaultIn') || {}).value || '').trim();
+  const out = document.getElementById('mnAskVaultOut');
+  if (!q) return;
+  if (out) out.textContent = 'Searching notes, PDFs, OCR images & receipts...';
+  const r = await fetch('/v1/omnisurface/minotes/ask-vault', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ question: q, use_llm: false }),
+  });
+  const d = await r.json();
+  if (out) out.textContent = d.ok ? d.answer : (d.error || 'Search failed');
+};
+
+window.submitMiNotesMeeting = async function(){
+  const out = document.getElementById('mnMtgOut');
+  const r = await fetch('/v1/omnisurface/minotes/meeting', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      title: (document.getElementById('mnMtgTitle') || {}).value || '',
+      attendees: (document.getElementById('mnMtgAtt') || {}).value || '',
+      transcript: (document.getElementById('mnMtgText') || {}).value || '',
+    }),
+  });
+  const d = await r.json();
+  if (out) out.textContent = d.ok ? `Saved "${d.page_title}" with ${(d.action_items || []).length} action item(s)!` : (d.error || 'Failed');
+};
+
+window.saveMiNotesLedger = async function(){
+  const r = await fetch('/v1/omnisurface/minotes/ledger', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      ledger_type: 'receipts',
+      vendor: (document.getElementById('mnLedVendor') || {}).value || '',
+      amount: (document.getElementById('mnLedAmt') || {}).value || 0,
+      category: (document.getElementById('mnLedCat') || {}).value || 'general',
+      warranty_expiry: (document.getElementById('mnLedWar') || {}).value || '',
+      raw_receipt_text: (document.getElementById('mnLedRaw') || {}).value || '',
+    }),
+  });
+  if (r.ok) await window.openMiNotesApp('suite');
+};
+
+window.clipMiNotesUrl = async function(){
+  const out = document.getElementById('mnClipOut');
+  const r = await fetch('/v1/omnisurface/minotes/clip', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      url: (document.getElementById('mnClipUrl') || {}).value || '',
+      title: (document.getElementById('mnClipTitle') || {}).value || '',
+      markdown: 'Clipped from browser.',
+    }),
+  });
+  const d = await r.json();
+  if (out) out.textContent = d.ok ? `Clipped "${d.page_title}"!` : (d.error || 'Clip failed');
+};
+
+window.ingestMiNotesEmail = async function(){
+  const out = document.getElementById('mnClipOut');
+  const r = await fetch('/v1/omnisurface/minotes/ingest-email', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ body_text: (document.getElementById('mnEmailRaw') || {}).value || '' }),
+  });
+  const d = await r.json();
+  if (out) out.textContent = d.ok ? `Ingested email (${(d.confirmation_codes || []).length} codes, ${(d.amounts || []).length} amounts)!` : (d.error || 'Failed');
+};
+
+window.snapshotMiNotesRevision = async function(pageId){
+  await fetch('/v1/omnisurface/minotes/revisions', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId }),
+  });
+  await window.openMiNotesApp('suite');
+};
+
+window.restoreMiNotesRevision = async function(pageId, revId){
+  await fetch('/v1/omnisurface/minotes/restore-revision', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, revision_id: revId }),
+  });
+  await window.openMiNotesApp('suite');
+};
+
+window.createMiNotesSignReq = async function(){
+  await fetch('/v1/omnisurface/minotes/sign-requests', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      title: (document.getElementById('mnSreqTitle') || {}).value || 'Document',
+      signer_email: (document.getElementById('mnSreqEmail') || {}).value || '',
+    }),
+  });
+  await window.openMiNotesApp('suite');
 };
 
 window.captureMiNote = async function(dryRun){

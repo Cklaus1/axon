@@ -8207,6 +8207,80 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"omnisurface/minotes/search: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/omnisurface/minotes/universal-search"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    q = (qs.get("q") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_suite().universal_search(q)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"universal-search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/ledger" or self.path.startswith("/v1/omnisurface/minotes/ledger?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    lt = (qs.get("type") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_suite().list_ledger(ledger_type=lt)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"ledger: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/ledger-csv" or self.path.startswith("/v1/omnisurface/minotes/ledger-csv?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    lt = (qs.get("type") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    csv_data = get_minotes_suite().export_ledger_csv(ledger_type=lt)
+                    self._send(200, "text/csv; charset=utf-8", csv_data.encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"ledger-csv: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/omnisurface/minotes/revisions"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    pid = (qs.get("page_id") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_suite().list_revisions(pid)).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"revisions: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/sync-delta" or self.path.startswith("/v1/omnisurface/minotes/sync-delta?"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    since = (qs.get("since") or [""])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_suite().get_sync_delta(since_iso=since)).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"sync-delta: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/omnisurface/minotes/export-doc"):
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    pid = (qs.get("page_id") or [""])[0]
+                    fmt = (qs.get("fmt") or ["docx"])[0]
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    payload, mime, _fname = get_minotes_suite().export_styled_doc(pid, fmt=fmt)
+                    self._send(200, mime, payload)
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"export-doc: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/minotes/sign-requests":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_minotes_suite().list_sign_requests()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"sign-requests: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/minotes/id-cards" or self.path.startswith("/v1/omnisurface/minotes/id-cards?"):
                 try:
                     import urllib.parse as _up
@@ -10109,6 +10183,15 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/omnisurface/minotes/scan-pdf",
                 "/v1/omnisurface/minotes/sign-pdf",
                 "/v1/omnisurface/minotes/id-cards",
+                "/v1/omnisurface/minotes/ask-vault",
+                "/v1/omnisurface/minotes/meeting",
+                "/v1/omnisurface/minotes/ledger",
+                "/v1/omnisurface/minotes/clip",
+                "/v1/omnisurface/minotes/ingest-email",
+                "/v1/omnisurface/minotes/revisions",
+                "/v1/omnisurface/minotes/restore-revision",
+                "/v1/omnisurface/minotes/sign-requests",
+                "/v1/omnisurface/minotes/complete-sign-request",
             ):
                 raw_in = self.rfile.read(length)
                 try:
@@ -10232,6 +10315,65 @@ def make_handler(engine: FusenRouterEngine):
                             mrz_line1=str(body.get("mrz_line1") or ""),
                             mrz_line2=str(body.get("mrz_line2") or ""),
                             create_expiry_reminder=bool(body.get("create_expiry_reminder", True)),
+                        )
+                    elif self.path.endswith("/ask-vault"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().ask_my_vault(str(body.get("question") or ""), use_llm=bool(body.get("use_llm", True)))
+                    elif self.path.endswith("/meeting"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().process_meeting_note(
+                            title=str(body.get("title") or ""),
+                            transcript=str(body.get("transcript") or ""),
+                            rough_bullets=str(body.get("rough_bullets") or ""),
+                            attendees=str(body.get("attendees") or ""),
+                        )
+                    elif self.path.endswith("/ledger"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().save_ledger_entry(
+                            ledger_type=str(body.get("ledger_type") or "receipts"),
+                            vendor=str(body.get("vendor") or ""),
+                            entry_date=str(body.get("entry_date") or ""),
+                            amount=body.get("amount", 0.0),
+                            category=str(body.get("category") or "general"),
+                            warranty_expiry=str(body.get("warranty_expiry") or ""),
+                            notes=str(body.get("notes") or ""),
+                            raw_receipt_text=str(body.get("raw_receipt_text") or ""),
+                        )
+                    elif self.path.endswith("/clip"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().clip_web_article(
+                            url=str(body.get("url") or ""),
+                            title=str(body.get("title") or ""),
+                            html=str(body.get("html") or ""),
+                            markdown=str(body.get("markdown") or ""),
+                        )
+                    elif self.path.endswith("/ingest-email"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().ingest_email_message(
+                            raw_rfc822=str(body.get("raw_rfc822") or ""),
+                            subject=str(body.get("subject") or ""),
+                            sender=str(body.get("sender") or ""),
+                            body_text=str(body.get("body_text") or ""),
+                        )
+                    elif self.path.endswith("/revisions"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().record_revision(str(body.get("page_id") or ""), author=str(body.get("author") or "user"))
+                    elif self.path.endswith("/restore-revision"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().restore_revision(str(body.get("page_id") or ""), str(body.get("revision_id") or ""))
+                    elif self.path.endswith("/sign-requests"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().create_sign_request(
+                            title=str(body.get("title") or ""),
+                            signer_email=str(body.get("signer_email") or ""),
+                            message=str(body.get("message") or ""),
+                        )
+                    elif self.path.endswith("/complete-sign-request"):
+                        from omnisurface_minotes_suite import get_minotes_suite  # type: ignore[import-not-found]
+                        res = get_minotes_suite().complete_sign_request(
+                            str(body.get("token") or ""),
+                            signature_b64=str(body.get("signature_b64") or ""),
+                            signer_name=str(body.get("signer_name") or ""),
                         )
                     else:
                         raw_items = body.get("items")
