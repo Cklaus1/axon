@@ -76,6 +76,7 @@ _omnisurface_os_bridge: "Any | None" = None
 _multiworld_registry: "Any | None" = None
 _async_interrupt_bus: "Any | None" = None
 _innervoice_dreamer: "Any | None" = None
+_rpg_7day_store: "Any | None" = None
 
 _omniworld_lock = threading.RLock()
 _LIVE_SCENE_EDITOR: "Any | None" = None
@@ -207,6 +208,17 @@ def _ensure_omniworld_path() -> None:
     _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
     if _omni_dir not in sys.path:
         sys.path.insert(0, _omni_dir)
+
+
+def _get_rpg_7day_store():
+    """Lazily return the process-wide RPG7DayStore singleton."""
+    global _rpg_7day_store
+    with _omniworld_lock:
+        if _rpg_7day_store is None:
+            _ensure_omniworld_path()
+            from cereworld_rpg_7day_engine import RPG7DayStore  # type: ignore[import-not-found]
+            _rpg_7day_store = RPG7DayStore()
+        return _rpg_7day_store
 
 
 def _get_omniworld_state():
@@ -7272,6 +7284,11 @@ _MEDIA_MIME = {
     ".wav": "audio/wav",
     ".usda": "text/plain; charset=utf-8",
     ".glb": "model/gltf-binary",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json",
 }
 
 
@@ -7586,6 +7603,34 @@ def make_handler(engine: FusenRouterEngine):
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            elif self.path.startswith("/v1/media/vendor/"):
+                rel = urllib.parse.unquote(self.path[len("/v1/media/vendor/"):].split("?", 1)[0])
+                if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                ok_seg = all(_MEDIA_SAFE_RE.match(seg) for seg in rel.split("/") if seg)
+                if not ok_seg:
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                vendor_root = (Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media")) / "vendor").resolve()
+                resolved = (vendor_root / rel).resolve()
+                try:
+                    resolved.relative_to(vendor_root)
+                except ValueError:
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                if not resolved.is_file():
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+                ctype = _MEDIA_MIME.get(resolved.suffix.lower(), "application/octet-stream")
+                with resolved.open("rb") as fh:
+                    payload = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
             elif self.path.startswith("/v1/media/player/"):
                 filename = urllib.parse.unquote(self.path[len("/v1/media/player/"):].split("?", 1)[0])
                 resolved = _resolve_safe_media_file(filename)
@@ -7606,6 +7651,45 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/rpg/campaign":
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    user = str(qs.get("user", ["cklaus"])[0])
+                    out = _get_rpg_7day_store().get_campaign(user)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/rpg/character":
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    user = str(qs.get("user", ["cklaus"])[0])
+                    zone = str(qs.get("zone", ["sanctum"])[0])
+                    out = _get_rpg_7day_store().get_character(user, zone)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/rpg/world/objects":
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    user = str(qs.get("user", ["cklaus"])[0])
+                    zone = qs.get("zone", [None])[0]
+                    out = _get_rpg_7day_store().list_world_objects(user, zone)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/rpg/market/listings":
+                try:
+                    import urllib.parse as _up
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    user = str(qs.get("user", ["cklaus"])[0])
+                    zone = str(qs.get("zone", ["sanctum"])[0])
+                    out = _get_rpg_7day_store().get_market_listings(user, zone)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
             elif self.path == "/v1/engagement/dashboard" or self.path.startswith("/v1/engagement/dashboard?"):
                 try:
                     import urllib.parse as _up
@@ -9510,6 +9594,45 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/reflect: {exc}"}).encode("utf-8"))
+                return
+            if self.path.startswith("/v1/rpg/"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    if self.path == "/v1/rpg/quest/accept":
+                        out = _get_rpg_7day_store().accept_quest(str(body.get("user_id", "cklaus")), str(body.get("quest_id", "")))
+                    elif self.path == "/v1/rpg/quest/progress":
+                        out = _get_rpg_7day_store().progress_quest(str(body.get("user_id", "cklaus")), str(body.get("quest_id", "")), int(body.get("step_delta", 1)))
+                    elif self.path == "/v1/rpg/character/equip":
+                        out = _get_rpg_7day_store().equip_item(str(body.get("user_id", "cklaus")), str(body.get("item_id", "")))
+                    elif self.path == "/v1/rpg/combat/engage":
+                        out = _get_rpg_7day_store().combat_engage(str(body.get("user_id", "cklaus")), str(body.get("enemy_id", "")), str(body.get("skill_id", "basic_strike")))
+                    elif self.path == "/v1/rpg/world/interact":
+                        out = _get_rpg_7day_store().interact_world_object(str(body.get("user_id", "cklaus")), str(body.get("object_id", "")))
+                    elif self.path == "/v1/rpg/vendor/buy":
+                        out = _get_rpg_7day_store().vendor_buy(str(body.get("user_id", "cklaus")), str(body.get("item_id", "")), int(body.get("qty", 1)), str(body.get("zone", "sanctum")))
+                    elif self.path == "/v1/rpg/vendor/sell":
+                        out = _get_rpg_7day_store().vendor_sell(str(body.get("user_id", "cklaus")), str(body.get("item_id", "")), int(body.get("qty", 1)), str(body.get("zone", "sanctum")))
+                    elif self.path == "/v1/rpg/market/list":
+                        out = _get_rpg_7day_store().market_list(str(body.get("seller_id", "cklaus")), str(body.get("item_id", "")), int(body.get("qty", 1)), int(body.get("price_gold", 30)))
+                    elif self.path == "/v1/rpg/market/buyout":
+                        out = _get_rpg_7day_store().market_buyout(str(body.get("buyer_id", "cklaus")), str(body.get("listing_id", "")))
+                    elif self.path == "/v1/rpg/trade/execute":
+                        out = _get_rpg_7day_store().trade_execute(str(body.get("from_user", "cklaus")), str(body.get("to_user", "")), int(body.get("offer_gold", 0)), str(body.get("request_item_id", "")), int(body.get("request_qty", 1)))
+                    elif self.path == "/v1/rpg/craft":
+                        out = _get_rpg_7day_store().craft_item(str(body.get("user_id", "cklaus")), str(body.get("recipe_id", "")))
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": "unknown rpg endpoint"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 return
             else:
                 self._send(404, "application/json", b'{"error":"unsupported endpoint"}')
