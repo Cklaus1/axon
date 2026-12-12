@@ -2070,5 +2070,166 @@ def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
         ), "expected V2 DisjointBytes float diagnostic, got: {:?}", rep2.diagnostics);
     }
 
+    #[test]
+    fn test_wave6_x86_rsp_rcx_and_v9_div_hardening() {
+        use crate::ir::*;
+        use crate::verify::*;
+
+        // === Test 1: Pinning @reg(rsp) on x86_64 fails RuleId::V7 ===
+        let mut m_rsp = MetalModule::new("rsp_pin");
+        m_rsp.kernels.push(MetalKernel {
+            name: "rsp_test".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                MetalNode::new("pin_rsp", MetalOp::IntConst { value: 42 })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp)
+                    .with_pin(PinSpec::Reg("rsp".into())),
+                MetalNode::new("ret", MetalOp::Return { value: Some("pin_rsp".into()) }),
+            ],
+        });
+        let rep = verify_module(&m_rsp, None, false);
+        assert!(!rep.passed, "rsp pin should fail");
+        assert!(
+            rep.diagnostics.iter().any(|d|
+                d.rule == RuleId::V7 && d.message.contains("rsp")
+            ),
+            "expected V7 rsp diagnostic, got: {:?}",
+            rep.diagnostics
+        );
+
+        // === Test 1b: Pinning @reg(esp) also fails V7 ===
+        let mut m_esp = m_rsp.clone();
+        m_esp.kernels[0].body[0].pin = Some(PinSpec::Reg("esp".into()));
+        let rep_esp = verify_module(&m_esp, None, false);
+        assert!(!rep_esp.passed, "esp pin should fail");
+        assert!(
+            rep_esp.diagnostics.iter().any(|d|
+                d.rule == RuleId::V7 && d.message.contains("rsp")
+            ),
+            "expected V7 esp->rsp diagnostic, got: {:?}",
+            rep_esp.diagnostics
+        );
+
+        // === Test 2: Unproven Div fed into Select fails V9 ===
+        let mut m_div = MetalModule::new("div_select");
+        m_div.kernels.push(MetalKernel {
+            name: "div_unproven".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+                MetalParam { name: "b".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+                MetalParam { name: "c".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                MetalNode::new("div0", MetalOp::Div { lhs: "a".into(), rhs: "b".into(), proven_safe: false })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("sel0", MetalOp::Select { cond: "a".into(), then_val: "div0".into(), else_val: "c".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("ret", MetalOp::Return { value: Some("sel0".into()) }),
+            ],
+        });
+        let rep_div = verify_module(&m_div, None, false);
+        assert!(!rep_div.passed, "unproven div into select should fail");
+        assert!(
+            rep_div.diagnostics.iter().any(|d|
+                d.rule == RuleId::V9 && d.message.contains("Select")
+            ),
+            "expected V9 div-into-select diagnostic, got: {:?}",
+            rep_div.diagnostics
+        );
+
+        // === Test 2b: proven_safe Div fed into Select passes ===
+        let mut m_div_safe = m_div.clone();
+        m_div_safe.kernels[0].body[0].op = MetalOp::Div { lhs: "a".into(), rhs: "b".into(), proven_safe: true };
+        let rep_safe = verify_module(&m_div_safe, None, false);
+        assert!(
+            !rep_safe.diagnostics.iter().any(|d|
+                d.rule == RuleId::V9 && d.message.contains("Select")
+            ),
+            "proven_safe div into select should not trigger V9, got: {:?}",
+            rep_safe.diagnostics
+        );
+
+        // === Test 3: Pinning @reg(rdx) and Div clobbering it while still live fails V3 ===
+        let mut m_rdx = MetalModule::new("rdx_clobber");
+        m_rdx.kernels.push(MetalKernel {
+            name: "rdx_test".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+                MetalParam { name: "b".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+                MetalParam { name: "d".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                // Pin a value to gp:rdx
+                MetalNode::new("rdx_val", MetalOp::IntConst { value: 7 })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp)
+                    .with_pin(PinSpec::Reg("rdx".into())),
+                // Div implicitly writes RdxRax, clobbering rdx_val
+                MetalNode::new("div0", MetalOp::Div { lhs: "a".into(), rhs: "b".into(), proven_safe: true })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                // Read rdx_val AFTER the Div clobber -> V3 violation
+                MetalNode::new("add0", MetalOp::Add { lhs: "rdx_val".into(), rhs: "d".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("ret", MetalOp::Return { value: Some("add0".into()) }),
+            ],
+        });
+        let rep_rdx = verify_module(&m_rdx, None, false);
+        assert!(!rep_rdx.passed, "rdx clobber by Div should fail");
+        assert!(
+            rep_rdx.diagnostics.iter().any(|d|
+                d.rule == RuleId::V3 && d.message.contains("RdxRax")
+            ),
+            "expected V3 RdxRax diagnostic, got: {:?}",
+            rep_rdx.diagnostics
+        );
+    }
+
 }
 

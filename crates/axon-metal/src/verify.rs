@@ -620,6 +620,19 @@ fn check_reg_pin(
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
     let slots = canonical_reg_slots(k.target, reg_name, ty);
+    // V7: x86_64 stack pointer pin ban
+    if k.target == crate::ir::TargetArch::X86_64 {
+        if slots.iter().any(|s| s == "gp:rsp") {
+            push_diag(
+                diags,
+                RuleId::V7,
+                &k.name,
+                val_id,
+                "pinning SysV64 stack pointer `rsp` corrupts call frame and red-zone invariants",
+            );
+            return;
+        }
+    }
     for slot in &slots {
         if let Some(war_tok) = env.pending_src_reads.get(slot) {
             push_diag(
@@ -882,6 +895,24 @@ fn verify_block(
                     }
                 }
             }
+            if *hw == crate::spec::HwState::Rcx {
+                for (val_id, slots) in &env.val_pins {
+                    if val_id != &node.id
+                        && slots.iter().any(|s| s == "gp:rcx")
+                        && block_reads_ssa(&nodes[node_idx + 1..], val_id)
+                    {
+                        push_diag(
+                            diags,
+                            RuleId::V3,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "implicit write to Rcx clobbers live pinned register `{val_id}`"
+                            ),
+                        );
+                    }
+                }
+            }
             // Remove clobbered hw state (it's now overwritten by this op)
             env.live_hw_state.remove(hw);
         }
@@ -1032,6 +1063,27 @@ fn verify_block(
                         &node.id,
                         "speculative/masked integer division requires V9 proof (divisor != 0 and !(INT_MIN / -1))",
                     );
+                }
+                // V9: speculative division fed into Select (CMOVcc) traps on untaken arm
+                if !proven_safe {
+                    let div_result = &node.id;
+                    let fed_into_select = nodes[node_idx + 1..].iter().any(|n| {
+                        match &n.op {
+                            MetalOp::Select { then_val, else_val, .. } => {
+                                then_val == div_result || else_val == div_result
+                            }
+                            _ => false,
+                        }
+                    });
+                    if fed_into_select {
+                        push_diag(
+                            diags,
+                            RuleId::V9,
+                            &k.name,
+                            &node.id,
+                            "speculative division result fed into Select (CMOVcc) traps on untaken arm unless proven_safe == true",
+                        );
+                    }
                 }
             }
             MetalOp::Fma { a, b, c } => {
