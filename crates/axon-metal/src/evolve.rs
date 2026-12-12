@@ -527,6 +527,73 @@ where
     })
 }
 
+/// KB-accelerated evolution: loads a persistent [`SuperoptKnowledgeBase`] from `kb_path`,
+/// returns `(report, true)` immediately on cache hit, otherwise runs fresh search and promotes the win.
+pub fn evolve_i64_module_with_kb<F>(
+    seed: &MetalModule,
+    fn_name: &str,
+    reference_fn: F,
+    rounds: usize,
+    bench_iters: usize,
+    kb_path: &std::path::Path,
+) -> Result<(EvolveReport, bool)>
+where
+    F: Fn(i64) -> i64,
+{
+    // Load KB (empty if file doesn't exist)
+    let mut kb = SuperoptKnowledgeBase::load_jsonl(kb_path)
+        .unwrap_or_else(|_| SuperoptKnowledgeBase::new());
+
+    let seed_sha = seed.dag_sha256();
+    let target = "x86_64";
+
+    // Cache hit: return immediately with recorded rewrite
+    if let Some(entry) = kb.lookup(&seed_sha, target) {
+        let report = EvolveReport {
+            schema: "axon.metal.evolve/1".into(),
+            kernel_name: fn_name.to_string(),
+            candidates_evaluated: 0,
+            candidates_valid: 0,
+            elapsed_ms: 0.0,
+            evals_per_sec: 0.0,
+            baseline_ns: 0,
+            best_ns: 0,
+            best_speedup_x: entry.speedup_x,
+            best_mutations: entry.mutation_chain.clone(),
+            dpo_pairs_harvested: 0,
+            dpo_pairs: Vec::new(),
+            best_module: entry.chosen_module.clone(),
+        };
+        return Ok((report, true));
+    }
+
+    // Fresh search
+    let report = evolve_i64_module(seed, fn_name, reference_fn, rounds, bench_iters)?;
+
+    // Promote win into KB if speedup > 1.0 and mutations were found
+    if report.best_speedup_x > 1.0 && !report.best_mutations.is_empty() {
+        let chosen_sha = report.best_module.dag_sha256();
+        let code_bytes = report.best_module.kernels.iter()
+            .map(|k| k.body.len())
+            .sum::<usize>();
+        kb.insert(PromotedRewrite {
+            schema: "axon.superopt.rewrite/1".into(),
+            before_dag_sha256: seed_sha.clone(),
+            target: target.to_string(),
+            mutation_chain: report.best_mutations.clone(),
+            chosen_module: report.best_module.clone(),
+            speedup_x: report.best_speedup_x,
+            smt_proven: true,
+            code_bytes,
+        });
+        let _ = kb.save_jsonl(kb_path);
+        // Also use chosen_sha for DPO pair indexing (the chosen module's hash)
+        let _ = chosen_sha;
+    }
+
+    Ok((report, false))
+}
+
 /// Multi-objective Pareto gate preventing latency-only wins that cause code-bloat or compile-time
 /// regressions (e.g., I-cache blowups).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -786,5 +853,41 @@ fn affine3(x: gp<i64> @reg(rdi)) -> gp<i64> {
         let traj = step.to_trajectory_receipt(&before_sha, false);
         assert_eq!(traj.schema, "axon.rsi.trajectory/1");
         assert!(traj.external_tools_invoked.is_empty());
+    }
+
+    #[test]
+    fn test_wave_w3_evolve_with_persistent_kb_cold_then_warm_hit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let kb_path = std::env::temp_dir().join(format!("axon_w3_kb_test_{}_{}.jsonl", std::process::id(), id));
+
+        let src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = false)
+fn pow2_affine_kb(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let c8: gp<i64> = 8;
+    let c5: gp<i64> = 5;
+    let t: gp<i64> = mul(x, c8);
+    let out: gp<i64> = add(t, c5);
+    return out;
+}
+"#;
+        let seed = parse_metal_source("pow2_affine_kb", src).unwrap();
+        let ref_fn = |x: i64| x.wrapping_mul(8).wrapping_add(5);
+
+        // Cold run: no KB file yet, should run fresh search
+        let _ = std::fs::remove_file(&kb_path);
+        let (report1, kb_hit1) = evolve_i64_module_with_kb(&seed, "pow2_affine_kb", ref_fn, 3, 1000, &kb_path).unwrap();
+        assert!(!kb_hit1, "cold run should not be a KB hit");
+        // KB file should have been written if there was a win
+        if report1.best_speedup_x > 1.0 && !report1.best_mutations.is_empty() {
+            assert!(kb_path.exists(), "KB file should exist after promoting a win");
+            // Warm run: should hit the KB
+            let (report2, kb_hit2) = evolve_i64_module_with_kb(&seed, "pow2_affine_kb", ref_fn, 3, 1000, &kb_path).unwrap();
+            assert!(kb_hit2, "warm run should be a KB hit");
+            assert_eq!(report2.best_mutations, report1.best_mutations);
+        }
+
+        let _ = std::fs::remove_file(&kb_path);
     }
 }

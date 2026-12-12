@@ -67,6 +67,15 @@ enum Commands {
         seed_kind: String,
         #[arg(long)]
         out_dpo_jsonl: Option<PathBuf>,
+        /// Persistent SuperoptKnowledgeBase JSONL path (enables KB-accelerated evolution)
+        #[arg(long)]
+        kb_path: Option<PathBuf>,
+    },
+    /// 1-Shot FixHint repair: auto-apply verifier fix hints until module passes V1-V15
+    Repair {
+        input: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        max_steps: usize,
     },
     /// List built-in MetalGym RLVR silicon optimization tasks
     GymTasks,
@@ -332,6 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bench_iters,
             seed_kind,
             out_dpo_jsonl,
+            kb_path,
         } => {
             let (fn_name, naive_src, ref_fn): (&str, &str, fn(i64) -> i64) = match seed_kind.as_str() {
                 "affine" => (
@@ -433,7 +443,11 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 ),
             };
             let seed = parse_metal_source("evolve_seed", naive_src)?;
-            let rep = evolve_i64_module(&seed, fn_name, ref_fn, rounds, bench_iters)?;
+            let (rep, kb_hit) = if let Some(ref path) = kb_path {
+                axon_metal::evolve::evolve_i64_module_with_kb(&seed, fn_name, ref_fn, rounds, bench_iters, path)?
+            } else {
+                (evolve_i64_module(&seed, fn_name, ref_fn, rounds, bench_iters)?, false)
+            };
             if let Some(path) = out_dpo_jsonl {
                 use std::io::Write as _;
                 let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
@@ -442,6 +456,17 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 }
             }
             println!("{}", serde_json::to_string_pretty(&rep)?);
+            if kb_hit {
+                eprintln!("[evolve] KB hit — applied cached rewrite");
+            }
+        }
+        Commands::Repair { input, max_steps } => {
+            let mut m = load_metal_module(&input)?;
+            let receipt = repair_metal_module(&mut m, max_steps);
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            if receipt["ok"] != serde_json::Value::Bool(true) {
+                std::process::exit(1);
+            }
         }
         Commands::GymTasks => {
             println!("{}", serde_json::to_string_pretty(&builtin_gym_tasks())?);
@@ -757,6 +782,34 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
     Ok(())
 }
 
+/// 1-Shot FixHint repair: iteratively auto-apply verifier fix hints until module passes V1-V15 or max_steps exhausted.
+fn repair_metal_module(module: &mut axon_metal::MetalModule, max_steps: usize) -> serde_json::Value {
+    use axon_metal::verify::{auto_apply_fix_hint, verify_module};
+    let mut steps = 0usize;
+    let mut report = verify_module(module, None, false);
+    while !report.passed && steps < max_steps {
+        // Pick the first diagnostic that has a fix_hint
+        let diag_idx = report.diagnostics.iter().position(|d| d.fix_hint.is_some());
+        let Some(idx) = diag_idx else { break };
+        let applied = match auto_apply_fix_hint(module, &report.diagnostics[idx]) {
+            Ok(true) => true,
+            _ => false,
+        };
+        if !applied {
+            break;
+        }
+        steps += 1;
+        report = verify_module(module, None, false);
+    }
+    serde_json::json!({
+        "schema": "axon.metal.repair_receipt/1",
+        "ok": report.passed,
+        "repairs_applied": steps,
+        "remaining_diagnostics": report.diagnostics.len(),
+        "diagnostics": report.diagnostics,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +858,52 @@ kernel evo_daxpy_metal(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @ker
         let receipt_bad = run_admit_dispatch(&m_gfx, "gfx1151", 1, 64, 0, 1024).expect("admit dispatch bad");
         assert!(!receipt_bad.admitted);
         assert!(receipt_bad.reject_reason.is_some());
+    }
+
+    #[test]
+    fn test_wave_w3_repair_cli_one_shot_fix_hint() {
+        use axon_metal::ir::{MetalAbi, MetalKernel, MetalModule, MetalNode, MetalOp, MetalParam, MetalType, RegClass, ScalarType, TargetArch, TokenKind, MemOrder, MemScope, AddrSpace};
+        // Build a module with V4 RAW hazard: async load without await before use
+        let mut m = MetalModule::new("repair_test");
+        let k = MetalKernel {
+            name: "raw_hazard".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "x".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                MetalNode::new("ld1", MetalOp::Load {
+                    base: "x".into(), byte_off: "x".into(), space: AddrSpace::Global,
+                    async_op: true, order: MemOrder::Relaxed, scope: MemScope::Device,
+                    align_bytes: 8, claim_conflict_free: false,
+                })
+                .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp)
+                .with_token("t_ld1", TokenKind::Vm { seq: 0 }),
+                MetalNode::new("ret1", MetalOp::Return { value: Some("ld1".into()) }),
+            ],
+        };
+        m.kernels.push(k);
+        let rep = verify_module(&m, None, false);
+        assert!(!rep.passed, "module should fail before repair");
+        let mut m2 = m.clone();
+        let receipt = repair_metal_module(&mut m2, 4);
+        assert_eq!(receipt["ok"], serde_json::Value::Bool(true));
+        assert_eq!(receipt["repairs_applied"], serde_json::json!(1));
+        assert_eq!(receipt["schema"], "axon.metal.repair_receipt/1");
     }
 }
