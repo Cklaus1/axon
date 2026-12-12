@@ -11,7 +11,7 @@ use axon_metal::{
     builtin_gym_tasks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
     emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal,
     parse_metal_source, promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module,
-    MachineFile, MetalModule, TargetArch,
+    MachineFile, MetalModule, SandboxPolicy, TargetArch, VerifiedSandbox,
 };
 use axon_polyglot::{
     compile_module_to_x86_64, write_relocatable_elf64_obj, write_static_elf64, SourceUnit,
@@ -136,6 +136,20 @@ enum Commands {
         dynamic_shared_bytes: u32,
         #[arg(long, default_value_t = 19_185_664)]
         kfd_cwsr_bytes: u32,
+    },
+    /// Verify, admit dispatch, execute (x86_64 VerifiedSandbox) or emit (GPU), and print signed JSON receipt
+    Run {
+        input: PathBuf,
+        #[arg(long)]
+        entry: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        args: Vec<i64>,
+        #[arg(long, default_value_t = 1000)]
+        iters: usize,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        constant_time: bool,
     },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
@@ -581,6 +595,140 @@ fn collatz_step_evolve(x: gp<i64> @reg(rdi)) -> gp<i64> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             if !receipt.admitted {
                 std::process::exit(1);
+            }
+        }
+        Commands::Run {
+            input,
+            entry,
+            args,
+            iters,
+            machine,
+            constant_time,
+        } => {
+            let m = load_metal_module(&input)?;
+            let first = m
+                .kernels
+                .first()
+                .ok_or("module contains no kernels")?;
+            let kname = entry.unwrap_or_else(|| first.name.clone());
+            let k = m
+                .kernels
+                .iter()
+                .find(|k| k.name == kname)
+                .ok_or_else(|| format!("kernel `{kname}` not found in module"))?;
+            let mf = machine
+                .as_deref()
+                .and_then(MachineFile::from_preset)
+                .or_else(|| k.machine.as_deref().and_then(MachineFile::from_preset))
+                .unwrap_or_else(|| MachineFile::for_target(k.target));
+            let rep = verify_module(&m, Some(&mf), true);
+            if !rep.passed {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                std::process::exit(1);
+            }
+            let summary = rep
+                .resources
+                .get(&kname)
+                .ok_or_else(|| format!("missing resource summary for `{kname}`"))?;
+            let admit = mf.admit_dispatch(
+                summary,
+                k.target,
+                [1, 1, 1],
+                [mf.wave_size.max(1), 1, 1],
+                0,
+                1,
+                mf.kfd_cwsr_bytes,
+            );
+            if !admit.admitted {
+                println!("{}", serde_json::to_string_pretty(&admit)?);
+                std::process::exit(1);
+            }
+            let dag_sha = m.dag_sha256();
+            match k.target {
+                TargetArch::X86_64 => {
+                    let policy = if constant_time || k.constant_time {
+                        SandboxPolicy::constant_time_pure()
+                    } else {
+                        SandboxPolicy::slice_compute()
+                    };
+                    let sb = VerifiedSandbox::compile(&m, &policy)?;
+                    let n_iters = iters.max(1);
+                    let t0 = Instant::now();
+                    let mut result = 0i64;
+                    match args.len() {
+                        1 => {
+                            for _ in 0..n_iters {
+                                result = sb.call_i64(&kname, args[0])?;
+                            }
+                        }
+                        2 => {
+                            for _ in 0..n_iters {
+                                result = sb.call_i64_2(&kname, args[0], args[1])?;
+                            }
+                        }
+                        3 => {
+                            for _ in 0..n_iters {
+                                result = sb.call_i64_3(&kname, args[0], args[1], args[2])?;
+                            }
+                        }
+                        other => {
+                            return Err(format!("axon-metal run supports 1..=3 i64 --args, got {other}").into());
+                        }
+                    }
+                    let ns_per_call = (t0.elapsed().as_nanos() as f64) / (n_iters as f64);
+                    let out = serde_json::json!({
+                        "schema": "axon.metal.run_receipt/1",
+                        "kernel": kname,
+                        "target": k.target.as_str(),
+                        "execution_mode": "x86_64_verified_sandbox",
+                        "dag_sha256": dag_sha,
+                        "binary_sha256": sb.emission.binary_sha256,
+                        "admitted": true,
+                        "result": result,
+                        "iters": n_iters,
+                        "latency_ns_per_call": (ns_per_call * 100.0).round() / 100.0,
+                        "compile_us": sb.emission.artifact.compile_us,
+                        "external_tools_invoked": sb.emission.artifact.external_tools_invoked,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                TargetArch::Gfx1151 => {
+                    let arts = emit_metal_gfx1151(&m, Some(&mf))?;
+                    let a = arts
+                        .iter()
+                        .find(|a| a.kernel_name == kname)
+                        .or_else(|| arts.first())
+                        .ok_or("no gfx1151 artifact emitted")?;
+                    let out = serde_json::json!({
+                        "schema": "axon.metal.run_receipt/1",
+                        "kernel": kname,
+                        "target": k.target.as_str(),
+                        "execution_mode": "admitted_and_emitted",
+                        "dag_sha256": dag_sha,
+                        "binary_sha256": a.binary_sha256,
+                        "admitted": true,
+                        "code_bytes": a.kfd_kernel_object_bytes.len(),
+                        "compile_us": a.compile_us,
+                        "external_tools_invoked": a.external_tools_invoked,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                TargetArch::Sm120 | TargetArch::Sm100a => {
+                    let art = emit_metal_ptx(&m, Some(&mf))?;
+                    let out = serde_json::json!({
+                        "schema": "axon.metal.run_receipt/1",
+                        "kernel": kname,
+                        "target": k.target.as_str(),
+                        "execution_mode": "admitted_and_emitted",
+                        "dag_sha256": dag_sha,
+                        "binary_sha256": art.ptx_sha256,
+                        "admitted": true,
+                        "ptx_bytes": art.ptx_text.len(),
+                        "compile_us": art.compile_us,
+                        "external_tools_invoked": art.external_tools_invoked,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
             }
         }
         Commands::SelfTest => {
