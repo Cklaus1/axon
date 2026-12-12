@@ -1659,9 +1659,9 @@ def render_avatar_creator_html() -> str:
     persistMyHeroState();
     postCustom({op:'tweak', patch:{weapon: curWeapon}});
   };
-  document.getElementById('btnPlayHero').onclick = () => {
+  document.getElementById('btnPlayHero').onclick = async () => {
     persistMyHeroState();
-    postCustom({op:'save', name: heroName || 'Hero'});
+    await postCustom({op:'save', name: heroName || 'Hero'});
     window.location.href = '/v1/media/omni-viewer';
   };
   document.getElementById('genderSel').onchange = e => { curGender = e.target.value; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); postCustom({op:'tweak', patch:{gender: e.target.value}}); };
@@ -1674,7 +1674,7 @@ def render_avatar_creator_html() -> str:
   document.getElementById('skinColor').oninput = e => { skinHex = e.target.value; document.getElementById('skinLabel').textContent = skinHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
   document.getElementById('eyeColor').oninput = e => { eyeHex = e.target.value; document.getElementById('eyeLabel').textContent = eyeHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
   document.getElementById('hairColor').oninput = e => { hairHex = e.target.value; document.getElementById('hairColorLabel').textContent = hairHex; rebuildCharacter(); updateHeroSummaryCard(); persistMyHeroState(); };
-  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; updatePhotoMeta(false); };
+  document.getElementById('armorColor').oninput = e => { armorHex = e.target.value; document.getElementById('armorLabel').textContent = armorHex; rebuildCharacter(); updatePhotoMeta(false); };
   document.getElementById('voiceSel').onchange = e => { updateHeroSummaryCard(); persistMyHeroState(); postCustom({voice_id: e.target.value}); };
   document.getElementById('btnAuditionVoice').onclick = async () => {
     const vs = document.getElementById('voiceSel').value;
@@ -2174,7 +2174,8 @@ def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cere_avatar360_test_") as tmpd:
         td = Path(tmpd)
         bundle = mel.export_avatar_bundle(td)
-        tt_ok = Path(bundle["turntable_png"]).exists() and Image.open(bundle["turntable_png"]).format == "PNG"
+        with Image.open(bundle["turntable_png"]) as _im:
+            tt_ok = Path(bundle["turntable_png"]).exists() and _im.format == "PNG"
         usd_ok = Path(bundle["usda_path"]).exists() and "Skeleton17" in Path(bundle["usda_path"]).read_text(encoding="utf-8")
     checks["deformable_3dgs_rig_and_360_turntable_ok"] = bool(
         mel.splat_count >= 1500 and delta_norm > 0.10 and w_err < 1e-5 and tt_ok and usd_ok

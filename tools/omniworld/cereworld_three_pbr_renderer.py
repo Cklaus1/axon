@@ -1001,7 +1001,12 @@ function updateEquippedWeaponVisual(weaponId){
     playerHandWeapon.add(blade);
   }
 }
-updateEquippedWeaponVisual('aether_blade');
+let savedHeroWeapon = 'aether_blade';
+try {
+  const _sh = JSON.parse(localStorage.getItem('cere_my_hero') || 'null');
+  if (_sh && _sh.weapon) savedHeroWeapon = String(_sh.weapon);
+} catch (_) {}
+updateEquippedWeaponVisual(savedHeroWeapon);
 
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const playerRig = new THREE.Group();
