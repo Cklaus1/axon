@@ -468,11 +468,13 @@ pub enum MetalOp {
         #[serde(default)]
         else_body: Vec<MetalNode>,
     },
-    /// Wave-uniform structured loop with explicit loop-carried `iter_tokens` (`V6`).
+    /// Wave-uniform structured loop with explicit loop-carried `iter_tokens` and optional `exit_tokens` (`V6`).
     Loop {
         cond: String,
         #[serde(default)]
         iter_tokens: Vec<String>,
+        #[serde(default)]
+        exit_tokens: Vec<String>,
         body: Vec<MetalNode>,
     },
     /// Structured runtime-bound counted loop (`for iv in start..end step step`) with
@@ -494,6 +496,17 @@ pub enum MetalOp {
     Break,
     Continue,
     Return { value: Option<String> },
+    /// Proof that two byte-range spans are provably non-overlapping (`V5` disjoint-bytes guard).
+    DisjointBytes {
+        a: String,
+        a_bytes: String,
+        b: String,
+        b_bytes: String,
+    },
+    /// Explicitly zero a stack slot that held a secret value (`V15` CT spill cleanup).
+    ZeroStackSlot {
+        slot: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

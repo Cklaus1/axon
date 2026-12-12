@@ -123,6 +123,16 @@ struct VerifyEnv {
     in_loop_depth: usize,
     /// Loop-carried `iter_tokens` for innermost loop
     loop_iter_tokens: Option<BTreeSet<String>>,
+    /// V3: Live hardware state flag/predicate -> defining SSA value id
+    live_hw_state: HashMap<crate::spec::HwState, String>,
+    /// V5: Disjoint-bytes predicate node id -> (base_a, base_b)
+    disjoint_preds: HashMap<String, (String, String)>,
+    /// V5: Proven disjoint base pairs (bidirectional)
+    proven_disjoint_pairs: HashSet<(String, String)>,
+    /// V5: Pending async load token -> base pointer for disjoint-bytes aliasing guard
+    pending_load_bases: HashMap<String, String>,
+    /// V15: Secret-tainted stack slots that have not been zeroed
+    secret_stack_slots: HashSet<String>,
     /// Hardware counters for resource accounting (`V13`)
     vgpr_used: u32,
     sgpr_used: u32,
@@ -144,6 +154,11 @@ impl VerifyEnv {
             in_mask_depth: 0,
             in_loop_depth: 0,
             loop_iter_tokens: None,
+            live_hw_state: HashMap::new(),
+            disjoint_preds: HashMap::new(),
+            proven_disjoint_pairs: HashSet::new(),
+            pending_load_bases: HashMap::new(),
+            secret_stack_slots: HashSet::new(),
             vgpr_used: 0,
             sgpr_used: 0,
             required_features: BTreeSet::new(),
@@ -494,6 +509,19 @@ fn verify_kernel(
         );
     }
 
+    // V15: Check for unzeroed secret stack slots at implicit kernel fallthrough exit
+    // (explicit `Return` nodes already report this check to avoid duplicate diagnostics).
+    let ends_with_return = matches!(k.body.last().map(|n| &n.op), Some(MetalOp::Return { .. }));
+    if k.constant_time && !ends_with_return && !env.secret_stack_slots.is_empty() {
+        push_diag(
+            diags,
+            RuleId::V15,
+            &k.name,
+            "<exit>",
+            format!("constant_time kernel exits with unzeroed secret stack slots: {:?}", env.secret_stack_slots),
+        );
+    }
+
     // V10 / V13: Rounded register limits & occupancy check
     let rounded_vgprs = machine.round_vgprs(env.vgpr_used.max(1));
     if let Some(lim) = k.vgpr_limit {
@@ -746,7 +774,41 @@ fn op_reads_ssa(op: &MetalOp, target: &str) -> bool {
             start == target || end == target || carries.iter().any(|c| c.init_id == target)
         }
         MetalOp::Return { value } => value.as_deref() == Some(target),
+        MetalOp::DisjointBytes { a, a_bytes, b, b_bytes } => {
+            a == target || a_bytes == target || b == target || b_bytes == target
+        }
+        MetalOp::ZeroStackSlot { slot } => slot == target,
     }
+}
+
+/// Recursively check whether `target` SSA value is read anywhere in `nodes` (including nested blocks).
+fn block_reads_ssa(nodes: &[MetalNode], target: &str) -> bool {
+    for n in nodes {
+        if op_reads_ssa(&n.op, target) {
+            return true;
+        }
+        match &n.op {
+            MetalOp::If { then_body, else_body, .. } => {
+                if block_reads_ssa(then_body, target) || block_reads_ssa(else_body, target) {
+                    return true;
+                }
+            }
+            MetalOp::Mask { body, else_body, .. } => {
+                if block_reads_ssa(body, target) || block_reads_ssa(else_body, target) {
+                    return true;
+                }
+            }
+            MetalOp::Loop { body, .. }
+            | MetalOp::CountedLoop { body, .. }
+            | MetalOp::WhileMask { body, .. } => {
+                if block_reads_ssa(body, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn verify_block(
@@ -759,6 +821,54 @@ fn verify_block(
 ) {
     for (node_idx, node) in nodes.iter().enumerate() {
         let spec = select_op_spec(k.target, &node.op);
+
+        // V3: Implicit hardware state clobber check (before processing this node).
+        // Unpinned SSA `Cmp` nodes are materialized by codegen (`setcc` / `s_mov`) across flag writes,
+        // whereas physically pinned flag/fixed registers (`@reg(eflags)`, `@reg(vcc)`, `@reg(rax)`/`@reg(rdx)`)
+        // cannot be clobbered by `spec.implicit_writes` while live.
+        let is_x86_fp_alu = k.target == crate::ir::TargetArch::X86_64
+            && matches!(node.op, MetalOp::Add { .. } | MetalOp::Sub { .. } | MetalOp::Mul { .. })
+            && (matches!(node.class, Some(RegClass::Xmm | RegClass::Ymm | RegClass::Zmm))
+                || node.ty.as_ref().is_some_and(MetalType::is_float));
+        for hw in spec.implicit_writes {
+            if is_x86_fp_alu && *hw == crate::spec::HwState::Flags {
+                continue;
+            }
+            if let Some(def_id) = env.live_hw_state.get(hw) {
+                if def_id != &node.id && block_reads_ssa(&nodes[node_idx + 1..], def_id) {
+                    push_diag(
+                        diags,
+                        RuleId::V3,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "implicit write to {hw:?} clobbers live pinned hardware state `{def_id}`"
+                        ),
+                    );
+                }
+            }
+            // Also check pinned physical `rax`/`rdx` clobbers for `HwState::RdxRax` and `rcx` for `HwState::Rcx`
+            if *hw == crate::spec::HwState::RdxRax {
+                for (val_id, slots) in &env.val_pins {
+                    if val_id != &node.id
+                        && slots.iter().any(|s| s == "gp:rax" || s == "gp:rdx")
+                        && block_reads_ssa(&nodes[node_idx + 1..], val_id)
+                    {
+                        push_diag(
+                            diags,
+                            RuleId::V3,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "implicit write to RdxRax clobbers live pinned register `{val_id}`"
+                            ),
+                        );
+                    }
+                }
+            }
+            // Remove clobbered hw state (it's now overwritten by this op)
+            env.live_hw_state.remove(hw);
+        }
 
         // V12: Static SASS sched(...) field legality (purely static, zero runtime checks!)
         if let Some(sc) = &node.sched {
@@ -883,6 +993,17 @@ fn verify_block(
                         ),
                     );
                 }
+                // V3: Record physically pinned hardware flag/predicate (`@reg(eflags)`/`@reg(vcc)`)
+                if matches!(node.op, MetalOp::Cmp { .. }) {
+                    if let Some(PinSpec::Reg(r)) = &node.pin {
+                        let rl = r.to_ascii_lowercase();
+                        if matches!(rl.as_str(), "eflags" | "flags" | "rflags") {
+                            env.live_hw_state.insert(crate::spec::HwState::Flags, node.id.clone());
+                        } else if matches!(rl.as_str(), "vcc" | "vcc_lo") {
+                            env.live_hw_state.insert(crate::spec::HwState::Vcc, node.id.clone());
+                        }
+                    }
+                }
             }
             MetalOp::Div { lhs, rhs, proven_safe } | MetalOp::Rem { lhs, rhs, proven_safe } => {
                 record_use(lhs, env, diags);
@@ -915,6 +1036,16 @@ fn verify_block(
             }
             MetalOp::Declassify { val } => {
                 record_use(val, env, diags);
+                // V15: Constant-time kernels require refines proof for declassification
+                if k.constant_time && k.refines.is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        "constant_time Declassify requires `refines` proof (audited declassification)",
+                    );
+                }
             }
             MetalOp::Select { cond, then_val, else_val } => {
                 record_use(cond, env, diags);
@@ -1228,6 +1359,10 @@ fn verify_block(
                     if let Some((_, _, v_sec)) = record_use(v, env, diags) {
                         if v_sec {
                             env.secret_mem_bases.insert(base.clone());
+                            // V15: Track secret stack slots for ZeroStackSlot cleanup
+                            if matches!(space, AddrSpace::Stack) {
+                                env.secret_stack_slots.insert(base.clone());
+                            }
                         }
                     }
                 }
@@ -1258,12 +1393,24 @@ fn verify_block(
                 }
                 // V5: Cross-space WAR aliasing check against pending async loads
                 let has_aliasing_pending_load = env.live_tokens.iter().any(|(tok_name, (tk, _))| {
-                    matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. })
-                        && env
-                            .pending_load_spaces
-                            .get(tok_name)
-                            .copied()
-                            .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space))
+                    if !matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. }) {
+                        return false;
+                    }
+                    let space_ok = env
+                        .pending_load_spaces
+                        .get(tok_name)
+                        .copied()
+                        .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space));
+                    if !space_ok {
+                        return false;
+                    }
+                    // V5 disjoint-bytes guard: skip if store base is proven disjoint from load base
+                    if let Some(lb) = env.pending_load_bases.get(tok_name) {
+                        if env.proven_disjoint_pairs.contains(&(base.clone(), lb.clone())) {
+                            return false;
+                        }
+                    }
+                    true
                 });
                 let base_noalias = base_info.as_ref().is_some_and(|(t, _, _)| {
                     matches!(t.strip_secret(), MetalType::Ptr { noalias: true, .. })
@@ -1441,6 +1588,10 @@ fn verify_block(
                     if val_sec {
                         // Store-to-load secret taint tracking (`V15`)
                         env.secret_mem_bases.insert(base.clone());
+                        // V15: Track secret stack slots for ZeroStackSlot cleanup
+                        if matches!(space, AddrSpace::Stack) {
+                            env.secret_stack_slots.insert(base.clone());
+                        }
                     }
                 }
                 if lower_memory_model(k.target, *space, *order, *scope).is_none() {
@@ -1463,12 +1614,24 @@ fn verify_block(
                 }
                 // V5: Check pending load aliasing (cross-space alias table) + intra-wave lane injectivity
                 let has_pending_load = env.live_tokens.iter().any(|(tok_name, (tk, _))| {
-                    matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. })
-                        && env
-                            .pending_load_spaces
-                            .get(tok_name)
-                            .copied()
-                            .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space))
+                    if !matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. }) {
+                        return false;
+                    }
+                    let space_ok = env
+                        .pending_load_spaces
+                        .get(tok_name)
+                        .copied()
+                        .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space));
+                    if !space_ok {
+                        return false;
+                    }
+                    // V5 disjoint-bytes guard: skip if store base is proven disjoint from load base
+                    if let Some(lb) = env.pending_load_bases.get(tok_name) {
+                        if env.proven_disjoint_pairs.contains(&(base.clone(), lb.clone())) {
+                            return false;
+                        }
+                    }
+                    true
                 });
                 let base_noalias = base_info.as_ref().is_some_and(|(t, _, _)| {
                     matches!(t.strip_secret(), MetalType::Ptr { noalias: true, .. })
@@ -1507,6 +1670,7 @@ fn verify_block(
                 for t in tokens {
                     if let Some((tk, guarded)) = env.live_tokens.remove(t) {
                         env.pending_load_spaces.remove(t);
+                        env.pending_load_bases.remove(t);
                         env.pending_src_reads.retain(|_, tok| tok != t);
                         if let Some(g) = guarded {
                             env.pending_vals.remove(&g);
@@ -1835,9 +1999,7 @@ fn verify_block(
                     // V7: Caller-saved pinned registers cannot remain live across a SysV64 `call`
                     for (val_id, slots) in &env.val_pins {
                         if let Some(cs_slot) = slots.iter().find(|s| is_sysv64_caller_saved_slot(s)) {
-                            let used_after = nodes[node_idx + 1..]
-                                .iter()
-                                .any(|later| op_reads_ssa(&later.op, val_id));
+                            let used_after = block_reads_ssa(&nodes[node_idx + 1..], val_id);
                             if used_after {
                                 push_diag(
                                     diags,
@@ -1877,8 +2039,13 @@ fn verify_block(
                         push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent `if` branch violates V15");
                     }
                 }
+                // V5: If condition is a DisjointBytes proof, propagate disjoint pairs ONLY into `then_env`
                 let mut then_env = env.clone();
                 let mut else_env = env.clone();
+                if let Some((a, b)) = env.disjoint_preds.get(cond) {
+                    then_env.proven_disjoint_pairs.insert((a.clone(), b.clone()));
+                    then_env.proven_disjoint_pairs.insert((b.clone(), a.clone()));
+                }
                 verify_block(k, machine, post_isel, then_body, &mut then_env, diags);
                 verify_block(k, machine, post_isel, else_body, &mut else_env, diags);
                 if then_env.token_keys() != else_env.token_keys() {
@@ -1897,8 +2064,15 @@ fn verify_block(
                 env.live_tokens = then_env.live_tokens;
                 env.pending_vals = then_env.pending_vals;
                 env.pending_load_spaces = then_env.pending_load_spaces;
+                // Only preserve a pending load's base pointer if both branches agree on it
+                env.pending_load_bases = then_env
+                    .pending_load_bases
+                    .into_iter()
+                    .filter(|(k_tok, b)| else_env.pending_load_bases.get(k_tok) == Some(b))
+                    .collect();
                 env.pending_src_reads = then_env.pending_src_reads;
                 env.pending_src_reads.extend(else_env.pending_src_reads);
+                env.live_hw_state.clear();
                 if then_env.avx_state == AvxState::Dirty || else_env.avx_state == AvxState::Dirty {
                     env.avx_state = AvxState::Dirty;
                 }
@@ -1908,6 +2082,12 @@ fn verify_block(
                 env.required_features.extend(else_env.required_features);
                 env.secret_mem_bases.extend(then_env.secret_mem_bases);
                 env.secret_mem_bases.extend(else_env.secret_mem_bases);
+                // V15: A secret stack slot is only considered zeroed if zeroed on BOTH branches
+                env.secret_stack_slots = then_env
+                    .secret_stack_slots
+                    .union(&else_env.secret_stack_slots)
+                    .cloned()
+                    .collect();
                 continue;
             }
             MetalOp::Mask { cond, body, else_body } => {
@@ -1940,6 +2120,7 @@ fn verify_block(
                     env.sgpr_used = env.sgpr_used.max(e_env.sgpr_used);
                     env.required_features.extend(e_env.required_features);
                     env.secret_mem_bases.extend(e_env.secret_mem_bases);
+                    env.secret_stack_slots.extend(e_env.secret_stack_slots);
                 }
                 if m_env.token_keys() != pre_tokens {
                     push_diag(
@@ -1960,9 +2141,10 @@ fn verify_block(
                 env.sgpr_used = env.sgpr_used.max(m_env.sgpr_used);
                 env.required_features.extend(m_env.required_features);
                 env.secret_mem_bases.extend(m_env.secret_mem_bases);
+                env.secret_stack_slots.extend(m_env.secret_stack_slots);
                 continue;
             }
-            MetalOp::Loop { cond, iter_tokens, body } => {
+            MetalOp::Loop { cond, iter_tokens, exit_tokens, body } => {
                 if let Some((_, c_cls, c_sec)) = record_use(cond, env, diags) {
                     if k.target.is_gpu() && c_cls == RegClass::Vgpr {
                         push_diag(
@@ -2006,6 +2188,32 @@ fn verify_block(
                         ),
                     );
                 }
+                if !exit_tokens.is_empty() {
+                    let expected_exit: BTreeSet<String> = exit_tokens.iter().cloned().collect();
+                    for et in &expected_exit {
+                        if !l_env.live_tokens.contains_key(et) {
+                            push_diag(
+                                diags,
+                                RuleId::V6,
+                                &k.name,
+                                &node.id,
+                                format!("loop `exit_tokens` references non-live token `{et}` at loop exit"),
+                            );
+                        }
+                    }
+                    if expected_exit != pre_tokens {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "loop `exit_tokens` {expected_exit:?} must match zero-trip/back-edge token set {pre_tokens:?}"
+                            ),
+                        );
+                    }
+                }
+                env.live_hw_state.clear();
                 if l_env.avx_state == AvxState::Dirty {
                     env.avx_state = AvxState::Dirty;
                 }
@@ -2013,6 +2221,7 @@ fn verify_block(
                 env.sgpr_used = env.sgpr_used.max(l_env.sgpr_used);
                 env.required_features.extend(l_env.required_features);
                 env.secret_mem_bases.extend(l_env.secret_mem_bases);
+                env.secret_stack_slots.extend(l_env.secret_stack_slots);
                 continue;
             }
             MetalOp::CountedLoop { iv_id, start, end, step, carries, body } => {
@@ -2207,6 +2416,7 @@ fn verify_block(
                 env.sgpr_used = env.sgpr_used.max(l_env.sgpr_used);
                 env.required_features.extend(l_env.required_features);
                 env.secret_mem_bases.extend(l_env.secret_mem_bases);
+                env.secret_stack_slots.extend(l_env.secret_stack_slots);
                 continue;
             }
             MetalOp::WhileMask { cond, body } => {
@@ -2237,6 +2447,7 @@ fn verify_block(
                 env.sgpr_used = env.sgpr_used.max(w_env.sgpr_used);
                 env.required_features.extend(w_env.required_features);
                 env.secret_mem_bases.extend(w_env.secret_mem_bases);
+                env.secret_stack_slots.extend(w_env.secret_stack_slots);
                 continue;
             }
             MetalOp::Break | MetalOp::Continue => {
@@ -2299,7 +2510,30 @@ fn verify_block(
                         "early `return` while `avx_upper_dirty` is Dirty (emit `vzeroupper` first)",
                     );
                 }
+                // V15: Check for unzeroed secret stack slots at return
+                if k.constant_time && !env.secret_stack_slots.is_empty() {
+                    push_diag(
+                        diags,
+                        RuleId::V15,
+                        &k.name,
+                        &node.id,
+                        format!("constant_time kernel returns with unzeroed secret stack slots: {:?}", env.secret_stack_slots),
+                    );
+                }
                 continue;
+            }
+            MetalOp::DisjointBytes { a, a_bytes, b, b_bytes } => {
+                record_use(a, env, diags);
+                record_use(a_bytes, env, diags);
+                record_use(b, env, diags);
+                record_use(b_bytes, env, diags);
+                // Record the disjoint predicate for use by If conditions
+                env.disjoint_preds.insert(node.id.clone(), (a.clone(), b.clone()));
+            }
+            MetalOp::ZeroStackSlot { slot } => {
+                record_use(slot, env, diags);
+                // V15: Remove the slot from secret stack slots (it's been zeroed)
+                env.secret_stack_slots.remove(slot);
             }
         }
 
@@ -2527,9 +2761,10 @@ fn verify_block(
                     env.pending_vals.insert(gv.clone(), tok_name.clone());
                 }
                 match &node.op {
-                    MetalOp::Load { async_op: true, space, .. }
-                    | MetalOp::LoadVec4 { async_op: true, space, .. } => {
+                    MetalOp::Load { async_op: true, space, base, .. }
+                    | MetalOp::LoadVec4 { async_op: true, space, base, .. } => {
                         env.pending_load_spaces.insert(tok_name.clone(), *space);
+                        env.pending_load_bases.insert(tok_name.clone(), base.clone());
                     }
                     _ => {}
                 }

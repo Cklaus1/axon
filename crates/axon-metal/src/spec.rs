@@ -43,7 +43,7 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             min_stall: 0,
             required_align_bytes: 1,
             implicit_reads: &[],
-            implicit_writes: &[],
+            implicit_writes: &[HwState::Flags],
         },
         (TargetArch::X86_64, MetalOp::Sub { .. }) => MetalOpSpec {
             target,
@@ -55,7 +55,7 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             min_stall: 0,
             required_align_bytes: 1,
             implicit_reads: &[],
-            implicit_writes: &[],
+            implicit_writes: &[HwState::Flags],
         },
         (TargetArch::X86_64, MetalOp::Mul { .. }) => MetalOpSpec {
             target,
@@ -79,7 +79,7 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             min_stall: 0,
             required_align_bytes: 1,
             implicit_reads: &[],
-            implicit_writes: &[],
+            implicit_writes: &[HwState::RdxRax, HwState::Flags],
         },
         (TargetArch::X86_64, MetalOp::Fma { .. }) => MetalOpSpec {
             target,
@@ -210,7 +210,7 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
-            implicit_reads: &[],
+            implicit_reads: &[HwState::Flags],
             implicit_writes: &[],
         },
         (TargetArch::X86_64, MetalOp::Load { align_bytes, .. }) => MetalOpSpec {
@@ -225,6 +225,18 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             implicit_reads: &[],
             implicit_writes: &[],
         },
+        (TargetArch::X86_64, MetalOp::Cmp { .. }) => MetalOpSpec {
+            target,
+            mnemonic: "cmp",
+            max_scalar_bus_reads: 2,
+            align_regs: 1,
+            ct_safe: true,
+            latency_cycles: 1,
+            min_stall: 0,
+            required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[HwState::Flags],
+        },
         // ---- AMD RDNA 3.5 (gfx1151) ----
         (TargetArch::Gfx1151, MetalOp::Fma { .. }) => MetalOpSpec {
             target,
@@ -238,6 +250,18 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             implicit_reads: &[],
             implicit_writes: &[],
         },
+        (TargetArch::Gfx1151, MetalOp::Cmp { .. }) => MetalOpSpec {
+            target,
+            mnemonic: "v_cmp",
+            max_scalar_bus_reads: 2,
+            align_regs: 1,
+            ct_safe: true,
+            latency_cycles: 1,
+            min_stall: 0,
+            required_align_bytes: 1,
+            implicit_reads: &[],
+            implicit_writes: &[HwState::Vcc],
+        },
         (TargetArch::Gfx1151, MetalOp::Select { .. }) => MetalOpSpec {
             target,
             mnemonic: "v_cndmask_b32",
@@ -247,7 +271,7 @@ pub fn select_op_spec(target: TargetArch, op: &MetalOp) -> MetalOpSpec {
             latency_cycles: 1,
             min_stall: 0,
             required_align_bytes: 1,
-            implicit_reads: &[],
+            implicit_reads: &[HwState::Vcc],
             implicit_writes: &[],
         },
         (TargetArch::Gfx1151, MetalOp::Load { space: AddrSpace::Global | AddrSpace::Flat, .. }) => MetalOpSpec {

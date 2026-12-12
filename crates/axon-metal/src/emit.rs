@@ -421,9 +421,12 @@ fn mark_op_uses(
                 mark_op_uses(&n.op, idx, body_prefix, last_use);
             }
         }
-        MetalOp::Loop { cond, iter_tokens, body } => {
+        MetalOp::Loop { cond, iter_tokens, exit_tokens, body } => {
             mark(cond);
             for t in iter_tokens {
+                mark(t);
+            }
+            for t in exit_tokens {
                 mark(t);
             }
             for n in body {
@@ -445,6 +448,15 @@ fn mark_op_uses(
             for n in body {
                 mark_op_uses(&n.op, idx, body_prefix, last_use);
             }
+        }
+        MetalOp::DisjointBytes { a, a_bytes, b, b_bytes } => {
+            mark(a);
+            mark(a_bytes);
+            mark(b);
+            mark(b_bytes);
+        }
+        MetalOp::ZeroStackSlot { slot } => {
+            mark(slot);
         }
     }
 }

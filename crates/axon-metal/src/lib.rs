@@ -540,6 +540,7 @@ fn spin(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 MetalOp::Loop {
                     cond: "x".into(),
                     iter_tokens: Vec::new(),
+                    exit_tokens: Vec::new(),
                     body: Vec::new(),
                 },
             ),
@@ -716,6 +717,7 @@ kernel ai_invented_norm_sm120(x: ptr<global, f32>, y: ptr<global, f32>, n: sgpr<
             MetalOp::Loop {
                 cond: "missing_cmp".into(),
                 iter_tokens: Vec::new(),
+                exit_tokens: Vec::new(),
                 body: Vec::new(),
             },
         ));
@@ -1552,4 +1554,224 @@ def add(a: int, b: int) -> int:
             assert!(lens.contains(&must), "parametric_schedule_lengths missing {must}: {lens:?}");
         }
     }
+
+    #[test]
+    fn test_v04_wave3a_implicit_writes_disjoint_bytes_and_ct_spill_zero() {
+        // V3: Implicit hardware state clobber - flags written by Cmp clobbered by Sub
+        let mut m_v3_clobber = MetalModule::new("v3_clobber");
+        m_v3_clobber.kernels.push(MetalKernel {
+            name: "flags_clobbered".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: true,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+                MetalParam { name: "b".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                // Cmp pinned to physical `eflags` sets Flags
+                MetalNode::new("cmp0", MetalOp::Cmp { pred: CmpOp::Lt, lhs: "a".into(), rhs: "b".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::Bool), RegClass::Flags)
+                    .with_pin(PinSpec::Reg("eflags".into())),
+                // Sub clobbers physical Flags before CMOVcc reads it -> V3 violation
+                MetalNode::new("sub0", MetalOp::Sub { lhs: "a".into(), rhs: "b".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                // Select reads Flags (via CMOVcc)
+                MetalNode::new("sel0", MetalOp::Select { cond: "cmp0".into(), then_val: "a".into(), else_val: "b".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("ret0", MetalOp::Return { value: Some("sel0".into()) }),
+            ],
+        });
+        let r_v3 = verify_module(&m_v3_clobber, None, true);
+        assert!(!r_v3.passed);
+        assert!(r_v3.diagnostics.iter().any(|d| d.rule == RuleId::V3 && d.message.contains("implicit write to Flags")));
+
+        // V3: Valid - Cmp followed immediately by Select (no clobber)
+        let mut m_v3_ok = m_v3_clobber.clone();
+        m_v3_ok.kernels[0].body.remove(1); // Remove the Sub that clobbers
+        let r_v3_ok = verify_module(&m_v3_ok, None, true);
+        assert!(r_v3_ok.passed, "valid flags flow failed: {:?}", r_v3_ok.diagnostics);
+
+        // V5: DisjointBytes guard - non-noalias pointers allowed inside dominating `If(disj0)` then_body,
+        //     and REJECTED inside `else_body` where disjointness is NOT proven!
+        let make_v5_disjoint = |store_in_else: bool| {
+            let st_node = MetalNode::new(
+                "st0",
+                MetalOp::Store {
+                    base: "ptr_b".into(),
+                    byte_off: "off".into(),
+                    val: "val".into(),
+                    space: AddrSpace::Global,
+                    order: MemOrder::Relaxed,
+                    scope: MemScope::Device,
+                    align_bytes: 4,
+                    lane_injective: true,
+                },
+            )
+            .with_token("t_vs", TokenKind::Vs { seq: 0 });
+            let aw_vs = MetalNode::new("aw_vs", MetalOp::Await { tokens: vec!["t_vs".into()] });
+            let (then_b, else_b) = if store_in_else {
+                (vec![], vec![st_node, aw_vs])
+            } else {
+                (vec![st_node, aw_vs], vec![])
+            };
+            let mut m = MetalModule::new("v5_disjoint");
+            m.kernels.push(MetalKernel {
+                name: "disjoint_store".into(),
+                is_kernel: true,
+                target: TargetArch::Gfx1151,
+                abi: MetalAbi::AmdhsaWave32,
+                wave_size: 32,
+                features: vec![],
+                refines: None,
+                fast_math: false,
+                domain: None,
+                constant_time: false,
+                machine: None,
+                no_frame: false,
+                vgpr_limit: None,
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![
+                    MetalParam { name: "ptr_a".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: false }, class: RegClass::Sgpr, pin: None },
+                    MetalParam { name: "ptr_b".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: false }, class: RegClass::Sgpr, pin: None },
+                    MetalParam { name: "len".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Sgpr, pin: None },
+                    MetalParam { name: "off".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Vgpr, pin: None },
+                    MetalParam { name: "val".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: None },
+                ],
+                ret_type: MetalType::Scalar(ScalarType::Void),
+                body: vec![
+                    MetalNode::new("ld0", MetalOp::Load { base: "ptr_a".into(), byte_off: "off".into(), space: AddrSpace::Global, async_op: true, order: MemOrder::Relaxed, scope: MemScope::Device, align_bytes: 4, claim_conflict_free: false })
+                        .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+                        .with_token("t_vm", TokenKind::Vm { seq: 0 }),
+                    MetalNode::new("disj0", MetalOp::DisjointBytes { a: "ptr_a".into(), a_bytes: "len".into(), b: "ptr_b".into(), b_bytes: "len".into() })
+                        .with_ty(MetalType::Scalar(ScalarType::Bool), RegClass::Sgpr),
+                    MetalNode::new("if0", MetalOp::If { cond: "disj0".into(), then_body: then_b, else_body: else_b }),
+                    MetalNode::new("aw0", MetalOp::Await { tokens: vec!["t_vm".into()] }),
+                ],
+            });
+            m
+        };
+        let r_v5_ok = verify_module(&make_v5_disjoint(false), Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(r_v5_ok.passed, "V5 disjoint then_body failed: {:?}", r_v5_ok.diagnostics);
+        let r_v5_bad = verify_module(&make_v5_disjoint(true), Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_v5_bad.passed);
+        assert!(r_v5_bad.diagnostics.iter().any(|d| d.rule == RuleId::V5));
+
+        // V6: Loop exit_tokens - valid live exit_tokens passes; non-live exit_tokens fails V6
+        let mut m_v6_exit = MetalModule::new("v6_exit_tokens");
+        m_v6_exit.kernels.push(MetalKernel {
+            name: "loop_with_exit".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "ptr".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "cond".into(), ty: MetalType::Scalar(ScalarType::Bool), class: RegClass::Sgpr, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new("ld0", MetalOp::Load { base: "ptr".into(), byte_off: "cond".into(), space: AddrSpace::Global, async_op: true, order: MemOrder::Relaxed, scope: MemScope::Device, align_bytes: 4, claim_conflict_free: false })
+                    .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+                    .with_token("t_keep", TokenKind::Vm { seq: 0 }),
+                MetalNode::new("loop0", MetalOp::Loop { cond: "cond".into(), iter_tokens: vec![], exit_tokens: vec!["t_keep".into()], body: vec![] }),
+                MetalNode::new("aw0", MetalOp::Await { tokens: vec!["t_keep".into()] }),
+            ],
+        });
+        let r_v6 = verify_module(&m_v6_exit, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(r_v6.passed, "V6 exit_tokens loop failed: {:?}", r_v6.diagnostics);
+        let mut m_v6_bad = m_v6_exit.clone();
+        if let MetalOp::Loop { ref mut exit_tokens, .. } = m_v6_bad.kernels[0].body[1].op {
+            *exit_tokens = vec!["t_missing".into()];
+        }
+        let r_v6_bad = verify_module(&m_v6_bad, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_v6_bad.passed);
+        assert!(r_v6_bad.diagnostics.iter().any(|d| d.rule == RuleId::V6));
+
+        // V15: Audited Declassify requires `refines` AND secret stack spill requires ZeroStackSlot (even across If)
+        let make_ct_spill = |with_refines: bool, with_zero: bool| {
+            let mut body = vec![
+                MetalNode::new("if_sp", MetalOp::If {
+                    cond: "pub_flag".into(),
+                    then_body: vec![MetalNode::new("sp_st", MetalOp::Store {
+                        base: "stk".into(),
+                        byte_off: "off".into(),
+                        val: "sec".into(),
+                        space: AddrSpace::Stack,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::System,
+                        align_bytes: 8,
+                        lane_injective: true,
+                    })],
+                    else_body: vec![],
+                }),
+                MetalNode::new("dec0", MetalOp::Declassify { val: "sec".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+            ];
+            if with_zero {
+                body.push(MetalNode::new("z0", MetalOp::ZeroStackSlot { slot: "stk".into() }));
+            }
+            body.push(MetalNode::new("ret0", MetalOp::Return { value: Some("dec0".into()) }));
+            let mut m = MetalModule::new("v15_ct_spill");
+            m.kernels.push(MetalKernel {
+                name: "ct_fn".into(),
+                is_kernel: false,
+                target: TargetArch::X86_64,
+                abi: MetalAbi::SysV64,
+                wave_size: 1,
+                features: vec![],
+                refines: if with_refines { Some("ref_ct_fn".into()) } else { None },
+                fast_math: false,
+                domain: None,
+                constant_time: true,
+                machine: None,
+                no_frame: true,
+                vgpr_limit: None,
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![
+                    MetalParam { name: "sec".into(), ty: MetalType::Secret(Box::new(MetalType::Scalar(ScalarType::I64))), class: RegClass::Gp, pin: None },
+                    MetalParam { name: "stk".into(), ty: MetalType::Ptr { space: AddrSpace::Stack, elem: ScalarType::I64, layout: None, residency: None, noalias: true }, class: RegClass::Gp, pin: None },
+                    MetalParam { name: "off".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Gp, pin: None },
+                    MetalParam { name: "pub_flag".into(), ty: MetalType::Scalar(ScalarType::Bool), class: RegClass::Gp, pin: None },
+                ],
+                ret_type: MetalType::Scalar(ScalarType::I64),
+                body,
+            });
+            m
+        };
+        let r_ct_bad = verify_module(&make_ct_spill(false, false), None, true);
+        assert!(!r_ct_bad.passed);
+        assert!(r_ct_bad.diagnostics.iter().filter(|d| d.rule == RuleId::V15).count() >= 2);
+        let r_ct_ok = verify_module(&make_ct_spill(true, true), None, true);
+        assert!(r_ct_ok.passed, "audited CT + ZeroStackSlot failed: {:?}", r_ct_ok.diagnostics);
+    }
 }
+
