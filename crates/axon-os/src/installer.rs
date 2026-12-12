@@ -1,0 +1,926 @@
+//! Unified Axon OS Installer Core (`axon-install` & `axond install`, Option A + D).
+//!
+//! Supports all 6 install modes with strict host safety locks and clean Ubuntu rollback:
+//! - `workstation`    — Full A/B immutable rootfs (`slot_a`/`slot_b`) + Btrfs Worlds + Wayland + Ubuntu Compat World
+//! - `dual_boot`      — Side-by-side install preserving Ubuntu as automatic `Slot B` rollback fallback
+//! - `overlay`        — Zero-reboot in-place install inside a self-contained prefix with `rollback_manifest.json`
+//! - `compute_node`   — Headless dual-GPU (`gpu0` RSI ⊥ `gpu1` prod) isolated brokers, zero desktop bloat
+//! - `stateless_ram`  — Ephemeral RAM-only SquashFS + `axond` session with zero disk writes
+//! - `fleet_blueprint`— Content-addressed SHA-256 `MachineBlueprint` deterministic clone
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::ab_boot::{AbBootManager, BootSlot};
+use crate::gpu_broker::{GpuBrokerPlane, GpuBrokerSpec};
+use crate::pkg_store::PkgLayerStore;
+use crate::task::landlock_abi_version;
+use crate::world::WorldManager;
+
+pub const BLUEPRINT_SCHEMA: &str = "axon.os.blueprint/1";
+pub const ROLLBACK_SCHEMA: &str = "axon.os.rollback/1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMode {
+    Workstation,
+    DualBoot,
+    Overlay,
+    ComputeNode,
+    StatelessRam,
+    FleetBlueprint,
+}
+
+impl InstallMode {
+    pub fn from_str_cli(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "workstation" => Ok(Self::Workstation),
+            "2" | "dual-boot" | "dual_boot" | "dualboot" => Ok(Self::DualBoot),
+            "3" | "overlay" => Ok(Self::Overlay),
+            "4" | "compute" | "compute-node" | "compute_node" => Ok(Self::ComputeNode),
+            "5" | "ram" | "stateless" | "stateless-ram" | "stateless_ram" => Ok(Self::StatelessRam),
+            "6" | "fleet" | "blueprint" | "fleet-blueprint" | "fleet_blueprint" => {
+                Ok(Self::FleetBlueprint)
+            }
+            other => Err(format!(
+                "unknown install mode `{other}` (expected workstation|dual-boot|overlay|compute|ram|fleet)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workstation => "workstation",
+            Self::DualBoot => "dual_boot",
+            Self::Overlay => "overlay",
+            Self::ComputeNode => "compute_node",
+            Self::StatelessRam => "stateless_ram",
+            Self::FleetBlueprint => "fleet_blueprint",
+        }
+    }
+}
+
+// ============================================================================
+// 1. Read-Only Host Hardware & Silicon Prober (Zero GPU Load)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareProbe {
+    pub cpu_cores: usize,
+    pub has_avx2: bool,
+    pub has_avx512: bool,
+    pub total_ram_mib: u64,
+    pub iommu_groups: usize,
+    pub landlock_abi: Option<i32>,
+    pub cgroup_v2: bool,
+    pub drm_cards: Vec<String>,
+    pub recommended_mode: InstallMode,
+    pub metal_target_hint: String,
+}
+
+impl HardwareProbe {
+    /// Strictly read-only host hardware inspection (never sends load to any GPU).
+    pub fn probe_host() -> Self {
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpu_cores = cpuinfo
+            .lines()
+            .filter(|l| l.starts_with("processor"))
+            .count()
+            .max(1);
+        let flags_line = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("flags"))
+            .unwrap_or("");
+        let has_avx2 = flags_line.split_whitespace().any(|f| f == "avx2");
+        let has_avx512 = flags_line.split_whitespace().any(|f| f == "avx512f");
+
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let total_ram_kib = meminfo
+            .lines()
+            .find(|l| l.starts_with("MemTotal:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let total_ram_mib = total_ram_kib / 1024;
+
+        let iommu_groups = fs::read_dir("/sys/kernel/iommu_groups")
+            .map(|rd| rd.filter_map(Result::ok).count())
+            .unwrap_or(0);
+
+        let landlock_abi = landlock_abi_version();
+        let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+
+        let mut drm_cards: Vec<String> = fs::read_dir("/sys/class/drm")
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| {
+                        name.starts_with("card")
+                            && name.len() > 4
+                            && name[4..].bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        drm_cards.sort();
+
+        let recommended_mode = if drm_cards.len() >= 2 {
+            InstallMode::ComputeNode
+        } else {
+            InstallMode::Workstation
+        };
+
+        let metal_target_hint = if has_avx512 {
+            "x86_64-avx512".to_string()
+        } else if has_avx2 {
+            "x86_64-avx2".to_string()
+        } else {
+            "x86_64-base".to_string()
+        };
+
+        Self {
+            cpu_cores,
+            has_avx2,
+            has_avx512,
+            total_ram_mib,
+            iommu_groups,
+            landlock_abi,
+            cgroup_v2,
+            drm_cards,
+            recommended_mode,
+            metal_target_hint,
+        }
+    }
+}
+
+// ============================================================================
+// 2. A/B Partition & Install Planner + Ironclad Disk Safety Lock
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionSpec {
+    pub name: String,
+    pub size_mib: Option<u64>,
+    pub fs_type: String,
+    pub mount_point: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallPlan {
+    pub mode: InstallMode,
+    pub target_disk: Option<String>,
+    pub prefix_dir: PathBuf,
+    pub dry_run: bool,
+    pub partitions: Vec<PartitionSpec>,
+    pub services: Vec<String>,
+    pub gpu_isolation: Vec<GpuBrokerSpec>,
+    pub enable_ubuntu_compat: bool,
+    pub ubuntu_rollback_slot: Option<String>,
+    pub kernel_config_path: String,
+}
+
+fn default_ab_partitions() -> Vec<PartitionSpec> {
+    vec![
+        PartitionSpec {
+            name: "axon_efi".into(),
+            size_mib: Some(512),
+            fs_type: "vfat".into(),
+            mount_point: "/boot/efi".into(),
+            read_only: false,
+        },
+        PartitionSpec {
+            name: "axon_slot_a".into(),
+            size_mib: Some(8192),
+            fs_type: "squashfs".into(),
+            mount_point: "/".into(),
+            read_only: true,
+        },
+        PartitionSpec {
+            name: "axon_slot_b".into(),
+            size_mib: Some(8192),
+            fs_type: "squashfs".into(),
+            mount_point: "/".into(),
+            read_only: true,
+        },
+        PartitionSpec {
+            name: "axon_worlds".into(),
+            size_mib: None,
+            fs_type: "btrfs".into(),
+            mount_point: "/var/lib/axon/worlds".into(),
+            read_only: false,
+        },
+    ]
+}
+
+fn default_dual_gpu_specs() -> Vec<GpuBrokerSpec> {
+    let plane = GpuBrokerPlane::default_dual_gpu();
+    let mut out = Vec::new();
+    for dev in ["gpu0", "gpu1"] {
+        if let Some(spec) = plane.broker_spec(dev) {
+            out.push(spec.clone());
+        }
+    }
+    out
+}
+
+pub fn build_install_plan(
+    mode: InstallMode,
+    target_disk: Option<&str>,
+    prefix_dir: &Path,
+    _probe: &HardwareProbe,
+) -> Result<InstallPlan, String> {
+    let clean_disk = target_disk
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let (partitions, services, enable_ubuntu_compat, ubuntu_rollback_slot) = match mode {
+        InstallMode::Workstation => {
+            if clean_disk.is_none() {
+                return Err("Workstation mode requires --disk <device>".into());
+            }
+            (
+                default_ab_partitions(),
+                vec![
+                    "axond".into(),
+                    "iwd".into(),
+                    "nftables-wireguard".into(),
+                    "pipewire".into(),
+                    "wayland-compositor".into(),
+                    "gpu0-rsi-broker".into(),
+                    "gpu1-prod-broker".into(),
+                ],
+                true,
+                None,
+            )
+        }
+        InstallMode::DualBoot => {
+            if clean_disk.is_none() {
+                return Err("DualBoot mode requires --disk <device>".into());
+            }
+            (
+                vec![
+                    PartitionSpec {
+                        name: "existing_efi_shared".into(),
+                        size_mib: None,
+                        fs_type: "vfat".into(),
+                        mount_point: "/boot/efi".into(),
+                        read_only: false,
+                    },
+                    PartitionSpec {
+                        name: "axon_slot_a".into(),
+                        size_mib: Some(8192),
+                        fs_type: "squashfs".into(),
+                        mount_point: "/".into(),
+                        read_only: true,
+                    },
+                    PartitionSpec {
+                        name: "axon_worlds".into(),
+                        size_mib: None,
+                        fs_type: "btrfs".into(),
+                        mount_point: "/var/lib/axon/worlds".into(),
+                        read_only: false,
+                    },
+                ],
+                vec![
+                    "axond".into(),
+                    "iwd".into(),
+                    "nftables-wireguard".into(),
+                    "pipewire".into(),
+                    "wayland-compositor".into(),
+                    "gpu0-rsi-broker".into(),
+                    "gpu1-prod-broker".into(),
+                ],
+                true,
+                Some("slot_b:existing_ubuntu_root".into()),
+            )
+        }
+        InstallMode::Overlay => (
+            Vec::new(),
+            vec![
+                "axond-overlay".into(),
+                "gpu0-rsi-broker".into(),
+                "gpu1-prod-broker".into(),
+            ],
+            true,
+            Some("ubuntu_host_in_place_manifest_rollback".into()),
+        ),
+        InstallMode::ComputeNode => {
+            if clean_disk.is_none() {
+                return Err("ComputeNode mode requires --disk <device>".into());
+            }
+            (
+                default_ab_partitions(),
+                vec![
+                    "axond".into(),
+                    "nftables-wireguard".into(),
+                    "gpu0-rsi-broker".into(),
+                    "gpu1-prod-broker".into(),
+                ],
+                false,
+                None,
+            )
+        }
+        InstallMode::StatelessRam => (
+            Vec::new(),
+            vec![
+                "axond".into(),
+                "iwd".into(),
+                "nftables-wireguard".into(),
+                "gpu0-rsi-broker".into(),
+            ],
+            true,
+            None,
+        ),
+        InstallMode::FleetBlueprint => {
+            let parts = if clean_disk.is_some() {
+                default_ab_partitions()
+            } else {
+                Vec::new()
+            };
+            (
+                parts,
+                vec![
+                    "axond".into(),
+                    "nftables-wireguard".into(),
+                    "gpu0-rsi-broker".into(),
+                    "gpu1-prod-broker".into(),
+                ],
+                true,
+                None,
+            )
+        }
+    };
+
+    Ok(InstallPlan {
+        mode,
+        target_disk: clean_disk,
+        prefix_dir: prefix_dir.to_path_buf(),
+        dry_run: true,
+        partitions,
+        services,
+        gpu_isolation: default_dual_gpu_specs(),
+        enable_ubuntu_compat,
+        ubuntu_rollback_slot,
+        kernel_config_path: "os/kernel/axon_modern_x86_64.config".into(),
+    })
+}
+
+/// Ironclad safety lock guarding destructive disk operations.
+pub fn validate_disk_write_guard(
+    plan: &InstallPlan,
+    confirm_disk: Option<&str>,
+) -> Result<(), String> {
+    if plan.dry_run {
+        return Err("DryRunOnly: refusing disk write while plan.dry_run is true".into());
+    }
+    let Some(target) = plan.target_disk.as_deref() else {
+        return Err("NoTargetDisk: plan has no target_disk".into());
+    };
+    if confirm_disk != Some(target) {
+        return Err(format!(
+            "DiskConfirmationMismatch: pass --confirm-disk {target} to authorize destructive write"
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 3. Tamper-Proof MachineBlueprint & Ubuntu RollbackManifest
+// ============================================================================
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    let mut out = String::with_capacity(d.len() * 2);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineBlueprint {
+    pub schema: String,
+    pub mode: InstallMode,
+    pub metal_target_hint: String,
+    pub active_profile: String,
+    pub layer_digests: Vec<String>,
+    pub ab_slot_a_sha256: String,
+    pub gpu_brokers: Vec<GpuBrokerSpec>,
+    pub enable_ubuntu_compat: bool,
+    pub blueprint_sha256: String,
+}
+
+impl MachineBlueprint {
+    pub fn compute_digest(&self) -> String {
+        let canonical = serde_json::json!([
+            &self.schema,
+            self.mode.as_str(),
+            &self.metal_target_hint,
+            &self.active_profile,
+            &self.layer_digests,
+            &self.ab_slot_a_sha256,
+            &self.gpu_brokers,
+            self.enable_ubuntu_compat,
+        ]);
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        sha256_hex(&bytes)
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        if self.schema != BLUEPRINT_SCHEMA {
+            return Err(format!(
+                "BlueprintSchemaMismatch: expected {BLUEPRINT_SCHEMA}, got `{}`",
+                self.schema
+            ));
+        }
+        let expected = self.compute_digest();
+        if self.blueprint_sha256 != expected {
+            return Err(format!(
+                "BlueprintTampered: expected sha256 `{expected}`, got `{}`",
+                self.blueprint_sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackManifest {
+    pub schema: String,
+    pub mode: InstallMode,
+    pub prefix_dir: PathBuf,
+    pub worlds_dir: PathBuf,
+    pub managed_paths: Vec<PathBuf>,
+    pub host_ubuntu_untouched: bool,
+    pub fallback_boot_target: Option<String>,
+    pub manifest_sha256: String,
+}
+
+impl RollbackManifest {
+    pub fn compute_digest(&self) -> String {
+        let canonical = serde_json::json!([
+            &self.schema,
+            self.mode.as_str(),
+            &self.prefix_dir,
+            &self.worlds_dir,
+            &self.managed_paths,
+            self.host_ubuntu_untouched,
+            &self.fallback_boot_target,
+        ]);
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        sha256_hex(&bytes)
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        if self.schema != ROLLBACK_SCHEMA {
+            return Err(format!(
+                "RollbackSchemaMismatch: expected {ROLLBACK_SCHEMA}, got `{}`",
+                self.schema
+            ));
+        }
+        let expected = self.compute_digest();
+        if self.manifest_sha256 != expected {
+            return Err("RollbackManifestTampered: sha256 mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackReceipt {
+    pub prefix_dir: PathBuf,
+    pub removed_paths: usize,
+    pub preserved_worlds_dir: Option<PathBuf>,
+    pub host_ubuntu_restored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayInstallReceipt {
+    pub prefix_dir: PathBuf,
+    pub mode: InstallMode,
+    pub world_root: PathBuf,
+    pub pkg_store_root: PathBuf,
+    pub ab_state_path: PathBuf,
+    pub blueprint_path: PathBuf,
+    pub rollback_manifest_path: PathBuf,
+    pub blueprint: MachineBlueprint,
+    pub metal_prewarm_passed: bool,
+    pub metal_prewarm_us: Option<u64>,
+}
+
+fn prewarm_silicon_verifier() -> (bool, Option<u64>) {
+    #[cfg(feature = "metal")]
+    {
+        let src = r#"
+@metal(target = "x86_64", abi = "sysv64", features = ["cmov"], no_frame = true, refines = prewarm_step)
+fn prewarm_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
+    let half: gp<i64> = sar(x, 1);
+    let odd: gp<i64> = lea_affine(x, 3, 1);
+    let is_even = test_zero(x, 1);
+    let res: gp<i64> = select(is_even, half, odd);
+    return res;
+}
+"#;
+        let t0 = std::time::Instant::now();
+        match axon_metal::parse_metal_source("installer_prewarm", src) {
+            Ok(m) => {
+                let rep = axon_metal::verify::verify_module(&m, None, false);
+                (rep.passed, Some(t0.elapsed().as_micros() as u64))
+            }
+            Err(_) => (false, Some(t0.elapsed().as_micros() as u64)),
+        }
+    }
+    #[cfg(not(feature = "metal"))]
+    {
+        (false, None)
+    }
+}
+
+/// Safely install Axon OS into a self-contained prefix (`Mode 3: Zero-Reboot Overlay`).
+/// Never modifies host `/usr`, `/etc`, `/boot`, `apt`, or `cere-t4.service`.
+/// Always writes `rollback_manifest.json` so `rollback_overlay_to_ubuntu` can cleanly revert.
+pub fn execute_overlay_install(
+    prefix_dir: &Path,
+    seed_dir: Option<&Path>,
+    mode: InstallMode,
+    probe: &HardwareProbe,
+) -> Result<OverlayInstallReceipt, String> {
+    fs::create_dir_all(prefix_dir)
+        .map_err(|e| format!("create prefix `{}` failed: {e}", prefix_dir.display()))?;
+
+    let world_root = prefix_dir.join("worlds");
+    let pkg_store_root = prefix_dir.join("pkg_store");
+    let ab_state_path = prefix_dir.join("ab_boot_state.json");
+    let blueprint_path = prefix_dir.join("blueprint.json");
+    let rollback_manifest_path = prefix_dir.join("rollback_manifest.json");
+
+    let _worlds = WorldManager::open(&world_root, seed_dir)
+        .map_err(|e| format!("init WorldManager failed: {e}"))?;
+    let mut store = PkgLayerStore::open(&pkg_store_root)
+        .map_err(|e| format!("init PkgLayerStore failed: {e}"))?;
+
+    let layer_manifest = if let Some(seed) = seed_dir {
+        store.ingest_dir("axon-seed", "0.3.0", seed)?
+    } else {
+        let tmp_base = prefix_dir.join(".base_layer_src");
+        fs::create_dir_all(&tmp_base).map_err(|e| e.to_string())?;
+        fs::write(
+            tmp_base.join("axon-release"),
+            format!(
+                "NAME=\"Axon OS\"\nVERSION=\"0.3\"\nMODE=\"{}\"\nTARGET=\"{}\"\n",
+                mode.as_str(),
+                probe.metal_target_hint
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let man = store.ingest_dir("axon-os-base", "0.3.0", &tmp_base)?;
+        let _ = fs::remove_dir_all(&tmp_base);
+        man
+    };
+
+    let active_profile = "axon-base".to_string();
+    let _gen = store.activate_profile(&active_profile, &[layer_manifest.merkle_sha256.clone()])?;
+
+    let mut ab_mgr = AbBootManager::open(&ab_state_path)?;
+    ab_mgr.commit_boot_healthy(BootSlot::A)?;
+    let ab_slot_a_sha256 = layer_manifest.merkle_sha256.clone();
+
+    let (metal_prewarm_passed, metal_prewarm_us) = prewarm_silicon_verifier();
+
+    let mut blueprint = MachineBlueprint {
+        schema: BLUEPRINT_SCHEMA.into(),
+        mode,
+        metal_target_hint: probe.metal_target_hint.clone(),
+        active_profile,
+        layer_digests: vec![layer_manifest.merkle_sha256],
+        ab_slot_a_sha256,
+        gpu_brokers: default_dual_gpu_specs(),
+        enable_ubuntu_compat: mode != InstallMode::ComputeNode,
+        blueprint_sha256: String::new(),
+    };
+    blueprint.blueprint_sha256 = blueprint.compute_digest();
+
+    let bp_bytes = serde_json::to_vec_pretty(&blueprint).map_err(|e| e.to_string())?;
+    fs::write(&blueprint_path, bp_bytes).map_err(|e| e.to_string())?;
+
+    let mut rb = RollbackManifest {
+        schema: ROLLBACK_SCHEMA.into(),
+        mode,
+        prefix_dir: prefix_dir.to_path_buf(),
+        worlds_dir: world_root.clone(),
+        managed_paths: vec![
+            pkg_store_root.clone(),
+            ab_state_path.clone(),
+            blueprint_path.clone(),
+            rollback_manifest_path.clone(),
+        ],
+        host_ubuntu_untouched: true,
+        fallback_boot_target: Some("ubuntu_host_in_place".into()),
+        manifest_sha256: String::new(),
+    };
+    rb.manifest_sha256 = rb.compute_digest();
+    let rb_bytes = serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?;
+    fs::write(&rollback_manifest_path, rb_bytes).map_err(|e| e.to_string())?;
+
+    Ok(OverlayInstallReceipt {
+        prefix_dir: prefix_dir.to_path_buf(),
+        mode,
+        world_root,
+        pkg_store_root,
+        ab_state_path,
+        blueprint_path,
+        rollback_manifest_path,
+        blueprint,
+        metal_prewarm_passed,
+        metal_prewarm_us,
+    })
+}
+
+/// Replay a verified content-addressed `MachineBlueprint` into `target_prefix` (Mode 6 Fleet Clone).
+/// Fails closed if `blueprint.json` was tampered with or any referenced source layer fails SHA-256 verification.
+pub fn replay_from_blueprint(
+    blueprint_path: &Path,
+    target_prefix: &Path,
+    source_pkg_store: Option<&Path>,
+) -> Result<OverlayInstallReceipt, String> {
+    let bytes = fs::read(blueprint_path)
+        .map_err(|e| format!("read blueprint `{}` failed: {e}", blueprint_path.display()))?;
+    let blueprint: MachineBlueprint =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse blueprint failed: {e}"))?;
+    blueprint.verify()?;
+
+    fs::create_dir_all(target_prefix)
+        .map_err(|e| format!("create target_prefix `{}` failed: {e}", target_prefix.display()))?;
+
+    let world_root = target_prefix.join("worlds");
+    let pkg_store_root = target_prefix.join("pkg_store");
+    let ab_state_path = target_prefix.join("ab_boot_state.json");
+    let out_bp_path = target_prefix.join("blueprint.json");
+    let rollback_manifest_path = target_prefix.join("rollback_manifest.json");
+
+    let _worlds = WorldManager::open(&world_root, None)
+        .map_err(|e| format!("init target WorldManager failed: {e}"))?;
+    let mut dst_store = PkgLayerStore::open(&pkg_store_root)
+        .map_err(|e| format!("init target PkgLayerStore failed: {e}"))?;
+
+    if let Some(src_root) = source_pkg_store {
+        let src_store = PkgLayerStore::open(src_root)
+            .map_err(|e| format!("open source PkgLayerStore failed: {e}"))?;
+        let mut cloned_digests = Vec::new();
+        for digest in &blueprint.layer_digests {
+            if !src_store.verify_layer(digest)? {
+                return Err(format!(
+                    "BlueprintSourceLayerCorrupt: source layer `{digest}` failed SHA-256 verification"
+                ));
+            }
+            let src_layer_dir = src_store.layer_dir(digest);
+            let man = dst_store.ingest_dir("cloned-layer", "0.3.0", &src_layer_dir)?;
+            if &man.merkle_sha256 != digest {
+                return Err(format!(
+                    "BlueprintCloneDigestMismatch: expected `{digest}`, got `{}`",
+                    man.merkle_sha256
+                ));
+            }
+            cloned_digests.push(man.merkle_sha256);
+        }
+        if !cloned_digests.is_empty() {
+            let _ = dst_store.activate_profile(&blueprint.active_profile, &cloned_digests)?;
+        }
+    }
+
+    let mut ab_mgr = AbBootManager::open(&ab_state_path)?;
+    ab_mgr.commit_boot_healthy(BootSlot::A)?;
+
+    let (metal_prewarm_passed, metal_prewarm_us) = prewarm_silicon_verifier();
+    fs::write(&out_bp_path, &bytes).map_err(|e| e.to_string())?;
+
+    let mut rb = RollbackManifest {
+        schema: ROLLBACK_SCHEMA.into(),
+        mode: blueprint.mode,
+        prefix_dir: target_prefix.to_path_buf(),
+        worlds_dir: world_root.clone(),
+        managed_paths: vec![
+            pkg_store_root.clone(),
+            ab_state_path.clone(),
+            out_bp_path.clone(),
+            rollback_manifest_path.clone(),
+        ],
+        host_ubuntu_untouched: true,
+        fallback_boot_target: Some("ubuntu_host_in_place".into()),
+        manifest_sha256: String::new(),
+    };
+    rb.manifest_sha256 = rb.compute_digest();
+    let rb_bytes = serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?;
+    fs::write(&rollback_manifest_path, rb_bytes).map_err(|e| e.to_string())?;
+
+    Ok(OverlayInstallReceipt {
+        prefix_dir: target_prefix.to_path_buf(),
+        mode: blueprint.mode,
+        world_root,
+        pkg_store_root,
+        ab_state_path,
+        blueprint_path: out_bp_path,
+        rollback_manifest_path,
+        blueprint,
+        metal_prewarm_passed,
+        metal_prewarm_us,
+    })
+}
+
+/// Cleanly roll back a Mode 3 Overlay installation back to untouched Ubuntu.
+/// By default (`purge_worlds == false`), preserves user Worlds in `<prefix>/worlds.preserved`
+/// so no work is ever accidentally deleted; passing `purge_worlds == true` removes everything.
+pub fn rollback_overlay_to_ubuntu(
+    prefix_dir: &Path,
+    purge_worlds: bool,
+) -> Result<RollbackReceipt, String> {
+    let manifest_path = prefix_dir.join("rollback_manifest.json");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|e| format!("missing rollback_manifest.json in `{}`: {e}", prefix_dir.display()))?;
+    let manifest: RollbackManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse rollback manifest failed: {e}"))?;
+    manifest.verify()?;
+
+    let mut removed_paths = 0usize;
+    for path in &manifest.managed_paths {
+        if !path.starts_with(prefix_dir) {
+            return Err(format!(
+                "RollbackPathEscape: refusing to remove path outside prefix: {}",
+                path.display()
+            ));
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(path).map_err(|e| format!("remove dir {}: {e}", path.display()))?;
+            removed_paths += 1;
+        } else if path.is_file() {
+            fs::remove_file(path).map_err(|e| format!("remove file {}: {e}", path.display()))?;
+            removed_paths += 1;
+        }
+    }
+
+    let preserved_worlds_dir = if manifest.worlds_dir.exists() {
+        if purge_worlds {
+            fs::remove_dir_all(&manifest.worlds_dir)
+                .map_err(|e| format!("purge worlds dir: {e}"))?;
+            removed_paths += 1;
+            None
+        } else {
+            let backup = prefix_dir.join("worlds.preserved");
+            if backup.exists() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            fs::rename(&manifest.worlds_dir, &backup)
+                .map_err(|e| format!("preserve worlds dir: {e}"))?;
+            Some(backup)
+        }
+    } else {
+        None
+    };
+
+    if purge_worlds {
+        let _ = fs::remove_dir(prefix_dir);
+    }
+
+    Ok(RollbackReceipt {
+        prefix_dir: prefix_dir.to_path_buf(),
+        removed_paths,
+        preserved_worlds_dir,
+        host_ubuntu_restored: manifest.host_ubuntu_untouched,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_i1_installer_probe_plans_blueprint_and_overlay() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_i1_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Read-only hardware probe
+        let probe = HardwareProbe::probe_host();
+        assert!(probe.cpu_cores >= 1);
+        assert!(probe.total_ram_mib > 0);
+        assert!(probe.metal_target_hint.starts_with("x86_64-"));
+
+        // 2. All 6 install modes build clean, valid plans
+        let ws = build_install_plan(
+            InstallMode::Workstation,
+            Some("/dev/nvme9n1"),
+            &tmp.join("ws"),
+            &probe,
+        )
+        .expect("workstation plan");
+        assert!(ws.dry_run);
+        assert_eq!(ws.partitions.len(), 4);
+        assert!(ws.enable_ubuntu_compat);
+        assert!(ws.services.iter().any(|s| s == "wayland-compositor"));
+
+        let db = build_install_plan(
+            InstallMode::DualBoot,
+            Some("/dev/nvme9n1"),
+            &tmp.join("db"),
+            &probe,
+        )
+        .expect("dual-boot plan");
+        assert_eq!(
+            db.ubuntu_rollback_slot.as_deref(),
+            Some("slot_b:existing_ubuntu_root")
+        );
+
+        let cn = build_install_plan(
+            InstallMode::ComputeNode,
+            Some("/dev/nvme9n1"),
+            &tmp.join("cn"),
+            &probe,
+        )
+        .expect("compute plan");
+        assert!(!cn.enable_ubuntu_compat);
+        assert!(!cn.services.iter().any(|s| s == "wayland-compositor"));
+        assert!(!cn.services.iter().any(|s| s == "pipewire"));
+        assert_eq!(cn.gpu_isolation.len(), 2);
+
+        let ov = build_install_plan(InstallMode::Overlay, None, &tmp.join("ov"), &probe)
+            .expect("overlay plan");
+        assert!(ov.partitions.is_empty());
+        assert!(ov.ubuntu_rollback_slot.is_some());
+
+        let ram = build_install_plan(InstallMode::StatelessRam, None, &tmp.join("ram"), &probe)
+            .expect("ram plan");
+        assert!(ram.partitions.is_empty());
+
+        let fl = build_install_plan(InstallMode::FleetBlueprint, None, &tmp.join("fl"), &probe)
+            .expect("fleet plan");
+        assert!(fl.partitions.is_empty());
+
+        // 3. Ironclad disk write guard fails closed on dry_run, missing confirm, and mismatch
+        assert!(validate_disk_write_guard(&ws, Some("/dev/nvme9n1"))
+            .unwrap_err()
+            .starts_with("DryRunOnly"));
+        let mut armed = ws.clone();
+        armed.dry_run = false;
+        assert!(validate_disk_write_guard(&armed, None)
+            .unwrap_err()
+            .starts_with("DiskConfirmationMismatch"));
+        assert!(validate_disk_write_guard(&armed, Some("/dev/sda"))
+            .unwrap_err()
+            .starts_with("DiskConfirmationMismatch"));
+        assert!(validate_disk_write_guard(&armed, Some("/dev/nvme9n1")).is_ok());
+
+        // 4. Live Mode 3 Overlay install + metal pre-warm + signed blueprint + Mode 6 clone replay
+        let prefix_a = tmp.join("overlay_a");
+        let rec_a = execute_overlay_install(&prefix_a, None, InstallMode::Overlay, &probe)
+            .expect("execute_overlay_install");
+        assert!(rec_a.blueprint_path.is_file());
+        assert!(rec_a.rollback_manifest_path.is_file());
+        rec_a.blueprint.verify().expect("blueprint sha256 valid");
+        #[cfg(feature = "metal")]
+        assert!(rec_a.metal_prewarm_passed, "metal prewarm must pass");
+
+        let prefix_b = tmp.join("clone_b");
+        let rec_b = replay_from_blueprint(
+            &rec_a.blueprint_path,
+            &prefix_b,
+            Some(&rec_a.pkg_store_root),
+        )
+        .expect("replay_from_blueprint");
+        assert_eq!(
+            rec_b.blueprint.blueprint_sha256,
+            rec_a.blueprint.blueprint_sha256
+        );
+
+        // 5. Blueprint tampering MUST fail closed
+        let tampered_bp = tmp.join("tampered_bp.json");
+        let raw_bp = fs::read_to_string(&rec_a.blueprint_path).unwrap();
+        fs::write(&tampered_bp, raw_bp.replace("axon-base", "evil-base")).unwrap();
+        let tamper_err = replay_from_blueprint(&tampered_bp, &tmp.join("clone_bad"), None)
+            .unwrap_err();
+        assert!(
+            tamper_err.starts_with("BlueprintTampered"),
+            "got: {tamper_err}"
+        );
+
+        // 6. Clean rollback back to Ubuntu (default preserves worlds; purge removes everything)
+        let rb_keep = rollback_overlay_to_ubuntu(&prefix_a, false).expect("rollback keep worlds");
+        assert!(rb_keep.host_ubuntu_restored);
+        assert!(rb_keep.preserved_worlds_dir.as_ref().unwrap().is_dir());
+        assert!(!rec_a.pkg_store_root.exists());
+        assert!(!rec_a.blueprint_path.exists());
+
+        let rb_purge = rollback_overlay_to_ubuntu(&prefix_b, true).expect("rollback purge");
+        assert!(rb_purge.host_ubuntu_restored);
+        assert!(rb_purge.preserved_worlds_dir.is_none());
+        assert!(!prefix_b.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

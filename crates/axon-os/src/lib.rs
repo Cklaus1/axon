@@ -17,6 +17,7 @@ pub mod coalition;
 pub mod corrigible;
 pub mod gate;
 pub mod gpu_broker;
+pub mod installer;
 pub mod grant;
 pub mod killchan;
 pub mod latch;
