@@ -875,6 +875,14 @@ def run_live_gameworld_bench(
         sheet_path = make_contact_sheet(list(screenshots.items()), out_dir / "gameworldbench_contact_sheet.png")
 
         err_total = len(cdp.console_errors) + len(cdp.exceptions)
+        # Live WorldDesignBench v1 audit (World Quality, Honest Playtime Hours, 1->100 Progression, 32-NPC Cast & Theme Gating)
+        world_design_report: dict[str, Any] | None = None
+        try:
+            from cereworld_world_design_bench import probe_all_live_worlds  # type: ignore[import-not-found]
+            world_design_report = probe_all_live_worlds(router_url=base)
+        except Exception as exc:
+            world_design_report = {"error": str(exc), "all_worlds_gates_pass": False}
+
         obs = {
             "graphics": {
                 "webgl2_active": bool(omni_dom.get("webgl2")),
@@ -925,6 +933,8 @@ def run_live_gameworld_bench(
                 "ghost_future_ok": ghost_ok,
                 "mel_voice_journal_ok": bool(talk_ok and jour_clean),
                 "has_autonomous_3d_npcs_roaming": bool(omni_dom.get("hasRoamingNpcs")),
+                "world_design_all_gates_pass": bool((world_design_report or {}).get("all_worlds_gates_pass", False)),
+                "world_design_avg_score": (world_design_report or {}).get("avg_world_quality_score"),
             },
             "stability": {
                 "console_error_count": err_total,
@@ -945,6 +955,7 @@ def run_live_gameworld_bench(
             "wall_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
             "observations": obs,
             "scorecard": scorecard,
+            "world_design_bench": world_design_report,
             "contact_sheet_png": str(sheet_path),
             "screenshots": {
                 "omni_3d_world": str(out_dir / "01_omni_3d_world.png"),
@@ -991,6 +1002,23 @@ def render_bench_markdown(report: dict[str, Any]) -> str:
         cap_s = p["cap_reason"] if p["capped"] else "No"
         def_s = "; ".join(p["deficits"][:2]) if p["deficits"] else "None"
         lines.append(f"| **{p['id']} {p['name']}** | **{p['score']}** | {p['max_pts']} | {cap_s} | {def_s} |")
+    wd = report.get("world_design_bench") or {}
+    if wd.get("worlds"):
+        lines.extend([
+            "",
+            f"## World Quality, Honest Playtime & Platform Systems (Avg: `{wd.get('avg_world_quality_score', 0)} / 100` · Gates: `{'PASS' if wd.get('all_worlds_gates_pass') else 'FAIL'}`)",
+            "",
+            "| World | Theme | Quality | Honest Playtime | Lv 1-100 | NPCs | Items | Live Gates |",
+            "|---|---|---:|---|---|---:|---:|---|",
+        ])
+        for w in wd["worlds"]:
+            ctx = w.get("context") or {}
+            badge = ((w.get("playtime") or {}).get("anti_inflation_audit") or {}).get("honest_badge_text", "—")
+            lv_s = f"ON ({ctx.get('progression_preset', 'mmo')})" if ctx.get("levels_enabled") else "OFF"
+            g_s = "PASS (7/7)" if (w.get("live_gates") or {}).get("all_live_gates_pass") else "FAIL"
+            lines.append(
+                f"| `{w['world_id']}` | `{ctx.get('primary_theme', '')}` | **{w['world_quality_score']}** | {badge} | {lv_s} | {ctx.get('npc_cast_count', 0)} | {ctx.get('catalog_items_matching', 0)} | {g_s} |"
+            )
     lines.extend(["", "## Highest-ROI Path to 85+ AAA", ""])
     for idx, g in enumerate(sc["highest_roi_aaa_gaps"], 1):
         lines.append(f"{idx}. **{g['pillar']}** (`{g['current']}`, `+{g['headroom_pts']}` pts headroom)")
@@ -1077,6 +1105,29 @@ def run_self_test() -> dict[str, Any]:
         cs = make_contact_sheet([("A", b1.getvalue()), ("B", b2.getvalue())], Path(td) / "sheet.png")
         checks["pixel_diff_and_contact_sheet_ok"] = bool(diff_pct == 100.0 and cs.exists())
 
+    # 5. WorldDesignBench markdown integration check
+    md_sample = render_bench_markdown({
+        "ts_utc": "2026-12-12T00:00:00Z",
+        "wall_ms": 1000.0,
+        "scorecard": sc,
+        "world_design_bench": {
+            "avg_world_quality_score": 90.4,
+            "all_worlds_gates_pass": True,
+            "worlds": [{
+                "world_id": "aethergate_frontier",
+                "world_quality_score": 100.0,
+                "context": {"primary_theme": "high_fantasy", "levels_enabled": True, "progression_preset": "mmo_standard", "npc_cast_count": 8, "catalog_items_matching": 474},
+                "playtime": {"anti_inflation_audit": {"honest_badge_text": "15.1h Unique · 19.5h Endgame"}},
+                "live_gates": {"all_live_gates_pass": True},
+            }],
+        },
+    })
+    checks["world_design_bench_markdown_integrated"] = (
+        "World Quality, Honest Playtime & Platform Systems" in md_sample
+        and "15.1h Unique" in md_sample
+        and "PASS (7/7)" in md_sample
+    )
+
     wrong_acc = sum(1 for v in checks.values() if not v)
     return {
         "schema": SCHEMA,
@@ -1103,6 +1154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ok": True,
             "aaa_score_100": rep["scorecard"]["aaa_score_100"],
             "aaa_tier": rep["scorecard"]["aaa_tier"],
+            "world_design_avg_score": (rep.get("world_design_bench") or {}).get("avg_world_quality_score"),
+            "world_design_all_gates_pass": (rep.get("world_design_bench") or {}).get("all_worlds_gates_pass"),
             "wall_ms": rep["wall_ms"],
             "pillars": [{k: p[k] for k in ("id", "name", "score", "max_pts", "capped")} for p in rep["scorecard"]["pillars"]],
             "console_errors": rep["observations"]["stability"]["console_error_count"],

@@ -235,6 +235,23 @@ def score_gameplay_observations(obs: dict[str, Any]) -> dict[str, Any]:
         + (2.5 if engage_ok else 0.0)
     )
 
+    # Optional Platform World-Systems Gate (Levels 1->100 + 32-NPC Theme Cast + Theme Gating + Anti-Inflation)
+    wsys = obs.get("world_systems")
+    world_systems_ok: bool | None = None
+    if isinstance(wsys, dict) and wsys:
+        prog_ok = bool(wsys.get("progression_1_to_100_ok", False))
+        rbac_ok = bool(wsys.get("owner_toggle_rbac_403_ok", False))
+        npc_ok = bool(wsys.get("theme_npc_cast_8plus_ok", False))
+        gate_ok = bool(wsys.get("theme_gating_403_ok", False))
+        anti_ok = bool(wsys.get("anti_inflation_ok", False))
+        world_systems_ok = bool(prog_ok and rbac_ok and npc_ok and gate_ok and anti_ok)
+        if not world_systems_ok:
+            cap_max = min(cap_max, 70.0)
+            caps_triggered.append(
+                f"CAP<=70: Platform world-systems gate failed (prog100={prog_ok}, rbac403={rbac_ok}, npcs8+={npc_ok}, theme403={gate_ok}, anti_infl={anti_ok})"
+            )
+            deficits.append("Ensure all worlds pass Level 1-100 progression curve, Owner RBAC 403, 8+ theme NPCs, 450+ theme-gated catalog items, and anti-inflation playtime audit")
+
     raw_total = round(p1 + p2 + p3 + p4 + p5, 1)
     honest_total = round(min(cap_max, raw_total), 1)
 
@@ -255,6 +272,7 @@ def score_gameplay_observations(obs: dict[str, Any]) -> dict[str, Any]:
         "gameplay_tier": classify_gameplay_tier(honest_total),
         "caps_triggered": caps_triggered,
         "pillars": pillars,
+        "world_systems_gates_passed": world_systems_ok,
         "top_gameplay_deficits": deficits,
         "observations": obs,
     }
@@ -400,6 +418,25 @@ def run_live_gameplay_bench(
         "streak_achievements_ok": bool(c_eg == 200 and len(d_eg.get("achievements") or []) >= 6),
     }
 
+    # --- Probe P6 (WorldDesignBench v1): Multi-World Quality, Honest Playtime, 1->100 Progression, 32-NPC Cast & Theme Gating ---
+    wd_report: dict[str, Any] | None = None
+    world_systems_obs: dict[str, Any] = {}
+    try:
+        from cereworld_world_design_bench import probe_all_live_worlds  # type: ignore[import-not-found]
+        wd_report = probe_all_live_worlds(router_url=base)
+        worlds_list = wd_report.get("worlds") or []
+        world_systems_obs = {
+            "avg_world_quality_score": wd_report.get("avg_world_quality_score", 0.0),
+            "all_worlds_gates_pass": bool(wd_report.get("all_worlds_gates_pass", False)),
+            "progression_1_to_100_ok": all(bool(w.get("live_gates", {}).get("progression_1_to_100_ok")) for w in worlds_list) and bool(worlds_list),
+            "owner_toggle_rbac_403_ok": all(bool(w.get("live_gates", {}).get("owner_toggle_rbac_403_ok")) for w in worlds_list) and bool(worlds_list),
+            "theme_npc_cast_8plus_ok": all(bool(w.get("live_gates", {}).get("theme_npc_cast_8plus_ok")) for w in worlds_list) and bool(worlds_list),
+            "theme_gating_403_ok": all(bool(w.get("live_gates", {}).get("theme_gating_403_ok")) for w in worlds_list) and bool(worlds_list),
+            "anti_inflation_ok": all(bool(w.get("live_gates", {}).get("anti_inflation_ok")) for w in worlds_list) and bool(worlds_list),
+        }
+    except Exception as exc:
+        world_systems_obs = {"error": str(exc)}
+
     rep = score_gameplay_observations(
         {
             "campaign": camp_obs,
@@ -407,8 +444,10 @@ def run_live_gameplay_bench(
             "interactive_world": world_obs,
             "economy": econ_obs,
             "social_sandbox": soc_obs,
+            "world_systems": world_systems_obs,
         }
     )
+    rep["world_design_bench"] = wd_report
     rep["router_url"] = base
     rep["wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -423,6 +462,22 @@ def run_live_gameplay_bench(
     ]
     for p in rep["pillars"]:
         md_lines.append(f"- **{p['id']} {p['name']}:** `{p['score']} / {p['max_pts']}`")
+    if wd_report and wd_report.get("worlds"):
+        md_lines += [
+            "",
+            f"## Multi-World Quality, Honest Playtime & Platform Systems (Avg: `{wd_report['avg_world_quality_score']} / 100`)",
+            "",
+            "| World | Theme | Quality | Honest Playtime | Lv 1-100 | NPCs | Items | Live Gates |",
+            "|---|---|---:|---|---|---:|---:|---|",
+        ]
+        for w in wd_report["worlds"]:
+            ctx = w.get("context") or {}
+            badge = ((w.get("playtime") or {}).get("anti_inflation_audit") or {}).get("honest_badge_text", "—")
+            lv_s = f"ON ({ctx.get('progression_preset', 'mmo')})" if ctx.get("levels_enabled") else "OFF"
+            g_s = "PASS (7/7)" if (w.get("live_gates") or {}).get("all_live_gates_pass") else "FAIL"
+            md_lines.append(
+                f"| `{w['world_id']}` | `{ctx.get('primary_theme','')}` | **{w['world_quality_score']}** | {badge} | {lv_s} | {ctx.get('npc_cast_count',0)} | {ctx.get('catalog_items_matching',0)} | {g_s} |"
+            )
     md_lines += ["", "## Active Anti-Shallow Caps"]
     for c in rep["caps_triggered"] or ["None"]:
         md_lines.append(f"- {c}")
@@ -533,6 +588,40 @@ def run_self_test() -> dict[str, Any]:
     if not checks["full_7day_world_scores_aaa"]:
         wrong_acc += 1
 
+    # 4. World-Systems gate enforcement (broken progression/NPC/theme-gating caps at <=70; valid passes cleanly)
+    rich_broken_ws = score_gameplay_observations(
+        {
+            **rich["observations"],
+            "world_systems": {
+                "progression_1_to_100_ok": False,
+                "owner_toggle_rbac_403_ok": True,
+                "theme_npc_cast_8plus_ok": False,
+                "theme_gating_403_ok": True,
+                "anti_inflation_ok": True,
+            },
+        }
+    )
+    rich_valid_ws = score_gameplay_observations(
+        {
+            **rich["observations"],
+            "world_systems": {
+                "progression_1_to_100_ok": True,
+                "owner_toggle_rbac_403_ok": True,
+                "theme_npc_cast_8plus_ok": True,
+                "theme_gating_403_ok": True,
+                "anti_inflation_ok": True,
+            },
+        }
+    )
+    checks["world_systems_gate_enforced"] = (
+        rich_broken_ws["honest_gameplay_score_100"] <= 70.0
+        and rich_broken_ws["world_systems_gates_passed"] is False
+        and rich_valid_ws["honest_gameplay_score_100"] >= 95.0
+        and rich_valid_ws["world_systems_gates_passed"] is True
+    )
+    if not checks["world_systems_gate_enforced"]:
+        wrong_acc += 1
+
     return {
         "schema": "cereworld.gameplay_depth_bench.selftest.v1",
         "self_test_pass": wrong_acc == 0,
@@ -567,6 +656,8 @@ def main() -> int:
             "honest_gameplay_score_100": rep["honest_gameplay_score_100"],
             "gameplay_tier": rep["gameplay_tier"],
             "anti_shallow_cap_max": rep["anti_shallow_cap_max"],
+            "world_systems_gates_passed": rep.get("world_systems_gates_passed"),
+            "world_design_avg_score": (rep.get("world_design_bench") or {}).get("avg_world_quality_score"),
             "pillars": rep["pillars"],
             "caps_triggered": rep["caps_triggered"],
             "report_md": str(Path(args.out_dir) / "gameplay_depth_report.md"),
