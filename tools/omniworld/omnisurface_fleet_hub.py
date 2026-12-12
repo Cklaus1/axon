@@ -749,6 +749,14 @@ class OmniSurfaceFleetHub:
             mp_snap = get_mipoint_engine().get_snapshot()
         except Exception:
             pass
+        mirooms_snap: dict[str, Any] = {"ok": False, "brand": "MiRooms", "rev": 0, "sse_connected": False, "event_count": 0}
+        try:
+            from omnisurface_mirooms_bridge import get_mirooms_bridge  # type: ignore[import-not-found]
+            mirooms_snap = get_mirooms_bridge().get_live_snapshot(
+                auto_start=(os.environ.get('OMNISURFACE_DISABLE_MIROOMS_SSE') != '1')
+            )
+        except Exception:
+            pass
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -760,6 +768,7 @@ class OmniSurfaceFleetHub:
             "active_desktop_id": vd.get("active_id", "desk_1"),
             "unread_notifications": unread,
             "mipoint": mp_snap,
+            "mirooms": mirooms_snap,
         }
 
     def render_installer_script(self, kind: str) -> str:
@@ -925,6 +934,7 @@ def get_fleet_hub() -> OmniSurfaceFleetHub:
 def run_self_test() -> dict[str, Any]:
     wrong_acc = 0
     checks: dict[str, bool] = {}
+    os.environ['OMNISURFACE_DISABLE_MIROOMS_SSE'] = '1'
 
     with tempfile.TemporaryDirectory(prefix="omnisurf_fleet_") as td:
         hub = OmniSurfaceFleetHub(Path(td))

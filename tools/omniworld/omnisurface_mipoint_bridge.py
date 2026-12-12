@@ -27,6 +27,8 @@ SCHEMA = "axon.omniworld.omnisurface_mipoint_bridge/1"
 PROTOCOL = "mp/1"
 
 ALLOWED_MARK_KINDS: frozenset[str] = frozenset({"ring", "arrow", "spotlight", "label", "guide_step"})
+ALLOWED_PRESENTATIONS: frozenset[str] = frozenset({"bottom_sheet", "inline"})
+ALLOWED_AUTO_ZONES: frozenset[str] = frozenset({"", "canvas", "timeline", "inspector", "control", "fleet"})
 ALLOWED_CSS_COLORS: frozenset[str] = frozenset({
     "teal", "cyan", "gold", "yellow", "lime", "white", "orange", "magenta", "red", "blue",
 })
@@ -65,6 +67,22 @@ def _validate_color(color: Any, default: str = "#5eead4") -> str:
     raise ValueError(f"Invalid color {color!r}; expected #rgb, #rrggbb, or allowlisted name")
 
 
+def _validate_action_cta(raw: Any) -> dict[str, str]:
+    """Validate optional action_cta dict: {'label': str[:48], 'intent': str[:180]}."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("action_cta must be a JSON object with label and intent")
+    lbl = html.escape(assert_safe_text(str(raw.get("label") or "").strip()[:48], "action_cta.label"), quote=True)
+    intent = html.escape(assert_safe_text(str(raw.get("intent") or "").strip()[:180], "action_cta.intent"), quote=True)
+    out: dict[str, str] = {}
+    if lbl:
+        out["label"] = lbl
+    if intent:
+        out["intent"] = intent
+    return out
+
+
 def _validate_target(target: Any) -> dict[str, Any]:
     if not isinstance(target, dict):
         raise ValueError("target must be a JSON object with action_id or rect")
@@ -84,6 +102,11 @@ def _validate_target(target: Any) -> dict[str, Any]:
         out["rect"] = vals
     if not out:
         raise ValueError("target must specify action_id or rect")
+    if "auto_zone" in target and target["auto_zone"] is not None:
+        az = str(target["auto_zone"]).strip()
+        if az not in ALLOWED_AUTO_ZONES:
+            raise ValueError(f"target.auto_zone {az!r} not in {sorted(ALLOWED_AUTO_ZONES)}")
+        out["auto_zone"] = az
     return out
 
 
@@ -129,7 +152,8 @@ class MiPointEngine:
                 "id": req_id,
                 "protocol": PROTOCOL,
                 "schema": SCHEMA,
-                "capabilities": ["ring", "arrow", "spotlight", "label", "guide_step", "ask_user_to_point", "clear"],
+                "capabilities": ["ring", "arrow", "spotlight", "label", "guide_step", "ask_user_to_point", "clear",
+                              "bottom_sheet", "auto_reveal", "action_cta", "universal_tap"],
                 "native_binary_found": bin_p is not None,
                 "native_binary_path": bin_p or "",
             }
@@ -172,8 +196,12 @@ class MiPointEngine:
                     color = _validate_color(rm.get("color"), "#5eead4")
                     label = html.escape(assert_safe_text(str(rm.get("label") or "").strip()[:180], "label"), quote=True)
                     ttl_ms = max(500, min(120_000, int(rm.get("ttl_ms") or 15_000)))
+                    presentation = str(rm.get("presentation") or "bottom_sheet").strip().lower()
+                    if presentation not in ALLOWED_PRESENTATIONS:
+                        raise ValueError(f"presentation {presentation!r} not in {sorted(ALLOWED_PRESENTATIONS)}")
+                    action_cta = _validate_action_cta(rm.get("action_cta"))
                     mid = "m_" + hashlib.sha256(f"{kind}:{target}:{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
-                    rec = {
+                    rec: dict[str, Any] = {
                         "id": mid,
                         "kind": kind,
                         "target": target,
@@ -181,9 +209,12 @@ class MiPointEngine:
                         "label": label,
                         "session_id": session_id,
                         "ttl_ms": ttl_ms,
+                        "presentation": presentation,
                         "created_at": round(now, 3),
                         "expires_at": round(now + ttl_ms / 1000.0, 3),
                     }
+                    if action_cta:
+                        rec["action_cta"] = action_cta
                     self._marks[mid] = rec
                     added.append(copy.deepcopy(rec))
                 if len(self._marks) > 24:
@@ -200,13 +231,17 @@ class MiPointEngine:
             step_n = max(1, min(20, int(cmd.get("n") or 1)))
             step_of = max(step_n, min(20, int(cmd.get("of") or step_n)))
             ttl_ms = max(2000, min(120_000, int(cmd.get("ttl_ms") or 45_000)))
+            presentation = str(cmd.get("presentation") or "bottom_sheet").strip().lower()
+            if presentation not in ALLOWED_PRESENTATIONS:
+                raise ValueError(f"presentation {presentation!r} not in {sorted(ALLOWED_PRESENTATIONS)}")
+            action_cta = _validate_action_cta(cmd.get("action_cta"))
             now = time.time()
             with self._lock:
                 self._prune_locked(now)
                 for k in [k for k, v in self._marks.items() if v.get("kind") == "guide_step"]:
                     self._marks.pop(k, None)
                 mid = "m_guide_" + hashlib.sha256(f"{step_n}:{target}:{time.time_ns()}".encode("utf-8")).hexdigest()[:8]
-                rec = {
+                rec: dict[str, Any] = {
                     "id": mid,
                     "kind": "guide_step",
                     "target": target,
@@ -217,9 +252,12 @@ class MiPointEngine:
                     "click_to_advance": bool(cmd.get("click", True)),
                     "session_id": session_id,
                     "ttl_ms": ttl_ms,
+                    "presentation": presentation,
                     "created_at": round(now, 3),
                     "expires_at": round(now + ttl_ms / 1000.0, 3),
                 }
+                if action_cta:
+                    rec["action_cta"] = action_cta
                 self._marks[mid] = rec
                 self._rev += 1
                 rev = self._rev
@@ -250,7 +288,15 @@ class MiPointEngine:
                 if self._ask_point is None:
                     self._ask_point = {"id": str(cmd.get("request_id") or "ask_direct")[:48], "prompt": "", "status": "answered", "answer": None, "created_at": round(time.time(), 3)}
                 self._ask_point["status"] = "answered"
-                self._ask_point["answer"] = {"action_id": ans_aid, "label": ans_lbl, "rect": ans_rect, "ts": round(time.time(), 3)}
+                # Universal tap-anywhere: accept point_xy even when action_id is empty
+                ans_point_xy = None
+                raw_pxy = cmd.get("point_xy")
+                if isinstance(raw_pxy, list) and len(raw_pxy) == 2 and all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= float(v) <= 7680
+                    for v in raw_pxy
+                ):
+                    ans_point_xy = [int(round(float(raw_pxy[0]))), int(round(float(raw_pxy[1])))]
+                self._ask_point["answer"] = {"action_id": ans_aid, "label": ans_lbl, "rect": ans_rect, "point_xy": ans_point_xy, "ts": round(time.time(), 3)}
                 self._rev += 1
                 out = copy.deepcopy(self._ask_point)
                 rev = self._rev
@@ -337,6 +383,57 @@ def run_self_test() -> dict[str, Any]:
         g1_ref = True
     checks["ttl_expiry_validation_and_gpu1_refused"] = pruned_empty and bad_col and bad_aid and g1_ref
     if not checks["ttl_expiry_validation_and_gpu1_refused"]:
+        wrong_acc += 1
+
+    # 4. presentation='bottom_sheet', action_cta, auto_zone, point_xy universal tap
+    eng2 = MiPointEngine()
+    hl2 = eng2.handle_mp1({"action": "overlay-hello"})
+    caps_ok = all(c in hl2.get("capabilities", []) for c in ("bottom_sheet", "auto_reveal", "action_cta", "universal_tap"))
+    bs = eng2.handle_mp1({
+        "action": "overlay-show",
+        "marks": [{
+            "kind": "ring",
+            "target": {"action_id": "dock_files", "auto_zone": "canvas"},
+            "label": "Tap Files",
+            "ttl_ms": 5000,
+            "presentation": "bottom_sheet",
+            "action_cta": {"label": "Open Files", "intent": "open file explorer"},
+        }],
+    })
+    bs_mark = bs["marks"][0] if bs.get("marks") else {}
+    bs_ok = (
+        bs_mark.get("presentation") == "bottom_sheet"
+        and bs_mark.get("action_cta", {}).get("label") == "Open Files"
+        and bs_mark.get("target", {}).get("auto_zone") == "canvas"
+    )
+    # auto_zone validation: invalid zone rejected
+    bad_az = False
+    try:
+        eng2.handle_mp1({"action": "overlay-show", "marks": [{"kind": "ring", "target": {"action_id": "x", "auto_zone": "invalid"}, "ttl_ms": 5000}]})
+    except ValueError:
+        bad_az = True
+    # point_xy universal tap (action_id empty)
+    ak2 = eng2.handle_mp1({"action": "overlay-ask-point", "prompt": "Tap anywhere"})
+    an2 = eng2.handle_mp1({"action": "overlay-answer-point", "request_id": ak2["ask_point"]["id"], "action_id": "", "label": "bg", "point_xy": [200, 400]})
+    pxy_ok = an2["ask_point"]["answer"].get("point_xy") == [200, 400]
+    # guide_step with presentation and action_cta
+    gd2 = eng2.handle_mp1({
+        "action": "overlay-guide-step",
+        "target": {"action_id": "act_fleet_menu", "auto_zone": "fleet"},
+        "instruction": "Step 1",
+        "n": 1, "of": 2,
+        "presentation": "bottom_sheet",
+        "action_cta": {"label": "Fleet", "intent": "open fleet drawer"},
+    })
+    gd2_ok = (
+        gd2["mark"].get("presentation") == "bottom_sheet"
+        and gd2["mark"].get("action_cta", {}).get("intent") == "open fleet drawer"
+        and gd2["mark"]["target"].get("auto_zone") == "fleet"
+    )
+    checks["bottom_sheet_action_cta_auto_zone_and_point_xy_ok"] = (
+        caps_ok and bs_ok and bad_az and pxy_ok and gd2_ok
+    )
+    if not checks["bottom_sheet_action_cta_auto_zone_and_point_xy_ok"]:
         wrong_acc += 1
 
     return {

@@ -237,8 +237,13 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .mp-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .mp-ring{position:absolute;border-radius:14px;border:3px solid var(--accent);box-shadow:0 0 0 4px rgba(94,234,212,.22),0 0 22px rgba(94,234,212,.55);pointer-events:none;animation:mpPulse 1.4s ease-in-out infinite}
 @keyframes mpPulse{0%,100%{transform:scale(1);opacity:.95}50%{transform:scale(1.03);opacity:1}}
-.mp-callout{position:absolute;max-width:min(310px,calc(100vw - 24px));background:rgba(11,17,32,.96);border:1.5px solid var(--gold);border-radius:12px;padding:10px 12px;color:#fff;font-size:12.5px;box-shadow:0 12px 30px rgba(0,0,0,.6);pointer-events:auto;display:flex;flex-direction:column;gap:6px}
-.mp-ask-bar{position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:85;background:rgba(11,17,32,.97);border:2px solid var(--accent);border-radius:999px;padding:8px 16px;display:none;align-items:center;gap:10px;box-shadow:0 10px 28px rgba(0,0,0,.6);pointer-events:auto}
+.mp-chip{position:absolute;pointer-events:none;max-width:128px;font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(11,17,32,.92);border:1px solid var(--accent);color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:81}
+.mp-edge-hint{position:fixed;pointer-events:none;z-index:82;font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(11,17,32,.92);border:1px solid var(--gold);color:var(--gold);white-space:nowrap}
+.mp-ripple{position:fixed;pointer-events:none;z-index:83;border-radius:50%;border:2px solid var(--accent);animation:mpRippleExpand 420ms ease-out forwards}
+@keyframes mpRippleExpand{0%{width:0;height:0;opacity:.7}100%{width:80px;height:80px;opacity:0;margin-left:-40px;margin-top:-40px}}
+.mp-sheet{position:fixed;z-index:86;bottom:calc(64px + env(safe-area-inset-bottom));left:8px;right:8px;max-height:116px;background:rgba(11,17,32,.97);border:1.5px solid var(--accent);border-radius:16px;padding:10px 12px;display:none;flex-direction:column;gap:6px;box-shadow:0 12px 32px rgba(0,0,0,.65);pointer-events:auto;color:#fff;font-size:12.5px;overflow-y:auto}
+.mp-sheet .btn{min-height:36px}
+@media(min-width:761px){.mp-sheet{left:50%;right:auto;transform:translateX(-50%);width:min(500px,calc(100vw - 24px));bottom:72px}}
 @media(min-width:640px) and (max-width:1079px){
   .brand-word{display:inline}
   .workspace{grid-template-columns:minmax(0,1.2fr) minmax(0,0.95fr);padding:6px 16px 96px}
@@ -576,10 +581,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 
 <!-- Built-In MiPoint mp/1 Click-Through Visual Co-Pilot Layer -->
 <div id="mpOverlayLayer" class="mp-layer" aria-hidden="true"></div>
-<div id="mpAskBanner" class="mp-ask-bar">
-  <span style="color:var(--accent);font-weight:700;" id="mpAskPromptText">Tap any control...</span>
-  <button type="button" class="btn sm" onclick="clearMiPointOverlay()">Cancel</button>
-</div>
+<div id="mpBottomSheet" class="mp-sheet" role="region" aria-live="polite"></div>
 
 <!-- Explicit User-Initiated Lock Screen (Never Shown on Rest) -->
 <div id="lockScreenOverlay" class="lock-screen" aria-label="Session Lock Screen">
@@ -835,53 +837,102 @@ window.createVirtualDesktop = async function(){
   await window.refreshFleet();
 };
 
-/* ─── Built-In MiPoint mp/1 Click-Through Visual Co-Pilot Overlay ───── */
+/* ─── Built-In MiPoint mp/1 Mobile-1st Bottom-Sheet Co-Pilot Overlay ─ */
 let _mpLastRev = -1;
+let _miroomsLastRev = -1;
 let _mpActiveMarks = [];
 let _mpAskRequest = null;
 let _mpTourIdx = -1;
+const _mpRevealedIds = new Set();
 const _mpTourSteps = [
-  { action_id: 'act_fleet_menu', instruction: 'Step 1 of 3: Tap here anytime to switch between gpumaster, megapc, evo, or pair a new Tailscale computer.' },
-  { action_id: 'dock_mirooms', instruction: 'Step 2 of 3: Tap Rooms to open your live MiRooms hub (#axon, #cere, #buildify, Mel proposals) right inside OmniSurface.' },
-  { action_id: 'act_cc_toggle', instruction: 'Step 3 of 3: Tap Control Center for Focus/DND, KVM/MiMouse screen-edge settings, Audio/Displays, Security & RSI Telemetry.' },
+  { action_id: 'act_fleet_menu', instruction: 'Step 1 of 3: Tap here anytime to switch between gpumaster, megapc, evo, or pair a new Tailscale computer.', auto_zone: 'canvas' },
+  { action_id: 'dock_mirooms', instruction: 'Step 2 of 3: Tap Rooms to open your live MiRooms hub (#axon, #cere, #buildify, Mel proposals) right inside OmniSurface.', auto_zone: 'canvas', action_cta: { intent: 'open MiRooms hub', label: 'Preview Rooms' } },
+  { action_id: 'act_cc_toggle', instruction: 'Step 3 of 3: Tap Control Center for Focus/DND, KVM/MiMouse screen-edge settings, Audio/Displays, Security & RSI Telemetry.', auto_zone: 'canvas', action_cta: { intent: 'inspect gpu0 and fleet health', label: 'Preview Health' } },
 ];
 
-function _mpResolveRect(target){
+function _mpResolveTarget(target){
   if (!target) return null;
   if (target.action_id) {
     const el = document.querySelector(`[data-action-id="${CSS.escape(target.action_id)}"]`);
     if (el) {
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return { x: r.left, y: r.top, w: r.width, h: r.height };
+      if (r.width > 0 && r.height > 0) return { el, x: r.left, y: r.top, w: r.width, h: r.height };
     }
   }
   if (Array.isArray(target.rect) && target.rect.length === 4) {
-    return { x: Number(target.rect[0]), y: Number(target.rect[1]), w: Number(target.rect[2]), h: Number(target.rect[3]) };
+    return { el: null, x: Number(target.rect[0]), y: Number(target.rect[1]), w: Number(target.rect[2]), h: Number(target.rect[3]) };
   }
   return null;
 }
 
+function _mpAutoReveal(mark){
+  if (!mark || !mark.id || _mpRevealedIds.has(mark.id)) return false;
+  const az = mark.target && mark.target.auto_zone ? String(mark.target.auto_zone) : '';
+  if (!az) return false;
+  _mpRevealedIds.add(mark.id);
+  if (az === 'canvas' || az === 'timeline' || az === 'inspector') {
+    if (typeof window.setMobileZone === 'function') window.setMobileZone(az);
+    return true;
+  }
+  if (az === 'fleet' && typeof window.toggleDrawer === 'function') {
+    window.toggleDrawer('fleetDrawer', true);
+    return true;
+  }
+  if (az === 'control' && typeof window.toggleDrawer === 'function') {
+    window.toggleDrawer('controlCenterPanel', true);
+    return true;
+  }
+  return false;
+}
+
+window.runMpActionCta = async function(btn){
+  const intent = btn && btn.dataset ? String(btn.dataset.ctaIntent || '').trim() : '';
+  if (!intent) return;
+  const inp = document.getElementById('intentInput');
+  if (inp) inp.value = intent;
+  await window.clearMiPointOverlay();
+  if (typeof window.compileIntent === 'function') await window.compileIntent();
+};
+
 function renderMiPointOverlay(){
   const layer = document.getElementById('mpOverlayLayer');
-  const askBar = document.getElementById('mpAskBanner');
+  const sheet = document.getElementById('mpBottomSheet');
   if (!layer) return;
   layer.innerHTML = '';
 
-  if (askBar) {
-    const waiting = _mpAskRequest && _mpAskRequest.status === 'waiting';
-    askBar.style.display = waiting ? 'flex' : 'none';
-    if (waiting) {
-      const pt = document.getElementById('mpAskPromptText');
-      if (pt) pt.textContent = _mpAskRequest.prompt || 'Tap any control to point it out';
+  const waitingAsk = !!(_mpAskRequest && _mpAskRequest.status === 'waiting');
+  let primary = null;
+  if (_mpActiveMarks.length) {
+    primary = _mpActiveMarks.find(m => m.kind === 'guide_step')
+      || [..._mpActiveMarks].reverse().find(m => m.label)
+      || _mpActiveMarks[_mpActiveMarks.length - 1];
+    if (primary && _mpAutoReveal(primary)) {
+      setTimeout(renderMiPointOverlay, 60);
     }
   }
 
-  if (!_mpActiveMarks.length) return;
   const svgParts = [];
   for (const m of _mpActiveMarks) {
-    const rect = _mpResolveRect(m.target);
+    const rect = _mpResolveTarget(m.target);
     if (!rect) continue;
     const col = String(m.color || '#5eead4');
+    const offTop = (rect.y + rect.h) < 0;
+    const offBot = rect.y > window.innerHeight;
+    if (offTop || offBot) {
+      if (rect.el && !_mpRevealedIds.has('scroll_' + m.id)) {
+        _mpRevealedIds.add('scroll_' + m.id);
+        try { rect.el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      }
+      const edge = document.createElement('div');
+      edge.className = 'mp-edge-hint';
+      edge.style.left = '50%';
+      edge.style.transform = 'translateX(-50%)';
+      edge.style[offTop ? 'top' : 'bottom'] = offTop ? '58px' : '184px';
+      edge.textContent = offTop ? '↑ Target above' : '↓ Target below';
+      layer.appendChild(edge);
+      continue;
+    }
+
     if (m.kind === 'spotlight') {
       svgParts.push(`<defs><mask id="spot_${esc(m.id)}"><rect width="100%" height="100%" fill="white"/><rect x="${rect.x - 6}" y="${rect.y - 6}" width="${rect.w + 12}" height="${rect.h + 12}" rx="12" fill="black"/></mask></defs><rect width="100%" height="100%" fill="rgba(5,8,17,0.58)" mask="url(#spot_${esc(m.id)})"/>`);
     }
@@ -894,35 +945,45 @@ function renderMiPointOverlay(){
     ring.style.borderColor = col;
     layer.appendChild(ring);
 
-    const preferBelow = (rect.y + rect.h + 130) < window.innerHeight;
-    const callTop = preferBelow ? (rect.y + rect.h + 16) : Math.max(60, rect.y - 118);
-    const callLeft = Math.max(12, Math.min(window.innerWidth - 322, rect.x));
-    const ax1 = callLeft + 44;
-    const ay1 = preferBelow ? callTop : (callTop + 70);
-    const ax2 = rect.x + rect.w / 2;
-    const ay2 = preferBelow ? (rect.y + rect.h + 6) : (rect.y - 6);
-    if (m.kind === 'arrow' || m.kind === 'guide_step') {
-      svgParts.push(`<line x1="${ax1}" y1="${ay1}" x2="${ax2}" y2="${ay2}" stroke="${esc(col)}" stroke-width="2.5" stroke-dasharray="5 4"/><circle cx="${ax2}" cy="${ay2}" r="4.5" fill="${esc(col)}"/>`);
-    }
-    if (m.label) {
-      const box = document.createElement('div');
-      box.className = 'mp-callout';
-      box.style.left = callLeft + 'px';
-      box.style.top = callTop + 'px';
-      box.style.borderColor = col;
-      const stepTag = m.kind === 'guide_step' ? `<span class="pill safe">MiPoint ${m.n}/${m.of}</span>` : `<span class="pill ok">mp/1 ${esc(m.kind)}</span>`;
-      const nextBtn = (_mpTourIdx >= 0 && _mpTourIdx < _mpTourSteps.length - 1)
-        ? `<button type="button" class="btn sm primary" onclick="advanceMiPointTour()">Next Step &rarr;</button>`
-        : '';
-      box.innerHTML = `<div class="sc-head">${stepTag}<button type="button" class="btn sm" onclick="clearMiPointOverlay()">Done</button></div><div>${esc(m.label)}</div>${nextBtn ? `<div class="form-row">${nextBtn}</div>` : ''}`;
-      layer.appendChild(box);
-    }
+    const chip = document.createElement('div');
+    chip.className = 'mp-chip';
+    chip.style.borderColor = col;
+    chip.style.left = Math.max(8, Math.min(window.innerWidth - 136, rect.x)) + 'px';
+    chip.style.top = (rect.y > 42 ? (rect.y - 28) : (rect.y + rect.h + 8)) + 'px';
+    chip.textContent = m.kind === 'guide_step' ? `Step ${m.n}/${m.of}` : 'Tap here';
+    layer.appendChild(chip);
   }
   if (svgParts.length) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('class', 'mp-svg');
     svg.innerHTML = svgParts.join('');
     layer.prepend(svg);
+  }
+
+  if (!sheet) return;
+  if (waitingAsk) {
+    sheet.style.display = 'flex';
+    sheet.style.borderColor = 'var(--accent)';
+    sheet.innerHTML = `<div class="sc-head"><span class="pill ok">Point to AI</span><button type="button" class="btn sm" onclick="clearMiPointOverlay()">Cancel</button></div><div>${esc(_mpAskRequest.prompt || 'Tap anywhere on screen to point it out')}</div>`;
+  } else if (primary) {
+    sheet.style.display = 'flex';
+    sheet.style.borderColor = String(primary.color || 'var(--accent)');
+    const badge = primary.kind === 'guide_step'
+      ? `<span class="pill safe">MiPoint ${primary.n}/${primary.of}</span>`
+      : `<span class="pill ok">mp/1 ${esc(primary.kind)}</span>`;
+    const extraPill = _mpActiveMarks.length > 1
+      ? `<span class="pill">+${_mpActiveMarks.length - 1} more</span>`
+      : '';
+    const cta = primary.action_cta && primary.action_cta.intent
+      ? `<button type="button" class="btn sm" data-cta-intent="${esc(primary.action_cta.intent)}" onclick="runMpActionCta(this)">${esc(primary.action_cta.label || 'Preview')}</button>`
+      : '';
+    const nextBtn = (primary.kind === 'guide_step' && _mpTourIdx >= 0 && _mpTourIdx < _mpTourSteps.length - 1)
+      ? `<button type="button" class="btn sm primary" onclick="advanceMiPointTour()">Next &rarr;</button>`
+      : '';
+    sheet.innerHTML = `<div class="sc-head"><div style="display:flex;gap:6px;align-items:center;">${badge}${extraPill}</div><div style="display:flex;gap:6px;align-items:center;">${cta}${nextBtn}<button type="button" class="btn sm" onclick="clearMiPointOverlay()">Done</button></div></div><div>${esc(primary.label || 'Highlighted by AI Co-Pilot')}</div>`;
+  } else {
+    sheet.style.display = 'none';
+    sheet.innerHTML = '';
   }
 }
 
@@ -944,43 +1005,69 @@ window.sendMp1Command = async function(cmd){
 
 window.startMiPointTour = async function(){
   _mpTourIdx = 0;
+  _mpRevealedIds.clear();
   const s = _mpTourSteps[0];
-  await window.sendMp1Command({ action: 'overlay-guide-step', target: { action_id: s.action_id }, instruction: s.instruction, n: 1, of: _mpTourSteps.length, color: '#fde047' });
+  await window.sendMp1Command({
+    action: 'overlay-guide-step',
+    target: { action_id: s.action_id, auto_zone: s.auto_zone || '' },
+    instruction: s.instruction,
+    n: 1,
+    of: _mpTourSteps.length,
+    color: '#fde047',
+    presentation: 'bottom_sheet',
+    ...(s.action_cta ? { action_cta: s.action_cta } : {}),
+  });
 };
 
 window.advanceMiPointTour = async function(){
   _mpTourIdx += 1;
   if (_mpTourIdx >= _mpTourSteps.length) { _mpTourIdx = -1; await window.clearMiPointOverlay(); return; }
   const s = _mpTourSteps[_mpTourIdx];
-  await window.sendMp1Command({ action: 'overlay-guide-step', target: { action_id: s.action_id }, instruction: s.instruction, n: _mpTourIdx + 1, of: _mpTourSteps.length, color: '#5eead4' });
+  await window.sendMp1Command({
+    action: 'overlay-guide-step',
+    target: { action_id: s.action_id, auto_zone: s.auto_zone || '' },
+    instruction: s.instruction,
+    n: _mpTourIdx + 1,
+    of: _mpTourSteps.length,
+    color: '#5eead4',
+    presentation: 'bottom_sheet',
+    ...(s.action_cta ? { action_cta: s.action_cta } : {}),
+  });
 };
 
 window.triggerAskUserToPoint = async function(promptText){
   _mpTourIdx = -1;
-  await window.sendMp1Command({ action: 'overlay-ask-point', prompt: promptText || 'Tap any control to point it out' });
+  await window.sendMp1Command({ action: 'overlay-ask-point', prompt: promptText || 'Tap anywhere on screen to point it out' });
 };
 
 window.clearMiPointOverlay = async function(){
   _mpTourIdx = -1;
   _mpActiveMarks = [];
   _mpAskRequest = null;
+  _mpRevealedIds.clear();
   renderMiPointOverlay();
   try { await fetch('/v1/omnisurface/mipoint/mp1', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'overlay-clear' }) }); } catch (e) {}
 };
 
 document.addEventListener('click', ev => {
-  if (_mpAskRequest && _mpAskRequest.status === 'waiting') {
-    const tgt = ev.target && ev.target.closest ? ev.target.closest('[data-action-id]') : null;
-    if (tgt && !ev.target.closest('#mpAskBanner')) {
-      const r = tgt.getBoundingClientRect();
-      const aid = tgt.getAttribute('data-action-id') || '';
-      const lbl = (tgt.textContent || '').trim().slice(0, 64);
-      window.sendMp1Command({ action: 'overlay-answer-point', request_id: _mpAskRequest.id, action_id: aid, label: lbl, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)] });
-      addCanvasCard('MiPoint User Selection', 'mp/1 ask_user_to_point', { action_id: aid, label: lbl }, 'Pointed by user');
-    }
+  const elTarget = ev.target && ev.target.closest ? ev.target : null;
+  if (_mpAskRequest && _mpAskRequest.status === 'waiting' && !(elTarget && elTarget.closest('#mpBottomSheet'))) {
+    const tgt = elTarget ? elTarget.closest('[data-action-id]') : null;
+    const aid = tgt ? (tgt.getAttribute('data-action-id') || '') : '';
+    const lbl = tgt ? (tgt.textContent || '').trim().slice(0, 64) : ((elTarget && elTarget.tagName) ? elTarget.tagName : 'TAP') + ' ' + ((elTarget && elTarget.textContent ? elTarget.textContent : '').trim().slice(0, 40));
+    const r = tgt ? tgt.getBoundingClientRect() : { left: ev.clientX, top: ev.clientY, width: 1, height: 1 };
+    const point_xy = [Math.round(ev.clientX), Math.round(ev.clientY)];
+    const rip = document.createElement('div');
+    rip.className = 'mp-ripple';
+    rip.style.left = ev.clientX + 'px';
+    rip.style.top = ev.clientY + 'px';
+    document.body.appendChild(rip);
+    setTimeout(() => rip.remove(), 450);
+    window.sendMp1Command({ action: 'overlay-answer-point', request_id: _mpAskRequest.id, action_id: aid, label: lbl, rect: [Math.max(0, Math.round(r.left)), Math.max(0, Math.round(r.top)), Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))], point_xy });
+    addCanvasCard('MiPoint User Selection', 'mp/1 ask_user_to_point', { action_id: aid, label: lbl, point_xy }, 'Pointed by user');
   } else if (_mpTourIdx >= 0 && _mpTourIdx < _mpTourSteps.length) {
     const expected = _mpTourSteps[_mpTourIdx].action_id;
-    const hit = ev.target && ev.target.closest ? ev.target.closest(`[data-action-id="${CSS.escape(expected)}"]`) : null;
+    const hit = elTarget ? elTarget.closest(`[data-action-id="${CSS.escape(expected)}"]`) : null;
     if (hit) setTimeout(() => window.advanceMiPointTour(), 350);
   }
 }, true);
@@ -1000,6 +1087,7 @@ window.openMiRoomsApp = async function(preferredSlug){
   card.innerHTML = `
     <div class="sc-head">
       <strong>MiRooms &mdash; Pluggable Hub Frontend</strong>
+      <span class="pill ok" id="miroomsLiveBadge">SSE</span>
       <span class="pill live" id="mrStatusBadge">Connecting...</span>
     </div>
     <div id="mrEscBox"></div>
@@ -2004,6 +2092,19 @@ function startLiveEventStream(){
           _mpActiveMarks = Array.isArray(d.mipoint.marks) ? d.mipoint.marks : [];
           _mpAskRequest = d.mipoint.ask_point || null;
           renderMiPointOverlay();
+        }
+        if (d.mirooms) {
+          const lb = document.getElementById('miroomsLiveBadge');
+          if (lb) {
+            lb.textContent = d.mirooms.sse_connected ? 'SSE live' : 'Polling';
+            lb.className = 'pill ' + (d.mirooms.sse_connected ? 'ok' : '');
+          }
+          if (typeof d.mirooms.rev === 'number' && d.mirooms.rev !== _miroomsLastRev) {
+            _miroomsLastRev = d.mirooms.rev;
+            if (_miroomsActiveSlug && document.querySelector('#canvasArea [data-app-kind="mirooms"]')) {
+              window.loadMiRoomsThread(_miroomsActiveSlug);
+            }
+          }
         }
         if (typeof d.unread_notifications === 'number') {
           const np = document.getElementById('notifPill');

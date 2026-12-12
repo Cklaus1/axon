@@ -8134,6 +8134,15 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/mirooms/overview: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/mirooms/live" or self.path.startswith("/v1/omnisurface/mirooms/live?"):
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_mirooms_bridge import MiRoomsPolicyError, get_mirooms_bridge  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_mirooms_bridge().get_live_snapshot(auto_start=True)).encode("utf-8"))
+                except MiRoomsPolicyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/mirooms/live: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/mirooms/messages" or self.path.startswith("/v1/omnisurface/mirooms/messages?"):
                 try:
                     import urllib.parse as _up

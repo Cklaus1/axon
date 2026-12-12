@@ -332,6 +332,8 @@ def run_live_benchmark(base_url: str, *, out_path: Path | None = None, screensho
     # Strip router-injected debug telemetry (cereVoiceFbBtn) before checking for blocking modals
     import re
     html_body = re.sub(r'<script[^>]*>.*?cereVoiceFbBtn.*?</script>', '', html_body_raw, flags=re.IGNORECASE | re.DOTALL)
+    # Verify MiPoint bottom-sheet is present in rendered HTML
+    mipoint_bottomsheet_ok = "mpBottomSheet" in html_body
     st_sw, _, sw_body = _http_get(base, "/omnisurface/sw.js")
     st_sse, sse_ms, sse_body = _http_get(base, "/v1/omnisurface/fleet/events?once=1")
 
@@ -395,6 +397,7 @@ def run_live_benchmark(base_url: str, *, out_path: Path | None = None, screensho
         "security_summary_ok": st_sc == 200,
         "fts5_search_fast_ok": st_sr == 200 and bool(j_sr.get("ok")) and sr_ms < 500.0,
         "offline_sw_ok": st_sw == 200 and "CACHE_NAME" in sw_body,
+        "mipoint_bottomsheet_ok": mipoint_bottomsheet_ok,
         **chrome,
     }
     report = score_metrics(metrics)
@@ -449,6 +452,14 @@ def run_self_test() -> dict[str, Any]:
         g1_refused = True
     checks["gpu1_url_guard_refused"] = g1_refused
     if not checks["gpu1_url_guard_refused"]:
+        wrong_acc += 1
+
+    # Static check: mpBottomSheet present in live HTML (if metrics are available)
+    if "mipoint_bottomsheet_ok" in perfect:
+        checks["mipoint_bottomsheet_present"] = bool(perfect["mipoint_bottomsheet_ok"])
+    else:
+        checks["mipoint_bottomsheet_present"] = True  # no live metrics in self-test
+    if not checks["mipoint_bottomsheet_present"]:
         wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

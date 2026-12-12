@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,6 +99,106 @@ class MiRoomsBridge:
         self._explicit_url = str(base_url or "").strip()
         self._explicit_token = str(token or "").strip()
         self._timeout_s = max(0.5, min(15.0, float(timeout_s)))
+        # SSE observer state (thread-safe)
+        self._sse_lock = threading.RLock()
+        self._sse_rev = 0
+        self._sse_connected = False
+        self._sse_last_event_ts = 0.0
+        self._sse_events: list[dict[str, Any]] = []
+        self._sse_started = False
+        self._sse_stop = threading.Event()
+
+    def _record_sse_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._sse_lock:
+            self._sse_rev += 1
+            self._sse_last_event_ts = round(time.time(), 3)
+            self._sse_events.append({
+                'rev': self._sse_rev,
+                'event': str(event_type)[:32],
+                'room': str(payload.get('room') or payload.get('slug') or '')[:64],
+                'from_nick': str(payload.get('from_nick') or payload.get('from') or '')[:64],
+                'body_preview': str(payload.get('body') or payload.get('summary') or '')[:160],
+                'id': payload.get('id'),
+                'ts': self._sse_last_event_ts,
+            })
+            if len(self._sse_events) > 40:
+                del self._sse_events[:-40]
+
+    def start_sse_observer(self) -> bool:
+        with self._sse_lock:
+            if self._sse_started:
+                return False
+            self._sse_started = True
+        base, tok = self._resolve_conn()
+        th = threading.Thread(target=self._sse_loop, args=(base, tok), daemon=True)
+        th.start()
+        return True
+
+    def _sse_loop(self, base: str, tok: str) -> None:
+        headers = {'Accept': 'text/event-stream'}
+        if tok:
+            headers['Authorization'] = f'Bearer {tok}'
+        backoff = 2.0
+        while not self._sse_stop.wait(0):
+            try:
+                req = urllib.request.Request(base + '/api/stream?observe=1', headers=headers)
+                # Read timeout > MiRelay's 15s SSE ping interval so idle streams stay connected
+                with urllib.request.urlopen(req, timeout=max(35.0, self._timeout_s)) as resp:
+                    ev_type = ''
+                    with self._sse_lock:
+                        self._sse_connected = True
+                    backoff = 2.0
+                    data_lines: list[str] = []
+                    while not self._sse_stop.is_set():
+                        raw = resp.readline()
+                        if not raw:
+                            break
+                        line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                        if line.startswith('event:'):
+                            ev_type = line[6:].strip()
+                        elif line.startswith('data:'):
+                            data_lines.append(line[5:].strip())
+                        elif line == '':
+                            if data_lines:
+                                joined = '\n'.join(data_lines)
+                                data_lines = []
+                                try:
+                                    obj = json.loads(joined)
+                                except ValueError:
+                                    obj = None
+                                if isinstance(obj, dict):
+                                    self._record_sse_event(ev_type or 'message', obj)
+                            ev_type = ''
+                    with self._sse_lock:
+                        self._sse_connected = False
+            except Exception:
+                with self._sse_lock:
+                    self._sse_connected = False
+            if self._sse_stop.is_set():
+                break
+            if self._sse_stop.wait(backoff):
+                break
+            backoff = min(backoff * 2, 15.0)
+        with self._sse_lock:
+            self._sse_started = False
+
+    def stop_sse_observer(self) -> None:
+        self._sse_stop.set()
+
+    def get_live_snapshot(self, *, auto_start: bool = False) -> dict[str, Any]:
+        if auto_start and not self._sse_started:
+            self.start_sse_observer()
+        with self._sse_lock:
+            return {
+                'ok': True,
+                'brand': 'MiRooms',
+                'rev': self._sse_rev,
+                'sse_connected': self._sse_connected,
+                'last_event_ts': self._sse_last_event_ts,
+                'event_count': len(self._sse_events),
+                'latest_event': self._sse_events[-1] if self._sse_events else None,
+                'recent_events': list(self._sse_events[-8:]),
+            }
 
     def _resolve_conn(self) -> tuple[str, str]:
         env = _load_env_file(self._env_path) if not (self._explicit_url and self._explicit_token) else {}
@@ -279,6 +380,7 @@ def run_self_test() -> dict[str, Any]:
     secret_tok = "tok_mirooms_never_leak_9981"
     posted_msgs: list[dict[str, Any]] = []
     acked_ids: list[str] = []
+    sse_observe_requests: list[str] = []
 
     class _MockHub(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -299,6 +401,19 @@ def run_self_test() -> dict[str, Any]:
                 return
             if self.headers.get("Authorization") != f"Bearer {secret_tok}":
                 self._send(401, {"error": "unauthorized"})
+                return
+            if p0 == "/api/stream":
+                sse_observe_requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                payload = json.dumps({"room": "axon", "from_nick": "Mel", "body": "hello observer", "id": "m1"}).encode("utf-8")
+                try:
+                    self.wfile.write(b"event: message\r\n")
+                    self.wfile.write(b"data: " + payload + b"\r\n\r\n")
+                except Exception:
+                    pass
                 return
             if p0 == "/api/rooms":
                 self._send(200, [{"slug": "axon", "name": None, "topic": "Axon engineering", "lead": "mel"}])
@@ -373,6 +488,23 @@ def run_self_test() -> dict[str, Any]:
             bad_slug = True
         checks["gpu1_and_bad_slug_refused"] = g1 and bad_slug
         if not checks["gpu1_and_bad_slug_refused"]:
+            wrong_acc += 1
+
+        # 4. SSE observer: observe=1 requested, rev bump, clean stop
+        br2 = MiRoomsBridge(base_url=f"http://127.0.0.1:{port}", token=secret_tok)
+        started = br2.start_sse_observer()
+        deadline = time.time() + 5.0
+        while br2.get_live_snapshot()["event_count"] < 1 and time.time() < deadline:
+            time.sleep(0.05)
+        snap = br2.get_live_snapshot()
+        br2.stop_sse_observer()
+        checks["sse_observer_requests_observe_and_bumps_rev"] = (
+            started is True
+            and any("observe=1" in q for q in sse_observe_requests)
+            and snap["rev"] >= 1 and snap["ok"] and snap["brand"] == "MiRooms"
+            and snap["event_count"] >= 1 and snap["latest_event"] is not None
+        )
+        if not checks["sse_observer_requests_observe_and_bumps_rev"]:
             wrong_acc += 1
     finally:
         srv.shutdown()
