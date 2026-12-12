@@ -52,6 +52,7 @@ fn main() -> ExitCode {
     let mut self_check = false;
     let mut pid1_mode = false;
     let mut pid1_simulate = false;
+    let mut pid1_smoke = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -89,6 +90,13 @@ fn main() -> ExitCode {
             "--pid1-simulate" => {
                 pid1_mode = true;
                 pid1_simulate = true;
+            }
+            "--pid1-smoke" => {
+                pid1_mode = true;
+                pid1_smoke = true;
+            }
+            "--smoke" => {
+                pid1_smoke = true;
             }
             _ => {}
         }
@@ -130,22 +138,157 @@ fn main() -> ExitCode {
     }
 
     if pid1_mode {
-        let ab_state = root.as_ref().map(|r| r.join("boot_state.json")).unwrap_or_else(|| PathBuf::from("boot_state.json"));
-        let mut ab_mgr = axon_os::ab_boot::AbBootManager::open(&ab_state)
-            .map_err(|e| eprintln!("axond: pid1 ab_boot open: {e}"))
-            .ok();
+        let is_real_pid1 = std::process::id() == 1;
+        let sim = pid1_simulate || (pid1_smoke && !is_real_pid1);
         let receipt = match axon_os::ab_boot::boot_pid1_plan(
-            pid1_simulate,
-            ab_mgr.as_mut(),
+            sim,
+            None,
             axon_os::ab_boot::BootSlot::A,
         ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("axond: pid1 plan error: {e}");
+                if is_real_pid1 {
+                    let _ = axon_os::ab_boot::poweroff_if_pid1();
+                }
                 return ExitCode::FAILURE;
             }
         };
+        let ab_state = if is_real_pid1 {
+            PathBuf::from("/run/axon_boot_state.json")
+        } else {
+            root.as_ref()
+                .map(|r| r.join("boot_state.json"))
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("axon_boot_state_{}.json", std::process::id())))
+        };
+        if let Ok(mut ab_mgr) = axon_os::ab_boot::AbBootManager::open(&ab_state) {
+            let _ = ab_mgr.commit_boot_healthy(axon_os::ab_boot::BootSlot::A);
+        }
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+
+        if pid1_smoke {
+            use std::io::Write as _;
+            use std::os::unix::net::UnixStream;
+            use std::sync::Arc;
+
+            let proc_pid = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("Pid:"))
+                        .map(|l| l.trim().to_string())
+                })
+                .unwrap_or_else(|| format!("Pid:\t{}", std::process::id()));
+
+            let smoke_base = if is_real_pid1 {
+                PathBuf::from("/run/axond_vm_smoke")
+            } else {
+                std::env::temp_dir().join(format!("axond_vm_smoke_{}", std::process::id()))
+            };
+            let _ = std::fs::remove_dir_all(&smoke_base);
+            let smoke_root = smoke_base.join("worlds");
+            let smoke_sock = smoke_base.join("axond.sock");
+
+            let listener = match axon_os::axond::bind_secure_socket(&smoke_sock) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("axond: pid1-smoke bind failed: {e}");
+                    if is_real_pid1 {
+                        let _ = axon_os::ab_boot::poweroff_if_pid1();
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut state = match axon_os::axond::AxondState::new_for_root(&smoke_root, None) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("axond: pid1-smoke state init failed: {e}");
+                    if is_real_pid1 {
+                        let _ = axon_os::ab_boot::poweroff_if_pid1();
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                axon_os::axond::run_server_loop(&listener, &mut state, &stop_srv, Some(1))
+            });
+
+            let rpc_res: Result<(String, String), String> = (|| {
+                let mut stream = UnixStream::connect(&smoke_sock).map_err(|e| e.to_string())?;
+                let mk = |id: u64, method: &str, params: serde_json::Value| axon_os::axond::RpcRequest {
+                    schema: axon_os::axond::AXOND_RPC_SCHEMA.to_string(),
+                    id,
+                    method: method.to_string(),
+                    params,
+                };
+                let r1 = axon_os::axond::rpc_call(&mut stream, &mk(1, "session.status", serde_json::json!({})))
+                    .map_err(|e| e.to_string())?;
+                if !r1.ok {
+                    return Err(format!("session.status failed: {:?}", r1.error));
+                }
+                let r2 = axon_os::axond::rpc_call(
+                    &mut stream,
+                    &mk(2, "world.fork", serde_json::json!({ "base_gen": 0, "label": "vm_smoke" })),
+                )
+                .map_err(|e| e.to_string())?;
+                if !r2.ok {
+                    return Err(format!("world.fork failed: {:?}", r2.error));
+                }
+                let world_id = r2
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("world_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing world_id")?
+                    .to_string();
+                let r3 = axon_os::axond::rpc_call(
+                    &mut stream,
+                    &mk(3, "world.seal", serde_json::json!({ "world_id": world_id, "tag": "v1" })),
+                )
+                .map_err(|e| e.to_string())?;
+                if !r3.ok {
+                    return Err(format!("world.seal failed: {:?}", r3.error));
+                }
+                let merkle = r3
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("merkle_sha256"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing merkle_sha256")?
+                    .to_string();
+                Ok((world_id, merkle))
+            })();
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            let _ = std::fs::remove_dir_all(&smoke_base);
+            if !is_real_pid1 {
+                let _ = std::fs::remove_file(&ab_state);
+            }
+
+            let exit_code = match rpc_res {
+                Ok((world_id, merkle)) => {
+                    println!(
+                        "AXOND_VM_SMOKE_PASS proc=\"{proc_pid}\" world={world_id} merkle={merkle}"
+                    );
+                    let _ = std::io::stdout().flush();
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("AXOND_VM_SMOKE_FAIL: {e}");
+                    let _ = std::io::stderr().flush();
+                    ExitCode::FAILURE
+                }
+            };
+            if is_real_pid1 {
+                let _ = axon_os::ab_boot::poweroff_if_pid1();
+            }
+            return exit_code;
+        }
+
         return ExitCode::SUCCESS;
     }
 

@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Linux mount flags and error codes needed for PID-1 real mounts.
+#[cfg(target_os = "linux")]
+use libc::{EBUSY, ENODEV};
+
 /// One immutable OS boot slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +249,33 @@ pub fn reap_zombies_once() -> usize {
     count
 }
 
+/// Safe PID-1 poweroff guard.
+///
+/// STRICT invariant: if `std::process::id() != 1`, MUST return `Err` and NEVER
+/// call `libc::reboot`. Only when we genuinely are PID 1 on Linux does it invoke
+/// `sync()` + `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
+#[cfg(target_os = "linux")]
+pub fn poweroff_if_pid1() -> Result<(), String> {
+    if std::process::id() != 1 {
+        return Err("RefusingPoweroff: not PID 1".into());
+    }
+    unsafe {
+        libc::sync();
+        let ret = libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("RefusingPoweroff: reboot syscall failed: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Non-Linux stub: always refuses.
+#[cfg(not(target_os = "linux"))]
+pub fn poweroff_if_pid1() -> Result<(), String> {
+    Err("RefusingPoweroff: not PID 1".into())
+}
+
 /// Execute (or simulate) the PID-1 boot plan.
 ///
 /// Refuses real mount syscalls unless `!simulate && std::process::id() == 1`.
@@ -256,6 +287,45 @@ pub fn boot_pid1_plan(
 ) -> Result<Pid1BootReceipt, String> {
     if !simulate && std::process::id() != 1 {
         return Err("refusing real mount syscalls: not PID 1 and not simulating".into());
+    }
+
+    // When we are real PID 1 on Linux, perform actual mount syscalls.
+    #[cfg(target_os = "linux")]
+    if !simulate && std::process::id() == 1 {
+        for m in default_early_mounts() {
+            let c_src = std::ffi::CString::new(m.source.as_str())
+                .map_err(|e| format!("mount source CString: {e}"))?;
+            let c_target = std::ffi::CString::new(m.target.as_str())
+                .map_err(|e| format!("mount target CString: {e}"))?;
+            let c_fstype = std::ffi::CString::new(m.fstype.as_str())
+                .map_err(|e| format!("mount fstype CString: {e}"))?;
+            // Ensure target directory exists.
+            let _ = std::fs::create_dir_all(&m.target);
+            let ret = unsafe {
+                libc::mount(
+                    c_src.as_ptr(),
+                    c_target.as_ptr(),
+                    c_fstype.as_ptr(),
+                    0 as libc::c_ulong,
+                    std::ptr::null(),
+                )
+            };
+            if ret != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // EBUSY = already mounted by kernel (e.g. devtmpfs)
+                if errno == EBUSY {
+                    continue;
+                }
+                // ENODEV on cgroup2 = guest kernel lacks it, non-fatal
+                if errno == ENODEV && m.fstype == "cgroup2" {
+                    continue;
+                }
+                return Err(format!(
+                    "mount {} on {} failed: errno {}",
+                    m.fstype, m.target, errno
+                ));
+            }
+        }
     }
 
     if let Some(mgr) = ab_mgr {
@@ -339,5 +409,25 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave_vm1_pid1_real_mount_guard_and_smoke_plan() {
+        // 1. boot_pid1_plan(false, ...) fails closed when not PID 1.
+        //    (We are never PID 1 in cargo test.)
+        let real_result = boot_pid1_plan(false, None, BootSlot::A);
+        assert!(real_result.is_err());
+        assert!(real_result.unwrap_err().contains("refusing real mount syscalls"));
+
+        // 2. poweroff_if_pid1() returns Err starting with "RefusingPoweroff".
+        let po = poweroff_if_pid1();
+        assert!(po.is_err());
+        assert!(po.unwrap_err().starts_with("RefusingPoweroff"));
+
+        // 3. boot_pid1_plan(true, ...) succeeds with ready_marker == "AXOND_PID1_READY".
+        let receipt = boot_pid1_plan(true, None, BootSlot::A).unwrap();
+        assert_eq!(receipt.ready_marker, "AXOND_PID1_READY");
+        assert!(receipt.simulated);
+        assert_eq!(receipt.active_slot, BootSlot::A);
     }
 }
