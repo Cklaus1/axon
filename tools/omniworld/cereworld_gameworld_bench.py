@@ -766,14 +766,14 @@ def run_live_gameworld_bench(
         dng_ok = bool(cdp.eval_js("(async()=>{ await window.enterWfcDungeon(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Dungeon'); })()"))
         ghost_ok = bool(cdp.eval_js("(async()=>{ await window.triggerGhostFuture(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Ghost'); })()"))
 
-        # Reload persistence check (wait up to 15s on SwiftShader for fresh __omniReady + restored localStorage builds)!
+        # Reload persistence check via fresh navigation to ?reload=1 (clean Chrome Runtime context + localStorage restore!)
         ent_pre_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
         cdp.eval_js("window.__omniReloadToken = 'pre';")
-        cdp.call("Page.reload", {"ignoreCache": False})
+        cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?reload=1"})
         time.sleep(0.8)
         ent_post_reload = 0
         saved_builds_post = 0
-        for _ in range(60):
+        for _ in range(40):
             time.sleep(0.25)
             st = cdp.eval_js(
                 "({tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), "
@@ -785,6 +785,32 @@ def run_live_gameworld_bench(
                 saved_builds_post = int(st.get("saved", 0))
                 break
         reload_ok = bool(ent_pre_reload >= 16 and ent_post_reload >= 16 and saved_builds_post >= 1)
+
+        # WorldPack v1 Config + Feature Flag + A/B Experiment live browser verification!
+        cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=sunset_speedway&flag=prompt_bar:0&player=bench_tester"})
+        wp_state: dict[str, Any] = {}
+        for _ in range(24):
+            time.sleep(0.25)
+            ws = cdp.eval_js(
+                "(() => { const wp = window.__worldPack; if (!wp) return null; "
+                "const pr = document.getElementById('prompt'); "
+                "return {world_id: wp.world_id, accent: (wp.ui||{}).accent, "
+                "merkle_len: (wp.resolved_merkle_root||'').length, "
+                "prompt_hidden: !!(pr && getComputedStyle(pr).display === 'none'), "
+                "flags: window.__worldFlags || {}, "
+                "experiments: wp.experiment_assignments || {}}; })()"
+            )
+            if isinstance(ws, dict) and ws.get("world_id") == "sunset_speedway":
+                wp_state = ws
+                time.sleep(0.4)
+                break
+        (out_dir / "05_sunset_speedway_worldpack.png").write_bytes(cdp.screenshot_png())
+        worldpack_ok = bool(
+            wp_state.get("world_id") == "sunset_speedway"
+            and wp_state.get("accent") == "#f59e0b"
+            and wp_state.get("prompt_hidden") is True
+            and int(wp_state.get("merkle_len", 0)) == 64
+        )
 
         # --- PAGE 2: Avatar Studio (/v1/game/avatar-creator) ---
         cdp.call("Page.navigate", {"url": f"{base}/v1/game/avatar-creator"})
@@ -904,6 +930,8 @@ def run_live_gameworld_bench(
                 "reload_persistence_ok": reload_ok,
                 "ent_pre_reload": ent_pre_reload,
                 "ent_post_reload": ent_post_reload,
+                "worldpack_config_flags_ok": worldpack_ok,
+                "worldpack_probe": wp_state,
                 "all_4_pages_200": bool(talk_ok and jour_clean and omni_vis["not_blank"]),
             },
         }

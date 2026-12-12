@@ -7584,7 +7584,7 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
                 self._send(200, "text/html; charset=utf-8", _render_media_player_html(filename))
-            elif self.path == "/v1/media/omni-viewer":
+            elif self.path == "/v1/media/omni-viewer" or self.path.startswith("/v1/media/omni-viewer?"):
                 try:
                     _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
                     if _omni_dir not in sys.path:
@@ -7597,6 +7597,53 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/worlds" or self.path == "/v1/worlds/":
+                try:
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    from cereworld_worldpack_config import DEFAULT_FEATURE_FLAGS, SCHEMA, WorldPackStore  # type: ignore[import-not-found]
+                    store = WorldPackStore()
+                    out = {
+                        "schema": SCHEMA,
+                        "worlds": store.list_worlds(),
+                        "experiments": store.experiments,
+                        "default_feature_flags": DEFAULT_FEATURE_FLAGS,
+                    }
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/list: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and ("/config.json" in self.path):
+                try:
+                    import urllib.parse as _up
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    from cereworld_worldpack_config import (  # type: ignore[import-not-found]
+                        WorldPackStore,
+                        parse_exp_override_str,
+                        parse_flag_override_str,
+                    )
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    # /v1/worlds/<world_id>/config.json -> parts = ['v1', 'worlds', '<world_id>', 'config.json']
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "config.json":
+                        self._send(400, "application/json", json.dumps({"error": "invalid worldpack config path"}).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    qs = _up.parse_qs(sp.query)
+                    player_id = str((qs.get("player") or ["anon"])[0])
+                    flag_ov = parse_flag_override_str(str((qs.get("flag") or [""])[0]))
+                    exp_ov = parse_exp_override_str(str((qs.get("exp") or [""])[0]))
+                    store = WorldPackStore()
+                    resolved = store.resolve_worldpack(wid, player_id=player_id, flag_overrides=flag_ov, exp_overrides=exp_ov)
+                    self._send(200, "application/json", json.dumps(resolved).encode("utf-8"))
+                except KeyError as exc:
+                    self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/config: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omniworld/state":
                 try:
                     with _omniworld_lock:
@@ -8162,6 +8209,49 @@ def make_handler(engine: FusenRouterEngine):
                 shape = "anthropic"
             elif self.path.startswith("/v1/chat/completions"):
                 shape = "openai"
+            elif self.path == "/v1/worlds/experiments/exposure":
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    from cereworld_worldpack_config import WorldPackStore  # type: ignore[import-not-found]
+                    store = WorldPackStore()
+                    rec = store.record_exposure(
+                        world_id=str(body.get("world_id") or "aethergate_frontier"),
+                        player_id=str(body.get("player_id") or "anon"),
+                        assignments=dict(body.get("assignments") or {}),
+                        event=str(body.get("event") or "load"),
+                        metric=dict(body.get("metric") or {}),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "record": rec}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/exposure: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and self.path.endswith("/config"):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    parts = [p for p in self.path.split("/") if p]
+                    if len(parts) != 4 or parts[0] != "v1" or parts[1] != "worlds" or parts[3] != "config":
+                        self._send(400, "application/json", json.dumps({"error": "invalid worldpack save path"}).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+                    if _omni_dir not in sys.path:
+                        sys.path.insert(0, _omni_dir)
+                    from cereworld_worldpack_config import WorldPackStore  # type: ignore[import-not-found]
+                    store = WorldPackStore()
+                    saved = store.save_worldpack(wid, body)
+                    self._send(200, "application/json", json.dumps({"ok": True, "worldpack": saved}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/save: {exc}"}).encode("utf-8"))
+                return
             elif self.path == "/v1/omniworld/imagine":
                 try:
                     raw_in = self.rfile.read(length)

@@ -506,6 +506,8 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
     <div class="stat-row"><span>FPS / Triangles</span><span id="perfStat">60 fps</span></div>
     <div class="stat-row"><span>Active Zone</span><span id="zoneStat">Emerald Sanctum</span></div>
     <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
+    <div class="stat-row"><span>WorldPack</span><select id="worldSel" onchange="switchWorldPack(this.value)" style="background:#081624;color:#4fffe0;border:1px solid rgba(46,232,200,.35);border-radius:5px;font-size:10px;padding:2px 5px;max-width:140px;"><option value="aethergate_frontier">Aethergate Frontier</option><option value="sunset_speedway">Sunset Speedway</option><option value="zen_sanctuary">Zen Sanctuary</option></select></div>
+    <div class="stat-row"><span>A/B Cohort</span><span id="worldExpStat" style="color:#fcd34d;font-size:10px;">default</span></div>
     <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
     <div class="merkle" id="merkle">Merkle: syncing...</div>
     <div class="diag" id="diag">Drag to orbit 360°, scroll to zoom, WASD to run. Click + Spawn for visual 3D catalog!</div>
@@ -517,6 +519,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
     <details class="export-tools">
       <summary>Export &amp; Render Tools</summary>
       <div class="btn-row">
+        <button class="btn" onclick="exportWorldPackJson()">Export WorldPack</button>
         <button class="btn" onclick="exportPNG()">Export PNG</button>
         <button class="btn" onclick="exportMP4()">Render MP4</button>
         <button class="btn" onclick="resetSavedWorld()">Reset Builds</button>
@@ -2146,6 +2149,7 @@ function renderBuildList(){
 }
 
 function enterVehicle(obj){
+  if (!WF.vehicle_driving) { showToast('Vehicle driving is disabled in this WorldPack.', {warn:true}); return; }
   if (!obj || (obj.archKind !== 'car' && obj.archKind !== 'boat')) return;
   if (editMode) return;
   driving = true; driveObj = obj; driveSpeed = 0;
@@ -2502,6 +2506,154 @@ starterCar.isStarter = true;
 loadGlbMesh('/v1/media/files/crimson_coupe_hero.glb').then(m => { if (m) starterCar.mesh = m; }).catch(()=>{});
 lastBuiltEnt = starterCar;
 loadWorldBuilds();
+// WorldPack v1 live feature flags & config runtime (overridden cleanly from /v1/worlds/<id>/config.json)
+const WF = {
+  sky_dome: true,
+  realtime_shadows: true,
+  bloom_postfx: true,
+  prompt_bar: true,
+  minimap: true,
+  gameplay_drawer: true,
+  survival_building: true,
+  epistemic_rumors: true,
+  wfc_dungeon: true,
+  ghost_futures: true,
+  vehicle_driving: true,
+  playable_avatar: true,
+  world_audio: true,
+  adaptive_music: true,
+  roaming_npcs: true,
+  camera_occlusion_avoidance: true,
+};
+window.__worldFlags = WF;
+window.__worldPack = null;
+
+function applyWorldPackConfig(wp){
+  if (!wp || typeof wp !== 'object') return;
+  window.__worldPack = wp;
+  if (wp.feature_flags && typeof wp.feature_flags === 'object') {
+    for (const [k, v] of Object.entries(wp.feature_flags)) WF[k] = Boolean(v);
+  }
+  const ui = wp.ui || {};
+  const accent = ui.accent || '#2dd4bf';
+  const brand = document.querySelector('.topbar .brand');
+  if (brand) {
+    brand.textContent = ui.brand_label || wp.title || 'CEREWORLD 3D';
+    brand.style.color = accent;
+  }
+  if (ui.hud_density === 'minimal') {
+    const pill = document.getElementById('gameHudPill');
+    if (pill) pill.style.opacity = '0.78';
+  }
+  const promptEl = document.getElementById('prompt');
+  if (promptEl) promptEl.style.display = WF.prompt_bar ? '' : 'none';
+  const gdBtn = document.getElementById('btnGameDrawer');
+  if (gdBtn) gdBtn.style.display = WF.gameplay_drawer ? '' : 'none';
+  const mmWrap = document.getElementById('minimapWrap');
+  if (!WF.minimap && mmWrap) mmWrap.style.display = 'none';
+  if (!WF.playable_avatar && playAvatar) window.togglePlayAvatar();
+  if (typeof wp.default_atmos_idx === 'number' && wp.default_atmos_idx >= 0 && wp.default_atmos_idx < ATMOS.length) {
+    atmosIdx = wp.default_atmos_idx;
+    const ba = document.getElementById('btnAtmos');
+    if (ba) ba.textContent = 'Sky: ' + ATMOS[atmosIdx].name;
+  }
+  if (wp.camera_framing && wp.world_id !== 'aethergate_frontier') {
+    const cf = wp.camera_framing;
+    if (Array.isArray(cf.target) && cf.target.length === 3) {
+      target = cf.target.slice();
+      goalTarget = cf.target.slice();
+    }
+    if (typeof cf.yaw === 'number') yaw = cf.yaw;
+    if (typeof cf.pitch === 'number') pitch = cf.pitch;
+    if (typeof cf.dist === 'number') dist = cf.dist;
+  }
+  const sel = document.getElementById('worldSel');
+  if (sel && wp.world_id) sel.value = wp.world_id;
+  const expEl = document.getElementById('worldExpStat');
+  if (expEl) {
+    const asg = wp.experiment_assignments || {};
+    const parts = Object.entries(asg).map(([k,v]) => k.replace('exp_','') + '=' + v);
+    expEl.textContent = parts.length ? parts.slice(0,2).join(' · ') : 'default';
+  }
+}
+
+window.switchWorldPack = function(wid){
+  if (!wid) return;
+  const qs = new URLSearchParams(window.location.search);
+  qs.set('world', wid);
+  window.location.search = qs.toString();
+};
+
+window.exportWorldPackJson = function(){
+  const base = window.__worldPack ? JSON.parse(JSON.stringify(window.__worldPack)) : {
+    schema: 'cereworld.worldpack.v1',
+    world_id: 'custom_world',
+    title: 'Custom CereWorld',
+    ui: {accent: '#2dd4bf'},
+    atmosphere: ATMOS.map(a => a.name),
+    zones: Object.keys(ROOMS),
+    feature_flags: Object.assign({}, WF),
+  };
+  base.feature_flags = Object.assign({}, WF);
+  base.default_atmos_idx = atmosIdx;
+  base.camera_framing = {target: target.slice(), yaw, pitch, dist};
+  base.entities = spawned.map(s => ({
+    name: s.label,
+    kind: s.archKind,
+    position: [Number(s.x.toFixed(2)), Number((s.y||0).toFixed(2)), Number(s.z.toFixed(2))],
+    rotY: Number((s.rotY||0).toFixed(3)),
+    scale: Number((s.scale||1).toFixed(3)),
+  }));
+  const blob = new Blob([JSON.stringify(base, null, 2)], {type: 'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (base.world_id || 'cereworld') + '.worldpack.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  showToast('Exported portable WorldPack JSON (' + base.entities.length + ' entities)!', {});
+};
+
+(async function bootWorldPackConfig(){
+  try {
+    const qs = new URLSearchParams(window.location.search);
+    const wid = (qs.get('world') || 'aethergate_frontier').trim();
+    const qOut = new URLSearchParams();
+    if (qs.get('player')) qOut.set('player', qs.get('player'));
+    if (qs.get('flag')) qOut.set('flag', qs.get('flag'));
+    if (qs.get('exp')) qOut.set('exp', qs.get('exp'));
+    const cfgUrl = '/v1/worlds/' + encodeURIComponent(wid) + '/config.json' + (qOut.toString() ? ('?' + qOut.toString()) : '');
+    const r = await fetch(cfgUrl);
+    if (r.ok) {
+      const wp = await r.json();
+      applyWorldPackConfig(wp);
+      // Populate world selector with any saved custom worlds
+      fetch('/v1/worlds').then(wr => wr.ok ? wr.json() : null).then(wl => {
+        const sel = document.getElementById('worldSel');
+        if (!sel || !wl || !Array.isArray(wl.worlds)) return;
+        sel.innerHTML = '';
+        for (const w of wl.worlds) {
+          const opt = document.createElement('option');
+          opt.value = w.world_id;
+          opt.textContent = w.title || w.world_id;
+          if (w.world_id === wp.world_id) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }).catch(()=>{});
+      // Non-blocking deterministic A/B experiment exposure telemetry
+      fetch('/v1/worlds/experiments/exposure', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          world_id: wp.world_id,
+          player_id: wp.player_id || 'anon',
+          assignments: wp.experiment_assignments || {},
+          event: 'load',
+        }),
+      }).catch(()=>{});
+    }
+  } catch (_) {}
+})();
+
 window.__omniReady = true;
 window.__omniGlbStats = () => ({
   melTex: Boolean(melMesh && melMesh.hasRealTex),
@@ -2620,7 +2772,7 @@ function frame(now){
   }
   for (let i=0;i<3;i++) target[i] += (goalTarget[i] - target[i]) * Math.min(1, dt * 7);
 
-  const eye = avoidCameraOcclusion(getEye(), target);
+  const eye = WF.camera_occlusion_avoidance ? avoidCameraOcclusion(getEye(), target) : getEye();
   const at = ATMOS[atmosIdx];
   // Compute Sun Light-Space VP Matrix for Real-Time Shadow Mapping
   const sunPos = [at.sun[0] * 42, Math.max(26, at.sun[1] * 46), at.sun[2] * 42];
@@ -2653,8 +2805,10 @@ function frame(now){
       const moving = !!(keys['w']||keys['a']||keys['s']||keys['d']||keys['arrowup']||keys['arrowdown']||keys['arrowleft']||keys['arrowright']);
       drawRiggedHuman(playerRig, playerX, playerY, playerZ, playerYaw, playerStridePhase, moving ? (keys['shift'] ? 0.68 : 0.48) : 0.0, playerOnGround ? 0 : 0.35);
     }
-    for (const n of townNpcs) {
-      drawRiggedHuman(n.rig, n.x, groundHeightAt(n.x, n.z), n.z, n.yaw, n.phase, 0.42, 0);
+    if (WF.roaming_npcs) {
+      for (const n of townNpcs) {
+        drawRiggedHuman(n.rig, n.x, groundHeightAt(n.x, n.z), n.z, n.yaw, n.phase, 0.42, 0);
+      }
     }
     for (const s of spawned){
       const age = (now - s.birth) / 1000.0;
@@ -2682,7 +2836,8 @@ function frame(now){
   }
 
   // PASS 1: Real-Time 1024x1024 Directional Shadow Map Pass
-  if (shadowMapReady) {
+  const useShadows = shadowMapReady && WF.realtime_shadows;
+  if (useShadows) {
     activeRenderPass = 'shadow';
     gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
     gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
@@ -2697,51 +2852,54 @@ function frame(now){
 
   // PASS 2: Main Lit PBR Scene Pass (into offscreen postFBO for bloomPass!)
   ensurePostFBO(C.width, C.height);
+  const usePost = postReady && WF.bloom_postfx;
   activeRenderPass = 'main';
-  gl.bindFramebuffer(gl.FRAMEBUFFER, postReady ? postFBO : null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, usePost ? postFBO : null);
   gl.viewport(0, 0, C.width, C.height);
   gl.clearColor(at.fog[0], at.fog[1], at.fog[2], 1.0);
   gl.enable(gl.DEPTH_TEST);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
   // PASS 2a: Procedural Atmospheric Sky Dome (rendered depth-free behind the world geometry)
-  gl.disable(gl.DEPTH_TEST);
-  gl.depthMask(false);
-  gl.useProgram(skyProg);
-  {
-    const fx = target[0]-eye[0], fy = target[1]-eye[1], fz = target[2]-eye[2];
-    const fl = Math.hypot(fx, fy, fz) || 1;
-    const fwd = [fx/fl, fy/fl, fz/fl];
-    let rx = -fwd[2], rz = fwd[0];
-    const rl = Math.hypot(rx, rz) || 1;
-    rx /= rl; rz /= rl;
-    const right = [rx, 0, rz];
-    // Right-handed up = cross(right, fwd) = (-rz*fy, rz*fx - rx*fz, rx*fy)
-    const up = [-rz * fwd[1], rz * fwd[0] - rx * fwd[2], rx * fwd[1]];
-    const tanHalf = Math.tan(0.92 / 2);
-    const asp = C.width / Math.max(1, C.height);
-    gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
-    gl.enableVertexAttribArray(sSkyLoc.aQuad);
-    gl.vertexAttribPointer(sSkyLoc.aQuad, 2, gl.FLOAT, false, 0, 0);
-    gl.uniform3fv(sSkyLoc.uCamRight, right);
-    gl.uniform3fv(sSkyLoc.uCamUp, up);
-    gl.uniform3fv(sSkyLoc.uCamFwd, fwd);
-    gl.uniform3fv(sSkyLoc.uSkyTop, at.sky);
-    gl.uniform3fv(sSkyLoc.uFogCol, at.fog);
-    gl.uniform3fv(sSkyLoc.uSunDir, at.sun);
-    gl.uniform1f(sSkyLoc.uAsp, asp);
-    gl.uniform1f(sSkyLoc.uTanHalf, tanHalf);
-    gl.uniform1f(sSkyLoc.uTime, t);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  if (WF.sky_dome) {
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(skyProg);
+    {
+      const fx = target[0]-eye[0], fy = target[1]-eye[1], fz = target[2]-eye[2];
+      const fl = Math.hypot(fx, fy, fz) || 1;
+      const fwd = [fx/fl, fy/fl, fz/fl];
+      let rx = -fwd[2], rz = fwd[0];
+      const rl = Math.hypot(rx, rz) || 1;
+      rx /= rl; rz /= rl;
+      const right = [rx, 0, rz];
+      // Right-handed up = cross(right, fwd) = (-rz*fy, rz*fx - rx*fz, rx*fy)
+      const up = [-rz * fwd[1], rz * fwd[0] - rx * fwd[2], rx * fwd[1]];
+      const tanHalf = Math.tan(0.92 / 2);
+      const asp = C.width / Math.max(1, C.height);
+      gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
+      gl.enableVertexAttribArray(sSkyLoc.aQuad);
+      gl.vertexAttribPointer(sSkyLoc.aQuad, 2, gl.FLOAT, false, 0, 0);
+      gl.uniform3fv(sSkyLoc.uCamRight, right);
+      gl.uniform3fv(sSkyLoc.uCamUp, up);
+      gl.uniform3fv(sSkyLoc.uCamFwd, fwd);
+      gl.uniform3fv(sSkyLoc.uSkyTop, at.sky);
+      gl.uniform3fv(sSkyLoc.uFogCol, at.fog);
+      gl.uniform3fv(sSkyLoc.uSunDir, at.sun);
+      gl.uniform1f(sSkyLoc.uAsp, asp);
+      gl.uniform1f(sSkyLoc.uTanHalf, tanHalf);
+      gl.uniform1f(sSkyLoc.uTime, t);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
   }
-  gl.depthMask(true);
-  gl.enable(gl.DEPTH_TEST);
 
   gl.useProgram(prog);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, shadowMapTex);
   gl.uniform1i(loc.uShadowMap, 0);
-  gl.uniform1f(loc.uShadowEnabled, shadowMapReady ? 1.0 : 0.0);
+  gl.uniform1f(loc.uShadowEnabled, useShadows ? 1.0 : 0.0);
   gl.uniformMatrix4fv(loc.uLightVP, false, lightVP);
   gl.uniformMatrix4fv(loc.uProj, false, mat4Persp(0.92, C.width / Math.max(1, C.height), 0.2, 160));
   gl.uniformMatrix4fv(loc.uView, false, mat4LookAt(eye, target));
@@ -2757,7 +2915,7 @@ function frame(now){
   renderWorldGeometry(true);
 
   // PASS 3: Fullscreen Bloom + Filmic Vignette Post-FX Pass
-  if (postReady) {
+  if (usePost) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, C.width, C.height);
     gl.disable(gl.DEPTH_TEST);
