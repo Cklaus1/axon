@@ -1005,5 +1005,78 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                 self.assertEqual(obj_v2["rooms_count"], 4)
                 self.assertIn("/v1/media/files/", obj_v2["multiview_after_url"])
 
+    def test_post_critic_escalate_header_and_fail_open_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                gpu0_url="http://127.0.0.1:18309",
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "routing.jsonl",
+                memo_db=Path(td) / "memo.db",
+            )
+            local_raw = _json.dumps({
+                "choices": [{"message": {"role": "assistant", "content": "local ok"}}],
+            }).encode("utf-8")
+            plan = {"allow_cloud": True}
+            seen_hdrs = []
+
+            def fake_decide(*_a, **_kw):
+                return 200, {"p_true": 0.1}
+
+            def fake_forward_fail(url, payload, in_hdrs, extra_hdrs, timeout_s=240.0):
+                seen_hdrs.append(dict(extra_hdrs))
+                return 429, "application/json", b'{"error":"rate_limited"}'
+
+            with unittest.mock.patch.dict(os.environ, {"FUSEN_POST_CRITIC": "1"}):
+                with unittest.mock.patch.object(engine, "call_decision_backend", side_effect=fake_decide):
+                    with unittest.mock.patch.object(engine, "_forward_http", side_effect=fake_forward_fail):
+                        before_fb = int(engine.stats.get("post_critic_fallback_local", 0))
+                        before_esc = int(engine.stats.get("post_critic_escalations", 0))
+                        esc, code, ctype, raw = engine._maybe_post_critic_escalate(
+                            api_shape="openai",
+                            prompt="hello",
+                            plan=plan,
+                            clean_body={"model": "cereworld", "messages": []},
+                            incoming_headers={},
+                            trace_hdrs={},
+                            endpoint_suffix="/v1/chat/completions",
+                            code=200,
+                            ctype="application/json",
+                            raw=local_raw,
+                            is_stream=False,
+                        )
+                        self.assertFalse(esc)
+                        self.assertEqual(code, 200)
+                        self.assertEqual(raw, local_raw)
+                        self.assertEqual(engine.stats["post_critic_fallback_local"], before_fb + 1)
+                        self.assertEqual(engine.stats["post_critic_escalations"], before_esc)
+                        self.assertEqual(seen_hdrs[-1].get("anthropic-version"), "2023-06-01")
+
+                    # Case-insensitive preservation of explicit Anthropic-Version + 200 escalation succeeds
+                    cloud_raw = b'{"choices":[{"message":{"role":"assistant","content":"cloud ok"}}]}'
+                    def fake_forward_ok(url, payload, in_hdrs, extra_hdrs, timeout_s=240.0):
+                        seen_hdrs.append(dict(extra_hdrs))
+                        return 200, "application/json", cloud_raw
+
+                    with unittest.mock.patch.object(engine, "_forward_http", side_effect=fake_forward_ok):
+                        before_esc2 = int(engine.stats.get("post_critic_escalations", 0))
+                        esc, code, ctype, raw = engine._maybe_post_critic_escalate(
+                            api_shape="openai",
+                            prompt="hello",
+                            plan=plan,
+                            clean_body={"model": "cereworld", "messages": []},
+                            incoming_headers={"Anthropic-Version": "2024-01-01"},
+                            trace_hdrs={},
+                            endpoint_suffix="/v1/chat/completions",
+                            code=200,
+                            ctype="application/json",
+                            raw=local_raw,
+                            is_stream=False,
+                        )
+                        self.assertTrue(esc)
+                        self.assertEqual(code, 200)
+                        self.assertEqual(raw, cloud_raw)
+                        self.assertEqual(engine.stats["post_critic_escalations"], before_esc2 + 1)
+                        self.assertEqual(seen_hdrs[-1].get("anthropic-version"), "2024-01-01")
+
 if __name__ == "__main__":
     unittest.main()

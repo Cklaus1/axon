@@ -3441,6 +3441,7 @@ class FusenRouterEngine:
             "hedged_wins": 0,
             "decision_gate_hits": 0,
             "post_critic_escalations": 0,
+            "post_critic_fallback_local": 0,
             "agy_neon_escalations": 0,
             "sonnet_escalations_avoided": 0,
             "max_tokens_clamped": 0,
@@ -4714,13 +4715,28 @@ class FusenRouterEngine:
                 if dlp_hits > 0:
                     with self._lock:
                         self.stats["dlp_redactions_total"] = int(self.stats.get("dlp_redactions_total", 0)) + dlp_hits
+            anth_ver = next(
+                (v for k, v in (incoming_headers or {}).items() if str(k).lower() == "anthropic-version" and v),
+                None,
+            ) or "2023-06-01"
+            esc_hdrs = {
+                **trace_hdrs,
+                "X-Fusen-Post-Critic-P": str(d_res.get("p_true")),
+                "anthropic-version": str(anth_ver),
+            }
             e_code, e_ctype, e_raw = self._forward_http(
                 f"{self.loopgate_url}{endpoint_suffix}",
                 esc_payload,
                 incoming_headers,
-                {**trace_hdrs, "X-Fusen-Post-Critic-P": str(d_res.get("p_true"))},
+                esc_hdrs,
                 timeout_s=240.0,
             )
+            if e_code != 200:
+                # Cloud escalation failed (401/403/429/5xx/etc.): keep the already-succeeded
+                # local HTTP 200 response instead of overwriting it with the cloud error.
+                with self._lock:
+                    self.stats["post_critic_fallback_local"] += 1
+                return False, code, ctype, raw
             with self._lock:
                 self.stats["post_critic_escalations"] += 1
                 self.stats["tier3_frontier"] += 1
