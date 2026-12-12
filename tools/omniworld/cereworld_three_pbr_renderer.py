@@ -190,9 +190,9 @@ const ATMOS_PRESETS = [
   },
   {
     name: 'Obsidian Boss Storm',
-    skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
-    fogCol: 0x120514,
-    fogDensity: 0.024,
+    skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
+    fogCol: 0x100516,
+    fogDensity: 0.026,
     sunCol: 0xff5a1f,
     sunInt: 2.25,
     sunPos: [-32, 24, -36],
@@ -2718,13 +2718,13 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
     applyAtmosphere(0);
-    goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
+    goalTarget = target = [0, 1.5, -1.5]; yaw = -0.28; pitch = 0.34; dist = 18.5;
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.95;
-    goalTarget = target = [playerX + 0.05, playerY + 1.50, playerZ];
-    yaw = -2.95; pitch = -0.18; dist = 1.12;
+    goalTarget = target = [playerX + 0.05, playerY + 1.44, playerZ];
+    yaw = -2.95; pitch = 0.03; dist = 1.40;
     window.showProximityPortrait('melete');
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
@@ -2738,7 +2738,7 @@ window.__cereCameraPreset = (preset) => {
     playerX = 22.4; playerZ = -17.2; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
     goalTarget = target = [23.3, groundHeightAt(23.3, -17.6) + 1.38, -17.6];
-    yaw = -1.05; pitch = 0.08; dist = 4.2;
+    yaw = -1.32; pitch = 0.24; dist = 4.6;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
