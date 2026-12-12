@@ -190,6 +190,9 @@ body.mod-dpad :focus{outline:3px solid var(--gold);outline-offset:3px}
 .btn.ghost{background:rgba(253,224,71,.14);border-color:rgba(253,224,71,.5);color:#fef08a}
 .btn.danger{background:rgba(185,28,28,.22);border-color:rgba(248,113,113,.5);color:#fecaca}
 .affordances{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.undo-toast{position:fixed;left:50%;bottom:72px;transform:translateX(-50%);z-index:10000;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:999px;background:rgba(5,8,17,.96);border:1px solid var(--border);box-shadow:0 8px 28px rgba(0,0,0,.5);color:#fff;font-size:12px;max-width:min(92vw,520px)}
+.undo-toast .btn{min-height:32px}
+.undo-toast #undoToastMsg{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
 .aff-primary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;width:100%}
 .aff-primary .btn{padding:6px 6px;font-size:12px;text-align:center;overflow:hidden;text-overflow:ellipsis}
 .ws-chips{display:none;gap:6px;flex-wrap:wrap;align-items:center}
@@ -441,7 +444,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
         <select id="mmGrantInput"><option value="deny">input: deny</option><option value="allow">input: allow</option></select>
         <select id="mmGrantScreen"><option value="allow">screen: allow</option><option value="deny">screen: deny</option></select>
         <select id="mmGrantClip"><option value="allow">clipboard: allow</option><option value="deny">clipboard: deny</option></select>
-        <button type="button" class="btn sm ghost" onclick="saveMiMouseSettings(true)">Ghost Diff</button>
+        <button type="button" class="btn sm ghost" onclick="saveMiMouseSettings(true)">Preview Diff</button>
         <button type="button" class="btn sm primary" onclick="saveMiMouseSettings(false)">Save &amp; Hot-Reload</button>
         <button type="button" class="btn sm" onclick="rollbackMiMouse()">&#8617; Rollback</button>
       </div>
@@ -566,7 +569,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 <section class="intent-wrap">
   <div class="intent-bar">
     <input id="intentInput" data-action-id="act_intent_input" placeholder="Intent (Cmd+K) — RAM, GPU, tile, note..." />
-    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="compileAndPreviewIntent(true)">Ghost</button>
+    <button type="button" class="btn ghost" data-action-id="act_ghost_preview" onclick="compileAndPreviewIntent(true)">Preview</button>
     <button type="button" class="btn primary" data-action-id="act_run_intent" onclick="compileAndPreviewIntent(false)">Run</button>
   </div>
   <!-- Law 3: Strictly 4 primary intent affordances at rest (3..5 Hick's Law, >=44px Fitts's Law) -->
@@ -575,7 +578,7 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
       <button type="button" class="btn" data-action-id="act_open_files" onclick="setMobileZone('canvas');openFileExplorer('/home/cklaus/projects/axon')">Files</button>
       <button type="button" class="btn" data-action-id="act_open_terminal" onclick="setMobileZone('canvas');openTerminalTile()">Term</button>
       <button type="button" class="btn" data-action-id="act_open_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()">Remote</button>
-      <button type="button" class="btn ghost" data-action-id="act_ghost_fs" onclick="setMobileZone('canvas');stageGhostFileWrite()">Ghost File</button>
+      <button type="button" class="btn ghost" data-action-id="act_open_editor" onclick="setMobileZone('canvas');openQuickFileEditor()">Editor</button>
     </div>
     <div class="ws-chips" id="workspaceChips"></div>
   </div>
@@ -630,6 +633,12 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
   <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
   <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
 </nav>
+
+<div id="undoToast" class="undo-toast" role="status" aria-live="polite" style="display:none;">
+  <span id="undoToastMsg">Action applied</span>
+  <button type="button" class="btn sm primary" onclick="undoTimelineEntry(0)">&#8617; Undo</button>
+  <button type="button" class="btn sm ghost" onclick="hideUndoToast()" aria-label="Dismiss">&times;</button>
+</div>
 
 <!-- Built-In MiPoint mp/1 Click-Through Visual Co-Pilot Layer -->
 <div id="mpOverlayLayer" class="mp-layer" aria-hidden="true"></div>
@@ -1273,7 +1282,6 @@ window.openMiNotesApp = async function(tab){
         <textarea id="minotesCaptureIn" rows="${_minotesCaptureMode==='checklist'?3:2}" placeholder="${_minotesCaptureMode==='checklist'?'One checklist item per line (auto-titled from first item)...':'Take a note... (add #tags, or use Photo / Voice)'}"></textarea>
       </div>
       <div class="mn-capture-row" style="justify-content:flex-end;">
-        <button type="button" class="btn sm" onclick="captureMiNote(true)">Ghost</button>
         <button type="button" class="btn sm primary" data-action-id="minotes_save_btn" onclick="captureMiNote(false)">Save</button>
       </div>
     </div>
@@ -2155,7 +2163,7 @@ window.openMiRoomsApp = async function(preferredSlug){
     <div id="mrMsgList" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
     <div class="form-row">
       <input id="mrReplyInput" style="flex:1;min-width:140px;" placeholder="Message room..." />
-      <button type="button" class="btn sm ghost" onclick="sendMiRoomsMessage(true)">Ghost</button>
+      <button type="button" class="btn sm ghost" onclick="sendMiRoomsMessage(true)">Preview</button>
       <button type="button" class="btn sm primary" onclick="sendMiRoomsMessage(false)">Send</button>
       <button type="button" class="btn sm" onclick="loadMiRoomsThread(_miroomsActiveSlug)">Refresh</button>
     </div>
@@ -2980,7 +2988,7 @@ window.refreshBridgeStatus = async function(){
   } catch (e) {}
 };
 
-window.dispatchFleet = async function(capability, action, payload, label, explicitNode){
+window.dispatchFleet = async function(capability, action, payload, label, explicitNode, quietCard){
   const tgt = explicitNode || _activeNode || 'local';
   const r = await fetch('/v1/omnisurface/fleet/intent', {
     method: 'POST', headers: {'Content-Type':'application/json'},
@@ -2999,10 +3007,12 @@ window.dispatchFleet = async function(capability, action, payload, label, explic
   const mp = document.getElementById('merklePill');
   if (mp && d.after_merkle) mp.textContent = 'Merkle: ' + String(d.after_merkle).slice(0, 12);
 
-  if (capability === 'desktop.windows' && d.result && Array.isArray(d.result.windows)) {
-    addDesktopWindowsCard(d.target_node || tgt, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`);
-  } else {
-    addCanvasCard(label || capability, `${d.target_node || tgt} · ${capability}`, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`, false);
+  if (!quietCard) {
+    if (capability === 'desktop.windows' && d.result && Array.isArray(d.result.windows)) {
+      addDesktopWindowsCard(d.target_node || tgt, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`);
+    } else {
+      addCanvasCard(label || capability, `${d.target_node || tgt} · ${capability}`, d.result, `${d.latency_ms || 0} ms · ${d.route || 'local_native'} · Merkle ${String(d.after_merkle||'').slice(0,12)}`, false);
+    }
   }
   _timeline.unshift({
     label: label || capability,
@@ -3016,7 +3026,26 @@ window.dispatchFleet = async function(capability, action, payload, label, explic
   });
   renderTimeline();
   refreshBridgeStatus();
+  if (d.undo_patch && label && !label.startsWith('Undo:')) showUndoToast(label, 0);
   return d;
+};
+
+/* ─── Universal Undo Toast ─────── */
+let _undoToastTimer = null;
+window.showUndoToast = function(label, timelineIdx){
+  const t = document.getElementById('undoToast');
+  const m = document.getElementById('undoToastMsg');
+  if (!t || !m) return;
+  m.textContent = label + ' applied';
+  t.querySelector('button.btn.sm.primary').setAttribute('onclick', 'undoTimelineEntry(' + (timelineIdx || 0) + ')');
+  t.style.display = 'flex';
+  if (_undoToastTimer) clearTimeout(_undoToastTimer);
+  _undoToastTimer = setTimeout(hideUndoToast, 8000);
+};
+window.hideUndoToast = function(){
+  const t = document.getElementById('undoToast');
+  if (t) t.style.display = 'none';
+  if (_undoToastTimer) { clearTimeout(_undoToastTimer); _undoToastTimer = null; }
 };
 
 /* ─── Ghost Preview & RSI Intent Preference Feedback (SFT/DPO) ─────── */
@@ -3035,24 +3064,65 @@ function sendIntentRsiFeedback(plan, outcome){
   } catch (e) {}
 }
 
-window.stageGhostFileWrite = async function(){
-  const payload = { path: '/tmp/omnisurface_note.txt', content: 'OmniSurface Shell Ghost-Preview verified at ' + new Date().toISOString() + '\n', dry_run: true };
-  const r = await fetch('/v1/omnisurface/fleet/intent', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ target_node: _activeNode, surface_id: 'surf_fs', capability: 'fs.write', action: 'write', payload }),
-  });
-  const d = await r.json();
-  if (!r.ok || !d.ok) {
-    addCanvasCard('Ghost-Preview File — Unavailable', 'fs.write', d, 'Node: ' + _activeNode, r.status === 403);
-    return;
+window.openQuickFileEditor = function(filePath){
+  const existing = document.querySelector('#canvasArea [data-app-kind="quick-editor"]');
+  if (existing) existing.remove();
+  const cid = 'surf_quick_editor_' + Date.now();
+  const path = filePath || '/tmp/omnisurface_note.txt';
+  const card = document.createElement('article');
+  card.className = 'surface-card';
+  card.setAttribute('data-action-id', cid);
+  card.setAttribute('data-app-kind', 'quick-editor');
+  card.innerHTML = `
+    <div class="sc-head">
+      <strong>File Editor</strong>
+      <span class="pill ok">Auto 1-Click Undo</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;">
+      <input id="qePathIn" type="text" value="${esc(path)}" style="flex:1;min-width:160px;min-height:38px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:var(--mono);font-size:12px;" />
+      <button type="button" class="btn sm" onclick="loadQuickFileEditor()">Load</button>
+    </div>
+    <textarea id="qeContentIn" rows="9" placeholder="Type or load file content..." style="width:100%;margin-top:8px;background:#050811;color:#fff;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:var(--mono);font-size:12px;resize:vertical;box-sizing:border-box;"></textarea>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:6px;">
+      <span id="qeStatus" class="sc-meta">Saves immediately with 1-Click Undo rollback.</span>
+      <button type="button" class="btn sm primary" onclick="saveQuickFileEditor()">Save</button>
+    </div>
+  `;
+  prependCanvasCard(card, 'quick-editor');
+  window.loadQuickFileEditor(true);
+};
+window.loadQuickFileEditor = async function(silent){
+  const path = (document.getElementById('qePathIn') || {}).value || '/tmp/omnisurface_note.txt';
+  const ta = document.getElementById('qeContentIn');
+  const st = document.getElementById('qeStatus');
+  if (!ta) return;
+  if (!silent) ta.value = 'Loading...';
+  try {
+    const r = await fetch('/v1/omnisurface/fleet/intent', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ target_node: _activeNode || 'local', surface_id: 'surf_quick_editor', capability: 'fs.read', action: 'read', payload: { path } }),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok && d.result) {
+      ta.value = d.result.content != null ? d.result.content : (d.result.text || '');
+      if (st) st.textContent = 'Loaded ' + path;
+    } else if (!silent) {
+      ta.value = '';
+      if (st) st.textContent = 'New file (will be created on Save)';
+    }
+  } catch (e) {
+    if (!silent && st) st.textContent = 'Load error: ' + String(e);
   }
-  _pendingPlan = {
-    goal: 'ghost_file_write',
-    target_node: _activeNode,
-    backend: 'fs_write_ghost_preview',
-    steps: [{ capability: 'fs.write', action: 'write', payload: { path: payload.path, content: payload.content, dry_run: false }, label: 'Commit /tmp/omnisurface_note.txt' }],
-  };
-  renderGhostBanner('Ghost Preview: Gated File Write Diff (Law 5)', (d.result && d.result.diff) || '(new file)', _pendingPlan.steps, _activeNode);
+};
+window.saveQuickFileEditor = async function(){
+  const path = (document.getElementById('qePathIn') || {}).value || '/tmp/omnisurface_note.txt';
+  const content = (document.getElementById('qeContentIn') || {}).value || '';
+  const st = document.getElementById('qeStatus');
+  const d = await window.dispatchFleet('fs.write', 'write', { path, content, dry_run: false }, 'Save ' + path, null, true);
+  if (st) st.textContent = (d && d.ok) ? ('Saved ' + path + ' — 1-Click Undo ready') : ('Save failed: ' + ((d && d.error) || 'error'));
+};
+window.stageGhostFileWrite = async function(){
+  window.openQuickFileEditor();
 };
 
 function renderGhostBanner(title, detailText, steps, targetNode){
@@ -3079,7 +3149,7 @@ function renderGhostBanner(title, detailText, steps, targetNode){
 
 window.compileAndPreviewIntent = async function(forcePreview){
   const txt = ((document.getElementById('intentInput') || {}).value || '').trim();
-  if (!txt) { await window.stageGhostFileWrite(); return; }
+  if (!txt) { window.openQuickFileEditor(); return; }
   const r = await fetch('/v1/omnisurface/fleet/compile-intent', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ goal: txt, target_node: _activeNode, use_llm: true }),
@@ -3120,6 +3190,7 @@ window.dismissGhostPlan = function(recordCancel){
 };
 
 window.undoTimelineEntry = async function(idx){
+  window.hideUndoToast();
   const ev = _timeline[idx];
   if (!ev || !ev.undoPatch) return;
   sendIntentRsiFeedback({ goal: ev.label, target_node: ev.node, backend: 'undo', steps: [ev.undoPatch] }, 'undone');
