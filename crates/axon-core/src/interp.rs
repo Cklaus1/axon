@@ -2133,6 +2133,9 @@ pub struct Interp<'p> {
     /// audit can't be escaped by wrapping the I/O one call away). `None` outside
     /// any agent.
     enclosing_agent: RefCell<Option<String>>,
+    /// Wave F8: named atomic checkpoint snapshots saved by `adaptive_checkpoint_save`,
+    /// restored by `adaptive_checkpoint_restore`. Keyed by tag, valued by state string.
+    adaptive_checkpoints: RefCell<std::collections::HashMap<String, String>>,
     /// F3: the goal/metric name currently being optimized by a `run_goal*` call,
     /// set for the duration of the optimization so an `ai_complete` invoked inside
     /// a metric evaluation can stamp the CAUSAL goal that triggered it into the
@@ -5423,6 +5426,7 @@ impl<'p> Interp<'p> {
             vm_trace: vm::trace_at_build(),
             vm_eager: vm::eager_at_build(),
             enclosing_agent: RefCell::new(None),
+            adaptive_checkpoints: RefCell::new(HashMap::new()),
             current_goal: RefCell::new(None),
             current_fn: Cell::new(None),
             current_call_tier: RefCell::new(None),
@@ -11533,5 +11537,86 @@ fn area(s: S) -> i64 {
             s,
             "13\nP { a: 2, m: hi, z: 7 }\n13\nP { a: 40, m: hi, z: 1 }\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave_f8_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_f8_rsi_control_plane_builtins() {
+        // Test rsi_route_uncertain: local, escalate, and NaN fail-closed
+        let src = r#"
+fn main() {
+    let r1 = rsi_route_uncertain(0.9, 0.05, 0.8, 0.1)
+    println(r1)
+    let r2 = rsi_route_uncertain(0.5, 0.05, 0.8, 0.1)
+    println(r2)
+    let r3 = rsi_route_uncertain(0.9, 0.2, 0.8, 0.1)
+    println(r3)
+    let r4 = rsi_route_uncertain(0.0/0.0, 0.05, 0.8, 0.1)
+    println(r4)
+}
+"#;
+        let program = crate::parse_source(src).expect("parse failed");
+        let (code, output) = run_program_capturing(&program);
+        assert_eq!(code, 0, "exit code should be 0");
+        let lines: Vec<&str> = output.trim().lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "local", "high confidence, low ece should route local");
+        assert_eq!(lines[1], "escalate", "low confidence should escalate");
+        assert_eq!(lines[2], "escalate", "high ece should escalate");
+        assert_eq!(lines[3], "escalate", "NaN should fail-closed to escalate");
+
+        // Test adaptive_checkpoint_save and adaptive_checkpoint_restore
+        let src2 = r#"
+fn main() {
+    let tag = adaptive_checkpoint_save("mytag", "mystate")
+    println(tag)
+    let restored = adaptive_checkpoint_restore("mytag")
+    match restored {
+        Some(s) => println(s),
+        None => println("none")
+    }
+    let missing = adaptive_checkpoint_restore("nonexistent")
+    match missing {
+        Some(_) => println("found"),
+        None => println("none")
+    }
+}
+"#;
+        let program2 = crate::parse_source(src2).expect("parse failed");
+        let (code2, output2) = run_program_capturing(&program2);
+        assert_eq!(code2, 0, "exit code should be 0");
+        let lines2: Vec<&str> = output2.trim().lines().collect();
+        assert_eq!(lines2.len(), 3);
+        assert_eq!(lines2[0], "mytag", "save returns tag");
+        assert_eq!(lines2[1], "mystate", "restore returns state");
+        assert_eq!(lines2[2], "none", "missing tag returns None");
+
+        // Test metal_verify_source (always returns valid JSON)
+        let src3 = r#"
+fn main() {
+    let result = metal_verify_source("not a metal kernel")
+    println(result)
+}
+"#;
+        let program3 = crate::parse_source(src3).expect("parse failed");
+        let (code3, output3) = run_program_capturing(&program3);
+        assert_eq!(code3, 0, "exit code should be 0");
+        assert!(output3.contains("ok"), "output should contain JSON with ok field");
+
+        // Test metal_smt_equiv (always returns bool)
+        let src4 = r#"
+fn main() {
+    let equiv = metal_smt_equiv("kernel_a", "kernel_b")
+    println(if equiv { "true" } else { "false" })
+}
+"#;
+        let program4 = crate::parse_source(src4).expect("parse failed");
+        let (code4, output4) = run_program_capturing(&program4);
+        assert_eq!(code4, 0, "exit code should be 0");
+        assert!(output4.trim() == "false", "without metal-jit should return false");
     }
 }

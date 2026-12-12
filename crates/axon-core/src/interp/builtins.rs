@@ -4434,6 +4434,88 @@ impl<'p> Interp<'p> {
                 want(1)?;
                 ok!(make_uncertain(Value::Int(as_int(&args[0])?), 1.0));
             }
+
+            // ── Wave F8: RSI Control-Plane Builtins ─────────────────────────────────
+            "rsi_route_uncertain" => {
+                want(4)?;
+                let confidence = as_float(&args[0])?;
+                let ece = as_float(&args[1])?;
+                let min_conf = as_float(&args[2])?;
+                let max_ece = as_float(&args[3])?;
+                let route = if confidence.is_finite() && ece.is_finite() && min_conf.is_finite() && max_ece.is_finite() {
+                    if confidence >= min_conf && ece <= max_ece { "local" } else { "escalate" }
+                } else {
+                    "escalate"
+                };
+                ok!(Value::Str(Rc::new(route.to_string())));
+            }
+            "adaptive_checkpoint_save" => {
+                want(2)?;
+                let tag = as_str(&args[0])?.to_string();
+                let state = as_str(&args[1])?.to_string();
+                self.adaptive_checkpoints.borrow_mut().insert(tag.clone(), state);
+                ok!(Value::Str(Rc::new(tag)));
+            }
+            "adaptive_checkpoint_restore" => {
+                want(1)?;
+                let tag = as_str(&args[0])?;
+                let result = self.adaptive_checkpoints.borrow().get(tag).cloned();
+                ok!(match result {
+                    Some(s) => Value::Some(VBox::new(Value::Str(Rc::new(s)))),
+                    None => Value::None,
+                });
+            }
+            "metal_verify_source" => {
+                want(1)?;
+                let src = as_str(&args[0])?;
+                #[cfg(feature = "metal-jit")]
+                {
+                    match axon_metal::parse::parse_metal_source("axon_builtin", src) {
+                        Ok(module) => {
+                            let report = axon_metal::verify::verify_module(&module, None, false);
+                            let json = serde_json::to_string(&report)
+                                .unwrap_or_else(|_| {
+                                    String::from("{\"ok\":false,\"error\":\"serialize_failed\"}")
+                                });
+                            ok!(Value::Str(Rc::new(json)));
+                        }
+                        Err(e) => {
+                            let err_json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+                            ok!(Value::Str(Rc::new(err_json)));
+                        }
+                    }
+                }
+                #[cfg(not(feature = "metal-jit"))]
+                {
+                    let _ = src;
+                    ok!(Value::Str(Rc::new(
+                        String::from("{\"ok\":false,\"error\":\"metal-jit feature not enabled\"}")
+                    )));
+                }
+            }
+            "metal_smt_equiv" => {
+                want(2)?;
+                let ref_src = as_str(&args[0])?;
+                let cand_src = as_str(&args[1])?;
+                #[cfg(feature = "metal-jit")]
+                {
+                    let equiv = match (
+                        axon_metal::parse::parse_metal_source("ref", ref_src),
+                        axon_metal::parse::parse_metal_source("cand", cand_src)
+                    ) {
+                        (Ok(m_ref), Ok(m_cand)) if !m_ref.kernels.is_empty() && !m_cand.kernels.is_empty() => {
+                            axon_metal::smt::prove_bv64_equivalence_pure(&m_ref.kernels[0], &m_cand.kernels[0]).is_ok()
+                        }
+                        _ => false,
+                    };
+                    ok!(Value::Bool(equiv));
+                }
+                #[cfg(not(feature = "metal-jit"))]
+                {
+                    let _ = (ref_src, cand_src);
+                    ok!(Value::Bool(false));
+                }
+            }
             "uncertain_confidence" => {
                 // Compile-time confidence hint; no runtime effect.
                 ok!(Value::Unit);

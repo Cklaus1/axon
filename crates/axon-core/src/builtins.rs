@@ -2420,6 +2420,39 @@ pub const BUILTINS: &[BuiltinFn] = &[
               image). SIMULATED locally (returns AXON_TEE_MEASUREMENT or a stub) — a genuine \
               hardware-rooted attestation QUOTE is produced only on confidential hardware (tee.yml).",
     },
+    BuiltinFn {
+        name: "rsi_route_uncertain",
+        params: &[("confidence", "f64"), ("ece", "f64"), ("min_conf", "f64"), ("max_ece", "f64")],
+        ret: "str",
+        doc: "Wave F8: fail-closed calibration-gated local-vs-frontier router. Returns 'local' iff all \
+              args are finite and confidence >= min_conf && ece <= max_ece, else 'escalate'.",
+    },
+    BuiltinFn {
+        name: "adaptive_checkpoint_save",
+        params: &[("tag", "str"), ("state", "str")],
+        ret: "str",
+        doc: "Wave F8: saves a named atomic checkpoint snapshot in interpreter state and returns tag.",
+    },
+    BuiltinFn {
+        name: "adaptive_checkpoint_restore",
+        params: &[("tag", "str")],
+        ret: "str?",
+        doc: "Wave F8: restores the saved checkpoint snapshot for tag, or None if absent.",
+    },
+    BuiltinFn {
+        name: "metal_verify_source",
+        params: &[("src", "str")],
+        ret: "str",
+        doc: "Wave F8: parses and runs Axon Metal V1-V15 verification. Returns VerifyReport JSON. \
+              Under metal-jit feature, runs full verification; otherwise returns error JSON.",
+    },
+    BuiltinFn {
+        name: "metal_smt_equiv",
+        params: &[("ref_src", "str"), ("cand_src", "str")],
+        ret: "bool",
+        doc: "Wave F8: parses two @metal kernels and returns true iff mechanically proved BV64-equivalent \
+              under metal-jit. Returns false (fail-closed) otherwise.",
+    },
 ];
 
 // ── BuiltinSig (consumed by infer.rs) ────────────────────────────────────────
