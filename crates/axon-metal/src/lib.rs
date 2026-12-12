@@ -20,6 +20,7 @@ pub mod rsi;
 pub mod rsi_kernels;
 pub mod sandbox;
 pub mod schedule;
+pub mod smt;
 pub mod spec;
 pub mod smallmodel_infer;
 pub mod std_tile;
