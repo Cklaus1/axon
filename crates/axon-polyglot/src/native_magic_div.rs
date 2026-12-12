@@ -168,36 +168,43 @@ fn emit_signed_magic_div_mod_core(asm: &mut X86Asm, op: BinOp, m: SignedMagic64)
             asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx);
         }
         BinOp::FloorDiv => {
-            // Python floor div: rem = x - q * d; if rem != 0 && (rem ^ d) < 0 { q -= 1 }
-            asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
-            asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax); // rdx = q
-            asm.imul_r64_r64(Reg64::Rdx, Reg64::Rcx); // rdx = q * d
-            asm.sub_r64_r64(Reg64::Rdi, Reg64::Rdx); // rdi = rem = x - q * d
-            asm.test_r64_r64(Reg64::Rdi, Reg64::Rdi);
-            let jz_done = asm.jcc_rel32_placeholder(0x84);
-            asm.xor_r64_r64(Reg64::Rdi, Reg64::Rcx); // rem ^ d
-            asm.test_r64_r64(Reg64::Rdi, Reg64::Rdi);
-            let jns_done = asm.jcc_rel32_placeholder(0x89);
-            asm.sub_r64_imm32(Reg64::Rax, 1);
-            let done = asm.pos();
-            asm.patch_rel32(jz_done, done);
-            asm.patch_rel32(jns_done, done);
+            // Branchless Python floor div. Compute rem = x - q*d (|q*d| <= |x| with same
+            // sign, so OF==0 and the SUB flags reflect the exact signed rem), then select
+            // q vs q-1 with a single cmovl/cmovg keyed off the compile-time divisor sign.
+            // d > 0: floor q is the C quotient unless rem < 0 (cmovl 0x4C picks q-1).
+            // d < 0: floor q is the C quotient unless rem > 0 (cmovg 0x4F picks q-1).
+            if let Ok(d32) = i32::try_from(m.divisor) {
+                asm.imul_r64_r64_imm32(Reg64::Rcx, Reg64::Rax, d32); // rcx = q * d
+            } else {
+                asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
+                asm.imul_r64_r64(Reg64::Rcx, Reg64::Rax);
+            }
+            asm.sub_r64_r64(Reg64::Rdi, Reg64::Rcx); // rdi = rem = x - q*d, sets flags
+            asm.lea_r64_base_disp(Reg64::Rdx, Reg64::Rax, -1); // rdx = q - 1, flags preserved
+            let cc = if m.divisor > 0 { 0x4C } else { 0x4F };
+            asm.cmovcc_r64_r64(cc, Reg64::Rax, Reg64::Rdx);
         }
         BinOp::PyMod => {
-            // Python floor mod: rem = x - q * d; if rem != 0 && (rem ^ d) < 0 { rem += d }
-            asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
-            asm.imul_r64_r64(Reg64::Rax, Reg64::Rcx); // rax = q * d
-            asm.sub_r64_r64(Reg64::Rdi, Reg64::Rax); // rdi = rem
-            asm.mov_r64_r64(Reg64::Rax, Reg64::Rdi);
-            asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
-            let jz_done = asm.jcc_rel32_placeholder(0x84);
-            asm.xor_r64_r64(Reg64::Rdi, Reg64::Rcx); // rem ^ d
-            asm.test_r64_r64(Reg64::Rdi, Reg64::Rdi);
-            let jns_done = asm.jcc_rel32_placeholder(0x89);
-            asm.add_r64_r64(Reg64::Rax, Reg64::Rcx);
-            let done = asm.pos();
-            asm.patch_rel32(jz_done, done);
-            asm.patch_rel32(jns_done, done);
+            // Branchless Python floor mod. rem = x - q*d; result is rem if it already
+            // shares the divisor's sign, else rem + d. d > 0: adjust iff rem < 0
+            // (cmovl 0x4C); d < 0: adjust iff rem > 0 (cmovg 0x4F).
+            let cc = if m.divisor > 0 { 0x4C } else { 0x4F };
+            if let Ok(d32) = i32::try_from(m.divisor) {
+                asm.imul_r64_r64_imm32(Reg64::Rcx, Reg64::Rax, d32); // rcx = q * d
+                asm.mov_r64_r64(Reg64::Rax, Reg64::Rdi);
+                asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx); // rax = rem, sets flags (OF==0)
+                asm.lea_r64_base_disp(Reg64::Rdx, Reg64::Rax, d32); // rdx = rem + d, flags preserved
+            } else {
+                asm.mov_r64_imm64(Reg64::Rcx, m.divisor as u64);
+                asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                asm.imul_r64_r64(Reg64::Rdx, Reg64::Rcx); // rdx = q * d
+                asm.mov_r64_r64(Reg64::Rax, Reg64::Rdi);
+                asm.sub_r64_r64(Reg64::Rax, Reg64::Rdx); // rax = rem, sets flags
+                asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax);
+                asm.add_r64_r64(Reg64::Rdx, Reg64::Rcx); // rdx = rem + d (clobbers flags)
+                asm.test_r64_r64(Reg64::Rax, Reg64::Rax); // re-set SF/ZF, OF==0
+            }
+            asm.cmovcc_r64_r64(cc, Reg64::Rax, Reg64::Rdx);
         }
         _ => unreachable!("emit_signed_magic_div_mod called with non-div/mod op {op:?}"),
     }
@@ -375,6 +382,50 @@ mod tests {
                 }
                 assert_eq!(q as i64, x / m, "barrett q mismatch x={x} m={m}");
                 assert_eq!(r as i64, x % m, "barrett r mismatch x={x} m={m}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_branchless_pymod_and_floordiv_exact_all_signs() {
+        // Test both FloorDiv (//) and PyMod (%) with positive and negative divisors,
+        // verifying exact Python floor-div/floor-mod semantics via JIT execution.
+        let divisors = [3i64, -3, 7, -7, 97, -97, 2_147_483_647, 5_000_000_000, -5_000_000_000];
+        let dividends = [
+            0i64, 1, -1, 2, -2, 96, -96, 97, -97, 98, -98,
+            1_000_000_000, -1_000_000_000, i64::MAX, i64::MIN,
+        ];
+
+        for &d in &divisors {
+            // FloorDiv: x // d
+            let py_floordiv = format!("def fmod(x: int) -> int:\n    return x // {d}\n");
+            let m = crate::parse_python("floordiv_test", &py_floordiv).expect("parse floordiv");
+            let art = crate::compile_module_to_x86_64(&m).expect("compile floordiv");
+            let jit = crate::NativeJitModule::from_artifact(&art).expect("jit map floordiv");
+            unsafe {
+                let f: extern "C" fn(i64) -> i64 = jit.get_fn("fmod").unwrap();
+                for &x in &dividends {
+                    let got = f(x);
+                    // Python floor-division reference for all sign combinations.
+                    // (div_euclid/rem_euclid follow Euclidean division, which diverges from Python floor semantics for negative divisors.)
+                    let want = x.wrapping_div(d) - ((x.wrapping_rem(d) != 0) && ((x < 0) != (d < 0))) as i64;
+                    assert_eq!(got, want, "FloorDiv mismatch: x={x}, d={d}, got={got}, want={want}");
+                }
+            }
+
+            // PyMod: x % d
+            let py_pymod = format!("def fmod(x: int) -> int:\n    return x % {d}\n");
+            let m = crate::parse_python("pymod_test", &py_pymod).expect("parse pymod");
+            let art = crate::compile_module_to_x86_64(&m).expect("compile pymod");
+            let jit = crate::NativeJitModule::from_artifact(&art).expect("jit map pymod");
+            unsafe {
+                let f: extern "C" fn(i64) -> i64 = jit.get_fn("fmod").unwrap();
+                for &x in &dividends {
+                    let got = f(x);
+                    // Python floor-mod reference for all sign combinations.
+                    let want = x.wrapping_rem(d) + ((x.wrapping_rem(d) != 0) && ((x < 0) != (d < 0))) as i64 * d;
+                    assert_eq!(got, want, "PyMod mismatch: x={x}, d={d}, got={got}, want={want}");
+                }
             }
         }
     }
