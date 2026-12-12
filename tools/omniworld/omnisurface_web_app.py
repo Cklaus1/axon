@@ -574,6 +574,7 @@ body[data-shell-skin="android"] .dock-btn.running .dock-dot{opacity:0}
     <button type="button" class="tb-btn live" id="liveSsePill" data-action-id="act_sse_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Telemetry')">LIVE GPU-0</button>
   </div>
   <div class="tb-right">
+    <button type="button" class="tb-btn desk-only-btn" onclick="window.openCereFeedback && window.openCereFeedback()" title="Voice Note &amp; Snapshot Feedback (Alt+V)">&#127908;</button>
     <button type="button" class="tb-btn desk-only-btn" id="deskTlToggle" data-action-id="act_desk_tl_toggle" onclick="toggleDesktopSidePanel('tl')" title="Toggle Timeline &amp; Undo History">History</button>
     <button type="button" class="tb-btn desk-only-btn" id="deskInspToggle" data-action-id="act_desk_insp_toggle" onclick="toggleDesktopSidePanel('insp')" title="Toggle Semantic Action Graph">Graph</button>
     <button type="button" class="tb-btn" id="ccBtn" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')" title="Settings, Shell Style, Focus &amp; Lock">&#9881;<span id="ccBadge" style="font-size:10.5px;color:var(--accent);"></span></button>
@@ -910,6 +911,7 @@ body[data-shell-skin="android"] .dock-btn.running .dock-dot{opacity:0}
     <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
   </div>
   <div class="win-tb-right">
+    <button type="button" class="win-tray-btn" onclick="window.openCereFeedback && window.openCereFeedback()" title="Voice Note &amp; Snapshot Feedback (Alt+V)">&#127908;</button>
     <button type="button" class="win-tray-btn" id="winTrayDesk" onclick="toggleDrawer('deskDrawer')" title="Virtual Desktops">D1</button>
     <button type="button" class="win-tray-btn" onclick="toggleDesktopSidePanel('tl')" title="Timeline &amp; 1-Click Undo">History</button>
     <button type="button" class="win-tray-btn" onclick="toggleDrawer('controlCenterPanel')" title="Quick Settings &amp; Shell Style">&#128266; &#9881;</button>

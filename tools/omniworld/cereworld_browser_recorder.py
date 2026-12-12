@@ -44,40 +44,53 @@ FLIGHT_RECORDER_JS = (
     'var chEl=null;function drawCross(el,cx,cy){if(!chEl){chEl=document.createElement("div");chEl.id="cereCross";'
     'chEl.style.cssText="position:fixed;z-index:99998;pointer-events:none;border:2px solid #22d3ee;border-radius:4px;box-shadow:0 0 8px rgba(34,211,238,0.6);display:none";document.body&&document.body.appendChild(chEl)}'
     'if(cx<0||cy<0){chEl.style.display="none";return}'
-    'if(el&&el.getBoundingClientRect&&el.id!=="cereVoiceFbBtn"&&el.id!=="cereBugSnapBtn"){var r=el.getBoundingClientRect();chEl.style.display="block";chEl.style.left=r.left+"px";chEl.style.top=r.top+"px";chEl.style.width=Math.max(12,r.width)+"px";chEl.style.height=Math.max(12,r.height)+"px"}'
+    'if(el&&el.getBoundingClientRect&&el.id!=="cereVoiceFbBtn"&&!(el.closest&&el.closest("#cereFbPanel"))){var r=el.getBoundingClientRect();chEl.style.display="block";chEl.style.left=r.left+"px";chEl.style.top=r.top+"px";chEl.style.width=Math.max(12,r.width)+"px";chEl.style.height=Math.max(12,r.height)+"px"}'
     'else{chEl.style.display="block";chEl.style.left=(cx-6)+"px";chEl.style.top=(cy-6)+"px";chEl.style.width="12px";chEl.style.height="12px"}}'
     "document.addEventListener('mousemove',function(e){var now=Date.now();if(now-lastM<100)return;lastM=now;"
     'curMouse={x:e.clientX,y:e.clientY,norm_x:innerWidth?+(e.clientX/innerWidth).toFixed(4):0,norm_y:innerHeight?+(e.clientY/innerHeight).toFixed(4):0};'
     'var el=document.elementFromPoint(e.clientX,e.clientY);'
-    'var isOwn=el&&(el.id==="cereVoiceFbBtn"||el.id==="cereBugSnapBtn"||el.id==="cereFbToast"||el.id==="cereCross");'
+    'var isOwn=el&&(el.id==="cereVoiceFbBtn"||el.id==="cereFbToast"||el.id==="cereCross"||(el.closest&&el.closest("#cereFbPanel")));'
     'var br=(el&&!isOwn&&el.getBoundingClientRect)?el.getBoundingClientRect():null;'
     'if(el&&!isOwn){curHover={tag:el.tagName,id:el.id||"",cls:(el.className||"").toString().slice(0,60),txt:(el.textContent||"").trim().slice(0,80),rect:br?{x:Math.round(br.left),y:Math.round(br.top),w:Math.round(br.width),h:Math.round(br.height)}:null}}'
     'if(vfActive){trail.push({x:e.clientX,y:e.clientY,t:now,el:curHover.id||curHover.tag});if(trail.length>40)trail.shift();if(!isOwn)drawCross(el,e.clientX,e.clientY)}},{passive:true});'
-    'var btn=document.createElement("button");btn.id="cereBugSnapBtn";btn.textContent="Bug Snap";btn.title="1-click silent technical snapshot (captures page state, video status & errors with no mic)";'
-    'btn.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.85);color:#54ffe2;border:1px solid #2ee8c8;border-radius:6px;padding:4px 8px;font-size:10px;cursor:pointer;opacity:0.8;";'
-    'btn.onclick=function(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video");'
-    'log("dom_snapshot",{url:location.href,isSecureContext:!!window.isSecureContext,mouse:curMouse,hovered_element:curHover,micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):""});btn.textContent="Saved!";setTimeout(function(){btn.textContent="Bug Snap"},1200)};'
-    'document.body&&document.body.appendChild(btn);'
-    'var vb=document.createElement("button");vb.id="cereVoiceFbBtn";vb.textContent="Voice Note";vb.title="Click (or Alt+V) to speak feedback while pointing your mouse";'
-    'vb.style.cssText="position:fixed;bottom:8px;right:88px;z-index:99999;background:rgba(10,22,38,0.9);color:#22d3ee;border:1px solid #22d3ee;border-radius:6px;padding:4px 9px;font-size:10px;cursor:pointer;opacity:0.92;";'
-    'var toast=document.createElement("div");toast.id="cereFbToast";toast.style.cssText="position:fixed;bottom:42px;right:8px;z-index:99999;max-width:320px;background:rgba(10,22,38,0.95);color:#22d3ee;border:1px solid #22d3ee;border-radius:6px;padding:7px 10px;font-size:11px;display:none;word-break:break-word;";'
-    'function showToast(msg){toast.textContent=msg;toast.style.display="block";clearTimeout(showToast._t);showToast._t=setTimeout(function(){toast.style.display="none"},4000)}'
+    'var vb=document.createElement("button");vb.id="cereVoiceFbBtn";vb.textContent="Voice Note";vb.title="UI / Bug Feedback with Voice Note & optional Snapshot (Alt+V)";'
+    'vb.style.cssText="position:fixed;bottom:8px;right:8px;z-index:99999;background:rgba(10,22,38,0.92);color:#22d3ee;border:1px solid #22d3ee;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer;opacity:0.92;box-shadow:0 4px 16px rgba(0,0,0,0.45);";'
+    'var panel=document.createElement("div");panel.id="cereFbPanel";'
+    'panel.style.cssText="position:fixed;bottom:48px;right:10px;z-index:100000;width:min(310px,calc(100vw - 20px));background:rgba(15,20,34,0.97);color:#f1f5f9;border:1px solid rgba(34,211,238,0.55);border-radius:12px;padding:10px;font-family:system-ui,sans-serif;font-size:12px;display:none;flex-direction:column;gap:8px;box-shadow:0 16px 44px rgba(0,0,0,0.68);backdrop-filter:blur(16px);";'
+    'var snapPref=true;try{var spv=localStorage.getItem("cere_fb_include_snap");if(spv==="0")snapPref=false}catch(e){}'
+    'panel.innerHTML=\'<div style="display:flex;justify-content:space-between;align-items:center;"><strong style="color:#22d3ee;font-size:12px;">Voice Note / Feedback</strong><button id="cereFbClose" type="button" style="background:transparent;border:none;color:#94a3b8;font-size:15px;cursor:pointer;padding:0 4px;">&times;</button></div>\'+'
+    '\'<input id="cereFbText" type="text" placeholder="Speak or type feedback (point mouse first)..." style="width:100%;box-sizing:border-box;background:#070c18;color:#fff;border:1px solid rgba(148,163,184,0.3);border-radius:7px;padding:6px 8px;font-size:12px;" />\'+'
+    '\'<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:#cbd5e1;cursor:pointer;user-select:none;"><input id="cereFbSnapChk" type="checkbox" \'+(snapPref?"checked":"")+\' /> Include Snapshot (DOM + hovered UI + screen)</label>\'+'
+    '\'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end;">\'+'
+    '\'<button id="cereFbRecBtn" type="button" style="background:rgba(34,211,238,0.16);color:#22d3ee;border:1px solid #22d3ee;border-radius:6px;padding:4px 9px;font-size:11px;font-weight:600;cursor:pointer;">Rec Voice</button>\'+'
+    '\'<button id="cereFbSnapOnly" type="button" style="background:rgba(148,163,184,0.14);color:#e2e8f0;border:1px solid rgba(148,163,184,0.35);border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer;">Snap Only</button>\'+'
+    '\'<button id="cereFbSendBtn" type="button" style="background:#0284c7;color:#fff;border:none;border-radius:6px;padding:4px 11px;font-size:11px;font-weight:600;cursor:pointer;">Send</button>\'+'
+    '\'</div>\';'
+    'document.body&&document.body.appendChild(panel);'
+    'var toast=document.createElement("div");toast.id="cereFbToast";toast.style.cssText="position:fixed;bottom:48px;right:10px;z-index:99999;max-width:320px;background:rgba(10,22,38,0.96);color:#22d3ee;border:1px solid #22d3ee;border-radius:8px;padding:7px 10px;font-size:11.5px;display:none;word-break:break-word;box-shadow:0 8px 24px rgba(0,0,0,0.5);";'
+    'function showToast(msg){toast.textContent=msg;toast.style.display="block";clearTimeout(showToast._t);showToast._t=setTimeout(function(){toast.style.display="none"},4500)}'
     'document.body&&document.body.appendChild(toast);'
     'var vfActive=false,rec=null,chunks=[],recStart=0,vbAc=null;'
-    'function resetVb(){vb.textContent="Voice Note";vb.style.background="rgba(10,22,38,0.9)";vb.style.borderColor="#22d3ee";vb.style.color="#22d3ee";drawCross(null,-1,-1)}'
+    'function getIncSnap(){var c=document.getElementById("cereFbSnapChk");return c?!!c.checked:true}'
+    'function buildSnapshot(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video"),cv=document.querySelector("canvas");var cdu="";'
+    'if(cv&&cv.width>0&&cv.height>0){try{var tmp=cv.toDataURL("image/jpeg",0.72);if(tmp&&tmp.length<350000)cdu=tmp}catch(e){}}'
+    'return {url:location.href,isSecureContext:!!window.isSecureContext,mouse:curMouse,hovered_element:curHover,viewport:{w:innerWidth,h:innerHeight},micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):"",canvas_data_url:cdu}}'
+    'function resetVb(){vb.textContent="Voice Note";vb.style.background="rgba(10,22,38,0.92)";vb.style.borderColor="#22d3ee";vb.style.color="#22d3ee";var rb=document.getElementById("cereFbRecBtn");if(rb){rb.textContent="Rec Voice";rb.style.background="rgba(34,211,238,0.16)";rb.style.color="#22d3ee"}drawCross(null,-1,-1)}'
     'function stopRec(){if(rec&&rec.state!=="inactive"){var r=rec;rec=null;r.stop()}}'
-    'function doVoiceFb(){'
-    'if(rec&&rec.state!=="inactive"){stopRec();return}'
+    'function closePanel(){stopRec();vfActive=false;resetVb();panel.style.display="none"}'
+    'function submitFb(opts){var inc=opts.force_snapshot?true:getIncSnap();var snap=inc?buildSnapshot():null;'
+    'if(inc&&snap){log("dom_snapshot",{url:snap.url,isSecureContext:snap.isSecureContext,mouse:snap.mouse,hovered_element:snap.hovered_element,micStatus:snap.micStatus,statePill:snap.statePill,videoReady:snap.videoReady,videoSrc:snap.videoSrc})}'
+    'var payload={session_id:sid,transcript:opts.transcript||"",audio_b64:opts.audio_b64||"",audio_mime:opts.audio_mime||"",url:location.href,mouse:opts.mouse||curMouse,hovered_element:opts.hovered||curHover,mouse_trail:opts.trail||trail.slice(),viewport:{w:innerWidth,h:innerHeight},include_snapshot:inc,snapshot:snap};'
+    'panel.style.display="none";'
+    'fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})'
+    '.then(function(r){return r.json()}).then(function(j){var tag=j.minotes_saved?" (saved to MiNotes)":"";var sn=j.include_snapshot?" + Snapshot":"";showToast("Saved"+sn+tag+": "+(j.transcript||opts.transcript||"Snapshot"))}).catch(function(){showToast("Feedback upload error")})}'
+    'function startVoiceRec(){if(rec&&rec.state!=="inactive"){stopRec();return}'
+    'if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){showToast("Mic requires HTTPS — type in the box & click Send");var ti=document.getElementById("cereFbText");if(ti)ti.focus();return}'
     'vfActive=true;trail=[];'
-    'if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){'
-    'var txt=prompt("Quick feedback note (point your mouse first; plain HTTP fallback):");'
-    'if(txt)fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},'
-    'body:JSON.stringify({session_id:sid,transcript:txt,url:location.href,mouse:curMouse,hovered_element:curHover,mouse_trail:trail,viewport:{w:innerWidth,h:innerHeight}})}).then(function(r){return r.json()}).then(function(j){showToast("Saved note: "+(j.transcript||txt))}).catch(function(){showToast("Save failed")});'
-    'vfActive=false;resetVb();return}'
     'navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}}).then(function(stream){'
     'var mr=new MediaRecorder(stream);rec=mr;chunks=[];recStart=Date.now();'
     'vb.textContent="Stop Note (Rec)";vb.style.background="#6b1429";vb.style.borderColor="#ff6b8b";vb.style.color="#ffe4ea";'
-    'showToast("Listening... point your mouse and speak (auto-saves on pause)");'
+    'var rb=document.getElementById("cereFbRecBtn");if(rb){rb.textContent="Stop & Send";rb.style.background="#be123c";rb.style.color="#fff"}'
     'mr.ondataavailable=function(e){if(e.data&&e.data.size>0)chunks.push(e.data)};'
     'mr.onstop=function(){vfActive=false;if(rec===mr)rec=null;resetVb();'
     'if(vbAc){try{vbAc.close()}catch(e){}vbAc=null}'
@@ -85,9 +98,7 @@ FLIGHT_RECORDER_JS = (
     'stream.getTracks().forEach(function(t){t.stop()});'
     'var snapMouse=curMouse,snapHover=curHover,snapTrail=trail.slice();'
     'var fr=new FileReader();fr.onload=function(){var b64=String(fr.result||"").split(",")[1]||"";'
-    'fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},'
-    'body:JSON.stringify({session_id:sid,audio_b64:b64,audio_mime:mime,url:location.href,mouse:snapMouse,hovered_element:snapHover,mouse_trail:snapTrail,viewport:{w:innerWidth,h:innerHeight}})})'
-    '.then(function(r){return r.json()}).then(function(j){showToast("Saved note: "+(j.transcript||j.error||"(empty)"))}).catch(function(){showToast("Upload error")})};'
+    'submitFb({audio_b64:b64,audio_mime:mime,mouse:snapMouse,hovered:snapHover,trail:snapTrail})};'
     'fr.readAsDataURL(blob)};'
     'mr.start();'
     'try{var AC=window.AudioContext||window.webkitAudioContext;vbAc=new AC();var src=vbAc.createMediaStreamSource(stream),an=vbAc.createAnalyser();an.fftSize=512;src.connect(an);'
@@ -95,8 +106,20 @@ FLIGHT_RECORDER_JS = (
     'var sum=0;for(var i=0;i<buf.length;i++){var dv=(buf[i]-128)/128;sum+=dv*dv}var rms=Math.sqrt(sum/buf.length);'
     'if(rms>0.03){heard=true;recStart=Date.now()}else if(heard&&Date.now()-recStart>1600){stopRec();return}requestAnimationFrame(checkSilence)})()}catch(e){}'
     '}).catch(function(err){showToast("Mic error: "+(err&&err.message||"denied"));vfActive=false;resetVb()})}'
-    'vb.onclick=doVoiceFb;document.body&&document.body.appendChild(vb);'
-    "window.addEventListener('keydown',function(e){if(e.altKey&&e.key.toLowerCase()==='v'){e.preventDefault();doVoiceFb()}});"
+    'function openPanel(autoRec){if(rec&&rec.state!=="inactive"){stopRec();return}'
+    'if(panel.style.display==="flex"){closePanel();return}'
+    'panel.style.display="flex";'
+    'var ti=document.getElementById("cereFbText");if(ti){ti.value="";ti.focus()}'
+    'if(autoRec&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){startVoiceRec()}}'
+    'var chkEl=document.getElementById("cereFbSnapChk");if(chkEl)chkEl.onchange=function(){try{localStorage.setItem("cere_fb_include_snap",chkEl.checked?"1":"0")}catch(e){}};'
+    'var clBtn=document.getElementById("cereFbClose");if(clBtn)clBtn.onclick=closePanel;'
+    'var recBtn=document.getElementById("cereFbRecBtn");if(recBtn)recBtn.onclick=startVoiceRec;'
+    'var snBtn=document.getElementById("cereFbSnapOnly");if(snBtn)snBtn.onclick=function(){submitFb({transcript:"[Snapshot Only]",force_snapshot:true})};'
+    'var sdBtn=document.getElementById("cereFbSendBtn");if(sdBtn)sdBtn.onclick=function(){var ti=document.getElementById("cereFbText");var txt=ti?ti.value.trim():"";if(!txt&&!getIncSnap()){showToast("Type a note or check Include Snapshot");return}submitFb({transcript:txt||"[Snapshot Only]"})};'
+    'var txIn=document.getElementById("cereFbText");if(txIn)txIn.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();sdBtn&&sdBtn.click()}else if(e.key==="Escape"){closePanel()}};'
+    'window.openCereFeedback=function(){openPanel(true)};'
+    'vb.onclick=function(){openPanel(true)};document.body&&document.body.appendChild(vb);'
+    "window.addEventListener('keydown',function(e){if(e.altKey&&e.key.toLowerCase()==='v'){e.preventDefault();openPanel(true)}});"
     'setInterval(flush,1500);'
     "window.addEventListener('pagehide',function(){if(!q.length)return;var batch=q;q=[];var b=JSON.stringify({session_id:sid,events:batch});navigator.sendBeacon&&navigator.sendBeacon('/v1/debug/session/event',b)});"
     '})();</script>'
@@ -169,6 +192,9 @@ class BrowserSessionRecorder:
         mouse_trail: list[dict] | None = None,
         viewport: dict | None = None,
         client_ip: str = '',
+        include_snapshot: bool = True,
+        snapshot: dict | None = None,
+        snapshot_url: str = '',
     ) -> dict:
         """Record a structured 'voice_feedback' event (sanitized) into browser_sessions.jsonl."""
         if not isinstance(session_id, str) or not session_id.strip():
@@ -181,6 +207,9 @@ class BrowserSessionRecorder:
             'hovered_element': _sanitize(hovered_element) if isinstance(hovered_element, dict) else None,
             'mouse_trail': _sanitize(mouse_trail[-40:]) if isinstance(mouse_trail, list) else [],
             'viewport': _sanitize(viewport) if isinstance(viewport, dict) else None,
+            'include_snapshot': bool(include_snapshot),
+            'snapshot': _sanitize(snapshot) if (include_snapshot and isinstance(snapshot, dict)) else None,
+            'snapshot_url': str(snapshot_url)[:MAX_STRING_LEN] if snapshot_url else '',
         }
         now = datetime.now(timezone.utc).isoformat()
         rec = _sanitize(ev)
@@ -191,7 +220,7 @@ class BrowserSessionRecorder:
         with self._lock:
             with open(self.jsonl_path, 'a', encoding='utf-8') as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + '\n')
-        return {'ok': True, 'transcript': rec['transcript'], 'session_id': session_id, 'event': rec}
+        return {'ok': True, 'transcript': rec['transcript'], 'include_snapshot': rec['include_snapshot'], 'snapshot_url': rec['snapshot_url'], 'session_id': session_id, 'event': rec}
 
     def record_events(self, session_id: str, events: list[dict], client_ip: str = '') -> dict:
         if not isinstance(session_id, str) or not session_id.strip():
@@ -345,7 +374,14 @@ def _self_test() -> int:
         summ2 = rec.summarize_sessions()
         if 's4' not in summ2 or summ2['s4']['voice_feedback_count'] < 1 or summ2['s4']['latest_voice_feedback'] is None:
             print('c8_voice_feedback_and_cursor FAIL: summarize'); fails += 1
-        if 'cereVoiceFbBtn' not in FLIGHT_RECORDER_JS or '/v1/debug/session/voice-feedback' not in FLIGHT_RECORDER_JS or 'elementFromPoint' not in FLIGHT_RECORDER_JS:
+        if (
+            'cereVoiceFbBtn' not in FLIGHT_RECORDER_JS
+            or '/v1/debug/session/voice-feedback' not in FLIGHT_RECORDER_JS
+            or 'elementFromPoint' not in FLIGHT_RECORDER_JS
+            or 'cereFbSnapChk' not in FLIGHT_RECORDER_JS
+            or 'cereBugSnapBtn' in FLIGHT_RECORDER_JS
+            or 'prompt(' in FLIGHT_RECORDER_JS
+        ):
             print('c8_voice_feedback_and_cursor FAIL: js markers'); fails += 1
         print('ALL 8 CHECKS PASS — WrongAcc == 0' if fails == 0 else f'{fails} CHECK(S) FAILED')
     return 0 if fails == 0 else 1

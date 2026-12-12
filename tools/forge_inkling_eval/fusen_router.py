@@ -11048,6 +11048,23 @@ def make_handler(engine: FusenRouterEngine):
                         transcript = transcribe_audio_local_fallback(audio_bytes, audio_mime)
                     if not transcript:
                         transcript = "(no speech detected)"
+                    include_snapshot = bool(body.get("include_snapshot", True))
+                    snapshot = dict(body.get("snapshot")) if isinstance(body.get("snapshot"), dict) else None
+                    snapshot_url = ""
+                    if include_snapshot and snapshot and isinstance(snapshot.get("canvas_data_url"), str):
+                        cdu = snapshot.pop("canvas_data_url", "")
+                        if cdu.startswith("data:image/jpeg;base64,") or cdu.startswith("data:image/png;base64,"):
+                            try:
+                                ext = "png" if cdu.startswith("data:image/png") else "jpg"
+                                raw_img = _b64.b64decode(cdu.split(",", 1)[1], validate=True)
+                                if 0 < len(raw_img) <= 450_000:
+                                    media_dir = Path("/var/lib/axon-forge/media")
+                                    media_dir.mkdir(parents=True, exist_ok=True)
+                                    fname = f"fb_snap_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.{ext}"
+                                    (media_dir / fname).write_bytes(raw_img)
+                                    snapshot_url = f"/v1/media/files/{fname}"
+                            except Exception:
+                                snapshot_url = ""
                     client_ip = str(self.client_address[0]) if self.client_address else ""
                     rec = _get_browser_recorder()
                     out = rec.record_voice_feedback(
@@ -11059,7 +11076,51 @@ def make_handler(engine: FusenRouterEngine):
                         mouse_trail=body.get("mouse_trail") if isinstance(body.get("mouse_trail"), list) else None,
                         viewport=body.get("viewport") if isinstance(body.get("viewport"), dict) else None,
                         client_ip=client_ip,
+                        include_snapshot=include_snapshot,
+                        snapshot=snapshot,
+                        snapshot_url=snapshot_url,
                     )
+                    # Auto-route to MiNotes + OmniSurface Notifications so feedback surfaces automatically
+                    minotes_saved = False
+                    try:
+                        _ensure_omniworld_path()
+                        from omnisurface_minotes_bridge import get_minotes_bridge  # type: ignore[import-not-found]
+                        hov = body.get("hovered_element") if isinstance(body.get("hovered_element"), dict) else {}
+                        hov_desc = f"{hov.get('tag', '')}#{hov.get('id', '')} {hov.get('txt', '')}".strip()
+                        lines = [
+                            transcript,
+                            "",
+                            f"- Page: {str(body.get('url') or '')[:240]}",
+                            f"- Snapshot included: {'yes' if include_snapshot else 'no'}",
+                        ]
+                        if hov_desc:
+                            lines.append(f"- Element: {hov_desc[:160]}")
+                        if snapshot_url:
+                            host_hdr = str(self.headers.get("Host") or "").strip()
+                            proto = str(self.headers.get("X-Forwarded-Proto") or "http").strip()
+                            full_snap = f"{proto}://{host_hdr}{snapshot_url}" if host_hdr else snapshot_url
+                            lines.append(f"- Screenshot: {full_snap}")
+                        lines.append("#voice-feedback")
+                        mn_res = get_minotes_bridge().quick_capture(
+                            "\n".join(lines),
+                            title=f"Feedback: {transcript[:44]}",
+                            mode="note",
+                        )
+                        minotes_saved = bool(mn_res.get("ok"))
+                    except Exception:
+                        minotes_saved = False
+                    try:
+                        _ensure_omniworld_path()
+                        from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                        get_fleet_hub().push_notification(
+                            title="Voice Feedback" + (" + Snapshot" if include_snapshot else ""),
+                            body=transcript[:160],
+                            level="info",
+                            source="voice_feedback",
+                        )
+                    except Exception:
+                        pass
+                    out["minotes_saved"] = minotes_saved
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except (ValueError, KeyError, TypeError) as exc:
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
