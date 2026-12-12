@@ -555,6 +555,7 @@ attribute vec3 aPos;
 attribute vec3 aNorm;
 attribute vec3 aCol;
 attribute float aEmit;
+attribute vec2 aUv;
 uniform mat4 uProj;
 uniform mat4 uView;
 uniform mat4 uModel;
@@ -564,12 +565,14 @@ varying vec3 vNorm;
 varying vec3 vCol;
 varying float vEmit;
 varying vec4 vShadowCoord;
+varying vec2 vUv;
 void main(){
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorld = wp.xyz;
   vNorm = normalize(mat3(uModel) * aNorm);
   vCol = aCol;
   vEmit = aEmit;
+  vUv = aUv;
   vShadowCoord = uLightVP * wp;
   gl_Position = uProj * uView * wp;
 }`;
@@ -580,6 +583,7 @@ varying vec3 vNorm;
 varying vec3 vCol;
 varying float vEmit;
 varying vec4 vShadowCoord;
+varying vec2 vUv;
 uniform vec3 uCam;
 uniform vec3 uFogCol;
 uniform vec3 uSkyTop;
@@ -591,6 +595,8 @@ uniform vec3 uLightBCol;
 uniform float uTime;
 uniform sampler2D uShadowMap;
 uniform float uShadowEnabled;
+uniform sampler2D uBaseTex;
+uniform float uUseTex;
 
 float unpackDepth(vec4 c){
   return dot(c.rgb, vec3(1.0, 1.0/255.0, 1.0/65025.0));
@@ -641,8 +647,12 @@ void main(){
   float roughness = 0.55;
   float extraEmit = 0.0;
 
+  if (uUseTex > 0.5) {
+    baseCol = texture2D(uBaseTex, vUv).rgb * vCol;
+    roughness = 0.34;
+  }
   // Material 1: Ground & Stepped Stone Dais (carved obsidian masonry tiles + marble veins + wet puddles)
-  if (N.y > 0.80 && vEmit < 0.25) {
+  else if (N.y > 0.80 && vEmit < 0.25) {
     vec2 uv = vWorld.xz * 0.75;
     vec2 cell = floor(uv);
     vec2 local = fract(uv);
@@ -746,6 +756,7 @@ const loc = {
   aNorm: gl.getAttribLocation(prog, 'aNorm'),
   aCol: gl.getAttribLocation(prog, 'aCol'),
   aEmit: gl.getAttribLocation(prog, 'aEmit'),
+  aUv: gl.getAttribLocation(prog, 'aUv'),
   uProj: gl.getUniformLocation(prog, 'uProj'),
   uView: gl.getUniformLocation(prog, 'uView'),
   uModel: gl.getUniformLocation(prog, 'uModel'),
@@ -761,6 +772,8 @@ const loc = {
   uLightVP: gl.getUniformLocation(prog, 'uLightVP'),
   uShadowMap: gl.getUniformLocation(prog, 'uShadowMap'),
   uShadowEnabled: gl.getUniformLocation(prog, 'uShadowEnabled'),
+  uBaseTex: gl.getUniformLocation(prog, 'uBaseTex'),
+  uUseTex: gl.getUniformLocation(prog, 'uUseTex'),
 };
 
 // Real-Time WebGL2 Directional Shadow Map Shader & 1024x1024 Depth FBO
@@ -844,6 +857,98 @@ const postQuadBuf = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
 let postFBO = null, sceneTex = null, postDepthRB = null, postW = 0, postH = 0, postReady = false;
+
+// Procedural Atmospheric Sky Dome (starfield, aurora nebula, glowing sun/moon) + camera basis uniforms
+const SKY_VS = `
+attribute vec2 aQuad;
+varying vec2 vUv;
+void main(){ vUv = aQuad * 0.5 + 0.5; gl_Position = vec4(aQuad, 0.0, 1.0); }`;
+const SKY_FS = `
+precision highp float;
+varying vec2 vUv;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform vec3 uSkyTop;
+uniform vec3 uFogCol;
+uniform vec3 uSunDir;
+uniform float uAsp;
+uniform float uTanHalf;
+uniform float uTime;
+
+float hash21(vec2 p){
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p){
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * vnoise(p); p *= 2.03; a *= 0.5; }
+  return s;
+}
+
+void main(){
+  vec2 ndc = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * uTanHalf * uAsp) + uCamUp * (ndc.y * uTanHalf));
+
+  float up = clamp(rd.y, -1.0, 1.0);
+  vec3 skyLow = uFogCol * 0.55;
+  vec3 skyHigh = uSkyTop;
+  float horizonBlend = smoothstep(-0.05, 0.35, up);
+  vec3 base = mix(skyLow, skyHigh, horizonBlend);
+
+  // Twinkling procedural starfield in spherical sky coordinates
+  vec2 sph = vec2(atan(rd.z, rd.x) * 42.0, asin(clamp(rd.y, -1.0, 1.0)) * 58.0);
+  vec2 starCell = floor(sph);
+  vec2 starFrac = fract(sph) - 0.5;
+  float starSeed = hash21(starCell);
+  float starMask = step(0.978, starSeed) * smoothstep(0.36, 0.04, length(starFrac));
+  float twinkle = 0.65 + 0.35 * sin(uTime * 2.8 + starSeed * 62.8);
+  vec3 starCol = mix(vec3(0.76, 0.92, 1.0), vec3(1.0, 0.92, 0.76), hash21(starCell + 7.3));
+  base += starCol * (starMask * twinkle * 1.15) * smoothstep(0.02, 0.22, up);
+
+  // Aurora nebula ribbon high in the sky
+  float aurWave = fbm(vec2(atan(rd.z, rd.x) * 2.4 + uTime * 0.07, up * 4.2));
+  float aurBand = smoothstep(0.36, 0.72, aurWave) * smoothstep(0.08, 0.42, up) * smoothstep(0.92, 0.45, up);
+  vec3 auroraCol = mix(vec3(0.08, 0.68, 0.54), vec3(0.34, 0.20, 0.62), smoothstep(0.2, 0.65, up));
+  base += auroraCol * aurBand * 0.46;
+
+  // Glowing sun / moon disc bleeding warm core glow into the sky
+  float sunDot = max(0.0, dot(rd, normalize(uSunDir)));
+  float disc = smoothstep(0.9995, 0.99995, sunDot);
+  float halo = pow(sunDot, 90.0) * 0.55 + pow(sunDot, 18.0) * 0.12;
+  vec3 sunCol = vec3(1.0, 0.86, 0.62);
+  base += sunCol * (disc + halo);
+
+  // Subtle atmospheric haze at the horizon
+  base = mix(base, uFogCol, smoothstep(0.06, -0.02, up) * 0.6);
+
+  base = (base * (2.51 * base + 0.03)) / (base * (2.43 * base + 0.59) + 0.14);
+  gl_FragColor = vec4(clamp(base, 0.0, 1.0), 1.0);
+}`;
+const skyProg = gl.createProgram();
+gl.attachShader(skyProg, compile(gl.VERTEX_SHADER, SKY_VS));
+gl.attachShader(skyProg, compile(gl.FRAGMENT_SHADER, SKY_FS));
+gl.linkProgram(skyProg);
+const sSkyLoc = {
+  aQuad: gl.getAttribLocation(skyProg, 'aQuad'),
+  uCamRight: gl.getUniformLocation(skyProg, 'uCamRight'),
+  uCamUp: gl.getUniformLocation(skyProg, 'uCamUp'),
+  uCamFwd: gl.getUniformLocation(skyProg, 'uCamFwd'),
+  uAsp: gl.getUniformLocation(skyProg, 'uAsp'),
+  uTanHalf: gl.getUniformLocation(skyProg, 'uTanHalf'),
+  uSkyTop: gl.getUniformLocation(skyProg, 'uSkyTop'),
+  uFogCol: gl.getUniformLocation(skyProg, 'uFogCol'),
+  uSunDir: gl.getUniformLocation(skyProg, 'uSunDir'),
+  uTime: gl.getUniformLocation(skyProg, 'uTime'),
+};
 function ensurePostFBO(w, h){
   if (postFBO && postW === w && postH === h) return;
   postW = Math.max(1, w); postH = Math.max(1, h);
@@ -864,8 +969,45 @@ function ensurePostFBO(w, h){
 }
 let activeRenderPass = 'main';
 
-// Native Binary glTF 2.0 (.glb) High-Poly Mesh Loader (zero external dependencies!)
+// Native Binary glTF 2.0 (.glb) High-Poly Mesh Loader with indexed primitives, TEXCOORD_0 & embedded PNG textures!
 const glbMeshCache = {};
+const whiteTex = gl.createTexture();
+function initWhiteTexture(){
+  gl.bindTexture(gl.TEXTURE_2D, whiteTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+initWhiteTexture();
+function loadEmbeddedTexture(gltf, ab, binOff){
+  return new Promise((resolve) => {
+    const img = gltf.images && gltf.images[0];
+    if (!img || img.bufferView === undefined) { resolve(null); return; }
+    const bv = gltf.bufferViews[img.bufferView];
+    const start = binOff + (bv.byteOffset || 0);
+    const blob = new Blob([new Uint8Array(ab, start, bv.byteLength)], {type: img.mimeType || 'image/png'});
+    const objUrl = URL.createObjectURL(blob);
+    const im = new Image();
+    im.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      try {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, im);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        resolve(tex);
+      } catch (_) { resolve(null); }
+    };
+    im.onerror = () => { URL.revokeObjectURL(objUrl); resolve(null); };
+    im.src = objUrl;
+  });
+}
 async function loadGlbMesh(url){
   if (glbMeshCache[url]) return glbMeshCache[url];
   const resp = await fetch(url);
@@ -886,20 +1028,40 @@ async function loadGlbMesh(url){
   const pos = readVec3(prim.attributes.POSITION);
   const norm = readVec3(prim.attributes.NORMAL);
   const col = prim.attributes.COLOR_0 !== undefined ? readVec3(prim.attributes.COLOR_0) : null;
+  const hasUv = prim.attributes.TEXCOORD_0 !== undefined;
+  const uv = hasUv ? (() => { const acc = gltf.accessors[prim.attributes.TEXCOORD_0], bv = gltf.bufferViews[acc.bufferView]; const start = binOff + (bv.byteOffset || 0) + (acc.byteOffset || 0); return new Float32Array(ab, start, acc.count * 2); })() : null;
   const count = pos.length / 3;
-  const inter = new Float32Array(count * 10);
+  const idxAcc = prim.indices;
+  let idxArr = null, idxType = gl.UNSIGNED_SHORT;
+  if (idxAcc !== undefined) {
+    const acc = gltf.accessors[idxAcc];
+    const bv = gltf.bufferViews[acc.bufferView];
+    const start = binOff + (bv.byteOffset || 0) + (acc.byteOffset || 0);
+    if (acc.componentType === 5125) { idxArr = new Uint32Array(ab, start, acc.count); idxType = gl.UNSIGNED_INT; }
+    else { idxArr = new Uint16Array(ab, start, acc.count); idxType = gl.UNSIGNED_SHORT; }
+  }
+  const stride = hasUv ? 48 : 40;
+  const inter = new Float32Array(count * (hasUv ? 12 : 10));
   for (let i = 0; i < count; i++) {
-    const o = i * 10, i3 = i * 3;
-    const r = col ? col[i3] : 0.78, g = col ? col[i3+1] : 0.82, b = col ? col[i3+2] : 0.86;
-    const emit = (r > 0.92 && g > 0.88) || (g > 0.92 && b > 0.78) || (r > 0.92 && g < 0.20) ? 0.95 : 0.06;
+    const o = i * (hasUv ? 12 : 10), i3 = i * 3;
+    const r = col ? col[i3] : 1.0, g = col ? col[i3+1] : 1.0, b = col ? col[i3+2] : 1.0;
+    const emit = hasUv ? 0.04 : ((r > 0.92 && g > 0.88) || (g > 0.92 && b > 0.78) || (r > 0.92 && g < 0.20) ? 0.95 : 0.06);
     inter[o]=pos[i3]; inter[o+1]=pos[i3+1]; inter[o+2]=pos[i3+2];
     inter[o+3]=norm[i3]; inter[o+4]=norm[i3+1]; inter[o+5]=norm[i3+2];
     inter[o+6]=r; inter[o+7]=g; inter[o+8]=b; inter[o+9]=emit;
+    if (hasUv) { inter[o+10] = uv[i*2]; inter[o+11] = uv[i*2+1]; }
   }
   const buf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, inter, gl.STATIC_DRAW);
-  const mesh = {buf, count, isGlb: true};
+  let idxBuf = null;
+  if (idxArr) {
+    idxBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxArr, gl.STATIC_DRAW);
+  }
+  const tex = await loadEmbeddedTexture(gltf, ab, binOff);
+  const mesh = {buf, idxBuf, idxType, count: idxArr ? idxArr.length : count, isGlb: true, hasUv, stride, tex: tex || whiteTex, hasRealTex: Boolean(tex)};
   glbMeshCache[url] = mesh;
   return mesh;
 }
@@ -1280,6 +1442,32 @@ function resolveWorldCollisions(x, z, bodyR, ignoreEnt){
     if (d < minD && d > 1e-4) { nx = s.x + (dx / d) * minD; nz = s.z + (dz / d) * minD; }
   }
   return [nx, nz];
+}
+
+// Real-Time Spring-Arm Pillar Camera-Occlusion Avoidance: pull the camera closer along the
+// tgt->eye ray so it never clips behind a static pillar, keeping hero subjects cleanly framed.
+function avoidCameraOcclusion(eye, tgt){
+  const CLEARANCE = 0.55, MIN_DIST = 3.2;
+  const dx = eye[0] - tgt[0], dy = eye[1] - tgt[1], dz = eye[2] - tgt[2];
+  const segLen = Math.hypot(dx, dz);
+  if (segLen < 1e-4) return eye;
+  let bestSeg = segLen;
+  const len2 = dx * dx + dz * dz;
+  for (const c of staticColliders) {
+    if (Math.hypot(c.x - tgt[0], c.z - tgt[2]) < c.r + 0.85) continue;
+    const toC = (c.x - tgt[0]) * dx + (c.z - tgt[2]) * dz;
+    const t = Math.max(0.0, Math.min(1.0, toC / len2));
+    if (t <= 0.08) continue;
+    const px = tgt[0] + dx * t, pz = tgt[2] + dz * t;
+    const perp = Math.hypot(px - c.x, pz - c.z);
+    if (perp < c.r + CLEARANCE) {
+      const hitDist = Math.max(MIN_DIST, t * segLen - (c.r + CLEARANCE));
+      bestSeg = Math.min(bestSeg, hitDist);
+    }
+  }
+  if (bestSeg >= segLen - 1e-3) return eye;
+  const k = bestSeg / segLen;
+  return [tgt[0] + dx * k, tgt[1] + dy * k, tgt[2] + dz * k];
 }
 
 // Playable avatar runtime state
@@ -2071,8 +2259,9 @@ window.spawnTower = function(){
 };
 
 // Camera & Room Presets
+const SANCTUM_ROOM = {name:'Emerald Sanctum',       t:[0, 2.0, 0],    yaw:0.08, pitch:0.24, dist:11.8};
 const ROOMS = {
-  sanctum:     {name:'Emerald Sanctum',       t:[0, 2.0, 0],    yaw:0.55, pitch:0.26, dist:15.5},
+  sanctum:     SANCTUM_ROOM,
   observatory: {name:'Starlight Observatory', t:[0, 3.0, -24],  yaw:0.35, pitch:0.28, dist:14.0},
   arena:       {name:'Obsidian Arena',        t:[24, 2.0, 0],   yaw:1.25, pitch:0.30, dist:16.5},
   bazaar:      {name:'Twilight Bazaar',       t:[-24, 2.0, 0],  yaw:-1.1, pitch:0.28, dist:14.5},
@@ -2084,7 +2273,7 @@ const ATMOS = [
 ];
 let atmosIdx = 0, autoOrbit = true;
 let target = [0, 2.0, 0], goalTarget = [0, 2.0, 0];
-let yaw = 0.55, pitch = 0.26, dist = 15.5;
+let yaw = SANCTUM_ROOM.yaw, pitch = SANCTUM_ROOM.pitch, dist = SANCTUM_ROOM.dist;
 const keys = {};
 
 window.goRoom = function(id, btn){
@@ -2143,12 +2332,13 @@ function mat4TRS(x,y,z, ry, rx, sc){
 function drawMesh(m, modelMat){
   if (!m || !m.buf) return;
   gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
-  const stride = 40;
+  const stride = m.stride || 40;
   if (activeRenderPass === 'shadow') {
     gl.uniformMatrix4fv(sLoc.uModel, false, modelMat);
     gl.enableVertexAttribArray(sLoc.aPos);
     gl.vertexAttribPointer(sLoc.aPos, 3, gl.FLOAT, false, stride, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+    if (m.idxBuf) { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.idxBuf); gl.drawElements(gl.TRIANGLES, m.count, m.idxType || gl.UNSIGNED_SHORT, 0); }
+    else gl.drawArrays(gl.TRIANGLES, 0, m.count);
     return;
   }
   gl.uniformMatrix4fv(loc.uModel, false, modelMat);
@@ -2156,7 +2346,22 @@ function drawMesh(m, modelMat){
   gl.enableVertexAttribArray(loc.aNorm); gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
   gl.enableVertexAttribArray(loc.aCol);  gl.vertexAttribPointer(loc.aCol,  3, gl.FLOAT, false, stride, 24);
   gl.enableVertexAttribArray(loc.aEmit); gl.vertexAttribPointer(loc.aEmit, 1, gl.FLOAT, false, stride, 36);
-  gl.drawArrays(gl.TRIANGLES, 0, m.count);
+  if (m.hasUv && m.tex && loc.aUv >= 0) {
+    gl.enableVertexAttribArray(loc.aUv);
+    gl.vertexAttribPointer(loc.aUv, 2, gl.FLOAT, false, stride, 40);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, m.tex);
+    gl.uniform1i(loc.uBaseTex, 1);
+    gl.uniform1f(loc.uUseTex, 1.0);
+  } else {
+    if (loc.aUv >= 0) gl.disableVertexAttribArray(loc.aUv);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, whiteTex);
+    gl.uniform1i(loc.uBaseTex, 1);
+    gl.uniform1f(loc.uUseTex, 0.0);
+  }
+  if (m.idxBuf) { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.idxBuf); gl.drawElements(gl.TRIANGLES, m.count, m.idxType || gl.UNSIGNED_SHORT, 0); }
+  else gl.drawArrays(gl.TRIANGLES, 0, m.count);
 }
 
 function resize(){
@@ -2298,6 +2503,13 @@ loadGlbMesh('/v1/media/files/crimson_coupe_hero.glb').then(m => { if (m) starter
 lastBuiltEnt = starterCar;
 loadWorldBuilds();
 window.__omniReady = true;
+window.__omniGlbStats = () => ({
+  melTex: Boolean(melMesh && melMesh.hasRealTex),
+  carTex: Boolean(starterCar && starterCar.mesh && starterCar.mesh.hasRealTex),
+  melTris: melMesh ? Math.round(melMesh.count / 3) : 0,
+  carTris: (starterCar && starterCar.mesh) ? Math.round(starterCar.mesh.count / 3) : 0,
+  skyDome: Boolean(skyProg),
+});
 let playerStridePhase = 0, lastStepHalf = 0;
 
 function wrapAngle(a){
@@ -2408,7 +2620,7 @@ function frame(now){
   }
   for (let i=0;i<3;i++) target[i] += (goalTarget[i] - target[i]) * Math.min(1, dt * 7);
 
-  const eye = getEye();
+  const eye = avoidCameraOcclusion(getEye(), target);
   const at = ATMOS[atmosIdx];
   // Compute Sun Light-Space VP Matrix for Real-Time Shadow Mapping
   const sunPos = [at.sun[0] * 42, Math.max(26, at.sun[1] * 46), at.sun[2] * 42];
@@ -2491,6 +2703,40 @@ function frame(now){
   gl.clearColor(at.fog[0], at.fog[1], at.fog[2], 1.0);
   gl.enable(gl.DEPTH_TEST);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // PASS 2a: Procedural Atmospheric Sky Dome (rendered depth-free behind the world geometry)
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.useProgram(skyProg);
+  {
+    const fx = target[0]-eye[0], fy = target[1]-eye[1], fz = target[2]-eye[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const fwd = [fx/fl, fy/fl, fz/fl];
+    let rx = -fwd[2], rz = fwd[0];
+    const rl = Math.hypot(rx, rz) || 1;
+    rx /= rl; rz /= rl;
+    const right = [rx, 0, rz];
+    // Right-handed up = cross(right, fwd) = (-rz*fy, rz*fx - rx*fz, rx*fy)
+    const up = [-rz * fwd[1], rz * fwd[0] - rx * fwd[2], rx * fwd[1]];
+    const tanHalf = Math.tan(0.92 / 2);
+    const asp = C.width / Math.max(1, C.height);
+    gl.bindBuffer(gl.ARRAY_BUFFER, postQuadBuf);
+    gl.enableVertexAttribArray(sSkyLoc.aQuad);
+    gl.vertexAttribPointer(sSkyLoc.aQuad, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform3fv(sSkyLoc.uCamRight, right);
+    gl.uniform3fv(sSkyLoc.uCamUp, up);
+    gl.uniform3fv(sSkyLoc.uCamFwd, fwd);
+    gl.uniform3fv(sSkyLoc.uSkyTop, at.sky);
+    gl.uniform3fv(sSkyLoc.uFogCol, at.fog);
+    gl.uniform3fv(sSkyLoc.uSunDir, at.sun);
+    gl.uniform1f(sSkyLoc.uAsp, asp);
+    gl.uniform1f(sSkyLoc.uTanHalf, tanHalf);
+    gl.uniform1f(sSkyLoc.uTime, t);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+  gl.depthMask(true);
+  gl.enable(gl.DEPTH_TEST);
+
   gl.useProgram(prog);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, shadowMapTex);

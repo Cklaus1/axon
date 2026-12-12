@@ -274,19 +274,45 @@ def compute_pixel_diff_pct(png_a: bytes, png_b: bytes) -> float:
 
 
 def analyze_screenshot_quality(png_bytes: bytes) -> dict[str, Any]:
-    """Objective visual metrics on rendered pixels: dynamic range, edge density, saturation, non-blank."""
+    """Objective visual metrics on rendered pixels: dynamic range, edge density, saturation, sky depth, pillar clearance & taste."""
     arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"), dtype=np.float32) / 255.0
+    h, w, _ = arr.shape
     luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
     p5, p95 = float(np.percentile(luma, 5)), float(np.percentile(luma, 95))
     gx = np.abs(np.diff(luma, axis=1)).mean()
     gy = np.abs(np.diff(luma, axis=0)).mean()
     edge_density = float((gx + gy) * 100.0)
     sat = float((np.max(arr, axis=2) - np.min(arr, axis=2)).mean())
+
+    # Sky dome atmospheric depth (top 10%..34% band below topbar): checks gradient/aurora/star richness vs flat navy fill
+    sky_band = arr[int(h * 0.08):int(h * 0.34), int(w * 0.08):int(w * 0.92), :]
+    sky_luma = 0.2126 * sky_band[:, :, 0] + 0.7152 * sky_band[:, :, 1] + 0.0722 * sky_band[:, :, 2]
+    sky_std = float(np.std(sky_luma))
+    sky_sat = float((np.max(sky_band, axis=2) - np.min(sky_band, axis=2)).mean())
+    sky_richness = round(min(1.0, (sky_std / 0.055) * 0.6 + (sky_sat / 0.14) * 0.4), 3)
+
+    # Center foreground pillar-obstruction check (center vertical strip 44%..56% x, 24%..78% y)
+    ctr = luma[int(h * 0.24):int(h * 0.78), int(w * 0.44):int(w * 0.56)]
+    ctr_mean = float(np.mean(ctr))
+    ctr_std = float(np.std(ctr))
+    # A blocking dark monolith pillar produces a dark, low-contrast vertical slab right across center frame
+    center_pillar_clear = bool(not (ctr_mean < 0.085 and ctr_std < 0.045))
+
+    # Honest 0..10 Perceptual Visual Taste Score (composition, contrast, micro-detail, color harmony, sky depth)
+    dr_score = min(1.0, (p95 - p5) / 0.55)
+    det_score = min(1.0, edge_density / 2.2)
+    col_score = min(1.0, sat / 0.16)
+    clr_score = 1.0 if center_pillar_clear else 0.45
+    taste_10 = round(10.0 * (0.28 * dr_score + 0.22 * det_score + 0.18 * col_score + 0.22 * sky_richness + 0.10 * clr_score), 2)
+
     return {
         "mean_luma": round(float(luma.mean()), 4),
         "dynamic_range_p95_p5": round(p95 - p5, 4),
         "edge_detail_score": round(edge_density, 3),
         "color_richness": round(sat, 4),
+        "sky_richness": sky_richness,
+        "center_pillar_clear": center_pillar_clear,
+        "visual_taste_score_10": taste_10,
         "not_blank": bool((p95 - p5) > 0.08 and edge_density > 0.25),
     }
 
@@ -353,41 +379,62 @@ def score_aaa_benchmark(obs: dict[str, Any]) -> dict[str, Any]:
     """Compute honest AAA-calibrated 0-100 score with strict anti-gaming caps."""
     pillars: list[PillarScore] = []
 
-    # P1: Real-Time 3D Graphics & Character Realism (25 pts)
+    # P1: Real-Time 3D Graphics & Character Realism (25 pts — GameWorldBench v2 strict rubric)
     g = obs.get("graphics", {})
     raw_p1 = 0.0
     p1_hi: list[str] = []
     p1_def: list[str] = []
-    if g.get("webgl2_active"):
-        raw_p1 += 4.0
-        p1_hi.append("Real WebGL2 PBR procedural shader active")
-    if g.get("omni_not_blank") and g.get("omni_dynamic_range", 0) > 0.25:
+    if g.get("webgl2_active") and g.get("omni_not_blank") and g.get("omni_dynamic_range", 0) > 0.25:
         raw_p1 += 3.0
-        p1_hi.append(f"Strong scene contrast (DR={g.get('omni_dynamic_range')})")
-    if g.get("avatar_photoreal_presets_ok"):
-        raw_p1 += 3.5
-        p1_hi.append("All 6 Avatar Studio presets backed by real Z-Image-Turbo photoreal portraits")
-    if g.get("detailed_3d_faces"):
+        p1_hi.append(f"WebGL2 PBR active with strong contrast (DR={g.get('omni_dynamic_range')})")
+    elif g.get("webgl2_active"):
         raw_p1 += 1.5
-        p1_hi.append("Sculpted 3D avatar faces present in Omni Viewer")
+        p1_def.append("Low scene dynamic range on WebGL2 viewport")
+    if g.get("avatar_photoreal_presets_ok"):
+        raw_p1 += 3.0
+        p1_hi.append("All 6 Avatar Studio presets backed by real Z-Image-Turbo photoreal portraits")
     if g.get("has_realtime_shadows"):
-        raw_p1 += 4.5
-        p1_hi.append("Real-time shadow maps enabled")
+        raw_p1 += 4.0
+        p1_hi.append("Real-time 1024x1024 PCF shadow maps enabled")
     else:
         p1_def.append("No real-time WebGL2 shadow maps yet (procedural unshadowed lighting)")
-    if g.get("has_glb_highpoly_meshes"):
-        raw_p1 += 5.5
-        p1_hi.append("High-poly textured GLB/3DGS meshes loaded in 3D world")
+    if g.get("has_uv_textured_glb"):
+        raw_p1 += 4.5
+        p1_hi.append("Runtime UV-textured PBR .glb hero meshes verified live (Mel + Crimson GT)")
+    elif g.get("has_glb_highpoly_meshes"):
+        raw_p1 += 1.5
+        p1_def.append("GLB meshes present but missing live UV-mapped embedded PBR textures")
     else:
-        p1_def.append("3D world uses procedural box/prism primitives rather than TRELLIS/Hunyuan3D textured .glb meshes")
+        p1_def.append("3D world uses procedural box/prism primitives rather than UV-textured .glb meshes")
+    if g.get("has_sky_dome"):
+        raw_p1 += 2.5
+        p1_hi.append("3D Procedural Atmospheric Sky Dome (starfield, aurora & sun/moon) active")
+    else:
+        p1_def.append("Flat solid background instead of 3D atmospheric sky dome / starfield")
     if g.get("has_postfx_bloom_ao"):
-        raw_p1 += 3.0
+        raw_p1 += 2.5
+        p1_hi.append("Offscreen HDR bloom & cinematic vignette Post-FX active")
     else:
         p1_def.append("No SSAO / bloom / screen-space reflections post-processing pass")
+    if g.get("camera_pillar_clear"):
+        raw_p1 += 2.0
+        p1_hi.append("Spring-arm pillar camera-occlusion avoidance active & center vista clear")
+    else:
+        p1_def.append("Foreground pillar blocks hero camera sightline or occlusion solver missing")
+    taste_10 = float(g.get("visual_taste_score_10", 0.0))
+    if taste_10 > 0.0:
+        taste_pts = round(3.5 * min(1.0, taste_10 / 7.2), 2)
+        raw_p1 += taste_pts
+        if taste_10 >= 7.2:
+            p1_hi.append(f"Strong perceptual visual craft (taste={taste_10}/10)")
+        else:
+            p1_def.append(f"Visual craft below AAA target (taste={taste_10}/10 < 7.2)")
+    else:
+        p1_def.append("Visual taste telemetry unavailable")
 
     p1_capped = False
     p1_cap_reason = ""
-    if not (g.get("has_realtime_shadows") and g.get("has_glb_highpoly_meshes")):
+    if not (g.get("has_realtime_shadows") and (g.get("has_uv_textured_glb") or g.get("has_glb_highpoly_meshes"))):
         if raw_p1 > 11.0:
             raw_p1 = 11.0
             p1_capped = True
@@ -638,7 +685,15 @@ def run_live_gameworld_bench(
 
         # --- PAGE 1: Omni 3D World (/v1/media/omni-viewer) ---
         cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer"})
-        time.sleep(2.2)
+        glb_stats: dict[str, Any] = {}
+        for _ in range(24):
+            time.sleep(0.25)
+            st = cdp.eval_js("window.__omniGlbStats ? window.__omniGlbStats() : null")
+            if isinstance(st, dict):
+                glb_stats = st
+                if st.get("melTex") and st.get("carTex"):
+                    time.sleep(0.35)
+                    break
         omni_png = cdp.screenshot_png()
         screenshots["1. Omni 3D World"] = omni_png
         (out_dir / "01_omni_3d_world.png").write_bytes(omni_png)
@@ -672,6 +727,8 @@ def run_live_gameworld_bench(
             detailedFaces: html.includes('buildDetailedFace'),
             hasShadows: html.includes('shadowMap') || html.includes('uShadow'),
             hasGlb: html.includes('GLTFLoader') || html.includes('.glb'),
+            hasSkyDome: html.includes('SKY_FS'),
+            hasCamAvoid: html.includes('avoidCameraOcclusion'),
             hasPostFx: html.includes('bloomPass') || html.includes('ssao'),
             hasWorldAudio: html.includes('AudioContext') && html.includes('playFootstep'),
             hasAdaptiveMusic: html.includes('updateBiomeAmbience'),
@@ -709,19 +766,25 @@ def run_live_gameworld_bench(
         dng_ok = bool(cdp.eval_js("(async()=>{ await window.enterWfcDungeon(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Dungeon'); })()"))
         ghost_ok = bool(cdp.eval_js("(async()=>{ await window.triggerGhostFuture(); return (document.getElementById('gdRiftOut')?.textContent || '').includes('Ghost'); })()"))
 
-        # Reload persistence check (set sentinel token before real Page.reload, then wait for fresh __omniReady)!
+        # Reload persistence check (wait up to 15s on SwiftShader for fresh __omniReady + restored localStorage builds)!
         ent_pre_reload = int(cdp.eval_js("parseInt(document.getElementById('entStat')?.textContent || '0', 10)") or 0)
         cdp.eval_js("window.__omniReloadToken = 'pre';")
         cdp.call("Page.reload", {"ignoreCache": False})
         time.sleep(0.8)
         ent_post_reload = 0
-        for _ in range(30):
+        saved_builds_post = 0
+        for _ in range(60):
             time.sleep(0.25)
-            st = cdp.eval_js("({tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10)})")
+            st = cdp.eval_js(
+                "({tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), "
+                "ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10), "
+                "saved: (() => { try { return JSON.parse(localStorage.getItem('cereworld_omni_builds_v1') || '[]').length; } catch(_) { return 0; } })()})"
+            )
             if isinstance(st, dict) and st.get("tok") != "pre" and st.get("ready") and st.get("ent", 0) > 0:
                 ent_post_reload = int(st["ent"])
+                saved_builds_post = int(st.get("saved", 0))
                 break
-        reload_ok = bool(ent_pre_reload >= 16 and ent_post_reload >= 16)
+        reload_ok = bool(ent_pre_reload >= 16 and ent_post_reload >= 16 and saved_builds_post >= 1)
 
         # --- PAGE 2: Avatar Studio (/v1/game/avatar-creator) ---
         cdp.call("Page.navigate", {"url": f"{base}/v1/game/avatar-creator"})
@@ -793,7 +856,13 @@ def run_live_gameworld_bench(
                 "detailed_3d_faces": bool(omni_dom.get("detailedFaces")),
                 "has_realtime_shadows": bool(omni_dom.get("hasShadows")),
                 "has_glb_highpoly_meshes": bool(omni_dom.get("hasGlb")),
+                "has_uv_textured_glb": bool(glb_stats.get("melTex") and glb_stats.get("carTex")),
+                "glb_stats": glb_stats,
+                "has_sky_dome": bool(omni_dom.get("hasSkyDome")),
                 "has_postfx_bloom_ao": bool(omni_dom.get("hasPostFx")),
+                "camera_pillar_clear": bool(omni_dom.get("hasCamAvoid") and omni_vis.get("center_pillar_clear", False)),
+                "sky_richness": omni_vis.get("sky_richness", 0.0),
+                "visual_taste_score_10": omni_vis.get("visual_taste_score_10", 0.0),
             },
             "controls": {
                 "avatar_move_ok": walk_diff > 0.25,
@@ -876,7 +945,7 @@ def run_live_gameworld_bench(
 def render_bench_markdown(report: dict[str, Any]) -> str:
     sc = report["scorecard"]
     lines = [
-        "# GameWorldBench v1 — Honest AAA Scorecard",
+        "# GameWorldBench v2 — Honest AAA Scorecard",
         "",
         f"- **Timestamp (UTC):** `{report['ts_utc']}`",
         f"- **Overall AAA Score:** **`{sc['aaa_score_100']} / 100`** (*{sc['aaa_tier']}*)",
@@ -932,9 +1001,16 @@ def run_self_test() -> dict[str, Any]:
     frame = _encode_ws_text_frame(b'{"id":1}', mask_key=b"\x01\x02\x03\x04")
     checks["ws_frame_encoding_ok"] = bool(frame[0] == 0x81 and (frame[1] & 0x80) == 0x80 and (frame[1] & 0x7F) == 8 and len(frame) == 14)
 
-    # 3. Honest AAA anti-gaming caps strictly enforced
+    # 3. Honest AAA anti-gaming caps strictly enforced (v2 rubric)
     fake_indie = {
-        "graphics": {"webgl2_active": True, "omni_not_blank": True, "omni_dynamic_range": 0.5, "avatar_photoreal_presets_ok": True, "detailed_3d_faces": True, "has_realtime_shadows": False, "has_glb_highpoly_meshes": False, "has_postfx_bloom_ao": False},
+        "graphics": {
+            "webgl2_active": True, "omni_not_blank": True, "omni_dynamic_range": 0.5,
+            "avatar_photoreal_presets_ok": True, "detailed_3d_faces": True,
+            "has_realtime_shadows": False, "has_glb_highpoly_meshes": False,
+            "has_uv_textured_glb": False, "has_sky_dome": True,
+            "has_postfx_bloom_ao": True, "camera_pillar_clear": True,
+            "visual_taste_score_10": 8.0,
+        },
         "controls": {"avatar_move_ok": True, "car_drive_ok": True, "spawn_build_ok": True, "survival_build_ok": True, "has_rigidbody_collisions": False, "has_skeletal_limb_anim": False},
         "ui": {"inspector_default_collapsed": True, "dom_overlaps": 0, "hud_occlusion_pct": 10.0, "catalog_click_diff_pct": 12.0, "outfit_click_diff_pct": 4.0, "journal_clean_default": True, "no_unrealistic_pink_eyes": True},
         "audio": {"tts_audition_ok": True, "tts_latency_ms": 120.0, "has_world_spatial_foley": False, "has_adaptive_world_music": False},
@@ -944,7 +1020,23 @@ def run_self_test() -> dict[str, Any]:
     sc = score_aaa_benchmark(fake_indie)
     p1 = next(p for p in sc["pillars"] if p["id"] == "P1")
     p6 = next(p for p in sc["pillars"] if p["id"] == "P6")
-    checks["aaa_anti_gaming_caps_enforced"] = bool(p1["capped"] and p1["score"] <= 11.0 and p6["capped"] and p6["score"] <= 4.0 and 40.0 < sc["aaa_score_100"] < 72.0)
+    # Also verify that untextured GLB without sky dome / UV textures cannot saturate P1 (must stay < 19/25)
+    untex_half = dict(fake_indie)
+    untex_half["graphics"] = dict(
+        fake_indie["graphics"],
+        has_realtime_shadows=True,
+        has_glb_highpoly_meshes=True,
+        has_uv_textured_glb=False,
+        has_sky_dome=False,
+        camera_pillar_clear=False,
+        has_postfx_bloom_ao=True,
+        visual_taste_score_10=6.5,
+    )
+    p1_untex = next(p for p in score_aaa_benchmark(untex_half)["pillars"] if p["id"] == "P1")
+    checks["aaa_anti_gaming_caps_enforced"] = bool(
+        p1["capped"] and p1["score"] <= 11.0 and p6["capped"] and p6["score"] <= 4.0
+        and 40.0 < sc["aaa_score_100"] < 72.0 and p1_untex["score"] < 19.0
+    )
 
     # 4. Pixel-diff & contact sheet writer
     with tempfile.TemporaryDirectory(prefix="cere_gwb_test_") as td:
