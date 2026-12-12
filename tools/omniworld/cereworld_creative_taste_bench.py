@@ -406,6 +406,8 @@ def load_wav_sr(path, target_sr):
         raw = wf.readframes(wf.getnframes())
     if sw == 2:
         arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
     else:
         arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     if nch > 1:
@@ -435,7 +437,7 @@ def clap_text_emb(texts):
 
 def clap_audio_emb(wav_paths):
     wavs = [load_wav_sr(p, 48000) for p in wav_paths]
-    inp = clap_proc(audios=wavs, sampling_rate=48000, return_tensors="pt", padding=True).to(device)
+    inp = clap_proc(audio=wavs, sampling_rate=48000, return_tensors="pt", padding=True).to(device)
     with torch.inference_mode():
         e = clap_model.get_audio_features(**inp)
         if not isinstance(e, torch.Tensor):
@@ -555,8 +557,9 @@ print(json.dumps(out))
         capture_output=True,
         text=True,
         timeout=300,
-        check=True,
     )
+    if cp.returncode != 0:
+        raise RuntimeError(f"GPU-0 neural judge failed rc={cp.returncode}: {cp.stderr[-1200:]}")
     lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip().startswith("{")]
     if not lines:
         raise RuntimeError(f"GPU-0 neural judge produced no JSON: {cp.stderr[-400:]}")
