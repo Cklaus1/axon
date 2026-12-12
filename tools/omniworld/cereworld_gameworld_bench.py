@@ -776,9 +776,9 @@ def run_live_gameworld_bench(
         for _ in range(40):
             time.sleep(0.25)
             st = cdp.eval_js(
-                "({tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), "
-                "ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10), "
-                "saved: (() => { try { return JSON.parse(localStorage.getItem('cereworld_omni_builds_v1') || '[]').length; } catch(_) { return 0; } })()})"
+                "(() => { let sv = 0; try { sv = JSON.parse(localStorage.getItem('cereworld_omni_builds_v1') || '[]').length; } catch(_) {} "
+                "const ent = parseInt(document.getElementById('entStat')?.textContent || '0', 10); "
+                "return {tok: window.__omniReloadToken || '', ready: Boolean(window.__omniReady), ent, saved: sv}; })()"
             )
             if isinstance(st, dict) and st.get("tok") != "pre" and st.get("ready") and st.get("ent", 0) > 0:
                 ent_post_reload = int(st["ent"])

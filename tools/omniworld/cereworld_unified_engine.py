@@ -2660,6 +2660,24 @@ window.exportWorldPackJson = function(){
           body: JSON.stringify({user_id: wp.player_id || 'anon', minutes: 1.0}),
         }).catch(()=>{});
       }, 60000);
+      // Record Continue-Playing history + live Online Human Presence heartbeat (every 45s)
+      try {
+        const recKey = 'cereworld_recent_worlds_v1';
+        const prev = JSON.parse(localStorage.getItem(recKey) || '[]');
+        const next = [wp.world_id].concat(prev.filter(x => x !== wp.world_id)).slice(0, 8);
+        localStorage.setItem(recKey, JSON.stringify(next));
+      } catch (_) {}
+      const shardId = (qs.get('shard') || 'shard_1').trim();
+      const sendPresence = () => {
+        if (document.hidden) return;
+        fetch('/v1/worlds/' + encodeURIComponent(wp.world_id) + '/presence', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({user_id: wp.player_id || 'anon', shard_id: shardId}),
+        }).catch(()=>{});
+      };
+      sendPresence();
+      setInterval(sendPresence, 45000);
     }
   } catch (_) {}
 })();

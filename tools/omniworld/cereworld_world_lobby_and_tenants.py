@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -185,6 +186,17 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
                 "sable_trader": 168.0,
             },
             "invites": {},
+            "ai_agents_count": 9,
+            "max_server_size": 16,
+            "total_visits": 1240,
+            "favorites": ['cklaus', 'kael_builder'],
+            "content_maturity": 'Mild Fantasy',
+            "voice_chat_enabled": True,
+            "supported_devices": ['Desktop WebGL2', 'Gamepad', 'Mobile'],
+            "updated_at": '2026-12-11',
+            "changelog": [{'version': 'v2.4', 'date': '2026-12-11', 'notes': 'Added Twilight Bazaar, UV-textured Crimson GT, Ghost Futures'}],
+            "active_sessions": {},
+            "shards": {'shard_1': {'shard_id': 'shard_1', 'label': 'Public Arena', 'visibility': 'public', 'creator_id': 'cklaus', 'capacity': 16}},
             "reviews": [
                 {
                     "review_id": "rev_af_1",
@@ -276,6 +288,17 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             },
             "playtime_minutes": {"cklaus": 210.0, "vega_driver": 318.0},
             "invites": {},
+            "ai_agents_count": 5,
+            "max_server_size": 16,
+            "total_visits": 485,
+            "favorites": ['vega_driver'],
+            "content_maturity": 'All Ages',
+            "voice_chat_enabled": True,
+            "supported_devices": ['Desktop WebGL2', 'Gamepad'],
+            "updated_at": '2026-12-11',
+            "changelog": [{'version': 'v1.0', 'date': '2026-12-11', 'notes': 'Initial golden-hour racing showcase'}],
+            "active_sessions": {},
+            "shards": {'shard_1': {'shard_id': 'shard_1', 'label': 'Public Circuit', 'visibility': 'public', 'creator_id': 'cklaus', 'capacity': 16}},
             "reviews": [
                 {
                     "review_id": "rev_ss_1",
@@ -326,6 +349,17 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             },
             "playtime_minutes": {"cklaus": 140.0, "lyra_mod": 275.0},
             "invites": {},
+            "ai_agents_count": 3,
+            "max_server_size": 16,
+            "total_visits": 310,
+            "favorites": ['lyra_mod'],
+            "content_maturity": 'All Ages',
+            "voice_chat_enabled": True,
+            "supported_devices": ['Desktop WebGL2', 'Mobile'],
+            "updated_at": '2026-12-11',
+            "changelog": [{'version': 'v1.0', 'date': '2026-12-11', 'notes': 'Initial peaceful architectural builder'}],
+            "active_sessions": {},
+            "shards": {'shard_1': {'shard_id': 'shard_1', 'label': 'Public Sanctuary', 'visibility': 'public', 'creator_id': 'cklaus', 'capacity': 16}},
             "reviews": [
                 {
                     "review_id": "rev_zs_1",
@@ -628,6 +662,197 @@ class WorldTenantStore:
         self._save_state(st)
         return {"world_id": wid, "member": copy.deepcopy(member), "invite_uses": inv["uses"]}
 
+    def _build_presence(self, st: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+        now = time.time() if now_ts is None else float(now_ts)
+        sessions = st.get("active_sessions") or {}
+        live_sessions = {
+            uid: info for uid, info in sessions.items()
+            if isinstance(info, dict) and (now - float(info.get("last_seen_ts", 0.0))) <= 120.0
+        }
+        ai_cnt = max(0, int(st.get("ai_agents_count", 3)))
+        max_srv = max(1, int(st.get("max_server_size", 16)))
+        wid = str(st.get("world_id", "aethergate_frontier"))
+        raw_shards = st.get("shards") or {
+            "shard_1": {
+                "shard_id": "shard_1",
+                "label": "Public Main Shard",
+                "visibility": "public",
+                "creator_id": st.get("owner_id", "cklaus"),
+                "capacity": max_srv,
+            }
+        }
+        shard_humans: dict[str, int] = {}
+        for info in live_sessions.values():
+            sid = str(info.get("shard_id") or "shard_1")
+            shard_humans[sid] = shard_humans.get(sid, 0) + 1
+        shard_list: list[dict[str, Any]] = []
+        for idx, (sid, sdef) in enumerate(raw_shards.items()):
+            cap = max(1, int(sdef.get("capacity", max_srv)))
+            h_cnt = shard_humans.get(sid, 0)
+            s_ai = ai_cnt if idx == 0 else max(1, ai_cnt // 2)
+            shard_list.append({
+                "shard_id": sid,
+                "label": str(sdef.get("label") or sid),
+                "visibility": str(sdef.get("visibility") or "public"),
+                "creator_id": str(sdef.get("creator_id") or st.get("owner_id", "cklaus")),
+                "humans": h_cnt,
+                "ai": s_ai,
+                "capacity": cap,
+                "join_url": f"/v1/media/omni-viewer?world={wid}&shard={sid}",
+            })
+        h_total = len(live_sessions)
+        return {
+            "online_humans": h_total,
+            "online_ai": ai_cnt,
+            "online_total": h_total + ai_cnt,
+            "max_server_size": max_srv,
+            "shards": shard_list,
+        }
+
+    def record_presence(self, world_id: str, user_id: str, shard_id: str = "shard_1") -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        uid = sanitize_user_id(user_id)
+        sid = sanitize_world_id(shard_id or "shard_1")
+        st = self._load_state(wid)
+        now = time.time()
+        sessions = st.setdefault("active_sessions", {})
+        # Prune stale sessions (> 120s)
+        for k in [k for k, v in sessions.items() if not isinstance(v, dict) or (now - float(v.get("last_seen_ts", 0.0))) > 120.0]:
+            sessions.pop(k, None)
+        is_new_visit = uid not in sessions
+        sessions[uid] = {"shard_id": sid, "last_seen_ts": now}
+        if is_new_visit:
+            st["total_visits"] = int(st.get("total_visits", 0)) + 1
+        shards = st.setdefault("shards", {})
+        if sid not in shards:
+            shards[sid] = {
+                "shard_id": sid,
+                "label": "Public Main Shard" if sid == "shard_1" else sid,
+                "visibility": "public",
+                "creator_id": st.get("owner_id", "cklaus"),
+                "capacity": int(st.get("max_server_size", 16)),
+            }
+        self._save_state(st)
+        pres = self._build_presence(st, now)
+        pres["total_visits"] = int(st.get("total_visits", 0))
+        pres["world_id"] = wid
+        return pres
+
+    def create_shard(
+        self,
+        world_id: str,
+        creator_id: str,
+        label: str = "Private VIP Shard",
+        visibility: str = "invite_only",
+        capacity: int = 16,
+    ) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        cid = sanitize_user_id(creator_id)
+        if visibility not in VALID_VISIBILITY:
+            raise ValueError(f"invalid shard visibility: {visibility!r}")
+        st = self._load_state(wid)
+        shards = st.setdefault("shards", {})
+        if len(shards) >= 32:
+            raise ValueError("maximum shard count (32) reached for world")
+        sid = f"vip_{secrets.token_hex(3)}"
+        cap = max(2, min(64, int(capacity)))
+        shard = {
+            "shard_id": sid,
+            "label": str(label or "Private VIP Shard").strip()[:48],
+            "visibility": visibility,
+            "creator_id": cid,
+            "capacity": cap,
+            "join_url": f"/v1/media/omni-viewer?world={wid}&shard={sid}",
+        }
+        shards[sid] = shard
+        self._save_state(st)
+        return copy.deepcopy(shard)
+
+    def toggle_favorite(self, world_id: str, user_id: str) -> dict[str, Any]:
+        wid = sanitize_world_id(world_id)
+        uid = sanitize_user_id(user_id)
+        st = self._load_state(wid)
+        favs = list(st.get("favorites") or [])
+        if uid in favs:
+            favs = [u for u in favs if u != uid]
+            favorited = False
+        else:
+            favs.append(uid)
+            favorited = True
+        st["favorites"] = favs
+        self._save_state(st)
+        return {"world_id": wid, "user_id": uid, "favorited": favorited, "favorites_count": len(favs)}
+
+    def fork_world(
+        self,
+        source_world_id: str,
+        new_world_id: str,
+        new_title: str,
+        new_owner_id: str,
+        visibility: str = "public",
+    ) -> dict[str, Any]:
+        src_id = sanitize_world_id(source_world_id)
+        dst_id = sanitize_world_id(new_world_id)
+        oid = sanitize_user_id(new_owner_id)
+        if visibility not in VALID_VISIBILITY:
+            raise ValueError(f"invalid visibility: {visibility!r}")
+        if self._safe_state_path(dst_id).exists() or dst_id in DEFAULT_TENANTS:
+            raise ValueError(f"world already exists: {dst_id!r}")
+
+        src_st = self._load_state(src_id)
+        src_wp = self.worldpack_store.get_worldpack(src_id)
+        new_wp = copy.deepcopy(src_wp)
+        new_wp["world_id"] = dst_id
+        new_wp["title"] = str(new_title or dst_id).strip()[:80]
+        new_wp["ui"]["brand_label"] = new_wp["title"].upper()[:24]
+        saved_wp = self.worldpack_store.save_worldpack(dst_id, new_wp)
+
+        today = _utc_now().strftime("%Y-%m-%d")
+        new_st = {
+            "schema": SCHEMA,
+            "world_id": dst_id,
+            "title": saved_wp["title"],
+            "gameplay_type": src_st.get("gameplay_type", "Custom Remix"),
+            "description": f"Remixed from {src_st.get('title', src_id)} by @{oid}. " + str(src_st.get("description", ""))[:420],
+            "release_date": today,
+            "updated_at": today,
+            "version": "v1.0",
+            "visibility": visibility,
+            "owner_id": oid,
+            "forked_from": src_id,
+            "thumbnail_url": src_st.get("thumbnail_url", "/v1/media/files/world_aethergate_cover.png"),
+            "trailer_url": src_st.get("trailer_url", "/v1/media/files/melete_zimage_wan2_2_cinema.mp4"),
+            "trailer_duration_label": src_st.get("trailer_duration_label", "World Preview"),
+            "photos": copy.deepcopy(src_st.get("photos") or []),
+            "top_features": _derive_top_features(saved_wp, src_st.get("top_features")),
+            "ai_agents_count": int(src_st.get("ai_agents_count", 5)),
+            "max_server_size": int(src_st.get("max_server_size", 16)),
+            "total_visits": 1,
+            "favorites": [oid],
+            "content_maturity": src_st.get("content_maturity", "All Ages"),
+            "voice_chat_enabled": bool(src_st.get("voice_chat_enabled", True)),
+            "supported_devices": list(src_st.get("supported_devices") or ["Desktop WebGL2", "Gamepad"]),
+            "changelog": [{"version": "v1.0", "date": today, "notes": f"Forked from {src_id} by @{oid}"}],
+            "active_sessions": {},
+            "shards": {
+                "shard_1": {
+                    "shard_id": "shard_1",
+                    "label": "Public Main Shard",
+                    "visibility": "public",
+                    "creator_id": oid,
+                    "capacity": int(src_st.get("max_server_size", 16)),
+                }
+            },
+            "members": {
+                oid: {"user_id": oid, "display_name": oid, "role": "owner", "joined_at": _iso_now()},
+            },
+            "playtime_minutes": {oid: 10.0},
+            "invites": {},
+            "reviews": [],
+        }
+        self._save_state(new_st)
+        return self.get_world_profile(dst_id)
+
     def record_playtime(self, world_id: str, user_id: str, minutes: float) -> dict[str, Any]:
         wid = sanitize_world_id(world_id)
         uid = sanitize_user_id(user_id)
@@ -760,19 +985,27 @@ class WorldTenantStore:
                 wp = DEFAULT_WORLDPACKS["aethergate_frontier"]
             rating = _compute_rating_summary(st.get("reviews", []))
             total_hrs = round(sum(float(v) for v in st.get("playtime_minutes", {}).values()) / 60.0, 1)
+            presence = self._build_presence(st)
             cards.append({
                 "world_id": wid,
                 "title": st.get("title", wp.get("title", wid)),
                 "gameplay_type": st.get("gameplay_type", "3D World"),
                 "description": st.get("description", ""),
                 "release_date": st.get("release_date", "2026-12-11"),
+                "updated_at": st.get("updated_at", st.get("release_date", "2026-12-11")),
                 "version": st.get("version", "v1.0"),
                 "visibility": st.get("visibility", "public"),
                 "owner_id": st.get("owner_id", "cklaus"),
+                "forked_from": st.get("forked_from", ""),
                 "accent": (wp.get("ui") or {}).get("accent", "#2dd4bf"),
                 "thumbnail_url": st.get("thumbnail_url", "/v1/media/files/world_aethergate_cover.png"),
                 "member_count": len(st.get("members", {})),
                 "total_playtime_hours": total_hrs,
+                "total_visits": int(st.get("total_visits", 0)),
+                "favorites_count": len(st.get("favorites") or []),
+                "content_maturity": st.get("content_maturity", "All Ages"),
+                "voice_chat_enabled": bool(st.get("voice_chat_enabled", True)),
+                "presence": presence,
                 "top_features": _derive_top_features(wp, st.get("top_features"))[:4],
                 "rating": rating,
                 "profile_url": f"/v1/worlds/{wid}",
@@ -801,6 +1034,7 @@ class WorldTenantStore:
             if not inv.get("revoked") and int(inv.get("uses", 0)) < int(inv.get("max_uses", 1))
         ]
         total_hrs = round(sum(float(v) for v in st.get("playtime_minutes", {}).values()) / 60.0, 1)
+        presence = self._build_presence(st)
         return {
             "schema": SCHEMA,
             "world_id": wid,
@@ -808,9 +1042,11 @@ class WorldTenantStore:
             "gameplay_type": st.get("gameplay_type", "3D World"),
             "description": st.get("description", ""),
             "release_date": st.get("release_date", "2026-12-11"),
+            "updated_at": st.get("updated_at", st.get("release_date", "2026-12-11")),
             "version": st.get("version", "v1.0"),
             "visibility": st.get("visibility", "public"),
             "owner_id": st.get("owner_id", "cklaus"),
+            "forked_from": st.get("forked_from", ""),
             "accent": (wp.get("ui") or {}).get("accent", "#2dd4bf"),
             "merkle_root": wp.get("merkle_root", ""),
             "thumbnail_url": st.get("thumbnail_url", "/v1/media/files/world_aethergate_cover.png"),
@@ -820,6 +1056,14 @@ class WorldTenantStore:
             "top_features": _derive_top_features(wp, st.get("top_features")),
             "feature_flags": dict(wp.get("feature_flags") or {}),
             "camera_modes": dict(wp.get("camera_modes") or {}),
+            "presence": presence,
+            "total_visits": int(st.get("total_visits", 0)),
+            "favorites_count": len(st.get("favorites") or []),
+            "max_server_size": int(st.get("max_server_size", 16)),
+            "content_maturity": st.get("content_maturity", "All Ages"),
+            "voice_chat_enabled": bool(st.get("voice_chat_enabled", True)),
+            "supported_devices": list(st.get("supported_devices") or ["Desktop WebGL2", "Gamepad"]),
+            "changelog": list(st.get("changelog") or []),
             "members": members,
             "member_count": len(members),
             "active_invites_count": len(active_invites),
@@ -871,6 +1115,14 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 .thumb-wrap img{{width:100%;height:100%;object-fit:cover;display:block}}
 .badge-type{{position:absolute;left:10px;top:10px;background:rgba(7,12,22,.84);border:1px solid rgba(255,255,255,.16);color:#f8fafc;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700}}
 .badge-vis{{position:absolute;right:10px;top:10px;background:rgba(13,148,136,.85);color:#fff;border-radius:999px;padding:3px 9px;font-size:10.5px;font-weight:700;text-transform:uppercase}}
+.badge-live{{position:absolute;left:10px;bottom:10px;background:rgba(6,13,24,.88);border:1px solid rgba(74,222,128,.45);color:#dcfce7;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;display:inline-flex;align-items:center;gap:6px}}
+.live-dot{{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80}}
+.shelves{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:20px}}
+.shelf{{background:rgba(14,23,38,.72);border:1px solid var(--border);border-radius:12px;padding:12px 14px}}
+.shelf h3{{margin:0 0 8px;font-size:13px;letter-spacing:.03em;color:#e2e8f0}}
+.shelf-row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;border-radius:8px;background:rgba(7,12,22,.55);margin-bottom:6px;text-decoration:none;color:var(--text);border:1px solid transparent}}
+.shelf-row:hover{{border-color:var(--accent)}}
+.owner-btn{{background:none;border:none;color:#7dd3fc;font:inherit;font-weight:700;padding:0;cursor:pointer;text-decoration:underline}}
 .card-body{{padding:15px 16px 16px;display:flex;flex-direction:column;gap:9px;flex:1}}
 .card-top{{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}}
 .card-title{{margin:0;font-size:18px;font-weight:800;color:#fff}}
@@ -912,13 +1164,18 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
     <div id="lobbyCount" style="color:#94a3b8;font-size:13px;font-weight:600;"></div>
   </section>
 
+  <section class="shelves" id="discoveryShelves"></section>
+
   <section class="controls">
     <div class="pills" id="genrePills"></div>
     <div class="search-row">
+      <span id="ownerChip" style="display:none;background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.4);border-radius:999px;padding:4px 10px;font-size:11.5px;font-weight:700;cursor:pointer;" onclick="clearOwnerFilter()"></span>
       <input id="qSearch" type="search" placeholder="Search worlds or owners..." oninput="renderCards()"/>
       <select id="sortSel" onchange="renderCards()">
+        <option value="active">Most Active Now</option>
         <option value="rating">Top Rated</option>
         <option value="playtime">Most Played</option>
+        <option value="visits">Most Visited</option>
         <option value="newest">Newest</option>
       </select>
     </div>
@@ -957,9 +1214,25 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
   </div>
 </div>
 
+<div class="modal-bg" id="forkModal" onclick="if(event.target===this)openForkModal(false)">
+  <div class="modal">
+    <h3 style="margin:0 0 10px;">Fork &amp; Remix WorldPack</h3>
+    <p style="margin:0 0 10px;color:#94a3b8;font-size:12.5px;">Clone this world's config &amp; feature flags into your own multi-tenant world where you are the sole Owner.</p>
+    <input id="fkTitle" placeholder="New World Title (e.g. My Midnight Speedway)"/>
+    <input id="fkId" placeholder="URL Slug (e.g. my_midnight_speedway)"/>
+    <input id="fkOwner" value="alex_explorer" placeholder="Your Owner Handle"/>
+    <div id="fkErr" style="color:#f87171;font-size:12px;margin-bottom:8px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn" onclick="openForkModal(false)">Cancel</button>
+      <button class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-weight:700;" onclick="submitForkWorld()">Fork &amp; Open World</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const WORLDS = {worlds_json};
 let activeGenre = 'ALL';
+let activeOwner = '';
 
 function esc(s){{ return String(s||'').replace(/[&<>"]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])); }}
 
@@ -969,39 +1242,81 @@ function initPills(){{
   box.innerHTML = genres.map(g => `<button class="pill ${{g===activeGenre?'active':''}}" onclick="setGenre('${{esc(g)}}')">${{g==='ALL'?'All Worlds':esc(g)}}</button>`).join('');
 }}
 window.setGenre = function(g){{ activeGenre = g; initPills(); renderCards(); }};
+window.filterByOwner = function(owner){{
+  activeOwner = owner || '';
+  const chip = document.getElementById('ownerChip');
+  if (chip) {{
+    chip.style.display = activeOwner ? 'inline-block' : 'none';
+    chip.textContent = 'Owner: @' + activeOwner + ' ✕';
+  }}
+  renderCards();
+}};
+window.clearOwnerFilter = function(){{ window.filterByOwner(''); }};
+
+function renderShelves(){{
+  const box = document.getElementById('discoveryShelves');
+  if (!box) return;
+  let recentIds = [];
+  try {{ recentIds = JSON.parse(localStorage.getItem('cereworld_recent_worlds_v1') || '[]'); }} catch (_) {{}}
+  const recentWorlds = recentIds.map(id => WORLDS.find(w => w.world_id === id)).filter(Boolean).slice(0, 3);
+  const mostActive = WORLDS.slice().sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0)).slice(0, 3);
+  const mostAi = WORLDS.slice().sort((a,b) => ((b.presence||{{}}).online_ai||0) - ((a.presence||{{}}).online_ai||0)).slice(0, 3);
+
+  const mkRows = (arr) => arr.map(w => {{
+    const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
+    return `<a class="shelf-row" href="${{esc(w.profile_url)}}">
+      <span><strong>${{esc(w.title)}}</strong> <span style="color:#94a3b8;font-size:11.5px">· ${{esc(w.gameplay_type)}}</span></span>
+      <span style="color:#4ade80;font-size:11.5px;font-weight:700">● ${{p.online_total}} (${{p.online_humans}}H · ${{p.online_ai}} AI)</span>
+    </a>`;
+  }}).join('');
+
+  let html = '';
+  if (recentWorlds.length) {{
+    html += `<div class="shelf"><h3>▶ Continue Playing</h3>${{mkRows(recentWorlds)}}</div>`;
+  }}
+  html += `<div class="shelf"><h3>🔥 Most Active Now</h3>${{mkRows(mostActive)}}</div>`;
+  html += `<div class="shelf"><h3>🤖 Most Alive AI Worlds</h3>${{mkRows(mostAi)}}</div>`;
+  box.innerHTML = html;
+}}
 
 function renderCards(){{
   const q = (document.getElementById('qSearch').value || '').trim().toLowerCase();
   const sort = document.getElementById('sortSel').value;
   let items = WORLDS.filter(w => {{
     if (activeGenre !== 'ALL' && w.gameplay_type !== activeGenre) return false;
+    if (activeOwner && w.owner_id !== activeOwner) return false;
     if (q && !(w.title.toLowerCase().includes(q) || w.owner_id.toLowerCase().includes(q) || w.gameplay_type.toLowerCase().includes(q) || w.description.toLowerCase().includes(q))) return false;
     return true;
   }});
-  if (sort === 'rating') items.sort((a,b) => (b.rating.positive_pct - a.rating.positive_pct) || (b.rating.total_reviews - a.rating.total_reviews));
+  if (sort === 'active') items.sort((a,b) => ((b.presence||{{}}).online_total||0) - ((a.presence||{{}}).online_total||0));
+  else if (sort === 'rating') items.sort((a,b) => (b.rating.positive_pct - a.rating.positive_pct) || (b.rating.total_reviews - a.rating.total_reviews));
   else if (sort === 'playtime') items.sort((a,b) => b.total_playtime_hours - a.total_playtime_hours);
+  else if (sort === 'visits') items.sort((a,b) => (b.total_visits||0) - (a.total_visits||0));
   else items.sort((a,b) => String(b.release_date).localeCompare(String(a.release_date)));
 
   document.getElementById('lobbyCount').textContent = items.length + ' playable world' + (items.length===1?'':'s');
   const grid = document.getElementById('worldGrid');
-  grid.innerHTML = items.map(w => `
+  grid.innerHTML = items.map(w => {{
+    const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
+    return `
     <article class="card" onclick="window.location.href='${{esc(w.profile_url)}}'">
       <div class="thumb-wrap">
         <img src="${{esc(w.thumbnail_url)}}" alt="${{esc(w.title)}}"/>
         <span class="badge-type">${{esc(w.gameplay_type)}}</span>
         <span class="badge-vis" style="background:${{esc(w.accent || '#0d9488')}}">${{esc(w.visibility)}}</span>
+        <span class="badge-live"><span class="live-dot"></span>${{p.online_total}} Active · ${{p.online_humans}} Humans · ${{p.online_ai}} AI</span>
       </div>
       <div class="card-body">
         <div class="card-top">
           <div>
             <h2 class="card-title">${{esc(w.title)}}</h2>
-            <div class="owner-line">Owner: <strong style="color:#e2e8f0">${{esc(w.owner_id)}}</strong> · ${{w.member_count}} members · ${{w.total_playtime_hours}} hrs played</div>
+            <div class="owner-line">Owner: <button type="button" class="owner-btn" onclick="event.stopPropagation();filterByOwner('${{esc(w.owner_id)}}')">@${{esc(w.owner_id)}}</button> · ${{w.total_visits || 0}} visits · ★ ${{w.favorites_count || 0}}</div>
           </div>
         </div>
         <p class="desc">${{esc(w.description)}}</p>
         <div class="rating-row">
           <span class="rat-pos">👍 ${{w.rating.total_reviews ? (w.rating.positive_pct + '% · ' + esc(w.rating.rating_label)) : 'New Release'}}</span>
-          <span style="color:#94a3b8">${{w.rating.total_reviews}} review${{w.rating.total_reviews===1?'':'s'}}</span>
+          <span style="color:#94a3b8">${{w.rating.total_reviews}} review${{w.rating.total_reviews===1?'':'s'}} · ${{w.total_playtime_hours}} hrs</span>
         </div>
         <div class="feats">${{(w.top_features||[]).slice(0,3).map(f => `<span class="feat">${{esc(f)}}</span>`).join('')}}</div>
         <div class="card-actions" onclick="event.stopPropagation()">
@@ -1010,7 +1325,7 @@ function renderCards(){{
         </div>
       </div>
     </article>
-  `).join('');
+  `;}}).join('');
 }}
 
 window.openCreateModal = function(open){{
@@ -1042,6 +1357,7 @@ window.submitCreateWorld = async function(){{
 }};
 
 initPills();
+renderShelves();
 renderCards();
 </script>
 </body>
@@ -1081,15 +1397,28 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
 .thumb-btn.active{{border-color:var(--accent)}}
 .thumb-btn img{{width:100%;height:100%;object-fit:cover;display:block}}
 .thumb-tag{{position:absolute;bottom:3px;left:4px;background:rgba(0,0,0,.78);color:#fff;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700}}
-.cover-mini{{width:100%;aspect-ratio:16/7;object-fit:cover;border-radius:10px;margin-bottom:12px;border:1px solid var(--border)}}
-.world-title{{margin:0 0 4px;font-size:26px;font-weight:800;line-height:1.15}}
-.type-pill{{display:inline-block;background:rgba(45,212,191,.14);color:var(--accent);border:1px solid rgba(45,212,191,.38);border-radius:999px;padding:2px 10px;font-size:11.5px;font-weight:700;margin-bottom:10px}}
-.meta-grid{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0;padding:10px;background:rgba(7,12,22,.55);border-radius:10px;font-size:12px}}
-.meta-grid span{{color:var(--muted);display:block;font-size:11px}}
+.cover-mini{{width:100%;height:106px;object-fit:cover;border-radius:10px;margin-bottom:10px;border:1px solid var(--border)}}
+.world-title{{margin:0 0 4px;font-size:24px;font-weight:800;line-height:1.15}}
+.type-pill{{display:inline-block;background:rgba(45,212,191,.14);color:var(--accent);border:1px solid rgba(45,212,191,.38);border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;margin-bottom:8px}}
+.meta-grid{{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:9px 0;padding:9px;background:rgba(7,12,22,.55);border-radius:10px;font-size:11.5px}}
+.meta-grid span{{color:var(--muted);display:block;font-size:10.5px}}
 .meta-grid strong{{color:#fff}}
-.features{{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 16px}}
-.feat-chip{{background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.16);color:#e2e8f0;border-radius:7px;padding:4px 9px;font-size:11.5px}}
-.play-cta{{display:block;width:100%;text-align:center;background:linear-gradient(135deg,#0d9488,#2563eb);color:#fff;font-size:16px;font-weight:800;padding:14px 18px;border-radius:11px;text-decoration:none;border:none;cursor:pointer;box-shadow:0 8px 24px rgba(13,148,136,.32);transition:transform .12s}}
+.features{{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0 12px}}
+.feat-chip{{background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.16);color:#e2e8f0;border-radius:6px;padding:3px 8px;font-size:11px}}
+.play-cta{{display:block;width:100%;text-align:center;background:linear-gradient(135deg,#0d9488,#2563eb);color:#fff;font-size:15.5px;font-weight:800;padding:12px 16px;border-radius:11px;text-decoration:none;border:none;cursor:pointer;box-shadow:0 8px 24px rgba(13,148,136,.32);transition:transform .12s}}
+.trust-strip{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:16px;padding:12px 14px;background:var(--card);border:1px solid var(--border);border-radius:12px;font-size:12px}}
+.trust-item span{{display:block;color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em}}
+.trust-item strong{{color:#fff;font-size:13.5px}}
+.prof-tabs{{display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px}}
+.prof-tab{{background:#0d1a2d;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 14px;font-size:12.5px;font-weight:700;cursor:pointer}}
+.prof-tab.active{{background:rgba(45,212,191,.16);border-color:var(--accent);color:#fff}}
+.tab-pane{{display:none}}
+.tab-pane.active{{display:block}}
+.shard-row{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;background:rgba(7,12,22,.6);border:1px solid var(--border);border-radius:10px;margin-bottom:9px;flex-wrap:wrap}}
+.modal-bg{{position:fixed;inset:0;background:rgba(3,7,14,.78);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:60;padding:16px}}
+.modal-bg.open{{display:flex}}
+.modal{{width:100%;max-width:440px;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px}}
+.modal input{{width:100%;background:#08101c;color:#fff;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit;margin-bottom:10px}}
 .play-cta:hover{{transform:translateY(-1px);filter:brightness(1.08)}}
 .sub-actions{{display:flex;gap:8px;margin-top:8px}}
 .sub-actions a,.sub-actions button{{flex:1;text-align:center}}
@@ -1168,14 +1497,32 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
 
       <a class="play-cta" id="btnPlayWorld" href="#">▶ Play / Join World</a>
       <div class="sub-actions">
-        <a class="btn" id="btnConfigJson" href="#" target="_blank">WorldPack JSON</a>
-        <button class="btn" onclick="scrollToTeam()">Team &amp; Invites</button>
+        <button class="btn" id="btnFavWorld" onclick="toggleFavoriteNow()">★ Favorite</button>
+        <button class="btn" id="btnForkWorld" onclick="openForkModal(true)">🔁 Fork / Remix</button>
+        <a class="btn" id="btnConfigJson" href="#" target="_blank">JSON</a>
       </div>
     </aside>
   </section>
 
+  <section class="trust-strip" id="trustStrip">
+    <div class="trust-item"><span>ACTIVE NOW (HUMANS · AI)</span><strong id="tsActive" style="color:#4ade80">—</strong></div>
+    <div class="trust-item"><span>TOTAL VISITS</span><strong id="tsVisits">—</strong></div>
+    <div class="trust-item"><span>FAVORITES</span><strong id="tsFavs">—</strong></div>
+    <div class="trust-item"><span>SERVER SIZE</span><strong id="tsMaxSrv">—</strong></div>
+    <div class="trust-item"><span>VOICE CHAT</span><strong id="tsVoice">—</strong></div>
+    <div class="trust-item"><span>CONTENT MATURITY</span><strong id="tsMaturity">—</strong></div>
+    <div class="trust-item"><span>UPDATED</span><strong id="tsUpdated">—</strong></div>
+  </section>
+
   <section class="two-col">
     <div class="section-card">
+      <div class="prof-tabs">
+        <button type="button" class="prof-tab active" id="tabBtnReviews" onclick="setProfTab('paneReviews',this)">Player Reviews</button>
+        <button type="button" class="prof-tab" id="tabBtnServers" onclick="setProfTab('paneServers',this)">Servers &amp; Shards</button>
+        <button type="button" class="prof-tab" id="tabBtnUpdates" onclick="setProfTab('paneUpdates',this)">Updates &amp; Changelog</button>
+      </div>
+
+      <div class="tab-pane active" id="paneReviews">
       <div class="sec-head">
         <h2>Player Reviews</h2>
         <select id="revSort" onchange="renderReviews()" style="background:#08101c;color:#fff;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;">
@@ -1201,6 +1548,24 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
       </div>
 
       <div id="reviewList"></div>
+      </div>
+
+      <div class="tab-pane" id="paneServers">
+        <div class="sec-head">
+          <h2>Active World Servers &amp; Shards</h2>
+          <button type="button" class="btn" id="btnNewShard" onclick="createVipShard()">+ Create Private VIP Shard</button>
+        </div>
+        <p style="margin:0 0 12px;color:var(--muted);font-size:12.5px;">Join a public instance or spin up a private VIP shard for your squad. Human player counts and AI citizens are always displayed transparently.</p>
+        <div id="shardList"></div>
+      </div>
+
+      <div class="tab-pane" id="paneUpdates">
+        <div class="sec-head">
+          <h2>World Updates &amp; WorldPack Changelog</h2>
+          <span style="font-size:11.5px;color:var(--muted);" id="updMerkle"></span>
+        </div>
+        <div id="changelogList"></div>
+      </div>
     </div>
 
     <aside class="section-card team-panel" id="teamPanel">
@@ -1226,6 +1591,21 @@ body{{margin:0;background:radial-gradient(circle at 18% 0%,rgba(45,212,191,.13),
   </section>
 </main>
 
+<div class="modal-bg" id="forkModal" onclick="if(event.target===this)openForkModal(false)">
+  <div class="modal">
+    <h3 style="margin:0 0 10px;">Fork &amp; Remix WorldPack</h3>
+    <p style="margin:0 0 10px;color:#94a3b8;font-size:12.5px;">Clone this world's config &amp; feature flags into your own multi-tenant world where you are the sole Owner.</p>
+    <input id="fkTitle" placeholder="New World Title (e.g. My Midnight Speedway)"/>
+    <input id="fkId" placeholder="URL Slug (e.g. my_midnight_speedway)"/>
+    <input id="fkOwner" value="alex_explorer" placeholder="Your Owner Handle"/>
+    <div id="fkErr" style="color:#f87171;font-size:12px;margin-bottom:8px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn" onclick="openForkModal(false)">Cancel</button>
+      <button class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-weight:700;" onclick="submitForkWorld()">Fork &amp; Open World</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let PROFILE = {prof_json};
 let recChoice = true;
@@ -1243,10 +1623,98 @@ function renderHeader(){{
   document.getElementById('mRelease').textContent = PROFILE.release_date + ' · ' + (PROFILE.version || 'v1.0');
   document.getElementById('mOwner').textContent = PROFILE.owner_id + ' (Owner)';
   document.getElementById('mCommunity').textContent = PROFILE.member_count + ' members · ' + PROFILE.total_playtime_hours + ' hrs';
-  document.getElementById('wFeatures').innerHTML = (PROFILE.top_features || []).map(f => `<span class="feat-chip">${{esc(f)}}</span>`).join('');
+  document.getElementById('wFeatures').innerHTML = (PROFILE.top_features || []).slice(0, 5).map(f => `<span class="feat-chip">${{esc(f)}}</span>`).join('');
   document.getElementById('btnPlayWorld').href = PROFILE.play_url;
   document.getElementById('btnConfigJson').href = PROFILE.config_url;
+  const p = PROFILE.presence || {{online_humans:0, online_ai:0, online_total:0, max_server_size:16, shards:[]}};
+  document.getElementById('tsActive').textContent = p.online_total + ' (' + p.online_humans + ' Humans · ' + p.online_ai + ' AI)';
+  document.getElementById('tsVisits').textContent = String(PROFILE.total_visits || 0);
+  document.getElementById('tsFavs').textContent = '★ ' + String(PROFILE.favorites_count || 0);
+  document.getElementById('btnFavWorld').textContent = '★ Favorite (' + String(PROFILE.favorites_count || 0) + ')';
+  document.getElementById('tsMaxSrv').textContent = String(PROFILE.max_server_size || 16) + ' players';
+  document.getElementById('tsVoice').textContent = PROFILE.voice_chat_enabled ? '🎙️ Enabled' : 'Off';
+  document.getElementById('tsMaturity').textContent = PROFILE.content_maturity || 'All Ages';
+  document.getElementById('tsUpdated').textContent = PROFILE.updated_at || PROFILE.release_date;
+  const tb = document.getElementById('tabBtnServers');
+  if (tb) tb.textContent = 'Servers & Shards (' + (p.shards || []).length + ')';
+  renderShards();
+  renderChangelog();
 }}
+
+window.setProfTab = function(paneId, btn){{
+  document.querySelectorAll('.tab-pane').forEach(el => el.classList.toggle('active', el.id === paneId));
+  document.querySelectorAll('.prof-tab').forEach(el => el.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+}};
+
+function renderShards(){{
+  const box = document.getElementById('shardList');
+  if (!box) return;
+  const shards = ((PROFILE.presence || {{}}).shards || []);
+  box.innerHTML = shards.map(s => `
+    <div class="shard-row">
+      <div>
+        <strong>${{esc(s.label)}}</strong> <span class="role-tag" style="margin-left:6px">${{esc(s.visibility)}}</span>
+        <div style="font-size:12px;color:#94a3b8;margin-top:3px">🟢 ${{s.humans}} / ${{s.capacity}} Humans · 🤖 ${{s.ai}} AI Citizens · Host: @${{esc(s.creator_id)}}</div>
+      </div>
+      <a class="btn" style="background:linear-gradient(135deg,#0d9488,#2563eb);border:none;color:#fff;font-weight:700;" href="${{esc(s.join_url)}}">Join Shard</a>
+    </div>
+  `).join('');
+}}
+
+function renderChangelog(){{
+  const box = document.getElementById('changelogList');
+  const mk = document.getElementById('updMerkle');
+  if (mk) mk.textContent = 'Merkle: ' + String(PROFILE.merkle_root || '').slice(0, 16) + '...';
+  if (!box) return;
+  const logs = PROFILE.changelog || [];
+  box.innerHTML = logs.length ? logs.map(c => `
+    <div class="rev-card">
+      <div class="rev-head"><strong>${{esc(c.version)}}</strong><span class="rev-meta">${{esc(c.date)}}</span></div>
+      <p class="rev-body" style="margin:0">${{esc(c.notes)}}</p>
+    </div>
+  `).join('') : '<div style="color:#94a3b8;">No changelog entries yet.</div>';
+}}
+
+window.toggleFavoriteNow = async function(){{
+  const uid = (document.getElementById('revAuthor') && document.getElementById('revAuthor').value.trim()) || 'alex_explorer';
+  await fetch('/v1/worlds/' + encodeURIComponent(PROFILE.world_id) + '/favorite', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{user_id: uid}}),
+  }});
+  await refreshProfile();
+}};
+
+window.createVipShard = async function(){{
+  const uid = (document.getElementById('invActor') && document.getElementById('invActor').value.trim()) || PROFILE.owner_id;
+  await fetch('/v1/worlds/' + encodeURIComponent(PROFILE.world_id) + '/shards', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{creator_id: uid, label: 'Private VIP Squad Shard', visibility: 'invite_only', capacity: 8}}),
+  }});
+  await refreshProfile();
+}};
+
+window.openForkModal = function(open){{
+  document.getElementById('forkModal').classList.toggle('open', !!open);
+  document.getElementById('fkErr').textContent = '';
+}};
+
+window.submitForkWorld = async function(){{
+  const title = document.getElementById('fkTitle').value.trim();
+  let wid = document.getElementById('fkId').value.trim();
+  if (!wid && title) wid = title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  const owner = document.getElementById('fkOwner').value.trim() || 'alex_explorer';
+  const r = await fetch('/v1/worlds/' + encodeURIComponent(PROFILE.world_id) + '/fork', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{new_world_id: wid, new_title: title || wid, new_owner_id: owner}}),
+  }});
+  const d = await r.json();
+  if (!r.ok) {{ document.getElementById('fkErr').textContent = d.error || 'Fork failed'; return; }}
+  window.location.href = '/v1/worlds/' + encodeURIComponent(d.profile.world_id);
+}};
 
 function selectSlide(idx){{
   activeSlide = idx;
@@ -1518,13 +1986,36 @@ def run_self_test() -> dict[str, Any]:
             and store.get_role("emerald_harbor", "alice") == "admin"
         )
 
-        # 6. Lobby & Profile HTML render cleanly with all required storefront elements
+        # 6. Live presence (Humans + AI split + visits), ★ favorites, private shards & 1-click Fork/Remix
+        pres1 = store.record_presence("aethergate_frontier", "eve", shard_id="shard_1")
+        pres2 = store.record_presence("aethergate_frontier", "eve", shard_id="shard_1")  # heartbeat refresh does not double-count visits
+        fav_on = store.toggle_favorite("aethergate_frontier", "eve")
+        fav_off = store.toggle_favorite("aethergate_frontier", "eve")
+        vip = store.create_shard("aethergate_frontier", "cklaus", label="VIP Raid Shard", visibility="invite_only", capacity=8)
+        forked = store.fork_world("sunset_speedway", "midnight_drift", "Midnight Drift Remix", "eve")
+        checks["presence_shards_favorites_fork_ok"] = bool(
+            pres1["online_humans"] == 1
+            and pres1["online_ai"] == 9
+            and pres1["online_total"] == 10
+            and pres2["total_visits"] == pres1["total_visits"]
+            and fav_on["favorited"] is True
+            and fav_off["favorited"] is False
+            and vip["shard_id"].startswith("vip_")
+            and forked["owner_id"] == "eve"
+            and forked["forked_from"] == "sunset_speedway"
+            and store.get_role("midnight_drift", "eve") == "owner"
+        )
+
+        # 7. Lobby & Profile HTML render cleanly with all required storefront & Roblox-style elements
         lobby_html = render_world_lobby_html(store.list_lobby_worlds())
         prof_html = render_world_profile_html(store.get_world_profile("aethergate_frontier"))
         checks["lobby_and_profile_html_ok"] = bool(
             "Explore Multi-Tenant 3D Worlds" in lobby_html
-            and "aethergate_frontier" in lobby_html
+            and "Most Active Now" in lobby_html
+            and "Most Alive AI Worlds" in lobby_html
             and "Play / Join World" in prof_html
+            and "Servers &amp; Shards" in prof_html
+            and "Fork / Remix" in prof_html
             and "Was this review helpful?" in prof_html
             and "<video" in prof_html
         )
