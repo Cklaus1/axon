@@ -55,6 +55,39 @@ pub use spec::{lower_memory_model, select_op_spec, MetalOpSpec};
 pub use unified_abi::AxonVal;
 pub use verify::{verify_module, verify_module_strict, RuleId, VerifyDiagnostic, VerifyReport};
 
+/// Compile a PolyIR module through V1–V15 static verification and zero-LLVM RDNA 3.5 gfx1151 emission.
+///
+/// Runs `lower_poly_to_metal` (which verifies pre-isel), then `emit_metal_gfx1151` (which verifies
+/// pre- and post-isel), returning the module, report, and emitted artifacts.
+pub fn compile_poly_to_verified_gfx1151(
+    poly: &axon_polyglot::PolyModule,
+    machine: Option<&MachineFile>,
+) -> Result<(MetalModule, VerifyReport, Vec<MetalRdna35Artifact>)> {
+    let (mm, rep) = lower_poly_to_metal(poly, TargetArch::Gfx1151, machine)?;
+    let em = emit_metal_gfx1151(&mm, machine)?;
+    Ok((mm, rep, em))
+}
+
+/// Compile a PolyIR module through V1–V15 static verification and zero-LLVM NVIDIA Blackwell PTX emission.
+///
+/// Rejects non-Blackwell targets (`!Sm120 | !Sm100a`) with `MetalError::EmitError`, then runs
+/// `lower_poly_to_metal` and `emit_metal_ptx`.
+pub fn compile_poly_to_verified_ptx(
+    poly: &axon_polyglot::PolyModule,
+    target: TargetArch,
+    machine: Option<&MachineFile>,
+) -> Result<(MetalModule, VerifyReport, MetalPtxArtifact)> {
+    if !matches!(target, TargetArch::Sm120 | TargetArch::Sm100a) {
+        return Err(MetalError::EmitError {
+            target: target.as_str().into(),
+            msg: "compile_poly_to_verified_ptx requires target sm_120 or sm_100a".into(),
+        });
+    }
+    let (mm, rep) = lower_poly_to_metal(poly, target, machine)?;
+    let em = emit_metal_ptx(&mm, machine)?;
+    Ok((mm, rep, em))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1868,6 +1901,69 @@ def add(a: int, b: int) -> int:
             bar_id: 0,
         }];
         assert!(apply_schedule_and_verify(&m_ws, "k_cap", &ok_ws, &sm120).is_ok());
+    }
+
+    /// End-to-end: parse a Python daxpy kernel, compile through both verified GPU pipelines,
+    /// and assert static verification passes, no external tools are invoked, and output is
+    /// non-empty. Also assert that `compile_poly_to_verified_ptx` rejects non-Blackwell targets.
+    #[test]
+    fn test_wave4c_verified_poly_gpu_pipelines() {
+        let py = "\
+def evo_daxpy(x: list[float], y: list[float], a: float, n: int) -> None:
+    gid: int = gpu_global_id_x()
+    if gid < n:
+        y[gid] = a * x[gid] + y[gid]
+";
+        let poly = axon_polyglot::parse_python("evo_daxpy", py)
+            .expect("parse_python evo_daxpy should succeed");
+
+        // --- gfx1151 pipeline ---
+        let (_mm_gfx, rep_gfx, em_gfx) =
+            compile_poly_to_verified_gfx1151(&poly, None).expect("gfx1151 pipeline should succeed");
+        assert!(rep_gfx.passed, "V1-V15 verification should pass for gfx1151");
+        for art in &em_gfx {
+            assert!(
+                art.external_tools_invoked.is_empty(),
+                "gfx1151 emission must not invoke external tools: {:?}",
+                art.external_tools_invoked
+            );
+            assert!(
+                !art.kfd_kernel_object_bytes.is_empty(),
+                "gfx1151 kernel object should be non-empty"
+            );
+        }
+
+        // --- sm_120 PTX pipeline ---
+        let (_mm_ptx, rep_ptx, em_ptx) =
+            compile_poly_to_verified_ptx(&poly, TargetArch::Sm120, None)
+                .expect("sm_120 PTX pipeline should succeed");
+        assert!(rep_ptx.passed, "V1-V15 verification should pass for sm_120");
+        assert!(
+            em_ptx.external_tools_invoked.is_empty(),
+            "PTX emission must not invoke external tools: {:?}",
+            em_ptx.external_tools_invoked
+        );
+        assert!(
+            !em_ptx.ptx_text.is_empty(),
+            "PTX text should be non-empty"
+        );
+        assert!(
+            em_ptx.ptx_text.contains(".version"),
+            "PTX text should contain .version directive"
+        );
+
+        // --- fail-closed: reject non-Blackwell target ---
+        let rejected = compile_poly_to_verified_ptx(&poly, TargetArch::X86_64, None);
+        assert!(
+            rejected.is_err(),
+            "compile_poly_to_verified_ptx should reject x86_64 target"
+        );
+        let err_msg = format!("{}", rejected.unwrap_err());
+        assert!(
+            err_msg.contains("sm_120") || err_msg.contains("sm_100a"),
+            "error message should mention required targets: {}",
+            err_msg
+        );
     }
 }
 
