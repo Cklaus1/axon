@@ -627,10 +627,71 @@ pub fn build_weights(
 /// RMSNorm over the last `n` elements of `v`: `v[i] * 1/sqrt(mean(v^2) + 1e-6)`.
 pub fn rms_norm(v: &mut [f32], n: usize) {
     debug_assert!(v.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            if is_x86_feature_detected!("avx512f") {
+                if n == 32 && v.len() >= 32 {
+                    rms_norm_avx512_n32(v.as_mut_ptr());
+                    return;
+                }
+                if n == 128 && v.len() >= 128 {
+                    rms_norm_avx512_n128(v.as_mut_ptr());
+                    return;
+                }
+            }
+        }
+    }
     let mut acc = 0.0f32;
     simd_dot_self_acc(v, n, &mut acc);
     let inv = 1.0 / (acc / n as f32 + 1e-6).sqrt();
     simd_scale_inplace_f32(&mut v[..n], inv);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn rms_norm_avx512_n32(p: *mut f32) {
+    use std::arch::x86_64::*;
+    let z0 = _mm512_loadu_ps(p);
+    let z1 = _mm512_loadu_ps(p.add(16));
+    let ss = hsum_avx512(_mm512_fmadd_ps(z1, z1, _mm512_mul_ps(z0, z0)));
+    let inv = _mm512_set1_ps(1.0 / (ss * (1.0 / 32.0) + 1e-6).sqrt());
+    _mm512_storeu_ps(p, _mm512_mul_ps(z0, inv));
+    _mm512_storeu_ps(p.add(16), _mm512_mul_ps(z1, inv));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn rms_norm_avx512_n128(p: *mut f32) {
+    use std::arch::x86_64::*;
+    let z0 = _mm512_loadu_ps(p);
+    let z1 = _mm512_loadu_ps(p.add(16));
+    let z2 = _mm512_loadu_ps(p.add(32));
+    let z3 = _mm512_loadu_ps(p.add(48));
+    let z4 = _mm512_loadu_ps(p.add(64));
+    let z5 = _mm512_loadu_ps(p.add(80));
+    let z6 = _mm512_loadu_ps(p.add(96));
+    let z7 = _mm512_loadu_ps(p.add(112));
+    let mut s0 = _mm512_mul_ps(z0, z0);
+    let mut s1 = _mm512_mul_ps(z1, z1);
+    s0 = _mm512_fmadd_ps(z2, z2, s0);
+    s1 = _mm512_fmadd_ps(z3, z3, s1);
+    s0 = _mm512_fmadd_ps(z4, z4, s0);
+    s1 = _mm512_fmadd_ps(z5, z5, s1);
+    s0 = _mm512_fmadd_ps(z6, z6, s0);
+    s1 = _mm512_fmadd_ps(z7, z7, s1);
+    let ss = hsum_avx512(_mm512_add_ps(s0, s1));
+    let inv = _mm512_set1_ps(1.0 / (ss * (1.0 / 128.0) + 1e-6).sqrt());
+    _mm512_storeu_ps(p, _mm512_mul_ps(z0, inv));
+    _mm512_storeu_ps(p.add(16), _mm512_mul_ps(z1, inv));
+    _mm512_storeu_ps(p.add(32), _mm512_mul_ps(z2, inv));
+    _mm512_storeu_ps(p.add(48), _mm512_mul_ps(z3, inv));
+    _mm512_storeu_ps(p.add(64), _mm512_mul_ps(z4, inv));
+    _mm512_storeu_ps(p.add(80), _mm512_mul_ps(z5, inv));
+    _mm512_storeu_ps(p.add(96), _mm512_mul_ps(z6, inv));
+    _mm512_storeu_ps(p.add(112), _mm512_mul_ps(z7, inv));
 }
 
 /// `v[..n] *= alpha` elementwise, runtime-detected AVX-512F / AVX2 / scalar.
@@ -1430,29 +1491,52 @@ unsafe fn sdpa_causal_single_head_avx512(
     let yp = y_head.as_mut_ptr();
 
     if hd == 32 {
+        let vscale = _mm512_set1_ps(scale);
+        let sp = scores.as_mut_ptr();
         for tt in 0..t_len {
             let qp = q.as_ptr().add(tt * c + h_off);
-            let q0 = _mm512_loadu_ps(qp);
-            let q1 = _mm512_loadu_ps(qp.add(16));
+            let q0 = _mm512_mul_ps(_mm512_loadu_ps(qp), vscale);
+            let q1 = _mm512_mul_ps(_mm512_loadu_ps(qp.add(16)), vscale);
+            let len = tt + 1;
             let mut mx = f32::NEG_INFINITY;
-            for st in 0..=tt {
+            let mut st = 0usize;
+            while st + 4 <= len {
+                let k0 = kp.add(st * 32);
+                let k1 = kp.add((st + 1) * 32);
+                let k2 = kp.add((st + 2) * 32);
+                let k3 = kp.add((st + 3) * 32);
+                let p0 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k0.add(16)), _mm512_mul_ps(q0, _mm512_loadu_ps(k0)));
+                let p1 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k1.add(16)), _mm512_mul_ps(q0, _mm512_loadu_ps(k1)));
+                let p2 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k2.add(16)), _mm512_mul_ps(q0, _mm512_loadu_ps(k2)));
+                let p3 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(k3.add(16)), _mm512_mul_ps(q0, _mm512_loadu_ps(k3)));
+                let s0 = hsum_avx512(p0);
+                let s1 = hsum_avx512(p1);
+                let s2 = hsum_avx512(p2);
+                let s3 = hsum_avx512(p3);
+                *sp.add(st) = s0;
+                *sp.add(st + 1) = s1;
+                *sp.add(st + 2) = s2;
+                *sp.add(st + 3) = s3;
+                mx = mx.max(s0).max(s1).max(s2).max(s3);
+                st += 4;
+            }
+            while st < len {
                 let ks = kp.add(st * 32);
                 let prod = _mm512_fmadd_ps(
                     q1,
                     _mm512_loadu_ps(ks.add(16)),
                     _mm512_mul_ps(q0, _mm512_loadu_ps(ks)),
                 );
-                let s = hsum_avx512(prod) * scale;
-                *scores.get_unchecked_mut(st) = s;
+                let s = hsum_avx512(prod);
+                *sp.add(st) = s;
                 if s > mx {
                     mx = s;
                 }
+                st += 1;
             }
-            let len = tt + 1;
             let vmx = _mm512_set1_ps(mx);
             let mut vsum = _mm512_setzero_ps();
-            let mut st = 0usize;
-            let sp = scores.as_mut_ptr();
+            st = 0;
             while st + 16 <= len {
                 let e = exp_avx512_ps(_mm512_sub_ps(_mm512_loadu_ps(sp.add(st)), vmx));
                 _mm512_storeu_ps(sp.add(st), e);
@@ -1466,15 +1550,31 @@ unsafe fn sdpa_causal_single_head_avx512(
                 sum += e;
                 st += 1;
             }
-            let inv = 1.0 / sum;
-            let mut acc0 = _mm512_setzero_ps();
-            let mut acc1 = _mm512_setzero_ps();
-            for st in 0..len {
-                let wp = _mm512_set1_ps(*sp.add(st) * inv);
-                let vs = vp.add(st * 32);
-                acc0 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs), acc0);
-                acc1 = _mm512_fmadd_ps(wp, _mm512_loadu_ps(vs.add(16)), acc1);
+            let vinv = _mm512_set1_ps(1.0 / sum);
+            let mut acc0a = _mm512_setzero_ps();
+            let mut acc1a = _mm512_setzero_ps();
+            let mut acc0b = _mm512_setzero_ps();
+            let mut acc1b = _mm512_setzero_ps();
+            st = 0;
+            while st + 2 <= len {
+                let w0 = _mm512_set1_ps(*sp.add(st));
+                let w1 = _mm512_set1_ps(*sp.add(st + 1));
+                let vs0 = vp.add(st * 32);
+                let vs1 = vp.add((st + 1) * 32);
+                acc0a = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vs0), acc0a);
+                acc1a = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vs0.add(16)), acc1a);
+                acc0b = _mm512_fmadd_ps(w1, _mm512_loadu_ps(vs1), acc0b);
+                acc1b = _mm512_fmadd_ps(w1, _mm512_loadu_ps(vs1.add(16)), acc1b);
+                st += 2;
             }
+            if st < len {
+                let w0 = _mm512_set1_ps(*sp.add(st));
+                let vs0 = vp.add(st * 32);
+                acc0a = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vs0), acc0a);
+                acc1a = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vs0.add(16)), acc1a);
+            }
+            let acc0 = _mm512_mul_ps(_mm512_add_ps(acc0a, acc0b), vinv);
+            let acc1 = _mm512_mul_ps(_mm512_add_ps(acc1a, acc1b), vinv);
             let dst = yp.add(tt * 32);
             _mm512_storeu_ps(dst, acc0);
             _mm512_storeu_ps(dst.add(16), acc1);
@@ -1725,16 +1825,22 @@ pub fn linear_packed32_f32(
     let x = &x[..m * k];
     let packed = &packed[..n * k];
 
-    // Split large work across up to 4 persistent worker tasks over disjoint output-row chunks.
+    // Split large work across up to 8 persistent worker tasks over disjoint output-row chunks.
     let m_k_n = m.saturating_mul(k).saturating_mul(n);
     if m >= 32 && m_k_n >= 512_000 {
+        let max_chunks = if m >= 96 && m_k_n >= 4_000_000 { 8usize } else { 4usize };
+        let align = if m >= 96 && max_chunks == 8 { 12usize } else { 6usize };
         let mut t0 = 0usize;
-        let mut chunks = [(0usize, 0usize); 4];
+        let mut chunks = [(0usize, 0usize); 8];
         let mut n_chunks = 0usize;
-        let base = (m + 3) / 4; // aim for ~4 chunks
-        let chunk = (((base + 5) / 6) * 6).max(6); // round up to a multiple of 6
-        while t0 < m && n_chunks < 4 {
-            let t1 = if n_chunks == 3 { m } else { (t0 + chunk).min(m) };
+        let base = (m + max_chunks - 1) / max_chunks;
+        let chunk = (((base + align - 1) / align) * align).max(align);
+        while t0 < m && n_chunks < max_chunks {
+            let t1 = if n_chunks + 1 == max_chunks {
+                m
+            } else {
+                (t0 + chunk).min(m)
+            };
             chunks[n_chunks] = (t0, t1);
             n_chunks += 1;
             t0 = t1;
@@ -1836,6 +1942,40 @@ unsafe fn linear_packed32_avx512(
     for slab in 0..nslabs {
         let wslab = wp.add(slab * k * 32);
         let mut t = 0usize;
+        // 12 tokens x 32 cols = 24 ZMM accumulators (halves weight-slab loads vs 6-token tile).
+        while t + 12 <= m {
+            let mut acc = [_mm512_setzero_ps(); 24];
+            let xs = [
+                xp.add(t * k),
+                xp.add((t + 1) * k),
+                xp.add((t + 2) * k),
+                xp.add((t + 3) * k),
+                xp.add((t + 4) * k),
+                xp.add((t + 5) * k),
+                xp.add((t + 6) * k),
+                xp.add((t + 7) * k),
+                xp.add((t + 8) * k),
+                xp.add((t + 9) * k),
+                xp.add((t + 10) * k),
+                xp.add((t + 11) * k),
+            ];
+            for kk in 0..k {
+                let wr = wslab.add(kk * 32);
+                let w0 = _mm512_loadu_ps(wr);
+                let w1 = _mm512_loadu_ps(wr.add(16));
+                for r in 0..12 {
+                    let b = _mm512_set1_ps(*xs[r].add(kk));
+                    acc[r * 2] = _mm512_fmadd_ps(b, w0, acc[r * 2]);
+                    acc[r * 2 + 1] = _mm512_fmadd_ps(b, w1, acc[r * 2 + 1]);
+                }
+            }
+            for r in 0..12 {
+                let o = op.add((t + r) * n + slab * 32);
+                _mm512_storeu_ps(o, acc[r * 2]);
+                _mm512_storeu_ps(o.add(16), acc[r * 2 + 1]);
+            }
+            t += 12;
+        }
         // 6 tokens x 32 cols = 12 ZMM accumulators (6 high + 6 low halves of 2x ZMM each slab).
         while t + 6 <= m {
             let mut acc = [_mm512_setzero_ps(); 12];
