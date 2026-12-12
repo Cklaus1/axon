@@ -10068,12 +10068,20 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/omnisurface/minotes/toggle-task",
                 "/v1/omnisurface/minotes/pin",
                 "/v1/omnisurface/minotes/color",
+                "/v1/omnisurface/minotes/theme",
                 "/v1/omnisurface/minotes/archive",
                 "/v1/omnisurface/minotes/uncheck-all",
                 "/v1/omnisurface/minotes/reminder",
                 "/v1/omnisurface/minotes/attach",
                 "/v1/omnisurface/minotes/ocr",
                 "/v1/omnisurface/minotes/send-to-mel",
+                "/v1/omnisurface/minotes/reorder",
+                "/v1/omnisurface/minotes/reorder-block",
+                "/v1/omnisurface/minotes/indent-block",
+                "/v1/omnisurface/minotes/copy",
+                "/v1/omnisurface/minotes/toggle-checkboxes",
+                "/v1/omnisurface/minotes/batch",
+                "/v1/omnisurface/minotes/share",
             ):
                 raw_in = self.rfile.read(length)
                 try:
@@ -10094,6 +10102,8 @@ def make_handler(engine: FusenRouterEngine):
                         res = br.pin_page(str(body.get("page_id") or ""), bool(body.get("pinned", True)))
                     elif self.path.endswith("/color"):
                         res = br.set_card_color(str(body.get("page_id") or ""), str(body.get("color") or "default"))
+                    elif self.path.endswith("/theme"):
+                        res = br.set_card_theme(str(body.get("page_id") or ""), str(body.get("theme") or "none"))
                     elif self.path.endswith("/archive"):
                         res = br.archive_page(str(body.get("page_id") or ""), bool(body.get("archived", True)))
                     elif self.path.endswith("/uncheck-all"):
@@ -10125,6 +10135,34 @@ def make_handler(engine: FusenRouterEngine):
                             str(body.get("page_id") or ""),
                             room_slug=str(body.get("room_slug") or "general"),
                             dry_run=bool(body.get("dry_run", False)),
+                        )
+                    elif self.path.endswith("/reorder"):
+                        pids = body.get("page_ids")
+                        res = br.reorder_cards(pids if isinstance(pids, list) else [])
+                    elif self.path.endswith("/reorder-block"):
+                        res = br.reorder_block(
+                            str(body.get("block_id") or ""),
+                            direction=str(body.get("direction") or ""),
+                            target_block_id=str(body.get("target_block_id") or ""),
+                        )
+                    elif self.path.endswith("/indent-block"):
+                        res = br.indent_block(str(body.get("block_id") or ""), int(body.get("indent", 1)))
+                    elif self.path.endswith("/copy"):
+                        res = br.duplicate_page(str(body.get("page_id") or ""))
+                    elif self.path.endswith("/toggle-checkboxes"):
+                        res = br.toggle_checkboxes(str(body.get("page_id") or ""))
+                    elif self.path.endswith("/share"):
+                        res = br.share_to_room(
+                            str(body.get("page_id") or ""),
+                            room_slug=str(body.get("room_slug") or ""),
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
+                    elif self.path.endswith("/batch"):
+                        pids = body.get("page_ids")
+                        res = br.batch_action(
+                            pids if isinstance(pids, list) else [],
+                            str(body.get("action") or ""),
+                            str(body.get("value") or ""),
                         )
                     else:
                         raw_items = body.get("items")

@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS properties (
 ALLOWED_CARD_COLORS: frozenset[str] = frozenset({
     "default", "butter", "sage", "sky", "lavender", "peach",
 })
+ALLOWED_CARD_THEMES: frozenset[str] = frozenset({"none", "groceries", "travel", "food", "notes"})
 
 # Wave 2 (Google Keep Superpowers): media vault + vision OCR + Mel hand-off.
 VAULT_DIR: Path = Path(os.environ.get("MINOTES_VAULT_DIR", str(Path.home() / ".local" / "share" / "minotes")))
@@ -186,6 +187,25 @@ def _sanitize_filename(name: str) -> str:
     return raw[:120]
 
 
+
+def _next_sort_order(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT MAX(CAST(value AS INTEGER)) FROM properties WHERE key = 'sort_order'").fetchone()
+    return (int(row[0]) + 1) if (row and row[0] is not None) else 1
+
+
+def _extract_url_previews(text: str) -> list[dict[str, str]]:
+    from urllib.parse import urlparse
+    previews: list[dict[str, str]] = []
+    for m in re.finditer(r"https?://[^\s)\]>\"']+", text):
+        url = m.group(0).rstrip(".,;:")
+        try:
+            p = urlparse(url)
+            previews.append({"url": url, "host": p.hostname or "", "path": p.path or "/"})
+        except Exception:
+            previews.append({"url": url, "host": "", "path": "/"})
+    return previews[:5]
+
+
 class MiNotesBridge:
     """Thread-safe native MiNotes SQLite bridge (coexists cleanly with Tauri 2)."""
 
@@ -218,7 +238,8 @@ class MiNotesBridge:
                 block_count = int(conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0])
                 prop_rows = conn.execute(
                     """SELECT entity_id, key, value FROM properties
-                       WHERE entity_type = 'page' AND key IN ('pinned', 'card_color', 'reminder_at', 'reminder_recurring')"""
+                       WHERE entity_type = 'page'
+                         AND key IN ('pinned', 'card_color', 'card_theme', 'shared_room', 'sort_order', 'reminder_at', 'reminder_recurring')"""
                 ).fetchall()
                 props_by_page: dict[str, dict[str, str]] = {}
                 for pr in prop_rows:
@@ -251,13 +272,15 @@ class MiNotesBridge:
                         bc = str(b["content"])
                         page_texts.append(bc)
                         parsed = _parse_task(bc)
+                        indent = 1 if bc.startswith("  ") else 0
                         blocks_preview.append({
                             "id": str(b["id"]),
                             "content": bc[:600],
                             "is_task": parsed is not None,
                             "status": parsed[0] if parsed is not None else "",
-                            "text": parsed[1][:240] if parsed is not None else bc[:240],
+                            "text": parsed[1][:240] if parsed is not None else bc.strip()[:240],
                             "checked": parsed is not None and parsed[0] == "DONE",
+                            "indent": indent,
                         })
                     media = _detect_media_flags(blocks_preview)
                     tags = _extract_tags("\n".join(page_texts))
@@ -272,15 +295,19 @@ class MiNotesBridge:
                         "block_count": int(r["block_count"] or 0),
                         "pinned": pp.get("pinned", "0") == "1",
                         "card_color": pp.get("card_color", "default"),
+                        "card_theme": pp.get("card_theme", "none"),
+                        "shared_room": pp.get("shared_room", ""),
+                        "sort_order": int(pp.get("sort_order", "0") or 0),
                         "reminder_at": reminder_at,
                         "reminder_recurring": pp.get("reminder_recurring", ""),
                         "has_image": media["has_image"],
                         "has_audio": media["has_audio"],
                         "tags": tags,
+                        "urls": _extract_url_previews("\n".join(page_texts)),
                         "blocks": blocks_preview,
                     })
                 pages.sort(key=lambda p: p["updated_at"], reverse=True)
-                pages.sort(key=lambda p: not p["pinned"])
+                pages.sort(key=lambda p: (not p["pinned"], p.get("sort_order", 0)))
                 task_rows = conn.execute(
                     """SELECT b.id, b.page_id, p.title AS page_title, b.content, b.updated_at
                        FROM blocks b
@@ -535,23 +562,25 @@ class MiNotesBridge:
                 if row is None:
                     raise ValueError(f"Block not found: {bid}")
                 old = str(row["content"])
-                if old.startswith("TODO "):
-                    new_content = "DOING " + old[5:]
+                lead = "  " if old.startswith("  ") else ""
+                stripped = old[2:] if lead else old
+                if stripped.startswith("TODO "):
+                    new_content = lead + "DOING " + stripped[5:]
                     new_status = "DOING"
-                elif old.startswith("DOING "):
-                    new_content = "DONE " + old[6:]
+                elif stripped.startswith("DOING "):
+                    new_content = lead + "DONE " + stripped[6:]
                     new_status = "DONE"
-                elif old.startswith("DONE "):
-                    new_content = "TODO " + old[5:]
+                elif stripped.startswith("DONE "):
+                    new_content = lead + "TODO " + stripped[5:]
                     new_status = "TODO"
-                elif old.startswith("- [ ] "):
-                    new_content = "- [x] " + old[6:]
+                elif stripped.startswith("- [ ] "):
+                    new_content = lead + "- [x] " + stripped[6:]
                     new_status = "DONE"
-                elif old.startswith("- [x] ") or old.startswith("- [X] "):
-                    new_content = "- [ ] " + old[6:]
+                elif stripped.startswith("- [x] ") or stripped.startswith("- [X] "):
+                    new_content = lead + "- [ ] " + stripped[6:]
                     new_status = "TODO"
                 else:
-                    new_content = "TODO " + old
+                    new_content = lead + "TODO " + stripped
                     new_status = "TODO"
                 conn.execute("UPDATE blocks SET content = ?, updated_at = ? WHERE id = ?", (new_content, now, bid))
                 conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, str(row["page_id"])))
@@ -871,6 +900,262 @@ class MiNotesBridge:
             "message": message,
         }
 
+    def set_card_theme(self, page_id: str, theme: str) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        clean_theme = str(theme or "none").strip().lower()
+        if clean_theme not in ALLOWED_CARD_THEMES:
+            raise ValueError(f"Unsupported card theme: {clean_theme}")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "card_theme", clean_theme, now)
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "card_theme": clean_theme}
+            finally:
+                conn.close()
+
+    def reorder_cards(self, page_ids: list[str]) -> dict[str, Any]:
+        if not isinstance(page_ids, list) or not page_ids:
+            raise ValueError("page_ids must be a non-empty list")
+        clean_ids = [_validate_id(str(x), "page_id") for x in page_ids[:100]]
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                updated = 0
+                for idx, pid in enumerate(clean_ids, start=1):
+                    if conn.execute("SELECT 1 FROM pages WHERE id = ?", (pid,)).fetchone() is not None:
+                        self._upsert_page_property(conn, pid, "sort_order", str(idx), now)
+                        updated += 1
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "reordered": updated, "page_ids": clean_ids}
+            finally:
+                conn.close()
+
+    def reorder_block(self, block_id: str, *, direction: str = "", target_block_id: str = "") -> dict[str, Any]:
+        bid = _validate_id(block_id, "block_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT id, page_id FROM blocks WHERE id = ?", (bid,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Block not found: {bid}")
+                pid = str(row["page_id"])
+                rows = [str(r["id"]) for r in conn.execute(
+                    "SELECT id FROM blocks WHERE page_id = ? ORDER BY position ASC", (pid,)
+                ).fetchall()]
+                if bid not in rows:
+                    raise ValueError(f"Block not in page: {bid}")
+                cur_idx = rows.index(bid)
+                if target_block_id:
+                    tid = _validate_id(target_block_id, "target_block_id")
+                    if tid in rows and tid != bid:
+                        rows.remove(bid)
+                        rows.insert(rows.index(tid), bid)
+                elif direction == "up" and cur_idx > 0:
+                    rows[cur_idx - 1], rows[cur_idx] = rows[cur_idx], rows[cur_idx - 1]
+                elif direction == "down" and cur_idx < len(rows) - 1:
+                    rows[cur_idx + 1], rows[cur_idx] = rows[cur_idx], rows[cur_idx + 1]
+                for pos, rid in enumerate(rows, start=1):
+                    conn.execute("UPDATE blocks SET position = ?, updated_at = ? WHERE id = ?", (float(pos), now, rid))
+                conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "block_id": bid, "order": rows}
+            finally:
+                conn.close()
+
+    def indent_block(self, block_id: str, indent: int = 1) -> dict[str, Any]:
+        bid = _validate_id(block_id, "block_id")
+        want = 1 if int(indent) > 0 else 0
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT id, page_id, content FROM blocks WHERE id = ?", (bid,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Block not found: {bid}")
+                old = str(row["content"])
+                base = old[2:] if old.startswith("  ") else old.lstrip(" ")
+                nxt = ("  " + base) if want == 1 else base
+                conn.execute("UPDATE blocks SET content = ?, updated_at = ? WHERE id = ?", (nxt, now, bid))
+                conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, str(row["page_id"])))
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "block_id": bid, "indent": want, "content": nxt}
+            finally:
+                conn.close()
+
+    def duplicate_page(self, page_id: str) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                src = conn.execute("SELECT id, title FROM pages WHERE id = ?", (pid,)).fetchone()
+                if src is None:
+                    raise ValueError(f"Page not found: {pid}")
+                new_pid = str(uuid.uuid4())
+                base_title = f"{str(src['title'])} (Copy)"[:120]
+                if conn.execute("SELECT 1 FROM pages WHERE title = ?", (base_title,)).fetchone() is not None:
+                    base_title = f"{str(src['title'])[:105]} ({new_pid[:6]})"
+                conn.execute(
+                    """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                       VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                    (new_pid, base_title, now, now),
+                )
+                blocks = conn.execute("SELECT content, position FROM blocks WHERE page_id = ? ORDER BY position ASC", (pid,)).fetchall()
+                for b in blocks:
+                    conn.execute(
+                        """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                           VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                        (str(uuid.uuid4()), new_pid, float(b["position"]), str(b["content"]), now, now),
+                    )
+                for pr in conn.execute(
+                    "SELECT key, value FROM properties WHERE entity_id = ? AND entity_type = 'page' AND key IN ('card_color', 'card_theme')",
+                    (pid,),
+                ).fetchall():
+                    self._upsert_page_property(conn, new_pid, str(pr["key"]), str(pr["value"] or ""), now)
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "source_page_id": pid, "page_id": new_pid, "page_title": base_title, "block_count": len(blocks)}
+            finally:
+                conn.close()
+
+    def toggle_checkboxes(self, page_id: str) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if conn.execute("SELECT 1 FROM pages WHERE id = ?", (pid,)).fetchone() is None:
+                    raise ValueError(f"Page not found: {pid}")
+                rows = conn.execute("SELECT id, content FROM blocks WHERE page_id = ? ORDER BY position ASC", (pid,)).fetchall()
+                has_any_check = any(_parse_task(str(r["content"])) is not None for r in rows)
+                mode = "plain" if has_any_check else "checklist"
+                updated = 0
+                for r in rows:
+                    c = str(r["content"])
+                    lead = "  " if c.startswith("  ") else ""
+                    stripped = c[2:] if lead else c
+                    if mode == "plain":
+                        parsed = _parse_task(c)
+                        if parsed is None:
+                            continue
+                        nxt = lead + parsed[1]
+                    else:
+                        if stripped.startswith("![") or not stripped.strip():
+                            continue
+                        nxt = lead + "- [ ] " + stripped.strip()
+                    conn.execute("UPDATE blocks SET content = ?, updated_at = ? WHERE id = ?", (nxt, now, str(r["id"])))
+                    updated += 1
+                conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                conn.commit()
+                return {"ok": True, "schema": SCHEMA, "page_id": pid, "mode": mode, "updated": updated}
+            finally:
+                conn.close()
+
+    def share_to_room(self, page_id: str, room_slug: str = "general", *, dry_run: bool = False) -> dict[str, Any]:
+        pid = _validate_id(page_id, "page_id")
+        clean_room = assert_safe_text(str(room_slug or "").strip().lstrip("#")[:64], "room_slug")
+        now = _now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._upsert_page_property(conn, pid, "shared_room", clean_room, now)
+                conn.commit()
+            finally:
+                conn.close()
+        handoff = self.send_to_mel(pid, room_slug=clean_room or "general", dry_run=dry_run) if clean_room else {"posted": False, "status": "unshared"}
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "page_id": pid,
+            "shared_room": clean_room,
+            "posted": bool(handoff.get("posted")),
+            "status": str(handoff.get("status") or "shared"),
+        }
+
+    def batch_action(self, page_ids: list[str], action: str, value: str = "") -> dict[str, Any]:
+        if not isinstance(page_ids, list) or not page_ids:
+            raise ValueError("page_ids must be a non-empty list")
+        clean_ids = [_validate_id(str(x), "page_id") for x in page_ids[:50]]
+        act = str(action or "").strip().lower()
+        if act in ("pin", "unpin"):
+            for pid in clean_ids:
+                self.pin_page(pid, act == "pin")
+            return {"ok": True, "schema": SCHEMA, "action": act, "count": len(clean_ids)}
+        if act == "color":
+            for pid in clean_ids:
+                self.set_card_color(pid, value or "default")
+            return {"ok": True, "schema": SCHEMA, "action": act, "value": value, "count": len(clean_ids)}
+        if act == "theme":
+            for pid in clean_ids:
+                self.set_card_theme(pid, value or "none")
+            return {"ok": True, "schema": SCHEMA, "action": act, "value": value, "count": len(clean_ids)}
+        if act == "archive":
+            for pid in clean_ids:
+                self.archive_page(pid, True)
+            return {"ok": True, "schema": SCHEMA, "action": act, "count": len(clean_ids)}
+        if act == "tag":
+            tag = re.sub(r"[^A-Za-z0-9_-]+", "", assert_safe_text(str(value or "").strip().lstrip("#"), "tag"))[:40]
+            if not tag:
+                raise ValueError("Tag is required")
+            now = _now_iso()
+            with self._lock:
+                conn = self._connect()
+                try:
+                    for pid in clean_ids:
+                        if conn.execute("SELECT 1 FROM pages WHERE id = ?", (pid,)).fetchone() is None:
+                            continue
+                        max_pos = float(conn.execute("SELECT COALESCE(MAX(position), 0.0) FROM blocks WHERE page_id = ?", (pid,)).fetchone()[0])
+                        conn.execute(
+                            """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                               VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                            (str(uuid.uuid4()), pid, max_pos + 1.0, f"#{tag}", now, now),
+                        )
+                        conn.execute("UPDATE pages SET updated_at = ? WHERE id = ?", (now, pid))
+                    conn.commit()
+                finally:
+                    conn.close()
+            return {"ok": True, "schema": SCHEMA, "action": act, "tag": tag, "count": len(clean_ids)}
+        if act == "merge":
+            if len(clean_ids) < 2:
+                raise ValueError("Merge requires at least 2 notes")
+            now = _now_iso()
+            with self._lock:
+                conn = self._connect()
+                try:
+                    titles: list[str] = []
+                    merged_blocks: list[str] = []
+                    for pid in clean_ids:
+                        prow = conn.execute("SELECT title FROM pages WHERE id = ?", (pid,)).fetchone()
+                        if prow is None:
+                            continue
+                        titles.append(str(prow["title"]))
+                        merged_blocks.append(f"## {str(prow['title'])}")
+                        for br in conn.execute("SELECT content FROM blocks WHERE page_id = ? ORDER BY position ASC", (pid,)).fetchall():
+                            merged_blocks.append(str(br["content"]))
+                    new_pid = str(uuid.uuid4())
+                    merged_title = assert_safe_text((value or f"Merged: {' + '.join(titles[:2])}")[:120], "merged_title")
+                    if conn.execute("SELECT 1 FROM pages WHERE title = ?", (merged_title,)).fetchone() is not None:
+                        merged_title = f"{merged_title[:105]} ({new_pid[:6]})"
+                    conn.execute(
+                        """INSERT INTO pages (id, title, is_journal, journal_date, position, created_at, updated_at)
+                           VALUES (?, ?, 0, NULL, 0, ?, ?)""",
+                        (new_pid, merged_title, now, now),
+                    )
+                    for idx, content in enumerate(merged_blocks, start=1):
+                        conn.execute(
+                            """INSERT INTO blocks (id, page_id, parent_id, position, content, format, collapsed, created_at, updated_at)
+                               VALUES (?, ?, NULL, ?, ?, 'markdown', 0, ?, ?)""",
+                            (str(uuid.uuid4()), new_pid, float(idx), content, now, now),
+                        )
+                    conn.commit()
+                    return {"ok": True, "schema": SCHEMA, "action": "merge", "page_id": new_pid, "page_title": merged_title, "merged_count": len(titles)}
+                finally:
+                    conn.close()
+        raise ValueError(f"Unsupported batch action: {act}")
+
 
 _BRIDGE_SINGLETON: MiNotesBridge | None = None
 _BRIDGE_LOCK = threading.Lock()
@@ -986,6 +1271,36 @@ def run_self_test() -> dict[str, Any]:
             and rem_clr["reminder_at"] == ""
         )
         if not checks["keep_wave2_media_reminder_tags_mel_ok"]:
+            wrong_acc += 1
+
+        # 7. Keep Wave 3: theme, copy, toggle-checkboxes, indent, reorder, URL previews, share, batch merge/tag
+        link_note = br.quick_capture("Check https://github.com/Cklaus1/MiNotes for PRs\nPack passport", title="Trip Plan", mode="note")
+        thm = br.set_card_theme(link_note["page_id"], "travel")
+        tcb1 = br.toggle_checkboxes(link_note["page_id"])
+        dup = br.duplicate_page(link_note["page_id"])
+        ind = br.indent_block(link_note["block_id"], 1)
+        shr = br.share_to_room(link_note["page_id"], "travel-crew", dry_run=True)
+        reord = br.reorder_cards([dup["page_id"], link_note["page_id"]])
+        btag = br.batch_action([link_note["page_id"], dup["page_id"]], "tag", "sprint")
+        bmrg = br.batch_action([link_note["page_id"], dup["page_id"]], "merge", "Combined Trip")
+        ov_w3 = br.get_overview()
+        trip_pg = next((p for p in ov_w3["pages"] if p["id"] == link_note["page_id"]), None)
+        checks["keep_wave3_all_6_features_ok"] = (
+            thm["card_theme"] == "travel"
+            and tcb1["mode"] == "checklist"
+            and dup["ok"] and dup["page_id"] != link_note["page_id"]
+            and ind["indent"] == 1 and ind["content"].startswith("  ")
+            and shr["shared_room"] == "travel-crew"
+            and reord["reordered"] == 2
+            and btag["count"] == 2
+            and bmrg["ok"] and bmrg["merged_count"] == 2
+            and trip_pg is not None
+            and trip_pg["card_theme"] == "travel"
+            and trip_pg["shared_room"] == "travel-crew"
+            and len(trip_pg["urls"]) == 1 and trip_pg["urls"][0]["host"] == "github.com"
+            and "sprint" in trip_pg["tags"]
+        )
+        if not checks["keep_wave3_all_6_features_ok"]:
             wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

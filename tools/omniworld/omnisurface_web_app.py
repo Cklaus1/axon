@@ -79,6 +79,17 @@ def render_omnisurface_manifest_json() -> str:
         "display": "standalone",
         "background_color": "#050811",
         "theme_color": "#0d9488",
+        "share_target": {
+            "action": "/omnisurface",
+            "method": "GET",
+            "params": {"title": "share_title", "text": "share_text", "url": "share_url"},
+        },
+        "shortcuts": [
+            {"name": "Take a note", "short_name": "Note", "url": "/omnisurface?action=note"},
+            {"name": "New checklist", "short_name": "Checklist", "url": "/omnisurface?action=checklist"},
+            {"name": "Voice note", "short_name": "Voice", "url": "/omnisurface?action=voice"},
+            {"name": "Photo note", "short_name": "Photo", "url": "/omnisurface?action=photo"},
+        ],
     }
     return json.dumps(manifest, indent=2)
 
@@ -253,6 +264,17 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .mn-card-img{width:100%;max-height:140px;object-fit:cover;border-radius:8px;border:1px solid rgba(148,163,184,.22)}
 .mn-rem-pill{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(250,204,21,.16);color:#fde047;border:1px solid rgba(250,204,21,.4);width:fit-content}
 .mn-rem-menu{display:flex;gap:4px;flex-wrap:wrap;padding:5px 0 2px}
+.mn-batch-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 10px;border-radius:10px;border:1px solid var(--accent);background:rgba(13,148,136,.16);font-size:11.5px}
+.mn-card.selected{outline:2px solid var(--accent);box-shadow:0 0 0 2px rgba(94,234,212,.25)}
+.mn-card.dragging{opacity:.48}
+.mn-theme-groceries{background-image:radial-gradient(rgba(52,211,153,.16) 1px,transparent 1px);background-size:14px 14px}
+.mn-theme-travel{background-image:repeating-linear-gradient(-45deg,rgba(56,189,248,.09) 0 6px,transparent 6px 14px)}
+.mn-theme-food{background-image:radial-gradient(rgba(251,146,60,.16) 1.2px,transparent 1.2px);background-size:16px 16px}
+.mn-theme-notes{background-image:repeating-linear-gradient(0deg,transparent,transparent 21px,rgba(148,163,184,.12) 22px)}
+.mn-check-indent{margin-left:18px;border-left:2px solid rgba(148,163,184,.28);padding-left:7px}
+.mn-link-strip{display:flex;align-items:center;gap:6px;padding:5px 8px;border-radius:8px;border:1px solid rgba(148,163,184,.24);background:rgba(5,8,17,.55);color:#93c5fd;text-decoration:none;font-size:11px;overflow:hidden}
+.mn-link-strip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mn-shared-pill{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(96,165,250,.18);color:#93c5fd;border:1px solid rgba(96,165,250,.4);width:fit-content}
 .os-dock{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:40;display:grid;grid-template-columns:repeat(5,1fr);gap:4px;padding:6px;border-radius:18px;background:rgba(11,17,32,.94);backdrop-filter:blur(14px);border:1px solid rgba(94,234,212,.35);box-shadow:0 12px 34px rgba(0,0,0,.55);width:min(460px,calc(100vw - 16px));overflow:hidden}
 .dock-btn{min-height:48px;padding:5px 2px;border-radius:12px;border:1px solid transparent;background:transparent;color:#e2e8f0;font-size:11.5px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;white-space:nowrap;min-width:0}
 .dock-btn:hover{background:rgba(94,234,212,.14);border-color:rgba(94,234,212,.4);color:#ffffff}
@@ -1110,8 +1132,14 @@ let _minotesCaptureMode = 'note';
 let _minotesFilter = 'all';
 let _minotesDoneOpen = {};
 let _minotesRemOpen = '';
+let _minotesSelected = new Set();
+let _minotesDragPageId = '';
+let _minotesDragBlockId = '';
+let _minotesSwipeStartX = 0;
+let _minotesSwipeCardId = '';
 let _minotesSpeechRec = null;
 const _MN_COLORS = ['default', 'butter', 'sage', 'sky', 'lavender', 'peach'];
+const _MN_THEMES = ['none', 'groceries', 'travel', 'food', 'notes'];
 
 function _mnPresetIso(preset){
   const now = new Date();
@@ -1227,10 +1255,6 @@ window.openMiNotesApp = async function(tab){
     <div class="sc-head">
       <strong>MiNotes &mdash; Keep Mode Vault</strong>
       <span id="minotesStatusBadge" class="pill ok">Local SQLite</span>
-      <div style="display:flex;gap:6px;">
-        <button type="button" class="btn sm" onclick="minimizeCard(this.closest('article'))">_</button>
-        <button type="button" class="btn sm" onclick="this.closest('article').remove()">&times;</button>
-      </div>
     </div>
     <div class="mn-capture" data-action-id="minotes_keep_capture">
       <div class="mn-capture-row">
@@ -1256,6 +1280,7 @@ window.openMiNotesApp = async function(tab){
       <button type="button" class="node-pill ${_minotesActiveTab==='tasks'?'active':''}" data-action-id="minotes_tab_tasks" onclick="openMiNotesApp('tasks')">Tasks</button>
     </div>
     <div id="mnFilterChips" class="mn-chips"></div>
+    <div id="mnBatchBar"></div>
     <div id="minotesBody" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">
       <div class="sc-meta">Loading MiNotes vault...</div>
     </div>
@@ -1277,6 +1302,23 @@ window.openMiNotesApp = async function(tab){
         ).join('');
       } else {
         chips.innerHTML = '';
+      }
+    }
+    const batchBar = document.getElementById('mnBatchBar');
+    if (batchBar) {
+      if (_minotesSelected.size > 0 && _minotesActiveTab === 'cards') {
+        batchBar.innerHTML = `<div class="mn-batch-bar">
+          <strong>${_minotesSelected.size} selected</strong>
+          <button type="button" class="mn-chip" onclick="runMiNotesBatch('pin')">Pin</button>
+          <button type="button" class="mn-chip" onclick="runMiNotesBatch('color','sage')">Sage</button>
+          <button type="button" class="mn-chip" onclick="runMiNotesBatch('color','butter')">Butter</button>
+          <button type="button" class="mn-chip" onclick="runMiNotesBatch('tag','focus')">+#focus</button>
+          ${_minotesSelected.size >= 2 ? '<button type="button" class="mn-chip" onclick="runMiNotesBatch(\'merge\')">Merge</button>' : ''}
+          <button type="button" class="mn-chip" onclick="runMiNotesBatch('archive')">Archive</button>
+          <button type="button" class="mn-link-btn" onclick="clearMiNotesSelection()">Clear</button>
+        </div>`;
+      } else {
+        batchBar.innerHTML = '';
       }
     }
     if (!body) return;
@@ -1316,6 +1358,8 @@ window.openMiNotesApp = async function(tab){
         const others = pages.filter(p => !p.pinned);
         const renderCard = (p) => {
           const color = _MN_COLORS.includes(p.card_color) ? p.card_color : 'default';
+          const theme = _MN_THEMES.includes(p.card_theme) ? p.card_theme : 'none';
+          const isSel = _minotesSelected.has(p.id);
           const blocks = p.blocks || [];
           const activeChecks = blocks.filter(b => b.is_task && !b.checked);
           const doneChecks = blocks.filter(b => b.is_task && b.checked);
@@ -1331,25 +1375,47 @@ window.openMiNotesApp = async function(tab){
             }
           }
           const plain = blocks.filter(b => !b.is_task && !/^!\[[^\]]*\]\(/.test(b.content || '')).slice(0, activeChecks.length ? 2 : 4);
+          const urls = (p.urls || []).slice(0, 2);
           const doneOpen = !!_minotesDoneOpen[p.id];
           const remOpen = _minotesRemOpen === p.id;
           const swatches = _MN_COLORS.map(c =>
             `<button type="button" class="mn-swatch mn-swatch-${c}${color===c?' active':''}" title="Color: ${c}" data-pid="${esc(p.id)}" data-col="${c}" onclick="setMiNoteColor(this.dataset.pid,this.dataset.col)"></button>`
           ).join('');
+          const nextTheme = _MN_THEMES[(_MN_THEMES.indexOf(theme) + 1) % _MN_THEMES.length];
           return `
-            <div class="mn-card mn-card-${color}" data-page-id="${esc(p.id)}">
+            <div class="mn-card mn-card-${color}${theme!=='none'?' mn-theme-'+theme:''}${isSel?' selected':''}"
+                 data-page-id="${esc(p.id)}" draggable="true"
+                 ondragstart="mnCardDragStart(event,this.dataset.pageId)"
+                 ondragover="event.preventDefault()"
+                 ondrop="mnCardDrop(event,this.dataset.pageId)"
+                 ontouchstart="mnCardTouchStart(event,this.dataset.pageId)"
+                 ontouchend="mnCardTouchEnd(event,this.dataset.pageId)">
               ${imgUrl ? `<img class="mn-card-img" src="${esc(imgUrl)}" alt="${esc(p.title)}" />` : ''}
               <div class="mn-card-head">
-                <div class="mn-card-title">${esc(p.title)}</div>
+                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                  <input type="checkbox" ${isSel?'checked':''} title="Select card for batch actions" data-pid="${esc(p.id)}" onchange="toggleMiNotesSelect(this.dataset.pid)" />
+                  <div class="mn-card-title">${esc(p.title)}</div>
+                </div>
                 <button type="button" class="btn sm" style="min-height:26px;padding:2px 7px;" title="${p.pinned?'Unpin':'Pin'}" data-pid="${esc(p.id)}" data-pin="${p.pinned?'0':'1'}" onclick="pinMiNotePage(this.dataset.pid,this.dataset.pin==='1')">${p.pinned?'&#128204;':'Pin'}</button>
               </div>
-              ${p.reminder_at ? `<div class="mn-rem-pill">&#128276; ${esc(p.reminder_at.replace('T',' '))}</div>` : ''}
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                ${p.reminder_at ? `<div class="mn-rem-pill">&#128276; ${esc(p.reminder_at.replace('T',' '))}</div>` : ''}
+                ${p.shared_room ? `<div class="mn-shared-pill">&#128172; #${esc(p.shared_room)}</div>` : ''}
+              </div>
               ${activeChecks.map(b => `
-                <label class="mn-check-row">
+                <div class="mn-check-row${b.indent?' mn-check-indent':''}" draggable="true"
+                     ondragstart="mnBlockDragStart(event,'${esc(b.id)}')"
+                     ondragover="event.preventDefault()"
+                     ondrop="mnBlockDrop(event,'${esc(b.id)}')">
                   <input type="checkbox" data-bid="${esc(b.id)}" onchange="toggleMiNoteTask(this.dataset.bid)" />
-                  <span>${esc(b.text || b.content)}</span>
-                </label>`).join('')}
+                  <span style="flex:1;">${esc(b.text || b.content)}</span>
+                  <button type="button" class="mn-link-btn" style="padding:0 3px;color:#94a3b8;" title="${b.indent?'Outdent sub-item':'Indent sub-item'}" data-bid="${esc(b.id)}" data-ind="${b.indent?'0':'1'}" onclick="indentMiNoteBlock(this.dataset.bid,Number(this.dataset.ind))">${b.indent?'&larr;':'&rarr;'}</button>
+                </div>`).join('')}
               ${plain.map(b => `<div style="font-size:12px;color:#cbd5e1;white-space:pre-wrap;word-break:break-word;">${esc((b.content || '').slice(0, 180))}</div>`).join('')}
+              ${urls.map(u => `
+                <a class="mn-link-strip" href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">
+                  <strong>&#128279; ${esc(u.host)}</strong><span>${esc(u.path)}</span>
+                </a>`).join('')}
               ${doneChecks.length ? `
                 <div class="mn-done-box">
                   <div class="mn-done-head">
@@ -1373,8 +1439,11 @@ window.openMiNotesApp = async function(tab){
                 <div class="mn-swatches">${swatches}</div>
                 <div style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
                   ${imgAssetId ? `<button type="button" class="mn-link-btn" data-pid="${esc(p.id)}" data-aid="${esc(imgAssetId)}" onclick="grabMiNoteOcr(this.dataset.pid,this.dataset.aid)">OCR</button>` : ''}
+                  <button type="button" class="mn-link-btn" title="Cycle card theme (${theme})" data-pid="${esc(p.id)}" data-thm="${nextTheme}" onclick="setMiNoteTheme(this.dataset.pid,this.dataset.thm)">${theme==='none'?'Theme':theme}</button>
+                  <button type="button" class="mn-link-btn" title="Show/Hide checkboxes" data-pid="${esc(p.id)}" onclick="toggleMiNoteCheckboxes(this.dataset.pid)">&#9745;</button>
+                  <button type="button" class="mn-link-btn" title="Make a copy" data-pid="${esc(p.id)}" onclick="copyMiNotePage(this.dataset.pid)">Copy</button>
                   <button type="button" class="mn-link-btn" title="Reminder presets" data-pid="${esc(p.id)}" onclick="toggleMiNotesRemMenu(this.dataset.pid)">&#128276;</button>
-                  <button type="button" class="mn-link-btn" title="Send to Mel / MiRooms" data-pid="${esc(p.id)}" onclick="sendMiNoteToMel(this.dataset.pid)">Mel</button>
+                  <button type="button" class="mn-link-btn" title="Share live card to MiRooms / Mel" data-pid="${esc(p.id)}" onclick="shareMiNoteRoom(this.dataset.pid)">Share</button>
                   <button type="button" class="mn-link-btn" style="color:#94a3b8;" data-pid="${esc(p.id)}" onclick="archiveMiNotePage(this.dataset.pid)">Archive</button>
                 </div>
               </div>
@@ -1425,6 +1494,126 @@ window.sendMiNoteToMel = async function(pageId){
   });
   const d = await r.json();
   if (note) note.textContent = d.ok ? (d.posted ? 'Sent note to Mel / #general!' : `Prepared for Mel (${d.status})`) : (d.error || 'Send failed');
+};
+
+window.setMiNoteTheme = async function(pageId, theme){
+  await fetch('/v1/omnisurface/minotes/theme', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, theme }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.copyMiNotePage = async function(pageId){
+  await fetch('/v1/omnisurface/minotes/copy', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.toggleMiNoteCheckboxes = async function(pageId){
+  await fetch('/v1/omnisurface/minotes/toggle-checkboxes', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.indentMiNoteBlock = async function(blockId, indent){
+  await fetch('/v1/omnisurface/minotes/indent-block', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ block_id: blockId, indent }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.shareMiNoteRoom = async function(pageId){
+  const note = document.getElementById('minotesNote');
+  const r = await fetch('/v1/omnisurface/minotes/share', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_id: pageId, room_slug: 'general' }),
+  });
+  const d = await r.json();
+  if (note) note.textContent = d.ok ? `Shared live card to #${d.shared_room} (${d.status})` : (d.error || 'Share failed');
+  await window.openMiNotesApp('cards');
+};
+
+window.toggleMiNotesSelect = function(pageId){
+  if (_minotesSelected.has(pageId)) _minotesSelected.delete(pageId);
+  else _minotesSelected.add(pageId);
+  window.openMiNotesApp('cards');
+};
+
+window.clearMiNotesSelection = function(){
+  _minotesSelected.clear();
+  window.openMiNotesApp('cards');
+};
+
+window.runMiNotesBatch = async function(action, value){
+  const ids = Array.from(_minotesSelected);
+  if (!ids.length) return;
+  await fetch('/v1/omnisurface/minotes/batch', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_ids: ids, action, value: value || '' }),
+  });
+  _minotesSelected.clear();
+  await window.openMiNotesApp('cards');
+};
+
+window.mnCardDragStart = function(ev, pageId){
+  _minotesDragPageId = pageId;
+  _minotesDragBlockId = '';
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
+};
+
+window.mnCardDrop = async function(ev, targetId){
+  ev.preventDefault();
+  if (!_minotesDragPageId || _minotesDragPageId === targetId) return;
+  const ids = Array.from(document.querySelectorAll('#minotesBody .mn-card')).map(el => el.dataset.pageId).filter(Boolean);
+  const fromIdx = ids.indexOf(_minotesDragPageId);
+  const toIdx = ids.indexOf(targetId);
+  _minotesDragPageId = '';
+  if (fromIdx < 0 || toIdx < 0) return;
+  const [moved] = ids.splice(fromIdx, 1);
+  ids.splice(toIdx, 0, moved);
+  await fetch('/v1/omnisurface/minotes/reorder', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ page_ids: ids }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.mnBlockDragStart = function(ev, blockId){
+  ev.stopPropagation();
+  _minotesDragBlockId = blockId;
+  _minotesDragPageId = '';
+};
+
+window.mnBlockDrop = async function(ev, targetBlockId){
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (!_minotesDragBlockId || _minotesDragBlockId === targetBlockId) return;
+  const bid = _minotesDragBlockId;
+  _minotesDragBlockId = '';
+  await fetch('/v1/omnisurface/minotes/reorder-block', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ block_id: bid, target_block_id: targetBlockId }),
+  });
+  await window.openMiNotesApp('cards');
+};
+
+window.mnCardTouchStart = function(ev, pageId){
+  if (!ev.touches || ev.touches.length !== 1) return;
+  _minotesSwipeStartX = ev.touches[0].clientX;
+  _minotesSwipeCardId = pageId;
+};
+
+window.mnCardTouchEnd = function(ev, pageId){
+  if (_minotesSwipeCardId !== pageId || !ev.changedTouches || !ev.changedTouches.length) return;
+  const dx = ev.changedTouches[0].clientX - _minotesSwipeStartX;
+  _minotesSwipeCardId = '';
+  if (Math.abs(dx) >= 96) window.archiveMiNotePage(pageId);
 };
 
 window.captureMiNote = async function(dryRun){
@@ -2631,6 +2820,22 @@ if ('serviceWorker' in navigator) {
   await window.refreshBridgeStatus();
   await window.dispatchFleet('desktop.windows', 'list', {}, 'UI-Level Desktop Mirror');
   await window.openFileExplorer('/home/cklaus/projects/axon/tools/omniworld');
+  const qs = new URLSearchParams(window.location.search);
+  const kAct = qs.get('action');
+  const sTitle = qs.get('share_title') || '';
+  const sText = qs.get('share_text') || '';
+  const sUrl = qs.get('share_url') || '';
+  if (kAct || sTitle || sText || sUrl) {
+    setMobileZone('canvas');
+    await window.openMiNotesApp('cards');
+    if (kAct === 'checklist') setMiNotesCaptureMode('checklist');
+    else if (kAct === 'voice') toggleMiNotesVoice();
+    else if (kAct === 'photo') triggerMiNotesPhoto();
+    const ti = document.getElementById('minotesTitleIn');
+    const bi = document.getElementById('minotesCaptureIn');
+    if (ti && sTitle) ti.value = sTitle;
+    if (bi && (sText || sUrl)) bi.value = [sText, sUrl].filter(Boolean).join('\n');
+  }
   sendBrowserTelemetryBeacon();
 })();
 </script>
