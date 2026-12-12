@@ -296,18 +296,20 @@ pub struct PromotionReceipt {
 
 impl PromotionReceipt {
     fn signing_payload(&self) -> String {
-        format!(
-            "axon.os.promote/1|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.snapshot_id,
-            self.snapshot_digest,
+        // Canonical JSON array: eliminates delimiter ambiguity for all field values.
+        serde_json::to_string(&(
+            "axon.os.promote/1",
+            &self.snapshot_id,
+            &self.snapshot_digest,
             self.parent_base_gen,
-            self.target_slot,
+            &self.target_slot,
             self.expected_slot_epoch,
-            self.policy_digest,
-            self.evidence_digest,
-            self.nonce,
-            self.expires_at_ms
-        )
+            &self.policy_digest,
+            &self.evidence_digest,
+            &self.nonce,
+            self.expires_at_ms,
+        ))
+        .unwrap()
     }
 }
 
@@ -499,7 +501,7 @@ pub struct ArtifactAcl {
 
 #[derive(Default)]
 pub struct ArtifactStore {
-    entries: BTreeMap<String, (Vec<u8>, ArtifactAcl)>,
+    entries: BTreeMap<(String, String), (Vec<u8>, ArtifactAcl)>,
 }
 
 impl ArtifactStore {
@@ -509,22 +511,20 @@ impl ArtifactStore {
 
     pub fn put(&mut self, bytes: Vec<u8>, acl: ArtifactAcl) -> String {
         let digest = sha256_hex(&bytes);
-        self.entries.insert(digest.clone(), (bytes, acl));
+        let key = (acl.tenant.clone(), digest.clone());
+        self.entries.insert(key, (bytes, acl));
         digest
     }
 
     /// Enforce tenant read ACL on digest lookup (`OS-I9`: digest is identity, NOT read authority).
     pub fn get(&self, digest: &str, caller_tenant: &str) -> Result<&[u8], String> {
-        let (bytes, acl) = self
+        let key = (caller_tenant.to_string(), digest.to_string());
+        let (bytes, _) = self
             .entries
-            .get(digest)
-            .ok_or_else(|| format!("artifact `{digest}` not found"))?;
-        if acl.tenant != caller_tenant {
-            return Err(format!(
-                "AccessDenied: tenant `{caller_tenant}` cannot read artifact owned by `{}`",
-                acl.tenant
-            ));
-        }
+            .get(&key)
+            .ok_or_else(|| {
+                format!("AccessDenied: artifact `{digest}` not owned by tenant `{caller_tenant}`")
+            })?;
         Ok(bytes.as_slice())
     }
 
@@ -532,12 +532,12 @@ impl ArtifactStore {
     pub fn harvest_clean_digests(&self, caller_tenant: &str) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, (_, acl))| {
-                acl.tenant == caller_tenant
+            .filter(|((tenant, _), (_, acl))| {
+                tenant.as_str() == caller_tenant
                     && acl.taint == TaintClass::Clean
                     && acl.attested_for_harvest
             })
-            .map(|(k, _)| k.clone())
+            .map(|((_, digest), _)| digest.clone())
             .collect()
     }
 }

@@ -30,6 +30,7 @@ pub mod replay;
 pub mod run_ledger;
 pub mod runtime;
 pub mod supervisor;
+pub mod task;
 pub mod verdict;
 pub mod world;
 
