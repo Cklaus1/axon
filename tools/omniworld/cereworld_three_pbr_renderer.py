@@ -1447,8 +1447,8 @@ function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
   const coreMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending });
   const core = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 12), coreMat);
   g.add(core);
-  const haloMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.42, depthWrite: false, blending: THREE.AdditiveBlending });
-  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.36 * 2.6, 12, 12), haloMat);
+  const haloMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.24, depthWrite: false, blending: THREE.AdditiveBlending });
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.36 * 1.85, 12, 12), haloMat);
   g.add(halo);
   const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.62, 16), ringMat);
@@ -1480,8 +1480,8 @@ function spawnHitSparksVfx(pos, colorHex){
 
   // Expanding ground impact shockwave ring (Elden Ring / Hades hit feedback!)
   const shock = new THREE.Mesh(
-    new THREE.RingGeometry(0.45, 2.55, 32),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.94, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.RingGeometry(0.95, 1.95, 32),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.65, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   shock.rotation.x = -Math.PI / 2;
   shock.position.set(pos.x, pos.y + 0.16, pos.z);
@@ -1491,8 +1491,8 @@ function spawnHitSparksVfx(pos, colorHex){
 
   // Towering radiant vertical arcane/lightning impact pillar
   const pillar = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.18, 0.95, 5.4, 14, 1, true),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.CylinderGeometry(0.10, 0.48, 4.8, 14, 1, true),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.44, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   pillar.position.set(pos.x, pos.y + 2.7, pos.z);
   scene.add(pillar);
@@ -1501,7 +1501,7 @@ function spawnHitSparksVfx(pos, colorHex){
   // Dynamic arena flash light illuminating boss armor & obsidian stone!
   combatFlashLight.color.setHex(col);
   combatFlashLight.position.set(pos.x, pos.y + 2.2, pos.z);
-  combatFlashLight.intensity = 15.0;
+  combatFlashLight.intensity = 9.0;
 }
 
 function spawnFloatingDamage(worldPos, text, cls){
@@ -2673,6 +2673,27 @@ window.__cereDigitalFoundry = () => {
     max_ground_err_m: Number(maxGroundErr.toFixed(3)),
   };
 };
+
+function __cereSyncCameraPresetSync() {
+  camShake = 0;
+  const tx = goalTarget[0], ty = goalTarget[1], tz = goalTarget[2];
+  target[0] = tx; target[1] = ty; target[2] = tz;
+  playerRig.position.set(playerX, playerY, playerZ);
+  playerRig.rotation.y = playerRotY;
+  const cx = target[0] + Math.sin(yaw) * Math.cos(pitch) * dist;
+  const cy = target[1] + Math.sin(pitch) * dist;
+  const cz = target[2] + Math.cos(yaw) * Math.cos(pitch) * dist;
+  tmpLook.set(target[0], target[1], target[2]);
+  tmpCam.copy(avoidCameraOcclusion(new THREE.Vector3(cx, cy, cz), tmpLook));
+  camera.position.copy(tmpCam);
+  camera.lookAt(tmpLook);
+  if (composer && WF.bloom_postfx) {
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+  }
+}
+
 window.__cereCameraPreset = (preset) => {
   autoOrbit = false;
   if (preset === 'wide_vista') {
@@ -2701,8 +2722,10 @@ window.__cereCameraPreset = (preset) => {
     goalTarget = target = [23.2, groundHeightAt(23.2, -19.6) + 1.35, -19.6];
     yaw = 2.62; pitch = 0.15; dist = 5.2;
     window.rpgFight('boss_arena_champion', 'aether_slash');
+    __cereSyncCameraPresetSync();
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
+  __cereSyncCameraPresetSync();
 };
 
 // ---------------------------------------------------------------------------
@@ -3008,11 +3031,11 @@ function animate(now){
       fx.mesh.scale.setScalar(1.0 + Math.sin(u * Math.PI) * 0.55);
     } else if (fx.kind === 'shockwave') {
       fx.mesh.scale.setScalar(0.35 + u * 1.85);
-      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.94;
+      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.65;
     } else if (fx.kind === 'pillar') {
       const sXZ = 0.65 + u * 1.15;
       fx.mesh.scale.set(sXZ, 1.0 + u * 0.35, sXZ);
-      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.88;
+      if (fx.mesh.material) fx.mesh.material.opacity = (1.0 - u) * 0.44;
     } else if (fx.kind === 'sparks') {
       const pa = fx.mesh.geometry.attributes.position.array;
       for (let k = 0; k < fx.vels.length; k++) {
