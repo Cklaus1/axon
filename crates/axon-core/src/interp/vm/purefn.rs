@@ -770,42 +770,66 @@ fn run(
     frames: &mut Vec<PFrame>,
     budget: usize,
 ) -> Option<i64> {
+    // Ensure at least 256 elements up front so the fast path never needs to grow.
+    if regs.len() < 256 {
+        grow(regs, 256);
+    }
+    // Pre-reserve frames to avoid repeated reallocation in deep call chains.
+    let need = budget.min(256);
+    if frames.capacity() < need {
+        frames.reserve(need - frames.len());
+    }
+
+    // SAFETY: `code0` is non-empty (guaranteed by `PureFn::valid`), ends in
+    // `Ret`/`Jmp`, and every jump target `t < code.len()`. The invariant
+    // `base + 256 <= regs_len` is maintained by the cold grow path on `Call`.
     let mut f = me;
-    let mut code = code0;
     let mut pc = 0usize;
     let mut base = 0usize;
-    let mut r = window(regs, base);
+    let mut regs_ptr = regs.as_mut_ptr();
+    let mut regs_len = regs.len();
+    let mut code_ptr = code0.as_ptr();
+    // `rp` always points to the frame-local register window at `regs_ptr + base`.
+    let mut rp = unsafe { regs_ptr.add(base) };
+
     loop {
-        let i = *code.get(pc)?;
+        // SAFETY: `pc` is always within bounds of the current code slice, maintained
+        // by checked jump targets (PureFn::valid guarantees `t < code.len()`) and the
+        // terminal Ret/Jmp invariant.
+        let i = unsafe { *code_ptr.add(pc) };
         pc += 1;
         let (d, a, b) = (i.d as usize, i.a as usize, i.b as usize);
         match i.op {
-            FOp::AddK => r[d] = r[a].checked_add(i.k)?,
-            FOp::SubK => r[d] = r[a].checked_sub(i.k)?,
-            FOp::MulK => r[d] = r[a].checked_mul(i.k)?,
-            FOp::AddR => r[d] = r[a].checked_add(r[b])?,
-            FOp::SubR => r[d] = r[a].checked_sub(r[b])?,
-            FOp::MulR => r[d] = r[a].checked_mul(r[b])?,
+            // SAFETY: `d`, `a`, `b` are all < 256 (PureFn::valid), and
+            // `base + 256 <= regs_len` is maintained by the cold grow path.
+            FOp::AddK => unsafe { *rp.add(d) = (*rp.add(a)).checked_add(i.k)? },
+            FOp::SubK => unsafe { *rp.add(d) = (*rp.add(a)).checked_sub(i.k)? },
+            FOp::MulK => unsafe { *rp.add(d) = (*rp.add(a)).checked_mul(i.k)? },
+            FOp::AddR => unsafe { *rp.add(d) = (*rp.add(a)).checked_add(*rp.add(b))? },
+            FOp::SubR => unsafe { *rp.add(d) = (*rp.add(a)).checked_sub(*rp.add(b))? },
+            FOp::MulR => unsafe { *rp.add(d) = (*rp.add(a)).checked_mul(*rp.add(b))? },
             FOp::OtherR => {
-                r[d] = match int_fast(OTHER.get(i.k as usize)?, r[a], r[b])? {
-                    Scalar::Int(n) => n,
-                    _ => return None,
-                };
+                unsafe {
+                    *rp.add(d) = match int_fast(OTHER.get(i.k as usize)?, *rp.add(a), *rp.add(b))? {
+                        Scalar::Int(n) => n,
+                        _ => return None,
+                    };
+                }
             }
-            FOp::CmpR => r[d] = cmp(i.t as u8, r[a], r[b]) as i64,
+            FOp::CmpR => unsafe { *rp.add(d) = cmp(i.t as u8, *rp.add(a), *rp.add(b)) as i64 },
             FOp::BrNotK => {
-                if !cmp(i.b, r[a], i.k) {
+                if !cmp(i.b, unsafe { *rp.add(a) }, i.k) {
                     pc = i.t as usize;
                 }
             }
             FOp::BrZero => {
-                if r[a] == 0 {
+                if unsafe { *rp.add(a) } == 0 {
                     pc = i.t as usize;
                 }
             }
             FOp::Jmp => pc = i.t as usize,
-            FOp::LoadK => r[d] = i.k,
-            FOp::Mov => r[d] = r[a],
+            FOp::LoadK => unsafe { *rp.add(d) = i.k },
+            FOp::Mov => unsafe { *rp.add(d) = *rp.add(a) },
             FOp::Call => {
                 if frames.len() >= budget {
                     return None;
@@ -815,29 +839,51 @@ fn run(
                     pc: pc as u32,
                     base,
                 });
-                base += a;
-                r = window(regs, base);
+                let new_base = base + a;
+                // Cold grow path: only when the new frame needs more registers.
+                let new_end = new_base + 256;
+                if new_end > regs_len {
+                    grow(regs, new_end);
+                    regs_ptr = regs.as_mut_ptr();
+                    regs_len = regs.len();
+                }
+                base = new_base;
+                rp = unsafe { regs_ptr.add(base) };
                 if i.k as u32 != f {
                     f = i.k as u32;
-                    code = code_at(table, f)?;
+                    match code_at(table, f) {
+                        Some(c) => {
+                            code_ptr = c.as_ptr();
+                        }
+                        None => return None,
+                    }
                 }
                 pc = 0;
             }
             FOp::Ret => {
-                let v = r[a];
+                // SAFETY: `fr.base < base` (invariant), so `fr.base + 256 <= regs_len`
+                // already holds; no grow needed.
+                let v = unsafe { *rp.add(a) };
                 match frames.pop() {
                     None => return Some(v),
                     Some(fr) => {
-                        // The result lands on the callee's first register:
-                        // the caller's `Call` `a`/`d`.
-                        r[0] = v;
+                        // The result lands at the callee's first register slot
+                        // (rp == regs_ptr + base, the callee's window base).
+                        // This is regs[caller_base + call_a], which is exactly
+                        // where the caller expects its result (d == a).
+                        unsafe { *rp = v };
                         if fr.f != f {
                             f = fr.f;
-                            code = code_at(table, f)?;
+                            match code_at(table, f) {
+                                Some(c) => {
+                                    code_ptr = c.as_ptr();
+                                }
+                                None => return None,
+                            }
                         }
                         pc = fr.pc as usize;
                         base = fr.base;
-                        r = window(regs, base);
+                        rp = unsafe { regs_ptr.add(base) };
                     }
                 }
             }
@@ -849,19 +895,6 @@ fn run(
 #[inline(never)]
 fn code_at(table: &[PureSlot], f: u32) -> Option<&[FIns]> {
     Some(&pure_code(table, f)?.code)
-}
-
-/// The 256 registers a frame at `base` can name (a `u8` index needs no
-/// bounds check), growing `regs` to hold them.
-#[inline(always)]
-fn window(regs: &mut Vec<i64>, base: usize) -> &mut [i64; 256] {
-    let end = base + 256;
-    if regs.len() < end {
-        grow(regs, end);
-    }
-    (&mut regs[base..end])
-        .try_into()
-        .expect("window is 256 registers")
 }
 
 #[cold]
