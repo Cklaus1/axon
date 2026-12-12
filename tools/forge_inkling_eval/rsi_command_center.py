@@ -306,16 +306,86 @@ def collect_command_center(
         "status": (metal_cycle or {}).get("status") or ("PASS" if (metal_evo and not metal_evo.get("error")) else "MISSING"),
     }
 
-    # 6. Fusen Router tool-canary & WeightLab /metrics (read-only, GPU 0 only)
+    # 6. Fusen Router tool-canary + live CereWorld POST + Graft + MiCode config-drift gate (GPU 0 only)
+    pointer = _read_json(forge_dir / "telemetry" / "active_model_pointer.json") or {}
+    expected_model = str(pointer.get("model") or "cereworld").strip()
+    expected_router_url = str(pointer.get("router_url") or "http://127.0.0.1:18496").rstrip("/")
     router_info: dict[str, Any] = {"checked": False}
     weightlab_info: dict[str, Any] = {"checked": False}
+    cereworld_gate: dict[str, Any] = {
+        "checked": False,
+        "expected_model": expected_model,
+        "pointer_present": bool(pointer),
+        "config_aligned": False,
+        "models_listed_ok": False,
+        "post_chat_ok": False,
+        "graft_loaded": False,
+        "ok": False,
+    }
+    # Audit MiCode user/root configs for drift away from the active latest model pointer.
+    cfg_paths = [Path("/root/.micode/config.toml"), Path("/home/cklaus/.micode/config.toml")]
+    cfg_hits = 0
+    cfg_checked = 0
+    for cp in cfg_paths:
+        if cp.is_file():
+            cfg_checked += 1
+            try:
+                txt = cp.read_text(encoding="utf-8", errors="replace")
+                if f'model = "{expected_model}"' in txt and expected_router_url in txt:
+                    cfg_hits += 1
+            except OSError:
+                pass
+    cereworld_gate["config_aligned"] = cfg_checked > 0 and cfg_hits == cfg_checked
+    cereworld_gate["configs_aligned_count"] = f"{cfg_hits}/{cfg_checked}"
+
     if check_live_http:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:18496/v1/fusen/tool-canary", timeout=2) as resp:
+            with urllib.request.urlopen(f"{expected_router_url}/v1/fusen/tool-canary", timeout=2) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             router_info = {"checked": True, "tool_canary_ok": bool(body.get("ok"))}
         except Exception as exc:
             router_info = {"checked": True, "tool_canary_ok": False, "error": str(exc)[:100]}
+
+        cereworld_gate["checked"] = True
+        try:
+            with urllib.request.urlopen(f"{expected_router_url}/v1/models", timeout=2) as resp:
+                mbody = json.loads(resp.read().decode("utf-8"))
+            ids = {str(m.get("id") or "") for m in (mbody.get("data") or []) if isinstance(m, dict)}
+            cereworld_gate["models_listed_ok"] = expected_model in ids
+        except Exception as exc:
+            cereworld_gate["models_error"] = str(exc)[:100]
+
+        try:
+            probe_req = urllib.request.Request(
+                f"{expected_router_url}/v1/chat/completions",
+                data=json.dumps({
+                    "model": expected_model,
+                    "messages": [{"role": "user", "content": "ok"}],
+                    "max_tokens": 1,
+                    "stream": False,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(probe_req, timeout=8) as resp:
+                cereworld_gate["post_chat_ok"] = int(getattr(resp, "status", 0)) == 200
+        except Exception as exc:
+            cereworld_gate["post_chat_error"] = str(exc)[:100]
+
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18499/health", timeout=2) as resp:
+                hbody = json.loads(resp.read().decode("utf-8"))
+            cereworld_gate["graft_loaded"] = bool((hbody.get("cereworld_graft") or {}).get("loaded"))
+        except Exception as exc:
+            cereworld_gate["graft_error"] = str(exc)[:100]
+
+        cereworld_gate["ok"] = bool(
+            cereworld_gate["pointer_present"]
+            and cereworld_gate["config_aligned"]
+            and cereworld_gate["models_listed_ok"]
+            and cereworld_gate["post_chat_ok"]
+            and cereworld_gate["graft_loaded"]
+        )
         try:
             with urllib.request.urlopen("http://127.0.0.1:18495/metrics", timeout=2) as resp:
                 wl = json.loads(resp.read().decode("utf-8"))
@@ -348,6 +418,7 @@ def collect_command_center(
         "loopgate_rsi": loopgate_info,
         "cere_master_rsi": cere_info,
         "fusen_router": router_info,
+        "cereworld_model_gate": cereworld_gate,
         "weightlab": weightlab_info,
         "rlvr_contamination": rlvr_contamination,
         "causal_dispatch": causal_dispatch,
@@ -379,6 +450,8 @@ def render_markdown(snap: dict[str, Any]) -> str:
     cg = (snap.get("lora_canary_gate") or {}).get("verdict") or {}
     rl_clean_ok = bool(rl.get("clean") is True and int(rl.get("contamination_hits") or 0) == 0)
     rl_badge = "OK" if rl_clean_ok else ("MISSING" if not rl else "ALERT")
+    cw = snap.get("cereworld_model_gate") or {}
+    cw_badge = "OK" if cw.get("ok") else ("WARN" if cw.get("checked") else "UNCHECKED")
     lines = [
         "# Axon & CERE RSI Command Center",
         "",
@@ -394,6 +467,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Loopgate RSI | `cycle={lg.get('cycle_id')}` `brier={lg.get('brier_before')}->{lg.get('brier_after')}` `promoted={lg.get('promoted')}` | `{lg.get('status')}` |",
         f"| CERE Master RSI | `cycle={ce.get('cycle_id')}` `causal_queue={ce.get('causal_verification_queue_total')}` | `{'OK' if ce.get('present') else 'MISSING'}` |",
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
+        f"| CereWorld Latest-Model Gate | `model={cw.get('expected_model')}` `post_ok={cw.get('post_chat_ok')}` `graft={cw.get('graft_loaded')}` `cfgs={cw.get('configs_aligned_count')}` | `{cw_badge}` |",
         f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('OK (cpu-coexist)' if (wl.get('ok') and str(wl.get('device', '')) == 'cpu') else ('WARN' if wl.get('checked') else 'UNCHECKED'))}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",

@@ -3357,6 +3357,8 @@ def resolve_gpu0_target_model(requested_model: str) -> str:
     _CEREWORLD_ALIASES = frozenset({
         "cereworld", "cereworld-fast", "cereworld-max",
         "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+        "fusen", "fusen-fast", "fusen-max", "fusen-local",
+        "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
     })
     if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
         return adapter

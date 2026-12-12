@@ -116,9 +116,11 @@ def ensure_cargo_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     # Note: micode reads MICODE_PROVIDER_BASE_URL directly (ignoring ANTHROPIC_BASE_URL),
     # and without the three suppression flags it writes `.micode/` into the git worktree,
     # tripping Gate #1's strict single-file diff scope check.
-    gateway_url = env.get("MICODE_PROVIDER_BASE_URL") or env.get("ANTHROPIC_BASE_URL") or "http://127.0.0.1:3456"
+    gateway_url = env.get("MICODE_PROVIDER_BASE_URL") or env.get("ANTHROPIC_BASE_URL") or "http://127.0.0.1:18496"
+    env.setdefault("MICODE_PROVIDER", "openai")
     env["ANTHROPIC_BASE_URL"] = gateway_url
     env["MICODE_PROVIDER_BASE_URL"] = gateway_url
+    env.setdefault("MICODE_PROVIDER_MODEL", "cereworld")
     if not env.get("ANTHROPIC_API_KEY"):
         env["ANTHROPIC_API_KEY"] = "dummy-not-a-real-key"
     env.setdefault("MICODE_SESSION_LOG", "0")
@@ -1122,7 +1124,7 @@ def process_single_ticket(
             "--effort",
             "low",
             "--model",
-            "claude-fusen-local",
+            "cereworld",
             "--",
             prompt,
         ]

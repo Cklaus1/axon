@@ -777,7 +777,7 @@ def propose_micode_pr_for_ticket(
                 "--effort",
                 "low",
                 "--model",
-                "claude-fusen-local",
+                "cereworld",
                 "--",
                 prompt,
             ],

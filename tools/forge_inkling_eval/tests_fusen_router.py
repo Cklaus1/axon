@@ -719,9 +719,11 @@ class Gpu0TargetAndTokenClampTests(unittest.TestCase):
                           "cereworld-local", "claude-cereworld", "claude-fusen-cereworld"):
                 self.assertEqual(fr.resolve_gpu0_target_model(alias), "Qwen4-35B-A3B", alias)
             self.assertEqual(fr.resolve_gpu0_target_model("claude-fusen-local"), "Qwen4-35B-A3B")
-        # Env explicitly set: override is honored.
+        # Env explicitly set: override is honored for both cereworld* AND fusen* aliases.
         with mock.patch.dict(os.environ, {"FUSEN_GPU0_CEREWORLD_ADAPTER": "cereworld-full40-v3"}, clear=True):
             self.assertEqual(fr.resolve_gpu0_target_model("cereworld"), "cereworld-full40-v3")
+            self.assertEqual(fr.resolve_gpu0_target_model("fusen"), "cereworld-full40-v3")
+            self.assertEqual(fr.resolve_gpu0_target_model("claude-fusen-local"), "cereworld-full40-v3")
             self.assertEqual(fr.resolve_gpu0_target_model("Qwen4-35B-A3B"), "Qwen4-35B-A3B")
 
     def test_sanitize_qwen4_payload_clamps_max_tokens_openai(self) -> None:

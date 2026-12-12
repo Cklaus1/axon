@@ -50,6 +50,8 @@ DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
 DEFAULT_CEREWORLD_ROUTER_URL = "http://127.0.0.1:18496"
 DEFAULT_CEREWORLD_MODEL = "cereworld"
+DEFAULT_ACTIVE_MODEL_POINTER = DEFAULT_FORGE_DIR / "telemetry" / "active_model_pointer.json"
+DEFAULT_TRAJECTORY_JSONL = DEFAULT_FORGE_DIR / "trainloop-intake" / "micode_exec_trajectories.jsonl"
 DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
 DEFAULT_CODING_SUPER_ENGRAM = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/engram_hot.json")
 
@@ -837,26 +839,72 @@ def _run_dual_review(
             pass
 
 
+def _load_active_model_pointer(
+    pointer_path: Path = DEFAULT_ACTIVE_MODEL_POINTER,
+) -> tuple[str, str]:
+    """Read canonical `(router_url, model)` from `active_model_pointer.json` with safe fallback."""
+    try:
+        if pointer_path.is_file():
+            data = json.loads(pointer_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                url = str(data.get("router_url") or DEFAULT_CEREWORLD_ROUTER_URL).strip()
+                mdl = str(data.get("model") or DEFAULT_CEREWORLD_MODEL).strip()
+                if url and mdl:
+                    return url, mdl
+    except Exception:
+        pass
+    return DEFAULT_CEREWORLD_ROUTER_URL, DEFAULT_CEREWORLD_MODEL
+
+
+_MICODE_RSI_FLAGS_CACHE: dict[str, bool] = {}
+
+
+def _micode_supports_rsi_flags(micode_bin: Path) -> bool:
+    """Return True if `micode exec --help` advertises native `--verify-cmd` / `--context-map`."""
+    key = str(micode_bin)
+    if key in _MICODE_RSI_FLAGS_CACHE:
+        return _MICODE_RSI_FLAGS_CACHE[key]
+    ok = False
+    try:
+        cp = subprocess.run(
+            [str(micode_bin), "exec", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        help_text = (cp.stdout or "") + (cp.stderr or "")
+        ok = "--verify-cmd" in help_text and "--context-map" in help_text and "--export-trajectory" in help_text
+    except Exception:
+        ok = False
+    _MICODE_RSI_FLAGS_CACHE[key] = ok
+    return ok
+
+
 def _build_micode_cereworld_env(
     base_env: dict[str, str] | None = None,
     model: str | None = None,
-    router_url: str = DEFAULT_CEREWORLD_ROUTER_URL,
+    router_url: str | None = None,
 ) -> dict[str, str]:
     """Build subprocess env for `micode exec` targeting the local CereWorld/Fusen router (`:18496`).
 
-    Preserves explicit non-GPU-1 overrides, strictly refuses GPU-1 endpoints (`:18307`, `:18308`,
-    `cere-t4`, `gpu1`), and defaults to OpenAI-wire `cereworld` on `http://127.0.0.1:18496` so
-    headless runs never inherit a stale `:3456` config.
+    Reads canonical `active_model_pointer.json`, preserves explicit non-GPU-1 overrides, strictly
+    refuses GPU-1 endpoints (`:18307`, `:18308`, `cere-t4`, `gpu1`), and disables noisy headless
+    skill/session/trust-case side effects so local 35B runs stay fast and repo-clean.
     """
+    ptr_url, ptr_model = _load_active_model_pointer()
     env = _build_tool_env(base_env)
-    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url).strip()
+    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or ptr_url).strip()
     url_lower = effective_url.lower()
     for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
         if forbidden in url_lower:
             raise ValueError(f"refusing GPU-1 MICODE_PROVIDER_BASE_URL containing {forbidden!r}: {effective_url}")
     env.setdefault("MICODE_PROVIDER", "openai")
     env["MICODE_PROVIDER_BASE_URL"] = effective_url
-    env["MICODE_PROVIDER_MODEL"] = (model or env.get("MICODE_PROVIDER_MODEL") or DEFAULT_CEREWORLD_MODEL).strip()
+    env["MICODE_PROVIDER_MODEL"] = (model or env.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
+    env.setdefault("MICODE_SESSION_LOG", "0")
+    env.setdefault("MICODE_SKILLS_BUILTINS", "off")
+    env.setdefault("MICODE_CAPTURE_TRUST_CASES", "off")
     return env
 
 
@@ -866,9 +914,32 @@ def _default_invoke_micode(
     timeout_s: int,
     micode_bin: Path = DEFAULT_MICODE_BIN,
     model: str | None = None,
+    verify_cmd: str | None = None,
+    files: Sequence[str] | None = None,
+    trajectory_path: Path | None = None,
 ) -> tuple[int, str, str]:
-    effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or DEFAULT_CEREWORLD_MODEL).strip()
-    cmd = [str(micode_bin), "exec", "--format", "jsonl", "--model", effective_model, prompt]
+    _ptr_url, ptr_model = _load_active_model_pointer()
+    effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
+    cmd = [
+        str(micode_bin),
+        "--no-skills",
+        "--no-mcp",
+        "--model",
+        effective_model,
+        "exec",
+        "--format",
+        "jsonl",
+    ]
+    if _micode_supports_rsi_flags(micode_bin):
+        if verify_cmd:
+            cmd.extend(["--verify-cmd", verify_cmd, "--max-verify-retries", "2"])
+        if files:
+            existing = [f for f in files if (repo / f).is_file()]
+            if existing:
+                cmd.extend(["--context-map", ",".join(existing[:8])])
+        if trajectory_path is not None:
+            cmd.extend(["--export-trajectory", str(trajectory_path)])
+    cmd.append(prompt)
     try:
         env = _build_micode_cereworld_env(model=effective_model)
         cp = subprocess.run(
@@ -2105,7 +2176,19 @@ def run_micode_first(
     t0 = time.monotonic()
     baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
     baseline_hashes = _snapshot_file_hashes(repo, baseline_dirty)
-    invoker = invoke_fn or (lambda pr, rp, to: _default_invoke_micode(pr, rp, to, micode_bin=micode_bin, model=model))
+    traj_out = DEFAULT_TRAJECTORY_JSONL if forge_dir == DEFAULT_FORGE_DIR else None
+    invoker = invoke_fn or (
+        lambda pr, rp, to: _default_invoke_micode(
+            pr,
+            rp,
+            to,
+            micode_bin=micode_bin,
+            model=model,
+            verify_cmd=verify_cmd,
+            files=files,
+            trajectory_path=traj_out,
+        )
+    )
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
     reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
     differ = diff_fn or _git_diff_files

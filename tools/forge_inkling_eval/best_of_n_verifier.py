@@ -134,11 +134,15 @@ def _run_one_candidate(
         env = dict(os.environ)
         if Path("/root/.cargo/bin").is_dir() and "/root/.cargo/bin" not in env.get("PATH", ""):
             env["PATH"] = f"/root/.cargo/bin:{env.get('PATH', '')}"
-        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
-        env.setdefault("ANTHROPIC_API_KEY", "any-key")
+        env.setdefault("MICODE_PROVIDER", "openai")
+        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:18496")
+        env.setdefault("MICODE_PROVIDER_MODEL", micode_model)
+        env.setdefault("MICODE_SESSION_LOG", "0")
+        env.setdefault("MICODE_SKILLS_BUILTINS", "off")
+        env.setdefault("MICODE_CAPTURE_TRUST_CASES", "off")
         try:
             proc = subprocess.run(
-                [micode_bin, "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", prompt],
+                [micode_bin, "--no-skills", "--no-mcp", "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", prompt],
                 cwd=str(wt_dir),
                 env=env,
                 capture_output=True,
@@ -216,7 +220,7 @@ def run_best_of_n(
     test_cmds: list[str],
     n: int = 4,
     micode_bin: str = DEFAULT_MICODE_BIN,
-    micode_model: str = "claude-fusen-local",
+    micode_model: str = "cereworld",
     exec_fn: Callable[[str, Path, int], tuple[int, str]] | None = None,
     apply_winner: bool = True,
     harvest_grpo: bool = True,

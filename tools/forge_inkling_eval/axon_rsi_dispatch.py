@@ -106,7 +106,7 @@ def run_rsi_dispatch(
     target_files: list[Path],
     test_cmds: list[str],
     micode_bin: str = DEFAULT_MICODE_BIN,
-    micode_model: str = "claude-fusen-local",
+    micode_model: str = "cereworld",
     neon_endpoint: str = ndv.DEFAULT_ENDPOINT,
     neon_timeout_s: int = 240,
     dual_review: bool = False,
@@ -214,10 +214,14 @@ def _run_rsi_dispatch_inner(
         if exec_fn is not None:
             return exec_fn(prompt_text, work_repo)
         env = dict(os.environ)
-        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:3456")
-        env.setdefault("ANTHROPIC_API_KEY", "any-key")
+        env.setdefault("MICODE_PROVIDER", "openai")
+        env.setdefault("MICODE_PROVIDER_BASE_URL", "http://127.0.0.1:18496")
+        env.setdefault("MICODE_PROVIDER_MODEL", micode_model)
+        env.setdefault("MICODE_SESSION_LOG", "0")
+        env.setdefault("MICODE_SKILLS_BUILTINS", "off")
+        env.setdefault("MICODE_CAPTURE_TRUST_CASES", "off")
         proc = subprocess.run(
-            [micode_bin, "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", prompt_text],
+            [micode_bin, "--no-skills", "--no-mcp", "--model", micode_model, "exec", "--mode", "auto", "--format", "jsonl", prompt_text],
             cwd=str(work_repo),
             env=env,
             capture_output=True,
