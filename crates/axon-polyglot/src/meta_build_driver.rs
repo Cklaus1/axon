@@ -1207,3 +1207,152 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+// ============================================================================
+// Wave F5: Content-Addressed Incremental Object Cache + Structured JSON
+//          Diagnostics & Standardized `axon.rsi.trajectory/1` Receipts
+// ============================================================================
+
+/// Content-addressed on-disk cache for relocatable ELF `.o` artifacts keyed by
+/// `SHA-256(target \0 flags \0 source)`.
+#[derive(Debug, Clone)]
+pub struct ContentAddressedObjCache {
+    cache_dir: PathBuf,
+}
+
+impl ContentAddressedObjCache {
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self { cache_dir: cache_dir.into() }
+    }
+
+    pub fn compute_key(source: &str, target: &str, flags: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(target.as_bytes());
+        h.update(b"\0");
+        h.update(flags.as_bytes());
+        h.update(b"\0");
+        h.update(source.as_bytes());
+        let digest = h.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    fn key_path(&self, key: &str) -> Option<PathBuf> {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(self.cache_dir.join(format!("{key}.o")))
+    }
+
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.key_path(key)?;
+        fs::read(path).ok()
+    }
+
+    pub fn put(&self, key: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let path = self.key_path(key).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid cache key: expected non-empty hex digest",
+            )
+        })?;
+        fs::create_dir_all(&self.cache_dir)?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self.cache_dir.join(format!(
+            "{key}.o.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(path)
+    }
+}
+
+/// Machine-readable structured diagnostic (`axon.polyglot.diag/1`) for humans & coding agents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolyglotDiagnostic {
+    pub schema: String,
+    pub code: String,
+    pub severity: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub message: String,
+}
+
+/// Standardized native compilation & cache trajectory receipt (`axon.rsi.trajectory/1`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolyglotTrajectoryReceipt {
+    pub schema: String,
+    pub source_sha256: String,
+    pub target: String,
+    pub cache_hit: bool,
+    pub compile_us: u64,
+    pub code_bytes: usize,
+    pub external_tools_invoked: Vec<String>,
+}
+
+#[cfg(test)]
+mod wave_f5_meta_build_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_f5_incremental_obj_cache_and_structured_diag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "axon_polyglot_obj_cache_f5_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let cache = ContentAddressedObjCache::new(&tmp);
+        let key = ContentAddressedObjCache::compute_key(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "x86_64-unknown-linux-gnu",
+            "-O3",
+        );
+        assert_eq!(key.len(), 64);
+        assert!(cache.get(&key).is_none(), "cold lookup must miss");
+
+        let obj_bytes = b"\x7fELF_AXON_OBJ_F5_TEST".to_vec();
+        let written = cache.put(&key, &obj_bytes).expect("put should succeed");
+        assert!(written.exists());
+        assert_eq!(cache.get(&key), Some(obj_bytes.clone()), "warm lookup must hit identically");
+        assert!(cache.put("../escape", &obj_bytes).is_err(), "path traversal key must be rejected");
+
+        let diag = PolyglotDiagnostic {
+            schema: "axon.polyglot.diag/1".into(),
+            code: "E_POLY_TYPE_001".into(),
+            severity: "error".into(),
+            file: "kernel.py".into(),
+            line: 12,
+            col: 5,
+            message: "expected f64 operand".into(),
+        };
+        let diag_json = serde_json::to_string(&diag).unwrap();
+        let diag_rt: PolyglotDiagnostic = serde_json::from_str(&diag_json).unwrap();
+        assert_eq!(diag_rt, diag);
+        assert_eq!(diag_rt.schema, "axon.polyglot.diag/1");
+
+        let traj = PolyglotTrajectoryReceipt {
+            schema: "axon.rsi.trajectory/1".into(),
+            source_sha256: key,
+            target: "x86_64-unknown-linux-gnu".into(),
+            cache_hit: true,
+            compile_us: 42,
+            code_bytes: obj_bytes.len(),
+            external_tools_invoked: Vec::new(),
+        };
+        let traj_json = serde_json::to_string(&traj).unwrap();
+        let traj_rt: PolyglotTrajectoryReceipt = serde_json::from_str(&traj_json).unwrap();
+        assert_eq!(traj_rt, traj);
+        assert_eq!(traj_rt.schema, "axon.rsi.trajectory/1");
+        assert!(traj_rt.external_tools_invoked.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

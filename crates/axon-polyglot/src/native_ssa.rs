@@ -2171,3 +2171,255 @@ mod dom_tree_tests {
     }
 }
 
+// ============================================================================
+// Wave F5: Exact IEEE-754 FP Strength-Reduction, FloatConst Hoisting &
+//          Function-Scoped PolyModule IR Patch API
+// ============================================================================
+
+/// Returns true iff `c` is an exact finite non-zero normal IEEE-754 power of two
+/// whose reciprocal `1.0 / c` is also an exact normal finite power of two
+/// (so `x / c === x * (1.0 / c)` bit-for-bit under IEEE-754 RNE).
+#[inline]
+fn is_exact_f64_pow2(c: f64) -> bool {
+    if !c.is_finite() || c == 0.0 {
+        return false;
+    }
+    let bits = c.to_bits();
+    let mantissa = bits & 0x000F_FFFF_FFFF_FFFF;
+    let exp = (bits >> 52) & 0x7FF;
+    mantissa == 0 && (2..=2045).contains(&exp) && (1.0 / c).is_finite()
+}
+
+fn entry_const_insert_pos(entry: &SsaBlock) -> usize {
+    entry
+        .insts
+        .iter()
+        .take_while(|i| matches!(i.rhs, SsaRhs::Param(_)))
+        .count()
+}
+
+/// Exact IEEE-754 FP strength reduction on flat SSA (`SsaFunction`):
+///   - `2.0 * x` or `x * 2.0` -> `x + x` (bit-exact in IEEE-754)
+///   - `x / (exact pow2 c)` -> `x * (1.0 / c)` (bit-exact in IEEE-754, hoisting `1.0 / c` to entry)
+pub fn optimize_fp_strength_reduce_ssa(func: &mut SsaFunction) -> usize {
+    if func.blocks.is_empty() {
+        return 0;
+    }
+    let mut f64_consts: HashMap<VReg, f64> = HashMap::new();
+    // Map `bits -> (vreg, def_idx_in_entry)` where `def_idx = 0` for hoisted entry consts
+    // spliced at `entry_const_insert_pos`, guaranteeing dominance over every non-Param inst.
+    let mut entry_bits_to_vreg: HashMap<u64, (VReg, usize)> = HashMap::new();
+    for (bb_idx, blk) in func.blocks.iter().enumerate() {
+        for (inst_idx, inst) in blk.insts.iter().enumerate() {
+            if inst.ty == PolyType::F64 {
+                if let (Some(dst), SsaRhs::FloatConst(bits)) = (inst.dst, &inst.rhs) {
+                    f64_consts.insert(dst, f64::from_bits(*bits));
+                    if bb_idx == 0 {
+                        entry_bits_to_vreg.entry(*bits).or_insert((dst, inst_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rewrites = 0usize;
+    let mut new_entry_consts: Vec<SsaInst> = Vec::new();
+    for (bb_idx, blk) in func.blocks.iter_mut().enumerate() {
+        for (inst_idx, inst) in blk.insts.iter_mut().enumerate() {
+            if inst.ty != PolyType::F64 {
+                continue;
+            }
+            match inst.rhs {
+                SsaRhs::Bin(BinOp::Mul, l, r) => {
+                    if f64_consts.get(&l) == Some(&2.0) {
+                        inst.rhs = SsaRhs::Bin(BinOp::Add, r, r);
+                        rewrites += 1;
+                    } else if f64_consts.get(&r) == Some(&2.0) {
+                        inst.rhs = SsaRhs::Bin(BinOp::Add, l, l);
+                        rewrites += 1;
+                    }
+                }
+                SsaRhs::Bin(BinOp::Div, l, r) => {
+                    if let Some(&c) = f64_consts.get(&r) {
+                        if is_exact_f64_pow2(c) {
+                            let inv_bits = (1.0 / c).to_bits();
+                            let inv_vreg = match entry_bits_to_vreg.get(&inv_bits).copied() {
+                                Some((existing, def_idx)) if bb_idx > 0 || def_idx < inst_idx => {
+                                    existing
+                                }
+                                _ => {
+                                    let v = func.next_vreg;
+                                    func.next_vreg += 1;
+                                    // Spliced at `entry_const_insert_pos` (before all compute insts).
+                                    entry_bits_to_vreg.insert(inv_bits, (v, 0));
+                                    f64_consts.insert(v, 1.0 / c);
+                                    new_entry_consts.push(SsaInst {
+                                        dst: Some(v),
+                                        ty: PolyType::F64,
+                                        rhs: SsaRhs::FloatConst(inv_bits),
+                                        side_effect: false,
+                                    });
+                                    v
+                                }
+                            };
+                            inst.rhs = SsaRhs::Bin(BinOp::Mul, l, inv_vreg);
+                            rewrites += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !new_entry_consts.is_empty() {
+        let pos = entry_const_insert_pos(&func.blocks[0]);
+        func.blocks[0].insts.splice(pos..pos, new_entry_consts);
+    }
+    rewrites
+}
+
+/// Hoist duplicate `SsaRhs::FloatConst(bits)` materializations out of non-entry blocks
+/// (`bb_idx > 0`) into the entry block (`func.blocks[0]`), rewriting each hoisted site
+/// in-place to `SsaRhs::Copy(entry_vreg)` while preserving SSA dominance.
+pub fn hoist_float_consts_to_entry(func: &mut SsaFunction) -> usize {
+    if func.blocks.len() <= 1 {
+        return 0;
+    }
+    let mut entry_bits_to_vreg: HashMap<(u64, PolyType), VReg> = HashMap::new();
+    for inst in &func.blocks[0].insts {
+        if let (Some(dst), SsaRhs::FloatConst(bits)) = (inst.dst, &inst.rhs) {
+            entry_bits_to_vreg.entry((*bits, inst.ty)).or_insert(dst);
+        }
+    }
+
+    let mut hoisted = 0usize;
+    let mut new_entry_consts: Vec<SsaInst> = Vec::new();
+    for blk in func.blocks.iter_mut().skip(1) {
+        for inst in &mut blk.insts {
+            if let (Some(_), SsaRhs::FloatConst(bits)) = (inst.dst, &inst.rhs) {
+                let key = (*bits, inst.ty);
+                let entry_vreg = if let Some(&existing) = entry_bits_to_vreg.get(&key) {
+                    existing
+                } else {
+                    let v = func.next_vreg;
+                    func.next_vreg += 1;
+                    entry_bits_to_vreg.insert(key, v);
+                    new_entry_consts.push(SsaInst {
+                        dst: Some(v),
+                        ty: inst.ty,
+                        rhs: SsaRhs::FloatConst(key.0),
+                        side_effect: false,
+                    });
+                    v
+                };
+                inst.rhs = SsaRhs::Copy(entry_vreg);
+                hoisted += 1;
+            }
+        }
+    }
+
+    if !new_entry_consts.is_empty() {
+        let pos = entry_const_insert_pos(&func.blocks[0]);
+        func.blocks[0].insts.splice(pos..pos, new_entry_consts);
+    }
+    hoisted
+}
+
+/// Function-scoped IR patch API for coding agents & RSI tools:
+/// replaces a single `PolyFunction` inside `PolyModule` by exact name without text-level edits.
+pub fn replace_function_in_poly_module(
+    module: &mut PolyModule,
+    new_func: PolyFunction,
+) -> std::result::Result<(), String> {
+    let target_name = new_func.name.clone();
+    if let Some(slot) = module.functions.iter_mut().find(|f| f.name == target_name) {
+        *slot = new_func;
+        Ok(())
+    } else {
+        Err(format!(
+            "function `{target_name}` not found in PolyModule `{}`",
+            module.name
+        ))
+    }
+}
+
+#[cfg(test)]
+mod wave_f5_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_f5_fp_strength_reduce_and_function_ir_patch() {
+        // 1. Build a 2-block SsaFunction with:
+        //    - 2.0 * x -> x + x
+        //    - x / 4.0 -> x * 0.25 (exact pow2)
+        //    - x / 3.0 -> untouched (non-pow2)
+        //    - duplicate FloatConst in block 1 -> hoisted to block 0
+        let mut func = SsaFunction {
+            name: "fp_opt_kernel".into(),
+            params: vec![Param { name: "x".into(), ty: PolyType::F64, noalias: false }],
+            ret_type: PolyType::F64,
+            blocks: vec![
+                SsaBlock {
+                    id: 0,
+                    insts: vec![
+                        SsaInst { dst: Some(0), ty: PolyType::F64, rhs: SsaRhs::Param(0), side_effect: false },
+                        SsaInst { dst: Some(1), ty: PolyType::F64, rhs: SsaRhs::FloatConst(2.0f64.to_bits()), side_effect: false },
+                        SsaInst { dst: Some(2), ty: PolyType::F64, rhs: SsaRhs::FloatConst(4.0f64.to_bits()), side_effect: false },
+                        SsaInst { dst: Some(3), ty: PolyType::F64, rhs: SsaRhs::FloatConst(3.0f64.to_bits()), side_effect: false },
+                        SsaInst { dst: Some(4), ty: PolyType::F64, rhs: SsaRhs::Bin(BinOp::Mul, 1, 0), side_effect: false },
+                        SsaInst { dst: Some(5), ty: PolyType::F64, rhs: SsaRhs::Bin(BinOp::Div, 4, 2), side_effect: false },
+                        SsaInst { dst: Some(6), ty: PolyType::F64, rhs: SsaRhs::Bin(BinOp::Div, 5, 3), side_effect: false },
+                    ],
+                    term: SsaTerm::Jump(1),
+                },
+                SsaBlock {
+                    id: 1,
+                    insts: vec![
+                        SsaInst { dst: Some(7), ty: PolyType::F64, rhs: SsaRhs::FloatConst(0.5f64.to_bits()), side_effect: false },
+                        SsaInst { dst: Some(8), ty: PolyType::F64, rhs: SsaRhs::Bin(BinOp::Add, 6, 7), side_effect: false },
+                    ],
+                    term: SsaTerm::Return(Some(8)),
+                },
+            ],
+            next_vreg: 9,
+        };
+
+        let rewrites = optimize_fp_strength_reduce_ssa(&mut func);
+        assert_eq!(rewrites, 2, "expected 2 rewrites (2.0*x and x/4.0)");
+
+        let inst4 = func.blocks[0].insts.iter().find(|i| i.dst == Some(4)).unwrap();
+        assert_eq!(inst4.rhs, SsaRhs::Bin(BinOp::Add, 0, 0), "2.0 * x must become x + x");
+
+        let inst5 = func.blocks[0].insts.iter().find(|i| i.dst == Some(5)).unwrap();
+        match inst5.rhs {
+            SsaRhs::Bin(BinOp::Mul, 4, inv_v) => {
+                let inv_def = func.blocks[0].insts.iter().find(|i| i.dst == Some(inv_v)).unwrap();
+                assert_eq!(inv_def.rhs, SsaRhs::FloatConst(0.25f64.to_bits()));
+            }
+            ref other => panic!("expected Mul(4, inv_0.25), got {other:?}"),
+        }
+
+        let inst6 = func.blocks[0].insts.iter().find(|i| i.dst == Some(6)).unwrap();
+        assert_eq!(inst6.rhs, SsaRhs::Bin(BinOp::Div, 5, 3), "x / 3.0 must stay untouched");
+
+        let hoisted = hoist_float_consts_to_entry(&mut func);
+        assert_eq!(hoisted, 1, "expected 1 hoisted FloatConst from block 1");
+        let inst7 = func.blocks[1].insts.iter().find(|i| i.dst == Some(7)).unwrap();
+        assert!(matches!(inst7.rhs, SsaRhs::Copy(_)), "hoisted FloatConst must become Copy");
+
+        // 2. Function-scoped PolyModule IR patch API
+        let mut poly_mod = crate::parse_python("f5_mod", "def f(x: int) -> int:\n    return x + 1\n").unwrap();
+        let replacement = crate::parse_python("f5_mod", "def f(x: int) -> int:\n    return x + 42\n")
+            .unwrap()
+            .functions
+            .remove(0);
+        replace_function_in_poly_module(&mut poly_mod, replacement).unwrap();
+        let missing = crate::parse_python("f5_mod", "def nonexistent(x: int) -> int:\n    return x\n")
+            .unwrap()
+            .functions
+            .remove(0);
+        assert!(replace_function_in_poly_module(&mut poly_mod, missing).is_err());
+    }
+}
+
