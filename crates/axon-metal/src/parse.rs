@@ -273,6 +273,7 @@ impl Parser {
     fn parse_addr_space(name: &str) -> Option<AddrSpace> {
         match name {
             "global" => Some(AddrSpace::Global),
+            "flat" => Some(AddrSpace::Flat),
             "lds" => Some(AddrSpace::Lds),
             "shared" | "smem" => Some(AddrSpace::Shared),
             "tmem" => Some(AddrSpace::Tmem),
@@ -634,6 +635,23 @@ impl Parser {
                     node.class = cls_opt;
                 }
                 node.pin = pin;
+                if let Some(ref sc) = sched {
+                    if let Some((_, ref mut tk)) = node.out_token {
+                        match tk {
+                            TokenKind::SbWr { bar } => {
+                                if let Some(wb) = sc.wr_bar {
+                                    *bar = wb;
+                                }
+                            }
+                            TokenKind::SbRd { bar } => {
+                                if let Some(rb) = sc.rd_bar {
+                                    *bar = rb;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 node.sched = sched;
                 self.expect(&Tok::Semi)?;
                 pre.push(node);
@@ -893,7 +911,7 @@ impl Parser {
                     lane_injective: true,
                 },
             );
-            if target == TargetArch::Gfx1151 && space == AddrSpace::Global {
+            if target == TargetArch::Gfx1151 && matches!(space, AddrSpace::Global | AddrSpace::Flat) {
                 n.out_token = Some((dst_id.to_string(), TokenKind::Vs { seq: self.seq }));
             } else {
                 n.out_token = Some((dst_id.to_string(), TokenKind::SbRd { bar: 0 }));

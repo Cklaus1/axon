@@ -107,8 +107,14 @@ struct VerifyEnv {
     pending_vals: HashMap<String, String>,
     /// Tainted memory base pointers (when a secret is stored to a base, loads from it inherit secret taint!)
     secret_mem_bases: HashSet<String>,
-    /// Pinned physical registers in current lexical scope (reg_name -> value_id)
+    /// Pinned physical register slots in current lexical scope (canonical_slot -> value_id)
     pinned_regs: HashMap<String, String>,
+    /// Value id -> canonical physical register slots pinned to that value (`V3`/`V7`/`V12`)
+    val_pins: HashMap<String, Vec<String>>,
+    /// Canonical register slots guarded by a live SASS `SbRd` WAR token (slot -> token_name)
+    pending_src_reads: HashMap<String, String>,
+    /// Address space of pending async load tokens (token_name -> AddrSpace) for `V5` cross-space aliasing
+    pending_load_spaces: HashMap<String, AddrSpace>,
     /// x86_64 AVX upper-YMM CFG typestate (`V8`)
     avx_state: AvxState,
     /// Depth inside divergent `mask` / `while.mask` blocks (`V6`)
@@ -131,6 +137,9 @@ impl VerifyEnv {
             pending_vals: HashMap::new(),
             secret_mem_bases: HashSet::new(),
             pinned_regs: HashMap::new(),
+            val_pins: HashMap::new(),
+            pending_src_reads: HashMap::new(),
+            pending_load_spaces: HashMap::new(),
             avx_state: AvxState::Clean,
             in_mask_depth: 0,
             in_loop_depth: 0,
@@ -166,6 +175,96 @@ fn parse_reg_index(name: &str) -> Option<(&str, u32)> {
     let prefix = &name[..idx];
     let num: u32 = name[idx..].parse().ok()?;
     Some((prefix, num))
+}
+
+/// Expand a physical register pin into its canonical physical register slot(s) so sub-register
+/// aliases (`rax`/`eax`/`al`, `xmm0`/`ymm0`/`zmm0`) and multi-word GPU tuples (`s[2:3]`) collide.
+fn canonical_reg_slots(
+    target: crate::ir::TargetArch,
+    reg_name: &str,
+    ty: &MetalType,
+) -> Vec<String> {
+    let lower = reg_name.to_ascii_lowercase();
+    if target == crate::ir::TargetArch::X86_64 {
+        let gp_canon = match lower.as_str() {
+            "rax" | "eax" | "ax" | "al" | "ah" => Some("gp:rax".to_string()),
+            "rbx" | "ebx" | "bx" | "bl" | "bh" => Some("gp:rbx".to_string()),
+            "rcx" | "ecx" | "cx" | "cl" | "ch" => Some("gp:rcx".to_string()),
+            "rdx" | "edx" | "dx" | "dl" | "dh" => Some("gp:rdx".to_string()),
+            "rsi" | "esi" | "si" | "sil" => Some("gp:rsi".to_string()),
+            "rdi" | "edi" | "di" | "dil" => Some("gp:rdi".to_string()),
+            "rsp" | "esp" | "sp" | "spl" => Some("gp:rsp".to_string()),
+            "rbp" | "ebp" | "bp" | "bpl" => Some("gp:rbp".to_string()),
+            s if s.starts_with('r') => {
+                let rest = &s[1..];
+                let trimmed = rest.trim_end_matches(['d', 'w', 'b']);
+                if let Ok(n) = trimmed.parse::<u32>() {
+                    if (8..=15).contains(&n) {
+                        Some(format!("gp:r{n}"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(c) = gp_canon {
+            return vec![c];
+        }
+        if let Some(rest) = lower
+            .strip_prefix("xmm")
+            .or_else(|| lower.strip_prefix("ymm"))
+            .or_else(|| lower.strip_prefix("zmm"))
+        {
+            if let Ok(n) = rest.parse::<u32>() {
+                return vec![format!("vec:{n}")];
+            }
+        }
+        return vec![lower];
+    }
+    if target == crate::ir::TargetArch::Gfx1151 {
+        if let Some((prefix @ ("s" | "v"), base_idx)) = parse_reg_index(&lower) {
+            let words = ty.byte_size().div_ceil(4).max(1);
+            return (0..words).map(|w| format!("{prefix}{}", base_idx + w)).collect();
+        }
+    }
+    vec![lower]
+}
+
+fn is_sysv64_caller_saved_slot(slot: &str) -> bool {
+    matches!(
+        slot,
+        "gp:rax"
+            | "gp:rcx"
+            | "gp:rdx"
+            | "gp:rsi"
+            | "gp:rdi"
+            | "gp:r8"
+            | "gp:r9"
+            | "gp:r10"
+            | "gp:r11"
+    ) || slot.starts_with("vec:")
+}
+
+/// Conservative target-aware cross-space alias table (`V5`).
+fn spaces_may_alias(target: crate::ir::TargetArch, a: AddrSpace, b: AddrSpace) -> bool {
+    if a == b {
+        return true;
+    }
+    match target {
+        crate::ir::TargetArch::Gfx1151 => matches!(
+            (a, b),
+            (AddrSpace::Flat, AddrSpace::Global | AddrSpace::Lds | AddrSpace::Stack)
+                | (AddrSpace::Global | AddrSpace::Lds | AddrSpace::Stack, AddrSpace::Flat)
+        ),
+        crate::ir::TargetArch::X86_64 => matches!(
+            (a, b),
+            (AddrSpace::Global, AddrSpace::Stack) | (AddrSpace::Stack, AddrSpace::Global)
+        ),
+        _ => false,
+    }
 }
 
 fn verify_kernel(
@@ -358,10 +457,16 @@ fn verify_kernel(
     verify_block(k, machine, post_isel, &k.body, &mut env, diags);
 
     // End-of-kernel / end-of-function checks:
-    // V4 / V10: All async tokens must be drained before exit (`vmcnt`, `vscnt`, `lgkmcnt`, `mbar`, `aql`)
+    // V4 / V10 / V13: All async tokens & linear capabilities must be drained before exit
     if !env.live_tokens.is_empty() {
         let leaked: Vec<String> = env.live_tokens.keys().cloned().collect();
-        let rule = if k.target == crate::ir::TargetArch::Gfx1151 {
+        let has_tmem_leak = env
+            .live_tokens
+            .values()
+            .any(|(tk, _)| matches!(tk, TokenKind::TmemAlloc { .. }));
+        let rule = if has_tmem_leak {
+            RuleId::V13
+        } else if k.target == crate::ir::TargetArch::Gfx1151 {
             RuleId::V10
         } else {
             RuleId::V4
@@ -470,17 +575,34 @@ fn check_reg_pin(
     env: &mut VerifyEnv,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
-    if let Some(prev) = env.pinned_regs.get(reg_name) {
-        push_diag(
-            diags,
-            RuleId::V3,
-            &k.name,
-            val_id,
-            format!("pinned register `{reg_name}` collides with live binding `{prev}`"),
-        );
-    } else {
-        env.pinned_regs.insert(reg_name.to_string(), val_id.to_string());
+    let slots = canonical_reg_slots(k.target, reg_name, ty);
+    for slot in &slots {
+        if let Some(war_tok) = env.pending_src_reads.get(slot) {
+            push_diag(
+                diags,
+                RuleId::V12,
+                &k.name,
+                val_id,
+                format!(
+                    "SASS WAR hazard: overwriting pinned register `{reg_name}` (slot `{slot}`) while async source read token `{war_tok}` (`rd_bar`) is still live"
+                ),
+            );
+        }
+        if let Some(prev) = env.pinned_regs.get(slot) {
+            push_diag(
+                diags,
+                RuleId::V3,
+                &k.name,
+                val_id,
+                format!(
+                    "pinned register `{reg_name}` (slot `{slot}`) collides with live binding `{prev}`"
+                ),
+            );
+        } else {
+            env.pinned_regs.insert(slot.clone(), val_id.to_string());
+        }
     }
+    env.val_pins.insert(val_id.to_string(), slots);
     // GFX11 SGPR pair/quad alignment check (`V3`)
     if k.target == crate::ir::TargetArch::Gfx1151 && class == RegClass::Sgpr && ty.byte_size() >= 8 {
         if let Some(("s", idx)) = parse_reg_index(reg_name) {
@@ -564,6 +686,8 @@ fn op_reads_ssa(op: &MetalOp, target: &str) -> bool {
         | MetalOp::AqlReserveSlot { .. }
         | MetalOp::AqlWritePayload { .. }
         | MetalOp::AqlPublishHeader32 { .. }
+        | MetalOp::TmemAlloc { .. }
+        | MetalOp::TmemDealloc { .. }
         | MetalOp::Break
         | MetalOp::Continue => false,
         MetalOp::Add { lhs, rhs }
@@ -647,6 +771,18 @@ fn verify_block(
                     format!("sched stall={} out of hardware range [0, 15]", sc.stall),
                 );
             }
+            if sc.stall < spec.min_stall {
+                push_diag(
+                    diags,
+                    RuleId::V12,
+                    &k.name,
+                    &node.id,
+                    format!(
+                        "sched stall={} violates ISA min_stall={} for `{}`",
+                        sc.stall, spec.min_stall, spec.mnemonic
+                    ),
+                );
+            }
             if let Some(wb) = sc.wr_bar {
                 if wb > 5 {
                     push_diag(
@@ -656,6 +792,19 @@ fn verify_block(
                         &node.id,
                         format!("sched wr_bar={wb} out of Blackwell range 0..=5"),
                     );
+                }
+                if let Some((_, TokenKind::SbWr { bar })) = &node.out_token {
+                    if *bar != wb {
+                        push_diag(
+                            diags,
+                            RuleId::V12,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "sched wr_bar={wb} mismatches bound token<sb_wr({bar})>"
+                            ),
+                        );
+                    }
                 }
             }
             if let Some(rb) = sc.rd_bar {
@@ -667,6 +816,19 @@ fn verify_block(
                         &node.id,
                         format!("sched rd_bar={rb} out of Blackwell range 0..=5"),
                     );
+                }
+                if let Some((_, TokenKind::SbRd { bar })) = &node.out_token {
+                    if *bar != rb {
+                        push_diag(
+                            diags,
+                            RuleId::V12,
+                            &k.name,
+                            &node.id,
+                            format!(
+                                "sched rd_bar={rb} mismatches bound token<sb_rd({bar})>"
+                            ),
+                        );
+                    }
                 }
             }
             if sc.wait_mask > 0b0011_1111 {
@@ -978,7 +1140,7 @@ fn verify_block(
                     }
                 }
             }
-            MetalOp::LoadVec4 { base, byte_off, align_bytes, async_op, .. } => {
+            MetalOp::LoadVec4 { base, byte_off, space, align_bytes, async_op } => {
                 let base_info = record_use(base, env, diags);
                 let off_info = record_use(byte_off, env, diags);
                 if k.constant_time {
@@ -1000,6 +1162,22 @@ fn verify_block(
                             "secret-dependent LoadVec4 byte offset violates constant-time V15",
                         );
                     }
+                }
+                if lower_memory_model(
+                    k.target,
+                    *space,
+                    crate::ir::MemOrder::Relaxed,
+                    crate::ir::MemScope::Device,
+                )
+                .is_none()
+                {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        format!("unsupported LoadVec4 address space {space:?} on {}", k.target.as_str()),
+                    );
                 }
                 if env.secret_mem_bases.contains(base) {
                     inferred_secret = true;
@@ -1023,7 +1201,7 @@ fn verify_block(
                     );
                 }
             }
-            MetalOp::StoreVec4 { base, byte_off, vals, align_bytes, .. } => {
+            MetalOp::StoreVec4 { base, byte_off, vals, space, align_bytes } => {
                 let base_info = record_use(base, env, diags);
                 let off_info = record_use(byte_off, env, diags);
                 if k.constant_time {
@@ -1053,6 +1231,22 @@ fn verify_block(
                         }
                     }
                 }
+                if lower_memory_model(
+                    k.target,
+                    *space,
+                    crate::ir::MemOrder::Relaxed,
+                    crate::ir::MemScope::Device,
+                )
+                .is_none()
+                {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        format!("unsupported StoreVec4 address space {space:?} on {}", k.target.as_str()),
+                    );
+                }
                 if *align_bytes < 16 {
                     push_diag(
                         diags,
@@ -1061,6 +1255,41 @@ fn verify_block(
                         &node.id,
                         format!("StoreVec4 requires 16-byte alignment, got {align_bytes}"),
                     );
+                }
+                // V5: Cross-space WAR aliasing check against pending async loads
+                let has_aliasing_pending_load = env.live_tokens.iter().any(|(tok_name, (tk, _))| {
+                    matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. })
+                        && env
+                            .pending_load_spaces
+                            .get(tok_name)
+                            .copied()
+                            .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space))
+                });
+                let base_noalias = base_info.as_ref().is_some_and(|(t, _, _)| {
+                    matches!(t.strip_secret(), MetalType::Ptr { noalias: true, .. })
+                });
+                if has_aliasing_pending_load && !base_noalias {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        "WAR/cross-space aliasing hazard: StoreVec4 with pending aliasing loads requires `await` or `noalias`",
+                    );
+                }
+                // V10: GFX11 VMEM global/flat stores increment `vscnt` and must bind `token<vs>`
+                if k.target == crate::ir::TargetArch::Gfx1151
+                    && matches!(space, AddrSpace::Global | AddrSpace::Flat)
+                {
+                    if !matches!(node.out_token, Some((_, TokenKind::Vs { .. }))) {
+                        push_diag(
+                            diags,
+                            RuleId::V10,
+                            &k.name,
+                            &node.id,
+                            "gfx1151 global/flat StoreVec4 must bind `token<vs>` for `s_waitcnt_vscnt` drain tracking",
+                        );
+                    }
                 }
             }
             MetalOp::Load {
@@ -1232,11 +1461,15 @@ fn verify_block(
                         format!("store align_bytes ({align_bytes}) < required {}", spec.required_align_bytes),
                     );
                 }
-                // V5: Check pending load aliasing + intra-wave lane injectivity
-                let has_pending_load = env
-                    .live_tokens
-                    .values()
-                    .any(|(tk, _)| matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. }));
+                // V5: Check pending load aliasing (cross-space alias table) + intra-wave lane injectivity
+                let has_pending_load = env.live_tokens.iter().any(|(tok_name, (tk, _))| {
+                    matches!(tk, TokenKind::Vm { .. } | TokenKind::Lds { .. } | TokenKind::SbWr { .. })
+                        && env
+                            .pending_load_spaces
+                            .get(tok_name)
+                            .copied()
+                            .map_or(true, |ld_sp| spaces_may_alias(k.target, ld_sp, *space))
+                });
                 let base_noalias = base_info.as_ref().is_some_and(|(t, _, _)| {
                     matches!(t.strip_secret(), MetalType::Ptr { noalias: true, .. })
                 });
@@ -1249,16 +1482,18 @@ fn verify_block(
                         "WAR/intra-wave aliasing hazard: store with pending loads requires `await` or (`noalias` + `lane_injective`)",
                     );
                 }
-                // GFX11 VMEM global stores increment `vscnt` and MUST bind `token<vs>` so `V10`
+                // GFX11 VMEM global/flat stores increment `vscnt` and MUST bind `token<vs>` so `V10`
                 // guarantees `s_waitcnt_vscnt null, 0` before barriers, release fences, and `s_endpgm`.
-                if k.target == crate::ir::TargetArch::Gfx1151 && *space == AddrSpace::Global {
+                if k.target == crate::ir::TargetArch::Gfx1151
+                    && matches!(space, AddrSpace::Global | AddrSpace::Flat)
+                {
                     if !matches!(node.out_token, Some((_, TokenKind::Vs { .. }))) {
                         push_diag(
                             diags,
                             RuleId::V10,
                             &k.name,
                             &node.id,
-                            "gfx1151 global store must bind `token<vs>` for `s_waitcnt_vscnt` drain tracking",
+                            "gfx1151 global/flat store must bind `token<vs>` for `s_waitcnt_vscnt` drain tracking",
                         );
                     }
                 }
@@ -1268,13 +1503,19 @@ fn verify_block(
                 let had_smem = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Smem));
                 let had_lds = env.live_tokens.values().any(|(tk, _)| matches!(tk, TokenKind::Lds { .. }));
                 let mut drained_lds = false;
+                let mut drained_smem = false;
                 for t in tokens {
                     if let Some((tk, guarded)) = env.live_tokens.remove(t) {
+                        env.pending_load_spaces.remove(t);
+                        env.pending_src_reads.retain(|_, tok| tok != t);
                         if let Some(g) = guarded {
                             env.pending_vals.remove(&g);
                         }
                         if matches!(tk, TokenKind::Lds { .. }) {
                             drained_lds = true;
+                        }
+                        if matches!(tk, TokenKind::Smem) {
+                            drained_smem = true;
                         }
                     } else {
                         push_diag(
@@ -1286,23 +1527,35 @@ fn verify_block(
                         );
                     }
                 }
-                if k.target == crate::ir::TargetArch::Gfx1151 && had_smem && had_lds && drained_lds {
-                    let smem_still_live = env
+                if k.target == crate::ir::TargetArch::Gfx1151 && had_smem && had_lds && (drained_lds || drained_smem) {
+                    let lgkm_still_live = env
                         .live_tokens
                         .values()
-                        .any(|(rem, _)| matches!(rem, TokenKind::Smem));
-                    if smem_still_live {
+                        .any(|(rem, _)| matches!(rem, TokenKind::Smem | TokenKind::Lds { .. }));
+                    if lgkm_still_live {
                         push_diag(
                             diags,
                             RuleId::V4,
                             &k.name,
                             &node.id,
-                            "gfx1151 partial LDS await while out-of-order SMEM token is live requires draining SMEM (`lgkmcnt(0)`)",
+                            "gfx1151 partial lgkmcnt await while both SMEM and LDS tokens are live requires draining all SMEM and LDS tokens together (`lgkmcnt(0)`)",
                         );
                     }
                 }
             }
             MetalOp::Fence { scope, order } => {
+                if lower_memory_model(k.target, AddrSpace::Global, *order, *scope).is_none() {
+                    push_diag(
+                        diags,
+                        RuleId::V5,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "unsupported fence ordering ({order:?}, {scope:?}) on {}",
+                            k.target.as_str()
+                        ),
+                    );
+                }
                 // GFX11 release fence at wg+ scope requires `vscnt == 0`
                 if k.target == crate::ir::TargetArch::Gfx1151
                     && matches!(order, crate::ir::MemOrder::Release | crate::ir::MemOrder::AcqRel | crate::ir::MemOrder::SeqCst)
@@ -1400,6 +1653,15 @@ fn verify_block(
                 record_use(b, env, diags);
                 record_use(acc_tmem, env, diags);
                 env.required_features.insert("tcgen05".into());
+                if env.in_mask_depth > 0 && !node.wave_uniform_effect {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "divergent `tcgen05.mma` inside `mask` requires wave/CTA-uniform control flow",
+                    );
+                }
                 if !machine.has_feature("tcgen05") {
                     push_diag(
                         diags,
@@ -1413,11 +1675,56 @@ fn verify_block(
                     );
                 }
             }
+            MetalOp::TmemAlloc { cols } => {
+                env.required_features.insert("tmem".into());
+                if !machine.has_feature("tmem") || *cols == 0 {
+                    push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &node.id,
+                        format!(
+                            "tmem.alloc(cols={cols}) rejected on `{}` (requires sm_100a `tmem` feature and cols > 0)",
+                            machine.node
+                        ),
+                    );
+                }
+                if !matches!(node.out_token, Some((_, TokenKind::TmemAlloc { .. }))) {
+                    push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &node.id,
+                        "tmem.alloc must bind a linear `token<tmem_alloc>` capability",
+                    );
+                }
+            }
+            MetalOp::TmemDealloc { alloc_tok } => {
+                match env.live_tokens.remove(alloc_tok) {
+                    Some((TokenKind::TmemAlloc { .. }, _)) => {}
+                    _ => push_diag(
+                        diags,
+                        RuleId::V13,
+                        &k.name,
+                        &node.id,
+                        format!("tmem.dealloc requires live `token<tmem_alloc>` `{alloc_tok}`"),
+                    ),
+                }
+            }
             MetalOp::MmaSync { a, b, c } => {
                 record_use(a, env, diags);
                 record_use(b, env, diags);
                 record_use(c, env, diags);
                 env.required_features.insert("mma_sync".into());
+                if env.in_mask_depth > 0 && !node.wave_uniform_effect {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "divergent `mma.sync` inside `mask` requires wave-uniform control flow",
+                    );
+                }
                 if !machine.has_feature("mma_sync") {
                     push_diag(diags, RuleId::V13, &k.name, &node.id, "mma.sync requires `mma_sync` feature");
                 }
@@ -1427,6 +1734,15 @@ fn verify_block(
                 record_use(b, env, diags);
                 record_use(c, env, diags);
                 env.required_features.insert("wmma_f16".into());
+                if env.in_mask_depth > 0 && !node.wave_uniform_effect {
+                    push_diag(
+                        diags,
+                        RuleId::V6,
+                        &k.name,
+                        &node.id,
+                        "divergent `wmma` inside `mask` requires wave-uniform control flow",
+                    );
+                }
                 if !machine.has_feature("wmma_f16") {
                     push_diag(diags, RuleId::V13, &k.name, &node.id, "WMMA requires `wmma_f16` feature");
                 }
@@ -1516,6 +1832,25 @@ fn verify_block(
                             "`no_frame = true` forbids `call` without explicit 8-mod-16 RSP alignment frame",
                         );
                     }
+                    // V7: Caller-saved pinned registers cannot remain live across a SysV64 `call`
+                    for (val_id, slots) in &env.val_pins {
+                        if let Some(cs_slot) = slots.iter().find(|s| is_sysv64_caller_saved_slot(s)) {
+                            let used_after = nodes[node_idx + 1..]
+                                .iter()
+                                .any(|later| op_reads_ssa(&later.op, val_id));
+                            if used_after {
+                                push_diag(
+                                    diags,
+                                    RuleId::V7,
+                                    &k.name,
+                                    &node.id,
+                                    format!(
+                                        "caller-saved pinned register `{cs_slot}` (`{val_id}`) is clobbered across SysV64 `call` and read afterward"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     if env.avx_state == AvxState::Dirty && !passes_wide_ymm {
                         push_diag(
                             diags,
@@ -1561,6 +1896,9 @@ fn verify_block(
                 }
                 env.live_tokens = then_env.live_tokens;
                 env.pending_vals = then_env.pending_vals;
+                env.pending_load_spaces = then_env.pending_load_spaces;
+                env.pending_src_reads = then_env.pending_src_reads;
+                env.pending_src_reads.extend(else_env.pending_src_reads);
                 if then_env.avx_state == AvxState::Dirty || else_env.avx_state == AvxState::Dirty {
                     env.avx_state = AvxState::Dirty;
                 }
@@ -1687,7 +2025,7 @@ fn verify_block(
                         "CountedLoop step must be non-zero",
                     );
                 }
-                if let Some((ty, _, sec)) = record_use(start, env, diags) {
+                if let Some((ty, cls, sec)) = record_use(start, env, diags) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
@@ -1697,11 +2035,20 @@ fn verify_block(
                             format!("CountedLoop start must be Scalar(I64|I32), got {:?}", ty.strip_secret()),
                         );
                     }
+                    if k.target.is_gpu() && cls == RegClass::Vgpr {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "divergent `vgpr` CountedLoop start bound on GPU violates V6 (must be wave-uniform)",
+                        );
+                    }
                     if k.constant_time && sec {
                         push_diag(diags, RuleId::V15, &k.name, &node.id, "secret-dependent CountedLoop start violates V15");
                     }
                 }
-                if let Some((ty, _, sec)) = record_use(end, env, diags) {
+                if let Some((ty, cls, sec)) = record_use(end, env, diags) {
                     if !matches!(ty.strip_secret(), MetalType::Scalar(ScalarType::I64 | ScalarType::I32)) {
                         push_diag(
                             diags,
@@ -1709,6 +2056,15 @@ fn verify_block(
                             &k.name,
                             &node.id,
                             format!("CountedLoop end must be Scalar(I64|I32), got {:?}", ty.strip_secret()),
+                        );
+                    }
+                    if k.target.is_gpu() && cls == RegClass::Vgpr {
+                        push_diag(
+                            diags,
+                            RuleId::V6,
+                            &k.name,
+                            &node.id,
+                            "divergent `vgpr` CountedLoop end bound on GPU violates V6 (must be wave-uniform)",
                         );
                     }
                     if k.constant_time && sec {
@@ -2119,12 +2475,14 @@ fn verify_block(
         if !matches!(
             node.op,
             MetalOp::Store { .. }
+                | MetalOp::StoreVec4 { .. }
                 | MetalOp::Await { .. }
                 | MetalOp::Fence { .. }
                 | MetalOp::FenceProxyAsync { .. }
                 | MetalOp::Barrier { .. }
                 | MetalOp::VZeroUpper
                 | MetalOp::DoorbellRing64 { .. }
+                | MetalOp::TmemDealloc { .. }
         ) {
             if let Some(PinSpec::Reg(r)) = &node.pin {
                 check_reg_pin(k, &node.id, r, &out_ty, out_cls, env, diags);
@@ -2160,11 +2518,29 @@ fn verify_block(
                 );
             } else {
                 let guards_val = match &node.op {
-                    MetalOp::Load { async_op: true, .. } | MetalOp::TmaLoad { .. } => Some(node.id.clone()),
+                    MetalOp::Load { async_op: true, .. }
+                    | MetalOp::LoadVec4 { async_op: true, .. }
+                    | MetalOp::TmaLoad { .. } => Some(node.id.clone()),
                     _ => None,
                 };
                 if let Some(gv) = &guards_val {
                     env.pending_vals.insert(gv.clone(), tok_name.clone());
+                }
+                match &node.op {
+                    MetalOp::Load { async_op: true, space, .. }
+                    | MetalOp::LoadVec4 { async_op: true, space, .. } => {
+                        env.pending_load_spaces.insert(tok_name.clone(), *space);
+                    }
+                    _ => {}
+                }
+                if matches!(tok_kind, TokenKind::SbRd { .. }) {
+                    for (uid, _, _, _) in &operand_infos {
+                        if let Some(slots) = env.val_pins.get(uid) {
+                            for slot in slots {
+                                env.pending_src_reads.insert(slot.clone(), tok_name.clone());
+                            }
+                        }
+                    }
                 }
                 env.live_tokens.insert(tok_name.clone(), (tok_kind.clone(), guards_val));
             }

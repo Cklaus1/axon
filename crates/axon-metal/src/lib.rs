@@ -1162,4 +1162,394 @@ def add(a: int, b: int) -> int:
         // Cleanup
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_v04_silicon_soundness_audit_closure() {
+        // 1. Gap #1: Symmetric mixed SMEM + LDS lgkmcnt(0) enforcement (draining SMEM while LDS is live fails V4!)
+        let mut m_lgkm = MetalModule::new("mixed_lgkm");
+        m_lgkm.kernels.push(MetalKernel {
+            name: "partial_smem_with_lds".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 1024,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam {
+                    name: "lds_p".into(),
+                    ty: MetalType::Ptr { space: AddrSpace::Lds, elem: ScalarType::F32, layout: None, residency: None, noalias: true },
+                    class: RegClass::Sgpr,
+                    pin: None,
+                },
+                MetalParam {
+                    name: "k_p".into(),
+                    ty: MetalType::Ptr { space: AddrSpace::Kernarg, elem: ScalarType::U32, layout: None, residency: None, noalias: true },
+                    class: RegClass::Sgpr,
+                    pin: None,
+                },
+                MetalParam {
+                    name: "off".into(),
+                    ty: MetalType::Scalar(ScalarType::U32),
+                    class: RegClass::Vgpr,
+                    pin: None,
+                },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new(
+                    "l_lds",
+                    MetalOp::Load {
+                        base: "lds_p".into(),
+                        byte_off: "off".into(),
+                        space: AddrSpace::Lds,
+                        async_op: true,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::Wg,
+                        align_bytes: 4,
+                        claim_conflict_free: false,
+                    },
+                )
+                .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+                .with_token("t_lds", TokenKind::Lds { seq: 0 }),
+                MetalNode::new(
+                    "l_smem",
+                    MetalOp::Load {
+                        base: "k_p".into(),
+                        byte_off: "off".into(),
+                        space: AddrSpace::Kernarg,
+                        async_op: true,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::Wave,
+                        align_bytes: 4,
+                        claim_conflict_free: false,
+                    },
+                )
+                .with_ty(MetalType::Scalar(ScalarType::U32), RegClass::Sgpr)
+                .with_token("t_smem", TokenKind::Smem),
+                // Partial await on SMEM alone while LDS is live MUST fail V4
+                MetalNode::new("aw_smem", MetalOp::Await { tokens: vec!["t_smem".into()] }),
+                MetalNode::new("aw_lds", MetalOp::Await { tokens: vec!["t_lds".into()] }),
+            ],
+        });
+        let r_lgkm = verify_module(&m_lgkm, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_lgkm.passed);
+        assert!(r_lgkm.diagnostics.iter().any(|d| d.rule == RuleId::V4 && d.message.contains("lgkmcnt(0)")));
+
+        // 2. Gap #2 & #5: Sub-register (rax/eax, xmm0/ymm0) and GFX11 multi-word tuple (s2 8B -> s2,s3) pin collisions
+        let mut m_pin_x86 = MetalModule::new("subreg_pin");
+        m_pin_x86.kernels.push(MetalKernel {
+            name: "subreg_alias".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "a".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: Some(PinSpec::Reg("rax".into())) },
+                MetalParam { name: "b".into(), ty: MetalType::Scalar(ScalarType::I32), class: RegClass::Gp, pin: Some(PinSpec::Reg("eax".into())) },
+                MetalParam { name: "v0".into(), ty: MetalType::Scalar(ScalarType::F64), class: RegClass::Xmm, pin: Some(PinSpec::Reg("xmm0".into())) },
+                MetalParam { name: "v1".into(), ty: MetalType::Vec { lanes: 4, elem: ScalarType::F64 }, class: RegClass::Ymm, pin: Some(PinSpec::Reg("ymm0".into())) },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![MetalNode::new("vz", MetalOp::VZeroUpper)],
+        });
+        let r_pin_x86 = verify_module(&m_pin_x86, None, false);
+        assert!(!r_pin_x86.passed);
+        assert!(r_pin_x86.diagnostics.iter().filter(|d| d.rule == RuleId::V3).count() >= 2);
+
+        let mut m_pin_gfx = MetalModule::new("tuple_pin");
+        m_pin_gfx.kernels.push(MetalKernel {
+            name: "sgpr_tuple_overlap".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "p64".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Sgpr, pin: Some(PinSpec::Reg("s2".into())) },
+                MetalParam { name: "hi32".into(), ty: MetalType::Scalar(ScalarType::U32), class: RegClass::Sgpr, pin: Some(PinSpec::Reg("s3".into())) },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![],
+        });
+        let r_pin_gfx = verify_module(&m_pin_gfx, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_pin_gfx.passed);
+        assert!(r_pin_gfx.diagnostics.iter().any(|d| d.rule == RuleId::V3 && d.message.contains("s3")));
+
+        // 3. Gap #3: Divergent GPU CountedLoop bound & WMMA inside mask rejected by V6
+        let mut m_div = MetalModule::new("div_v6");
+        m_div.kernels.push(MetalKernel {
+            name: "bad_gpu_div".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec!["wmma_f16".into()],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "s0".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "v_end".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "c".into(), ty: MetalType::Scalar(ScalarType::Bool), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "ta".into(), ty: MetalType::Tile { m: 16, n: 16, elem: ScalarType::F16 }, class: RegClass::Tile, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new(
+                    "lp0",
+                    MetalOp::CountedLoop {
+                        iv_id: "iv".into(),
+                        start: "s0".into(),
+                        end: "v_end".into(),
+                        step: 1,
+                        carries: vec![],
+                        body: vec![],
+                    },
+                ),
+                MetalNode::new(
+                    "m0",
+                    MetalOp::Mask {
+                        cond: "c".into(),
+                        body: vec![MetalNode::new("w0", MetalOp::Wmma { a: "ta".into(), b: "ta".into(), c: "ta".into() })
+                            .with_ty(MetalType::Tile { m: 16, n: 16, elem: ScalarType::F32 }, RegClass::Tile)],
+                        else_body: vec![],
+                    },
+                ),
+            ],
+        });
+        let r_div = verify_module(&m_div, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_div.passed);
+        assert!(r_div.diagnostics.iter().filter(|d| d.rule == RuleId::V6).count() >= 2);
+
+        // 4. Gap #4: SASS rd_bar WAR overwrite, min_stall violation, and sm_100a TmemAlloc/TmemDealloc lifecycle
+        let mut m_sass = MetalModule::new("sass_war_minstall");
+        m_sass.kernels.push(MetalKernel {
+            name: "bad_sass".into(),
+            is_kernel: true,
+            target: TargetArch::Sm120,
+            abi: MetalAbi::SassKernel,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "ptr_y".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: true }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "off".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "src_val".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: Some(PinSpec::Reg("R4".into())) },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new(
+                    "st0",
+                    MetalOp::Store {
+                        base: "ptr_y".into(),
+                        byte_off: "off".into(),
+                        val: "src_val".into(),
+                        space: AddrSpace::Global,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::Device,
+                        align_bytes: 4,
+                        lane_injective: true,
+                    },
+                )
+                .with_sched(SchedMeta { stall: 1, yield_hint: false, wr_bar: None, rd_bar: Some(2), wait_mask: 0, reuse: vec![] })
+                .with_token("t_rd", TokenKind::SbRd { bar: 2 }),
+                // Overwriting R4 before awaiting t_rd MUST trigger V12 WAR hazard; stall=0 on FMA triggers min_stall
+                MetalNode::new("clob", MetalOp::Fma { a: "src_val".into(), b: "src_val".into(), c: "src_val".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+                    .with_pin(PinSpec::Reg("R4".into()))
+                    .with_sched(SchedMeta { stall: 0, yield_hint: false, wr_bar: None, rd_bar: None, wait_mask: 0, reuse: vec![] }),
+                MetalNode::new("aw", MetalOp::Await { tokens: vec!["t_rd".into()] }),
+            ],
+        });
+        let r_sass = verify_module(&m_sass, Some(&MachineFile::rtx_pro_6000_sm120()), false);
+        assert!(!r_sass.passed);
+        assert!(r_sass.diagnostics.iter().any(|d| d.rule == RuleId::V12 && d.message.contains("WAR hazard")));
+        assert!(r_sass.diagnostics.iter().any(|d| d.rule == RuleId::V12 && d.message.contains("min_stall")));
+
+        let make_tmem_alloc_mod = |target: TargetArch, with_dealloc: bool| {
+            let mut body = vec![MetalNode::new("tm0", MetalOp::TmemAlloc { cols: 128 })
+                .with_ty(MetalType::Scalar(ScalarType::Void), RegClass::Tile)
+                .with_token("tok_tm", TokenKind::TmemAlloc { cols: 128 })];
+            if with_dealloc {
+                body.push(MetalNode::new("tm_free", MetalOp::TmemDealloc { alloc_tok: "tok_tm".into() }));
+            }
+            let mut m = MetalModule::new("tmem_lifecycle");
+            m.kernels.push(MetalKernel {
+                name: "k_tmem".into(),
+                is_kernel: true,
+                target,
+                abi: MetalAbi::PtxKernel,
+                wave_size: 32,
+                features: vec![],
+                refines: None,
+                fast_math: false,
+                domain: None,
+                constant_time: false,
+                machine: None,
+                no_frame: false,
+                vgpr_limit: None,
+                sgpr_limit: None,
+                lds_bytes: 0,
+                tmem_bytes: 0,
+                params: vec![],
+                ret_type: MetalType::Scalar(ScalarType::Void),
+                body,
+            });
+            m
+        };
+        assert!(!verify_module(&make_tmem_alloc_mod(TargetArch::Sm120, true), Some(&MachineFile::rtx_pro_6000_sm120()), false).passed);
+        assert!(!verify_module(&make_tmem_alloc_mod(TargetArch::Sm100a, false), Some(&MachineFile::blackwell_b200_sm100a()), false).passed);
+        assert!(verify_module(&make_tmem_alloc_mod(TargetArch::Sm100a, true), Some(&MachineFile::blackwell_b200_sm100a()), false).passed);
+
+        // 5. Gap #5 (V7): Caller-saved pinned register live across SysV64 Call rejected
+        let mut m_call = MetalModule::new("cs_call");
+        m_call.kernels.push(MetalKernel {
+            name: "clobbered_rdi".into(),
+            is_kernel: false,
+            target: TargetArch::X86_64,
+            abi: MetalAbi::SysV64,
+            wave_size: 1,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "x".into(), ty: MetalType::Scalar(ScalarType::I64), class: RegClass::Gp, pin: Some(PinSpec::Reg("rdi".into())) },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::I64),
+            body: vec![
+                MetalNode::new("c0", MetalOp::Call { callee: "helper".into(), args: vec!["x".into()] })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("sum", MetalOp::Add { lhs: "c0".into(), rhs: "x".into() })
+                    .with_ty(MetalType::Scalar(ScalarType::I64), RegClass::Gp),
+                MetalNode::new("ret0", MetalOp::Return { value: Some("sum".into()) }),
+            ],
+        });
+        let r_call = verify_module(&m_call, None, false);
+        assert!(!r_call.passed);
+        assert!(r_call.diagnostics.iter().any(|d| d.rule == RuleId::V7 && d.message.contains("caller-saved")));
+
+        // 6. Gap #7: Flat cross-space WAR aliasing + GFX11 StoreVec4 vscnt requirement
+        let mut m_flat = MetalModule::new("flat_v5_v10");
+        m_flat.kernels.push(MetalKernel {
+            name: "flat_alias".into(),
+            is_kernel: true,
+            target: TargetArch::Gfx1151,
+            abi: MetalAbi::AmdhsaWave32,
+            wave_size: 32,
+            features: vec![],
+            refines: None,
+            fast_math: false,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: vec![
+                MetalParam { name: "fp".into(), ty: MetalType::Ptr { space: AddrSpace::Flat, elem: ScalarType::F32, layout: None, residency: None, noalias: false }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "gp".into(), ty: MetalType::Ptr { space: AddrSpace::Global, elem: ScalarType::F32, layout: None, residency: None, noalias: false }, class: RegClass::Sgpr, pin: None },
+                MetalParam { name: "off".into(), ty: MetalType::Scalar(ScalarType::U64), class: RegClass::Vgpr, pin: None },
+                MetalParam { name: "val".into(), ty: MetalType::Scalar(ScalarType::F32), class: RegClass::Vgpr, pin: None },
+            ],
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: vec![
+                MetalNode::new(
+                    "ld0",
+                    MetalOp::Load {
+                        base: "fp".into(),
+                        byte_off: "off".into(),
+                        space: AddrSpace::Flat,
+                        async_op: true,
+                        order: MemOrder::Relaxed,
+                        scope: MemScope::Device,
+                        align_bytes: 4,
+                        claim_conflict_free: false,
+                    },
+                )
+                .with_ty(MetalType::Scalar(ScalarType::F32), RegClass::Vgpr)
+                .with_token("t_vm", TokenKind::Vm { seq: 0 }),
+                // StoreVec4 to Global while Flat load is pending & no token<vs> -> hits BOTH V5 and V10!
+                MetalNode::new(
+                    "stv0",
+                    MetalOp::StoreVec4 {
+                        base: "gp".into(),
+                        byte_off: "off".into(),
+                        vals: ["val".into(), "val".into(), "val".into(), "val".into()],
+                        space: AddrSpace::Global,
+                        align_bytes: 16,
+                    },
+                ),
+                MetalNode::new("aw0", MetalOp::Await { tokens: vec!["t_vm".into()] }),
+            ],
+        });
+        let r_flat = verify_module(&m_flat, Some(&MachineFile::evo_strix_halo_gfx1151()), false);
+        assert!(!r_flat.passed);
+        assert!(r_flat.diagnostics.iter().any(|d| d.rule == RuleId::V5));
+        assert!(r_flat.diagnostics.iter().any(|d| d.rule == RuleId::V10));
+
+        // 7. Gap #8: Stage-2 parametric schedule lengths include k * s +/- {0, 1, 2}
+        let scheds = rsi::select_heuristic_schedule(TargetArch::Gfx1151, &MachineFile::evo_strix_halo_gfx1151(), 256);
+        let lens = rsi::parametric_schedule_lengths(&scheds);
+        // tile_k=64, double_buffer stages=2 -> must include 63, 64, 65 and 126, 127, 128, 129, 130!
+        for must in [62usize, 63, 64, 65, 66, 126, 127, 128, 129, 130] {
+            assert!(lens.contains(&must), "parametric_schedule_lengths missing {must}: {lens:?}");
+        }
+    }
 }

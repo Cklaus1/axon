@@ -304,6 +304,42 @@ fn tune_stall_in_block(nodes: &mut [MetalNode], node_id: &str, new_stall: u8) ->
     hits
 }
 
+/// Stage-2 parametric adversarial test lengths derived from schedule tile/unroll/pipeline
+/// factors (`k * s ± {0, 1, 2}` for every tile/unroll factor `k` and stage count `s`, §10).
+pub fn parametric_schedule_lengths(schedules: &[ScheduleDirective]) -> Vec<usize> {
+    let mut lengths: std::collections::BTreeSet<usize> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 131]
+        .into_iter()
+        .collect();
+    let mut factors: Vec<usize> = Vec::new();
+    let mut stages: Vec<usize> = vec![1];
+    for dir in schedules {
+        match dir {
+            ScheduleDirective::Tile { factor, .. }
+            | ScheduleDirective::UnrollDualAccum { factor, .. } => {
+                if *factor > 0 {
+                    factors.push(*factor as usize);
+                }
+            }
+            ScheduleDirective::DoubleBuffer { stages: s, .. } => {
+                if *s > 0 {
+                    stages.push(*s as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    for &k in &factors {
+        for &s in &stages {
+            let ks = k.saturating_mul(s);
+            for delta in 0..=2usize {
+                lengths.insert(ks.saturating_sub(delta));
+                lengths.insert(ks.saturating_add(delta));
+            }
+        }
+    }
+    lengths.into_iter().collect()
+}
+
 /// Signed promotion receipt (`axon.metal.receipt/1`, §10).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetalReceipt {

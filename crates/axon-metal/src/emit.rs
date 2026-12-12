@@ -287,6 +287,8 @@ fn mark_op_uses(
         | MetalOp::Fence { .. }
         | MetalOp::Barrier { .. }
         | MetalOp::AqlReserveSlot { .. }
+        | MetalOp::TmemAlloc { .. }
+        | MetalOp::TmemDealloc { .. }
         | MetalOp::Break
         | MetalOp::Continue
         | MetalOp::Return { value: None } => {}
@@ -4685,6 +4687,12 @@ fn emit_ptx_body(
             }
             MetalOp::Tcgen05Mma { .. } => {
                 ptx.push_str("    // tcgen05.mma.cta_group::1 (sm_100a verified)\n");
+            }
+            MetalOp::TmemAlloc { cols } => {
+                ptx.push_str(&format!("    // tcgen05.alloc.cta_group::1 cols={cols} (sm_100a verified)\n"));
+            }
+            MetalOp::TmemDealloc { alloc_tok } => {
+                ptx.push_str(&format!("    // tcgen05.dealloc.cta_group::1 tok={alloc_tok} (sm_100a verified)\n"));
             }
             MetalOp::MmaSync { .. } => {
                 ptx.push_str("    // mma.sync.aligned.m16n8k16\n");

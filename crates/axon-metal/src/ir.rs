@@ -57,6 +57,7 @@ pub enum MetalAbi {
 #[serde(rename_all = "snake_case")]
 pub enum AddrSpace {
     Global,
+    Flat,
     Lds,
     Shared,
     Tmem,
@@ -247,6 +248,8 @@ pub enum TokenKind {
     Mbar { id: u8, phase: u8, tx_bytes: u32 },
     /// Blackwell generic <-> async proxy visibility token (`fence.proxy.async`).
     AsyncProxy,
+    /// Datacenter Blackwell `sm_100a` Tensor Memory lifecycle capability (`tmem.alloc`/`tmem.dealloc`).
+    TmemAlloc { cols: u32 },
     /// Discrete interconnect DMA transfer token.
     Dma,
     /// User-mode AQL queue linear capability chain (`V11`).
@@ -434,6 +437,10 @@ pub enum MetalOp {
     },
     /// Datacenter Blackwell `sm_100a` `tcgen05.mma` (REJECTED on `sm_120` by `V13`!).
     Tcgen05Mma { a: String, b: String, acc_tmem: String },
+    /// Datacenter Blackwell `sm_100a` linear Tensor Memory allocation (`tmem.alloc`, REJECTED on `sm_120`).
+    TmemAlloc { cols: u32 },
+    /// Datacenter Blackwell `sm_100a` linear Tensor Memory deallocation (`tmem.dealloc`, consumes `token<tmem_alloc>`).
+    TmemDealloc { alloc_tok: String },
     /// Workstation/Datacenter Blackwell `mma.sync` warp-level tensor core op.
     MmaSync { a: String, b: String, c: String },
     /// AMD RDNA 3.5 `WMMA` wave32 matrix op.
