@@ -140,12 +140,12 @@ fn fabrik_batch_scalar(
 ) -> i32 {
     let nj3 = n_joints * 3;
     let nb = n_joints - 1;
-    let mut jbuf: Vec<f32> = vec![0.0; nj3];
     for c in 0..n_chains {
         let root_off = c * nj3;
         let bl = &bone_lengths[c * nb..c * nb + nb];
         let tgt = &targets[c * 3..c * 3 + 3];
-        jbuf[..nj3].copy_from_slice(&joints[root_off..root_off + nj3]);
+        // Operate in-place on the chain's joints slice (no heap allocation or memcpys).
+        let jbuf = &mut joints[root_off..root_off + nj3];
         let root = [jbuf[0], jbuf[1], jbuf[2]];
         let total_len: f32 = bl.iter().copied().sum();
         let rdx = tgt[0] - root[0];
@@ -170,7 +170,6 @@ fn fabrik_batch_scalar(
                 jbuf[ch + 1] = jbuf[p + 1] + uy * bl[k];
                 jbuf[ch + 2] = jbuf[p + 2] + uz * bl[k];
             }
-            joints[root_off..root_off + nj3].copy_from_slice(&jbuf);
             continue;
         }
 
@@ -226,7 +225,6 @@ fn fabrik_batch_scalar(
                 break;
             }
         }
-        joints[root_off..root_off + nj3].copy_from_slice(&jbuf);
     }
     0
 }
@@ -465,49 +463,126 @@ unsafe fn rk4_pendulum_batch_simd_impl(
 ) -> i32 {
     let n = theta.len();
     let ml2 = m * l * l;
-    let v_mgl: __m512 = _mm512_set1_ps(m * g * l);
-    let v_ml2: __m512 = _mm512_set1_ps(ml2);
-    let v_b: __m512 = _mm512_set1_ps(b);
+    let inv_ml2 = 1.0f32 / ml2;
+    let v_inv_ml2: __m512 = _mm512_set1_ps(inv_ml2);
+    let v_g_over_l: __m512 = _mm512_set1_ps(g / l);
+    let v_b_over_ml2: __m512 = _mm512_set1_ps(b * inv_ml2);
     let v_dt: __m512 = _mm512_set1_ps(dt);
     let v_half_dt: __m512 = _mm512_set1_ps(0.5 * dt);
     let v_dt6: __m512 = _mm512_set1_ps(dt / 6.0);
     let v_two: __m512 = _mm512_set1_ps(2.0);
     let v_wrap_2pi: __m512 = _mm512_set1_ps(2.0 * std::f32::consts::PI);
     let v_inv2pi: __m512 = _mm512_set1_ps(1.0 / (2.0 * std::f32::consts::PI));
+    let v_pi: __m512 = _mm512_set1_ps(std::f32::consts::PI);
     let mut i = 0usize;
+    // 2x-unrolled 32-lane main loop: two independent RK4 chains hide sin_avx512_ps + FMA latency.
+    while i + 32 <= n {
+        let mut th0 = _mm512_loadu_ps(theta.as_ptr().add(i));
+        let mut om0 = _mm512_loadu_ps(omega.as_ptr().add(i));
+        let tq0 = _mm512_mul_ps(_mm512_loadu_ps(torque.as_ptr().add(i)), v_inv_ml2);
+        let mut th1 = _mm512_loadu_ps(theta.as_ptr().add(i + 16));
+        let mut om1 = _mm512_loadu_ps(omega.as_ptr().add(i + 16));
+        let tq1 = _mm512_mul_ps(_mm512_loadu_ps(torque.as_ptr().add(i + 16)), v_inv_ml2);
+        for _s in 0..steps {
+            // Stage 1
+            let dth1_0 = om0;
+            let dth1_1 = om1;
+            let sin1_0 = sin_avx512_ps(th0);
+            let sin1_1 = sin_avx512_ps(th1);
+            let dom1_0 = _mm512_fnmadd_ps(v_g_over_l, sin1_0, _mm512_fnmadd_ps(v_b_over_ml2, om0, tq0));
+            let dom1_1 = _mm512_fnmadd_ps(v_g_over_l, sin1_1, _mm512_fnmadd_ps(v_b_over_ml2, om1, tq1));
+            let th2_0 = _mm512_fmadd_ps(v_half_dt, dth1_0, th0);
+            let om2_0 = _mm512_fmadd_ps(v_half_dt, dom1_0, om0);
+            let th2_1 = _mm512_fmadd_ps(v_half_dt, dth1_1, th1);
+            let om2_1 = _mm512_fmadd_ps(v_half_dt, dom1_1, om1);
+
+            // Stage 2
+            let dth2_0 = om2_0;
+            let dth2_1 = om2_1;
+            let sin2_0 = sin_avx512_ps(th2_0);
+            let sin2_1 = sin_avx512_ps(th2_1);
+            let dom2_0 = _mm512_fnmadd_ps(v_g_over_l, sin2_0, _mm512_fnmadd_ps(v_b_over_ml2, om2_0, tq0));
+            let dom2_1 = _mm512_fnmadd_ps(v_g_over_l, sin2_1, _mm512_fnmadd_ps(v_b_over_ml2, om2_1, tq1));
+            let th3_0 = _mm512_fmadd_ps(v_half_dt, dth2_0, th0);
+            let om3_0 = _mm512_fmadd_ps(v_half_dt, dom2_0, om0);
+            let th3_1 = _mm512_fmadd_ps(v_half_dt, dth2_1, th1);
+            let om3_1 = _mm512_fmadd_ps(v_half_dt, dom2_1, om1);
+
+            // Stage 3
+            let dth3_0 = om3_0;
+            let dth3_1 = om3_1;
+            let sin3_0 = sin_avx512_ps(th3_0);
+            let sin3_1 = sin_avx512_ps(th3_1);
+            let dom3_0 = _mm512_fnmadd_ps(v_g_over_l, sin3_0, _mm512_fnmadd_ps(v_b_over_ml2, om3_0, tq0));
+            let dom3_1 = _mm512_fnmadd_ps(v_g_over_l, sin3_1, _mm512_fnmadd_ps(v_b_over_ml2, om3_1, tq1));
+            let th4_0 = _mm512_fmadd_ps(v_dt, dth3_0, th0);
+            let om4_0 = _mm512_fmadd_ps(v_dt, dom3_0, om0);
+            let th4_1 = _mm512_fmadd_ps(v_dt, dth3_1, th1);
+            let om4_1 = _mm512_fmadd_ps(v_dt, dom3_1, om1);
+
+            // Stage 4
+            let dth4_0 = om4_0;
+            let dth4_1 = om4_1;
+            let sin4_0 = sin_avx512_ps(th4_0);
+            let sin4_1 = sin_avx512_ps(th4_1);
+            let dom4_0 = _mm512_fnmadd_ps(v_g_over_l, sin4_0, _mm512_fnmadd_ps(v_b_over_ml2, om4_0, tq0));
+            let dom4_1 = _mm512_fnmadd_ps(v_g_over_l, sin4_1, _mm512_fnmadd_ps(v_b_over_ml2, om4_1, tq1));
+
+            let sum_dth0 = _mm512_fmadd_ps(_mm512_add_ps(dth2_0, dth3_0), v_two, _mm512_add_ps(dth1_0, dth4_0));
+            let sum_dom0 = _mm512_fmadd_ps(_mm512_add_ps(dom2_0, dom3_0), v_two, _mm512_add_ps(dom1_0, dom4_0));
+            let sum_dth1 = _mm512_fmadd_ps(_mm512_add_ps(dth2_1, dth3_1), v_two, _mm512_add_ps(dth1_1, dth4_1));
+            let sum_dom1 = _mm512_fmadd_ps(_mm512_add_ps(dom2_1, dom3_1), v_two, _mm512_add_ps(dom1_1, dom4_1));
+            th0 = _mm512_fmadd_ps(v_dt6, sum_dth0, th0);
+            om0 = _mm512_fmadd_ps(v_dt6, sum_dom0, om0);
+            th1 = _mm512_fmadd_ps(v_dt6, sum_dth1, th1);
+            om1 = _mm512_fmadd_ps(v_dt6, sum_dom1, om1);
+
+            // Angle-wrap each step so long runs stay in well-conditioned `sin` range.
+            let kth0 = _mm512_roundscale_ps(_mm512_mul_ps(th0, v_inv2pi), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            let kth1 = _mm512_roundscale_ps(_mm512_mul_ps(th1, v_inv2pi), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            let red0 = _mm512_fnmadd_ps(kth0, v_wrap_2pi, th0);
+            let red1 = _mm512_fnmadd_ps(kth1, v_wrap_2pi, th1);
+            let needs_wrap0 = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(_mm512_abs_ps(th0), v_pi);
+            let needs_wrap1 = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(_mm512_abs_ps(th1), v_pi);
+            th0 = _mm512_mask_blend_ps(needs_wrap0, th0, red0);
+            th1 = _mm512_mask_blend_ps(needs_wrap1, th1, red1);
+        }
+        _mm512_storeu_ps(theta.as_mut_ptr().add(i), th0);
+        _mm512_storeu_ps(omega.as_mut_ptr().add(i), om0);
+        _mm512_storeu_ps(theta.as_mut_ptr().add(i + 16), th1);
+        _mm512_storeu_ps(omega.as_mut_ptr().add(i + 16), om1);
+        i += 32;
+    }
     while i + 16 <= n {
         let mut th = _mm512_loadu_ps(theta.as_ptr().add(i));
         let mut om = _mm512_loadu_ps(omega.as_ptr().add(i));
-        let tq = _mm512_loadu_ps(torque.as_ptr().add(i));
+        let tq = _mm512_mul_ps(_mm512_loadu_ps(torque.as_ptr().add(i)), v_inv_ml2);
         for _s in 0..steps {
             let dth1 = om;
             let sin1 = sin_avx512_ps(th);
-            let dom1 = _mm512_div_ps(_mm512_fnmadd_ps(v_mgl, sin1, _mm512_fnmadd_ps(v_b, om, tq)), v_ml2);
+            let dom1 = _mm512_fnmadd_ps(v_g_over_l, sin1, _mm512_fnmadd_ps(v_b_over_ml2, om, tq));
             let th2 = _mm512_fmadd_ps(v_half_dt, dth1, th);
             let om2 = _mm512_fmadd_ps(v_half_dt, dom1, om);
             let dth2 = om2;
             let sin2 = sin_avx512_ps(th2);
-            let dom2 = _mm512_div_ps(_mm512_fnmadd_ps(v_mgl, sin2, _mm512_fnmadd_ps(v_b, om2, tq)), v_ml2);
+            let dom2 = _mm512_fnmadd_ps(v_g_over_l, sin2, _mm512_fnmadd_ps(v_b_over_ml2, om2, tq));
             let th3 = _mm512_fmadd_ps(v_half_dt, dth2, th);
             let om3 = _mm512_fmadd_ps(v_half_dt, dom2, om);
             let dth3 = om3;
             let sin3 = sin_avx512_ps(th3);
-            let dom3 = _mm512_div_ps(_mm512_fnmadd_ps(v_mgl, sin3, _mm512_fnmadd_ps(v_b, om3, tq)), v_ml2);
+            let dom3 = _mm512_fnmadd_ps(v_g_over_l, sin3, _mm512_fnmadd_ps(v_b_over_ml2, om3, tq));
             let th4 = _mm512_fmadd_ps(v_dt, dth3, th);
             let om4 = _mm512_fmadd_ps(v_dt, dom3, om);
             let dth4 = om4;
             let sin4 = sin_avx512_ps(th4);
-            let dom4 = _mm512_div_ps(_mm512_fnmadd_ps(v_mgl, sin4, _mm512_fnmadd_ps(v_b, om4, tq)), v_ml2);
+            let dom4 = _mm512_fnmadd_ps(v_g_over_l, sin4, _mm512_fnmadd_ps(v_b_over_ml2, om4, tq));
             let sum_dth = _mm512_fmadd_ps(_mm512_add_ps(dth2, dth3), v_two, _mm512_add_ps(dth1, dth4));
             let sum_dom = _mm512_fmadd_ps(_mm512_add_ps(dom2, dom3), v_two, _mm512_add_ps(dom1, dom4));
             th = _mm512_fmadd_ps(v_dt6, sum_dth, th);
             om = _mm512_fmadd_ps(v_dt6, sum_dom, om);
-            // Angle-wrap each step so long runs stay in well-conditioned `sin` range,
-            // matching the scalar path's `rem_euclid(2*pi)` semantics (result in [0, 2*pi)).
             let kth = _mm512_roundscale_ps(_mm512_mul_ps(th, v_inv2pi), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
             let red = _mm512_fnmadd_ps(kth, v_wrap_2pi, th);
-            let pi = _mm512_set1_ps(std::f32::consts::PI);
-            let needs_wrap = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(_mm512_abs_ps(th), pi);
+            let needs_wrap = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(_mm512_abs_ps(th), v_pi);
             th = _mm512_mask_blend_ps(needs_wrap, th, red);
         }
         _mm512_storeu_ps(theta.as_mut_ptr().add(i), th);
@@ -522,6 +597,51 @@ unsafe fn rk4_pendulum_batch_simd_impl(
         }
     }
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn ewa_splat_lane(
+    dx: &[f32],
+    dy: &[f32],
+    inv00: &[f32],
+    inv01: &[f32],
+    inv11: &[f32],
+    opacity: &[f32],
+    i: usize,
+    v_half: __m512,
+    v_two: __m512,
+    v_lo: __m512,
+    v_hi: __m512,
+    v_zero: __m512,
+    v_inf: __m512,
+) -> __m512 {
+    let vdx = _mm512_loadu_ps(dx.as_ptr().add(i));
+    let vdy = _mm512_loadu_ps(dy.as_ptr().add(i));
+    let vi00 = _mm512_loadu_ps(inv00.as_ptr().add(i));
+    let vi01 = _mm512_loadu_ps(inv01.as_ptr().add(i));
+    let vi11 = _mm512_loadu_ps(inv11.as_ptr().add(i));
+    let vop = _mm512_loadu_ps(opacity.as_ptr().add(i));
+    let vdx2 = _mm512_mul_ps(vdx, vdx);
+    let vdy2 = _mm512_mul_ps(vdy, vdy);
+    let vdxdy = _mm512_mul_ps(vdx, vdy);
+    let q = _mm512_fmadd_ps(
+        vi11,
+        vdy2,
+        _mm512_fmadd_ps(_mm512_mul_ps(v_two, vi01), vdxdy, _mm512_mul_ps(vi00, vdx2)),
+    );
+    let neg_half_q = _mm512_mul_ps(q, v_half);
+    let ex = exp_avx512_ps(neg_half_q);
+    let alpha = _mm512_mul_ps(vop, ex);
+    // q < 0, non-finite q, or non-finite opacity -> 0.0 (matching scalar path); clamp to [0, 0.9999].
+    let q_bad = _mm512_cmp_ps_mask::<_CMP_NGE_UQ>(q, v_zero);
+    let q_inf = _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_abs_ps(q), v_inf);
+    let op_bad = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(vop, vop)
+        | _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_abs_ps(vop), v_inf);
+    let alpha = _mm512_mask_blend_ps(q_bad | q_inf | op_bad, alpha, v_zero);
+    _mm512_min_ps(_mm512_max_ps(alpha, v_lo), v_hi)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -556,33 +676,20 @@ unsafe fn ewa_splat_batch_simd_impl(
     let v_two: __m512 = _mm512_set1_ps(2.0);
     let v_lo: __m512 = _mm512_set1_ps(0.0);
     let v_hi: __m512 = _mm512_set1_ps(0.9999);
+    let v_zero = _mm512_setzero_ps();
+    let v_inf = _mm512_set1_ps(f32::INFINITY);
     let mut i = 0usize;
+    // 2x-unrolled 32-lane main loop: two independent chains hide exp_avx512_ps FMA latency.
+    while i + 32 <= n {
+        let a0 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        let a1 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i + 16, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i), a0);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i + 16), a1);
+        i += 32;
+    }
     while i + 16 <= n {
-        let vdx = _mm512_loadu_ps(dx.as_ptr().add(i));
-        let vdy = _mm512_loadu_ps(dy.as_ptr().add(i));
-        let vi00 = _mm512_loadu_ps(inv00.as_ptr().add(i));
-        let vi01 = _mm512_loadu_ps(inv01.as_ptr().add(i));
-        let vi11 = _mm512_loadu_ps(inv11.as_ptr().add(i));
-        let vop = _mm512_loadu_ps(opacity.as_ptr().add(i));
-        let vdx2 = _mm512_mul_ps(vdx, vdx);
-        let vdy2 = _mm512_mul_ps(vdy, vdy);
-        let vdxdy = _mm512_mul_ps(vdx, vdy);
-        let q = _mm512_fmadd_ps(
-            vi11,
-            vdy2,
-            _mm512_fmadd_ps(_mm512_mul_ps(v_two, vi01), vdxdy, _mm512_mul_ps(vi00, vdx2)),
-        );
-        let neg_half_q = _mm512_mul_ps(q, v_half);
-        let ex = exp_avx512_ps(neg_half_q);
-        let alpha = _mm512_mul_ps(vop, ex);
-        // q < 0, non-finite q, or non-finite opacity -> 0.0 (matching scalar path); clamp to [0, 0.9999].
-        let q_bad = _mm512_cmp_ps_mask::<_CMP_NGE_UQ>(q, _mm512_setzero_ps());
-        let q_inf = _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_abs_ps(q), _mm512_set1_ps(f32::INFINITY));
-        let op_bad = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(vop, vop)
-            | _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_abs_ps(vop), _mm512_set1_ps(f32::INFINITY));
-        let alpha = _mm512_mask_blend_ps(q_bad | q_inf | op_bad, alpha, _mm512_setzero_ps());
-        let alpha = _mm512_min_ps(_mm512_max_ps(alpha, v_lo), v_hi);
-        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i), alpha);
+        let a0 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i), a0);
         i += 16;
     }
     if i < n {
