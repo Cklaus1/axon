@@ -1171,7 +1171,7 @@ def run_live_taste_benchmark(
                 ) or {}
                 time.sleep(0.5)
                 cdp.eval_js("window.setViewMode && window.setViewMode('3d')")
-                time.sleep(0.6)
+                time.sleep(1.5)
                 sc_cc2 = cdp.call("Page.captureScreenshot", {"format": "png"})
                 if sc_cc2 and sc_cc2.get("data"):
                     cere_cc_3d_path.write_bytes(base64.b64decode(sc_cc2["data"]))

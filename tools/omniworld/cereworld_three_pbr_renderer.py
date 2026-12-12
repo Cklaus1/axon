@@ -1262,29 +1262,15 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       });
     }
   });
-  // Grounded matte dark asphalt shadow disc + glowing LED headlights & crimson rear tail-lights
+  // Grounded clearcoat coupe + glowing LED headlights (dark Midnight Speedway pad sits cleanly underneath!)
   const carWrap = new THREE.Group();
   carWrap.add(m);
-  const shMesh = new THREE.Mesh(
-    new THREE.CircleGeometry(2.65, 36),
-    new THREE.MeshBasicMaterial({ color: 0x070a12, transparent: true, opacity: 0.78, depthWrite: false })
-  );
-  shMesh.rotation.x = -Math.PI / 2;
-  shMesh.position.y = 0.022;
-  carWrap.add(shMesh);
   const hlMat = new THREE.SpriteMaterial({ map: tealGlowTex, color: 0xe6f7ff, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
   for (const hx of [-0.62, 0.62]) {
     const hl = new THREE.Sprite(hlMat);
     hl.position.set(hx, 0.56, 2.02);
     hl.scale.set(0.75, 0.45, 1);
     carWrap.add(hl);
-  }
-  const tlMat = new THREE.SpriteMaterial({ map: warmGlowTex, color: 0xff2a3c, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.9 });
-  for (const tx of [-0.58, 0.58]) {
-    const tl = new THREE.Sprite(tlMat);
-    tl.position.set(tx, 0.58, -1.98);
-    tl.scale.set(0.82, 0.36, 1);
-    carWrap.add(tl);
   }
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
@@ -2738,7 +2724,7 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(4);
     goalTarget = target = [starterCar.x, groundHeightAt(starterCar.x, starterCar.z) + 0.62, starterCar.z];
-    yaw = -2.95; pitch = 0.06; dist = 3.05;
+    yaw = -2.95; pitch = 0.08; dist = 2.85;
   } else if (preset === 'combat_action') {
     window.closeProximityPortrait();
     applyAtmosphere(3);

@@ -770,7 +770,7 @@ def render_avatar_creator_html() -> str:
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>My Hero Studio</title>
-<script type="importmap">{"imports":{"three":"/v1/media/vendor/three/three.module.js","three/addons/":"/v1/media/vendor/three/addons/"}}</script>
+<script type="importmap">{"imports":{"three":"/v1/media/vendor/three/three.module.js","three/addons/":"/v1/media/vendor/three/"}}</script>
 <style>
   :root {
     --bg: #070b14;
@@ -1485,8 +1485,8 @@ def render_avatar_creator_html() -> str:
     if (mEl) mEl.textContent = `${findName(SKIN_PRESETS, skinHex)} · ${findName(EYE_PRESETS, eyeHex)} Eyes · ${curHair.replace('_',' ')}`;
     if (dot) dot.style.background = armorHex;
     if (otxt) otxt.textContent = 'Outfit: ' + outfitName;
-    if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 54px ${armorHex}88, 0 0 110px rgba(251,191,36,0.22)`; }
-    if (stage) stage.style.background = `radial-gradient(ellipse at 50% 24%, rgba(251,191,36,0.26) 0%, ${armorHex}55 34%, #0d1930 76%, #070d1c 100%)`;
+    if (frame) { frame.style.borderColor = armorHex; frame.style.boxShadow = `0 28px 72px rgba(0,0,0,0.65), 0 0 54px ${armorHex}88, 0 0 110px rgba(251,191,36,0.35)`; }
+    if (stage) stage.style.background = `radial-gradient(ellipse at 50% 22%, rgba(254,243,199,0.52) 0%, rgba(251,191,36,0.28) 28%, ${armorHex}66 56%, #0c172b 88%)`;
     updateHeroSummaryCard(outfitName);
     persistMyHeroState();
     if (markDirty) {
@@ -2096,11 +2096,11 @@ def render_avatar_creator_html() -> str:
   refreshAllSwatches();
   rebuildCharacter();
 
-  // Apply the default Hero preset (Kael) so state matches the markup,
-  // then restore any previously saved hero from localStorage.
+  // Read saved hero BEFORE applying default preset so localStorage is never overwritten on reload!
+  const _savedHeroBeforeInit = loadMyHeroState();
   applyPreset(curPreset);
   (function restoreMyHeroState(){
-    const saved = loadMyHeroState();
+    const saved = _savedHeroBeforeInit;
     if (!saved) { updateHeroSummaryCard(); persistMyHeroState(); return; }
     try {
       if (saved.preset && PRESET_MAP[saved.preset]) applyPreset(saved.preset);
@@ -2192,8 +2192,12 @@ if (glbCv) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x132038);
-  scene.fog = new THREE.FogExp2(0x132038, 0.048);
+  scene.background = new THREE.Color(0x283858);
+  new THREE.TextureLoader().load('/v1/media/files/sky_zen_sanctuary_opt.jpg', (skyTex) => {
+    skyTex.mapping = THREE.EquirectangularReflectionMapping;
+    skyTex.colorSpace = THREE.SRGBColorSpace;
+    scene.background = skyTex;
+  });
 
   const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 40);
   const hemi = new THREE.HemisphereLight(0xfde68a, 0x1e293b, 1.35);
@@ -2230,16 +2234,10 @@ if (glbCv) {
   goldTrim.position.y = 0.0;
   scene.add(goldTrim);
 
-  // Subtle sunlit atmospheric studio backdrop arch
-  const backdrop = new THREE.Mesh(
-    new THREE.PlaneGeometry(16, 10),
-    new THREE.MeshBasicMaterial({ color: 0x1a2b4a })
-  );
-  backdrop.position.set(0, 2.2, -5.2);
-  scene.add(backdrop);
+  // Subtle sunlit atmospheric studio halo behind hero
   const haloGlow = new THREE.Mesh(
     new THREE.CircleGeometry(2.6, 40),
-    new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.16, depthWrite: false })
+    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.24, depthWrite: false })
   );
   haloGlow.position.set(0, 1.55, -3.5);
   scene.add(haloGlow);
@@ -2372,6 +2370,9 @@ if (glbCv) {
       renderer.render(scene, camera);
     }
     requestAnimationFrame(tick);
+  }
+  if (typeof window.__myHeroState === 'function') {
+    window.__syncGlbStudio(window.__myHeroState());
   }
   requestAnimationFrame(tick);
 }
