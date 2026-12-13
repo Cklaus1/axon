@@ -208,6 +208,7 @@ body[data-mob-zone="timeline"] .zone-canvas,body[data-mob-zone="timeline"] .zone
 body[data-mob-zone="inspector"] .zone-canvas,body[data-mob-zone="inspector"] .zone-tl{display:none}
 .zone h2{margin:0;font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--accent);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .surface-card{min-width:0;background:var(--card);border:1px solid rgba(148,163,184,.24);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:8px}
+.surface-card input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),.surface-card textarea,.surface-card select{background:rgba(5,8,17,.8);color:#f1f5f9;border:1px solid rgba(148,163,184,.28);border-radius:7px;padding:6px 10px;font-size:12.5px;box-sizing:border-box}
 .surface-card.ghost-preview{border:2px dashed var(--gold);background:rgba(253,224,71,.08)}
 .surface-card.focused-win{border-color:var(--accent);box-shadow:0 0 0 1px rgba(94,234,212,.35)}
 .sc-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
@@ -261,7 +262,9 @@ code.cmd{display:block;white-space:pre-wrap;word-break:break-all;max-height:none
 .mn-swatch{width:15px;height:15px;border-radius:50%;border:1.5px solid rgba(255,255,255,.35);cursor:pointer;padding:0}
 .mn-swatch.active{border-color:#fff;transform:scale(1.15)}
 .mn-swatch-default{background:#0b1324}.mn-swatch-butter{background:#facc15}.mn-swatch-sage{background:#34d399}.mn-swatch-sky{background:#38bdf8}.mn-swatch-lavender{background:#a78bfa}.mn-swatch-peach{background:#fb923c}
-.mn-chips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.mn-chips{display:flex;gap:5px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;align-items:center;padding-bottom:2px}
+.mn-chips > *,#minotesTabs > *{flex-shrink:0}
+#minotesTabs{display:flex;gap:6px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;align-items:center;padding-bottom:2px}
 .mn-chip{min-height:28px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:#091121;color:#cbd5e1;font-size:11px;font-weight:700;cursor:pointer}
 .mn-chip.active{border-color:var(--accent);background:rgba(13,148,136,.26);color:#fff}
 .mn-card-img{width:100%;max-height:140px;object-fit:cover;border-radius:8px;border:1px solid rgba(148,163,184,.22)}
@@ -374,6 +377,8 @@ body[data-shell-skin="mobile"] .dock-btn.running .dock-dot{opacity:0}
 /* Full Desktop Window Manager Mode (>=900px) */
 .win-tb-left,.win-tb-right,.win-only-btn{display:none}
 .win-tb-center{display:contents}
+body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
+@media(max-width:899px){.win-ctrl .win-btn-min,.win-ctrl .win-btn-max{display:none !important} .crumbs,.fe-quick-bar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch} .crumbs>*,.fe-quick-bar>*{flex-shrink:0}}
 @media(min-width:900px){
   body[data-shell-skin="desktop"] #cereVoiceFbBtn{display:none !important}
   body[data-shell-skin="desktop"] .desk-only-btn{display:inline-flex}
@@ -519,9 +524,9 @@ body[data-shell-skin="mobile"] .dock-btn.running .dock-dot{opacity:0}
     <button type="button" class="tb-btn live" id="liveSsePill" data-action-id="act_sse_metrics" onclick="dispatchFleet('sys.metrics','probe',{},'GPU-0 &amp; Host Telemetry')">LIVE GPU-0</button>
   </div>
   <div class="tb-right">
-    <button type="button" class="tb-btn desk-only-btn" onclick="window.openCereFeedback && window.openCereFeedback()" title="Voice Note &amp; Snapshot Feedback (Alt+V)">&#127908;</button>
     <button type="button" class="tb-btn desk-only-btn" id="deskTlToggle" data-action-id="act_desk_tl_toggle" onclick="toggleDesktopSidePanel('tl')" title="Toggle Timeline &amp; Undo History">History</button>
     <button type="button" class="tb-btn desk-only-btn" id="deskInspToggle" data-action-id="act_desk_insp_toggle" onclick="toggleDesktopSidePanel('insp')" title="Toggle Semantic Action Graph">Graph</button>
+    <button type="button" class="tb-btn" id="tbFeedbackBtn" onclick="window.openCereFeedback && window.openCereFeedback()" title="Feedback (Alt+V)">&#127908;</button>
     <button type="button" class="tb-btn" id="ccBtn" data-action-id="act_cc_toggle" onclick="toggleDrawer('controlCenterPanel')" title="Settings, Shell Style, Focus &amp; Lock">&#9881;<span id="ccBadge" style="font-size:10.5px;color:var(--accent);"></span></button>
   </div>
 </header>
@@ -1115,7 +1120,7 @@ function attachWindowChrome(card, appKind){
   if (!head) return;
   const ctrl = document.createElement('div');
   ctrl.className = 'win-ctrl';
-  ctrl.innerHTML = `<button type="button" class="btn sm" title="Minimize" onclick="minimizeCard(this)">&#95;</button><button type="button" class="btn sm" title="Maximize / Restore" onclick="toggleMaximizeCard(this)">&#9633;</button><button type="button" class="btn sm win-btn-close" title="Close" onclick="closeCard(this)">&times;</button>`;
+  ctrl.innerHTML = `<button type="button" class="btn sm win-btn-min" title="Minimize" onclick="minimizeCard(this)">&#95;</button><button type="button" class="btn sm win-btn-max" title="Maximize / Restore" onclick="toggleMaximizeCard(this)">&#9633;</button><button type="button" class="btn sm win-btn-close" title="Close" onclick="closeCard(this)">&times;</button>`;
   head.appendChild(ctrl);
   card.addEventListener('pointerdown', () => focusFloatingWindow(card));
   head.addEventListener('dblclick', e => {
@@ -1640,12 +1645,13 @@ window.openMiNotesApp = async function(tab){
   const card = document.createElement('article');
   card.className = 'surface-card';
   card.setAttribute('data-action-id', cid);
+  const showCapture = ['cards','today','tasks','reminders'].includes(_minotesActiveTab);
   card.innerHTML = `
     <div class="sc-head">
       <strong>MiNotes &mdash; Keep Mode Vault</strong>
       <span id="minotesStatusBadge" class="pill ok">Local SQLite</span>
     </div>
-    <div class="mn-capture" data-action-id="minotes_keep_capture">
+    ${showCapture ? `<div class="mn-capture" data-action-id="minotes_keep_capture">
       <div class="mn-capture-row">
         <button id="mnModeNote" type="button" class="node-pill ${_minotesCaptureMode==='note'?'active':''}" data-action-id="minotes_mode_note" onclick="setMiNotesCaptureMode('note')">&#128221; Note</button>
         <button id="mnModeChecklist" type="button" class="node-pill ${_minotesCaptureMode==='checklist'?'active':''}" data-action-id="minotes_mode_checklist" onclick="setMiNotesCaptureMode('checklist')">&#9745; Checklist</button>
@@ -1660,8 +1666,8 @@ window.openMiNotesApp = async function(tab){
       <div class="mn-capture-row" style="justify-content:flex-end;">
         <button type="button" class="btn sm primary" data-action-id="minotes_save_btn" onclick="captureMiNote(false)">Save</button>
       </div>
-    </div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" id="minotesTabs">
+    </div>` : ''}
+    <div id="minotesTabs">
       <button type="button" class="node-pill ${_minotesActiveTab==='cards'?'active':''}" data-action-id="minotes_tab_cards" onclick="openMiNotesApp('cards')">Cards</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='reminders'?'active':''}" data-action-id="minotes_tab_reminders" onclick="openMiNotesApp('reminders')">&#128276; Reminders</button>
       <button type="button" class="node-pill ${_minotesActiveTab==='today'?'active':''}" data-action-id="minotes_tab_today" onclick="openMiNotesApp('today')">Today</button>
@@ -2658,7 +2664,10 @@ window.openFileExplorer = async function(startPath){
   const card = document.createElement('article');
   card.className = 'surface-card';
   card.setAttribute('data-action-id', cid);
-  const crumbs = (res.breadcrumbs || []).map(c => `<button type="button" class="btn sm" data-p="${esc(c.path)}" onclick="openFileExplorer(this.dataset.p)">${esc(c.name)}</button>`).join('<span style="opacity:.5;">/</span>');
+  const crumbs = (res.breadcrumbs || []).map((c, i, arr) => {
+    const sep = (i === 0 || (arr[i - 1] && arr[i - 1].name === '/')) ? '' : '<span style="opacity:.45;">/</span>';
+    return sep + `<button type="button" class="btn sm" data-p="${esc(c.path)}" onclick="openFileExplorer(this.dataset.p)">${esc(c.name)}</button>`;
+  }).join('');
   const writable = _feCurrentPath.startsWith('/tmp') || _feCurrentPath.startsWith('/var/lib/axon-forge/omnisurface');
   const entries = res.entries || [];
   const itemsHtml = entries.map(e => {
@@ -2676,7 +2685,7 @@ window.openFileExplorer = async function(startPath){
       <strong>Files Explorer &mdash; ${esc(d.target_node || _activeNode)}</strong>
       <span class="pill ok">${entries.length} items</span>
     </div>
-    <div class="form-row">
+    <div class="form-row fe-quick-bar">
       <button type="button" class="btn sm" onclick="openFileExplorer('/home/cklaus/projects/axon')">Axon Repo</button>
       <button type="button" class="btn sm" onclick="openFileExplorer('/tmp/omnisurface_beam')">AirDrop Beam</button>
       <button type="button" class="btn sm" onclick="openFileExplorer('/tmp')">/tmp Scratch</button>
@@ -3985,7 +3994,6 @@ if ('serviceWorker' in navigator) {
   startLiveEventStream();
   await window.refreshFleet();
   await window.refreshBridgeStatus();
-  await window.dispatchFleet('desktop.windows', 'list', {}, 'UI-Level Desktop Mirror');
   await window.openFileExplorer('/home/cklaus/projects/axon/tools/omniworld');
   const kAct = qs.get('action');
   const sTitle = qs.get('share_title') || '';

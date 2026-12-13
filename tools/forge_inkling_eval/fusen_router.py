@@ -4936,6 +4936,21 @@ class FusenRouterEngine:
         and #132 zero-buffering streaming SSE pass-through when `stream_writer` is provided.
         """
         requested_model = str(body.get("model") or "fusen")
+        # Fail-closed video_url -> ffmpeg keyframes + audio transcript expansion (prevents silent media drop / hallucination)
+        if isinstance(body.get("messages"), list):
+            try:
+                _ensure_omniworld_path()
+                from fusen_video_media_adapter import VideoDecodeError, expand_video_urls_in_body, has_video_url_parts  # type: ignore[import-not-found]
+                if has_video_url_parts(body):
+                    body, _vid_meta = expand_video_urls_in_body(body, max_frames=6)
+            except VideoDecodeError as exc:
+                err_payload = json.dumps({
+                    "error": {
+                        "message": f"Unreadable video_url attachment ({exc}); refusing to guess.",
+                        "type": "media_decode_error",
+                    }
+                }).encode("utf-8")
+                return 422, "application/json", err_payload, {"X-Fusen-Media-Guard": "fail_closed"}
         is_stream = bool(body.get("stream", False))
         no_dedup = incoming_headers.get("x-fusen-no-dedup") == "1"
         if not is_stream and not no_dedup and parse_fusen_mode(requested_model) != "decision":
