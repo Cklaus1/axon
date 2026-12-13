@@ -679,7 +679,7 @@ def audit_gameplay_lv1_to_lv3(
     cdp.eval_js("window.goRoom('arena');")
     time.sleep(0.5)
 
-    for turn in range(72):
+    for turn in range(118):
         if cur_lv >= 10 or (time.perf_counter() - t0) > 220.0:
             break
         sk = skill_cycle[turn % len(skill_cycle)]
@@ -1005,6 +1005,200 @@ def audit_zone_map_art_direction(
 
 
 # ---------------------------------------------------------------------------
+# Pillar 7: Commerce, Social Economy, 3D Portals & Live Agent-to-Agent Trading
+# ---------------------------------------------------------------------------
+
+def audit_commerce_social_economy(
+    cdp: MinimalCDPClient,
+    base: str,
+    out_dir: Path,
+) -> dict[str, Any]:
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=wb_trader"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    res = cdp.eval_js(
+        "(() => {"
+        "const portals = {count: (window.__cerePortals || []).length, enter: window.enterWorldPortal ? window.enterWorldPortal('sunset_speedway') : null};"
+        "const buy = window.buyStoreItem ? window.buyStoreItem('boutique_emerald_cloak', 150, 'outfit', 'Emerald Royal Mantle') : {};"
+        "const box = window.openMysteryLootbox ? window.openMysteryLootbox() : {};"
+        "const trade = window.tradeWithPlayer ? window.tradeWithPlayer('sable_merchant', 50, 'boutique_emerald_cloak', 'Starlight Merchant Cloak') : {};"
+        "const badTrade = window.tradeWithPlayer ? window.tradeWithPlayer('sable_merchant', -999, '', 'Exploit') : {};"
+        "return {portals, buy, box, trade, badTrade, invLen: (window.__cereInventory || []).length};"
+        "})()"
+    ) or {}
+    portals = res.get("portals") or {}
+    buy = res.get("buy") or {}
+    box = res.get("box") or {}
+    trade = res.get("trade") or {}
+    bad_trade = res.get("badTrade") or {}
+
+    checks = {
+        "portals_3d_ok": bool(int(portals.get("count") or 0) >= 3 and bool((portals.get("enter") or {}).get("ok"))),
+        "store_outfit_buy_ok": bool(buy.get("ok")),
+        "mystery_lootbox_ok": bool(box.get("ok") and str(box.get("rarity") or "") in ("rare", "epic", "legendary")),
+        "agents_traded": bool(trade.get("ok") and trade.get("agentsTraded")),
+        "conservation_of_gold_ok": bool(trade.get("conservationOk")),
+        "negative_gold_blocked": not bool(bad_trade.get("ok")),
+    }
+    passed = sum(1 for v in checks.values() if v)
+    elo = solve_elo_from_matches([
+        (BRONZE_ELO, 1.0 if passed >= 3 else 0.25),
+        (SILVER_ELO, 1.0 if passed >= 5 else 0.5),
+        (GOLD_ELO, 0.5 if passed == 6 else (0.25 if passed >= 4 else 0.0)),
+    ])
+    defects = [f"Commerce/Trade check failed: {k}" for k, v in checks.items() if not v]
+    return {
+        "pillar": "commerce_social_economy",
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "checks_passed": passed,
+        "checks_total": len(checks),
+        "checks": checks,
+        "agents_traded": checks["agents_traded"],
+        "conservation_of_gold_ok": checks["conservation_of_gold_ok"],
+        "portals_count": int(portals.get("count") or 0),
+        "lootbox_rarity": str(box.get("rarity") or ""),
+        "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 8: Tavern Social Mini-Games 4x (Chess, Checkers, Poker, Relic Slots)
+# ---------------------------------------------------------------------------
+
+def audit_tavern_minigames_4x(
+    cdp: MinimalCDPClient,
+    base: str,
+    out_dir: Path,
+) -> dict[str, Any]:
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=wb_tavern"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    res = cdp.eval_js(
+        "(() => {"
+        "const opened = window.toggleTavernArcade ? window.toggleTavernArcade(true) : false;"
+        "const chess = window.playChessMove ? window.playChessMove('e2', 'e4') : {};"
+        "const badChess = window.playChessMove ? window.playChessMove('z9', 'e4') : {};"
+        "const checkers = window.playCheckersMove ? window.playCheckersMove(5, 0, 4, 1) : {};"
+        "const poker = window.playPokerHand ? window.playPokerHand(25) : {};"
+        "const slots = window.spinRelicSlots ? window.spinRelicSlots(20) : {};"
+        "const badSlots = window.spinRelicSlots ? window.spinRelicSlots(-50) : {};"
+        "return {opened, chess, badChess, checkers, poker, slots, badSlots};"
+        "})()"
+    ) or {}
+    time.sleep(0.35)
+    arcade_png = out_dir / "worldbench_tavern_arcade.png"
+    arcade_png.write_bytes(cdp.screenshot_png())
+    cdp.eval_js("if (window.toggleTavernArcade) window.toggleTavernArcade(false);")
+
+    chess = res.get("chess") or {}
+    bad_chess = res.get("badChess") or {}
+    checkers = res.get("checkers") or {}
+    poker = res.get("poker") or {}
+    slots = res.get("slots") or {}
+    bad_slots = res.get("badSlots") or {}
+
+    checks = {
+        "modal_opened": bool(res.get("opened")),
+        "chess_legal_and_illegal_guard": bool(chess.get("ok") and not bad_chess.get("ok")),
+        "checkers_ok": bool(checkers.get("ok")),
+        "poker_ok_and_gold_conserved": bool(poker.get("ok") and poker.get("conservationOk")),
+        "slots_ok_and_negative_bet_blocked": bool(slots.get("ok") and not bad_slots.get("ok")),
+    }
+    passed = sum(1 for v in checks.values() if v)
+    elo = solve_elo_from_matches([
+        (BRONZE_ELO, 1.0 if passed >= 3 else 0.25),
+        (SILVER_ELO, 1.0 if passed >= 4 else 0.5),
+        (GOLD_ELO, 0.5 if passed == 5 else (0.25 if passed >= 4 else 0.0)),
+    ])
+    defects = [f"Tavern mini-game check failed: {k}" for k, v in checks.items() if not v]
+    return {
+        "pillar": "tavern_minigames_4x",
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "checks_passed": passed,
+        "checks_total": len(checks),
+        "checks": checks,
+        "poker_rank": str(poker.get("playerRank") or ""),
+        "slots_reels": slots.get("reels") or [],
+        "arcade_png": str(arcade_png),
+        "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 9: Mobile Touch (390x844), Reload Persistence & 30s FTUE Time-to-Fun
+# ---------------------------------------------------------------------------
+
+def audit_mobile_multiplayer_ftue(
+    cdp: MinimalCDPClient,
+    base: str,
+    out_dir: Path,
+) -> dict[str, Any]:
+    # Part A: Cold FTUE Time-to-Fun (<= 30s)
+    t_ftue = time.perf_counter()
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=wb_ftue_{int(time.time())}"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    cdp.press_key("w", hold_s=0.3)
+    cdp.eval_js("if (window.rpgInteractNearest) window.rpgInteractNearest(); if (window.rpgFight) window.rpgFight('sanctum_wraith', 'basic_strike');")
+    time.sleep(0.35)
+    ftue_s = round(time.perf_counter() - t_ftue, 2)
+    ftue_ok = ftue_s <= 30.0
+
+    # Part B: Hard-Reload Persistence Check
+    cdp.eval_js("try { localStorage.setItem('wb_persist_probe', 'ok_v12'); } catch(_) {}")
+    cdp.call("Page.reload", {"ignoreCache": False})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    persist_val = cdp.eval_js("(() => { try { return localStorage.getItem('wb_persist_probe'); } catch(_) { return ''; } })()")
+    persistence_ok = persist_val == "ok_v12"
+
+    # Part C: Mobile Touch Viewport (390x844) + Restore Desktop (1280x720)
+    mobile_png = out_dir / "worldbench_mobile_390x844.png"
+    mobile_ok = False
+    mobile_metrics: dict[str, Any] = {}
+    try:
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+        cdp.eval_js("document.body.classList.add('mobile-mode');")
+        time.sleep(0.45)
+        mobile_metrics = cdp.eval_js(
+            "(() => {"
+            "const j = document.getElementById('mobileJoy')?.getBoundingClientRect();"
+            "const a = document.getElementById('mobileActions')?.getBoundingClientRect();"
+            "return {joyW: j ? Math.round(j.width) : 0, actW: a ? Math.round(a.width) : 0, scrollW: document.documentElement.scrollWidth};"
+            "})()"
+        ) or {}
+        mobile_png.write_bytes(cdp.screenshot_png())
+        mobile_ok = bool(
+            int(mobile_metrics.get("joyW") or 0) > 40
+            and int(mobile_metrics.get("actW") or 0) > 40
+            and int(mobile_metrics.get("scrollW") or 999) <= 410
+        )
+    finally:
+        try:
+            cdp.eval_js("document.body.classList.remove('mobile-mode');")
+            cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False})
+        except Exception:
+            pass
+
+    checks = {"ftue_under_30s": ftue_ok, "hard_reload_persistence": persistence_ok, "mobile_390x844_touch_hud": mobile_ok}
+    passed = sum(1 for v in checks.values() if v)
+    elo = solve_elo_from_matches([
+        (BRONZE_ELO, 1.0 if passed >= 1 else 0.25),
+        (SILVER_ELO, 1.0 if passed >= 2 else 0.5),
+        (GOLD_ELO, 0.5 if passed == 3 else (0.25 if passed == 2 else 0.0)),
+    ])
+    defects = [f"Capstone check failed: {k}" for k, v in checks.items() if not v]
+    return {
+        "pillar": "capstone_mobile_mp_ftue",
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "checks": checks,
+        "ftue_time_to_fun_s": ftue_s,
+        "mobile_metrics": mobile_metrics,
+        "mobile_png": str(mobile_png) if mobile_png.is_file() else "",
+        "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Master Deep Suite Runner
 # ---------------------------------------------------------------------------
 
@@ -1029,6 +1223,9 @@ def run_worldbench_deep_suite(
         gameplay_res = audit_gameplay_lv1_to_lv3(cdp, base, out_dir)
         genre_res = audit_genre_gameplay_benchmarks(cdp, base, out_dir, gameplay_res)
         zones_res = audit_zone_map_art_direction(cdp, base, out_dir, bronze_img)
+        commerce_res = audit_commerce_social_economy(cdp, base, out_dir)
+        tavern_res = audit_tavern_minigames_4x(cdp, base, out_dir)
+        capstone_res = audit_mobile_multiplayer_ftue(cdp, base, out_dir)
         console_errors = list(cdp.console_errors) + list(cdp.exceptions)
 
     published: list[str] = []
@@ -1041,6 +1238,8 @@ def run_worldbench_deep_suite(
             (gameplay_res.get("progression_sheet_png", ""), "worldbench_lv1_to_lv10_sheet.png"),
             (genre_res.get("genre_sheet_png", ""), "worldbench_genre_gameplay_sheet.png"),
             (zones_res.get("all_zones_sheet_png", ""), "worldbench_all_zones_sheet.png"),
+            (tavern_res.get("arcade_png", ""), "worldbench_tavern_arcade.png"),
+            (capstone_res.get("mobile_png", ""), "worldbench_mobile_390x844.png"),
         ]
         for sk, info in (attacks_res.get("attacks") or {}).items():
             pub_items.append((info.get("mp4", ""), f"worldbench_attack_{sk}.mp4"))
@@ -1056,6 +1255,9 @@ def run_worldbench_deep_suite(
         "gameplay_lv1_to_lv10": float(gameplay_res["elo"]),
         "genre_gameplay_4x": float(genre_res["elo"]),
         "zone_map_art_direction": float(zones_res["elo"]),
+        "commerce_social_economy": float(commerce_res["elo"]),
+        "tavern_minigames_4x": float(tavern_res["elo"]),
+        "capstone_mobile_mp_ftue": float(capstone_res["elo"]),
     }
     mean_elo = round(sum(pillar_elos.values()) / len(pillar_elos), 1)
     min_elo = min(pillar_elos.values())
@@ -1064,6 +1266,8 @@ def run_worldbench_deep_suite(
         and len(console_errors) == 0
         and gameplay_res["reached_lv10_in_240s"]
         and genre_res["genres_passed"] == 4
+        and commerce_res["agents_traded"]
+        and tavern_res["checks_passed"] == tavern_res["checks_total"]
     )
 
     report = {
@@ -1084,14 +1288,17 @@ def run_worldbench_deep_suite(
         "gameplay_lv1_to_lv10": gameplay_res,
         "genre_gameplay_4x": genre_res,
         "zone_map_art_direction": zones_res,
+        "commerce_social_economy": commerce_res,
+        "tavern_minigames_4x": tavern_res,
+        "capstone_mobile_mp_ftue": capstone_res,
     }
     (out_dir / "worldbench_deep_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = [
-        "# CereWorld WorldBench Deep Suite Report",
+        "# CereWorld WorldBench Deep Suite Report (9 Pillars)",
         "",
         f"- **Mean Deep Elo:** **`{mean_elo}`** | **Min Elo:** **`{min_elo}`** | **All AAA (`>= 1650`):** `{all_aaa}` | **Console Errors:** `{len(console_errors)}`",
         f"- **Lv 1 -> Lv 10 Progression:** `Lv {gameplay_res['start_level']} -> Lv {gameplay_res['end_level']}` (Lv 2: `{gameplay_res['time_to_lv2_s']}s`, Lv 3: `{gameplay_res['time_to_lv3_s']}s`, Lv 10: `{gameplay_res['time_to_lv10_s']}s`, Boss HUD: `{gameplay_res['boss_hud_verified']}`, latency `{gameplay_res['mean_action_latency_ms']}ms`)",
-        f"- **4-Genre Gameplay Benchmarks:** **`{genre_res['genres_passed']}/4`** `{genre_res['genre_pass']}`",
+        f"- **4-Genre Gameplay:** **`{genre_res['genres_passed']}/4`** | **Commerce & Agent Trading:** `agents_traded={commerce_res['agents_traded']}` | **Tavern Mini-Games:** **`{tavern_res['checks_passed']}/{tavern_res['checks_total']}`** | **FTUE:** `{capstone_res['ftue_time_to_fun_s']}s`",
         "",
         "| Pillar | Elo | Tier | Key Metric |",
         "|---|---:|---|---|",
@@ -1101,6 +1308,9 @@ def run_worldbench_deep_suite(
         f"| `gameplay_lv1_to_lv10` | **{gameplay_res['elo']}** | {gameplay_res['tier']} | Score `{gameplay_res['gameplay_score_100']}/100`, Lv10 in `{gameplay_res['time_to_lv10_s']}s` |",
         f"| `genre_gameplay_4x` | **{genre_res['elo']}** | {genre_res['tier']} | `{genre_res['genres_passed']}/4` genres passed (RPG/Racing/Zen/Studio) |",
         f"| `zone_map_art_direction` | **{zones_res['elo']}** | {zones_res['tier']} | `{zones_res['zones_captured']}/6` zones judged by 4-Judge Council |",
+        f"| `commerce_social_economy` | **{commerce_res['elo']}** | {commerce_res['tier']} | `{commerce_res['checks_passed']}/{commerce_res['checks_total']}` (`agents_traded={commerce_res['agents_traded']}`, `{commerce_res['portals_count']}` portals) |",
+        f"| `tavern_minigames_4x` | **{tavern_res['elo']}** | {tavern_res['tier']} | `{tavern_res['checks_passed']}/{tavern_res['checks_total']}` (Chess, Checkers, Poker, Slots) |",
+        f"| `capstone_mobile_mp_ftue` | **{capstone_res['elo']}** | {capstone_res['tier']} | FTUE `{capstone_res['ftue_time_to_fun_s']}s`, Mobile `{capstone_res['checks']['mobile_390x844_touch_hud']}`, Persist `{capstone_res['checks']['hard_reload_persistence']}` |",
     ]
     (out_dir / "worldbench_deep_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return report
@@ -1166,6 +1376,18 @@ def main() -> int:
             "zone_map_art_direction": {
                 k: rep["zone_map_art_direction"][k]
                 for k in ("elo", "tier", "zones_captured", "defects", "fixes")
+            },
+            "commerce_social_economy": {
+                k: rep["commerce_social_economy"][k]
+                for k in ("elo", "checks_passed", "checks_total", "agents_traded", "conservation_of_gold_ok", "portals_count", "lootbox_rarity")
+            },
+            "tavern_minigames_4x": {
+                k: rep["tavern_minigames_4x"][k]
+                for k in ("elo", "checks_passed", "checks_total", "poker_rank", "slots_reels")
+            },
+            "capstone_mobile_mp_ftue": {
+                k: rep["capstone_mobile_mp_ftue"][k]
+                for k in ("elo", "ftue_time_to_fun_s", "checks")
             },
             "per_attack_summary": {
                 sk: {

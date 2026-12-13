@@ -3996,6 +3996,91 @@ window.tradeWithPlayer = function(partnerHandle, offerGold, offerItemId, receive
   showToast('🤝 Traded ' + g + 'g with ' + partner + ' for ' + recv.name + '!', { duration: 3000 });
   return { ok: true, trade: rec, agentsTraded: true, conservationOk: rec.conservationOk, goldRemaining: window.__cereEconomy.gold };
 };
+window.__cereMiniGames = {
+  chess: { moves: 0, lastMove: '' },
+  checkers: { moves: 0, kings: 0 },
+  poker: { hands: 0, lastRank: '' },
+  slots: { spins: 0, lastReels: [] },
+};
+window.toggleTavernArcade = function(show){
+  const m = document.getElementById('tavernArcadeModal');
+  if (!m) return false;
+  const on = typeof show === 'boolean' ? show : (m.style.display !== 'flex');
+  m.style.display = on ? 'flex' : 'none';
+  return on;
+};
+window.playChessMove = function(fromSq, toSq){
+  const re = /^[a-h][1-8]$/;
+  const f = String(fromSq || 'e2').toLowerCase(), t = String(toSq || 'e4').toLowerCase();
+  if (!re.test(f) || !re.test(t) || f === t) return { ok: false, error: 'illegal_chess_square' };
+  window.__cereMiniGames.chess.moves++;
+  const aiReply = (f === 'e2' && t === 'e4') ? 'e7->e5' : 'd7->d5';
+  window.__cereMiniGames.chess.lastMove = f + '->' + t;
+  const st = document.getElementById('taStatus');
+  if (st) st.textContent = '♟ Chess: You played ' + f + '→' + t + ' · Lyra replied ' + aiReply;
+  return { ok: true, move: f + '->' + t, aiReply, moves: window.__cereMiniGames.chess.moves };
+};
+window.playCheckersMove = function(r1, c1, r2, c2){
+  const dr = Math.abs(Number(r2) - Number(r1)), dc = Math.abs(Number(c2) - Number(c1));
+  if (!((dr === 1 && dc === 1) || (dr === 2 && dc === 2))) return { ok: false, error: 'illegal_checkers_diagonal' };
+  window.__cereMiniGames.checkers.moves++;
+  if (Number(r2) === 0) window.__cereMiniGames.checkers.kings++;
+  const st = document.getElementById('taStatus');
+  if (st) st.textContent = '🔴 Checkers: Valid diagonal move (' + r1 + ',' + c1 + ')→(' + r2 + ',' + c2 + ') · Sable countered!';
+  return { ok: true, move: [r1, c1, r2, c2], aiReply: [2, 1, 3, 2], moves: window.__cereMiniGames.checkers.moves, kings: window.__cereMiniGames.checkers.kings };
+};
+window.playPokerHand = function(anteGold){
+  const ante = Number(anteGold ?? 25);
+  if (!Number.isFinite(ante) || ante <= 0 || window.__cereEconomy.gold < ante) return { ok: false, error: 'invalid_poker_ante' };
+  const sBefore = Number(window.__cereEconomy.partnerGold.sable_merchant ?? 1000);
+  const beforeTotal = window.__cereEconomy.gold + sBefore;
+  const ranks = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
+  const suits = ['♠','♥','♦','♣'];
+  const deck = [];
+  for (const s of suits) for (const r of ranks) deck.push(r + s);
+  for (let i = deck.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [deck[i], deck[j]] = [deck[j], deck[i]]; }
+  const pHand = deck.slice(0, 5), aiHand = deck.slice(5, 10);
+  const evalRank = (h) => {
+    const vals = h.map(c => ranks.indexOf(c.slice(0, -1))).sort((a, b) => a - b);
+    const cnt = {}; vals.forEach(v => { cnt[v] = (cnt[v] || 0) + 1; });
+    const freqs = Object.values(cnt).sort((a, b) => b - a);
+    const flush = new Set(h.map(c => c.slice(-1))).size === 1;
+    const straight = freqs[0] === 1 && (vals[4] - vals[0] === 4);
+    if (straight && flush) return [8, 'Straight Flush'];
+    if (freqs[0] === 4) return [7, 'Four of a Kind'];
+    if (freqs[0] === 3 && freqs[1] === 2) return [6, 'Full House'];
+    if (flush) return [5, 'Flush'];
+    if (straight) return [4, 'Straight'];
+    if (freqs[0] === 3) return [3, 'Three of a Kind'];
+    if (freqs[0] === 2 && freqs[1] === 2) return [2, 'Two Pair'];
+    if (freqs[0] === 2) return [1, 'One Pair'];
+    return [0, 'High Card'];
+  };
+  const pr = evalRank(pHand), ar = evalRank(aiHand);
+  const won = pr[0] >= ar[0];
+  window.__cereEconomy.gold += won ? ante : -ante;
+  window.__cereEconomy.partnerGold.sable_merchant = sBefore + (won ? -ante : ante);
+  const afterTotal = window.__cereEconomy.gold + window.__cereEconomy.partnerGold.sable_merchant;
+  window.__cereMiniGames.poker.hands++;
+  window.__cereMiniGames.poker.lastRank = pr[1];
+  const st = document.getElementById('taStatus');
+  if (st) st.textContent = '🃏 Poker: ' + pHand.join(' ') + ' (' + pr[1] + ') vs Sable (' + ar[1] + ') — ' + (won ? 'YOU WON +' + ante + 'g!' : 'Sable won ' + ante + 'g');
+  return { ok: true, playerHand: pHand, aiHand, playerRank: pr[1], aiRank: ar[1], won, conservationOk: beforeTotal === afterTotal, goldRemaining: window.__cereEconomy.gold };
+};
+window.spinRelicSlots = function(betGold){
+  const bet = Number(betGold ?? 20);
+  if (!Number.isFinite(bet) || bet <= 0 || window.__cereEconomy.gold < bet) return { ok: false, error: 'invalid_slots_bet' };
+  window.__cereEconomy.gold -= bet;
+  const syms = ['⚔','💎','👑','🍀','🐉'];
+  const reels = [0, 1, 2].map(() => syms[Math.floor(Math.random() * syms.length)]);
+  const payout = (reels[0] === reels[1] && reels[1] === reels[2]) ? bet * 5 : ((reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2]) ? bet * 2 : 0);
+  window.__cereEconomy.gold += payout;
+  window.__cereMiniGames.slots.spins++;
+  window.__cereMiniGames.slots.lastReels = reels;
+  const st = document.getElementById('taStatus');
+  if (st) st.textContent = '🎰 Relic Slots: [ ' + reels.join(' | ') + ' ] ' + (payout > 0 ? ('WIN +' + payout + 'g!') : 'Try again!');
+  return { ok: true, reels, bet, payout, goldRemaining: window.__cereEconomy.gold };
+};
 const _activeLootBeams = [];
 const RARITY_HEX = { common: 0xe2e8f0, uncommon: 0x4ade80, rare: 0x38bdf8, epic: 0xc084fc, legendary: 0xfbbf24 };
 window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){

@@ -301,12 +301,14 @@ def _parse_json_from_llm(text: str) -> dict[str, Any]:
         return {}
 
 
-# Shared structured-judge JSON keys appended to every blind A/B prompt schema.
+# Shared structured-judge JSON keys appended to every blind A/B prompt schema (9-axis radar).
 JUDGE_SCHEMA_KEYS = (
     '"a_subscores":{"lighting":0-10,"geometry_textures":0-10,"motion_feel":0-10,'
-    '"camera_framing":0-10,"hud_clarity":0-10},'
+    '"camera_framing":0-10,"hud_clarity":0-10,"world_cohesion":0-10,'
+    '"combat_game_feel":0-10,"audio_immersion":0-10,"social_replayability":0-10},'
     '"b_subscores":{"lighting":0-10,"geometry_textures":0-10,"motion_feel":0-10,'
-    '"camera_framing":0-10,"hud_clarity":0-10},'
+    '"camera_framing":0-10,"hud_clarity":0-10,"world_cohesion":0-10,'
+    '"combat_game_feel":0-10,"audio_immersion":0-10,"social_replayability":0-10},'
     '"top_1_priority_fix":"single highest-ROI concrete fix for the weaker image",'
     '"keep_what_works":["1-2 visual strengths already working well"],'
     '"visual_anchor_evidence":"1 short sentence naming 2-3 concrete objects actually visible in Image A vs Image B"'
@@ -317,7 +319,17 @@ def _clean_judge_subscores(obj: Any) -> dict[str, Any]:
     if not isinstance(obj, dict):
         return {}
     out: dict[str, Any] = {}
-    for k in ("lighting", "geometry_textures", "motion_feel", "camera_framing", "hud_clarity"):
+    for k in (
+        "lighting",
+        "geometry_textures",
+        "motion_feel",
+        "camera_framing",
+        "hud_clarity",
+        "world_cohesion",
+        "combat_game_feel",
+        "audio_immersion",
+        "social_replayability",
+    ):
         try:
             v = float(obj.get(k))
         except (TypeError, ValueError):

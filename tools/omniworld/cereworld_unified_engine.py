@@ -988,6 +988,22 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
   </div>
   <div class="gd-pane" id="gd-rpg">
     <div class="gd-card" id="gdRpgBox">Loading Lv 1–20 RPG Campaign, Bosses, Crafting &amp; Bazaar...</div>
+    <button class="btn" type="button" style="margin-top:6px;width:100%" onclick="toggleTavernArcade(true)">🎲 Open Tavern Arcade (Chess · Checkers · Poker · Slots)</button>
+  </div>
+</div>
+<div id="tavernArcadeModal" style="display:none;position:fixed;inset:0;z-index:66;background:rgba(3,8,18,0.78);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
+  <div style="width:min(540px,94vw);background:#0b1424;border:1.5px solid rgba(251,191,36,0.55);border-radius:14px;padding:14px 16px;color:#e2f1fa;box-shadow:0 24px 64px rgba(0,0,0,0.7);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong style="color:#fcd34d;font-size:14px;">🎲 Aethergate Tavern Social Arcade</strong>
+      <button type="button" class="btn" onclick="toggleTavernArcade(false)">Close</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;">
+      <button type="button" class="btn" onclick="playChessMove('e2','e4')">♟ Chess</button>
+      <button type="button" class="btn" onclick="playCheckersMove(5,0,4,1)">🔴 Checkers</button>
+      <button type="button" class="btn" onclick="playPokerHand(25)">🃏 Poker (25g)</button>
+      <button type="button" class="btn" onclick="spinRelicSlots(20)">🎰 Slots (20g)</button>
+    </div>
+    <div id="taStatus" style="background:rgba(15,27,46,0.85);border:1px solid rgba(94,234,212,0.35);border-radius:9px;padding:10px 12px;font-size:12px;color:#ccfbf1;min-height:46px;">Choose a Tavern table to challenge Lyra or Sable!</div>
   </div>
 </div>
 <div id="minimapWrap"><canvas id="minimapCv"></canvas></div>
