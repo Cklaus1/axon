@@ -287,7 +287,8 @@ pub fn select_best_verified_schedule(
                     })
                     .sum::<i64>()
                     / 2;
-                let lds_bytes = module
+                let lds_bytes = artifact
+                    .module
                     .kernels
                     .iter()
                     .find(|k| k.name == kernel_name)
@@ -307,4 +308,39 @@ pub fn select_best_verified_schedule(
                 "no candidate schedule passed V1-V15 verification".into(),
             )
         })
+}
+
+#[cfg(test)]
+mod dreamer_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn test_dreamed_avx512_tile_schedule_and_boundary_fuzz_lengths() {
+        let sched = dreamed_avx512_tile_schedule("k", 64, 4, false);
+        assert_eq!(sched.len(), 2);
+        let lens = parametric_fuzz_lengths(&sched);
+        for boundary in [62usize, 63, 64, 65, 66, 127, 128, 129] {
+            assert!(
+                lens.contains(&boundary),
+                "missing off-by-one boundary length {boundary} in {lens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_best_verified_schedule_rejects_empty_and_invalid() {
+        let machine = MachineFile::x86_64_avx2();
+        let empty_mod = MetalModule {
+            schema: "axon.metal.ir/1".into(),
+            name: "empty".into(),
+            kernels: vec![],
+        };
+        assert!(select_best_verified_schedule(&empty_mod, "k", &[], &machine).is_err());
+        let bad_only = vec![vec![ScheduleDirective::Tile {
+            loop_var: "k".into(),
+            factor: 0,
+            emit_tail: true,
+        }]];
+        assert!(select_best_verified_schedule(&empty_mod, "k", &bad_only, &machine).is_err());
+    }
 }

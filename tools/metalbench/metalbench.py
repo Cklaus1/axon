@@ -1544,6 +1544,7 @@ def run_dreamer_metal_track() -> dict[str, Any]:
     }
     try:
         import importlib.util as _ilu
+        from pathlib import Path
         dreamer_path = (
             Path(__file__).resolve().parents[2]
             / "tools" / "forge_inkling_eval" / "axon_coding_metal_dreamer.py"
