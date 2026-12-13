@@ -8178,6 +8178,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_cerepack_omni_status()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cereworld/cerepack-omni/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cyber/status":
+                try:
+                    _ensure_omniworld_path()
+                    from fusen_cyber_lanes import get_cyber_lanes_status  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_cyber_lanes_status()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cyber/status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/rsi/summary":
                 try:
                     _ensure_omniworld_path()
@@ -10631,6 +10638,43 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cereworld/sensory-bus: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/cyber/triage", "/v1/cyber/decompile"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from fusen_cyber_lanes import (  # type: ignore[import-not-found]
+                        CyberSafetyError,
+                        run_assembly_decompile,
+                        run_cyber_triage,
+                    )
+                    max_toks = int(body.get("max_new_tokens") or body.get("max_tokens") or 220)
+                    dry_run = bool(body.get("dry_run", False))
+                    if self.path == "/v1/cyber/triage":
+                        res = run_cyber_triage(
+                            str(body.get("text") or body.get("log") or body.get("prompt") or ""),
+                            task=str(body.get("task") or "triage"),
+                            max_new_tokens=max_toks,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        res = run_assembly_decompile(
+                            str(body.get("asm") or body.get("assembly") or body.get("text") or ""),
+                            max_new_tokens=max_toks,
+                            dry_run=dry_run,
+                        )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except CyberSafetyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cyber lane: {exc}"}).encode("utf-8"))
                 return
             elif self.path in (
                 "/v1/omnisurface/os-depth/remote-input",
