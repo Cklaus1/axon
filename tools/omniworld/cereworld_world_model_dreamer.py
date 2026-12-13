@@ -38,21 +38,22 @@ from typing import Any, Optional
 
 import numpy as np
 
-SCHEMA = "cereworld.dreamer.v0_1"
+SCHEMA = "cereworld.dreamer.v1_0"
 
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_ROLLOUTS_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_dreamer_rollouts.jsonl"
+DEFAULT_REALITY_LOG_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_dreamer_reality_checks.jsonl"
 DEFAULT_SYNTH_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_synthetic_contrastive_dpo.jsonl")
 DEFAULT_TKG_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_taste_tkg.json"
-DEFAULT_CKPT_PATH = Path("/var/lib/axon-forge/adapters/cereworld_dreamer_v0_1.npz")
-DEFAULT_CALIB_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/dreamer_v0_1_calibration.json")
+DEFAULT_CKPT_PATH = Path("/var/lib/axon-forge/adapters/cereworld_dreamer_v1_0.npz")
+DEFAULT_CALIB_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/dreamer_v1_0_calibration.json")
 
-STATE_DIM = 24
+STATE_DIM = 40  # 24-d grounded 5D/9-slot probes + 8-d V-JEPA 2 latent + 8-d VGGT-1B 3D latent
 ACTION_DIM = 48
-INPUT_DIM = STATE_DIM + ACTION_DIM  # 72
-OUTPUT_DIM = STATE_DIM + 2  # [24-d delta_z, delta_5d_mean, delta_elo_scaled]
+INPUT_DIM = STATE_DIM + ACTION_DIM  # 88
+OUTPUT_DIM = STATE_DIM + 2  # [40-d delta_z, delta_5d_mean, delta_elo_scaled]
 ENSEMBLE_N = 5
-HIDDEN_DIM = 48
+HIDDEN_DIM = 56
 ELO_SCALE = 100.0
 FIVE_D_SCALE = 5.0
 
@@ -125,8 +126,29 @@ def _now_iso() -> str:
 # Compact Grounded State (24-d) & Action/Edit (48-d) Encoders
 # ---------------------------------------------------------------------------
 
+def _project_latent(vec: Any, *, out_dim: int = 8, seed: int = 101, fallback_scalar: float = 0.0) -> np.ndarray:
+    """Deterministic orthogonal projection of arbitrary-length V-JEPA 2 / VGGT-1B latents into compact `out_dim`-d."""
+    if isinstance(vec, (list, tuple, np.ndarray)) and len(vec) > 0:
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        norm = float(np.linalg.norm(arr))
+        if norm > 1e-6:
+            arr = arr / norm
+        rng = np.random.default_rng(seed + arr.size)
+        proj = (rng.standard_normal((arr.size, out_dim)) / math.sqrt(float(arr.size))).astype(np.float32)
+        out = arr @ proj
+        onorm = float(np.linalg.norm(out))
+        return (out / onorm).astype(np.float32) if onorm > 1e-6 else np.zeros(out_dim, dtype=np.float32)
+    # Deterministic phase-coded fallback from scalar telemetry when raw embedding isn't passed
+    out = np.zeros(out_dim, dtype=np.float32)
+    fs = float(np.clip(fallback_scalar, 0.0, 1.0))
+    for k in range(out_dim):
+        out[k] = math.sin((k + 1) * math.pi * fs) * 0.25
+    return out
+
+
 def encode_state(state: Optional[dict[str, Any]], biome: str = "aethergate_frontier") -> np.ndarray:
-    """Encode 5D probes + physical render telemetry + 9-slot bus + biome into a normalized 24-d vector."""
+    """Encode 5D probes + physical render telemetry + 9-slot bus + V-JEPA 2 (8-d) + VGGT-1B (8-d) into a 40-d vector."""
     st = state if isinstance(state, dict) else {}
     v = np.zeros(STATE_DIM, dtype=np.float32)
     # 5D Taste Probe scores (0..10 -> 0..1)
@@ -157,6 +179,9 @@ def encode_state(state: Optional[dict[str, Any]], biome: str = "aethergate_front
         if bname == b_low or bname.split("_")[0] in b_low:
             v[19 + idx] = 1.0
             break
+    # Projected V-JEPA 2 video-dynamics latent [24..31] + VGGT-1B 3D-geometry latent [32..39]
+    v[24:32] = _project_latent(st.get("vjepa2_latent"), out_dim=8, seed=101, fallback_scalar=float(v[12]))
+    v[32:40] = _project_latent(st.get("vggt3d_latent"), out_dim=8, seed=211, fallback_scalar=float(v[13]))
     return v
 
 
@@ -404,9 +429,17 @@ def _spearman_rho(xs: np.ndarray, ys: np.ndarray) -> float:
         return 0.0
 
     def _ranks(arr: np.ndarray) -> np.ndarray:
-        order = np.argsort(arr)
+        order = np.argsort(arr, kind="mergesort")
+        s_arr = arr[order]
         r = np.empty(n, dtype=np.float64)
-        r[order] = np.arange(n, dtype=np.float64)
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and s_arr[j + 1] == s_arr[i]:
+                j += 1
+            avg_r = 0.5 * (i + j)
+            r[order[i : j + 1]] = avg_r
+            i = j + 1
         return r
 
     rx = _ranks(xs) - np.mean(_ranks(xs))
@@ -520,7 +553,7 @@ def train_dreamer_ensemble(
 
     members: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for m_idx in range(ENSEMBLE_N):
-        # Bootstrap resample 90% per member for calibrated epistemic uncertainty
+        # Standard 100% bootstrap resample with replacement per member for calibrated epistemic uncertainty
         rng = np.random.default_rng(seed + m_idx * 97)
         b_idx = rng.choice(len(tr_rows), size=len(tr_rows), replace=True)
         members.append(_train_single_mlp(X_tr[b_idx], Y_tr[b_idx], W_tr[b_idx], seed=seed + m_idx * 131, epochs=epochs))
@@ -590,6 +623,19 @@ def train_dreamer_ensemble(
     return report
 
 
+def _load_ckpt(ckpt_path: Path) -> tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    cp = Path(assert_safe_target(ckpt_path, "ckpt_path"))
+    if not cp.is_file():
+        raise FileNotFoundError(f"Dreamer checkpoint missing: {cp}")
+    with np.load(str(cp), allow_pickle=False) as z:
+        meta = json.loads(str(z["meta_json"][0]))
+        members = [
+            (z[f"m{i}_W1"].copy(), z[f"m{i}_b1"].copy(), z[f"m{i}_W2"].copy(), z[f"m{i}_b2"].copy())
+            for i in range(ENSEMBLE_N)
+        ]
+    return meta, members
+
+
 def dream_rank_candidates(
     before_state: dict[str, Any],
     candidate_actions: list[str],
@@ -599,15 +645,12 @@ def dream_rank_candidates(
 ) -> dict[str, Any]:
     """Mentally simulate and rank candidate 3D edits or gameplay moves in <5ms before rendering."""
     t0 = time.perf_counter()
-    cp = Path(assert_safe_target(ckpt_path, "ckpt_path"))
-    if not cp.is_file():
-        return {"ok": False, "error": f"Dreamer checkpoint missing: {cp}"}
+    try:
+        meta, members = _load_ckpt(ckpt_path)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
     if not candidate_actions:
         return {"ok": True, "ranked": [], "latency_ms": 0.0}
-
-    z = np.load(str(cp), allow_pickle=False)
-    meta = json.loads(str(z["meta_json"][0]))
-    members = [(z[f"m{i}_W1"], z[f"m{i}_b1"], z[f"m{i}_W2"], z[f"m{i}_b2"]) for i in range(ENSEMBLE_N)]
 
     z0 = encode_state(before_state, biome=biome)
     X = np.stack([np.concatenate([z0, encode_action(act)], axis=0) for act in candidate_actions], axis=0)
@@ -618,7 +661,6 @@ def dream_rank_candidates(
         d5 = round(float(mean_out[idx, -2] * FIVE_D_SCALE), 2)
         delo = round(float(mean_out[idx, -1] * ELO_SCALE), 1)
         unc_elo = round(float(std_out[idx, -1] * ELO_SCALE), 1)
-        # Risk-adjusted Upper/Lower confidence score (penalize high uncertainty)
         conservative_elo = round(delo - 0.5 * unc_elo, 1)
         ranked.append({
             "action": act,
@@ -638,6 +680,211 @@ def dream_rank_candidates(
         "candidates_simulated": len(ranked),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "ranked": ranked,
+    }
+
+
+def dream_plan_horizon(
+    before_state: dict[str, Any],
+    candidate_actions: list[str],
+    *,
+    biome: str = "aethergate_frontier",
+    horizon: int = 3,
+    beam_width: int = 4,
+    ckpt_path: Path = DEFAULT_CKPT_PATH,
+) -> dict[str, Any]:
+    """Multi-Step 'Tree-of-Dreams' Planning (H=2..5): recursive beam search over latent rollouts."""
+    t0 = time.perf_counter()
+    try:
+        meta, members = _load_ckpt(ckpt_path)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    acts = [str(a).strip() for a in candidate_actions if str(a).strip()]
+    if not acts:
+        return {"ok": True, "plans": [], "latency_ms": 0.0}
+
+    h_steps = max(1, min(5, int(horizon), len(acts)))
+    bw = max(1, min(8, int(beam_width)))
+    z_init = encode_state(before_state, biome=biome)
+    act_vecs = {a: encode_action(a) for a in acts}
+
+    # Beam entry: (z_curr, seq, cum_elo, cum_5d, cum_unc_sq)
+    beams: list[tuple[np.ndarray, list[str], float, float, float]] = [(z_init, [], 0.0, 0.0, 0.0)]
+    for _step in range(h_steps):
+        next_beams: list[tuple[np.ndarray, list[str], float, float, float]] = []
+        batch_x: list[np.ndarray] = []
+        batch_meta: list[tuple[int, str]] = []
+        for bi, (zb, seq, _ce, _c5, _cu) in enumerate(beams):
+            used = set(seq)
+            for a in acts:
+                if a in used:
+                    continue
+                batch_x.append(np.concatenate([zb, act_vecs[a]], axis=0))
+                batch_meta.append((bi, a))
+        if not batch_x:
+            break
+        X = np.stack(batch_x, axis=0)
+        mean_out, std_out = _predict_ensemble(X, members)
+        for row_i, (bi, a) in enumerate(batch_meta):
+            zb, seq, ce, c5, cu = beams[bi]
+            dz = mean_out[row_i, :STATE_DIM]
+            z_next = np.clip(zb + dz, -2.0, 2.0).astype(np.float32)
+            # Keep biome one-hot invariant across dreamed horizon
+            z_next[19:24] = z_init[19:24]
+            d5 = float(mean_out[row_i, -2] * FIVE_D_SCALE)
+            delo = float(mean_out[row_i, -1] * ELO_SCALE)
+            unc = float(std_out[row_i, -1] * ELO_SCALE)
+            next_beams.append((z_next, seq + [a], ce + delo, c5 + d5, cu + unc * unc))
+        # Prune to top beam_width by risk-adjusted cumulative Elo
+        next_beams.sort(key=lambda b: -(b[2] - 0.35 * math.sqrt(max(0.0, b[4]))))
+        beams = next_beams[:bw]
+
+    plans = []
+    for zb, seq, ce, c5, cu in beams:
+        unc_tot = round(math.sqrt(max(0.0, cu)), 1)
+        plans.append({
+            "sequence": seq,
+            "horizon": len(seq),
+            "cumulative_elo_delta": round(ce, 1),
+            "cumulative_5d_delta": round(c5, 2),
+            "cumulative_uncertainty_elo": unc_tot,
+            "risk_adjusted_elo": round(ce - 0.35 * unc_tot, 1),
+            "predicted_final_mean_10": round(float(np.clip(zb[5] * 10.0, 0.0, 10.0)), 2),
+        })
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "dreamer_mode": meta.get("mode", "SHADOW"),
+        "biome": biome,
+        "horizon": h_steps,
+        "plans": plans,
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def dream_pre_edit_guardrail(
+    before_state: dict[str, Any],
+    proposed_edit: str,
+    *,
+    biome: str = "aethergate_frontier",
+    max_risk_drop: float = -20.0,
+    max_unc_for_block: float = 55.0,
+    ckpt_path: Path = DEFAULT_CKPT_PATH,
+) -> dict[str, Any]:
+    """3-Millisecond Pre-Edit Guardrail for micode: flag high-confidence predicted regressions BEFORE writing code."""
+    res = dream_rank_candidates(before_state, [proposed_edit], biome=biome, ckpt_path=ckpt_path)
+    if not res.get("ok") or not res.get("ranked"):
+        return {"ok": False, "verdict": "ALLOW", "reason": res.get("error", "dreamer unavailable")}
+    top = res["ranked"][0]
+    delo = float(top["predicted_elo_delta"])
+    unc = float(top["epistemic_std_elo"])
+    warn = (delo <= float(max_risk_drop)) and (unc <= float(max_unc_for_block))
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "verdict": "WARN_REGRESSION" if warn else "ALLOW",
+        "dreamer_mode": res.get("dreamer_mode", "SHADOW"),
+        "predicted_elo_delta": delo,
+        "predicted_5d_delta": top["predicted_5d_delta"],
+        "epistemic_std_elo": unc,
+        "latency_ms": res["latency_ms"],
+        "reason": (
+            f"Dreamer predicts high-confidence regression ({delo:+.1f} Elo, std={unc:.1f}) — revise edit before applying!"
+            if warn
+            else f"Dreamer allows edit ({delo:+.1f} Elo, std={unc:.1f})."
+        ),
+    }
+
+
+def record_dream_reality_check(
+    *,
+    before_state: dict[str, Any],
+    action_text: str,
+    predicted_elo_delta: float,
+    predicted_5d_delta: float,
+    actual_after_state: dict[str, Any],
+    actual_5d_delta: float,
+    actual_elo_delta: float,
+    biome: str = "aethergate_frontier",
+    pillar: str = "general",
+    auto_retrain: bool = True,
+    rollouts_path: Path = DEFAULT_ROLLOUTS_PATH,
+    ckpt_path: Path = DEFAULT_CKPT_PATH,
+    calib_path: Path = DEFAULT_CALIB_PATH,
+    reality_log_path: Path = DEFAULT_REALITY_LOG_PATH,
+) -> dict[str, Any]:
+    """Closed-Loop Auto-Calibration: compare Predicted vs Actual, log rollout triple, and refresh Dreamer in ~0.12s."""
+    rlp = Path(assert_safe_target(reality_log_path, "reality_log_path"))
+    rlp.parent.mkdir(parents=True, exist_ok=True)
+    abs_elo_err = round(abs(float(predicted_elo_delta) - float(actual_elo_delta)), 2)
+    abs_5d_err = round(abs(float(predicted_5d_delta) - float(actual_5d_delta)), 3)
+    dir_match = (float(predicted_elo_delta) >= 0) == (float(actual_elo_delta) >= 0)
+    entry = {
+        "schema": f"{SCHEMA}.reality_check",
+        "ts_utc": _now_iso(),
+        "biome": biome,
+        "pillar": pillar,
+        "action_text": str(action_text)[:240],
+        "predicted_elo_delta": round(float(predicted_elo_delta), 2),
+        "actual_elo_delta": round(float(actual_elo_delta), 2),
+        "abs_elo_err": abs_elo_err,
+        "abs_5d_err": abs_5d_err,
+        "direction_match": dir_match,
+    }
+    with rlp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+    ro_res = log_rollout_triple(
+        before_state=before_state,
+        action_text=action_text,
+        after_state=actual_after_state,
+        delta_5d_mean=actual_5d_delta,
+        delta_elo=actual_elo_delta,
+        biome=biome,
+        pillar=pillar,
+        source="live_reality_check",
+        weight=1.8,
+        rollouts_path=rollouts_path,
+    )
+    retrain_res: Optional[dict[str, Any]] = None
+    if auto_retrain:
+        try:
+            retrain_res = train_dreamer_ensemble(rollouts_path=rollouts_path, ckpt_path=ckpt_path, calib_path=calib_path)
+        except ValueError:
+            retrain_res = None
+    return {
+        "ok": True,
+        "reality_check": entry,
+        "rollout_id": ro_res["rollout_id"],
+        "auto_retrained": bool(retrain_res and retrain_res.get("ok")),
+        "new_val_metrics": (retrain_res or {}).get("val_metrics"),
+    }
+
+
+def select_high_uncertainty_experiments(
+    before_state: dict[str, Any],
+    candidate_actions: list[str],
+    *,
+    biome: str = "aethergate_frontier",
+    top_k: int = 3,
+    explore_beta: float = 1.2,
+    ckpt_path: Path = DEFAULT_CKPT_PATH,
+) -> dict[str, Any]:
+    """Uncertainty-Driven Discovery: prioritize novel/high-uncertainty creative ideas via UCB = pred + beta*std."""
+    res = dream_rank_candidates(before_state, candidate_actions, biome=biome, ckpt_path=ckpt_path)
+    if not res.get("ok"):
+        return res
+    scored = []
+    for r in res.get("ranked") or []:
+        ucb = round(float(r["predicted_elo_delta"]) + float(explore_beta) * float(r["epistemic_std_elo"]), 1)
+        scored.append({**r, "discovery_ucb_elo": ucb})
+    scored.sort(key=lambda x: (-x["discovery_ucb_elo"], -x["epistemic_std_elo"]))
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "biome": biome,
+        "explore_beta": float(explore_beta),
+        "latency_ms": res["latency_ms"],
+        "experiments": scored[: max(1, int(top_k))],
     }
 
 
@@ -700,6 +947,41 @@ def run_self_test() -> dict[str, Any]:
         if not checks["train_and_fast_dream_rank_ok"]:
             wrong_acc += 1
 
+        # 3. Verify all 5 Dreamer v1.0 leaps: 40-d V-JEPA2/VGGT latent, multi-step Tree-of-Dreams, 3ms guardrail, reality-check auto-calibration, UCB discovery
+        st_latent = {
+            "mean_10": 7.0, "wcag_contrast": 3.0, "elo_current": 1550.0,
+            "vjepa2_latent": [0.1 * k for k in range(16)],
+            "vggt3d_latent": [-0.05 * k for k in range(16)],
+        }
+        z40 = encode_state(st_latent, biome="aethergate_frontier")
+        cands = [
+            "Fix washed_out_hud with rgba(7,12,22,0.82) backdrop-blur wcag contrast",
+            "Apply 250ms equal-power wrap crossfade on BGM reverb tail",
+            "Introduce giant_viewport_overlay oval covering >75% viewport",
+        ]
+        pres = dream_plan_horizon(st_latent, cands, biome="aethergate_frontier", horizon=2, beam_width=3, ckpt_path=ck_p)
+        g_bad = dream_pre_edit_guardrail(st_latent, cands[2], biome="aethergate_frontier", ckpt_path=ck_p)
+        g_good = dream_pre_edit_guardrail(st_latent, cands[0], biome="aethergate_frontier", ckpt_path=ck_p)
+        ucb_res = select_high_uncertainty_experiments(st_latent, cands, biome="aethergate_frontier", top_k=2, ckpt_path=ck_p)
+        rc_res = record_dream_reality_check(
+            before_state=st_latent, action_text=cands[0],
+            predicted_elo_delta=120.0, predicted_5d_delta=2.8,
+            actual_after_state={"mean_10": 9.1, "elo_current": 1680.0},
+            actual_5d_delta=2.1, actual_elo_delta=130.0,
+            biome="aethergate_frontier", pillar="hud", auto_retrain=True,
+            rollouts_path=ro_p, ckpt_path=ck_p, calib_path=cal_p, reality_log_path=tdir / "reality.jsonl",
+        )
+        checks["dreamer_v1_5leaps_ok"] = (
+            z40.shape == (40,)
+            and bool(pres.get("ok")) and len(pres.get("plans") or []) >= 1 and pres["plans"][0]["horizon"] == 2
+            and g_bad.get("verdict") == "WARN_REGRESSION"
+            and g_good.get("verdict") == "ALLOW"
+            and bool(ucb_res.get("ok")) and len(ucb_res.get("experiments") or []) == 2
+            and bool(rc_res.get("ok")) and bool(rc_res.get("auto_retrained"))
+        )
+        if not checks["dreamer_v1_5leaps_ok"]:
+            wrong_acc += 1
+
     return {
         "schema": f"{SCHEMA}.selftest",
         "self_test_pass": wrong_acc == 0,
@@ -709,11 +991,15 @@ def run_self_test() -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld Shadow-Mode Latent World-Model Dreamer v0.1")
+    ap = argparse.ArgumentParser(description="CereWorld Latent World-Model Dreamer v1.0")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--bootstrap", action="store_true")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--dream", nargs="+", metavar="CANDIDATE_ACTION")
+    ap.add_argument("--plan-horizon", nargs="+", metavar="CANDIDATE_ACTION")
+    ap.add_argument("--horizon", type=int, default=3)
+    ap.add_argument("--guardrail", metavar="PROPOSED_EDIT")
+    ap.add_argument("--discover", nargs="+", metavar="CANDIDATE_ACTION")
     ap.add_argument("--biome", default="aethergate_frontier")
     args = ap.parse_args()
 
@@ -731,6 +1017,18 @@ def main() -> int:
         return 0 if t.get("ok") else 1
     if args.dream:
         res = dream_rank_candidates({"mean_10": 7.8, "elo_current": 1615.0}, args.dream, biome=args.biome)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.plan_horizon:
+        res = dream_plan_horizon({"mean_10": 7.8, "elo_current": 1615.0}, args.plan_horizon, biome=args.biome, horizon=args.horizon)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.guardrail:
+        res = dream_pre_edit_guardrail({"mean_10": 8.4, "elo_current": 1650.0}, args.guardrail, biome=args.biome)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.discover:
+        res = select_high_uncertainty_experiments({"mean_10": 7.8, "elo_current": 1615.0}, args.discover, biome=args.biome)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     ap.print_help()
