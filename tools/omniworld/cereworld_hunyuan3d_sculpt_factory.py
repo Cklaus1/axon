@@ -260,7 +260,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "target_tris": 26000,
         "seed": 5108,
         "back_rgb": (18, 22, 42),
-        "hair_rgb": (28, 210, 235),
+        "hair_rgb": (20, 30, 48),
         "roughness": 0.34,
         "metallic": 0.52,
         "prompt": (
@@ -392,20 +392,20 @@ def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> t
 
 
 def _tight_crop_studio_rgb(im: Image.Image, thresh: int = 235) -> Image.Image:
-    """Edge-connected flood-fill crop away the solid white #FFFFFF studio margin.
+    """Edge-connected flood-fill crop away the solid studio margin.
 
-    Uses the same background mask as ``remove_white_studio_background``:
-      * White: ``(arr[:,:,0] >= thresh) & (arr[:,:,1] >= thresh) & (arr[:,:,2] >= thresh)``.
-      * Floor shadow (bottom 12%): ``min_c >= 132 and max_c - min_c <= 14``.
-    The background is the component connected to any image edge (so internal white
-    highlights, eye-glint, or a bright chest emblem are preserved). Bottom-band
-    shadow pixels are treated as background only when they touch the edge-connected
-    white region, not as foreground.
+    Uses chroma/luma criteria: marks ANY pixel as background if
+    (chroma <= 24 AND luma > 170) OR (in bottom 16% AND chroma <= 20 AND luma > 105)
+    where chroma = max(r,g,b) - min(r,g,b) and luma = mean(r,g,b).
 
-    Returns ``im.crop((x0, y0, x1, y1))`` around the foreground bbox (no pad). If
-    the flood-fill finds no foreground (all-white image), the input is returned
-    unchanged. The crop is a pure bbox operation: the pixel content is untouched,
-    so downstream atlas UV alignment is unchanged.
+    Flood-fills from all 4 borders, then crops to the tight foreground bbox.
+    Finally fills ALL remaining background pixels inside the crop using exact
+    nearest-neighbor foreground pixels (scipy.ndimage.distance_transform_edt with
+    pure-numpy BFS fallback) so 0 background pixels remain.
+
+    Returns ``im.crop((x0, y0, x1, y1))`` around the foreground bbox (no pad).
+    If the flood-fill finds no foreground (all-background image), the input is
+    returned unchanged.
     """
     rgb = im.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
@@ -413,46 +413,39 @@ def _tight_crop_studio_rgb(im: Image.Image, thresh: int = 235) -> Image.Image:
     if h == 0 or w == 0:
         return im
 
-    ch0 = arr[:, :, 0].astype(np.int16)
-    ch1 = arr[:, :, 1].astype(np.int16)
-    ch2 = arr[:, :, 2].astype(np.int16)
-    min_c = np.minimum(np.minimum(ch0, ch1), ch2)
-    max_c = np.maximum(np.maximum(ch0, ch1), ch2)
+    # Compute chroma and luma per spec
+    arr_i16 = arr.astype(np.int16)
+    chroma = arr_i16.max(axis=2) - arr_i16.min(axis=2)  # max(R,G,B) - min(R,G,B)
+    luma = arr.astype(np.float32).mean(axis=2)           # mean(R,G,B)
 
-    is_white = (ch0 >= thresh) & (ch1 >= thresh) & (ch2 >= thresh)
-    is_shadow = np.zeros((h, w), dtype=bool)
-    bottom = int(h * 0.88)
-    if bottom < h:
-        is_shadow[bottom:, :] = (min_c[bottom:, :] >= 132) & ((max_c[bottom:, :] - min_c[bottom:, :]) <= 14)
-    is_bg = is_white | is_shadow
+    # Spec background criteria
+    is_bg = (chroma <= 24) & (luma > 170)
+    # Relaxed criteria for bottom 16% (floor shadow/gradient)
+    bottom_start = int(h * 0.84)
+    if bottom_start < h:
+        is_bg[bottom_start:, :] |= (chroma[bottom_start:, :] <= 20) & (luma[bottom_start:, :] > 105)
 
+    # Edge-connected flood-fill BFS from all 4 borders
     bg = np.zeros((h, w), dtype=bool)
     stack: list[tuple[int, int]] = []
-    # Seed BFS from all four edges (any edge-connected white / floor-shadow pixel is bg)
     for x in range(w):
         if is_bg[0, x] and not bg[0, x]:
-            bg[0, x] = True
-            stack.append((0, x))
+            bg[0, x] = True; stack.append((0, x))
         if is_bg[h - 1, x] and not bg[h - 1, x]:
-            bg[h - 1, x] = True
-            stack.append((h - 1, x))
+            bg[h - 1, x] = True; stack.append((h - 1, x))
     for y in range(h):
         if is_bg[y, 0] and not bg[y, 0]:
-            bg[y, 0] = True
-            stack.append((y, 0))
+            bg[y, 0] = True; stack.append((y, 0))
         if is_bg[y, w - 1] and not bg[y, w - 1]:
-            bg[y, w - 1] = True
-            stack.append((y, w - 1))
+            bg[y, w - 1] = True; stack.append((y, w - 1))
     while stack:
         cy, cx = stack.pop()
         for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
             if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_bg[ny, nx]:
-                bg[ny, nx] = True
-                stack.append((ny, nx))
+                bg[ny, nx] = True; stack.append((ny, nx))
 
     ys, xs = np.where(~bg)
     if xs.size == 0 or ys.size == 0:
-        # All-white / all-shadow input: nothing to crop.
         return im
 
     x0 = max(0, int(xs.min()))
@@ -461,7 +454,58 @@ def _tight_crop_studio_rgb(im: Image.Image, thresh: int = 235) -> Image.Image:
     y1 = min(h, int(ys.max()) + 1)
     if x1 <= x0 or y1 <= y0:
         return im
-    return rgb.crop((x0, y0, x1, y1))
+
+    tight = rgb.crop((x0, y0, x1, y1))
+    fg_mask = ~bg[y0:y1, x0:x1]
+    if not fg_mask.any():
+        return tight
+
+    # Fill ALL remaining True (background) pixels inside the crop using
+    # nearest-neighbor foreground pixels via distance transform.
+    out = np.asarray(tight, dtype=np.uint8).copy()
+    bg_crop = ~fg_mask  # True = background needs filling
+    if not bg_crop.any():
+        return Image.fromarray(out)
+
+    try:
+        from scipy.ndimage import distance_transform_edt
+        # distance_transform_edt with return_indices gives exact nearest FG pixel
+        _, (row_idx, col_idx) = distance_transform_edt(bg_crop, return_indices=True)
+        out[bg_crop] = out[row_idx[bg_crop], col_idx[bg_crop]]
+    except ImportError:
+        # Pure-numpy BFS fallback: iteratively dilate FG into BG
+        _bfs_fill_nearest(out, fg_mask)
+
+    return Image.fromarray(out)
+
+
+def _bfs_fill_nearest(out: np.ndarray, fg: np.ndarray) -> None:
+    """Fill BG pixels in-place using iterative multi-directional dilation (pure numpy)."""
+    h, w = fg.shape
+    filled = fg.copy()
+    for _ in range(max(h, w)):
+        if filled.all():
+            break
+        newly = np.zeros_like(fg)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nbr_fg = np.roll(filled, shift=(dy, dx), axis=(0, 1))
+            nbr_out = np.roll(out, shift=(dy, dx), axis=(0, 1))
+            # Zero out wrap edges
+            if dy == 1:
+                nbr_fg[0, :] = False
+            elif dy == -1:
+                nbr_fg[-1, :] = False
+            if dx == 1:
+                nbr_fg[:, 0] = False
+            elif dx == -1:
+                nbr_fg[:, -1] = False
+            take = nbr_fg & ~filled & ~newly
+            if take.any():
+                out[take] = nbr_out[take]
+                newly |= take
+        if not newly.any():
+            break
+        filled |= newly
 
 
 def _erode_bool(mask: np.ndarray) -> np.ndarray:
@@ -1075,9 +1119,9 @@ if need_z_front or need_z_back:
         out_back = work_dir / f"{sp['id']}_studio_back.png"
         st = time.perf_counter()
         back_prompt = (
-            sp["prompt"]
-            .replace("front view", "rear back view seen directly from behind")
-            .replace("facing directly forward", "facing directly away from camera showing full back of hairstyle, back of shoulders, back of cloak and armor, and rear of boots, no face visible")
+            "FULL REAR BACK VIEW SEEN DIRECTLY FROM BEHIND, FACING DIRECTLY AWAY FROM CAMERA, "
+            "NO FACE, NO EYES, NO VISOR, showing only back of hair/hood and back of outfit: "
+            + sp["prompt"]
         )
         gen = torch.Generator(device=device).manual_seed(int(sp["seed"]) + 101)
         img = zpipe(
@@ -1415,7 +1459,7 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
-def repack_pbr_webp(media_dir: Path = DEFAULT_MEDIA_DIR, *, only_ids: list[str] | None = None) -> dict[str, Any]:
+def repack_pbr_webp(media_dir: Path = DEFAULT_MEDIA_DIR, *, only_ids: list[str] | None = None, use_cached_back: bool = False) -> dict[str, Any]:
     """Repack all ASSET_SPECS with WebP PBR + facial morphs from cached mesh.npz + studio.png.
 
     Pure CPU: no Hunyuan3D re-run. Reports before_kb vs after_kb for every repacked GLB.
@@ -1459,9 +1503,13 @@ def repack_pbr_webp(media_dir: Path = DEFAULT_MEDIA_DIR, *, only_ids: list[str] 
 
         # For humanoids, load and crop the matched back studio render so UV
         # alignment matches the original crisp sculpt 100%.
+        # When use_cached_back=False (default), skip potentially corrupted
+        # front-facing _studio_back.png renders and use clean hair_rgb + back_rgb
+        # panels instead (eliminates double faces on Sora, double visors on Apex,
+        # double chestplates on Vesper).
         back_png = refs_dir / f"{aid}_studio_back.png"
         back_crop_img: Image.Image | None = None
-        if is_hum and back_png.exists():
+        if is_hum and use_cached_back and back_png.exists():
             back_crop_img = _tight_crop_studio_rgb(Image.open(back_png).convert("RGB"))
 
         alb_bytes, nrm_bytes, mr_bytes = build_front_back_atlas(

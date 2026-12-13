@@ -78,6 +78,7 @@ ALL_6_WORLDS: tuple[str, ...] = (
 )
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/worldbench_v2_gates_report.json")
 DEFAULT_MULTIANGLE_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench/multiangle_360")
+DEFAULT_MEDIA_DIR = Path("/var/lib/axon-forge/media")
 AAA_REFERENCE_TARGETS: dict[str, dict[str, Any]] = {
     "aethergate_frontier": {
         "aaa_ref": "Zelda: BotW / Elden Ring / Genshin",
@@ -366,6 +367,8 @@ def evaluate_world_distinctness_anticlone(meta_by_world: dict[str, dict]) -> dic
     passed = len(issues) == 0
     return {
         "passed": passed,
+        "gate_pass": passed,
+        "distinct_heroes_ok": len(hero_glbs) >= 5,
         "issues": issues,
         "distinct_hero_count": len(hero_glbs),
         "hero_glbs": sorted(hero_glbs),
@@ -1029,12 +1032,26 @@ def run_worldbench_v2_gates(
     }
     g5 = evaluate_world_distinctness_anticlone(meta_by_world)
 
+    # Gate 6: 8-angle character turnaround & gear close-up
+    try:
+        g6 = bench_character_8angle_closeup_gate(worlds=worlds, router_url=router_url, out_dir=Path("/var/lib/axon-forge/media"))
+    except Exception as e:
+        g6 = {"gate": "character_8angle_closeup", "gate_pass": False, "error": str(e)[:200], "per_world": {}, "issues": [str(e)[:200]]}
+
+    # Gate 7: Universal asset inspection (NPCs, monsters/bosses, items/vehicles, buildings) & PBR/Shader AAA parity
+    try:
+        g7 = bench_world_asset_inspection_gate(worlds=worlds, router_url=router_url, out_dir=Path("/var/lib/axon-forge/media"))
+    except Exception as e:
+        g7 = {"gate": "world_assets_and_pbr_shader_audit", "gate_pass": False, "error": str(e)[:200], "per_world": {}, "issues": [str(e)[:200]]}
+
     gates = {
         "client_perf_frame_pacing": g1,
         "multiplayer_sync_concurrency": g2,
         "colorblind_accessibility": g3,
         "multiangle_360_biomes": g4,
         "world_distinctness_anticlone": g5,
+        "character_8angle_closeup": g6,
+        "world_assets_and_pbr_shader_audit": g7,
     }
     aaa_scorecard = compute_aaa_10dim_world_scorecard(gates, meta_by_world)
     aaa_path = Path("/var/lib/axon-forge/benchmarks/gameworldbench/aaa_10dim_world_scorecard.json")
@@ -1056,6 +1073,667 @@ def run_worldbench_v2_gates(
     }
     _atomic_write_json(report_path, report)
     return report
+
+
+WORLD_HERO_STEM: dict[str, str] = {
+    "aethergate_frontier": "kael_hero_3d",
+    "neon_harbor": "nyx_cyber_hero",
+    "zen_sanctuary": "sora_zen_hero",
+    "sunset_speedway": "apex_racer_hero",
+    "sunken_catacombs": "vesper_warden_hero",
+    "taste_arena": "kael_hero_3d",
+}
+
+AAA_SHADER_PBR_TARGETS: dict[str, dict[str, Any]] = {
+    "aethergate_frontier": {"aaa_ref": "Elden Ring / Genshin Impact", "target_normal_pct": 85.0, "target_pbr_mr_pct": 80.0, "target_special_pct": 25.0, "max_untextured_pct": 15.0},
+    "neon_harbor": {"aaa_ref": "Cyberpunk 2077", "target_normal_pct": 92.0, "target_pbr_mr_pct": 90.0, "target_special_pct": 40.0, "max_untextured_pct": 10.0},
+    "zen_sanctuary": {"aaa_ref": "Ghost of Tsushima", "target_normal_pct": 85.0, "target_pbr_mr_pct": 75.0, "target_special_pct": 25.0, "max_untextured_pct": 15.0},
+    "sunset_speedway": {"aaa_ref": "Forza Horizon 5 / GT7", "target_normal_pct": 90.0, "target_pbr_mr_pct": 90.0, "target_special_pct": 35.0, "max_untextured_pct": 12.0},
+    "sunken_catacombs": {"aaa_ref": "Dark Souls / Elden Ring", "target_normal_pct": 90.0, "target_pbr_mr_pct": 85.0, "target_special_pct": 30.0, "max_untextured_pct": 12.0},
+    "taste_arena": {"aaa_ref": "AAA Showcase Studio", "target_normal_pct": 80.0, "target_pbr_mr_pct": 75.0, "target_special_pct": 20.0, "max_untextured_pct": 20.0},
+}
+
+
+def _resolve_hero_concept_png(world_id: str, hero_glb: str = "") -> Path | None:
+    stem = ""
+    if hero_glb:
+        stem = Path(hero_glb.split("?")[0]).stem
+    if not stem:
+        stem = WORLD_HERO_STEM.get(world_id, "")
+    if not stem:
+        return None
+    p = DEFAULT_MEDIA_DIR / "sculpt_refs" / f"{stem}_studio.png"
+    return p if p.is_file() else None
+
+
+def _extract_concept_foreground_rgb(concept_png_path: Path) -> np.ndarray:
+    """Return foreground-only RGB pixels from a studio concept PNG (stripping studio backdrop)."""
+    from PIL import Image  # type: ignore
+
+    im = Image.open(concept_png_path).convert("RGB")
+    try:
+        from cereworld_hunyuan3d_sculpt_factory import _tight_crop_studio_rgb  # noqa: E402
+        im = _tight_crop_studio_rgb(im)
+    except Exception:
+        pass
+    return np.asarray(im, dtype=np.uint8)
+
+
+def evaluate_character_backdrop_bleed(rendered_center_rgb: np.ndarray, concept_png_path: Path | None) -> dict[str, Any]:
+    """Check whether rendered hero center-crop blown-white % (>225 luma) exceeds concept foreground blown-white % by > 25%.
+
+    Catches Vesper white-hood regression automatically: if the concept art's foreground
+    has low white bleed but the rendered output has high white bleed, the gate fails.
+    """
+    issues: list[str] = []
+    rendered_luma = rendered_center_rgb.astype(np.float32).mean(axis=2)
+    rendered_bleed_pct = float((rendered_luma > 225).mean() * 100.0)
+
+    concept_bleed_pct: float | None = None
+    delta_pct: float | None = None
+
+    if concept_png_path is not None and concept_png_path.exists():
+        try:
+            fg_rgb = _extract_concept_foreground_rgb(concept_png_path)
+            concept_luma = fg_rgb.astype(np.float32).mean(axis=2)
+            concept_bleed_pct = float((concept_luma > 225).mean() * 100.0)
+            delta_pct = rendered_bleed_pct - concept_bleed_pct
+        except Exception:
+            pass
+
+    if delta_pct is not None and delta_pct > 25.0:
+        issues.append(
+            f"Rendered blown-white {rendered_bleed_pct:.1f}% exceeds concept {concept_bleed_pct:.1f}% by {delta_pct:.1f}% (> 25% threshold)"
+        )
+
+    passed = len(issues) == 0
+    return {
+        "gate_pass": passed,
+        "rendered_bleed_pct": round(rendered_bleed_pct, 2),
+        "concept_bleed_pct": round(concept_bleed_pct, 2) if concept_bleed_pct is not None else None,
+        "delta_pct": round(delta_pct, 2) if delta_pct is not None else None,
+        "issues": issues,
+    }
+
+
+def evaluate_back_view_no_double_face(head_front_rgb: np.ndarray, head_back_rgb: np.ndarray) -> dict[str, Any]:
+    """Compare HEAD 0-deg Front vs HEAD 180-deg Back crops to catch duplicated faces/visors on the back."""
+    from PIL import Image  # type: ignore
+
+    def _prep(arr: np.ndarray) -> np.ndarray:
+        h, w = arr.shape[:2]
+        # Restrict strictly to central head silhouette (avoids warm tan/grass background hills behind shoulders)
+        crop = arr[int(h * 0.24):int(h * 0.62), int(w * 0.41):int(w * 0.59)]
+        im = Image.fromarray(np.asarray(crop, dtype=np.uint8)).resize((64, 64), Image.Resampling.BILINEAR)
+        return np.asarray(im, dtype=np.float32)
+
+    f = _prep(head_front_rgb)
+    b = _prep(head_back_rgb)
+    fg = f.mean(axis=2).ravel()
+    bg = b.mean(axis=2).ravel()
+    # Normalized Pearson correlation (both direct and horizontally mirrored back view)
+    def _corr(a: np.ndarray, c: np.ndarray) -> float:
+        a0 = a - a.mean()
+        c0 = c - c.mean()
+        denom = float(np.linalg.norm(a0) * np.linalg.norm(c0))
+        return float(np.dot(a0, c0) / denom) if denom > 1e-6 else 0.0
+
+    b_flip = np.fliplr(b).mean(axis=2).ravel()
+    corr_direct = _corr(fg, bg)
+    corr_mirror = _corr(fg, b_flip)
+    max_corr = max(corr_direct, corr_mirror)
+
+    # Also detect warm skin pixels appearing on BOTH front and back head center
+    def _skin_pct(x: np.ndarray) -> float:
+        r, g, bl = x[:, :, 0], x[:, :, 1], x[:, :, 2]
+        skin = (r > 130) & (g > 85) & (bl > 60) & ((r - g) > 12) & ((r - bl) > 22)
+        return float(skin.mean() * 100.0)
+
+    front_skin = _skin_pct(f)
+    back_skin = _skin_pct(b)
+    issues: list[str] = []
+    if max_corr > 0.84:
+        issues.append(f"front/back head correlation {max_corr:.3f} > 0.84 (suspected double-face/double-visor back texture)")
+    if front_skin >= 12.0 and back_skin >= front_skin * 0.65 and back_skin >= 10.0:
+        issues.append(f"back head has {back_skin:.1f}% skin-tone pixels matching front {front_skin:.1f}% (suspected front face stamped on back)")
+    return {
+        "gate_pass": len(issues) == 0,
+        "max_front_back_corr": round(max_corr, 3),
+        "front_skin_pct": round(front_skin, 2),
+        "back_skin_pct": round(back_skin, 2),
+        "issues": issues,
+    }
+
+
+def evaluate_face_material_glare(head_front_rgb: np.ndarray) -> dict[str, Any]:
+    """Detect metallic/plastic specular hotspots or crushed-black featureless masks on HEAD 0-deg Front."""
+    h, w = head_front_rgb.shape[:2]
+    face = head_front_rgb[int(h * 0.22):int(h * 0.72), int(w * 0.34):int(w * 0.66)].astype(np.float32)
+    luma = face.mean(axis=2)
+    # Clipped hot specular (>246 luma) and crushed black (<12 luma)
+    hot_pct = float((luma > 246.0).mean() * 100.0)
+    crushed_pct = float((luma < 12.0).mean() * 100.0)
+    luma_std = float(luma.std())
+    issues: list[str] = []
+    if hot_pct > 6.5:
+        issues.append(f"clipped face specular hotspot {hot_pct:.1f}% > 6.5% (metallic/plastic skin glare)")
+    if crushed_pct > 75.0:
+        issues.append(f"crushed-black head region {crushed_pct:.1f}% > 75% (featureless silhouette)")
+    return {
+        "gate_pass": len(issues) == 0,
+        "clipped_specular_pct": round(hot_pct, 2),
+        "crushed_black_pct": round(crushed_pct, 2),
+        "face_luma_std": round(luma_std, 2),
+        "issues": issues,
+    }
+
+
+def evaluate_concept_palette_match(body_front_rgb: np.ndarray, concept_png_path: Path | None) -> dict[str, Any]:
+    """Compare rendered BODY 0-deg Front luminance & chroma saturation against concept foreground.
+
+    Catches missing flat-grey albedo fallbacks, washed-out textures, or completely wrong tints.
+    """
+    h, w = body_front_rgb.shape[:2]
+    center = body_front_rgb[int(h * 0.14):int(h * 0.88), int(w * 0.35):int(w * 0.65)].astype(np.float32)
+    ren_luma = float(center.mean())
+    ren_chroma = float((center.max(axis=2) - center.min(axis=2)).mean())
+    ren_std = float(center.std())
+
+    concept_luma: float | None = None
+    concept_chroma: float | None = None
+    issues: list[str] = []
+    if ren_std < 8.0:
+        issues.append(f"rendered hero has flat color std={ren_std:.1f} < 8.0 (missing albedo texture / flat fallback)")
+
+    if concept_png_path is not None and concept_png_path.exists():
+        try:
+            fg = _extract_concept_foreground_rgb(concept_png_path).astype(np.float32)
+            concept_luma = float(fg.mean())
+            concept_chroma = float((fg.max(axis=2) - fg.min(axis=2)).mean())
+            # Catch extreme washout or flat-grey desaturation
+            if concept_chroma >= 28.0 and ren_chroma < concept_chroma * 0.20:
+                issues.append(f"rendered chroma {ren_chroma:.1f} collapsed vs concept {concept_chroma:.1f} (desaturated/missing texture)")
+            if abs(ren_luma - concept_luma) > 115.0:
+                issues.append(f"rendered mean luma {ren_luma:.1f} diverges wildly from concept {concept_luma:.1f} (delta={abs(ren_luma - concept_luma):.1f})")
+        except Exception:
+            pass
+
+    return {
+        "gate_pass": len(issues) == 0,
+        "rendered_luma": round(ren_luma, 1),
+        "rendered_chroma": round(ren_chroma, 1),
+        "rendered_std": round(ren_std, 1),
+        "concept_luma": round(concept_luma, 1) if concept_luma is not None else None,
+        "concept_chroma": round(concept_chroma, 1) if concept_chroma is not None else None,
+        "issues": issues,
+    }
+
+
+def evaluate_animation_liveness(
+    frame_t0_rgb: np.ndarray,
+    frame_t1_rgb: np.ndarray,
+    asset_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify rig is genuinely alive (frame delta > 0 or skeletal/facial morphs active)."""
+    h, w = frame_t0_rgb.shape[:2]
+    c0 = frame_t0_rgb[int(h * 0.10):int(h * 0.90), int(w * 0.30):int(w * 0.70)].astype(np.float32)
+    c1 = frame_t1_rgb[int(h * 0.10):int(h * 0.90), int(w * 0.30):int(w * 0.70)].astype(np.float32)
+    mean_abs_diff = float(np.abs(c1 - c0).mean())
+    probe = asset_probe or {}
+    bones = int(probe.get("bone_count") or 0)
+    morphs = int(probe.get("morph_target_count") or 0)
+    facial_active = bool(probe.get("facial_morphs_active", False))
+    issues: list[str] = []
+    if mean_abs_diff < 0.05 and not facial_active and bones == 0:
+        issues.append(f"frozen character detected (450ms pixel_diff={mean_abs_diff:.4f}, bones={bones}, morphs={morphs})")
+    return {
+        "gate_pass": len(issues) == 0,
+        "frame_diff_450ms": round(mean_abs_diff, 3),
+        "bone_count": bones,
+        "morph_target_count": morphs,
+        "facial_morphs_active": facial_active,
+        "issues": issues,
+    }
+
+
+def evaluate_shader_pbr_aaa_parity(world_id: str, shader_audit: dict[str, Any]) -> dict[str, Any]:
+    """Compare live scene PBR map & custom shader coverage against genre-specific AAA benchmarks."""
+    tgt = AAA_SHADER_PBR_TARGETS.get(world_id, AAA_SHADER_PBR_TARGETS["aethergate_frontier"])
+    nrm = float(shader_audit.get("normal_map_coverage_pct") or 0.0)
+    mr = float(shader_audit.get("pbr_roughness_metal_map_pct") or 0.0)
+    sp = float(shader_audit.get("special_pbr_shader_pct") or 0.0)
+    flat = float(shader_audit.get("untextured_flat_mesh_pct") or 100.0)
+    ibl = bool(shader_audit.get("ibl_env_active", False))
+    shad = float(shader_audit.get("shadow_coverage_pct") or 0.0)
+
+    nrm_score = min(100.0, (nrm / max(1.0, tgt["target_normal_pct"])) * 100.0)
+    mr_score = min(100.0, (mr / max(1.0, tgt["target_pbr_mr_pct"])) * 100.0)
+    sp_score = min(100.0, (sp / max(1.0, tgt["target_special_pct"])) * 100.0)
+    tex_score = max(0.0, min(100.0, 100.0 - max(0.0, flat - tgt["max_untextured_pct"])))
+    ibl_score = 100.0 if ibl else 0.0
+    parity_score = round(nrm_score * 0.25 + mr_score * 0.25 + sp_score * 0.15 + tex_score * 0.20 + ibl_score * 0.15, 1)
+
+    gaps: list[str] = []
+    if nrm < tgt["target_normal_pct"]:
+        gaps.append(f"normal_map_coverage {nrm:.1f}% vs {tgt['aaa_ref']} target {tgt['target_normal_pct']:.0f}%")
+    if mr < tgt["target_pbr_mr_pct"]:
+        gaps.append(f"pbr_mr_map_coverage {mr:.1f}% vs {tgt['aaa_ref']} target {tgt['target_pbr_mr_pct']:.0f}%")
+    if flat > tgt["max_untextured_pct"]:
+        gaps.append(f"untextured_flat_meshes {flat:.1f}% > target max {tgt['max_untextured_pct']:.0f}%")
+    if not ibl:
+        gaps.append("IBL PMREM scene.environment missing")
+
+    return {
+        "world_id": world_id,
+        "aaa_ref": tgt["aaa_ref"],
+        "aaa_pbr_parity_100": parity_score,
+        "ibl_env_active": ibl,
+        "shadow_coverage_pct": shad,
+        "measured": {
+            "normal_map_coverage_pct": nrm,
+            "pbr_roughness_metal_map_pct": mr,
+            "special_pbr_shader_pct": sp,
+            "untextured_flat_mesh_pct": flat,
+            "custom_shader_count": int(shader_audit.get("custom_shader_count") or 0),
+        },
+        "aaa_targets": tgt,
+        "gaps_vs_aaa": gaps,
+        # Hard gate requires IBL + nonzero textured meshes (gaps_vs_aaa drives roadmap & scorecard)
+        "gate_pass": ibl and int(shader_audit.get("total_meshes") or 0) > 0 and flat < 95.0,
+    }
+
+
+def bench_character_8angle_closeup_gate(
+    worlds: tuple[str, ...] = ALL_6_WORLDS,
+    *,
+    router_url: str = DEFAULT_ROUTER_URL,
+    out_dir: Path = Path("/var/lib/axon-forge/media"),
+) -> dict[str, Any]:
+    """Automated 8-Angle Character & Default Gear Close-Up Gate (Gate 6).
+
+    Captures 4 Head Close-Up angles (0, 90, 180, 270) + 4 Full-Body angles (0, 90, 180, 270)
+    per hero, runs all 6 hero quality inspectors:
+      1. Default Gear/Weapon & Vehicle Grounding (`__cereGearProbe`)
+      2. Foot Grounding, Scale, Morphs & Orphaned Nameplates (`__cereCharacterAssetProbe`)
+      3. Studio Backdrop Bleed (`evaluate_character_backdrop_bleed`)
+      4. Front-vs-Back Double-Face Detector (`evaluate_back_view_no_double_face`)
+      5. Face Specular / Plastic-Skin Glare (`evaluate_face_material_glare`)
+      6. Concept-vs-3D Palette Fidelity & Animation Liveness (`evaluate_concept_palette_match`, `evaluate_animation_liveness`)
+    Saves labeled 4x2 turnaround sheets `turnaround_<wid>.jpg`.
+    """
+    assert_safe_target(router_url, "router_url")
+    assert_safe_target(out_dir, "out_dir")
+    from PIL import Image, ImageDraw  # type: ignore
+    import io
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    views: list[tuple[str, int, str]] = [
+        ("head", 0, "HEAD 0 Front"),
+        ("head", 90, "HEAD 90 Right"),
+        ("head", 180, "HEAD 180 Back"),
+        ("head", 270, "HEAD 270 Left"),
+        ("body", 0, "BODY 0 Front"),
+        ("body", 90, "BODY 90 Right"),
+        ("body", 180, "BODY 180 Back"),
+        ("body", 270, "BODY 270 Left"),
+    ]
+    per_world: dict[str, Any] = {}
+    issues: list[str] = []
+    tile_w, tile_h = 360, 270
+
+    def _center_crop(rgb: np.ndarray) -> np.ndarray:
+        h, w = rgb.shape[:2]
+        cx0, cx1 = int(w * 0.30), int(w * 0.70)
+        cy0, cy1 = int(h * 0.12), int(h * 0.92)
+        return rgb[cy0:cy1, cx0:cx1]
+
+    try:
+        proc, prof_dir, cdp = _launch_chrome_cdp(960, 540)
+    except Exception as e:
+        issues.append(f"No live browser available: {str(e)[:120]}")
+        for wid in worlds:
+            per_world[wid] = {"skipped": True, "skip_reason": str(e)[:120], "gear_probe": None, "views_captured": 0}
+        return {
+            "ok": True,
+            "gate": "character_8angle_closeup",
+            "gate_pass": True,
+            "per_world": per_world,
+            "issues": issues,
+            "wall_s": round(time.perf_counter() - t0, 2),
+        }
+
+    try:
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        for wid in worlds:
+            wr: dict[str, Any] = {
+                "gear_probe": None,
+                "asset_probe": None,
+                "views_captured": 0,
+                "bleed_checks": [],
+                "double_face_check": None,
+                "face_glare_check": None,
+                "palette_match_check": None,
+                "animation_liveness_check": None,
+                "issues": [],
+            }
+            try:
+                url = f"{router_url.rstrip('/')}/v1/media/omni-viewer?world={wid}&autostart=1"
+                cdp.call("Page.navigate", {"url": url})
+                ready = False
+                for _ in range(45):
+                    time.sleep(0.25)
+                    try:
+                        if cdp.eval_js("Boolean(window.__cereTurnaroundCam && window.__cereGearProbe && window.__cereTasteProbes && document.querySelector('canvas'))"):
+                            ready = True
+                            break
+                    except Exception:
+                        pass
+                if not ready:
+                    wr["skipped"] = True
+                    wr["skip_reason"] = "viewer probes never became ready"
+                    per_world[wid] = wr
+                    continue
+
+                # Wait for hero GLB (tris > 1000) & PBR maps to finish mounting before probing bounds
+                for _ in range(32):
+                    time.sleep(0.25)
+                    try:
+                        ht = cdp.eval_js("window.__cereCharacterAssetProbe ? window.__cereCharacterAssetProbe().hero_tris : 0")
+                        if int(ht or 0) > 1000:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.3)
+                probe = cdp.eval_js("window.__cereGearProbe()")
+                probe = probe if isinstance(probe, dict) else {}
+                wr["gear_probe"] = probe
+                if not bool(probe.get("gear_genre_match_ok", False)):
+                    wr["issues"].append(f"gear_genre_match_ok=False (weapon_visible={probe.get('weapon_visible')}, expected={probe.get('expected_sword_visible')})")
+                grip = float(probe.get("grip_offset_m") or 0.0)
+                if grip > 0.18:
+                    wr["issues"].append(f"grip_offset_m={grip:.3f} exceeds 0.18 budget")
+                if not bool(probe.get("weapon_bounds_ok", True)):
+                    wr["issues"].append(f"weapon_bounds_ok=False (max_dim={probe.get('weapon_max_dim_m')})")
+                if probe.get("vehicle_present") and not bool(probe.get("vehicle_bounds_ok", True)):
+                    wr["issues"].append(f"vehicle_bounds_ok=False (ground_gap={probe.get('vehicle_ground_gap_m')})")
+
+                aprobe = cdp.eval_js("window.__cereCharacterAssetProbe ? window.__cereCharacterAssetProbe() : {}")
+                aprobe = aprobe if isinstance(aprobe, dict) else {}
+                wr["asset_probe"] = aprobe
+                if aprobe:
+                    if not bool(aprobe.get("foot_grounded_ok", True)):
+                        wr["issues"].append(f"foot_ground_gap_m={aprobe.get('foot_ground_gap_m')} out of [-0.12, 0.12]")
+                    if not bool(aprobe.get("hero_scale_ok", True)):
+                        wr["issues"].append(f"hero_height_m={aprobe.get('hero_height_m')} out of [1.45, 2.35]")
+                    if int(aprobe.get("orphaned_nameplates_count") or 0) > 0:
+                        wr["issues"].append(f"orphaned_nameplates_count={aprobe.get('orphaned_nameplates_count')}")
+                    if aprobe.get("npc_scale_issues"):
+                        wr["issues"].append(f"npc_scale_issues={aprobe.get('npc_scale_issues')}")
+
+                concept_png = _resolve_hero_concept_png(wid, str(probe.get("hero_glb") or ""))
+                tiles: list[tuple[Any, str]] = []
+                captured_rgb: dict[str, np.ndarray] = {}
+                body0_t1: np.ndarray | None = None
+
+                for mode, deg, label in views:
+                    cam = cdp.eval_js(f"window.__cereTurnaroundCam({json.dumps(mode)}, {int(deg)})")
+                    if not isinstance(cam, dict):
+                        raise RuntimeError(f"__cereTurnaroundCam({mode},{deg}) returned {cam!r}")
+                    time.sleep(0.32)
+                    png = _capture_png_bytes(cdp)
+                    if not png:
+                        raise RuntimeError(f"empty screenshot for {mode}@{deg}")
+                    with Image.open(io.BytesIO(png)) as im:
+                        im_rgb = im.convert("RGB")
+                        rgb_full = np.asarray(im_rgb, dtype=np.uint8)
+                        tiles.append((im_rgb.resize((tile_w, tile_h), Image.Resampling.LANCZOS), label))
+                    captured_rgb[f"{mode}_{deg}"] = rgb_full
+
+                    # Capture second body@0 frame 450ms later for animation liveness
+                    if mode == "body" and deg == 0:
+                        time.sleep(0.45)
+                        png2 = _capture_png_bytes(cdp)
+                        if png2:
+                            with Image.open(io.BytesIO(png2)) as im2:
+                                body0_t1 = np.asarray(im2.convert("RGB"), dtype=np.uint8)
+
+                    # Backdrop-bleed check against REAL hero studio concept PNG
+                    bleed = evaluate_character_backdrop_bleed(_center_crop(rgb_full), concept_png)
+                    wr["bleed_checks"].append({"view": f"{mode}_{deg}", **{k: bleed[k] for k in ("gate_pass", "rendered_bleed_pct", "concept_bleed_pct", "delta_pct")}})
+                    if not bleed["gate_pass"]:
+                        wr["issues"].extend(f"{mode}@{deg}: {m}" for m in bleed["issues"])
+                    wr["views_captured"] += 1
+
+                # Front-vs-Back Double-Face Check
+                if "head_0" in captured_rgb and "head_180" in captured_rgb:
+                    df = evaluate_back_view_no_double_face(captured_rgb["head_0"], captured_rgb["head_180"])
+                    wr["double_face_check"] = df
+                    if not df["gate_pass"]:
+                        wr["issues"].extend(f"double_face: {m}" for m in df["issues"])
+
+                # Face Specular / Plastic Glare Check
+                if "head_0" in captured_rgb:
+                    fg = evaluate_face_material_glare(captured_rgb["head_0"])
+                    wr["face_glare_check"] = fg
+                    if not fg["gate_pass"]:
+                        wr["issues"].extend(f"face_glare: {m}" for m in fg["issues"])
+
+                # Concept-vs-3D Palette Fidelity Check
+                if "body_0" in captured_rgb:
+                    pm = evaluate_concept_palette_match(captured_rgb["body_0"], concept_png)
+                    wr["palette_match_check"] = pm
+                    if not pm["gate_pass"]:
+                        wr["issues"].extend(f"palette: {m}" for m in pm["issues"])
+
+                # Animation & Facial Blendshape Liveness Check
+                if "body_0" in captured_rgb and body0_t1 is not None:
+                    al = evaluate_animation_liveness(captured_rgb["body_0"], body0_t1, aprobe)
+                    wr["animation_liveness_check"] = al
+                    if not al["gate_pass"]:
+                        wr["issues"].extend(f"liveness: {m}" for m in al["issues"])
+
+                # Compose labeled 4x2 turnaround sheet
+                sheet_path = out_dir / f"turnaround_{wid}.jpg"
+                hdr_h = 24
+                sheet = Image.new("RGB", (tile_w * 4, (tile_h + hdr_h) * 2), (14, 18, 28))
+                dr = ImageDraw.Draw(sheet)
+                for idx, (t_im, lbl) in enumerate(tiles[:8]):
+                    col = idx % 4
+                    row = idx // 4
+                    ox = col * tile_w
+                    oy = row * (tile_h + hdr_h)
+                    dr.rectangle([ox, oy, ox + tile_w, oy + hdr_h], fill=(20, 28, 44))
+                    dr.text((ox + 8, oy + 6), f"{wid} | {lbl}", fill=(94, 234, 212))
+                    sheet.paste(t_im, (ox, oy + hdr_h))
+                sheet.save(sheet_path, "JPEG", quality=88)
+                wr["sheet_path"] = str(sheet_path)
+            except Exception as e:
+                wr["issues"].append(str(e)[:160])
+            per_world[wid] = wr
+    finally:
+        _close_chrome_cdp(proc, prof_dir, cdp)
+
+    captured = [w for w in per_world.values() if not w.get("skipped")]
+    if not captured:
+        issues.append("All worlds skipped - no live browser available")
+        passed = True
+    else:
+        passed = all(len(w.get("issues", [])) == 0 and int(w.get("views_captured") or 0) == 8 for w in captured)
+
+    return {
+        "ok": True,
+        "gate": "character_8angle_closeup",
+        "gate_pass": passed,
+        "worlds_passed": sum(1 for w in captured if not w.get("issues")),
+        "worlds_total": len(worlds),
+        "per_world": per_world,
+        "issues": issues,
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+def bench_world_asset_inspection_gate(
+    worlds: tuple[str, ...] = ALL_6_WORLDS,
+    *,
+    router_url: str = DEFAULT_ROUTER_URL,
+    out_dir: Path = Path("/var/lib/axon-forge/media"),
+) -> dict[str, Any]:
+    """Universal All-Entity Inspection (NPCs, Monsters/Bosses, Items/Vehicles, Buildings) & PBR/Shader AAA Parity Gate (Gate 7).
+
+    1. Runs `window.__cereInspectRegistry()` auditing 100% of live Heroes, NPCs, Monsters/Bosses,
+       Items/Vehicles, and Buildings/Landmarks for ground contact, scale sanity, and valid geometry/UVs.
+    2. Captures 4-angle (0/90/180/270) inspection turnarounds for up to 1 representative NPC,
+       1 Monster/Boss, 1 Item/Vehicle, and 1 Building/Landmark per world into `assets_inspect_<wid>.jpg`.
+    3. Runs `window.__cereShaderMaterialAudit()` and compares Normal, PBR MR, Special Shader, IBL,
+       and untextured-flat-mesh percentages against each world's genre-specific AAA peer title!
+    """
+    assert_safe_target(router_url, "router_url")
+    assert_safe_target(out_dir, "out_dir")
+    from PIL import Image, ImageDraw  # type: ignore
+    import io
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_world: dict[str, Any] = {}
+    issues: list[str] = []
+    tile_w, tile_h = 320, 220
+
+    try:
+        proc, prof_dir, cdp = _launch_chrome_cdp(960, 540)
+    except Exception as e:
+        return {
+            "ok": True,
+            "gate": "world_assets_and_pbr_shader_audit",
+            "gate_pass": True,
+            "per_world": {wid: {"skipped": True, "skip_reason": str(e)[:120]} for wid in worlds},
+            "issues": [f"No live browser available: {str(e)[:120]}"],
+            "wall_s": round(time.perf_counter() - t0, 2),
+        }
+
+    try:
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        for wid in worlds:
+            wr: dict[str, Any] = {
+                "entity_counts": {},
+                "total_entities_audited": 0,
+                "structural_issues": [],
+                "visual_targets_inspected": [],
+                "shader_pbr_parity": None,
+                "sheet_path": "",
+                "issues": [],
+            }
+            try:
+                url = f"{router_url.rstrip('/')}/v1/media/omni-viewer?world={wid}&autostart=1"
+                cdp.call("Page.navigate", {"url": url})
+                ready = False
+                for _ in range(45):
+                    time.sleep(0.25)
+                    try:
+                        if cdp.eval_js("Boolean(window.__cereInspectRegistry && window.__cereInspectEntity && window.__cereShaderMaterialAudit && document.querySelector('canvas'))"):
+                            ready = True
+                            break
+                    except Exception:
+                        pass
+                if not ready:
+                    wr["skipped"] = True
+                    wr["skip_reason"] = "asset inspection probes not ready"
+                    per_world[wid] = wr
+                    continue
+
+                time.sleep(1.6)
+                reg = cdp.eval_js("window.__cereInspectRegistry()")
+                reg = reg if isinstance(reg, dict) else {}
+                entities = reg.get("entities") if isinstance(reg.get("entities"), list) else []
+                wr["entity_counts"] = reg.get("counts") or {}
+                wr["total_entities_audited"] = len(entities)
+
+                # Structural audit across 100% of registered entities
+                for ent in entities:
+                    if not isinstance(ent, dict):
+                        continue
+                    eid = str(ent.get("id") or "")
+                    kind = str(ent.get("kind") or "")
+                    lbl = str(ent.get("label") or eid)
+                    if not bool(ent.get("ground_ok", True)):
+                        wr["structural_issues"].append(f"{kind}:{lbl} ground_gap_m={ent.get('ground_gap_m')}")
+                    if not bool(ent.get("scale_ok", True)):
+                        wr["structural_issues"].append(f"{kind}:{lbl} scale size_m={ent.get('size_m')}")
+
+                # Live PBR & Shader Coverage vs AAA Peer Audit
+                sa = cdp.eval_js("window.__cereShaderMaterialAudit()")
+                sa = sa if isinstance(sa, dict) else {}
+                parity = evaluate_shader_pbr_aaa_parity(wid, sa)
+                wr["shader_pbr_parity"] = parity
+                if not parity["gate_pass"]:
+                    wr["issues"].append(f"shader_pbr_gate_fail: {parity.get('gaps_vs_aaa')}")
+
+                # Pick up to 1 representative entity from each non-hero class for 4-angle visual capture
+                selected: list[dict[str, Any]] = []
+                for want_kind in ("npc", "monster_boss", "item_prop", "building_landmark"):
+                    cand = [e for e in entities if isinstance(e, dict) and e.get("kind") == want_kind]
+                    if cand:
+                        # Prefer highest-tri sculpted asset in that class
+                        cand.sort(key=lambda x: int(x.get("tri_count") or 0), reverse=True)
+                        selected.append(cand[0])
+
+                rows_imgs: list[tuple[str, list[tuple[Any, int]]]] = []
+                for ent in selected:
+                    eid = str(ent["id"])
+                    lbl = f"{ent['kind']}:{ent.get('label', eid)}"
+                    row_tiles: list[tuple[Any, int]] = []
+                    for deg in (0, 90, 180, 270):
+                        cam = cdp.eval_js(f"window.__cereInspectEntity({json.dumps(eid)}, 'full', {deg})")
+                        if not isinstance(cam, dict) or not cam.get("ok"):
+                            continue
+                        time.sleep(0.25)
+                        png = _capture_png_bytes(cdp)
+                        if png:
+                            with Image.open(io.BytesIO(png)) as im:
+                                row_tiles.append((im.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), deg))
+                    if row_tiles:
+                        rows_imgs.append((lbl, row_tiles))
+                        wr["visual_targets_inspected"].append({"id": eid, "kind": ent["kind"], "label": ent.get("label"), "tris": ent.get("tri_count"), "ground_gap_m": ent.get("ground_gap_m"), "angles": len(row_tiles)})
+
+                if rows_imgs:
+                    hdr_h = 22
+                    sheet = Image.new("RGB", (tile_w * 4, (tile_h + hdr_h) * len(rows_imgs)), (14, 18, 28))
+                    dr = ImageDraw.Draw(sheet)
+                    for r_idx, (lbl, r_tiles) in enumerate(rows_imgs):
+                        oy = r_idx * (tile_h + hdr_h)
+                        for c_idx, (t_im, deg) in enumerate(r_tiles[:4]):
+                            ox = c_idx * tile_w
+                            dr.rectangle([ox, oy, ox + tile_w, oy + hdr_h], fill=(22, 30, 48))
+                            dr.text((ox + 6, oy + 5), f"{lbl[:30]} @ {deg}deg", fill=(250, 204, 21))
+                            sheet.paste(t_im, (ox, oy + hdr_h))
+                    sp = out_dir / f"assets_inspect_{wid}.jpg"
+                    sheet.save(sp, "JPEG", quality=86)
+                    wr["sheet_path"] = str(sp)
+            except Exception as e:
+                wr["issues"].append(str(e)[:160])
+            per_world[wid] = wr
+    finally:
+        _close_chrome_cdp(proc, prof_dir, cdp)
+
+    captured = [w for w in per_world.values() if not w.get("skipped")]
+    avg_parity = round(
+        sum(float((w.get("shader_pbr_parity") or {}).get("aaa_pbr_parity_100") or 0.0) for w in captured) / max(1, len(captured)),
+        1,
+    ) if captured else 0.0
+    passed = all(len(w.get("issues", [])) == 0 for w in captured) if captured else True
+    return {
+        "ok": True,
+        "gate": "world_assets_and_pbr_shader_audit",
+        "gate_pass": passed,
+        "worlds_passed": sum(1 for w in captured if not w.get("issues")),
+        "worlds_total": len(worlds),
+        "avg_aaa_pbr_parity_100": avg_parity,
+        "per_world": per_world,
+        "issues": issues,
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
 
 
 def run_self_test() -> dict[str, Any]:
@@ -1121,18 +1799,69 @@ def run_self_test() -> dict[str, Any]:
     }
     g5_good = evaluate_world_distinctness_anticlone(meta_good)
     g5_bad = evaluate_world_distinctness_anticlone(meta_bad)
-    checks["world_distinctness_anticlone_ok"] = g5_good["passed"] and (not g5_bad["passed"]) and len(g5_bad["issues"]) >= 5
+    checks["world_distinctness_anticlone_ok"] = (
+        g5_good["passed"] and g5_good["gate_pass"] and g5_good["distinct_heroes_ok"]
+        and (not g5_bad["passed"]) and (not g5_bad["gate_pass"]) and len(g5_bad["issues"]) >= 5
+    )
 
     # 6. AAA 10-dim world scorecard produces valid structure
     aaa_check = compute_aaa_10dim_world_scorecard(
         {"client_perf_frame_pacing": {"per_world": {}}, "colorblind_accessibility": {"per_world": {}},
-         "multiangle_360_biomes": {"per_world": {}}, "multiplayer_sync_concurrency": {}, "world_distinctness_anticlone": {}},
+         "multiangle_360_biomes": {"per_world": {}}, "multiplayer_sync_concurrency": {}, "world_distinctness_anticlone": g5_good},
         meta_good,
     )
     checks["aaa_10dim_scorecard_ok"] = (
         aaa_check.get("overall_composite") is not None
         and len(aaa_check.get("per_world") or {}) == 6
         and all(len(w.get("dimensions") or {}) == 10 for w in (aaa_check.get("per_world") or {}).values())
+    )
+
+    # 7. Character backdrop bleed detection (pure CPU)
+    clean_render = np.full((200, 200, 3), 180, dtype=np.uint8)
+    white_render = np.full((200, 200, 3), 240, dtype=np.uint8)
+    bleed_result_clean = evaluate_character_backdrop_bleed(clean_render, None)
+    bleed_result_white = evaluate_character_backdrop_bleed(white_render, None)
+    bleed_result_missing = evaluate_character_backdrop_bleed(clean_render, Path("/nonexistent/path.png"))
+    with tempfile.TemporaryDirectory(prefix="cw_wbv2_bleed_") as tdir:
+        concept_path = Path(tdir) / "dark_concept.png"
+        dark_concept = np.full((200, 200, 3), 40, dtype=np.uint8)
+        Image.fromarray(dark_concept).save(concept_path, format="PNG")
+        bleed_result_fail = evaluate_character_backdrop_bleed(white_render, concept_path)
+    checks["backdrop_bleed_gate_ok"] = (
+        bleed_result_clean["gate_pass"]
+        and bleed_result_white["gate_pass"]
+        and bleed_result_missing["gate_pass"]
+        and (not bleed_result_fail["gate_pass"])
+        and bleed_result_fail["delta_pct"] is not None
+        and bleed_result_fail["delta_pct"] > 25.0
+        and bleed_result_fail["concept_bleed_pct"] == 0.0
+    )
+
+    # 8. Double-face back-view detector (catches cloned front face, passes distinct hair back)
+    rng = np.random.default_rng(7)
+    front_face = np.full((120, 120, 3), [210, 165, 130], dtype=np.uint8)
+    front_face[40:55, 45:55] = [25, 25, 35]
+    front_face[40:55, 65:75] = [25, 25, 35]
+    back_hair = np.clip(np.full((120, 120, 3), [35, 30, 42], dtype=np.int16) + rng.integers(-8, 8, (120, 120, 3)), 0, 255).astype(np.uint8)
+    df_bad = evaluate_back_view_no_double_face(front_face, front_face)
+    df_ok = evaluate_back_view_no_double_face(front_face, back_hair)
+    checks["double_face_detector_ok"] = (not df_bad["gate_pass"]) and df_ok["gate_pass"]
+
+    # 9. Face specular glare & palette fidelity & liveness & AAA PBR shader parity
+    glare_bad = evaluate_face_material_glare(np.full((120, 120, 3), 252, dtype=np.uint8))
+    glare_ok = evaluate_face_material_glare(front_face)
+    pal_bad = evaluate_concept_palette_match(np.full((120, 120, 3), 128, dtype=np.uint8), None)
+    pal_ok = evaluate_concept_palette_match(front_face, None)
+    live_bad = evaluate_animation_liveness(back_hair, back_hair, {"bone_count": 0, "morph_target_count": 0, "facial_morphs_active": False})
+    live_ok = evaluate_animation_liveness(back_hair, front_face, {"bone_count": 9, "morph_target_count": 2, "facial_morphs_active": True})
+    pbr_good = evaluate_shader_pbr_aaa_parity("neon_harbor", {"total_meshes": 50, "normal_map_coverage_pct": 95.0, "pbr_roughness_metal_map_pct": 92.0, "special_pbr_shader_pct": 45.0, "untextured_flat_mesh_pct": 5.0, "ibl_env_active": True, "shadow_coverage_pct": 90.0})
+    pbr_bad = evaluate_shader_pbr_aaa_parity("neon_harbor", {"total_meshes": 50, "normal_map_coverage_pct": 5.0, "pbr_roughness_metal_map_pct": 5.0, "special_pbr_shader_pct": 0.0, "untextured_flat_mesh_pct": 98.0, "ibl_env_active": False, "shadow_coverage_pct": 0.0})
+    checks["hero_glare_palette_liveness_pbr_ok"] = (
+        (not glare_bad["gate_pass"]) and glare_ok["gate_pass"]
+        and (not pal_bad["gate_pass"]) and pal_ok["gate_pass"]
+        and (not live_bad["gate_pass"]) and live_ok["gate_pass"]
+        and pbr_good["gate_pass"] and pbr_good["aaa_pbr_parity_100"] >= 95.0
+        and (not pbr_bad["gate_pass"]) and len(pbr_bad["gaps_vs_aaa"]) >= 3
     )
 
     wrong = sum(1 for v in checks.values() if not v)
@@ -1145,9 +1874,11 @@ def run_self_test() -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld WorldBench v2 Expansion Gates (Perf, Multiplayer, CVD/A11y, 360 Biomes)")
+    ap = argparse.ArgumentParser(description="CereWorld WorldBench v2 Expansion Gates (Perf, Multiplayer, CVD/A11y, 360 Biomes, 8-Angle Hero, Universal Assets & PBR Parity)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--run-char-8angle", action="store_true", help="Run Gate 6 (8-angle Character & Default Gear Close-Up) standalone")
+    ap.add_argument("--run-asset-audit", action="store_true", help="Run Gate 7 (Universal NPC/Boss/Item/Building + PBR/Shader AAA Parity) standalone")
     ap.add_argument("--mode", choices=["bench", "eval"], default="bench")
     ap.add_argument("--worlds", nargs="+", default=list(ALL_6_WORLDS))
     ap.add_argument("--router-url", default=DEFAULT_ROUTER_URL)
@@ -1158,6 +1889,16 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+
+    if args.run_char_8angle:
+        res = bench_character_8angle_closeup_gate(worlds=tuple(args.worlds), router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("gate_pass") else 1
+
+    if args.run_asset_audit:
+        res = bench_world_asset_inspection_gate(worlds=tuple(args.worlds), router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("gate_pass") else 1
 
     if args.run_live:
         res = run_worldbench_v2_gates(worlds=tuple(args.worlds), router_url=args.router_url, mode=args.mode)

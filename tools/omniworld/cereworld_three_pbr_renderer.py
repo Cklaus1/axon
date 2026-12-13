@@ -5894,6 +5894,390 @@ function animate(now){
   }
 }
 requestAnimationFrame(animate);
+
+// === Automated 8-Angle Character, Universal Asset & PBR/Shader Inspection Suite ===
+window.__cereInspectObjMap = {};
+
+function _cereMeasureObjStats(obj3d) {
+  var box = new THREE.Box3();
+  var tris = 0, meshes = 0, bones = 0, morphs = 0;
+  var hasAlbedo = false, hasNormal = false, hasPbrMr = false, hasCustomShader = false;
+  var hasValidUvs = false;
+  if (!obj3d) {
+    return { box: box, size: [0, 0, 0], center: [0, 0, 0], tris: 0, meshes: 0, bones: 0, morphs: 0, hasAlbedo: false, hasNormal: false, hasPbrMr: false, hasCustomShader: false, hasValidUvs: false };
+  }
+  obj3d.updateWorldMatrix(true, true);
+  obj3d.traverse(function(o) {
+    if (!o.visible) return;
+    if (o.isBone) bones++;
+    if (o.isMesh && o.geometry) {
+      // Skip tiny contact-shadow planes or sprite badges
+      if (o.isSprite) return;
+      if (o.geometry.type === 'PlaneGeometry' && o.material && o.material.depthWrite === false) return;
+      meshes++;
+      var posAttr = o.geometry.attributes && o.geometry.attributes.position;
+      if (o.geometry.attributes && o.geometry.attributes.uv) hasValidUvs = true;
+      var idx = o.geometry.index;
+      var mult = o.isInstancedMesh ? Math.max(1, o.count || 1) : 1;
+      if (idx) tris += Math.floor(idx.count / 3) * mult;
+      else if (posAttr) tris += Math.floor(posAttr.count / 3) * mult;
+      if (o.morphTargetInfluences && o.morphTargetInfluences.length) morphs += o.morphTargetInfluences.length;
+      var mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+      for (var mi = 0; mi < mats.length; mi++) {
+        var mt = mats[mi];
+        if (!mt) continue;
+        if (mt.map) hasAlbedo = true;
+        if (mt.normalMap || mt.bumpMap) hasNormal = true;
+        if (mt.roughnessMap || mt.metalnessMap) hasPbrMr = true;
+        if (mt.isShaderMaterial || mt.type === 'ShaderMaterial' || mt.type === 'RawShaderMaterial' || (mt.clearcoat && mt.clearcoat > 0.05) || mt.aoMap || mt.emissiveMap) hasCustomShader = true;
+      }
+      try {
+        var mb = new THREE.Box3().setFromObject(o);
+        if (!mb.isEmpty()) box.union(mb);
+      } catch(_) {}
+    }
+  });
+  var sz = new THREE.Vector3(), ctr = new THREE.Vector3();
+  if (!box.isEmpty()) {
+    box.getSize(sz);
+    box.getCenter(ctr);
+  }
+  return {
+    box: box,
+    size: [Math.round(sz.x * 1000) / 1000, Math.round(sz.y * 1000) / 1000, Math.round(sz.z * 1000) / 1000],
+    center: [Math.round(ctr.x * 1000) / 1000, Math.round(ctr.y * 1000) / 1000, Math.round(ctr.z * 1000) / 1000],
+    tris: tris, meshes: meshes, bones: bones, morphs: morphs,
+    hasAlbedo: hasAlbedo, hasNormal: hasNormal, hasPbrMr: hasPbrMr,
+    hasCustomShader: hasCustomShader, hasValidUvs: hasValidUvs,
+  };
+}
+
+window.__cereTurnaroundCam = function(mode, deg) {
+  autoOrbit = false;
+  if (window.closeProximityPortrait) window.closeProximityPortrait();
+  if (typeof _setAllNpcBadgesVisible === 'function') _setAllNpcBadgesVisible(false);
+  var py = groundHeightAt(playerX, playerZ);
+  if (mode === 'body') {
+    goalTarget = target = [playerX, py + 0.94, playerZ];
+    dist = 3.15;
+    pitch = 0.08;
+    if (window.__cereFacialAnim) window.__cereFacialAnim.setCloseup(false);
+  } else {
+    goalTarget = target = [playerX, py + 1.50, playerZ];
+    dist = 1.42;
+    pitch = 0.03;
+    if (window.__cereFacialAnim) window.__cereFacialAnim.setCloseup(true);
+  }
+  yaw = (playerRotY || 0) + (Number(deg || 0) * Math.PI) / 180.0;
+  if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
+  return { mode: mode || 'head', deg: Number(deg || 0), dist: dist };
+};
+
+window.__cereGearProbe = function() {
+  var wpVis = Boolean(playerHandWeapon && playerHandWeapon.visible);
+  var expSword = Boolean(_heroSpec && _heroSpec.showSword);
+  var gripErr = 0.0;
+  var weaponBoundsOk = true;
+  var weaponMaxDimM = 0.0;
+  var handAttached = false;
+  if (wpVis && playerHandWeapon && playerRig) {
+    var wp = new THREE.Vector3();
+    var rp = new THREE.Vector3();
+    playerHandWeapon.getWorldPosition(wp);
+    playerRig.getWorldPosition(rp);
+    var dx = wp.x - rp.x, dz = wp.z - rp.z;
+    gripErr = Math.round(Math.max(0, Math.hypot(dx, dz) - 0.65) * 1000) / 1000;
+    var ws = _cereMeasureObjStats(playerHandWeapon);
+    weaponMaxDimM = Math.max(ws.size[0], ws.size[1], ws.size[2]);
+    weaponBoundsOk = ws.meshes > 0 && weaponMaxDimM >= 0.25 && weaponMaxDimM <= 2.6;
+    handAttached = Boolean(playerHandWeapon.parent && (playerHandWeapon.parent.isBone || playerHandWeapon.parent === playerRig));
+  }
+  var vehiclePresent = Boolean(typeof starterCar !== 'undefined' && starterCar && starterCar.obj3d && starterCar.obj3d.visible);
+  var vehicleGroundGapM = 0.0;
+  var vehicleBoundsOk = true;
+  if (vehiclePresent) {
+    var vs = _cereMeasureObjStats(starterCar.obj3d);
+    var vg = groundHeightAt(starterCar.x || 0, starterCar.z || 0);
+    vehicleGroundGapM = vs.box.isEmpty() ? 0.0 : Math.round((vs.box.min.y - vg) * 1000) / 1000;
+    vehicleBoundsOk = vs.meshes > 0 && vs.size[1] >= 0.6 && vs.size[1] <= 3.5 && Math.abs(vehicleGroundGapM) <= 0.28;
+  }
+  return {
+    world_id: _initWorldId,
+    hero_glb: _heroSpec ? _heroSpec.hero : '',
+    weapon_visible: wpVis,
+    expected_sword_visible: expSword,
+    gear_genre_match_ok: wpVis === expSword,
+    grip_offset_m: gripErr,
+    weapon_bounds_ok: weaponBoundsOk,
+    weapon_max_dim_m: Math.round(weaponMaxDimM * 1000) / 1000,
+    hand_attached: handAttached,
+    vehicle_present: vehiclePresent,
+    vehicle_ground_gap_m: vehicleGroundGapM,
+    vehicle_bounds_ok: vehicleBoundsOk,
+  };
+};
+
+window.__cereCharacterAssetProbe = function() {
+  var hs = _cereMeasureObjStats(playerRig);
+  var py = groundHeightAt(playerX, playerZ);
+  var footGap = hs.box.isEmpty() ? 0.0 : Math.round((hs.box.min.y - py) * 1000) / 1000;
+  var heroH = hs.size[1];
+  var facialActive = Boolean(window.__cereFacialAnim && typeof window.__cereFacialAnim.getStats === 'function' ? (window.__cereFacialAnim.getStats().meshes > 0) : (hs.morphs > 0));
+  var orphanedNameplates = 0;
+  var npcScaleIssues = [];
+  scene.traverse(function(o) {
+    if (o.isSprite && o.visible && o.userData && o.userData.livingNpc) {
+      if (o.parent && o.parent !== scene && !o.parent.visible) orphanedNameplates++;
+    }
+  });
+  var checkNpcRig = function(label, rig) {
+    if (!rig || !rig.visible) return;
+    var st = _cereMeasureObjStats(rig);
+    if (st.meshes > 0 && (st.size[1] < 1.2 || st.size[1] > 2.8)) {
+      npcScaleIssues.push(label + ':h=' + st.size[1]);
+    }
+  };
+  if (typeof melGroup !== 'undefined') checkNpcRig('aurelia_guide', melGroup);
+  if (typeof townNpcs !== 'undefined') {
+    for (var ti = 0; ti < townNpcs.length; ti++) checkNpcRig(townNpcs[ti].name || ('town_npc_' + ti), townNpcs[ti].rig);
+  }
+  if (typeof _livingNpcs3D !== 'undefined') {
+    for (var li = 0; li < _livingNpcs3D.length; li++) checkNpcRig((_livingNpcs3D[li].npc && _livingNpcs3D[li].npc.name) || ('npc_' + li), _livingNpcs3D[li].group);
+  }
+  return {
+    world_id: _initWorldId,
+    foot_ground_gap_m: footGap,
+    foot_grounded_ok: footGap >= -0.12 && footGap <= 0.12,
+    hero_height_m: heroH,
+    hero_scale_ok: heroH >= 1.45 && heroH <= 2.35,
+    hero_size_m: hs.size,
+    hero_tris: hs.tris,
+    bone_count: hs.bones,
+    morph_target_count: hs.morphs,
+    facial_morphs_active: facialActive || hs.morphs > 0,
+    has_albedo_map: hs.hasAlbedo,
+    has_normal_map: hs.hasNormal,
+    has_pbr_mr_map: hs.hasPbrMr,
+    orphaned_nameplates_count: orphanedNameplates,
+    npc_scale_issues: npcScaleIssues,
+  };
+};
+
+window.__cereInspectRegistry = function() {
+  var entries = [];
+  var objMap = {};
+  var seenObjs = new Set();
+
+  function addEntry(id, kind, label, obj3d) {
+    if (!obj3d || !obj3d.visible || seenObjs.has(obj3d)) return;
+    seenObjs.add(obj3d);
+    var st = _cereMeasureObjStats(obj3d);
+    if (st.meshes === 0 || st.box.isEmpty()) return;
+    var gY = groundHeightAt(st.center[0], st.center[2]);
+    var gGap = Math.round((st.box.min.y - gY) * 1000) / 1000;
+    var h = st.size[1];
+    var scaleOk = true;
+    var groundOk = true;
+    if (kind === 'hero' || kind === 'npc') {
+      scaleOk = h >= 1.35 && h <= 2.65;
+      groundOk = gGap >= -0.15 && gGap <= 0.15;
+    } else if (kind === 'monster_boss') {
+      scaleOk = h >= 1.2 && h <= 6.0;
+      groundOk = gGap >= -0.20 && gGap <= 0.25;
+    } else if (kind === 'item_prop') {
+      scaleOk = Math.max(st.size[0], st.size[1], st.size[2]) >= 0.2 && Math.max(st.size[0], st.size[1], st.size[2]) <= 12.0;
+      groundOk = gGap >= -0.35 && gGap <= 2.2;
+    } else if (kind === 'building_landmark') {
+      scaleOk = h >= 2.0 && h <= 140.0;
+      groundOk = gGap >= -3.5 && gGap <= 0.65;
+    }
+    objMap[id] = { obj: obj3d, kind: kind, label: label };
+    entries.push({
+      id: id,
+      kind: kind,
+      label: label,
+      center: st.center,
+      size_m: st.size,
+      ground_gap_m: gGap,
+      ground_ok: groundOk,
+      scale_ok: scaleOk,
+      tri_count: st.tris,
+      mesh_count: st.meshes,
+      bone_count: st.bones,
+      morph_target_count: st.morphs,
+      has_albedo_map: st.hasAlbedo,
+      has_normal_map: st.hasNormal,
+      has_pbr_mr_map: st.hasPbrMr,
+      has_custom_shader: st.hasCustomShader,
+      has_valid_uvs: st.hasValidUvs,
+    });
+  }
+
+  // 1. Hero
+  addEntry('hero_player', 'hero', (_heroSpec && _heroSpec.hero) ? _heroSpec.hero.split('/').pop() : 'hero', playerRig);
+
+  // 2. NPCs
+  if (typeof melGroup !== 'undefined' && melGroup && melGroup.visible) {
+    addEntry('npc_guide_aurelia', 'npc', 'Aurelia Guide', melGroup);
+  }
+  if (typeof townNpcs !== 'undefined') {
+    for (var i = 0; i < townNpcs.length; i++) {
+      if (townNpcs[i] && townNpcs[i].rig && townNpcs[i].rig.visible) {
+        addEntry('npc_town_' + i, 'npc', townNpcs[i].name || ('Town NPC ' + i), townNpcs[i].rig);
+      }
+    }
+  }
+  if (typeof _livingNpcs3D !== 'undefined') {
+    for (var j = 0; j < _livingNpcs3D.length; j++) {
+      var ln = _livingNpcs3D[j];
+      if (ln && ln.group && ln.group.visible) {
+        addEntry('npc_living_' + j, 'npc', (ln.npc && ln.npc.name) || ('NPC ' + j), ln.group);
+      }
+    }
+  }
+
+  // 3. Monsters & Raid Bosses
+  if (typeof rpgEnemyMeshes !== 'undefined') {
+    for (var ei = 0; ei < rpgEnemyMeshes.length; ei++) {
+      var em = rpgEnemyMeshes[ei];
+      if (em && em.visible) {
+        var ename = (em.userData && em.userData.rpgEnemy && em.userData.rpgEnemy.name) || ('Enemy ' + ei);
+        addEntry('monster_' + ei, 'monster_boss', ename, em);
+      }
+    }
+  }
+
+  // 4. Items, Weapons, Chests & Vehicles
+  if (playerHandWeapon && playerHandWeapon.visible) {
+    addEntry('item_equipped_weapon', 'item_prop', currentWeaponVisualId || 'Equipped Weapon', playerHandWeapon);
+  }
+  if (typeof starterCar !== 'undefined' && starterCar && starterCar.obj3d && starterCar.obj3d.visible) {
+    addEntry('vehicle_starter_car', 'item_prop', 'Starter Race Car', starterCar.obj3d);
+  }
+  if (typeof rpgObjectMeshes !== 'undefined') {
+    for (var oi = 0; oi < rpgObjectMeshes.length; oi++) {
+      var om = rpgObjectMeshes[oi];
+      if (om && om.visible) {
+        var oname = (om.userData && om.userData.rpgObj && om.userData.rpgObj.name) || ('Prop ' + oi);
+        addEntry('item_rpg_' + oi, 'item_prop', oname, om);
+      }
+    }
+  }
+
+  // 5. Buildings & Landmarks (auto-discovered from scene children, excluding terrain/water/foliage/sky/avatars)
+  var skipNames = { TerrainMesh: 1, WaterShader: 1, distantSkyline: 1 };
+  var skipObjs = new Set([
+    typeof TerrainMesh !== 'undefined' ? TerrainMesh : null,
+    typeof WaterShader !== 'undefined' ? WaterShader : null,
+    typeof distantSkyline !== 'undefined' ? distantSkyline : null,
+    typeof grassInst !== 'undefined' ? grassInst : null,
+    typeof trunkInst !== 'undefined' ? trunkInst : null,
+    typeof canopyLoInst !== 'undefined' ? canopyLoInst : null,
+    typeof canopyHiInst !== 'undefined' ? canopyHiInst : null,
+    typeof fireflies !== 'undefined' ? fireflies : null,
+    typeof contactShadowsInst !== 'undefined' ? contactShadowsInst : null,
+  ]);
+  var bldgIdx = 0;
+  for (var ci = 0; ci < scene.children.length; ci++) {
+    var ch = scene.children[ci];
+    if (!ch || !ch.visible || seenObjs.has(ch) || skipObjs.has(ch)) continue;
+    if (ch.isLight || ch.isCamera || ch.isPoints || ch.isSprite) continue;
+    if (ch.name && skipNames[ch.name]) continue;
+    var cst = _cereMeasureObjStats(ch);
+    if (cst.meshes === 0 || cst.box.isEmpty()) continue;
+    var maxSpan = Math.max(cst.size[0], cst.size[2]);
+    // Skip giant full-world terrain/sky domes (>160m) or tiny pebbles (<2.0m tall)
+    if (cst.size[1] < 2.0 || maxSpan > 160.0) continue;
+    var bLabel = ch.name || (ch.userData && ch.userData.label) || ('Landmark_' + bldgIdx);
+    addEntry('building_' + bldgIdx, 'building_landmark', bLabel, ch);
+    bldgIdx++;
+    if (bldgIdx >= 18) break;
+  }
+
+  window.__cereInspectObjMap = objMap;
+  var counts = { hero: 0, npc: 0, monster_boss: 0, item_prop: 0, building_landmark: 0 };
+  for (var k = 0; k < entries.length; k++) counts[entries[k].kind] = (counts[entries[k].kind] || 0) + 1;
+  return { world_id: _initWorldId, total_entities: entries.length, counts: counts, entities: entries };
+};
+
+window.__cereInspectEntity = function(entityId, mode, deg) {
+  if (!window.__cereInspectObjMap || !window.__cereInspectObjMap[entityId]) {
+    window.__cereInspectRegistry();
+  }
+  var rec = window.__cereInspectObjMap && window.__cereInspectObjMap[entityId];
+  if (!rec || !rec.obj) return { ok: false, error: 'entity_not_found', entity_id: entityId };
+  autoOrbit = false;
+  if (window.closeProximityPortrait) window.closeProximityPortrait();
+  if (typeof _setAllNpcBadgesVisible === 'function') _setAllNpcBadgesVisible(false);
+  var st = _cereMeasureObjStats(rec.obj);
+  if (st.box.isEmpty()) return { ok: false, error: 'empty_box', entity_id: entityId };
+  var radius = Math.max(0.45, Math.hypot(st.size[0], st.size[1], st.size[2]) * 0.5);
+  var ty = st.center[1];
+  var d = Math.max(1.45, Math.min(42.0, radius * 2.45));
+  var p = 0.14;
+  if (mode === 'head' && (rec.kind === 'hero' || rec.kind === 'npc' || rec.kind === 'monster_boss')) {
+    ty = st.box.min.y + st.size[1] * 0.83;
+    d = Math.max(1.15, st.size[1] * 0.78);
+    p = 0.04;
+  }
+  goalTarget = target = [st.center[0], ty, st.center[2]];
+  dist = d;
+  pitch = p;
+  yaw = (Number(deg || 0) * Math.PI) / 180.0;
+  if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
+  return { ok: true, entity_id: entityId, kind: rec.kind, label: rec.label, mode: mode || 'full', deg: Number(deg || 0), dist: Math.round(d * 100) / 100 };
+};
+
+window.__cereShaderMaterialAudit = function() {
+  var totalMeshes = 0, totalTris = 0;
+  var withAlbedo = 0, withNormal = 0, withPbrMr = 0, withSpecial = 0;
+  var untexturedFlat = 0, shadowMapped = 0;
+  var shaderTypes = {};
+  scene.traverse(function(o) {
+    if (!o.visible || !o.isMesh || !o.geometry || o.isSprite) return;
+    if (o.geometry.type === 'PlaneGeometry' && o.material && o.material.depthWrite === false) return;
+    totalMeshes++;
+    var idx = o.geometry.index;
+    var posAttr = o.geometry.attributes && o.geometry.attributes.position;
+    var mult = o.isInstancedMesh ? Math.max(1, o.count || 1) : 1;
+    if (idx) totalTris += Math.floor(idx.count / 3) * mult;
+    else if (posAttr) totalTris += Math.floor(posAttr.count / 3) * mult;
+    if (o.castShadow || o.receiveShadow) shadowMapped++;
+    var mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    var mAlb = false, mNrm = false, mMr = false, mSp = false;
+    for (var i = 0; i < mats.length; i++) {
+      var mt = mats[i];
+      if (!mt) continue;
+      var mtype = mt.type || 'Material';
+      shaderTypes[mtype] = (shaderTypes[mtype] || 0) + 1;
+      if (mt.map) mAlb = true;
+      if (mt.normalMap || mt.bumpMap) mNrm = true;
+      if (mt.roughnessMap || mt.metalnessMap) mMr = true;
+      if (mt.isShaderMaterial || mtype === 'ShaderMaterial' || mtype === 'RawShaderMaterial' || (mt.clearcoat && mt.clearcoat > 0.05) || mt.aoMap || mt.emissiveMap) mSp = true;
+    }
+    if (mAlb) withAlbedo++;
+    if (mNrm) withNormal++;
+    if (mMr) withPbrMr++;
+    if (mSp) withSpecial++;
+    if (!mAlb && !mNrm && !mSp) untexturedFlat++;
+  });
+  var pct = function(n) { return totalMeshes > 0 ? Math.round((n / totalMeshes) * 1000) / 10 : 0.0; };
+  return {
+    world_id: _initWorldId,
+    total_meshes: totalMeshes,
+    total_tris: totalTris,
+    albedo_map_coverage_pct: pct(withAlbedo),
+    normal_map_coverage_pct: pct(withNormal),
+    pbr_roughness_metal_map_pct: pct(withPbrMr),
+    special_pbr_shader_pct: pct(withSpecial),
+    untextured_flat_mesh_pct: pct(untexturedFlat),
+    shadow_coverage_pct: pct(shadowMapped),
+    ibl_env_active: Boolean(scene.environment),
+    custom_shader_count: (shaderTypes.ShaderMaterial || 0) + (shaderTypes.RawShaderMaterial || 0),
+    material_types: shaderTypes,
+  };
+};
+
 })();
 """
 
