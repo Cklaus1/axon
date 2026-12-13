@@ -168,14 +168,14 @@ const ATMOS_PRESETS = [
     name: 'Emerald Twilight',
     skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
     fogCol: 0x1a314a,
-    fogDensity: 0.0088,
+    fogDensity: 0.0042,
     sunCol: 0xffd699,
     sunInt: 3.55,
     sunPos: [36, 40, 26],
-    hemiSky: 0x7cbcf2,
-    hemiGround: 0x2c4232,
-    hemiInt: 0.68,
-    exposure: 1.22,
+    hemiSky: 0x8ccff8,
+    hemiGround: 0x223326,
+    hemiInt: 0.72,
+    exposure: 1.18,
   },
   {
     name: 'Solar Sunset',
@@ -246,10 +246,11 @@ sunLight.shadow.camera.left = -46;
 sunLight.shadow.camera.right = 46;
 sunLight.shadow.camera.top = 46;
 sunLight.shadow.camera.bottom = -46;
-sunLight.shadow.bias = -0.0005;
+sunLight.shadow.bias = -0.00035;
+sunLight.shadow.normalBias = 0.025;
 scene.add(sunLight);
 
-const rimLight = new THREE.DirectionalLight(0x64f4dc, 1.15);
+const rimLight = new THREE.DirectionalLight(0xffcf78, 1.28);
 rimLight.position.set(-24, 20, -28);
 scene.add(rimLight);
 
@@ -307,13 +308,15 @@ scene.add(combatFlashLight);
 // ---------------------------------------------------------------------------
 // Shared PBR Materials
 // ---------------------------------------------------------------------------
-const matStone = new THREE.MeshStandardMaterial({
+const matStone = new THREE.MeshPhysicalMaterial({
   map: pbr_textures.stoneMap,
   normalMap: pbr_textures.stoneNormal,
-  normalScale: new THREE.Vector2(1.15, 1.15),
+  normalScale: new THREE.Vector2(1.25, 1.25),
   roughnessMap: pbr_textures.stoneRough,
-  roughness: 0.72,
-  metalness: 0.08,
+  roughness: 0.48,
+  metalness: 0.10,
+  clearcoat: 0.22,
+  clearcoatRoughness: 0.34,
 });
 const matGrass = new THREE.MeshStandardMaterial({
   map: pbr_textures.grassMap,
