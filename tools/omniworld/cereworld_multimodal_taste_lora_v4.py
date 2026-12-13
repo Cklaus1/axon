@@ -28,10 +28,13 @@ import random
 import re
 import tempfile
 import time
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Optional
 
 SCHEMA = "cereworld.visual_taste_lora_v4_multimodal.v1"
+DEFAULT_SERVER_HOST = "127.0.0.1"
+DEFAULT_SERVER_PORT = 18501
 
 DEFAULT_MODEL_DIR = Path("/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8")
 DEFAULT_ADAPTER_OUT = Path("/var/lib/axon-forge/adapters/cereworld-visual-taste-lora-v4")
@@ -732,40 +735,20 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
-def judge_pair_multimodal_lora_v4(
-    challenger_img: str | Path,
-    anchor_img: str | Path,
+def _run_loaded_judge_pair(
+    model: Any,
+    processor: Any,
+    dev: Any,
+    c_path: Path,
+    a_path: Path,
     *,
     domain: str = "visuals_aethergate",
     criteria: str = "AAA lighting, PBR materials, animation clarity, silhouette, HUD contrast",
-    adapter_dir: Path = DEFAULT_ADAPTER_OUT,
-    base_model_dir: Path = DEFAULT_MODEL_DIR,
-    device: str = "cuda:0",
 ) -> dict[str, Any]:
-    """Run live GPU-0 pixel-native Blind A/B visual taste audit with promoted LoRA v4."""
-    c_path = Path(challenger_img)
-    a_path = Path(anchor_img)
-    assert_gpu0_only(device, [c_path, a_path, adapter_dir, base_model_dir])
-    if not c_path.is_file() or not a_path.is_file():
-        return {"ok": False, "schema": SCHEMA, "error": "missing challenger_img or anchor_img"}
-    if not Path(adapter_dir).is_dir():
-        return {"ok": False, "schema": SCHEMA, "error": f"adapter_dir not found: {adapter_dir}"}
-
+    """Execute pixel-native Blind A/B visual taste audit on an already-loaded GPU-0 model."""
     import torch
-    from peft import PeftModel  # type: ignore
-    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration  # type: ignore
 
     t0 = time.perf_counter()
-    dev = torch.device(device)
-    processor = AutoProcessor.from_pretrained(str(base_model_dir), trust_remote_code=True)
-    base = Qwen3_5ForConditionalGeneration.from_pretrained(
-        str(base_model_dir),
-        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
-        trust_remote_code=True,
-    ).to(dev)
-    model = PeftModel.from_pretrained(base, str(adapter_dir))
-    model.eval()
-
     prompt = (
         f"Blind A/B Pixel Audit — Domain: {domain}\n"
         f"Image A (first image): Frozen Gold Reference | Image B (second image): CereWorld Challenger.\n"
@@ -806,6 +789,7 @@ def judge_pair_multimodal_lora_v4(
         ch_score = 0.0 if winner == "A" else (1.0 if winner == "B" else 0.5)
     defects = [str(x).strip() for x in (parsed.get("challenger_defects") or []) if str(x).strip()][:4]
     fixes = [str(x).strip() for x in (parsed.get("challenger_fixes") or []) if str(x).strip()][:4]
+    keep = [str(x).strip() for x in (parsed.get("keep_what_works") or []) if str(x).strip()][:3]
 
     return {
         "ok": bool(parsed),
@@ -819,15 +803,146 @@ def judge_pair_multimodal_lora_v4(
         "challenger_score": round(ch_score, 3),
         "challenger_defects": defects,
         "challenger_fixes": fixes,
+        "keep_what_works": keep,
         "raw_text": raw_txt[:600],
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
 
 
+def judge_pair_multimodal_lora_v4(
+    challenger_img: str | Path,
+    anchor_img: str | Path,
+    *,
+    domain: str = "visuals_aethergate",
+    criteria: str = "AAA lighting, PBR materials, animation clarity, silhouette, HUD contrast",
+    adapter_dir: Path = DEFAULT_ADAPTER_OUT,
+    base_model_dir: Path = DEFAULT_MODEL_DIR,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Run live GPU-0 pixel-native Blind A/B visual taste audit with promoted LoRA v4."""
+    c_path = Path(challenger_img)
+    a_path = Path(anchor_img)
+    assert_gpu0_only(device, [c_path, a_path, adapter_dir, base_model_dir])
+    if not c_path.is_file() or not a_path.is_file():
+        return {"ok": False, "schema": SCHEMA, "error": "missing challenger_img or anchor_img"}
+    if not Path(adapter_dir).is_dir():
+        return {"ok": False, "schema": SCHEMA, "error": f"adapter_dir not found: {adapter_dir}"}
+
+    import torch
+    from peft import PeftModel  # type: ignore
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration  # type: ignore
+
+    dev = torch.device(device)
+    processor = AutoProcessor.from_pretrained(str(base_model_dir), trust_remote_code=True)
+    base = Qwen3_5ForConditionalGeneration.from_pretrained(
+        str(base_model_dir),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    model = PeftModel.from_pretrained(base, str(adapter_dir))
+    model.eval()
+    return _run_loaded_judge_pair(model, processor, dev, c_path, a_path, domain=domain, criteria=criteria)
+
+
+def serve_multimodal_lora_v4(
+    *,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_SERVER_PORT,
+    adapter_dir: Path = DEFAULT_ADAPTER_OUT,
+    base_model_dir: Path = DEFAULT_MODEL_DIR,
+    device: str = "cuda:0",
+) -> None:
+    """Serve Pixel-Native Multimodal Visual-Taste LoRA v4 persistently on GPU-0."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    assert_gpu0_only(device, [adapter_dir, base_model_dir])
+    if not Path(adapter_dir).is_dir():
+        raise FileNotFoundError(f"adapter_dir not found: {adapter_dir}")
+
+    import torch
+    from peft import PeftModel  # type: ignore
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration  # type: ignore
+
+    dev = torch.device(device)
+    t_load = time.perf_counter()
+    processor = AutoProcessor.from_pretrained(str(base_model_dir), trust_remote_code=True)
+    base = Qwen3_5ForConditionalGeneration.from_pretrained(
+        str(base_model_dir),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    model = PeftModel.from_pretrained(base, str(adapter_dir))
+    model.eval()
+    load_s = round(time.perf_counter() - t_load, 2)
+    stats = {"requests_served": 0, "load_s": load_s}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "schema": SCHEMA,
+                        "judge": "pixel_native_lora_v4",
+                        "adapter_dir": str(adapter_dir),
+                        "device": str(device),
+                        "load_s": stats["load_s"],
+                        "requests_served": stats["requests_served"],
+                    },
+                )
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") != "/v1/judge-pair":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            try:
+                clen = int(self.headers.get("Content-Length", "0") or 0)
+                if clen <= 0 or clen > 262144:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                c_path = Path(str(body.get("challenger_img") or ""))
+                a_path = Path(str(body.get("anchor_img") or ""))
+                assert_gpu0_only(device, [c_path, a_path])
+                if not c_path.is_file() or not a_path.is_file():
+                    self._send_json(400, {"ok": False, "error": "image_not_found"})
+                    return
+                domain = str(body.get("domain") or "visuals_aethergate")
+                criteria = str(body.get("criteria") or "AAA lighting, PBR materials, animation clarity, silhouette, HUD contrast")
+                res = _run_loaded_judge_pair(model, processor, dev, c_path, a_path, domain=domain, criteria=criteria)
+                stats["requests_served"] += 1
+                self._send_json(200, res)
+            except GPUGuardError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)[:300]})
+
+    srv = HTTPServer((host, int(port)), _Handler)
+    print(f"[pixel-taste-v4] listening on http://{host}:{port} (load_s={load_s}, device={device})", flush=True)
+    srv.serve_forever()
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pixel-Native Multimodal Visual-Taste LoRA v4 Trainer (GPU-0 only)")
+    ap = argparse.ArgumentParser(description="Pixel-Native Multimodal Visual-Taste LoRA v4 Trainer & Server (GPU-0 only)")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU self-test (WrongAcc==0)")
     ap.add_argument("--train", action="store_true", help="Train Pixel-Native Multimodal LoRA v4 on GPU-0")
+    ap.add_argument("--serve", action="store_true", help="Run persistent GPU-0 HTTP server for <1s warm pixel-native judging")
+    ap.add_argument("--host", type=str, default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=DEFAULT_SERVER_PORT)
     ap.add_argument("--judge-pair", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"), help="Run live pixel-native LoRA v4 Blind A/B judge on two images")
     ap.add_argument("--domain", type=str, default="visuals_aethergate")
     ap.add_argument("--device", type=str, default="cuda:0")
@@ -845,6 +960,15 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+
+    if args.serve:
+        serve_multimodal_lora_v4(
+            host=args.host,
+            port=args.port,
+            adapter_dir=Path(args.adapter_out),
+            device=args.device,
+        )
+        return 0
 
     if args.judge_pair:
         res = judge_pair_multimodal_lora_v4(

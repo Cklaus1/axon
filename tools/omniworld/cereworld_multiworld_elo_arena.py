@@ -355,6 +355,45 @@ def blind_ab_visual_match(
     assert_safe_target(challenger_img_path)
     assert_safe_target(anchor_img_path)
 
+    # Prefer persistent GPU-0 Pixel-Native Multimodal Visual-Taste LoRA v4 (:18501) when live!
+    if os.environ.get("CEREWORLD_USE_PIXEL_LORA_V4", "1") == "1":
+        v4_url = os.environ.get("CEREWORLD_PIXEL_LORA_V4_URL", "http://127.0.0.1:18501").rstrip("/")
+        try:
+            assert_safe_url(v4_url)
+            v4_code, v4_resp = _post_json(
+                f"{v4_url}/v1/judge-pair",
+                {
+                    "challenger_img": str(challenger_img_path),
+                    "anchor_img": str(anchor_img_path),
+                    "domain": domain,
+                    "criteria": criteria,
+                },
+                timeout_s=25.0,
+            )
+            if v4_code == 200 and isinstance(v4_resp, dict) and v4_resp.get("ok"):
+                return {
+                    "ok": True,
+                    "judge": "cereworld_local",
+                    "judge_backend": "pixel_native_lora_v4",
+                    "http_code": 200,
+                    "domain": domain,
+                    "challenger_slot": "B",
+                    "anchor_name": anchor_img_path.name,
+                    "anchor_elo": float(anchor_elo),
+                    "winner": str(v4_resp.get("winner") or "A"),
+                    "margin": str(v4_resp.get("margin") or "clear"),
+                    "challenger_score": float(v4_resp.get("challenger_score", 0.0)),
+                    "challenger_defects": list(v4_resp.get("challenger_defects") or [])[:4],
+                    "challenger_fixes": list(v4_resp.get("challenger_fixes") or [])[:4],
+                    "challenger_subscores": {},
+                    "top_1_priority_fix": (list(v4_resp.get("challenger_fixes") or [""])[0]),
+                    "keep_what_works": list(v4_resp.get("keep_what_works") or [])[:3],
+                    "visual_anchor_evidence": f"pixel_native_lora_v4_warm ({v4_resp.get('latency_ms', 0)}ms)",
+                    "reason": str(v4_resp.get("raw_text") or "")[:160],
+                }
+        except Exception:
+            pass
+
     rng = random.Random(int(seed))
     swap = bool(rng.randint(0, 1))
     if swap:
@@ -486,9 +525,30 @@ def judge_visual_pair_pixel_lora_v4(
     anchor_elo: float = 1950.0,
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
-    """Invoke our promoted GPU-0 Pixel-Native Multimodal Visual-Taste LoRA v4 judge."""
+    """Invoke our promoted GPU-0 Pixel-Native Multimodal Visual-Taste LoRA v4 judge (warm :18501 first)."""
     assert_safe_target(challenger_img_path)
     assert_safe_target(anchor_img_path)
+    # 1. Fast warm path via persistent GPU-0 server (:18501, ~1s)
+    v4_url = os.environ.get("CEREWORLD_PIXEL_LORA_V4_URL", "http://127.0.0.1:18501").rstrip("/")
+    try:
+        assert_safe_url(v4_url)
+        code, resp = _post_json(
+            f"{v4_url}/v1/judge-pair",
+            {
+                "challenger_img": str(challenger_img_path),
+                "anchor_img": str(anchor_img_path),
+                "domain": domain,
+            },
+            timeout_s=min(30.0, timeout_s),
+        )
+        if code == 200 and isinstance(resp, dict) and resp.get("ok"):
+            resp["anchor_elo"] = float(anchor_elo)
+            resp["anchor_name"] = Path(anchor_img_path).name
+            resp["served_warm"] = True
+            return resp
+    except Exception:
+        pass
+    # 2. Cold subprocess fallback via gpu_queue.py
     script = Path(__file__).resolve().parent / "cereworld_multimodal_taste_lora_v4.py"
     gpu_q = Path("/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py")
     py_bin = Path("/opt/cere-layerb-venv/bin/python")
