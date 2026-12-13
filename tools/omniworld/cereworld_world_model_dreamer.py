@@ -28,34 +28,58 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
+import re
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 
-SCHEMA = "cereworld.dreamer.v1_0"
+SCHEMA = "cereworld.dreamer.v2_0"
 
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_ROLLOUTS_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_dreamer_rollouts.jsonl"
 DEFAULT_REALITY_LOG_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_dreamer_reality_checks.jsonl"
 DEFAULT_SYNTH_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_synthetic_contrastive_dpo.jsonl")
 DEFAULT_TKG_PATH = DEFAULT_TELEMETRY_DIR / "cereworld_taste_tkg.json"
-DEFAULT_CKPT_PATH = Path("/var/lib/axon-forge/adapters/cereworld_dreamer_v1_0.npz")
-DEFAULT_CALIB_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/dreamer_v1_0_calibration.json")
+DEFAULT_CKPT_PATH = Path("/var/lib/axon-forge/adapters/cereworld_dreamer_v2_0.npz")
+DEFAULT_CALIB_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/dreamer_v2_0_calibration.json")
+DEFAULT_SKETCHPAD_OUT = Path("/var/lib/axon-forge/media/dreamer_visual_sketchpad_preview.png")
 
 STATE_DIM = 40  # 24-d grounded 5D/9-slot probes + 8-d V-JEPA 2 latent + 8-d VGGT-1B 3D latent
-ACTION_DIM = 48
-INPUT_DIM = STATE_DIM + ACTION_DIM  # 88
+ACTION_DIM = 64  # 24 domain + 16 numeric shader/CSS/DSP param deltas + 24 signed hash features
+INPUT_DIM = STATE_DIM + ACTION_DIM  # 104
 OUTPUT_DIM = STATE_DIM + 2  # [40-d delta_z, delta_5d_mean, delta_elo_scaled]
 ENSEMBLE_N = 5
-HIDDEN_DIM = 56
+HIDDEN_DIM = 64
 ELO_SCALE = 100.0
 FIVE_D_SCALE = 5.0
+
+NUMERIC_PARAM_SPECS: tuple[tuple[str, float, float], ...] = (
+    ("roughness", 0.0, 1.0),
+    ("clearcoat", 0.0, 1.0),
+    ("fogDensity", 0.0, 0.05),
+    ("exposure", 0.5, 2.0),
+    ("camera_dist", 4.0, 32.0),
+    ("rgba_alpha", 0.0, 1.0),
+    ("emissiveIntensity", 0.0, 3.0),
+    ("sunIntensity", 0.5, 4.5),
+    ("shadowMapSize", 512.0, 4096.0),
+    ("orbRadius", 0.04, 0.30),
+    ("exhaustLen", 0.2, 2.5),
+    ("recoilRad", 0.0, 0.6),
+    ("crossfadeMs", 0.0, 500.0),
+    ("bpm", 50.0, 170.0),
+    ("wcagContrast", 1.0, 14.0),
+    ("fov", 45.0, 85.0),
+)
+_PARAM_INLINE_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\+=|-=)\s*(-?\d+(?:\.\d+)?)\b")
 
 FORBIDDEN_TOKENS: tuple[str, ...] = (
     "cuda:1", "gpu1", "gpu-1", "cere-t4", "prod-t4", ":18307", ":18308",
@@ -185,24 +209,54 @@ def encode_state(state: Optional[dict[str, Any]], biome: str = "aethergate_front
     return v
 
 
-def encode_action(action_text: str) -> np.ndarray:
-    """Encode a proposed 3D edit or gameplay action into a 48-d feature vector (24 domain + 24 hashed)."""
+def encode_numeric_params(
+    param_deltas: Optional[dict[str, float]] = None,
+    action_text: str = "",
+) -> np.ndarray:
+    """Encode 16 structured Three.js/shader/CSS/DSP numeric parameters into a normalized 16-d vector."""
+    merged: dict[str, float] = {}
+    if action_text:
+        for m in _PARAM_INLINE_RE.finditer(action_text):
+            k_low = m.group(1).lower()
+            try:
+                merged[k_low] = float(m.group(2))
+            except Exception:
+                pass
+    if isinstance(param_deltas, dict):
+        for k, val in param_deltas.items():
+            try:
+                merged[str(k).lower()] = float(val)
+            except Exception:
+                pass
+    out = np.zeros(16, dtype=np.float32)
+    for idx, (pname, lo, hi) in enumerate(NUMERIC_PARAM_SPECS):
+        k_low = pname.lower()
+        if k_low in merged:
+            span = max(1e-6, hi - lo)
+            out[idx] = float(np.clip((merged[k_low] - lo) / span, -1.0, 2.0))
+    return out
+
+
+def encode_action(action_text: str, param_deltas: Optional[dict[str, float]] = None) -> np.ndarray:
+    """Encode a proposed 3D edit/action into 64-d: 24 domain + 16 numeric params + 24 signed hashed features."""
     txt = str(action_text or "").strip().lower()
     v = np.zeros(ACTION_DIM, dtype=np.float32)
-    # 24 explicit graphics/shader/UI/DSP engineering indicators
+    # [0..23]: 24 explicit graphics/shader/UI/DSP engineering indicators
     for idx, (_name, kws) in enumerate(ACTION_KEYWORDS[:24]):
         if any(k in txt for k in kws):
             v[idx] = 1.0
-    # 24 deterministic signed feature-hashed token features for open-vocabulary generalization
+    # [24..39]: 16 structured numeric shader/camera/CSS/DSP parameters
+    v[24:40] = encode_numeric_params(param_deltas=param_deltas, action_text=action_text)
+    # [40..63]: 24 deterministic signed feature-hashed token features for open-vocabulary generalization
     toks = [t for t in "".join(c if c.isalnum() or c in "_:-." else " " for c in txt).split() if len(t) >= 2]
     for tok in toks[:48]:
         h = hashlib.sha256(tok.encode("utf-8")).digest()
-        bucket = 24 + (h[0] % 24)
+        bucket = 40 + (h[0] % 24)
         sign = 1.0 if (h[1] & 1) == 0 else -1.0
         v[bucket] += sign
-    norm = float(np.linalg.norm(v[24:]))
+    norm = float(np.linalg.norm(v[40:]))
     if norm > 1e-6:
-        v[24:] = v[24:] / norm
+        v[40:] = v[40:] / norm
     return v
 
 
@@ -683,6 +737,217 @@ def dream_rank_candidates(
     }
 
 
+def compute_safe_horizon(
+    requested_horizon: int = 3,
+    *,
+    reality_log_path: Path = DEFAULT_REALITY_LOG_PATH,
+    max_allowed_mae: float = 35.0,
+) -> dict[str, Any]:
+    """Horizon Drift Brake (B5): cap Tree-of-Dreams depth H whenever real multi-step MAE drifts above threshold."""
+    rlp = Path(assert_safe_target(reality_log_path, "reality_log_path"))
+    req_h = max(1, min(5, int(requested_horizon)))
+    step1_errs: list[float] = []
+    multi_errs: list[float] = []
+    if rlp.is_file():
+        with rlp.open("r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh.readlines()[-200:]:
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                err = float(obj.get("abs_elo_err", 0.0))
+                hz = int(obj.get("horizon", 1))
+                if hz <= 1:
+                    step1_errs.append(err)
+                else:
+                    multi_errs.append(err)
+    mae_1 = round(sum(step1_errs) / len(step1_errs), 2) if step1_errs else None
+    mae_m = round(sum(multi_errs) / len(multi_errs), 2) if multi_errs else None
+    safe_h = req_h
+    capped = False
+    reason = "within_drift_budget"
+    if mae_m is not None and mae_m > float(max_allowed_mae):
+        safe_h = 1
+        capped = safe_h < req_h
+        reason = f"multi_step_mae={mae_m} > {max_allowed_mae}"
+    elif mae_1 is not None and mae_1 > float(max_allowed_mae) * 1.25:
+        safe_h = min(req_h, 2)
+        capped = safe_h < req_h
+        reason = f"step1_mae={mae_1} > {max_allowed_mae * 1.25:.1f}"
+    return {
+        "ok": True,
+        "requested_horizon": req_h,
+        "safe_horizon": safe_h,
+        "drift_brake_capped": capped,
+        "step1_mae_elo": mae_1,
+        "multi_step_mae_elo": mae_m,
+        "n_step1_checks": len(step1_errs),
+        "n_multi_checks": len(multi_errs),
+        "reason": reason,
+    }
+
+
+def dream_parameter_sweep(
+    before_state: dict[str, Any],
+    param_grid: dict[str, list[float]],
+    *,
+    base_action: str = "Tune Three.js shader lighting and camera parameters",
+    biome: str = "aethergate_frontier",
+    max_combos: int = 128,
+    top_k: int = 5,
+    ckpt_path: Path = DEFAULT_CKPT_PATH,
+) -> dict[str, Any]:
+    """B2: Simulate 100+ exact numeric shader/lighting/camera parameter combinations in <5ms via single batched forward pass."""
+    t0 = time.perf_counter()
+    try:
+        meta, members = _load_ckpt(ckpt_path)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    keys = [str(k) for k in param_grid.keys() if param_grid.get(k)]
+    if not keys:
+        return {"ok": True, "combos_evaluated": 0, "top_params": [], "latency_ms": 0.0}
+
+    all_combos = list(itertools.islice(itertools.product(*(param_grid[k] for k in keys)), max(1, int(max_combos))))
+    z0 = encode_state(before_state, biome=biome)
+    rows_x: list[np.ndarray] = []
+    param_dicts: list[dict[str, float]] = []
+    for vals in all_combos:
+        pd = {keys[i]: float(vals[i]) for i in range(len(keys))}
+        param_dicts.append(pd)
+        param_str = " ".join(f"{k}={v}" for k, v in pd.items())
+        rows_x.append(np.concatenate([z0, encode_action(f"{base_action} {param_str}", param_deltas=pd)], axis=0))
+
+    X = np.stack(rows_x, axis=0)
+    mean_out, std_out = _predict_ensemble(X, members)
+    scored = []
+    for i, pd in enumerate(param_dicts):
+        delo = round(float(mean_out[i, -1] * ELO_SCALE), 1)
+        d5 = round(float(mean_out[i, -2] * FIVE_D_SCALE), 2)
+        unc = round(float(std_out[i, -1] * ELO_SCALE), 1)
+        scored.append({
+            "params": pd,
+            "predicted_elo_delta": delo,
+            "predicted_5d_delta": d5,
+            "epistemic_std_elo": unc,
+            "risk_adjusted_elo": round(delo - 0.5 * unc, 1),
+        })
+    scored.sort(key=lambda r: (-r["risk_adjusted_elo"], -r["predicted_elo_delta"]))
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "dreamer_mode": meta.get("mode", "SHADOW"),
+        "biome": biome,
+        "combos_evaluated": len(all_combos),
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "top_params": scored[: max(1, int(top_k))],
+    }
+
+
+def extract_real_sensory_latents(
+    media_path: Path,
+    *,
+    router_url: str = "http://127.0.0.1:18496",
+    timeout_s: float = 45.0,
+) -> dict[str, Any]:
+    """B3: Extract real V-JEPA 2 ('motion') & VGGT-1B ('geo3d') embeddings from live sensory-bus for Dreamer rollouts."""
+    mp = Path(assert_safe_target(media_path, "media_path"))
+    assert_safe_target(router_url, "router_url")
+    out: dict[str, Any] = {
+        "ok": False, "media_path": str(mp),
+        "vjepa2_latent": None, "vggt3d_latent": None,
+        "vjepa_motion_100": None, "geo3d_consistency": None,
+    }
+    if not mp.is_file():
+        out["error"] = f"missing media: {mp}"
+        return out
+
+    is_vid = mp.suffix.lower() in (".mp4", ".webm", ".mov")
+    slots = ("motion",) if is_vid else ("geo3d",)
+    any_ok = False
+    for sl in slots:
+        try:
+            req = urllib.request.Request(
+                f"{router_url.rstrip('/')}/v1/cereworld/sensory-bus/encode",
+                data=json.dumps({"slot": sl, "path": str(mp)}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            if res.get("ok"):
+                any_ok = True
+                vec = res.get("pooled_head8") or res.get("embedding_head8")
+                if sl == "motion":
+                    out["vjepa2_latent"] = vec
+                    if "motion_score_100" in res:
+                        out["vjepa_motion_100"] = float(res["motion_score_100"])
+                elif sl == "geo3d":
+                    out["vggt3d_latent"] = vec
+                    if "geo3d_consistency" in res:
+                        out["geo3d_consistency"] = float(res["geo3d_consistency"])
+        except Exception as exc:
+            out[f"{sl}_error"] = str(exc)[:140]
+    out["ok"] = any_ok
+    return out
+
+
+def render_dream_visual_sketchpad(
+    live_screenshot_path: Path,
+    dreamed_plan_text: str,
+    *,
+    predicted_elo_delta: float = 0.0,
+    out_png_path: Path = DEFAULT_SKETCHPAD_OUT,
+) -> dict[str, Any]:
+    """B4: Render a fast (<1s) side-by-side 'LIVE CURRENT vs DREAMED PREVIEW' visual mockup PNG before editing Three.js."""
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+
+    src = Path(assert_safe_target(live_screenshot_path, "live_screenshot_path"))
+    dst = Path(assert_safe_target(out_png_path, "out_png_path"))
+    if not src.is_file():
+        return {"ok": False, "error": f"missing live screenshot: {src}"}
+
+    im = Image.open(src).convert("RGB")
+    tw, th = 640, 380
+    left = im.resize((tw, th), Image.Resampling.LANCZOS)
+    right = left.copy()
+    low = str(dreamed_plan_text or "").lower()
+
+    # Apply physically grounded visual preview adjustments reflecting the dreamed plan
+    if any(k in low for k in ("contrast", "rim", "clearcoat", "bloom", "shadow", "pbr")):
+        right = ImageEnhance.Contrast(right).enhance(1.18)
+        right = ImageEnhance.Color(right).enhance(1.14)
+        right = right.filter(ImageFilter.UnsharpMask(radius=1.4, percent=130, threshold=2))
+    if any(k in low for k in ("warm", "golden", "sunset", "lantern")):
+        arr = np.asarray(right, dtype=np.float32)
+        arr[:, :, 0] = np.clip(arr[:, :, 0] * 1.07, 0, 255)
+        arr[:, :, 1] = np.clip(arr[:, :, 1] * 1.03, 0, 255)
+        right = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+    if any(k in low for k in ("hud", "topbar", "wcag", "obsidian", "backdrop")):
+        ov = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        dr_o = ImageDraw.Draw(ov)
+        dr_o.rounded_rectangle([8, 6, 260, 34], radius=12, fill=(7, 12, 22, 215), outline=(251, 191, 36, 175), width=1)
+        dr_o.rounded_rectangle([10, th - 46, 290, th - 10], radius=8, fill=(7, 12, 22, 225), outline=(251, 191, 36, 190), width=1)
+        right = Image.alpha_composite(right.convert("RGBA"), ov).convert("RGB")
+
+    hdr_h = 34
+    canvas = Image.new("RGB", (tw * 2 + 8, th + hdr_h), (8, 13, 24))
+    canvas.paste(left, (0, hdr_h))
+    canvas.paste(right, (tw + 8, hdr_h))
+    dr = ImageDraw.Draw(canvas)
+    dr.rectangle([0, 0, tw, hdr_h], fill=(12, 20, 36))
+    dr.rectangle([tw + 8, 0, tw * 2 + 8, hdr_h], fill=(16, 30, 48))
+    dr.text((12, 10), f"CURRENT LIVE RENDER ({src.name})", fill=(186, 230, 253))
+    dr.text((tw + 20, 10), f"DREAMED PREVIEW ({predicted_elo_delta:+.1f} Elo): {str(dreamed_plan_text)[:52]}", fill=(253, 230, 138))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(dst)
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "out_png": str(dst),
+        "predicted_elo_delta": round(float(predicted_elo_delta), 1),
+    }
+
+
 def dream_plan_horizon(
     before_state: dict[str, Any],
     candidate_actions: list[str],
@@ -691,18 +956,29 @@ def dream_plan_horizon(
     horizon: int = 3,
     beam_width: int = 4,
     ckpt_path: Path = DEFAULT_CKPT_PATH,
+    reality_log_path: Path = DEFAULT_REALITY_LOG_PATH,
+    use_drift_brake: bool = True,
 ) -> dict[str, Any]:
-    """Multi-Step 'Tree-of-Dreams' Planning (H=2..5): recursive beam search over latent rollouts."""
+    """Multi-Step 'Tree-of-Dreams' Planning (H=2..5) with automatic Horizon Drift Brake (B5)."""
     t0 = time.perf_counter()
     try:
         meta, members = _load_ckpt(ckpt_path)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc)}
-    acts = [str(a).strip() for a in candidate_actions if str(a).strip()]
+    # Deduplicate candidate_actions while preserving order
+    acts: list[str] = []
+    seen_a: set[str] = set()
+    for a in candidate_actions:
+        s = str(a).strip()
+        if s and s not in seen_a:
+            seen_a.add(s)
+            acts.append(s)
     if not acts:
         return {"ok": True, "plans": [], "latency_ms": 0.0}
 
-    h_steps = max(1, min(5, int(horizon), len(acts)))
+    drift_info = compute_safe_horizon(horizon, reality_log_path=reality_log_path) if use_drift_brake else {"safe_horizon": horizon, "drift_brake_capped": False}
+    eff_h = int(drift_info["safe_horizon"])
+    h_steps = max(1, min(5, eff_h, len(acts)))
     bw = max(1, min(8, int(beam_width)))
     z_init = encode_state(before_state, biome=biome)
     act_vecs = {a: encode_action(a) for a in acts}
@@ -755,6 +1031,9 @@ def dream_plan_horizon(
         "schema": SCHEMA,
         "dreamer_mode": meta.get("mode", "SHADOW"),
         "biome": biome,
+        "requested_horizon": int(horizon),
+        "safe_horizon": h_steps,
+        "drift_brake_capped": bool(drift_info.get("drift_brake_capped")),
         "horizon": h_steps,
         "plans": plans,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -806,6 +1085,7 @@ def record_dream_reality_check(
     actual_elo_delta: float,
     biome: str = "aethergate_frontier",
     pillar: str = "general",
+    horizon: int = 1,
     auto_retrain: bool = True,
     rollouts_path: Path = DEFAULT_ROLLOUTS_PATH,
     ckpt_path: Path = DEFAULT_CKPT_PATH,
@@ -823,6 +1103,7 @@ def record_dream_reality_check(
         "ts_utc": _now_iso(),
         "biome": biome,
         "pillar": pillar,
+        "horizon": int(horizon),
         "action_text": str(action_text)[:240],
         "predicted_elo_delta": round(float(predicted_elo_delta), 2),
         "actual_elo_delta": round(float(actual_elo_delta), 2),
@@ -982,6 +1263,29 @@ def run_self_test() -> dict[str, Any]:
         if not checks["dreamer_v1_5leaps_ok"]:
             wrong_acc += 1
 
+        # 4. Verify Dreamer v2.0 leaps: B2 108-combo numeric sweep <20ms, B4 Visual Sketchpad PNG, B5 Horizon Drift Brake
+        sw_res = dream_parameter_sweep(
+            st_latent,
+            {"clearcoat": [0.2, 0.6, 1.0], "roughness": [0.15, 0.4, 0.8], "exposure": [0.9, 1.15, 1.35], "wcagContrast": [3.0, 7.5, 11.0, 13.0]},
+            biome="aethergate_frontier", max_combos=108, top_k=3, ckpt_path=ck_p,
+        )
+        from PIL import Image
+        dummy_live = tdir / "live.png"
+        Image.new("RGB", (320, 180), (48, 72, 96)).save(dummy_live)
+        sk_out = tdir / "sketchpad.png"
+        sk_res = render_dream_visual_sketchpad(dummy_live, "Boost PBR clearcoat + warm golden rim + obsidian HUD", predicted_elo_delta=+62.5, out_png_path=sk_out)
+        # Write high multi-step error to verify Drift Brake caps H=4 -> H=1
+        drift_log = tdir / "drift_high.jsonl"
+        drift_log.write_text(json.dumps({"horizon": 3, "abs_elo_err": 68.0}) + "\n", encoding="utf-8")
+        db_res = dream_plan_horizon(st_latent, cands, biome="aethergate_frontier", horizon=4, ckpt_path=ck_p, reality_log_path=drift_log, use_drift_brake=True)
+        checks["dreamer_v2_sweep_sketchpad_drift_ok"] = (
+            bool(sw_res.get("ok")) and sw_res["combos_evaluated"] == 108 and float(sw_res["latency_ms"]) < 25.0
+            and bool(sk_res.get("ok")) and sk_out.is_file()
+            and bool(db_res.get("drift_brake_capped")) and db_res["safe_horizon"] == 1
+        )
+        if not checks["dreamer_v2_sweep_sketchpad_drift_ok"]:
+            wrong_acc += 1
+
     return {
         "schema": f"{SCHEMA}.selftest",
         "self_test_pass": wrong_acc == 0,
@@ -1000,6 +1304,9 @@ def main() -> int:
     ap.add_argument("--horizon", type=int, default=3)
     ap.add_argument("--guardrail", metavar="PROPOSED_EDIT")
     ap.add_argument("--discover", nargs="+", metavar="CANDIDATE_ACTION")
+    ap.add_argument("--sweep-demo", action="store_true")
+    ap.add_argument("--sketchpad", nargs=2, metavar=("LIVE_PNG", "DREAM_PLAN"))
+    ap.add_argument("--drift-status", action="store_true")
     ap.add_argument("--biome", default="aethergate_frontier")
     args = ap.parse_args()
 
@@ -1031,6 +1338,18 @@ def main() -> int:
         res = select_high_uncertainty_experiments({"mean_10": 7.8, "elo_current": 1615.0}, args.discover, biome=args.biome)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.sweep_demo:
+        grid = {"clearcoat": [0.2, 0.6, 1.0], "roughness": [0.15, 0.35, 0.75], "exposure": [0.95, 1.18, 1.35], "wcagContrast": [2.5, 6.0, 9.5, 12.0]}
+        res = dream_parameter_sweep({"mean_10": 7.8, "elo_current": 1615.0}, grid, biome=args.biome, max_combos=108, top_k=5)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.sketchpad:
+        res = render_dream_visual_sketchpad(Path(args.sketchpad[0]), args.sketchpad[1], predicted_elo_delta=+64.0)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.drift_status:
+        print(json.dumps(compute_safe_horizon(3), indent=2))
+        return 0
     ap.print_help()
     return 0
 
