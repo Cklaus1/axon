@@ -522,6 +522,69 @@ def extract_all_slots(*, force: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Live GPU-0 Native Encoders (Zero external pip deps)
 # ---------------------------------------------------------------------------
+PROJECTORS_CKPT = NVME_SLOTS_ROOT / "sensory_bus_projectors_v1.pt"
+
+
+def _project_and_score_slot(slot: str, raw_tokens: "Any", device: str) -> dict[str, Any]:
+    """Project raw encoder tokens into Qwen4 d=2048 using the trained checkpoint (if present) and score taste."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    _, BusCls = build_sensory_bus_modules()
+    bus = BusCls().to(device=device, dtype=torch.bfloat16).eval()
+    trained = False
+    taste_pred: float | None = None
+    top_concepts: list[dict[str, Any]] = []
+
+    if PROJECTORS_CKPT.is_file():
+        try:
+            ck = torch.load(str(PROJECTORS_CKPT), map_location="cpu", weights_only=False)
+            bus.load_state_dict(ck["bus_state_dict"], strict=True)
+            trained = True
+            with torch.no_grad():
+                proj = bus.encode_slot(slot, raw_tokens.to(device=device, dtype=torch.bfloat16))
+                pooled = proj.float().mean(dim=1)  # [1, 2048]
+                # Calibrated 0..100 taste score from trained taste head
+                th = nn.Sequential(nn.LayerNorm(D_HIDDEN), nn.Linear(D_HIDDEN, 1)).to(device).eval()
+                prefix = f"{slot}."
+                th_sd = {k[len(prefix):]: v for k, v in ck.get("taste_heads_state_dict", {}).items() if k.startswith(prefix)}
+                if th_sd:
+                    th.load_state_dict(th_sd, strict=True)
+                    taste_pred = round(float(torch.sigmoid(th(pooled)).squeeze().item()) * 100.0, 1)
+                # Top-3 semantic matches in Qwen4 d=2048 prototype space
+                protos = ck.get("prototypes", {})
+                if protos:
+                    pn = F.normalize(pooled, dim=-1)
+                    scored = []
+                    for cname, pvec in protos.items():
+                        sim = float((pn @ F.normalize(pvec.float().to(device).unsqueeze(0), dim=-1).t()).item())
+                        scored.append({"concept": cname, "cos_sim": round(sim, 4)})
+                    scored.sort(key=lambda r: r["cos_sim"], reverse=True)
+                    top_concepts = scored[:3]
+                proj_shape = list(proj.shape)
+            del bus
+            return {
+                "projected_shape": proj_shape,
+                "projector_trained": trained,
+                "taste_score_pred": taste_pred,
+                "qwen4_top_concepts": top_concepts,
+            }
+        except Exception:
+            pass
+
+    with torch.no_grad():
+        proj = bus.encode_slot(slot, raw_tokens.to(device=device, dtype=torch.bfloat16))
+        proj_shape = list(proj.shape)
+    del bus
+    return {
+        "projected_shape": proj_shape,
+        "projector_trained": False,
+        "taste_score_pred": None,
+        "qwen4_top_concepts": [],
+    }
+
+
 def _encode_audio_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
     import soundfile as sf
     import torch
@@ -572,13 +635,9 @@ def _encode_audio_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         norm_val = float(hidden.float().norm(dim=-1).mean().item())
         pooled = hidden.float().mean(dim=1)[0]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("audio", hidden)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("audio", hidden, dev)
 
-    del enc, bus
+    del enc
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -587,7 +646,7 @@ def _encode_audio_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         "slot": "audio",
         "device": dev,
         "raw_shape": shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(x), 4) for x in pooled[:8].tolist()],
         "elapsed_s": round(time.time() - t0, 2),
@@ -636,13 +695,9 @@ def _encode_motion_slot_torch(media_path: Path, device: str, num_frames: int = 1
         norm_val = float(hidden.float().norm(dim=-1).mean().item())
         pooled = hidden.float().mean(dim=1)[0]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("motion", hidden)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("motion", hidden, dev)
 
-    del model, bus
+    del model
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -652,7 +707,7 @@ def _encode_motion_slot_torch(media_path: Path, device: str, num_frames: int = 1
         "device": dev,
         "frames_encoded": len(frames),
         "raw_shape": shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(x), 4) for x in pooled[:8].tolist()],
         "elapsed_s": round(time.time() - t0, 2),
@@ -753,13 +808,9 @@ def _encode_geo3d_slot_torch(media_paths: list[Path], device: str) -> dict[str, 
         norm_val = float(geo_tokens.float().norm(dim=-1).mean().item())
         pooled = geo_tokens.float().mean(dim=1)[0]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("geo3d", geo_tokens)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("geo3d", geo_tokens, dev)
 
-    del sd, bus
+    del sd
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -769,7 +820,7 @@ def _encode_geo3d_slot_torch(media_paths: list[Path], device: str) -> dict[str, 
         "device": dev,
         "views_encoded": s_views,
         "raw_shape": raw_shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(x), 4) for x in pooled[:8].tolist()],
         "elapsed_s": round(time.time() - t0, 2),
@@ -862,13 +913,9 @@ def _encode_and_forecast_telemetry_torch(
         p50 = [round(float(v), 4) for v in q_pred[idx50, :horizon].tolist()]
         p90 = [round(float(v), 4) for v in q_pred[idx90, :horizon].tolist()]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("telemetry", enc_out)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("telemetry", enc_out, dev)
 
-    del t5, sd, bus
+    del t5, sd
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -879,7 +926,7 @@ def _encode_and_forecast_telemetry_torch(
         "input_points": len(clean_vals),
         "horizon": horizon,
         "raw_shape": raw_shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(x), 4) for x in pooled[:8].tolist()],
         "forecast": {"p10": p10, "p50": p50, "p90": p90},
@@ -939,13 +986,9 @@ def _encode_pose_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         norm_val = float(pose_toks.float().norm(dim=-1).mean().item())
         pooled = pose_toks.float().mean(dim=1)[0]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("pose", pose_toks)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("pose", pose_toks, dev)
 
-    del sd, bus
+    del sd
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -954,7 +997,7 @@ def _encode_pose_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         "slot": "pose",
         "device": dev,
         "raw_shape": raw_shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(v), 4) for v in pooled[:8].tolist()],
         "elapsed_s": round(time.time() - t0, 2),
@@ -998,13 +1041,9 @@ def _encode_mask_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         norm_val = float(mask_toks.float().norm(dim=-1).mean().item())
         pooled = mask_toks.float().mean(dim=1)[0]
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("mask", mask_toks)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("mask", mask_toks, dev)
 
-    del model, bus
+    del model
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -1013,7 +1052,7 @@ def _encode_mask_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         "slot": "mask",
         "device": dev,
         "raw_shape": raw_shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(v), 4) for v in pooled[:8].tolist()],
         "elapsed_s": round(time.time() - t0, 2),
@@ -1121,13 +1160,9 @@ def _encode_tabular_slot_torch(
             pred_norm = float((probs * mids).sum().item())
             head_out = {"task": "reg", "pred_normalized_z": round(pred_norm, 4)}
 
-    _, BusCls = build_sensory_bus_modules()
-    bus = BusCls().to(device=dev, dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        proj = bus.encode_slot("tabular", row_toks)
-        proj_shape = list(proj.shape)
+    proj_meta = _project_and_score_slot("tabular", row_toks, dev)
 
-    del sd, bus
+    del sd
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
 
@@ -1139,7 +1174,7 @@ def _encode_tabular_slot_torch(
         "rows_encoded": n_rows,
         "cols_encoded": mat.shape[1],
         "raw_shape": raw_shape,
-        "projected_shape": proj_shape,
+        **proj_meta,
         "mean_token_norm": round(norm_val, 3),
         "pooled_head8": [round(float(v), 4) for v in pooled[:8].tolist()],
         "decoder_summary": head_out,
@@ -1181,6 +1216,8 @@ def get_sensory_bus_status() -> dict[str, Any]:
         "extracted_slots": extracted_count,
         "total_slots": len(SLOT_SPECS),
         "total_nvme_gb": round(total_nvme_bytes / (1024 ** 3), 3),
+        "projectors_trained": PROJECTORS_CKPT.is_file(),
+        "projectors_ckpt": str(PROJECTORS_CKPT) if PROJECTORS_CKPT.is_file() else "",
         "slots": slots_info,
     }
 
