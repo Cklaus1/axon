@@ -212,7 +212,7 @@ def solve_elo_from_matches(
 ) -> float:
     """Solve Elo rating r where sum(expected(r, anchor_i)) == sum(score_i) via monotonic bisection.
 
-    Uses a mild 0.15 Laplace prior toward 1500 so all-0 or all-1 match lists remain smoothly
+    Uses a prior weight of 1.0 at 1500 Elo so all-0 or all-1 match lists remain smoothly
     calibrated inside [lo, hi] rather than snapping to extremes.
     """
     if not matches:
@@ -412,14 +412,15 @@ def score_video_with_sensory_bus(
             staged_vid = _stage_to_media(mp4_path, "vid")
             code, res = _post_json(
                 f"{base}/v1/cereworld/sensory-bus/encode",
-                {"slot": "motion", "media_path": str(staged_vid), "mode": "full"},
+                {"slot": "motion", "url": f"/v1/media/files/{staged_vid.name}"},
                 timeout_s=90.0,
             )
             if code == 200 and res.get("ok"):
+                top0 = (res.get("qwen4_top_concepts") or [{}])[0]
                 slots_out["motion"] = {
-                    "taste": round(float(res.get("taste_score_100", 0.0)), 1),
-                    "top": str(res.get("top_anchor", "")),
-                    "cos_sim": round(float(res.get("top_cos_sim", 0.0)), 4),
+                    "taste": round(float(res.get("taste_score_pred") or res.get("taste_score_100") or 0.0), 1),
+                    "top": str(top0.get("concept") or res.get("top_anchor", "")),
+                    "cos_sim": round(float(top0.get("cos_sim") or res.get("top_cos_sim", 0.0)), 4),
                     "weights_source": str(res.get("weights_source", "")),
                 }
 
@@ -428,14 +429,15 @@ def score_video_with_sensory_bus(
             for slot in ("geo3d", "pose", "mask"):
                 code, res = _post_json(
                     f"{base}/v1/cereworld/sensory-bus/encode",
-                    {"slot": slot, "media_path": str(staged_img), "mode": "full"},
+                    {"slot": slot, "url": f"/v1/media/files/{staged_img.name}"},
                     timeout_s=90.0,
                 )
                 if code == 200 and res.get("ok"):
+                    top0 = (res.get("qwen4_top_concepts") or [{}])[0]
                     slots_out[slot] = {
-                        "taste": round(float(res.get("taste_score_100", 0.0)), 1),
-                        "top": str(res.get("top_anchor", "")),
-                        "cos_sim": round(float(res.get("top_cos_sim", 0.0)), 4),
+                        "taste": round(float(res.get("taste_score_pred") or res.get("taste_score_100") or 0.0), 1),
+                        "top": str(top0.get("concept") or res.get("top_anchor", "")),
+                        "cos_sim": round(float(top0.get("cos_sim") or res.get("top_cos_sim", 0.0)), 4),
                         "weights_source": str(res.get("weights_source", "")),
                     }
     finally:
@@ -497,7 +499,7 @@ def judge_audio_blind_ab(
         try:
             ec, er = _post_json(
                 f"{base}/v1/cereworld/sensory-bus/emotion",
-                {"media_path": str(staged)},
+                {"slot": "emotion", "url": f"/v1/media/files/{staged.name}"},
                 timeout_s=60.0,
             )
             if ec == 200 and er.get("ok"):

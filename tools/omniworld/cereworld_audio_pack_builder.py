@@ -62,6 +62,14 @@ ZONE_TRACK_PROMPTS: dict[str, str] = {
         "Epic heroic fantasy boss battle orchestral soundtrack, taiko war drums, bold brass French horns, "
         "driving cello ostinato, high energy cinematic RPG combat music, studio mastered"
     ),
+    "bgm_speedway": (
+        "Energetic neon sunset synthwave and outrun arcade racing soundtrack, punchy electronic drums, "
+        "driving analog bassline, shimmering retro lead synthesizer, Rocket League and Outrun OST style, studio mastered"
+    ),
+    "bgm_zen": (
+        "Serene Japanese sanctuary ambient soundtrack, expressive shakuhachi bamboo flute, delicate plucked koto strings, "
+        "warm harmonic pads and soft temple wind chimes, peaceful meditative atmosphere, Hollow Knight and Ghost of Tsushima OST style, studio mastered"
+    ),
 }
 
 MUSICGEN_SFX_PROMPTS: dict[str, tuple[str, int]] = {
@@ -70,7 +78,7 @@ MUSICGEN_SFX_PROMPTS: dict[str, tuple[str, int]] = {
         140,
     ),
     "sfx_car_rev": (
-        "Deep powerful V8 sports car engine revving up and accelerating smoothly, rich exhaust growl, clean high fidelity racing game vehicle sound effect",
+        "Punchy high-energy arcade supercar twin-turbo V8 exhaust roar with crisp gearshift whoosh and turbo boost, clean studio racing game action SFX",
         130,
     ),
 }
@@ -288,6 +296,7 @@ def build_audio_pack(
     musicgen_dir: Path = DEFAULT_MUSICGEN_DIR,
     venv_py: Path = DEFAULT_VENV_PY,
     skip_musicgen: bool = False,
+    only_names: list[str] | None = None,
 ) -> dict[str, Any]:
     assert_safe_target(media_dir)
     assert_safe_target(musicgen_dir)
@@ -302,6 +311,8 @@ def build_audio_pack(
         jobs: list[dict[str, Any]] = []
         if not skip_musicgen:
             for idx, (name, prompt) in enumerate(ZONE_TRACK_PROMPTS.items()):
+                if only_names is not None and name not in only_names:
+                    continue
                 # 50 Hz frame rate -> 660 tokens ~= 13.2s raw -> 12.0s after 1.2s seamless loop crossfade
                 jobs.append({
                     "name": name,
@@ -312,6 +323,8 @@ def build_audio_pack(
                     "is_loop": True,
                 })
             for idx, (name, (prompt, toks)) in enumerate(MUSICGEN_SFX_PROMPTS.items()):
+                if only_names is not None and name not in only_names:
+                    continue
                 jobs.append({
                     "name": name,
                     "prompt": prompt,
@@ -348,6 +361,8 @@ def build_audio_pack(
 
         # Layered crisp broadband foley SFX
         for name in ("sfx_sword_slash", "sfx_spell_cast", "sfx_chest_open"):
+            if only_names is not None and name not in only_names:
+                continue
             wav_arr = synth_layered_sfx(name, sr=SAMPLE_RATE)
             wav_p = write_wav_pcm16(masters_dir / f"{name}.wav", wav_arr, sr=SAMPLE_RATE)
             ogg_p = encode_ogg_from_wav(wav_p, media_dir / f"{name}.ogg", quality=5)
@@ -422,6 +437,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--media-dir", default=str(DEFAULT_MEDIA_DIR))
+    ap.add_argument("--only", nargs="*", help="Only build specified track names")
     args = ap.parse_args()
 
     if args.self_test:
@@ -429,7 +445,7 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
     if args.build:
-        res = build_audio_pack(Path(args.media_dir))
+        res = build_audio_pack(Path(args.media_dir), only_names=args.only)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     ap.print_help()
