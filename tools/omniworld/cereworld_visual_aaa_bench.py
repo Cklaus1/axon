@@ -699,6 +699,7 @@ def run_digital_foundry_chrome_suite(
     router_url: str = "http://127.0.0.1:18496",
     out_dir: Path = Path("/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry"),
     use_vlm: bool = False,
+    use_omni_9slot: bool = True,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
     """Run live Chrome 4-Shot Close-Up, Digital Foundry Budget, Grounding, 4-Zone Distinctness & VLM Audit."""
@@ -782,6 +783,14 @@ def run_digital_foundry_chrome_suite(
         sheet_path = d / "digital_foundry_4shot.png"
         _stitch_4shot_sheet(shots, sheet_path)
 
+        # 1b. Live 3s Motion Burst Capture for 9-Slot CereOmni V-JEPA 2 Motion Judge
+        motion_frames: list[bytes] = []
+        cdp.eval_js("window.__cereCameraPreset('wide_vista');")
+        time.sleep(0.35)
+        for _fi in range(12):
+            motion_frames.append(cdp.screenshot_png())
+            time.sleep(0.24)
+
         # 2. 4-Zone Visual Distinctness Audit
         zone_pngs: dict[str, bytes] = {}
         for z in ("sanctum", "observatory", "bazaar", "arena"):
@@ -852,10 +861,25 @@ def run_digital_foundry_chrome_suite(
     closeup_sheet_p = Path(closeup_crops["closeup_pair_sheet"]) if "closeup_pair_sheet" in closeup_crops else None
     vlm_res = run_gpu0_vlm_art_critic(sheet_path, closeup_sheet_path=closeup_sheet_p, device=device) if use_vlm else {"skipped": True}
 
+    # 7. Honest 9-Slot CerePack-v3-Omni + Qwen4-35B Live Gameplay Critic (Anti-Goodhart Gate!)
+    omni_9slot_res: dict[str, Any] = {"skipped": True}
+    omni_caps: list[str] = []
+    if use_omni_9slot:
+        omni_9slot_res = run_omni_9slot_world_critic(
+            router_url=router_url,
+            motion_frames=motion_frames,
+            closeup_png=shots[1][1],
+            work_dir=d,
+        )
+        if omni_9slot_res.get("ok"):
+            honest_score, omni_caps = apply_omni_9slot_honest_calibration(honest_score, omni_9slot_res)
+
     out = {
         "schema": "cereworld.digital_foundry_visual_aaa.v1",
         "ok": all(df_gates.values()),
         "honest_3d_visual_aaa_score_100": round(honest_score, 1),
+        "structural_proxy_score_100": round(float(base_rep["honest_3d_visual_aaa_score_100"]), 1),
+        "omni_9slot_caps_triggered": omni_caps,
         "honest_3d_tier": base_rep["honest_3d_tier"],
         "object_categories": base_rep["renderer_reality_audit"]["object_categories"],
         "digital_foundry_metrics": df_metrics,
@@ -866,10 +890,151 @@ def run_digital_foundry_chrome_suite(
         "laptop_1280x720_ui": laptop_ui,
         "console_errors": console_errs,
         "vlm_art_director": vlm_res,
+        "omni_9slot_critic": omni_9slot_res,
         "contact_sheet_4shot_png": str(sheet_path),
     }
     (d / "digital_foundry_report.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     return out
+
+
+def apply_omni_9slot_honest_calibration(
+    structural_score: float,
+    omni_res: dict[str, Any],
+) -> tuple[float, list[str]]:
+    """Blend 9-Slot CereOmni + Qwen4-35B perceptual score into WorldBench and enforce anti-Goodhart caps."""
+    caps: list[str] = []
+    score = float(structural_score)
+    perceptual = float(omni_res.get("perceptual_score_100", score))
+    score = min(score, 0.45 * score + 0.55 * perceptual)
+    motion_slot = (omni_res.get("slots") or {}).get("motion") or {}
+    motion_taste = float(motion_slot.get("taste", 80.0) or 0.0)
+    motion_top = str(motion_slot.get("top") or "")
+    if motion_top == "static_ui_or_frozen" or motion_taste < 70.0:
+        score = min(score, 65.0)
+        caps.append(f"omni_9slot_motion_frozen_cap(motion={motion_taste:.1f},top={motion_top})")
+    q4_score = omni_res.get("qwen4_aaa_score_100")
+    if isinstance(q4_score, (int, float)) and float(q4_score) < 60.0:
+        score = min(score, float(q4_score) + 12.0)
+        caps.append(f"omni_qwen4_visual_flaw_cap(qwen4={float(q4_score):.1f})")
+    return round(max(0.0, min(100.0, score)), 1), caps
+
+
+def run_omni_9slot_world_critic(
+    *,
+    router_url: str,
+    motion_frames: list[bytes],
+    closeup_png: bytes,
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Run live 9-Slot CerePack-v3-Omni (V-JEPA2 Motion + VGGT-1B Geo3D + Sapiens-Pose + SAM2) + Qwen4-35B Critic."""
+    import base64
+    import re as _re
+    import shutil
+    import subprocess
+    import urllib.request
+
+    base = router_url.rstrip("/")
+    media_dir = Path("/var/lib/axon-forge/media")
+    probe_name = f"wb_live_motion_probe_{os.getpid()}.mp4"
+    probe_path = media_dir / probe_name
+
+    def _post(path: str, payload: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 1. Mux live Chrome burst frames into a real 4 FPS mp4 for V-JEPA 2 Motion + Geo3D + Pose + Mask
+        if not motion_frames or not shutil.which("ffmpeg"):
+            return {"ok": False, "error": "No motion frames or ffmpeg unavailable"}
+        fdir = work_dir / "_wb_motion_frames"
+        fdir.mkdir(parents=True, exist_ok=True)
+        for idx, raw in enumerate(motion_frames):
+            (fdir / f"f_{idx:03d}.png").write_bytes(raw)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-framerate", "4", "-i", str(fdir / "f_%03d.png"),
+                "-vf", "scale=640:-2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                str(probe_path),
+            ],
+            check=True, capture_output=True, timeout=30,
+        )
+
+        # 2. Query 9-Slot CerePack-v3-Omni sensory slots on GPU-0
+        slots: dict[str, Any] = {}
+        url_rel = f"/v1/media/files/{probe_name}"
+        for slot in ("motion", "geo3d", "pose", "mask"):
+            r = _post("/v1/cereworld/sensory-bus/encode", {"slot": slot, "url": url_rel}, timeout=90)
+            top0 = (r.get("qwen4_top_concepts") or [{}])[0]
+            slots[slot] = {
+                "taste": float(r.get("taste_score_pred") or 0.0),
+                "top": str(top0.get("concept") or ""),
+                "cos_sim": float(top0.get("cos_sim") or 0.0),
+                "weights_source": r.get("weights_source", ""),
+            }
+
+        # 3. Brutally honest Qwen4-35B-A3B AAA Critic on the hero close-up + 9-slot readings
+        q4_score: float | None = None
+        q4_text = ""
+        try:
+            b64_img = "data:image/png;base64," + base64.b64encode(closeup_png).decode("ascii")
+            prompt = (
+                "You are a brutally honest Digital Foundry AAA graphics critic auditing a live 3D game close-up.\n"
+                f"[Live 9-Slot CerePack-v3-Omni Motion/3D Readings: {json.dumps(slots)}]\n"
+                "Critique (1) character face detail/texture, (2) feet/ground contact/shadows, "
+                "(3) animation motion smoothness vs stiffness, (4) lighting/architecture in 4 crisp bullets. "
+                "End with an exact line: 'AAA Score: <number>/100' (be honest and strict, do not flatter)."
+            )
+            chat = _post(
+                "/v1/chat/completions",
+                {
+                    "model": "fusen-local",
+                    "max_tokens": 260,
+                    "temperature": 0.1,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": b64_img}},
+                        ],
+                    }],
+                },
+                timeout=90,
+            )
+            q4_text = str(chat["choices"][0]["message"]["content"]).strip()
+            m = _re.search(r"AAA\s*Score\s*[:=]\s*(\d+(?:\.\d+)?)\s*/\s*100", q4_text, _re.I)
+            if m:
+                q4_score = max(0.0, min(100.0, float(m.group(1))))
+        except Exception as exc:
+            q4_text = f"(qwen4 critic skipped: {exc})"
+
+        m_sc = slots["motion"]["taste"]
+        g_sc = slots["geo3d"]["taste"]
+        p_sc = slots["pose"]["taste"]
+        k_sc = slots["mask"]["taste"]
+        if q4_score is not None:
+            perceptual = 0.35 * m_sc + 0.25 * g_sc + 0.15 * p_sc + 0.05 * k_sc + 0.20 * q4_score
+        else:
+            perceptual = 0.40 * m_sc + 0.30 * g_sc + 0.20 * p_sc + 0.10 * k_sc
+
+        return {
+            "ok": True,
+            "perceptual_score_100": round(perceptual, 1),
+            "qwen4_aaa_score_100": q4_score,
+            "slots": slots,
+            "qwen4_critique": q4_text,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+    finally:
+        try:
+            probe_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1299,6 +1464,29 @@ def run_self_test() -> dict[str, Any]:
         if not checks["glb_hygiene_catches_defects_and_passes_clean"]:
             wrong_acc += 1
 
+    # 8. Honest 9-Slot CereOmni anti-Goodhart calibration caps frozen/flawed gameplay cleanly
+    frozen_sc, frozen_caps = apply_omni_9slot_honest_calibration(
+        97.1,
+        {
+            "perceptual_score_100": 72.0,
+            "qwen4_aaa_score_100": 50.0,
+            "slots": {"motion": {"taste": 54.3, "top": "static_ui_or_frozen"}},
+        },
+    )
+    fluid_sc, fluid_caps = apply_omni_9slot_honest_calibration(
+        95.0,
+        {
+            "perceptual_score_100": 90.0,
+            "qwen4_aaa_score_100": 88.0,
+            "slots": {"motion": {"taste": 89.0, "top": "smooth_3d_animation"}},
+        },
+    )
+    checks["omni_9slot_anti_goodhart_caps_ok"] = (
+        frozen_sc <= 62.0 and len(frozen_caps) >= 2 and fluid_sc >= 90.0 and len(fluid_caps) == 0
+    )
+    if not checks["omni_9slot_anti_goodhart_caps_ok"]:
+        wrong_acc += 1
+
     return {
         "schema": "cereworld.visual_aaa_honest.selftest.v1",
         "self_test_pass": wrong_acc == 0,
@@ -1318,6 +1506,7 @@ def main() -> int:
     ap.add_argument("--eval-dir", type=str, default="", help="Benchmark screenshot directory to audit")
     ap.add_argument("--run-digital-foundry", action="store_true", help="Run live Chrome 4-Shot + Digital Foundry + Grounding + 4-Zone + 1280x720 suite")
     ap.add_argument("--vlm", action="store_true", help="Run local GPU-0 SmolVLM2 Art-Director critic on the 4-shot contact sheet")
+    ap.add_argument("--no-omni-9slot", action="store_true", help="Skip live 9-Slot CerePack-v3-Omni + Qwen4-35B honest perceptual gate")
     ap.add_argument("--router-url", type=str, default="http://127.0.0.1:18496")
     ap.add_argument("--out-dir", type=str, default="/var/lib/axon-forge/benchmarks/gameworldbench/digital_foundry")
     ap.add_argument("--html-source", type=str, default="", help="Optional HTML file instead of live omni-viewer generator")
@@ -1334,6 +1523,7 @@ def main() -> int:
             router_url=args.router_url,
             out_dir=Path(args.out_dir),
             use_vlm=bool(args.vlm),
+            use_omni_9slot=not bool(args.no_omni_9slot),
             device="cuda:0" if args.vlm else args.device,
         )
         print(json.dumps(rep, indent=2))

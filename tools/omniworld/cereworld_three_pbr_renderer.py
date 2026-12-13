@@ -913,14 +913,29 @@ function drawRiggedHuman(holder, stridePhase, speed){
 }
 
 const skinnedGlbCache = new Map();
-function mountSkinnedFromGltf(gltf, targetHolder, defaultClip){
+function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   const model = SkeletonUtils.clone(gltf.scene);
+  const cfg = opts || {};
+  if (cfg.targetHeight) {
+    const preBox = new THREE.Box3().setFromObject(model);
+    const sz = preBox.getSize(new THREE.Vector3());
+    const sc = cfg.targetHeight / Math.max(0.1, sz.y);
+    model.scale.setScalar(sc);
+  }
+  const box = new THREE.Box3().setFromObject(model);
+  if (isFinite(box.min.y)) {
+    model.position.y -= box.min.y;
+  }
   model.traverse((o) => {
     if (o.isMesh || o.isSkinnedMesh) {
       o.castShadow = true; o.receiveShadow = true;
-      if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.25;
+      if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = cfg.envMapIntensity || 1.25;
+      if (cfg.maxRoughness && o.material && 'roughness' in o.material) {
+        o.material.roughness = Math.min(cfg.maxRoughness, o.material.roughness || 0.45);
+      }
     }
   });
+  if (cfg.onStats) cfg.onStats(countGltfStats(model));
   targetHolder.clear();
   targetHolder.add(model);
   if (targetHolder === playerRig) {
@@ -935,11 +950,15 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip){
     const attackAction = mixer.clipAction(getClip('AttackSlash'));
     const spellAction = mixer.clipAction(getClip('SpellCast'));
     const dodgeAction = mixer.clipAction(getClip('DodgeJump'));
+    // Smooth, natural pacing (prevents stiff high-frequency hip jitter on 9-bone rigs)
+    walkAction.timeScale = 0.68;
+    idleAction.timeScale = 0.72;
     for (const a of [attackAction, spellAction, dodgeAction]) {
       a.setLoop(THREE.LoopOnce, 1);
       a.clampWhenFinished = false;
     }
     targetHolder.userData.mixer = mixer;
+    targetHolder.userData.modelRoot = model;
     targetHolder.userData.walkAction = walkAction;
     targetHolder.userData.idleAction = idleAction;
     targetHolder.userData.attackAction = attackAction;
@@ -950,7 +969,7 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip){
   }
 }
 
-function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
+function loadSkinnedCharacterGlb(url, targetHolder, defaultClip, opts){
   let p = skinnedGlbCache.get(url);
   if (!p) {
     p = new Promise((resolve, reject) => {
@@ -958,7 +977,7 @@ function loadSkinnedCharacterGlb(url, targetHolder, defaultClip){
     });
     skinnedGlbCache.set(url, p);
   }
-  p.then((gltf) => mountSkinnedFromGltf(gltf, targetHolder, defaultClip)).catch(() => {});
+  p.then((gltf) => mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts)).catch(() => {});
 }
 
 function playHeroClip(clipName){
@@ -970,8 +989,8 @@ function playHeroClip(clipName){
 
 // Visible Equipped Weapon in Hand (swaps live by gear tier: apprentice_blade -> aether_blade -> legendary_spire_blade!)
 const playerHandWeapon = new THREE.Group();
-playerHandWeapon.position.set(0.24, 0.88, 0.14);
-playerHandWeapon.rotation.set(0.32, 0.10, -0.05);
+playerHandWeapon.position.set(0.34, 0.86, 0.16);
+playerHandWeapon.rotation.set(0.48, 0.16, -0.22);
 let currentWeaponVisualId = '';
 function updateEquippedWeaponVisual(weaponId){
   const wid = String(weaponId || 'apprentice_blade');
@@ -1044,41 +1063,28 @@ scene.add(playerRig);
 loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 
-// Melete Guardian Hero (real UV-textured GLB!)
+// Melete / Aurelia Guardian Hero (live skeletal-rigged Idle + gentle breathing & player look-at!)
 const melActor = { x: 0.0, y: 0.62, z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
 
-gltfLoader.load('/v1/media/files/melete_guardian_hero.glb', (gltf) => {
-  const m = gltf.scene;
-  const box = new THREE.Box3().setFromObject(m);
-  const sz = box.getSize(new THREE.Vector3());
-  const sc = 1.88 / Math.max(0.1, sz.y);
-  m.scale.setScalar(sc);
-  box.setFromObject(m);
-  m.position.y -= box.min.y;
-  m.traverse((o) => {
-    if (o.isMesh && o.material) {
-      o.castShadow = true; o.receiveShadow = true;
-      if ('envMapIntensity' in o.material) o.material.envMapIntensity = 1.35;
-      if ('roughness' in o.material) o.material.roughness = Math.min(0.58, o.material.roughness || 0.45);
-    }
-  });
-  const st = countGltfStats(m);
-  melMeshStats = { melTex: st.hasTex, melTris: st.tris };
-  melGroup.clear();
-  melGroup.add(m);
+loadSkinnedCharacterGlb('/v1/media/files/melete_guardian_hero.glb', melGroup, 'Idle', {
+  targetHeight: 1.88,
+  envMapIntensity: 1.35,
+  maxRoughness: 0.58,
+  onStats: (st) => { melMeshStats = { melTex: st.hasTex, melTris: st.tris }; },
 });
 
-// Roaming Town NPCs (real skeletal-rigged SkinnedMesh GLBs playing live Walk animations!)
+// Roaming Town NPCs (patrol rings cleanly outside the raised dais lip so they never jitter or clip Aurelia!)
 const townNpcs = [
-  { name: 'Bazaar Merchant', glb: '/v1/media/files/sable_npc_3d.glb', x: -8.0, z: 4.5, ang: 0.3, r: 7.4, spd: 0.24, rig: new THREE.Group() },
-  { name: 'Arena Warden', glb: '/v1/media/files/orion_npc_3d.glb', x: 7.8, z: -4.2, ang: 2.2, r: 8.2, spd: 0.21, rig: new THREE.Group() },
-  { name: 'Starlight Scholar', glb: '/v1/media/files/lyra_npc_3d.glb', x: 5.2, z: 6.4, ang: 4.4, r: 7.8, spd: 0.19, rig: new THREE.Group() },
+  { name: 'Bazaar Merchant', glb: '/v1/media/files/sable_npc_3d.glb', x: -10.6, z: 2.0, ang: 0.3, r: 10.6, spd: 0.17, rig: new THREE.Group() },
+  { name: 'Arena Warden', glb: '/v1/media/files/orion_npc_3d.glb', x: 11.4, z: -2.2, ang: 2.2, r: 11.4, spd: 0.15, rig: new THREE.Group() },
+  { name: 'Starlight Scholar', glb: '/v1/media/files/lyra_npc_3d.glb', x: 6.2, z: 10.4, ang: 4.4, r: 12.2, spd: 0.14, rig: new THREE.Group() },
 ];
 for (const n of townNpcs) {
-  n.rig.position.set(n.x, groundHeightAt(n.x, n.z), n.z);
+  n.y = groundHeightAt(n.x, n.z);
+  n.rig.position.set(n.x, n.y, n.z);
   scene.add(n.rig);
   loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }
@@ -3393,17 +3399,36 @@ function animate(now){
   }
   _tickMultiplayerSync(now);
 
-  // Update all skeletal AnimationMixers (Hero, Town NPCs, Remote Players, Bosses)
+  // Update all skeletal AnimationMixers (Hero, Aurelia, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);
 
-  // Roaming town NPCs
+  // Organic living idle for Aurelia (smooth breathing + gentle look-at toward nearby player, never frozen!)
+  {
+    const mdx = playerX - melActor.x, mdz = playerZ - melActor.z;
+    const mDist = Math.hypot(mdx, mdz);
+    const desiredYaw = mDist < 14.0 ? Math.atan2(mdx, mdz) : Math.sin(tSec * 0.45) * 0.45;
+    let dYaw = desiredYaw - melGroup.rotation.y;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+    melGroup.rotation.y += dYaw * Math.min(1, dt * 2.4);
+    melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 1.9) * 0.014, 1.0);
+    melGroup.position.y = melActor.y + Math.sin(tSec * 1.9) * 0.008;
+  }
+
+  // Roaming town NPCs (smoothly damped terrain height & yaw — zero curb popping or jitter!)
   for (const n of townNpcs) {
     n.ang += n.spd * dt;
     const nx = Math.cos(n.ang) * n.r, nz = Math.sin(n.ang) * n.r;
-    n.rig.rotation.y = Math.atan2(nx - n.x, nz - n.z);
+    const targetYaw = Math.atan2(nx - n.x, nz - n.z);
+    let dy = targetYaw - n.rig.rotation.y;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    n.rig.rotation.y += dy * Math.min(1, dt * 6.0);
     n.x = nx; n.z = nz;
-    n.rig.position.set(n.x, groundHeightAt(n.x, n.z), n.z);
-    drawRiggedHuman(n.rig, tSec * 5.0 + n.ang, 1.8);
+    const targetY = groundHeightAt(n.x, n.z);
+    n.y = typeof n.y === 'number' ? n.y + (targetY - n.y) * Math.min(1, dt * 8.0) : targetY;
+    n.rig.position.set(n.x, n.y, n.z);
+    drawRiggedHuman(n.rig, tSec * 3.6 + n.ang, 1.8);
   }
 
   // Player WASD / Virtual Joystick or Vehicle Driving
@@ -3449,9 +3474,11 @@ function animate(now){
       if (half !== lastStepHalf) { lastStepHalf = half; playFootstep(); }
       goalTarget = [playerX, groundHeightAt(playerX, playerZ) + 1.4, playerZ];
     }
-    playerY = groundHeightAt(playerX, playerZ);
+    const targetPy = groundHeightAt(playerX, playerZ);
+    playerY = playerY + (targetPy - playerY) * Math.min(1, dt * 12.0);
     playerRig.position.set(playerX, playerY, playerZ);
     playerRig.rotation.y = playerRotY;
+    playerRig.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.011, 1.0);
     drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0);
   }
 
