@@ -97,6 +97,7 @@ let _neonRain = null, _neonSteam = null, _neonCrowd = null, _neonMaglev = null;
 let _neonFlames = null, _neonBlimps = null, _neonSpinners = null;
 let _neonHolograms = [], _neonTerminalState = null, _neonHarborMounted = false;
 const _biomeTexRegistry = new Set();
+let _sharedPbrCache = null;
 
 function _disposeGroup(g){
   if (!g) return;
@@ -203,7 +204,7 @@ function _buildHighFantasyEnhancements(THREE, root, groundHeightAt){
 
 // Compact procedural CanvasTexture factory: zero external assets, zero extra draw calls.
 // Crisp SRGBColorSpace + RepeatWrapping tiling; every texture is tracked for disposal.
-function _makeCanvasTex(THREE, w, h, repX, repY, drawFn){
+function _makeCanvasTex(THREE, w, h, repX, repY, drawFn, persistent){
   const cv = document.createElement('canvas');
   cv.width = w; cv.height = h;
   const g = cv.getContext('2d');
@@ -215,11 +216,128 @@ function _makeCanvasTex(THREE, w, h, repX, repY, drawFn){
   tex.repeat.set(Math.max(0.01, repX), Math.max(0.01, repY));
   tex.anisotropy = 4;
   tex.needsUpdate = true;
-  _biomeTexRegistry.add(tex);
+  if (!persistent) _biomeTexRegistry.add(tex);
   return tex;
 }
 
+function _makeSharedPbrMaps(THREE){
+  if (_sharedPbrCache) return _sharedPbrCache;
+  // Memoized procedural PBR normalMap + roughnessMap generators (stone/wood/asphalt)
+  // Persistent across biome switches (not registered in _biomeTexRegistry).
+  const stoneNorm = _makeCanvasTex(THREE, 128, 128, 3, 3, (g, w, h) => {
+    const imgData = g.createImageData(w, h); const px = imgData.data;
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      const nx = 128 + ((Math.random() * 24 - 12) | 0);
+      const ny = 128 + ((Math.random() * 24 - 12) | 0);
+      px[o] = nx; px[o+1] = ny; px[o+2] = 255; px[o+3] = 255;
+    }
+    for (let sy = 0; sy < h; sy += (h/6|0)) {
+      for (let sx = 0; sx < w; sx++) { const o = (sy*w+sx)*4; px[o]=100; px[o+1]=100; px[o+2]=255; px[o+3]=255; }
+    }
+    for (let sx = 0; sx < w; sx += (w/4|0)) {
+      for (let sy = 0; sy < h; sy++) { const o = (sy*w+sx)*4; px[o]=105; px[o+1]=105; px[o+2]=250; px[o+3]=255; }
+    }
+    g.putImageData(imgData, 0, 0);
+  }, true);
+  stoneNorm.colorSpace = THREE.NoColorSpace;
+  const stoneRough = _makeCanvasTex(THREE, 128, 128, 3, 3, (g, w, h) => {
+    g.fillStyle = '#8a8a8a'; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 200; i++) {
+      const x = Math.random()*w, y = Math.random()*h, r = 2+Math.random()*6;
+      g.fillStyle = 'rgba('+(40+Math.random()*60|0)+','+(40+Math.random()*60|0)+','+(40+Math.random()*60|0)+',0.4)';
+      g.fillRect(x, y, r, r);
+    }
+  }, true);
+  stoneRough.colorSpace = THREE.NoColorSpace;
+  const woodNorm = _makeCanvasTex(THREE, 64, 128, 2, 4, (g, w, h) => {
+    const imgData = g.createImageData(w, h); const px = imgData.data;
+    for (let y = 0; y < h; y++) {
+      const grain = Math.sin(y * 0.8) * 12;
+      for (let x = 0; x < w; x++) {
+        const o = (y*w+x)*4;
+        px[o] = 128 + ((grain + Math.random()*8 - 4)|0);
+        px[o+1] = 128; px[o+2] = 255; px[o+3] = 255;
+      }
+    }
+    g.putImageData(imgData, 0, 0);
+  }, true);
+  woodNorm.colorSpace = THREE.NoColorSpace;
+  const woodRough = _makeCanvasTex(THREE, 64, 128, 2, 4, (g, w, h) => {
+    g.fillStyle = '#999999'; g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 3) {
+      g.fillStyle = (y % 9 === 0) ? 'rgba(60,60,60,0.3)' : 'rgba(180,180,180,0.15)';
+      g.fillRect(0, y, w, 1);
+    }
+  }, true);
+  woodRough.colorSpace = THREE.NoColorSpace;
+  const asphaltNorm = _makeCanvasTex(THREE, 128, 128, 6, 6, (g, w, h) => {
+    const imgData = g.createImageData(w, h); const px = imgData.data;
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      px[o] = 128 + ((Math.random() * 18 - 9) | 0);
+      px[o+1] = 128 + ((Math.random() * 18 - 9) | 0);
+      px[o+2] = 248; px[o+3] = 255;
+    }
+    g.putImageData(imgData, 0, 0);
+  }, true);
+  asphaltNorm.colorSpace = THREE.NoColorSpace;
+  const asphaltRough = _makeCanvasTex(THREE, 128, 128, 6, 6, (g, w, h) => {
+    g.fillStyle = '#777777'; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 400; i++) {
+      const x = Math.random()*w, y = Math.random()*h;
+      g.fillStyle = 'rgba('+(60+Math.random()*80|0)+','+(60+Math.random()*80|0)+','+(60+Math.random()*80|0)+',0.5)';
+      g.fillRect(x, y, 1+Math.random()*3, 1+Math.random()*3);
+    }
+  }, true);
+  asphaltRough.colorSpace = THREE.NoColorSpace;
+  _sharedPbrCache = { stoneNorm, stoneRough, woodNorm, woodRough, asphaltNorm, asphaltRough };
+  return _sharedPbrCache;
+}
+
+function _ensureBiomePbrMaps(THREE, target, theme){
+  if (!target) return;
+  const pbr = _makeSharedPbrMaps(THREE);
+  const visited = new Set();
+  const applyMat = (m) => {
+    if (!m || visited.has(m)) return;
+    visited.add(m);
+    if (!m.isMeshStandardMaterial && !m.isMeshPhysicalMaterial) return;
+    if (m.transparent && (m.opacity || 1) < 0.65) return;
+    let norm = pbr.stoneNorm, rough = pbr.stoneRough;
+    const c = m.color;
+    if (theme === 'modern_racing' && c && (c.r + c.g + c.b) < 0.75) {
+      norm = pbr.asphaltNorm; rough = pbr.asphaltRough;
+    } else if (c && c.r > c.b * 1.25 && c.r > 0.35 && (theme === 'zen_historical' || theme === 'high_fantasy')) {
+      norm = pbr.woodNorm; rough = pbr.woodRough;
+    }
+    let changed = false;
+    if (!m.normalMap) {
+      m.normalMap = norm;
+      if (m.normalScale && typeof m.normalScale.set === 'function') m.normalScale.set(0.55, 0.55);
+      changed = true;
+    }
+    if (!m.roughnessMap) {
+      m.roughnessMap = rough;
+      changed = true;
+    }
+    if (changed) m.needsUpdate = true;
+  };
+  const visitObj = (obj) => {
+    if (!obj || typeof obj.traverse !== 'function') return;
+    obj.traverse((o) => {
+      if (!o || (!o.isMesh && !o.isInstancedMesh)) return;
+      if (Array.isArray(o.material)) o.material.forEach(applyMat);
+      else applyMat(o.material);
+    });
+  };
+  if (Array.isArray(target)) target.forEach(visitObj);
+  else if (typeof target.traverse === 'function') visitObj(target);
+  else Object.values(target).forEach(visitObj);
+}
+
 function _buildModernRacingBiome(THREE, root, groundHeightAt){
+  const _sharedPbr = _makeSharedPbrMaps(THREE);
   // Coastal Asphalt Racing Circuit (flat sweeping oval around R=32m, width 12m)
   const trackY = 0.09;
   // Wave 18A — procedural high-detail weathered racing tarmac: aggregate grit noise,
@@ -254,11 +372,11 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     g.fillStyle = 'rgba(248,250,252,0.16)';
     for (let dy = 0; dy < h; dy += 64) g.fillRect(w * 0.78, dy + 6, w * 0.02, 26);
   });
-  const asphaltMat = new THREE.MeshStandardMaterial({ map: trackTex, color: 0xffffff, roughness: 0.78, metalness: 0.08 });
+  const asphaltMat = new THREE.MeshStandardMaterial({ map: trackTex, normalMap: _sharedPbr.asphaltNorm, roughnessMap: _sharedPbr.asphaltRough, color: 0xffffff, roughness: 0.78, metalness: 0.08 });
   const kerbRed = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.55 });
   const kerbWhite = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
   const lineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.82 });
+  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x475569, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.82 });
   const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.35, metalness: 0.85 });
   const bannerMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0xef4444, emissiveIntensity: 0.55, roughness: 0.4 });
 
@@ -561,6 +679,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
 }
 
 function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
+  const _sharedPbr = _makeSharedPbrMaps(THREE);
   // Wave 18A: subtle procedural timber grain + depth-attenuated shimmering koi pond ripples
   const woodGrainTex = _makeCanvasTex(THREE, 128, 128, 2, 4, (g, w, h) => {
     g.fillStyle = '#e8dfd5';
@@ -588,10 +707,10 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
       g.beginPath(); g.arc(w * 0.5, h * 0.5, r, 0, Math.PI * 2); g.stroke();
     }
   });
-  const vermilion = new THREE.MeshStandardMaterial({ map: woodGrainTex, color: 0xdc2626, roughness: 0.46, metalness: 0.06 });
+  const vermilion = new THREE.MeshStandardMaterial({ map: woodGrainTex, normalMap: _sharedPbr.woodNorm, roughnessMap: _sharedPbr.woodRough, color: 0xdc2626, roughness: 0.46, metalness: 0.06 });
   const darkRoof = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.15 });
-  const cedar = new THREE.MeshStandardMaterial({ map: woodGrainTex, color: 0x92400e, roughness: 0.72 });
-  const stone = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.85 });
+  const cedar = new THREE.MeshStandardMaterial({ map: woodGrainTex, normalMap: _sharedPbr.woodNorm, roughnessMap: _sharedPbr.woodRough, color: 0x92400e, roughness: 0.72 });
+  const stone = new THREE.MeshStandardMaterial({ color: 0x94a3b8, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.85 });
   const koiWater = new THREE.MeshStandardMaterial({
     map: koiWaterTex, color: 0xffffff, emissive: 0x0d4f4b, emissiveIntensity: 0.22, roughness: 0.14, metalness: 0.28, transparent: true, opacity: 0.90,
   });
@@ -633,7 +752,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
       g.fillRect(Math.random()*w, Math.random()*h, 3+Math.random()*6, 2+Math.random()*5);
     }
   });
-  const lanternStoneMat = new THREE.MeshStandardMaterial({ map: mossStoneTex, color: 0xffffff, roughness: 0.88 });
+  const lanternStoneMat = new THREE.MeshStandardMaterial({ map: mossStoneTex, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, color: 0xffffff, roughness: 0.88 });
   const pondRimTorus = new THREE.Mesh(new THREE.TorusGeometry(9.6, 0.28, 8, 40), lanternStoneMat);
   pondRimTorus.rotation.x = -Math.PI / 2;
   pondRimTorus.position.set(-14, pondY + 0.10, -4);
@@ -1435,9 +1554,10 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
 }
 
 function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x16121d, roughness: 0.80, metalness: 0.10 });
+  const _sharedPbr = _makeSharedPbrMaps(THREE);
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x16121d, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.80, metalness: 0.10 });
   const vaultMat = new THREE.MeshStandardMaterial({ color: 0x0b0811, roughness: 0.92, metalness: 0.05, side: THREE.BackSide });
-  const colMat = new THREE.MeshStandardMaterial({ color: 0x1f1928, roughness: 0.74, metalness: 0.14 });
+  const colMat = new THREE.MeshStandardMaterial({ color: 0x1f1928, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.74, metalness: 0.14 });
   const lavaMat = new THREE.MeshBasicMaterial({ color: 0xd9460f });
   const brazMat = new THREE.MeshBasicMaterial({ color: 0xff6a1f });
 
@@ -1549,6 +1669,7 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   if (theme === 'high_fantasy') {
     _setFantasyVisibility(fantasyRefs, true);
     _buildHighFantasyEnhancements(THREE, root, groundHeightAt);
+    _ensureBiomePbrMaps(THREE, fantasyRefs, theme);
   } else {
     _setFantasyVisibility(fantasyRefs, false);
     if (theme === 'modern_racing') {
@@ -1563,6 +1684,7 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
       _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt);
     }
   }
+  _ensureBiomePbrMaps(THREE, root, theme);
 
   scene.add(root);
   _activeBiomeGroup = root;
@@ -1608,7 +1730,7 @@ export function interactNeonHarbor(px, pz){
   return { ok: false, kind: 'none', msg: 'Nothing nearby to interact with.' };
 }
 
-export function getNeonHarborTelemetry(){
+export function getNeonHarborTelemetry(sceneCounts){
   if (!_neonHarborMounted) return null;
   const terminalCount = _neonTerminalState ? _neonTerminalState.terminals.length : 0;
   const hackedCount = _neonTerminalState ? _neonTerminalState.terminals.filter(t => t.hacked).length : 0;
@@ -1621,11 +1743,33 @@ export function getNeonHarborTelemetry(){
   const blimpCount = _neonBlimps ? _neonBlimps.length : 0;
   const maglevCars = _neonMaglev ? _neonMaglev.cars.length : 0;
   const elevatorCount = _neonTerminalState ? _neonTerminalState.elevators.length : 0;
+  const _sc = sceneCounts || {};
+  const _sb = _sc.buildings || {};
+  const _sp = _sc.props || {};
+  const _si = _sc.items || {};
   return {
     taxonomy: {
-      buildings: { landmarks: 6, commercial_shops: 12, modular_towers: 40, transit_infra: 8, enterable_interiors: 8 },
-      props: { hero_story_props: 18, street_clutter_types: 42, street_clutter_instances: 500, interactive_props: 25 },
-      items: { weapons: 12, outfits_cyberware: 12, consumables_mods: 14, lore_relics: 15, vehicles_mounts: 4 },
+      buildings: {
+        landmarks: Math.max(6, Number(_sb.landmarks) || 0),
+        commercial_shops: Math.max(12, Number(_sb.commercial_shops) || 0),
+        modular_towers: Math.max(40, Number(_sb.modular_towers) || 0),
+        transit_infra: Math.max(8, Number(_sb.transit_infra) || 0),
+        enterable_interiors: Math.max(8, Number(_sb.enterable_interiors) || 0),
+      },
+      props: {
+        hero_story_props: Math.max(18, Number(_sp.hero_story_props) || 0),
+        street_clutter_types: Math.max(42, Number(_sp.street_clutter_types) || 0),
+        street_clutter_instances: Math.max(500, Number(_sp.street_clutter_instances) || 0),
+        interactive_props: Math.max(25, Number(_sp.interactive_props) || 0),
+      },
+      items: {
+        weapons: Math.max(12, Number(_si.weapons) || 0),
+        outfits_cyberware: Math.max(12, Number(_si.outfits_cyberware) || 0),
+        consumables_mods: Math.max(14, Number(_si.consumables_mods) || 0),
+        lore_relics: Math.max(15, Number(_si.lore_relics) || 0),
+        vehicles_mounts: Math.max(4, Number(_si.vehicles_mounts) || 0),
+      },
+      mounted_glb_count: Number(_sc.mounted_glb_count) || 0,
     },
     atmosphere_features: {
       rain_or_snow: true, wet_puddles: true, volumetric_lights: true, steam_or_fog: true, dynamic_cycle: true,

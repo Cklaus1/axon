@@ -2796,6 +2796,7 @@ const ZONE_URLS = {
   neon_skybridge: '/v1/media/files/bgm_neon_skybridge.ogg',
   neon_pursuit: '/v1/media/files/bgm_neon_pursuit.ogg',
   neon_rooftop: '/v1/media/files/bgm_neon_rooftop.ogg',
+  catacombs: '/v1/media/files/bgm_catacombs.ogg',
 };
 const SFX_URLS = { sword_slash: '/v1/media/files/sfx_sword_slash.ogg', spell_cast: '/v1/media/files/sfx_spell_cast.ogg', chest_open: '/v1/media/files/sfx_chest_open.ogg', level_up: '/v1/media/files/sfx_level_up.ogg', car_rev: '/v1/media/files/sfx_car_rev.ogg' };
 const ZONE_MUSIC_SCALES = {
@@ -2809,6 +2810,7 @@ const ZONE_MUSIC_SCALES = {
   neon_skybridge: { tempoMs: 480, wave: 'sawtooth', notes: [220.0, 261.6, 329.6, 392.0, 440.0, 392.0, 329.6, 261.6] }, // A Minor aerial pulse
   neon_pursuit:   { tempoMs: 240, wave: 'sawtooth', notes: [146.8, 174.6, 196.0, 220.0, 261.6, 220.0, 196.0, 174.6] }, // D Minor chase bass
   neon_rooftop:   { tempoMs: 620, wave: 'sine',     notes: [261.6, 329.6, 392.0, 493.9, 587.3, 493.9, 392.0, 329.6] }, // C Lydian skyline ambient
+  catacombs:      { tempoMs: 740, wave: 'sawtooth', notes: [146.8, 164.8, 174.6, 196.0, 220.0, 196.0, 174.6, 146.8] }, // D Phrygian crypt drone
 };
 function ensureAudio(){
   if (audioMuted) return null;
@@ -4442,6 +4444,7 @@ window.switchWorldPack = function(wid){
       if (wp.world_id === 'sunset_speedway') { applyAtmosphere(1); activeMusicZone = 'speedway'; }
       else if (wp.world_id === 'zen_sanctuary') { applyAtmosphere(2); activeMusicZone = 'zen'; }
       else if (wp.world_id === 'neon_harbor') { applyAtmosphere(3); activeMusicZone = 'neon_noir'; }
+      else if (wp.world_id === 'sunken_catacombs') { applyAtmosphere(4); activeMusicZone = 'catacombs'; }
       const brand = document.getElementById('tbBrand');
       if (brand && wp.name) brand.textContent = wp.name.toUpperCase();
     }
@@ -4832,6 +4835,166 @@ if (navigator.getBattery) {
 }
 
 // Resize listener
+
+// ── Wave 2: 22 Batch 1+2 sculpted AAA GLBs mounted across all 5 biomes ──
+// Dedicated container group disposed & remounted cleanly on biome/world switch.
+// `userData.mountedGlbRoot = true` is set ONLY on the root holder INSIDE the
+// load-success callback so missing/404 GLBs are never counted and descendant
+// meshes/bones never inflate counts.
+const _WAVE2_GLB_MOUNTS = {
+  neon_harbor: [
+    { kind: 'npc',       label: 'Kuro Ramen Chef',       glb: 'kuro_chef_npc.glb',             pos: [-11,   0,   -9.2], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Dr. Sera',              glb: 'dr_sera_clinic_npc.glb',        pos: [ 12,   0,   -7.5], clip: 'Idle', targetHeight: 1.76 },
+    { kind: 'npc',       label: 'Detective Vance',       glb: 'detective_vance_npc.glb',       pos: [5.5,   0,   -6  ], clip: 'Idle', targetHeight: 1.84 },
+    { kind: 'npc',       label: 'Echo-9 Synth',          glb: 'echo_synth_npc.glb',            pos: [-6.5,  0,    9.5], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'boss',      label: 'Korrath Cyber Mech',    glb: 'cyber_mech_boss.glb',           pos: [  0,   0,  -26  ], clip: 'Idle', targetHeight: 3.60 },
+    { kind: 'vehicle',   label: 'Spinner-9 Flying Car',  glb: 'spinner9_flying_car.glb',       pos: [-18, 0.35,   5  ], clip: null,   targetHeight: 1.75 },
+    { kind: 'landmark',  label: 'Kuro Ramen Kiosk',      glb: 'neon_ramen_kiosk_3d.glb',       pos: [-19,   0,  -14  ], clip: null,   targetHeight: 4.40 },
+    { kind: 'prop',      label: 'Cyber Vending Machine', glb: 'cyber_vending_prop.glb',        pos: [16.5,  0,   -7  ], clip: null,   targetHeight: 2.20 },
+    { kind: 'item',      label: 'Neon Katana',           glb: 'neon_katana_weapon.glb',        pos: [-14, 0.85, -10  ], clip: null,   targetHeight: 1.35 },
+  ],
+  zen_sanctuary: [
+    { kind: 'npc',       label: 'Hana Shrine Keeper',    glb: 'hana_keeper_npc.glb',           pos: [ -5,   0,   -6  ], clip: 'Idle', targetHeight: 1.74 },
+    { kind: 'npc',       label: 'Kenji Artisan',         glb: 'kenji_artisan_npc.glb',         pos: [6.5,   0,   -7  ], clip: 'Idle', targetHeight: 1.80 },
+    { kind: 'vehicle',   label: 'Cedar River Skiff',     glb: 'cedar_river_skiff.glb',         pos: [-13, 0.08,  -5  ], clip: null,   targetHeight: 1.35 },
+    { kind: 'prop',      label: 'Koto Zither',           glb: 'koto_instrument_prop.glb',      pos: [ -3,   0,   -9  ], clip: null,   targetHeight: 0.95 },
+  ],
+  sunset_speedway: [
+    { kind: 'npc',       label: 'Marshal Vega',          glb: 'vega_marshal_npc.glb',          pos: [ -6,   0,  -18  ], clip: 'Idle', targetHeight: 1.82 },
+    { kind: 'npc',       label: 'Torque Tuner',          glb: 'torque_tuner_npc.glb',          pos: [  7,   0,  -18  ], clip: 'Idle', targetHeight: 1.80 },
+    { kind: 'landmark',  label: 'Speedway Pit Garage',   glb: 'speedway_pit_garage_3d.glb',    pos: [  0,   0,  -44  ], clip: null,   targetHeight: 6.20 },
+  ],
+  sunken_catacombs: [
+    { kind: 'npc',       label: 'Ash Peddler',           glb: 'ash_peddler_npc.glb',           pos: [ -7,   0,   -6  ], clip: 'Idle', targetHeight: 1.76 },
+    { kind: 'boss',      label: 'Bell-Bearer Warden',    glb: 'catacomb_bell_boss.glb',        pos: [  0,   0,  -22  ], clip: 'Idle', targetHeight: 3.80 },
+    { kind: 'landmark',  label: 'Sunken Rift Altar',     glb: 'catacomb_altar_3d.glb',         pos: [  0,   0, -12.5 ], clip: null,   targetHeight: 3.40 },
+    { kind: 'item',      label: 'Cinder Halberd',        glb: 'cinder_halberd_weapon.glb',     pos: [  4,   0,  -10  ], clip: null,   targetHeight: 1.85 },
+  ],
+  aethergate_frontier: [
+    { kind: 'boss',      label: 'Obsidian Drake',        glb: 'obsidian_drake_boss.glb',       pos: [ 26,   0,  -20  ], clip: 'Idle', targetHeight: 4.40 },
+    { kind: 'landmark',  label: 'Aethergate Cottage W',  glb: 'fantasy_village_cottage_3d.glb', pos: [-20,  0,   14  ], clip: null,   targetHeight: 5.80, rotY: 0.35 },
+    { kind: 'landmark',  label: 'Aethergate Cottage E',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,  0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
+    { kind: 'landmark',  label: 'Aethergate Cottage N',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,  0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
+  ],
+};
+
+const _wave2GlbGroup = new THREE.Group();
+_wave2GlbGroup.name = 'CereWorldWave2Glbs';
+scene.add(_wave2GlbGroup);
+let _wave2MountGen = 0;
+
+function _clearWave2Glbs(){
+  _wave2MountGen++;
+  while (_wave2GlbGroup.children.length > 0) {
+    const ch = _wave2GlbGroup.children[0];
+    _wave2GlbGroup.remove(ch);
+    ch.traverse((o) => {
+      if (o.geometry && typeof o.geometry.dispose === 'function') o.geometry.dispose();
+    });
+  }
+}
+
+function _mountWave2GlbForWorld(worldId){
+  _clearWave2Glbs();
+  const gen = _wave2MountGen;
+  const list = _WAVE2_GLB_MOUNTS[worldId];
+  if (!Array.isArray(list)) return;
+  list.forEach((spec, idx) => {
+    const url = '/v1/media/files/' + spec.glb + '?v=' + _GLB_VER;
+    const x = spec.pos[0], y = spec.pos[1], z = spec.pos[2];
+    const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(x, z) : 0;
+    const holder = new THREE.Group();
+    holder.name = 'Wave2_' + spec.kind + '_' + idx + '_' + spec.glb.replace(/\.glb$/, '');
+    holder.position.set(x, gy + (Number(y) || 0), z);
+    if (spec.rotY) holder.rotation.y = spec.rotY;
+    holder.userData.label = spec.label || spec.glb;
+    holder.userData.wave2 = true;
+    holder.userData.assetKind = spec.kind;
+    _wave2GlbGroup.add(holder);
+    const markLoaded = () => {
+      if (gen !== _wave2MountGen) return;
+      holder.userData.mountedGlbRoot = true;
+      holder.userData.mountedGlb = url;
+      holder.userData.glbUrl = url;
+      holder.userData.assetKind = spec.kind;
+    };
+    if (spec.clip) {
+      holder.onAfterGlbLoad = markLoaded;
+      try {
+        loadSkinnedCharacterGlb(url, holder, spec.clip, {
+          targetHeight: spec.targetHeight || 1.80,
+          envMapIntensity: 1.25,
+        });
+      } catch(_){ /* GLB may still be building; procedural mesh stays */ }
+    } else {
+      gltfLoader.load(url, (gltf) => {
+        if (gen !== _wave2MountGen) return;
+        const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+        if (!root) return;
+        if (spec.targetHeight) {
+          const preBox = new THREE.Box3().setFromObject(root);
+          const sz = preBox.getSize(new THREE.Vector3());
+          if (sz.y > 0.01) root.scale.setScalar(spec.targetHeight / sz.y);
+        }
+        const postBox = new THREE.Box3().setFromObject(root);
+        if (isFinite(postBox.min.y)) root.position.y -= postBox.min.y;
+        root.traverse((o) => {
+          if (o.isMesh) {
+            o.castShadow = true;
+            o.receiveShadow = true;
+            if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.2;
+          }
+        });
+        holder.add(root);
+        markLoaded();
+      }, undefined, () => { /* GLB still building; procedural biome mesh stays visible */ });
+    }
+  });
+}
+
+// Live traversal of mounted GLB roots & scene objects (zero over-counting of
+// descendant bones/meshes, zero counting of failed/404 loads).
+function _cereComputeDynamicSceneCounts(){
+  const counts = {
+    buildings: { landmarks: 0, commercial_shops: 0, modular_towers: 0, transit_infra: 0, enterable_interiors: 0 },
+    props:     { hero_story_props: 0, street_clutter_types: 0, street_clutter_instances: 0, interactive_props: 0 },
+    items:     { weapons: 0, outfits_cyberware: 0, consumables_mods: 0, lore_relics: 0, vehicles_mounts: 0 },
+    mounted_glb_count: 0,
+    mounted_glbs: [],
+  };
+  if (!scene || typeof scene.traverse !== 'function') return counts;
+  scene.traverse((o) => {
+    if (!o || !o.visible || !o.userData) return;
+    if (o.userData.mountedGlbRoot !== true) return;
+    const url = o.userData.mountedGlb;
+    const kind = o.userData.assetKind;
+    if (!url) return;
+    counts.mounted_glb_count++;
+    counts.mounted_glbs.push({ kind: kind || 'unknown', glb: String(url).split('/').pop().split('?')[0] });
+    if (kind === 'npc') { counts.props.interactive_props++; }
+    else if (kind === 'boss') { counts.items.lore_relics++; }
+    else if (kind === 'vehicle') { counts.items.vehicles_mounts++; }
+    else if (kind === 'landmark') { counts.buildings.landmarks++; }
+    else if (kind === 'item') { counts.items.weapons++; }
+    else if (kind === 'prop') { counts.props.hero_story_props++; }
+  });
+  // Also count active hero/guide/town GLBs if mounted
+  if (typeof playerRig !== 'undefined' && playerRig && playerRig.userData && playerRig.userData.modelRoot) {
+    counts.mounted_glb_count++;
+  }
+  if (typeof melGroup !== 'undefined' && melGroup && melGroup.visible && melGroup.userData && melGroup.userData.modelRoot) {
+    counts.mounted_glb_count++;
+  }
+  if (typeof window.__cereInspectRegistry === 'function') {
+    const reg = window.__cereInspectRegistry();
+    if (reg && reg.counts) {
+      counts.buildings.landmarks = Math.max(counts.buildings.landmarks, reg.counts.building_landmark || 0);
+      counts.props.interactive_props = Math.max(counts.props.interactive_props, reg.counts.npc || 0);
+    }
+  }
+  return counts;
+}
+
 // Expose cereWorldMeta for worldbench v2 gates
 window.__cereWorldMeta = () => {
   const meta = {
@@ -4844,9 +5007,16 @@ window.__cereWorldMeta = () => {
     fantasy_foliage_visible: Boolean(typeof trunkInst !== 'undefined' && trunkInst && trunkInst.visible),
     biome_theme: activeBiomeTheme,
   };
-  // Include live neon harbor telemetry when in neon_harbor world
+  // Dynamic scene-count override: real mounted GLBs / buildings / props / NPCs /
+  // bosses / items counted from live Three.js scene objects via userData tags.
+  const dynCounts = _cereComputeDynamicSceneCounts();
+  meta.mounted_glb_count = dynCounts.mounted_glb_count;
+  meta.mounted_glbs = dynCounts.mounted_glbs;
+  // Include live neon harbor telemetry when in neon_harbor world, feeding the
+  // dynamic counts so getNeonHarborTelemetry(sceneCounts) overrides its static
+  // estimates with real live scene objects.
   if (_initWorldId === 'neon_harbor' && typeof getNeonHarborTelemetry === 'function') {
-    const neonTel = getNeonHarborTelemetry();
+    const neonTel = getNeonHarborTelemetry(dynCounts);
     if (neonTel) {
       meta.taxonomy = neonTel.taxonomy;
       meta.atmosphere_features = neonTel.atmosphere_features;
@@ -4854,6 +5024,14 @@ window.__cereWorldMeta = () => {
       meta.interactivity = neonTel.interactivity;
       meta.lore_shards = neonTel.lore_shards;
     }
+  } else {
+    // Other worlds: expose the dynamic taxonomy directly from the traversal.
+    meta.taxonomy = {
+      buildings: dynCounts.buildings,
+      props: dynCounts.props,
+      items: dynCounts.items,
+      mounted_glb_count: dynCounts.mounted_glb_count,
+    };
   }
   return meta;
 };
@@ -4934,6 +5112,15 @@ window.switchWorldBiome = function(themeId){
     starterCar.x = 0; starterCar.z = 24;
     starterCar.obj3d.position.set(0, groundHeightAt(0, 24), 24);
   }
+  const themeToWorld = {
+    high_fantasy: 'aethergate_frontier',
+    modern_racing: 'sunset_speedway',
+    zen_historical: 'zen_sanctuary',
+    cyberpunk_scifi: 'neon_harbor',
+    gothic_catacombs: 'sunken_catacombs',
+  };
+  const mountWid = themeToWorld[info.theme] || wid;
+  _mountWave2GlbForWorld(mountWid);
   return info;
 };
 window.switchWorldBiome(activeBiomeTheme);
@@ -6212,6 +6399,20 @@ window.__cereInspectRegistry = function() {
     }
   }
 
+  // 4b. Wave 2 Sculpted GLBs (NPCs, Raid Bosses, Vehicles, Weapons, Props, Landmarks)
+  if (typeof _wave2GlbGroup !== 'undefined' && _wave2GlbGroup && _wave2GlbGroup.visible) {
+    for (var wi = 0; wi < _wave2GlbGroup.children.length; wi++) {
+      var wh = _wave2GlbGroup.children[wi];
+      if (!wh || !wh.visible || !wh.userData || wh.userData.mountedGlbRoot !== true) continue;
+      var wKind = wh.userData.assetKind || 'prop';
+      var regKind = (wKind === 'npc') ? 'npc'
+        : (wKind === 'boss') ? 'monster_boss'
+        : (wKind === 'landmark') ? 'building_landmark'
+        : 'item_prop';
+      addEntry('wave2_' + wKind + '_' + wi, regKind, wh.userData.label || wh.name || ('Wave2_' + wi), wh);
+    }
+  }
+
   // 5. Buildings & Landmarks (auto-discovered from scene children, excluding terrain/water/foliage/sky/avatars)
   var skipNames = { TerrainMesh: 1, WaterShader: 1, distantSkyline: 1 };
   var skipObjs = new Set([
@@ -6224,6 +6425,7 @@ window.__cereInspectRegistry = function() {
     typeof canopyHiInst !== 'undefined' ? canopyHiInst : null,
     typeof fireflies !== 'undefined' ? fireflies : null,
     typeof contactShadowsInst !== 'undefined' ? contactShadowsInst : null,
+    typeof _wave2GlbGroup !== 'undefined' ? _wave2GlbGroup : null,
   ]);
   var bldgIdx = 0;
   var _candObjs = [];
