@@ -628,7 +628,7 @@ body[data-world-theme] #btnWorldStudio.active{
 }
 #worldConfigStudio.open{display:block;}
 #wcsRail{
-  position:fixed;top:96px;left:12px;bottom:16px;width:76px;pointer-events:auto;
+  position:fixed;top:96px;left:12px;bottom:72px;width:76px;pointer-events:auto;
   display:flex;flex-direction:column;gap:5px;padding:8px 6px;overflow-y:auto;
   background:color-mix(in srgb, var(--cw-surface, #0e1526) 95%, transparent);
   border:1px solid color-mix(in srgb, var(--cw-border, #d4af37) 60%, transparent);
@@ -656,7 +656,7 @@ body[data-world-theme] #btnWorldStudio.active{
 }
 
 #wcsInspector{
-  position:fixed;top:96px;right:12px;bottom:16px;width:min(362px, calc(100vw - 110px));
+  position:fixed;top:96px;right:12px;bottom:20px;width:min(362px, calc(100vw - 110px));
   pointer-events:auto;display:flex;flex-direction:column;overflow:hidden;
   background:color-mix(in srgb, var(--cw-surface, #0e1526) 96%, transparent);
   border:1px solid color-mix(in srgb, var(--cw-border, #d4af37) 65%, transparent);
