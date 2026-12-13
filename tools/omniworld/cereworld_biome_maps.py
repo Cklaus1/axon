@@ -223,8 +223,56 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   ring.receiveShadow = true;
   root.add(ring);
 
-  // Pit apron connecting spawn courtyard to front straightaway
-  const apron = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 30), asphaltMat);
+  // Pit apron connecting spawn courtyard to front straightaway (weathered asphalt paddock)
+  const paddockCanvas = document.createElement('canvas');
+  paddockCanvas.width = 256;
+  paddockCanvas.height = 256;
+  const paddockCtx = paddockCanvas.getContext('2d');
+  
+  // Weathered asphalt base
+  paddockCtx.fillStyle = '#1c222d';
+  paddockCtx.fillRect(0, 0, 256, 256);
+  
+  // Add noise/grit texture
+  for(let i = 0; i < 2000; i++) {
+    const x = Math.random() * 256;
+    const y = Math.random() * 256;
+    const shade = 28 + Math.random() * 12;
+    paddockCtx.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+    paddockCtx.fillRect(x, y, 1.5, 1.5);
+  }
+  
+  // Red/white painted kerbs on left and right edges
+  paddockCtx.fillStyle = '#dc2626';
+  paddockCtx.fillRect(0, 0, 16, 256);
+  paddockCtx.fillStyle = '#f8fafc';
+  for(let y = 0; y < 256; y += 32) {
+    paddockCtx.fillRect(0, y, 16, 16);
+  }
+  
+  // Yellow pit-lane stripe on right edge
+  paddockCtx.fillStyle = '#facc15';
+  paddockCtx.fillRect(240, 0, 16, 256);
+  
+  // Additional yellow dashed line down the center-right
+  paddockCtx.fillStyle = '#eab308';
+  for(let y = 0; y < 256; y += 40) {
+    paddockCtx.fillRect(200, y, 8, 24);
+  }
+  
+  const paddockTex = new THREE.CanvasTexture(paddockCanvas);
+  paddockTex.wrapS = THREE.RepeatWrapping;
+  paddockTex.wrapT = THREE.RepeatWrapping;
+  paddockTex.repeat.set(2, 5);
+  _biomeTexRegistry.add(paddockTex);
+  
+  const paddockMat = new THREE.MeshStandardMaterial({ 
+    map: paddockTex, 
+    roughness: 0.85, 
+    metalness: 0.05 
+  });
+  
+  const apron = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 30), paddockMat);
   apron.position.set(0, trackY - 0.04, -15);
   apron.receiveShadow = true;
   root.add(apron);
@@ -280,7 +328,42 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   }
   root.add(gantry);
 
-  // 4 Pit Lane Garages + Grandstand Bleachers framing the front straightaway
+  // 4 Pit Lane Garages with architectural bay-door texture + Grandstand Bleachers
+  // Create procedural bay-door texture
+  const bayDoorCanvas = document.createElement('canvas');
+  bayDoorCanvas.width = 128;
+  bayDoorCanvas.height = 128;
+  const bayDoorCtx = bayDoorCanvas.getContext('2d');
+  
+  // Industrial grey-blue base
+  bayDoorCtx.fillStyle = '#334155';
+  bayDoorCtx.fillRect(0, 0, 128, 128);
+  
+  // Horizontal panel lines
+  bayDoorCtx.strokeStyle = '#1e293b';
+  bayDoorCtx.lineWidth = 3;
+  for (let y = 0; y < 128; y += 32) {
+    bayDoorCtx.beginPath();
+    bayDoorCtx.moveTo(0, y);
+    bayDoorCtx.lineTo(128, y);
+    bayDoorCtx.stroke();
+  }
+  
+  // Vertical rivet strips on edges
+  bayDoorCtx.fillStyle = '#64748b';
+  for (let y = 8; y < 128; y += 16) {
+    bayDoorCtx.fillRect(8, y, 4, 4);
+    bayDoorCtx.fillRect(116, y, 4, 4);
+  }
+  
+  const bayDoorTex = new THREE.CanvasTexture(bayDoorCanvas);
+  _biomeTexRegistry.add(bayDoorTex);
+  const bayDoorMat = new THREE.MeshStandardMaterial({ 
+    map: bayDoorTex, 
+    roughness: 0.68, 
+    metalness: 0.42 
+  });
+  
   for (let i = 0; i < 4; i++) {
     const gx = -15 + i * 10;
     const gz = -14;
@@ -289,7 +372,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     garage.position.set(gx, gy, gz);
     const body = new THREE.Mesh(new THREE.BoxGeometry(6.6, 3.8, 4.8), concreteMat); body.position.y = 1.9;
     const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.7, 0.45, 4.9), bannerMat); stripe.position.y = 3.6;
-    const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), asphaltMat); bay.position.set(0, 1.25, 2.38);
+    const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), bayDoorMat); bay.position.set(0, 1.25, 2.38);
     garage.add(body, stripe, bay);
     root.add(garage);
   }

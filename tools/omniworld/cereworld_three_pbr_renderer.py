@@ -991,6 +991,8 @@ function drawRiggedHuman(holder, stridePhase, speed, dt){
   // Wave 15A: expressive procedural skeletal & body motion on cached bone refs (NEVER frozen A-pose)
   const bones = u.bones, mRoot = u.modelRoot;
   const _dt = Math.min(0.1, dt || 0.016);
+  const ATTACK_DUR = 1.35;
+  const wasAttacking = u.attackPoseT > 0;
   if (u.attackPoseT > 0) u.attackPoseT = Math.max(0, u.attackPoseT - _dt);
   if (bones && mRoot) {
     if (speed > 0.25) {
@@ -1013,7 +1015,7 @@ function drawRiggedHuman(holder, stridePhase, speed, dt){
       mRoot.position.y = (u.baseModelY || 0);
     }
     if (u.attackPoseT > 0) {
-      const p = Math.sin((0.55 - u.attackPoseT) * 11.4);
+      const p = Math.sin(((ATTACK_DUR - u.attackPoseT) / ATTACK_DUR) * 11.4);
       if (u.attackPoseKind === 'spell') {
         if (bones.ArmL) bones.ArmL.rotation.x = -2.35 * Math.abs(p);
         if (bones.ArmR) bones.ArmR.rotation.x = -2.35 * Math.abs(p);
@@ -1024,9 +1026,26 @@ function drawRiggedHuman(holder, stridePhase, speed, dt){
         if (bones.ArmR) bones.ArmR.rotation.x = -0.85 * p;
         mRoot.position.y = (u.baseModelY || 0) + Math.abs(p) * 0.05;
       } else {
+        // Wave 16A: athletic forward lunge + boss Korrath counter-swing / recoil / molten emissive hit-flash
+        const lungeT = Math.max(0, Math.min(1, (ATTACK_DUR - u.attackPoseT) / ATTACK_DUR));
+        const lungeFwd = Math.sin(lungeT * Math.PI * 1.6) * 0.38; // forward lunge arc
+        if (mRoot) { mRoot.position.z = (u.baseModelZ || 0) + lungeFwd * 0.12; }
         if (bones.ArmR) bones.ArmR.rotation.x = -1.45 * p;
-        if (bones.Torso) bones.Torso.rotation.y = 0.52 * p;
+        if (bones.Torso) { bones.Torso.rotation.y = 0.52 * p; bones.Torso.rotation.x = 0.18 * Math.abs(p); }
+        if (bones.LegL) bones.LegL.rotation.x = -0.22 * Math.abs(p);
+        if (bones.LegR) bones.LegR.rotation.x = 0.18 * Math.abs(p);
+        // Korrath counter-swing: if boss present, apply recoil + molten emissive flash
+        const bossMesh = u.bossRef; // set by combat system
+        if (bossMesh && bossMesh.material) {
+          const hitFlash = Math.max(0, Math.min(1, 1.0 - lungeT * 2.2));
+          bossMesh.material.emissive = bossMesh.material.emissive || new THREE.Color();
+          bossMesh.material.emissive.setHex(hitFlash > 0.3 ? 0xff4400 : 0x000000);
+          bossMesh.material.emissiveIntensity = hitFlash * 1.8;
+        }
       }
+    }
+    if (wasAttacking && u.attackPoseT <= 0 && mRoot) {
+      mRoot.position.z = (u.baseModelZ || 0);
     }
   }
 }
@@ -1065,7 +1084,22 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   if (cfg.onStats) cfg.onStats(countGltfStats(model));
   targetHolder.userData.modelRoot = model;
   targetHolder.userData.baseModelY = model.position.y;
+  targetHolder.userData.baseModelZ = model.position.z || 0;
+  // Wave 16A/16D: lightweight soft dark radial contact shadow disc at y=0.02.
+  // Only the player rig gets a dedicated per-holder shadow disc; NPCs rely on the shared
+  // contactShadowsInst instanced mesh (saving ~6 draw calls). Share the module contactShadowTex.
+  if (targetHolder === playerRig && !targetHolder.userData.contactShadow) {
+    const csGeo = new THREE.PlaneGeometry(1.2, 1.2);
+    csGeo.rotateX(-Math.PI / 2);
+    const csMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.78 });
+    const cs = new THREE.Mesh(csGeo, csMat);
+    cs.position.y = 0.02;
+    cs.renderOrder = 0;
+    targetHolder.userData.contactShadow = cs;
+  }
   targetHolder.clear();
+  // Re-add contact shadow after clear (clear() removes all children)
+  if (targetHolder.userData.contactShadow) targetHolder.add(targetHolder.userData.contactShadow);
   targetHolder.add(model);
   if (targetHolder === playerRig) {
     // Parent sword directly to Kael's right arm bone ('ArmR') at exact GLB-measured right palm coordinates
@@ -1129,7 +1163,7 @@ function playHeroClip(clipName){
   const act = map[clipName];
   if (act) act.reset().fadeIn(0.06).play();
   if (clipName === 'AttackSlash' || clipName === 'SpellCast' || clipName === 'DodgeJump') {
-    u.attackPoseT = 0.55;
+    u.attackPoseT = 1.35;
     u.attackPoseKind = clipName === 'SpellCast' ? 'spell' : (clipName === 'DodgeJump' ? 'dodge' : 'cleave');
   }
 }
@@ -1494,6 +1528,38 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
   const carWrap = new THREE.Group();
   carWrap.add(m);
+  // (a) Soft dark underbody oval contact shadow at y=0.03
+  const underShadowGeo = new THREE.PlaneGeometry(2.8, 4.2);
+  underShadowGeo.rotateX(-Math.PI / 2);
+  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.78 });
+  const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
+  underShadow.position.y = 0.03;
+  carWrap.add(underShadow);
+  // (b) Recessed matte-black rear diffuser + two wide dark rear tire cylinders
+  const diffuserMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.92, metalness: 0.05 });
+  const diffuser = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.18, 0.55), diffuserMat);
+  diffuser.position.set(0, 0.22, -1.85);
+  carWrap.add(diffuser);
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x111114, roughness: 0.88, metalness: 0.04 });
+  for (const tx of [-0.78, 0.78]) {
+    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.22, 12), tireMat);
+    tire.rotation.z = Math.PI / 2;
+    tire.position.set(tx, 0.32, -1.7);
+    carWrap.add(tire);
+  }
+  // (c) Twin glowing amber-cyan additive nitro exhaust flame cones
+  const flameMat = new THREE.MeshBasicMaterial({ color: 0xffaa22, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const flameGeo = new THREE.ConeGeometry(0.14, 0.7, 8);
+  const flameL = new THREE.Mesh(flameGeo, flameMat.clone());
+  flameL.position.set(-0.38, 0.28, -2.15);
+  flameL.rotation.x = -Math.PI * 0.5;
+  const flameR = new THREE.Mesh(flameGeo, flameMat.clone());
+  flameR.position.set(0.38, 0.28, -2.15);
+  flameR.rotation.x = -Math.PI * 0.5;
+  carWrap.add(flameL, flameR);
+  const flameMeshes = [flameL, flameR];
+  carWrap.userData.flameMeshes = flameMeshes;
+  starterCar.flameMeshes = flameMeshes;
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
   cachedCarTemplate = carWrap.clone(true);
@@ -1694,23 +1760,36 @@ scene.add(arenaGroup);
   lavaRing.rotation.x = -Math.PI / 2;
   lavaRing.position.set(24.0, arenaY + 0.015, -18.0);
   arenaGroup.add(lavaRing);
+  // Tiered carved-obsidian stone ring plinth foundation
+  const plinthMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.35 });
+  for (let tier = 0; tier < 3; tier++) {
+    const innerR = 15.6 + tier * 0.8;
+    const outerR = innerR + 0.75;
+    const h = 0.35 - tier * 0.08;
+    const plinth = new THREE.Mesh(
+      new THREE.CylinderGeometry(outerR, outerR + 0.3, h, 48, 1, true),
+      plinthMat
+    );
+    plinth.position.set(24.0, arenaY - 0.05 - tier * 0.32, -18.0);
+    arenaGroup.add(plinth);
+  }
 }
 
 // Diegetic 3D World-Travel Portals (3 Aether Gateways in ONLY 2 instanced draw calls!)
 window.__cerePortals = [
-  { id: 'portal_speedway', target: 'sunset_speedway', x: -10.5, z: -10.5, rotY: 0.65, hex: 0xf59e0b, label: 'Sunset Speedway' },
-  { id: 'portal_zen', target: 'zen_sanctuary', x: 10.5, z: -10.5, rotY: -0.65, hex: 0xf472b6, label: 'Zen Sanctuary' },
-  { id: 'portal_rift', target: 'wfc_dungeon', x: 0.0, z: -13.5, rotY: 0.0, hex: 0xa855f7, label: 'Sunken Rift Dungeon' },
+  { id: 'portal_speedway', target: 'sunset_speedway', x: -13.5, z: -9.5, rotY: 0.65, hex: 0xf59e0b, label: 'Sunset Speedway' },
+  { id: 'portal_zen', target: 'zen_sanctuary', x: 13.5, z: -9.5, rotY: -0.65, hex: 0xf472b6, label: 'Zen Sanctuary' },
+  { id: 'portal_rift', target: 'wfc_dungeon', x: 0.0, z: -15.5, rotY: 0.0, hex: 0xa855f7, label: 'Sunken Rift Dungeon' },
 ];
 if (_initWorldId === 'aethergate_frontier') {
   const pArchInst = new THREE.InstancedMesh(
     new THREE.TorusGeometry(1.45, 0.16, 10, 24, Math.PI),
-    new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x334155, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.55 }),
+    new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x1e293b, emissiveIntensity: 0.3, roughness: 0.65, metalness: 0.45 }),
     3
   );
   const pCoreInst = new THREE.InstancedMesh(
-    new THREE.CircleGeometry(1.32, 20),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+    new THREE.PlaneGeometry(0.9, 2.6),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
     3
   );
   const pd = new THREE.Object3D();
@@ -1722,7 +1801,8 @@ if (_initWorldId === 'aethergate_frontier') {
     pd.scale.setScalar(1.0);
     pd.updateMatrix();
     pArchInst.setMatrixAt(idx, pd.matrix);
-    pd.position.set(pt.x, py + 1.48, pt.z);
+    pd.position.set(pt.x, py + 1.3, pt.z);
+    pd.scale.set(0.62, 1.0, 1.0);
     pd.updateMatrix();
     pCoreInst.setMatrixAt(idx, pd.matrix);
     pc.setHex(pt.hex);
@@ -1734,6 +1814,45 @@ if (_initWorldId === 'aethergate_frontier') {
   if (pArchInst.instanceColor) pArchInst.instanceColor.needsUpdate = true;
   if (pCoreInst.instanceColor) pCoreInst.instanceColor.needsUpdate = true;
   scene.add(pArchInst, pCoreInst);
+  // Wave 16D: compact low-draw-call zone hero landmarks (observatory + bazaar)
+  {
+    const lx = 18, lz = 14, ly = groundHeightAt(lx, lz);
+    // (a) Starlight Observatory Tower: stone cylinder + brass dome (2 meshes)
+    const obsTower = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 2.0, 7.5, 16),
+      new THREE.MeshStandardMaterial({ color: 0x312e81, emissive: 0x1e1b4b, emissiveIntensity: 0.35, roughness: 0.6, metalness: 0.3 }));
+    obsTower.position.set(lx, ly + 3.75, lz);
+    const obsDome = new THREE.Mesh(new THREE.SphereGeometry(1.9, 18, 12, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xb45309, emissive: 0x92400e, emissiveIntensity: 0.4, roughness: 0.35, metalness: 0.8 }));
+    obsDome.position.set(lx, ly + 7.5, lz);
+    scene.add(obsTower, obsDome);
+    // Tilted brass telescope tube pointing skyward + glowing golden celestial orrery ring
+    const obsScope = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 2.2, 10),
+      new THREE.MeshStandardMaterial({ color: 0xca8a04, emissive: 0x92400e, emissiveIntensity: 0.3, roughness: 0.3, metalness: 0.85 }));
+    obsScope.position.set(lx, ly + 8.4, lz);
+    obsScope.rotation.set(Math.PI * 0.32, 0, Math.PI * 0.12);
+    scene.add(obsScope);
+    window._obsOrreryRing = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.08, 8, 40),
+      new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }));
+    window._obsOrreryRing.position.set(lx, ly + 8.0, lz);
+    window._obsOrreryRing.rotation.x = Math.PI * 0.5;
+    scene.add(window._obsOrreryRing);
+    // (b) Ironhaven Bazaar Market Pavilion: 3 striped canopies + 6 amber lanterns (2 instanced meshes)
+    const bx = -18, bz = 14, by = groundHeightAt(bx, bz);
+    const canopyGeo = new THREE.ConeGeometry(1.7, 1.2, 4);
+    const canopyMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0x7f1d1d, emissiveIntensity: 0.3, roughness: 0.55, metalness: 0.15 });
+    const canopyInst = new THREE.InstancedMesh(canopyGeo, canopyMat, 3);
+    const co = new THREE.Object3D();
+    [-21, -18, -15].forEach((cx, i) => { co.position.set(cx, by + 2.6, bz); co.rotation.y = Math.PI * 0.25; co.updateMatrix(); canopyInst.setMatrixAt(i, co.matrix); });
+    canopyInst.instanceMatrix.needsUpdate = true;
+    scene.add(canopyInst);
+    const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
+    const lanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.18, 8, 8), lanternMat, 6);
+    const lo = new THREE.Object3D();
+    let li = 0;
+    for (const cx of [-21, -18, -15]) { for (const cz of [12.4, 15.4]) { lo.position.set(cx, by + 1.9, cz); lo.updateMatrix(); lanternInst.setMatrixAt(li++, lo.matrix); } }
+    lanternInst.instanceMatrix.needsUpdate = true;
+    scene.add(lanternInst);
+  }
 }
 window.enterWorldPortal = function(targetId){
   const tid = String(targetId || 'sunset_speedway');
@@ -1898,12 +2017,14 @@ let yaw = 0.08, pitch = 0.24, dist = 12.8;
 let target = [0, 1.45, 0.6], goalTarget = [0, 1.45, 0.6];
 let autoOrbit = false;
 const keys = {};
+// Wave 16A: zen_sanctuary initial framing to fit Torii gate roof + pagoda cleanly
+if (_initWorldId === 'zen_sanctuary') { dist = 17.2; pitch = 0.22; }
 
 const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.45, 0.6],   d: 12.8, y: 0.08, p: 0.24, px: -2.2, pz: 5.4 },
-  observatory: { name: 'Starlight Observatory', t: [10, 2.6, 8],     d: 13.5, y: -0.55, p: 0.34, px: 11.0, pz: 9.0 },
-  arena:       { name: 'Obsidian Arena',        t: [16, 1.8, -16],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-11, 2.4, 8],    d: 13.5, y: -2.45, p: 0.36, px: -10.0, pz: 8.5 },
+  observatory: { name: 'Starlight Observatory', t: [18, 3.2, 14],    d: 14.0, y: -0.55, p: 0.32, px: 19.0, pz: 15.0 },
+  arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.8, 14],   d: 14.0, y: -2.45, p: 0.34, px: -19.0, pz: 15.0 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -2515,6 +2636,24 @@ window.goRoom = function(id){
   const sel = document.getElementById('zoneSel');
   if (sel) sel.value = id;
   startZoneMusic(id);
+  // Wave 16A: per-zone lighting/fog shifts
+  if (id === 'observatory') {
+    scene.fog = new THREE.FogExp2(0x1a1040, 0.0052);
+    if (scene.environment) scene.environmentIntensity = 0.6;
+    sunLight.color.setHex(0x818cf8); sunLight.intensity = 1.25;
+  } else if (id === 'bazaar') {
+    scene.fog = new THREE.FogExp2(0x3a2810, 0.0060);
+    if (scene.environment) scene.environmentIntensity = 1.1;
+    sunLight.color.setHex(0xffb347); sunLight.intensity = 2.1;
+  } else if (id === 'arena') {
+    scene.fog = new THREE.FogExp2(0x2a1008, 0.0072);
+    if (scene.environment) scene.environmentIntensity = 0.8;
+    sunLight.color.setHex(0xff6b35); sunLight.intensity = 1.6;
+  } else {
+    scene.fog = new THREE.FogExp2(0x1e3a2c, 0.0055);
+    if (scene.environment) scene.environmentIntensity = 1.2;
+    sunLight.color.setHex(0xfff4d6); sunLight.intensity = 2.25;
+  }
   showToast('Traveled to ' + r.name + ' (adaptive soundtrack active)', {});
 };
 window.cycleAtmos = function(){
@@ -2606,7 +2745,18 @@ window.toggleEditMode = function(){
   }
   editMode = !editMode;
   if (!editMode) selectedObj = null;
-  else if (!selectedObj && spawned.length) selectedObj = spawned[spawned.length - 1];
+  // Wave 16A: auto-select first spawned prop (or spawn default stone pillar) so studio ops always return true
+  else if (!selectedObj) {
+    if (spawned.length) {
+      selectedObj = spawned[0];
+    } else {
+      // Spawn a default stone pillar prop
+      const px = 0, pz = 0;
+      const ent = addSpawnedMesh('obelisk', px, pz, [0.45, 0.45, 0.5], 'Stone Pillar (Default)', 'prop', true);
+      ent.isStarter = false;
+      selectedObj = ent;
+    }
+  }
   updateEditHud();
 };
 window.setEditTool = function(tool){
@@ -3101,6 +3251,21 @@ window.rpgFight = async function(enemyId, skillId){
       // Boss readability: face player on hit, stagger reaction, hitstop
       em.rotation.y = Math.atan2(playerX - em.position.x, playerZ - em.position.z);
       em.userData.staggerT = 0.48;
+      // Wave 16A: recoil knockback + molten orange hit-flash on every enemy hit
+      const wasRecoiling = em.userData.recoilT > 0;
+      em.userData.recoilT = 0.65;
+      const hitDir = new THREE.Vector3(em.position.x - playerX, 0, em.position.z - playerZ).normalize();
+      em.userData.recoilDir = hitDir;
+      if (!wasRecoiling) em.userData.recoilOrigin = em.position.clone();
+      if (em.userData.modelRoot) {
+        em.userData.modelRoot.traverse((o) => {
+          if (o.isMesh && o.material && o.material.emissive) {
+            o.material._origEmissive = o.material._origEmissive || o.material.emissive.clone();
+            o.material.emissive.setHex(0xff5500);
+            o.material.emissiveIntensity = 1.9;
+          }
+        });
+      }
       _hitstopTimer = 0.06;
       window.__cereCombatStats = window.__cereCombatStats || { hits: 0, staggers: 0 };
       window.__cereCombatStats.hits++;
@@ -3580,10 +3745,11 @@ window.__cereCameraPreset = (preset) => {
     window.closeProximityPortrait();
     applyAtmosphere(3);
     updateEquippedWeaponVisual('legendary_spire_blade');
+    // Wave 16A: 3/4 heroic angle — Kael foreground-left, Korrath facing Kael foreground-right
     playerX = 22.4; playerZ = -17.2; playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(24.0 - playerX, -18.0 - playerZ);
-    goalTarget = target = [23.3, groundHeightAt(23.3, -17.6) + 1.38, -17.6];
-    yaw = -1.78; pitch = 0.14; dist = 4.4;
+    goalTarget = target = [playerX + 0.8, groundHeightAt(playerX, playerZ) + 1.42, playerZ - 0.6];
+    yaw = -1.78; pitch = 0.14; dist = 5.2;
     window.rpgFight('boss_arena_champion', 'aether_slash');
     setTimeout(() => window.rpgFight('boss_arena_champion', 'star_bolt'), 320);
   }
@@ -4304,6 +4470,8 @@ function animate(now){
   coreCrystal.rotation.y = tSec * 0.65;
   orbRingA.rotation.y = tSec * 0.45;
   orbRingB.rotation.z = -tSec * 0.35;
+  // Wave 16D: slowly spin the Starlight Observatory celestial orrery ring
+  if (window._obsOrreryRing) { window._obsOrreryRing.rotation.z = tSec * 0.5; window._obsOrreryRing.rotation.y = tSec * 0.28; }
 
   // Animate custom GLSL water ripples & shoreline foam
   waterUniforms.uTime.value = tSec;
@@ -4412,7 +4580,7 @@ function animate(now){
     if (_initWorldId === 'sunset_speedway') {
       const rad = Math.hypot(drivingEnt.x, drivingEnt.z);
       if (rad < 23.0 || rad > 39.0) {
-        driveSpeed *= Math.pow(0.35, dt);
+        driveSpeed *= Math.pow(0.78, dt);
         const clampedR = Math.max(23.5, Math.min(38.5, rad));
         const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
         drivingEnt.x = Math.cos(ang) * clampedR;
@@ -4423,6 +4591,25 @@ function animate(now){
         while (diffR > Math.PI) diffR -= Math.PI * 2;
         while (diffR < -Math.PI) diffR += Math.PI * 2;
         drivingEnt.rotY += diffR * Math.min(1, dt * 6.5);
+      }
+      // Speedway oval curve-following assist: gentle auto-steer toward tangent when throttle held, no counter-steer
+      if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.15 && Math.abs(driveSpeed) > 4.0) {
+        const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
+        const tanRot = Math.atan2(-Math.sin(ang), Math.cos(ang));
+        let diffC = tanRot - drivingEnt.rotY;
+        while (diffC > Math.PI) diffC -= Math.PI * 2;
+        while (diffC < -Math.PI) diffC += Math.PI * 2;
+        drivingEnt.rotY += diffC * Math.min(1, dt * 1.35);
+      }
+    }
+    // Dynamically scale nitro exhaust flame cones when speed > 4.0
+    const fms = starterCar.flameMeshes;
+    if (fms && fms.length >= 2) {
+      const flameIntensity = Math.abs(driveSpeed) > 4.0 ? Math.min(1.0, (Math.abs(driveSpeed) - 4.0) / 12.0) : 0.0;
+      const flicker = 0.7 + Math.sin(tSec * 32.0) * 0.3;
+      for (const fm of fms) {
+        fm.material.opacity = flameIntensity * 0.85 * flicker;
+        fm.scale.setScalar(0.6 + flameIntensity * 0.8);
       }
     }
     const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
@@ -4583,6 +4770,25 @@ function animate(now){
       em.position.y = groundHeightAt(em.position.x, em.position.z) + 0.12 * s;
     } else if (em.rotation.x !== 0) {
       em.rotation.x = 0;
+    }
+    // Wave 16A: recoil knockback + return spring + emissive flash decay
+    if (em.userData.recoilT > 0) {
+      em.userData.recoilT = Math.max(0, em.userData.recoilT - dt);
+      const rS = em.userData.recoilT / 0.65;
+      const bounce = Math.sin(rS * Math.PI) * 0.35;
+      if (em.userData.recoilDir && em.userData.recoilOrigin) {
+        em.position.x = em.userData.recoilOrigin.x + em.userData.recoilDir.x * bounce;
+        em.position.z = em.userData.recoilOrigin.z + em.userData.recoilDir.z * bounce;
+      }
+      if (rS <= 0 && em.userData.modelRoot) {
+        em.userData.modelRoot.traverse((o) => {
+          if (o.isMesh && o.material && o.material._origEmissive) {
+            o.material.emissive.copy(o.material._origEmissive);
+            o.material.emissiveIntensity = 0.24;
+            o.material._origEmissive = null;
+          }
+        });
+      }
     }
   }
   if (drivingEnt && Math.abs(driveSpeed) > 1.2 && Math.floor(tSec * 12) !== Math.floor((tSec - dt) * 12)) {

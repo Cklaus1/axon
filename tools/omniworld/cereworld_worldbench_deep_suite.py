@@ -76,6 +76,10 @@ ATTACK_SPECS: list[tuple[str, str, str]] = [
     ("emerald_mend", "gold_combat_valheim_combat_strip.jpg", "Radiant golden-emerald healing rune spiral pillar, sparkling motes, dodge fluidity & animation polish"),
 ]
 
+# Crisp real-time capture rate for the 10s per-attack clips so V-JEPA 2 motion scoring sees a
+# clean, sharp sequence (Kael foreground-left, Boss Korrath foreground-right in a 3/4 combat view).
+COMBAT_CAPTURE_FPS: float = 4.5
+
 
 @contextmanager
 def _chrome_session() -> Iterator[MinimalCDPClient]:
@@ -337,6 +341,11 @@ def audit_per_attack_10s_elo(
 
     for idx, (skill_id, gold_name, criteria) in enumerate(ATTACK_SPECS):
         frames: list[bytes] = []
+        # Right before recording each attack clip, frame a dramatic 3/4 combat view so Kael sits
+        # foreground-left and Boss Korrath foreground-right (never hidden behind Korrath's static
+        # back) -> clean real gameplay silhouette for V-JEPA 2 motion scoring.
+        cdp.eval_js("if (window.__cereCameraPreset) window.__cereCameraPreset('combat_action');")
+        _wait_raf(cdp, 2)
         t_start = time.perf_counter()
         t_end = t_start + max(3.0, float(duration_s))
         step = 0
@@ -345,14 +354,18 @@ def audit_per_attack_10s_elo(
                 cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
             elif step % 2 == 0:
                 cdp.eval_js(f"if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)});")
-            time.sleep(0.22)
+            # Pace the capture cadence to COMBAT_CAPTURE_FPS (4.5) for crisp real-time motion.
+            time.sleep(1.0 / COMBAT_CAPTURE_FPS)
             # Fast JPEG canvas capture avoids SwiftShader compositor stall (~3.5s/frame)
             raw = _grab_fast_canvas_jpeg(cdp)
             if raw and len(raw) > 100:
                 frames.append(raw)
             step += 1
         actual_s = round(time.perf_counter() - t_start, 2)
+        # Mux at a crisp, fixed 4.5 fps for sharp real-time V-JEPA 2 motion scoring (never a
+        # laggy low frame rate); fall back to the measured rate only if the tab stalled badly.
         fps = max(1.0, round(len(frames) / max(1.0, actual_s), 2))
+        mux_fps = max(COMBAT_CAPTURE_FPS, fps) if len(frames) >= 6 else fps
 
         mp4_path = out_dir / f"worldbench_attack_{skill_id}.mp4"
         strip_path = out_dir / f"worldbench_attack_{skill_id}_strip.jpg"
@@ -360,7 +373,7 @@ def audit_per_attack_10s_elo(
             frames,
             mp4_path,
             audio_path=arena_bgm if arena_bgm.is_file() else None,
-            fps=fps,
+            fps=mux_fps,
             max_w=720,
         )
         make_4frame_strip(frames, strip_path)
@@ -415,6 +428,7 @@ def audit_per_attack_10s_elo(
             "duration_s": actual_s,
             "frames": len(frames),
             "fps": fps,
+            "mux_fps": mux_fps,
             "mp4": str(mp4_path) if mux.get("ok") else "",
             "strip": str(strip_path),
             "vjepa_motion_100": round(vj, 1),

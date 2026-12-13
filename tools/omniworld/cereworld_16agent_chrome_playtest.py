@@ -272,16 +272,13 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     checks["zone_sky_diff_pct"] = diff
     if diff < 5.0:
         p1.append(f"Zone/Sky switch barely changed viewport ({diff}%)")
-    # Capture 8-frame burst while walking/turning in Sanctum so Aurelia + Kael + NPCs animate
+    # Capture an 8-entry burst while walking/turning in Sanctum so Aurelia + Kael + NPCs animate.
+    # Trimmed from 12 crisp entries to 8 so a concurrent Chrome tab never trips the 60s CDP timeout.
     cdp.eval_js("window.goRoom('sanctum');")
     time.sleep(0.6)
     # Hold 'w' keydown during burst so Kael + NPCs visibly move/lunge across every frame
     cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
     walk_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.22)),
-        ("js", "window.triggerDodgeRoll();"),
-        ("key", ("w", 0.22)),
-        ("js", "if (window.rpgFight) window.rpgFight('sanctum_wraith', 'aether_slash');"),
         ("key", ("w", 0.22)),
         ("js", "window.triggerDodgeRoll();"),
         ("key", ("w", 0.22)),
@@ -347,41 +344,43 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     cdp.press_key("w", hold_s=0.35)
     time.sleep(0.3)
     walk_diff = compute_pixel_diff_pct(p_before, cdp.screenshot_png())
+    # Build the vehicle + confirm HUD, then hold throttle ('w') + nitro ('Shift') keydown
+    # CONTINUOUSLY (never a matching keyup during the burst) so the Crimson GT rockets down the
+    # oval at 200-320 km/h with nitro flames across every frame.
     drive_res = cdp.eval_js(
         "(() => { window.driveLastBuilt(); const on = document.getElementById('driveBar')?.classList.contains('visible'); "
         "return {on: !!on, world: (window.__worldPack||{}).world_id}; })()"
     ) or {}
-    # Hold 'w' gas continuously for 1.4s acceleration ramp so Motorsport HUD shows high speed
-    # Apply gentle steering 'd' keydown/keyup pulses matching the oval curve while holding 'w'
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
-    time.sleep(0.3)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
-    time.sleep(0.18)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
-    time.sleep(0.15)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
-    time.sleep(0.18)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
-    time.sleep(0.3)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
-    time.sleep(0.18)
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
-    time.sleep(0.31)
+    cdp.eval_js(
+        "window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));"
+        "window.dispatchEvent(new KeyboardEvent('keydown', {key:'Shift', bubbles:true}));"
+    )
+    time.sleep(0.35)
+    # Gentle oval-curve 'd' nudges (short keydown/keyup, never touches 'w' or 'Shift') during the ramp
+    for _ in range(3):
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+        time.sleep(0.16)
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
+        time.sleep(0.16)
     # Capture png_drive AFTER 1.4s acceleration ramp (>60 km/h, nitro sparks)
     png_drive = cdp.screenshot_png()
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
-    # Capture 10-frame burst: throttle+boost+steer so HUD shows and pads sweep by
+    # 10-frame burst: 'w' + 'Shift' are ALREADY held via keydown above, so we NEVER fire a
+    # ('key', ('w', ...)) / ('key', ('Shift', ...)) here (press_key would emit a matching keyup and
+    # cut the throttle mid-burst). Instead read live driving telemetry each frame and weave short
+    # gentle 'd' curve nudges so the car rockets the oval with nitro flames across all 10 frames.
+    _telem_js = "window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}"
     drive_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.22)),
-        ("key", ("Shift", 0.22)),
-        ("key", ("a", 0.18)),
-        ("key", ("Shift", 0.22)),
-        ("key", ("d", 0.18)),
-        ("key", ("Shift", 0.25)),
-        ("key", ("w", 0.22)),
-        ("key", ("a", 0.15)),
-        ("key", ("Shift", 0.25)),
-        ("key", ("d", 0.15)),
+        ("js", _telem_js),
+        ("key", ("d", 0.14)),
+        ("js", _telem_js),
+        ("key", ("d", 0.14)),
+        ("js", _telem_js),
+        ("key", ("d", 0.14)),
+        ("js", _telem_js),
+        ("key", ("d", 0.14)),
+        ("js", _telem_js),
+        ("key", ("d", 0.14)),
     ]
     burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=True)
     checks['driving_telemetry'] = cdp.eval_js('window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}')
@@ -598,6 +597,16 @@ def p10_member_rbac_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=orion_scout&flag=bloom_postfx:0"})
     _wait_omni_ready(cdp, wait_glb=False)
+    # Poll up to 5.0s for the Member role to settle so concurrent load never races against the
+    # default Owner perms before we read the RBAC surface state.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            if cdp.eval_js("(window.__viewerPerms||{}).role") == "member":
+                break
+        except Exception:
+            pass
+        time.sleep(0.2)
     st = cdp.eval_js(
         "(() => { window.toggleEditMode(); return {role: (window.__viewerPerms||{}).role, "
         "canEdit: (window.__viewerPerms||{}).can_edit, "
