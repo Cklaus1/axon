@@ -8051,7 +8051,7 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"sync_auth_rules/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and any(
                 seg in self.path.split("?", 1)[0]
-                for seg in ("/progression", "/npcs", "/quality-bench")
+                for seg in ("/progression", "/npcs", "/quality-bench", "/studio-config")
             ):
                 try:
                     import urllib.parse as _up
@@ -8085,6 +8085,10 @@ def make_handler(engine: FusenRouterEngine):
                     elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "quality-bench":
                         from cereworld_world_design_bench import evaluate_seeded_world  # type: ignore[import-not-found]
                         out = evaluate_seeded_world(parts[2])
+                    elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "studio-config":
+                        from cereworld_world_studio_config import get_world_studio_config_store  # type: ignore[import-not-found]
+                        wid = parts[2]
+                        out = {"ok": True, "world_id": wid, "config": get_world_studio_config_store().get_config(wid)}
                     else:
                         self._send(404, "application/json", json.dumps({"error": "unknown world systems endpoint"}).encode("utf-8"))
                         return
@@ -9720,6 +9724,8 @@ def make_handler(engine: FusenRouterEngine):
                     "/progression/prestige",
                     "/npcs",
                     "/npcs/delete",
+                    "/studio-config",
+                    "/studio-config/test-lootbox",
                 )
             ):
                 try:
@@ -9755,7 +9761,20 @@ def make_handler(engine: FusenRouterEngine):
                         nstore = get_npc_cast_store()
                         perms = WorldTenantStore().get_viewer_permissions(wid, actor_user)
                         actor_role = str(perms.get("role") or "member")
-                        if sub == "npcs":
+                        if sub.startswith("studio-config"):
+                            if not perms.get("can_edit") or actor_role not in ("owner", "admin", "contributor"):
+                                out = {"ok": False, "status": 403, "error": "forbidden"}
+                            else:
+                                from cereworld_world_studio_config import get_world_studio_config_store  # type: ignore[import-not-found]
+                                scstore = get_world_studio_config_store()
+                                if sub == "studio-config":
+                                    out = scstore.update_config(wid, body, reset_defaults=bool(body.get("reset_defaults")))
+                                elif sub == "studio-config/test-lootbox":
+                                    rolls = max(1, min(int(body.get("rolls", 10)), 1000))
+                                    out = scstore.simulate_lootbox_roll(wid, str(body.get("box_id") or ""), rolls=rolls, seed=body.get("seed"))
+                                else:
+                                    out = {"ok": False, "status": 404, "error": "unknown_studio_config_action"}
+                        elif sub == "npcs":
                             out = nstore.create_custom_npc(wid, body, actor_id=f"@{actor_user}", actor_role=actor_role)
                         elif sub == "npcs/delete":
                             out = nstore.delete_custom_npc(wid, str(body.get("npc_id") or ""), actor_role=actor_role)

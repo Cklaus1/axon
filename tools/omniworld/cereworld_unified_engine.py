@@ -319,6 +319,12 @@ class OnlineTTTMuonCalibrator:
 # 5. Interactive 3D Omni Browser HTML
 # ---------------------------------------------------------------------------
 def render_omni_browser_html() -> bytes:
+    try:
+        from cereworld_world_studio_config import render_world_studio_css, render_world_studio_html, render_world_studio_js
+    except Exception:
+        render_world_studio_css = lambda: ""
+        render_world_studio_html = lambda: ""
+        render_world_studio_js = lambda: ""
     html = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>CereWorld Omni 3D World Browser</title>
@@ -687,10 +693,12 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
   <button id="btnCreatorRules" type="button" onclick="toggleCreatorRulesModal(true)" title="No-Code Visual Trigger Rules (When X -> Do Y)">Rules</button>
   <button id="btnEditMode" type="button" onclick="toggleEditMode()" title="Select, drag, rotate, scale or delete 3D objects (Tab)">Edit: OFF</button>
   <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
+  <button id="btnWorldStudio" type="button" onclick="window.__cereWorldStudio && window.__cereWorldStudio.toggle('dialogue')" title="Unreal-Style World Config Studio (Dialogue, Missions, Economy, Lootboxes, Rules, Theme &amp; Atmosphere)">World Studio</button>
   <button type="button" onclick="toggleEditorHub(false)">Close</button>
 </div>
 <div id="studioToolRail" aria-label="3D Studio Tools"><span class="st-sec">TOOLS</span><button type="button" data-studio-tool="move" class="active" onclick="setStudioTool('move')">Move [W]</button><button type="button" data-studio-tool="lift" onclick="setStudioTool('lift')">Lift [Q]</button><button type="button" data-studio-tool="rotate" onclick="setStudioTool('rotate')">Rotate [R]</button><button type="button" data-studio-tool="scale" onclick="setStudioTool('scale')">Scale [S]</button><button type="button" id="btnStudioSnap" onclick="toggleStudioSnap()">Snap: OFF</button><button type="button" onclick="studioDuplicateSelected()">Duplicate</button><button type="button" onclick="studioUndo()">Undo</button><button type="button" onclick="studioRedo()">Redo</button><button type="button" class="danger" onclick="editDelete()">Delete</button></div>
 <div id="studioInspector" aria-label="3D Studio Inspector"><div style="display:flex;justify-content:space-between;align-items:center"><strong id="stSelName" style="color:#fcd34d">No Selection</strong><button type="button" class="btn" style="padding:2px 6px;font-size:10px" onclick="toggleEditMode()">Done</button></div><div class="st-sec">POSITION (X / Y / Z)</div><div class="st-grid3"><input id="stPosX" type="number" step="0.5" onchange="studioApplyTransformInputs()"/><input id="stPosY" type="number" step="0.25" onchange="studioApplyTransformInputs()"/><input id="stPosZ" type="number" step="0.5" onchange="studioApplyTransformInputs()"/></div><div class="st-sec">SCALE &amp; ROTATION</div><div class="st-grid3"><input id="stScale" type="number" step="0.1" value="1" onchange="studioApplyTransformInputs()"/><input id="stRotDeg" type="number" step="15" value="0" onchange="studioApplyTransformInputs()"/><button type="button" class="btn" onclick="editFocusSelected()">Focus</button></div><div class="st-sec">COLOR &amp; PBR MATERIAL</div><div class="st-swatches"><button type="button" class="st-swatch" style="background:#dc2626" onclick="studioSetColor('#dc2626')"></button><button type="button" class="st-swatch" style="background:#2563eb" onclick="studioSetColor('#2563eb')"></button><button type="button" class="st-swatch" style="background:#10b981" onclick="studioSetColor('#10b981')"></button><button type="button" class="st-swatch" style="background:#f59e0b" onclick="studioSetColor('#f59e0b')"></button><button type="button" class="st-swatch" style="background:#a855f7" onclick="studioSetColor('#a855f7')"></button><button type="button" class="st-swatch" style="background:#f8fafc" onclick="studioSetColor('#f8fafc')"></button><button type="button" class="st-swatch" style="background:#1e293b" onclick="studioSetColor('#1e293b')"></button><input id="stColorPick" type="color" value="#2dd4bf" oninput="studioSetColor(this.value)" style="width:24px;height:20px;border:none;background:none;cursor:pointer"/></div><div class="st-finishes"><button type="button" onclick="studioSetMaterialFinish('matte')">Matte</button><button type="button" onclick="studioSetMaterialFinish('gloss')">Gloss</button><button type="button" onclick="studioSetMaterialFinish('metal')">Metal</button><button type="button" onclick="studioSetMaterialFinish('glass')">Glass</button><button type="button" onclick="studioSetMaterialFinish('neon')">Neon</button></div><div class="st-sec">SCENE OUTLINER</div><div id="studioOutlinerList"></div></div>
+__WORLD_STUDIO_HTML__
 <div id="gearPaperDollModal" style="display:none;position:fixed;inset:0;z-index:64;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
   <div style="width:min(820px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(56,189,248,0.45);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
     <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);">
@@ -1590,6 +1598,15 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
 })();
 </script></body></html>"""
     )
+    # Inject World Config Studio CSS, HTML, and JS (cached to avoid double invocation)
+    studio_css = render_world_studio_css()
+    studio_html = render_world_studio_html()
+    studio_js = render_world_studio_js()
+    if studio_css:
+        html = html.replace("</style></head><body>", studio_css + "</style></head><body>", 1)
+    html = html.replace("__WORLD_STUDIO_HTML__", studio_html, 1)
+    if studio_js:
+        html = html.replace("</script></body></html>", studio_js + "\n</script></body></html>", 1)
     return html.encode("utf-8")
 
 
@@ -1675,3 +1692,4 @@ if __name__ == "__main__":
 
 # Alias for verification script compatibility
 render_omni_viewer_html = lambda: render_omni_browser_html().decode()
+build_omni_viewer_html = lambda: render_omni_browser_html().decode()

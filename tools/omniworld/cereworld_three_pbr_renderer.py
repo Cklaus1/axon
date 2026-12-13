@@ -4069,7 +4069,10 @@ function applyEditorPermissionUi(){
 window.toggleEditorHub = function(force){
   if (!viewerPerms.can_edit) { showToast('World Editor is restricted to Owner, Admin, and Contributors.', { warn: true }); return; }
   editorHubOpen = (typeof force === 'boolean') ? force : !editorHubOpen;
-  if (!editorHubOpen && editMode) { editMode = false; selectedObj = null; updateEditHud(); }
+  if (!editorHubOpen) {
+    if (editMode) { editMode = false; selectedObj = null; updateEditHud(); }
+    if (window.__cereWorldStudio) window.__cereWorldStudio.close();
+  }
   applyEditorPermissionUi();
 };
 
@@ -4367,6 +4370,14 @@ window.__omniGlbStats = () => ({
   carTris: carMeshStats.carTris,
   skyDome: true,
 });
+window.__cereApplyStudioAtmosphere = (atmo) => {
+  if (!atmo) return;
+  if (typeof atmo.sun_intensity === "number" && sunLight) sunLight.intensity = atmo.sun_intensity;
+  if (typeof atmo.exposure === "number" && renderer) renderer.toneMappingExposure = atmo.exposure;
+  if (typeof atmo.fog_density === "number" && scene && scene.fog && "density" in scene.fog) scene.fog.density = atmo.fog_density;
+  if (typeof atmo.bloom_strength === "number" && bloomPass) bloomPass.strength = atmo.bloom_strength;
+};
+
 window.__cereDigitalFoundry = () => {
   const resources = (performance && performance.getEntriesByType) ? performance.getEntriesByType('resource') : [];
   let transferBytes = 0;
