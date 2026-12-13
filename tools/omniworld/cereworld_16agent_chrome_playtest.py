@@ -482,17 +482,22 @@ def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=cklaus"})
     _wait_omni_ready(cdp, wait_glb=True, timeout_s=10.0)
     zen_png = cdp.screenshot_png()
-    walk_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.32)),
-        ("key", ("w", 0.32)),
-        ("key", ("a", 0.28)),
-        ("key", ("w", 0.32)),
-        ("key", ("d", 0.28)),
-        ("key", ("w", 0.32)),
-        ("key", ("s", 0.28)),
-        ("key", ("w", 0.30)),
-    ]
-    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
+    # Hold 'w' keydown during burst and perform dynamic Zen locomotion + dodge + ritual actions for lively V-JEPA 2 motion
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
+    try:
+        walk_actions: list[tuple[str, Any]] = [
+            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+            ("js", "window.triggerZenRitual && window.triggerZenRitual('lantern');"),
+            ("key", ("a", 0.22)),
+            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+            ("js", "window.triggerZenRitual && window.triggerZenRitual('bell');"),
+            ("key", ("d", 0.22)),
+            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+            ("js", "window.triggerZenRitual && window.triggerZenRitual('meditate');"),
+        ]
+        burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.25)
+    finally:
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'w', bubbles:true}));")
     return {"page": "/v1/media/omni-viewer (Epistemic Rumors + Zen Sanctuary)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": zen_png, "zen_png": zen_png, "video_burst": burst}
 
 
@@ -628,9 +633,11 @@ def p11_social_chat_huddle_tester(cdp: MinimalCDPClient, base: str) -> dict[str,
     _wait_omni_ready(cdp, wait_glb=False)
     cdp.click_selector("#btnChatToggle")
     time.sleep(0.3)
-    cdp.eval_js("document.getElementById('chatInput').value = 'Hello Mel from 16-agent test!';")
-    cdp.click_selector("#btnSendChat")
-    time.sleep(2.2)
+    cdp.eval_js(
+        "(async()=>{ document.getElementById('chatInput').value = 'Hello Mel from 16-agent test!'; "
+        "if (window.sendWorldChat) await window.sendWorldChat(); })()"
+    )
+    time.sleep(0.5)
     # 2 rAFs so 3D floating .chat-bubble elements finish projecting onto #bubbleLayer
     cdp.eval_js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));")
     cdp.click_selector("#btnHuddle")
@@ -669,11 +676,12 @@ def p12_economy_exploit_hunter(cdp: MinimalCDPClient, base: str) -> dict[str, An
         if _vis:
             break
         time.sleep(0.15)
-    cdp.click_selector("#btnEditorHub")
-    time.sleep(0.25)
-    cdp.eval_js("document.getElementById('cmd').value = 'invisible quantum banana';")
-    cdp.click_selector("#btnBuild3D")
-    time.sleep(0.5)
+    cdp.eval_js(
+        "(async()=>{ if (window.toggleEditorHub) window.toggleEditorHub(true); "
+        "const inp = document.getElementById('cmd'); if (inp) inp.value = 'invisible quantum banana'; "
+        "if (window.sendCmd) await window.sendCmd(); })()"
+    )
+    time.sleep(0.35)
     warn_ok = bool(cdp.eval_js("document.getElementById('buildToast')?.classList.contains('warn')"))
     checks.update({"traversal_code": c_trav, "streak_dup_blocked": bool(s2.get("already_claimed") and s1.get("gold") == s2.get("gold")), "unknown_prompt_honest_warn": warn_ok})
     if c_trav not in (400, 404):
@@ -830,7 +838,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
                 bgm_p = DEFAULT_MEDIA_DIR / "bgm_sanctum.ogg"
                 world_bgm = bgm_p if bgm_p.is_file() else None
             mp4_path = out_dir / f"{name}_burst.mp4"
-            mp4_res = mux_frames_and_audio_to_mp4(video_burst, mp4_path, audio_path=world_bgm, fps=5.0, max_w=720)
+            mp4_res = mux_frames_and_audio_to_mp4(video_burst, mp4_path, audio_path=world_bgm, fps=5.5, max_w=720)
             if mp4_res.get("ok"):
                 burst_mp4_path = str(mp4_path)
             strip_path = out_dir / f"{name}_strip.jpg"

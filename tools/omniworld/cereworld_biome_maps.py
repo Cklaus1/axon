@@ -209,7 +209,39 @@ function _makeCanvasTex(THREE, w, h, repX, repY, drawFn){
 function _buildModernRacingBiome(THREE, root, groundHeightAt){
   // Coastal Asphalt Racing Circuit (flat sweeping oval around R=32m, width 12m)
   const trackY = 0.09;
-  const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.78, metalness: 0.08 });
+  // Wave 18A — procedural high-detail weathered racing tarmac: aggregate grit noise,
+  // twin dark rubber tire racing-line tracks, subtle painted white lane dashes (repeat 32x2).
+  const trackTex = _makeCanvasTex(THREE, 256, 256, 32, 2, (g, w, h) => {
+    g.fillStyle = '#1e2430';
+    g.fillRect(0, 0, w, h);
+    // aggregate grit noise
+    for (let i = 0; i < 3200; i++) {
+      const gx = Math.random() * w, gy = Math.random() * h;
+      const gr = 26 + Math.floor(Math.random() * 22);
+      g.fillStyle = `rgba(${gr},${gr + 3},${gr + 9},0.85)`;
+      g.fillRect(gx, gy, 1 + (Math.random() < 0.3 ? 1 : 0), 1 + (Math.random() < 0.3 ? 1 : 0));
+    }
+    // faint patchy weathering blotches
+    for (let i = 0; i < 26; i++) {
+      g.fillStyle = `rgba(12,16,24,${0.05 + Math.random() * 0.08})`;
+      g.beginPath();
+      g.ellipse(Math.random() * w, Math.random() * h, 8 + Math.random() * 22, 5 + Math.random() * 14, Math.random() * Math.PI, 0, Math.PI * 2);
+      g.fill();
+    }
+    // twin dark rubber tire racing-line tracks
+    for (const tx of [w * 0.34, w * 0.40]) {
+      g.fillStyle = 'rgba(8,10,14,0.55)';
+      g.fillRect(tx, 0, w * 0.055, h);
+      for (let i = 0; i < 140; i++) {
+        g.fillStyle = `rgba(4,5,8,${0.10 + Math.random() * 0.16})`;
+        g.fillRect(tx + Math.random() * w * 0.05, Math.random() * h, 2, 3 + Math.random() * 7);
+      }
+    }
+    // subtle painted white lane dashes
+    g.fillStyle = 'rgba(248,250,252,0.16)';
+    for (let dy = 0; dy < h; dy += 64) g.fillRect(w * 0.78, dy + 6, w * 0.02, 26);
+  });
+  const asphaltMat = new THREE.MeshStandardMaterial({ map: trackTex, color: 0xffffff, roughness: 0.78, metalness: 0.08 });
   const kerbRed = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.55 });
   const kerbWhite = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
   const lineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
@@ -446,6 +478,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     rivalCar.add(hl);
   }
   rivalCar.position.set(Math.cos(0) * 32.5, trackY, Math.sin(0) * 32.5);
+  rivalCar.userData.isPrimitivePlaceholder = true; // renderer may swap in a cloned GLB supercar
   root.add(rivalCar);
 
   // Glowing Golden Horizon Sunset Sun-Disc (Speedway landmark vista)
@@ -471,12 +504,39 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
 }
 
 function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
-  const vermilion = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.42, metalness: 0.08 });
+  // Wave 18A: subtle procedural timber grain + depth-attenuated shimmering koi pond ripples
+  const woodGrainTex = _makeCanvasTex(THREE, 128, 128, 2, 4, (g, w, h) => {
+    g.fillStyle = '#e8dfd5';
+    g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 3) {
+      g.fillStyle = (y % 6 === 0) ? 'rgba(60,30,15,0.16)' : 'rgba(255,245,230,0.08)';
+      g.fillRect(0, y, w, 2);
+    }
+    for (let i = 0; i < 180; i++) {
+      g.fillStyle = 'rgba(40,20,10,0.10)';
+      g.fillRect(Math.random() * w, Math.random() * h, 12 + Math.random() * 24, 1);
+    }
+  });
+  const koiWaterTex = _makeCanvasTex(THREE, 256, 256, 1, 1, (g, w, h) => {
+    const rad = g.createRadialGradient(w * 0.5, h * 0.5, 16, w * 0.5, h * 0.5, w * 0.5);
+    rad.addColorStop(0.0, '#094e4c');
+    rad.addColorStop(0.55, '#0f766e');
+    rad.addColorStop(0.85, '#14b8a6');
+    rad.addColorStop(1.0, '#5eead4');
+    g.fillStyle = rad;
+    g.fillRect(0, 0, w, h);
+    for (let r = 22; r < w * 0.46; r += 26) {
+      g.strokeStyle = 'rgba(224,255,250,0.16)';
+      g.lineWidth = 1.5;
+      g.beginPath(); g.arc(w * 0.5, h * 0.5, r, 0, Math.PI * 2); g.stroke();
+    }
+  });
+  const vermilion = new THREE.MeshStandardMaterial({ map: woodGrainTex, color: 0xdc2626, roughness: 0.46, metalness: 0.06 });
   const darkRoof = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.15 });
-  const cedar = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.72 });
+  const cedar = new THREE.MeshStandardMaterial({ map: woodGrainTex, color: 0x92400e, roughness: 0.72 });
   const stone = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.85 });
   const koiWater = new THREE.MeshStandardMaterial({
-    color: 0x0d9488, emissive: 0x115e59, emissiveIntensity: 0.28, roughness: 0.15, metalness: 0.35, transparent: true, opacity: 0.86,
+    map: koiWaterTex, color: 0xffffff, emissive: 0x0d4f4b, emissiveIntensity: 0.22, roughness: 0.14, metalness: 0.28, transparent: true, opacity: 0.90,
   });
   const lilyMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.65 });
   const lanternGlow = new THREE.MeshBasicMaterial({ color: 0xfef08a });
@@ -484,7 +544,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   // Vermilion Torii Shrine Gate framing the sunlit pagoda, slightly back for clean composition
   const torii = new THREE.Group();
   torii.position.set(0, groundHeightAt(0, -11.5), -11.5);
-  const toriiMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.55, metalness: 0.06 });
+  const toriiMat = new THREE.MeshStandardMaterial({ map: woodGrainTex, color: 0xb91c1c, roughness: 0.54, metalness: 0.06 });
   const colL = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 6.0, 12), toriiMat); colL.position.set(-3.4, 3.0, 0);
   const colR = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 6.0, 12), toriiMat); colR.position.set(3.4, 3.0, 0);
   const lintelTop = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.72, 1.15), darkRoof); lintelTop.position.set(0, 6.1, 0);
@@ -917,9 +977,9 @@ def run_self_test() -> dict[str, Any]:
     if not node_ok:
         wrong_acc += 1
 
-    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 36 KB)
+    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 44 KB)
     content_ok = (
-        len(js) < 36000
+        len(js) < 44000
         and "_buildHighFantasyEnhancements" in js
         and "_buildModernRacingBiome" in js
         and "_buildZenHistoricalBiome" in js

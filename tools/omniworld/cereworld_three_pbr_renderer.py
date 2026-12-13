@@ -1576,6 +1576,21 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
   cachedCarTemplate = carWrap.clone(true);
+  // Sunset Speedway: swap rivalCar primitive with real sculpted sapphire-blue GLB clone
+  if (_initWorldId === 'sunset_speedway' && typeof getActiveRaceState === 'function') {
+    const rs = getActiveRaceState();
+    if (rs && rs.rivalCar) {
+      const rc = cachedCarTemplate.clone(true);
+      rc.traverse((o) => {
+        if (o.isMesh && o.material && o.material.color && o.material.color.r > 0.45 && o.material.color.g < 0.35) {
+          o.material = o.material.clone();
+          o.material.color.setHex(0x1d4ed8);
+        }
+      });
+      rs.rivalCar.clear();
+      rs.rivalCar.add(rc);
+    }
+  }
   // Swap starterCar's visual mesh with real UV-textured clearcoat GLB!
   scene.remove(starterCar.obj3d);
   starterCar.obj3d = carWrap;
@@ -1618,12 +1633,13 @@ let rpgEnemiesCache = [];
 
 const rpgPropGeos = {
   box: new THREE.BoxGeometry(0.95, 0.58, 0.65),
-  ore: new THREE.DodecahedronGeometry(0.64, 0),
+  ore: new THREE.DodecahedronGeometry(0.42, 0),
   herb: new THREE.ConeGeometry(0.38, 0.65, 7),
   stele: new THREE.CylinderGeometry(0.22, 0.38, 2.3, 6),
   anvil: new THREE.CylinderGeometry(0.55, 0.68, 0.85, 10),
-  gate: new THREE.TorusGeometry(0.85, 0.12, 10, 24),
+  gate: new THREE.CylinderGeometry(0.18, 0.32, 1.85, 6),
 };
+const rpgOreMat = new THREE.MeshStandardMaterial({ color: 0x262f3d, emissive: 0xd97706, emissiveIntensity: 0.35, roughness: 0.65, metalness: 0.45 });
 const rpgHerbMat = new THREE.MeshStandardMaterial({ color: 0x38d890, emissive: 0x106848, emissiveIntensity: 0.45, roughness: 0.55 });
 const rpgWarmSpriteMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
 
@@ -1644,7 +1660,7 @@ function buildInteractiveObject3D(obj){
     glow.position.y = 0.88; glow.scale.set(1.4, 1.4, 1);
     g.add(glow);
   } else if (k === 'ore_vein') {
-    const rock = new THREE.Mesh(rpgPropGeos.ore, matCrystal);
+    const rock = new THREE.Mesh(rpgPropGeos.ore, rpgOreMat);
     rock.position.y = 0.36;
     g.add(rock);
   } else if (k === 'herb_node') {
@@ -1663,9 +1679,13 @@ function buildInteractiveObject3D(obj){
     emberGlow.position.y = 0.96; emberGlow.scale.set(1.15, 1.15, 1);
     g.add(anvil, emberGlow);
   } else {
-    const gate = new THREE.Mesh(rpgPropGeos.gate, matCrystal);
-    gate.position.y = 1.1;
+    const gate = new THREE.Mesh(rpgPropGeos.gate, matRuin);
+    gate.position.y = 0.92;
+    gate.castShadow = true;
     g.add(gate);
+    const gateGlow = new THREE.Sprite(rpgWarmSpriteMat);
+    gateGlow.position.y = 1.6; gateGlow.scale.set(0.9, 0.9, 1);
+    g.add(gateGlow);
   }
   const [ox, , oz] = obj.pos || [0, 0, 0];
   g.position.set(ox, groundHeightAt(ox, oz), oz);
@@ -1857,6 +1877,14 @@ if (_initWorldId === 'aethergate_frontier') {
     [-21, -18, -15].forEach((cx, i) => { co.position.set(cx, by + 2.6, bz); co.rotation.y = Math.PI * 0.25; co.updateMatrix(); canopyInst.setMatrixAt(i, co.matrix); });
     canopyInst.instanceMatrix.needsUpdate = true;
     scene.add(canopyInst);
+    // 6 wooden support posts under canopies (1 instanced mesh, +1 draw call)
+    const postGeo = new THREE.CylinderGeometry(0.08, 0.09, 2.4, 6);
+    const postInst = new THREE.InstancedMesh(postGeo, matWood, 6);
+    const po = new THREE.Object3D();
+    let pi = 0;
+    for (const cx of [-21, -18, -15]) { for (const cz of [12.8, 15.2]) { po.position.set(cx, by + 1.2, cz); po.updateMatrix(); postInst.setMatrixAt(pi++, po.matrix); } }
+    postInst.instanceMatrix.needsUpdate = true;
+    scene.add(postInst);
     const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
     const lanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.18, 8, 8), lanternMat, 6);
     const lo = new THREE.Object3D();
@@ -2048,7 +2076,7 @@ const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.45, 0.6],   d: 12.8, y: 0.08, p: 0.24, px: -2.2, pz: 5.4 },
   observatory: { name: 'Starlight Observatory', t: [18, 5.2, 14],    d: 22.0, y: -0.65, p: 0.20, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.5, 14],   d: 13.0, y: 0.85, p: 0.22, px: -14.5, pz: 10.5 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.5, 14],   d: 11.2, y: 0.42, p: 0.20, px: -15.5, pz: 11.0 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -3517,6 +3545,7 @@ function appendChatMessage(m){
       expires: performance.now() + durMs,
     });
     while (liveBubbles.length > 10) liveBubbles.shift();
+    renderChatBubbles3D();
   }
 }
 window.sendWorldChat = async function(){
@@ -4052,20 +4081,20 @@ const RIG_GLB_MAP = {
 const _livingNpcs3D = [];
 function _makeQuestBadgeSprite(symbol, bgHex, label){
   const cv = document.createElement('canvas');
-  cv.width = 256; cv.height = 112;
+  cv.width = 174; cv.height = 76;
   const ctx = cv.getContext('2d');
   ctx.fillStyle = 'rgba(7,14,28,0.84)';
-  ctx.beginPath(); ctx.roundRect(14, 56, 228, 42, 12); ctx.fill();
-  ctx.strokeStyle = bgHex || '#fbbf24'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 20px system-ui,sans-serif'; ctx.textAlign = 'center';
-  ctx.fillText(String(label || 'NPC').slice(0, 18), 128, 84);
+  ctx.beginPath(); ctx.roundRect(10, 38, 155, 30, 9); ctx.fill();
+  ctx.strokeStyle = 'rgba(251,191,36,0.38)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 13px system-ui,sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(String(label || 'NPC').slice(0, 18), 87, 58);
   ctx.fillStyle = bgHex || '#fbbf24';
-  ctx.beginPath(); ctx.arc(128, 28, 22, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#07101f'; ctx.font = '900 28px system-ui,sans-serif';
-  ctx.fillText(symbol || '!', 128, 38);
+  ctx.beginPath(); ctx.arc(87, 19, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#07101f'; ctx.font = '900 19px system-ui,sans-serif';
+  ctx.fillText(symbol || '!', 87, 26);
   const tex = new THREE.CanvasTexture(cv);
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
-  sp.scale.set(2.0, 0.88, 1);
+  sp.scale.set(1.36, 0.60, 1);
   return sp;
 }
 window.speakNpcVoice = async function(text, voiceId){
