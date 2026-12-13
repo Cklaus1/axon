@@ -2184,8 +2184,10 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [0, 1.85, -1.6]; goalTarget = [0, 1.85, -1.6]; dist = 11.4; pitch = 0.18; yaw = 0.0;
-  if (typeof melGroup !== 'undefined' && melGroup) melGroup.visible = false;
+  target = [0, 1.25, -1.6]; goalTarget = [0, 1.25, -1.6]; dist = 13.6; pitch = 0.12; yaw = 0.0;
+  if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
+  if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
+  if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
   if (typeof playerGroup !== 'undefined' && playerGroup) playerGroup.visible = false;
   if (typeof bossGroup !== 'undefined' && bossGroup) bossGroup.visible = false;
   const stageGroup = new THREE.Group();
@@ -2300,7 +2302,7 @@ if (_initWorldId === 'taste_arena') {
   };
 
   function _escHtml(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
   function _renderTasteArenaHud(duel) {
@@ -2418,6 +2420,7 @@ if (_initWorldId === 'taste_arena') {
     if (dock) dock.style.display = 'none';
     const pill = document.getElementById('gameHudPill');
     if (pill) pill.style.display = 'none';
+    document.querySelectorAll('.action-dock').forEach(el => { el.style.display = 'none'; });
     window.tasteArenaNextDuel();
   };
   setTimeout(() => { if (window.__tasteArenaInit) window.__tasteArenaInit(); }, 180);
