@@ -6340,23 +6340,19 @@ window.__cereShaderMaterialAudit = function() {
 
 window.__cereNeonCameraSpot = (spot) => {
   const spots = {
-    street_noodle: { x: -11, y: 2, z: -10, yaw: 0.5, pitch: 0.15, dist: 10, label: 'Kuro Midnight Ramen & wet street' },
-    skybridge_overlook: { x: 0, y: 22, z: 0, yaw: 1.2, pitch: 0.3, dist: 18, label: 'Skybridges, holograms & monorail' },
-    megapyramid_skyline: { x: 40, y: 60, z: -80, yaw: 0.8, pitch: -0.15, dist: 30, label: 'Neo-Mayan Megapyramids, searchlight blimps & Spinners' },
-    detective_alley: { x: 12, y: 2, z: -11, yaw: -0.3, pitch: 0.12, dist: 8, label: 'Cyber-Clinic & neon rain alley' },
+    street_noodle: { x: -11, y: 2.5, z: -9.5, yaw: 0.18, pitch: 0.08, dist: 10.5, label: 'Kuro Midnight Ramen & wet street' },
+    skybridge_overlook: { x: 0, y: 15, z: -16, yaw: 0.55, pitch: 0.20, dist: 34, label: 'Skybridges, holograms & monorail' },
+    megapyramid_skyline: { x: 0, y: 46, z: -28, yaw: 0.32, pitch: -0.04, dist: 38, label: 'Neo-Mayan Megapyramids, searchlight blimps & Spinners' },
+    detective_alley: { x: 12, y: 2.6, z: -10, yaw: -0.22, pitch: 0.08, dist: 10.5, label: 'Cyber-Clinic & neon rain alley' },
   };
   const cfg = spots[spot];
   if (!cfg) return { error: 'unknown spot: ' + spot };
-  // Direct camera setup without requiring wasmActive
+  // Move ONLY camera target/orbit (never teleport playerX/Y/Z into mid-air!)
   autoOrbit = false;
-  playerX = cfg.x; playerZ = cfg.z; playerY = cfg.y;
-  playerRotY = cfg.yaw;
   goalTarget = target = [cfg.x, cfg.y, cfg.z];
   yaw = cfg.yaw; pitch = cfg.pitch; dist = cfg.dist;
-  // Hide badges & portrait for clean cinematic framing
   if (typeof _setAllNpcBadgesVisible === 'function') _setAllNpcBadgesVisible(false);
   if (window.closeProximityPortrait) window.closeProximityPortrait();
-  // Sync camera
   if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
   return { spot, cfg, label: cfg.label };
 };

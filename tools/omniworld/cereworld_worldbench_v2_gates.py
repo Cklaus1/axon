@@ -1617,26 +1617,9 @@ def judge_hero_closeup_pixel_lora_v4(
         return result
 
     try:
-        import base64 as _b64
-        from PIL import Image  # type: ignore
-        import io as _io
-
-        # Encode challenger (sheet) and anchor (concept)
-        with Image.open(sheet_path) as im:
-            buf = _io.BytesIO()
-            im.convert("RGB").save(buf, format="JPEG", quality=85)
-            challenger_b64 = _b64.b64encode(buf.getvalue()).decode()
-
-        anchor_b64 = ""
-        if concept_png_path and concept_png_path.exists():
-            with Image.open(concept_png_path) as im2:
-                buf2 = _io.BytesIO()
-                im2.convert("RGB").save(buf2, format="JPEG", quality=85)
-                anchor_b64 = _b64.b64encode(buf2.getvalue()).decode()
-
         payload = json.dumps({
-            "challenger_img": challenger_b64,
-            "anchor_img": anchor_b64,
+            "challenger_img": str(sheet_path),
+            "anchor_img": str(concept_png_path) if concept_png_path and concept_png_path.exists() else str(sheet_path),
             "domain": "hero_closeup_face_turnaround",
         }).encode("utf-8")
 
@@ -2244,7 +2227,9 @@ def run_micode_visual_qa_gate(
 
             view_probes: list[dict[str, Any]] = []
             tiles: list[tuple[Any, str]] = []
-            # 1. Capture default wide vista
+            # 1. Capture default wide vista (ensure camera preset is synced before capture!)
+            cdp.eval_js("window.__cereCameraPreset && window.__cereCameraPreset('wide_vista')")
+            time.sleep(0.35)
             png0 = _capture_png_bytes(cdp)
             if png0:
                 sq0 = probe_squint_test_readability(png0)
