@@ -67,7 +67,7 @@ CEREPACK_V3_OMNI = Path(
 RECEIPT_PATH = Path("/var/lib/axon-forge/telemetry/CEREPACK_V3_OMNI_RECEIPT.json")
 
 FP8_SLOTS = frozenset({"audio", "motion", "geo3d", "pose"})
-BF16_SLOTS = frozenset({"telemetry", "mask", "tabular"})
+BF16_SLOTS = frozenset({"telemetry", "mask", "tabular", "ocr", "emotion"})
 SENSITIVE_KEY_TOKENS = (
     "norm", "ln", "embed", "pos", "conv", "patch", "bias",
     "gamma", "ls1", "ls2", "cls_token", "register", "camera_token",

@@ -88,6 +88,9 @@ SEMANTIC_TASTE_PROTOTYPES: dict[str, str] = {
     "clean_segmented_interface": "clean well aligned desktop mobile interface cards buttons zero overlap crisp segmentation",
     "normal_structured_ledger": "consistent clean structured financial receipt metric ledger table normal expected rows",
     "anomalous_tabular_outlier": "extreme outlier anomaly spike irregular unexpected financial metric tabular row",
+    "dense_readable_document_ocr": "crisp high contrast readable document receipt text screen layout OCR typography",
+    "warm_expressive_vocal_emotion": "warm joyful enthusiastic friendly positive expressive human voice high valence",
+    "tense_frustrated_vocal_emotion": "angry frustrated stressed tense agitated negative human voice high arousal low valence",
 }
 
 
@@ -363,8 +366,8 @@ def _mine_real_telemetry_and_tables() -> tuple[list[tuple[list[float], str, floa
     return series_items, table_items
 
 
-def build_real_distill_dataset(device: str = "cuda:0") -> dict[str, Any]:
-    """Phase 2: Encode real media, telemetry, and tables with all 7 NVMe encoders + Qwen4 d=2048 targets."""
+def build_real_distill_dataset(device: str = "cuda:0", *, force_rebuild: bool = False) -> dict[str, Any]:
+    """Phase 2: Encode real media, telemetry, and tables with all 9 NVMe encoders + Qwen4 d=2048 targets."""
     import numpy as np
     from PIL import Image
     import soundfile as sf
@@ -383,6 +386,14 @@ def build_real_distill_dataset(device: str = "cuda:0") -> dict[str, Any]:
     prototypes = {k: q4_sem.encode_text(v) for k, v in SEMANTIC_TASTE_PROTOTYPES.items()}
 
     slots_data: dict[str, list[dict[str, Any]]] = {s: [] for s in SLOT_SPECS}
+    if not force_rebuild and DATASET_PT.is_file():
+        try:
+            prev = torch.load(str(DATASET_PT), map_location="cpu", weights_only=False)
+            for s, items in (prev.get("slots") or {}).items():
+                if s in slots_data and isinstance(items, list) and len(items) >= 4:
+                    slots_data[s] = items
+        except Exception:
+            pass
 
     media_files = sorted(p for p in MEDIA_ROOT.iterdir() if p.is_file())
     av_files = [p for p in media_files if p.suffix.lower() in (".wav", ".ogg", ".mp4", ".webm")]
@@ -399,82 +410,80 @@ def build_real_distill_dataset(device: str = "cuda:0") -> dict[str, Any]:
     )[:42]
 
     # --- SLOT 1: AUDIO (Real Qwen2.5-Omni Audio Tower + Real CLAP/AST/DSP Teacher) ---
-    from fusen_specialist_lanes import evaluate_audio_taste
-    from transformers import Qwen2_5OmniAudioEncoderConfig, WhisperFeatureExtractor
-    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniAudioEncoder
+    if not slots_data["audio"]:
+        from fusen_specialist_lanes import evaluate_audio_taste
+        from transformers import Qwen2_5OmniAudioEncoderConfig, WhisperFeatureExtractor
+        from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniAudioEncoder
 
-    aud_dir = SLOT_SPECS["audio"]["nvme_dir"]
-    fe = WhisperFeatureExtractor.from_pretrained(str(aud_dir), local_files_only=True)
-    aud_cfg = Qwen2_5OmniAudioEncoderConfig(**json.loads((aud_dir / "audio_config.json").read_text()))
-    aud_enc = Qwen2_5OmniAudioEncoder(aud_cfg)
-    aud_enc.load_state_dict(load_file(str(aud_dir / "model.safetensors"), device="cpu"), strict=True)
-    aud_enc = aud_enc.to(device=dev, dtype=torch.bfloat16).eval()
+        aud_dir = SLOT_SPECS["audio"]["nvme_dir"]
+        fe = WhisperFeatureExtractor.from_pretrained(str(aud_dir), local_files_only=True)
+        aud_cfg = Qwen2_5OmniAudioEncoderConfig(**json.loads((aud_dir / "audio_config.json").read_text()))
+        aud_enc = Qwen2_5OmniAudioEncoder(aud_cfg)
+        aud_enc.load_state_dict(load_file(str(aud_dir / "model.safetensors"), device="cpu"), strict=True)
+        aud_enc = aud_enc.to(device=dev, dtype=torch.bfloat16).eval()
 
-    with tempfile.TemporaryDirectory(prefix="cereomni_p2_aud_") as td:
-        td_path = Path(td)
-        decoys = _make_audio_decoys(td_path)
-        aud_jobs: list[tuple[Path, str | None, float | None, str, bool]] = [
-            (p, None, None, p.name, True) for p in av_files
-        ] + [(p, desc, sc, gk, False) for p, desc, sc, gk in decoys]
+        with tempfile.TemporaryDirectory(prefix="cereomni_p2_aud_") as td:
+            td_path = Path(td)
+            decoys = _make_audio_decoys(td_path)
+            aud_jobs: list[tuple[Path, str | None, float | None, str, bool]] = [
+                (p, None, None, p.name, True) for p in av_files
+            ] + [(p, desc, sc, gk, False) for p, desc, sc, gk in decoys]
 
-        for p, fixed_desc, fixed_score, gkey, is_real_media in aud_jobs:
-            try:
-                wav_p = td_path / f"{p.stem}_16k.wav"
-                proc = subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(wav_p)],
-                    capture_output=True, timeout=25,
-                )
-                if proc.returncode != 0 or not wav_p.exists() or wav_p.stat().st_size <= 44:
+            for p, fixed_desc, fixed_score, gkey, is_real_media in aud_jobs:
+                try:
+                    wav_p = td_path / f"{p.stem}_16k.wav"
+                    proc = subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(wav_p)],
+                        capture_output=True, timeout=25,
+                    )
+                    if proc.returncode != 0 or not wav_p.exists() or wav_p.stat().st_size <= 44:
+                        continue
+                    wav, sr = sf.read(str(wav_p), dtype="float32")
+                    if wav.ndim > 1:
+                        wav = wav.mean(axis=1)
+                    if len(wav) < 1600:
+                        continue
+                    wav = wav[: sr * 20]
+
+                    feats = fe(wav, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
+                    flen = int(feats["attention_mask"][0].sum().item())
+                    mel = feats["input_features"][0, :, :flen]
+                    with torch.no_grad():
+                        fl_t = torch.tensor([flen], dtype=torch.long, device=dev)
+                        ac_t = (fl_t - 1) // 2 + 1
+                        h = aud_enc(mel.to(device=dev, dtype=torch.bfloat16), feature_lens=fl_t, aftercnn_lens=ac_t).last_hidden_state
+                        h_pool = F.adaptive_avg_pool1d(h.float().transpose(0, 1).unsqueeze(0), 8).squeeze(0).transpose(0, 1).to(torch.bfloat16).cpu()
+
+                    if fixed_desc is not None and fixed_score is not None:
+                        desc = fixed_desc
+                        t_score = float(fixed_score)
+                    else:
+                        try:
+                            tr = evaluate_audio_taste(f"/v1/media/files/{p.name}", kind="auto", mode="fast", skip_neural=False)
+                            top_tags = ", ".join(t["label"] for t in (tr.get("audioset_top5") or [])[:3])
+                            desc = (
+                                f"{tr.get('kind', 'audio')} audio clip grade {tr.get('grade', 'B')} score {tr.get('taste_score', 75)} "
+                                f"tags {top_tags} {' '.join(tr.get('strengths', [])[:2])} {' '.join(tr.get('issues', [])[:2])}"
+                            ).strip()
+                            t_score = max(0.0, min(1.0, float(tr.get("taste_score", 75.0)) / 100.0))
+                        except Exception:
+                            desc = f"real audio track {p.stem.replace('_', ' ')}"
+                            t_score = 0.72
+
+                    slots_data["audio"].append({
+                        "id": gkey,
+                        "is_val": _stable_split_is_val(f"audio:{gkey}"),
+                        "feat": h_pool,
+                        "target_2048": q4_sem.encode_text(desc).to(torch.bfloat16),
+                        "taste_score": round(t_score, 4),
+                        "caption": desc,
+                    })
+                except Exception:
                     continue
-                wav, sr = sf.read(str(wav_p), dtype="float32")
-                if wav.ndim > 1:
-                    wav = wav.mean(axis=1)
-                if len(wav) < 1600:
-                    continue
-                wav = wav[: sr * 20]
 
-                # Real Qwen2.5-Omni Audio Tower encoding
-                feats = fe(wav, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
-                flen = int(feats["attention_mask"][0].sum().item())
-                mel = feats["input_features"][0, :, :flen]
-                with torch.no_grad():
-                    fl_t = torch.tensor([flen], dtype=torch.long, device=dev)
-                    ac_t = (fl_t - 1) // 2 + 1
-                    h = aud_enc(mel.to(device=dev, dtype=torch.bfloat16), feature_lens=fl_t, aftercnn_lens=ac_t).last_hidden_state
-                    # Compact temporal pooling to 8 tokens [8, 3584] for fast high-fidelity alignment
-                    h_pool = F.adaptive_avg_pool1d(h.float().transpose(0, 1).unsqueeze(0), 8).squeeze(0).transpose(0, 1).to(torch.bfloat16).cpu()
-
-                if fixed_desc is not None and fixed_score is not None:
-                    desc = fixed_desc
-                    t_score = float(fixed_score)
-                else:
-                    # Label real media via live CLAP + AST + DSP teacher (or fast DSP if media has short audio)
-                    try:
-                        tr = evaluate_audio_taste(f"/v1/media/files/{p.name}", kind="auto", mode="fast", skip_neural=False)
-                        top_tags = ", ".join(t["label"] for t in (tr.get("audioset_top5") or [])[:3])
-                        desc = (
-                            f"{tr.get('kind', 'audio')} audio clip grade {tr.get('grade', 'B')} score {tr.get('taste_score', 75)} "
-                            f"tags {top_tags} {' '.join(tr.get('strengths', [])[:2])} {' '.join(tr.get('issues', [])[:2])}"
-                        ).strip()
-                        t_score = max(0.0, min(1.0, float(tr.get("taste_score", 75.0)) / 100.0))
-                    except Exception:
-                        desc = f"real audio track {p.stem.replace('_', ' ')}"
-                        t_score = 0.72
-
-                slots_data["audio"].append({
-                    "id": gkey,
-                    "is_val": _stable_split_is_val(f"audio:{gkey}"),
-                    "feat": h_pool,  # [8, 3584] bf16
-                    "target_2048": q4_sem.encode_text(desc).to(torch.bfloat16),
-                    "taste_score": round(t_score, 4),
-                    "caption": desc,
-                })
-            except Exception:
-                continue
-
-    del aud_enc
-    if dev.startswith("cuda"):
-        torch.cuda.empty_cache()
+        del aud_enc
+        if dev.startswith("cuda"):
+            torch.cuda.empty_cache()
 
     # --- SLOT 2: MOTION (Real V-JEPA 2 ViT-L over real videos + static images) ---
     from transformers import VJEPA2Model, VJEPA2VideoProcessor
@@ -795,6 +804,100 @@ def build_real_distill_dataset(device: str = "cuda:0") -> dict[str, Any]:
     del tab_sd
     if dev.startswith("cuda"):
         torch.cuda.empty_cache()
+
+    # --- SLOT 8: OCR (Real GOT-OCR-2.0 Vision Tower + Projector) ---
+    ocr_dir = SLOT_SPECS["ocr"]["nvme_dir"]
+    if not slots_data["ocr"] and (ocr_dir / "model.safetensors").is_file():
+        from transformers import AutoProcessor, GotOcr2ForConditionalGeneration
+        oproc = AutoProcessor.from_pretrained(str(ocr_dir), local_files_only=True)
+        omod = GotOcr2ForConditionalGeneration.from_pretrained(str(ocr_dir), local_files_only=True, dtype=torch.bfloat16).to(dev).eval()
+        for ip in selected_imgs[:28]:
+            try:
+                im = Image.open(ip).convert("RGB")
+                px = oproc(im, return_tensors="pt")["pixel_values"].to(device=dev, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    vf = omod.model.vision_tower(px).last_hidden_state
+                    vp = omod.model.multi_modal_projector(vf)
+                    otok = F.adaptive_avg_pool1d(vp.float().transpose(1, 2), 16).transpose(1, 2)[0].to(torch.bfloat16).cpu()
+                bdesc, bsc = _describe_filename(ip)
+                is_ui_doc = any(k in ip.stem.lower() for k in ("omnisurface", "minotes", "audit", "suite", "pdf", "keep", "snap"))
+                odesc = (
+                    f"crisp high contrast readable document receipt UI text OCR typography {bdesc}"
+                    if is_ui_doc
+                    else f"visual 3D render scene sparse text {bdesc}"
+                )
+                slots_data["ocr"].append({
+                    "id": ip.name,
+                    "is_val": _stable_split_is_val(f"ocr:{ip.name}"),
+                    "feat": otok,
+                    "target_2048": q4_sem.encode_text(odesc).to(torch.bfloat16),
+                    "taste_score": round(0.92 if is_ui_doc else bsc * 0.85, 4),
+                    "caption": odesc,
+                })
+            except Exception:
+                continue
+        del omod
+        if dev.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    # --- SLOT 9: EMOTION (Real audEERING wav2vec2-emotion Arousal/Dominance/Valence) ---
+    from cereomni_sensory_bus import _classify_adv_mood
+    from transformers import Wav2Vec2Config, Wav2Vec2Model
+
+    emo_dir = SLOT_SPECS["emotion"]["nvme_dir"]
+    if (emo_dir / "model.safetensors").is_file():
+        emo_sd = load_file(str(emo_dir / "model.safetensors"), device="cpu")
+        w2v = Wav2Vec2Model(Wav2Vec2Config.from_pretrained(str(emo_dir), local_files_only=True))
+        w2v.load_state_dict({k[len("wav2vec2."):]: v for k, v in emo_sd.items() if k.startswith("wav2vec2.")}, strict=True)
+        w2v = w2v.to(device=dev, dtype=torch.bfloat16).eval()
+        dw = emo_sd["classifier.dense.weight"].float().to(dev)
+        db = emo_sd["classifier.dense.bias"].float().to(dev)
+        ow = emo_sd["classifier.out_proj.weight"].float().to(dev)
+        ob = emo_sd["classifier.out_proj.bias"].float().to(dev)
+
+        with tempfile.TemporaryDirectory(prefix="cereomni_p2_emo_") as td:
+            td_path = Path(td)
+            decoys = _make_audio_decoys(td_path)
+            emo_jobs = [(p, p.name) for p in av_files] + [(p, gk) for p, _, _, gk in decoys]
+            for p, gkey in emo_jobs:
+                try:
+                    wav_p = td_path / f"{p.stem}_e16.wav"
+                    r = subprocess.run(["ffmpeg", "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(wav_p)], capture_output=True, timeout=20)
+                    if r.returncode != 0 or not wav_p.exists() or wav_p.stat().st_size <= 44:
+                        continue
+                    wav, sr = sf.read(str(wav_p), dtype="float32")
+                    if wav.ndim > 1:
+                        wav = wav.mean(axis=1)
+                    if len(wav) < 1600:
+                        continue
+                    w_t = torch.from_numpy(wav[: sr * 20]).float()
+                    w_t = ((w_t - w_t.mean()) / (w_t.std(unbiased=False) + 1e-7)).unsqueeze(0).to(device=dev, dtype=torch.bfloat16)
+                    with torch.no_grad():
+                        seq = w2v(w_t).last_hidden_state
+                        p1024 = seq.float().mean(dim=1)
+                        adv = F.linear(torch.tanh(F.linear(p1024, dw, db)), ow, ob)[0].clamp(0.0, 1.0).tolist()
+                        arousal, dominance, valence = adv
+                        mood = _classify_adv_mood(arousal, dominance, valence)
+                        etok = F.adaptive_avg_pool1d(seq.float().transpose(1, 2), 8).transpose(1, 2)[0].to(torch.bfloat16).cpu()
+                    edesc = f"vocal affect mood {mood.replace('_', ' ')} arousal {arousal:.2f} dominance {dominance:.2f} valence {valence:.2f}"
+                    if "decoy_" in gkey and ("silent" in gkey or "clip" in gkey or "noise" in gkey or "hiss" in gkey):
+                        edesc = "broken noisy harsh non-speech audio artifact low valence defect"
+                        t_sc = 0.15
+                    else:
+                        t_sc = max(0.15, min(0.98, 0.35 + 0.55 * valence + 0.1 * dominance))
+                    slots_data["emotion"].append({
+                        "id": gkey,
+                        "is_val": _stable_split_is_val(f"emotion:{gkey}"),
+                        "feat": etok,
+                        "target_2048": q4_sem.encode_text(edesc).to(torch.bfloat16),
+                        "taste_score": round(t_sc, 4),
+                        "caption": edesc,
+                    })
+                except Exception:
+                    continue
+        del w2v, emo_sd, dw, db, ow, ob
+        if dev.startswith("cuda"):
+            torch.cuda.empty_cache()
 
     # Ensure every slot has >= 2 val samples (rebalance only if a tiny slot got < 2 val by hash)
     summary_counts: dict[str, dict[str, int]] = {}

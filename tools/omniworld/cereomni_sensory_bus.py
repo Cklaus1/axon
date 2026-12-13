@@ -127,6 +127,26 @@ SLOT_SPECS: dict[str, dict[str, Any]] = {
         "weights_file": "clf.safetensors",
         "est_vram_gb": 0.05,
     },
+    "ocr": {
+        "slot_index": 8,
+        "label": "Dense Document & Receipt OCR (GOT-OCR-2.0)",
+        "d_in": 1024,
+        "proj_hidden": 3072,
+        "nas_dir": NAS_ROOT / "stepfun-ai--GOT-OCR-2.0-hf",
+        "nvme_dir": NVME_SLOTS_ROOT / "slot8_ocr_got_ocr2",
+        "weights_file": "model.safetensors",
+        "est_vram_gb": 1.07,
+    },
+    "emotion": {
+        "slot_index": 9,
+        "label": "Vocal Emotion Affect (wav2vec2-emotion Arousal/Dominance/Valence)",
+        "d_in": 1024,
+        "proj_hidden": 3072,
+        "nas_dir": NAS_ROOT / "audeering--wav2vec2-large-robust-12-ft-emotion-msp-dim",
+        "nvme_dir": NVME_SLOTS_ROOT / "slot9_emotion_wav2vec2",
+        "weights_file": "model.safetensors",
+        "est_vram_gb": 0.32,
+    },
 }
 
 
@@ -484,6 +504,24 @@ def extract_slot_to_nvme(slot: str, *, force: bool = False) -> dict[str, Any]:
             }
             save_file(reg_tensors, str(out_dir / "reg.safetensors"))
             (out_dir / "reg_config.json").write_text(json.dumps(reg_ck.get("config", {}), indent=2))
+
+    elif slot == "ocr":
+        with safe_open(str(nas_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                t = f.get_tensor(k)
+                tensors[k] = (t.to(torch.bfloat16) if t.is_floating_point() else t).contiguous()
+        for cfg_name in ("config.json", "generation_config.json", "preprocessor_config.json", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json"):
+            if (nas_dir / cfg_name).is_file():
+                shutil.copy2(nas_dir / cfg_name, out_dir / cfg_name)
+
+    elif slot == "emotion":
+        with safe_open(str(nas_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                t = f.get_tensor(k)
+                tensors[k] = (t.to(torch.bfloat16) if t.is_floating_point() else t).contiguous()
+        for cfg_name in ("config.json", "preprocessor_config.json", "vocab.json"):
+            if (nas_dir / cfg_name).is_file():
+                shutil.copy2(nas_dir / cfg_name, out_dir / cfg_name)
 
     save_file(tensors, str(weights_out))
     size_bytes = weights_out.stat().st_size
@@ -1240,6 +1278,167 @@ def _encode_tabular_slot_torch(
     }
 
 
+def _classify_adv_mood(arousal: float, dominance: float, valence: float) -> str:
+    """Map continuous audEERING Arousal/Dominance/Valence (0..1) to an interpretable vocal mood."""
+    if valence < 0.42:
+        if arousal >= 0.56:
+            return "angry_or_frustrated" if dominance >= 0.50 else "anxious_or_stressed"
+        return "sad_or_discouraged"
+    if valence >= 0.58:
+        if arousal >= 0.56:
+            return "excited_or_joyful"
+        return "warm_calm_content"
+    return "energetic_focused" if arousal >= 0.58 else "calm_neutral"
+
+
+def _encode_ocr_slot_torch(media_path: Path, device: str, *, extract_text: bool = False, max_new_tokens: int = 160) -> dict[str, Any]:
+    """Run real GOT-OCR-2.0 vision_tower + projector (1024 -> 2048) + optional live OCR text extraction."""
+    from PIL import Image
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoProcessor, GotOcr2ForConditionalGeneration
+
+    dev = validate_device(device)
+    slot_dir = SLOT_SPECS["ocr"]["nvme_dir"]
+    if not (slot_dir / "model.safetensors").is_file():
+        raise FileNotFoundError("Slot 8 ocr weights not extracted yet — run --extract-all")
+
+    t0 = time.time()
+    if media_path.suffix.lower() in (".mp4", ".webm", ".mov", ".mkv"):
+        with tempfile.TemporaryDirectory(prefix="cereomni_ocr_") as td:
+            f1 = Path(td) / "o0.jpg"
+            subprocess.run(["ffmpeg", "-y", "-i", str(media_path), "-frames:v", "1", str(f1)], check=True, capture_output=True, timeout=20)
+            im = Image.open(f1).convert("RGB")
+    else:
+        im = Image.open(media_path).convert("RGB")
+
+    proc = AutoProcessor.from_pretrained(str(slot_dir), local_files_only=True)
+    model = GotOcr2ForConditionalGeneration.from_pretrained(str(slot_dir), local_files_only=True, dtype=torch.bfloat16).to(dev).eval()
+    inputs = proc(im, return_tensors="pt")
+    px = inputs["pixel_values"].to(device=dev, dtype=torch.bfloat16)
+
+    ocr_text = ""
+    with torch.no_grad():
+        v_feat = model.model.vision_tower(px).last_hidden_state
+        v_proj = model.model.multi_modal_projector(v_feat)  # [1, 256, 1024]
+        ocr_toks = F.adaptive_avg_pool1d(v_proj.float().transpose(1, 2), 64).transpose(1, 2).to(torch.bfloat16)  # [1, 64, 1024]
+        raw_shape = list(ocr_toks.shape)
+        norm_val = float(ocr_toks.float().norm(dim=-1).mean().item())
+        pooled = ocr_toks.float().mean(dim=1)[0]
+        if extract_text:
+            gen_in = {k: (v.to(device=dev, dtype=torch.bfloat16) if v.is_floating_point() else v.to(dev)) for k, v in inputs.items()}
+            gen_ids = model.generate(
+                **gen_in,
+                do_sample=False,
+                tokenizer=proc.tokenizer,
+                stop_strings="<|im_end|>",
+                max_new_tokens=max(16, min(384, int(max_new_tokens))),
+            )
+            ocr_text = proc.decode(gen_ids[0, gen_in["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+    proj_meta = _project_and_score_slot("ocr", ocr_toks, dev)
+
+    del model
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    return {
+        "ok": True,
+        "slot": "ocr",
+        "device": dev,
+        "weights_source": "cerepack_v3_omni_bf16" if (CEREPACK_V3_SENSORY / "sensory_manifest.json").is_file() else "nvme_bf16",
+        "raw_shape": raw_shape,
+        **proj_meta,
+        "mean_token_norm": round(norm_val, 3),
+        "pooled_head8": [round(float(v), 4) for v in pooled[:8].tolist()],
+        "ocr_text": ocr_text,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
+def _encode_emotion_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
+    """Run real audEERING wav2vec2-emotion (1024 -> 2048) + Arousal/Dominance/Valence vocal affect."""
+    import soundfile as sf
+    import torch
+    import torch.nn.functional as F
+    from transformers import Wav2Vec2Config, Wav2Vec2Model
+
+    dev = validate_device(device)
+    slot_dir = SLOT_SPECS["emotion"]["nvme_dir"]
+    if not (slot_dir / "model.safetensors").is_file():
+        raise FileNotFoundError("Slot 9 emotion weights not extracted yet — run --extract-all")
+
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="cereomni_emo_") as td:
+        wav_path = Path(td) / "e16k.wav"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(wav_path)],
+            check=True, capture_output=True, timeout=30,
+        )
+        wav, sr = sf.read(str(wav_path), dtype="float32")
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if len(wav) < 800:
+        raise ValueError("Audio clip too short for vocal emotion analysis")
+    wav = wav[: sr * 25]
+    # Zero-mean unit-variance waveform normalization matching Wav2Vec2FeatureExtractor
+    w_t = torch.from_numpy(wav).float()
+    w_t = (w_t - w_t.mean()) / (w_t.std(unbiased=False) + 1e-7)
+    w_t = w_t.unsqueeze(0).to(device=dev, dtype=torch.bfloat16)
+
+    sd, weights_src = _load_slot_state_dict("emotion")
+    cfg = Wav2Vec2Config.from_pretrained(str(slot_dir), local_files_only=True)
+    w2v = Wav2Vec2Model(cfg)
+    w2v_sd = {k[len("wav2vec2."):]: v for k, v in sd.items() if k.startswith("wav2vec2.")}
+    w2v.load_state_dict(w2v_sd, strict=True)
+    w2v = w2v.to(device=dev, dtype=torch.bfloat16).eval()
+
+    with torch.no_grad():
+        seq = w2v(w_t).last_hidden_state  # [1, T, 1024]
+        pooled_1024 = seq.float().mean(dim=1)  # [1, 1024]
+        # Official audEERING RegressionHead: Linear(1024,1024) -> tanh -> Linear(1024,3)
+        h = torch.tanh(F.linear(
+            pooled_1024,
+            sd["classifier.dense.weight"].float().to(dev),
+            sd["classifier.dense.bias"].float().to(dev),
+        ))
+        adv = F.linear(
+            h,
+            sd["classifier.out_proj.weight"].float().to(dev),
+            sd["classifier.out_proj.bias"].float().to(dev),
+        )[0].clamp(0.0, 1.0).tolist()
+        arousal, dominance, valence = [round(float(x), 4) for x in adv]
+        mood = _classify_adv_mood(arousal, dominance, valence)
+        emo_toks = F.adaptive_avg_pool1d(seq.float().transpose(1, 2), 8).transpose(1, 2).to(torch.bfloat16)  # [1, 8, 1024]
+        raw_shape = list(emo_toks.shape)
+        norm_val = float(emo_toks.float().norm(dim=-1).mean().item())
+        pooled = pooled_1024[0]
+
+    proj_meta = _project_and_score_slot("emotion", emo_toks, dev)
+
+    del w2v, sd
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    return {
+        "ok": True,
+        "slot": "emotion",
+        "device": dev,
+        "weights_source": weights_src,
+        "raw_shape": raw_shape,
+        **proj_meta,
+        "mean_token_norm": round(norm_val, 3),
+        "pooled_head8": [round(float(v), 4) for v in pooled[:8].tolist()],
+        "emotion": {
+            "arousal": arousal,
+            "dominance": dominance,
+            "valence": valence,
+            "mood": mood,
+        },
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Router-Friendly Status + Subprocess Bridges (Strict CUDA_VISIBLE_DEVICES=0)
 # ---------------------------------------------------------------------------
@@ -1333,6 +1532,16 @@ def handle_rpc_request(req: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(rows, list):
             raise ValueError("tabular slot requires 2D numeric list 'rows'")
         return _encode_tabular_slot_torch(rows, dev, task=str(req.get("task") or "clf"))
+    if slot == "ocr":
+        p = _resolve_media_path(str(req.get("url") or req.get("path") or ""))
+        return _encode_ocr_slot_torch(
+            p, dev,
+            extract_text=bool(req.get("extract_text", False)),
+            max_new_tokens=int(req.get("max_new_tokens", 160)),
+        )
+    if slot == "emotion":
+        p = _resolve_media_path(str(req.get("url") or req.get("path") or ""))
+        return _encode_emotion_slot_torch(p, dev)
     raise ValueError(f"Unhandled slot: {slot}")
 
 
@@ -1367,7 +1576,7 @@ def run_self_test() -> dict[str, Any]:
     if not checks["safety_guards_refused"]:
         wrong_acc += 1
 
-    # 2. All 7 projectors shape check -> exact d_hidden=2048 + learnable boundary tokens
+    # 2. All 9 projectors shape check -> exact d_hidden=2048 + learnable boundary tokens
     _, BusCls = build_sensory_bus_modules()
     torch.manual_seed(2048)
     bus = BusCls(d_hidden=D_HIDDEN).eval()
@@ -1379,16 +1588,18 @@ def run_self_test() -> dict[str, Any]:
         "pose": torch.randn(2, 48, 1024),
         "mask": torch.randn(2, 64, 256),
         "tabular": torch.randn(2, 10, 192),
+        "ocr": torch.randn(2, 64, 1024),
+        "emotion": torch.randn(2, 8, 1024),
     }
     prefix, spans = bus.build_multimodal_prefix(raw_feats)
-    expected_toks = (12 + 2) + (16 + 2) + (65 + 2) + (8 + 2) + (48 + 2) + (64 + 2) + (10 + 2)
-    checks["all_7_slots_project_to_2048"] = (
+    expected_toks = (12 + 2) + (16 + 2) + (65 + 2) + (8 + 2) + (48 + 2) + (64 + 2) + (10 + 2) + (64 + 2) + (8 + 2)
+    checks["all_9_slots_project_to_2048"] = (
         prefix is not None
         and list(prefix.shape) == [2, expected_toks, D_HIDDEN]
-        and len(spans) == 7
+        and len(spans) == 9
         and torch.isfinite(prefix).all().item()
     )
-    if not checks["all_7_slots_project_to_2048"]:
+    if not checks["all_9_slots_project_to_2048"]:
         wrong_acc += 1
 
     # 3. Exact zero-drift bypass when inactive AND at zero-init gate
@@ -1401,7 +1612,7 @@ def run_self_test() -> dict[str, Any]:
         drift_bypass == 0.0
         and meta_bypass["bypassed"] is True
         and drift_init == 0.0
-        and len(meta_init["active_slots"]) == 7
+        and len(meta_init["active_slots"]) == 9
     )
     if not checks["zero_drift_bypass_and_init"]:
         wrong_acc += 1
@@ -1459,13 +1670,16 @@ def run_gpu0_live_smoke() -> dict[str, Any]:
         "slot6_mask": _encode_mask_slot_torch(img_file, dev),
         "slot7_tabular_clf": _encode_tabular_slot_torch(sample_rows, dev, task="clf"),
         "slot7_tabular_reg": _encode_tabular_slot_torch(sample_rows, dev, task="reg"),
+        "slot8_ocr": _encode_ocr_slot_torch(img_file, dev, extract_text=True, max_new_tokens=64),
+        "slot9_emotion": _encode_emotion_slot_torch(vid_file, dev),
         "gpu0_free_mib_after": _gpu0_free_mib(),
     }
     keys = (
         "slot1_audio", "slot2_motion", "slot3_geo3d", "slot4_telemetry",
         "slot5_pose", "slot6_mask", "slot7_tabular_clf", "slot7_tabular_reg",
+        "slot8_ocr", "slot9_emotion",
     )
-    out["all_7_slots_ok"] = all(out[k].get("ok") for k in keys)
+    out["all_9_slots_ok"] = all(out[k].get("ok") for k in keys)
     return out
 
 
@@ -1492,7 +1706,7 @@ def main() -> int:
     if args.smoke_gpu0:
         res = run_gpu0_live_smoke()
         print(json.dumps(res, indent=2))
-        return 0 if res.get("all_7_slots_ok") else 1
+        return 0 if res.get("all_9_slots_ok") else 1
     if args.rpc_json:
         req = json.loads(args.rpc_json)
         print(json.dumps(handle_rpc_request(req)))

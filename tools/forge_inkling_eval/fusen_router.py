@@ -10616,7 +10616,12 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"audio/taste: {exc}"}).encode("utf-8"))
                 return
-            elif self.path in ("/v1/cereworld/sensory-bus/encode", "/v1/cereworld/sensory-bus/forecast"):
+            elif self.path in (
+                "/v1/cereworld/sensory-bus/encode",
+                "/v1/cereworld/sensory-bus/forecast",
+                "/v1/cereworld/sensory-bus/ocr",
+                "/v1/cereworld/sensory-bus/emotion",
+            ):
                 raw_in = self.rfile.read(length)
                 try:
                     body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
@@ -10629,6 +10634,11 @@ def make_handler(engine: FusenRouterEngine):
                     payload = dict(body) if isinstance(body, dict) else {}
                     if self.path.endswith("/forecast"):
                         payload["slot"] = "telemetry"
+                    elif self.path.endswith("/ocr"):
+                        payload["slot"] = "ocr"
+                        payload.setdefault("extract_text", True)
+                    elif self.path.endswith("/emotion"):
+                        payload["slot"] = "emotion"
                     assert_safe_text(json.dumps(payload))
                     res = run_slot_via_venv(payload)
                     self._send(200, "application/json", json.dumps(res).encode("utf-8"))
