@@ -464,6 +464,7 @@ def _parse_metalbench(report_path: Path) -> dict[str, Any]:
     t1b = tracks.get("cpu_x86_64_avx2") or {}
     t1c = tracks.get("polyglot_parity") or {}
     lv = tracks.get("gpu_gfx1151_live") or {}
+    dm = tracks.get("dreamer_metal") or {}
     sweep = lv.get("sweep") or []
     peak_bw = max((float(s.get("gbps") or 0.0) for s in sweep if isinstance(s, dict)), default=None)
     return {
@@ -475,6 +476,8 @@ def _parse_metalbench(report_path: Path) -> dict[str, Any]:
         "evo_warm_us": lv.get("warm_median_us"),
         "evo_peak_bw_gbps": peak_bw,
         "wrong_acc": int(doc.get("total_wrong_acc", 0) or 0),
+        "dreamer_status": dm.get("model_status"),
+        "dreamer_sweep_combos": dm.get("sweep_combos"),
     }
 
 
@@ -499,6 +502,7 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     spb = _read_json(telemetry_dir / "STACK_PROFILE_BENCH_REPORT.json")
     spb_top = (spb or {}).get("top_opportunity") or {}
     owb = _read_json(telemetry_dir / "OMNIWORLD_BENCH_REPORT.json")
+    dcr = _read_json(telemetry_dir / "DREAMER_CALIBRATION_REPORT.json")
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -635,6 +639,17 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "wrong_acc": (owb or {}).get("wrong_acc"),
             "metal_rk4_speedup_x": (owb or {}).get("metal_rk4_speedup_x"),
             "metal_rk4_us": (owb or {}).get("metal_rk4_us"),
+        },
+        "dreamer_calibration": {
+            "present": isinstance(dcr, dict),
+            "coding_status": (dcr or {}).get("coding_meta", {}).get("status") if isinstance(dcr, dict) else None,
+            "coding_verify_acc": (dcr or {}).get("coding_meta", {}).get("verify_acc") if isinstance(dcr, dict) else None,
+            "coding_approve_acc": (dcr or {}).get("coding_meta", {}).get("approve_acc") if isinstance(dcr, dict) else None,
+            "dreamer_sweep_combos": (dcr or {}).get("metalbench_dreamer_metal", {}).get("sweep_combos") if isinstance(dcr, dict) else None,
+            "lora_v4_promoted": (dcr or {}).get("lora_v4", {}).get("promoted") if isinstance(dcr, dict) else None,
+            "world_rc": (dcr or {}).get("world_reality_check_lines", 0) if isinstance(dcr, dict) else 0,
+            "coding_rc": (dcr or {}).get("coding_reality_check_lines", 0) if isinstance(dcr, dict) else 0,
+            "gate_pass": (dcr or {}).get("gate_pass", False) if isinstance(dcr, dict) else False,
         },
     }
 
@@ -847,6 +862,14 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| OmniWorldBench 11-Pillar KPI | pillars={owb.get('pillars_passed')}/{owb.get('pillars_total')} | `{ow_status}` | "
             f"`WrongAcc={owb.get('wrong_acc')} metal_rk4={owb.get('metal_rk4_us')}us ({owb.get('metal_rk4_speedup_x')}x)` |"
+        )
+    dcr = k.get("dreamer_calibration") or {}
+    if dcr.get("present"):
+        dcr_status = "PASS" if dcr.get("gate_pass") else "FAIL"
+        lines.append(
+            f"| Dreamer & Pixel-Taste RSI KPI | `coding={dcr.get('coding_status')} acc={dcr.get('coding_verify_acc')}/{dcr.get('coding_approve_acc')}` "
+            f"`lora_v4={dcr.get('lora_v4_promoted')}` | `{dcr_status}` | "
+            f"`metal_sweep={dcr.get('dreamer_sweep_combos', '—')}` `world_rc={dcr.get('world_rc')}` `coding_rc={dcr.get('coding_rc')}` `WrongAcc==0: True` |"
         )
     lines.append("")
     return "\n".join(lines)

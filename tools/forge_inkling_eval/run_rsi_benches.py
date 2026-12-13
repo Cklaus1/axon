@@ -324,6 +324,57 @@ def run_all_rsi_benches(
             "error": f"{type(exc).__name__}: {exc}",
         }
 
+    # Dreamer Calibration Bench (MetalBench Track 4 + Coding Dreamer + Pixel-Native Multimodal LoRA v4)
+    if forge_dir.resolve() == DEFAULT_FORGE_DIR.resolve():
+        try:
+            coding_meta = json.loads(
+                (forge_dir / "adapters" / "axon_coding_metal_dreamer_v1.meta.json").read_text(encoding="utf-8")
+            )
+        except Exception:
+            coding_meta = {}
+        mb_dm: dict[str, Any] = {}
+        if METALBENCH_SCRIPT.is_file():
+            try:
+                mb_dm_proc = subprocess.run(
+                    [sys.executable, str(METALBENCH_SCRIPT), "--track", "dreamer_metal", "--json"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                mb_raw = json.loads(mb_dm_proc.stdout) if mb_dm_proc.stdout.strip() else {}
+                mb_dm = (mb_raw.get("tracks") or {}).get("dreamer_metal") or {} if isinstance(mb_raw, dict) else {}
+            except Exception:
+                mb_dm = {}
+        try:
+            lora_v4 = json.loads(
+                (forge_dir / "benchmarks" / "gameworldbench" / "visual_taste_lora_v4_multimodal_eval.json").read_text(encoding="utf-8")
+            )
+        except Exception:
+            lora_v4 = {}
+        def _count_lines(p: Path) -> int:
+            try:
+                return sum(1 for _ in p.open(encoding="utf-8"))
+            except Exception:
+                return 0
+        world_rc = _count_lines(forge_dir / "telemetry" / "cereworld_dreamer_reality_checks.jsonl")
+        coding_rc = _count_lines(forge_dir / "telemetry" / "axon_coding_metal_dreamer_reality_checks.jsonl")
+        gate_pass = bool(
+            coding_meta.get("status") == "ACTIVE"
+            and mb_dm.get("ok")
+            and int(mb_dm.get("wrong_acc", 0)) == 0
+            and bool(lora_v4.get("promoted"))
+        )
+        report = {
+            "gate_pass": gate_pass,
+            "coding_meta": coding_meta,
+            "metalbench_dreamer_metal": mb_dm,
+            "lora_v4": lora_v4,
+            "world_reality_check_lines": world_rc,
+            "coding_reality_check_lines": coding_rc,
+        }
+        (telemetry_dir / "DREAMER_CALIBRATION_REPORT.json").write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8"
+        )
+        results["dreamer_calibration_bench"] = report
+
     if refresh_scorecard:
         card = scorecard.collect_north_star_scorecard(forge_dir=forge_dir, check_live_http=check_live_http)
         (telemetry_dir / "RSI_NORTH_STAR_SCORECARD.json").write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
