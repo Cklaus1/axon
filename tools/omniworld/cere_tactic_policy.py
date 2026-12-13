@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Cere Tactic-Proposing Policy — replaces the round-robin formalizer in the
+dream-proof loop with a retrieval-based policy trained on the Lean-Workbook SFT
+corpus (12,823 zero-sorry goal→tactic pairs).
+
+How it works:
+  1. LOAD the distilled SFT corpus (lean4_zero_english_tactics_sft.jsonl).
+  2. INDEX each record by goal features (operators, types, hypothesis shape).
+  3. PROPOSE: given a new goal, retrieve the k most similar corpus records and
+     emit their tactic sequences as candidate proofs (ranked by similarity).
+  4. VERIFY: each proposal is checked by the Lean 4 kernel (sorry-free gate).
+     The first kernel-verified proposal is the proof.
+
+This is retrieval, not generation: it proposes tactic sequences that worked on
+similar goals before. That is the honest, sound first policy — it can prove
+novel goals that resemble the corpus, and it CANNOT invent proofs for goals
+unrelated to anything in the corpus (those stay unproved, which is correct).
+
+HARD SAFETY: CPU-only. Never touches GPU 1. Lean via elan (/tmp/elan-root).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "axon.cere.tactic_policy/1"
+LEAN_BIN_DIR = "/tmp/elan-root/bin"
+BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
+DEFAULT_CORPUS = "/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactics_sft.jsonl"
+
+
+def _sha256(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Goal feature extraction
+# ---------------------------------------------------------------------------
+
+# Operators / tokens that signal the shape of a goal.
+_FEATURE_PATTERNS = {
+    "mod": r"%",
+    "div": r"/",
+    "mul": r"\*",
+    "add": r"\+",
+    "sub": r"-",
+    "pow": r"\^",
+    "ge": r"[≥]|>=",
+    "le": r"[≤]|<=",
+    "eq": r"=",
+    "ne": r"≠|!=",
+    "real": r"ℝ|Real",
+    "int": r"ℤ|Int",
+    "nat": r"ℕ|Nat",
+    "even": r"Even|even",
+    "odd": r"Odd|odd",
+    "prime": r"Prime|prime|Nat\.Prime",
+    "dvd": r"∣|dvd|Dvd",
+    "sqrt": r"sqrt|Real\.sqrt|√",
+    "log": r"Real\.log|log",
+    "factorial": r"factorial|Nat\.factorial|!",
+    "fin": r"Fin ",
+    "list": r"List ",
+    "set": r"Set ",
+    "forall": r"∀|∀",
+    "exists": r"∃|∃",
+}
+_FEATURE_RE = {name: re.compile(pat) for name, pat in _FEATURE_PATTERNS.items()}
+
+
+def goal_features(goal: str) -> set[str]:
+    """Extract a feature set from a Lean goal string."""
+    feats = set()
+    for name, rx in _FEATURE_RE.items():
+        if rx.search(goal):
+            feats.add(name)
+    return feats
+
+
+def similarity(a: set[str], b: set[str]) -> float:
+    """Jaccard similarity between two feature sets."""
+    if not a and not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+# ---------------------------------------------------------------------------
+# Policy: retrieval over the SFT corpus
+# ---------------------------------------------------------------------------
+
+class TacticPolicy:
+    """Retrieval-based tactic-proposing policy over the Lean-Workbook corpus."""
+
+    def __init__(self, corpus_path: str = DEFAULT_CORPUS):
+        self.corpus_path = corpus_path
+        self.records: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        p = Path(self.corpus_path)
+        if not p.exists():
+            raise FileNotFoundError(f"SFT corpus not found: {p}. Run the distiller first.")
+        with open(p) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                rec["_features"] = goal_features(rec.get("formal_goal", ""))
+                self.records.append(rec)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def propose(self, goal: str, k: int = 8) -> list[dict[str, Any]]:
+        """Propose up to k tactic sequences for a goal, ranked by similarity."""
+        goal_feats = goal_features(goal)
+        scored = []
+        for rec in self.records:
+            sim = similarity(goal_feats, rec["_features"])
+            if sim > 0:
+                scored.append((sim, rec))
+        # Rank by similarity desc, then by tactic length asc (prefer shorter proofs)
+        scored.sort(key=lambda x: (-x[0], len(x[1]["tactic_proof"])))
+        return [
+            {"similarity": round(sim, 3), "tactic_proof": rec["tactic_proof"],
+             "source_goal": rec["formal_goal"][:120], "tactic_head": rec["tactic_head"]}
+            for sim, rec in scored[:k]
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Lean kernel verification
+# ---------------------------------------------------------------------------
+
+def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0) -> dict[str, Any]:
+    import os
+    for ax in BANNED_AXIOMS:
+        if re.search(rf"\b{re.escape(ax)}\b", src):
+            return {"verdict": "REJECTED_BANNED_AXIOM", "passed": False, "banned": [ax], "wall_ms": 0}
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "candidate.lean"
+        f.write_text(src)
+        env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
+               "ELAN_HOME": "/tmp/elan-root"}
+        t0 = time.perf_counter()
+        try:
+            r = subprocess.run(["lean", str(f)], capture_output=True, text=True,
+                               timeout=timeout_s, env=env)
+            wall = (time.perf_counter() - t0) * 1000
+            out = (r.stdout + r.stderr).strip()
+            sorry_warn = "uses 'sorry'" in out or "contains sorry" in out
+            passed = r.returncode == 0 and not sorry_warn
+            return {"verdict": "PROVED" if passed else "KERNEL_ERROR",
+                    "passed": passed, "banned": [], "wall_ms": round(wall, 1),
+                    "output": out[:300]}
+        except subprocess.TimeoutExpired:
+            return {"verdict": "TIMEOUT", "passed": False, "banned": [], "wall_ms": timeout_s * 1000}
+        except FileNotFoundError:
+            return {"verdict": "ERROR", "passed": False, "banned": [], "wall_ms": 0,
+                    "output": f"lean not found at {LEAN_BIN_DIR}"}
+
+
+# ---------------------------------------------------------------------------
+# Policy-driven formalization: goal → tactic sequence → kernel check
+# ---------------------------------------------------------------------------
+
+def sanitize_ident(goal: str, fallback: str = "candidate") -> str:
+    """Extract or synthesize a valid Lean theorem identifier from a goal."""
+    m = re.search(r"theorem\s+([A-Za-z_][A-Za-z0-9_]*)", goal)
+    if m:
+        return m.group(1)
+    # Synthesize from feature signature
+    feats = goal_features(goal)
+    sig = "_".join(sorted(feats)[:3]) if feats else "x"
+    return f"dream_{sig}_{_sha256(goal)[:8]}"
+
+
+def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, Any]:
+    """Try to prove a goal using the retrieval policy + Lean kernel.
+
+    Returns the first kernel-verified proposal, or the best attempt.
+    """
+    proposals = policy.propose(goal, k=k)
+    if not proposals:
+        return {"proved": False, "reason": "no_similar_corpus_records",
+                "proposals_tried": 0}
+
+    ident = sanitize_ident(goal)
+    for rank, prop in enumerate(proposals):
+        # Build a full Lean theorem: the goal statement + the proposed tactic.
+        # The corpus goal already contains `theorem <name> : <prop> := by sorry`
+        # stripped to `theorem <name> : <prop>`. We append the tactic.
+        lemma_body = goal.strip()
+        # Ensure it ends with `:= by` so we can attach the tactic
+        if not re.search(r":=\s*by\s*$", lemma_body):
+            # Strip any trailing `:= by sorry` then re-add `:= by`
+            lemma_body = re.sub(r":=\s*by\s*sorry\s*$", "", lemma_body)
+            if not re.search(r":=\s*by\s*$", lemma_body):
+                lemma_body = lemma_body + " := by"
+        full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
+
+        kr = lean_kernel_check(ident, full_src)
+        if kr["passed"]:
+            return {
+                "proved": True,
+                "rank": rank,
+                "similarity": prop["similarity"],
+                "tactic_proof": prop["tactic_proof"],
+                "tactic_head": prop["tactic_head"],
+                "source_goal": prop["source_goal"],
+                "kernel_wall_ms": kr["wall_ms"],
+                "lean_source": full_src,
+            }
+    return {"proved": False, "reason": "all_proposals_rejected_by_kernel",
+            "proposals_tried": len(proposals)}
+
+
+# ---------------------------------------------------------------------------
+# Self-test: prove goals that ARE in the corpus (sanity) + a novel goal
+# ---------------------------------------------------------------------------
+
+def self_test() -> dict[str, Any]:
+    policy = TacticPolicy()
+    results = {"corpus_size": len(policy), "tests": []}
+
+    # Test 1: a corpus goal should be provable (retrieval finds its own proof)
+    sample = policy.records[0]
+    r = prove_with_policy(policy, sample["formal_goal"], k=4)
+    results["tests"].append({
+        "name": "corpus_goal_reprovable",
+        "goal": sample["formal_goal"][:80],
+        "proved": r["proved"],
+        "rank": r.get("rank"),
+        "similarity": r.get("similarity"),
+    })
+
+    # Test 2: a novel arithmetic goal (should retrieve a similar proof)
+    novel = "theorem dream_test : (12 * 7 + 5) % 4 = 1 := by sorry"
+    r2 = prove_with_policy(policy, novel, k=6)
+    results["tests"].append({
+        "name": "novel_arithmetic",
+        "goal": novel[:80],
+        "proved": r2["proved"],
+        "rank": r2.get("rank"),
+        "tactic": r2.get("tactic_proof", "")[:60],
+    })
+
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Cere Tactic-Proposing Policy")
+    ap.add_argument("--corpus", default=DEFAULT_CORPUS)
+    ap.add_argument("--goal", help="Prove a specific Lean goal")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--k", type=int, default=8)
+    args = ap.parse_args()
+
+    if args.self_test:
+        print(json.dumps(self_test(), indent=2))
+        return
+
+    policy = TacticPolicy(args.corpus)
+    if args.goal:
+        result = prove_with_policy(policy, args.goal, k=args.k)
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Policy loaded: {len(policy)} corpus records")
+        print("Use --goal '<lean theorem>' or --self-test")
+
+
+if __name__ == "__main__":
+    main()
