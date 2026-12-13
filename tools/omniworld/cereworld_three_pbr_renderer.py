@@ -93,7 +93,7 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 }
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0x1f364d, 0.0082);
+scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : 0x1e2b3c), 0.0068);
 
 const camera = new THREE.PerspectiveCamera(48, window.innerWidth / Math.max(1, window.innerHeight), 0.15, 360);
 camera.position.set(0, 5.2, 13.5);
@@ -1197,7 +1197,7 @@ const contactShadowTex = (function(){
   const t = new THREE.CanvasTexture(cv);
   return t;
 })();
-const contactShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.56 });
+const contactShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.72 });
 const contactShadowGeo = new THREE.PlaneGeometry(1.55, 1.55);
 contactShadowGeo.rotateX(-Math.PI / 2);
 const contactShadowsInst = new THREE.InstancedMesh(contactShadowGeo, contactShadowMat, 12);
@@ -1408,7 +1408,7 @@ const starterCar = addSpawnedMesh('car', _carInitX, _carInitZ, [0.86, 0.14, 0.18
 starterCar.isStarter = true;
 starterCar.rotY = _carInitRot;
 starterCar.obj3d.rotation.y = starterCar.rotY;
-starterCar.obj3d.visible = (_initWorldId !== 'zen_sanctuary');
+starterCar.obj3d.visible = (_initWorldId === 'sunset_speedway');
 lastBuiltEnt = starterCar;
 
 gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
@@ -1448,7 +1448,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   starterCar.obj3d = carWrap;
   starterCar.obj3d.position.set(starterCar.x, groundHeightAt(starterCar.x, starterCar.z), starterCar.z);
   starterCar.obj3d.rotation.y = starterCar.rotY;
-  starterCar.obj3d.visible = (_initWorldId !== 'zen_sanctuary');
+  starterCar.obj3d.visible = (_initWorldId === 'sunset_speedway');
   starterCar.obj3d.userData.spawnEnt = starterCar;
   scene.add(starterCar.obj3d);
 });
@@ -1568,7 +1568,7 @@ function buildEnemy3D(enemy){
       modelWrap.traverse((child) => {
         if (child.isMesh && child.material) {
           const m = child.material;
-          if (m.emissive) { m.emissive.setHex(0x8b0000); m.emissiveIntensity = Math.max(m.emissiveIntensity || 0, 0.18); }
+          if (m.emissive) { m.emissive.setHex(0x3f141c); m.emissiveIntensity = 0.45; }
         }
       });
     };
@@ -1682,6 +1682,26 @@ function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
   g.rotation.x = -pitch;
   scene.add(g);
   activeVfx.push({ kind: 'proj', mesh: g, from: fromPos.clone(), to: toPos.clone(), age: 0, maxAge: 0.44 });
+}
+
+function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
+  const N = 14;
+  const arr = new Float32Array(N * 3);
+  const vels = [];
+  const backX = -Math.sin(rotY), backZ = -Math.cos(rotY);
+  for (let i = 0; i < N; i++) {
+    arr[i * 3] = exX + (Math.random() - 0.5) * 0.18;
+    arr[i * 3 + 1] = exY + Math.random() * 0.06;
+    arr[i * 3 + 2] = exZ + (Math.random() - 0.5) * 0.18;
+    const spd = 3.8 + Math.random() * 2.6 + Math.abs(speed) * 0.06;
+    vels.push([backX * spd + (Math.random() - 0.5) * 0.7, 0.15 + Math.random() * 0.25, backZ * spd + (Math.random() - 0.5) * 0.7]);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+  const col = speed > 20 ? 0x38bdf8 : 0xff7b1a;
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: 0.34, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  scene.add(pts);
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.38 });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -2301,8 +2321,8 @@ function enterVehicle(ent){
   playerRig.visible = false;
   // Snap smoothly into Rocket-League / Forza arcade chase camera behind the rear bumper!
   yaw = ent.rotY + Math.PI;
-  pitch = 0.23;
-  dist = 8.0;
+  pitch = 0.16;
+  dist = 5.4;
   goalTarget = [ent.x, groundHeightAt(ent.x, ent.z) + 1.35, ent.z];
   target = goalTarget.slice();
   const bar = document.getElementById('driveBar');
@@ -4050,6 +4070,12 @@ function animate(now){
         const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
         drivingEnt.x = Math.cos(ang) * clampedR;
         drivingEnt.z = Math.sin(ang) * clampedR;
+        // Track-tangent wall-slide: smoothly align heading with the oval tangent
+        const tanRot = Math.atan2(-Math.sin(ang), Math.cos(ang));
+        let diffR = tanRot - drivingEnt.rotY;
+        while (diffR > Math.PI) diffR -= Math.PI * 2;
+        while (diffR < -Math.PI) diffR += Math.PI * 2;
+        drivingEnt.rotY += diffR * Math.min(1, dt * 6.5);
       }
     }
     const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
@@ -4076,11 +4102,11 @@ function animate(now){
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
     yaw += dYaw * Math.min(1, dt * 4.5);
     goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
-    // Glowing nitro exhaust sparks at speed (no pillar, tight twin amber/cyan)
+    // Glowing nitro exhaust sparks at speed (tight rearward twin burst, never floating above roof)
     if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 6) !== Math.floor((tSec - dt) * 6)) {
       const exX = drivingEnt.x - Math.sin(drivingEnt.rotY) * 2.15;
       const exZ = drivingEnt.z - Math.cos(drivingEnt.rotY) * 2.15;
-      spawnHitSparksVfx(new THREE.Vector3(exX, carY + 0.35, exZ), driveSpeed > 20 ? 0x38bdf8 : 0xff7b1a, true);
+      spawnCarExhaustVfx(exX, carY + 0.30, exZ, drivingEnt.rotY, driveSpeed);
     }
     const spEl = document.getElementById('driveSpeed');
     if (spEl) spEl.textContent = Math.round(Math.abs(driveSpeed) * 9.5) + ' km/h';

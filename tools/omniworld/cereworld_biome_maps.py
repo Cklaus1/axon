@@ -343,14 +343,15 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   const lilyMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.65 });
   const lanternGlow = new THREE.MeshBasicMaterial({ color: 0xfef08a });
 
-  // Vermilion Torii Shrine Gate prominently framing the vista ahead of spawn at (0, -7)
+  // Vermilion Torii Shrine Gate framing the sunlit pagoda, slightly back for clean composition
   const torii = new THREE.Group();
-  torii.position.set(0, groundHeightAt(0, -7), -7);
-  const colL = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 7.6, 12), vermilion); colL.position.set(-3.4, 3.8, 0);
-  const colR = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 7.6, 12), vermilion); colR.position.set(3.4, 3.8, 0);
-  const lintelTop = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.72, 1.15), darkRoof); lintelTop.position.set(0, 7.7, 0);
-  const lintelMid = new THREE.Mesh(new THREE.BoxGeometry(9.2, 0.55, 0.75), vermilion); lintelMid.position.set(0, 7.1, 0);
-  const tieBeam = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.42, 0.52), vermilion); tieBeam.position.set(0, 5.8, 0);
+  torii.position.set(0, groundHeightAt(0, -11.5), -11.5);
+  const toriiMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.55, metalness: 0.06 });
+  const colL = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 6.0, 12), toriiMat); colL.position.set(-3.4, 3.0, 0);
+  const colR = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 6.0, 12), toriiMat); colR.position.set(3.4, 3.0, 0);
+  const lintelTop = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.72, 1.15), darkRoof); lintelTop.position.set(0, 6.1, 0);
+  const lintelMid = new THREE.Mesh(new THREE.BoxGeometry(9.2, 0.55, 0.75), toriiMat); lintelMid.position.set(0, 5.5, 0);
+  const tieBeam = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.42, 0.52), toriiMat); tieBeam.position.set(0, 4.4, 0);
   torii.add(colL, colR, lintelTop, lintelMid, tieBeam);
   root.add(torii);
 
@@ -385,7 +386,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
 
   // 3-Tier Cedar Pagoda Shrine at (0, -22)
   const pagoda = new THREE.Group();
-  pagoda.position.set(0, groundHeightAt(0, -22), -22);
+  pagoda.position.set(0, groundHeightAt(0, -22) - 0.12, -22);
   const base = new THREE.Mesh(new THREE.BoxGeometry(11.0, 1.4, 11.0), stone); base.position.y = 0.7;
   pagoda.add(base);
   for (let t = 0; t < 3; t++) {

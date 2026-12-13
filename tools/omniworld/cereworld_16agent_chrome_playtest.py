@@ -418,10 +418,10 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
     time.sleep(0.2)
     # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge roll)
     cdp.eval_js("window.goRoom('arena');")
-    time.sleep(0.6)
+    time.sleep(0.9)
     # Trigger initial fight so t1 is ALREADY inside the Obsidian Arena facing Korrath
     cdp.eval_js("window.rpgFight('boss_arena_champion', 'basic_strike');")
-    time.sleep(0.45)
+    time.sleep(0.5)
     cdp.eval_js(
         "document.getElementById('gameDrawer')?.classList.remove('open'); "
         "document.getElementById('minimapWrap')?.classList.remove('open');"
@@ -480,6 +480,13 @@ def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
     _wait_omni_ready(cdp, wait_glb=False)
+    # Wait up to 2.5s for #btnEditorHub to become visible (RBAC fetch timing flake)
+    _btn_ready = False
+    for _ in range(25):
+        if cdp.eval_js("(() => { const b = document.getElementById('btnEditorHub'); return !!b && getComputedStyle(b).display !== 'none' && b.offsetParent !== null; })()"):
+            _btn_ready = True
+            break
+        time.sleep(0.1)
     cdp.click_selector("#btnEditorHub")
     time.sleep(0.35)
     ed_open = cdp.eval_js(
