@@ -7807,6 +7807,45 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"engagement/dashboard: {exc}"}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/taste-arena/duels":
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    category = str((qs.get("category") or ["all"])[0])
+                    biome = str((qs.get("biome") or ["taste_arena"])[0])
+                    mode = str((qs.get("mode") or ["hot_or_not"])[0])
+                    count = int((qs.get("count") or ["3"])[0])
+                    from cereworld_taste_arena import get_duel_batch  # type: ignore[import-not-found]
+                    out = get_duel_batch(category=category, biome=biome, mode=mode, count=count)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    exc_name = type(exc).__name__
+                    if exc_name == "TasteArenaPolicyError":
+                        self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    elif isinstance(exc, ValueError):
+                        self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    else:
+                        self._send(500, "application/json", json.dumps({"error": f"taste-arena/duels: {exc}"}).encode("utf-8"))
+            elif self.path.split("?", 1)[0] == "/v1/taste-arena/leaderboard":
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    qs = _up.parse_qs(_up.urlsplit(self.path).query)
+                    biome = str((qs.get("biome") or ["taste_arena"])[0])
+                    category = str((qs.get("category") or ["all"])[0])
+                    voter = str((qs.get("voter") or ["cklaus"])[0])
+                    from cereworld_taste_arena import get_arena_leaderboard  # type: ignore[import-not-found]
+                    out = get_arena_leaderboard(biome=biome, category=category, voter=voter)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except Exception as exc:
+                    exc_name = type(exc).__name__
+                    if exc_name == "TasteArenaPolicyError":
+                        self._send(403, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    elif isinstance(exc, ValueError):
+                        self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                    else:
+                        self._send(500, "application/json", json.dumps({"error": f"taste-arena/leaderboard: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds/lobby" or self.path.startswith("/v1/worlds/lobby?"):
                 try:
                     _ensure_omniworld_path()
@@ -10592,6 +10631,36 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/ui-grounding: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/taste-arena/vote":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_taste_arena import submit_taste_vote  # type: ignore[import-not-found]
+                    res = submit_taste_vote(
+                        category=str(body.get("category") or "all"),
+                        target_biome=str(body.get("target_biome") or "taste_arena"),
+                        option_ids=body.get("option_ids") if isinstance(body.get("option_ids"), list) else None,
+                        winner_id=str(body.get("winner_id") or ""),
+                        mode=str(body.get("mode") or "hot_or_not"),
+                        hot_verdict=body.get("hot_verdict"),
+                        reason=str(body.get("reason") or ""),
+                        voter=str(body.get("voter") or "cklaus"),
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    exc_name = type(exc).__name__
+                    if exc_name == "TasteArenaPolicyError":
+                        self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                    elif isinstance(exc, ValueError):
+                        self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                    else:
+                        self._send(500, "application/json", json.dumps({"error": f"taste-arena/vote: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/audio/taste":
                 raw_in = self.rfile.read(length)

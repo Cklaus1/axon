@@ -378,6 +378,48 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
                 },
             ],
         },
+        "taste_arena": {
+            "world_id": "taste_arena",
+            "title": "Taste Arena (Hot or Not)",
+            "gameplay_type": "3D Taste Gallery & A/B Arena",
+            "description": (
+                "Compare 2 soundtracks, 2-4 rotating 3D characters, landmarks & VFX in Hot-or-Not or A/B duels "
+                "to earn Gold/XP and grow CereWorld Taste TKG."
+            ),
+            "release_date": "2026-12-13",
+            "version": "v1.0",
+            "owner_id": "cklaus",
+            "members": {"cklaus": "owner"},
+            "default_shard": "shard_1",
+            "shards": {
+                "shard_1": {
+                    "shard_id": "shard_1",
+                    "label": "Main Tasting Hall",
+                    "visibility": "public",
+                    "creator_id": "cklaus",
+                    "capacity": 24,
+                },
+            },
+            "active_sessions": {},
+            "reviews": [],
+            "invites": {},
+            "favorites": ["cklaus"],
+            "playtime_minutes": {"cklaus": 15.0},
+            "ai_agents_count": 4,
+            "max_server_size": 24,
+            "total_visits": 42,
+            "content_maturity": "All Ages",
+            "voice_chat_enabled": True,
+            "supported_devices": ["Desktop WebGL2", "Mobile"],
+            "updated_at": "2026-12-13",
+            "changelog": [
+                {
+                    "version": "v1.0",
+                    "date": "2026-12-13",
+                    "notes": "Launch 3D Taste Arena with Soundtrack Duel, 2-4 Character Turntables, Hot-or-Not & Bradley-Terry Elo",
+                },
+            ],
+        },
     }
 
 

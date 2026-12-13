@@ -334,6 +334,42 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
             "entities": [],
             "spawn_catalog": ["house", "tree", "fountain", "bridge", "crystal", "avatar"],
         },
+        {
+            "world_id": "taste_arena",
+            "title": "Taste Arena (Hot or Not)",
+            "description": "Playable 3D Taste Gallery: compare soundtracks, 2-4 rotating 3D characters, sculpted landmarks, and VFX styles to earn Gold, XP, and train CereWorld Taste TKG.",
+            "default_atmos_idx": 0,
+            "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
+            "ui": {
+                "accent": "#fbbf24",
+                "panel_bg": "rgba(7,12,22,.86)",
+                "hud_density": "minimal",
+                "portrait_engine": "zimage_turbo",
+                "brand_label": "TASTE ARENA",
+            },
+            "zones": [
+                {"id": "sanctum", "label": "Taste Gallery", "target": [0, 2.0, 0], "yaw": 0.0, "pitch": 0.18, "dist": 14.5},
+            ],
+            "camera_modes": {
+                "allowed": ["3rd_person", "free_orbit"],
+                "default": "free_orbit",
+            },
+            "camera_framing": {"target": [0, 2.0, 0], "yaw": 0.0, "pitch": 0.18, "dist": 14.5},
+            "feature_flags": {
+                **DEFAULT_FEATURE_FLAGS,
+                "survival_building": False,
+                "prompt_bar": True,
+                "epistemic_rumors": False,
+                "wfc_dungeon": False,
+                "ghost_futures": False,
+                "vehicle_driving": False,
+            },
+            "assets": {
+                "mel_hero": "/v1/media/files/melete_guardian_hero.glb",
+            },
+            "entities": [],
+            "spawn_catalog": ["avatar", "crystal"],
+        },
     ]
     return {p["world_id"]: validate_worldpack(p) for p in raw_packs}
 
