@@ -1217,8 +1217,8 @@ def judge_audio_blind_ab(
     if float(c_res.get("clap_margin", 0.0)) < 0.04:
         defects.append(f"Weak CLAP semantic quality margin ({c_res.get('clap_margin', 0.0)})")
     mus_subs = c_res.get("musicality_subscores") or {}
-    if isinstance(mus_subs, dict):
-        for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism"):
+    if kind == "music" and isinstance(mus_subs, dict):
+        for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism", "genre_fit"):
             if sk in mus_subs and float(mus_subs[sk]) < 7.5:
                 defects.append(f"Music subscore {sk}={float(mus_subs[sk]):.1f}/10 (<7.5 AAA floor)")
 

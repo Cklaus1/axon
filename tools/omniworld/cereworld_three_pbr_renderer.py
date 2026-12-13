@@ -4667,6 +4667,7 @@ window.spawnLivingNpc3D = function(npc, optPos){
 (async function hydrateWorldLivingNpcs(){
   try {
     const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
+    if (wid === 'zen_sanctuary' || wid === 'taste_arena') return;
     const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs');
     if (!r.ok) return;
     const d = await r.json();
@@ -5137,14 +5138,14 @@ function animate(now){
     melGroup.rotation.y += dYaw * Math.min(1, dt * 3.0);
     melGroup.rotation.z = Math.sin(tSec * 1.45) * 0.055;
     melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.024, 1.0);
-    melGroup.position.y = melActor.y + Math.sin(tSec * 2.1) * 0.055;
+    melGroup.position.y = melActor.y + Math.sin(tSec * 2.1) * 0.10;
     drawRiggedHuman(melGroup, tSec * 1.8, 0.0, dt);
     // 4 luminous golden-emerald arcane orbs orbiting smoothly around Aurelia's spell-weaving hands
     if (!window._aureliaOrbs) {
       window._aureliaOrbs = [];
-      const orbGeo = new THREE.SphereGeometry(0.09, 10, 10);
+      const orbGeo = new THREE.SphereGeometry(0.145, 10, 10);
       for (let oi = 0; oi < 4; oi++) {
-        const om = new THREE.Mesh(orbGeo, new THREE.MeshBasicMaterial({ color: oi % 2 === 0 ? 0x34d399 : 0xfde047, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false }));
+        const om = new THREE.Mesh(orbGeo, new THREE.MeshBasicMaterial({ color: oi % 2 === 0 ? 0x34d399 : 0xfde047, transparent: true, opacity: 0.96, blending: THREE.AdditiveBlending, depthWrite: false }));
         scene.add(om);
         window._aureliaOrbs.push(om);
       }
@@ -5153,7 +5154,7 @@ function animate(now){
       const om = window._aureliaOrbs[oi];
       om.visible = melGroup.visible;
       const oa = tSec * 1.85 + oi * (Math.PI * 0.5);
-      const orad = 0.95 + Math.sin(tSec * 2.4 + oi) * 0.16;
+      const orad = 1.15 + Math.sin(tSec * 2.6 + oi) * 0.22;
       om.position.set(melActor.x + Math.cos(oa) * orad, melActor.y + 1.15 + Math.sin(oa * 1.5 + oi) * 0.34, melActor.z + Math.sin(oa) * orad);
     }
   }
@@ -5164,12 +5165,12 @@ function animate(now){
     if (boss.userData._recoilT && boss.userData._recoilT > 0) {
       boss.userData._recoilT = Math.max(0, boss.userData._recoilT - dt);
       const rNorm = boss.userData._recoilT / 0.72;
-      boss.rotation.x = -0.26 * Math.sin(rNorm * Math.PI);
+      boss.rotation.x = -0.34 * Math.sin(rNorm * Math.PI);
       boss.rotation.z = 0.16 * Math.sin(rNorm * Math.PI * 2.0);
       boss.traverse(o => {
         if (o.isMesh && o.material && o.material.emissive) {
           o.material.emissive.setHex(rNorm > 0.08 ? 0xff4500 : 0x3f141c);
-          o.material.emissiveIntensity = rNorm > 0.08 ? (0.45 + rNorm * 1.65) : 0.45;
+          o.material.emissiveIntensity = rNorm > 0.08 ? (0.45 + rNorm * 2.2) : 0.45;
         }
       });
     } else {
@@ -5279,10 +5280,11 @@ function animate(now){
     if (fms && fms.length >= 2) {
       const flameIntensity = Math.abs(driveSpeed) > 4.0 ? Math.min(1.0, (Math.abs(driveSpeed) - 4.0) / 14.0) : 0.0;
       const flicker = 0.74 + Math.sin(tSec * 38.0) * 0.26;
+      const flick = 0.72 + 0.36 * Math.sin(tSec * 29.0);
       for (let fi = 0; fi < fms.length; fi++) {
         const fm = fms[fi];
         fm.material.opacity = flameIntensity * (fi % 2 === 1 ? 0.72 : 0.48) * flicker;
-        fm.scale.set(0.75 + flameIntensity * 0.25, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker);
+        fm.scale.set(0.75 + flameIntensity * 0.25 * flick, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker * flick);
       }
     }
     const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);

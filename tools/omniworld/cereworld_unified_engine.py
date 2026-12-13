@@ -398,14 +398,14 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:16px;left:16px;z-index:22;display:flex;align-items:center;background:linear-gradient(90deg,rgba(7,12,22,0.84),rgba(7,12,22,0.34)) !important;border:none !important;border-left:3px solid rgba(251,191,36,0.92) !important;border-radius:6px !important;padding:8px 16px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:14px !important;font-size:14px !important;color:#f8fafc;backdrop-filter:blur(10px);box-shadow:0 8px 26px rgba(0,0,0,0.48);transition:bottom .16s ease}
+#gameHudPill{position:fixed;bottom:16px;left:16px;z-index:22;display:flex;align-items:center;background:rgba(7,12,22,0.88) !important;border:1px solid rgba(251,191,36,0.38) !important;border-left:3px solid rgba(251,191,36,0.95) !important;border-radius:9px !important;padding:8px 16px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:14px !important;font-size:14px !important;color:#f8fafc;backdrop-filter:blur(10px);box-shadow:0 8px 26px rgba(0,0,0,0.48);transition:bottom .16s ease}
 #hudRes{display:none}
 
 body.editor-open #gameHudPill{bottom:62px}
 #gameHudPill .gh-hp{color:#f8fafc !important;font-size:14px !important;font-weight:800 !important;letter-spacing:0.02em;text-shadow:0 1px 5px rgba(0,0,0,0.95)}
 #gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:128px !important;height:10px !important;background:rgba(4,8,16,0.75) !important;border:1px solid rgba(251,191,36,0.55) !important;border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 4px rgba(0,0,0,0.7)}
 #gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#10b981,#34d399 58%,#fbbf24) !important;border-radius:999px;box-shadow:0 0 10px rgba(52,211,153,0.65);transition:width .18s ease}
-#gameHudPill .gh-gold{color:#fde047 !important;font-size:14px !important;font-weight:800 !important;padding-left:12px !important;border-left:1px solid rgba(251,191,36,0.35) !important;text-shadow:0 1px 5px rgba(0,0,0,0.95)}
+#gameHudPill .gh-gold{color:#fde047 !important;font-size:14px !important;font-weight:800 !important;padding-left:12px !important;padding-right:12px !important;border-left:1px solid rgba(251,191,36,0.35) !important;border-right:1px solid rgba(255,255,255,0.22) !important;text-shadow:0 1px 5px rgba(0,0,0,0.95)}
 #gameHudPill button{background:rgba(10,16,28,0.55) !important;color:#fde68a !important;border:1px solid rgba(251,191,36,0.36) !important;border-radius:50% !important;width:30px !important;height:30px !important;padding:0 !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;cursor:pointer}
 #gameHudPill button:hover,#gameHudPill button.active{border-color:#fde047 !important;color:#fff !important}
 #minimapWrap{position:fixed;top:54px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
