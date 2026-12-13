@@ -2790,6 +2790,10 @@ const ZONE_URLS = {
   arena: '/v1/media/files/bgm_arena.ogg',
   speedway: '/v1/media/files/bgm_speedway.ogg',
   zen: '/v1/media/files/bgm_zen.ogg',
+  neon_noir: '/v1/media/files/bgm_neon_noir.ogg',
+  neon_skybridge: '/v1/media/files/bgm_neon_skybridge.ogg',
+  neon_pursuit: '/v1/media/files/bgm_neon_pursuit.ogg',
+  neon_rooftop: '/v1/media/files/bgm_neon_rooftop.ogg',
 };
 const SFX_URLS = { sword_slash: '/v1/media/files/sfx_sword_slash.ogg', spell_cast: '/v1/media/files/sfx_spell_cast.ogg', chest_open: '/v1/media/files/sfx_chest_open.ogg', level_up: '/v1/media/files/sfx_level_up.ogg', car_rev: '/v1/media/files/sfx_car_rev.ogg' };
 const ZONE_MUSIC_SCALES = {
@@ -2799,6 +2803,10 @@ const ZONE_MUSIC_SCALES = {
   arena:       { tempoMs: 320, wave: 'sawtooth', notes: [146.8, 146.8, 174.6, 146.8, 220.0, 196.0, 174.6, 130.8] }, // D Minor battle drums
   speedway:    { tempoMs: 260, wave: 'sawtooth', notes: [220.0, 261.6, 329.6, 392.0, 440.0, 392.0, 329.6, 261.6] }, // A Minor synthwave racing
   zen:         { tempoMs: 820, wave: 'sine',     notes: [293.7, 329.6, 392.0, 440.0, 587.3, 440.0, 392.0, 329.6] }, // D Pentatonic shakuhachi
+  neon_noir:      { tempoMs: 540, wave: 'sawtooth', notes: [174.6, 196.0, 220.0, 261.6, 293.7, 261.6, 220.0, 196.0] }, // F Minor noir synth
+  neon_skybridge: { tempoMs: 480, wave: 'sawtooth', notes: [220.0, 261.6, 329.6, 392.0, 440.0, 392.0, 329.6, 261.6] }, // A Minor aerial pulse
+  neon_pursuit:   { tempoMs: 240, wave: 'sawtooth', notes: [146.8, 174.6, 196.0, 220.0, 261.6, 220.0, 196.0, 174.6] }, // D Minor chase bass
+  neon_rooftop:   { tempoMs: 620, wave: 'sine',     notes: [261.6, 329.6, 392.0, 493.9, 587.3, 493.9, 392.0, 329.6] }, // C Lydian skyline ambient
 };
 function ensureAudio(){
   if (audioMuted) return null;
@@ -4431,6 +4439,7 @@ window.switchWorldPack = function(wid){
       window.__chatCfg = wp.chat || { chat_bubbles: true, bubble_duration_s: 6 };
       if (wp.world_id === 'sunset_speedway') { applyAtmosphere(1); activeMusicZone = 'speedway'; }
       else if (wp.world_id === 'zen_sanctuary') { applyAtmosphere(2); activeMusicZone = 'zen'; }
+      else if (wp.world_id === 'neon_harbor') { applyAtmosphere(3); activeMusicZone = 'neon_noir'; }
       const brand = document.getElementById('tbBrand');
       if (brand && wp.name) brand.textContent = wp.name.toUpperCase();
     }
@@ -6276,6 +6285,20 @@ window.__cereShaderMaterialAudit = function() {
     custom_shader_count: (shaderTypes.ShaderMaterial || 0) + (shaderTypes.RawShaderMaterial || 0),
     material_types: shaderTypes,
   };
+};
+
+window.__cereNeonCameraSpot = (spot) => {
+  if (!window.__cereWasmBridge || !window.__cereWasmBridge.wasmActive) return { error: 'wasm not ready' };
+  const spots = {
+    street_noodle: { x: -11, y: 2, z: -10, yaw: 0.5 },
+    skybridge_overlook: { x: 0, y: 26, z: 0, yaw: 1.2 },
+    megapyramid_skyline: { x: 40, y: 60, z: -80, yaw: 0.8 },
+    detective_alley: { x: 12, y: 2, z: -11, yaw: -0.3 },
+  };
+  const cfg = spots[spot];
+  if (!cfg) return { error: 'unknown spot: ' + spot };
+  if (window.__cereCameraPreset) window.__cereCameraPreset('neon_' + spot);
+  return { spot, cfg };
 };
 
 })();

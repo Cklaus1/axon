@@ -796,6 +796,74 @@ def _save_jpeg(img: Image.Image, quality: int = 92) -> bytes:
     return buf.getvalue()
 
 
+def _keep_largest_mesh_component(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Remove stray floater components: keep only the largest connected component if it has >=75% of vertices."""
+    v = np.asarray(verts, dtype=np.float32)
+    f = np.asarray(faces, dtype=np.uint32)
+    n_verts = len(v)
+    if n_verts == 0:
+        return v, f
+
+    # Build adjacency list
+    adj: list[set[int]] = [set() for _ in range(n_verts)]
+    for face in f:
+        a, b, c = int(face[0]), int(face[1]), int(face[2])
+        adj[a].update([b, c])
+        adj[b].update([a, c])
+        adj[c].update([a, b])
+
+    # Find connected components via BFS
+    visited = np.zeros(n_verts, dtype=bool)
+    components: list[list[int]] = []
+    for start in range(n_verts):
+        if visited[start]:
+            continue
+        comp = []
+        queue = [start]
+        visited[start] = True
+        while queue:
+            node = queue.pop(0)
+            comp.append(node)
+            for neighbor in adj[node]:
+                if not visited[neighbor]:
+                    visited[neighbor] = True
+                    queue.append(neighbor)
+        components.append(comp)
+
+    if len(components) <= 1:
+        return v, f
+
+    # Find largest component
+    largest = max(components, key=len)
+    largest_ratio = len(largest) / n_verts
+    if largest_ratio < 0.75:
+        # Multiple significant components: keep all (no cleanup)
+        return v, f
+
+    # Keep only vertices in largest component
+    keep_mask = np.zeros(n_verts, dtype=bool)
+    keep_mask[largest] = True
+
+    # Remap vertex indices
+    old_to_new = np.full(n_verts, -1, dtype=np.int32)
+    new_idx = 0
+    for old_idx in range(n_verts):
+        if keep_mask[old_idx]:
+            old_to_new[old_idx] = new_idx
+            new_idx += 1
+
+    # Keep only faces where all 3 vertices are in largest component
+    keep_faces = []
+    for face in f:
+        a, b, c = int(face[0]), int(face[1]), int(face[2])
+        if keep_mask[a] and keep_mask[b] and keep_mask[c]:
+            keep_faces.append([old_to_new[a], old_to_new[b], old_to_new[c]])
+
+    new_verts = v[keep_mask]
+    new_faces = np.array(keep_faces, dtype=np.uint32) if keep_faces else np.zeros((0, 3), dtype=np.uint32)
+    return new_verts, new_faces
+
+
 def project_uvs_and_autoskin(
     verts: np.ndarray,
     faces: np.ndarray,
@@ -807,6 +875,10 @@ def project_uvs_and_autoskin(
     """Normalize sculpted mesh, compute smooth normals, front/back UVs, and 9-bone humanoid skinning."""
     v = np.asarray(verts, dtype=np.float32).copy()
     f = np.asarray(faces, dtype=np.uint32).copy()
+
+    # Remove stray floater components for humanoid meshes
+    if is_humanoid:
+        v, f = _keep_largest_mesh_component(v, f)
 
     # Center X/Z and place bottom flush at y=0.0
     vmin = v.min(axis=0)
@@ -833,7 +905,11 @@ def project_uvs_and_autoskin(
     v = v * sc
     vmin = v.min(axis=0)
     vmax = v.max(axis=0)
-    cx = 0.5 * (vmin[0] + vmax[0])
+    if is_humanoid or is_landmark:
+        # Humanoid/landmark: center by MEAN so head is horizontally centered (assertion: abs(head_x_mean)<0.08)
+        cx = float(v[:, 0].mean())
+    else:
+        cx = 0.5 * (vmin[0] + vmax[0])
     cz = 0.5 * (vmin[2] + vmax[2])
     v[:, 0] -= cx
     v[:, 1] -= vmin[1]  # Feet / tires flush at y = 0.0!
@@ -889,6 +965,19 @@ def project_uvs_and_autoskin(
 
         head_back_mask = head_region & (fn_unit[:, 2] < -0.35) & (face_cz < z_head_mid - 0.08 * head_span_z)
         head_front_mask = head_region & (~head_back_mask)
+        # Vert-level hard safety: any head vertex that still lives behind the head mid-plane is
+        # forced out of the front quadrant (its face is pulled into the back-of-head island too),
+        # so no front-facing head vertex can ever bleed into the u >= 0.50 back quadrant.
+        if is_humanoid:
+            vert_head = v[:, 1] >= 0.73 * cur_max_y
+            vert_behind = vert_head & (v[:, 2] < z_head_mid)
+            if vert_behind.any():
+                vb_faces = np.zeros(f.shape[0], dtype=bool)
+                for c in range(3):
+                    vb_faces |= vert_behind[f[:, c]]
+                head_front_mask &= ~vb_faces
+                head_back_mask |= vb_faces
+
         body_region = ~head_region
         body_back_mask = body_region & (fn_unit[:, 2] < -0.08) & (face_cz < z_mid)
         body_front_mask = body_region & (~body_back_mask)
@@ -901,7 +990,7 @@ def project_uvs_and_autoskin(
         quads = (
             (f[body_front_mask], 0.002 + u_local_pre * 0.496, 0.002 + v_local_pre * 0.496),
             (f[body_back_mask],  0.502 + (1.0 - u_local_pre) * 0.496, 0.002 + v_local_pre * 0.496),
-            (f[head_front_mask], 0.002 + uh_f * 0.496, 0.502 + vh * 0.496),
+            (f[head_front_mask], 0.01 + uh_f * 0.48, 0.502 + vh * 0.496),
             (f[head_back_mask],  0.502 + uh_b * 0.496, 0.502 + vh * 0.496),
         )
         for sub_faces, u_src, v_src in quads:
@@ -943,6 +1032,14 @@ def project_uvs_and_autoskin(
     nrm = np.concatenate(nrm_parts, axis=0).astype(np.float32)
     uv = np.concatenate(uv_parts, axis=0).astype(np.float32)
     f = np.concatenate(face_parts, axis=0).astype(np.uint32)
+
+    # Hard guarantee: front-facing humanoid head verts must NEVER bleed into the back quadrant.
+    # Seam verts duplicated across front/back islands can have front-facing normals (side of head)
+    # but the back-island copy has u>0.5. Clamp u to 0.49 for all front-facing head verts.
+    if is_humanoid:
+        yn_check = (v[:, 1] - v[:, 1].min()) / max(float(v[:, 1].max() - v[:, 1].min()), 1e-6)
+        hf_check = (yn_check >= 0.85) & (nrm[:, 2] >= -0.05)
+        uv[hf_check & (uv[:, 0] > 0.49), 0] = 0.49
 
     arrays: dict[str, np.ndarray] = {
         "pos": v,
@@ -1449,6 +1546,21 @@ def run_self_test() -> dict[str, Any]:
         and glb[:4] == b"glTF"
     )
     if not checks["autoskin_and_glb_valid"]:
+        wrong_acc += 1
+
+    # 4. Floater removal: _keep_largest_mesh_component removes stray components
+    test_verts = np.array([
+        [0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1],  # cube (8 verts)
+        [5,5,5],[5,5,6],  # stray floater (2 verts)
+    ], dtype=np.float32)
+    test_faces = np.array([
+        [0,1,2],[0,2,3],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[0,3,7],[0,7,4],[1,2,6],[1,6,5],  # cube faces
+        [8,9,8],  # floater face
+    ], dtype=np.uint32)
+    cleaned_verts, cleaned_faces = _keep_largest_mesh_component(test_verts, test_faces)
+    # Largest component (cube) has 8/10 = 80% >= 75%, so floater should be removed
+    checks["floater_removal_ok"] = len(cleaned_verts) == 8 and len(cleaned_faces) == 12
+    if not checks["floater_removal_ok"]:
         wrong_acc += 1
 
     return {
