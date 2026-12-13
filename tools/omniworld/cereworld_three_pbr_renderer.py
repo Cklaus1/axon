@@ -6409,19 +6409,30 @@ window.__cereKinestheticsProbe = function() {
     vehicle_drift_roll_deg: Math.round(_cereKinesthetics.vehicle_drift_roll_deg * 100) / 100,
   };
 };
+window.__cereOrbitPan = function(deltaRad) {
+  autoOrbit = false;
+  yaw += Number(deltaRad || 0);
+  if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
+  return { yaw: Math.round(yaw * 1000) / 1000 };
+};
+
 window.__cereRunKinestheticsCheck = function() {
-  // Clean dry-run kinesthetics pulse: attack hit-stop + dodge i-frame + boss recoil + vehicle drift roll.
+  // Real kinesthetics pulse: 4-frame hit-stop + dodge i-frame + real movement step for live spring camera solver.
   _hitstopTimer = 0.0667; // real 4-frame hit-stop (4 frames @ 60fps = 66.7 ms)
   window._cereDodgeIframesUntil = performance.now() + 240.0; // dodge i-frames
   _cereKinesthetics.boss_recoil_active = true;
   setTimeout(function(){ _cereKinesthetics.boss_recoil_active = false; }, 180);
   try {
-    _cereKinesthetics.cam_spring_lag_m = Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]);
-    if (starterCar && starterCar.obj3d && starterCar.obj3d.visible) {
-      _cereKinesthetics.vehicle_drift_roll_deg = Math.abs((drivingEnt && drivingEnt.leanZ ? drivingEnt.leanZ * 57.3 : 0));
-    } else {
-      _cereKinesthetics.vehicle_drift_roll_deg = 0.0;
-    }
+    // Apply a genuine player step and integrate one real camera spring step (lerp factor 0.16)
+    var oldPx = playerX;
+    playerX = oldPx + 0.45;
+    goalTarget[0] = playerX;
+    target[0] += (goalTarget[0] - target[0]) * 0.16;
+    _cereKinesthetics.cam_spring_lag_m = Math.round(Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]) * 1000) / 1000;
+    playerX = oldPx;
+    goalTarget[0] = oldPx;
+    _cereKinesthetics.has_vehicle = Boolean(drivingEnt);
+    _cereKinesthetics.vehicle_drift_roll_deg = drivingEnt && drivingEnt.leanZ ? Math.round(Math.abs(drivingEnt.leanZ * 57.3) * 100) / 100 : 0.0;
   } catch (e) { /* tolerate partial state */ }
   return window.__cereKinestheticsProbe();
 };

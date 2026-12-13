@@ -619,7 +619,16 @@ def run_aaa_6gap_benches(
                             break
                     except Exception:
                         pass
-                time.sleep(1.2)
+                # Wait for async hero & sculpted landmark GLBs to finish mounting before auditing silhouettes
+                for _ in range(32):
+                    time.sleep(0.25)
+                    try:
+                        ht = cdp.eval_js("window.__cereCharacterAssetProbe ? window.__cereCharacterAssetProbe().hero_tris : 0")
+                        if int(ht or 0) > 1000:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(1.4)
 
                 # Gap 1: Silhouette Complexity Audit
                 sil_raw = cdp.eval_js("window.__cereSilhouetteAudit ? window.__cereSilhouetteAudit() : {}") or {}
@@ -641,8 +650,9 @@ def run_aaa_6gap_benches(
                 cdp.eval_js("window.__cereCameraPreset && window.__cereCameraPreset('wide_vista')")
                 frames: list[np.ndarray] = []
                 for step in range(16):
-                    # Gentle live camera pan/orbit during 4s capture to capture rain, traffic & motion
-                    cdp.eval_js(f"if (window.__cereTurnaroundCam && {step} === 0) {{ /* keep wide */ }}")
+                    # Smooth real-time camera sweep across the 4-second gameplay clip via IIFE-exported hook
+                    if step > 0:
+                        cdp.eval_js("window.__cereOrbitPan && window.__cereOrbitPan(0.055)")
                     png = _capture_png_bytes(cdp)
                     if png:
                         with Image.open(io.BytesIO(png)) as im:
