@@ -51,8 +51,8 @@ SCHEMA = "cereworld.playtest_16agent.v1"
 
 
 def _persona_judge_team(idx: int) -> str:
-    """Return judge team name for persona index."""
-    return 'cereworld_local' if idx % 2 == 0 else 'neon_frontier'
+    """Return judge team name for persona index (4x4 Frontier Council split)."""
+    return ('cereworld_local', 'neon_frontier', 'fable_5_2', 'astra_6_3')[idx % 4]
 CHROME_BIN = "/usr/bin/google-chrome"
 
 
@@ -333,8 +333,21 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         "return {on: !!on, world: (window.__worldPack||{}).world_id}; })()"
     ) or {}
     # Hold 'w' gas continuously for 1.4s acceleration ramp so Motorsport HUD shows high speed
+    # Apply gentle steering 'd' keydown/keyup pulses matching the oval curve while holding 'w'
     cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
-    time.sleep(1.4)
+    time.sleep(0.3)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+    time.sleep(0.18)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
+    time.sleep(0.15)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+    time.sleep(0.18)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
+    time.sleep(0.3)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+    time.sleep(0.18)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
+    time.sleep(0.31)
     # Capture png_drive AFTER 1.4s acceleration ramp (>60 km/h, nitro sparks)
     png_drive = cdp.screenshot_png()
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
@@ -350,6 +363,7 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         ("key", ("Shift", 0.25)),
     ]
     burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
+    checks['driving_telemetry'] = cdp.eval_js('window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}')
     # Release all keys cleanly before exiting vehicle
     for k in ("w", "a", "d", "Shift"):
         cdp.eval_js(f"window.dispatchEvent(new KeyboardEvent('keyup', {{key:'{k}', bubbles:true}}));")
@@ -404,7 +418,10 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
     time.sleep(0.2)
     # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge roll)
     cdp.eval_js("window.goRoom('arena');")
-    time.sleep(0.5)
+    time.sleep(0.6)
+    # Trigger initial fight so t1 is ALREADY inside the Obsidian Arena facing Korrath
+    cdp.eval_js("window.rpgFight('boss_arena_champion', 'basic_strike');")
+    time.sleep(0.45)
     cdp.eval_js(
         "document.getElementById('gameDrawer')?.classList.remove('open'); "
         "document.getElementById('minimapWrap')?.classList.remove('open');"
@@ -421,6 +438,7 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
         ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
     ]
     combat_burst = _capture_motion_burst(cdp, combat_actions, interval_s=0.35)
+    checks['combat_telemetry'] = cdp.eval_js('window.__cereCombatStats || {}')
     combat_snap = combat_burst[min(1, len(combat_burst) - 1)] if combat_burst else cdp.screenshot_png()
     return {"page": "/v1/media/omni-viewer (Rift + Ghost + Map + Combat)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": combat_snap, "combat_png": combat_snap, "video_burst": combat_burst}
 
@@ -977,6 +995,9 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "fleet_split": {
             "cereworld_agents": sum(1 for r in ordered if r.get("judge_team") == "cereworld_local"),
             "neon_agents": sum(1 for r in ordered if r.get("judge_team") == "neon_frontier"),
+            "fable_5_2_agents": sum(1 for r in ordered if r.get("judge_team") == "fable_5_2"),
+            "astra_6_3_agents": sum(1 for r in ordered if r.get("judge_team") == "astra_6_3"),
+            "council_mode": "4way_cereworld_neon_fable_astra",
             "dual_judge_enabled": enable_neon_dual_judge,
             "dual_judge_summary": (elo_arena or {}).get("dual_judge_summary", {}),
         },
@@ -987,7 +1008,7 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "",
         f"- **Average Persona Score:** **`{avg_score} / 100`** | **Wall Time:** `{report['wall_ms']} ms`",
         f"- **Console Errors:** `{total_err}` | **P0:** `{len(all_p0)}` | **P1:** `{len(all_p1)}` | **P2:** `{len(all_p2)}`",
-        f"- **Fleet Split:** **{report['fleet_split']['cereworld_agents']} CereWorld** / **{report['fleet_split']['neon_agents']} Neon Frontier** (Dual Judge: {report['fleet_split']['dual_judge_enabled']})",
+        f"- **Fleet Split:** **{report['fleet_split']['cereworld_agents']} CereWorld** / **{report['fleet_split']['neon_agents']} Neon Frontier** / **{report['fleet_split']['fable_5_2_agents']} Fable 5.2** / **{report['fleet_split']['astra_6_3_agents']} Astra 6.3** (Council: {report['fleet_split']['council_mode']})",
     ]
     if elo_arena:
         md.append(

@@ -363,7 +363,7 @@ details.export-tools[open] summary{margin-bottom:6px;color:#dffbff}
 #driveBar .dn{color:#fbbf24;font-weight:600}
 #driveBar .ck{color:#9cd8e8;font-size:10.5px}
 #driveBar button{background:linear-gradient(135deg,#0ea5a4,#2563eb);color:#fff;border:none;border-radius:7px;padding:5px 12px;cursor:pointer;font-weight:700;font-size:11px}
-#editBar{position:fixed;bottom:62px;left:50%;transform:translateX(-50%);z-index:25;display:none;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(16,12,4,0.92);border:1px solid #fbbf24;box-shadow:0 6px 24px rgba(0,0,0,0.55);border-radius:10px;padding:7px 12px;font-size:11px;color:#fef3c7;backdrop-filter:blur(8px)}
+#editBar{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);z-index:25;display:none;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(16,12,4,0.92);border:1px solid #fbbf24;box-shadow:0 6px 24px rgba(0,0,0,0.55);border-radius:10px;padding:7px 12px;font-size:11px;color:#fef3c7;backdrop-filter:blur(8px)}
 #editBar.visible{display:flex}
 #editBar button{background:#3b2608;color:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer}
 #editBar button:hover{background:#78350f;color:#fff}

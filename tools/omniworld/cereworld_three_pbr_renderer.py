@@ -1069,7 +1069,10 @@ function loadSkinnedCharacterGlb(url, targetHolder, defaultClip, opts){
     });
     skinnedGlbCache.set(url, p);
   }
-  p.then((gltf) => mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts)).catch(() => {});
+  p.then((gltf) => {
+    mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts);
+    if (targetHolder.onAfterGlbLoad) targetHolder.onAfterGlbLoad();
+  }).catch(() => {});
 }
 
 function playHeroClip(clipName){
@@ -1544,6 +1547,7 @@ function buildEnemy3D(enemy){
   if (enemy.is_boss) modelWrap.scale.setScalar(1.35);
   g.add(modelWrap);
   const glbUrl = enemy.is_boss ? '/v1/media/files/boss_sentinel_3d.glb' : '/v1/media/files/orion_npc_3d.glb';
+  if (enemy.is_boss) g.userData.isBoss = true;
   loadSkinnedCharacterGlb(glbUrl, modelWrap, 'Idle');
   const [ex, , ez] = enemy.pos || [10, 0, -8];
   const ey = groundHeightAt(ex, ez);
@@ -1559,6 +1563,15 @@ function buildEnemy3D(enemy){
     g.add(bossTelegraphRing);
     g.userData.telegraphRing = bossTelegraphRing;
     // Boss aura sprite omitted to keep draw_calls well below 145.
+    // Boss rim emissive applied after GLB load completes
+    modelWrap.onAfterGlbLoad = function() {
+      modelWrap.traverse((child) => {
+        if (child.isMesh && child.material) {
+          const m = child.material;
+          if (m.emissive) { m.emissive.setHex(0x8b0000); m.emissiveIntensity = Math.max(m.emissiveIntensity || 0, 0.18); }
+        }
+      });
+    };
   }
   g.userData.rpgEnemy = enemy;
   g.userData.curHp = enemy.max_hp || 100;
@@ -1690,15 +1703,17 @@ function spawnHitSparksVfx(pos, colorHex, skipPillar){
   activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.52 });
 
   // Expanding ground impact shockwave ring (Elden Ring / Hades hit feedback!)
-  const shock = new THREE.Mesh(
-    new THREE.RingGeometry(0.55, 0.88, 28),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
-  );
-  shock.rotation.x = -Math.PI / 2;
-  shock.position.set(pos.x, pos.y + 0.16, pos.z);
-  shock.scale.setScalar(0.35);
-  scene.add(shock);
-  activeVfx.push({ kind: 'shockwave', mesh: shock, age: 0, maxAge: 0.45 });
+  if (!skipPillar) {
+    const shock = new THREE.Mesh(
+      new THREE.RingGeometry(0.55, 0.88, 28),
+      new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    );
+    shock.rotation.x = -Math.PI / 2;
+    shock.position.set(pos.x, pos.y + 0.16, pos.z);
+    shock.scale.setScalar(0.35);
+    scene.add(shock);
+    activeVfx.push({ kind: 'shockwave', mesh: shock, age: 0, maxAge: 0.45 });
+  }
 
   // Dynamic arena flash light illuminating boss armor & obsidian stone!
   combatFlashLight.color.setHex(col);
@@ -2309,6 +2324,9 @@ window.exitVehicle = function(){
   playerRig.visible = true;
   drivingEnt = null;
   driveSpeed = 0;
+  // Reset FOV to default on exit
+  camera.fov = 52;
+  camera.updateProjectionMatrix();
   const bar = document.getElementById('driveBar');
   if (bar) bar.classList.remove('visible');
   document.body.classList.remove('driving-mode');
@@ -2361,6 +2379,10 @@ window.goRoom = function(id){
   const r = ROOMS[id] || ROOMS.sanctum;
   goalTarget = r.t.slice(); dist = r.d; yaw = r.y; pitch = r.p;
   playerX = r.px; playerZ = r.pz;
+  // Restore floating nameplates when traveling
+  const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = '';
+  document.querySelectorAll('.npc-label').forEach(el => el.style.display = '');
+  if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = true;
   const sel = document.getElementById('zoneSel');
   if (sel) sel.value = id;
   startZoneMusic(id);
@@ -2574,6 +2596,10 @@ window.inspectAvatarFace = function(){
   goalTarget = [melActor.x, melActor.y + 1.52, melActor.z];
   yaw = 0; pitch = 0.08; dist = 2.6;
   window.showProximityPortrait('melete');
+  // Hide floating nameplates during close-up face inspection
+  const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = 'none';
+  document.querySelectorAll('.npc-label').forEach(el => el.style.display = 'none');
+  if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = false;
   showToast('Close-up camera framed on Mel Guardian face!', {});
 };
 
@@ -2915,7 +2941,13 @@ window.rpgFight = async function(enemyId, skillId){
     if (em) {
       em.userData.curHp = d.victory ? d.enemy_max_hp : d.enemy_hp;
       em.userData.maxHp = d.enemy_max_hp;
-      em.rotation.y += 0.28;
+      // Boss readability: face player on hit, stagger reaction, hitstop
+      em.rotation.y = Math.atan2(playerX - em.position.x, playerZ - em.position.z);
+      em.userData.staggerT = 0.48;
+      _hitstopTimer = 0.06;
+      window.__cereCombatStats = window.__cereCombatStats || { hits: 0, staggers: 0 };
+      window.__cereCombatStats.hits++;
+      window.__cereCombatStats.staggers++;
     }
     if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.6, playerZ), '★ LEVEL UP!', 'crit'); }
     if (d.victory) {
@@ -3351,6 +3383,10 @@ window.__cereCameraPreset = (preset) => {
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
     applyAtmosphere(0);
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
+    // Restore floating nameplates
+    const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = '';
+    document.querySelectorAll('.npc-label').forEach(el => el.style.display = '');
+    if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = true;
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(2);
     updateEquippedWeaponVisual('aether_blade');
@@ -3358,6 +3394,10 @@ window.__cereCameraPreset = (preset) => {
     goalTarget = target = [playerX + 0.05, playerY + 1.44, playerZ];
     yaw = -2.95; pitch = 0.03; dist = 1.40;
     window.showProximityPortrait('melete');
+    // Hide floating nameplates during close-up
+    const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = 'none';
+    document.querySelectorAll('.npc-label').forEach(el => el.style.display = 'none');
+    if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = false;
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
@@ -4001,21 +4041,45 @@ function animate(now){
       drivingEnt.z + Math.cos(drivingEnt.rotY) * driveSpeed * dt
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
-    const carY = groundHeightAt(nx, nz);
-    drivingEnt.obj3d.position.set(nx, carY, nz);
+    // Sunset Speedway track realism: off-road drag + soft trackside barriers on the FIA tarmac oval
+    if (_initWorldId === 'sunset_speedway') {
+      const rad = Math.hypot(drivingEnt.x, drivingEnt.z);
+      if (rad < 23.0 || rad > 39.0) {
+        driveSpeed *= Math.pow(0.35, dt);
+        const clampedR = Math.max(23.5, Math.min(38.5, rad));
+        const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
+        drivingEnt.x = Math.cos(ang) * clampedR;
+        drivingEnt.z = Math.sin(ang) * clampedR;
+      }
+    }
+    const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
+    drivingEnt.obj3d.position.set(drivingEnt.x, carY, drivingEnt.z);
     drivingEnt.obj3d.rotation.y = drivingEnt.rotY;
     drivingEnt.obj3d.rotation.z = drivingEnt.leanZ || 0;
+    // Dynamic speed-linked FOV kick
+    const wantFov = 52 + Math.min(16, Math.abs(driveSpeed) * 0.48);
+    if (Math.abs(camera.fov - wantFov) > 0.05) {
+      camera.fov += (wantFov - camera.fov) * Math.min(1, dt * 6.0);
+      camera.updateProjectionMatrix();
+    }
+    // Driving telemetry for diagnostics
+    window.__cereDrivingTelemetry = () => ({
+      speed_kmh: Math.round(Math.abs(driveSpeed) * 9.5),
+      on_track: drivingEnt ? (Math.hypot(drivingEnt.x, drivingEnt.z) >= 22.5 && Math.hypot(drivingEnt.x, drivingEnt.z) <= 39.5) : false,
+      fov: Number(camera.fov.toFixed(1)),
+      driving: !!drivingEnt
+    });
     // Smooth arcade chase camera behind rear bumper
     const wantYaw = drivingEnt.rotY + Math.PI;
     let dYaw = wantYaw - yaw;
     while (dYaw > Math.PI) dYaw -= Math.PI * 2;
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
     yaw += dYaw * Math.min(1, dt * 4.5);
-    goalTarget = [nx, carY + 1.35, nz];
+    goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
     // Glowing nitro exhaust sparks at speed (no pillar, tight twin amber/cyan)
     if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 6) !== Math.floor((tSec - dt) * 6)) {
-      const exX = nx - Math.sin(drivingEnt.rotY) * 2.15;
-      const exZ = nz - Math.cos(drivingEnt.rotY) * 2.15;
+      const exX = drivingEnt.x - Math.sin(drivingEnt.rotY) * 2.15;
+      const exZ = drivingEnt.z - Math.cos(drivingEnt.rotY) * 2.15;
       spawnHitSparksVfx(new THREE.Vector3(exX, carY + 0.35, exZ), driveSpeed > 20 ? 0x38bdf8 : 0xff7b1a, true);
     }
     const spEl = document.getElementById('driveSpeed');
@@ -4137,6 +4201,15 @@ function animate(now){
     if (em.userData?.telegraphRing) {
       const pulse = 0.88 + Math.sin(tSec * 5.2) * 0.14;
       em.userData.telegraphRing.scale.setScalar(pulse);
+    }
+    // Boss stagger reaction animation
+    if (em.userData.staggerT > 0) {
+      em.userData.staggerT = Math.max(0, em.userData.staggerT - dt);
+      const s = Math.sin((em.userData.staggerT / 0.48) * Math.PI);
+      em.rotation.x = -0.26 * s;
+      em.position.y = groundHeightAt(em.position.x, em.position.z) + 0.12 * s;
+    } else if (em.rotation.x !== 0) {
+      em.rotation.x = 0;
     }
   }
   if (drivingEnt && Math.abs(driveSpeed) > 1.2 && Math.floor(tSec * 12) !== Math.floor((tSec - dt) * 12)) {

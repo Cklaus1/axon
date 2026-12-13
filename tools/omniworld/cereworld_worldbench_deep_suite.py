@@ -560,7 +560,11 @@ def audit_hud_exhaustive_elo(
     _wait_ready(cdp, wait_glb=True, timeout_s=16.0)
     cdp.eval_js("window.driveLastBuilt();")
     cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
-    time.sleep(1.1)
+    time.sleep(0.3)
+    # Apply subtle 'd' steer for 0.75s so car stays cleanly on the black FIA asphalt oval
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+    time.sleep(0.75)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'d', bubbles:true}));")
     _wait_raf(cdp, 2)
     state_metrics["driving_hud"] = _measure_ui(hud_sels)
     states_png.append(("6. Speedway Driving HUD", cdp.screenshot_png()))

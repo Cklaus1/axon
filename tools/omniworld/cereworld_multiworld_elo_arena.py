@@ -57,6 +57,9 @@ VISUAL_TASTE_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_vis
 VISUAL_TASTE_SFT_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_visual_taste_sft.jsonl")
 OMNI_NEON_LABELS_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereomni_neon_taste_labels.jsonl")
 
+DEFAULT_FABLE_MODEL = "claude-fable-5-2"
+DEFAULT_ASTRA_MODEL = "gpt-6.3-astra"
+
 FORBIDDEN_TOKENS: tuple[str, ...] = (
     "cuda:1",
     "gpu1",
@@ -277,7 +280,7 @@ def _post_json(url: str, payload: dict[str, Any], timeout_s: float = 90.0) -> tu
         return 0, {"error": str(exc)}
 
 
-def _img_to_data_url(path: Path, max_side: int = 768) -> str:
+def _img_to_data_url(path: Path, max_side: int = 1024) -> str:
     im = Image.open(path).convert("RGB")
     if max(im.width, im.height) > max_side:
         im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -307,6 +310,7 @@ def blind_ab_visual_match(
     anchor_elo: float,
     criteria: str,
     seed: int = 42,
+    sensory_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a strict position-randomized Blind A/B visual match using Qwen4-35B Vision."""
     base = assert_safe_url(router_url)
@@ -322,11 +326,28 @@ def blind_ab_visual_match(
         img_a, img_b = challenger_img_path, anchor_img_path
         slot_c = "A"
 
+    sensory_line = ""
+    if sensory_context:
+        parts = []
+        for k, v in sensory_context.items():
+            if isinstance(v, dict):
+                parts.append(f"{k}={v.get('taste', '?')}/100 ({v.get('top', 'unknown')})")
+        if parts:
+            sensory_line = (
+                f"9-Slot cerepack-v3-omni sensor telemetry for Image {slot_c}: "
+                + ", ".join(parts)
+                + ". Factor low motion/static_ui_or_frozen or low geo3d/pose readings directly into your judgment.\n"
+            )
+
     prompt = (
         f"You are a ruthless AAA Game Art Director doing a BLIND A/B comparison for domain '{domain}'.\n"
         f"Evaluate Image A vs Image B strictly on: {criteria}.\n"
-        "Do NOT assume either image is better by position. Be brutally honest about flat lighting, "
-        "low-detail faces, stiff poses, weak VFX, floating feet, muddy textures, or cluttered HUD.\n"
+        "Do NOT assume either image is better by position.\n"
+        "List 2-4 concrete visual defects you ACTUALLY OBSERVE in each image "
+        "(specific objects, textures, lighting, silhouettes, motion across t1-t4, "
+        "or HUD elements visible in the pixels). "
+        "NEVER invent defects for elements not present in the scene.\n"
+        f"{sensory_line}"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
         '"a_defects":["short defect"],"b_defects":["short defect"],"reason":"1 sentence"}\n'
@@ -334,7 +355,7 @@ def blind_ab_visual_match(
     payload = {
         "model": "fusen-local",
         "temperature": 0.0,
-        "max_tokens": 300,
+        "max_tokens": 4000,
         "messages": [
             {
                 "role": "user",
@@ -421,8 +442,10 @@ def blind_ab_visual_match_neon(
         f"- Image A: {img_a.resolve()}\n"
         f"- Image B: {img_b.resolve()}\n"
         f"Evaluate Image A vs Image B strictly on: {criteria}.\n"
-        "Be brutally honest about flat lighting, low-poly faces, self-shadow cheek acne, floating feet, "
-        "weak combat VFX, muddy textures, or cluttered HUD.\n"
+        "List 2-4 concrete visual defects you ACTUALLY OBSERVE in each image "
+        "(specific objects, textures, lighting, silhouettes, motion across t1-t4, "
+        "or HUD elements visible in the pixels). "
+        "NEVER invent defects for elements not present in the scene.\n"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
         '"a_defects":["short defect"],"b_defects":["short defect"],"reason":"1 sentence"}\n'
