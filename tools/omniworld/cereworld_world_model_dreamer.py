@@ -994,6 +994,14 @@ def dream_plan_horizon(
             for a in acts:
                 if a in used:
                     continue
+                # anti-reward-hacking step prune: skip actions predicted to drop Elo by more than 10.
+                # Only applied at depth >= 2 — Step 1 predictions are noisy and can eliminate
+                # all candidates when the ensemble has limited training data, breaking Tree-of-Dreams.
+                x_single = np.concatenate([zb, act_vecs[a]], axis=0)[np.newaxis, :]
+                mean_single, _ = _predict_ensemble(x_single, members)
+                delo_single = float(mean_single[0, -1] * ELO_SCALE)
+                if _step > 0 and delo_single < -10.0:
+                    continue
                 batch_x.append(np.concatenate([zb, act_vecs[a]], axis=0))
                 batch_meta.append((bi, a))
         if not batch_x:

@@ -181,27 +181,27 @@ const ATMOS_PRESETS = [
     name: 'Solar Sunset',
     skyUrl: '/v1/media/files/sky_sunset_speedway_opt.jpg',
     fogCol: 0x5c3c36,
-    fogDensity: 0.0076,
+    fogDensity: 0.0044,
     sunCol: 0xffb36c,
     sunInt: 3.3,
     sunPos: [-42, 26, 30],
-    hemiSky: 0xffc694,
-    hemiGround: 0x453931,
+    hemiSky: 0xffd09c,
+    hemiGround: 0x342a22,
     hemiInt: 1.05,
-    exposure: 1.22,
+    exposure: 1.18,
   },
   {
     name: 'Zen Dawn Mist',
     skyUrl: '/v1/media/files/sky_zen_sanctuary_opt.jpg',
     fogCol: 0x6f5862,
-    fogDensity: 0.0068,
+    fogDensity: 0.0046,
     sunCol: 0xffd28a,
     sunInt: 2.35,
     sunPos: [34, 24, -26],
-    hemiSky: 0xffdfb8,
-    hemiGround: 0x3b4d3e,
+    hemiSky: 0xffe6c4,
+    hemiGround: 0x2d3e31,
     hemiInt: 1.15,
-    exposure: 1.20,
+    exposure: 1.16,
   },
   {
     name: 'Obsidian Boss Storm',
@@ -1537,7 +1537,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
           o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.10, metalness: 0.08 });
         }
       } else {
-        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.24, metalness: 0.44, clearcoat: 0.82, clearcoatRoughness: 0.08, envMapIntensity: 1.05 });
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.14, metalness: 0.52, clearcoat: 0.94, clearcoatRoughness: 0.06, envMapIntensity: 1.45 });
       }
     }
   });
@@ -2748,7 +2748,8 @@ function _startSynthFallback(zoneId){
   const cfg = ZONE_MUSIC_SCALES[zoneId] || ZONE_MUSIC_SCALES.sanctum;
   musicTimer = setInterval(() => {
     if (audioMuted || !audioCtx || audioCtx.state !== 'running' || _bgmSrc) return;
-    const freq = cfg.notes[musicStep % cfg.notes.length];
+    const _phraseMult = [1.0, 1.12246, 0.8909][Math.floor(musicStep / 16) % 3];
+    const freq = cfg.notes[musicStep % cfg.notes.length] * _phraseMult;
     musicStep++;
     const o = audioCtx.createOscillator(), g = audioCtx.createGain();
     o.type = cfg.wave; o.frequency.setValueAtTime(freq, audioCtx.currentTime);
