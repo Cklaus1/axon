@@ -29,7 +29,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import shutil
 import socket
 import struct
@@ -415,6 +414,7 @@ def run_precommit_visual_gate(
                 chrome_bin,
                 "--headless=new",
                 "--no-sandbox",
+                "--disable-gpu-sandbox",
                 "--disable-dev-shm-usage",
                 "--use-gl=angle",
                 "--use-angle=swiftshader",
