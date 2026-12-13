@@ -316,6 +316,8 @@ def build_front_back_atlas(
     bled = bleed_foreground_over_white(front_crop, thresh=232, passes=320)
     atlas = Image.new("RGB", (2048, 1024), back_rgb)
     f_res = bled.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
+    # Subtle unsharp mask: keeps eyes/lashes/armor filigree razor-sharp at 1024px
+    f_res = f_res.filter(ImageFilter.UnsharpMask(radius=1.2, percent=65, threshold=2))
     atlas.paste(f_res, (0, 0))
     if is_vehicle:
         # Mirror sleek vehicle profile cleanly for opposite side

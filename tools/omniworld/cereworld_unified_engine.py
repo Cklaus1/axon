@@ -327,7 +327,7 @@ def render_omni_browser_html() -> bytes:
 html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 #canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;cursor:grab}
 #canvas:active{cursor:grabbing}
-.topbar{position:fixed;top:12px;left:14px;display:flex;gap:6px;align-items:center;z-index:22;background:rgba(8,14,26,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:11px;padding:5px 9px;backdrop-filter:blur(12px)}
+.topbar{position:fixed;top:12px;left:14px;display:flex;gap:6px;align-items:center;z-index:22;background:linear-gradient(180deg,rgba(12,20,36,0.88),rgba(7,13,24,0.9));border:1px solid rgba(250,204,21,0.18);border-top:1px solid rgba(250,204,21,0.34);border-radius:13px;padding:5px 10px;backdrop-filter:blur(14px);box-shadow:0 8px 26px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.06)}
 .topbar .brand{color:#4fffe0;font-weight:800;font-size:12px;letter-spacing:0.6px;margin:0 3px}
 .topbar button,.topbar a,.topbar select,.action-dock button{background:rgba(15,27,46,0.86);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);border-radius:7px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s}
 .topbar button:hover,.topbar a:hover,.topbar button.active,.action-dock button:hover,.action-dock button.active{background:rgba(20,74,92,0.88);border-color:#2dd4bf;color:#fff}
@@ -340,6 +340,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 #viewPopover button:hover{border-color:#2dd4bf;color:#fff}
 .panel{position:fixed;top:56px;right:14px;width:296px;max-height:72vh;overflow-y:auto;z-index:21;background:rgba(8,14,26,0.88);border:1px solid rgba(148,163,184,0.24);border-radius:11px;padding:10px 12px;font-size:11px;backdrop-filter:blur(12px);transition:width .18s ease,padding .18s ease}
 .panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:4px 9px;opacity:0.86}
+#inspector.collapsed{display:none}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none}
 .panel-head h3{color:#4fffe0;font-size:11.5px;margin:0;letter-spacing:0.5px}
 .panel-mini{color:#9ed8ec;font-size:10px;white-space:nowrap}
@@ -395,11 +396,11 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;gap:9px;background:rgba(8,14,26,0.84);border:1px solid rgba(148,163,184,0.24);border-radius:10px;padding:6px 11px;font-size:11px;color:#dffbff;backdrop-filter:blur(10px);transition:bottom .16s ease}
+#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;gap:9px;background:linear-gradient(180deg,rgba(12,20,36,0.88),rgba(6,12,24,0.9));border:1px solid rgba(250,204,21,0.22);border-top:1px solid rgba(250,204,21,0.34);border-radius:999px;padding:6px 14px;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
 body.editor-open #gameHudPill{bottom:62px}
-#gameHudPill .gh-hp{color:#4ade80;font-weight:700}
-#gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto}
-#gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#22c55e,#4ade80);border-radius:999px;transition:width .18s ease}
+#gameHudPill .gh-hp{color:#4ade80;font-weight:700;text-shadow:0 0 8px rgba(74,222,128,0.45)}
+#gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 3px rgba(0,0,0,0.5)}
+#gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#059669,#22c55e 55%,#4ade80);border-radius:999px;box-shadow:0 0 8px rgba(52,211,153,0.65);transition:width .18s ease}
 #gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
 #gameHudPill button{background:rgba(15,34,54,0.9);color:#d8f8ff;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer}
 #gameHudPill button:hover,#gameHudPill button.active{border-color:#2dd4bf;color:#fff}
