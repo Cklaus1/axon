@@ -375,6 +375,60 @@ def run_all_rsi_benches(
         )
         results["dreamer_calibration_bench"] = report
 
+        # Qwen4 LLM Frontier Intelligence Bench
+        qwen4_report_path = forge_dir / "telemetry" / "QWEN4_LLM_BENCH_REPORT.json"
+        qwen4_mode = "cached_report"
+        qwen4_payload: dict[str, Any] = {}
+        if qwen4_report_path.is_file():
+            try:
+                qwen4_payload = json.loads(qwen4_report_path.read_text(encoding="utf-8"))
+            except Exception:
+                qwen4_payload = {}
+        if not qwen4_payload:
+            qwen4_mode = "self_test"
+            try:
+                q4_proc = subprocess.run(
+                    [sys.executable, str(HERE / "qwen4_llm_bench.py"), "--self-test"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                q4_raw = json.loads(q4_proc.stdout) if q4_proc.stdout.strip() else {}
+                if isinstance(q4_raw, dict):
+                    qwen4_payload = q4_raw
+            except Exception:
+                qwen4_payload = {}
+        results["qwen4_llm_bench"] = {
+            "gate_pass": bool(qwen4_payload.get("self_test_pass", False) or qwen4_payload.get("gate_pass", False)),
+            "overall_intelligence_pct": qwen4_payload.get("overall_intelligence_pct"),
+            "mode": qwen4_mode,
+        }
+
+        # CereWorld WorldBench v2 Expansion Gates
+        wbv2_report_path = forge_dir / "benchmarks" / "gameworldbench" / "worldbench_v2_gates_report.json"
+        wbv2_mode = "cached_report"
+        wbv2_payload: dict[str, Any] = {}
+        if wbv2_report_path.is_file():
+            try:
+                wbv2_payload = json.loads(wbv2_report_path.read_text(encoding="utf-8"))
+            except Exception:
+                wbv2_payload = {}
+        if not wbv2_payload:
+            wbv2_mode = "self_test"
+            try:
+                wbv2_proc = subprocess.run(
+                    [sys.executable, str(HERE.parent / "omniworld" / "cereworld_worldbench_v2_gates.py"), "--self-test"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                wbv2_raw = json.loads(wbv2_proc.stdout) if wbv2_proc.stdout.strip() else {}
+                if isinstance(wbv2_raw, dict):
+                    wbv2_payload = wbv2_raw
+            except Exception:
+                wbv2_payload = {}
+        results["worldbench_v2_gates"] = {
+            "gate_pass": bool(wbv2_payload.get("self_test_pass", wbv2_payload.get("gate_pass", False))),
+            "gates_summary": wbv2_payload.get("gates_summary") or wbv2_payload.get("checks"),
+            "mode": wbv2_mode,
+        }
+
     if refresh_scorecard:
         card = scorecard.collect_north_star_scorecard(forge_dir=forge_dir, check_live_http=check_live_http)
         (telemetry_dir / "RSI_NORTH_STAR_SCORECARD.json").write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
