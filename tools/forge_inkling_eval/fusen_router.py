@@ -7812,12 +7812,12 @@ def make_handler(engine: FusenRouterEngine):
                     import urllib.parse as _up
                     _ensure_omniworld_path()
                     qs = _up.parse_qs(_up.urlsplit(self.path).query)
-                    category = str((qs.get("category") or ["all"])[0])
-                    biome = str((qs.get("biome") or ["taste_arena"])[0])
-                    mode = str((qs.get("mode") or ["hot_or_not"])[0])
-                    count = int((qs.get("count") or ["3"])[0])
+                    category = str((qs.get("category") or [""])[0])
+                    biome = str((qs.get("biome") or [""])[0])
+                    mode = str((qs.get("mode") or ["ab"])[0])
+                    count = int((qs.get("count") or ["2"])[0])
                     from cereworld_taste_arena import get_duel_batch  # type: ignore[import-not-found]
-                    out = get_duel_batch(category=category, biome=biome, mode=mode, count=count)
+                    out = get_duel_batch(category=category, target_biome=biome, mode=mode, count=count)
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except Exception as exc:
                     exc_name = type(exc).__name__
@@ -7832,11 +7832,11 @@ def make_handler(engine: FusenRouterEngine):
                     import urllib.parse as _up
                     _ensure_omniworld_path()
                     qs = _up.parse_qs(_up.urlsplit(self.path).query)
-                    biome = str((qs.get("biome") or ["taste_arena"])[0])
-                    category = str((qs.get("category") or ["all"])[0])
+                    biome = str((qs.get("biome") or [""])[0])
+                    category = str((qs.get("category") or [""])[0])
                     voter = str((qs.get("voter") or ["cklaus"])[0])
                     from cereworld_taste_arena import get_arena_leaderboard  # type: ignore[import-not-found]
-                    out = get_arena_leaderboard(biome=biome, category=category, voter=voter)
+                    out = get_arena_leaderboard(target_biome=biome, category=category, voter=voter)
                     self._send(200, "application/json", json.dumps(out).encode("utf-8"))
                 except Exception as exc:
                     exc_name = type(exc).__name__
