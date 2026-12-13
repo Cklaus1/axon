@@ -1006,7 +1006,10 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   }
   model.traverse((o) => {
     if (o.isMesh || o.isSkinnedMesh) {
-      o.castShadow = true; o.receiveShadow = true;
+      o.castShadow = true; o.receiveShadow = false;
+      if (o.material && o.material.map && o.material.emissive) {
+        o.material.emissiveMap = o.material.map; o.material.emissive.setHex(0x2c2824); o.material.emissiveIntensity = 0.24;
+      }
       if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = cfg.envMapIntensity || 1.25;
       if (cfg.maxRoughness && o.material && 'roughness' in o.material) {
         o.material.roughness = Math.min(cfg.maxRoughness, o.material.roughness || 0.45);
@@ -1693,12 +1696,12 @@ function spawnHitSparksVfx(pos, colorHex){
   scene.add(shock);
   activeVfx.push({ kind: 'shockwave', mesh: shock, age: 0, maxAge: 0.45 });
 
-  // Towering radiant vertical arcane/lightning impact pillar
+  // Sleek translucent energy flash (replaces harsh towering pillar)
   const pillar = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.10, 0.48, 4.8, 14, 1, true),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.44, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.CylinderGeometry(0.06, 0.28, 2.0, 14, 1, true),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.22, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
-  pillar.position.set(pos.x, pos.y + 2.7, pos.z);
+  pillar.position.set(pos.x, pos.y + 1.0, pos.z);
   scene.add(pillar);
   activeVfx.push({ kind: 'pillar', mesh: pillar, age: 0, maxAge: 0.44 });
 
@@ -2300,7 +2303,7 @@ function enterVehicle(ent){
   if (typeof reportEngageEvent === 'function') reportEngageEvent('drive_vehicle');
 }
 window.driveLastBuilt = function(){
-  const car = spawned.slice().reverse().find(s => s.archKind === 'car' || s.archKind === 'boat') || starterCar;
+  const car = (_initWorldId === "sunset_speedway") ? starterCar : (spawned.slice().reverse().find(s => s.archKind === "car" || s.archKind === "boat") || starterCar);
   enterVehicle(car);
 };
 window.exitVehicle = function(){

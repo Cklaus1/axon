@@ -434,6 +434,21 @@ body.editor-open #buildToast{top:102px}
 #editorDock .ed-tag{color:#fcd34d;font-weight:800;font-size:11px;letter-spacing:.05em;margin-right:4px}
 #editorDock button{background:#132338;color:#e6eef8;border:1px solid rgba(245,158,11,0.35);border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:600;cursor:pointer}
 #editorDock button:hover{border-color:#fcd34d;color:#fff}
+#studioToolRail{position:fixed;left:12px;top:104px;z-index:24;display:none;flex-direction:column;gap:5px;width:112px;background:rgba(9,16,28,0.94);border:1px solid rgba(245,158,11,0.55);border-radius:11px;padding:8px;backdrop-filter:blur(12px);box-shadow:0 10px 28px rgba(0,0,0,0.5)}
+body.studio-edit-on #studioToolRail,body.studio-edit-on #studioInspector{display:flex}
+#studioToolRail button{background:#132338;color:#e6eef8;border:1px solid rgba(245,158,11,0.32);border-radius:7px;padding:5px 7px;font-size:11px;font-weight:700;cursor:pointer;text-align:left}
+#studioToolRail button.active{background:rgba(245,158,11,0.28);border-color:#fcd34d;color:#fff}
+#studioToolRail button.danger{border-color:rgba(248,113,113,0.55);color:#fca5a5}
+#studioInspector{position:fixed;right:12px;top:104px;width:246px;max-height:calc(100vh - 210px);overflow-y:auto;z-index:24;display:none;flex-direction:column;gap:7px;background:rgba(9,16,28,0.94);border:1px solid rgba(245,158,11,0.55);border-radius:11px;padding:10px;backdrop-filter:blur(12px);color:#e6eef8;font-size:11.5px;box-shadow:0 10px 28px rgba(0,0,0,0.5)}
+.st-sec{font-size:10px;color:#fcd34d;font-weight:800;letter-spacing:.05em;text-transform:uppercase;margin-top:3px}
+.st-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+.st-grid3 input{width:100%;background:#07101d;color:#fff;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:3px 4px;font-size:11px}
+.st-swatches{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.st-swatch{width:20px;height:20px;border-radius:50%;border:1px solid rgba(255,255,255,0.45);cursor:pointer;padding:0}
+.st-finishes{display:flex;flex-wrap:wrap;gap:4px}
+.st-finishes button{background:#132338;color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:3px 6px;font-size:10px;cursor:pointer}
+.st-ol-item{display:block;width:100%;text-align:left;background:rgba(15,27,46,0.75);color:#cbd5e1;border:1px solid rgba(148,163,184,0.18);border-radius:6px;padding:4px 7px;margin-bottom:4px;font-size:11px;cursor:pointer}
+.st-ol-item.active{border-color:#fcd34d;color:#fff;background:rgba(245,158,11,0.22)}
 #playersPanel{position:fixed;top:54px;right:12px;width:276px;max-height:62vh;overflow-y:auto;z-index:22;display:none;background:rgba(9,16,28,0.94);border:1px solid rgba(45,212,191,0.4);border-radius:12px;padding:10px 12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 10px 28px rgba(0,0,0,0.5)}
 #playersPanel.open{display:block}
 .pl-sec{font-size:10.5px;color:#94a3b8;font-weight:700;letter-spacing:.06em;margin:8px 0 5px;text-transform:uppercase}

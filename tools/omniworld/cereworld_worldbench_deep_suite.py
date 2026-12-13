@@ -223,7 +223,7 @@ def audit_avatar_faces_elo(
 
     # 1. Kael hero closeup via benchmark camera preset
     cdp.eval_js("if (window.__cereApplyBenchmarkShot) window.__cereApplyBenchmarkShot('closeup_hero');")
-    time.sleep(0.55)
+    time.sleep(0.9)
     _wait_raf(cdp, 2)
     kael_full = cdp.screenshot_png()
     kael_crop = _crop_face_square(kael_full, cx_frac=0.50, cy_frac=0.35, side_frac=0.52)
@@ -331,9 +331,11 @@ def audit_per_attack_10s_elo(
             if step % 3 == 2:
                 cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
             else:
-                cdp.eval_js(f"if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)});")
-            _wait_raf(cdp, 2)
-            time.sleep(0.18)
+                # Fire JS non-blocking: SwiftShader rAFs are slow, so setTimeout/void avoids
+                # awaiting 2 rAFs per frame (which capped capture at ~3 frames over 10s).
+                cdp.eval_js(f"setTimeout(() => {{ if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)}); }}, 0); void 0;")
+            _wait_raf(cdp, 1)
+            time.sleep(0.75)
             png = cdp.screenshot_png()
             if png and len(png) > 100:
                 frames.append(png)
@@ -364,6 +366,20 @@ def audit_per_attack_10s_elo(
         atk_defects: list[str] = []
         if vj < VJEPA_MOTION_GATE:
             atk_defects.append(f"{skill_id}: V-JEPA 2 motion {vj:.1f}/100 below {VJEPA_MOTION_GATE}")
+
+        # Real Bronze A/B match vs the bronze anchor image (uses bronze_img param).
+        mb = blind_ab_visual_match(
+            router_url=base,
+            domain=f"attack_10s:{skill_id}",
+            challenger_img_path=strip_path,
+            anchor_img_path=bronze_img,
+            anchor_elo=BRONZE_ELO,
+            criteria=criteria,
+            seed=930 + idx,
+        )
+        matches.append((BRONZE_ELO, mb["challenger_score"]))
+        logs.append(mb)
+        atk_defects.extend(mb["challenger_defects"])
 
         gp = _pick_anchor_file(anchors_dir, "combat_vfx", (gold_name,))
         if gp is not None:
@@ -524,6 +540,9 @@ def audit_hud_exhaustive_elo(
     _wait_raf(cdp, 2)
     state_metrics["studio_editor"] = {**_measure_ui(hud_sels), "workflow": studio_res}
     states_png.append(("5. 3D Studio Editor", cdp.screenshot_png()))
+    # Delete the neon test duplicate car so it does not persist in localStorage
+    # when navigating to sunset_speedway for state 6.
+    cdp.eval_js("if (window.editDelete) window.editDelete();")
     cdp.eval_js("window.toggleEditMode();")
 
     # 6. Sunset Speedway Driving HUD
@@ -608,7 +627,8 @@ def audit_gameplay_lv1_to_lv3(
     _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
 
     # Check initial fresh character state
-    _, st0 = _http_json(f"{base}/v1/rpg/character?user_id={uid}")
+    # /v1/rpg/character takes ?user= (not ?user_id=) per fusen_router.py:7768.
+    _, st0 = _http_json(f"{base}/v1/rpg/character?user={uid}")
     start_lv = int(((st0.get("character") or st0).get("level") or 1))
     cur_lv = start_lv
     t_lv2: float | None = None
@@ -664,7 +684,13 @@ def audit_gameplay_lv1_to_lv3(
             for lt in (d_f.get("loot") or []):
                 loot_items.append(str(lt))
             ch = d_f.get("character") or {}
-            new_lv = int(ch.get("level") or cur_lv)
+            new_lv = int(ch.get("level") or 0)
+            if new_lv <= 0:
+                # character not inlined in engage response -> refresh from GET /v1/rpg/character?user={uid}
+                _, st_c = _http_json(f"{base}/v1/rpg/character?user={uid}")
+                new_lv = int(((st_c.get("character") or st_c).get("level") or 0))
+            if new_lv <= 0:
+                new_lv = cur_lv
             if new_lv >= 2 and t_lv2 is None:
                 t_lv2 = round(time.perf_counter() - t0, 2)
                 shots.append((f"Reached Lv {new_lv} ({t_lv2}s)", cdp.screenshot_png()))

@@ -48,6 +48,11 @@ from cereworld_multiworld_elo_arena import (
 )
 
 SCHEMA = "cereworld.playtest_16agent.v1"
+
+
+def _persona_judge_team(idx: int) -> str:
+    """Return judge team name for persona index."""
+    return 'cereworld_local' if idx % 2 == 0 else 'neon_frontier'
 CHROME_BIN = "/usr/bin/google-chrome"
 
 
@@ -837,7 +842,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             shutil.rmtree(user_data, ignore_errors=True)
 
 
-def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0", run_elo_arena: bool = True, publish_media: bool = False) -> dict[str, Any]:
+def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0", run_elo_arena: bool = True, publish_media: bool = False, enable_neon_dual_judge: bool = True) -> dict[str, Any]:
     assert_safe_device(device)
     assert_safe_url(router_url)
     assert_safe_path(out_dir)
@@ -854,7 +859,12 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
                 r = fut.result()
                 results_by_name[r["persona"]] = r
 
-    ordered = [results_by_name[n] for (n, _, _) in PERSONA_REGISTRY]
+    # Tag each persona result with judge team
+    ordered = []
+    for idx, (n, _, _) in enumerate(PERSONA_REGISTRY):
+        r = results_by_name[n].copy()
+        r['judge_team'] = _persona_judge_team(idx)
+        ordered.append(r)
     all_p0 = [f"[{r['persona']}] {d}" for r in ordered for d in r["p0_defects"]]
     all_p1 = [f"[{r['persona']}] {d}" for r in ordered for d in r["p1_defects"]]
     all_p2 = [f"[{r['persona']}] {d}" for r in ordered for d in r["p2_defects"]]
@@ -907,7 +917,7 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
                 if (DEFAULT_MEDIA_DIR / f"{k}.ogg").is_file()
             },
         }
-        elo_arena = evaluate_multiworld_elo_arena(router_url=base, captures=captures, out_dir=out_dir)
+        elo_arena = evaluate_multiworld_elo_arena(router_url=base, captures=captures, out_dir=out_dir, enable_neon_dual_judge=enable_neon_dual_judge)
 
     if publish_media:
         DEFAULT_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -943,6 +953,12 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "published_media": published_files,
         "elo_arena": elo_arena,
         "personas": ordered,
+        "fleet_split": {
+            "cereworld_agents": sum(1 for r in ordered if r.get("judge_team") == "cereworld_local"),
+            "neon_agents": sum(1 for r in ordered if r.get("judge_team") == "neon_frontier"),
+            "dual_judge_enabled": enable_neon_dual_judge,
+            "dual_judge_summary": (elo_arena or {}).get("dual_judge_summary", {}),
+        },
     }
     (out_dir / "playtest_16agent_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = [
@@ -950,6 +966,7 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "",
         f"- **Average Persona Score:** **`{avg_score} / 100`** | **Wall Time:** `{report['wall_ms']} ms`",
         f"- **Console Errors:** `{total_err}` | **P0:** `{len(all_p0)}` | **P1:** `{len(all_p1)}` | **P2:** `{len(all_p2)}`",
+        f"- **Fleet Split:** **{report['fleet_split']['cereworld_agents']} CereWorld** / **{report['fleet_split']['neon_agents']} Neon Frontier** (Dual Judge: {report['fleet_split']['dual_judge_enabled']})",
     ]
     if elo_arena:
         md.append(
@@ -1011,6 +1028,7 @@ def main() -> int:
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/benchmarks/gameworldbench/playtest_16agent")
     ap.add_argument("--no-elo", action="store_true", help="Skip Multi-World Blind A/B Elo Arena judging")
     ap.add_argument("--publish-media", action="store_true", help="Copy .mp4 clips & contact sheets to /var/lib/axon-forge/media/")
+    ap.add_argument("--no-neon", action="store_true", help="Disable Neon Frontier dual-judge team")
     args = ap.parse_args()
     if args.self_test:
         out = run_self_test()
@@ -1022,6 +1040,7 @@ def main() -> int:
             Path(args.out_dir),
             run_elo_arena=not args.no_elo,
             publish_media=args.publish_media,
+            enable_neon_dual_judge=not args.no_neon,
         )
         elo = rep.get("elo_arena") or {}
         print(json.dumps({
@@ -1043,6 +1062,7 @@ def main() -> int:
             "pillar_elos": elo.get("pillar_elos", {}),
             "ranked_priorities": elo.get("ranked_priorities", []),
             "wall_ms": rep["wall_ms"],
+            "fleet_split": rep.get("fleet_split", {}),
         }, indent=2))
         return 0
     print(json.dumps({"schema": SCHEMA, "personas": len(PERSONA_REGISTRY)}, indent=2))
