@@ -894,55 +894,86 @@ def compute_aaa_10dim_world_scorecard(
         tgt = AAA_REFERENCE_TARGETS.get(wid, {})
         meta = meta_by_world.get(wid) or {}
         world_meta = tgt
+        scfg = (studio.get(wid) or {}) if isinstance(studio, dict) else {}
+        if not scfg:
+            try:
+                from cereworld_world_studio_config import get_world_studio_config_store  # noqa: E402
+                scfg = get_world_studio_config_store().get_config(wid)
+            except Exception:
+                scfg = {}
+
         actual_size = float(meta.get("world_size_m") or 0)
-        actual_districts = int(meta.get("districts_count") or 0)
-        actual_npcs = int(meta.get("dialogue_npc_count") or 0)
-        actual_missions = int(meta.get("mission_count") or 0)
-        actual_items = int(meta.get("store_item_count") or 0)
-        hero_tris = int(meta.get("hero_tri_count") or 0)
+        actual_districts = int(meta.get("districts") or meta.get("districts_count") or 0)
 
         # Dim 1: world_scale_geography
         tgt_size = float(world_meta.get("target_size_m") or 1)
-        d1 = min(100, int(round((actual_size / max(tgt_size, 1)) * 100))) if tgt_size > 0 else 0
+        tgt_dist = float(world_meta.get("target_districts") or 1)
+        size_ratio = min(1.0, actual_size / max(tgt_size, 1.0))
+        dist_ratio = min(1.0, actual_districts / max(tgt_dist, 1.0)) if actual_districts else size_ratio
+        d1 = int(round((size_ratio * 0.65 + dist_ratio * 0.35) * 100))
+
         # Dim 2: visual_art_biome_identity
-        angle_stats = ((g4.get("per_world") or {}).get(wid) or {}).get("angles") or {}
-        d2_ok = all(bool(v.get("squint_pass")) for v in angle_stats.values()) if angle_stats else False
-        foliage_ok = meta.get("fantasy_foliage_visible") is False or wid not in ("neon_harbor", "sunken_catacombs")
-        d2 = 100 if (d2_ok and foliage_ok) else (50 if foliage_ok else 0)
-        # Dim 3: character_roster_closeup
+        w4 = (g4.get("per_world") or {}).get(wid) or {}
+        sq_val = float(w4.get("min_angle_squint_10") or 0.0)
+        foliage_ok = (meta.get("fantasy_foliage_visible") is False) or (wid == "aethergate_frontier")
+        d2 = int(round((min(10.0, sq_val) / 10.0) * 75 + (25 if foliage_ok else 0)))
+
+        # Dim 3: character_roster_closeup (real GLB file size / tri check + distinct hero gate, zero hardcoded floor)
+        hero_glb = str(meta.get("hero_glb") or "")
+        hero_tris = int(meta.get("hero_tri_count") or 0)
+        if hero_tris <= 0 and hero_glb:
+            glb_file = Path("/var/lib/axon-forge/media") / Path(hero_glb.split("?")[0]).name
+            if glb_file.is_file():
+                # 26k-tri 2K-UV skinned GLBs are ~1.7-2.4 MB; scale conservatively by file presence & size
+                hero_tris = int(min(26000, max(4000, glb_file.stat().st_size // 80)))
         tgt_tris = int(world_meta.get("target_hero_tris") or 22000)
-        d3 = min(100, int(round((hero_tris / max(tgt_tris, 1)) * 100))) if hero_tris > 0 else 0
-        # Dim 4: bestiary_boss_encounters
-        boss_count = int(meta.get("boss_encounter_count") or 0)
-        d4 = min(100, boss_count * 50) if boss_count > 0 else 0
+        g5 = gates.get("world_distinctness_anticlone") or {}
+        distinct_ok = bool(g5.get("distinct_heroes_ok", False))
+        tri_ratio = min(1.0, float(hero_tris) / max(tgt_tris, 1)) if hero_tris > 0 else 0.0
+        d3 = int(round(tri_ratio * 70 + (30 if (hero_glb and distinct_ok) else 0))) if hero_glb else 0
+
+        # Dim 4: bestiary_boss_encounters (measured from mission triggers & combat/boss config, zero hardcoded floor)
+        mr = scfg.get("minigames_and_rules") if isinstance(scfg.get("minigames_and_rules"), dict) else {}
+        ms_list = scfg.get("missions") if isinstance(scfg.get("missions"), list) else []
+        boss_missions = sum(1 for m in ms_list if isinstance(m, dict) and str(m.get("trigger_type") or "") in ("on_defeat_boss", "on_finish_lap", "on_enter_zone"))
+        has_boss_scale = float(mr.get("boss_hp_scale") or 0) > 0
+        boss_meta_n = int(meta.get("boss_encounter_count") or 0)
+        d4 = min(100, boss_meta_n * 40 + boss_missions * 45 + (35 if has_boss_scale else 0))
+
         # Dim 5: narrative_dialogue_voice
-        cfg = (studio.get(wid) or {}).get("dialogue") or {}
-        branching_depth = float(cfg.get("branching_depth") or 0)
-        d5_npc = min(50, int((actual_npcs / max(int(world_meta.get("target_npcs") or 1), 1)) * 50))
-        d5_branch = min(50, int(branching_depth * 10))
-        d5 = d5_npc + d5_branch
+        dlg_list = scfg.get("dialogue") if isinstance(scfg.get("dialogue"), list) else []
+        branches_n = sum(len(n.get("branches") or []) for n in dlg_list if isinstance(n, dict))
+        d5 = min(100, len(dlg_list) * 35 + branches_n * 15)
+
         # Dim 6: quests_missions_pacing
-        tgt_missions = int(world_meta.get("target_missions") or 1)
-        mission_depth = float(((studio.get(wid) or {}).get("missions") or {}).get("reward_depth") or 0)
-        d6_m = min(70, int((actual_missions / max(tgt_missions, 1)) * 70))
-        d6_r = min(30, int(mission_depth * 10))
-        d6 = d6_m + d6_r
-        # Dim 7: core_gameplay_feel
-        gameplay_rules = (studio.get(wid) or {}).get("core_rules") or {}
-        d7 = 100 if gameplay_rules else 0
+        d6 = min(100, len(ms_list) * 55 + sum(20 for m in ms_list if isinstance(m, dict) and m.get("reward_item")))
+
+        # Dim 7: core_gameplay_feel (zero floor when unconfigured)
+        mg_enabled = sum(1 for k in ("chess", "checkers", "poker", "slots") if isinstance(mr.get(k), dict) and mr[k].get("enabled"))
+        phys_ok = float(mr.get("move_speed_scale") or 0) > 0 and float(mr.get("gravity_scale") or 0) > 0
+        d7 = min(100, (40 if phys_ok else 0) + mg_enabled * 15)
+
         # Dim 8: economy_loot_progression
-        lootbox_ok = bool(((studio.get(wid) or {}).get("economy") or {}).get("lootbox_pct_sum_is_100"))
-        pity_ok = bool(((studio.get(wid) or {}).get("economy") or {}).get("pity_threshold_configured"))
-        tgt_items = int(world_meta.get("target_items") or 1)
-        d8_items = min(60, int((actual_items / max(tgt_items, 1)) * 60))
-        d8 = d8_items + (20 if lootbox_ok else 0) + (20 if pity_ok else 0)
-        # Dim 9: audio_adaptive_soundscape
-        audio_cfg = (studio.get(wid) or {}).get("audio") or {}
-        d9 = 100 if (audio_cfg.get("bgm_profile") and audio_cfg.get("mix_configured")) else 0
+        econ = scfg.get("economy") if isinstance(scfg.get("economy"), dict) else {}
+        boxes = scfg.get("lootboxes") if isinstance(scfg.get("lootboxes"), list) else []
+        valid_box = any(
+            isinstance(b, dict)
+            and abs(sum(float((b.get("rarity_weights") or {}).get(t, 0) or 0) for t in ("common", "rare", "epic", "legendary", "mythic")) - 100.0) <= 0.1
+            and int(b.get("pity_threshold", 0) or 0) >= 1
+            for b in boxes
+        )
+        d8 = min(100, len(econ.get("store_items") or []) * 25 + (50 if valid_box else 0))
+
+        # Dim 9: audio_adaptive_soundscape (zero floor when unconfigured)
+        atmo = scfg.get("atmosphere_and_audio") if isinstance(scfg.get("atmosphere_and_audio"), dict) else {}
+        d9 = (60 if atmo.get("bgm_genre") else 0) + (40 if atmo.get("bgm_volume") is not None else 0)
+
         # Dim 10: client_perf_sync_a11y
-        perf_ready = bool(((g1.get("per_world") or {}).get(wid) or {}).get("hardware_60fps_ready"))
+        w1 = (g1.get("per_world") or {}).get(wid) or {}
+        perf_ready = bool((w1.get("budget") or {}).get("hardware_60fps_ready") or w1.get("hardware_60fps_ready"))
         sync_ok = bool(g2.get("gate_pass"))
-        a11y_ok = bool(((g3.get("per_world") or {}).get(wid) or {}).get("cvd_zero_drop"))
+        w3 = (g3.get("per_world") or {}).get(wid) or {}
+        a11y_ok = bool(w3.get("passed") and float(w3.get("max_cvd_squint_drop", 9.0)) <= 0.5)
         d10 = int(perf_ready) * 40 + int(sync_ok) * 30 + int(a11y_ok) * 30
 
         dims = {

@@ -503,6 +503,10 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     spb_top = (spb or {}).get("top_opportunity") or {}
     owb = _read_json(telemetry_dir / "OMNIWORLD_BENCH_REPORT.json")
     dcr = _read_json(telemetry_dir / "DREAMER_CALIBRATION_REPORT.json")
+    qlb = _read_json(telemetry_dir / "QWEN4_LLM_BENCH_REPORT.json")
+    gwb_dir = telemetry_dir.parent / "benchmarks" / "gameworldbench"
+    wbv2 = _read_json(gwb_dir / "worldbench_v2_gates_report.json")
+    aaa10 = _read_json(gwb_dir / "aaa_10dim_world_scorecard.json")
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -650,6 +654,22 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "world_rc": (dcr or {}).get("world_reality_check_lines", 0) if isinstance(dcr, dict) else 0,
             "coding_rc": (dcr or {}).get("coding_reality_check_lines", 0) if isinstance(dcr, dict) else 0,
             "gate_pass": (dcr or {}).get("gate_pass", False) if isinstance(dcr, dict) else False,
+        },
+        "qwen4_llm_bench": {
+            "present": isinstance(qlb, dict),
+            "model": (qlb or {}).get("model") if isinstance(qlb, dict) else None,
+            "overall_intelligence_pct": (qlb or {}).get("overall_intelligence_pct") if isinstance(qlb, dict) else None,
+            "gate_pass": (qlb or {}).get("gate_pass") if isinstance(qlb, dict) else None,
+        },
+        "worldbench_v2_gates": {
+            "present": isinstance(wbv2, dict),
+            "gates_summary": (wbv2 or {}).get("gates_summary") if isinstance(wbv2, dict) else None,
+            "gate_pass": (wbv2 or {}).get("gate_pass") if isinstance(wbv2, dict) else None,
+        },
+        "aaa_10dim_world_scorecard": {
+            "present": isinstance(aaa10, dict),
+            "overall_composite": (aaa10 or {}).get("overall_composite") if isinstance(aaa10, dict) else None,
+            "worlds_scored": len((aaa10 or {}).get("per_world") or {}) if isinstance(aaa10, dict) else 0,
         },
     }
 
@@ -885,6 +905,28 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| OmniWorldBench 11-Pillar KPI | pillars={owb.get('pillars_passed')}/{owb.get('pillars_total')} | `{ow_status}` | "
             f"`WrongAcc={owb.get('wrong_acc')} metal_rk4={owb.get('metal_rk4_us')}us ({owb.get('metal_rk4_speedup_x')}x)` |"
+        )
+    qlb = k.get("qwen4_llm_bench") or {}
+    if qlb.get("present"):
+        ql_status = "PASS" if qlb.get("gate_pass") else "FAIL"
+        lines.append(
+            f"| Qwen4 6-Layer LLMBench | overall={qlb.get('overall_intelligence_pct')}% | `{ql_status}` | "
+            f"`model={qlb.get('model')}` |"
+        )
+    wbv2 = k.get("worldbench_v2_gates") or {}
+    if wbv2.get("present"):
+        wb_status = "PASS" if wbv2.get("gate_pass") else "FAIL"
+        gs = wbv2.get("gates_summary") or {}
+        passed_g = sum(1 for v in gs.values() if v)
+        lines.append(
+            f"| WorldBench v2 (5 Gates) | gates={passed_g}/{len(gs)} | `{wb_status}` | "
+            f"`perf, mp_sync, cvd_a11y, 360_biomes, anticlone` |"
+        )
+    aaa10 = k.get("aaa_10dim_world_scorecard") or {}
+    if aaa10.get("present"):
+        lines.append(
+            f"| AAA 10-Dim World Scale & Depth | composite={aaa10.get('overall_composite')}/100 | `TRACKED` | "
+            f"`worlds={aaa10.get('worlds_scored')} (Scale, Art, 26k-Hero, Boss, Dialogue, Quests, Feel, Economy, Audio, Perf)` |"
         )
     dcr = k.get("dreamer_calibration") or {}
     if dcr.get("present"):

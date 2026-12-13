@@ -62,6 +62,7 @@ import {
   renderItemThumbSvg,
 } from '/v1/media/vendor/cereworld_archetypes.js';
 import {
+  WORLD_SCALE_SPECS,
   mountWorldBiomeMap,
   updateWorldBiomeMap,
   resolveBiomeTheme,
@@ -94,10 +95,23 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 }
 
 const _initWorldId = new URLSearchParams(window.location.search).get("world") || "aethergate_frontier";
-const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : 0x1e2b3c), 0.0068);
+const _worldSpec = (typeof WORLD_SCALE_SPECS !== 'undefined' && WORLD_SCALE_SPECS && WORLD_SCALE_SPECS[_initWorldId]) || { size_m: 640, play_radius_m: 290, districts: 4, hide_fantasy_foliage: false };
+const WORLD_HERO_ROSTER = {
+  aethergate_frontier: { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: true,  showFantasyNpcs: true,  showSword: true  },
+  neon_harbor:         { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
+  zen_sanctuary:       { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
+  sunset_speedway:     { hero: "/v1/media/files/apex_racer_hero.glb",  showGuide: false, showFantasyNpcs: false, showSword: false },
+  sunken_catacombs:    { hero: "/v1/media/files/vesper_warden_hero.glb", showGuide: false, showFantasyNpcs: false, showSword: false },
+  taste_arena:         { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
+};
+const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergate_frontier;
 
-const camera = new THREE.PerspectiveCamera(48, window.innerWidth / Math.max(1, window.innerHeight), 0.15, 360);
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : (_initWorldId === 'neon_harbor' ? 0x081024 : (_initWorldId === 'sunken_catacombs' ? 0x0c0814 : 0x1e2b3c))), 0.0068);
+if (_initWorldId === 'neon_harbor')  { scene.background = new THREE.Color(0x060a18); scene.fog = new THREE.FogExp2(0x081024, 0.0045); }
+if (_initWorldId === 'sunken_catacombs') { scene.background = new THREE.Color(0x07050a); scene.fog = new THREE.FogExp2(0x0c0814, 0.0062); }
+
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / Math.max(1, window.innerHeight), 0.15, 1600);
 camera.position.set(0, 5.2, 13.5);
 
 // Post-FX composer (UnrealBloomPass for warm golden lantern & crystal bloom)
@@ -285,7 +299,15 @@ function applyAtmosphere(idx){
   const setSkyTex = (tex) => {
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
-    scene.background = tex;
+    if (_initWorldId === 'neon_harbor') {
+      scene.background = new THREE.Color(0x050918);
+      scene.fog = new THREE.FogExp2(0x070d22, 0.0038);
+    } else if (_initWorldId === 'sunken_catacombs') {
+      scene.background = new THREE.Color(0x060409);
+      scene.fog = new THREE.FogExp2(0x0b0712, 0.0052);
+    } else {
+      scene.background = tex;
+    }
     const nextEnv = pmrem.fromEquirectangular(tex);
     if (envRT) envRT.dispose();
     envRT = nextEnv;
@@ -394,7 +416,7 @@ function groundHeightAt(x, z){
   return yBase;
 }
 
-const terrainGeo = new THREE.PlaneGeometry(240, 240, 96, 96);
+const terrainGeo = new THREE.PlaneGeometry(_worldSpec.size_m, _worldSpec.size_m, 96, 96);
 terrainGeo.rotateX(-Math.PI / 2);
 {
   const pos = terrainGeo.attributes.position;
@@ -457,6 +479,7 @@ for (const [bx, bz, ry] of [[0, 14.5, 0], [0, -14.5, 0], [14.5, 0, Math.PI/2], [
   }
   br.position.set(bx, 0, bz);
   br.rotation.y = ry;
+  if (_worldSpec.hide_fantasy_foliage) br.visible = false;
   scene.add(br);
 }
 
@@ -931,6 +954,18 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
   if (canopyHiInst.instanceColor) canopyHiInst.instanceColor.needsUpdate = true;
 }
 scene.add(trunkInst, canopyLoInst, canopyHiInst);
+if (_worldSpec.hide_fantasy_foliage) {
+  grassInst.visible = false;
+  trunkInst.visible = false;
+  canopyLoInst.visible = false;
+  canopyHiInst.visible = false;
+  courtyard.visible = false;
+  WaterShader.visible = false;
+  distantSkyline.visible = false;
+  if (_initWorldId === 'neon_harbor' || _initWorldId === 'sunken_catacombs') {
+    TerrainMesh.visible = false;
+  }
+}
 
 // Floating Golden Fireflies & Aurora Dust Motes (fireflies)
 const FIREFLY_N = 180;
@@ -1252,7 +1287,7 @@ const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
-loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb?v=' + _GLB_VER, playerRig, 'Idle');
+loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 
 // Melete / Aurelia Guardian Hero (live skeletal-rigged Idle + gentle breathing & player look-at!)
@@ -1260,8 +1295,11 @@ const melActor = { x: 0.0, y: groundHeightAt(0.0, 0.4), z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
+if (!_heroSpec.showGuide) melGroup.visible = false;
+if (!_heroSpec.showSword) playerHandWeapon.visible = false;
 
 loadSkinnedCharacterGlb('/v1/media/files/melete_guardian_hero.glb?v=' + _GLB_VER, melGroup, 'Idle', {
+
   targetHeight: 1.88,
   envMapIntensity: 1.35,
   maxRoughness: 0.58,
@@ -1278,7 +1316,7 @@ for (const n of townNpcs) {
   n.y = groundHeightAt(n.x, n.z);
   n.rig.position.set(n.x, n.y, n.z);
   // Keep Zen Sanctuary & Taste Arena peaceful & uncluttered (hide medieval roaming knights there)
-  n.rig.visible = (_initWorldId !== 'zen_sanctuary' && _initWorldId !== 'taste_arena');
+  n.rig.visible = (_initWorldId !== 'zen_sanctuary' && _initWorldId !== 'taste_arena') && _heroSpec.showFantasyNpcs;
   scene.add(n.rig);
   loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }
@@ -4716,6 +4754,19 @@ if (navigator.getBattery) {
 }
 
 // Resize listener
+// Expose cereWorldMeta for worldbench v2 gates
+window.__cereWorldMeta = () => ({
+  world_id: _initWorldId,
+  world_size_m: _worldSpec.size_m,
+  play_radius_m: _worldSpec.play_radius_m,
+  districts: _worldSpec.districts,
+  hero_glb: _heroSpec.hero,
+  guide_visible: Boolean(typeof melGroup !== 'undefined' && melGroup && melGroup.visible),
+  fantasy_foliage_visible: Boolean(typeof trunkInst !== 'undefined' && trunkInst && trunkInst.visible),
+  biome_theme: activeBiomeTheme,
+});
+
+
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
   camera.updateProjectionMatrix();
@@ -4879,7 +4930,8 @@ window.spawnLivingNpc3D = function(npc, optPos){
     return existing.group;
   }
   const g = new THREE.Group();
-  const rigUrl = RIG_GLB_MAP[String(npc.rig_preset || 'melete')] || RIG_GLB_MAP.melete;
+  const genreNpcGlb = (_initWorldId !== 'aethergate_frontier' && _heroSpec && _heroSpec.hero) ? _heroSpec.hero : null;
+  const rigUrl = genreNpcGlb || RIG_GLB_MAP[String(npc.rig_preset || 'melete')] || RIG_GLB_MAP.melete;
   let x, z;
   if (optPos && typeof optPos.x === 'number' && typeof optPos.z === 'number') {
     x = optPos.x; z = optPos.z;
@@ -5784,6 +5836,11 @@ def build_three_pbr_js() -> str:
 
 def render_three_pbr_module_js() -> str:
     """Return the complete Three.js PBR engine script body (alias for render_three_pbr_engine_js)."""
+    return render_three_pbr_engine_js()
+
+
+def generate_three_pbr_js() -> str:
+    """Alias for render_three_pbr_engine_js — used by verification scripts."""
     return render_three_pbr_engine_js()
 
 

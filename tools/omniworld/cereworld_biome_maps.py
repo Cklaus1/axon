@@ -72,6 +72,15 @@ def assert_safe_path(p: Path) -> Path:
 BIOME_MAPS_JS = r"""// CereWorld Data-Driven 4-Biome 3D World Maps & Racing Checkpoints (ES Module)
 // Zero external asset downloads: procedural PBR + InstancedMesh keeping draw calls tight.
 
+export const WORLD_SCALE_SPECS = {
+  aethergate_frontier: { size_m: 900, play_radius_m: 420, districts: 5, hide_fantasy_foliage: false },
+  sunset_speedway:     { size_m: 1200, play_radius_m: 560, districts: 5, hide_fantasy_foliage: true },
+  neon_harbor:         { size_m: 760, play_radius_m: 350, districts: 4, hide_fantasy_foliage: true },
+  zen_sanctuary:       { size_m: 640, play_radius_m: 290, districts: 4, hide_fantasy_foliage: true },
+  sunken_catacombs:    { size_m: 600, play_radius_m: 270, districts: 4, hide_fantasy_foliage: true },
+  taste_arena:         { size_m: 360, play_radius_m: 160, districts: 3, hide_fantasy_foliage: true },
+};
+
 let _activeBiomeGroup = null;
 let _activeBiomeTheme = 'high_fantasy';
 let _sakuraMesh = null;
@@ -802,101 +811,225 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
 }
 
 function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
-  const deckMat = new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.22, metalness: 0.72 });
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0x090e1c, roughness: 0.24, metalness: 0.70 });
+  const roadMat = new THREE.MeshStandardMaterial({ color: 0x0d1424, roughness: 0.18, metalness: 0.55 });
   const cyanNeon = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
   const magNeon = new THREE.MeshBasicMaterial({ color: 0xf43f5e });
-  const holoMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.34, side: THREE.DoubleSide });
+  const holoMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.36, side: THREE.DoubleSide });
 
-  // Wet-Reflective Neon Plaza Deck
-  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(28, 29, 0.28, 36), deckMat);
-  plaza.position.y = 0.06;
+  // Full 720x720m wet-reflective obsidian cyberpunk city asphalt deck (zero grass!)
+  const cityGround = new THREE.Mesh(new THREE.PlaneGeometry(720, 720), roadMat);
+  cityGround.rotation.x = -Math.PI / 2;
+  cityGround.position.y = -0.02;
+  cityGround.receiveShadow = true;
+  root.add(cityGround);
+
+  // Dark reflective neon harbor waterfront bay along north edge (z = -185)
+  const harborWater = new THREE.Mesh(
+    new THREE.PlaneGeometry(720, 220),
+    new THREE.MeshStandardMaterial({ color: 0x041224, roughness: 0.12, metalness: 0.85, emissive: 0x041e38, emissiveIntensity: 0.35 })
+  );
+  harborWater.rotation.x = -Math.PI / 2;
+  harborWater.position.set(0, 0.02, -205);
+  root.add(harborWater);
+
+  // Central Wet-Reflective Neon Plaza Deck + Glowing Synth Grid Rings
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(28, 29, 0.24, 36), deckMat);
+  plaza.position.y = 0.04;
   plaza.receiveShadow = true;
   root.add(plaza);
-
-  // Glowing Concentric Synth Grid Rings
   [9, 17, 25].forEach((rad, i) => {
-    const r = new THREE.Mesh(new THREE.RingGeometry(rad, rad + 0.22, 48), i % 2 === 0 ? cyanNeon : magNeon);
+    const r = new THREE.Mesh(new THREE.RingGeometry(rad, rad + 0.24, 48), i % 2 === 0 ? cyanNeon : magNeon);
     r.rotation.x = -Math.PI / 2;
-    r.position.y = 0.22;
+    r.position.y = 0.19;
     root.add(r);
   });
 
-  // Towering Holographic Orbital Spire at (0, -24)
+  // Glowing Cyberpunk Avenue Lane Grids radiating 220m in all 4 directions
+  for (let lane = -1; lane <= 1; lane += 2) {
+    const ns = new THREE.Mesh(new THREE.PlaneGeometry(0.45, 420), cyanNeon);
+    ns.rotation.x = -Math.PI / 2; ns.position.set(lane * 12, 0.06, 0); root.add(ns);
+    const ew = new THREE.Mesh(new THREE.PlaneGeometry(420, 0.45), magNeon);
+    ew.rotation.x = -Math.PI / 2; ew.position.set(0, 0.06, lane * 12); root.add(ew);
+  }
+
+  // Procedurally painted lit skyscraper window texture (single shared draw call for 36 towers!)
+  const towerTex = _makeCanvasTex(THREE, 256, 512, 1, 2, (ctx, w, h) => {
+    ctx.fillStyle = '#090e1c'; ctx.fillRect(0, 0, w, h);
+    for (let y = 10; y < h - 10; y += 14) {
+      for (let x = 10; x < w - 10; x += 18) {
+        const hash = ((x * 37 + y * 91) % 100);
+        if (hash < 44) continue;
+        ctx.fillStyle = hash > 86 ? '#f43f5e' : (hash > 66 ? '#22d3ee' : '#93c5fd');
+        ctx.fillRect(x, y, 10, 7);
+      }
+    }
+  });
+  const towerMat = new THREE.MeshStandardMaterial({ map: towerTex, emissiveMap: towerTex, emissive: 0xffffff, emissiveIntensity: 0.72, roughness: 0.32, metalness: 0.65 });
+  const nTowers = 36;
+  const towerInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), towerMat, nTowers);
+  const capInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1.04, 0.6, 1.04), cyanNeon, nTowers);
+  const m4 = new THREE.Matrix4();
+  const q0 = new THREE.Quaternion();
+  const s3 = new THREE.Vector3();
+  const p3 = new THREE.Vector3();
+  for (let i = 0; i < nTowers; i++) {
+    const ring = i < 16 ? 0 : 1;
+    const ang = ((i % 16) / 16) * Math.PI * 2 + ring * 0.22;
+    const rad = ring === 0 ? (48 + (i % 4) * 14) : (115 + (i % 5) * 24);
+    const tx = Math.cos(ang) * rad;
+    const tz = Math.sin(ang) * rad;
+    const tw = 14 + (i * 5) % 14;
+    const td = 14 + (i * 7) % 14;
+    const th = (ring === 0 ? 36 : 58) + ((i * 19) % 58);
+    p3.set(tx, th * 0.5, tz); s3.set(tw, th, td);
+    m4.compose(p3, q0, s3); towerInst.setMatrixAt(i, m4);
+    p3.set(tx, th + 0.35, tz); s3.set(tw, 1, td);
+    m4.compose(p3, q0, s3); capInst.setMatrixAt(i, m4);
+  }
+  towerInst.instanceMatrix.needsUpdate = true;
+  capInst.instanceMatrix.needsUpdate = true;
+  root.add(towerInst, capInst);
+
+  // Elevated Glowing Monorail Viaduct Ring (r=82m, y=14m) + Support Pylons
+  const monoTrack = new THREE.Mesh(new THREE.TorusGeometry(82, 0.9, 8, 72), deckMat);
+  monoTrack.rotation.x = Math.PI / 2; monoTrack.position.y = 14; root.add(monoTrack);
+  const monoRail = new THREE.Mesh(new THREE.TorusGeometry(82, 0.22, 6, 72), cyanNeon);
+  monoRail.rotation.x = Math.PI / 2; monoRail.position.y = 14.9; root.add(monoRail);
+  const monoPylons = new THREE.InstancedMesh(new THREE.BoxGeometry(1.4, 14, 1.4), deckMat, 16);
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    m4.makeTranslation(Math.cos(a) * 82, 7, Math.sin(a) * 82);
+    monoPylons.setMatrixAt(i, m4);
+  }
+  monoPylons.instanceMatrix.needsUpdate = true;
+  root.add(monoPylons);
+
+  // Waterfront Shipping-Container Piers (InstancedMesh cargo stacks along north harbor)
+  const contInst = new THREE.InstancedMesh(new THREE.BoxGeometry(6.5, 3.2, 2.8), new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.45, metalness: 0.5 }), 18);
+  for (let i = 0; i < 18; i++) {
+    const cx = -68 + (i % 9) * 17;
+    const cz = -92 - Math.floor(i / 9) * 9;
+    m4.makeTranslation(cx, 1.6 + (i % 2) * 3.2, cz);
+    contInst.setMatrixAt(i, m4);
+  }
+  contInst.instanceMatrix.needsUpdate = true;
+  root.add(contInst);
+
+  // Towering Holographic Orbital Spire at (0, -28)
   const spire = new THREE.Group();
-  spire.position.set(0, groundHeightAt(0, -24), -24);
-  const core = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 3.4, 24, 8), deckMat); core.position.y = 12;
-  const ring1 = new THREE.Mesh(new THREE.TorusGeometry(4.8, 0.22, 8, 28), cyanNeon); ring1.position.y = 14; ring1.rotation.x = Math.PI / 2;
-  const ring2 = new THREE.Mesh(new THREE.TorusGeometry(6.2, 0.18, 8, 28), magNeon); ring2.position.y = 18; ring2.rotation.x = Math.PI / 2.2;
+  spire.position.set(0, 0, -28);
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 3.4, 28, 8), deckMat); core.position.y = 14;
+  const ring1 = new THREE.Mesh(new THREE.TorusGeometry(5.2, 0.22, 8, 28), cyanNeon); ring1.position.y = 15; ring1.rotation.x = Math.PI / 2;
+  const ring2 = new THREE.Mesh(new THREE.TorusGeometry(6.8, 0.18, 8, 28), magNeon); ring2.position.y = 20; ring2.rotation.x = Math.PI / 2.2;
   spire.add(core, ring1, ring2);
   root.add(spire);
   _cyberBeacons.push(ring1, ring2);
 
-  // Floating Neon Billboards & Sky-Bridge Pylons
-  [[-16, -10, 0.45], [16, -10, -0.45], [-18, 12, 0.9], [18, 12, -0.9]].forEach(([bx, bz, ry], idx) => {
+  // Floating Neon Billboards & Moody Cyber Street Lighting
+  [[-18, -14, 0.45], [18, -14, -0.45], [-22, 14, 0.9], [22, 14, -0.9]].forEach(([bx, bz, ry], idx) => {
     const g = new THREE.Group();
-    g.position.set(bx, groundHeightAt(bx, bz), bz);
+    g.position.set(bx, 0, bz);
     g.rotation.y = ry;
-    const mast = new THREE.Mesh(new THREE.BoxGeometry(0.7, 9.5, 0.7), deckMat); mast.position.y = 4.75;
-    const panel = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 3.6), holoMat); panel.position.set(0, 7.6, 0.42);
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(7.5, 0.25, 0.25), idx % 2 === 0 ? cyanNeon : magNeon); frame.position.set(0, 9.45, 0.4);
+    const mast = new THREE.Mesh(new THREE.BoxGeometry(0.7, 10.5, 0.7), deckMat); mast.position.y = 5.25;
+    const panel = new THREE.Mesh(new THREE.PlaneGeometry(7.8, 3.8), holoMat); panel.position.set(0, 8.2, 0.42);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(8.1, 0.26, 0.26), idx % 2 === 0 ? cyanNeon : magNeon); frame.position.set(0, 10.1, 0.4);
     g.add(mast, panel, frame);
     root.add(g);
   });
+  const cLight1 = new THREE.PointLight(0x22d3ee, 2.8, 95); cLight1.position.set(-16, 12, -16); root.add(cLight1);
+  const cLight2 = new THREE.PointLight(0xf43f5e, 2.6, 95); cLight2.position.set(16, 12, -16); root.add(cLight2);
+  const cLight3 = new THREE.PointLight(0x38bdf8, 1.8, 140); cLight3.position.set(0, 26, 12); root.add(cLight3);
 }
 
 function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
-  // Obsidian stone circular crypt floor
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x14101a, roughness: 0.78, metalness: 0.08 });
-  const floor = new THREE.Mesh(new THREE.CylinderGeometry(22, 23, 0.3, 40), stoneMat);
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x16121d, roughness: 0.80, metalness: 0.10 });
+  const vaultMat = new THREE.MeshStandardMaterial({ color: 0x0b0811, roughness: 0.92, metalness: 0.05, side: THREE.BackSide });
+  const colMat = new THREE.MeshStandardMaterial({ color: 0x1f1928, roughness: 0.74, metalness: 0.14 });
+  const lavaMat = new THREE.MeshBasicMaterial({ color: 0xd9460f });
+  const brazMat = new THREE.MeshBasicMaterial({ color: 0xff6a1f });
+
+  // Full 560x560m dark obsidian cavern floor + vaulted underground dome (zero daylight sky!)
+  const cavernFloor = new THREE.Mesh(new THREE.PlaneGeometry(560, 560), stoneMat);
+  cavernFloor.rotation.x = -Math.PI / 2;
+  cavernFloor.position.y = -0.02;
+  cavernFloor.receiveShadow = true;
+  root.add(cavernFloor);
+
+  const cavernDome = new THREE.Mesh(new THREE.SphereGeometry(240, 28, 18, 0, Math.PI * 2, 0, Math.PI * 0.52), vaultMat);
+  cavernDome.position.y = -4;
+  root.add(cavernDome);
+
+  // Glowing Molten-Ember Abyss Chasm Ring (r=26..34m) crossed by 4 massive stone crypt bridges
+  const chasmRing = new THREE.Mesh(new THREE.RingGeometry(25.5, 34.5, 48), lavaMat);
+  chasmRing.rotation.x = -Math.PI / 2;
+  chasmRing.position.y = 0.03;
+  root.add(chasmRing);
+
+  const floor = new THREE.Mesh(new THREE.CylinderGeometry(25.5, 26.2, 0.3, 40), stoneMat);
   floor.position.y = 0.08;
   floor.receiveShadow = true;
   root.add(floor);
 
-  // 12 InstancedMesh carved Gothic crypt columns at r=12.5
-  const colMat = new THREE.MeshStandardMaterial({ color: 0x1b1622, roughness: 0.72 });
-  const cols = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.55, 0.7, 6.5, 7), colMat, 12);
+  // 4 Radiating Gothic Crypt Causeway Wings extending 170m (N/S/E/W)
+  [[0, -95, 0], [0, 95, 0], [-95, 0, Math.PI / 2], [95, 0, Math.PI / 2]].forEach(([wx, wz, ry]) => {
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(11.5, 0.42, 150), colMat);
+    wing.position.set(wx, 0.12, wz);
+    wing.rotation.y = ry;
+    wing.receiveShadow = true;
+    root.add(wing);
+  });
+
+  // 48 InstancedMesh Tall Rib-Vault Gothic Pillars + 48 Flickering Ember Braziers along wings & sanctum
+  const cols = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.65, 0.85, 16, 7), colMat, 48);
+  const braz = new THREE.InstancedMesh(new THREE.SphereGeometry(0.42, 8, 6), brazMat, 48);
   const m4 = new THREE.Matrix4();
-  for (let i = 0; i < 12; i++){
+  let idx = 0;
+  for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
-    m4.setPosition(Math.cos(a) * 12.5, 3.25, Math.sin(a) * 12.5);
-    cols.setMatrixAt(i, m4);
+    m4.makeTranslation(Math.cos(a) * 14.5, 8, Math.sin(a) * 14.5); cols.setMatrixAt(idx, m4);
+    m4.makeTranslation(Math.cos(a) * 14.5, 7.2, Math.sin(a) * 14.5); braz.setMatrixAt(idx, m4);
+    idx++;
+  }
+  const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+  for (const [dx, dz] of dirs) {
+    const px = -dz, pz = dx;
+    for (let step = 0; step < 9 && idx < 48; step++) {
+      const dist = 36 + step * 16;
+      const side = (step % 2 === 0 ? 1 : -1) * 6.2;
+      const cx = dx * dist + px * side;
+      const cz = dz * dist + pz * side;
+      m4.makeTranslation(cx, 8, cz); cols.setMatrixAt(idx, m4);
+      m4.makeTranslation(cx, 6.8, cz); braz.setMatrixAt(idx, m4);
+      idx++;
+    }
   }
   cols.instanceMatrix.needsUpdate = true;
-  cols.castShadow = true;
-  root.add(cols);
-
-  // Warm flickering orange/crimson brazier flames on columns (InstancedMesh spheres)
-  const brazMat = new THREE.MeshBasicMaterial({ color: 0xff5a1f });
-  const braz = new THREE.InstancedMesh(new THREE.SphereGeometry(0.32, 8, 6), brazMat, 12);
-  for (let i = 0; i < 12; i++){
-    const a = (i / 12) * Math.PI * 2;
-    m4.setPosition(Math.cos(a) * 12.5, 6.9, Math.sin(a) * 12.5);
-    braz.setMatrixAt(i, m4);
-  }
   braz.instanceMatrix.needsUpdate = true;
-  root.add(braz);
+  cols.castShadow = true;
+  root.add(cols, braz);
 
-  // Central Sunken Rift Amethyst Obelisk at (0, y, -11.5)
-  const obelisk = new THREE.Group();
-  obelisk.position.set(0, groundHeightAt(0, -11.5), -11.5);
-  const plinth = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.1, 2.2), stoneMat);
-  plinth.position.y = 0.55;
-  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(1.5), new THREE.MeshStandardMaterial({ color: 0x7c3aed, roughness: 0.28, metalness: 0.55, emissive: 0x4c1d95 }));
-  gem.position.y = 3.1;
-  const glow = new THREE.PointLight(0xa855f7, 2.1, 26);
-  glow.position.y = 3.4;
-  obelisk.add(plinth, gem, glow);
-  root.add(obelisk);
-
-  // Low-hanging purple-slate crypt fog glow discs
-  const fogMat = new THREE.MeshBasicMaterial({ color: 0x3b2a4d, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide });
-  for (let i = 0; i < 5; i++){
-    const a = (i / 5) * Math.PI * 2 + 0.6;
-    const d = new THREE.Mesh(new THREE.CircleGeometry(6.5, 20), fogMat);
-    d.rotation.x = -Math.PI / 2;
-    d.position.set(Math.cos(a) * 15, 0.45 + i * 0.2, Math.sin(a) * 15);
-    root.add(d);
+  // Overhead Ribbed Stone Cathedral Vault Arches spanning the central sanctum
+  for (let a = 0; a < 4; a++) {
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(24, 0.85, 6, 28, Math.PI), colMat);
+    arch.rotation.y = (a / 4) * Math.PI;
+    arch.position.y = 6;
+    root.add(arch);
   }
+
+  // Central Sunken Rift Amethyst Cathedral Altar at (0, y, -12.5)
+  const obelisk = new THREE.Group();
+  obelisk.position.set(0, 0.2, -12.5);
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.4, 3.2), colMat);
+  plinth.position.y = 0.7;
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(2.1), new THREE.MeshStandardMaterial({ color: 0x8b5cf6, roughness: 0.22, metalness: 0.58, emissive: 0x5b21b6, emissiveIntensity: 0.9 }));
+  gem.position.y = 4.2;
+  const glow = new THREE.PointLight(0xa855f7, 3.2, 42);
+  glow.position.y = 4.6;
+  const emberGlow = new THREE.PointLight(0xff6b2b, 2.6, 55);
+  emberGlow.position.set(0, 8, 10);
+  obelisk.add(plinth, gem, glow);
+  root.add(obelisk, emberGlow);
 }
 
 export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeId, fantasyRefs){
@@ -1104,6 +1237,10 @@ def render_biome_maps_js() -> str:
     return BIOME_MAPS_JS
 
 
+def generate_biome_maps_js() -> str:
+    return BIOME_MAPS_JS
+
+
 def run_self_test() -> dict[str, Any]:
     wrong_acc = 0
     checks: dict[str, bool] = {}
@@ -1136,13 +1273,14 @@ def run_self_test() -> dict[str, Any]:
     if not node_ok:
         wrong_acc += 1
 
-    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 50 KB)
+    # 3. All 5+ biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 68 KB)
     content_ok = (
-        len(js) < 50000
+        len(js) < 68000
         and "_buildHighFantasyEnhancements" in js
         and "_buildModernRacingBiome" in js
         and "_buildZenHistoricalBiome" in js
         and "_buildCyberpunkSciFiBiome" in js
+        and "_buildGothicCatacombsBiome" in js
         and "export function mountWorldBiomeMap" in js
         and "export function updateWorldBiomeMap" in js
         and "lap_complete" in js

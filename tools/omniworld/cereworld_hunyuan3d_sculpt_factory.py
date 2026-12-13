@@ -253,6 +253,78 @@ ASSET_SPECS: list[dict[str, Any]] = [
             "soft even studio lighting, no floor shadow, no text"
         ),
     },
+    {
+        "id": "nyx_cyber_hero",
+        "kind": "humanoid",
+        "target_height": 1.80,
+        "target_tris": 26000,
+        "seed": 5108,
+        "back_rgb": (18, 22, 42),
+        "hair_rgb": (28, 210, 235),
+        "roughness": 0.34,
+        "metallic": 0.52,
+        "prompt": (
+            "Cyberpunk 2077 / Ghost in the Shell netrunner hero in clean A-pose facing forward, "
+            "sharp detailed face with glowing cyan optical half-visor, "
+            "dark carbon-fiber techwear trenchcoat with cyan and neon magenta trim, "
+            "brushed chrome prosthetic forearm, sleek tactical boots separated cleanly "
+            "on solid #FFFFFF studio background, no pedestal, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "sora_zen_hero",
+        "kind": "humanoid",
+        "target_height": 1.78,
+        "target_tris": 26000,
+        "seed": 5208,
+        "back_rgb": (32, 48, 74),
+        "hair_rgb": (28, 24, 26),
+        "roughness": 0.68,
+        "metallic": 0.08,
+        "prompt": (
+            "Studio Ghibli / Ghost of Tsushima serene traveler in clean A-pose facing forward, "
+            "warm expressive detailed face with clear eyes, "
+            "flowing indigo and warm cream layered haori kimono with vermilion obi sash, "
+            "traditional wooden sandals/tabi boots cleanly separated "
+            "on solid #FFFFFF studio background, no pedestal, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "apex_racer_hero",
+        "kind": "humanoid",
+        "target_height": 1.82,
+        "target_tris": 26000,
+        "seed": 5308,
+        "back_rgb": (185, 28, 36),
+        "hair_rgb": (20, 24, 32),
+        "roughness": 0.28,
+        "metallic": 0.45,
+        "prompt": (
+            "Gran Turismo / Forza Horizon championship racing driver in clean A-pose facing forward, "
+            "sleek sculpted crimson white and matte-carbon motorsport racing suit with chest sponsor stripes, "
+            "glossy aerodynamic black racing helmet with dark reflective sapphire visor, "
+            "racing gloves and separated racing boots "
+            "on solid #FFFFFF studio background, no pedestal, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "vesper_warden_hero",
+        "kind": "humanoid",
+        "target_height": 1.86,
+        "target_tris": 26000,
+        "seed": 5408,
+        "back_rgb": (36, 30, 28),
+        "hair_rgb": (42, 36, 32),
+        "roughness": 0.56,
+        "metallic": 0.48,
+        "prompt": (
+            "Elden Ring / Dark Souls gothic catacomb warden in clean A-pose facing forward, "
+            "weathered dark charcoal hooded mantle revealing a sharp resolute shadowed face, "
+            "tarnished antique bronze shoulder pauldrons and leather straps, "
+            "warm glowing amber relic clasp, cleanly separated iron-shod boots "
+            "on solid #FFFFFF studio background, no pedestal, no floor shadow, no text"
+        ),
+    },
 ]
 
 
