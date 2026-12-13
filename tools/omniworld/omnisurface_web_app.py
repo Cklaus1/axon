@@ -3716,98 +3716,106 @@ window.captureOmniSurfaceState = function(){
   };
 };
 
+window.drawOmniSurfaceFrame = function(ctx, cw, ch){
+  const vw = Math.max(320, window.innerWidth || 1440);
+  const vh = Math.max(320, window.innerHeight || 900);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.scale(cw / vw, ch / vh);
+  const st = window.captureOmniSurfaceState();
+  const g = ctx.createLinearGradient(0, 0, vw, vh);
+  if (st.skin === 'mobile') { g.addColorStop(0, '#141218'); g.addColorStop(1, '#211f26'); }
+  else { g.addColorStop(0, '#071329'); g.addColorStop(0.5, '#0c244f'); g.addColorStop(1, '#081733'); }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, vw, vh);
+  const sortedWins = (st.windows || []).slice().sort((a, b) => (a.z || 0) - (b.z || 0));
+  const areaEl = document.getElementById('canvasArea');
+  const cardEls = Array.from(areaEl ? areaEl.children : []);
+  sortedWins.forEach(w => {
+    if (w.hidden || w.width < 10 || w.height < 10) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(24,30,44,0.95)';
+    ctx.strokeStyle = 'rgba(96,205,255,0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(w.left, w.top, w.width, w.height);
+    ctx.strokeRect(w.left, w.top, w.width, w.height);
+    ctx.beginPath();
+    ctx.rect(w.left, w.top, w.width, w.height);
+    ctx.clip();
+    ctx.fillStyle = 'rgba(14,19,30,0.95)';
+    ctx.fillRect(w.left, w.top, w.width, 30);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 13px system-ui,sans-serif';
+    ctx.fillText((w.title || w.kind).slice(0, 64), w.left + 10, w.top + 20);
+    const matchEl = cardEls.find(el => (el.getAttribute('data-app-kind') || 'card') === w.kind && ((el.querySelector('.sc-head strong') || {}).textContent || '').trim().slice(0, 80) === w.title);
+    if (matchEl) {
+      const lines = String(matchEl.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(1, 14);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '11.5px system-ui,sans-serif';
+      lines.forEach((ln, li) => {
+        const y = w.top + 48 + li * 18;
+        if (y < w.top + w.height - 8) ctx.fillText(ln.slice(0, 88), w.left + 12, y);
+      });
+    }
+    ctx.restore();
+  });
+  (st.open_drawers || []).forEach(did => {
+    const de = document.getElementById(did);
+    if (!de) return;
+    const dr = de.getBoundingClientRect();
+    if (dr.width < 10 || dr.height < 10) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(26,31,46,0.96)';
+    ctx.strokeStyle = 'rgba(56,189,248,0.6)';
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
+    ctx.strokeRect(dr.left, dr.top, dr.width, dr.height);
+    ctx.beginPath();
+    ctx.rect(dr.left, dr.top, dr.width, dr.height);
+    ctx.clip();
+    ctx.fillStyle = '#7dd3fc';
+    ctx.font = '600 12px system-ui,sans-serif';
+    ctx.fillText('Drawer: ' + did, dr.left + 10, dr.top + 20);
+    const dlines = String(de.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 10);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px system-ui,sans-serif';
+    dlines.forEach((ln, li) => {
+      const y = dr.top + 38 + li * 16;
+      if (y < dr.top + dr.height - 6) ctx.fillText(ln.slice(0, 68), dr.left + 10, y);
+    });
+    ctx.restore();
+  });
+  const dk = document.getElementById('osDock');
+  if (dk) {
+    const dr = dk.getBoundingClientRect();
+    ctx.fillStyle = 'rgba(20,25,36,0.92)';
+    ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
+    ctx.fillStyle = '#7dd3fc';
+    ctx.font = '600 12px system-ui,sans-serif';
+    ctx.fillText(`OmniSurface (${st.skin}) · ${st.active_node} · ${st.active_desktop} · ${sortedWins.length} win`, dr.left + 12, dr.top + Math.min(28, dr.height - 10));
+  }
+  if (_osFrMouse.x > 0 || _osFrMouse.y > 0) {
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(_osFrMouse.x, _osFrMouse.y, 8, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+};
+
 window.captureOmniSurfaceVisualSnapshot = function(){
   try {
     const vw = Math.max(320, window.innerWidth || 1440);
     const vh = Math.max(320, window.innerHeight || 900);
     const scale = Math.min(1, 960 / vw);
-    const cw = Math.round(vw * scale);
-    const ch = Math.round(vh * scale);
     const cv = document.createElement('canvas');
-    cv.width = cw;
-    cv.height = ch;
+    cv.width = Math.round(vw * scale);
+    cv.height = Math.round(vh * scale);
     const ctx = cv.getContext('2d');
     if (!ctx) return '';
-    ctx.scale(scale, scale);
-    const st = window.captureOmniSurfaceState();
-    const g = ctx.createLinearGradient(0, 0, vw, vh);
-    if (st.skin === 'mobile') { g.addColorStop(0, '#141218'); g.addColorStop(1, '#211f26'); }
-    else { g.addColorStop(0, '#071329'); g.addColorStop(0.5, '#0c244f'); g.addColorStop(1, '#081733'); }
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, vw, vh);
-    const sortedWins = (st.windows || []).slice().sort((a, b) => (a.z || 0) - (b.z || 0));
-    const areaEl = document.getElementById('canvasArea');
-    const cardEls = Array.from(areaEl ? areaEl.children : []);
-    sortedWins.forEach(w => {
-      if (w.hidden || w.width < 10 || w.height < 10) return;
-      ctx.save();
-      ctx.fillStyle = 'rgba(24,30,44,0.95)';
-      ctx.strokeStyle = 'rgba(96,205,255,0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.fillRect(w.left, w.top, w.width, w.height);
-      ctx.strokeRect(w.left, w.top, w.width, w.height);
-      ctx.beginPath();
-      ctx.rect(w.left, w.top, w.width, w.height);
-      ctx.clip();
-      ctx.fillStyle = 'rgba(14,19,30,0.95)';
-      ctx.fillRect(w.left, w.top, w.width, 30);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = '600 13px system-ui,sans-serif';
-      ctx.fillText((w.title || w.kind).slice(0, 64), w.left + 10, w.top + 20);
-      const matchEl = cardEls.find(el => (el.getAttribute('data-app-kind') || 'card') === w.kind && ((el.querySelector('.sc-head strong') || {}).textContent || '').trim().slice(0, 80) === w.title);
-      if (matchEl) {
-        const lines = String(matchEl.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(1, 14);
-        ctx.fillStyle = '#cbd5e1';
-        ctx.font = '11.5px system-ui,sans-serif';
-        lines.forEach((ln, li) => {
-          const y = w.top + 48 + li * 18;
-          if (y < w.top + w.height - 8) ctx.fillText(ln.slice(0, 88), w.left + 12, y);
-        });
-      }
-      ctx.restore();
-    });
-    (st.open_drawers || []).forEach(did => {
-      const de = document.getElementById(did);
-      if (!de) return;
-      const dr = de.getBoundingClientRect();
-      if (dr.width < 10 || dr.height < 10) return;
-      ctx.save();
-      ctx.fillStyle = 'rgba(26,31,46,0.96)';
-      ctx.strokeStyle = 'rgba(56,189,248,0.6)';
-      ctx.lineWidth = 1.5;
-      ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
-      ctx.strokeRect(dr.left, dr.top, dr.width, dr.height);
-      ctx.beginPath();
-      ctx.rect(dr.left, dr.top, dr.width, dr.height);
-      ctx.clip();
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 12px system-ui,sans-serif';
-      ctx.fillText('Drawer: ' + did, dr.left + 10, dr.top + 20);
-      const dlines = String(de.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 10);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '11px system-ui,sans-serif';
-      dlines.forEach((ln, li) => {
-        const y = dr.top + 38 + li * 16;
-        if (y < dr.top + dr.height - 6) ctx.fillText(ln.slice(0, 68), dr.left + 10, y);
-      });
-      ctx.restore();
-    });
-    const dk = document.getElementById('osDock');
-    if (dk) {
-      const dr = dk.getBoundingClientRect();
-      ctx.fillStyle = 'rgba(20,25,36,0.92)';
-      ctx.fillRect(dr.left, dr.top, dr.width, dr.height);
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '600 12px system-ui,sans-serif';
-      ctx.fillText(`OmniSurface (${st.skin}) · ${st.active_node} · ${st.active_desktop} · ${sortedWins.length} win`, dr.left + 12, dr.top + Math.min(28, dr.height - 10));
-    }
-    if (_osFrMouse.x > 0 || _osFrMouse.y > 0) {
-      ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(_osFrMouse.x, _osFrMouse.y, 8, 0, Math.PI * 2);
-      ctx.stroke();
-    }
+    window.drawOmniSurfaceFrame(ctx, cv.width, cv.height);
     return cv.toDataURL('image/jpeg', 0.72);
   } catch (e) {
     return '';

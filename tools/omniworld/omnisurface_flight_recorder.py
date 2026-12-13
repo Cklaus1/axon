@@ -35,7 +35,7 @@ SENSITIVE_KEYS = frozenset({
     "id_number", "mrz", "unlock_pin", "unlockpininput", "audio_b64", "image_b64",
 })
 MAX_SNAP_BYTES = 700_000
-MAX_SNAPSHOTS = 40
+RETENTION_SECONDS = 7 * 86400  # Keep 7 days with no snapshot count limit
 MAX_ACTIONS = 40
 MAX_STR_LEN = 2000
 
@@ -90,24 +90,21 @@ class OmniSurfaceFlightRecorder:
         self,
         jsonl_path: Path = DEFAULT_JSONL_PATH,
         media_dir: Path = DEFAULT_MEDIA_DIR,
-        max_snapshots: int = MAX_SNAPSHOTS,
+        retention_seconds: int = RETENTION_SECONDS,
     ) -> None:
         self.jsonl_path = assert_safe_path(Path(jsonl_path))
         self.media_dir = assert_safe_path(Path(media_dir))
-        self.max_snapshots = max(2, int(max_snapshots))
+        self.retention_seconds = max(60, int(retention_seconds))
         self._lock = threading.RLock()
 
     def _prune_snapshots(self) -> None:
         if not self.media_dir.exists():
             return
-        snaps = sorted(
-            self.media_dir.glob("os_snap_*"),
-            key=lambda p: p.name,
-            reverse=True,
-        )
-        for old in snaps[self.max_snapshots :]:
+        cutoff = time.time() - self.retention_seconds
+        for p in self.media_dir.glob("os_snap_*"):
             try:
-                old.unlink()
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
             except OSError:
                 pass
 
@@ -282,13 +279,20 @@ def run_self_test() -> dict[str, Any]:
     if not checks["gpu1_and_baseline_refused"]:
         wrong_acc += 1
 
-    # 2. Isolated temp-dir round-trip: redaction, snapshot save, prune, get_latest, list_sessions
+    # 2. Isolated temp-dir round-trip: redaction, 7-day unlimited snapshot save/TTL prune, get_latest, list_sessions
     with tempfile.TemporaryDirectory() as td:
         rec = OmniSurfaceFlightRecorder(
             jsonl_path=Path(td) / "sessions.jsonl",
             media_dir=Path(td) / "media",
-            max_snapshots=2,
+            retention_seconds=RETENTION_SECONDS,
         )
+        # Plant an 8-day-old file to verify 7-day TTL expires it while keeping all recent files unlimited
+        old_snap = Path(td) / "media" / "os_snap_1000_expired.jpg"
+        old_snap.parent.mkdir(parents=True, exist_ok=True)
+        old_snap.write_bytes(b"old")
+        old_mtime = time.time() - (8 * 86400)
+        os.utime(old_snap, (old_mtime, old_mtime))
+
         png_data = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64).decode()
         r1 = rec.record_snapshot(
             "sess_1",
@@ -317,10 +321,11 @@ def run_self_test() -> dict[str, Any]:
             and first_rec["state"]["nested"].get("safe") == "ok"
             and first_rec["recent_actions"][0].get("token") == "[REDACTED]"
         )
-        checks["snapshot_save_prune_and_invalid_rejected"] = (
+        checks["snapshot_save_7day_ttl_and_no_count_cap"] = (
             r1["snapshot_url"].startswith("/v1/media/files/os_snap_")
             and r3["snapshot_url"].startswith("/v1/media/files/os_snap_")
-            and len(media_files) == 2
+            and not old_snap.exists()
+            and len(media_files) == 3
             and bad_snap == ""
         )
         checks["latest_and_sessions_ok"] = (
@@ -330,7 +335,7 @@ def run_self_test() -> dict[str, Any]:
             and len(sess["sessions"]) == 1
             and sess["sessions"][0]["snapshot_count"] == 3
         )
-        for k in ("redaction_ok", "snapshot_save_prune_and_invalid_rejected", "latest_and_sessions_ok"):
+        for k in ("redaction_ok", "snapshot_save_7day_ttl_and_no_count_cap", "latest_and_sessions_ok"):
             if not checks[k]:
                 wrong_acc += 1
 

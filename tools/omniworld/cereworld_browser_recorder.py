@@ -19,7 +19,7 @@ ERROR_KINDS = frozenset({
 })
 MAX_EVENTS_PER_BATCH = 100
 MAX_STRING_LEN = 1000
-REDACT_KEYS = frozenset({'audio_b64', 'image_b64', 'password', 'authorization', 'cookie', 'token'})
+REDACT_KEYS = frozenset({'audio_b64', 'image_b64', 'clip_b64', 'password', 'authorization', 'cookie', 'token'})
 
 FLIGHT_RECORDER_JS = (
     '<!-- cere-flight-recorder -->\n<script>(function(){'
@@ -76,18 +76,45 @@ FLIGHT_RECORDER_JS = (
     'recBanner.style.cssText="position:fixed;bottom:56px;right:12px;z-index:100001;display:none;background:#7f1d1d;color:#ffe4e6;border:1.5px solid #fb7185;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700;box-shadow:0 8px 26px rgba(127,29,29,0.55);cursor:pointer;";'
     'recBanner.onclick=stopRec;document.body&&document.body.appendChild(recBanner);'
     'var vfActive=false,rec=null,chunks=[],recStart=0,vbAc=null,pendingDraft=null,lastTargetHover=null,lastTargetMouse=null;'
+    'var clipRec=null,clipChunks=[],clipTimer=null,clipDrawTimer=null,clipStream=null,clipDoneCbs=[],lastClipResult=null;'
     'function getIncSnap(){var c=document.getElementById("cereFbSnapChk");return c?!!c.checked:true}'
+    'function startCanvasClipRec(){if(typeof MediaRecorder==="undefined")return false;lastClipResult=null;'
+    'try{var stream=null,fps=12;'
+    'if(typeof window.drawOmniSurfaceFrame==="function"){'
+    'var vw=Math.max(320,innerWidth||1440),vh=Math.max(320,innerHeight||900),sc=Math.min(1,960/vw);'
+    'var off=document.createElement("canvas");off.width=Math.round(vw*sc);off.height=Math.round(vh*sc);'
+    'var ctx=off.getContext("2d");if(!ctx||typeof off.captureStream!=="function")return false;'
+    'window.drawOmniSurfaceFrame(ctx,off.width,off.height);fps=6;stream=off.captureStream(fps);'
+    'clipDrawTimer=setInterval(function(){try{window.drawOmniSurfaceFrame(ctx,off.width,off.height)}catch(e){}},166)}'
+    'else{var cvs=document.querySelectorAll("canvas"),cv=null;'
+    'for(var i=0;i<cvs.length;i++){if(cvs[i].width>0&&cvs[i].height>0&&typeof cvs[i].captureStream==="function"){cv=cvs[i];break}}'
+    'if(!cv)return false;stream=cv.captureStream(fps)}'
+    'var mime=(MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("video/webm;codecs=vp8"))?"video/webm;codecs=vp8":"video/webm";'
+    'var mr=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:450000});clipRec=mr;clipStream=stream;clipChunks=[];clipDoneCbs=[];'
+    'mr.ondataavailable=function(e){if(e.data&&e.data.size>0)clipChunks.push(e.data)};'
+    'mr.onstop=function(){if(clipTimer){clearTimeout(clipTimer);clipTimer=null}if(clipDrawTimer){clearInterval(clipDrawTimer);clipDrawTimer=null}'
+    'if(clipStream){try{clipStream.getTracks().forEach(function(t){t.stop()})}catch(e){}clipStream=null}'
+    'var cbs=clipDoneCbs.slice();clipDoneCbs=[];if(clipRec===mr)clipRec=null;'
+    'var blob=new Blob(clipChunks,{type:mr.mimeType||"video/webm"});clipChunks=[];'
+    'if(!blob.size||blob.size>5500000){lastClipResult=null;cbs.forEach(function(fn){fn(null)});return}'
+    'var fr=new FileReader();fr.onload=function(){var b64=String(fr.result||"").split(",")[1]||"";'
+    'var res=b64?{clip_b64:b64,clip_mime:mr.mimeType||"video/webm"}:null;lastClipResult=res;cbs.forEach(function(fn){fn(res)})};'
+    'fr.onerror=function(){lastClipResult=null;cbs.forEach(function(fn){fn(null)})};fr.readAsDataURL(blob)};'
+    'mr.start(500);clipTimer=setTimeout(function(){if(clipRec&&clipRec.state!=="inactive")clipRec.stop()},15000);return true}catch(e){return false}}'
+    'function stopCanvasClipRec(cb){if(clipTimer){clearTimeout(clipTimer);clipTimer=null}'
+    'if(!clipRec||clipRec.state==="inactive"){if(clipDrawTimer){clearInterval(clipDrawTimer);clipDrawTimer=null}var cached=lastClipResult;lastClipResult=null;if(cb)cb(cached);return}'
+    'if(cb)clipDoneCbs.push(cb);try{clipRec.stop()}catch(e){if(cb)cb(null)}}'
     'function buildSnapshot(){var ms=document.getElementById("micStatus"),sp=document.getElementById("statePill"),v=document.querySelector("video"),cv=document.querySelector("canvas");var cdu="";'
     'if(cv&&cv.width>0&&cv.height>0){try{var tmp=cv.toDataURL("image/jpeg",0.72);if(tmp&&tmp.length<350000)cdu=tmp}catch(e){}}'
     'var osState=null;if(typeof window.captureOmniSurfaceState==="function"){try{osState=window.captureOmniSurfaceState()}catch(e){}}'
     'if(!cdu&&typeof window.captureOmniSurfaceVisualSnapshot==="function"){try{var oimg=window.captureOmniSurfaceVisualSnapshot();if(oimg&&oimg.length<400000)cdu=oimg}catch(e){}}'
     'return {url:location.href,isSecureContext:!!window.isSecureContext,mouse:curMouse,hovered_element:curHover,viewport:{w:innerWidth,h:innerHeight},micStatus:ms?ms.textContent:"",statePill:sp?sp.textContent:"",videoReady:v?v.readyState:-1,videoSrc:v?(v.currentSrc||v.src):"",canvas_data_url:cdu,omnisurface_state:osState}}'
-    'function setBtnState(isRec){var txt=isRec?"\\u23F9 Stop Rec":"\\uD83C\\uDFA4 Feedback";vb.textContent=txt;vb.style.background=isRec?"#6b1429":"rgba(10,22,38,0.92)";vb.style.borderColor=isRec?"#ff6b8b":"#22d3ee";vb.style.color=isRec?"#ffe4ea":"#22d3ee";var rb=document.getElementById("cereFbRecBanner");if(rb)rb.style.display=isRec?"inline-flex":"none";var tb=document.querySelector(".win-voice-btn");if(tb){tb.textContent=txt;tb.style.background=isRec?"#6b1429":"";tb.style.color=isRec?"#ffe4ea":""}}'
-    'function resetVb(){setBtnState(false);drawCross(null,-1,-1)}'
+    'function setBtnState(isRec,hasClip){var txt=isRec?"\\u23F9 Stop Rec":"\\uD83C\\uDFA4 Feedback";vb.textContent=txt;vb.style.background=isRec?"#6b1429":"rgba(10,22,38,0.92)";vb.style.borderColor=isRec?"#ff6b8b":"#22d3ee";vb.style.color=isRec?"#ffe4ea":"#22d3ee";var rb=document.getElementById("cereFbRecBanner");if(rb){rb.textContent=hasClip?"\\u25CF Recording voice + 15s clip... pause or click to stop":"\\u25CF Recording... speak & pause (or click to stop)";rb.style.display=isRec?"inline-flex":"none"}var tb=document.querySelector(".win-voice-btn");if(tb){tb.textContent=txt;tb.style.background=isRec?"#6b1429":"";tb.style.color=isRec?"#ffe4ea":""}}'
+    'function resetVb(){setBtnState(false,false);drawCross(null,-1,-1)}'
     'function stopRec(){if(rec&&rec.state!=="inactive"){var r=rec;rec=null;r.stop()}}'
-    'function closePanel(){stopRec();vfActive=false;pendingDraft=null;resetVb();panel.style.display="none"}'
+    'function closePanel(){stopRec();stopCanvasClipRec(function(){});vfActive=false;pendingDraft=null;resetVb();panel.style.display="none"}'
     'function showConfirmPanel(draft){pendingDraft=draft||null;var st=document.getElementById("cereFbStatus"),ti=document.getElementById("cereFbText"),sn=document.getElementById("cereFbSnapOnly");'
-    'if(st){if(draft){st.style.display="block";st.textContent="\\u2713 Recording finished \\u2014 confirm to send feedback:";st.style.color="#4ade80"}'
+    'if(st){if(draft){st.style.display="block";st.textContent=draft.clip_b64?"\\u2713 Recording finished (+ video clip) \\u2014 confirm to send:":"\\u2713 Recording finished \\u2014 confirm to send feedback:";st.style.color="#4ade80"}'
     'else{if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){st.style.display="block";st.innerHTML="";st.style.color="#fde047";'
     'st.appendChild(document.createTextNode("Mic disabled on HTTP \\u2014 "));'
     'var a=document.createElement("a");a.href="https://gpumaster.tail6765ef.ts.net"+(location.pathname.indexOf("/v1/")===0?location.pathname:"/v1/omnisurface")+location.search;'
@@ -98,24 +125,26 @@ FLIGHT_RECORDER_JS = (
     'panel.style.display="flex";if(ti)ti.focus()}'
     'function submitFb(opts){var inc=opts.force_snapshot?true:getIncSnap();var snap=inc?(opts.snapshot||buildSnapshot()):null;'
     'if(inc&&snap){log("dom_snapshot",{url:snap.url,isSecureContext:snap.isSecureContext,mouse:snap.mouse,hovered_element:snap.hovered_element,micStatus:snap.micStatus,statePill:snap.statePill,videoReady:snap.videoReady,videoSrc:snap.videoSrc})}'
-    'var payload={session_id:sid,transcript:opts.transcript||"",audio_b64:opts.audio_b64||"",audio_mime:opts.audio_mime||"",url:location.href,mouse:opts.mouse||curMouse,hovered_element:opts.hovered||curHover,mouse_trail:opts.trail||trail.slice(),viewport:{w:innerWidth,h:innerHeight},include_snapshot:inc,snapshot:snap};'
+    'var payload={session_id:sid,transcript:opts.transcript||"",audio_b64:opts.audio_b64||"",audio_mime:opts.audio_mime||"",url:location.href,mouse:opts.mouse||curMouse,hovered_element:opts.hovered||curHover,mouse_trail:opts.trail||trail.slice(),viewport:{w:innerWidth,h:innerHeight},include_snapshot:inc,snapshot:snap,clip_b64:inc?(opts.clip_b64||""):"",clip_mime:inc?(opts.clip_mime||""):""};'
     'pendingDraft=null;panel.style.display="none";'
     'fetch("/v1/debug/session/voice-feedback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)})'
-    '.then(function(r){return r.json()}).then(function(j){var tag=j.minotes_saved?" (saved to MiNotes)":"";var sn=j.include_snapshot?" + Snapshot":"";showToast("Saved"+sn+tag+": "+(j.transcript||opts.transcript||"Snapshot"))}).catch(function(){showToast("Feedback upload error")})}'
+    '.then(function(r){return r.json()}).then(function(j){var tag=j.minotes_saved?" (saved to MiNotes)":"";var sn=(j.include_snapshot?" + Snapshot":"")+(j.clip_url?" + Clip":"");showToast("Saved"+sn+tag+": "+(j.transcript||opts.transcript||"Snapshot"))}).catch(function(){showToast("Feedback upload error")})}'
     'function startVoiceRec(){if(rec&&rec.state!=="inactive"){stopRec();return}'
     'if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){showConfirmPanel(null);return}'
     'pendingDraft=null;panel.style.display="none";vfActive=true;trail=[];'
     'navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}}).then(function(stream){'
-    'var mr=new MediaRecorder(stream);rec=mr;chunks=[];recStart=Date.now();'
-    'setBtnState(true);showToast("Listening... point your mouse and speak (auto-stops on pause)");'
+    'var mr=new MediaRecorder(stream);rec=mr;chunks=[];recStart=Date.now();var voiceMaxTimer=setTimeout(function(){stopRec()},15000);'
+    'var hasClip=startCanvasClipRec();'
+    'setBtnState(true,hasClip);showToast(hasClip?"Listening + recording up to 15s clip...":"Listening... point your mouse and speak (auto-stops on pause)");'
     'mr.ondataavailable=function(e){if(e.data&&e.data.size>0)chunks.push(e.data)};'
-    'mr.onstop=function(){vfActive=false;if(rec===mr)rec=null;resetVb();var rb=document.getElementById("cereFbRecBanner");if(rb)rb.style.display="none";'
+    'mr.onstop=function(){clearTimeout(voiceMaxTimer);vfActive=false;if(rec===mr)rec=null;resetVb();var rb=document.getElementById("cereFbRecBanner");if(rb)rb.style.display="none";'
     'if(vbAc){try{vbAc.close()}catch(e){}vbAc=null}'
     'var mime=mr.mimeType||"audio/webm";var blob=new Blob(chunks,{type:mime});'
     'stream.getTracks().forEach(function(t){t.stop()});'
     'var snapMouse=lastTargetMouse||curMouse,snapHover=lastTargetHover||curHover,snapTrail=trail.slice(),snapAtStop=buildSnapshot();'
     'var fr=new FileReader();fr.onload=function(){var b64=String(fr.result||"").split(",")[1]||"";'
-    'showConfirmPanel({audio_b64:b64,audio_mime:mime,mouse:snapMouse,hovered:snapHover,trail:snapTrail,snapshot:snapAtStop})};'
+    'stopCanvasClipRec(function(clipObj){'
+    'showConfirmPanel({audio_b64:b64,audio_mime:mime,mouse:snapMouse,hovered:snapHover,trail:snapTrail,snapshot:snapAtStop,clip_b64:clipObj?clipObj.clip_b64:"",clip_mime:clipObj?clipObj.clip_mime:""})})};'
     'fr.readAsDataURL(blob)};'
     'mr.start();'
     'try{var AC=window.AudioContext||window.webkitAudioContext;vbAc=new AC();var src=vbAc.createMediaStreamSource(stream),an=vbAc.createAnalyser();an.fftSize=512;src.connect(an);'
@@ -228,6 +257,7 @@ class BrowserSessionRecorder:
         include_snapshot: bool = True,
         snapshot: dict | None = None,
         snapshot_url: str = '',
+        clip_url: str = '',
     ) -> dict:
         """Record a structured 'voice_feedback' event (sanitized) into browser_sessions.jsonl."""
         if not isinstance(session_id, str) or not session_id.strip():
@@ -243,6 +273,7 @@ class BrowserSessionRecorder:
             'include_snapshot': bool(include_snapshot),
             'snapshot': _sanitize(snapshot) if (include_snapshot and isinstance(snapshot, dict)) else None,
             'snapshot_url': str(snapshot_url)[:MAX_STRING_LEN] if snapshot_url else '',
+            'clip_url': str(clip_url)[:MAX_STRING_LEN] if clip_url else '',
         }
         now = datetime.now(timezone.utc).isoformat()
         rec = _sanitize(ev)
@@ -253,7 +284,7 @@ class BrowserSessionRecorder:
         with self._lock:
             with open(self.jsonl_path, 'a', encoding='utf-8') as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + '\n')
-        return {'ok': True, 'transcript': rec['transcript'], 'include_snapshot': rec['include_snapshot'], 'snapshot_url': rec['snapshot_url'], 'session_id': session_id, 'event': rec}
+        return {'ok': True, 'transcript': rec['transcript'], 'include_snapshot': rec['include_snapshot'], 'snapshot_url': rec['snapshot_url'], 'clip_url': rec['clip_url'], 'session_id': session_id, 'event': rec}
 
     def record_events(self, session_id: str, events: list[dict], client_ip: str = '') -> dict:
         if not isinstance(session_id, str) or not session_id.strip():
