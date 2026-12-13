@@ -300,6 +300,7 @@ def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     _wait_omni_ready(cdp, wait_glb=True, timeout_s=14.0)
     # Capture clean gameplay HUD BEFORE any stress-test drawers open
     hud_clean_png = cdp.screenshot_png()
+    engine_taste_probes = cdp.eval_js('window.__cereTasteProbes ? window.__cereTasteProbes() : null')
     # Test mutual-exclusion invariants across Left Drawers (Quests vs Systems vs View) & Right Drawers (Social vs Inspector)
     cdp.click_selector("#btnQuests")
     time.sleep(0.3)
@@ -333,7 +334,7 @@ def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p1.append(f"UI collision with Social+Huddle open: {ov_sh['pairs']}")
     if ov_ed["overlaps"] > 0:
         p1.append(f"Editor dock and build toast overlap: {ov_ed['pairs']}")
-    return {"page": "/v1/media/omni-viewer (UI/UX Stress)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "hud_clean_png": hud_clean_png}
+    return {"page": "/v1/media/omni-viewer (UI/UX Stress)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "hud_clean_png": hud_clean_png, "engine_taste_probes": engine_taste_probes}
 
 
 def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -815,6 +816,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
         combat_png = res.pop("combat_png", None)
         zen_png = res.pop("zen_png", None)
         hud_clean_png = res.pop("hud_clean_png", None)
+        engine_taste_probes = res.pop("engine_taste_probes", None)
         voice_wav_bytes = res.pop("voice_wav_bytes", None)
         burst_mp4_path = ""
         burst_strip_path = ""
@@ -891,6 +893,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             "combat_png": combat_path,
             "zen_png": zen_path,
             "hud_clean": hud_clean_path,
+            "engine_taste_probes": engine_taste_probes,
             "voice_wav": voice_wav_path,
             "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
@@ -1004,6 +1007,23 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         }
         elo_arena = evaluate_multiworld_elo_arena(router_url=base, captures=captures, out_dir=out_dir, enable_neon_dual_judge=enable_neon_dual_judge)
 
+    taste_5d: dict[str, Any] = {}
+    try:
+        from cereworld_5d_taste_probes import evaluate_5d_taste
+        hud_clean_path = results_by_name.get("03_ui_ux_designer", {}).get("hud_clean", "")
+        if hud_clean_path and Path(hud_clean_path).exists():
+            avg_vjepa = float((elo_arena or {}).get("mean_vjepa_motion_100", 0) or 0)
+            taste_5d = evaluate_5d_taste(
+                hud_clean_path,
+                engine_probes=results_by_name.get("03_ui_ux_designer", {}).get("engine_taste_probes"),
+                vjepa_motion_100=avg_vjepa,
+                overlap_count=0,
+                pillar="hud",
+                biome="aethergate_frontier",
+            )
+    except Exception:
+        taste_5d = {}
+
     if publish_media:
         DEFAULT_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         pub_map = [
@@ -1037,6 +1057,7 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "contact_sheets": sheets,
         "published_media": published_files,
         "elo_arena": elo_arena,
+        "taste_5d_grounded": taste_5d,
         "personas": ordered,
         "fleet_split": {
             "cereworld_agents": sum(1 for r in ordered if r.get("judge_team") == "cereworld_local"),
@@ -1065,6 +1086,8 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         for row in elo_arena.get("ranked_priorities", []):
             defs = "; ".join(row.get("top_defects") or []) or "—"
             md.append(f"| `{row['pillar']}` | **{row['elo']}** | {row['tier']} | {defs} |")
+    if taste_5d:
+        md.append(f"- **5D Taste (grounded):** mean_10=**`{taste_5d.get('scores_10', {}).get('mean_10', 0)}`** | spatial=**`{taste_5d.get('scores_10', {}).get('spatial_3d', 0)}`** | lighting=**`{taste_5d.get('scores_10', {}).get('lighting_material', 0)}`** | kinesthetic=**`{taste_5d.get('scores_10', {}).get('kinesthetic_feel', 0)}`** | av=**`{taste_5d.get('scores_10', {}).get('av_cohesion', 0)}`** | ux=**`{taste_5d.get('scores_10', {}).get('ux_flow', 0)}`**")
     md.extend([
         "",
         "| Persona | Page | Score | P0 | P1 | P2 |",

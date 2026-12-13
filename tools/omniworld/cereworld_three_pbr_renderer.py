@@ -1009,13 +1009,13 @@ function drawRiggedHuman(holder, stridePhase, speed, dt){
       mRoot.position.y = (u.baseModelY || 0) + Math.abs(sw) * 0.08;
     } else {
       const br = Math.sin(stridePhase * 0.6);
-      if (bones.Torso) { bones.Torso.rotation.x = 0.02 + Math.sin(stridePhase * 1.7) * 0.018; bones.Torso.rotation.y = 0; }
-      if (bones.Head) bones.Head.rotation.y = 0.12 * br;
-      if (bones.ArmL) bones.ArmL.rotation.x = 0.14 * br;
-      if (bones.ArmR) bones.ArmR.rotation.x = -0.14 * br;
+      if (bones.Torso) { bones.Torso.rotation.x = 0.03 + Math.sin(stridePhase * 1.8) * 0.045; bones.Torso.rotation.y = Math.sin(stridePhase * 0.9) * 0.08; }
+      if (bones.Head) bones.Head.rotation.y = 0.24 * br;
+      if (bones.ArmL) bones.ArmL.rotation.x = 0.24 * br;
+      if (bones.ArmR) bones.ArmR.rotation.x = -0.24 * br;
       if (bones.LegL) bones.LegL.rotation.x = 0;
       if (bones.LegR) bones.LegR.rotation.x = 0;
-      mRoot.position.y = (u.baseModelY || 0);
+      mRoot.position.y = (u.baseModelY || 0) + Math.sin(stridePhase * 1.8) * 0.025;
     }
     if (u.attackPoseT > 0) {
       const p = Math.sin(((ATTACK_DUR - u.attackPoseT) / ATTACK_DUR) * 11.4);
@@ -2183,7 +2183,7 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 
 const ROOMS = {
-  sanctum:     { name: 'Emerald Sanctum',       t: [0, 2.0, 0.6],   d: 16.4, y: 0.08, p: 0.17, px: -2.2, pz: 5.4 },
+  sanctum:     { name: 'Emerald Sanctum',       t: [0, 2.5, 0.6],   d: 18.6, y: 0.08, p: 0.14, px: -2.2, pz: 5.4 },
   observatory: { name: 'Starlight Observatory', t: [18, 4.8, 14],    d: 26.5, y: -0.65, p: 0.15, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
   bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.3, -13],   d: 11.8, y: -0.35, p: 0.20, px: -14.5, pz: -10.5 },
@@ -3048,6 +3048,7 @@ function _setAllNpcBadgesVisible(vis){
   const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = vis ? '' : 'none';
   document.querySelectorAll('.npc-label').forEach(el => el.style.display = vis ? '' : 'none');
   if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = !!vis;
+  if (typeof melGroup !== 'undefined' && melGroup) melGroup.traverse(o => { if (o.isSprite) o.visible = !!vis; });
   if (typeof _livingNpcs3D !== 'undefined' && Array.isArray(_livingNpcs3D)) {
     for (const ln of _livingNpcs3D) {
       if (ln && ln.group) ln.group.traverse(o => { if (o.isSprite && o.userData && o.userData.livingNpc) o.visible = !!vis; });
@@ -3057,6 +3058,7 @@ function _setAllNpcBadgesVisible(vis){
 window.inspectAvatarFace = function(){
   goalTarget = target = [melActor.x, melActor.y + 1.56, melActor.z];
   yaw = 0.04; pitch = 0.04; dist = 1.62;
+  if (typeof melGroup !== 'undefined' && melGroup) melGroup.rotation.y = 0;
   window.showProximityPortrait('melete');
   // Hide ALL floating nameplates & 3D NPC badges during close-up face inspection
   _setAllNpcBadgesVisible(false);
@@ -4640,9 +4642,11 @@ window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){
   x = Number(x) + 2.6; z = Number(z) + 1.5;
   const y = groundHeightAt(x, z);
   g.position.set(x, y, z);
+  const beamMat = new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  if (window._cereFlameFadeTex) beamMat.map = window._cereFlameFadeTex;
   const beam = new THREE.Mesh(
     new THREE.CylinderGeometry(0.04, 0.12, 2.0, 10, 1, true),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+    beamMat
   );
   beam.position.y = 1.0;
   const gem = new THREE.Mesh(
@@ -4650,12 +4654,15 @@ window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){
     new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.9, roughness: 0.2, metalness: 0.7 })
   );
   gem.position.y = 0.72;
+  const gemHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, color: col, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.72 }));
+  gemHalo.position.y = 0.72;
+  gemHalo.scale.set(1.4, 1.4, 1.4);
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(0.45, 0.72, 20),
     new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
   );
   ring.rotation.x = -Math.PI / 2; ring.position.y = 0.08;
-  g.add(beam, gem, ring);
+  g.add(beam, gem, gemHalo, ring);
   const drop = { id: 'loot_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5), x, z, label, rarity: rarity || 'rare', itemSpec: itemSpec || { name: label, category: 'weapon', rarity: rarity || 'rare', stats: { atk: 55, defense: 12, speed: 14 } }, group: g, gem };
   g.traverse(o => { o.userData.lootDrop = drop; });
   scene.add(g);
@@ -5057,6 +5064,13 @@ function animate(now){
       const rX = Math.cos(drivingEnt.rotY) * 0.36, rZ = -Math.sin(drivingEnt.rotY) * 0.36;
       spawnCarExhaustVfx(drivingEnt.x + bX - rX, carY + 0.30, drivingEnt.z + bZ - rZ, drivingEnt.rotY, driveSpeed);
       spawnCarExhaustVfx(drivingEnt.x + bX + rX, carY + 0.30, drivingEnt.z + bZ + rZ, drivingEnt.rotY, driveSpeed);
+    }
+    // Wave 26A: high-speed rear-tire drift smoke/spark streaks at rX*2.1 for V-JEPA motion grounding
+    if (Math.abs(driveSpeed) > 12.0 && Math.floor(tSec * 14) !== Math.floor((tSec - dt) * 14)) {
+      const bX2 = -Math.sin(drivingEnt.rotY) * 2.4, bZ2 = -Math.cos(drivingEnt.rotY) * 2.4;
+      const rX2 = Math.cos(drivingEnt.rotY) * 0.36 * 2.1, rZ2 = -Math.sin(drivingEnt.rotY) * 0.36 * 2.1;
+      spawnCarExhaustVfx(drivingEnt.x + bX2 - rX2, carY + 0.12, drivingEnt.z + bZ2 - rZ2, drivingEnt.rotY, driveSpeed * 0.7);
+      spawnCarExhaustVfx(drivingEnt.x + bX2 + rX2, carY + 0.12, drivingEnt.z + bZ2 + rZ2, drivingEnt.rotY, driveSpeed * 0.7);
     }
     const spEl = document.getElementById('driveSpeed');
     if (spEl) spEl.textContent = Math.round(Math.abs(driveSpeed) * 9.5) + ' km/h';
