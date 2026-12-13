@@ -432,6 +432,29 @@ def _compute_wav_dsp(wav_path: Path) -> dict[str, Any]:
         loudness_arc_db = round(math.sqrt(sum((x - mean_bdb) ** 2 for x in bar_dbs) / len(bar_dbs)), 2)
     else:
         loudness_arc_db = 0.0
+
+    # Lightweight onset-envelope autocorrelation BPM estimator (pure Python, ~3ms)
+    estimated_bpm = 0.0
+    hop = max(1, sr // 50)  # 20ms frames (50 Hz)
+    env: list[float] = []
+    for off in range(0, n - hop, hop):
+        seg = samples[off : off + hop]
+        env.append(math.sqrt(sum(s * s for s in seg) / len(seg)) / 32768.0)
+    if len(env) >= 80:
+        onset = [max(0.0, env[i] - env[i - 1]) for i in range(1, len(env))]
+        m_on = sum(onset) / len(onset)
+        if m_on > 1e-4:
+            oc = [x - m_on for x in onset]
+            best_lag, best_val = 0, -1e9
+            # 50..170 BPM => lag 0.35s..1.20s => 18..60 frames at 50Hz
+            for lag in range(18, min(61, len(oc) // 2)):
+                acc = sum(oc[i] * oc[i + lag] for i in range(len(oc) - lag))
+                if acc > best_val:
+                    best_val = acc
+                    best_lag = lag
+            if best_lag > 0 and best_val > 0:
+                estimated_bpm = round(60.0 / (best_lag * 0.02), 1)
+
     return {
         "duration_s": round(nframes / sr, 2),
         "rms_dbfs": rms_dbfs,
@@ -442,7 +465,62 @@ def _compute_wav_dsp(wav_path: Path) -> dict[str, Any]:
         "dynamic_range_db": round(max(0.0, peak_dbfs - rms_dbfs), 2),
         "loop_seam_db": loop_seam_db,
         "loudness_arc_db": loudness_arc_db,
+        "estimated_bpm": estimated_bpm,
     }
+
+
+GENRE_MUSIC_ARCHETYPES: dict[str, dict[str, Any]] = {
+    "high_fantasy_rpg": {
+        "label": "High-Fantasy Open-World RPG",
+        "bpm_range": (72, 114),
+        "clap_prompt": "sweeping orchestral fantasy RPG video game soundtrack with strings, french horn, harp, woodwinds, heroic melodic adventure",
+    },
+    "arcade_motorsport": {
+        "label": "Arcade Motorsport / Racing",
+        "bpm_range": (122, 152),
+        "clap_prompt": "high energy racing motorsport video game soundtrack with fast driving drums, synthwave leads, rock guitar, adrenaline momentum",
+    },
+    "cozy_ghibli_zen": {
+        "label": "Cozy Miyazaki / Zen Sanctuary",
+        "bpm_range": (54, 88),
+        "clap_prompt": "calm tranquil zen japanese sanctuary music with shakuhachi flute, koto, warm soft piano, gentle ambient mist, no heavy drums",
+    },
+    "boss_dark_rpg": {
+        "label": "Boss Fight / Dark Action RPG",
+        "bpm_range": (120, 160),
+        "clap_prompt": "intense dramatic dark fantasy boss battle video game music with latin choir, fast string ostinato, heavy taiko drums, roaring brass",
+    },
+    "town_bazaar_tavern": {
+        "label": "Town / Bazaar / Tavern Hub",
+        "bpm_range": (94, 120),
+        "clap_prompt": "warm cozy medieval fantasy town bazaar tavern folk music with acoustic lute, fiddle, hand percussion, cheerful melody",
+    },
+    "scifi_cyberpunk": {
+        "label": "Sci-Fi / Cyberpunk / Shooter",
+        "bpm_range": (108, 148),
+        "clap_prompt": "futuristic cyberpunk sci-fi video game soundtrack with analog synth arpeggios, deep bass pulses, atmospheric electronic pads",
+    },
+    "horror_dungeon": {
+        "label": "Horror / Stealth / Dungeon",
+        "bpm_range": (48, 82),
+        "clap_prompt": "eerie dark horror stealth dungeon ambient video game soundtrack with dissonant bowed metal drones, sparse detuned piano, suspense",
+    },
+    "arcade_minigame": {
+        "label": "Arcade / Platformer / Mini-Game",
+        "bpm_range": (112, 144),
+        "clap_prompt": "playful upbeat arcade platformer mini-game video game music with catchy singable lead melody, bouncy bass, bright jazz fusion",
+    },
+}
+
+BIOME_TO_GENRE: dict[str, str] = {
+    "aethergate_frontier": "high_fantasy_rpg",
+    "sunset_speedway": "arcade_motorsport",
+    "zen_sanctuary": "cozy_ghibli_zen",
+    "obsidian_arena": "boss_dark_rpg",
+    "bazaar": "town_bazaar_tavern",
+    "observatory": "scifi_cyberpunk",
+    "taste_arena": "high_fantasy_rpg",
+}
 
 
 _AUDIO_NEURAL_WORKER = r"""
@@ -518,6 +596,18 @@ prompt_sets = {
     ),
 }
 pos_prompts, neg_prompts = prompt_sets.get(inferred_kind, prompt_sets["music"])
+genre_items = [
+    ("high_fantasy_rpg", "sweeping orchestral fantasy RPG video game soundtrack with strings, french horn, harp, woodwinds, heroic melodic adventure"),
+    ("arcade_motorsport", "high energy racing motorsport video game soundtrack with fast driving drums, synthwave leads, rock guitar, adrenaline momentum"),
+    ("cozy_ghibli_zen", "calm tranquil zen japanese sanctuary music with shakuhachi flute, koto, warm soft piano, gentle ambient mist, no heavy drums"),
+    ("boss_dark_rpg", "intense dramatic dark fantasy boss battle video game music with latin choir, fast string ostinato, heavy taiko drums, roaring brass"),
+    ("town_bazaar_tavern", "warm cozy medieval fantasy town bazaar tavern folk music with acoustic lute, fiddle, hand percussion, cheerful melody"),
+    ("scifi_cyberpunk", "futuristic cyberpunk sci-fi video game soundtrack with analog synth arpeggios, deep bass pulses, atmospheric electronic pads"),
+    ("horror_dungeon", "eerie dark horror stealth dungeon ambient video game soundtrack with dissonant bowed metal drones, sparse detuned piano, suspense"),
+    ("arcade_minigame", "playful upbeat arcade platformer mini-game video game music with catchy singable lead melody, bouncy bass, bright jazz fusion"),
+]
+genre_fit_matrix = {}
+top_genre = ""
 
 if os.path.isdir(clap_dir) and len(wav) > 0:
     # Linear resample 16k -> 48k for CLAP
@@ -525,7 +615,7 @@ if os.path.isdir(clap_dir) and len(wav) > 0:
     wav48 = np.interp(np.linspace(0, len(wav) - 1, n_out), np.arange(len(wav)), wav).astype(np.float32)
     clap_proc = ClapProcessor.from_pretrained(clap_dir, local_files_only=True)
     clap_m = ClapModel.from_pretrained(clap_dir, local_files_only=True).to(device).eval()
-    all_prompts = pos_prompts + neg_prompts
+    all_prompts = pos_prompts + neg_prompts + [gp for _, gp in genre_items]
     inp_c = clap_proc(text=all_prompts, audio=[wav48], sampling_rate=48000, return_tensors="pt", padding=True).to(device)
     with torch.no_grad():
         out_c = clap_m(**inp_c)
@@ -533,9 +623,20 @@ if os.path.isdir(clap_dir) and len(wav) > 0:
         # Normalize cosine-like logit scale (CLAP logit_scale ~10-30)
         scale = float(clap_m.logit_scale_a.exp().item()) if hasattr(clap_m, "logit_scale_a") else 14.0
         cos = [s / max(scale, 1.0) for s in sims]
+        n_pn = len(pos_prompts) + len(neg_prompts)
         clap_pos = float(np.mean(cos[: len(pos_prompts)]))
-        clap_neg = float(np.mean(cos[len(pos_prompts) :]))
+        clap_neg = float(np.mean(cos[len(pos_prompts) : n_pn]))
         clap_margin = round(clap_pos - clap_neg, 4)
+        g_logits = np.array(sims[n_pn:], dtype=np.float64)
+        g_logits = g_logits - float(g_logits.max())
+        g_exp = np.exp(g_logits * 1.4)
+        g_probs = g_exp / max(float(g_exp.sum()), 1e-9)
+        pairs_g = sorted(
+            [(genre_items[i][0], round(float(g_probs[i]) * 100.0, 1)) for i in range(len(genre_items))],
+            key=lambda kv: -kv[1],
+        )
+        genre_fit_matrix = {k: v for k, v in pairs_g}
+        top_genre = pairs_g[0][0] if pairs_g else ""
     del clap_m
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
@@ -549,6 +650,8 @@ print(json.dumps({
     "clap_pos": round(clap_pos, 4),
     "clap_neg": round(clap_neg, 4),
     "clap_margin": clap_margin,
+    "genre_fit_matrix": genre_fit_matrix,
+    "top_genre": top_genre,
 }))
 """
 
@@ -560,6 +663,7 @@ from transformers import Qwen2_5OmniProcessor, Qwen2_5OmniThinkerForConditionalG
 
 wav_path, kind, omni_dir, gpu_cap_gib = sys.argv[1:5]
 img_path = sys.argv[5] if len(sys.argv) > 5 else ""
+target_biome = sys.argv[6] if len(sys.argv) > 6 else ""
 t0 = time.time()
 wav, sr = sf.read(wav_path, dtype="float32")
 if wav.ndim > 1:
@@ -582,7 +686,8 @@ if img_path and os.path.isfile(img_path):
     from PIL import Image
     pil_images.append(Image.open(img_path).convert("RGB").resize((512, 512)))
     user_content.append({"type": "image", "image": img_path})
-user_content.append({"type": "text", "text": f"Score this {kind} track on melody_progression, seamless_looping, dynamic_range, instrument_realism" + (", and av_cohesion (how well audio mood/impact matches the scene image)" if pil_images else "") + " (0-10 each), plus critique and specific fixes in JSON."})
+bio_hint = f" for target game biome '{target_biome}'" if target_biome else ""
+user_content.append({"type": "text", "text": f"Score this {kind} track{bio_hint} on melody_progression, seamless_looping, dynamic_range, instrument_realism, genre_fit" + (", and av_cohesion (how well audio mood/impact matches the scene image)" if pil_images else "") + " (0-10 each), plus critique and specific fixes in JSON."})
 convo = [
     {
         "role": "system",
@@ -590,8 +695,8 @@ convo = [
             "You are a ruthless AAA video-game Audio & Music Director. "
             "Evaluate the raw audio strictly and return ONLY a single compact JSON object (no markdown fences) with exact keys: "
             '{"melody_progression": 0.0-10.0, "seamless_looping": 0.0-10.0, "dynamic_range": 0.0-10.0, '
-            '"instrument_realism": 0.0-10.0, "av_cohesion": 0.0-10.0, "critique": "2-3 concise sentences", "fixes": ["concrete composition or mix fix"]}. '
-            "Penalize repetitive 4-bar loops, abrupt loop cuts, brickwalled mixes, harsh synthetic/MIDI artifacts, and mood mismatch with visuals."
+            '"instrument_realism": 0.0-10.0, "genre_fit": 0.0-10.0, "av_cohesion": 0.0-10.0, "critique": "2-3 concise sentences", "fixes": ["concrete composition or mix fix"]}. '
+            "Penalize repetitive 4-bar loops, abrupt loop cuts, brickwalled mixes, harsh synthetic/MIDI artifacts, BPM/instrumentation mismatch with the target game genre, and mood mismatch with visuals."
         )}],
     },
     {"role": "user", "content": user_content},
@@ -629,7 +734,7 @@ try:
 except Exception:
     parsed_omni = {}
 omni_subscores = {}
-for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism", "av_cohesion"):
+for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism", "genre_fit", "av_cohesion"):
     if sk in parsed_omni:
         try:
             omni_subscores[sk] = round(max(0.0, min(10.0, float(parsed_omni[sk]))), 1)
@@ -657,6 +762,8 @@ def evaluate_audio_taste(
     mode: str = "fast",
     skip_neural: bool = False,
     image_url_or_b64: str | None = None,
+    target_biome: str | None = None,
+    asset_id: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate Music / Voice / SFX perceptual taste using GPU-0 CLAP + AST + Acoustic DSP."""
     clean_kind = str(kind or "auto").strip().lower()
@@ -746,9 +853,7 @@ def evaluate_audio_taste(
                         img_arg = str(img_src)
                     except Exception:
                         img_arg = ""
-                o_cmd = [str(VENV_PYTHON), "-c", _OMNI_AUDIO_CRITIC_WORKER, str(wav_path), neural.get("inferred_kind", clean_kind), str(OMNI_DIR), str(gpu_cap)]
-                if img_arg:
-                    o_cmd.append(img_arg)
+                o_cmd = [str(VENV_PYTHON), "-c", _OMNI_AUDIO_CRITIC_WORKER, str(wav_path), neural.get("inferred_kind", clean_kind), str(OMNI_DIR), str(gpu_cap), img_arg, str(target_biome or "")]
                 o_proc = subprocess.run(o_cmd, capture_output=True, text=True, timeout=300, env=env)
                 if o_proc.returncode == 0 and o_proc.stdout.strip():
                     try:
@@ -760,11 +865,27 @@ def evaluate_audio_taste(
             else:
                 omni_result = {"ok": False, "error": f"Insufficient GPU-0 free VRAM ({free_mib} MiB < 12000 MiB)"}
 
-        # 4 Explicit Musicality & Mix Subscores (0..10): blend objective DSP/CLAP + Qwen2.5-Omni-7B neural critic
+        # 5 Explicit Musicality & Mix Subscores (0..10): blend objective DSP/CLAP + Qwen2.5-Omni-7B + Genre-Fit + Human Override
         cm_val = float(neural.get("clap_margin", 0.0))
         arc_db = float(dsp.get("loudness_arc_db", 0.0))
         seam_db = float(dsp.get("loop_seam_db", 0.0))
         dr_db = float(dsp.get("dynamic_range_db", 0.0))
+        bpm_est = float(dsp.get("estimated_bpm", 0.0))
+        g_matrix = neural.get("genre_fit_matrix") if isinstance(neural.get("genre_fit_matrix"), dict) else {}
+        top_genre = str(neural.get("top_genre") or "")
+
+        clean_biome = str(target_biome or "").strip().lower()
+        target_genre = BIOME_TO_GENRE.get(clean_biome, "")
+        obj_genre_fit = 7.4
+        if target_genre and target_genre in GENRE_MUSIC_ARCHETYPES:
+            lo_bpm, hi_bpm = GENRE_MUSIC_ARCHETYPES[target_genre]["bpm_range"]
+            bpm_bonus = 0.8 if (bpm_est > 0 and lo_bpm <= bpm_est <= hi_bpm) else (-0.8 if bpm_est > 0 else 0.0)
+            if target_genre in g_matrix:
+                gpct = float(g_matrix[target_genre])
+                obj_genre_fit = max(2.0, min(9.8, 4.0 + min(5.4, gpct * 0.14) + bpm_bonus))
+            else:
+                obj_genre_fit = max(3.5, min(9.2, 7.2 + bpm_bonus))
+
         obj_melody = max(2.5, min(9.6, 5.2 + min(2.6, arc_db * 0.72) + max(-1.5, min(1.8, cm_val * 7.5))))
         obj_loop = max(2.0, min(9.8, 9.6 - max(0.0, seam_db - 1.5) * 0.45))
         obj_dyn = max(2.0, min(9.8, 8.8 - max(0.0, 8.0 - dr_db) * 0.65 - (2.5 if dsp["clipped_samples"] > 0 else 0.0)))
@@ -774,6 +895,7 @@ def evaluate_audio_taste(
             "seamless_looping": obj_loop,
             "dynamic_range": obj_dyn,
             "instrument_realism": obj_real,
+            "genre_fit": obj_genre_fit,
         }
         omni_subs = (omni_result or {}).get("subscores") if isinstance(omni_result, dict) else None
         musicality_subscores: dict[str, float] = {}
@@ -782,10 +904,35 @@ def evaluate_audio_taste(
                 musicality_subscores[sk] = round(0.55 * float(omni_subs[sk]) + 0.45 * ov, 1)
             else:
                 musicality_subscores[sk] = round(ov, 1)
+        if isinstance(omni_subs, dict) and "av_cohesion" in omni_subs:
+            musicality_subscores["av_cohesion"] = round(float(omni_subs["av_cohesion"]), 1)
+
+        # Human Taste Override via Taste Arena: if players voted this track to Elo >= 1530 for target_biome, honor human taste!
+        human_taste_override = False
+        aid = str(asset_id or "").strip()
+        if not aid and not str(media_url_or_b64).startswith("data:"):
+            aid = Path(str(media_url_or_b64).split("?", 1)[0]).name
+        if clean_biome and aid:
+            try:
+                _om = str(Path(__file__).resolve().parent)
+                if _om not in sys.path:
+                    sys.path.insert(0, _om)
+                from cereworld_taste_tkg import query_world_fit  # type: ignore[import-not-found]
+                wf = query_world_fit(target_biome=clean_biome, category="soundtrack", limit=20)
+                for row in (wf.get("leaderboard") or []):
+                    if str(row.get("asset") or "") == aid and float(row.get("elo", 1500.0)) >= 1530.0:
+                        human_taste_override = True
+                        musicality_subscores["genre_fit"] = max(musicality_subscores["genre_fit"], 8.8)
+                        strengths.append(f"Taste Arena human preference override ({aid} Elo {row['elo']} in {clean_biome})")
+                        break
+            except Exception:
+                pass
 
         musicality_fixes: list[str] = list((omni_result or {}).get("fixes") or []) if isinstance(omni_result, dict) else []
-        if neural.get("inferred_kind", clean_kind) == "music":
-            mus_mean_100 = (sum(musicality_subscores.values()) / 4.0) * 10.0
+        eff_kind = neural.get("inferred_kind", clean_kind)
+        if eff_kind == "music":
+            core_keys = ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism", "genre_fit")
+            mus_mean_100 = (sum(musicality_subscores[k] for k in core_keys) / float(len(core_keys))) * 10.0
             score = round(max(0.0, min(100.0, 0.60 * score + 0.40 * mus_mean_100)), 1)
             if musicality_subscores["seamless_looping"] < 7.5:
                 issues.append(f"Loop seam discontinuity ({seam_db:.1f} dB; seamless_looping={musicality_subscores['seamless_looping']}/10)")
@@ -797,18 +944,26 @@ def evaluate_audio_taste(
                 issues.append(f"Weak dynamic range / headroom ({musicality_subscores['dynamic_range']}/10, crest={dr_db:.1f} dB)")
             if musicality_subscores["instrument_realism"] < 7.5:
                 issues.append(f"Synthetic instrument artifacts ({musicality_subscores['instrument_realism']}/10)")
+            if target_genre and musicality_subscores["genre_fit"] < 6.5 and not human_taste_override:
+                issues.append(f"Genre/biome mismatch for {clean_biome} ({target_genre}; genre_fit={musicality_subscores['genre_fit']}/10, top_genre={top_genre or 'unknown'})")
+                musicality_fixes.append(f"Align BPM ({GENRE_MUSIC_ARCHETYPES[target_genre]['bpm_range'][0]}-{GENRE_MUSIC_ARCHETYPES[target_genre]['bpm_range'][1]} BPM) and instrumentation to {GENRE_MUSIC_ARCHETYPES[target_genre]['label']}")
         grade = "A+" if score >= 92 else ("A" if score >= 84 else ("B" if score >= 74 else ("C" if score >= 62 else "D")))
 
         return {
             "ok": True,
             "schema": SCHEMA,
-            "kind": neural.get("inferred_kind", clean_kind),
+            "kind": eff_kind,
             "mode": mode,
             "taste_score": score,
             "grade": grade,
             "clap_margin": neural.get("clap_margin", 0.0),
             "clap_pos": neural.get("clap_pos", 0.0),
             "clap_neg": neural.get("clap_neg", 0.0),
+            "genre_fit_matrix": g_matrix,
+            "top_genre": top_genre,
+            "target_genre": target_genre,
+            "target_biome": clean_biome,
+            "human_taste_override": human_taste_override,
             "audioset_top5": neural.get("audioset_top5", []),
             "dsp": {**dsp, "brightness_hz": neural.get("brightness_hz", 0.0)},
             "musicality_subscores": musicality_subscores,
@@ -939,8 +1094,15 @@ def run_self_test() -> dict[str, Any]:
                 wf.setframerate(sr)
                 wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
             b64_wav = "data:audio/wav;base64," + base64.b64encode(wav.read_bytes()).decode("ascii")
-            tres = evaluate_audio_taste(b64_wav, kind="music", skip_neural=True)
-            audio_ok = bool(tres.get("ok") and tres["dsp"]["clipped_samples"] == 0 and tres["taste_score"] >= 60.0)
+            tres = evaluate_audio_taste(b64_wav, kind="music", skip_neural=True, target_biome="zen_sanctuary")
+            audio_ok = bool(
+                tres.get("ok")
+                and tres["dsp"]["clipped_samples"] == 0
+                and "estimated_bpm" in tres["dsp"]
+                and "genre_fit" in (tres.get("musicality_subscores") or {})
+                and tres.get("target_genre") == "cozy_ghibli_zen"
+                and tres["taste_score"] >= 60.0
+            )
     except Exception:
         audio_ok = False
     checks["audio_taste_dsp_ok"] = audio_ok
