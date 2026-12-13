@@ -1564,23 +1564,34 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
     }
   }
   const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false });
+  const flameFadeTex = (window._cereFlameFadeTex = window._cereFlameFadeTex || (function(){
+    const fc = document.createElement('canvas'); fc.width = 32; fc.height = 128;
+    const fctx = fc.getContext('2d');
+    const fg = fctx.createLinearGradient(0, 0, 0, 128);
+    fg.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    fg.addColorStop(0.45, 'rgba(255,255,255,0.55)');
+    fg.addColorStop(0.85, 'rgba(255,255,255,1.0)');
+    fg.addColorStop(1.0, 'rgba(255,255,255,0.95)');
+    fctx.fillStyle = fg; fctx.fillRect(0, 0, 32, 128);
+    return new THREE.CanvasTexture(fc);
+  })());
   const flames = [];
-  const outerFlameGeo = new THREE.CylinderGeometry(0.02, 0.23, 1.95, 14, 1, true);
+  const outerFlameGeo = new THREE.CylinderGeometry(0.015, 0.14, 0.78, 14, 1, true);
   outerFlameGeo.rotateX(-Math.PI / 2);
-  outerFlameGeo.translate(0, 0, -0.98);
-  const innerFlameGeo = new THREE.CylinderGeometry(0.01, 0.11, 1.35, 12, 1, true);
+  outerFlameGeo.translate(0, 0, -0.39);
+  const innerFlameGeo = new THREE.CylinderGeometry(0.008, 0.07, 0.52, 12, 1, true);
   innerFlameGeo.rotateX(-Math.PI / 2);
-  innerFlameGeo.translate(0, 0, -0.68);
+  innerFlameGeo.translate(0, 0, -0.26);
   for (const ex of [-0.36, 0.36]) {
     const tip = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.11, 14), tipMat);
     tip.position.set(ex, 0.28, -2.08);
     tip.rotation.y = Math.PI;
     carWrap.add(tip);
-    const outerFlame = new THREE.Mesh(outerFlameGeo, new THREE.MeshBasicMaterial({ color: 0xff7b1a, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    const outerFlame = new THREE.Mesh(outerFlameGeo, new THREE.MeshBasicMaterial({ map: flameFadeTex, color: 0xff7b1a, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
     outerFlame.position.set(ex, 0.28, -2.08);
     carWrap.add(outerFlame);
     flames.push(outerFlame);
-    const innerFlame = new THREE.Mesh(innerFlameGeo, new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    const innerFlame = new THREE.Mesh(innerFlameGeo, new THREE.MeshBasicMaterial({ map: flameFadeTex, color: 0x7dd3fc, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
     innerFlame.position.set(ex, 0.28, -2.08);
     carWrap.add(innerFlame);
     flames.push(innerFlame);
@@ -1992,8 +2003,8 @@ let camShake = 0.0;
 
 function spawnSlashArcVfx(origin, rotY, colorHex){
   const g = new THREE.Group();
-  g.position.set(origin.x, origin.y + 1.18, origin.z);
-  g.rotation.set(-Math.PI / 2 + 0.28, rotY, 0);
+  g.position.set(origin.x, origin.y + 1.38, origin.z);
+  g.rotation.set(-Math.PI / 2 + 0.52, rotY, 0.18);
   // Wave 25B: razor-sharp angularly-tapered crescent plasma ribbon texture (tapers cleanly to needle points at both ends!)
   const slashTex = (window._cereCrescentSlashTex = window._cereCrescentSlashTex || (function(){
     const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
@@ -3438,8 +3449,8 @@ window.rpgFight = async function(enemyId, skillId){
     em.userData._hitFlash = 0.72;
     const bossPos = em.position;
     const shockRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.6, 1.35, 32),
-      new THREE.MeshBasicMaterial({ color: 0xff5a1f, transparent: true, opacity: 0.62, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.RingGeometry(1.18, 1.34, 36),
+      new THREE.MeshBasicMaterial({ color: 0xff5a1f, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
     );
     shockRing.rotation.x = -Math.PI / 2;
     shockRing.position.set(bossPos.x, groundHeightAt(bossPos.x, bossPos.z) + 0.1, bossPos.z);
@@ -4933,8 +4944,8 @@ function animate(now){
       const flicker = 0.74 + Math.sin(tSec * 38.0) * 0.26;
       for (let fi = 0; fi < fms.length; fi++) {
         const fm = fms[fi];
-        fm.material.opacity = flameIntensity * (fi % 2 === 1 ? 0.85 : 0.62) * flicker;
-        fm.scale.set(0.75 + flameIntensity * 0.35, 0.75 + flameIntensity * 0.35, 0.75 + flameIntensity * 1.25 * flicker);
+        fm.material.opacity = flameIntensity * (fi % 2 === 1 ? 0.72 : 0.48) * flicker;
+        fm.scale.set(0.75 + flameIntensity * 0.25, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker);
       }
     }
     const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
