@@ -63,6 +63,9 @@ DEFAULT_SESSIONS_JSONL = Path("/var/lib/axon-forge/telemetry/browser_sessions.js
 DEFAULT_SYNTH_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_synthetic_contrastive_dpo.jsonl")
 DEFAULT_DIRECTOR_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_human_director_dpo.jsonl")
 DEFAULT_CONSISTENCY_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_consistency_dpo.jsonl")
+DEFAULT_DISAGREEMENT_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_artistic_disagreement_dpo.jsonl")
+DEFAULT_ARENA_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_taste_arena_dpo.jsonl")
+DEFAULT_RECEIPTS_PATH = Path("/var/lib/axon-forge/telemetry/dual_world_judge_receipts.jsonl")
 
 WAVE_CAPTURE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("hud_clean.png", "hud", "aethergate_frontier", "Clean gameplay HUD hierarchy, contrast over sky, icon craft, zero clutter"),
@@ -486,6 +489,26 @@ def run_precommit_visual_gate(
     ux10 = float(res5d["scores_10"]["ux_flow"])
     if ux10 < min_ux_flow_10:
         failures.append(f"ux_flow_10={ux10} < {min_ux_flow_10}")
+
+    if res5d and isinstance(res5d.get("scores_10"), dict):
+        try:
+            from cereworld_world_model_dreamer import record_dream_reality_check  # noqa: E402
+            mean10 = float(res5d["scores_10"].get("mean_10", 8.5))
+            record_dream_reality_check(
+                before_state={"mean_10": 8.5, "elo_current": 1650.0},
+                action_text=f"Pre-commit visual gate check on {world}",
+                predicted_elo_delta=0.0,
+                predicted_5d_delta=0.0,
+                actual_after_state={**res5d["scores_10"], "elo_current": 1650.0 + (mean10 - 8.5) * 30.0},
+                actual_5d_delta=round(mean10 - 8.5, 3),
+                actual_elo_delta=round((mean10 - 8.5) * 30.0, 2),
+                biome=world,
+                pillar="hud",
+                horizon=1,
+                auto_retrain=True,
+            )
+        except Exception:
+            pass
 
     return {
         "ok": True,
@@ -1032,6 +1055,102 @@ def route_active_learning_judge(
 
 
 # ---------------------------------------------------------------------------
+# 9. Human-vs-Frontier Disagreement Miner (A3 — Distinctive Artistic Taste)
+# ---------------------------------------------------------------------------
+
+def mine_human_vs_frontier_disagreements(
+    *,
+    arena_dpo_path: Path = DEFAULT_ARENA_DPO_PATH,
+    director_dpo_path: Path = DEFAULT_DIRECTOR_DPO_PATH,
+    receipts_path: Path = DEFAULT_RECEIPTS_PATH,
+    out_dpo_jsonl: Path = DEFAULT_DISAGREEMENT_DPO_PATH,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+) -> dict[str, Any]:
+    """Harvest artistic-style disagreements where Human Taste Arena / Director preferences override realism-biased Frontier judges."""
+    assert_safe_target(arena_dpo_path, "arena_dpo_path")
+    assert_safe_target(director_dpo_path, "director_dpo_path")
+    assert_safe_target(receipts_path, "receipts_path")
+    assert_safe_target(out_dpo_jsonl, "out_dpo_jsonl")
+    assert_safe_target(tkg_path, "tkg_path")
+
+    # Collect low-scoring Frontier critiques by biome/domain
+    frontier_low: dict[str, list[dict[str, Any]]] = {}
+    if Path(receipts_path).is_file():
+        with Path(receipts_path).open("r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                cs = rec.get("council_scores") if isinstance(rec.get("council_scores"), dict) else {}
+                f_sc = float(cs.get("fable_5_2", rec.get("neon_score", 0.5)))
+                if f_sc <= 0.25:
+                    dom = str(rec.get("domain") or "general").lower()
+                    bio = "zen_sanctuary" if "zen" in dom else ("sunset_speedway" if "speed" in dom or "driv" in dom else "aethergate_frontier")
+                    defs = (rec.get("council_defects") or {}).get("fable_5_2") or rec.get("neon_defects") or []
+                    frontier_low.setdefault(bio, []).append({"domain": dom, "score": f_sc, "defects": defs[:2]})
+
+    # Cross-reference with Human Taste Arena & Director approvals
+    human_likes: list[dict[str, Any]] = []
+    for hp in (arena_dpo_path, director_dpo_path):
+        if Path(hp).is_file():
+            with Path(hp).open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    try:
+                        obj = json.loads(ln)
+                    except Exception:
+                        continue
+                    bio = str(obj.get("target_biome") or obj.get("biome") or "aethergate_frontier").lower()
+                    ch = str(obj.get("chosen") or "")
+                    if ch:
+                        human_likes.append({"biome": bio, "prompt": str(obj.get("prompt") or ""), "chosen": ch, "category": str(obj.get("category") or obj.get("pillar") or "style")})
+
+    mined: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hl in human_likes:
+        f_list = frontier_low.get(hl["biome"]) or []
+        if not f_list:
+            continue
+        f_ref = f_list[len(mined) % len(f_list)]
+        sig = hashlib.sha1(f"{hl['biome']}|{hl['chosen'][:120]}|{f_ref['domain']}".encode("utf-8")).hexdigest()[:16]
+        if sig in seen:
+            continue
+        seen.add(sig)
+        rec = {
+            "schema": "cereworld.artistic_disagreement_dpo.v1",
+            "id": f"art_dis_{sig}",
+            "biome": hl["biome"],
+            "category": hl["category"],
+            "weight": 2.5,
+            "prompt": f"Artistic Taste Disagreement ({hl['biome']} · {hl['category']}): Realism-biased Frontier judge penalized {f_ref['domain']} ({f_ref['score']}), while Human Director/Taste Arena explicitly approved this style. Honor human artistic direction.",
+            "chosen": hl["chosen"],
+            "rejected": json.dumps({"verdict": "REJECT_FOR_GENERIC_REALISM", "frontier_defects": f_ref["defects"], "reason": "Overrode player artistic preference with generic realism checklist"}),
+        }
+        mined.append(rec)
+        add_human_director_rule(
+            f"[Artistic Override · {hl['biome']}] Preserve player-approved {hl['category']} style even when realism-biased judge penalizes {f_ref['domain']}.",
+            pillar=hl["category"], biome=hl["biome"], tkg_path=tkg_path,
+        )
+        if len(mined) >= 40:
+            break
+
+    if mined:
+        out_dpo_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with out_dpo_jsonl.open("a", encoding="utf-8") as fh:
+            for r in mined:
+                fh.write(json.dumps(r) + "\n")
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "human_preferences_scanned": len(human_likes),
+        "frontier_low_buckets": {k: len(v) for k, v in frontier_low.items()},
+        "disagreements_mined": len(mined),
+        "out_dpo_jsonl": str(out_dpo_jsonl),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Self-Test & CLI
 # ---------------------------------------------------------------------------
 
@@ -1153,6 +1272,17 @@ def run_self_test() -> dict[str, Any]:
         if not checks["mp4_synced_av_ok"]:
             wrong_acc += 1
 
+        # 8. Human-vs-Frontier Artistic Disagreement Miner (A3)
+        fa_dpo = tdir / "arena.jsonl"
+        fr_rec = tdir / "receipts.jsonl"
+        dis_out = tdir / "disagree.jsonl"
+        fa_dpo.write_text(json.dumps({"target_biome": "zen_sanctuary", "category": "soundtrack", "prompt": "Zen fit", "chosen": json.dumps({"winner": "bgm_zen.ogg", "reason": "Stylized cozy zen"})}) + "\n", encoding="utf-8")
+        fr_rec.write_text(json.dumps({"domain": "visuals_zen_sanctuary", "council_scores": {"fable_5_2": 0.0}, "council_defects": {"fable_5_2": ["Stylized rather than photoreal"]}}) + "\n", encoding="utf-8")
+        m_res = mine_human_vs_frontier_disagreements(arena_dpo_path=fa_dpo, director_dpo_path=tdir / "none.jsonl", receipts_path=fr_rec, out_dpo_jsonl=dis_out, tkg_path=tmp_tkg)
+        checks["human_vs_frontier_disagreement_miner_ok"] = bool(m_res.get("ok")) and m_res["disagreements_mined"] == 1 and dis_out.is_file()
+        if not checks["human_vs_frontier_disagreement_miner_ok"]:
+            wrong_acc += 1
+
     return {
         "schema": "cereworld.taste_engine_suite.selftest.v1",
         "self_test_pass": wrong_acc == 0,
@@ -1175,6 +1305,7 @@ def main() -> int:
     ap.add_argument("--swap-calibrate", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"))
     ap.add_argument("--eval-mp4", metavar="MP4_PATH")
     ap.add_argument("--active-route", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"))
+    ap.add_argument("--mine-disagreements", action="store_true")
     ap.add_argument("--domain", default="visuals_aethergate")
     args = ap.parse_args()
 
@@ -1215,6 +1346,10 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.active_route:
         res = route_active_learning_judge(Path(args.active_route[0]), Path(args.active_route[1]), domain=args.domain, router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.mine_disagreements:
+        res = mine_human_vs_frontier_disagreements()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     ap.print_help()

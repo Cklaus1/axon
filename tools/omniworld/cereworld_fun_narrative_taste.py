@@ -19,9 +19,8 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import re
-import sys
-import tempfile
 import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -329,12 +328,14 @@ def evaluate_dialogue_vocal_emotion(
     if isinstance(mock_vad, dict):
         vad = {k: float(v) for k, v in mock_vad.items()}
     elif call_remote and audio_path_or_b64:
-        payload: dict[str, Any] = {}
         s_aud = str(audio_path_or_b64)
-        if s_aud.startswith("data:") or s_aud.startswith("/v1/") or s_aud.startswith("http"):
-            payload["audio_url"] = s_aud
+        payload = {"slot": "emotion"}
+        if s_aud.startswith("/v1/") or s_aud.startswith("http"):
+            payload["url"] = s_aud
         elif Path(s_aud).is_file():
-            payload["audio_b64"] = "data:audio/wav;base64," + base64.b64encode(Path(s_aud).read_bytes()).decode("ascii")
+            payload["path"] = str(Path(s_aud).resolve())
+        else:
+            payload = {}
         if payload:
             try:
                 req = urllib.request.Request(
@@ -343,9 +344,9 @@ def evaluate_dialogue_vocal_emotion(
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=45) as r:
                     eres = json.loads(r.read().decode("utf-8"))
-                raw_vad = eres.get("vad") or eres.get("dimensions") or eres
+                raw_vad = eres.get("emotion") or eres.get("vad") or eres.get("dimensions") or eres
                 if isinstance(raw_vad, dict) and any(k in raw_vad for k in ("valence", "arousal", "dominance")):
                     vad = {
                         "valence": round(float(raw_vad.get("valence", 0.5)), 3),
@@ -384,6 +385,97 @@ def evaluate_dialogue_vocal_emotion(
         "vocal_emotion_match_10": vocal_10,
         "narrative_taste_10": combined,
         "vad_readings": vad,
+        "defects": defects,
+        "fixes": fixes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. 5-Minute "Play Fatigue & Flow" Taste (Longitudinal Beyond 4s Clips)
+# ---------------------------------------------------------------------------
+
+def run_play_fatigue_audit(
+    *,
+    events: Optional[list[dict[str, Any]]] = None,
+    sessions_jsonl: Path = DEFAULT_SESSIONS_JSONL,
+    window_s: float = 300.0,
+) -> dict[str, Any]:
+    """Audit multi-minute play fatigue: combat/action Shannon entropy, BGM loop stretch fatigue & cadence decay."""
+    assert_safe_target(sessions_jsonl, "sessions_jsonl")
+    rows: list[dict[str, Any]] = []
+    if events is not None:
+        rows = [e for e in events if isinstance(e, dict)]
+    elif Path(sessions_jsonl).is_file():
+        with Path(sessions_jsonl).open("r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh.readlines()[-5000:]:
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                except Exception:
+                    continue
+
+    if not rows:
+        return {"ok": True, "schema": SCHEMA, "events_analyzed": 0, "play_fatigue_10": 7.0, "defects": [], "fixes": []}
+
+    timed = sorted([(_extract_ts_s(ev, i), ev) for i, ev in enumerate(rows)], key=lambda t: t[0])
+    t_end = timed[-1][0]
+    t_start = max(timed[0][0], t_end - max(30.0, float(window_s)))
+    win_evs = [(ts, ev) for ts, ev in timed if ts >= t_start] or timed[-min(200, len(timed)):]
+
+    # 1. Shannon entropy across action kinds (detects repetitive single-button spam vs varied combat/exploration)
+    kind_counts: Counter[str] = Counter(str(ev.get("kind") or ev.get("action") or "other").lower() for _, ev in win_evs)
+    tot = max(1, sum(kind_counts.values()))
+    entropy_bits = -sum((c / tot) * math.log2(c / tot) for c in kind_counts.values() if c > 0)
+    max_ent = math.log2(max(2, len(kind_counts)))
+    variety_ratio = round(entropy_bits / max(0.01, max_ent), 3)
+
+    # 2. Longest uninterrupted single-zone stretch (proxy for static BGM loop fatigue >90s)
+    max_zone_stretch_s = 0.0
+    cur_z = _infer_zone(win_evs[0][1])
+    cur_z_t0 = win_evs[0][0]
+    for ts, ev in win_evs:
+        z = _infer_zone(ev)
+        if z != cur_z:
+            max_zone_stretch_s = max(max_zone_stretch_s, ts - cur_z_t0)
+            cur_z = z
+            cur_z_t0 = ts
+    max_zone_stretch_s = round(max(max_zone_stretch_s, win_evs[-1][0] - cur_z_t0), 1)
+
+    # 3. Early-half vs Late-half exciting cadence decay (minute 0-2.5 vs minute 2.5-5)
+    t_mid = 0.5 * (win_evs[0][0] + win_evs[-1][0])
+    early_exc = sum(1 for ts, ev in win_evs if ts <= t_mid and _is_exciting(ev))
+    late_exc = sum(1 for ts, ev in win_evs if ts > t_mid and _is_exciting(ev))
+    cadence_retention = round(late_exc / max(1, early_exc), 3) if early_exc > 0 else 1.0
+
+    score = 9.0
+    defects: list[str] = []
+    fixes: list[str] = []
+    if entropy_bits < 1.1:
+        score -= 2.2
+        defects.append(f"Repetitive gameplay action loop (action_entropy={entropy_bits:.2f} bits < 1.1)")
+        fixes.append("Diversify encounter rhythms with dodge/parry prompts, interactive props, and mid-fight phase shifts.")
+    if max_zone_stretch_s > 90.0:
+        score -= min(2.0, (max_zone_stretch_s - 90.0) / 90.0)
+        defects.append(f"Static BGM loop fatigue risk ({max_zone_stretch_s:.0f}s continuous stretch in '{cur_z}')")
+        fixes.append("Add horizontal BGM variation blocks (A/B/C sections) and vertical combat/explore stems to prevent 3-min loop fatigue.")
+    if early_exc >= 3 and cadence_retention < 0.55:
+        score -= 1.8
+        defects.append(f"Late-session engagement drop-off (cadence_retention={cadence_retention:.2f} < 0.55)")
+        fixes.append("Trigger escalating mini-events, dynamic rivals, or fresh loot chest spawns at minute 2-4.")
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "events_analyzed": len(win_evs),
+        "window_span_s": round(max(1.0, win_evs[-1][0] - win_evs[0][0]), 1),
+        "action_entropy_bits": round(entropy_bits, 3),
+        "variety_ratio": variety_ratio,
+        "max_zone_stretch_s": max_zone_stretch_s,
+        "early_exciting": early_exc,
+        "late_exciting": late_exc,
+        "cadence_retention": cadence_retention,
+        "play_fatigue_10": round(max(1.0, min(10.0, score)), 2),
         "defects": defects,
         "fixes": fixes,
     }
@@ -449,6 +541,25 @@ def run_self_test() -> dict[str, Any]:
     if not checks["narrative_and_vocal_emotion_ok"]:
         wrong_acc += 1
 
+    # 4. 5-Minute Play Fatigue probe distinguishes varied energetic flow from monotonous decaying loop
+    varied_evs = [
+        {"ts": i * 8, "kind": ("attack", "spell", "dodge", "loot", "portal", "trade")[i % 6], "zone": ("sanctum", "arena", "bazaar")[i % 3]}
+        for i in range(24)
+    ]
+    fatigued_evs = (
+        [{"ts": i * 5, "kind": "attack", "zone": "sanctum"} for i in range(6)]
+        + [{"ts": 120 + i * 25, "kind": "idle", "zone": "sanctum"} for i in range(6)]
+    )
+    f_good = run_play_fatigue_audit(events=varied_evs)
+    f_bad = run_play_fatigue_audit(events=fatigued_evs)
+    checks["play_fatigue_5min_ok"] = (
+        f_good["play_fatigue_10"] > f_bad["play_fatigue_10"] + 2.0
+        and f_good["action_entropy_bits"] > f_bad["action_entropy_bits"]
+        and bool(f_bad["defects"])
+    )
+    if not checks["play_fatigue_5min_ok"]:
+        wrong_acc += 1
+
     return {
         "schema": f"{SCHEMA}.selftest",
         "self_test_pass": wrong_acc == 0,
@@ -461,6 +572,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld Gameplay Fun/Pacing & Narrative Vocal-Emotion Taste")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--audit-fun", action="store_true")
+    ap.add_argument("--audit-fatigue", action="store_true")
     ap.add_argument("--audit-dialogue", action="store_true")
     ap.add_argument("--character", default="Aurelia")
     ap.add_argument("--line", default="Welcome home, traveler—may the starlight of the Sanctum guide your blade.")
@@ -474,6 +586,9 @@ def main() -> int:
         return 0 if res["self_test_pass"] else 1
     if args.audit_fun:
         print(json.dumps(evaluate_gameplay_fun_pacing(), indent=2))
+        return 0
+    if args.audit_fatigue:
+        print(json.dumps(run_play_fatigue_audit(), indent=2))
         return 0
     if args.audit_dialogue:
         print(json.dumps(evaluate_dialogue_vocal_emotion(
