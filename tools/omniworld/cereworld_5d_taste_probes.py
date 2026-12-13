@@ -339,6 +339,58 @@ def probe_av_cohesion(
 
 
 # ---------------------------------------------------------------------------
+# 6. Automated 160x90 Grayscale "Squint Test" (Value-Hierarchy & Silhouette)
+# ---------------------------------------------------------------------------
+
+def probe_squint_test_readability(image_path_or_bytes: Any) -> dict[str, Any]:
+    """Shrink frame to 160x90 grayscale + squint blur to measure focal value hierarchy & clutter."""
+    from PIL import Image, ImageFilter
+
+    rgb = _load_image(image_path_or_bytes)
+    gray = Image.fromarray(rgb, mode="RGB").convert("L")
+    squint = gray.resize((160, 90), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.0))
+    arr = np.asarray(squint, dtype=np.float32)
+
+    # Center-focal hero/landmark band vs outer peripheral ring
+    mask_c = np.zeros((90, 160), dtype=bool)
+    mask_c[28:74, 42:118] = True
+    center_px = arr[mask_c]
+    outer_px = arr[~mask_c]
+
+    fg_bg_sep = float(abs(float(np.median(center_px)) - float(np.median(outer_px))))
+    center_spread = float(np.percentile(center_px, 90) - np.percentile(center_px, 10))
+
+    # Simple Sobel-like gradient magnitude for saliency concentration vs visual clutter
+    gx = np.abs(np.diff(arr, axis=1, prepend=arr[:, :1]))
+    gy = np.abs(np.diff(arr, axis=0, prepend=arr[:1, :]))
+    grad = np.sqrt(gx * gx + gy * gy)
+    c_grad = float(grad[mask_c].mean())
+    o_grad = float(grad[~mask_c].mean())
+    saliency_ratio = c_grad / max(o_grad, 1.0)
+    noisy_clutter_pct = float((grad[~mask_c] > 22.0).mean() * 100.0)
+
+    defects: list[str] = []
+    score = 9.0
+    if fg_bg_sep < 12.0 and center_spread < 45.0:
+        score -= 2.8
+        defects.append(f"Squint test flat value hierarchy (fg_bg_sep={fg_bg_sep:.1f}, center_spread={center_spread:.1f} < 45)")
+    if noisy_clutter_pct > 38.0 and saliency_ratio < 0.95:
+        score -= 2.2
+        defects.append(f"Squint test background clutter ({noisy_clutter_pct:.1f}% high-freq periphery, saliency_ratio={saliency_ratio:.2f})")
+    if saliency_ratio >= 1.25 and center_spread >= 55.0:
+        score += 0.6
+
+    return {
+        "squint_readability_10": round(max(1.0, min(10.0, score)), 2),
+        "fg_bg_luma_separation": round(fg_bg_sep, 1),
+        "center_value_spread": round(center_spread, 1),
+        "saliency_focus_ratio": round(saliency_ratio, 2),
+        "noisy_clutter_pct": round(noisy_clutter_pct, 1),
+        "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Master 5D Grounded OmniWorld Taste Evaluator + Taste TKG Bridge
 # ---------------------------------------------------------------------------
 
@@ -365,6 +417,7 @@ def evaluate_5d_taste(
     p1 = probe_spatial_3d(ep.get("spatial"))
     p3 = probe_kinesthetics(ep.get("kinesthetics"), vjepa_motion_100=vjepa_motion_100)
     p4 = probe_av_cohesion(audio_taste_res)
+    p6 = probe_squint_test_readability(image_path_or_bytes)
 
     scores = {
         "spatial_3d": p1["spatial_3d_10"],
@@ -372,8 +425,9 @@ def evaluate_5d_taste(
         "kinesthetic_feel": p3["kinesthetic_feel_10"],
         "av_cohesion": p4["av_cohesion_10"],
         "ux_flow": p5["ux_flow_10"],
+        "squint_readability": p6["squint_readability_10"],
     }
-    scores["mean_10"] = round(sum(scores.values()) / 5.0, 2)
+    scores["mean_10"] = round(sum(scores.values()) / float(len(scores)), 2)
 
     slot_readings: dict[str, float] = {
         "overlap_count": float(overlap_count),
@@ -386,7 +440,7 @@ def evaluate_5d_taste(
     if audio_taste_res and "clap_margin" in audio_taste_res:
         slot_readings["clap_margin"] = float(audio_taste_res["clap_margin"])
 
-    measured_defects = (p1["defects"] + p2["defects"] + p3["defects"] + p4["defects"] + p5["defects"])[:12]
+    measured_defects = (p1["defects"] + p2["defects"] + p3["defects"] + p4["defects"] + p5["defects"] + p6["defects"])[:12]
 
     tkg_block = ""
     try:
@@ -412,6 +466,7 @@ def evaluate_5d_taste(
             "kinesthetic_feel": p3,
             "av_cohesion": p4,
             "ux_flow": p5,
+            "squint_test": p6,
         },
         "slot_readings": slot_readings,
         "measured_defects": measured_defects,
@@ -480,8 +535,24 @@ def run_self_test() -> dict[str, Any]:
         pillar="hud",
         biome="aethergate_frontier",
     )
-    checks["full_5d_and_tkg_ok"] = bool(full.get("ok")) and full["scores_10"]["mean_10"] > 6.5 and "[CEREWORLD TASTE TKG]" in full["tkg_prompt_block"]
+    checks["full_5d_and_tkg_ok"] = bool(full.get("ok")) and full["scores_10"]["mean_10"] > 6.5 and "[CEREWORLD TASTE TKG]" in full["tkg_prompt_block"] and "squint_readability" in full["scores_10"]
     if not checks["full_5d_and_tkg_ok"]:
+        wrong_acc += 1
+
+    # 5. Automated 160x90 Squint Test distinguishes clear focal silhouette from flat grey mud
+    from PIL import ImageDraw
+    im_flat = Image.new("RGB", (320, 180), (124, 124, 124))
+    buf_flat = io.BytesIO(); im_flat.save(buf_flat, format="PNG")
+    im_focal = Image.new("RGB", (320, 180), (32, 42, 60))
+    ImageDraw.Draw(im_focal).ellipse([110, 52, 210, 142], fill=(245, 220, 140))
+    buf_focal = io.BytesIO(); im_focal.save(buf_focal, format="PNG")
+    sq_flat = probe_squint_test_readability(buf_flat.getvalue())
+    sq_focal = probe_squint_test_readability(buf_focal.getvalue())
+    checks["squint_test_readability_ok"] = (
+        sq_focal["squint_readability_10"] > sq_flat["squint_readability_10"] + 1.5
+        and bool(sq_flat["defects"]) and not sq_focal["defects"]
+    )
+    if not checks["squint_test_readability_ok"]:
         wrong_acc += 1
 
     return {
