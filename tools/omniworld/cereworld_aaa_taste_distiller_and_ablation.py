@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -606,26 +607,54 @@ def _run_vjepa_motion_on_clip(video_path: Path, vid: str, mid_s: int) -> dict[st
         )
         if proc.returncode != 0 or not tmp_clip.is_file():
             return {"ok": False, "error": "clip_extract_failed"}
-        obj = run_slot_via_venv({
-            "slot": "motion",
-            "path": f"/v1/media/files/{tmp_clip.name}",
-            "device": "cuda:0",
-            "num_frames": 16,
-        }, timeout_s=90)
-        # Extract motion score from sensory bus response
-        m100 = obj.get("motion_energy_100")
+        obj = run_slot_via_venv(
+            {
+                "slot": "motion",
+                "path": f"/v1/media/files/{tmp_clip.name}",
+                "device": "cuda:0",
+                "num_frames": 16,
+            },
+            timeout_s=90,
+        )
+        if not isinstance(obj, dict):
+            return {"ok": False, "error": f"unexpected_bus_response:{type(obj).__name__}"}
+
+        def _num(key: str) -> float | None:
+            val = obj.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            fval = float(val)
+            return fval if math.isfinite(fval) else None
+
+        # The real V-JEPA 2 motion slot returns calibrated scores first, then raw
+        # encoder norms; take the first numeric key actually present in the payload.
+        score_source = ""
+        m100 = None
+        for key in ("motion_score_100", "motion_energy_100", "vjepa_motion_100", "l2_norm", "norm", "slot_norm"):
+            num = _num(key)
+            if num is None:
+                continue
+            score_source = key
+            # *_100 keys are already 0..100 motion indices; raw norms need scaling.
+            m100 = num if key.endswith("_100") else round(min(100.0, max(20.0, num * 2.4)), 2)
+            break
         if m100 is None:
-            m100 = obj.get("vjepa_motion_100")
-        if m100 is None and isinstance(obj.get("slot_norm"), (int, float)):
-            # Normalize V-JEPA 2 hidden norm into 0-100 motion index
-            m100 = round(min(100.0, max(20.0, float(obj["slot_norm"]) * 2.4)), 2)
-        if m100 is None and isinstance(obj.get("embedding_norm"), (int, float)):
-            m100 = round(min(100.0, max(20.0, float(obj["embedding_norm"]) * 2.4)), 2)
+            # Real `_encode_motion_slot_torch` payload only carries `mean_token_norm`
+            # (plus `taste_score_pred` / `qwen4_top_concepts` from the projector head).
+            token_norm = _num("mean_token_norm")
+            if token_norm is not None:
+                score_source = "mean_token_norm"
+                m100 = round(min(100.0, max(20.0, token_norm * 2.4)), 2)
+
         return {
             "ok": m100 is not None,
             "vjepa_motion_100": round(float(m100), 2) if m100 is not None else None,
+            "score_source": score_source,
+            "frames_encoded": obj.get("frames_encoded"),
+            "taste_score_pred": obj.get("taste_score_pred"),
             "raw_keys": sorted(obj.keys())[:10],
             "device": obj.get("device", "cuda:0"),
+            **({"error": "no_numeric_motion_metric"} if m100 is None else {}),
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
@@ -655,23 +684,51 @@ def _run_clap_audio_on_video(video_path: Path, vid: str, mid_s: int, biome: str)
         from fusen_specialist_lanes import evaluate_audio_taste  # type: ignore[import-not-found]
 
         ares = evaluate_audio_taste(
-            f'/v1/media/files/{tmp_wav.name}',
+            f"/v1/media/files/{tmp_wav.name}",
             kind="bgm",
             mode="fast",
             target_biome=biome,
         )
+        if not isinstance(ares, dict) or not ares.get("ok"):
+            return {"ok": False, "error": "audio_taste_unavailable"}
+
         dsp = ares.get("dsp") or {}
         subs = ares.get("musicality_subscores") or {}
         gmat = ares.get("genre_fit_matrix") or {}
-        top_genre = max(gmat.items(), key=lambda kv: float(kv[1]))[0] if gmat else ""
+        if not isinstance(gmat, dict):
+            gmat = {}
+
+        def _dsp_num(*keys: str) -> float:
+            for k in keys:
+                if k in dsp:
+                    try:
+                        return float(dsp[k])
+                    except Exception:
+                        continue
+            return 0.0
+
+        top_genre = str(ares.get("top_genre") or "")
+        if not top_genre and gmat:
+            top_genre = str(max(gmat.items(), key=lambda kv: float(kv[1] or 0.0))[0])
+
+        genre_fit = subs.get("genre_fit")
+        if genre_fit is None:
+            # Fall back to objective genre-fit when the neural subscore layer is absent
+            tgt_genre = str(ares.get("target_genre") or top_genre)
+            pct = float(gmat.get(tgt_genre) or 0.0) if tgt_genre else 0.0
+            genre_fit = round(max(2.0, min(9.8, 4.0 + min(5.4, pct * 0.14))), 1)
+
         return {
             "ok": True,
-            "dynamic_range_db": round(float(dsp.get("dynamic_range_db") or 0.0), 2),
-            "rms_db": round(float(dsp.get("rms_db") or 0.0), 2),
-            "peak_db": round(float(dsp.get("peak_db") or 0.0), 2),
-            "clap_genre_fit": round(float(subs.get("genre_fit") or 0.0), 2),
-            "clap_top_genre": str(top_genre),
-            "genre_fit_matrix": {k: round(float(v), 2) for k, v in list(gmat.items())[:4]},
+            "dynamic_range_db": round(_dsp_num("dynamic_range_db"), 2),
+            "rms_db": round(_dsp_num("rms_db", "rms_dbfs"), 2),
+            "peak_db": round(_dsp_num("peak_db", "peak_dbfs"), 2),
+            "audio_taste_score": ares.get("taste_score"),
+            "clap_genre_fit": round(float(genre_fit or 0.0), 2),
+            "clap_top_genre": top_genre,
+            "clap_margin": ares.get("clap_margin"),
+            "genre_fit_matrix": {k: round(float(v or 0.0), 2) for k, v in list(gmat.items())[:4]},
+            "musicality_subscores": {k: round(float(v or 0.0), 2) for k, v in list(subs.items())[:6]},
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
@@ -1218,7 +1275,7 @@ def run_hard_ab_taste_ablation(
                 tkg_q = query_taste_tkg(
                     pillar=clean_pillar,
                     biome=biome,
-                    keywords=[clean_pillar, biome, genre],
+                    query_text=f'{clean_pillar} {biome} {genre}',
                     top_k=4,
                     tkg_path=arm_tkgs[arm],
                 )

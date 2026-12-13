@@ -499,6 +499,7 @@ def sync_nas_studies_to_taste_tkg(
     *,
     root: Path = DEFAULT_NAS_ROOT,
     tkg_path: Path = DEFAULT_TKG_PATH,
+    prune_stale: bool = False,
 ) -> dict[str, Any]:
     """Distill NAS AAA craft rules into local NVMe CereWorld Taste TKG (`kind='craft_rule'`, idempotent)."""
     r = Path(assert_safe_target(root, "nas_root"))
@@ -511,8 +512,11 @@ def sync_nas_studies_to_taste_tkg(
     _ensure_seeded(data)
     nodes = data["nodes"]
     added = 0
+    updated = 0
     skipped = 0
+    removed_stale = 0
     now = _now_iso()
+    live_nids: set[str] = set()
 
     with rules_path.open("r", encoding="utf-8", errors="ignore") as fh:
         for ln in fh:
@@ -524,39 +528,63 @@ def sync_nas_studies_to_taste_tkg(
             except Exception:
                 continue
             principle = str(rec.get("craft_principle") or "").strip()
-            mech = str(rec.get("technical_mechanism") or principle).strip()
+            mech = str(rec.get("technical_mechanism") or rec.get("threejs_fix") or principle).strip()
             if not principle:
                 continue
             sig = _norm_sig(f"{rec.get('game', '')}|{principle}")
             nid = f"aaa_study_{sig}"
-            if nid in nodes:
-                skipped += 1
-                continue
-            nodes[nid] = {
+            live_nids.add(nid)
+            defect_pat = str(rec.get("defect_pattern") or "").strip()
+            num_target = str(rec.get("numeric_target") or "").strip()
+            symptom_txt = (
+                f"[{rec.get('game', 'AAA')} · {rec.get('source_channel', 'Study')}] "
+                + (f"{defect_pat} — " if defect_pat else "")
+                + principle
+            )[:240]
+            fix_txt = (
+                f"{mech}" + (f" [Target: {num_target}]" if num_target and num_target not in mech else "")
+            )[:300]
+            new_node = {
                 "id": nid,
                 "kind": "craft_rule",
                 "pillar": str(rec.get("pillar") or "general").strip().lower(),
                 "biome": str(rec.get("biome") or "all").strip().lower(),
                 "wave_id": f"nas_aaa_study:{rec.get('game', 'aaa')}",
-                "elo_delta": 35.0,
-                "symptom": f"[{rec.get('game', 'AAA')} · {rec.get('source_channel', 'Study')}] {principle}"[:220],
+                "elo_delta": float(rec.get("elo_delta") or 35.0),
+                "symptom": symptom_txt,
                 "rubric_check": f"Verify AAA craft ({rec.get('game', 'AAA')}): {principle[:125]}",
-                "fix_recipe": mech[:280],
+                "fix_recipe": fix_txt,
                 "slot_triggers": [],
-                "keywords": sorted(_tokenize(f"{rec.get('game', '')} {rec.get('genre', '')} {principle} {mech}"))[:18],
+                "keywords": sorted(_tokenize(f"{rec.get('game', '')} {rec.get('genre', '')} {defect_pat} {principle} {fix_txt}"))[:20],
                 "teachers": ["aaa_study_library", "fable_5_2"],
-                "tech_density": float(rec.get("tech_density") or _tech_density(mech)),
-                "hits": 1,
+                "tech_density": float(rec.get("tech_density") or _tech_density(fix_txt)),
+                "hits": int(nodes[nid].get("hits", 1)) if nid in nodes else 1,
                 "updated_utc": now,
             }
+            if nid in nodes:
+                if nodes[nid].get("fix_recipe") != fix_txt or nodes[nid].get("symptom") != symptom_txt:
+                    nodes[nid] = new_node
+                    updated += 1
+                else:
+                    skipped += 1
+                continue
+            nodes[nid] = new_node
             added += 1
 
+    if prune_stale:
+        for nid in [k for k in list(nodes.keys()) if str(k).startswith("aaa_study_") and k not in live_nids]:
+            del nodes[nid]
+            removed_stale += 1
+
     _save_tkg(tp, data)
+
     return {
         "ok": True,
         "schema": SCHEMA,
         "added_to_tkg": added,
+        "updated_in_tkg": updated,
         "already_in_tkg": skipped,
+        "removed_stale": removed_stale,
         "total_tkg_nodes": len(nodes),
         "tkg_path": str(tp),
     }

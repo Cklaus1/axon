@@ -147,9 +147,45 @@ def probe_ux_wcag_contrast(
 # Probe 2 — Lighting & Material Coherence Probe
 # ---------------------------------------------------------------------------
 
+DEFAULT_AAA_GENRE_TARGETS_PATH = Path("/var/lib/axon-forge/telemetry/aaa_multimodal_genre_targets.json")
+BIOME_TO_AAA_GENRE: dict[str, str] = {
+    "aethergate_frontier": "high_fantasy_rpg",
+    "zen_sanctuary": "cozy_ghibli_zen",
+    "sunset_speedway": "arcade_motorsport",
+    "obsidian_arena": "boss_dark_rpg",
+    "neon_harbor": "scifi_cyberpunk",
+    "sunken_catacombs": "horror_dungeon",
+    "taste_arena": "arcade_minigame",
+}
+
+
+def load_aaa_genre_targets(
+    biome_or_genre: str = "",
+    *,
+    targets_path: Path = DEFAULT_AAA_GENRE_TARGETS_PATH,
+) -> dict[str, Any]:
+    """Load empirical per-genre AAA visual/squint/motion/audio bands if calibrated."""
+    if not targets_path.is_file():
+        return {}
+    try:
+        data = json.loads(targets_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    by_genre = data.get("by_genre") or {}
+    key = str(biome_or_genre or "").strip().lower()
+    genre = BIOME_TO_AAA_GENRE.get(key, key)
+    if genre and isinstance(by_genre.get(genre), dict):
+        return dict(by_genre[genre])
+    if isinstance(data.get("global_aaa"), dict):
+        return dict(data["global_aaa"])
+    return {}
+
+
 def probe_lighting_materials(
     png_bytes_or_path: Any,
     engine_materials: Optional[dict[str, Any]] = None,
+    *,
+    biome_or_genre: str = "",
 ) -> dict[str, Any]:
     """Pixel luminance histogram + sky/horizon color harmony + PBR roughness coherence."""
     arr = _load_image(png_bytes_or_path).astype(np.float32)
@@ -168,17 +204,32 @@ def probe_lighting_materials(
     hor_strip = arr[int(h * 0.30) : max(int(h * 0.30) + 1, int(h * 0.44)), :, :].mean(axis=(0, 1))
     sky_horizon_delta = float(np.linalg.norm(sky_strip - hor_strip))
 
+    aaa_band = load_aaa_genre_targets(biome_or_genre) if biome_or_genre else {}
+    max_crushed = 10.0
+    max_clipped = 14.0
+    min_spread = 75.0
+    if aaa_band:
+        cb_p90 = aaa_band.get("crushed_black_pct", {}).get("p90")
+        cw_p90 = aaa_band.get("clipped_white_pct", {}).get("p90")
+        ds_p10 = aaa_band.get("dynamic_spread_luma", {}).get("p10")
+        if isinstance(cb_p90, (int, float)):
+            max_crushed = max(6.0, min(18.0, float(cb_p90) + 4.0))
+        if isinstance(cw_p90, (int, float)):
+            max_clipped = max(8.0, min(20.0, float(cw_p90) + 5.0))
+        if isinstance(ds_p10, (int, float)):
+            min_spread = max(60.0, min(95.0, float(ds_p10)))
+
     defects: list[str] = []
     score = 9.2
-    if crushed_black_pct > 10.0:
-        score -= min(3.5, (crushed_black_pct - 10.0) * 0.18)
-        defects.append(f"Crushed shadows ({crushed_black_pct:.1f}% pixels luma < 12)")
-    if clipped_white_pct > 14.0:
-        score -= min(2.5, (clipped_white_pct - 14.0) * 0.12)
-        defects.append(f"Blown highlights ({clipped_white_pct:.1f}% pixels luma > 246)")
-    if dynamic_spread < 75.0:
-        score -= min(2.5, (75.0 - dynamic_spread) * 0.05)
-        defects.append(f"Flat lighting dynamic range (p95-p05={dynamic_spread:.1f} < 75)")
+    if crushed_black_pct > max_crushed:
+        score -= min(3.5, (crushed_black_pct - max_crushed) * 0.18)
+        defects.append(f"Crushed shadows ({crushed_black_pct:.1f}% pixels luma < 12, target <= {max_crushed:.1f}%)")
+    if clipped_white_pct > max_clipped:
+        score -= min(2.5, (clipped_white_pct - max_clipped) * 0.12)
+        defects.append(f"Blown highlights ({clipped_white_pct:.1f}% pixels luma > 246, target <= {max_clipped:.1f}%)")
+    if dynamic_spread < min_spread:
+        score -= min(2.5, (min_spread - dynamic_spread) * 0.05)
+        defects.append(f"Flat lighting dynamic range (p95-p05={dynamic_spread:.1f} < {min_spread:.1f})")
 
     em = engine_materials or {}
     r_mis = float(em.get("roughness_mismatch", 0.0) or 0.0)
@@ -413,7 +464,7 @@ def evaluate_5d_taste(
         "defects": ([f"overlap_count={overlap_count}"] if overlap_count > 0 else []),
         "ftue_s": ftue_s, "overlap_count": overlap_count,
     }
-    p2 = probe_lighting_materials(image_path_or_bytes, ep.get("materials"))
+    p2 = probe_lighting_materials(image_path_or_bytes, ep.get("materials"), biome_or_genre=biome)
     p1 = probe_spatial_3d(ep.get("spatial"))
     p3 = probe_kinesthetics(ep.get("kinesthetics"), vjepa_motion_100=vjepa_motion_100)
     p4 = probe_av_cohesion(audio_taste_res)

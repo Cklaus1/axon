@@ -30,6 +30,7 @@ import os
 import random
 import re
 import statistics
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -44,6 +45,7 @@ DEFAULT_DPO_JSONL = Path("/var/lib/axon-forge/trainloop-intake/cereworld_visual_
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "QWEN4_LLM_BENCH_BASELINE.json"
 DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "QWEN4_LLM_BENCH_REPORT.json"
+DEFAULT_EVAL_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "QWEN4_LLM_EVAL_REPORT.json"
 
 FORBIDDEN_TARGETS: tuple[str, ...] = (
     ":18307",
@@ -1086,8 +1088,7 @@ def main() -> int:
             canary_seed=args.seed,
         )
         # Write eval report to dedicated path (never modifies baseline)
-        eval_report_path = DEFAULT_TELEMETRY_DIR / "QWEN4_LLM_EVAL_REPORT.json"
-        _atomic_write_json(eval_report_path, res)
+        _atomic_write_json(DEFAULT_EVAL_REPORT_PATH, res)
         print(json.dumps(res, indent=2))
         return 0 if res["promotion_allowed"] else 1
 

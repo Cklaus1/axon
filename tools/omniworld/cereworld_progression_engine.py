@@ -31,8 +31,11 @@ import hashlib
 import html
 import json
 import math
+import os
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -392,6 +395,9 @@ DEFAULT_WORLD_PROGRESSIONS: dict[str, dict[str, Any]] = {
 # Persistent Store (World Configs + Player Progression State)
 # ---------------------------------------------------------------------------
 
+_PROGRESSION_SAVE_LOCK = threading.RLock()
+
+
 class ProgressionStore:
     def __init__(self, state_dir: Path | None = None) -> None:
         self.state_dir = assert_safe_path(Path(state_dir or DEFAULT_STATE_DIR))
@@ -415,9 +421,12 @@ class ProgressionStore:
     @staticmethod
     def _atomic_save(path: Path, data: Any) -> None:
         assert_safe_path(path)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(path)
+        with _PROGRESSION_SAVE_LOCK:
+            tmp = path.with_suffix(
+                f"{path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+            )
+            tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(path)
 
     def _world_key(self, world_id: str) -> str:
         wid = str(world_id or "aethergate_frontier").strip() or "aethergate_frontier"
@@ -582,7 +591,6 @@ class ProgressionStore:
         world_id: str,
         player_id: str,
         amount: int,
-        *,
         source: str = "combat",
     ) -> dict[str, Any]:
         cfg = self.get_world_config(world_id)

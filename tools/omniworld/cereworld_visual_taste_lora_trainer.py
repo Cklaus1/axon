@@ -869,23 +869,16 @@ def check_training_llm_eval_retention(
     """
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
-        from qwen4_llm_bench import verify_training_no_forgetting
+        from qwen4_llm_bench import _make_live_chat_fn, verify_training_no_forgetting
 
-        chat_fn = lambda system_prompt, user_prompt, **kw: {
-            "id": "live",
-            "object": "chat.completion",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": "ok"}}],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            "model": model_name,
-        }
+        chat_fn = _make_live_chat_fn(llm_url, model_name)
         result = verify_training_no_forgetting(
             chat_fn,
             candidate_name=model_name,
             max_drop_pct=max_drop_pct,
         )
         return result
-    except (ImportError, Exception) as exc:
+    except Exception as exc:
         return {
             "skipped": True,
             "promotion_allowed": True,
