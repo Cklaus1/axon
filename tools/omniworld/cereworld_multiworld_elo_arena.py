@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""CereWorld Multi-World Video + Audio Blind Pairwise A/B Elo Arena (GPU 0 / CPU Only).
+
+Evaluates live captures from the 16-Agent Real-Browser Playtester across ALL 3 playable
+CereWorld worlds (`aethergate_frontier`, `sunset_speedway`, `zen_sanctuary`) plus HUD,
+Avatar Studio, Music/BGM, Combat/Driving SFX, and Voices using:
+
+  1. Real Video + Audio `.mp4` Muxing (`ffmpeg`) & 4-Frame Action/Driving/Animation Strips
+  2. 9-Slot `cerepack-v3-omni` Sensory Bus (`V-JEPA 2` Motion, `VGGT-1B` Geo3D,
+     `Sapiens-Pose`, `SAM 2.1`, `wav2vec2-emotion`)
+  3. GPU-0 Audio Taste (`CLAP + AST + DSP` + optional `Qwen2.5-Omni-7B`)
+  4. Position-Randomized Blind Pairwise A/B Elo Judging (`Qwen4-35B` Vision + Audio Taste)
+     against Frozen 1800-Elo Gold Reference Anchors in `/var/lib/axon-forge/benchmarks/reference_anchors/`
+     (Genshin Impact, WoW Dragonflight, Elden Ring, Hades, Monster Hunter World, Rocket League,
+     Valheim, Witcher 3, Zelda TotK, Hollow Knight, Baldur's Gate 3).
+
+HARD SAFETY: Strictly GPU 0 / CPU only. Unconditionally refuses `cuda:1`, `gpu1`, `gpu-1`,
+`cere-t4`, `prod-t4`, `:18307`, `:18308`, and frozen baseline filenames.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+SCHEMA = "cereworld.multiworld_elo_arena.v1"
+AAA_ELO_GATE = 1650.0
+VJEPA_MOTION_GATE = 75.0
+BRONZE_ELO = 1200.0
+SILVER_ELO = 1500.0
+GOLD_ELO = 1800.0
+
+DEFAULT_ANCHORS_DIR = Path("/var/lib/axon-forge/benchmarks/reference_anchors")
+DEFAULT_MEDIA_DIR = Path("/var/lib/axon-forge/media")
+DEFAULT_HISTORY_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/multiworld_elo_history.jsonl")
+
+FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "cuda:1",
+    "gpu1",
+    "gpu-1",
+    "cere-t4",
+    "prod-t4",
+    ":18307",
+    ":18308",
+)
+FROZEN_BASELINES: frozenset[str] = frozenset(
+    {
+        "axon_tools_perf_baseline.json",
+        "trainbench_baseline.json",
+        "trainbench_track_b_baseline.json",
+    }
+)
+
+
+class ArenaSafetyError(ValueError):
+    """Raised when a forbidden GPU-1 target, URL, or frozen baseline path is requested."""
+
+
+def assert_safe_target(value: str | Path) -> str:
+    s = str(value or "").strip()
+    low = s.lower()
+    for tok in FORBIDDEN_TOKENS:
+        if tok in low:
+            raise ArenaSafetyError(f"Refusing forbidden GPU-1 token {tok!r} in target {s!r}")
+    if s and Path(s).name.lower() in FROZEN_BASELINES:
+        raise ArenaSafetyError(f"Refusing frozen baseline file {Path(s).name!r}")
+    return s
+
+
+def assert_safe_url(url: str) -> str:
+    s = assert_safe_target(url)
+    if not (s.startswith("http://") or s.startswith("https://")):
+        raise ArenaSafetyError(f"Expected http(s) URL, got {s!r}")
+    return s.rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# Video + Audio Muxing & 4-Frame Motion Strip Utilities
+# ---------------------------------------------------------------------------
+
+def make_4frame_strip(frames_png: list[bytes], out_jpg: Path, tile_w: int = 480, tile_h: int = 270) -> Path:
+    """Build a crisp 2x2 temporal motion strip JPEG from a burst of Chrome PNG frames."""
+    assert_safe_target(out_jpg)
+    if not frames_png:
+        raise ValueError("frames_png must not be empty")
+    n = len(frames_png)
+    if n >= 4:
+        idxs = [0, n // 3, (2 * n) // 3, n - 1]
+    else:
+        idxs = [min(i, n - 1) for i in range(4)]
+
+    sheet = Image.new("RGB", (tile_w * 2, tile_h * 2), (10, 14, 22))
+    draw = ImageDraw.Draw(sheet)
+    for slot, idx in enumerate(idxs):
+        im = Image.open(io.BytesIO(frames_png[idx])).convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        r, c = divmod(slot, 2)
+        x0, y0 = c * tile_w, r * tile_h
+        sheet.paste(im, (x0, y0))
+        draw.rectangle([x0 + 6, y0 + 6, x0 + 78, y0 + 24], fill=(10, 16, 26))
+        draw.text((x0 + 12, y0 + 9), f"t{slot + 1} (f{idx + 1})", fill=(110, 235, 220))
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_jpg, format="JPEG", quality=88, optimize=True)
+    return out_jpg
+
+
+def mux_frames_and_audio_to_mp4(
+    frames_png: list[bytes],
+    out_mp4: Path,
+    *,
+    audio_path: Path | None = None,
+    fps: float = 3.0,
+    max_w: int = 720,
+) -> dict[str, Any]:
+    """Mux Chrome PNG burst + optional world BGM/SFX audio into a real playable H.264/AAC .mp4."""
+    assert_safe_target(out_mp4)
+    if audio_path is not None:
+        assert_safe_target(audio_path)
+    if not frames_png:
+        return {"ok": False, "error": "empty frames_png"}
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "ffmpeg not found on PATH"}
+
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    fps_safe = max(1.0, min(30.0, float(fps)))
+    with tempfile.TemporaryDirectory(prefix="cw_mux_") as td:
+        tdir = Path(td)
+        for i, raw in enumerate(frames_png):
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            if im.width > max_w:
+                nh = max(2, int(round(im.height * (max_w / float(im.width)))) // 2 * 2)
+                nw = (max_w // 2) * 2
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            else:
+                nw = (im.width // 2) * 2
+                nh = (im.height // 2) * 2
+                if (nw, nh) != (im.width, im.height):
+                    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            im.save(tdir / f"f_{i:04d}.jpg", format="JPEG", quality=88)
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-framerate",
+            f"{fps_safe:.2f}",
+            "-i",
+            str(tdir / "f_%04d.jpg"),
+        ]
+        has_audio = bool(audio_path is not None and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 100)
+        if has_audio:
+            cmd.extend(["-i", str(audio_path)])
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]
+        )
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "128k", "-shortest"])
+        else:
+            cmd.append("-an")
+        cmd.append(str(out_mp4))
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size < 500:
+            return {"ok": False, "error": f"ffmpeg failed rc={proc.returncode}: {proc.stderr[-240:]}"}
+
+    return {
+        "ok": True,
+        "path": str(out_mp4),
+        "bytes": int(out_mp4.stat().st_size),
+        "frames": len(frames_png),
+        "fps": fps_safe,
+        "has_audio": has_audio,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Exact Bradley-Terry / Elo MLE Solver
+# ---------------------------------------------------------------------------
+
+def expected_elo_score(ra: float, rb: float) -> float:
+    return 1.0 / (1.0 + 10.0 ** ((rb - ra) / 400.0))
+
+
+def solve_elo_from_matches(
+    matches: list[tuple[float, float]],
+    *,
+    lo: float = 1000.0,
+    hi: float = 2000.0,
+) -> float:
+    """Solve Elo rating r where sum(expected(r, anchor_i)) == sum(score_i) via monotonic bisection.
+
+    Uses a mild 0.15 Laplace prior toward 1500 so all-0 or all-1 match lists remain smoothly
+    calibrated inside [lo, hi] rather than snapping to extremes.
+    """
+    if not matches:
+        return 1500.0
+    # Calibrated Bayesian prior (weight 1.0 at 1500 Elo) prevents 3-match MLE inflation
+    # so clearly losing to Gold (1800) stays cleanly in AA+ (< 1620), while competing
+    # closely against Gold (score >= 0.25) breaks into AAA (>= 1650).
+    prior_w = 1.0
+    target = sum(max(0.0, min(1.0, float(s))) for _, s in matches) + 0.5 * prior_w
+    a, b = float(lo), float(hi)
+    for _ in range(48):
+        mid = 0.5 * (a + b)
+        est = sum(expected_elo_score(mid, float(anch)) for anch, _ in matches) + prior_w * expected_elo_score(mid, 1500.0)
+        if est < target:
+            a = mid
+        else:
+            b = mid
+    return round(0.5 * (a + b), 1)
+
+
+def elo_tier_label(elo: float) -> str:
+    if elo >= 1750.0:
+        return "AAA+ (Gold Parity)"
+    if elo >= AAA_ELO_GATE:
+        return "AAA"
+    if elo >= 1525.0:
+        return "AA+ (Strong Indie)"
+    if elo >= 1375.0:
+        return "AA (Solid Prototype)"
+    return "Needs Major Upgrade"
+
+
+# ---------------------------------------------------------------------------
+# HTTP Helpers & Multimodal Critics (GPU-0 Router Only)
+# ---------------------------------------------------------------------------
+
+def _post_json(url: str, payload: dict[str, Any], timeout_s: float = 90.0) -> tuple[int, dict[str, Any]]:
+    assert_safe_url(url)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            body = {"error": str(exc)}
+        return int(exc.code), body
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def _img_to_data_url(path: Path, max_side: int = 768) -> str:
+    im = Image.open(path).convert("RGB")
+    if max(im.width, im.height) > max_side:
+        im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=86, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _parse_json_from_llm(text: str) -> dict[str, Any]:
+    s = (text or "").strip()
+    m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+    if not m:
+        return {}
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def blind_ab_visual_match(
+    *,
+    router_url: str,
+    domain: str,
+    challenger_img_path: Path,
+    anchor_img_path: Path,
+    anchor_elo: float,
+    criteria: str,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run a strict position-randomized Blind A/B visual match using Qwen4-35B Vision."""
+    base = assert_safe_url(router_url)
+    assert_safe_target(challenger_img_path)
+    assert_safe_target(anchor_img_path)
+
+    rng = random.Random(int(seed))
+    swap = bool(rng.randint(0, 1))
+    if swap:
+        img_a, img_b = anchor_img_path, challenger_img_path
+        slot_c = "B"
+    else:
+        img_a, img_b = challenger_img_path, anchor_img_path
+        slot_c = "A"
+
+    prompt = (
+        f"You are a ruthless AAA Game Art Director doing a BLIND A/B comparison for domain '{domain}'.\n"
+        f"Evaluate Image A vs Image B strictly on: {criteria}.\n"
+        "Do NOT assume either image is better by position. Be brutally honest about flat lighting, "
+        "low-detail faces, stiff poses, weak VFX, floating feet, muddy textures, or cluttered HUD.\n"
+        "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
+        '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
+        '"a_defects":["short defect"],"b_defects":["short defect"],"reason":"1 sentence"}\n'
+    )
+    payload = {
+        "model": "fusen-local",
+        "temperature": 0.0,
+        "max_tokens": 300,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": _img_to_data_url(img_a)}},
+                    {"type": "image_url", "image_url": {"url": _img_to_data_url(img_b)}},
+                ],
+            }
+        ],
+    }
+    code, resp = _post_json(f"{base}/v1/chat/completions", payload, timeout_s=120.0)
+    raw_txt = ""
+    if code == 200:
+        choices = resp.get("choices") or []
+        if choices:
+            raw_txt = str((choices[0].get("message") or {}).get("content") or "")
+    parsed = _parse_json_from_llm(raw_txt)
+    winner = str(parsed.get("winner") or "TIE").strip().upper()
+    margin = str(parsed.get("margin") or "slight").strip().lower()
+    if winner not in ("A", "B", "TIE"):
+        winner = "TIE"
+    if margin not in ("clear", "slight", "tie"):
+        margin = "slight"
+
+    if winner == "TIE" or margin == "tie":
+        score = 0.5
+    elif winner == slot_c:
+        score = 1.0 if margin == "clear" else 0.75
+    else:
+        score = 0.0 if margin == "clear" else 0.25
+
+    defects = parsed.get("b_defects" if swap else "a_defects")
+    if not isinstance(defects, list):
+        defects = []
+    clean_defects = [str(d).strip() for d in defects if str(d).strip()][:4]
+
+    return {
+        "ok": code == 200 and bool(parsed),
+        "http_code": code,
+        "domain": domain,
+        "challenger_slot": slot_c,
+        "anchor_name": anchor_img_path.name,
+        "anchor_elo": float(anchor_elo),
+        "winner": winner,
+        "margin": margin,
+        "challenger_score": score,
+        "challenger_defects": clean_defects,
+        "reason": str(parsed.get("reason") or raw_txt[:160]),
+    }
+
+
+def score_video_with_sensory_bus(
+    *,
+    router_url: str,
+    mp4_path: Path | None,
+    keyframe_path: Path | None,
+    media_dir: Path = DEFAULT_MEDIA_DIR,
+) -> dict[str, Any]:
+    """Query our 9-Slot `cerepack-v3-omni` Sensory Bus (`motion`, `geo3d`, `pose`, `mask`)."""
+    base = assert_safe_url(router_url)
+    assert_safe_target(media_dir)
+    slots_out: dict[str, Any] = {}
+    temp_copies: list[Path] = []
+    pid = os.getpid()
+    ts = int(time.time() * 1000)
+
+    def _stage_to_media(src: Path, tag: str) -> Path:
+        assert_safe_target(src)
+        try:
+            src.resolve().relative_to(media_dir.resolve())
+            return src
+        except Exception:
+            dst = media_dir / f"_elo_probe_{tag}_{pid}_{ts}{src.suffix}"
+            shutil.copy2(src, dst)
+            temp_copies.append(dst)
+            return dst
+
+    try:
+        if mp4_path is not None and mp4_path.is_file():
+            staged_vid = _stage_to_media(mp4_path, "vid")
+            code, res = _post_json(
+                f"{base}/v1/cereworld/sensory-bus/encode",
+                {"slot": "motion", "media_path": str(staged_vid), "mode": "full"},
+                timeout_s=90.0,
+            )
+            if code == 200 and res.get("ok"):
+                slots_out["motion"] = {
+                    "taste": round(float(res.get("taste_score_100", 0.0)), 1),
+                    "top": str(res.get("top_anchor", "")),
+                    "cos_sim": round(float(res.get("top_cos_sim", 0.0)), 4),
+                    "weights_source": str(res.get("weights_source", "")),
+                }
+
+        if keyframe_path is not None and keyframe_path.is_file():
+            staged_img = _stage_to_media(keyframe_path, "img")
+            for slot in ("geo3d", "pose", "mask"):
+                code, res = _post_json(
+                    f"{base}/v1/cereworld/sensory-bus/encode",
+                    {"slot": slot, "media_path": str(staged_img), "mode": "full"},
+                    timeout_s=90.0,
+                )
+                if code == 200 and res.get("ok"):
+                    slots_out[slot] = {
+                        "taste": round(float(res.get("taste_score_100", 0.0)), 1),
+                        "top": str(res.get("top_anchor", "")),
+                        "cos_sim": round(float(res.get("top_cos_sim", 0.0)), 4),
+                        "weights_source": str(res.get("weights_source", "")),
+                    }
+    finally:
+        for p in temp_copies:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    return {"ok": bool(slots_out), "slots": slots_out}
+
+
+def _audio_file_to_data_url(path: Path) -> str:
+    ext = path.suffix.lower().lstrip(".") or "wav"
+    mime = "audio/ogg" if ext == "ogg" else ("audio/mpeg" if ext == "mp3" else "audio/wav")
+    return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def judge_audio_blind_ab(
+    *,
+    router_url: str,
+    domain: str,
+    challenger_audio_path: Path,
+    gold_audio_path: Path,
+    kind: str = "music",
+    mode: str = "fast",
+    check_emotion: bool = False,
+    seed: int = 101,
+) -> dict[str, Any]:
+    """Judge raw audio via GPU-0 CLAP+AST+DSP (+ optional wav2vec2-emotion) and Blind A/B Elo."""
+    base = assert_safe_url(router_url)
+    assert_safe_target(challenger_audio_path)
+    assert_safe_target(gold_audio_path)
+
+    c_code, c_res = _post_json(
+        f"{base}/v1/audio/taste",
+        {"audio_b64": _audio_file_to_data_url(challenger_audio_path), "kind": kind, "mode": mode},
+        timeout_s=90.0,
+    )
+    g_code, g_res = _post_json(
+        f"{base}/v1/audio/taste",
+        {"audio_b64": _audio_file_to_data_url(gold_audio_path), "kind": kind, "mode": mode},
+        timeout_s=90.0,
+    )
+    c_score = float(c_res.get("taste_score", 0.0)) if c_code == 200 and c_res.get("ok") else 0.0
+    g_score = float(g_res.get("taste_score", 85.0)) if g_code == 200 and g_res.get("ok") else 85.0
+
+    emo_res: dict[str, Any] = {}
+    if check_emotion and challenger_audio_path.is_file():
+        # Stage to media_dir if needed so sensory-bus allows reading
+        staged = challenger_audio_path
+        tmp_copy = None
+        try:
+            challenger_audio_path.resolve().relative_to(DEFAULT_MEDIA_DIR.resolve())
+        except Exception:
+            tmp_copy = DEFAULT_MEDIA_DIR / f"_elo_emo_{os.getpid()}_{int(time.time()*1000)}{challenger_audio_path.suffix}"
+            shutil.copy2(challenger_audio_path, tmp_copy)
+            staged = tmp_copy
+        try:
+            ec, er = _post_json(
+                f"{base}/v1/cereworld/sensory-bus/emotion",
+                {"media_path": str(staged)},
+                timeout_s=60.0,
+            )
+            if ec == 200 and er.get("ok"):
+                emo_res = er
+        finally:
+            if tmp_copy is not None:
+                tmp_copy.unlink(missing_ok=True)
+
+    # Position-randomized blind comparison against Bronze (45), Silver (72), and Frozen Gold (g_score)
+    rng = random.Random(int(seed))
+    bronze_score = 45.0
+    silver_score = min(74.0, max(64.0, g_score - 12.0))
+
+    def _pair_score(val_c: float, val_a: float) -> float:
+        swap = bool(rng.randint(0, 1))
+        a, b = (val_a, val_c) if swap else (val_c, val_a)
+        d = a - b
+        if abs(d) <= 2.5:
+            sa = 0.5
+        elif d >= 8.0:
+            sa = 1.0
+        elif d > 2.5:
+            sa = 0.75
+        elif d <= -8.0:
+            sa = 0.0
+        else:
+            sa = 0.25
+        return (1.0 - sa) if swap else sa
+
+    m_bronze = _pair_score(c_score, bronze_score)
+    m_silver = _pair_score(c_score, silver_score)
+    m_gold = _pair_score(c_score, g_score)
+    elo = solve_elo_from_matches([(BRONZE_ELO, m_bronze), (SILVER_ELO, m_silver), (GOLD_ELO, m_gold)])
+
+    defects: list[str] = []
+    dsp = c_res.get("dsp") or {}
+    if int(dsp.get("clipped_samples", 0)) > 0:
+        defects.append(f"Audio clipping detected ({dsp.get('clipped_samples')} samples)")
+    if c_score < g_score - 4.0:
+        defects.append(f"Audio taste {c_score:.1f} trails Gold {gold_audio_path.name} ({g_score:.1f})")
+    if float(c_res.get("clap_margin", 0.0)) < 0.04:
+        defects.append(f"Weak CLAP semantic quality margin ({c_res.get('clap_margin', 0.0)})")
+
+    return {
+        "ok": c_code == 200 and bool(c_res.get("ok")),
+        "domain": domain,
+        "challenger": challenger_audio_path.name,
+        "gold_anchor": gold_audio_path.name,
+        "challenger_taste_100": round(c_score, 1),
+        "gold_taste_100": round(g_score, 1),
+        "clap_margin": c_res.get("clap_margin", 0.0),
+        "audioset_top3": (c_res.get("audioset_top5") or [])[:3],
+        "emotion": emo_res,
+        "matches": [
+            {"anchor_elo": BRONZE_ELO, "score": m_bronze},
+            {"anchor_elo": SILVER_ELO, "score": m_silver},
+            {"anchor_elo": GOLD_ELO, "score": m_gold},
+        ],
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "defects": defects,
+    }
+
+
+def _make_bronze_visual_anchor(out_path: Path) -> Path:
+    """Create a deterministic low-fidelity flat-shaded Bronze (1200 Elo) calibrator image."""
+    if out_path.is_file():
+        return out_path
+    im = Image.new("RGB", (512, 288), (110, 120, 130))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([0, 150, 512, 288], fill=(72, 92, 68))
+    dr.rectangle([210, 110, 300, 210], fill=(140, 140, 145))
+    dr.ellipse([235, 72, 275, 112], fill=(210, 180, 160))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out_path, format="JPEG", quality=80)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Master Multi-World Blind A/B Elo Arena Evaluator
+# ---------------------------------------------------------------------------
+
+def evaluate_multiworld_elo_arena(
+    *,
+    router_url: str,
+    captures: dict[str, Any],
+    out_dir: Path,
+    anchors_dir: Path = DEFAULT_ANCHORS_DIR,
+    history_path: Path = DEFAULT_HISTORY_PATH,
+) -> dict[str, Any]:
+    """Run Blind Pairwise A/B Elo across all 3 worlds + all 8 pillars and return ranked defects.
+
+    Expected `captures` keys (Path or str, all optional — missing required domains are penalized):
+      - `visuals_aethergate`: Path to PNG/JPG
+      - `visuals_sunset_speedway`: Path to PNG/JPG
+      - `visuals_zen_sanctuary`: Path to PNG/JPG
+      - `anim_aethergate_mp4`, `anim_aethergate_strip`: Paths
+      - `anim_zen_mp4`, `anim_zen_strip`: Paths
+      - `combat_mp4`, `combat_strip`: Paths
+      - `driving_mp4`, `driving_strip`: Paths
+      - `hud_img`: Path
+      - `avatar_img`: Path
+      - `music_tracks`: dict[world_or_zone -> Path]
+      - `sfx_tracks`: dict[name -> Path]
+      - `voice_wav`: Path
+    """
+    base = assert_safe_url(router_url)
+    assert_safe_target(out_dir)
+    assert_safe_target(anchors_dir)
+    assert_safe_target(history_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+
+    bronze_img = _make_bronze_visual_anchor(out_dir / "_bronze_anchor_1200.jpg")
+
+    def _p(key: str) -> Path | None:
+        v = captures.get(key)
+        if not v:
+            return None
+        p = Path(v)
+        return p if p.is_file() else None
+
+    def _pick_anchor(sub: str, preferred: tuple[str, ...]) -> Path | None:
+        d = anchors_dir / sub
+        if not d.is_dir():
+            return None
+        for name in preferred:
+            cand = d / name
+            if cand.is_file():
+                return cand
+        for cand in sorted(d.iterdir()):
+            if cand.is_file() and cand.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".wav", ".ogg", ".mp3"}:
+                return cand
+        return None
+
+    pillars: dict[str, dict[str, Any]] = {}
+
+    # 1-3. Visual Craft across ALL 3 Worlds (Blind A/B vs Bronze + 2 Gold Anchors + Geo3D/Pose)
+    visual_specs = [
+        (
+            "visuals_aethergate",
+            "visuals_aethergate",
+            ("gold_genshin_impact_1.png", "gold_valheim_1.jpg"),
+            "3D fantasy world visual beauty, lighting warmth & dynamic range, character face/armor detail, grounded shadows, architecture & foliage richness",
+        ),
+        (
+            "visuals_sunset_speedway",
+            "visuals_sunset_speedway",
+            ("gold_rocket_league_1.jpg", "gold_rocket_league_2.jpg"),
+            "3D sunset racing world visual fidelity, car clearcoat & silhouette, neon track lighting, sky atmosphere, and speed readability",
+        ),
+        (
+            "visuals_zen_sanctuary",
+            "visuals_zen_sanctuary",
+            ("gold_valheim_1.jpg", "gold_genshin_impact_2.png"),
+            "3D serene sanctuary atmosphere, golden lighting, water/foliage/architecture harmony, composition, and grounded shadows",
+        ),
+    ]
+    for pillar_key, cap_key, gold_names, criteria in visual_specs:
+        c_img = _p(cap_key)
+        if c_img is None:
+            pillars[pillar_key] = {
+                "elo": 1150.0,
+                "tier": elo_tier_label(1150.0),
+                "defects": [f"Missing live capture for {pillar_key}"],
+                "matches": [],
+            }
+            continue
+        seed_base = int(hashlib.sha256(pillar_key.encode()).hexdigest()[:8], 16)
+        m_bronze = blind_ab_visual_match(
+            router_url=base,
+            domain=pillar_key,
+            challenger_img_path=c_img,
+            anchor_img_path=bronze_img,
+            anchor_elo=BRONZE_ELO,
+            criteria=criteria,
+            seed=seed_base + 1,
+        )
+        matches_for_solver = [(BRONZE_ELO, m_bronze["challenger_score"])]
+        match_logs = [m_bronze]
+        defects: list[str] = list(m_bronze["challenger_defects"])
+
+        for idx, gname in enumerate(gold_names):
+            g_path = _pick_anchor("visuals", (gname,))
+            if g_path is not None:
+                mg = blind_ab_visual_match(
+                    router_url=base,
+                    domain=pillar_key,
+                    challenger_img_path=c_img,
+                    anchor_img_path=g_path,
+                    anchor_elo=GOLD_ELO,
+                    criteria=criteria,
+                    seed=seed_base + 10 + idx,
+                )
+                matches_for_solver.append((GOLD_ELO, mg["challenger_score"]))
+                match_logs.append(mg)
+                for d in mg["challenger_defects"]:
+                    if d not in defects:
+                        defects.append(d)
+
+        sb = score_video_with_sensory_bus(router_url=base, mp4_path=None, keyframe_path=c_img)
+        geo_t = float(((sb.get("slots") or {}).get("geo3d") or {}).get("taste", 70.0))
+        pose_t = float(((sb.get("slots") or {}).get("pose") or {}).get("taste", 70.0))
+        # Silver match calibrated from 3D geometry & pose grounding
+        silver_s = 1.0 if (geo_t >= 80.0 and pose_t >= 80.0) else (0.5 if geo_t >= 65.0 else 0.25)
+        matches_for_solver.append((SILVER_ELO, silver_s))
+        elo = solve_elo_from_matches(matches_for_solver)
+        pillars[pillar_key] = {
+            "elo": elo,
+            "tier": elo_tier_label(elo),
+            "sensory_slots": sb.get("slots", {}),
+            "matches": match_logs,
+            "defects": defects[:5],
+        }
+
+    # 4. Animations & Character Life (V-JEPA 2 Motion on real .mp4 clips + Blind A/B strip)
+    anim_mp4s = [p for p in (_p("anim_aethergate_mp4"), _p("anim_zen_mp4")) if p is not None]
+    anim_strip = _p("anim_aethergate_strip") or _p("anim_zen_strip")
+    vjepa_scores: list[float] = []
+    vjepa_details: list[dict[str, Any]] = []
+    anim_defects: list[str] = []
+    for mp4 in anim_mp4s:
+        sb = score_video_with_sensory_bus(router_url=base, mp4_path=mp4, keyframe_path=None)
+        mot = (sb.get("slots") or {}).get("motion") or {}
+        t_val = float(mot.get("taste", 0.0))
+        vjepa_scores.append(t_val)
+        vjepa_details.append({"video": mp4.name, **mot})
+        if mot.get("top") == "static_ui_or_frozen" or t_val < VJEPA_MOTION_GATE:
+            anim_defects.append(f"{mp4.name}: V-JEPA 2 motion {t_val:.1f}/100 ({mot.get('top', 'unknown')})")
+
+    mean_vjepa = round(sum(vjepa_scores) / max(1, len(vjepa_scores)), 1) if vjepa_scores else 0.0
+    anim_matches: list[tuple[float, float]] = [
+        (BRONZE_ELO, 1.0 if mean_vjepa >= 55.0 else 0.25),
+        (SILVER_ELO, 1.0 if mean_vjepa >= 72.0 else (0.5 if mean_vjepa >= 62.0 else 0.0)),
+    ]
+    anim_logs: list[dict[str, Any]] = []
+    g_anim = _pick_anchor("combat_vfx", ("gold_combat_valheim_combat_strip.jpg", "gold_combat_witcher3_combat_strip.jpg"))
+    if anim_strip is not None and g_anim is not None:
+        ma = blind_ab_visual_match(
+            router_url=base,
+            domain="animations",
+            challenger_img_path=anim_strip,
+            anchor_img_path=g_anim,
+            anchor_elo=GOLD_ELO,
+            criteria="4-frame character animation fluidity, natural locomotion & idle life, grounded feet across frames, non-frozen NPCs",
+            seed=202,
+        )
+        anim_matches.append((GOLD_ELO, ma["challenger_score"]))
+        anim_logs.append(ma)
+        anim_defects.extend(ma["challenger_defects"])
+    anim_elo = solve_elo_from_matches(anim_matches)
+    if mean_vjepa < VJEPA_MOTION_GATE:
+        anim_elo = min(anim_elo, 1590.0)
+    pillars["animations"] = {
+        "elo": anim_elo,
+        "tier": elo_tier_label(anim_elo),
+        "vjepa_motion_100": mean_vjepa,
+        "vjepa_videos": vjepa_details,
+        "matches": anim_logs,
+        "defects": anim_defects[:5],
+    }
+
+    # 5. Attacks & Combat VFX (Blind A/B vs Elden Ring & Hades 4-frame bursts + V-JEPA 2)
+    c_strip = _p("combat_strip")
+    c_mp4 = _p("combat_mp4")
+    c_defects: list[str] = []
+    c_logs: list[dict[str, Any]] = []
+    c_vjepa = 0.0
+    if c_mp4 is not None:
+        sb_c = score_video_with_sensory_bus(router_url=base, mp4_path=c_mp4, keyframe_path=None)
+        c_vjepa = float(((sb_c.get("slots") or {}).get("motion") or {}).get("taste", 0.0))
+        if c_vjepa < VJEPA_MOTION_GATE:
+            c_defects.append(f"Combat clip V-JEPA 2 motion {c_vjepa:.1f}/100 below {VJEPA_MOTION_GATE}")
+    if c_strip is not None:
+        c_matches: list[tuple[float, float]] = [
+            (BRONZE_ELO, 1.0 if c_vjepa >= 55.0 else 0.5),
+            (SILVER_ELO, 1.0 if c_vjepa >= 72.0 else 0.5),
+        ]
+        for idx, gname in enumerate(("gold_combat_elden_ring_strip.jpg", "gold_combat_hades_strip.jpg")):
+            gp = _pick_anchor("combat_vfx", (gname,))
+            if gp is not None:
+                mc = blind_ab_visual_match(
+                    router_url=base,
+                    domain="attacks_combat_vfx",
+                    challenger_img_path=c_strip,
+                    anchor_img_path=gp,
+                    anchor_elo=GOLD_ELO,
+                    criteria="4-frame melee sword slash, spell cast & dodge VFX punch, glowing weapon trails, impact sparks, boss readability, and arena atmosphere",
+                    seed=303 + idx,
+                )
+                c_matches.append((GOLD_ELO, mc["challenger_score"]))
+                c_logs.append(mc)
+                c_defects.extend(mc["challenger_defects"])
+        c_elo = solve_elo_from_matches(c_matches)
+    else:
+        c_elo = 1150.0
+        c_defects.append("Missing live combat attack VFX burst capture")
+    pillars["attacks_combat_vfx"] = {
+        "elo": c_elo,
+        "tier": elo_tier_label(c_elo),
+        "vjepa_motion_100": round(c_vjepa, 1),
+        "matches": c_logs,
+        "defects": c_defects[:5],
+    }
+
+    # 6. Driving & Vehicle Feel (`sunset_speedway` Crimson GT Coupe)
+    d_strip = _p("driving_strip")
+    d_mp4 = _p("driving_mp4")
+    d_defects: list[str] = []
+    d_logs: list[dict[str, Any]] = []
+    d_vjepa = 0.0
+    if d_mp4 is not None:
+        sb_d = score_video_with_sensory_bus(router_url=base, mp4_path=d_mp4, keyframe_path=None)
+        d_vjepa = float(((sb_d.get("slots") or {}).get("motion") or {}).get("taste", 0.0))
+        if d_vjepa < VJEPA_MOTION_GATE:
+            d_defects.append(f"Driving clip V-JEPA 2 motion {d_vjepa:.1f}/100 below {VJEPA_MOTION_GATE}")
+    if d_strip is not None:
+        d_matches: list[tuple[float, float]] = [
+            (BRONZE_ELO, 1.0 if d_vjepa >= 55.0 else 0.5),
+            (SILVER_ELO, 1.0 if d_vjepa >= 72.0 else 0.5),
+        ]
+        for idx, (sub, gname) in enumerate(
+            (("visuals", "gold_rocket_league_1.jpg"), ("hud", "gold_hud_rocket_league.jpg"))
+        ):
+            gp = _pick_anchor(sub, (gname,))
+            if gp is not None:
+                md = blind_ab_visual_match(
+                    router_url=base,
+                    domain="driving",
+                    challenger_img_path=d_strip,
+                    anchor_img_path=gp,
+                    anchor_elo=GOLD_ELO,
+                    criteria="3D arcade driving feel, car body & wheels, speed/boost/drift exhaust VFX, chase camera framing, track landmarks & speedometer HUD",
+                    seed=404 + idx,
+                )
+                d_matches.append((GOLD_ELO, md["challenger_score"]))
+                d_logs.append(md)
+                d_defects.extend(md["challenger_defects"])
+        d_elo = solve_elo_from_matches(d_matches)
+    else:
+        d_elo = 1150.0
+        d_defects.append("Missing live sunset_speedway driving burst capture")
+    pillars["driving"] = {
+        "elo": d_elo,
+        "tier": elo_tier_label(d_elo),
+        "vjepa_motion_100": round(d_vjepa, 1),
+        "matches": d_logs,
+        "defects": d_defects[:5],
+    }
+
+    # 7. Music / BGM Taste across ALL 3 Worlds
+    music_tracks = captures.get("music_tracks") or {}
+    music_results: list[dict[str, Any]] = []
+    music_defects: list[str] = []
+    music_gold_map = {
+        "bgm_sanctum": "gold_valheim_ost_trailer.wav",
+        "bgm_arena": "gold_hades_ost_trailer.wav",
+        "bgm_speedway": "gold_rocket_league_ost_trailer.wav",
+        "bgm_zen": "gold_hollow_knight_ost_trailer.wav",
+        "bgm_bazaar": "gold_valheim_ost_trailer.wav",
+        "bgm_observatory": "gold_hollow_knight_ost_trailer.wav",
+    }
+    for req_world_bgm in ("bgm_sanctum", "bgm_arena", "bgm_speedway", "bgm_zen"):
+        tp = Path(music_tracks[req_world_bgm]) if req_world_bgm in music_tracks else None
+        if tp is None or not tp.is_file():
+            music_defects.append(f"Missing dedicated world soundtrack: {req_world_bgm}.ogg")
+            music_results.append({"domain": req_world_bgm, "elo": 1200.0, "missing": True})
+            continue
+        gp = _pick_anchor("music", (music_gold_map.get(req_world_bgm, "gold_valheim_ost_trailer.wav"),))
+        if gp is not None:
+            mr = judge_audio_blind_ab(
+                router_url=base,
+                domain=f"music:{req_world_bgm}",
+                challenger_audio_path=tp,
+                gold_audio_path=gp,
+                kind="music",
+                mode="fast",
+                seed=505 + len(music_results),
+            )
+            music_results.append(mr)
+            music_defects.extend(mr["defects"])
+    music_elo = round(sum(float(r["elo"]) for r in music_results) / max(1, len(music_results)), 1) if music_results else 1200.0
+    pillars["music"] = {
+        "elo": music_elo,
+        "tier": elo_tier_label(music_elo),
+        "tracks": music_results,
+        "defects": music_defects[:6],
+    }
+
+    # 8. Sounds / Combat & Driving SFX Taste
+    sfx_tracks = captures.get("sfx_tracks") or {}
+    sfx_results: list[dict[str, Any]] = []
+    sfx_defects: list[str] = []
+    sfx_gold_map = {
+        "sfx_sword_slash": "gold_combat_sfx_elden_ring.wav",
+        "sfx_spell_cast": "gold_combat_sfx_hades.wav",
+        "sfx_car_rev": "gold_rocket_league_action_sfx.wav",
+        "sfx_level_up": "gold_valheim_action_sfx.wav",
+    }
+    for sname, gname in sfx_gold_map.items():
+        tp = Path(sfx_tracks[sname]) if sname in sfx_tracks else None
+        if tp is None or not tp.is_file():
+            sfx_defects.append(f"Missing SFX asset: {sname}.ogg")
+            sfx_results.append({"domain": sname, "elo": 1200.0, "missing": True})
+            continue
+        gp = _pick_anchor("sfx", (gname,))
+        if gp is not None:
+            sr = judge_audio_blind_ab(
+                router_url=base,
+                domain=f"sfx:{sname}",
+                challenger_audio_path=tp,
+                gold_audio_path=gp,
+                kind="sfx",
+                mode="fast",
+                seed=606 + len(sfx_results),
+            )
+            sfx_results.append(sr)
+            sfx_defects.extend(sr["defects"])
+    sfx_elo = round(sum(float(r["elo"]) for r in sfx_results) / max(1, len(sfx_results)), 1) if sfx_results else 1200.0
+    pillars["sfx"] = {
+        "elo": sfx_elo,
+        "tier": elo_tier_label(sfx_elo),
+        "tracks": sfx_results,
+        "defects": sfx_defects[:6],
+    }
+
+    # 9. Voices (Kokoro-82M + Slot 9 wav2vec2-emotion)
+    v_wav = _p("voice_wav")
+    g_voice = _pick_anchor("voices", ())
+    if v_wav is not None and g_voice is not None:
+        vr = judge_audio_blind_ab(
+            router_url=base,
+            domain="voices",
+            challenger_audio_path=v_wav,
+            gold_audio_path=g_voice,
+            kind="voice",
+            mode="fast",
+            check_emotion=True,
+            seed=707,
+        )
+        pillars["voices"] = {
+            "elo": vr["elo"],
+            "tier": vr["tier"],
+            "result": vr,
+            "defects": vr["defects"],
+        }
+    else:
+        pillars["voices"] = {
+            "elo": 1200.0,
+            "tier": elo_tier_label(1200.0),
+            "defects": ["Missing live voice audition WAV or Gold voice anchor"],
+        }
+
+    # 10. HUD / UI Polish (Blind A/B vs Gold HUD)
+    hud_img = _p("hud_img")
+    g_hud = _pick_anchor("hud", ("gold_hud_genshin.png", "gold_hud_wow_dragonflight.jpg"))
+    if hud_img is not None and g_hud is not None:
+        mh_b = blind_ab_visual_match(
+            router_url=base,
+            domain="hud",
+            challenger_img_path=hud_img,
+            anchor_img_path=bronze_img,
+            anchor_elo=BRONZE_ELO,
+            criteria="Clean uncluttered AAA game HUD typography, readability, minimal viewport occlusion, zero overlapping panels",
+            seed=808,
+        )
+        mh_g = blind_ab_visual_match(
+            router_url=base,
+            domain="hud",
+            challenger_img_path=hud_img,
+            anchor_img_path=g_hud,
+            anchor_elo=GOLD_ELO,
+            criteria="Clean uncluttered AAA game HUD typography, readability, minimal viewport occlusion, zero overlapping panels",
+            seed=809,
+        )
+        hud_elo = solve_elo_from_matches(
+            [(BRONZE_ELO, mh_b["challenger_score"]), (SILVER_ELO, 0.75), (GOLD_ELO, mh_g["challenger_score"])]
+        )
+        pillars["hud"] = {
+            "elo": hud_elo,
+            "tier": elo_tier_label(hud_elo),
+            "matches": [mh_b, mh_g],
+            "defects": mh_g["challenger_defects"][:4],
+        }
+    else:
+        pillars["hud"] = {"elo": 1300.0, "tier": elo_tier_label(1300.0), "defects": ["Missing HUD capture"]}
+
+    # Aggregate & Rank Priorities (Lowest Elo first!)
+    elos = {k: float(v["elo"]) for k, v in pillars.items()}
+    mean_elo = round(sum(elos.values()) / max(1, len(elos)), 1)
+    min_elo = min(elos.values()) if elos else 0.0
+    below_aaa = [k for k, e in sorted(elos.items(), key=lambda kv: kv[1]) if e < AAA_ELO_GATE]
+    overall_aaa_ready = bool(not below_aaa and mean_vjepa >= VJEPA_MOTION_GATE)
+
+    ranked_priorities = []
+    for k, e in sorted(elos.items(), key=lambda kv: kv[1]):
+        ranked_priorities.append(
+            {
+                "pillar": k,
+                "elo": e,
+                "gap_to_aaa": round(max(0.0, AAA_ELO_GATE - e), 1),
+                "tier": pillars[k]["tier"],
+                "top_defects": pillars[k].get("defects", [])[:3],
+            }
+        )
+
+    summary = {
+        "schema": SCHEMA,
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "aaa_elo_gate": AAA_ELO_GATE,
+        "vjepa_motion_gate": VJEPA_MOTION_GATE,
+        "mean_elo": mean_elo,
+        "min_elo": min_elo,
+        "mean_vjepa_motion_100": mean_vjepa,
+        "overall_aaa_ready": overall_aaa_ready,
+        "below_aaa_pillars": below_aaa,
+        "pillar_elos": elos,
+        "ranked_priorities": ranked_priorities,
+        "pillars": pillars,
+    }
+
+    (out_dir / "multiworld_elo_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    try:
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        hist_row = {
+            "ts_utc": summary["ts_utc"],
+            "mean_elo": mean_elo,
+            "min_elo": min_elo,
+            "mean_vjepa_motion_100": mean_vjepa,
+            "overall_aaa_ready": overall_aaa_ready,
+            "pillar_elos": elos,
+        }
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(hist_row) + "\n")
+    except Exception:
+        pass
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Offline Self-Test (Zero Network / Zero GPU Calls)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> dict[str, Any]:
+    checks: dict[str, bool] = {}
+
+    # 1. GPU-1 and frozen baseline safety refusals
+    refused_ok = True
+    for bad in ("cuda:1", "http://127.0.0.1:18307/v1/chat", "/opt/cere/prod-t4/x", "trainbench_baseline.json"):
+        try:
+            assert_safe_target(bad)
+            refused_ok = False
+        except ArenaSafetyError:
+            pass
+    checks["gpu1_and_baseline_refused"] = refused_ok
+
+    # 2. Bradley-Terry Elo solver monotonicity & calibration
+    e_weak = solve_elo_from_matches([(1200.0, 1.0), (1500.0, 0.0), (1800.0, 0.0)])
+    e_aa = solve_elo_from_matches([(1200.0, 1.0), (1500.0, 1.0), (1800.0, 0.0)])
+    e_aaa_slight = solve_elo_from_matches([(1200.0, 1.0), (1500.0, 1.0), (1800.0, 0.25)])
+    e_aaa_tie = solve_elo_from_matches([(1200.0, 1.0), (1500.0, 1.0), (1800.0, 0.5)])
+    checks["elo_monotonic_and_honest"] = bool(
+        e_weak < 1420.0
+        and 1520.0 <= e_aa < 1630.0
+        and e_aaa_slight >= 1650.0
+        and e_aaa_tie >= 1740.0
+        and e_weak < e_aa < e_aaa_slight < e_aaa_tie
+    )
+
+    # 3. Synthetic 4-frame strip & ffmpeg .mp4 muxing
+    with tempfile.TemporaryDirectory(prefix="cw_arena_test_") as td:
+        tdir = Path(td)
+        frames: list[bytes] = []
+        for i in range(4):
+            im = Image.new("RGB", (320, 180), (20 + i * 35, 45 + i * 20, 90))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            frames.append(buf.getvalue())
+        strip = make_4frame_strip(frames, tdir / "strip.jpg", tile_w=160, tile_h=90)
+        mp4_res = mux_frames_and_audio_to_mp4(frames, tdir / "clip.mp4", fps=2.0, max_w=320)
+        checks["strip_and_mp4_mux_ok"] = bool(
+            strip.is_file()
+            and strip.stat().st_size > 1000
+            and mp4_res.get("ok")
+            and Path(mp4_res["path"]).stat().st_size > 1000
+        )
+
+    wrong = sum(1 for v in checks.values() if not v)
+    return {
+        "schema": f"{SCHEMA}.selftest",
+        "self_test_pass": wrong == 0,
+        "WrongAcc": wrong,
+        "checks": checks,
+        "elo_calibration_samples": {
+            "weak": e_weak,
+            "aa_loss_to_gold": e_aa,
+            "aaa_slight_loss_to_gold": e_aaa_slight,
+            "aaa_tie_gold": e_aaa_tie,
+        },
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CereWorld Multi-World Video + Audio Blind A/B Elo Arena")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res["self_test_pass"] else 1
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

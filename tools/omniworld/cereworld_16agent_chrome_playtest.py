@@ -40,6 +40,12 @@ from cereworld_gameworld_bench import (
     compute_pixel_diff_pct,
     make_contact_sheet,
 )
+from cereworld_multiworld_elo_arena import (
+    DEFAULT_MEDIA_DIR,
+    evaluate_multiworld_elo_arena,
+    make_4frame_strip,
+    mux_frames_and_audio_to_mp4,
+)
 
 SCHEMA = "cereworld.playtest_16agent.v1"
 CHROME_BIN = "/usr/bin/google-chrome"
@@ -149,6 +155,31 @@ def _check_visible_overlaps(cdp: MinimalCDPClient, selectors: list[str]) -> dict
     ) or {"overlaps": 0, "pairs": [], "occPct": 0.0}
 
 
+def _capture_motion_burst(cdp: MinimalCDPClient, actions_js: list[str], interval_s: float = 0.42) -> list[bytes]:
+    """Capture a burst of PNG screenshots while executing each action JS snippet.
+
+    Each action JS is evaluated (if non-empty), then a screenshot is taken after
+    ``interval_s`` seconds to let SwiftShader render the temporal motion frame.
+    Returns the list of raw PNG bytes (may be shorter than ``actions_js`` if a
+    screenshot failed).
+    """
+    frames: list[bytes] = []
+    for js in actions_js:
+        if js and js.strip():
+            try:
+                cdp.eval_js(js)
+            except Exception:
+                pass
+        time.sleep(interval_s)
+        try:
+            png = cdp.screenshot_png()
+            if png and len(png) > 100:
+                frames.append(png)
+        except Exception:
+            pass
+    return frames
+
+
 # ---------------------------------------------------------------------------
 # 16 Distinct Human-Player Persona Scenarios
 # ---------------------------------------------------------------------------
@@ -205,7 +236,21 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     checks["zone_sky_diff_pct"] = diff
     if diff < 5.0:
         p1.append(f"Zone/Sky switch barely changed viewport ({diff}%)")
-    return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1}
+    # Capture 8-frame burst while walking/turning in Sanctum so Aurelia + Kael + NPCs animate
+    cdp.eval_js("window.goRoom('sanctum');")
+    time.sleep(0.5)
+    walk_actions = [
+        "window.avatarWalk('forward', 0.6);",
+        "window.avatarWalk('forward', 0.6);",
+        "window.avatarWalk('left', 0.4);",
+        "window.avatarWalk('right', 0.4);",
+        "window.avatarWalk('forward', 0.5);",
+        "window.avatarWalk('backward', 0.3);",
+        "window.avatarTurn(45);",
+        "window.avatarTurn(-45);",
+    ]
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.42)
+    return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1, "video_burst": burst}
 
 
 def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -272,7 +317,20 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p0.append("Failed to enter Crimson GT Coupe vehicle")
     if drive_res.get("world") != "sunset_speedway":
         p1.append(f"Sunset Speedway WorldPack did not load ({drive_res.get('world')})")
-    return {"page": "/v1/media/omni-viewer?world=sunset_speedway", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png_drive}
+    # Capture 8-frame burst accelerating & steering in Crimson GT Coupe
+    drive_actions = [
+        "window.driveAccel(0.8);",
+        "window.driveAccel(0.8);",
+        "window.driveSteer(-0.5);",
+        "window.driveAccel(1.0);",
+        "window.driveSteer(0.5);",
+        "window.driveAccel(0.9);",
+        "window.driveAccel(1.0);",
+        "window.driveSteer(0.0);",
+    ]
+    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.42)
+    cdp.eval_js("window.exitVehicle();")
+    return {"page": "/v1/media/omni-viewer?world=sunset_speedway", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png_drive, "video_burst": burst}
 
 
 def p05_survival_architect(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -310,7 +368,21 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
         p1.append(f"10s Ghost Future trigger failed: {res.get('d2')}")
     if not res.get("mapOpen"):
         p2.append("Minimap did not open on toggleMinimap()")
-    return {"page": "/v1/media/omni-viewer (Rift + Ghost + Map)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png()}
+    # Switch to arena and capture 8-frame combat VFX burst (sword slash, spell cast, dodge jump)
+    cdp.eval_js("window.goRoom('arena');")
+    time.sleep(0.6)
+    combat_actions = [
+        "document.getElementById('btnSkill1')?.click();",
+        "document.getElementById('btnSkill2')?.click();",
+        "window.dodgeJump();",
+        "document.getElementById('btnSkill1')?.click();",
+        "window.castSpell();",
+        "document.getElementById('btnSkill2')?.click();",
+        "window.meleeSlash();",
+        "window.dodgeJump();",
+    ]
+    combat_burst = _capture_motion_burst(cdp, combat_actions, interval_s=0.42)
+    return {"page": "/v1/media/omni-viewer (Rift + Ghost + Map + Combat)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "combat_png": cdp.screenshot_png(), "video_burst": combat_burst}
 
 
 def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -328,7 +400,22 @@ def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any
     checks.update(res)
     if not res.get("log1") or not res.get("log2"):
         p1.append(f"Twin-Town epistemic rumor flow returned empty logs: {res}")
-    return {"page": "/v1/media/omni-viewer (Epistemic Rumors)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png()}
+    # Navigate to zen_sanctuary and capture a clean screenshot + 8-frame walk/explore burst
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=cklaus"})
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=10.0)
+    zen_png = cdp.screenshot_png()
+    walk_actions = [
+        "window.avatarWalk('forward', 0.5);",
+        "window.avatarWalk('forward', 0.5);",
+        "window.avatarWalk('left', 0.3);",
+        "window.avatarWalk('forward', 0.4);",
+        "window.avatarWalk('right', 0.3);",
+        "window.avatarWalk('forward', 0.5);",
+        "window.avatarTurn(30);",
+        "window.avatarWalk('forward', 0.4);",
+    ]
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.42)
+    return {"page": "/v1/media/omni-viewer (Epistemic Rumors + Zen Sanctuary)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "zen_png": zen_png, "video_burst": burst}
 
 
 def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -478,7 +565,8 @@ def p13_audio_voice_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     t0 = time.perf_counter()
     code, doc = _http_json(f"{base}/v1/mel/voices/audition", "POST", {"voice_id": "af_heart"})
     lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    wav = analyze_wav_audio(base64.b64decode(doc["audio_b64"])) if code == 200 and doc.get("audio_b64") else {"ok": False}
+    raw_wav = base64.b64decode(doc["audio_b64"]) if code == 200 and doc.get("audio_b64") else b""
+    wav = analyze_wav_audio(raw_wav) if raw_wav else {"ok": False}
     checks.update({"dom": dom, "audition_code": code, "audition_ms": lat_ms, "wav": wav})
     if not dom.get("voiceSel") or not dom.get("sendBtn"):
         p0.append(f"Mel Voice Studio missing core controls: {dom}")
@@ -486,7 +574,7 @@ def p13_audio_voice_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p0.append(f"Kokoro-82M voice audition WAV failed/clipped: {wav}")
     if lat_ms > 1200:
         p1.append(f"Voice audition latency high ({lat_ms}ms)")
-    return {"page": "/v1/mel/talk", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png()}
+    return {"page": "/v1/mel/talk", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "voice_wav_bytes": raw_wav}
 
 
 def p14_storefront_lobby_reviewer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -592,6 +680,58 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
         ss_path = out_dir / f"{name}.png"
         if png:
             ss_path.write_bytes(png)
+
+        # Save video_burst as mp4 + strip if present
+        video_burst = res.pop("video_burst", None)
+        combat_png = res.pop("combat_png", None)
+        zen_png = res.pop("zen_png", None)
+        voice_wav_bytes = res.pop("voice_wav_bytes", None)
+        burst_mp4_path = ""
+        burst_strip_path = ""
+        if video_burst and isinstance(video_burst, list) and len(video_burst) > 0:
+            # Try to find world BGM from DEFAULT_MEDIA_DIR for muxing
+            world_bgm = None
+            if "speedway" in name or "speedrunner" in name:
+                bgm_p = DEFAULT_MEDIA_DIR / "bgm_speedway.ogg"
+                world_bgm = bgm_p if bgm_p.is_file() else None
+            elif "zen" in name or "rumor" in name:
+                bgm_p = DEFAULT_MEDIA_DIR / "bgm_zen.ogg"
+                world_bgm = bgm_p if bgm_p.is_file() else None
+            else:
+                bgm_p = DEFAULT_MEDIA_DIR / "bgm_sanctum.ogg"
+                world_bgm = bgm_p if bgm_p.is_file() else None
+            mp4_path = out_dir / f"{name}_burst.mp4"
+            mp4_res = mux_frames_and_audio_to_mp4(video_burst, mp4_path, audio_path=world_bgm, fps=3.0, max_w=720)
+            if mp4_res.get("ok"):
+                burst_mp4_path = str(mp4_path)
+            strip_path = out_dir / f"{name}_strip.jpg"
+            try:
+                make_4frame_strip(video_burst, strip_path, tile_w=480, tile_h=270)
+                burst_strip_path = str(strip_path)
+            except Exception:
+                pass
+
+        # Save combat_png if present (p06)
+        combat_path = ""
+        if combat_png:
+            cp = out_dir / f"{name}_combat.png"
+            cp.write_bytes(combat_png)
+            combat_path = str(cp)
+
+        # Save zen_png if present (p07)
+        zen_path = ""
+        if zen_png:
+            zp = out_dir / "zen_sanctuary.png"
+            zp.write_bytes(zen_png)
+            zen_path = str(zp)
+
+        # Save voice WAV bytes if present (p13)
+        voice_wav_path = ""
+        if voice_wav_bytes and isinstance(voice_wav_bytes, bytes) and len(voice_wav_bytes) > 100:
+            vw = out_dir / "voice_af_heart.wav"
+            vw.write_bytes(voice_wav_bytes)
+            voice_wav_path = str(vw)
+
         errs = list(cdp.console_errors) + list(cdp.exceptions)
         p0 = list(res.get("p0") or [])
         p1 = list(res.get("p1") or [])
@@ -609,6 +749,11 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             "p2_defects": p2,
             "checks": res.get("checks", {}),
             "screenshot": str(ss_path) if png else "",
+            "burst_mp4": burst_mp4_path,
+            "burst_strip": burst_strip_path,
+            "combat_png": combat_path,
+            "zen_png": zen_path,
+            "voice_wav": voice_wav_path,
             "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
     except Exception as exc:
@@ -643,7 +788,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             shutil.rmtree(user_data, ignore_errors=True)
 
 
-def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0") -> dict[str, Any]:
+def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0", run_elo_arena: bool = True, publish_media: bool = False) -> dict[str, Any]:
     assert_safe_device(device)
     assert_safe_url(router_url)
     assert_safe_path(out_dir)
