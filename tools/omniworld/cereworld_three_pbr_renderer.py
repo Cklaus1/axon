@@ -2111,8 +2111,8 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 
 const ROOMS = {
-  sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.65, 0.6],   d: 14.2, y: 0.08, p: 0.20, px: -2.2, pz: 5.4 },
-  observatory: { name: 'Starlight Observatory', t: [18, 4.4, 14],    d: 23.0, y: -0.65, p: 0.18, px: 14.0, pz: 10.0 },
+  sanctum:     { name: 'Emerald Sanctum',       t: [0, 2.0, 0.6],   d: 16.4, y: 0.08, p: 0.17, px: -2.2, pz: 5.4 },
+  observatory: { name: 'Starlight Observatory', t: [18, 4.8, 14],    d: 26.5, y: -0.65, p: 0.15, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
   bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.3, -13],   d: 11.8, y: -0.35, p: 0.20, px: -14.5, pz: -10.5 },
 };
@@ -3352,11 +3352,14 @@ window.rpgFight = async function(enemyId, skillId){
     activeVfx.push({ kind: 'shockwave', mesh: runicRing, age: 0, maxAge: 1.1 });
     spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 0.7, 0)), 0x34d399, false);
     spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.5, 0)), 0xfde047, true);
+    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 2.0, 0)), 0x34d399, true);
     spawnFloatingDamage(selfV, '+95 HP', 'heal');
   } else if (sk === 'star_bolt') {
     spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), 0x38bdf8);
     setTimeout(() => spawnSpellProjectileVfx(fromV.clone().add(new THREE.Vector3(0.3, 0.2, 0)), toV.clone().add(new THREE.Vector3(0, 1.25, 0)), 0xa855f7), 110);
+    setTimeout(() => spawnSpellProjectileVfx(fromV.clone().add(new THREE.Vector3(0.15, 0.1, 0)), toV.clone().add(new THREE.Vector3(0, 1.3, 0)), 0xfde047), 210);
     spawnHitSparksVfx(toV, 0x38bdf8, true);
+    spawnHitSparksVfx(toV.clone().add(new THREE.Vector3(0, 1.3, 0)), 0xfde047, true);
   } else if (sk === 'aether_slash') {
     spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, 0x2dd4bf);
     spawnSlashArcVfx(new THREE.Vector3(playerX, playerY + 0.28, playerZ), playerRotY + 0.45, 0xfde047);

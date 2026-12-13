@@ -309,6 +309,11 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   apron.receiveShadow = true;
   root.add(apron);
 
+  const infieldPaddock = new THREE.Mesh(new THREE.CylinderGeometry(24.2, 24.2, 0.12, 64), new THREE.MeshStandardMaterial({ map: trackTex, color: 0x94a3b8, roughness: 0.88, metalness: 0.05 }));
+  infieldPaddock.position.set(0, trackY - 0.07, 0);
+  infieldPaddock.receiveShadow = true;
+  root.add(infieldPaddock);
+
   // Instanced FIA kerbs + dashed yellow centerlines
   const segCount = 48;
   const kerbGeo = new THREE.BoxGeometry(1.8, 0.14, 0.85);
