@@ -4951,6 +4951,15 @@ class FusenRouterEngine:
                     }
                 }).encode("utf-8")
                 return 422, "application/json", err_payload, {"X-Fusen-Media-Guard": "fail_closed"}
+            # Lane 1 Specialist: auto-inject verified UI bbox grounding on UI/screenshot audits
+            try:
+                _ensure_omniworld_path()
+                from fusen_specialist_lanes import inject_ui_grounding_into_body  # type: ignore[import-not-found]
+                body, _ui_meta = inject_ui_grounding_into_body(
+                    body, force=(incoming_headers.get("x-fusen-ui-ground") == "1")
+                )
+            except Exception:
+                pass
         is_stream = bool(body.get("stream", False))
         no_dedup = incoming_headers.get("x-fusen-no-dedup") == "1"
         if not is_stream and not no_dedup and parse_fusen_mode(requested_model) != "decision":
@@ -8148,6 +8157,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_omnisurface_flight_recorder().list_sessions()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/sessions: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/specialists/status":
+                try:
+                    _ensure_omniworld_path()
+                    from fusen_specialist_lanes import get_specialists_status  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_specialists_status()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"specialists/status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/rsi/summary":
                 try:
                     _ensure_omniworld_path()
@@ -10533,6 +10549,51 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/record: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/omnisurface/ui-grounding":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from fusen_specialist_lanes import SpecialistSafetyError, analyze_ui_screenshot  # type: ignore[import-not-found]
+                    res = analyze_ui_screenshot(
+                        image_url_or_b64=str(body.get("image_url") or body.get("image_b64") or ""),
+                        dom_boxes=body.get("dom_boxes") if isinstance(body.get("dom_boxes"), list) else None,
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except SpecialistSafetyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/ui-grounding: {exc}"}).encode("utf-8"))
+                return
+            elif self.path == "/v1/audio/taste":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from fusen_specialist_lanes import SpecialistSafetyError, evaluate_audio_taste  # type: ignore[import-not-found]
+                    res = evaluate_audio_taste(
+                        media_url_or_b64=str(body.get("url") or body.get("audio_url") or body.get("audio_b64") or ""),
+                        kind=str(body.get("kind") or "auto"),
+                        mode=str(body.get("mode") or "fast"),
+                    )
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except SpecialistSafetyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/taste: {exc}"}).encode("utf-8"))
                 return
             elif self.path in (
                 "/v1/omnisurface/os-depth/remote-input",
