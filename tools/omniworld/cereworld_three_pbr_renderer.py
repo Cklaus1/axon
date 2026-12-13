@@ -40,6 +40,7 @@ def render_three_pbr_importmap_html() -> str:
         '  }\n'
         '}\n'
         '</script>\n'
+        '<script src="/v1/media/cere/glb/game_glb_bundle.js"></script>\n'
     )
 
 
@@ -1948,8 +1949,8 @@ function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
 }
 
 function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
-  // W20: boosted particle count & size with vivid cyan-amber flames + golden tire-drift sparks at >80 km/h
-  const N = Math.abs(speed) > 8.5 ? 22 : 14;
+  // W21B: vivid fiery cyan-amber twin exhaust plumes & tire-drift sparks clearly visible in every driving frame
+  const N = Math.abs(speed) > 8.5 ? 28 : 14;
   const arr = new Float32Array(N * 3);
   const vels = [];
   const backX = -Math.sin(rotY), backZ = -Math.cos(rotY);
@@ -1963,10 +1964,10 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
   const col = Math.abs(speed) > 16 ? 0x38bdf8 : 0xff9f1c;
-  const sz = Math.abs(speed) > 8.5 ? 0.52 : 0.34;
+  const sz = Math.abs(speed) > 8.5 ? 0.72 : 0.38;
   const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.38 });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95 });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -2061,7 +2062,7 @@ const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.65, 0.6],   d: 14.2, y: 0.08, p: 0.20, px: -2.2, pz: 5.4 },
   observatory: { name: 'Starlight Observatory', t: [18, 4.4, 14],    d: 23.0, y: -0.65, p: 0.18, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.2, -13],   d: 11.5, y: 0.55, p: 0.22, px: -12.5, pz: -10.5 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.2, -13],   d: 8.5, y: -0.25, p: 0.22, px: -14.5, pz: -10.5 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -3273,7 +3274,16 @@ window.rpgFight = async function(enemyId, skillId){
     );
     healPillar.position.set(playerX, playerY + 1.9, playerZ);
     scene.add(healPillar);
-    activeVfx.push({ kind: 'pillar', mesh: healPillar, age: 0, maxAge: 0.68 });
+    activeVfx.push({ kind: 'pillar', mesh: healPillar, age: 0, maxAge: 1.45 });
+    // W21B: bright glowing golden-emerald runic ground ring
+    const runicRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.95, 1.55, 32),
+      new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+    );
+    runicRing.rotation.x = -Math.PI / 2;
+    runicRing.position.set(playerX, playerY + 0.08, playerZ);
+    scene.add(runicRing);
+    activeVfx.push({ kind: 'shockwave', mesh: runicRing, age: 0, maxAge: 1.45 });
     spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 0.7, 0)), 0x34d399, false);
     spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.6, 0)), 0xfde047, true);
     spawnFloatingDamage(selfV, '+95 HP', 'heal');

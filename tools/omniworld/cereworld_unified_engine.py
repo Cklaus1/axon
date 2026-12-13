@@ -571,7 +571,7 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
 }
-body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-events:none;background:radial-gradient(ellipse 120% 80% at 50% 50%,transparent 55%,rgba(251,191,36,0.06) 72%,rgba(255,255,255,0.10) 88%,transparent 100%),conic-gradient(from 0deg at 50% 50%,transparent 0deg,rgba(255,255,255,0.03) 10deg,transparent 20deg,transparent 90deg,rgba(255,255,255,0.02) 100deg,transparent 110deg,transparent 180deg,rgba(255,255,255,0.03) 190deg,transparent 200deg,transparent 270deg,rgba(255,255,255,0.02) 280deg,transparent 290deg,transparent 360deg);opacity:1;transition:opacity 0.4s ease}
+body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-events:none;background:radial-gradient(ellipse 120% 80% at 50% 50%,transparent 0%,transparent 58%,rgba(251,191,36,0.14) 76%,rgba(255,255,255,0.22) 90%,transparent 100%),conic-gradient(from 0deg at 50% 50%,transparent 0deg,rgba(255,255,255,0.03) 10deg,transparent 20deg,transparent 90deg,rgba(255,255,255,0.02) 100deg,transparent 110deg,transparent 180deg,rgba(255,255,255,0.03) 190deg,transparent 200deg,transparent 270deg,rgba(255,255,255,0.02) 280deg,transparent 290deg,transparent 360deg);opacity:1;transition:opacity 0.4s ease}
 </style></head><body>
 <canvas id="canvas"></canvas>
 <div id="combatVfxLayer"></div>
