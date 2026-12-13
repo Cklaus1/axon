@@ -301,6 +301,32 @@ def _parse_json_from_llm(text: str) -> dict[str, Any]:
         return {}
 
 
+# Shared structured-judge JSON keys appended to every blind A/B prompt schema.
+JUDGE_SCHEMA_KEYS = (
+    '"a_subscores":{"lighting":0-10,"geometry_textures":0-10,"motion_feel":0-10,'
+    '"camera_framing":0-10,"hud_clarity":0-10},'
+    '"b_subscores":{"lighting":0-10,"geometry_textures":0-10,"motion_feel":0-10,'
+    '"camera_framing":0-10,"hud_clarity":0-10},'
+    '"top_1_priority_fix":"single highest-ROI concrete fix for the weaker image",'
+    '"keep_what_works":["1-2 visual strengths already working well"],'
+    '"visual_anchor_evidence":"1 short sentence naming 2-3 concrete objects actually visible in Image A vs Image B"'
+)
+
+
+def _clean_judge_subscores(obj: Any) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in ("lighting", "geometry_textures", "motion_feel", "camera_framing", "hud_clarity"):
+        try:
+            v = float(obj.get(k))
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= v <= 10.0:
+            out[k] = round(v, 2)
+    return out
+
+
 def blind_ab_visual_match(
     *,
     router_url: str,
@@ -350,7 +376,10 @@ def blind_ab_visual_match(
         f"{sensory_line}"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
-        '"a_defects":["short defect"],"b_defects":["short defect"],"reason":"1 sentence"}\n'
+        '"a_defects":["short defect"],"b_defects":["short defect"],'
+        '"a_fixes":["specific fix"],"b_fixes":["specific fix"],"reason":"1 sentence",'
+        f'{JUDGE_SCHEMA_KEYS}}}\n'
+        "For every defect listed, provide a concrete, specific technical fix (e.g. shader/lighting change, camera framing, geometry/UV/animation fix, or CSS/HUD layout rule).\n"
     )
     payload = {
         "model": "fusen-local",
@@ -393,6 +422,19 @@ def blind_ab_visual_match(
         defects = []
     clean_defects = [str(d).strip() for d in defects if str(d).strip()][:4]
 
+    fixes = parsed.get("b_fixes" if swap else "a_fixes")
+    if not isinstance(fixes, list):
+        fixes = []
+    clean_fixes = [str(f).strip() for f in fixes if str(f).strip()][:4]
+
+    ch_subscores = _clean_judge_subscores(parsed.get("b_subscores" if swap else "a_subscores"))
+    top1_fix = str(parsed.get("top_1_priority_fix") or "").strip()
+    keep = parsed.get("keep_what_works")
+    if not isinstance(keep, list):
+        keep = []
+    clean_keep = [str(k).strip() for k in keep if str(k).strip()][:3]
+    anchor_ev = str(parsed.get("visual_anchor_evidence") or "").strip()
+
     return {
         "ok": code == 200 and bool(parsed),
         "judge": "cereworld_local",
@@ -405,6 +447,11 @@ def blind_ab_visual_match(
         "margin": margin,
         "challenger_score": score,
         "challenger_defects": clean_defects,
+        "challenger_fixes": clean_fixes,
+        "challenger_subscores": ch_subscores,
+        "top_1_priority_fix": top1_fix,
+        "keep_what_works": clean_keep,
+        "visual_anchor_evidence": anchor_ev,
         "reason": str(parsed.get("reason") or raw_txt[:160]),
     }
 
@@ -448,7 +495,10 @@ def blind_ab_visual_match_neon(
         "NEVER invent defects for elements not present in the scene.\n"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
-        '"a_defects":["short defect"],"b_defects":["short defect"],"reason":"1 sentence"}\n'
+        '"a_defects":["short defect"],"b_defects":["short defect"],'
+        '"a_fixes":["specific fix"],"b_fixes":["specific fix"],"reason":"1 sentence",'
+        f'{JUDGE_SCHEMA_KEYS}}}\n'
+        "For every defect listed, provide a concrete, specific technical fix (e.g. shader/lighting change, camera framing, geometry/UV/animation fix, or CSS/HUD layout rule).\n"
     )
     code, resp = _post_json(
         url,
@@ -481,6 +531,19 @@ def blind_ab_visual_match_neon(
         defects = []
     clean_defects = [str(d).strip() for d in defects if str(d).strip()][:4]
 
+    fixes = parsed.get("b_fixes" if swap else "a_fixes")
+    if not isinstance(fixes, list):
+        fixes = []
+    clean_fixes = [str(f).strip() for f in fixes if str(f).strip()][:4]
+
+    ch_subscores = _clean_judge_subscores(parsed.get("b_subscores" if swap else "a_subscores"))
+    top1_fix = str(parsed.get("top_1_priority_fix") or "").strip()
+    keep = parsed.get("keep_what_works")
+    if not isinstance(keep, list):
+        keep = []
+    clean_keep = [str(k).strip() for k in keep if str(k).strip()][:3]
+    anchor_ev = str(parsed.get("visual_anchor_evidence") or "").strip()
+
     return {
         "ok": code == 200 and bool(parsed),
         "judge": "neon_frontier",
@@ -493,6 +556,11 @@ def blind_ab_visual_match_neon(
         "margin": margin,
         "challenger_score": score,
         "challenger_defects": clean_defects,
+        "challenger_fixes": clean_fixes,
+        "challenger_subscores": ch_subscores,
+        "top_1_priority_fix": top1_fix,
+        "keep_what_works": clean_keep,
+        "visual_anchor_evidence": anchor_ev,
         "reason": str(parsed.get("reason") or raw_txt[:160]),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
@@ -535,7 +603,10 @@ def blind_ab_visual_match_omp(
         "in the pixels). NEVER invent defects for elements not present in the scene.\n"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
-        '"a_defects":["concrete defect"],"b_defects":["concrete defect"],"reason":"1-2 sentences"}\n'
+        '"a_defects":["concrete defect"],"b_defects":["concrete defect"],'
+        '"a_fixes":["specific fix"],"b_fixes":["specific fix"],"reason":"1-2 sentences",'
+        f'{JUDGE_SCHEMA_KEYS}}}\n'
+        "For every defect listed, provide a concrete, specific technical fix (e.g. shader/lighting change, camera framing, geometry/UV/animation fix, or CSS/HUD layout rule).\n"
     )
     t0 = time.perf_counter()
     raw_txt = ""
@@ -588,6 +659,19 @@ def blind_ab_visual_match_omp(
         defects = []
     clean_defects = [str(d).strip() for d in defects if str(d).strip()][:4]
 
+    fixes = parsed.get("b_fixes" if swap else "a_fixes")
+    if not isinstance(fixes, list):
+        fixes = []
+    clean_fixes = [str(f).strip() for f in fixes if str(f).strip()][:4]
+
+    ch_subscores = _clean_judge_subscores(parsed.get("b_subscores" if swap else "a_subscores"))
+    top1_fix = str(parsed.get("top_1_priority_fix") or "").strip()
+    keep = parsed.get("keep_what_works")
+    if not isinstance(keep, list):
+        keep = []
+    clean_keep = [str(k).strip() for k in keep if str(k).strip()][:3]
+    anchor_ev = str(parsed.get("visual_anchor_evidence") or "").strip()
+
     return {
         "ok": bool(parsed),
         "judge": judge_label,
@@ -600,6 +684,11 @@ def blind_ab_visual_match_omp(
         "margin": margin,
         "challenger_score": score,
         "challenger_defects": clean_defects,
+        "challenger_fixes": clean_fixes,
+        "challenger_subscores": ch_subscores,
+        "top_1_priority_fix": top1_fix,
+        "keep_what_works": clean_keep,
+        "visual_anchor_evidence": anchor_ev,
         "reason": str(parsed.get("reason") or raw_txt[:160]),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
@@ -615,6 +704,11 @@ def harvest_visual_taste_learning(
     neon_res: dict[str, Any],
     council_scores: dict[str, Any] | None = None,
     council_defects: dict[str, list[str]] | None = None,
+    council_fixes: dict[str, list[str]] | None = None,
+    council_subscores: dict[str, Any] | None = None,
+    council_top1_fix: dict[str, str] | None = None,
+    council_keep: dict[str, list[str]] | None = None,
+    council_evidence: dict[str, str] | None = None,
     receipts_path: Path = DUAL_JUDGE_RECEIPTS_PATH,
     dpo_path: Path = VISUAL_TASTE_DPO_PATH,
     sft_path: Path = VISUAL_TASTE_SFT_PATH,
@@ -631,6 +725,8 @@ def harvest_visual_taste_learning(
     false_aaa = bool(l_score >= 0.5 and n_score <= 0.25)
     l_defs = [str(x).strip() for x in (local_res.get("challenger_defects") or []) if str(x).strip()]
     n_defs = [str(x).strip() for x in (neon_res.get("challenger_defects") or []) if str(x).strip()]
+    l_fixes = [str(x).strip() for x in (local_res.get("challenger_fixes") or []) if str(x).strip()]
+    n_fixes = [str(x).strip() for x in (neon_res.get("challenger_fixes") or []) if str(x).strip()]
     unique_neon_defs = [d for d in n_defs if d.lower() not in {x.lower() for x in l_defs}]
     ts_utc = datetime.now(timezone.utc).isoformat()
 
@@ -646,12 +742,24 @@ def harvest_visual_taste_learning(
         "false_aaa": false_aaa,
         "local_defects": l_defs,
         "neon_defects": n_defs,
+        "local_fixes": l_fixes,
+        "frontier_fixes": n_fixes,
         "unique_neon_defects": unique_neon_defs,
     }
+    if council_fixes:
+        receipt["council_fixes"] = council_fixes
     if council_scores:
         receipt["council_scores"] = council_scores
     if council_defects:
         receipt["council_defects"] = council_defects
+    if council_subscores:
+        receipt["council_subscores"] = council_subscores
+    if council_top1_fix:
+        receipt["council_top1_fix"] = council_top1_fix
+    if council_keep:
+        receipt["council_keep"] = council_keep
+    if council_evidence:
+        receipt["council_evidence"] = council_evidence
     with receipts_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(receipt) + "\n")
 
@@ -663,6 +771,11 @@ def harvest_visual_taste_learning(
             "margin": neon_res.get("margin"),
             "challenger_score": n_score,
             "challenger_defects": n_defs,
+            "challenger_fixes": n_fixes,
+            "challenger_subscores": neon_res.get("challenger_subscores") or {},
+            "top_1_priority_fix": neon_res.get("top_1_priority_fix", ""),
+            "keep_what_works": list(neon_res.get("keep_what_works") or [])[:3],
+            "visual_anchor_evidence": neon_res.get("visual_anchor_evidence", ""),
             "reason": neon_res.get("reason", ""),
         }
         rejected_obj = {
@@ -670,6 +783,11 @@ def harvest_visual_taste_learning(
             "margin": local_res.get("margin"),
             "challenger_score": l_score,
             "challenger_defects": l_defs,
+            "challenger_fixes": l_fixes,
+            "challenger_subscores": local_res.get("challenger_subscores") or {},
+            "top_1_priority_fix": local_res.get("top_1_priority_fix", ""),
+            "keep_what_works": list(local_res.get("keep_what_works") or [])[:3],
+            "visual_anchor_evidence": local_res.get("visual_anchor_evidence", ""),
             "reason": local_res.get("reason", ""),
         }
         dpo_row: dict[str, Any] = {
@@ -710,6 +828,10 @@ def harvest_visual_taste_learning(
             "neon_taste_score_100": round(40.0 + n_score * 55.0, 1),
             "neon_defects": n_defs,
             "council_scores": council_scores or {},
+            "council_subscores": council_subscores or {},
+            "council_top1_fix": council_top1_fix or {},
+            "council_keep": council_keep or {},
+            "council_evidence": council_evidence or {},
         }
         with labels_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(label_row) + "\n")
@@ -808,7 +930,23 @@ def dual_blind_ab_visual_match(
     council_defects: dict[str, list[str]] = {
         "cereworld_local": list(l_res.get("challenger_defects") or [])[:4]
     }
+    council_fixes: dict[str, list[str]] = {
+        "cereworld_local": list(l_res.get("challenger_fixes") or [])[:4]
+    }
+    council_subscores: dict[str, Any] = {
+        "cereworld_local": l_res.get("challenger_subscores") or {}
+    }
+    council_top1_fix: dict[str, str] = {
+        "cereworld_local": l_res.get("top_1_priority_fix", "")
+    }
+    council_keep: dict[str, list[str]] = {
+        "cereworld_local": list(l_res.get("keep_what_works") or [])[:3]
+    }
+    council_evidence: dict[str, str] = {
+        "cereworld_local": l_res.get("visual_anchor_evidence", "")
+    }
     merged_frontier_defs: list[str] = []
+    merged_frontier_fixes: list[str] = []
     frontier_reasons: list[str] = []
     for r in (n_res, fable_res, astra_res):
         jname = str(r.get("judge") or "frontier")
@@ -819,6 +957,15 @@ def dual_blind_ab_visual_match(
             for d in r_defs:
                 if d.lower() not in {x.lower() for x in merged_frontier_defs}:
                     merged_frontier_defs.append(d)
+            r_fixes = [str(f).strip() for f in (r.get("challenger_fixes") or []) if str(f).strip()][:4]
+            council_fixes[jname] = r_fixes
+            for f in r_fixes:
+                if f.lower() not in {x.lower() for x in merged_frontier_fixes}:
+                    merged_frontier_fixes.append(f)
+            council_subscores[jname] = r.get("challenger_subscores") or {}
+            council_top1_fix[jname] = str(r.get("top_1_priority_fix") or "").strip()
+            council_keep[jname] = list(r.get("keep_what_works") or [])[:3]
+            council_evidence[jname] = str(r.get("visual_anchor_evidence") or "").strip()
             if r.get("reason"):
                 frontier_reasons.append(f"[{jname}] {r['reason']}")
         else:
@@ -833,6 +980,11 @@ def dual_blind_ab_visual_match(
         "margin": primary_ref.get("margin"),
         "challenger_score": frontier_median,
         "challenger_defects": merged_frontier_defs[:6],
+        "challenger_fixes": merged_frontier_fixes[:6],
+        "challenger_subscores": council_subscores.get(str(primary_ref.get("judge") or "frontier")) or {},
+        "top_1_priority_fix": council_top1_fix.get(str(primary_ref.get("judge") or "frontier")) or "",
+        "keep_what_works": list(council_keep.get(str(primary_ref.get("judge") or "frontier")) or [])[:3],
+        "visual_anchor_evidence": council_evidence.get(str(primary_ref.get("judge") or "frontier")) or "",
         "reason": " | ".join(frontier_reasons)[:420],
     }
 
@@ -845,6 +997,11 @@ def dual_blind_ab_visual_match(
         neon_res=frontier_consensus,
         council_scores=council_scores,
         council_defects=council_defects,
+        council_fixes=council_fixes,
+        council_subscores=council_subscores,
+        council_top1_fix=council_top1_fix,
+        council_keep=council_keep,
+        council_evidence=council_evidence,
     )
 
     out = dict(l_res)
@@ -862,6 +1019,12 @@ def dual_blind_ab_visual_match(
             "false_aaa": learn["false_aaa"],
             "harvested": learn["harvested"],
             "challenger_defects": merged_frontier_defs[:5],
+            "challenger_fixes": merged_frontier_fixes[:5],
+            "council_fixes": council_fixes,
+            "council_subscores": council_subscores,
+            "council_top1_fix": council_top1_fix,
+            "council_keep": council_keep,
+            "council_evidence": council_evidence,
             "neon_reason": frontier_consensus["reason"],
         }
     )
