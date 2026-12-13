@@ -653,7 +653,7 @@ export function initAaaGameplaySystems(ctx){
     })(),
     // #6 World Map, Fog-of-War (16x16 grid), Fast-Travel Waypoints
     map: {
-      zoom: 1.0,
+      zoom: 1.65,
       fogGrid: new Array(256).fill(0),
       waypoints: (BIOME_WAYPOINTS[worldId] || BIOME_WAYPOINTS.aethergate_frontier).map(w => ({ ...w })),
       lastFastTravel: null,
@@ -996,7 +996,7 @@ export function initAaaGameplaySystems(ctx){
   // Bottom-Right Compact AAA Quick-Bar (zero overlap with center action bar or bottom-left chat)
   const dockEl = document.createElement('div');
   dockEl.id = 'cereAaaDock';
-  dockEl.style.cssText = 'position:fixed;bottom:12px;right:12px;display:flex;flex-wrap:wrap;gap:4px;max-width:390px;justify-content:flex-end;pointer-events:auto;';
+  dockEl.style.cssText = 'position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;flex-wrap:nowrap;gap:5px;justify-content:center;pointer-events:auto;';
   const dockButtons = [
     ['quest',  'L Quests'],
     ['skills', 'K Skills'],
@@ -1041,6 +1041,10 @@ export function initAaaGameplaySystems(ctx){
 
   function _renderSubtitle(){
     const s = state.dialogue.subtitle;
+    if (state.dialogue.open) {
+      subEl.style.display = 'none';
+      return;
+    }
     if (!state.accessibility.subtitles || !s.text || s.timer <= 0) {
       subEl.style.display = 'none';
       return;
@@ -1086,6 +1090,10 @@ export function initAaaGameplaySystems(ctx){
     const c = state.combat;
     const b = state.boss;
     const pal = COLORBLIND_PALETTES[state.accessibility.colorblind] || COLORBLIND_PALETTES.off;
+    if (state.activeModal) {
+      combatHudEl.style.display = 'none';
+      return;
+    }
     if (!b.engaged && c.comboStep === 0 && !c.lockedTargetId && !c.statusEffects.length) {
       combatHudEl.style.display = 'none';
       return;
@@ -1563,12 +1571,14 @@ export function initAaaGameplaySystems(ctx){
     if (id === 'photo') setPhotoMode(true);
     else if (state.photoMode.active) setPhotoMode(false);
     renderActiveModal();
+    _renderCombatHud();
   }
 
   function closeModal(){
     if (state.photoMode.active) setPhotoMode(false);
     state.activeModal = null;
     modalEl.style.display = 'none';
+    _renderCombatHud();
   }
 
   function renderActiveModal(){

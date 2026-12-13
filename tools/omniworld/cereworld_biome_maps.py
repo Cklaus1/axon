@@ -98,6 +98,8 @@ let _neonFlames = null, _neonBlimps = null, _neonSpinners = null;
 let _neonHolograms = [], _neonTerminalState = null, _neonHarborMounted = false;
 const _biomeTexRegistry = new Set();
 let _sharedPbrCache = null;
+let _THREE = null;
+let _spinnerDummy = null;
 
 function _disposeGroup(g){
   if (!g) return;
@@ -1660,6 +1662,8 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   _neonRain = null; _neonSteam = null; _neonCrowd = null; _neonMaglev = null;
   _neonFlames = null; _neonBlimps = null; _neonSpinners = null;
   _neonHolograms = []; _neonTerminalState = null; _neonHarborMounted = false;
+  _THREE = THREE;
+  if (!_spinnerDummy && THREE) _spinnerDummy = new THREE.Object3D();
 
   const theme = resolveBiomeTheme(worldId, themeId);
   _activeBiomeTheme = theme;
@@ -1830,7 +1834,8 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
     }
     // Flying spinners
     if (_neonSpinners && _neonSpinners.mesh && _neonSpinners.data.length) {
-      const sd2 = new THREE.Object3D();
+      const sd2 = _spinnerDummy || (_THREE ? (_spinnerDummy = new _THREE.Object3D()) : null);
+      if (sd2) {
       for (let si = 0; si < _neonSpinners.data.length; si++) {
         const s = _neonSpinners.data[si];
         const sa = s.phase + elapsed * s.speed;
@@ -1841,6 +1846,7 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
       }
       _neonSpinners.mesh.instanceMatrix.needsUpdate = true;
     }
+      } // end if(sd2)
     // Rain streaks
     if (_neonRain && _neonRain.userData.rainData) {
       const rPos = _neonRain.geometry.attributes.position.array;

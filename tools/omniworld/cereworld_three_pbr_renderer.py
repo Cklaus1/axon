@@ -5974,10 +5974,22 @@ function animate(now){
       playerY = playerY + (targetPy - playerY) * Math.min(1, dt * 12.0);
     }
     playerRig.position.set(playerX, playerY, playerZ);
-    updateAaaGameplaySystems(dt, tSec, { x: playerX, y: playerY, z: playerZ, yaw: playerRotY, grounded: playerY <= targetPy + 0.06 && playerVy <= 0.01, inVehicle: Boolean(drivingEnt) });
     playerRig.rotation.y = playerRotY;
     playerRig.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.011, 1.0);
     drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0, dt);
+  }
+
+  // Update AAA gameplay systems (including ghost replay) regardless of driving state
+  {
+    const _aaaGrounded = drivingEnt ? true : (playerY <= groundHeightAt(playerX, playerZ) + 0.06 && playerVy <= 0.01);
+    updateAaaGameplaySystems(dt, tSec, {
+      x: drivingEnt ? drivingEnt.x : playerX,
+      y: drivingEnt ? drivingEnt.y : playerY,
+      z: drivingEnt ? drivingEnt.z : playerZ,
+      yaw: drivingEnt ? drivingEnt.rotY : playerRotY,
+      grounded: _aaaGrounded,
+      inVehicle: Boolean(drivingEnt),
+    });
   }
 
   // Dynamic 4-state BGM altitude/combat switching for neon_harbor
