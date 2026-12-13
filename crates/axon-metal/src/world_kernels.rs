@@ -184,12 +184,12 @@ fn fabrik_batch_scalar(
                 let dx = jbuf[pi] - jbuf[ci];
                 let dy = jbuf[pi + 1] - jbuf[ci + 1];
                 let dz = jbuf[pi + 2] - jbuf[ci + 2];
-                let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                if d > 1e-12 {
-                    let s = bl[k] / d;
-                    jbuf[pi] = jbuf[ci] + dx * s;
-                    jbuf[pi + 1] = jbuf[ci + 1] + dy * s;
-                    jbuf[pi + 2] = jbuf[ci + 2] + dz * s;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq > 1e-24 {
+                    let inv_d = bl[k] / dist_sq.sqrt();
+                    jbuf[pi] = jbuf[ci] + dx * inv_d;
+                    jbuf[pi + 1] = jbuf[ci + 1] + dy * inv_d;
+                    jbuf[pi + 2] = jbuf[ci + 2] + dz * inv_d;
                 } else {
                     jbuf[pi] = jbuf[ci] + bl[k];
                     jbuf[pi + 1] = jbuf[ci + 1];
@@ -206,12 +206,12 @@ fn fabrik_batch_scalar(
                 let dx = jbuf[ci] - jbuf[pi];
                 let dy = jbuf[ci + 1] - jbuf[pi + 1];
                 let dz = jbuf[ci + 2] - jbuf[pi + 2];
-                let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                if d > 1e-12 {
-                    let s = bl[k] / d;
-                    jbuf[ci] = jbuf[pi] + dx * s;
-                    jbuf[ci + 1] = jbuf[pi + 1] + dy * s;
-                    jbuf[ci + 2] = jbuf[pi + 2] + dz * s;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq > 1e-24 {
+                    let inv_d = bl[k] / dist_sq.sqrt();
+                    jbuf[ci] = jbuf[pi] + dx * inv_d;
+                    jbuf[ci + 1] = jbuf[pi + 1] + dy * inv_d;
+                    jbuf[ci + 2] = jbuf[pi + 2] + dz * inv_d;
                 } else {
                     jbuf[ci] = jbuf[pi] + bl[k];
                     jbuf[ci + 1] = jbuf[pi + 1];
@@ -679,6 +679,18 @@ unsafe fn ewa_splat_batch_simd_impl(
     let v_zero = _mm512_setzero_ps();
     let v_inf = _mm512_set1_ps(f32::INFINITY);
     let mut i = 0usize;
+    // 4x-unrolled 64-lane main loop: four independent zmm chains hide exp_avx512_ps FMA/exp latency.
+    while i + 64 <= n {
+        let a0 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        let a1 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i + 16, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        let a2 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i + 32, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        let a3 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i + 48, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i), a0);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i + 16), a1);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i + 32), a2);
+        _mm512_storeu_ps(out_alpha.as_mut_ptr().add(i + 48), a3);
+        i += 64;
+    }
     // 2x-unrolled 32-lane main loop: two independent chains hide exp_avx512_ps FMA latency.
     while i + 32 <= n {
         let a0 = ewa_splat_lane(dx, dy, inv00, inv01, inv11, opacity, i, v_half, v_two, v_lo, v_hi, v_zero, v_inf);
@@ -1197,5 +1209,44 @@ mod tests {
             )
         };
         assert_eq!(rc, -1);
+    }
+
+    #[test]
+    fn test_ewa_splat_batch_64lane_unroll_boundaries() {
+        // Verify exact parity against scalar path across 64-lane unroll boundary lengths.
+        let lengths = [62, 63, 64, 65, 66, 127, 128, 129, 257];
+        let mut rng = Rng::new(0x64c0ffee);
+        for &n in lengths.iter() {
+            let mut dx = vec![0.0f32; n];
+            let mut dy = vec![0.0f32; n];
+            let mut inv00 = vec![0.0f32; n];
+            let mut inv01 = vec![0.0f32; n];
+            let mut inv11 = vec![0.0f32; n];
+            let mut opacity = vec![0.0f32; n];
+            let mut out = vec![0.0f32; n];
+            let mut out_scalar = vec![0.0f32; n];
+            for i in 0..n {
+                dx[i] = rng.f32(-3.0, 3.0);
+                dy[i] = rng.f32(-3.0, 3.0);
+                inv00[i] = rng.f32(0.1, 4.0);
+                inv01[i] = rng.f32(-1.0, 1.0);
+                inv11[i] = rng.f32(0.1, 4.0);
+                opacity[i] = rng.f32(0.05, 1.0);
+            }
+            let rc = ewa_splat_batch_f32(&dx, &dy, &inv00, &inv01, &inv11, &opacity, &mut out);
+            assert_eq!(rc, 0, "ewa_splat_batch_f32 returned {rc} for n={n}");
+            ewa_splat_batch_scalar(&dx, &dy, &inv00, &inv01, &inv11, &opacity, &mut out_scalar);
+            let mut max_diff = 0.0f32;
+            let mut wrong_acc = 0usize;
+            for i in 0..n {
+                let d = (out[i] - out_scalar[i]).abs();
+                max_diff = max_diff.max(d);
+                if d > 1e-5 {
+                    wrong_acc += 1;
+                }
+            }
+            assert!(max_diff < 1e-5, "64-lane unroll boundary n={n}: max_diff={max_diff}, WrongAcc={wrong_acc}");
+            assert_eq!(wrong_acc, 0, "64-lane unroll boundary n={n}: WrongAcc={wrong_acc}");
+        }
     }
 }
