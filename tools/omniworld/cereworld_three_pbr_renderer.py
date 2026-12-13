@@ -92,6 +92,7 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   if (gm) gm.textContent = renderer.capabilities.isWebGL2 ? 'WebGL2 PBR+IBL (Three.js)' : 'WebGL1 PBR';
 }
 
+const _initWorldId = new URLSearchParams(window.location.search).get("world") || "aethergate_frontier";
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : 0x1e2b3c), 0.0068);
 
@@ -373,7 +374,6 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // ---------------------------------------------------------------------------
 // 1. Sculpted Heightmap Terrain (TerrainMesh) + Courtyard + Reflective Water Moat
 // ---------------------------------------------------------------------------
-const _initWorldId = new URLSearchParams(window.location.search).get("world") || "aethergate_frontier";
 function groundHeightAt(x, z){
   const d = Math.hypot(x, z);
   if (_initWorldId === "sunset_speedway" && d < 46.0) return 0.04;
@@ -1643,6 +1643,55 @@ scene.add(arenaGroup);
   lavaRing.position.set(24.0, arenaY + 0.015, -18.0);
   arenaGroup.add(lavaRing);
 }
+
+// Diegetic 3D World-Travel Portals (3 Aether Gateways in ONLY 2 instanced draw calls!)
+window.__cerePortals = [
+  { id: 'portal_speedway', target: 'sunset_speedway', x: -10.5, z: -10.5, rotY: 0.65, hex: 0xf59e0b, label: 'Sunset Speedway' },
+  { id: 'portal_zen', target: 'zen_sanctuary', x: 10.5, z: -10.5, rotY: -0.65, hex: 0xf472b6, label: 'Zen Sanctuary' },
+  { id: 'portal_rift', target: 'wfc_dungeon', x: 0.0, z: -13.5, rotY: 0.0, hex: 0xa855f7, label: 'Sunken Rift Dungeon' },
+];
+if (_initWorldId === 'aethergate_frontier') {
+  const pArchInst = new THREE.InstancedMesh(
+    new THREE.TorusGeometry(1.45, 0.16, 10, 24, Math.PI),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x334155, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.55 }),
+    3
+  );
+  const pCoreInst = new THREE.InstancedMesh(
+    new THREE.CircleGeometry(1.32, 20),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+    3
+  );
+  const pd = new THREE.Object3D();
+  const pc = new THREE.Color();
+  window.__cerePortals.forEach((pt, idx) => {
+    const py = groundHeightAt(pt.x, pt.z);
+    pd.position.set(pt.x, py + 0.15, pt.z);
+    pd.rotation.set(0, pt.rotY, 0);
+    pd.scale.setScalar(1.0);
+    pd.updateMatrix();
+    pArchInst.setMatrixAt(idx, pd.matrix);
+    pd.position.set(pt.x, py + 1.48, pt.z);
+    pd.updateMatrix();
+    pCoreInst.setMatrixAt(idx, pd.matrix);
+    pc.setHex(pt.hex);
+    pArchInst.setColorAt(idx, pc);
+    pCoreInst.setColorAt(idx, pc);
+  });
+  pArchInst.instanceMatrix.needsUpdate = true;
+  pCoreInst.instanceMatrix.needsUpdate = true;
+  if (pArchInst.instanceColor) pArchInst.instanceColor.needsUpdate = true;
+  if (pCoreInst.instanceColor) pCoreInst.instanceColor.needsUpdate = true;
+  scene.add(pArchInst, pCoreInst);
+}
+window.enterWorldPortal = function(targetId){
+  const tid = String(targetId || 'sunset_speedway');
+  if (tid === 'wfc_dungeon') {
+    if (window.enterWfcDungeon) window.enterWfcDungeon();
+    return { ok: true, target: tid };
+  }
+  showToast('🌀 Entering Aether Gateway to ' + tid + '...', { duration: 2000 });
+  return { ok: true, target: tid, url: '/v1/media/omni-viewer?world=' + encodeURIComponent(tid) };
+};
 
 // Live 3D Combat Special FX Engine (Slash Arcs, Spell Projectiles, Hit Sparks, Floating Damage Numbers & Camera Shake)
 const activeVfx = [];
@@ -3860,6 +3909,93 @@ window.__cereInventory = [
   { item_id: 'starter_crimson_coupe', name: 'Crimson GT Coupe', category: 'vehicle', archetype_mesh: 'supercar', rarity: 'epic', primary_hex: '#dc2626', accent_hex: '#facc15', stats: { atk: 0, defense: 20, speed: 120 } },
 ];
 window.__cereEquipped = { weapon: window.__cereInventory[0], outfit: window.__cereInventory[1], vehicle: window.__cereInventory[2] };
+window.__cereEconomy = {
+  gold: 600,
+  partnerGold: { sable_merchant: 1000, lyra_scholar: 800, orion_scout: 700 },
+  purchases: [],
+  lootboxes: [],
+  trades: [],
+};
+window.buyStoreItem = function(itemId, price, category, name){
+  const p = Number(price);
+  if (!Number.isFinite(p) || p < 0 || window.__cereEconomy.gold < p) {
+    return { ok: false, error: 'insufficient_or_invalid_gold', goldRemaining: window.__cereEconomy.gold };
+  }
+  window.__cereEconomy.gold -= p;
+  const cat = String(category || 'outfit');
+  const item = {
+    item_id: String(itemId || ('store_' + Date.now())),
+    name: String(name || 'Sanctum Boutique Outfit'),
+    category: cat,
+    rarity: 'epic',
+    primary_hex: '#2dd4bf',
+    accent_hex: '#fbbf24',
+    stats: { atk: 14, defense: 32, speed: 10 },
+  };
+  window.__cereInventory.unshift(item);
+  if (cat === 'outfit' || cat === 'weapon') window.__cereEquipped[cat] = item;
+  window.__cereEconomy.purchases.push({ item_id: item.item_id, price: p, category: cat, ts: Date.now() });
+  playLevelUpFanfare();
+  showToast('🛍 Purchased & Equipped ' + item.name + ' (-' + p + 'g)', { duration: 3000 });
+  return { ok: true, item, goldRemaining: window.__cereEconomy.gold };
+};
+window.openMysteryLootbox = function(){
+  const cost = 100;
+  if (window.__cereEconomy.gold < cost) {
+    return { ok: false, error: 'insufficient_gold', goldRemaining: window.__cereEconomy.gold };
+  }
+  window.__cereEconomy.gold -= cost;
+  const r = Math.random();
+  const rarity = r < 0.13 ? 'legendary' : (r < 0.45 ? 'epic' : 'rare');
+  const item = {
+    item_id: 'relic_' + Date.now(),
+    name: rarity.toUpperCase() + ' Aether Relic Outfit',
+    category: 'outfit',
+    rarity,
+    primary_hex: rarity === 'legendary' ? '#fbbf24' : '#a855f7',
+    accent_hex: '#5eead4',
+    stats: { atk: rarity === 'legendary' ? 48 : 26, defense: rarity === 'legendary' ? 44 : 24, speed: 14 },
+  };
+  window.__cereInventory.unshift(item);
+  window.__cereEconomy.lootboxes.push({ rarity, item_id: item.item_id, cost, ts: Date.now() });
+  spawnHitSparksVfx(new THREE.Vector3(playerX, playerY + 0.8, playerZ), rarity === 'legendary' ? 0xfbbf24 : 0xa855f7, true);
+  playLevelUpFanfare();
+  showToast('🎁 Mystery Relic Box: [' + rarity.toUpperCase() + '] ' + item.name + '!', { duration: 3200 });
+  return { ok: true, rarity, item, goldRemaining: window.__cereEconomy.gold, odds: { rare: 0.55, epic: 0.32, legendary: 0.13 } };
+};
+window.tradeWithPlayer = function(partnerHandle, offerGold, offerItemId, receiveItemName){
+  const g = Number(offerGold);
+  if (!Number.isFinite(g) || g < 0 || window.__cereEconomy.gold < g) {
+    return { ok: false, error: 'invalid_trade_gold', agentsTraded: false, goldRemaining: window.__cereEconomy.gold };
+  }
+  const partner = String(partnerHandle || 'sable_merchant');
+  const pBefore = Number(window.__cereEconomy.partnerGold[partner] ?? 500);
+  const beforeTotal = window.__cereEconomy.gold + pBefore;
+  window.__cereEconomy.gold -= g;
+  window.__cereEconomy.partnerGold[partner] = pBefore + g;
+  const afterTotal = window.__cereEconomy.gold + window.__cereEconomy.partnerGold[partner];
+  const recv = {
+    item_id: 'traded_' + Date.now(),
+    name: String(receiveItemName || 'Starlight Merchant Cloak'),
+    category: 'outfit',
+    rarity: 'rare',
+    primary_hex: '#38bdf8',
+    accent_hex: '#fde047',
+    stats: { atk: 12, defense: 28, speed: 12 },
+  };
+  window.__cereInventory.unshift(recv);
+  const rec = {
+    partner,
+    offerGold: g,
+    offerItemId: String(offerItemId || ''),
+    received: recv.name,
+    conservationOk: beforeTotal === afterTotal,
+    ts: Date.now(),
+  };
+  window.__cereEconomy.trades.push(rec);
+  showToast('🤝 Traded ' + g + 'g with ' + partner + ' for ' + recv.name + '!', { duration: 3000 });
+  return { ok: true, trade: rec, agentsTraded: true, conservationOk: rec.conservationOk, goldRemaining: window.__cereEconomy.gold };
+};
 const _activeLootBeams = [];
 const RARITY_HEX = { common: 0xe2e8f0, uncommon: 0x4ade80, rare: 0x38bdf8, epic: 0xc084fc, legendary: 0xfbbf24 };
 window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){

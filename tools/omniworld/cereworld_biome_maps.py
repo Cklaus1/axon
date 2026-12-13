@@ -83,6 +83,7 @@ let _raceState = null;
 let _koiWaterMat = null;
 let _zenStations = null;
 let _zenState = null;
+let _zenKoi = [];
 const _biomeTexRegistry = new Set();
 
 function _disposeGroup(g){
@@ -97,6 +98,7 @@ function _disposeGroup(g){
   _biomeTexRegistry.forEach(t => { if (t && t.dispose) t.dispose(); });
   _biomeTexRegistry.clear();
   _koiWaterMat = null;
+  _zenKoi = [];
 }
 
 function _setFantasyVisibility(fantasyRefs, visible){
@@ -355,6 +357,14 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   rivalCar.position.set(Math.cos(0) * 32.5, trackY, Math.sin(0) * 32.5);
   root.add(rivalCar);
 
+  // Glowing Golden Horizon Sunset Sun-Disc (Speedway landmark vista)
+  const sunDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(14.0, 32),
+    new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.92, fog: false })
+  );
+  sunDisc.position.set(0, 19.0, -118.0);
+  root.add(sunDisc);
+
   _raceState = {
     checkpoints,
     nextIdx: 0,
@@ -409,6 +419,21 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.65, 0.06, 12), lilyMat);
     pad.position.set(-14 + Math.cos(a) * (4.5 + (i % 3) * 1.4), pondY + 0.05, -4 + Math.sin(a) * (4.2 + (i % 2) * 1.5));
     root.add(pad);
+  }
+  // Animated Golden Swimming Koi Fish + Stepping Stones leading Torii -> Bridge
+  _zenKoi = [];
+  const koiMat = new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 0.35, roughness: 0.3 });
+  for (let k = 0; k < 4; k++) {
+    const fish = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.65, 6), koiMat);
+    fish.rotation.x = Math.PI / 2;
+    root.add(fish);
+    _zenKoi.push({ mesh: fish, ang: k * 1.57, rad: 3.2 + (k % 2) * 2.1, spd: 0.45 + k * 0.08, y: pondY + 0.08 });
+  }
+  for (let st = 0; st < 5; st++) {
+    const sp = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.62, 0.12, 10), stone);
+    const sx = -2.2 - st * 1.65, sz = -10.0 + st * 1.25;
+    sp.position.set(sx, groundHeightAt(sx, sz) + 0.06, sz);
+    root.add(sp);
   }
   // Curved red wooden footbridge across pond
   for (let s = -4; s <= 4; s++) {
@@ -607,6 +632,15 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
   // Animate Cyberpunk Holographic Spire Rings
   for (let i = 0; i < _cyberBeacons.length; i++) {
     _cyberBeacons[i].rotation.z = elapsed * (i % 2 === 0 ? 0.65 : -0.45);
+  }
+  // Animate Swimming Koi Fish in Zen Pond
+  if (_zenKoi && _zenKoi.length) {
+    for (let k = 0; k < _zenKoi.length; k++) {
+      const f = _zenKoi[k];
+      f.ang += f.spd * safeDt;
+      f.mesh.position.set(-14 + Math.cos(f.ang) * f.rad, f.y, -4 + Math.sin(f.ang) * f.rad);
+      f.mesh.rotation.y = -f.ang;
+    }
   }
   // Animate Falling Sakura Petals in Zen Sanctuary
   if (_sakuraMesh && _sakuraData.length) {
