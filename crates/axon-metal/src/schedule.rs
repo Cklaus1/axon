@@ -237,3 +237,74 @@ pub fn parametric_fuzz_lengths(directives: &[ScheduleDirective]) -> Vec<usize> {
     lengths.dedup();
     lengths
 }
+
+/// Dreamer #1 AVX-512 tile + dual-accumulator schedule factory.
+pub fn dreamed_avx512_tile_schedule(
+    loop_var: &str,
+    tile_factor: u32,
+    unroll_factor: u32,
+    is_fp_reduction: bool,
+) -> Vec<ScheduleDirective> {
+    let mut directives = vec![ScheduleDirective::Tile {
+        loop_var: loop_var.to_string(),
+        factor: tile_factor.max(1),
+        emit_tail: true,
+    }];
+    if unroll_factor >= 2 {
+        directives.push(ScheduleDirective::UnrollDualAccum {
+            loop_var: loop_var.to_string(),
+            factor: unroll_factor,
+            is_fp_reduction,
+        });
+    }
+    directives
+}
+
+/// Evaluate each candidate schedule through mandatory V1-V15 verification,
+/// score valid artifacts, and return the winner.
+pub fn select_best_verified_schedule(
+    module: &MetalModule,
+    kernel_name: &str,
+    candidates: &[Vec<ScheduleDirective>],
+    machine: &MachineFile,
+) -> Result<(usize, ScheduledArtifact)> {
+    if candidates.is_empty() {
+        return Err(MetalError::SchedulePrecondition(
+            "select_best_verified_schedule called with empty candidates".into(),
+        ));
+    }
+    let mut best: Option<(i64, usize, ScheduledArtifact)> = None;
+    for (idx, directives) in candidates.iter().enumerate() {
+        match apply_schedule_and_verify(module, kernel_name, directives, machine) {
+            Ok(artifact) => {
+                let base = artifact.parametric_lengths.len() as i64;
+                let tile_bonus: i64 = directives
+                    .iter()
+                    .filter_map(|d| match d {
+                        ScheduleDirective::Tile { factor, .. } => Some(*factor as i64),
+                        ScheduleDirective::UnrollDualAccum { factor, .. } => Some(*factor as i64),
+                        _ => None,
+                    })
+                    .sum::<i64>()
+                    / 2;
+                let lds_bytes = module
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == kernel_name)
+                    .map(|k| k.lds_bytes as i64)
+                    .unwrap_or(0);
+                let score = base + tile_bonus - (lds_bytes / 1024);
+                if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+                    best = Some((score, idx, artifact));
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    best.map(|(_, idx, artifact)| (idx, artifact))
+        .ok_or_else(|| {
+            MetalError::SchedulePrecondition(
+                "no candidate schedule passed V1-V15 verification".into(),
+            )
+        })
+}

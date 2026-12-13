@@ -1529,6 +1529,51 @@ def compare_receipts(current: dict[str, Any], baseline: dict[str, Any]) -> list[
     return lines
 
 
+def run_dreamer_metal_track() -> dict[str, Any]:
+    """Dreamer #1 metal track: plan pipeline + sweep kernel params."""
+    out: dict[str, Any] = {
+        "track": "dreamer_metal",
+        "ok": False,
+        "wrong_acc": 0,
+        "model_status": "UNINITIALIZED",
+        "plan_latency_ms": 0,
+        "sweep_latency_ms": 0,
+        "top_pipeline": None,
+        "top_kernel_config": None,
+        "sweep_combos": 0,
+    }
+    try:
+        import importlib.util as _ilu
+        dreamer_path = (
+            Path(__file__).resolve().parents[2]
+            / "tools" / "forge_inkling_eval" / "axon_coding_metal_dreamer.py"
+        )
+        if not dreamer_path.is_file():
+            return out
+        spec = _ilu.spec_from_file_location("axon_coding_metal_dreamer", dreamer_path)
+        if spec is None or spec.loader is None:
+            return out
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        plan = mod.dream_plan_compiler_pipeline(domain="axon_metal_avx512", horizon=3)
+        out["model_status"] = plan.get("model_status", "UNKNOWN")
+        out["plan_latency_ms"] = plan.get("latency_ms", 0)
+        pipelines = plan.get("top_pipelines", [])
+        out["top_pipeline"] = pipelines[0] if pipelines else None
+
+        sweep = mod.dream_sweep_metal_kernel_params()
+        out["sweep_latency_ms"] = sweep.get("latency_ms", 0)
+        out["sweep_combos"] = sweep.get("total_combos", 144)
+        top5 = sweep.get("top_5", [])
+        out["top_kernel_config"] = top5[0] if top5 else None
+
+        out["ok"] = bool(plan.get("ok", False) and sweep.get("ok", False))
+    except Exception:
+        pass
+    return out
+
+
 def print_scoreboard(receipt: dict[str, Any], compare_lines: list[str] | None = None) -> None:
     load1 = receipt.get("host_loadavg_1m")
     cpus = receipt.get("cpu_count")
@@ -1688,7 +1733,7 @@ def main() -> int:
     ap.add_argument(
         "--track",
         default="all",
-        choices=["all", "cpu_x86_64", "cpu_x86_64_avx2", "polyglot_parity", "gpu_gfx1151", "gpu_gfx1151_live", "gpu_sm120"],
+        choices=["all", "cpu_x86_64", "cpu_x86_64_avx2", "polyglot_parity", "gpu_gfx1151", "gpu_gfx1151_live", "gpu_sm120", "dreamer_metal"],
         help="Benchmark track to execute",
     )
     ap.add_argument("--axon-bin", default=None, help="Path to axon-polyglot binary")
@@ -1735,6 +1780,8 @@ def main() -> int:
         tracks["gpu_gfx1151_live"] = run_evo_kfd_live_track(axon_bin, args.evo_ssh)
     if args.track in ("all", "gpu_sm120"):
         tracks["gpu_sm120"] = run_sm120_track(axon_bin, sm=args.sm)
+    if args.track in ("all", "dreamer_metal"):
+        tracks["dreamer_metal"] = run_dreamer_metal_track()
 
     load1, load5 = (os.getloadavg()[:2] if hasattr(os, "getloadavg") else (None, None))
     total_wrong_acc = sum(int(t.get("wrong_acc", 0)) for t in tracks.values())
