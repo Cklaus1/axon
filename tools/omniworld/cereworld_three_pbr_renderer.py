@@ -603,6 +603,8 @@ fantasyBiomeRefs.push(crystalGroup, daisMid, daisTop, sanctumRing);
 
 // Wide-spaced Gothic Carved Stone Columns + Overhead Arches (placed at r=10.6 — NEVER obstructing center camera!)
 const staticColliders = [];
+function addCircleCollider(x, z, r, tag, biome){ staticColliders.push({ kind: 'circle', x, z, r, tag: tag || 'col', biome: biome || 'all' }); }
+function addBoxCollider(x, z, hw, hd, rotY, tag, biome){ staticColliders.push({ kind: 'obb', x, z, hw, hd, rotY: rotY || 0, r: Math.hypot(hw, hd), tag: tag || 'box', biome: biome || 'all' }); }
 const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 {
   const nCols = archAngles.length;
@@ -619,7 +621,7 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
     const ang = archAngles[i];
     const px = Math.cos(ang) * 10.6;
     const pz = Math.sin(ang) * 10.6;
-    staticColliders.push({ x: px, z: pz, r: 0.72 });
+    addCircleCollider(px, pz, 0.85, 'sanctum_column', 'high_fantasy');
     d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1);
     d.position.set(px, 0.32, pz); d.updateMatrix(); colBaseInst.setMatrixAt(i, d.matrix);
     d.position.set(px, 2.90, pz); d.updateMatrix(); colShaftInst.setMatrixAt(i, d.matrix);
@@ -675,7 +677,8 @@ function placeGothicCastle(x, z, rotY, sc){
   });
 }
 placeGothicCastle(0.0, -48.0, 0.0, 1.15);
-staticColliders.push({ x: 0.0, z: -48.0, r: 8.5 });
+addBoxCollider(0.0, -48.0, 9.2, 8.6, 0.0, 'gothic_castle_north', 'high_fantasy');
+addBoxCollider(38.0, 30.0, 7.8, 7.4, -2.35, 'gothic_castle_east', 'high_fantasy');
 
 // Warm-Lit Half-Timbered Medieval Sanctum Lodges (shared geos/mats for low draw calls!)
 const lodgeGeos = {
@@ -729,7 +732,7 @@ function buildMedievalLodge(x, z, rotY, label){
   g.userData.label = label;
   scene.add(g);
   fantasyBiomeRefs.push(g);
-  staticColliders.push({ x, z, r: 3.4 });
+  addBoxCollider(x, z, 3.65, 2.95, rotY, label || 'lodge', 'high_fantasy');
   return g;
 }
 buildMedievalLodge(-20.5, -14.5, 0.65, 'Emerald Sanctum Hearth Inn');
@@ -906,6 +909,7 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
     if (Math.hypot(tx + 18.0, tz - 14.0) < 11.5) { tx -= 12.0; tz += 10.0; }
     const y = groundHeightAt(tx, tz);
     const sc = 0.85 + rnd() * 0.72;
+    addCircleCollider(tx, tz, 0.52 * sc, 'tree_trunk', 'all');
     d.position.set(tx, y + 1.6 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
     trunkInst.setMatrixAt(i, d.matrix);
     d.position.set(tx, y + 1.9 * sc, tz); d.rotation.set(0, rnd() * 6.28, 0); d.scale.setScalar(sc); d.updateMatrix();
@@ -1883,6 +1887,10 @@ if (_initWorldId === 'aethergate_frontier') {
     pc.setHex(pt.hex);
     pArchInst.setColorAt(idx, pc);
     pCoreInst.setColorAt(idx, pc);
+    // Solid stone pillar colliders flanking each portal (glowing center stays walkable!)
+    const cpL = Math.cos(pt.rotY), cpS = Math.sin(pt.rotY);
+    addCircleCollider(pt.x + cpL * 2.05, pt.z - cpS * 2.05, 0.55, 'portal_pillar_l', 'high_fantasy');
+    addCircleCollider(pt.x - cpL * 2.05, pt.z + cpS * 2.05, 0.55, 'portal_pillar_r', 'high_fantasy');
   });
   pArchInst.instanceMatrix.needsUpdate = true;
   pCoreInst.instanceMatrix.needsUpdate = true;
@@ -1892,6 +1900,7 @@ if (_initWorldId === 'aethergate_frontier') {
   // Wave 16D: compact low-draw-call zone hero landmarks (observatory + bazaar)
   {
     const lx = 18, lz = 14, ly = groundHeightAt(lx, lz);
+    addCircleCollider(18, 14, 2.75, 'observatory_tower', 'high_fantasy');
     // (a) Starlight Observatory Tower: PBR stone masonry cylinder + gleaming brass dome (2 meshes)
     const obsTower = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 2.2, 7.2, 18), matStone);
     obsTower.position.set(lx, ly + 3.6, lz);
@@ -1933,6 +1942,7 @@ if (_initWorldId === 'aethergate_frontier') {
     }
     // (b) Ironhaven Bazaar Market Pavilion: 3 striped canopies + 6 amber lanterns (2 instanced meshes)
     const bx = -15, bz = -13, by = groundHeightAt(bx, bz);
+    addBoxCollider(-15, -13, 3.7, 2.1, 0.25, 'bazaar_pavilion', 'high_fantasy');
     const canopyGeo = new THREE.ConeGeometry(1.7, 1.2, 4);
     const canopyMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0x7f1d1d, emissiveIntensity: 0.3, roughness: 0.55, metalness: 0.15 });
     const canopyInst = new THREE.InstancedMesh(canopyGeo, canopyMat, 3);
@@ -1969,6 +1979,9 @@ if (_initWorldId === 'aethergate_frontier') {
 }
 if (_initWorldId === 'zen_sanctuary') {
   window.__cereZenGlbMounted = { pagoda: false, torii: false };
+  addBoxCollider(0, -22, 4.4, 4.4, 0, 'zen_pagoda', 'zen_sanctuary');
+  addCircleCollider(-2.85, -11.5, 0.65, 'zen_torii_l', 'zen_sanctuary');
+  addCircleCollider(2.85, -11.5, 0.65, 'zen_torii_r', 'zen_sanctuary');
   if (typeof gltfLoader !== 'undefined') {
     gltfLoader.load('/v1/media/files/zen_pagoda_shrine_3d.glb', (gltf) => {
       const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
@@ -2433,24 +2446,223 @@ const ROOMS = {
   bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.3, -13],   d: 11.8, y: -0.35, p: 0.20, px: -14.5, pz: -10.5 },
 };
 
-function resolveWorldCollisions(nx, nz){
-  let rx = Math.max(-72, Math.min(72, nx));
-  let rz = Math.max(-72, Math.min(72, nz));
-  for (const col of staticColliders) {
-    const dx = rx - col.x, dz = rz - col.z;
-    const d = Math.hypot(dx, dz);
-    const minD = col.r + 0.45;
-    if (d > 0.001 && d < minD) {
-      rx = col.x + (dx / d) * minD;
-      rz = col.z + (dz / d) * minD;
+function _colliderActive(col){
+  return !col.biome || col.biome === 'all' || (col.biome === 'high_fantasy' && activeBiomeTheme === 'high_fantasy') || col.biome === _initWorldId;
+}
+
+function _pushOutCircle(rx, rz, cx, cz, cr, er){
+  const dx = rx - cx, dz = rz - cz;
+  const d = Math.hypot(dx, dz);
+  const minD = cr + er;
+  if (d < minD) {
+    if (d < 0.0005) return [cx + minD, cz];
+    return [cx + (dx / d) * minD, cz + (dz / d) * minD];
+  }
+  return [rx, rz];
+}
+
+function _pushOutObb(rx, rz, cx, cz, hw, hd, rotY, er){
+  const cw = Math.cos(rotY || 0), sw = Math.sin(rotY || 0);
+  const dx = rx - cx, dz = rz - cz;
+  // World -> Local (rotate by -rotY around +Y matching Three.js Matrix4.makeRotationY)
+  let lx = dx * cw - dz * sw;
+  let lz = dx * sw + dz * cw;
+  const clx = Math.max(-hw, Math.min(hw, lx));
+  const clz = Math.max(-hd, Math.min(hd, lz));
+  const ox = lx - clx, oz = lz - clz;
+  const d = Math.hypot(ox, oz);
+  if (d >= er) return [rx, rz];
+  if (d > 0.0005) {
+    lx = clx + (ox / d) * er;
+    lz = clz + (oz / d) * er;
+  } else {
+    const penX = hw - Math.abs(lx);
+    const penZ = hd - Math.abs(lz);
+    if (penX < penZ) lx = (lx >= 0 ? 1 : -1) * (hw + er);
+    else lz = (lz >= 0 ? 1 : -1) * (hd + er);
+  }
+  // Local -> World (rotate by +rotY around +Y)
+  return [cx + lx * cw + lz * sw, cz - lx * sw + lz * cw];
+}
+
+const _tmpBBox3 = new THREE.Box3();
+const _tmpBSize = new THREE.Vector3();
+function _getSpawnedHalfExtents(ent){
+  const sc = Number(ent.scale || 1.0);
+  if (ent._baseHw && ent._baseHd) return [ent._baseHw * sc, ent._baseHd * sc];
+  const fallback = {
+    house: [2.8, 2.5], tower: [2.2, 2.2], car: [1.15, 2.25], boat: [1.2, 2.3],
+    fountain: [1.8, 1.8], tree: [0.58, 0.58], avatar: [0.55, 0.55], portal: [0.75, 0.75],
+  }[ent.archKind] || [0.85, 0.85];
+  try {
+    if (ent.obj3d) {
+      const prevRot = ent.obj3d.rotation.y;
+      const prevSc = ent.obj3d.scale.x || 1.0;
+      ent.obj3d.rotation.y = 0;
+      ent.obj3d.updateMatrixWorld(true);
+      _tmpBBox3.setFromObject(ent.obj3d);
+      ent.obj3d.rotation.y = prevRot;
+      if (!_tmpBBox3.isEmpty()) {
+        _tmpBBox3.getSize(_tmpBSize);
+        const hw = Math.max(0.45, Math.min(6.5, (_tmpBSize.x * 0.5) / Math.max(0.1, prevSc)));
+        const hd = Math.max(0.45, Math.min(6.5, (_tmpBSize.z * 0.5) / Math.max(0.1, prevSc)));
+        ent._baseHw = hw; ent._baseHd = hd;
+        return [hw * sc, hd * sc];
+      }
+    }
+  } catch (_) {}
+  ent._baseHw = fallback[0]; ent._baseHd = fallback[1];
+  return [fallback[0] * sc, fallback[1] * sc];
+}
+
+function _collectSolidAvatars(skipId){
+  const list = [];
+  if (skipId !== 'aurelia' && typeof melGroup !== 'undefined' && melGroup && melGroup.visible) {
+    list.push({ id: 'aurelia', x: melActor.x, z: melActor.z, r: 0.58 });
+  }
+  if (typeof townNpcs !== 'undefined') {
+    for (let i = 0; i < townNpcs.length; i++) {
+      const n = townNpcs[i];
+      if (!n || !n.rig || !n.rig.visible) continue;
+      const id = 'town_' + i;
+      if (id === skipId) continue;
+      list.push({ id, x: n.x, z: n.z, r: 0.52 });
+    }
+  }
+  if (typeof _livingNpcs3D !== 'undefined') {
+    for (let i = 0; i < _livingNpcs3D.length; i++) {
+      const ln = _livingNpcs3D[i];
+      if (!ln || !ln.group || !ln.group.visible) continue;
+      const id = 'living_' + i;
+      if (id === skipId) continue;
+      list.push({ id, x: ln.group.position.x, z: ln.group.position.z, r: 0.52 });
+    }
+  }
+  if (typeof rpgEnemyMeshes !== 'undefined') {
+    for (let i = 0; i < rpgEnemyMeshes.length; i++) {
+      const em = rpgEnemyMeshes[i];
+      if (!em || !em.visible) continue;
+      const id = 'enemy_' + i;
+      if (id === skipId) continue;
+      list.push({ id, x: em.position.x, z: em.position.z, r: 0.68 });
+    }
+  }
+  if (typeof _remotePeers !== 'undefined') {
+    for (const [pid, ent] of _remotePeers.entries()) {
+      if (!ent || !ent.group || !ent.group.visible) continue;
+      const id = 'peer_' + pid;
+      if (id === skipId) continue;
+      list.push({ id, x: ent.group.position.x, z: ent.group.position.z, r: 0.56 });
+    }
+  }
+  if (typeof remotePlayerMeshes !== 'undefined') {
+    for (const [uid, g] of Object.entries(remotePlayerMeshes)) {
+      if (!g || !g.visible) continue;
+      const id = 'remote_' + uid;
+      if (id === skipId) continue;
+      list.push({ id, x: g.position.x, z: g.position.z, r: 0.56 });
+    }
+  }
+  if (skipId && skipId !== 'player' && typeof drivingEnt !== 'undefined' && !drivingEnt && typeof playerX === 'number') {
+    list.push({ id: 'player', x: playerX, z: playerZ, r: 0.50 });
+  }
+  return list;
+}
+
+function resolveWorldCollisions(nx, nz, entityRadius, skipId){
+  const er = (typeof entityRadius === 'number' && entityRadius > 0) ? entityRadius : 0.48;
+  const sid = skipId || 'player';
+  let rx = Math.max(-72, Math.min(72, Number(nx) || 0));
+  let rz = Math.max(-72, Math.min(72, Number(nz) || 0));
+  const avatars = _collectSolidAvatars(sid);
+  const taPedestals = (_initWorldId === 'taste_arena' && window.__cereTasteStage && window.__cereTasteStage.pedestalsGroup)
+    ? window.__cereTasteStage.pedestalsGroup.children : null;
+  for (let pass = 0; pass < 3; pass++) {
+    for (const col of staticColliders) {
+      if (!_colliderActive(col)) continue;
+      if (col.kind === 'obb') {
+        [rx, rz] = _pushOutObb(rx, rz, col.x, col.z, col.hw, col.hd, col.rotY, er);
+      } else {
+        [rx, rz] = _pushOutCircle(rx, rz, col.x, col.z, col.r || 0.72, er);
+      }
+    }
+    if (typeof spawned !== 'undefined') {
+      for (let i = 0; i < spawned.length; i++) {
+        const s = spawned[i];
+        if (!s || s === drivingEnt || !s.obj3d || !s.obj3d.visible) continue;
+        if (sid === 'spawn_' + i) continue;
+        const [hw, hd] = _getSpawnedHalfExtents(s);
+        [rx, rz] = _pushOutObb(rx, rz, s.x, s.z, hw, hd, s.rotY || 0, er);
+      }
+    }
+    if (taPedestals) {
+      for (let i = 0; i < taPedestals.length; i++) {
+        const ped = taPedestals[i];
+        if (!ped || !ped.visible) continue;
+        [rx, rz] = _pushOutCircle(rx, rz, ped.position.x, ped.position.z, 1.45, er);
+      }
+    }
+    for (let i = 0; i < avatars.length; i++) {
+      const av = avatars[i];
+      [rx, rz] = _pushOutCircle(rx, rz, av.x, av.z, av.r, er);
+    }
+    rx = Math.max(-72, Math.min(72, rx));
+    rz = Math.max(-72, Math.min(72, rz));
+  }
+  return [rx, rz];
+}
+
+function findFreeAvatarSpot(x, z, skipId, minSep){
+  const sep = (typeof minSep === 'number' && minSep > 0) ? minSep : 1.35;
+  const avatars = _collectSolidAvatars(skipId || '');
+  const isClear = (cx, cz) => {
+    for (let i = 0; i < avatars.length; i++) {
+      if (Math.hypot(cx - avatars[i].x, cz - avatars[i].z) < sep) return false;
+    }
+    return true;
+  };
+  let [rx, rz] = resolveWorldCollisions(x, z, 0.56, skipId || '');
+  if (isClear(rx, rz)) return [rx, rz];
+  const rings = [1.45, 2.35, 3.25, 4.15];
+  for (const rad of rings) {
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * Math.PI * 2 + 0.35;
+      const [tx, tz] = resolveWorldCollisions(x + Math.cos(a) * rad, z + Math.sin(a) * rad, 0.56, skipId || '');
+      if (isClear(tx, tz)) return [tx, tz];
     }
   }
   return [rx, rz];
 }
 
+window.__cereCollisionProbe = function(){
+  const activeCount = staticColliders.filter(_colliderActive).length;
+  const avs = _collectSolidAvatars('');
+  let stacked = 0;
+  for (let i = 0; i < avs.length; i++) {
+    for (let j = i + 1; j < avs.length; j++) {
+      if (Math.hypot(avs[i].x - avs[j].x, avs[i].z - avs[j].z) < 0.75) stacked++;
+    }
+  }
+  const colX = Math.cos(0.45) * 10.6, colZ = Math.sin(0.45) * 10.6;
+  const [rcx, rcz] = resolveWorldCollisions(colX, colZ, 0.48, 'probe');
+  const [rbx, rbz] = resolveWorldCollisions(-20.5, -14.5, 0.48, 'probe');
+  const [rax, raz] = resolveWorldCollisions(melActor.x, melActor.z, 0.48, 'probe');
+  return {
+    staticCount: staticColliders.length,
+    activeBiomeCount: activeCount,
+    spawnedCount: typeof spawned !== 'undefined' ? spawned.length : 0,
+    avatarCount: avs.length,
+    stackedAvatarPairs: stacked,
+    testColumnBlocked: Math.hypot(rcx - colX, rcz - colZ) >= 1.1,
+    testBuildingBlocked: Math.hypot(rbx + 20.5, rbz + 14.5) >= 2.8,
+    testAvatarBlocked: Math.hypot(rax - melActor.x, raz - melActor.z) >= 0.95,
+  };
+};
+
 function avoidCameraOcclusion(camPos, lookAt){
   const out = camPos.clone();
   for (const col of staticColliders) {
+    if (!_colliderActive(col)) continue;
     const dx = out.x - col.x, dz = out.z - col.z;
     const d = Math.hypot(dx, dz);
     if (d < col.r + 1.15 && out.y < 5.8) {
@@ -3624,8 +3836,9 @@ window.rpgFight = async function(enemyId, skillId){
   const isBossFight = String(enemyId).startsWith('boss_');
   if (dLen > 2.4) {
     const step = isBossFight ? Math.min(12.0, dLen - 2.8) : Math.min(2.2, dLen - 1.9);
-    playerX += (dx / dLen) * step;
-    playerZ += (dz / dLen) * step;
+    const [lx, lz] = resolveWorldCollisions(playerX + (dx / dLen) * step, playerZ + (dz / dLen) * step, 0.48, 'player');
+    playerX = lx;
+    playerZ = lz;
     playerY = groundHeightAt(playerX, playerZ);
     playerRotY = Math.atan2(dx, dz);
   }
@@ -3870,20 +4083,32 @@ async function refreshPlayersRoster(){
     if (!r.ok) return;
     const d = await r.json();
     const humans = d.humans || [], ai = d.ai_citizens || [];
-    // Sync real skeletal-rigged 3D avatars for other human players in the same shard!
+    // Sync real skeletal-rigged 3D avatars for other human players in the same shard (deduped & collision-separated!)
+    const activeHumanIds = new Set();
     for (let hi = 0; hi < humans.length; hi++) {
       const hp = humans[hi];
-      if (!hp || hp.user_id === activePlayerId) continue;
+      if (!hp || !hp.user_id || hp.user_id === activePlayerId) continue;
+      if (typeof _remotePeers !== 'undefined' && _remotePeers.has(hp.user_id)) continue;
+      activeHumanIds.add(hp.user_id);
+      const ang = (hi + 1) * 1.45;
+      const rawX = Number((hp.pos && hp.pos[0]) || (Math.cos(ang) * 5.8));
+      const rawZ = Number((hp.pos && hp.pos[2]) || (Math.sin(ang) * 5.8));
+      const [rx, rz] = findFreeAvatarSpot(rawX, rawZ, 'remote_' + hp.user_id, 1.35);
       if (!remotePlayerMeshes[hp.user_id]) {
         const g = new THREE.Group();
         const glb = (hi % 2 === 0) ? '/v1/media/files/lyra_npc_3d.glb' : '/v1/media/files/kael_hero_3d.glb';
         loadSkinnedCharacterGlb(glb, g, 'Idle');
-        const ang = (hi + 1) * 1.45;
-        const rx = Number((hp.pos && hp.pos[0]) || (Math.cos(ang) * 5.8));
-        const rz = Number((hp.pos && hp.pos[2]) || (Math.sin(ang) * 5.8));
         g.position.set(rx, groundHeightAt(rx, rz), rz);
         scene.add(g);
         remotePlayerMeshes[hp.user_id] = g;
+      } else {
+        remotePlayerMeshes[hp.user_id].position.set(rx, groundHeightAt(rx, rz), rz);
+      }
+    }
+    for (const uid of Object.keys(remotePlayerMeshes)) {
+      if (!activeHumanIds.has(uid) || (typeof _remotePeers !== 'undefined' && _remotePeers.has(uid))) {
+        scene.remove(remotePlayerMeshes[uid]);
+        delete remotePlayerMeshes[uid];
       }
     }
     const btn = document.getElementById('btnPlayers');
@@ -4954,7 +5179,13 @@ async function _tickMultiplayerSync(nowMs){
     const d = await r.json();
     const seen = new Set();
     for (const p of (d.peers || [])) {
+      if (!p || !p.player_id || p.player_id === activePlayerId) continue;
       seen.add(p.player_id);
+      if (remotePlayerMeshes[p.player_id]) {
+        scene.remove(remotePlayerMeshes[p.player_id]);
+        delete remotePlayerMeshes[p.player_id];
+      }
+      const [sx, sz] = findFreeAvatarSpot(Number(p.x || 0), Number(p.z || 0), 'peer_' + p.player_id, 1.35);
       let entry = _remotePeers.get(p.player_id);
       if (!entry) {
         const g = new THREE.Group();
@@ -4962,12 +5193,12 @@ async function _tickMultiplayerSync(nowMs){
         const tag = _makeQuestBadgeSprite('●', '#4ade80', p.display_name || p.player_id);
         tag.position.set(0, 2.38, 0);
         g.add(tag);
-        g.position.set(p.x, groundHeightAt(p.x, p.z), p.z);
+        g.position.set(sx, groundHeightAt(sx, sz), sz);
         scene.add(g);
-        entry = { group: g, tx: p.x, tz: p.z, tyaw: p.yaw };
+        entry = { group: g, tx: sx, tz: sz, tyaw: Number(p.yaw || 0) };
         _remotePeers.set(p.player_id, entry);
       }
-      entry.tx = Number(p.x || 0); entry.tz = Number(p.z || 0); entry.tyaw = Number(p.yaw || 0);
+      entry.tx = sx; entry.tz = sz; entry.tyaw = Number(p.yaw || 0);
     }
     for (const [pid, ent] of _remotePeers.entries()) {
       if (!seen.has(pid)) { scene.remove(ent.group); _remotePeers.delete(pid); }
@@ -5115,10 +5346,13 @@ function animate(now){
     ln.group.scale.y = 1.0 + Math.sin(tSec * 2.2 + ln.phase) * 0.022;
     drawRiggedHuman(ln.group, tSec * 1.8 + ln.phase, 0.0, dt);
   }
-  for (const ent of _remotePeers.values()) {
-    ent.group.position.x += (ent.tx - ent.group.position.x) * Math.min(1, dt * 8);
-    ent.group.position.z += (ent.tz - ent.group.position.z) * Math.min(1, dt * 8);
-    ent.group.position.y = groundHeightAt(ent.group.position.x, ent.group.position.z);
+  for (const [pid, ent] of _remotePeers.entries()) {
+    const lx = ent.group.position.x + (ent.tx - ent.group.position.x) * Math.min(1, dt * 8);
+    const lz = ent.group.position.z + (ent.tz - ent.group.position.z) * Math.min(1, dt * 8);
+    const [rx, rz] = resolveWorldCollisions(lx, lz, 0.54, 'peer_' + pid);
+    ent.group.position.x = rx;
+    ent.group.position.z = rz;
+    ent.group.position.y = groundHeightAt(rx, rz);
     ent.group.rotation.y = ent.tyaw;
   }
   _tickMultiplayerSync(now);
@@ -5193,10 +5427,13 @@ function animate(now){
     }
   }
 
-  // Roaming town NPCs (smoothly damped terrain height & yaw — zero curb popping or jitter!)
-  for (const n of townNpcs) {
+  // Roaming town NPCs (smoothly damped terrain height & yaw + full bounding-box & character collision avoidance!)
+  for (let ni = 0; ni < townNpcs.length; ni++) {
+    const n = townNpcs[ni];
+    if (!n.rig || !n.rig.visible) continue;
     n.ang += n.spd * dt;
-    const nx = Math.cos(n.ang) * n.r, nz = Math.sin(n.ang) * n.r;
+    const rawNx = Math.cos(n.ang) * n.r, rawNz = Math.sin(n.ang) * n.r;
+    const [nx, nz] = resolveWorldCollisions(rawNx, rawNz, 0.52, 'town_' + ni);
     const targetYaw = Math.atan2(nx - n.x, nz - n.z);
     let dy = targetYaw - n.rig.rotation.y;
     while (dy > Math.PI) dy -= Math.PI * 2;
@@ -5239,7 +5476,9 @@ function animate(now){
     drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (targetSteerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 7.5);
     const [nx, nz] = resolveWorldCollisions(
       drivingEnt.x + Math.sin(drivingEnt.rotY) * driveSpeed * dt,
-      drivingEnt.z + Math.cos(drivingEnt.rotY) * driveSpeed * dt
+      drivingEnt.z + Math.cos(drivingEnt.rotY) * driveSpeed * dt,
+      1.35,
+      'player'
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
     // Sunset Speedway track realism: keep Crimson GT locked cleanly onto dark asphalt (never riding outer FIA curbs!)
