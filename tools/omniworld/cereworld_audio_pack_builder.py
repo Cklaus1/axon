@@ -2,11 +2,12 @@
 """CereWorld AAA Audio & MusicGen Soundtrack Pack Builder (GPU 0 / CPU Only).
 
 Generates:
-  - 4 seamless 12-second looping zone soundtracks via GPU-0 `facebook/musicgen-medium`:
+  - Seamless 12-second looping zone soundtracks via GPU-0 `facebook/musicgen-medium`:
       * `bgm_sanctum.ogg` (Lush fantasy sanctuary harp, warm strings & flute)
       * `bgm_observatory.ogg` (Ethereal starlight celesta, warm cosmic pads & strings)
       * `bgm_bazaar.ogg` (Medieval fantasy tavern acoustic lute, guitar & light hand drum)
       * `bgm_arena.ogg` (Epic orchestral boss battle taiko war drums, brass & cello)
+      * `bgm_catacombs.ogg` (Solemn gothic cathedral dungeon pipe organ, sunken bronze bells, low cello drone)
   - 5 punchy broadband AAA Sound Effects (MusicGen + layered foley transient shaping):
       * `sfx_sword_slash.ogg` (Crisp steel whoosh + metallic ring shimmer + sub-thump)
       * `sfx_spell_cast.ogg` (Crystalline arcane chime cascade + rising resonant swoosh)
@@ -85,6 +86,10 @@ ZONE_TRACK_PROMPTS: dict[str, str] = {
     "bgm_neon_rooftop": (
         "Emotional elegiac slow analog synthesizer brass melody, warm shimmering ambient pads, haunting reflective sci-fi neo-noir rooftop finale, "
         "studio mastered"
+    ),
+    "bgm_catacombs": (
+        "Solemn dark gothic cathedral dungeon soundtrack, deep reverberant pipe organ chords, distant tolling bronze sunken bells, "
+        "moody low cello drone, Dark Souls and Hollow Knight subterranean atmosphere, wide dynamic range, studio mastered"
     ),
 }
 
@@ -581,14 +586,18 @@ def run_self_test() -> dict[str, Any]:
     # 4. Deterministic offline adaptive BGM render for all zone tracks (incl. 4 noir tracks)
     with tempfile.TemporaryDirectory(prefix="cere_bgm_st_") as td:
         bgm_res = build_bgm_pack(Path(td))
-        noir_tracks = ("bgm_neon_noir", "bgm_neon_skybridge", "bgm_neon_pursuit", "bgm_neon_rooftop")
-        checks["adaptive_bgm_noir_tracks_ok"] = (
+        zone_tracks = (
+            "bgm_neon_noir", "bgm_neon_skybridge", "bgm_neon_pursuit", "bgm_neon_rooftop",
+            "bgm_catacombs",
+        )
+        built_names = {a["name"] for a in bgm_res["assets"]}
+        checks["adaptive_bgm_zone_tracks_ok"] = (
             bgm_res["ok"]
             and len(bgm_res["assets"]) == len(ZONE_TRACK_PROMPTS)
-            and all(name in {a["name"] for a in bgm_res["assets"]} for name in noir_tracks)
+            and all(name in built_names for name in zone_tracks)
             and all(Path(a["ogg_path"]).stat().st_size > 1000 for a in bgm_res["assets"])
         )
-        if not checks["adaptive_bgm_noir_tracks_ok"]:
+        if not checks["adaptive_bgm_zone_tracks_ok"]:
             wrong_acc += 1
 
     return {

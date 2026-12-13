@@ -325,7 +325,420 @@ ASSET_SPECS: list[dict[str, Any]] = [
             "on solid #FFFFFF studio background, no pedestal, no floor shadow, no text"
         ),
     },
-]
+{
+    "id": "kuro_chef_npc",
+    "kind": "humanoid",
+    "target_height": 1.76,
+    "target_tris": 18000,
+    "seed": 6101,
+    "back_rgb": (26, 32, 54),
+    "hair_rgb": (24, 22, 26),
+    "roughness": 0.52,
+    "metallic": 0.14,
+    "prompt": (
+        "Cyberpunk neo-noir midnight ramen chef NPC in clean A-pose facing forward, "
+        "calm weathered detailed face with clear eyes, dark indigo apron over a black kimono shirt, cloth headband, "
+        "wooden ladle in hand, arms held out in clean A-pose, "
+        "legs shoulder-width apart with two cleanly separated tabi boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "dr_sera_clinic_npc",
+    "kind": "humanoid",
+    "target_height": 1.74,
+    "target_tris": 18000,
+    "seed": 6102,
+    "back_rgb": (214, 226, 236),
+    "hair_rgb": (30, 40, 54),
+    "roughness": 0.30,
+    "metallic": 0.42,
+    "prompt": (
+        "Cyberpunk chrome-clinic ripperdoc NPC woman in clean A-pose facing forward, "
+        "crisp sharp detailed face with clear eyes, glowing blue optical monocle over one eye, "
+        "sleek white-and-cyan armored lab coat over a dark matte techsuit, brushed chrome clinic trim, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated white-and-cyan boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "detective_vance_npc",
+    "kind": "humanoid",
+    "target_height": 1.84,
+    "target_tris": 18000,
+    "seed": 6103,
+    "back_rgb": (52, 52, 58),
+    "hair_rgb": (32, 28, 26),
+    "roughness": 0.60,
+    "metallic": 0.18,
+    "prompt": (
+        "Neo-noir futuristic precinct detective NPC in clean A-pose facing forward, "
+        "sharp brooding detailed face with clear eyes and strong jawline, "
+        "weathered charcoal rain trenchcoat with upturned collar and brass precinct badge pin, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated black leather boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "echo_synth_npc",
+    "kind": "humanoid",
+    "target_height": 1.75,
+    "target_tris": 18000,
+    "seed": 6104,
+    "back_rgb": (36, 92, 96),
+    "hair_rgb": (228, 232, 238),
+    "roughness": 0.24,
+    "metallic": 0.58,
+    "prompt": (
+        "Sleek futuristic fugitive bio-synth android NPC woman in clean A-pose facing forward, "
+        "expressive detailed face with clear eyes, luminous porcelain skin with silver seam lines, "
+        "translucent teal jacket over a matte silver bodysuit, glowing teal panel seams, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated pale silver boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "cyber_mech_boss",
+    "kind": "humanoid",
+    "target_height": 2.85,
+    "target_tris": 24000,
+    "seed": 6105,
+    "back_rgb": (22, 24, 30),
+    "hair_rgb": (196, 26, 34),
+    "roughness": 0.28,
+    "metallic": 0.72,
+    "prompt": (
+        "Towering cyberpunk corporate security mech enforcer boss in clean A-pose facing forward, "
+        "obsidian carbon armor plates with brushed gunmetal panel gaps, "
+        "glowing crimson visor core head, heavy hydraulic shoulder actuators, armored gauntlets and digitigrade armored legs, "
+        "arms held out in clean A-pose, legs standing wide apart with two cleanly separated heavy armored feet, flat foot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "hana_keeper_npc",
+    "kind": "humanoid",
+    "target_height": 1.70,
+    "target_tris": 18000,
+    "seed": 6201,
+    "back_rgb": (132, 148, 118),
+    "hair_rgb": (34, 30, 28),
+    "roughness": 0.70,
+    "metallic": 0.06,
+    "prompt": (
+        "Serene Japanese tea pavilion keeper NPC woman in clean A-pose facing forward, "
+        "Studio Ghibli and Ghost of Tsushima art style, warm gentle detailed face with clear eyes, "
+        "cream and sage silk kimono with vermilion maple-leaf obi sash, folded sleeves, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated wooden sandals over white tabi socks, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "kenji_artisan_npc",
+    "kind": "humanoid",
+    "target_height": 1.78,
+    "target_tris": 18000,
+    "seed": 6202,
+    "back_rgb": (58, 66, 88),
+    "hair_rgb": (180, 176, 168),
+    "roughness": 0.66,
+    "metallic": 0.10,
+    "prompt": (
+        "Traditional Japanese master stone lantern artisan NPC in clean A-pose facing forward, "
+        "calm bearded detailed face with clear eyes and weathered skin, "
+        "indigo work robe under a scuffed leather craft apron with tool loops, cloth head tie, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated straw-insulated work boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "vega_marshal_npc",
+    "kind": "humanoid",
+    "target_height": 1.80,
+    "target_tris": 18000,
+    "seed": 6301,
+    "back_rgb": (26, 26, 30),
+    "hair_rgb": (212, 172, 48),
+    "roughness": 0.34,
+    "metallic": 0.40,
+    "prompt": (
+        "Championship motorsport track director pit marshal NPC in clean A-pose facing forward, "
+        "confident detailed face with clear eyes and dark aviator sunglasses, "
+        "sleek matte-black and gold track marshal jacket with race director badge, broadcast radio headset, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated black marshal boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "torque_tuner_npc",
+    "kind": "humanoid",
+    "target_height": 1.78,
+    "target_tris": 18000,
+    "seed": 6302,
+    "back_rgb": (146, 32, 40),
+    "hair_rgb": (30, 28, 32),
+    "roughness": 0.56,
+    "metallic": 0.22,
+    "prompt": (
+        "Street racing master garage tuner NPC in clean A-pose facing forward, "
+        "friendly grinning detailed face with clear eyes, tuning goggles resting on forehead, "
+        "oil-stained crimson-and-carbon patchwork pit coveralls with utility tool belt, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated steel-toe work boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "ash_peddler_npc",
+    "kind": "humanoid",
+    "target_height": 1.72,
+    "target_tris": 18000,
+    "seed": 6401,
+    "back_rgb": (48, 44, 42),
+    "hair_rgb": (168, 122, 54),
+    "roughness": 0.72,
+    "metallic": 0.20,
+    "prompt": (
+        "Dark fantasy gothic relic trader NPC in clean A-pose facing forward, "
+        "weathered detailed face with clear eyes beneath a veiled hood, "
+        "tattered charcoal traveling cloak with bronze lantern satchels and iron relic clasps, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated iron-shod leather boots, flat boot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "catacomb_bell_boss",
+    "kind": "humanoid",
+    "target_height": 2.90,
+    "target_tris": 24000,
+    "seed": 6402,
+    "back_rgb": (56, 42, 34),
+    "hair_rgb": (158, 92, 208),
+    "roughness": 0.46,
+    "metallic": 0.68,
+    "prompt": (
+        "Towering dark fantasy drowned cathedral bell guardian boss in clean A-pose facing forward, "
+        "corroded bronze-and-obsidian gothic plate armor with cracked crown helm, "
+        "glowing amethyst crystal core in the chest, massive rusted pauldrons and heavy armored greaves, "
+        "arms held out in clean A-pose, legs standing wide apart with two cleanly separated armored sabaton feet, flat foot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "obsidian_drake_boss",
+    "kind": "humanoid",
+    "target_height": 2.75,
+    "target_tris": 24000,
+    "seed": 6501,
+    "back_rgb": (30, 26, 30),
+    "hair_rgb": (236, 148, 42),
+    "roughness": 0.40,
+    "metallic": 0.55,
+    "prompt": (
+        "Towering armored dragonkin wyvern raid boss in clean A-pose facing forward, upright draconic humanoid stance, "
+        "obsidian volcanic scales with glowing molten-amber chest fissures, horned draconic head with swept crest, "
+        "swept folded wings framing the torso, heavy clawed arms and digitigrade armored legs, "
+        "arms held out in clean A-pose, legs standing wide apart with two cleanly separated clawed feet, flat foot soles, "
+        "standing straight facing directly forward, centered full body head to toe, "
+        "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "spinner9_flying_car",
+    "kind": "vehicle",
+    "target_length": 4.8,
+    "target_tris": 14000,
+    "seed": 6601,
+    "back_rgb": (18, 22, 30),
+    "hair_rgb": (36, 214, 236),
+    "roughness": 0.22,
+    "metallic": 0.70,
+    "prompt": (
+        "Sleek angular twin-ducted futuristic flying police interceptor hovercar, three-quarter side view, "
+        "matte-obsidian carbon hull with sharp faceted paneling, glowing cyan intake turbines under the flanks, "
+        "amber forward headlights, lifted ducted fan rotors with no landing gear contact, "
+        "centered horizontally, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "cedar_river_skiff",
+    "kind": "vehicle",
+    "target_length": 4.4,
+    "target_tris": 8000,
+    "seed": 6602,
+    "back_rgb": (124, 92, 58),
+    "hair_rgb": (240, 214, 168),
+    "roughness": 0.64,
+    "metallic": 0.08,
+    "prompt": (
+        "Traditional handcrafted Japanese curved cedar wooden river boat skiff, three-quarter side view, "
+        "warm honey cedar plank hull with visible hand-forged iron rib bands, "
+        "gently curved upturned bow and stern, warm glowing paper bow lantern on a slender pole, "
+        "two wooden stowage crates amidships, centered horizontally, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "neon_katana_weapon",
+    "kind": "landmark",
+    "target_height": 1.35,
+    "target_tris": 4800,
+    "seed": 6701,
+    "back_rgb": (24, 28, 34),
+    "hair_rgb": (52, 222, 248),
+    "roughness": 0.26,
+    "metallic": 0.62,
+    "prompt": (
+        "High-tech cyberpunk thermal katana sword prop, straight vertical front elevation, "
+        "blade pointing up, matte carbon fiber wrapped hilt with brushed titanium guard and cyan filament coil, "
+        "glowing cyan-edged plasma blade with dark thermal core, "
+        "centered vertically, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "cinder_halberd_weapon",
+    "kind": "landmark",
+    "target_height": 2.15,
+    "target_tris": 5200,
+    "seed": 6702,
+    "back_rgb": (32, 30, 32),
+    "hair_rgb": (246, 138, 42),
+    "roughness": 0.44,
+    "metallic": 0.58,
+    "prompt": (
+        "Dark fantasy gothic forged obsidian iron halberd polearm prop, straight vertical front elevation, "
+        "axe head pointing up, glowing molten ember runes running along the curved axe blade, "
+        "blackened iron socket, riveted leather-wrapped shaft with bronze counterweight spike, "
+        "centered vertically, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "koto_instrument_prop",
+    "kind": "landmark",
+    "target_height": 1.65,
+    "target_tris": 4200,
+    "seed": 6703,
+    "back_rgb": (58, 36, 30),
+    "hair_rgb": (214, 62, 48),
+    "roughness": 0.48,
+    "metallic": 0.12,
+    "prompt": (
+        "Ornate lacquered dark cedar Japanese thirteen-string koto musical instrument prop, front elevation, "
+        "polished deep cedar body with subtle gold makie inlay borders, "
+        "thirteen ivory movable bridges in a precise row, thin silk strings, vermilion silk tassels hanging from the ends, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "cyber_vending_prop",
+    "kind": "landmark",
+    "target_height": 2.35,
+    "target_tris": 5200,
+    "seed": 6704,
+    "back_rgb": (44, 48, 56),
+    "hair_rgb": (236, 62, 198),
+    "roughness": 0.38,
+    "metallic": 0.48,
+    "prompt": (
+        "Detailed cyberpunk neon street beverage vending machine kiosk prop, straight front elevation, "
+        "weathered brushed steel chassis with riveted panels and scuffed kickplate, "
+        "glowing backlit cyan-and-magenta drink display window with rows of cans, "
+        "coin slot, chrome delivery tray and side cable conduit, "
+        "centered vertically, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "neon_ramen_kiosk_3d",
+    "kind": "landmark",
+    "target_height": 4.8,
+    "target_tris": 9500,
+    "seed": 6801,
+    "back_rgb": (158, 34, 34),
+    "hair_rgb": (248, 196, 72),
+    "roughness": 0.54,
+    "metallic": 0.28,
+    "prompt": (
+        "Detailed cyberpunk Japanese midnight street noodle ramen kiosk stall structure, front elevation, "
+        "curved dark tiled awning canopy over a weathered wooden counter with stool rail, "
+        "glowing red paper lanterns hung in a row, stacked ceramic bowls and steam vents, "
+        "neon signboard panels and rooftop exhaust ducts, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "speedway_pit_garage_3d",
+    "kind": "landmark",
+    "target_height": 5.6,
+    "target_tris": 8500,
+    "seed": 6802,
+    "back_rgb": (28, 30, 36),
+    "hair_rgb": (188, 34, 44),
+    "roughness": 0.42,
+    "metallic": 0.52,
+    "prompt": (
+        "Modern AAA motorsport paddock pit garage bay structure, front elevation, "
+        "wide carbon-and-crimson racing canopy roof with structural trusses, "
+        "rolled brushed steel shutter door frame, stacked tire racks and red tool cabinets inside the bay, "
+        "overhead telemetry light bars and telemetry screen masts, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "catacomb_altar_3d",
+    "kind": "landmark",
+    "target_height": 6.2,
+    "target_tris": 8500,
+    "seed": 6803,
+    "back_rgb": (74, 70, 78),
+    "hair_rgb": (164, 96, 214),
+    "roughness": 0.62,
+    "metallic": 0.30,
+    "prompt": (
+        "Dark Souls gothic carved stone cathedral shrine altar structure, front elevation, "
+        "massive weathered grey stone masonry plinth with carved ribbed relief, "
+        "giant glowing faceted amethyst crystal suspended between cracked stone rib arches, "
+        "paired iron braziers with amber flame bowls flanking the altar, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "fantasy_village_cottage_3d",
+    "kind": "landmark",
+    "target_height": 6.4,
+    "target_tris": 8500,
+    "seed": 6804,
+    "back_rgb": (104, 100, 94),
+    "hair_rgb": (66, 78, 104),
+    "roughness": 0.66,
+    "metallic": 0.10,
+    "prompt": (
+        "Stylized AAA medieval fantasy timber-framed stone cottage house, front elevation, "
+        "Genshin Impact and Witcher 3 art direction, "
+        "steep slate shingle gabled roof with carved bargeboards, tall stone chimney with mortar detail, "
+        "warm glowing leaded glass windows, exposed dark oak timber framing over pale stone walls, "
+        "small wooden porch with plank steps, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},]
 
 
 class HunyuanFactorySafetyError(ValueError):
@@ -1399,8 +1812,6 @@ def build_sculpted_glbs(
     specs = [s for s in ASSET_SPECS if not only_ids or s["id"] in only_ids]
     t0 = time.perf_counter()
     worker_out = _run_gpu0_sculpt_worker(specs, refs_dir, force=force)
-    tight_map = {m["id"]: tuple(m.get("tight_bbox") or m["bbox"]) for m in worker_out["meshes"]}
-    back_tight_map = {m["id"]: tuple(m["back_tight_bbox"]) for m in worker_out["meshes"] if m.get("back_tight_bbox")}
 
     built: list[dict[str, Any]] = []
     for sp in specs:
@@ -1408,15 +1819,17 @@ def build_sculpted_glbs(
         with np.load(refs_dir / f"{aid}_mesh.npz") as npz:
             verts, faces = npz["verts"], npz["faces"]
         studio_img = Image.open(refs_dir / f"{aid}_studio.png").convert("RGB")
-        bx0, by0, bx1, by1 = tight_map.get(aid, (0, 0, studio_img.width, studio_img.height))
-        crop = studio_img.crop((bx0, by0, bx1, by1))
+        # Tight-crop the white studio margin exactly like repack_pbr_webp() so the
+        # sculpt fills the atlas quadrant. The raw Hunyuan tight bbox keeps the soft
+        # white-grey gradient halo, which bleed_foreground_over_white() then smears
+        # across the costume as a white-grey wash on freshly sculpted GLBs.
+        crop = _tight_crop_studio_rgb(studio_img)
 
+        # Humanoids always pass back_crop=None (matching repack_pbr_webp()): cached
+        # _studio_back.png renders are frequently front-facing, so reusing them stamps
+        # a second face/visor/chestplate onto the back UV quadrant. Clean hair_rgb +
+        # back_rgb panels are used for every humanoid instead.
         back_crop = None
-        back_png = refs_dir / f"{aid}_studio_back.png"
-        if back_png.exists():
-            bimg = Image.open(back_png).convert("RGB")
-            bbx0, bby0, bbx1, bby1 = back_tight_map.get(aid, (0, 0, bimg.width, bimg.height))
-            back_crop = bimg.crop((bbx0, bby0, bbx1, bby1))
 
         is_hum = sp["kind"] == "humanoid"
         is_landmark = sp["kind"] == "landmark"
