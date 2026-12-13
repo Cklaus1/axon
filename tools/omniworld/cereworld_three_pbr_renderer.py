@@ -894,7 +894,7 @@ canopyLoInst.receiveShadow = true; canopyHiInst.receiveShadow = true;
   const c = new THREE.Color();
   for (let i = 0; i < TREE_COUNT; i++) {
     const ang = (i / TREE_COUNT) * Math.PI * 2 + (rnd() - 0.5) * 0.14;
-    const rad = 22.0 + rnd() * 34.0;
+    const rad = _initWorldId === "sunset_speedway" ? (44.0 + rnd() * 20.0) : (22.0 + rnd() * 34.0);
     const x = Math.cos(ang) * rad;
     const z = Math.sin(ang) * rad;
     let tx = x, tz = z;
@@ -1149,7 +1149,7 @@ try {
 updateEquippedWeaponVisual(savedHeroWeapon);
 
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
-const _GLB_VER = '20261213w5';
+const _GLB_VER = '20261213w7';
 const playerRig = new THREE.Group();
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
@@ -1194,7 +1194,7 @@ const contactShadowTex = (function(){
   const t = new THREE.CanvasTexture(cv);
   return t;
 })();
-const contactShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.92 });
+const contactShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.56 });
 const contactShadowGeo = new THREE.PlaneGeometry(1.55, 1.55);
 contactShadowGeo.rotateX(-Math.PI / 2);
 const contactShadowsInst = new THREE.InstancedMesh(contactShadowGeo, contactShadowMat, 12);
@@ -1551,8 +1551,8 @@ function buildEnemy3D(enemy){
   if (enemy.is_boss) {
     // Pulsing crimson Boss Ground Telegraph Ring
     const bossTelegraphRing = new THREE.Mesh(
-      new THREE.RingGeometry(1.85, 2.45, 36),
-      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.76, side: THREE.DoubleSide })
+      new THREE.RingGeometry(2.15, 2.34, 36),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.38, side: THREE.DoubleSide })
     );
     bossTelegraphRing.rotation.x = -Math.PI / 2;
     bossTelegraphRing.position.y = 0.09;
@@ -1651,23 +1651,27 @@ function spawnSlashArcVfx(origin, rotY, colorHex){
 
 function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
   const g = new THREE.Group();
-  const coreMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending });
-  const core = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 12), coreMat);
+  const dir = new THREE.Vector3().subVectors(toPos, fromPos);
+  const angle = Math.atan2(dir.x, dir.z);
+  const pitch = Math.atan2(dir.y, Math.sqrt(dir.x * dir.x + dir.z * dir.z));
+  // Elongated comet-lance core
+  const coreMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.14, 1.35, 10), coreMat);
+  core.rotation.x = Math.PI / 2;
   g.add(core);
-  const haloMat = new THREE.MeshBasicMaterial({ color: colorHex || 0x38f8d8, transparent: true, opacity: 0.24, depthWrite: false, blending: THREE.AdditiveBlending });
-  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.36 * 1.85, 12, 12), haloMat);
-  g.add(halo);
-  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.62, 16), ringMat);
-  ring.rotation.x = -Math.PI * 0.5;
-  ring.position.z = -0.18;
+  // Slim star ring
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.22, 0.34, 16), ringMat);
+  ring.rotation.x = -Math.PI / 2;
   g.add(ring);
   g.position.copy(fromPos);
+  g.rotation.y = angle;
+  g.rotation.x = -pitch;
   scene.add(g);
   activeVfx.push({ kind: 'proj', mesh: g, from: fromPos.clone(), to: toPos.clone(), age: 0, maxAge: 0.44 });
 }
 
-function spawnHitSparksVfx(pos, colorHex){
+function spawnHitSparksVfx(pos, colorHex, skipPillar){
   const col = colorHex || 0xfde047;
   const N = 48;
   const arr = new Float32Array(N * 3);
@@ -1687,23 +1691,14 @@ function spawnHitSparksVfx(pos, colorHex){
 
   // Expanding ground impact shockwave ring (Elden Ring / Hades hit feedback!)
   const shock = new THREE.Mesh(
-    new THREE.RingGeometry(0.95, 1.95, 32),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.65, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.RingGeometry(0.55, 0.88, 28),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   shock.rotation.x = -Math.PI / 2;
   shock.position.set(pos.x, pos.y + 0.16, pos.z);
   shock.scale.setScalar(0.35);
   scene.add(shock);
   activeVfx.push({ kind: 'shockwave', mesh: shock, age: 0, maxAge: 0.45 });
-
-  // Sleek translucent energy flash (replaces harsh towering pillar)
-  const pillar = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.06, 0.28, 2.0, 14, 1, true),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.22, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
-  );
-  pillar.position.set(pos.x, pos.y + 1.0, pos.z);
-  scene.add(pillar);
-  activeVfx.push({ kind: 'pillar', mesh: pillar, age: 0, maxAge: 0.44 });
 
   // Dynamic arena flash light illuminating boss armor & obsidian stone!
   combatFlashLight.color.setHex(col);
@@ -2300,6 +2295,7 @@ function enterVehicle(ent){
   const dn = document.getElementById('driveName');
   if (dn) dn.textContent = ent.label || 'Crimson GT Coupe';
   showToast('Driving ' + (ent.label || 'Vehicle') + ': W/S gas & reverse, A/D steer, Space brake, F/Esc exit.', {});
+  document.body.classList.add('driving-mode');
   if (typeof reportEngageEvent === 'function') reportEngageEvent('drive_vehicle');
 }
 window.driveLastBuilt = function(){
@@ -2315,6 +2311,7 @@ window.exitVehicle = function(){
   driveSpeed = 0;
   const bar = document.getElementById('driveBar');
   if (bar) bar.classList.remove('visible');
+  document.body.classList.remove('driving-mode');
 };
 
 // ---------------------------------------------------------------------------
@@ -2847,6 +2844,17 @@ window.rpgInteractNearest = function(){
   }
   if (best) window.rpgInteract(best.object_id);
   else showToast('Walk closer to a glowing chest, ore vein, herb, obelisk, or inn hearth and press E!', {});
+};
+window.triggerDodgeRoll = function(){
+  playHeroClip('DodgeJump');
+  playFootstep();
+  const dx = -Math.sin(yaw), dz = -Math.cos(yaw);
+  const [nx, nz] = resolveWorldCollisions(playerX + dx * 2.6, playerZ + dz * 2.6);
+  playerX = nx; playerZ = nz; playerY = groundHeightAt(playerX, playerZ);
+  playerRotY = Math.atan2(dx, dz);
+  goalTarget = [playerX, playerY + 1.4, playerZ];
+  spawnHitSparksVfx(new THREE.Vector3(playerX, playerY + 0.4, playerZ), 0x5eead4, true);
+  camShake = 0.12;
 };
 window.rpgFight = async function(enemyId, skillId){
   const sk = skillId || 'aether_slash';
@@ -3961,7 +3969,7 @@ function animate(now){
 
   // Player WASD / Virtual Joystick or Vehicle Driving
   if (drivingEnt) {
-    if (keys['w'] || keys['arrowup'] || touchMoveY < -0.2) driveSpeed = Math.min(26, driveSpeed + 22 * dt);
+    if (keys['w'] || keys['arrowup'] || touchMoveY < -0.2) driveSpeed = Math.min(keys['shift'] ? 42 : 34, driveSpeed + (keys['shift'] ? 42 : 36) * dt);
     else if (keys['s'] || keys['arrowdown'] || touchMoveY > 0.2) driveSpeed = Math.max(-9, driveSpeed - 15 * dt);
     else driveSpeed *= Math.pow(0.62, dt);
     if (keys[' ']) driveSpeed *= Math.pow(0.02, dt);
@@ -3989,14 +3997,24 @@ function animate(now){
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
     yaw += dYaw * Math.min(1, dt * 4.5);
     goalTarget = [nx, carY + 1.35, nz];
-    // Glowing nitro exhaust sparks at speed
+    // Glowing nitro exhaust sparks at speed (no pillar, tight twin amber/cyan)
     if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 6) !== Math.floor((tSec - dt) * 6)) {
       const exX = nx - Math.sin(drivingEnt.rotY) * 2.15;
       const exZ = nz - Math.cos(drivingEnt.rotY) * 2.15;
-      spawnHitSparksVfx(new THREE.Vector3(exX, carY + 0.42, exZ), driveSpeed > 14 ? 0x38bdf8 : 0xff7b1a);
+      spawnHitSparksVfx(new THREE.Vector3(exX, carY + 0.35, exZ), driveSpeed > 20 ? 0x38bdf8 : 0xff7b1a, true);
     }
     const spEl = document.getElementById('driveSpeed');
     if (spEl) spEl.textContent = Math.round(Math.abs(driveSpeed) * 9.5) + ' km/h';
+    // Gear indicator G1-G6
+    const gearEl = document.getElementById('driveGear');
+    if (gearEl) {
+      const absSpd = Math.abs(driveSpeed);
+      const gear = absSpd < 6 ? 1 : absSpd < 12 ? 2 : absSpd < 18 ? 3 : absSpd < 24 ? 4 : absSpd < 30 ? 5 : 6;
+      gearEl.textContent = 'G' + gear;
+    }
+    // Boost fill bar
+    const boostEl = document.getElementById('driveBoostFill');
+    if (boostEl) boostEl.style.width = Math.min(100, Math.round(Math.abs(driveSpeed) / 42 * 100)) + '%';
   } else {
     let mvX = 0, mvZ = 0;
     const fwdX = -Math.sin(yaw), fwdZ = -Math.cos(yaw);

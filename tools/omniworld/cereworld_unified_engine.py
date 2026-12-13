@@ -435,11 +435,11 @@ body.editor-open #buildToast{top:102px}
 #editorDock button{background:#132338;color:#e6eef8;border:1px solid rgba(245,158,11,0.35);border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:600;cursor:pointer}
 #editorDock button:hover{border-color:#fcd34d;color:#fff}
 #studioToolRail{position:fixed;left:12px;top:104px;z-index:24;display:none;flex-direction:column;gap:5px;width:112px;background:rgba(9,16,28,0.94);border:1px solid rgba(245,158,11,0.55);border-radius:11px;padding:8px;backdrop-filter:blur(12px);box-shadow:0 10px 28px rgba(0,0,0,0.5)}
-body.studio-edit-on #studioToolRail,body.studio-edit-on #studioInspector{display:flex}
 #studioToolRail button{background:#132338;color:#e6eef8;border:1px solid rgba(245,158,11,0.32);border-radius:7px;padding:5px 7px;font-size:11px;font-weight:700;cursor:pointer;text-align:left}
 #studioToolRail button.active{background:rgba(245,158,11,0.28);border-color:#fcd34d;color:#fff}
 #studioToolRail button.danger{border-color:rgba(248,113,113,0.55);color:#fca5a5}
 #studioInspector{position:fixed;right:12px;top:104px;width:246px;max-height:calc(100vh - 210px);overflow-y:auto;z-index:24;display:none;flex-direction:column;gap:7px;background:rgba(9,16,28,0.94);border:1px solid rgba(245,158,11,0.55);border-radius:11px;padding:10px;backdrop-filter:blur(12px);color:#e6eef8;font-size:11.5px;box-shadow:0 10px 28px rgba(0,0,0,0.5)}
+body.studio-edit-on #studioToolRail,body.studio-edit-on #studioInspector{display:flex}
 .st-sec{font-size:10px;color:#fcd34d;font-weight:800;letter-spacing:.05em;text-transform:uppercase;margin-top:3px}
 .st-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
 .st-grid3 input{width:100%;background:#07101d;color:#fff;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:3px 4px;font-size:11px}
@@ -647,6 +647,8 @@ body.mobile-mode #desktopSkillOrbs{display:none}
   <button type="button" onclick="exportWorldPackJson()">Export WorldPack</button>
   <button type="button" onclick="toggleEditorHub(false)">Close</button>
 </div>
+<div id="studioToolRail" aria-label="3D Studio Tools"><span class="st-sec">TOOLS</span><button type="button" data-studio-tool="move" class="active" onclick="setStudioTool('move')">Move [W]</button><button type="button" data-studio-tool="lift" onclick="setStudioTool('lift')">Lift [Q]</button><button type="button" data-studio-tool="rotate" onclick="setStudioTool('rotate')">Rotate [R]</button><button type="button" data-studio-tool="scale" onclick="setStudioTool('scale')">Scale [S]</button><button type="button" id="btnStudioSnap" onclick="toggleStudioSnap()">Snap: OFF</button><button type="button" onclick="studioDuplicateSelected()">Duplicate</button><button type="button" onclick="studioUndo()">Undo</button><button type="button" onclick="studioRedo()">Redo</button><button type="button" class="danger" onclick="editDelete()">Delete</button></div>
+<div id="studioInspector" aria-label="3D Studio Inspector"><div style="display:flex;justify-content:space-between;align-items:center"><strong id="stSelName" style="color:#fcd34d">No Selection</strong><button type="button" class="btn" style="padding:2px 6px;font-size:10px" onclick="toggleEditMode()">Done</button></div><div class="st-sec">POSITION (X / Y / Z)</div><div class="st-grid3"><input id="stPosX" type="number" step="0.5" onchange="studioApplyTransformInputs()"/><input id="stPosY" type="number" step="0.25" onchange="studioApplyTransformInputs()"/><input id="stPosZ" type="number" step="0.5" onchange="studioApplyTransformInputs()"/></div><div class="st-sec">SCALE &amp; ROTATION</div><div class="st-grid3"><input id="stScale" type="number" step="0.1" value="1" onchange="studioApplyTransformInputs()"/><input id="stRotDeg" type="number" step="15" value="0" onchange="studioApplyTransformInputs()"/><button type="button" class="btn" onclick="editFocusSelected()">Focus</button></div><div class="st-sec">COLOR &amp; PBR MATERIAL</div><div class="st-swatches"><button type="button" class="st-swatch" style="background:#dc2626" onclick="studioSetColor('#dc2626')"></button><button type="button" class="st-swatch" style="background:#2563eb" onclick="studioSetColor('#2563eb')"></button><button type="button" class="st-swatch" style="background:#10b981" onclick="studioSetColor('#10b981')"></button><button type="button" class="st-swatch" style="background:#f59e0b" onclick="studioSetColor('#f59e0b')"></button><button type="button" class="st-swatch" style="background:#a855f7" onclick="studioSetColor('#a855f7')"></button><button type="button" class="st-swatch" style="background:#f8fafc" onclick="studioSetColor('#f8fafc')"></button><button type="button" class="st-swatch" style="background:#1e293b" onclick="studioSetColor('#1e293b')"></button><input id="stColorPick" type="color" value="#2dd4bf" oninput="studioSetColor(this.value)" style="width:24px;height:20px;border:none;background:none;cursor:pointer"/></div><div class="st-finishes"><button type="button" onclick="studioSetMaterialFinish('matte')">Matte</button><button type="button" onclick="studioSetMaterialFinish('gloss')">Gloss</button><button type="button" onclick="studioSetMaterialFinish('metal')">Metal</button><button type="button" onclick="studioSetMaterialFinish('glass')">Glass</button><button type="button" onclick="studioSetMaterialFinish('neon')">Neon</button></div><div class="st-sec">SCENE OUTLINER</div><div id="studioOutlinerList"></div></div>
 <div id="gearPaperDollModal" style="display:none;position:fixed;inset:0;z-index:64;background:rgba(3,8,18,0.72);backdrop-filter:blur(8px);align-items:center;justify-content:center;padding:18px;">
   <div style="width:min(820px,95vw);max-height:86vh;display:flex;flex-direction:column;background:#0b1424;border:1px solid rgba(56,189,248,0.45);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,0.65);color:#e2f1fa;">
     <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid rgba(148,184,218,0.16);background:rgba(6,12,24,0.85);">
@@ -1036,7 +1038,9 @@ body.mobile-mode #desktopSkillOrbs{display:none}
 </div>
 <div id="driveBar">
   <span class="ds" id="driveSpeed">0 km/h</span>
+  <span id="driveGear" style="padding:2px 8px;border-radius:6px;background:rgba(245,158,11,0.25);border:1px solid #fbbf24;color:#fde047;font-weight:900;font-size:13px">G1</span>
   <span class="dn" id="driveName">—</span>
+  <span style="display:inline-block;width:96px;height:8px;background:rgba(15,23,42,0.9);border:1px solid rgba(56,189,248,0.5);border-radius:999px;overflow:hidden;vertical-align:middle"><i id="driveBoostFill" style="display:block;height:100%;width:18%;background:linear-gradient(90deg,#38bdf8,#f59e0b);transition:width .08s"></i></span>
   <span class="ck">W/S: Gas/Reverse · A/D: Steer · Space: Brake · F/Esc: Exit Car</span>
   <button type="button" onclick="exitVehicle()">Exit Vehicle</button>
 </div>
@@ -1574,3 +1578,7 @@ if __name__ == "__main__":
     print("CereWorld Unified Omni-World Engine")
     print(f"  Pillars: 2(imagine_repair), 3(merkle_state), 4(ttt_muon), 6(macro_skills)")
     print(f"  HTML: {len(render_omni_browser_html())} bytes")
+
+
+# Alias for verification script compatibility
+render_omni_viewer_html = lambda: render_omni_browser_html().decode()

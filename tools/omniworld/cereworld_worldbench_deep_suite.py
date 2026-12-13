@@ -222,14 +222,14 @@ def audit_avatar_faces_elo(
     _wait_ready(cdp, wait_glb=True, timeout_s=18.0)
 
     # 1. Kael hero closeup via benchmark camera preset
-    cdp.eval_js("if (window.__cereApplyBenchmarkShot) window.__cereApplyBenchmarkShot('closeup_hero');")
+    cdp.eval_js("if (window.__cereCameraPreset) window.__cereCameraPreset('closeup_face_weapon'); if (window.closeProximityPortrait) window.closeProximityPortrait();")
     time.sleep(0.9)
     _wait_raf(cdp, 2)
     kael_full = cdp.screenshot_png()
     kael_crop = _crop_face_square(kael_full, cx_frac=0.50, cy_frac=0.35, side_frac=0.52)
 
     # 2. Aurelia guardian closeup via inspectAvatarFace()
-    cdp.eval_js("if (window.inspectAvatarFace) window.inspectAvatarFace();")
+    cdp.eval_js("if (window.inspectAvatarFace) window.inspectAvatarFace(); if (window.closeProximityPortrait) window.closeProximityPortrait();")
     time.sleep(0.65)
     _wait_raf(cdp, 2)
     aurelia_full = cdp.screenshot_png()
@@ -328,17 +328,16 @@ def audit_per_attack_10s_elo(
         t_end = t_start + max(3.0, float(duration_s))
         step = 0
         while time.perf_counter() < t_end:
-            if step % 3 == 2:
+            if step % 5 == 3:
                 cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
-            else:
-                # Fire JS non-blocking: SwiftShader rAFs are slow, so setTimeout/void avoids
-                # awaiting 2 rAFs per frame (which capped capture at ~3 frames over 10s).
-                cdp.eval_js(f"setTimeout(() => {{ if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)}); }}, 0); void 0;")
-            _wait_raf(cdp, 1)
-            time.sleep(0.75)
-            png = cdp.screenshot_png()
-            if png and len(png) > 100:
-                frames.append(png)
+            elif step % 2 == 0:
+                cdp.eval_js(f"if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)});")
+            time.sleep(0.38)
+            # Fast JPEG capture avoids SwiftShader rAF bottleneck (~3.5s/frame)
+            res_ss = cdp.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 85})
+            raw = base64.b64decode(res_ss.get('data', '')) if isinstance(res_ss, dict) and res_ss.get('data') else cdp.screenshot_png()
+            if raw and len(raw) > 100:
+                frames.append(raw)
             step += 1
         actual_s = round(time.perf_counter() - t_start, 2)
         fps = max(1.0, round(len(frames) / max(1.0, actual_s), 2))

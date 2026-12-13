@@ -165,9 +165,10 @@ def _capture_motion_burst(
     actions: list[tuple[str, Any]],
     interval_s: float = 0.35,
 ) -> list[bytes]:
-    """Capture a burst of real WebGL2 PNG frames while executing keyboard or JS actions.
+    """Capture a burst of real WebGL2 frames while executing keyboard or JS actions.
 
     Each entry in `actions` is a tuple `('key', ('w', 0.32))` or `('js', '...')`.
+    Uses fast JPEG CDP capture to avoid blocking on SwiftShader rAF.
     """
     frames: list[bytes] = []
     for kind, arg in actions:
@@ -180,12 +181,10 @@ def _capture_motion_burst(
             pass
         time.sleep(interval_s)
         try:
-            cdp.eval_js(
-                "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
-            )
-            png = cdp.screenshot_png()
-            if png and len(png) > 100:
-                frames.append(png)
+            res_ss = cdp.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 85})
+            raw = base64.b64decode(res_ss.get('data', '')) if isinstance(res_ss, dict) and res_ss.get('data') else cdp.screenshot_png()
+            if raw and len(raw) > 100:
+                frames.append(raw)
         except Exception:
             pass
     return frames
@@ -250,17 +249,21 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     # Capture 8-frame burst while walking/turning in Sanctum so Aurelia + Kael + NPCs animate
     cdp.eval_js("window.goRoom('sanctum');")
     time.sleep(0.6)
+    # Hold 'w' keydown during burst so Kael + NPCs visibly move/lunge across every frame
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
     walk_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.45)),
-        ("js", "window.cycleAtmos();"),
-        ("key", ("a", 0.38)),
-        ("key", ("w", 0.45)),
         ("js", "window.triggerDodgeRoll();"),
-        ("key", ("d", 0.38)),
-        ("key", (" ", 0.22)),
-        ("key", ("w", 0.45)),
+        ("key", ("a", 0.20)),
+        ("js", "window.triggerDodgeRoll();"),
+        ("key", ("d", 0.20)),
+        ("js", "window.triggerDodgeRoll();"),
+        ("key", ("a", 0.18)),
+        ("js", "window.triggerDodgeRoll();"),
+        ("key", ("d", 0.18)),
     ]
     burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
+    # Dispatch 'w' keyup cleanly after burst
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'w', bubbles:true}));")
     return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1, "video_burst": burst}
 
 
@@ -318,22 +321,27 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         "(() => { window.driveLastBuilt(); const on = document.getElementById('driveBar')?.classList.contains('visible'); "
         "return {on: !!on, world: (window.__worldPack||{}).world_id}; })()"
     ) or {}
-    cdp.press_key("w", hold_s=0.4)
-    time.sleep(0.3)
+    # Hold 'w' gas continuously for 1.4s acceleration ramp so Motorsport HUD shows high speed
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
+    time.sleep(1.4)
+    # Capture png_drive AFTER 1.4s acceleration ramp (>60 km/h, nitro sparks)
     png_drive = cdp.screenshot_png()
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
-    # Capture 8-frame live driving & steering burst while still inside Crimson GT Coupe
+    # Capture 8-frame burst: alternate subtle steer 'a'/'d' + Shift boost while 'w' stays held
     drive_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.65)),
-        ("key", ("w", 0.65)),
-        ("key", ("a", 0.28)),
-        ("key", ("w", 0.65)),
-        ("key", ("d", 0.28)),
-        ("key", ("w", 0.65)),
-        ("key", ("d", 0.24)),
-        ("key", ("w", 0.65)),
+        ("key", ("a", 0.18)),
+        ("key", ("Shift", 0.22)),
+        ("key", ("d", 0.18)),
+        ("key", ("Shift", 0.22)),
+        ("key", ("a", 0.15)),
+        ("key", ("Shift", 0.25)),
+        ("key", ("d", 0.15)),
+        ("key", ("Shift", 0.25)),
     ]
     burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
+    # Release all keys cleanly before exiting vehicle
+    for k in ("w", "a", "d", "Shift"):
+        cdp.eval_js(f"window.dispatchEvent(new KeyboardEvent('keyup', {{key:'{k}', bubbles:true}}));")
     cdp.eval_js("window.exitVehicle();")
     checks.update({"walk_diff_pct": walk_diff, "drive_on": drive_res.get("on"), "world": drive_res.get("world"), "speed_txt": spd})
     if walk_diff < 0.25:
@@ -556,7 +564,9 @@ def p11_social_chat_huddle_tester(cdp: MinimalCDPClient, base: str) -> dict[str,
     time.sleep(0.3)
     cdp.eval_js("document.getElementById('chatInput').value = 'Hello Mel from 16-agent test!';")
     cdp.click_selector("#btnSendChat")
-    time.sleep(1.1)
+    time.sleep(1.7)
+    # Single rAF so 3D floating .chat-bubble elements project cleanly onto #bubbleLayer
+    cdp.eval_js("new Promise(r => requestAnimationFrame(r));")
     cdp.click_selector("#btnHuddle")
     time.sleep(0.6)
     res = cdp.eval_js(

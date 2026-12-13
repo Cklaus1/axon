@@ -411,7 +411,12 @@ def project_uvs_and_autoskin(
     if is_humanoid:
         u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
         v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        face_is_back = fn_unit[:, 2] < -0.18
+        face_cz = (v0p[:, 2] + v1p[:, 2] + v2p[:, 2]) / 3.0
+        face_cy = (v0p[:, 1] + v1p[:, 1] + v2p[:, 1]) / 3.0
+        z_mid = 0.5 * (float(vmin2[2]) + float(vmax2[2]))
+        head_face = (face_cy / max(float(vmax2[1]), 1e-4)) >= 0.80
+        face_is_back = (fn_unit[:, 2] < -0.18) & (face_cz < z_mid)
+        face_is_back = np.where(head_face, (fn_unit[:, 2] < -0.35) & (face_cz < z_mid - 0.05 * span_z), face_is_back)
         u_front = 0.02 + u_local * 0.46
         u_back = 0.52 + u_local * 0.46
     else:
