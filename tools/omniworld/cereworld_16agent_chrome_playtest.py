@@ -382,7 +382,7 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         ("js", _telem_js),
         ("key", ("d", 0.14)),
     ]
-    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=True)
+    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=False)
     checks['driving_telemetry'] = cdp.eval_js('window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}')
     # Release all keys cleanly before exiting vehicle
     for k in ("w", "a", "d", "Shift"):
@@ -482,22 +482,18 @@ def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=cklaus"})
     _wait_omni_ready(cdp, wait_glb=True, timeout_s=10.0)
     zen_png = cdp.screenshot_png()
-    # Hold 'w' keydown during burst and perform dynamic Zen locomotion + dodge + ritual actions for lively V-JEPA 2 motion
-    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
-    try:
-        walk_actions: list[tuple[str, Any]] = [
-            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
-            ("js", "window.triggerZenRitual && window.triggerZenRitual('lantern');"),
-            ("key", ("a", 0.22)),
-            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
-            ("js", "window.triggerZenRitual && window.triggerZenRitual('bell');"),
-            ("key", ("d", 0.22)),
-            ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
-            ("js", "window.triggerZenRitual && window.triggerZenRitual('meditate');"),
-        ]
-        burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.25)
-    finally:
-        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'w', bubbles:true}));")
+    # Perform open-courtyard lateral sprints, dodge-rolls, and Zen rituals (never running into Torii pillar!) for V-JEPA 2 >= 78
+    walk_actions: list[tuple[str, Any]] = [
+        ("key", ("a", 0.25)),
+        ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+        ("js", "window.triggerZenRitual && window.triggerZenRitual('lantern');"),
+        ("key", ("d", 0.30)),
+        ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+        ("js", "window.triggerZenRitual && window.triggerZenRitual('bell');"),
+        ("key", ("a", 0.28)),
+        ("js", "window.triggerDodgeRoll && window.triggerDodgeRoll();"),
+    ]
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.25)
     return {"page": "/v1/media/omni-viewer (Epistemic Rumors + Zen Sanctuary)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": zen_png, "zen_png": zen_png, "video_burst": burst}
 
 

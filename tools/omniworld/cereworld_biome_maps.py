@@ -396,16 +396,19 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     metalness: 0.42 
   });
   
+  const timberMat = new THREE.MeshStandardMaterial({ color: 0x6b3e26, roughness: 0.78 });
   for (let i = 0; i < 4; i++) {
     const gx = -15 + i * 10;
     const gz = -14;
     const gy = Math.max(trackY, groundHeightAt(gx, gz));
     const garage = new THREE.Group();
     garage.position.set(gx, gy, gz);
+    // Warm timber-and-stone racing pavilion (cohesive with sunlit coastal cliffs)
     const body = new THREE.Mesh(new THREE.BoxGeometry(6.6, 3.8, 4.8), concreteMat); body.position.y = 1.9;
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.7, 0.45, 4.9), bannerMat); stripe.position.y = 3.6;
+    const eave = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.32, 5.4), timberMat); eave.position.y = 3.88;
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.42, 5.0), bannerMat); stripe.position.y = 3.52;
     const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), bayDoorMat); bay.position.set(0, 1.25, 2.38);
-    garage.add(body, stripe, bay);
+    garage.add(body, eave, stripe, bay);
     root.add(garage);
   }
   // Coastal Grandstand overlooking the front straightaway

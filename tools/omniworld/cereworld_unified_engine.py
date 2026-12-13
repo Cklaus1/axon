@@ -460,9 +460,9 @@ body.studio-edit-on #studioToolRail,body.studio-edit-on #studioInspector{display
 #chatBox{position:fixed;left:14px;bottom:112px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px;transition:bottom .16s ease}
 body.editor-open #chatBox{bottom:158px}
 #engagePanel{position:fixed;left:14px;top:56px;width:348px;max-height:calc(100vh - 130px);overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
-body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 375px)}
+body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 440px)}
 body.editor-open #engagePanel,body.editor-open #gameDrawer{top:102px;max-height:calc(100vh - 210px)}
-body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{max-height:calc(100vh - 455px)}
+body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{max-height:calc(100vh - 510px)}
 #engagePanel.open{display:block}
 .eg-sec{font-size:10.5px;color:#fcd34d;font-weight:800;letter-spacing:.05em;margin:10px 0 5px;text-transform:uppercase}
 .eg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;background:rgba(15,27,46,0.72);border:1px solid rgba(148,163,184,0.14);border-radius:7px;margin-bottom:5px}
@@ -546,7 +546,7 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 .topbar .brand,.topbar button,.topbar a,.topbar select,.action-dock button{text-shadow:0 1px 3px rgba(0,0,0,0.85)}
 .topbar .brand{background:rgba(8,14,26,0.72);border:1px solid rgba(251,191,36,0.38);border-radius:5px;padding:2px 8px;color:#fde68a;font-size:11px;letter-spacing:0.9px;text-shadow:0 1px 4px rgba(0,0,0,0.95)}
 .topbar button,.topbar a,.topbar select,.action-dock button{background:linear-gradient(180deg,rgba(12,18,30,0.78),rgba(6,10,18,0.84)) !important;backdrop-filter:blur(6px);border:1px solid rgba(251,191,36,0.30) !important;border-radius:5px !important;color:#f8fafc !important;font-size:10px;padding:3px 7px !important;letter-spacing:0.3px;box-shadow:inset 0 1px 0 rgba(255,235,180,0.10),0 2px 6px rgba(0,0,0,0.45) !important}
-#cereVoiceFbBtn{top:46px !important;right:14px !important;bottom:auto !important;opacity:0.22;font-size:9.5px;padding:2px 7px;transition:opacity .15s ease}
+#cereVoiceFbBtn{top:auto !important;bottom:10px !important;right:14px !important;opacity:0.20;font-size:9px;padding:2px 6px;transition:opacity .15s ease}
 #cereVoiceFbBtn:hover{opacity:1.0}
 .cd-flash{animation:cdPulse 0.45s ease}
 @keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}
@@ -561,7 +561,7 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
 body.mobile-mode #desktopSkillOrbs{display:none}
 body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none !important}
-#gameHudPill{background:linear-gradient(180deg,rgba(10,16,28,0.72),rgba(6,10,18,0.82));border:1px solid rgba(251,191,36,0.34);border-top:1.5px solid rgba(251,191,36,0.62);box-shadow:0 4px 16px rgba(0,0,0,0.48);border-radius:8px;padding:6px 11px;flex-wrap:wrap;max-width:268px;gap:4px 8px}
+#gameHudPill{background:linear-gradient(90deg,rgba(8,14,26,0.52),rgba(8,14,26,0.18)) !important;border:none !important;border-left:2px solid rgba(251,191,36,0.68) !important;box-shadow:none !important;border-radius:4px;padding:5px 10px;max-width:255px}
 #gameHudPill .gh-hp{color:#ffffff;font-weight:800;font-size:11px;text-shadow:0 1px 4px rgba(0,0,0,0.9)}
 #gameHudPill .gh-hp-bar{height:9px;width:155px;border:1px solid rgba(251,191,36,0.45);border-radius:999px;background:rgba(10,18,32,0.80)}
 #gameHudPill .gh-hp-bar>i{background:linear-gradient(90deg,#059669,#34d399 60%,#fbbf24)}

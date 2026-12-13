@@ -1269,6 +1269,8 @@ const townNpcs = [
 for (const n of townNpcs) {
   n.y = groundHeightAt(n.x, n.z);
   n.rig.position.set(n.x, n.y, n.z);
+  // Keep Zen Sanctuary peaceful & uncluttered (hide medieval roaming knights there)
+  n.rig.visible = (_initWorldId !== 'zen_sanctuary');
   scene.add(n.rig);
   loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }
@@ -1537,42 +1539,23 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
   underShadow.position.y = 0.03;
   carWrap.add(underShadow);
-  // (b) Recessed matte-black rear diffuser + two wide dark rear tire cylinders
-  const diffuserMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.92, metalness: 0.05 });
-  const diffuser = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.18, 0.55), diffuserMat);
-  diffuser.position.set(0, 0.22, -1.85);
-  carWrap.add(diffuser);
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x111114, roughness: 0.88, metalness: 0.04 });
-  for (const tx of [-0.78, 0.78]) {
-    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.22, 12), tireMat);
+  // Wave 19B: expose sculpted wide rear tires & glowing dual chrome exhaust tips (no oversized flat black diffuser slab or static cones!)
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.85, metalness: 0.06 });
+  for (const tx of [-0.82, 0.82]) {
+    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 14), tireMat);
     tire.rotation.z = Math.PI / 2;
-    tire.position.set(tx, 0.32, -1.7);
+    tire.position.set(tx, 0.36, -1.55);
     carWrap.add(tire);
   }
-  // (c) Twin feathered additive plasma nitro exhaust plumes (soft white-cyan core fading to translucent amber tip)
-  const plasmaTex = (function(){
-    const cv = document.createElement('canvas'); cv.width = 64; cv.height = 128;
-    const ctx = cv.getContext('2d');
-    const g = ctx.createLinearGradient(0, 128, 0, 0);
-    g.addColorStop(0.0, 'rgba(224,248,255,0.95)');
-    g.addColorStop(0.28, 'rgba(56,189,248,0.75)');
-    g.addColorStop(0.65, 'rgba(251,146,60,0.38)');
-    g.addColorStop(1.0, 'rgba(251,146,60,0.0)');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 64, 128);
-    return new THREE.CanvasTexture(cv);
-  })();
-  const flameMat = new THREE.MeshBasicMaterial({ map: plasmaTex, color: 0xffffff, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
-  const flameGeo = new THREE.ConeGeometry(0.16, 0.95, 10, 1, true);
-  const flameL = new THREE.Mesh(flameGeo, flameMat.clone());
-  flameL.position.set(-0.38, 0.28, -2.28);
-  flameL.rotation.x = -Math.PI * 0.5;
-  const flameR = new THREE.Mesh(flameGeo, flameMat.clone());
-  flameR.position.set(0.38, 0.28, -2.28);
-  flameR.rotation.x = -Math.PI * 0.5;
-  carWrap.add(flameL, flameR);
-  const flameMeshes = [flameL, flameR];
-  carWrap.userData.flameMeshes = flameMeshes;
-  starterCar.flameMeshes = flameMeshes;
+  const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false });
+  for (const ex of [-0.36, 0.36]) {
+    const tip = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.10, 12), tipMat);
+    tip.position.set(ex, 0.28, -2.08);
+    tip.rotation.y = Math.PI;
+    carWrap.add(tip);
+  }
+  carWrap.userData.flameMeshes = [];
+  starterCar.flameMeshes = [];
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
   cachedCarTemplate = carWrap.clone(true);
@@ -2073,10 +2056,10 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 
 const ROOMS = {
-  sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.45, 0.6],   d: 12.8, y: 0.08, p: 0.24, px: -2.2, pz: 5.4 },
+  sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.65, 0.6],   d: 14.2, y: 0.08, p: 0.20, px: -2.2, pz: 5.4 },
   observatory: { name: 'Starlight Observatory', t: [18, 5.2, 14],    d: 22.0, y: -0.65, p: 0.20, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.5, 14],   d: 11.2, y: 0.42, p: 0.20, px: -15.5, pz: 11.0 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.5, 14],   d: 10.5, y: -1.15, p: 0.22, px: -16.0, pz: 12.0 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -3281,12 +3264,16 @@ window.rpgFight = async function(enemyId, skillId){
   const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0x34d399 : 0xff7b1a);
   if (sk === 'emerald_mend') {
     const selfV = new THREE.Vector3(playerX, playerY, playerZ);
-    // Wave 17B: radiant multi-ring emerald-gold healing spiral + sparkling golden motes around Kael
-    spawnSlashArcVfx(selfV.clone().add(new THREE.Vector3(0, 0.35, 0)), playerRotY, 0x34d399);
-    spawnSlashArcVfx(selfV.clone().add(new THREE.Vector3(0, 1.15, 0)), playerRotY + 1.2, 0xfde047);
-    spawnSlashArcVfx(selfV.clone().add(new THREE.Vector3(0, 1.85, 0)), playerRotY - 0.9, 0x5eead4);
-    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 0.8, 0)), 0x34d399, false);
-    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.5, 0)), 0xfde047, true);
+    // Wave 19B: radiant vertical translucent emerald-gold healing aura pillar + rising sparkling golden motes around Kael
+    const healPillar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.88, 1.12, 3.8, 20, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+    );
+    healPillar.position.set(playerX, playerY + 1.9, playerZ);
+    scene.add(healPillar);
+    activeVfx.push({ kind: 'pillar', mesh: healPillar, age: 0, maxAge: 0.68 });
+    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 0.7, 0)), 0x34d399, false);
+    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.6, 0)), 0xfde047, true);
     spawnFloatingDamage(selfV, '+95 HP', 'heal');
   } else if (sk === 'star_bolt') {
     spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), 0x38bdf8);
@@ -3535,7 +3522,7 @@ function appendChatMessage(m){
     const ts = Number(m.ts || 0);
     const fresh = !ts || ((Date.now() / 1000) - ts) < 12;
     if (!fresh) return;
-    const durMs = Math.max(2, Number(cfg.bubble_duration_s || 6)) * 1000;
+    const durMs = Math.max(12, Number(cfg.bubble_duration_s || 12)) * 1000;
     for (let i = liveBubbles.length - 1; i >= 0; i--) {
       if (liveBubbles[i].sender_id === m.sender_id) liveBubbles.splice(i, 1);
     }
@@ -4080,21 +4067,27 @@ const RIG_GLB_MAP = {
 };
 const _livingNpcs3D = [];
 function _makeQuestBadgeSprite(symbol, bgHex, label){
+  // Wave 19B: frameless pure-text AAA RPG nameplate with crisp drop shadow & tiny gold diamond (no chunky dark pill box!)
   const cv = document.createElement('canvas');
-  cv.width = 174; cv.height = 76;
+  cv.width = 180; cv.height = 64;
   const ctx = cv.getContext('2d');
-  ctx.fillStyle = 'rgba(7,14,28,0.84)';
-  ctx.beginPath(); ctx.roundRect(10, 38, 155, 30, 9); ctx.fill();
-  ctx.strokeStyle = 'rgba(251,191,36,0.38)'; ctx.lineWidth = 1.5; ctx.stroke();
-  ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 13px system-ui,sans-serif'; ctx.textAlign = 'center';
-  ctx.fillText(String(label || 'NPC').slice(0, 18), 87, 58);
+  ctx.shadowColor = 'rgba(0,0,0,0.92)';
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 1.5;
   ctx.fillStyle = bgHex || '#fbbf24';
-  ctx.beginPath(); ctx.arc(87, 19, 15, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#07101f'; ctx.font = '900 19px system-ui,sans-serif';
-  ctx.fillText(symbol || '!', 87, 26);
+  ctx.beginPath();
+  ctx.moveTo(90, 6); ctx.lineTo(99, 17); ctx.lineTo(90, 28); ctx.lineTo(81, 17); ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#07101f'; ctx.font = '900 12px system-ui,sans-serif'; ctx.textAlign = 'center';
+  ctx.shadowBlur = 0;
+  ctx.fillText(symbol || '!', 90, 21);
+  ctx.shadowColor = 'rgba(0,0,0,0.95)';
+  ctx.shadowBlur = 5;
+  ctx.fillStyle = '#f8fafc'; ctx.font = '700 15px system-ui,sans-serif';
+  ctx.fillText(String(label || 'NPC').slice(0, 18), 90, 48);
   const tex = new THREE.CanvasTexture(cv);
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
-  sp.scale.set(1.36, 0.60, 1);
+  sp.scale.set(1.02, 0.38, 1);
   return sp;
 }
 window.speakNpcVoice = async function(text, voiceId){
@@ -4181,7 +4174,7 @@ window.spawnLivingNpc3D = function(npc, optPos){
       // Single lightweight gold '!' Quest Beacon floating above Melete's Sanctum dais (keeps total draw calls <= 150!)
       if (melNpc) {
         const mb = _makeQuestBadgeSprite('!', '#fbbf24', melNpc.name);
-        mb.position.set(melActor.x, melActor.y + 2.45, melActor.z);
+        mb.position.set(melActor.x, melActor.y + 1.98, melActor.z);
         mb.userData.livingNpc = melNpc;
         scene.add(mb);
       }
@@ -4560,6 +4553,19 @@ function animate(now){
   const activePos = drivingEnt ? { x: drivingEnt.x, z: drivingEnt.z } : { x: playerX, z: playerZ };
   updateWorldBiomeMap(dt, tSec, activePos, drivingEnt ? driveSpeed : 0, !!drivingEnt, _handleRaceEvent);
   const rState = getActiveRaceState();
+  // Wave 19B: guaranteed load-order-safe swap of Speedway rivalCar primitive with real sculpted sapphire-blue GLB clone
+  if (_initWorldId === 'sunset_speedway' && rState && rState.rivalCar && rState.rivalCar.userData.isPrimitivePlaceholder && cachedCarTemplate) {
+    const rc = cachedCarTemplate.clone(true);
+    rc.traverse((o) => {
+      if (o.isMesh && o.material && o.material.color && o.material.color.r > 0.45 && o.material.color.g < 0.35) {
+        o.material = o.material.clone();
+        o.material.color.setHex(0x1d4ed8);
+      }
+    });
+    rState.rivalCar.clear();
+    rState.rivalCar.add(rc);
+    rState.rivalCar.userData.isPrimitivePlaceholder = false;
+  }
   if (rState) {
     const rEl = document.getElementById('raceHudText');
     if (rEl) rEl.textContent = `LAP ${rState.lap} · CP ${rState.checkpointIndex}/${rState.totalCheckpoints} · ${rState.lapTimeSec.toFixed(1)}s · DRIFT ${rState.driftScore}`;
@@ -4689,8 +4695,8 @@ function animate(now){
     drivingEnt.obj3d.position.set(drivingEnt.x, carY, drivingEnt.z);
     drivingEnt.obj3d.rotation.y = drivingEnt.rotY;
     drivingEnt.obj3d.rotation.z = drivingEnt.leanZ || 0;
-    // Dynamic speed-linked FOV kick
-    const wantFov = 52 + Math.min(16, Math.abs(driveSpeed) * 0.48);
+    // Dynamic speed-linked FOV kick (exhilarating high-speed warp 54 -> 74 deg)
+    const wantFov = 54 + Math.min(20, Math.abs(driveSpeed) * 0.56);
     if (Math.abs(camera.fov - wantFov) > 0.05) {
       camera.fov += (wantFov - camera.fov) * Math.min(1, dt * 6.0);
       camera.updateProjectionMatrix();
@@ -4709,11 +4715,12 @@ function animate(now){
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
     yaw += dYaw * Math.min(1, dt * 4.5);
     goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
-    // Glowing nitro exhaust sparks at speed (tight rearward twin burst, never floating above roof)
-    if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 6) !== Math.floor((tSec - dt) * 6)) {
-      const exX = drivingEnt.x - Math.sin(drivingEnt.rotY) * 2.15;
-      const exZ = drivingEnt.z - Math.cos(drivingEnt.rotY) * 2.15;
-      spawnCarExhaustVfx(exX, carY + 0.30, exZ, drivingEnt.rotY, driveSpeed);
+    // Vivid dual-tailpipe additive nitro exhaust streams at speed (no static grey cones!)
+    if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 16) !== Math.floor((tSec - dt) * 16)) {
+      const bX = -Math.sin(drivingEnt.rotY) * 2.15, bZ = -Math.cos(drivingEnt.rotY) * 2.15;
+      const rX = Math.cos(drivingEnt.rotY) * 0.36, rZ = -Math.sin(drivingEnt.rotY) * 0.36;
+      spawnCarExhaustVfx(drivingEnt.x + bX - rX, carY + 0.30, drivingEnt.z + bZ - rZ, drivingEnt.rotY, driveSpeed);
+      spawnCarExhaustVfx(drivingEnt.x + bX + rX, carY + 0.30, drivingEnt.z + bZ + rZ, drivingEnt.rotY, driveSpeed);
     }
     const spEl = document.getElementById('driveSpeed');
     if (spEl) spEl.textContent = Math.round(Math.abs(driveSpeed) * 9.5) + ' km/h';
