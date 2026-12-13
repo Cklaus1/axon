@@ -169,10 +169,16 @@ class Qwen4CereWorldGraftMoE(nn.Module):
         self.ood_B = nn.Parameter(torch.zeros(d_hidden, rank))
 
     def dynamics(self, h: torch.Tensor, tok_next: torch.Tensor | None = None,
-                 ood: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                 ood: bool = False, sensory_bus=None,
+                 sensory_slots: Dict[str, torch.Tensor] | None = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """h_t -> z_t [256] -> (delta_h, h_next, z_t). Scale-invariant top-2 sparse routing.
         When tok_next is given, z_t is conditioned on the hashed action-token embedding
-        (tok_next % 4096) with weight 0.5."""
+        (tok_next % 4096) with weight 0.5. When sensory_bus + sensory_slots are provided,
+        fuses active Audio/Motion/Geo3D/Telemetry slots into h_t with exact 0.0 drift when empty."""
+        if sensory_bus is not None and sensory_slots:
+            h_3d = h.unsqueeze(1) if h.ndim == 2 else h
+            h_fused, _ = sensory_bus.fuse_into_hidden(h_3d, sensory_slots)
+            h = h_fused.squeeze(1) if h.ndim == 2 else h_fused
         rms = h.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-4)
         hn = self.in_norm(h)
         z_state = self.proj(hn)                # [B, d_latent]

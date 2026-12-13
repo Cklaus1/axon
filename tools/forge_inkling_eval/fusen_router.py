@@ -8164,6 +8164,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_specialists_status()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"specialists/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory-bus/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereomni_sensory_bus import get_sensory_bus_status  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_sensory_bus_status()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cereworld/sensory-bus/status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/rsi/summary":
                 try:
                     _ensure_omniworld_path()
@@ -10594,6 +10601,29 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"audio/taste: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/cereworld/sensory-bus/encode", "/v1/cereworld/sensory-bus/forecast"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereomni_sensory_bus import SensorySafetyError, assert_safe_text, run_slot_via_venv  # type: ignore[import-not-found]
+                    payload = dict(body) if isinstance(body, dict) else {}
+                    if self.path.endswith("/forecast"):
+                        payload["slot"] = "telemetry"
+                    assert_safe_text(json.dumps(payload))
+                    res = run_slot_via_venv(payload)
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except SensorySafetyError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cereworld/sensory-bus: {exc}"}).encode("utf-8"))
                 return
             elif self.path in (
                 "/v1/omnisurface/os-depth/remote-input",
