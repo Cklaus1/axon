@@ -371,18 +371,15 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     # gentle 'd' curve nudges so the car rockets the oval with nitro flames across all 10 frames.
     _telem_js = "window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}"
     drive_actions: list[tuple[str, Any]] = [
-        ("js", _telem_js),
-        ("key", ("d", 0.14)),
-        ("js", _telem_js),
-        ("key", ("d", 0.14)),
-        ("js", _telem_js),
-        ("key", ("d", 0.14)),
-        ("js", _telem_js),
-        ("key", ("d", 0.14)),
-        ("js", _telem_js),
-        ("key", ("d", 0.14)),
+        # W20: alternate lateral drift sweeps at 300+ km/h for high V-JEPA 2 motion
+        ("key", ("d", 0.18)), ("js", _telem_js),
+        ("key", ("a", 0.14)), ("js", _telem_js),
+        ("key", ("d", 0.20)), ("js", _telem_js),
+        ("key", ("a", 0.16)), ("js", _telem_js),
+        ("key", ("d", 0.18)), ("js", _telem_js),
+        ("key", ("a", 0.18)), ("js", _telem_js),
     ]
-    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=False)
+    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=True)
     checks['driving_telemetry'] = cdp.eval_js('window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}')
     # Release all keys cleanly before exiting vehicle
     for k in ("w", "a", "d", "Shift"):

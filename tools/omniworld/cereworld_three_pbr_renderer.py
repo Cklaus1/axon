@@ -1852,12 +1852,12 @@ if (_initWorldId === 'aethergate_frontier') {
     window._obsOrreryRing.rotation.x = Math.PI * 0.5;
     scene.add(window._obsOrreryRing);
     // (b) Ironhaven Bazaar Market Pavilion: 3 striped canopies + 6 amber lanterns (2 instanced meshes)
-    const bx = -18, bz = 14, by = groundHeightAt(bx, bz);
+    const bx = -15, bz = -13, by = groundHeightAt(bx, bz);
     const canopyGeo = new THREE.ConeGeometry(1.7, 1.2, 4);
     const canopyMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0x7f1d1d, emissiveIntensity: 0.3, roughness: 0.55, metalness: 0.15 });
     const canopyInst = new THREE.InstancedMesh(canopyGeo, canopyMat, 3);
     const co = new THREE.Object3D();
-    [-21, -18, -15].forEach((cx, i) => { co.position.set(cx, by + 2.6, bz); co.rotation.y = Math.PI * 0.25; co.updateMatrix(); canopyInst.setMatrixAt(i, co.matrix); });
+    [-18, -15, -12].forEach((cx, i) => { co.position.set(cx, by + 2.6, bz); co.rotation.y = Math.PI * 0.25; co.updateMatrix(); canopyInst.setMatrixAt(i, co.matrix); });
     canopyInst.instanceMatrix.needsUpdate = true;
     scene.add(canopyInst);
     // 6 wooden support posts under canopies (1 instanced mesh, +1 draw call)
@@ -1865,14 +1865,14 @@ if (_initWorldId === 'aethergate_frontier') {
     const postInst = new THREE.InstancedMesh(postGeo, matWood, 6);
     const po = new THREE.Object3D();
     let pi = 0;
-    for (const cx of [-21, -18, -15]) { for (const cz of [12.8, 15.2]) { po.position.set(cx, by + 1.2, cz); po.updateMatrix(); postInst.setMatrixAt(pi++, po.matrix); } }
+    for (const cx of [-18, -15, -12]) { for (const cz of [-14.6, -11.4]) { po.position.set(cx, by + 1.2, cz); po.updateMatrix(); postInst.setMatrixAt(pi++, po.matrix); } }
     postInst.instanceMatrix.needsUpdate = true;
     scene.add(postInst);
     const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
     const lanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.18, 8, 8), lanternMat, 6);
     const lo = new THREE.Object3D();
     let li = 0;
-    for (const cx of [-21, -18, -15]) { for (const cz of [12.4, 15.4]) { lo.position.set(cx, by + 1.9, cz); lo.updateMatrix(); lanternInst.setMatrixAt(li++, lo.matrix); } }
+    for (const cx of [-18, -15, -12]) { for (const cz of [-14.6, -11.4]) { lo.position.set(cx, by + 1.9, cz); lo.updateMatrix(); lanternInst.setMatrixAt(li++, lo.matrix); } }
     lanternInst.instanceMatrix.needsUpdate = true;
     scene.add(lanternInst);
   }
@@ -1948,7 +1948,8 @@ function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
 }
 
 function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
-  const N = 14;
+  // W20: boosted particle count & size with vivid cyan-amber flames + golden tire-drift sparks at >80 km/h
+  const N = Math.abs(speed) > 8.5 ? 22 : 14;
   const arr = new Float32Array(N * 3);
   const vels = [];
   const backX = -Math.sin(rotY), backZ = -Math.cos(rotY);
@@ -1961,8 +1962,9 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-  const col = speed > 20 ? 0x38bdf8 : 0xff7b1a;
-  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: 0.34, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const col = Math.abs(speed) > 16 ? 0x38bdf8 : 0xff9f1c;
+  const sz = Math.abs(speed) > 8.5 ? 0.52 : 0.34;
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
   activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.38 });
 }
@@ -2057,9 +2059,9 @@ if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 
 
 const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.65, 0.6],   d: 14.2, y: 0.08, p: 0.20, px: -2.2, pz: 5.4 },
-  observatory: { name: 'Starlight Observatory', t: [18, 5.2, 14],    d: 22.0, y: -0.65, p: 0.20, px: 14.0, pz: 10.0 },
+  observatory: { name: 'Starlight Observatory', t: [18, 4.4, 14],    d: 23.0, y: -0.65, p: 0.18, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-18, 2.5, 14],   d: 10.5, y: -1.15, p: 0.22, px: -16.0, pz: 12.0 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.2, -13],   d: 11.5, y: 0.55, p: 0.22, px: -12.5, pz: -10.5 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -4071,6 +4073,12 @@ function _makeQuestBadgeSprite(symbol, bgHex, label){
   const cv = document.createElement('canvas');
   cv.width = 180; cv.height = 64;
   const ctx = cv.getContext('2d');
+  // W20: soft dark translucent radial backdrop glow behind label text for readability
+  const grad = ctx.createRadialGradient(90, 38, 4, 90, 38, 70);
+  grad.addColorStop(0, 'rgba(5,10,20,0.58)');
+  grad.addColorStop(1, 'rgba(5,10,20,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 28, 180, 36);
   ctx.shadowColor = 'rgba(0,0,0,0.92)';
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 1.5;
@@ -4603,6 +4611,29 @@ function animate(now){
     melGroup.rotation.y += dYaw * Math.min(1, dt * 2.4);
     melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 1.9) * 0.014, 1.0);
     melGroup.position.y = melActor.y + Math.sin(tSec * 1.9) * 0.008;
+    // W20: lively visible skeletal idle so Aurelia breathes/sways visibly
+    drawRiggedHuman(melGroup, tSec * 1.4, 0.0, dt);
+  }
+
+  // W20: Boss Korrath & Arena Champions — dynamic skeletal combat stance so bosses never freeze
+  for (const boss of rpgEnemyMeshes) {
+    const bones = (boss && boss.userData && boss.userData.bones) || (boss && boss.children && boss.children[0] && boss.children[0].userData && boss.children[0].userData.bones);
+    if (!bones) continue;
+    const bPhase = tSec * 1.4;
+    // ArmR dynamic combat sway
+    if (bones.ArmR) bones.ArmR.rotation.x = Math.sin(bPhase * 1.2) * 0.18 - 0.06;
+    if (bones.ArmR) bones.ArmR.rotation.z = Math.cos(bPhase * 0.9) * 0.12;
+    // Torso breathing sway
+    if (bones.Torso) bones.Torso.rotation.x = Math.sin(bPhase * 0.7) * 0.04;
+    // Head subtle look
+    if (bones.Head) bones.Head.rotation.y = Math.sin(bPhase * 0.5) * 0.10;
+    // Periodic weapon raise every ~4s
+    const raiseT = (bPhase % 4.0);
+    if (raiseT < 0.6 && bones.ArmR) bones.ArmR.rotation.x -= (0.6 - raiseT) * 0.8;
+    // Brighten combatFlashLight on player hits (intensity decay handled elsewhere)
+    if (boss.userData._hitFlash && combatFlashLight) {
+      combatFlashLight.intensity = Math.max(combatFlashLight.intensity, 7.0);
+    }
   }
 
   // Roaming town NPCs (smoothly damped terrain height & yaw — zero curb popping or jitter!)

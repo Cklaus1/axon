@@ -396,7 +396,7 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;gap:9px;background:linear-gradient(180deg,rgba(12,20,36,0.88),rgba(6,12,24,0.9));border:1px solid rgba(250,204,21,0.22);border-top:1px solid rgba(250,204,21,0.34);border-radius:999px;padding:6px 14px;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
+#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;background:linear-gradient(180deg,rgba(10,16,28,0.82),rgba(6,10,18,0.88)) !important;border:1px solid rgba(251,191,36,0.40) !important;border-top:1.5px solid rgba(251,191,36,0.68) !important;border-radius:999px !important;padding:6px 14px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:9px !important;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
 body.editor-open #gameHudPill{bottom:62px}
 #gameHudPill .gh-hp{color:#4ade80;font-weight:700;text-shadow:0 0 8px rgba(74,222,128,0.45)}
 #gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 3px rgba(0,0,0,0.5)}
@@ -457,10 +457,10 @@ body.studio-edit-on #studioToolRail,body.studio-edit-on #studioInspector{display
 .pl-acts button{background:#0b1a2e;color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer}
 .pl-acts button:hover{border-color:#2dd4bf;color:#fff}
 .pl-acts button.mod{border-color:rgba(248,113,113,0.45);color:#fca5a5}
-#chatBox{position:fixed;left:14px;bottom:112px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px;transition:bottom .16s ease}
-body.editor-open #chatBox{bottom:158px}
+#chatBox{position:fixed;left:14px;bottom:68px;width:336px;z-index:25;display:none;flex-direction:column;background:rgba(8,14,26,0.90);border:1px solid rgba(45,212,191,0.38);border-radius:11px;padding:8px 10px;backdrop-filter:blur(10px);color:#e6eef8;font-size:12px;transition:bottom .16s ease}
+body.editor-open #chatBox{bottom:114px}
 #engagePanel{position:fixed;left:14px;top:56px;width:348px;max-height:calc(100vh - 130px);overflow-y:auto;z-index:26;display:none;background:rgba(8,15,28,0.95);border:1px solid rgba(250,204,21,0.45);border-radius:12px;padding:12px;backdrop-filter:blur(12px);color:#e6eef8;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,0.55)}
-body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 440px)}
+body.chat-open #engagePanel,body.chat-open #gameDrawer{max-height:calc(100vh - 395px)}
 body.editor-open #engagePanel,body.editor-open #gameDrawer{top:102px;max-height:calc(100vh - 210px)}
 body.editor-open.chat-open #engagePanel,body.editor-open.chat-open #gameDrawer{max-height:calc(100vh - 510px)}
 #engagePanel.open{display:block}
@@ -561,7 +561,6 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
 body.mobile-mode #desktopSkillOrbs{display:none}
 body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none !important}
-#gameHudPill{background:linear-gradient(90deg,rgba(8,14,26,0.52),rgba(8,14,26,0.18)) !important;border:none !important;border-left:2px solid rgba(251,191,36,0.68) !important;box-shadow:none !important;border-radius:4px;padding:5px 10px;max-width:255px}
 #gameHudPill .gh-hp{color:#ffffff;font-weight:800;font-size:11px;text-shadow:0 1px 4px rgba(0,0,0,0.9)}
 #gameHudPill .gh-hp-bar{height:9px;width:155px;border:1px solid rgba(251,191,36,0.45);border-radius:999px;background:rgba(10,18,32,0.80)}
 #gameHudPill .gh-hp-bar>i{background:linear-gradient(90deg,#059669,#34d399 60%,#fbbf24)}
@@ -572,6 +571,7 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}
 }
+body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-events:none;background:radial-gradient(ellipse 120% 80% at 50% 50%,transparent 55%,rgba(251,191,36,0.06) 72%,rgba(255,255,255,0.10) 88%,transparent 100%),conic-gradient(from 0deg at 50% 50%,transparent 0deg,rgba(255,255,255,0.03) 10deg,transparent 20deg,transparent 90deg,rgba(255,255,255,0.02) 100deg,transparent 110deg,transparent 180deg,rgba(255,255,255,0.03) 190deg,transparent 200deg,transparent 270deg,rgba(255,255,255,0.02) 280deg,transparent 290deg,transparent 360deg);opacity:1;transition:opacity 0.4s ease}
 </style></head><body>
 <canvas id="canvas"></canvas>
 <div id="combatVfxLayer"></div>
