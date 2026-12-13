@@ -8171,6 +8171,13 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_sensory_bus_status()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cereworld/sensory-bus/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerepack-omni/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cerepack_omni_builder import get_cerepack_omni_status  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_cerepack_omni_status()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cereworld/cerepack-omni/status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/omnisurface/rsi/summary":
                 try:
                     _ensure_omniworld_path()

@@ -523,6 +523,54 @@ def extract_all_slots(*, force: bool = False) -> dict[str, Any]:
 # Live GPU-0 Native Encoders (Zero external pip deps)
 # ---------------------------------------------------------------------------
 PROJECTORS_CKPT = NVME_SLOTS_ROOT / "sensory_bus_projectors_v1.pt"
+CEREPACK_V3_SENSORY = Path(
+    os.environ.get(
+        "CEREPACK_V3_OMNI",
+        "/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v3-omni",
+    )
+) / "sensory_bus"
+
+
+def _load_slot_state_dict(slot: str, weights_name: str | None = None) -> tuple[dict[str, "Any"], str]:
+    """Load slot weights, preferring verified FP8/BF16 `cerepack-v3-omni` bundle with automatic BF16 NVMe fallback."""
+    import torch
+    from safetensors.torch import load_file
+
+    spec = SLOT_SPECS[slot]
+    fname = weights_name or spec["weights_file"]
+    cp_man = CEREPACK_V3_SENSORY / "sensory_manifest.json"
+    cp_w = CEREPACK_V3_SENSORY / spec["nvme_dir"].name / fname
+    source = "nvme_bf16"
+    wpath = spec["nvme_dir"] / fname
+
+    if cp_man.is_file() and cp_w.is_file():
+        try:
+            if json.loads(cp_man.read_text()).get("verified"):
+                wpath = cp_w
+                source = "cerepack_v3_omni_fp8" if slot in ("audio", "motion", "geo3d", "pose") else "cerepack_v3_omni_bf16"
+        except Exception:
+            pass
+
+    if not wpath.is_file():
+        raise FileNotFoundError(f"Weights missing for slot {slot}: {wpath}")
+
+    raw = load_file(str(wpath), device="cpu")
+    out: dict[str, torch.Tensor] = {}
+    for k, v in raw.items():
+        if k.endswith(".__fp8_scale"):
+            continue
+        sk = f"{k}.__fp8_scale"
+        if sk in raw and v.dtype == torch.float8_e4m3fn:
+            sc = raw[sk].float()
+            if sc.ndim == 2 and sc.shape[1] > 1 and v.ndim == 2 and v.shape[1] % sc.shape[1] == 0:
+                g = sc.shape[1]
+                gs = v.shape[1] // g
+                out[k] = (v.float().reshape(v.shape[0], g, gs) * sc.unsqueeze(-1)).reshape(v.shape).to(torch.bfloat16)
+            else:
+                out[k] = (v.float() * sc).to(torch.bfloat16)
+        else:
+            out[k] = v.to(torch.bfloat16) if v.is_floating_point() else v
+    return out, source
 
 
 def _project_and_score_slot(slot: str, raw_tokens: "Any", device: str) -> dict[str, Any]:
@@ -619,7 +667,9 @@ def _encode_audio_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
 
     cfg = Qwen2_5OmniAudioEncoderConfig(**json.loads((slot_dir / "audio_config.json").read_text()))
     enc = Qwen2_5OmniAudioEncoder(cfg)
-    enc.load_state_dict(load_file(str(slot_dir / "model.safetensors"), device="cpu"), strict=True)
+    aud_sd, weights_src = _load_slot_state_dict("audio")
+    enc.load_state_dict(aud_sd, strict=True)
+    del aud_sd
     enc = enc.to(device=dev, dtype=torch.bfloat16).eval()
 
     with torch.no_grad():
@@ -645,6 +695,7 @@ def _encode_audio_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         "ok": True,
         "slot": "audio",
         "device": dev,
+        "weights_source": weights_src,
         "raw_shape": shape,
         **proj_meta,
         "mean_token_norm": round(norm_val, 3),
@@ -684,7 +735,11 @@ def _encode_motion_slot_torch(media_path: Path, device: str, num_frames: int = 1
             frames = frames[:num_frames]
 
     proc = VJEPA2VideoProcessor.from_pretrained(str(slot_dir), local_files_only=True)
-    model = VJEPA2Model.from_pretrained(str(slot_dir), local_files_only=True, dtype=torch.bfloat16).to(dev).eval()
+    model = VJEPA2Model.from_pretrained(str(slot_dir), local_files_only=True, dtype=torch.bfloat16)
+    mot_sd, weights_src = _load_slot_state_dict("motion")
+    model.load_state_dict(mot_sd, strict=True)
+    del mot_sd
+    model = model.to(dev).eval()
     inputs = proc(frames, return_tensors="pt")
     inputs = {k: v.to(device=dev, dtype=torch.bfloat16) if v.is_floating_point() else v.to(dev) for k, v in inputs.items()}
 
@@ -705,6 +760,7 @@ def _encode_motion_slot_torch(media_path: Path, device: str, num_frames: int = 1
         "ok": True,
         "slot": "motion",
         "device": dev,
+        "weights_source": weights_src,
         "frames_encoded": len(frames),
         "raw_shape": shape,
         **proj_meta,
@@ -729,7 +785,7 @@ def _encode_geo3d_slot_torch(media_paths: list[Path], device: str) -> dict[str, 
         raise FileNotFoundError("Slot 3 geo3d weights not extracted yet — run --extract-all")
 
     t0 = time.time()
-    sd = load_file(str(wpath), device="cpu")
+    sd, weights_src = _load_slot_state_dict("geo3d")
 
     def _run_block(x: torch.Tensor, prefix: str) -> torch.Tensor:
         # Pre-norm attention with QK-Norm & LayerScale
@@ -818,6 +874,7 @@ def _encode_geo3d_slot_torch(media_paths: list[Path], device: str) -> dict[str, 
         "ok": True,
         "slot": "geo3d",
         "device": dev,
+        "weights_source": weights_src,
         "views_encoded": s_views,
         "raw_shape": raw_shape,
         **proj_meta,
@@ -949,7 +1006,7 @@ def _encode_pose_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         raise FileNotFoundError("Slot 5 pose weights not extracted yet — run --extract-all")
 
     t0 = time.time()
-    sd = load_file(str(wpath), device="cpu")
+    sd, weights_src = _load_slot_state_dict("pose")
     if media_path.suffix.lower() in (".mp4", ".webm", ".mov", ".mkv"):
         with tempfile.TemporaryDirectory(prefix="cereomni_pose_") as td:
             f1 = Path(td) / "p0.jpg"
@@ -996,6 +1053,7 @@ def _encode_pose_slot_torch(media_path: Path, device: str) -> dict[str, Any]:
         "ok": True,
         "slot": "pose",
         "device": dev,
+        "weights_source": weights_src,
         "raw_shape": raw_shape,
         **proj_meta,
         "mean_token_norm": round(norm_val, 3),
