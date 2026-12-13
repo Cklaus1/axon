@@ -259,7 +259,9 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=8.0)
+    # Capture clean gameplay HUD BEFORE any stress-test drawers open
+    hud_clean_png = cdp.screenshot_png()
     # Test mutual-exclusion invariants across Left Drawers (Quests vs Systems vs View) & Right Drawers (Social vs Inspector)
     cdp.click_selector("#btnQuests")
     time.sleep(0.3)
@@ -293,7 +295,7 @@ def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p1.append(f"UI collision with Social+Huddle open: {ov_sh['pairs']}")
     if ov_ed["overlaps"] > 0:
         p1.append(f"Editor dock and build toast overlap: {ov_ed['pairs']}")
-    return {"page": "/v1/media/omni-viewer (UI/UX Stress)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png()}
+    return {"page": "/v1/media/omni-viewer (UI/UX Stress)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "hud_clean_png": hud_clean_png}
 
 
 def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -314,14 +316,14 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
     # Capture 8-frame live driving & steering burst while still inside Crimson GT Coupe
     drive_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.36)),
-        ("key", ("w", 0.36)),
+        ("key", ("w", 0.55)),
+        ("key", ("w", 0.55)),
         ("key", ("a", 0.28)),
-        ("key", ("w", 0.36)),
+        ("key", ("w", 0.55)),
         ("key", ("d", 0.28)),
-        ("key", ("w", 0.36)),
+        ("key", ("w", 0.55)),
         ("key", ("d", 0.24)),
-        ("key", ("w", 0.36)),
+        ("key", ("w", 0.55)),
     ]
     burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
     cdp.eval_js("window.exitVehicle();")
@@ -370,6 +372,9 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
         p1.append(f"10s Ghost Future trigger failed: {res.get('d2')}")
     if not res.get("mapOpen"):
         p2.append("Minimap did not open on toggleMinimap()")
+    # Close Systems drawer so the combat VFX burst is not obscured by the UI drawer
+    cdp.eval_js("document.getElementById('gameDrawer')?.classList.remove('open'); document.getElementById('minimapWrap')?.classList.remove('open');")
+    time.sleep(0.2)
     # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge jump)
     cdp.eval_js("window.goRoom('arena');")
     time.sleep(0.7)
@@ -688,6 +693,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
         video_burst = res.pop("video_burst", None)
         combat_png = res.pop("combat_png", None)
         zen_png = res.pop("zen_png", None)
+        hud_clean_png = res.pop("hud_clean_png", None)
         voice_wav_bytes = res.pop("voice_wav_bytes", None)
         burst_mp4_path = ""
         burst_strip_path = ""
@@ -728,6 +734,13 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             zp.write_bytes(zen_png)
             zen_path = str(zp)
 
+        # Save hud_clean_png if present (p03) - clean gameplay HUD before stress-test drawers
+        hud_clean_path = ""
+        if hud_clean_png:
+            hp = out_dir / "hud_clean.png"
+            hp.write_bytes(hud_clean_png)
+            hud_clean_path = str(hp)
+
         # Save voice WAV bytes if present (p13)
         voice_wav_path = ""
         if voice_wav_bytes and isinstance(voice_wav_bytes, bytes) and len(voice_wav_bytes) > 100:
@@ -756,6 +769,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
             "burst_strip": burst_strip_path,
             "combat_png": combat_path,
             "zen_png": zen_path,
+            "hud_clean": hud_clean_path,
             "voice_wav": voice_wav_path,
             "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
@@ -847,7 +861,7 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
             "combat_strip": p06.get("burst_strip", ""),
             "driving_mp4": p04.get("burst_mp4", ""),
             "driving_strip": p04.get("burst_strip", ""),
-            "hud_img": p03.get("screenshot", ""),
+            "hud_img": p03.get("hud_clean") or p03.get("screenshot", ""),
             "avatar_img": p15.get("screenshot", ""),
             "voice_wav": p13.get("voice_wav", ""),
             "music_tracks": {

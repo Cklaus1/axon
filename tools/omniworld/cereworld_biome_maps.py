@@ -80,6 +80,8 @@ let _sunShafts = [];
 let _waterGlints = null;
 let _cyberBeacons = [];
 let _raceState = null;
+let _koiWaterMat = null;
+const _biomeTexRegistry = new Set();
 
 function _disposeGroup(g){
   if (!g) return;
@@ -90,6 +92,9 @@ function _disposeGroup(g){
       else if (obj.material.dispose) obj.material.dispose();
     }
   });
+  _biomeTexRegistry.forEach(t => { if (t && t.dispose) t.dispose(); });
+  _biomeTexRegistry.clear();
+  _koiWaterMat = null;
 }
 
 function _setFantasyVisibility(fantasyRefs, visible){
@@ -177,6 +182,24 @@ function _buildHighFantasyEnhancements(THREE, root, groundHeightAt){
   glints.instanceMatrix.needsUpdate = true;
   root.add(glints);
   _waterGlints = glints;
+}
+
+// Compact procedural CanvasTexture factory: zero external assets, zero extra draw calls.
+// Crisp SRGBColorSpace + RepeatWrapping tiling; every texture is tracked for disposal.
+function _makeCanvasTex(THREE, w, h, repX, repY, drawFn){
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d');
+  if (typeof drawFn === 'function') drawFn(g, w, h);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(Math.max(0.01, repX), Math.max(0.01, repY));
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  _biomeTexRegistry.add(tex);
+  return tex;
 }
 
 function _buildModernRacingBiome(THREE, root, groundHeightAt){
