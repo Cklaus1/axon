@@ -498,6 +498,113 @@ def blind_ab_visual_match_neon(
     }
 
 
+def blind_ab_visual_match_omp(
+    *,
+    model_name: str,
+    judge_label: str,
+    domain: str,
+    challenger_img_path: Path,
+    anchor_img_path: Path,
+    anchor_elo: float,
+    criteria: str,
+    seed: int = 42,
+    timeout_s: float = 65.0,
+) -> dict[str, Any]:
+    """Run a position-randomized Blind A/B visual match via omp CLI (Fable 5.2 / Astra 6.3)."""
+    assert_safe_target(challenger_img_path)
+    assert_safe_target(anchor_img_path)
+    omp_bin = shutil.which("omp")
+    if not omp_bin:
+        return {"ok": False, "judge": judge_label, "error": "omp CLI not found"}
+
+    rng = random.Random(int(seed))
+    swap = bool(rng.randint(0, 1))
+    if swap:
+        img_a, img_b = anchor_img_path, challenger_img_path
+        slot_c = "B"
+    else:
+        img_a, img_b = challenger_img_path, anchor_img_path
+        slot_c = "A"
+
+    prompt = (
+        f"You are a ruthless AAA Game Art Director doing a BLIND A/B visual comparison for domain '{domain}'.\n"
+        f"Image A is the first attached image ({img_a.name}); Image B is the second attached image ({img_b.name}).\n"
+        f"Evaluate Image A vs Image B strictly on: {criteria}.\n"
+        "Do NOT assume either image is better by position. List 2-4 concrete visual defects you ACTUALLY OBSERVE "
+        "in each image (specific objects, lighting, textures, silhouettes, motion across t1-t4, or HUD elements visible "
+        "in the pixels). NEVER invent defects for elements not present in the scene.\n"
+        "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
+        '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
+        '"a_defects":["concrete defect"],"b_defects":["concrete defect"],"reason":"1-2 sentences"}\n'
+    )
+    t0 = time.perf_counter()
+    raw_txt = ""
+    try:
+        proc = subprocess.run(
+            [omp_bin, "-p", "--no-tools", "--mode", "json", "--model", model_name, f"@{img_a}", f"@{img_b}", prompt],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode == 0:
+            for line in reversed(proc.stdout.splitlines()):
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get("type") == "message_end" and (ev.get("message") or {}).get("role") == "assistant":
+                    parts = [
+                        str(b.get("text", ""))
+                        for b in ((ev.get("message") or {}).get("content") or [])
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ]
+                    raw_txt = "".join(parts).strip()
+                    break
+    except Exception as exc:
+        return {
+            "ok": False,
+            "judge": judge_label,
+            "error": str(exc)[:180],
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
+    parsed = _parse_json_from_llm(raw_txt)
+    winner = str(parsed.get("winner") or "TIE").strip().upper()
+    margin = str(parsed.get("margin") or "slight").strip().lower()
+    if winner not in ("A", "B", "TIE"):
+        winner = "TIE"
+    if margin not in ("clear", "slight", "tie"):
+        margin = "slight"
+
+    if winner == "TIE" or margin == "tie":
+        score = 0.5
+    elif winner == slot_c:
+        score = 1.0 if margin == "clear" else 0.75
+    else:
+        score = 0.0 if margin == "clear" else 0.25
+
+    defects = parsed.get("b_defects" if swap else "a_defects")
+    if not isinstance(defects, list):
+        defects = []
+    clean_defects = [str(d).strip() for d in defects if str(d).strip()][:4]
+
+    return {
+        "ok": bool(parsed),
+        "judge": judge_label,
+        "model": model_name,
+        "domain": domain,
+        "challenger_slot": slot_c,
+        "anchor_name": anchor_img_path.name,
+        "anchor_elo": float(anchor_elo),
+        "winner": winner,
+        "margin": margin,
+        "challenger_score": score,
+        "challenger_defects": clean_defects,
+        "reason": str(parsed.get("reason") or raw_txt[:160]),
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
 def harvest_visual_taste_learning(
     *,
     domain: str,
@@ -506,12 +613,14 @@ def harvest_visual_taste_learning(
     anchor_img: Path,
     local_res: dict[str, Any],
     neon_res: dict[str, Any],
+    council_scores: dict[str, Any] | None = None,
+    council_defects: dict[str, list[str]] | None = None,
     receipts_path: Path = DUAL_JUDGE_RECEIPTS_PATH,
     dpo_path: Path = VISUAL_TASTE_DPO_PATH,
     sft_path: Path = VISUAL_TASTE_SFT_PATH,
     labels_path: Path = OMNI_NEON_LABELS_PATH,
 ) -> dict[str, Any]:
-    """Log Local vs Neon visual judge receipt and harvest DPO/SFT/9-Slot labels on disagreement."""
+    """Log 4-Judge Council receipt (CereWorld vs Neon/Fable 5.2/Astra 6.3) and harvest DPO/SFT/9-Slot labels."""
     for p in (receipts_path, dpo_path, sft_path, labels_path):
         assert_safe_target(p)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -519,13 +628,13 @@ def harvest_visual_taste_learning(
     l_score = float(local_res.get("challenger_score", 0.5))
     n_score = float(neon_res.get("challenger_score", 0.5))
     agreed = abs(l_score - n_score) <= 0.25
-    false_aaa = bool(l_score >= 0.5 and n_score == 0.0)
+    false_aaa = bool(l_score >= 0.5 and n_score <= 0.25)
     l_defs = [str(x).strip() for x in (local_res.get("challenger_defects") or []) if str(x).strip()]
     n_defs = [str(x).strip() for x in (neon_res.get("challenger_defects") or []) if str(x).strip()]
     unique_neon_defs = [d for d in n_defs if d.lower() not in {x.lower() for x in l_defs}]
     ts_utc = datetime.now(timezone.utc).isoformat()
 
-    receipt = {
+    receipt: dict[str, Any] = {
         "schema": "axon.dual_world_judge.receipt/1",
         "ts_utc": ts_utc,
         "domain": domain,
@@ -539,6 +648,10 @@ def harvest_visual_taste_learning(
         "neon_defects": n_defs,
         "unique_neon_defects": unique_neon_defs,
     }
+    if council_scores:
+        receipt["council_scores"] = council_scores
+    if council_defects:
+        receipt["council_defects"] = council_defects
     with receipts_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(receipt) + "\n")
 
@@ -559,7 +672,7 @@ def harvest_visual_taste_learning(
             "challenger_defects": l_defs,
             "reason": local_res.get("reason", ""),
         }
-        dpo_row = {
+        dpo_row: dict[str, Any] = {
             "schema": "axon.cereworld_visual_taste_dpo/1",
             "ts_utc": ts_utc,
             "domain": domain,
@@ -570,10 +683,12 @@ def harvest_visual_taste_learning(
             "rejected": json.dumps(rejected_obj),
             "false_aaa": false_aaa,
         }
+        if council_scores:
+            dpo_row["council_scores"] = council_scores
         with dpo_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(dpo_row) + "\n")
 
-        sft_row = {
+        sft_row: dict[str, Any] = {
             "schema": "axon.cereworld_visual_taste_sft/1",
             "ts_utc": ts_utc,
             "domain": domain,
@@ -582,6 +697,8 @@ def harvest_visual_taste_learning(
             "anchor_img": str(anchor_img),
             "response": json.dumps(chosen_obj),
         }
+        if council_scores:
+            sft_row["council_scores"] = council_scores
         with sft_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(sft_row) + "\n")
 
@@ -592,6 +709,7 @@ def harvest_visual_taste_learning(
             "media_path": str(challenger_img),
             "neon_taste_score_100": round(40.0 + n_score * 55.0, 1),
             "neon_defects": n_defs,
+            "council_scores": council_scores or {},
         }
         with labels_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(label_row) + "\n")
@@ -609,8 +727,9 @@ def dual_blind_ab_visual_match(
     criteria: str,
     seed: int = 42,
     enable_neon: bool = True,
+    sensory_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run Local CereWorld Qwen4 and Frontier Neon Blind A/B visual judges in parallel."""
+    """Run 4-Judge Frontier Visual Council (CereWorld + Neon + Fable 5.2 + Astra 6.3) in parallel."""
     if not enable_neon:
         return blind_ab_visual_match(
             router_url=router_url,
@@ -620,9 +739,10 @@ def dual_blind_ab_visual_match(
             anchor_elo=anchor_elo,
             criteria=criteria,
             seed=seed,
+            sensory_context=sensory_context,
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_loc = pool.submit(
             blind_ab_visual_match,
             router_url=router_url,
@@ -632,6 +752,7 @@ def dual_blind_ab_visual_match(
             anchor_elo=anchor_elo,
             criteria=criteria,
             seed=seed,
+            sensory_context=sensory_context,
         )
         f_neon = pool.submit(
             blind_ab_visual_match_neon,
@@ -642,12 +763,78 @@ def dual_blind_ab_visual_match(
             criteria=criteria,
             seed=seed,
         )
+        f_fable = pool.submit(
+            blind_ab_visual_match_omp,
+            model_name=DEFAULT_FABLE_MODEL,
+            judge_label="fable_5_2",
+            domain=domain,
+            challenger_img_path=challenger_img_path,
+            anchor_img_path=anchor_img_path,
+            anchor_elo=anchor_elo,
+            criteria=criteria,
+            seed=seed,
+        )
+        f_astra = pool.submit(
+            blind_ab_visual_match_omp,
+            model_name=DEFAULT_ASTRA_MODEL,
+            judge_label="astra_6_3",
+            domain=domain,
+            challenger_img_path=challenger_img_path,
+            anchor_img_path=anchor_img_path,
+            anchor_elo=anchor_elo,
+            criteria=criteria,
+            seed=seed,
+        )
         l_res = f_loc.result()
         n_res = f_neon.result()
+        fable_res = f_fable.result()
+        astra_res = f_astra.result()
 
-    if not n_res.get("ok"):
+    frontier_ok = [r for r in (n_res, fable_res, astra_res) if isinstance(r, dict) and r.get("ok")]
+    if not frontier_ok:
         l_res["neon_dual_judge_ok"] = False
         return l_res
+
+    l_s = float(l_res["challenger_score"])
+    f_scores = sorted(float(r["challenger_score"]) for r in frontier_ok)
+    mid = len(f_scores) // 2
+    frontier_median = (
+        round((f_scores[mid - 1] + f_scores[mid]) / 2.0, 3)
+        if len(f_scores) % 2 == 0
+        else round(f_scores[mid], 3)
+    )
+
+    council_scores: dict[str, Any] = {"cereworld_local": l_s}
+    council_defects: dict[str, list[str]] = {
+        "cereworld_local": list(l_res.get("challenger_defects") or [])[:4]
+    }
+    merged_frontier_defs: list[str] = []
+    frontier_reasons: list[str] = []
+    for r in (n_res, fable_res, astra_res):
+        jname = str(r.get("judge") or "frontier")
+        if r.get("ok"):
+            council_scores[jname] = float(r["challenger_score"])
+            r_defs = [str(d).strip() for d in (r.get("challenger_defects") or []) if str(d).strip()][:4]
+            council_defects[jname] = r_defs
+            for d in r_defs:
+                if d.lower() not in {x.lower() for x in merged_frontier_defs}:
+                    merged_frontier_defs.append(d)
+            if r.get("reason"):
+                frontier_reasons.append(f"[{jname}] {r['reason']}")
+        else:
+            council_scores[jname] = None
+
+    # Synthetic frontier consensus object for DPO/SFT/9-slot distillation (official score = frontier_median;
+    # CereWorld runs in shadow mode alongside Neon + Fable 5.2 + Astra 6.3 so self-judging never inflates Elo).
+    primary_ref = frontier_ok[0]
+    frontier_consensus = {
+        "ok": True,
+        "winner": primary_ref.get("winner"),
+        "margin": primary_ref.get("margin"),
+        "challenger_score": frontier_median,
+        "challenger_defects": merged_frontier_defs[:6],
+        "reason": " | ".join(frontier_reasons)[:420],
+    }
 
     learn = harvest_visual_taste_learning(
         domain=domain,
@@ -655,30 +842,27 @@ def dual_blind_ab_visual_match(
         challenger_img=challenger_img_path,
         anchor_img=anchor_img_path,
         local_res=l_res,
-        neon_res=n_res,
+        neon_res=frontier_consensus,
+        council_scores=council_scores,
+        council_defects=council_defects,
     )
-    l_s = float(l_res["challenger_score"])
-    n_s = float(n_res["challenger_score"])
-    # Conservative anti-Goodhart consensus: prevent false AAA when Neon flags a clear loss
-    consensus = min(l_s, n_s) if (l_s >= 0.5 and n_s == 0.0) else round((l_s + n_s) / 2.0, 3)
-    merged_defs: list[str] = []
-    for d in list(n_res.get("challenger_defects") or []) + list(l_res.get("challenger_defects") or []):
-        if d and d not in merged_defs:
-            merged_defs.append(d)
 
     out = dict(l_res)
     out.update(
         {
-            "judge": "dual_cereworld_plus_neon",
+            "judge": "council_4way_cereworld_neon_fable_astra" if len(frontier_ok) >= 2 else "dual_cereworld_plus_neon",
             "neon_dual_judge_ok": True,
+            "frontier_judges_ok": len(frontier_ok),
             "local_score": l_s,
-            "neon_score": n_s,
-            "challenger_score": consensus,
+            "neon_score": frontier_median,
+            "challenger_score": frontier_median,
+            "council_scores": council_scores,
+            "council_defects": council_defects,
             "agreed": learn["agreed"],
             "false_aaa": learn["false_aaa"],
             "harvested": learn["harvested"],
-            "challenger_defects": merged_defs[:5],
-            "neon_reason": n_res.get("reason", ""),
+            "challenger_defects": merged_frontier_defs[:5],
+            "neon_reason": frontier_consensus["reason"],
         }
     )
     return out
@@ -990,6 +1174,7 @@ def evaluate_multiworld_elo_arena(
             }
             continue
         seed_base = int(hashlib.sha256(pillar_key.encode()).hexdigest()[:8], 16)
+        sb = score_video_with_sensory_bus(router_url=base, mp4_path=None, keyframe_path=c_img)
         m_bronze = blind_ab_visual_match(
             router_url=base,
             domain=pillar_key,
@@ -998,6 +1183,7 @@ def evaluate_multiworld_elo_arena(
             anchor_elo=BRONZE_ELO,
             criteria=criteria,
             seed=seed_base + 1,
+            sensory_context=sb.get("slots"),
         )
         matches_for_solver = [(BRONZE_ELO, m_bronze["challenger_score"])]
         match_logs = [m_bronze]
@@ -1015,6 +1201,7 @@ def evaluate_multiworld_elo_arena(
                     criteria=criteria,
                     seed=seed_base + 10 + idx,
                     enable_neon=enable_neon_dual_judge and idx == 0,
+                    sensory_context=sb.get("slots"),
                 )
                 _record_dual(mg)
                 matches_for_solver.append((GOLD_ELO, mg["challenger_score"]))
@@ -1023,7 +1210,6 @@ def evaluate_multiworld_elo_arena(
                     if d not in defects:
                         defects.append(d)
 
-        sb = score_video_with_sensory_bus(router_url=base, mp4_path=None, keyframe_path=c_img)
         geo_t = float(((sb.get("slots") or {}).get("geo3d") or {}).get("taste", 70.0))
         pose_t = float(((sb.get("slots") or {}).get("pose") or {}).get("taste", 70.0))
         # Silver match calibrated from 3D geometry & pose grounding
@@ -1070,6 +1256,7 @@ def evaluate_multiworld_elo_arena(
             criteria="4-frame character animation fluidity, natural locomotion & idle life, grounded feet across frames, non-frozen NPCs",
             seed=202,
             enable_neon=enable_neon_dual_judge,
+            sensory_context={"motion": {"taste": mean_vjepa, "top": "static_ui_or_frozen" if mean_vjepa < VJEPA_MOTION_GATE else "fluid_motion"}},
         )
         _record_dual(ma)
         anim_matches.append((GOLD_ELO, ma["challenger_score"]))
@@ -1115,6 +1302,7 @@ def evaluate_multiworld_elo_arena(
                     criteria="4-frame melee sword slash, spell cast & dodge VFX punch, glowing weapon trails, impact sparks, boss readability, and arena atmosphere",
                     seed=303 + idx,
                     enable_neon=enable_neon_dual_judge and idx == 0,
+                    sensory_context={"motion": {"taste": round(c_vjepa, 1), "top": "static_ui_or_frozen" if c_vjepa < VJEPA_MOTION_GATE else "combat_motion"}},
                 )
                 _record_dual(mc)
                 c_matches.append((GOLD_ELO, mc["challenger_score"]))
@@ -1162,6 +1350,7 @@ def evaluate_multiworld_elo_arena(
                     criteria="3D arcade driving feel, car body & wheels, speed/boost/drift exhaust VFX, chase camera framing, track landmarks & speedometer HUD",
                     seed=404 + idx,
                     enable_neon=enable_neon_dual_judge and idx == 0,
+                    sensory_context={"motion": {"taste": round(d_vjepa, 1), "top": "static_ui_or_frozen" if d_vjepa < VJEPA_MOTION_GATE else "driving_motion"}},
                 )
                 _record_dual(md)
                 d_matches.append((GOLD_ELO, md["challenger_score"]))
