@@ -1843,9 +1843,9 @@ const keys = {};
 
 const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.45, 0.6],   d: 12.8, y: 0.08, p: 0.24, px: -2.2, pz: 5.4 },
-  observatory: { name: 'Starlight Observatory', t: [18, 2.2, 16],    d: 14.5, y: 0.65, p: 0.28, px: 15.0, pz: 13.0 },
+  observatory: { name: 'Starlight Observatory', t: [10, 2.6, 8],     d: 13.5, y: -0.55, p: 0.34, px: 11.0, pz: 9.0 },
   arena:       { name: 'Obsidian Arena',        t: [16, 1.8, -16],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-17, 1.8, 12],   d: 14.0, y: 2.35, p: 0.25, px: -14.0, pz: 10.0 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-11, 2.4, 8],    d: 13.5, y: -2.45, p: 0.36, px: -10.0, pz: 8.5 },
 };
 
 function resolveWorldCollisions(nx, nz){
