@@ -541,6 +541,16 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button:nth-child(3){background:linear-gradient(135deg,rgba(16,185,129,0.82),rgba(13,148,136,0.82))}
 #desktopSkillOrbs button:nth-child(4){background:linear-gradient(135deg,rgba(245,158,11,0.78),rgba(30,41,59,0.88))}
 #desktopSkillOrbs button:hover{border-color:#5eead4;box-shadow:0 0 12px rgba(94,234,212,0.6);transform:translateY(-2px)}
+.cd-flash{animation:cdPulse 0.45s ease}
+@keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}
+#bossHudBar{display:none;position:fixed;top:54px;left:50%;transform:translateX(-50%);width:min(420px,62vw);z-index:25;padding:8px 12px 10px;background:linear-gradient(180deg,rgba(8,12,22,0.92),rgba(3,6,14,0.94));border:1.5px solid rgba(251,191,36,0.55);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,0.6);pointer-events:none}
+#bossHudBar.open{display:block}
+#bossHudName{font-size:13px;font-weight:900;color:#fde68a;letter-spacing:0.06em;text-transform:uppercase;text-shadow:0 0 8px rgba(251,191,36,0.55);text-align:center;margin-bottom:4px}
+#bossHudHpText{font-size:10.5px;color:#e2e8f0;font-weight:700;text-align:right;margin-bottom:3px}
+.bossHudTrack{position:relative;height:11px;width:100%;background:rgba(15,23,42,0.9);border:1px solid rgba(251,191,36,0.5);border-radius:999px;overflow:hidden}
+.bossHudTrack.stagger{height:6px;margin-top:3px;border-color:rgba(245,158,11,0.45)}
+#bossHudHpFill{display:block;height:100%;width:100%;background:linear-gradient(90deg,#dc2626,#fbbf24);transition:width .12s ease}
+#bossHudStaggerFill{display:block;height:100%;width:0%;background:linear-gradient(90deg,#f59e0b,#fde047);transition:width .12s ease}
 #desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
 body.mobile-mode #desktopSkillOrbs{display:none}
 body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none !important}
@@ -631,6 +641,12 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
     <button type="button" id="mobBtnSpl" class="act-spl" aria-label="Cast Spell" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')">✨<span>SPL</span></button>
     <button type="button" id="mobBtnAct" class="act-act" aria-label="Interact or Drive" onclick="window.triggerMobileInteract && window.triggerMobileInteract()">💬<span>ACT</span></button>
   </div>
+</div>
+<div id="bossHudBar" aria-label="Boss Health">
+  <div id="bossHudName">Korrath the Undefeated</div>
+  <div id="bossHudHpText">100 / 100</div>
+  <div class="bossHudTrack"><i id="bossHudHpFill"></i></div>
+  <div class="bossHudTrack stagger"><i id="bossHudStaggerFill"></i></div>
 </div>
 <div id="desktopSkillOrbs" aria-label="Skill Orbs">
   <button type="button" title="Slash" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')">⚔<span class="ds-key">1</span></button>

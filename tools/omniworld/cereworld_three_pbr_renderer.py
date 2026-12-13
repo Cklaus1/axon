@@ -1243,6 +1243,8 @@ let studioDragStartRotY = 0;
 let studioDragStartScale = 0;
 let drivingEnt = null;
 let driveSpeed = 0;
+let nitroCharge = 65.0;
+let _bossHudHideTimer = null;
 
 function addCarHeadlights(carGroup){
   for (const hx of [-0.62, 0.62]) {
@@ -2882,7 +2884,28 @@ window.rpgInteract = async function(objectId){
     window.refreshRpgPanel();
   }
 };
+window.__cereZenStats = window.__cereZenStats || { lanternsLit: 0, bellRung: false, meditated: false, xpBuffPct: 0 };
+window.triggerZenRitual = function(kind){
+  const st = window.__cereZenStats;
+  if (kind === 'lantern' && st.lanternsLit < 5) { st.lanternsLit++; }
+  else if (kind === 'bell' && !st.bellRung) { st.bellRung = true; }
+  else if (kind === 'meditate' && !st.meditated) { st.meditated = true; }
+  // Recompute xpBuffPct deterministically so it is never clobbered
+  st.xpBuffPct = st.lanternsLit * 4 + (st.bellRung ? 8 : 0) + (st.meditated ? 12 : 0);
+  if (typeof interactZenRitual === 'function') interactZenRitual(playerX, playerZ);
+  playLevelUpFanfare();
+  showToast('\u2728 Zen Ritual! +' + st.xpBuffPct + '% XP Buff', { duration: 2800 });
+  spawnHitSparksVfx(new THREE.Vector3(playerX, playerY + 0.6, playerZ), 0x34d399, true);
+  camShake = 0.08;
+};
 window.rpgInteractNearest = function(){
+  if (_initWorldId === 'zen_sanctuary') {
+    // Pick next uncompleted ritual explicitly (fixes stuck-on-bell bug)
+    const st = window.__cereZenStats;
+    const kind = st.lanternsLit < 5 ? 'lantern' : (!st.bellRung ? 'bell' : 'meditate');
+    window.triggerZenRitual(kind);
+    return;
+  }
   let best = null, bestD = 9.0;
   for (const obj of rpgObjectsCache) {
     const d = Math.hypot((obj.pos?.[0]||0) - playerX, (obj.pos?.[2]||0) - playerZ);
@@ -2926,7 +2949,14 @@ window.rpgFight = async function(enemyId, skillId){
     pitch = 0.26;
     dist = 5.6;
     goalTarget = [0.5 * (playerX + toV.x), Math.max(playerY, toV.y) + 1.35, 0.5 * (playerZ + toV.z)];
+    const bar = document.getElementById('bossHudBar');
+    if (bar) bar.classList.add('open');
+    if (_bossHudHideTimer) { clearTimeout(_bossHudHideTimer); _bossHudHideTimer = null; }
   }
+  // cd-flash on the skill orb button
+  const orbIdx = sk === 'aether_slash' ? 0 : (sk.includes('bolt') ? 1 : (sk === 'emerald_mend' ? 2 : 3));
+  const orbBtn = document.querySelectorAll('#desktopSkillOrbs button')[orbIdx];
+  if (orbBtn) { orbBtn.classList.remove('cd-flash'); void orbBtn.offsetWidth; orbBtn.classList.add('cd-flash'); }
   const fromV = new THREE.Vector3(playerX, playerY + 1.15, playerZ);
   const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0x34d399 : 0xff7b1a);
   if (sk === 'emerald_mend') {
@@ -2980,6 +3010,22 @@ window.rpgFight = async function(enemyId, skillId){
       if (String(enemyId || '').includes('boss')) window.fireCreatorRuleEvent('on_defeat_boss', { boss: d.enemy_name || enemyId });
     }
     else showToast('⚔ ' + d.skill_used + ' hit ' + d.enemy_name + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
+    // Boss HUD bar update
+    const bBar = document.getElementById('bossHudBar');
+    if (bBar && bBar.classList.contains('open')) {
+      const bName = document.getElementById('bossHudName');
+      const bTxt = document.getElementById('bossHudHpText');
+      const bFill = document.getElementById('bossHudHpFill');
+      const bStag = document.getElementById('bossHudStaggerFill');
+      if (bName) bName.textContent = d.enemy_name || 'Korrath the Undefeated';
+      if (bTxt) bTxt.textContent = d.enemy_hp + ' / ' + d.enemy_max_hp;
+      if (bFill) bFill.style.width = Math.max(0, Math.round(d.enemy_hp / d.enemy_max_hp * 100)) + '%';
+      if (bStag) bStag.style.width = (em && em.userData && em.userData.staggerT ? Math.round(em.userData.staggerT * 100) : 0) + '%';
+    }
+    if (d.victory && String(enemyId).startsWith('boss_')) {
+      if (_bossHudHideTimer) clearTimeout(_bossHudHideTimer);
+      _bossHudHideTimer = setTimeout(() => { const b = document.getElementById('bossHudBar'); if (b) b.classList.remove('open'); }, 3500);
+    }
     window.refreshRpgPanel();
   }
 };
@@ -3640,15 +3686,24 @@ try {
 // Wave 1: Mount Biome Map matching ?world=<wid> (High Fantasy / Modern Racing / Zen / Cyberpunk)
 function _handleRaceEvent(ev){
   if (!ev) return;
+  window.__cereRaceStats = window.__cereRaceStats || { boostPads: 0, checkpoints: 0, laps: 0, nitroUsed: false };
   const pill = document.getElementById('raceHudPill');
   if (pill) pill.style.display = 'flex';
   if (ev.type === 'race_start') {
     showToast('🏁 RACE STARTED — Hit all 6 glowing checkpoints!', { duration: 3000 });
+  } else if (ev.type === 'boost_pad') {
+    driveSpeed = Math.min(44, driveSpeed + 10);
+    nitroCharge = Math.min(100, nitroCharge + 25);
+    camShake = 0.14;
+    window.__cereRaceStats.boostPads++;
+    showToast('⚡ BOOST PAD! +60 km/h', { duration: 1600 });
   } else if (ev.type === 'checkpoint') {
     playFootstep();
+    window.__cereRaceStats.checkpoints++;
     showToast('🏁 Checkpoint ' + ev.checkpoint + '/' + ev.total + ' · ' + ev.lapTimeSec + 's', { duration: 1800 });
   } else if (ev.type === 'lap_complete') {
     playLevelUpFanfare();
+    window.__cereRaceStats.laps++;
     showToast('🏆 LAP ' + ev.lap + ' COMPLETE: ' + ev.lapTimeSec + 's (Best: ' + ev.bestLapSec + 's · Drift: ' + ev.driftScore + ')!', { duration: 4800 });
     const wid = new URLSearchParams(window.location.search).get('world') || 'sunset_speedway';
     fetch('/v1/worlds/' + encodeURIComponent(wid) + '/leaderboard', {
@@ -4044,7 +4099,9 @@ function animate(now){
 
   // Player WASD / Virtual Joystick or Vehicle Driving
   if (drivingEnt) {
-    if (keys['w'] || keys['arrowup'] || touchMoveY < -0.2) driveSpeed = Math.min(keys['shift'] ? 42 : 34, driveSpeed + (keys['shift'] ? 42 : 36) * dt);
+    const _shiftHeld = keys['shift'];
+    const _topSpeed = _shiftHeld && nitroCharge > 0 ? 44 : 34;
+    if (keys['w'] || keys['arrowup'] || touchMoveY < -0.2) driveSpeed = Math.min(_topSpeed, driveSpeed + (_shiftHeld && nitroCharge > 0 ? 48 : 36) * dt);
     else if (keys['s'] || keys['arrowdown'] || touchMoveY > 0.2) driveSpeed = Math.max(-9, driveSpeed - 15 * dt);
     else driveSpeed *= Math.pow(0.62, dt);
     if (keys[' ']) driveSpeed *= Math.pow(0.02, dt);
@@ -4054,6 +4111,17 @@ function animate(now){
       carSteer = steer;
       drivingEnt.rotY += steer * 1.95 * dt * (driveSpeed >= 0 ? 1 : -1);
     }
+    // Nitro: drift refills, Shift burns for speed boost
+    if (Math.abs(carSteer) > 0.2 && Math.abs(driveSpeed) > 10) {
+      nitroCharge = Math.min(100, nitroCharge + 18 * dt);
+    }
+    if (_shiftHeld && nitroCharge > 0) {
+      nitroCharge = Math.max(0, nitroCharge - 22 * dt);
+      window.__cereRaceStats = window.__cereRaceStats || { boostPads: 0, checkpoints: 0, laps: 0, nitroUsed: false };
+      window.__cereRaceStats.nitroUsed = true;
+    }
+    const boostEl2 = document.getElementById('driveBoostFill');
+    if (boostEl2) boostEl2.style.width = Math.round(nitroCharge) + '%';
     // Subtle chassis turn lean into the corner, easing back upright when straight
     drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (-carSteer * 0.055 - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 7.0);
     const [nx, nz] = resolveWorldCollisions(

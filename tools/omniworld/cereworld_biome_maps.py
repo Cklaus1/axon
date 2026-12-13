@@ -81,6 +81,8 @@ let _waterGlints = null;
 let _cyberBeacons = [];
 let _raceState = null;
 let _koiWaterMat = null;
+let _zenStations = null;
+let _zenState = null;
 const _biomeTexRegistry = new Set();
 
 function _disposeGroup(g){
@@ -321,6 +323,38 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     root.add(ringMesh);
     checkpoints.push({ x: cx, z: cz, mesh: ringMesh, mat: cpMat, idx: i });
   }
+  // 3 Glowing cyan-gold additive Tarmac Boost Pads (flat chevron plates) on the R=31m oval
+  const boostPadMat = new THREE.MeshBasicMaterial({
+    color: 0x22d3ee, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const boostPadGeo = new THREE.PlaneGeometry(3.6, 2.4);
+  const boostPads = [];
+  [0.5, 2.6, 4.7].forEach((ang) => {
+    const bx = Math.cos(ang) * 31.0;
+    const bz = Math.sin(ang) * 31.0;
+    const pad = new THREE.Mesh(boostPadGeo, boostPadMat.clone());
+    pad.rotation.x = -Math.PI / 2;
+    pad.rotation.z = -ang + Math.PI / 2;
+    pad.position.set(bx, trackY + 0.06, bz);
+    root.add(pad);
+    boostPads.push({ x: bx, z: bz, lastHit: 0, mesh: pad });
+  });
+
+  // Sleek sapphire-blue AI Rival Pace Car (low-poly stylized coupe with glowing headlights)
+  const rivalCar = new THREE.Group();
+  const rivalBodyMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.32, metalness: 0.62, emissive: 0x1d4ed8, emissiveIntensity: 0.28 });
+  const rivalGlassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.18, metalness: 0.4 });
+  const rivalBody = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.55, 3.4), rivalBodyMat); rivalBody.position.y = 0.55;
+  const rivalCabin = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.45, 1.5), rivalGlassMat); rivalCabin.position.set(0, 0.95, -0.15);
+  rivalCar.add(rivalBody, rivalCabin);
+  for (const hx of [-0.5, 0.5]) {
+    const hl = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0xfef9c3 }));
+    hl.position.set(hx, 0.5, 1.72);
+    rivalCar.add(hl);
+  }
+  rivalCar.position.set(Math.cos(0) * 32.5, trackY, Math.sin(0) * 32.5);
+  root.add(rivalCar);
+
   _raceState = {
     checkpoints,
     nextIdx: 0,
@@ -329,6 +363,9 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     bestLapSec: null,
     driftScore: 0,
     started: false,
+    boostPads,
+    rivalCar,
+    rivalAngle: 0,
   };
 }
 
@@ -445,6 +482,16 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     });
   }
   root.add(_sakuraMesh);
+
+  // Interactive Zen Ritual Stations (5 lanterns, 1 bell, 1 cushion)
+  _zenStations = [];
+  const lanternPositions = [[-5.5, 8], [5.5, 8], [-5.5, -8], [5.5, -8], [-5.5, -16]];
+  for (const [lx, lz] of lanternPositions) {
+    _zenStations.push({ kind: 'lantern', x: lx, z: lz, lit: false, mesh: null });
+  }
+  _zenStations.push({ kind: 'bell', x: 0, z: -14, lit: false, mesh: null });
+  _zenStations.push({ kind: 'cushion', x: 4.5, z: -5.5, lit: false, mesh: null });
+  _zenState = { bellRung: false, meditated: false };
 }
 
 function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
@@ -501,6 +548,8 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   _waterGlints = null;
   _cyberBeacons = [];
   _raceState = null;
+  _zenStations = null;
+  _zenState = null;
 
   const theme = resolveBiomeTheme(worldId, themeId);
   _activeBiomeTheme = theme;
@@ -524,6 +573,21 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   scene.add(root);
   _activeBiomeGroup = root;
   return { theme, hasRaceCheckpoints: !!_raceState };
+}
+
+export function interactZenRitual(px, pz){
+  if (!_zenStations) return { ok: false, kind: 'none', litCount: 0, totalLanterns: 0, bellRung: false, meditated: false, msg: '' };
+  let best = null, bestD = 6.0;
+  for (const s of _zenStations) {
+    const d = Math.hypot(px - s.x, pz - s.z);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  if (!best) return { ok: false, kind: 'none', litCount: 0, totalLanterns: 5, bellRung: false, meditated: false, msg: '' };
+  if (best.kind === 'lantern' && !best.lit) { best.lit = true; if (best.mesh) best.mesh.material.color.setHex(0xfde68a); }
+  else if (best.kind === 'bell' && !_zenState.bellRung) { _zenState.bellRung = true; }
+  else if (best.kind === 'cushion' && !_zenState.meditated) { _zenState.meditated = true; }
+  const litCount = _zenStations.filter(s => s.lit).length;
+  return { ok: true, kind: best.kind, litCount, totalLanterns: 5, bellRung: _zenState.bellRung, meditated: _zenState.meditated, msg: best.kind + ' activated!' };
 }
 
 export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehicle, onRaceEvent){
@@ -567,6 +631,39 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
     }
     _sakuraMesh.instanceMatrix.needsUpdate = true;
     void dummy;
+  }
+
+  // Orbit AI Rival Pace Car around the R=32.5m oval lane (only in modern_racing)
+  if (_raceState && _raceState.rivalCar) {
+    _raceState.rivalAngle += safeDt * 0.62;
+    const ra = _raceState.rivalAngle;
+    const rx = Math.cos(ra) * 32.5;
+    const rz = Math.sin(ra) * 32.5;
+    _raceState.rivalCar.position.set(rx, 0.09, rz);
+    _raceState.rivalCar.rotation.y = -ra + Math.PI;
+    // Boost pad proximity + cooldown check
+    if (inVehicle && playerPos && _raceState.boostPads) {
+      for (const bp of _raceState.boostPads) {
+        const pdx = playerPos.x - bp.x;
+        const pdz = playerPos.z - bp.z;
+        if (pdx * pdx + pdz * pdz < 11.56 && (elapsed - bp.lastHit) > 2.5) {
+          bp.lastHit = elapsed;
+          if (typeof onRaceEvent === 'function') onRaceEvent({ type: 'boost_pad', boost: 12 });
+        }
+        if (bp.mesh && bp.mesh.material) {
+          const bpAge = elapsed - bp.lastHit;
+          if (bp.lastHit > 0 && bpAge < 0.35) {
+            // Yellow flash immediately after a hit (lasts ~0.35 s)
+            bp.mesh.material.opacity = 0.95;
+            bp.mesh.material.color.setHex(0xfde047);
+          } else {
+            // Idle cyan glow
+            bp.mesh.material.opacity = 0.72;
+            bp.mesh.material.color.setHex(0x22d3ee);
+          }
+        }
+      }
+    }
   }
 
   // Update Modern Racing Checkpoints, Lap Timer & Drift Score
