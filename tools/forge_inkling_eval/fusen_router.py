@@ -7693,12 +7693,15 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js"):
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js"):
                     try:
                         _ensure_omniworld_path()
                         if rel == "cereworld_archetypes.js":
                             from cereworld_3d_archetype_library import render_archetypes_module_js  # type: ignore[import-not-found]
                             raw_js = render_archetypes_module_js().encode("utf-8")
+                        elif rel == "cereworld_aaa_gameplay_systems.js":
+                            from cereworld_aaa_gameplay_systems import render_aaa_gameplay_systems_js  # type: ignore[import-not-found]
+                            raw_js = render_aaa_gameplay_systems_js().encode("utf-8")
                         else:
                             from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
                             raw_js = render_biome_maps_js().encode("utf-8")
@@ -8049,6 +8052,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"sync_auth_rules/get: {exc}"}).encode("utf-8"))
+            elif self.path.startswith("/v1/worlds/") and any(
+                self.path.split("?", 1)[0].endswith(s)
+                for s in ("/saves", "/ghosts", "/party", "/photos")
+            ):
+                try:
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_aaa_gameplay_systems import handle_aaa_world_get  # type: ignore[import-not-found]
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    if len(parts) != 4 or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid aaa path"}).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    resource = parts[3]
+                    qs = _up.parse_qs(sp.query)
+                    out = handle_aaa_world_get(wid, resource, {k: v[0] for k, v in qs.items() if v})
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"aaa_world/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/worlds/") and any(
                 seg in self.path.split("?", 1)[0]
                 for seg in ("/progression", "/npcs", "/quality-bench", "/studio-config")
@@ -9640,6 +9665,30 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/reviews: {exc}"}).encode("utf-8"))
+                return
+            elif self.path.startswith("/v1/worlds/") and any(
+                self.path.split("?", 1)[0].endswith(s)
+                for s in ("/saves", "/ghosts", "/party", "/photos")
+            ):
+                try:
+                    raw_in = self.rfile.read(length)
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                    import urllib.parse as _up
+                    _ensure_omniworld_path()
+                    from cereworld_aaa_gameplay_systems import handle_aaa_world_post  # type: ignore[import-not-found]
+                    sp = _up.urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    if len(parts) != 4 or parts[1] != "worlds":
+                        self._send(400, "application/json", json.dumps({"error": "invalid aaa path"}).encode("utf-8"))
+                        return
+                    wid = parts[2]
+                    resource = parts[3]
+                    out = handle_aaa_world_post(wid, resource, body)
+                    self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"aaa_world/post: {exc}"}).encode("utf-8"))
                 return
             elif self.path == "/v1/worlds/experiments/exposure":
                 try:

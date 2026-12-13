@@ -70,6 +70,7 @@ import {
   interactNeonHarbor,
   getNeonHarborTelemetry,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
+import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -1350,6 +1351,7 @@ playerRig.add(playerHandWeapon);
 scene.add(playerRig);
 loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
+let playerVy = 0;
 
 // Melete / Aurelia Guardian Hero (live skeletal-rigged Idle + gentle breathing & player look-at!)
 const melActor = { x: 0.0, y: groundHeightAt(0.0, 0.4), z: 0.4, rotY: 0.0 };
@@ -3269,7 +3271,7 @@ window.addEventListener('keydown', (e) => {
   if (k === '1') { window.rpgFight('sanctum_wraith', 'basic_strike'); return; }
   if (k === '2') { window.rpgFight('sanctum_wraith', 'aether_slash'); return; }
   if (k === '3') { window.rpgFight('sanctum_wraith', 'emerald_mend'); return; }
-  if (k === ' ' && !drivingEnt) { window.triggerDodgeRoll(); return; }
+  if (k === ' ' && !drivingEnt) { if (window.__cereAaaSystems) window.__cereAaaSystems.triggerTraversalJump(); window.triggerDodgeRoll(); return; }
   if ((k === 'f' || k === 'escape') && drivingEnt) { window.exitVehicle(); return; }
   if (k === 'tab') { e.preventDefault(); window.toggleEditMode(); return; }
   keys[k] = true;
@@ -5125,6 +5127,8 @@ window.switchWorldBiome = function(themeId){
 };
 window.switchWorldBiome(activeBiomeTheme);
 
+initAaaGameplaySystems({ THREE, scene, camera, renderer, sunLight, worldId: _initWorldId, playerId: activePlayerId, groundHeightAt, getPlayerPos: () => [playerX, playerY, playerZ], teleportPlayer: (tx, tz) => { const [nx, nz] = resolveWorldCollisions(tx, tz); playerX = nx; playerZ = nz; playerY = groundHeightAt(nx, nz); playerVy = 0; goalTarget = [playerX, playerY + 1.4, playerZ]; }, applyVerticalImpulse: (vy) => { playerVy = Number(vy) || 8.0; }, triggerHitstop: (ms) => { if (typeof window.__cereTriggerHitstop === "function") window.__cereTriggerHitstop(ms); }, setMusicZone: (z) => { activeMusicZone = z; if (typeof window.__cereSwitchBgm === "function") window.__cereSwitchBgm(z); } });
+
 // Wave 2: Living 3D GLB NPCs with Overhead ! / ? / ★ / ⚔ Quest Markers & Live Kokoro Voice
 const RIG_GLB_MAP = {
   melete: '/v1/media/files/melete_guardian_hero.glb',
@@ -5958,8 +5962,19 @@ function animate(now){
       goalTarget = [playerX, groundHeightAt(playerX, playerZ) + 1.4, playerZ];
     }
     const targetPy = groundHeightAt(playerX, playerZ);
-    playerY = playerY + (targetPy - playerY) * Math.min(1, dt * 12.0);
+    if (playerVy !== 0 || playerY > targetPy + 0.04) {
+      const gliding = window.__cereAaaSystems && window.__cereAaaSystems.state.traversal.isGliding;
+      const grav = gliding ? -3.8 : -20.0;
+      const termFall = gliding ? -2.1 : -99.0;
+      playerVy += grav * dt;
+      if (playerVy < termFall) playerVy = termFall;
+      playerY += playerVy * dt;
+      if (playerY <= targetPy) { playerY = targetPy; playerVy = 0; }
+    } else {
+      playerY = playerY + (targetPy - playerY) * Math.min(1, dt * 12.0);
+    }
     playerRig.position.set(playerX, playerY, playerZ);
+    updateAaaGameplaySystems(dt, tSec, { x: playerX, y: playerY, z: playerZ, yaw: playerRotY, grounded: playerY <= targetPy + 0.06 && playerVy <= 0.01, inVehicle: Boolean(drivingEnt) });
     playerRig.rotation.y = playerRotY;
     playerRig.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.011, 1.0);
     drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0, dt);
