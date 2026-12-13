@@ -78,6 +78,63 @@ ALL_6_WORLDS: tuple[str, ...] = (
 )
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/worldbench_v2_gates_report.json")
 DEFAULT_MULTIANGLE_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench/multiangle_360")
+AAA_REFERENCE_TARGETS: dict[str, dict[str, Any]] = {
+    "aethergate_frontier": {
+        "aaa_ref": "Zelda: BotW / Elden Ring / Genshin",
+        "target_size_m": 900,
+        "target_districts": 5,
+        "target_npcs": 6,
+        "target_missions": 3,
+        "target_items": 10,
+        "target_hero_tris": 22000,
+    },
+    "sunset_speedway": {
+        "aaa_ref": "Forza Horizon 5 / Gran Turismo 7",
+        "target_size_m": 1200,
+        "target_districts": 5,
+        "target_npcs": 4,
+        "target_missions": 3,
+        "target_items": 8,
+        "target_hero_tris": 22000,
+    },
+    "zen_sanctuary": {
+        "aaa_ref": "Ghost of Tsushima / Journey",
+        "target_size_m": 640,
+        "target_districts": 4,
+        "target_npcs": 4,
+        "target_missions": 3,
+        "target_items": 8,
+        "target_hero_tris": 22000,
+    },
+    "neon_harbor": {
+        "aaa_ref": "Cyberpunk 2077 (Night City)",
+        "target_size_m": 760,
+        "target_districts": 4,
+        "target_npcs": 4,
+        "target_missions": 3,
+        "target_items": 8,
+        "target_hero_tris": 22000,
+    },
+    "sunken_catacombs": {
+        "aaa_ref": "Dark Souls / Hollow Knight",
+        "target_size_m": 600,
+        "target_districts": 4,
+        "target_npcs": 4,
+        "target_missions": 3,
+        "target_items": 8,
+        "target_hero_tris": 22000,
+    },
+    "taste_arena": {
+        "aaa_ref": "Mario Party / Showcase Hub",
+        "target_size_m": 360,
+        "target_districts": 3,
+        "target_npcs": 3,
+        "target_missions": 2,
+        "target_items": 6,
+        "target_hero_tris": 22000,
+    },
+}
+
 
 # Vienot (1999) / Brettel sRGB-domain 3x3 simulation matrices for CVD
 CVD_MATRICES: dict[str, np.ndarray] = {
@@ -264,6 +321,57 @@ def evaluate_perf_budget(metrics: dict[str, Any]) -> dict[str, Any]:
 # Gate 1 — Real Client Performance & Frame-Pacing Bench
 # ---------------------------------------------------------------------------
 
+def evaluate_world_distinctness_anticlone(meta_by_world: dict[str, dict]) -> dict:
+    """Gate 5 — verify each world has its own scale, hero GLB, and foliage policy.
+
+    (a) world_size_m minimums per genre (sunset_speedway >= 1000, aethergate >= 800,
+        neon_harbor >= 700, zen_sanctuary >= 600, sunken_catacombs >= 560).
+    (b) at least 5 distinct hero_glb values across the 5 genre worlds.
+    (c) fantasy_foliage_visible is False in neon_harbor and sunken_catacombs.
+    """
+    issues: list[str] = []
+
+    # (a) size minimums
+    size_minimums = {
+        "sunset_speedway": 1000,
+        "aethergate_frontier": 800,
+        "neon_harbor": 700,
+        "zen_sanctuary": 600,
+        "sunken_catacombs": 560,
+    }
+    for wid, min_size in size_minimums.items():
+        meta = meta_by_world.get(wid) or {}
+        actual = float(meta.get("world_size_m") or 0)
+        if actual < min_size:
+            issues.append(f"{wid}: world_size_m {actual} < {min_size}")
+
+    # (b) at least 5 distinct hero GLBs across genre worlds
+    genre_worlds = ["aethergate_frontier", "neon_harbor", "zen_sanctuary", "sunset_speedway", "sunken_catacombs"]
+    hero_glbs = set()
+    for wid in genre_worlds:
+        meta = meta_by_world.get(wid) or {}
+        hero = str(meta.get("hero_glb") or "")
+        if hero:
+            hero_glbs.add(hero)
+    if len(hero_glbs) < 5:
+        issues.append(f"only {len(hero_glbs)} distinct hero_glb values across genre worlds (need >= 5)")
+
+    # (c) fantasy foliage hidden in cyberpunk + underground worlds
+    no_foliage_worlds = ["neon_harbor", "sunken_catacombs"]
+    for wid in no_foliage_worlds:
+        meta = meta_by_world.get(wid) or {}
+        if meta.get("fantasy_foliage_visible") is not False:
+            issues.append(f"{wid}: fantasy_foliage_visible must be False")
+
+    passed = len(issues) == 0
+    return {
+        "passed": passed,
+        "issues": issues,
+        "distinct_hero_count": len(hero_glbs),
+        "hero_glbs": sorted(hero_glbs),
+    }
+
+
 def bench_client_perf_frame_pacing(
     worlds: tuple[str, ...] = ALL_6_WORLDS,
     *,
@@ -396,6 +504,13 @@ def bench_client_perf_frame_pacing(
             gl_ren = str(raw.get("glRenderer") or "SwiftShader")
             is_sw = "swiftshader" in gl_ren.lower() or "llvmpipe" in gl_ren.lower() or not gl_ren
 
+            # Capture world meta for distinctness gate
+            world_meta = {}
+            try:
+                world_meta = cdp.eval_js("window.__cereWorldMeta ? window.__cereWorldMeta() : {}") or {}
+            except Exception:
+                pass
+
             wm = {
                 "ready": ready,
                 "cold_load_tti_ms": tti_ms,
@@ -412,6 +527,7 @@ def bench_client_perf_frame_pacing(
                 "gl_renderer": gl_ren[:80],
                 "is_swiftshader": is_sw,
                 "console_errors": 0,
+                "cere_world_meta": world_meta,
             }
             wm["budget"] = evaluate_perf_budget(wm)
             per_world[wid] = wm
@@ -757,6 +873,106 @@ def bench_360_multiangle_biomes(
     }
 
 
+def compute_aaa_10dim_world_scorecard(
+    gates: dict[str, Any],
+    meta_by_world: dict[str, dict[str, Any]],
+    studio_configs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """10-Dimension AAA World Scale & Content Depth Scorecard.
+
+    Each dimension scored 0-100 per world and overall.
+    """
+    studio = studio_configs or {}
+    per_world: dict[str, Any] = {}
+    g1 = gates.get("client_perf_frame_pacing") or {}
+    g3 = gates.get("colorblind_accessibility") or {}
+    g4 = gates.get("multiangle_360_biomes") or {}
+    g5 = gates.get("world_distinctness_anticlone") or {}
+    g2 = gates.get("multiplayer_sync_concurrency") or {}
+
+    for wid in ALL_6_WORLDS:
+        tgt = AAA_REFERENCE_TARGETS.get(wid, {})
+        meta = meta_by_world.get(wid) or {}
+        world_meta = tgt
+        actual_size = float(meta.get("world_size_m") or 0)
+        actual_districts = int(meta.get("districts_count") or 0)
+        actual_npcs = int(meta.get("dialogue_npc_count") or 0)
+        actual_missions = int(meta.get("mission_count") or 0)
+        actual_items = int(meta.get("store_item_count") or 0)
+        hero_tris = int(meta.get("hero_tri_count") or 0)
+
+        # Dim 1: world_scale_geography
+        tgt_size = float(world_meta.get("target_size_m") or 1)
+        d1 = min(100, int(round((actual_size / max(tgt_size, 1)) * 100))) if tgt_size > 0 else 0
+        # Dim 2: visual_art_biome_identity
+        angle_stats = ((g4.get("per_world") or {}).get(wid) or {}).get("angles") or {}
+        d2_ok = all(bool(v.get("squint_pass")) for v in angle_stats.values()) if angle_stats else False
+        foliage_ok = meta.get("fantasy_foliage_visible") is False or wid not in ("neon_harbor", "sunken_catacombs")
+        d2 = 100 if (d2_ok and foliage_ok) else (50 if foliage_ok else 0)
+        # Dim 3: character_roster_closeup
+        tgt_tris = int(world_meta.get("target_hero_tris") or 22000)
+        d3 = min(100, int(round((hero_tris / max(tgt_tris, 1)) * 100))) if hero_tris > 0 else 0
+        # Dim 4: bestiary_boss_encounters
+        boss_count = int(meta.get("boss_encounter_count") or 0)
+        d4 = min(100, boss_count * 50) if boss_count > 0 else 0
+        # Dim 5: narrative_dialogue_voice
+        cfg = (studio.get(wid) or {}).get("dialogue") or {}
+        branching_depth = float(cfg.get("branching_depth") or 0)
+        d5_npc = min(50, int((actual_npcs / max(int(world_meta.get("target_npcs") or 1), 1)) * 50))
+        d5_branch = min(50, int(branching_depth * 10))
+        d5 = d5_npc + d5_branch
+        # Dim 6: quests_missions_pacing
+        tgt_missions = int(world_meta.get("target_missions") or 1)
+        mission_depth = float(((studio.get(wid) or {}).get("missions") or {}).get("reward_depth") or 0)
+        d6_m = min(70, int((actual_missions / max(tgt_missions, 1)) * 70))
+        d6_r = min(30, int(mission_depth * 10))
+        d6 = d6_m + d6_r
+        # Dim 7: core_gameplay_feel
+        gameplay_rules = (studio.get(wid) or {}).get("core_rules") or {}
+        d7 = 100 if gameplay_rules else 0
+        # Dim 8: economy_loot_progression
+        lootbox_ok = bool(((studio.get(wid) or {}).get("economy") or {}).get("lootbox_pct_sum_is_100"))
+        pity_ok = bool(((studio.get(wid) or {}).get("economy") or {}).get("pity_threshold_configured"))
+        tgt_items = int(world_meta.get("target_items") or 1)
+        d8_items = min(60, int((actual_items / max(tgt_items, 1)) * 60))
+        d8 = d8_items + (20 if lootbox_ok else 0) + (20 if pity_ok else 0)
+        # Dim 9: audio_adaptive_soundscape
+        audio_cfg = (studio.get(wid) or {}).get("audio") or {}
+        d9 = 100 if (audio_cfg.get("bgm_profile") and audio_cfg.get("mix_configured")) else 0
+        # Dim 10: client_perf_sync_a11y
+        perf_ready = bool(((g1.get("per_world") or {}).get(wid) or {}).get("hardware_60fps_ready"))
+        sync_ok = bool(g2.get("gate_pass"))
+        a11y_ok = bool(((g3.get("per_world") or {}).get(wid) or {}).get("cvd_zero_drop"))
+        d10 = int(perf_ready) * 40 + int(sync_ok) * 30 + int(a11y_ok) * 30
+
+        dims = {
+            "world_scale_geography": d1,
+            "visual_art_biome_identity": d2,
+            "character_roster_closeup": d3,
+            "bestiary_boss_encounters": d4,
+            "narrative_dialogue_voice": min(d5, 100),
+            "quests_missions_pacing": min(d6, 100),
+            "core_gameplay_feel": d7,
+            "economy_loot_progression": min(d8, 100),
+            "audio_adaptive_soundscape": d9,
+            "client_perf_sync_a11y": d10,
+        }
+        composite = sum(dims.values()) // 10
+        per_world[wid] = {
+            "aaa_ref": world_meta.get("aaa_ref", ""),
+            "dimensions": dims,
+            "composite": composite,
+        }
+
+    overall = sum(w["composite"] for w in per_world.values()) // max(len(per_world), 1) if per_world else 0
+    return {
+        "schema": "cereworld.aaa_10dim_world_scorecard.v1",
+        "ts_utc": _utc_now(),
+        "overall_composite": overall,
+        "per_world": per_world,
+    }
+
+
 def run_worldbench_v2_gates(
     worlds: tuple[str, ...] = ALL_6_WORLDS,
     *,
@@ -775,12 +991,26 @@ def run_worldbench_v2_gates(
     g3 = bench_colorblind_accessibility(screenshots, hud_audits)
     g4 = bench_360_multiangle_biomes(worlds=worlds, router_url=router_url)
 
+    # Gate 5: world distinctness (anticlone) — uses cere_world_meta captured in g1
+    meta_by_world = {
+        wid: (g1.get("per_world", {}).get(wid, {}).get("cere_world_meta") or {})
+        for wid in worlds
+    }
+    g5 = evaluate_world_distinctness_anticlone(meta_by_world)
+
     gates = {
         "client_perf_frame_pacing": g1,
         "multiplayer_sync_concurrency": g2,
         "colorblind_accessibility": g3,
         "multiangle_360_biomes": g4,
+        "world_distinctness_anticlone": g5,
     }
+    aaa_scorecard = compute_aaa_10dim_world_scorecard(gates, meta_by_world)
+    aaa_path = Path("/var/lib/axon-forge/benchmarks/gameworldbench/aaa_10dim_world_scorecard.json")
+    try:
+        _atomic_write_json(aaa_path, aaa_scorecard)
+    except Exception:
+        pass
     report = {
         "ok": True,
         "schema": SCHEMA,
@@ -790,6 +1020,7 @@ def run_worldbench_v2_gates(
         "gate_pass": all(bool(v.get("gate_pass")) for v in gates.values()),
         "gates_summary": {k: bool(v.get("gate_pass")) for k, v in gates.items()},
         "gates": gates,
+        "aaa_10dim_scorecard": aaa_scorecard,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
     _atomic_write_json(report_path, report)
@@ -841,6 +1072,37 @@ def run_self_test() -> dict[str, Any]:
     p_ok = evaluate_perf_budget({"is_swiftshader": False, "draw_calls": 210, "triangles": 340000, "cold_load_tti_ms": 2200, "frame_ms_p95": 14.2, "js_heap_mb": 140, "console_errors": 0})
     p_bad = evaluate_perf_budget({"is_swiftshader": False, "draw_calls": 950, "triangles": 2400000, "cold_load_tti_ms": 15000, "frame_ms_p95": 42.0, "js_heap_mb": 1200, "console_errors": 2})
     checks["perf_budget_gate_ok"] = p_ok["passed"] and p_ok["hardware_60fps_ready"] and (not p_bad["passed"]) and len(p_bad["issues"]) >= 5
+
+    # 5. World distinctness anticlone gate
+    meta_good = {
+        "aethergate_frontier": {"world_size_m": 900, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+        "neon_harbor": {"world_size_m": 760, "hero_glb": "/v1/media/files/nyx_cyber_hero.glb", "fantasy_foliage_visible": False},
+        "zen_sanctuary": {"world_size_m": 640, "hero_glb": "/v1/media/files/sora_zen_hero.glb", "fantasy_foliage_visible": False},
+        "sunset_speedway": {"world_size_m": 1200, "hero_glb": "/v1/media/files/apex_racer_hero.glb", "fantasy_foliage_visible": False},
+        "sunken_catacombs": {"world_size_m": 600, "hero_glb": "/v1/media/files/vesper_warden_hero.glb", "fantasy_foliage_visible": False},
+    }
+    meta_bad = {
+        "aethergate_frontier": {"world_size_m": 400, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+        "neon_harbor": {"world_size_m": 400, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+        "zen_sanctuary": {"world_size_m": 400, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+        "sunset_speedway": {"world_size_m": 400, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+        "sunken_catacombs": {"world_size_m": 400, "hero_glb": "/v1/media/files/kael_hero_3d.glb", "fantasy_foliage_visible": True},
+    }
+    g5_good = evaluate_world_distinctness_anticlone(meta_good)
+    g5_bad = evaluate_world_distinctness_anticlone(meta_bad)
+    checks["world_distinctness_anticlone_ok"] = g5_good["passed"] and (not g5_bad["passed"]) and len(g5_bad["issues"]) >= 5
+
+    # 6. AAA 10-dim world scorecard produces valid structure
+    aaa_check = compute_aaa_10dim_world_scorecard(
+        {"client_perf_frame_pacing": {"per_world": {}}, "colorblind_accessibility": {"per_world": {}},
+         "multiangle_360_biomes": {"per_world": {}}, "multiplayer_sync_concurrency": {}, "world_distinctness_anticlone": {}},
+        meta_good,
+    )
+    checks["aaa_10dim_scorecard_ok"] = (
+        aaa_check.get("overall_composite") is not None
+        and len(aaa_check.get("per_world") or {}) == 6
+        and all(len(w.get("dimensions") or {}) == 10 for w in (aaa_check.get("per_world") or {}).values())
+    )
 
     wrong = sum(1 for v in checks.values() if not v)
     return {

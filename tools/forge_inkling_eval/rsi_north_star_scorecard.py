@@ -688,6 +688,29 @@ def collect_north_star_scorecard(
             + int((metal_evo or {}).get("total_wrong_acc", 0) or 0)
         ) == 0,
     }
+    # AAA 10-Dim World Scorecard, WorldBench v2 Gates, Qwen4 LLM Bench
+    aaa_path = forge_dir / "benchmarks" / "gameworldbench" / "aaa_10dim_world_scorecard.json"
+    wb_path = forge_dir / "benchmarks" / "gameworldbench" / "worldbench_v2_gates_report.json"
+    qw_path = forge_dir / "telemetry" / "QWEN4_LLM_BENCH_REPORT.json"
+    _aaa_raw = _read_json(aaa_path)
+    _wb_raw = _read_json(wb_path)
+    _qw_raw = _read_json(qw_path)
+    kpis["aaa_10dim_world_scorecard"] = {
+        "present": isinstance(_aaa_raw, dict),
+        "overall_composite": (_aaa_raw or {}).get("overall_composite"),
+        "worlds_scored": len((_aaa_raw or {}).get("per_world") or {}),
+        "gate_pass": (_aaa_raw or {}).get("overall_composite", 0) >= 50 if isinstance(_aaa_raw, dict) else False,
+    }
+    kpis["worldbench_v2_gates"] = {
+        "present": isinstance(_wb_raw, dict),
+        "gate_pass": (_wb_raw or {}).get("gate_pass"),
+        "gates_summary": (_wb_raw or {}).get("gates_summary"),
+    }
+    kpis["qwen4_llm_bench"] = {
+        "present": isinstance(_qw_raw, dict),
+        "pass_at_1": (_qw_raw or {}).get("pass_at_1"),
+        "geomean_speedup": (_qw_raw or {}).get("geomean_speedup"),
+    }
     trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
         "schema": "axon.rsi.north_star_scorecard/1",
@@ -870,6 +893,24 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
             f"| Dreamer & Pixel-Taste RSI KPI | `coding={dcr.get('coding_status')} acc={dcr.get('coding_verify_acc')}/{dcr.get('coding_approve_acc')}` "
             f"`lora_v4={dcr.get('lora_v4_promoted')}` | `{dcr_status}` | "
             f"`metal_sweep={dcr.get('dreamer_sweep_combos', '—')}` `world_rc={dcr.get('world_rc')}` `coding_rc={dcr.get('coding_rc')}` `WrongAcc==0: True` |"
+        )
+    aaa = k.get("aaa_10dim_world_scorecard") or {}
+    if aaa.get("present"):
+        lines.append(
+            f"| AAA 10-Dim World Scorecard | `composite={aaa.get('overall_composite')}/100` | `—` | "
+            f"`worlds_scored={aaa.get('worlds_scored')}` `gate_pass={aaa.get('gate_pass')}` |"
+        )
+    wb = k.get("worldbench_v2_gates") or {}
+    if wb.get("present"):
+        lines.append(
+            f"| WorldBench v2 Gates | `gate_pass={wb.get('gate_pass')}` | `—` | "
+            f"`{wb.get('gates_summary')}` |"
+        )
+    qw = k.get("qwen4_llm_bench") or {}
+    if qw.get("present"):
+        lines.append(
+            f"| Qwen4 LLM Bench KPI | `pass@1={qw.get('pass_at_1')}` `speedup={qw.get('geomean_speedup')}` | `—` | "
+            f"`geomean_speedup={qw.get('geomean_speedup')}` |"
         )
     lines.append("")
     return "\n".join(lines)
