@@ -57,7 +57,7 @@ DEFAULT_MODEL_PATH = Path("/var/lib/axon-forge/adapters/axon_coding_metal_dreame
 CTX_DIM = 24
 ACT_DIM = 56
 IN_DIM = CTX_DIM + ACT_DIM  # 80
-HIDDEN_DIM = 64
+HIDDEN_DIM = 96
 OUT_DIM = 3  # [verify_ok_prob, approve_prob, perf_gain_norm]
 ENSEMBLE_SIZE = 5
 
