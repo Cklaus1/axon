@@ -137,7 +137,6 @@ def run_wave_vs_prev_ab(
             criteria=criteria,
             seed=abs(hash(f"{wlabel}:{fname}")) % 10000,
             enable_neon=enable_council,
-            enable_multi_council=enable_council,
         )
         sc = float(res.get("challenger_score", 0.5))
         verdict = "WIN" if sc >= 0.75 else ("REGRESSION" if sc <= 0.25 else "TIE")
@@ -1012,7 +1011,7 @@ def route_active_learning_judge(
             frontier_res = dual_blind_ab_visual_match(
                 router_url=router_url, domain=domain, challenger_img_path=cp,
                 anchor_img_path=ap_img, anchor_elo=1800.0, criteria=criteria,
-                enable_neon=True, enable_multi_council=True,
+                enable_neon=True,
             )
         else:
             frontier_res = frontier_fn(cp, ap_img)
