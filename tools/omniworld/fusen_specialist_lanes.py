@@ -553,12 +553,13 @@ print(json.dumps({
 """
 
 _OMNI_AUDIO_CRITIC_WORKER = r"""
-import json, sys, time
+import json, os, sys, time
 import soundfile as sf
 import torch
 from transformers import Qwen2_5OmniProcessor, Qwen2_5OmniThinkerForConditionalGeneration
 
 wav_path, kind, omni_dir, gpu_cap_gib = sys.argv[1:5]
+img_path = sys.argv[5] if len(sys.argv) > 5 else ""
 t0 = time.time()
 wav, sr = sf.read(wav_path, dtype="float32")
 if wav.ndim > 1:
@@ -575,6 +576,13 @@ model = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
     max_memory={0: f"{int(gpu_cap_gib)}GiB", "cpu": "32GiB"},
 )
 model.eval()
+user_content = [{"type": "audio", "audio": wav_path}]
+pil_images = []
+if img_path and os.path.isfile(img_path):
+    from PIL import Image
+    pil_images.append(Image.open(img_path).convert("RGB").resize((512, 512)))
+    user_content.append({"type": "image", "image": img_path})
+user_content.append({"type": "text", "text": f"Score this {kind} track on melody_progression, seamless_looping, dynamic_range, instrument_realism" + (", and av_cohesion (how well audio mood/impact matches the scene image)" if pil_images else "") + " (0-10 each), plus critique and specific fixes in JSON."})
 convo = [
     {
         "role": "system",
@@ -582,20 +590,17 @@ convo = [
             "You are a ruthless AAA video-game Audio & Music Director. "
             "Evaluate the raw audio strictly and return ONLY a single compact JSON object (no markdown fences) with exact keys: "
             '{"melody_progression": 0.0-10.0, "seamless_looping": 0.0-10.0, "dynamic_range": 0.0-10.0, '
-            '"instrument_realism": 0.0-10.0, "critique": "2-3 concise sentences", "fixes": ["concrete composition or mix fix"]}. '
-            "Penalize repetitive 4-bar loops, abrupt loop cuts, brickwalled mixes, and harsh synthetic/MIDI artifacts."
+            '"instrument_realism": 0.0-10.0, "av_cohesion": 0.0-10.0, "critique": "2-3 concise sentences", "fixes": ["concrete composition or mix fix"]}. '
+            "Penalize repetitive 4-bar loops, abrupt loop cuts, brickwalled mixes, harsh synthetic/MIDI artifacts, and mood mismatch with visuals."
         )}],
     },
-    {
-        "role": "user",
-        "content": [
-            {"type": "audio", "audio": wav_path},
-            {"type": "text", "text": f"Score this {kind} track on melody_progression, seamless_looping, dynamic_range, and instrument_realism (0-10 each), plus critique and specific fixes in JSON."},
-        ],
-    },
+    {"role": "user", "content": user_content},
 ]
 text = proc.apply_chat_template(convo, add_generation_prompt=True, tokenize=False)
-inputs = proc(text=text, audio=[wav], return_tensors="pt", padding=True)
+proc_kwargs = {"text": text, "audio": [wav], "return_tensors": "pt", "padding": True}
+if pil_images:
+    proc_kwargs["images"] = pil_images
+inputs = proc(**proc_kwargs)
 inputs = {k: (v.to("cuda:0") if hasattr(v, "to") else v) for k, v in inputs.items()}
 eos_ids = []
 if getattr(proc, "tokenizer", None) is not None:
@@ -624,7 +629,7 @@ try:
 except Exception:
     parsed_omni = {}
 omni_subscores = {}
-for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism"):
+for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism", "av_cohesion"):
     if sk in parsed_omni:
         try:
             omni_subscores[sk] = round(max(0.0, min(10.0, float(parsed_omni[sk]))), 1)
@@ -639,6 +644,7 @@ print(json.dumps({
     "elapsed_s": round(time.time() - t0, 2),
     "critique": critique,
     "subscores": omni_subscores,
+    "av_cohesion": omni_subscores.get("av_cohesion"),
     "fixes": omni_fixes,
 }))
 """
@@ -650,6 +656,7 @@ def evaluate_audio_taste(
     kind: str = "auto",
     mode: str = "fast",
     skip_neural: bool = False,
+    image_url_or_b64: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate Music / Voice / SFX perceptual taste using GPU-0 CLAP + AST + Acoustic DSP."""
     clean_kind = str(kind or "auto").strip().lower()
@@ -732,10 +739,17 @@ def evaluate_audio_taste(
             if free_mib >= 12000:
                 gpu_cap = max(11, min(15, (free_mib - 1500) // 1024))
                 env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
-                o_proc = subprocess.run(
-                    [str(VENV_PYTHON), "-c", _OMNI_AUDIO_CRITIC_WORKER, str(wav_path), neural.get("inferred_kind", clean_kind), str(OMNI_DIR), str(gpu_cap)],
-                    capture_output=True, text=True, timeout=300, env=env,
-                )
+                img_arg = ""
+                if image_url_or_b64:
+                    try:
+                        img_src = _materialize_image(image_url_or_b64, workdir)
+                        img_arg = str(img_src)
+                    except Exception:
+                        img_arg = ""
+                o_cmd = [str(VENV_PYTHON), "-c", _OMNI_AUDIO_CRITIC_WORKER, str(wav_path), neural.get("inferred_kind", clean_kind), str(OMNI_DIR), str(gpu_cap)]
+                if img_arg:
+                    o_cmd.append(img_arg)
+                o_proc = subprocess.run(o_cmd, capture_output=True, text=True, timeout=300, env=env)
                 if o_proc.returncode == 0 and o_proc.stdout.strip():
                     try:
                         omni_result = json.loads(o_proc.stdout.strip().splitlines()[-1])

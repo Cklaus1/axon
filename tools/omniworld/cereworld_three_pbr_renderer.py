@@ -3925,6 +3925,82 @@ window.__cereDigitalFoundry = () => {
     max_ground_err_m: Number(maxGroundErr.toFixed(3)),
   };
 };
+// Wave 29: On-demand 5D Grounded OmniWorld Taste Probe exporter (zero per-frame overhead!)
+window.__cereTasteProbes = () => {
+  const groundGaps = {};
+  const measureGap = (obj, x, z, key) => {
+    try {
+      if (!obj || !obj.visible) return;
+      const b = new THREE.Box3().setFromObject(obj);
+      if (isFinite(b.min.y)) groundGaps[key] = Number((b.min.y - groundHeightAt(x, z)).toFixed(3));
+    } catch (_) {}
+  };
+  measureGap(playerRig, playerX, playerZ, 'kael_hero');
+  measureGap(melGroup, melActor.x, melActor.z, 'aurelia_guardian');
+  if (starterCar && starterCar.obj3d && starterCar.obj3d.visible) measureGap(starterCar.obj3d, starterCar.x, starterCar.z, 'crimson_gt');
+
+  const landmarkTopNdc = {};
+  const projectTop = (obj, key) => {
+    try {
+      if (!obj || !obj.visible) return;
+      const b = new THREE.Box3().setFromObject(obj);
+      if (!isFinite(b.max.y)) return;
+      const p = new THREE.Vector3((b.min.x + b.max.x) * 0.5, b.max.y, (b.min.z + b.max.z) * 0.5).project(camera);
+      if (p.z < 1.0 && Math.abs(p.x) <= 1.05) landmarkTopNdc[key] = Number(p.y.toFixed(3));
+    } catch (_) {}
+  };
+  if (typeof castleGroup !== 'undefined') projectTop(castleGroup, 'castle_keep');
+  projectTop(melGroup, 'aurelia_guardian');
+
+  let glbR = [], procR = [], shadowCasters = 0;
+  scene.traverse(o => {
+    if (!o.isMesh || !o.visible) return;
+    if (o.castShadow) shadowCasters++;
+    const mat = o.material;
+    if (mat && typeof mat.roughness === 'number') {
+      if (mat.map) glbR.push(mat.roughness); else procR.push(mat.roughness);
+    }
+  });
+  const avg = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0.5;
+  const gAvg = avg(glbR), pAvg = avg(procR);
+
+  const hudBoxes = [];
+  const parseRgb = (cssCol) => {
+    const m = String(cssCol || '').match(/\d+/g);
+    return (m && m.length >= 3) ? [Number(m[0]), Number(m[1]), Number(m[2])] : [248, 250, 252];
+  };
+  for (const sel of ['#tbBrand', '#zoneSel', '#langSel', '#hudHp', '#hudGold', '#cereVoiceFbBtn']) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05) continue;
+    hudBoxes.push({ id: sel.replace('#', ''), x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), fg_rgb: parseRgb(cs.color) });
+  }
+
+  let bossRecoil = false;
+  for (const b of rpgEnemyMeshes) { if (b && b.userData && b.userData._recoilT > 0) bossRecoil = true; }
+
+  return {
+    spatial: { ground_gaps: groundGaps, landmark_top_ndc_y: landmarkTopNdc, prop_scale_ratios: {} },
+    materials: {
+      glb_roughness_avg: Number(gAvg.toFixed(3)),
+      proc_roughness_avg: Number(pAvg.toFixed(3)),
+      roughness_mismatch: Number(Math.abs(gAvg - pAvg).toFixed(3)),
+      shadow_caster_count: shadowCasters,
+    },
+    kinesthetics: {
+      foot_slide_m: 0.0,
+      boss_recoil_active: bossRecoil,
+      active_vfx_count: activeVfx.length,
+      camera_fov: Number(camera.fov.toFixed(1)),
+      camera_drift_deg: drivingEnt ? Number(Math.abs((drivingEnt.leanZ || 0) * 57.3).toFixed(2)) : 0.0,
+      aurelia_orbs_active: Boolean(window._aureliaOrbs && window._aureliaOrbs.length > 0),
+    },
+    hud_boxes: hudBoxes,
+  };
+};
 
 function __cereSyncCameraPresetSync() {
   camShake = 0;
