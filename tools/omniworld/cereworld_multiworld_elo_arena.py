@@ -377,6 +377,15 @@ def blind_ab_visual_match(
                 + ". Factor low motion/static_ui_or_frozen or low geo3d/pose readings directly into your judgment.\n"
             )
 
+    tkg_line = ""
+    try:
+        from cereworld_taste_tkg import query_taste_tkg as _query_taste_tkg  # type: ignore[import-not-found]
+        _tkg_res = _query_taste_tkg(pillar=domain, query_text=criteria, top_k=4)
+        if _tkg_res.get("ok") and _tkg_res.get("prompt_block"):
+            tkg_line = str(_tkg_res["prompt_block"]) + "\n"
+    except Exception:
+        tkg_line = ""
+
     prompt = (
         f"You are a ruthless AAA Game Art Director doing a BLIND A/B comparison for domain '{domain}'.\n"
         f"Evaluate Image A vs Image B strictly on: {criteria}.\n"
@@ -386,6 +395,7 @@ def blind_ab_visual_match(
         "or HUD elements visible in the pixels). "
         "NEVER invent defects for elements not present in the scene.\n"
         f"{sensory_line}"
+        f"{tkg_line}"
         "Respond ONLY with a single JSON object (no markdown fences) with exact keys:\n"
         '{"winner":"A"|"B"|"TIE","margin":"clear"|"slight"|"tie",'
         '"a_defects":["short defect"],"b_defects":["short defect"],'
@@ -1125,23 +1135,25 @@ def judge_audio_blind_ab(
     challenger_audio_path: Path,
     gold_audio_path: Path,
     kind: str = "music",
-    mode: str = "fast",
+    mode: str = "auto",
     check_emotion: bool = False,
     seed: int = 101,
 ) -> dict[str, Any]:
-    """Judge raw audio via GPU-0 CLAP+AST+DSP (+ optional wav2vec2-emotion) and Blind A/B Elo."""
+    """Judge raw audio via GPU-0 CLAP+AST+DSP + Qwen2.5-Omni-7B musicality critic (+ optional wav2vec2-emotion) and Blind A/B Elo."""
     base = assert_safe_url(router_url)
     assert_safe_target(challenger_audio_path)
     assert_safe_target(gold_audio_path)
 
+    eff_mode = ("deep" if kind == "music" else "fast") if str(mode or "auto").lower() == "auto" else str(mode)
+    req_timeout = 320.0 if eff_mode == "deep" else 90.0
     c_code, c_res = _post_json(
         f"{base}/v1/audio/taste",
-        {"audio_b64": _audio_file_to_data_url(challenger_audio_path), "kind": kind, "mode": mode},
-        timeout_s=90.0,
+        {"audio_b64": _audio_file_to_data_url(challenger_audio_path), "kind": kind, "mode": eff_mode},
+        timeout_s=req_timeout,
     )
     g_code, g_res = _post_json(
         f"{base}/v1/audio/taste",
-        {"audio_b64": _audio_file_to_data_url(gold_audio_path), "kind": kind, "mode": mode},
+        {"audio_b64": _audio_file_to_data_url(gold_audio_path), "kind": kind, "mode": "fast"},
         timeout_s=90.0,
     )
     c_score = float(c_res.get("taste_score", 0.0)) if c_code == 200 and c_res.get("ok") else 0.0
@@ -1204,6 +1216,11 @@ def judge_audio_blind_ab(
         defects.append(f"Audio taste {c_score:.1f} trails Gold {gold_audio_path.name} ({g_score:.1f})")
     if float(c_res.get("clap_margin", 0.0)) < 0.04:
         defects.append(f"Weak CLAP semantic quality margin ({c_res.get('clap_margin', 0.0)})")
+    mus_subs = c_res.get("musicality_subscores") or {}
+    if isinstance(mus_subs, dict):
+        for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism"):
+            if sk in mus_subs and float(mus_subs[sk]) < 7.5:
+                defects.append(f"Music subscore {sk}={float(mus_subs[sk]):.1f}/10 (<7.5 AAA floor)")
 
     return {
         "ok": c_code == 200 and bool(c_res.get("ok")),
@@ -1214,6 +1231,9 @@ def judge_audio_blind_ab(
         "gold_taste_100": round(g_score, 1),
         "clap_margin": c_res.get("clap_margin", 0.0),
         "audioset_top3": (c_res.get("audioset_top5") or [])[:3],
+        "musicality_subscores": mus_subs,
+        "musicality_fixes": (c_res.get("musicality_fixes") or [])[:4],
+        "omni_critique": c_res.get("omni_critique"),
         "emotion": emo_res,
         "matches": [
             {"anchor_elo": BRONZE_ELO, "score": m_bronze},
@@ -1569,15 +1589,21 @@ def evaluate_multiworld_elo_arena(
                 challenger_audio_path=tp,
                 gold_audio_path=gp,
                 kind="music",
-                mode="fast",
+                mode="auto",
                 seed=505 + len(music_results),
             )
             music_results.append(mr)
             music_defects.extend(mr["defects"])
     music_elo = round(sum(float(r["elo"]) for r in music_results) / max(1, len(music_results)), 1) if music_results else 1200.0
+    mus_sub_avg: dict[str, float] = {}
+    for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism"):
+        vals = [float((r.get("musicality_subscores") or {})[sk]) for r in music_results if isinstance(r.get("musicality_subscores"), dict) and sk in r["musicality_subscores"]]
+        if vals:
+            mus_sub_avg[sk] = round(sum(vals) / len(vals), 2)
     pillars["music"] = {
         "elo": music_elo,
         "tier": elo_tier_label(music_elo),
+        "musicality_subscores_avg": mus_sub_avg,
         "tracks": music_results,
         "defects": music_defects[:6],
     }

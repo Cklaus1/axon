@@ -411,6 +411,27 @@ def _compute_wav_dsp(wav_path: Path) -> dict[str, Any]:
         if frms < 0.01:
             silent_frames += 1
     silence_ratio = round(silent_frames / max(1, total_frames), 3)
+    # Objective loop-seam discontinuity (first 120ms vs last 120ms RMS dB jump)
+    edge_n = max(1, min(n // 4, int(sr * 0.12)))
+    head_rms = math.sqrt(sum(s * s for s in samples[:edge_n]) / edge_n) / 32768.0
+    tail_rms = math.sqrt(sum(s * s for s in samples[-edge_n:]) / edge_n) / 32768.0
+    head_db = 20.0 * math.log10(max(head_rms, 1e-6))
+    tail_db = 20.0 * math.log10(max(tail_rms, 1e-6))
+    loop_seam_db = round(abs(head_db - tail_db), 2)
+    # Objective multi-bar dynamic/melodic progression arc (std-dev of 1.0s window RMS in dB)
+    bar_win = max(1, sr)
+    bar_dbs: list[float] = []
+    for off in range(0, n - bar_win // 2, bar_win):
+        seg = samples[off : off + bar_win]
+        if not seg:
+            continue
+        brms = math.sqrt(sum(s * s for s in seg) / len(seg)) / 32768.0
+        bar_dbs.append(20.0 * math.log10(max(brms, 1e-6)))
+    if len(bar_dbs) >= 2:
+        mean_bdb = sum(bar_dbs) / len(bar_dbs)
+        loudness_arc_db = round(math.sqrt(sum((x - mean_bdb) ** 2 for x in bar_dbs) / len(bar_dbs)), 2)
+    else:
+        loudness_arc_db = 0.0
     return {
         "duration_s": round(nframes / sr, 2),
         "rms_dbfs": rms_dbfs,
@@ -419,6 +440,8 @@ def _compute_wav_dsp(wav_path: Path) -> dict[str, Any]:
         "clipped_samples": int(clipped),
         "silence_ratio": silence_ratio,
         "dynamic_range_db": round(max(0.0, peak_dbfs - rms_dbfs), 2),
+        "loop_seam_db": loop_seam_db,
+        "loudness_arc_db": loudness_arc_db,
     }
 
 
@@ -555,13 +578,19 @@ model.eval()
 convo = [
     {
         "role": "system",
-        "content": [{"type": "text", "text": "You are an expert audio, music, and voice director. Give a concise 2-3 sentence critique of the raw audio (instrumentation/timbre, emotional quality, mix clarity, flaws)."}],
+        "content": [{"type": "text", "text": (
+            "You are a ruthless AAA video-game Audio & Music Director. "
+            "Evaluate the raw audio strictly and return ONLY a single compact JSON object (no markdown fences) with exact keys: "
+            '{"melody_progression": 0.0-10.0, "seamless_looping": 0.0-10.0, "dynamic_range": 0.0-10.0, '
+            '"instrument_realism": 0.0-10.0, "critique": "2-3 concise sentences", "fixes": ["concrete composition or mix fix"]}. '
+            "Penalize repetitive 4-bar loops, abrupt loop cuts, brickwalled mixes, and harsh synthetic/MIDI artifacts."
+        )}],
     },
     {
         "role": "user",
         "content": [
             {"type": "audio", "audio": wav_path},
-            {"type": "text", "text": f"Critique this {kind} clip's taste, clarity, and any flaws in 3 short sentences."},
+            {"type": "text", "text": f"Score this {kind} track on melody_progression, seamless_looping, dynamic_range, and instrument_realism (0-10 each), plus critique and specific fixes in JSON."},
         ],
     },
 ]
@@ -578,21 +607,39 @@ if getattr(proc, "tokenizer", None) is not None:
 with torch.no_grad():
     out_ids = model.generate(
         **inputs,
-        max_new_tokens=96,
+        max_new_tokens=220,
         do_sample=False,
         eos_token_id=eos_ids or None,
     )
 gen = out_ids[:, inputs["input_ids"].shape[1]:]
-critique = proc.batch_decode(gen, skip_special_tokens=True)[0].strip()
+raw_out = proc.batch_decode(gen, skip_special_tokens=True)[0].strip()
 for stop_tok in ("\nHuman:", "\nUser:", "\nAssistant:"):
-    if stop_tok in critique:
-        critique = critique.split(stop_tok, 1)[0].strip()
+    if stop_tok in raw_out:
+        raw_out = raw_out.split(stop_tok, 1)[0].strip()
+parsed_omni = {}
+try:
+    s_i, e_i = raw_out.find("{"), raw_out.rfind("}")
+    if s_i >= 0 and e_i > s_i:
+        parsed_omni = json.loads(raw_out[s_i : e_i + 1])
+except Exception:
+    parsed_omni = {}
+omni_subscores = {}
+for sk in ("melody_progression", "seamless_looping", "dynamic_range", "instrument_realism"):
+    if sk in parsed_omni:
+        try:
+            omni_subscores[sk] = round(max(0.0, min(10.0, float(parsed_omni[sk]))), 1)
+        except Exception:
+            pass
+critique = str(parsed_omni.get("critique") or raw_out).strip()
+omni_fixes = [str(x).strip() for x in (parsed_omni.get("fixes") or []) if str(x).strip()][:3]
 print(json.dumps({
     "ok": True,
     "model": "Qwen/Qwen2.5-Omni-7B (Thinker)",
     "device": "cuda:0",
     "elapsed_s": round(time.time() - t0, 2),
     "critique": critique,
+    "subscores": omni_subscores,
+    "fixes": omni_fixes,
 }))
 """
 
@@ -679,7 +726,6 @@ def evaluate_audio_taste(
             strengths.append(f"Healthy dynamic range ({dsp['dynamic_range_db']} dB)")
 
         score = round(max(0.0, min(100.0, score)), 1)
-        grade = "A+" if score >= 92 else ("A" if score >= 84 else ("B" if score >= 74 else ("C" if score >= 62 else "D")))
 
         omni_result: dict[str, Any] | None = None
         if str(mode or "fast").strip().lower() == "deep" and not skip_neural and VENV_PYTHON.exists() and OMNI_DIR.is_dir():
@@ -700,6 +746,45 @@ def evaluate_audio_taste(
             else:
                 omni_result = {"ok": False, "error": f"Insufficient GPU-0 free VRAM ({free_mib} MiB < 12000 MiB)"}
 
+        # 4 Explicit Musicality & Mix Subscores (0..10): blend objective DSP/CLAP + Qwen2.5-Omni-7B neural critic
+        cm_val = float(neural.get("clap_margin", 0.0))
+        arc_db = float(dsp.get("loudness_arc_db", 0.0))
+        seam_db = float(dsp.get("loop_seam_db", 0.0))
+        dr_db = float(dsp.get("dynamic_range_db", 0.0))
+        obj_melody = max(2.5, min(9.6, 5.2 + min(2.6, arc_db * 0.72) + max(-1.5, min(1.8, cm_val * 7.5))))
+        obj_loop = max(2.0, min(9.8, 9.6 - max(0.0, seam_db - 1.5) * 0.45))
+        obj_dyn = max(2.0, min(9.8, 8.8 - max(0.0, 8.0 - dr_db) * 0.65 - (2.5 if dsp["clipped_samples"] > 0 else 0.0)))
+        obj_real = max(2.0, min(9.6, 6.2 + max(-2.5, min(3.4, cm_val * 13.0))))
+        obj_map = {
+            "melody_progression": obj_melody,
+            "seamless_looping": obj_loop,
+            "dynamic_range": obj_dyn,
+            "instrument_realism": obj_real,
+        }
+        omni_subs = (omni_result or {}).get("subscores") if isinstance(omni_result, dict) else None
+        musicality_subscores: dict[str, float] = {}
+        for sk, ov in obj_map.items():
+            if isinstance(omni_subs, dict) and sk in omni_subs:
+                musicality_subscores[sk] = round(0.55 * float(omni_subs[sk]) + 0.45 * ov, 1)
+            else:
+                musicality_subscores[sk] = round(ov, 1)
+
+        musicality_fixes: list[str] = list((omni_result or {}).get("fixes") or []) if isinstance(omni_result, dict) else []
+        if neural.get("inferred_kind", clean_kind) == "music":
+            mus_mean_100 = (sum(musicality_subscores.values()) / 4.0) * 10.0
+            score = round(max(0.0, min(100.0, 0.60 * score + 0.40 * mus_mean_100)), 1)
+            if musicality_subscores["seamless_looping"] < 7.5:
+                issues.append(f"Loop seam discontinuity ({seam_db:.1f} dB; seamless_looping={musicality_subscores['seamless_looping']}/10)")
+                musicality_fixes.append("Apply 250ms equal-power wrap crossfade on reverb tail to eliminate loop seam jump")
+            if musicality_subscores["melody_progression"] < 7.5:
+                issues.append(f"Static/repetitive melody progression ({musicality_subscores['melody_progression']}/10, arc={arc_db:.1f} dB)")
+                musicality_fixes.append("Introduce A-B-A' motif modulation and evolving instrumentation across 8-16 bars")
+            if musicality_subscores["dynamic_range"] < 7.5:
+                issues.append(f"Weak dynamic range / headroom ({musicality_subscores['dynamic_range']}/10, crest={dr_db:.1f} dB)")
+            if musicality_subscores["instrument_realism"] < 7.5:
+                issues.append(f"Synthetic instrument artifacts ({musicality_subscores['instrument_realism']}/10)")
+        grade = "A+" if score >= 92 else ("A" if score >= 84 else ("B" if score >= 74 else ("C" if score >= 62 else "D")))
+
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -712,6 +797,8 @@ def evaluate_audio_taste(
             "clap_neg": neural.get("clap_neg", 0.0),
             "audioset_top5": neural.get("audioset_top5", []),
             "dsp": {**dsp, "brightness_hz": neural.get("brightness_hz", 0.0)},
+            "musicality_subscores": musicality_subscores,
+            "musicality_fixes": musicality_fixes[:4],
             "strengths": strengths,
             "issues": issues,
             "device": neural.get("device", "dsp_only"),
