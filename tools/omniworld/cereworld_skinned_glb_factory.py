@@ -207,8 +207,22 @@ def _pack_glb(
     metallic: float = 0.25,
     skeleton_joints: list[dict[str, Any]] | None = None,
     animations: list[dict[str, Any]] | None = None,
+    mr_bytes: bytes | None = None,
+    mr_mime: str = "image/webp",
+    morph_targets: list[tuple[str, np.ndarray]] | None = None,
 ) -> bytes:
-    """Serialize geometry + textures + optional skeletal skin & animation clips into valid glTF 2.0 .glb."""
+    """Serialize geometry + textures + optional skeletal skin & animation clips into valid glTF 2.0 .glb.
+
+    Optional PBR/morph upgrades:
+      - ``mr_bytes``: glTF MetallicRoughness texture (G=roughness, B=metallic). When present the
+        material uses metallicFactor=1.0 / roughnessFactor=1.0 so the per-pixel map fully drives
+        material response.
+      - ``morph_targets``: glTF POSITION delta morph targets; each ``(name, (N,3) float32 delta)``
+        is packed as a min/max'd accessor into ``primitive['targets']`` with zero initial weights
+        and the names stored on ``mesh['extras']['targetNames']``.
+      - Automatic uint16 index compression (componentType 5123) when vertex count <= 65535.
+      - ``EXT_texture_webp`` emitted on any texture whose source mimeType is ``image/webp``.
+    """
     bin_chunks = bytearray()
     buffer_views: list[dict[str, Any]] = []
     accessors: list[dict[str, Any]] = []
@@ -245,23 +259,47 @@ def _pack_glb(
     pos_acc = add_acc(arrays["pos"], 5126, "VEC3", target=34962, minmax=True)
     nrm_acc = add_acc(arrays["nrm"], 5126, "VEC3", target=34962)
     uv_acc = add_acc(arrays["uv"], 5126, "VEC2", target=34962)
-    idx_acc = add_acc(arrays["idx"], 5125, "SCALAR", target=34963)
+    # Automatic uint16 index compression: <=65535 vertices -> 5123 (halves index buffer), else uint32.
+    if arrays["pos"].shape[0] <= 65535:
+        idx_arr = np.asarray(arrays["idx"], dtype=np.uint16)
+        idx_acc = add_acc(idx_arr, 5123, "SCALAR", target=34963)
+    else:
+        idx_arr = np.asarray(arrays["idx"], dtype=np.uint32)
+        idx_acc = add_acc(idx_arr, 5125, "SCALAR", target=34963)
+    del idx_arr
 
     attrs: dict[str, int] = {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc}
     if "joints" in arrays and "weights" in arrays:
         attrs["JOINTS_0"] = add_acc(arrays["joints"], 5121, "VEC4", target=34962)
         attrs["WEIGHTS_0"] = add_acc(arrays["weights"], 5126, "VEC4", target=34962)
 
+    morph_accs: list[int] = []
+    if morph_targets:
+        for _name, delta in morph_targets:
+            d = np.asarray(delta, dtype=np.float32).reshape(-1, 3)
+            morph_accs.append(add_acc(d, 5126, "VEC3", minmax=True))
+
     images: list[dict[str, Any]] = []
     textures: list[dict[str, Any]] = []
+    extensions_used: list[str] = []
+
+    def add_texture_entry(img_index: int, mime: str) -> int:
+        tex: dict[str, Any] = {"source": img_index}
+        if mime == "image/webp":
+            tex["extensions"] = {"EXT_texture_webp": {"source": img_index}}
+            if "EXT_texture_webp" not in extensions_used:
+                extensions_used.append("EXT_texture_webp")
+        textures.append(tex)
+        return len(textures) - 1
+
     alb_bv = add_bv(albedo_png)
     images.append({"bufferView": alb_bv, "mimeType": albedo_mime})
-    textures.append({"source": 0})
+    alb_tex = add_texture_entry(0, albedo_mime)
 
     mat: dict[str, Any] = {
         "name": "PBRHeroMat",
         "pbrMetallicRoughness": {
-            "baseColorTexture": {"index": 0},
+            "baseColorTexture": {"index": alb_tex},
             "metallicFactor": float(metallic),
             "roughnessFactor": float(roughness),
         },
@@ -270,8 +308,25 @@ def _pack_glb(
     if normal_png:
         nrm_bv = add_bv(normal_png)
         images.append({"bufferView": nrm_bv, "mimeType": normal_mime})
-        textures.append({"source": 1})
-        mat["normalTexture"] = {"index": 1, "scale": 1.0}
+        nrm_tex = add_texture_entry(len(images) - 1, normal_mime)
+        mat["normalTexture"] = {"index": nrm_tex, "scale": 1.0}
+    if mr_bytes:
+        mr_bv = add_bv(mr_bytes)
+        images.append({"bufferView": mr_bv, "mimeType": mr_mime})
+        mr_tex = add_texture_entry(len(images) - 1, mr_mime)
+        mat["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": mr_tex}
+        # Per-pixel map fully drives material response.
+        mat["pbrMetallicRoughness"]["metallicFactor"] = 1.0
+        mat["pbrMetallicRoughness"]["roughnessFactor"] = 1.0
+
+    mesh_obj: dict[str, Any] = {
+        "primitives": [{"attributes": attrs, "indices": idx_acc, "material": 0}],
+    }
+    if morph_accs:
+        mesh_obj["primitives"][0]["targets"] = [{"POSITION": acc} for acc in morph_accs]
+        mesh_obj["weights"] = [0.0] * len(morph_accs)
+        if morph_targets:
+            mesh_obj["extras"] = {"targetNames": [name for name, _ in morph_targets]}
 
     nodes: list[dict[str, Any]] = []
     gltf: dict[str, Any] = {
@@ -279,7 +334,7 @@ def _pack_glb(
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": nodes,
-        "meshes": [{"primitives": [{"attributes": attrs, "indices": idx_acc, "material": 0}]}],
+        "meshes": [mesh_obj],
         "materials": [mat],
         "textures": textures,
         "images": images,
@@ -287,6 +342,8 @@ def _pack_glb(
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": 0}],
     }
+    if extensions_used:
+        gltf["extensionsUsed"] = extensions_used
 
     if skeleton_joints:
         # Node 0 = root wrapper with mesh + skeleton root child
@@ -351,6 +408,68 @@ def _pack_glb(
     out.extend(struct.pack("<II", len(bin_chunks), 0x004E4942))
     out.extend(bin_chunks)
     return bytes(out)
+
+
+def _save_webp(img: Image.Image, quality: int = 86) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=quality, method=4)
+    return buf.getvalue()
+
+
+def derive_pbr_metallic_roughness_webp(
+    albedo_img: Image.Image,
+    base_roughness: float = 0.52,
+    base_metallic: float = 0.25,
+    is_humanoid: bool = True,
+) -> bytes:
+    """Generate a 1024x1024 glTF Metallic-Roughness WebP map (G channel = roughness, B channel = metallic).
+
+    For humanoids, layered region logic:
+      - Glossy eyes band in the BL face quadrant (y=680..760, x=140..370 of 1024x1024):
+        roughness 0.08, metallic 0.05.
+      - Soft skin: roughness 0.56.
+      - Specular/bright metallic accents & chrome/visor areas (high luminance or cool specular):
+        metallic min(0.9, base_metallic + 0.45), roughness 0.24.
+      - Matte fabric folds: roughness min(0.92, base_roughness + 0.24).
+    """
+    rgb = np.asarray(albedo_img.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    R, G, B = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    lum = 0.299 * R + 0.587 * G + 0.114 * B
+
+    # Base values
+    roughness = np.full((1024, 1024), base_roughness, dtype=np.float32)
+    metallic = np.full((1024, 1024), base_metallic, dtype=np.float32)
+
+    if is_humanoid:
+        # Soft skin region (roughness 0.56)
+        roughness[roughness < 0.56] = 0.56
+
+        # Specular/bright metallic accents & chrome/visor (high luminance or cool specular)
+        cool_specular = (B - R > 0.08) & (B > 0.45) & (G > 0.40)
+        bright = lum > 0.78
+        metallic_mask = bright | cool_specular
+        metallic[metallic_mask] = float(min(0.9, base_metallic + 0.45))
+        roughness[metallic_mask] = 0.24
+
+        # Matte fabric folds: darker mid-tone areas not already flagged as metallic
+        fold_mask = (lum > 0.15) & (lum < 0.55) & (~metallic_mask)
+        roughness[fold_mask] = float(min(0.92, base_roughness + 0.24))
+
+        # Glossy eyes band in BL face quadrant (y=680..760, x=140..370) — applied LAST
+        # so metallic_mask / fold_mask cannot clobber the eyes region.
+        roughness[680:760, 140:370] = 0.08
+        metallic[680:760, 140:370] = 0.05
+    else:
+        # Non-humanoid: metallic on bright/cool accents, matte elsewhere
+        metallic_mask = (lum > 0.75) | ((B - R > 0.08) & (B > 0.4))
+        metallic[metallic_mask] = float(min(0.9, base_metallic + 0.45))
+        roughness[metallic_mask] = 0.24
+
+    mr = np.zeros((1024, 1024, 3), dtype=np.float32)
+    mr[:, :, 1] = roughness  # G channel
+    mr[:, :, 2] = metallic   # B channel
+    mr_bytes = _save_webp(Image.fromarray(np.clip(mr * 255.0, 0, 255).astype(np.uint8)), quality=86)
+    return mr_bytes
 
 
 def _derive_normal_png(img: Image.Image, strength: float = 2.4, fmt: str = "PNG", quality: int = 86) -> bytes:

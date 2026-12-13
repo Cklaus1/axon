@@ -36,7 +36,7 @@ from PIL import Image, ImageDraw, ImageFilter
 _OMNI_DIR = str(Path(__file__).resolve().parent)
 if _OMNI_DIR not in sys.path:
     sys.path.insert(0, _OMNI_DIR)
-from cereworld_skinned_glb_factory import _derive_normal_png, _pack_glb, _quat_x, _quat_y  # type: ignore[import-not-found]
+from cereworld_skinned_glb_factory import _derive_normal_png, _pack_glb, _quat_x, _quat_y, derive_pbr_metallic_roughness_webp  # type: ignore[import-not-found]
 
 FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = ("cuda:1", "gpu1", "gpu-1", "cere-t4", "prod-t4", ":18307", ":18308")
 FROZEN_BASELINES: frozenset[str] = frozenset(
@@ -391,6 +391,79 @@ def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> t
     return rgba, bbox
 
 
+def _tight_crop_studio_rgb(im: Image.Image, thresh: int = 235) -> Image.Image:
+    """Edge-connected flood-fill crop away the solid white #FFFFFF studio margin.
+
+    Uses the same background mask as ``remove_white_studio_background``:
+      * White: ``(arr[:,:,0] >= thresh) & (arr[:,:,1] >= thresh) & (arr[:,:,2] >= thresh)``.
+      * Floor shadow (bottom 12%): ``min_c >= 132 and max_c - min_c <= 14``.
+    The background is the component connected to any image edge (so internal white
+    highlights, eye-glint, or a bright chest emblem are preserved). Bottom-band
+    shadow pixels are treated as background only when they touch the edge-connected
+    white region, not as foreground.
+
+    Returns ``im.crop((x0, y0, x1, y1))`` around the foreground bbox (no pad). If
+    the flood-fill finds no foreground (all-white image), the input is returned
+    unchanged. The crop is a pure bbox operation: the pixel content is untouched,
+    so downstream atlas UV alignment is unchanged.
+    """
+    rgb = im.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h == 0 or w == 0:
+        return im
+
+    ch0 = arr[:, :, 0].astype(np.int16)
+    ch1 = arr[:, :, 1].astype(np.int16)
+    ch2 = arr[:, :, 2].astype(np.int16)
+    min_c = np.minimum(np.minimum(ch0, ch1), ch2)
+    max_c = np.maximum(np.maximum(ch0, ch1), ch2)
+
+    is_white = (ch0 >= thresh) & (ch1 >= thresh) & (ch2 >= thresh)
+    is_shadow = np.zeros((h, w), dtype=bool)
+    bottom = int(h * 0.88)
+    if bottom < h:
+        is_shadow[bottom:, :] = (min_c[bottom:, :] >= 132) & ((max_c[bottom:, :] - min_c[bottom:, :]) <= 14)
+    is_bg = is_white | is_shadow
+
+    bg = np.zeros((h, w), dtype=bool)
+    stack: list[tuple[int, int]] = []
+    # Seed BFS from all four edges (any edge-connected white / floor-shadow pixel is bg)
+    for x in range(w):
+        if is_bg[0, x] and not bg[0, x]:
+            bg[0, x] = True
+            stack.append((0, x))
+        if is_bg[h - 1, x] and not bg[h - 1, x]:
+            bg[h - 1, x] = True
+            stack.append((h - 1, x))
+    for y in range(h):
+        if is_bg[y, 0] and not bg[y, 0]:
+            bg[y, 0] = True
+            stack.append((y, 0))
+        if is_bg[y, w - 1] and not bg[y, w - 1]:
+            bg[y, w - 1] = True
+            stack.append((y, w - 1))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_bg[ny, nx]:
+                bg[ny, nx] = True
+                stack.append((ny, nx))
+
+    ys, xs = np.where(~bg)
+    if xs.size == 0 or ys.size == 0:
+        # All-white / all-shadow input: nothing to crop.
+        return im
+
+    x0 = max(0, int(xs.min()))
+    y0 = max(0, int(ys.min()))
+    x1 = min(w, int(xs.max()) + 1)
+    y1 = min(h, int(ys.max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return im
+    return rgb.crop((x0, y0, x1, y1))
+
+
 def _erode_bool(mask: np.ndarray) -> np.ndarray:
     """Erode a boolean mask inward by 1 pixel (4-neighbor AND); border pixels become False."""
     eroded = mask.copy()
@@ -454,6 +527,47 @@ def bleed_foreground_over_white(rgb_img: Image.Image, thresh: int = 232, passes:
     return Image.fromarray(arr, mode="RGB")
 
 
+def build_facial_morph_targets(pos: np.ndarray) -> list[tuple[str, np.ndarray]]:
+    """Generate smooth glTF POSITION delta morph targets for blink and jaw_open.
+
+    Targets front-facing head vertices (y_norm in head height bands, z > 0):
+      - blink: y_norm in 0.87..0.93 -> gentle vertical eyelid squeeze.
+      - jaw_open: y_norm in 0.81..0.865 -> smooth vertical jaw drop.
+    """
+    p = np.asarray(pos, dtype=np.float32)
+    y = p[:, 1]
+    ymin, ymax = float(y.min()), float(y.max())
+    span = max(1e-6, ymax - ymin)
+    y_norm = (y - ymin) / span
+    z = p[:, 2]
+
+    targets: list[tuple[str, np.ndarray]] = []
+
+    # Blink: upper/lower eyelid squeeze, max vertical contraction ~0.006 units
+    blink = np.zeros_like(p, dtype=np.float32)
+    blink_mask = (y_norm >= 0.87) & (y_norm <= 0.93) & (z > 0)
+    if np.any(blink_mask):
+        # Smooth falloff: strongest at band center
+        band_mid = 0.90
+        falloff = np.clip(1.0 - np.abs(y_norm[blink_mask] - band_mid) / 0.03, 0.0, 1.0)
+        # Vertical squeeze toward band center, slight inward z pull
+        blink[blink_mask, 1] = -0.004 * falloff
+        blink[blink_mask, 2] = -0.002 * falloff
+    targets.append(("blink", blink))
+
+    # Jaw open: smooth vertical drop below mouth, max ~0.018 units
+    jaw = np.zeros_like(p, dtype=np.float32)
+    jaw_mask = (y_norm >= 0.81) & (y_norm <= 0.865) & (z > 0)
+    if np.any(jaw_mask):
+        band_mid = 0.8375
+        falloff = np.clip(1.0 - np.abs(y_norm[jaw_mask] - band_mid) / 0.0275, 0.0, 1.0)
+        jaw[jaw_mask, 1] = -0.018 * falloff
+        jaw[jaw_mask, 2] = -0.004 * falloff
+    targets.append(("jaw_open", jaw))
+
+    return targets
+
+
 def _build_humanoid_atlas(
     front_bled: Image.Image,
     *,
@@ -515,39 +629,127 @@ def build_front_back_atlas(
     is_vehicle: bool = False,
     back_crop: Image.Image | None = None,
     is_humanoid: bool = False,
-) -> tuple[bytes, bytes]:
-    """Create a crisp 2048x1024 (vehicle/landmark) or 2048x2048 4-quadrant (humanoid) JPEG PBR atlas."""
+    fmt: str = "WEBP",
+    return_mr: bool = False,
+) -> tuple[bytes, bytes] | tuple[bytes, bytes, bytes]:
+    """Create a crisp 2048x1024 (vehicle/landmark) or 2048x2048 4-quadrant (humanoid) PBR atlas.
+
+    Args:
+      fmt: "WEBP" (default, quality 82 albedo / 80 normal) or "JPEG" (legacy, q92 / q85).
+      return_mr: when True, also return a 1024x1024 metallic-roughness WebP map as third element.
+    """
     bled = bleed_foreground_over_white(front_crop, thresh=232, passes=320)
+
     if is_humanoid:
-        return _build_humanoid_atlas(bled, back_rgb=back_rgb, hair_rgb=hair_rgb, back_crop=back_crop)
+        atlas, alb_bytes, nrm_bytes = _build_humanoid_atlas_v2(
+            bled, back_rgb=back_rgb, hair_rgb=hair_rgb, back_crop=back_crop, fmt=fmt
+        )
+    else:
+        atlas, alb_bytes, nrm_bytes = _build_vehicle_atlas_v2(
+            bled, back_rgb=back_rgb, hair_rgb=hair_rgb, is_vehicle=is_vehicle, fmt=fmt
+        )
+
+    if return_mr:
+        mr_bytes = derive_pbr_metallic_roughness_webp(atlas, base_roughness=0.46, base_metallic=0.32, is_humanoid=is_humanoid)
+        return alb_bytes, nrm_bytes, mr_bytes
+    return alb_bytes, nrm_bytes
+
+
+def _save_webp(img: Image.Image, quality: int = 82) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=quality, method=4)
+    return buf.getvalue()
+
+
+def _build_humanoid_atlas_v2(
+    front_bled: Image.Image,
+    *,
+    back_rgb: tuple[int, int, int],
+    hair_rgb: tuple[int, int, int],
+    back_crop: Image.Image | None = None,
+    fmt: str = "WEBP",
+) -> tuple[Image.Image, bytes, bytes]:
+    """2048x2048 humanoid PBR atlas; returns (atlas_image, albedo_bytes, normal_bytes)."""
+    atlas = Image.new("RGB", (2048, 2048), back_rgb)
+    f_rgb = front_bled.convert("RGB")
+    fw, fh = f_rgb.size
+    f_body = f_rgb.resize((1024, 1024), Image.Resampling.LANCZOS)
+    f_body = f_body.filter(ImageFilter.UnsharpMask(radius=1.2, percent=65, threshold=2))
+    atlas.paste(f_body, (0, 0))
+
+    hx0, hx1 = int(fw * 0.18), max(int(fw * 0.18) + 4, int(fw * 0.82))
+    hy1 = max(4, int(fh * 0.30))
+    f_head = f_rgb.crop((hx0, 0, hx1, hy1)).resize((1024, 1024), Image.Resampling.LANCZOS)
+    f_head = f_head.filter(ImageFilter.UnsharpMask(radius=1.4, percent=85, threshold=2))
+    atlas.paste(f_head, (0, 1024))
+
+    if back_crop is not None:
+        b_bled = bleed_foreground_over_white(back_crop, thresh=232, passes=320).convert("RGB")
+        bw, bh = b_bled.size
+        b_body = b_bled.resize((1024, 1024), Image.Resampling.LANCZOS)
+        b_body = b_body.filter(ImageFilter.UnsharpMask(radius=1.1, percent=55, threshold=2))
+        atlas.paste(b_body, (1024, 0))
+        bhx0, bhx1 = int(bw * 0.18), max(int(bw * 0.18) + 4, int(bw * 0.82))
+        bhy1 = max(4, int(bh * 0.30))
+        b_head = b_bled.crop((bhx0, 0, bhx1, bhy1)).resize((1024, 1024), Image.Resampling.LANCZOS)
+        b_head = b_head.filter(ImageFilter.UnsharpMask(radius=1.1, percent=55, threshold=2))
+        atlas.paste(b_head, (1024, 1024))
+    else:
+        dr = ImageDraw.Draw(atlas)
+        dr.rectangle([1024, 0, 2048, 240], fill=hair_rgb)
+        dr.rectangle([1024, 240, 2048, 820], fill=back_rgb)
+        boot = tuple(max(12, int(c * 0.42)) for c in back_rgb)
+        dr.rectangle([1024, 820, 2048, 1024], fill=boot)
+        dr.rectangle([1024, 1024, 2048, 2048], fill=hair_rgb)
+
+    alb_q = 82 if fmt.upper() == "WEBP" else 92
+    nrm_q = 80 if fmt.upper() == "WEBP" else 85
+    nrm_fmt = "WEBP" if fmt.upper() == "WEBP" else "JPEG"
+    alb_bytes = _save_webp(atlas, alb_q) if fmt.upper() == "WEBP" else _save_jpeg(atlas, alb_q)
+    nrm_bytes = _derive_normal_png(atlas, strength=1.35, fmt=nrm_fmt, quality=nrm_q)
+    return atlas, alb_bytes, nrm_bytes
+
+
+def _build_vehicle_atlas_v2(
+    bled: Image.Image,
+    *,
+    back_rgb: tuple[int, int, int],
+    hair_rgb: tuple[int, int, int],
+    is_vehicle: bool,
+    fmt: str = "WEBP",
+) -> tuple[Image.Image, bytes, bytes]:
+    """2048x1024 vehicle/landmark atlas; returns (atlas_image, albedo_bytes, normal_bytes)."""
     atlas = Image.new("RGB", (2048, 1024), back_rgb)
     f_res = bled.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
-    # Subtle unsharp mask: keeps eyes/lashes/armor filigree razor-sharp at 1024px
     f_res = f_res.filter(ImageFilter.UnsharpMask(radius=1.2, percent=65, threshold=2))
     atlas.paste(f_res, (0, 0))
     if is_vehicle:
-        # Mirror sleek vehicle profile cleanly for opposite side
         atlas.paste(f_res.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (1024, 0))
     else:
-        # Clean back half: hair on top 22%, cloak/armor gradient below — zero face printed on back!
         dr = ImageDraw.Draw(atlas)
         dr.rectangle([1024, 0, 2048, 236], fill=hair_rgb)
         dr.rectangle([1024, 236, 2048, 820], fill=back_rgb)
         boot = tuple(max(12, int(c * 0.42)) for c in back_rgb)
         dr.rectangle([1024, 820, 2048, 1024], fill=boot)
-        # Subtle woven vertical fold shading on back cape
         for x in range(1024, 2048, 32):
             delta = 9 if ((x - 1024) // 32) % 2 == 0 else -8
             col = tuple(max(0, min(255, c + delta)) for c in back_rgb)
             dr.line([(x, 236), (x, 820)], fill=col, width=10)
         atlas = atlas.filter(ImageFilter.SMOOTH_MORE)
-        # Restore crisp unblurred 1024x1024 front half
         atlas.paste(f_res, (0, 0))
 
-    alb_buf = io.BytesIO()
-    atlas.save(alb_buf, format="JPEG", quality=91, optimize=True)
-    nrm_bytes = _derive_normal_png(atlas, strength=1.5, fmt="JPEG", quality=84)
-    return alb_buf.getvalue(), nrm_bytes
+    alb_q = 82 if fmt.upper() == "WEBP" else 91
+    nrm_q = 80 if fmt.upper() == "WEBP" else 84
+    nrm_fmt = "WEBP" if fmt.upper() == "WEBP" else "JPEG"
+    alb_bytes = _save_webp(atlas, alb_q) if fmt.upper() == "WEBP" else _save_jpeg(atlas, alb_q)
+    nrm_bytes = _derive_normal_png(atlas, strength=1.5, fmt=nrm_fmt, quality=nrm_q)
+    return atlas, alb_bytes, nrm_bytes
+
+
+def _save_jpeg(img: Image.Image, quality: int = 92) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
 
 
 def project_uvs_and_autoskin(
@@ -1081,24 +1283,31 @@ def build_sculpted_glbs(
         arrays, joints, anims = project_uvs_and_autoskin(
             verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
         )
-        alb_jpg, nrm_jpg = build_front_back_atlas(
+        # WebP atlas + optional metallic-roughness map
+        alb_bytes, nrm_bytes, mr_bytes = build_front_back_atlas(
             crop,
             back_rgb=sp["back_rgb"],
             hair_rgb=sp["hair_rgb"],
             is_vehicle=(sp["kind"] == "vehicle"),
             back_crop=back_crop,
             is_humanoid=is_hum,
+            fmt="WEBP",
+            return_mr=True,
         )
+        # Facial morph targets for humanoids
+        morphs = build_facial_morph_targets(arrays["pos"]) if is_hum else None
         glb_bytes = _pack_glb(
             arrays,
-            alb_jpg,
-            normal_png=(nrm_jpg if is_hum else None),
-            albedo_mime="image/jpeg",
-            normal_mime="image/jpeg",
+            alb_bytes,
+            normal_png=nrm_bytes,
+            albedo_mime="image/webp",
+            normal_mime="image/webp",
             roughness=float(sp["roughness"]),
             metallic=float(sp["metallic"]),
             skeleton_joints=joints,
             animations=anims,
+            mr_bytes=mr_bytes,
+            morph_targets=morphs,
         )
         out_glb = media_dir / f"{aid}.glb"
         if out_glb.exists() and not (backup_dir / out_glb.name).exists():
@@ -1206,6 +1415,114 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
+def repack_pbr_webp(media_dir: Path = DEFAULT_MEDIA_DIR, *, only_ids: list[str] | None = None) -> dict[str, Any]:
+    """Repack all ASSET_SPECS with WebP PBR + facial morphs from cached mesh.npz + studio.png.
+
+    Pure CPU: no Hunyuan3D re-run. Reports before_kb vs after_kb for every repacked GLB.
+    """
+    assert_safe_target(media_dir)
+    refs_dir = media_dir / "sculpt_refs"
+    backup_dir = media_dir / "glb_backup_lathe"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    specs = [s for s in ASSET_SPECS if not only_ids or s["id"] in only_ids]
+    results: list[dict[str, Any]] = []
+    total_before_kb = 0.0
+    total_after_kb = 0.0
+
+    for sp in specs:
+        aid = sp["id"]
+        mesh_npz = refs_dir / f"{aid}_mesh.npz"
+        studio_png = refs_dir / f"{aid}_studio.png"
+        if not mesh_npz.exists() or not studio_png.exists():
+            results.append({"id": aid, "skipped": "missing_cache"})
+            continue
+
+        out_glb = media_dir / f"{aid}.glb"
+        before_kb = round(out_glb.stat().st_size / 1024.0, 1) if out_glb.exists() else 0.0
+
+        with np.load(mesh_npz) as npz:
+            verts, faces = npz["verts"], npz["faces"]
+        studio_img = Image.open(studio_png).convert("RGB")
+
+        # Tight-crop the white studio margin so the character fills the atlas
+        # quadrants; downstream UV alignment is preserved because the crop is a
+        # pure bbox operation (pixel content untouched).
+        crop = _tight_crop_studio_rgb(studio_img)
+
+        is_hum = sp["kind"] == "humanoid"
+        is_landmark = sp["kind"] == "landmark"
+        target_sz = float(sp["target_height"] if (is_hum or is_landmark) else sp["target_length"])
+        arrays, joints, anims = project_uvs_and_autoskin(
+            verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
+        )
+
+        # For humanoids, load and crop the matched back studio render so UV
+        # alignment matches the original crisp sculpt 100%.
+        back_png = refs_dir / f"{aid}_studio_back.png"
+        back_crop_img: Image.Image | None = None
+        if is_hum and back_png.exists():
+            back_crop_img = _tight_crop_studio_rgb(Image.open(back_png).convert("RGB"))
+
+        alb_bytes, nrm_bytes, mr_bytes = build_front_back_atlas(
+            crop,
+            back_rgb=sp["back_rgb"],
+            hair_rgb=sp["hair_rgb"],
+            is_vehicle=(sp["kind"] == "vehicle"),
+            back_crop=back_crop_img,
+            is_humanoid=is_hum,
+            fmt="WEBP",
+            return_mr=True,
+        )
+        morphs = build_facial_morph_targets(arrays["pos"]) if is_hum else None
+        glb_bytes = _pack_glb(
+            arrays,
+            alb_bytes,
+            normal_png=nrm_bytes,
+            albedo_mime="image/webp",
+            normal_mime="image/webp",
+            roughness=float(sp["roughness"]),
+            metallic=float(sp["metallic"]),
+            skeleton_joints=joints,
+            animations=anims,
+            mr_bytes=mr_bytes,
+            morph_targets=morphs,
+        )
+
+        if out_glb.exists():
+            backup = backup_dir / out_glb.name
+            if not backup.exists():
+                shutil.copy2(out_glb, backup)
+        out_glb.write_bytes(glb_bytes)
+
+        if aid == "melete_guardian_hero":
+            rig_glb = media_dir / "melete_guardian_rigged.glb"
+            if rig_glb.exists():
+                rig_backup = backup_dir / rig_glb.name
+                if not rig_backup.exists():
+                    shutil.copy2(rig_glb, rig_backup)
+                rig_glb.write_bytes(glb_bytes)
+
+        after_kb = round(len(glb_bytes) / 1024.0, 1)
+        total_before_kb += before_kb
+        total_after_kb += after_kb
+        results.append({
+            "id": aid,
+            "before_kb": before_kb,
+            "after_kb": after_kb,
+            "delta_kb": round(after_kb - before_kb, 1),
+            "path": str(out_glb),
+        })
+
+    return {
+        "schema": "cereworld.hunyuan3d_sculpt_factory.repack.v1",
+        "ok": True,
+        "assets": results,
+        "total_before_kb": round(total_before_kb, 1),
+        "total_after_kb": round(total_after_kb, 1),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld Hunyuan3D-2mini-Turbo Sculpted PBR 3D Factory (GPU 0)")
     ap.add_argument("--self-test", action="store_true")
@@ -1213,12 +1530,18 @@ def main() -> int:
     ap.add_argument("--media-dir", default=str(DEFAULT_MEDIA_DIR))
     ap.add_argument("--only", nargs="*", default=None)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--repack-pbr-webp", action="store_true",
+                    help="Repack all cached ASSET_SPECS with WebP PBR + facial morphs (pure CPU, no GPU)")
     args = ap.parse_args()
 
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+    if args.repack_pbr_webp:
+        res = repack_pbr_webp(Path(args.media_dir), only_ids=args.only)
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
     if args.build:
         res = build_sculpted_glbs(Path(args.media_dir), only_ids=args.only, force=args.force)
         print(json.dumps(res, indent=2))

@@ -670,6 +670,63 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
 const gltfLoader = new GLTFLoader();
 const activeMixers = [];
+
+// Wave S3: Facial morph animation controller — blink pulse + jaw lip-sync + closeup catchlight
+window.__cereFacialAnim = (function() {
+  const _meshes = [];          // { mesh, blinkOffset } for every SkinnedMesh with morphTargetInfluences.length >= 2
+  let _speakingActive = false;
+  let _speakingUntil = 0;
+  let _closeupActive = false;
+  const _baseHeroIntensity = 0.68;
+
+  function register(root) {
+    if (!root) return;
+    root.traverse((o) => {
+      if (o.isSkinnedMesh && o.morphTargetInfluences && o.morphTargetInfluences.length >= 2) {
+        _meshes.push({ mesh: o, blinkOffset: Math.random() * 3.4 });
+      }
+    });
+  }
+
+  function setSpeaking(active, durationMs) {
+    _speakingActive = !!active;
+    _speakingUntil = active ? performance.now() + (durationMs || 0) : 0;
+  }
+
+  function setCloseup(active) {
+    _closeupActive = !!active;
+    if (typeof heroKeyFill !== 'undefined' && heroKeyFill) {
+      heroKeyFill.intensity = _closeupActive ? _baseHeroIntensity + 0.22 : _baseHeroIntensity;
+    }
+  }
+
+  function tick(now) {
+    const tSec = now * 0.001;
+    // Auto-expire speaking
+    if (_speakingActive && _speakingUntil > 0 && performance.now() > _speakingUntil) {
+      _speakingActive = false;
+    }
+    const jawVal = _speakingActive ? 0.42 + 0.18 * Math.sin(tSec * 12.0) : 0.0;
+    for (const entry of _meshes) {
+      const inf = entry.mesh.morphTargetInfluences;
+      // Blink: 3.4s randomized cycle, quick close/open squeeze
+      const phase = ((tSec + entry.blinkOffset) % 3.4);
+      let blink = 0.0;
+      if (phase < 0.18) {
+        // Rapid close
+        blink = phase / 0.18;
+      } else if (phase < 0.36) {
+        // Rapid open
+        blink = 1.0 - (phase - 0.18) / 0.18;
+      }
+      inf[0] = blink;
+      // Jaw
+      inf[1] = jawVal;
+    }
+  }
+
+  return { register, setSpeaking, setCloseup, tick, _meshes };
+})();
 let cachedCastleTemplate = null;
 function placeGothicCastle(x, z, rotY, sc){
   const mount = (tpl) => {
@@ -1127,6 +1184,8 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     }
   });
   if (cfg.onStats) cfg.onStats(countGltfStats(model));
+  // Wave S3: register facial morph targets on mount
+  if (window.__cereFacialAnim) window.__cereFacialAnim.register(model);
   targetHolder.userData.modelRoot = model;
   targetHolder.userData.baseModelY = model.position.y;
   targetHolder.userData.baseModelZ = model.position.z || 0;
@@ -2220,11 +2279,15 @@ window.showProximityPortrait = function(key){
   const rl = document.getElementById('dpRole'); if (rl) rl.textContent = p.role;
   const ln = document.getElementById('dpLine'); if (ln) ln.textContent = p.line;
   card.classList.add('open');
+  // Wave S3: auto-trigger jaw lip-sync when portrait opens
+  if (window.__cereFacialAnim) window.__cereFacialAnim.setSpeaking(true, 4000);
 };
 window.closeProximityPortrait = function(){
   portraitDismissedAt = performance.now();
   const card = document.getElementById('dialoguePortraitCard');
   if (card) card.classList.remove('open');
+  // Wave S3: stop lip-sync
+  if (window.__cereFacialAnim) window.__cereFacialAnim.setSpeaking(false, 0);
 };
 
 // ---------------------------------------------------------------------------
@@ -4555,6 +4618,8 @@ window.__cereCameraPreset = (preset) => {
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
     // Restore floating nameplates & 3D NPC badges
     _setAllNpcBadgesVisible(true);
+    // Wave S3: reset closeup catchlight
+    if (window.__cereFacialAnim) window.__cereFacialAnim.setCloseup(false);
   } else if (preset === 'closeup_face_weapon') {
     applyAtmosphere(0);
     updateEquippedWeaponVisual('aether_blade');
@@ -4564,6 +4629,8 @@ window.__cereCameraPreset = (preset) => {
     window.showProximityPortrait('melete');
     // Hide ALL floating nameplates & 3D NPC badges during close-up
     _setAllNpcBadgesVisible(false);
+    // Wave S3: boost hero catchlight for close-up eye detail
+    if (window.__cereFacialAnim) window.__cereFacialAnim.setCloseup(true);
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);
@@ -5335,6 +5402,8 @@ function animate(now){
   requestAnimationFrame(animate);
   const rawDt = Math.min(0.25, (now - lastT) / 1000);
   lastT = now;
+  // Wave S3: facial morph animation tick (blink + jaw)
+  if (window.__cereFacialAnim) window.__cereFacialAnim.tick(now);
   if (_hitstopTimer > 0) {
     _hitstopTimer = Math.max(0, _hitstopTimer - rawDt);
     return;
