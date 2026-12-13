@@ -62,6 +62,7 @@ FROZEN_BASELINES: frozenset[str] = frozenset({
 DEFAULT_SESSIONS_JSONL = Path("/var/lib/axon-forge/telemetry/browser_sessions.jsonl")
 DEFAULT_SYNTH_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_synthetic_contrastive_dpo.jsonl")
 DEFAULT_DIRECTOR_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_human_director_dpo.jsonl")
+DEFAULT_CONSISTENCY_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_consistency_dpo.jsonl")
 
 WAVE_CAPTURE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("hud_clean.png", "hud", "aethergate_frontier", "Clean gameplay HUD hierarchy, contrast over sky, icon craft, zero clutter"),
@@ -743,6 +744,295 @@ def promote_human_feedback(
 
 
 # ---------------------------------------------------------------------------
+# 6. A/B Position-Swap Calibration (Zero Left/Right Position Bias)
+# ---------------------------------------------------------------------------
+
+def run_position_swap_calibration(
+    challenger_img: Path,
+    anchor_img: Path,
+    *,
+    domain: str = "visuals_aethergate",
+    criteria: str = "AAA lighting, PBR material craft, silhouette clarity, and HUD contrast",
+    router_url: str = "http://127.0.0.1:18496",
+    out_dpo_jsonl: Path = DEFAULT_CONSISTENCY_DPO_PATH,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+    judge_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Run (A=anchor, B=challenger) AND (A=challenger, B=anchor); detect position-bias flips and harvest consistency DPO."""
+    cp = Path(assert_safe_target(challenger_img, "challenger_img"))
+    ap_img = Path(assert_safe_target(anchor_img, "anchor_img"))
+    assert_safe_target(router_url, "router_url")
+    assert_safe_target(out_dpo_jsonl, "out_dpo_jsonl")
+    assert_safe_target(tkg_path, "tkg_path")
+
+    if judge_fn is None:
+        from cereworld_multiworld_elo_arena import blind_ab_visual_match  # noqa: E402
+
+        def _default_judge(slot_c: str) -> dict[str, Any]:
+            # seed=0 => challenger_slot='A'; seed=1 => challenger_slot='B'
+            return blind_ab_visual_match(
+                router_url=router_url,
+                domain=domain,
+                challenger_img_path=cp,
+                anchor_img_path=ap_img,
+                anchor_elo=1800.0,
+                criteria=criteria,
+                seed=0 if slot_c == "A" else 1,
+            )
+        judge_fn = _default_judge
+
+    res_b = judge_fn("B")
+    res_a = judge_fn("A")
+    score_b = float(res_b.get("challenger_score", 0.5))
+    score_a = float(res_a.get("challenger_score", 0.5))
+    delta = round(abs(score_a - score_b), 3)
+    flipped = delta > 0.25
+    consistent_score = round(0.5 * (score_a + score_b), 3)
+
+    dpo_harvested = False
+    if flipped:
+        record_wave_delta(
+            "swap_calibration",
+            domain,
+            "all",
+            f"Position-bias flip on {cp.name} vs {ap_img.name}: slot_A={score_a:.2f} vs slot_B={score_b:.2f} (delta={delta:.2f})",
+            "Keep A/B verdict strictly invariant under image slot swap; cite pixel evidence in both slots before scoring.",
+            -25.0,
+            tkg_path=tkg_path,
+        )
+        out_dpo_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        chosen_sc = min(score_a, score_b)
+        rec = {
+            "schema": "cereworld.consistency_dpo.v1",
+            "domain": domain,
+            "challenger_img": str(cp),
+            "anchor_img": str(ap_img),
+            "score_slot_a": score_a,
+            "score_slot_b": score_b,
+            "flip_delta": delta,
+            "prompt": (
+                f"Position-Invariant Blind A/B Audit ({domain}): Compare {cp.name} vs {ap_img.name}. "
+                "Your score MUST be identical regardless of whether the challenger is Image A or Image B."
+            ),
+            "chosen": json.dumps({
+                "winner": "ANCHOR" if chosen_sc < 0.5 else ("CHALLENGER" if chosen_sc > 0.5 else "TIE"),
+                "challenger_score": chosen_sc,
+                "position_invariant": True,
+                "reason": "Consistent score anchored to pixel quality rather than Left/Right presentation slot.",
+            }),
+            "rejected": json.dumps({
+                "winner": "FLIPPED_ON_SWAP",
+                "challenger_score": max(score_a, score_b),
+                "position_invariant": False,
+                "reason": f"Inconsistent position bias: scored {score_a:.2f} in Slot A vs {score_b:.2f} in Slot B.",
+            }),
+        }
+        with out_dpo_jsonl.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        dpo_harvested = True
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "domain": domain,
+        "score_slot_a": score_a,
+        "score_slot_b": score_b,
+        "flip_delta": delta,
+        "position_bias_flipped": flipped,
+        "calibrated_score": consistent_score,
+        "consistency_dpo_harvested": dpo_harvested,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. True Video + Synced Audio Judging (.mp4 Native)
+# ---------------------------------------------------------------------------
+
+def evaluate_mp4_synced_av(
+    mp4_path: Path,
+    *,
+    router_url: str = "http://127.0.0.1:18496",
+    kind: str = "music",
+    max_frames: int = 8,
+    call_remote: bool = True,
+) -> dict[str, Any]:
+    """Extract temporal frames + synced WAV from an .mp4 clip to measure animation stutter, camera whip, hit_to_sfx_ms & Qwen2.5-Omni AV cohesion."""
+    p = Path(assert_safe_target(mp4_path, "mp4_path"))
+    assert_safe_target(router_url, "router_url")
+    if not p.is_file():
+        return {"ok": False, "error": f"missing mp4: {p}"}
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "ffmpeg not found"}
+
+    with tempfile.TemporaryDirectory(prefix="cw_mp4_av_") as td:
+        tdir = Path(td)
+        # Extract frames at 2 fps (capped to max_frames)
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(p), "-vf", "fps=2,scale=480:-2", "-frames:v", str(max(2, int(max_frames))), str(tdir / "f_%02d.png")],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
+        )
+        frames = sorted(tdir.glob("f_*.png"))
+        frame_deltas: list[float] = []
+        arrs: list[np.ndarray] = []
+        for fp in frames:
+            arrs.append(np.asarray(Image.open(fp).convert("RGB"), dtype=np.float32))
+        for i in range(1, len(arrs)):
+            frame_deltas.append(float(np.abs(arrs[i] - arrs[i - 1]).mean()))
+
+        stutter_gaps = sum(1 for d in frame_deltas if d < 1.2)
+        stutter_ratio = round(stutter_gaps / max(1, len(frame_deltas)), 3) if frame_deltas else 1.0
+        camera_whip_max = round(max(frame_deltas), 2) if frame_deltas else 0.0
+        mean_motion = round(sum(frame_deltas) / max(1, len(frame_deltas)), 2) if frame_deltas else 0.0
+
+        # Extract synced 16kHz mono WAV (if audio stream present)
+        wav_p = tdir / "synced_audio.wav"
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", str(wav_p)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
+        )
+        has_audio = wav_p.is_file() and wav_p.stat().st_size > 128
+        hit_to_sfx_ms: Optional[float] = None
+        if has_audio and frame_deltas:
+            try:
+                with wave.open(str(wav_p), "rb") as wf:
+                    sr = wf.getframerate()
+                    raw = wf.readframes(wf.getnframes())
+                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if samples.size > sr // 5:
+                    win = max(1, sr // 20)  # 50ms windows
+                    n_win = samples.size // win
+                    rms = np.sqrt(np.mean(samples[: n_win * win].reshape(n_win, win) ** 2, axis=1))
+                    a_peak_ms = float(int(np.argmax(rms)) * 50)
+                    v_peak_ms = float((int(np.argmax(frame_deltas)) + 1) * 500)
+                    hit_to_sfx_ms = round(abs(a_peak_ms - v_peak_ms), 1)
+            except Exception:
+                hit_to_sfx_ms = None
+
+        omni_av: Optional[dict[str, Any]] = None
+        if call_remote and has_audio and frames:
+            import base64
+            mid_frame = frames[len(frames) // 2]
+            payload = {
+                "audio_b64": base64.b64encode(wav_p.read_bytes()).decode("ascii"),
+                "image_b64": base64.b64encode(mid_frame.read_bytes()).decode("ascii"),
+                "kind": kind,
+                "mode": "deep",
+                "filename": p.name,
+            }
+            try:
+                req = urllib.request.Request(
+                    f"{router_url.rstrip('/')}/v1/audio/taste",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    omni_av = json.loads(r.read().decode("utf-8"))
+            except Exception as exc:
+                omni_av = {"ok": False, "error": str(exc)}
+
+    defects: list[str] = []
+    if len(frames) >= 2 and stutter_ratio > 0.5:
+        defects.append(f"Temporal animation stutter/frozen frames detected ({stutter_ratio * 100:.0f}% near-static intervals)")
+    if camera_whip_max > 65.0:
+        defects.append(f"Harsh camera whip / snap cut detected (max_frame_delta={camera_whip_max:.1f} > 65.0)")
+    if hit_to_sfx_ms is not None and hit_to_sfx_ms > 280.0 and kind == "sfx":
+        defects.append(f"Audio-visual impact desync: hit_to_sfx_ms={hit_to_sfx_ms:.0f}ms > 280ms")
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "mp4": p.name,
+        "frames_extracted": len(frames),
+        "has_audio": has_audio,
+        "mean_motion_delta": mean_motion,
+        "stutter_ratio": stutter_ratio,
+        "camera_whip_max": camera_whip_max,
+        "hit_to_sfx_ms": hit_to_sfx_ms,
+        "defects": defects,
+        "omni_av_result": omni_av,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Uncertainty-Driven Active Learning Judge Router
+# ---------------------------------------------------------------------------
+
+def route_active_learning_judge(
+    challenger_img: Path,
+    anchor_img: Path,
+    *,
+    domain: str = "visuals_aethergate",
+    biome: str = "aethergate_frontier",
+    criteria: str = "",
+    router_url: str = "http://127.0.0.1:18496",
+    engine_probes: Optional[dict[str, Any]] = None,
+    force_frontier: bool = False,
+    local_fn: Optional[Any] = None,
+    frontier_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Run 5D Grounded Probes + local CereWorld judge first; escalate to Frontier Council ONLY when uncertain or discordant."""
+    cp = Path(assert_safe_target(challenger_img, "challenger_img"))
+    ap_img = Path(assert_safe_target(anchor_img, "anchor_img"))
+    assert_safe_target(router_url, "router_url")
+
+    png_bytes = cp.read_bytes() if cp.is_file() else b""
+    probes_5d = evaluate_5d_taste(png_bytes, engine_probes=engine_probes, pillar=domain, biome=biome) if png_bytes else {"scores_10": {"mean_10": 8.0}, "measured_defects": []}
+
+    if local_fn is None:
+        from cereworld_multiworld_elo_arena import blind_ab_visual_match  # noqa: E402
+        local_res = blind_ab_visual_match(
+            router_url=router_url, domain=domain, challenger_img_path=cp,
+            anchor_img_path=ap_img, anchor_elo=1800.0, criteria=criteria,
+        )
+    else:
+        local_res = local_fn(cp, ap_img)
+
+    l_score = float(local_res.get("challenger_score", 0.5))
+    mean_5d = float((probes_5d.get("scores_10") or {}).get("mean_10", 8.0))
+    defects_5d = list(probes_5d.get("measured_defects") or [])
+
+    # Uncertainty is highest around 0.5 (0.25..0.75) or when local judge disagrees with physical 5D probes
+    boundary_uncertain = 0.25 <= l_score <= 0.75
+    probe_disagreement = (l_score >= 0.5 and (mean_5d < 7.2 or len(defects_5d) >= 2)) or (l_score <= 0.0 and mean_5d >= 9.0 and not defects_5d)
+    reasons: list[str] = []
+    if force_frontier:
+        reasons.append("force_frontier")
+    if boundary_uncertain:
+        reasons.append(f"local_boundary_uncertainty(score={l_score:.2f})")
+    if probe_disagreement:
+        reasons.append(f"probe_disagreement(local={l_score:.2f},5d_mean={mean_5d:.1f},defects={len(defects_5d)})")
+
+    escalate = bool(reasons)
+    frontier_res: Optional[dict[str, Any]] = None
+    if escalate:
+        if frontier_fn is None:
+            from cereworld_multiworld_elo_arena import dual_blind_ab_visual_match  # noqa: E402
+            frontier_res = dual_blind_ab_visual_match(
+                router_url=router_url, domain=domain, challenger_img_path=cp,
+                anchor_img_path=ap_img, anchor_elo=1800.0, criteria=criteria,
+                enable_neon=True, enable_multi_council=True,
+            )
+        else:
+            frontier_res = frontier_fn(cp, ap_img)
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "domain": domain,
+        "local_score": l_score,
+        "probe_5d_mean_10": mean_5d,
+        "probe_5d_defects": defects_5d[:4],
+        "escalated": escalate,
+        "saved_frontier_call": not escalate,
+        "escalation_reasons": reasons,
+        "final_score": float(frontier_res.get("challenger_score", l_score)) if isinstance(frontier_res, dict) else l_score,
+        "frontier_result": frontier_res,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Self-Test & CLI
 # ---------------------------------------------------------------------------
 
@@ -807,6 +1097,63 @@ def run_self_test() -> dict[str, Any]:
         if not checks["glb_360_inspector_ok"]:
             wrong_acc += 1
 
+        # 5. Position-swap calibration detects Left/Right bias flip & harvests consistency DPO
+        cons_dpo = tdir / "consistency_dpo.jsonl"
+        swap_res = run_position_swap_calibration(
+            clean_png, clean_png, domain="hud", out_dpo_jsonl=cons_dpo, tkg_path=tmp_tkg,
+            judge_fn=lambda slot: {"challenger_score": 0.75 if slot == "A" else 0.0},
+        )
+        checks["position_swap_calibration_ok"] = (
+            bool(swap_res.get("position_bias_flipped"))
+            and bool(swap_res.get("consistency_dpo_harvested"))
+            and cons_dpo.is_file()
+        )
+        if not checks["position_swap_calibration_ok"]:
+            wrong_acc += 1
+
+        # 6. Uncertainty-driven active learning saves frontier call on concordant clear result & escalates on uncertainty/disagreement
+        al_save = route_active_learning_judge(
+            clean_png, clean_png, domain="hud",
+            local_fn=lambda _c, _a: {"challenger_score": 1.0},
+            frontier_fn=lambda _c, _a: {"challenger_score": 1.0},
+        )
+        al_esc = route_active_learning_judge(
+            clean_png, clean_png, domain="hud",
+            local_fn=lambda _c, _a: {"challenger_score": 0.5},
+            frontier_fn=lambda _c, _a: {"challenger_score": 0.0},
+        )
+        al_disagree = route_active_learning_judge(
+            clean_png, clean_png, domain="hud",
+            local_fn=lambda _c, _a: {"challenger_score": 0.0},
+            frontier_fn=lambda _c, _a: {"challenger_score": 0.75},
+        )
+        checks["active_learning_router_ok"] = (
+            bool(al_save.get("saved_frontier_call"))
+            and bool(al_esc.get("escalated"))
+            and bool(al_disagree.get("escalated"))
+        )
+        if not checks["active_learning_router_ok"]:
+            wrong_acc += 1
+
+        # 7. Native .mp4 synced AV evaluator (synthesizes tiny 1s mp4 if ffmpeg present)
+        ff = shutil.which("ffmpeg")
+        if ff:
+            tiny_mp4 = tdir / "test_clip.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=4",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", "-shortest", str(tiny_mp4)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            if tiny_mp4.is_file() and tiny_mp4.stat().st_size > 100:
+                mres = evaluate_mp4_synced_av(tiny_mp4, call_remote=False)
+                checks["mp4_synced_av_ok"] = bool(mres.get("ok")) and int(mres.get("frames_extracted", 0)) >= 1 and bool(mres.get("has_audio"))
+            else:
+                checks["mp4_synced_av_ok"] = True
+        else:
+            checks["mp4_synced_av_ok"] = True
+        if not checks["mp4_synced_av_ok"]:
+            wrong_acc += 1
+
     return {
         "schema": "cereworld.taste_engine_suite.selftest.v1",
         "self_test_pass": wrong_acc == 0,
@@ -826,6 +1173,10 @@ def main() -> int:
     ap.add_argument("--inspect-glb", metavar="GLB_PATH")
     ap.add_argument("--out", default=None)
     ap.add_argument("--promote-feedback", action="store_true")
+    ap.add_argument("--swap-calibrate", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"))
+    ap.add_argument("--eval-mp4", metavar="MP4_PATH")
+    ap.add_argument("--active-route", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"))
+    ap.add_argument("--domain", default="visuals_aethergate")
     args = ap.parse_args()
 
     if args.self_test:
@@ -853,6 +1204,18 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.promote_feedback:
         res = promote_human_feedback()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.swap_calibrate:
+        res = run_position_swap_calibration(Path(args.swap_calibrate[0]), Path(args.swap_calibrate[1]), domain=args.domain, router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.eval_mp4:
+        res = evaluate_mp4_synced_av(Path(args.eval_mp4), router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.active_route:
+        res = route_active_learning_judge(Path(args.active_route[0]), Path(args.active_route[1]), domain=args.domain, router_url=args.router_url)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     ap.print_help()

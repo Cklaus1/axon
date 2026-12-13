@@ -673,6 +673,228 @@ def record_wave_delta(
     return {"ok": True, "node_id": nid, "kind": kind, "elo_delta": round(delta, 2), "total_nodes": len(data["nodes"])}
 
 
+ART_DIRECTION_PROFILES: dict[str, dict[str, str]] = {
+    "high_fantasy_rpg": {
+        "name": "High-Fantasy RPG (Genshin / Zelda / Elden Horizon)",
+        "reference_bar": "Genshin Impact / Breath of the Wild / Elden Ring vistas",
+        "lighting_lens": "Warm directional key sun + cool zenith fill, hero rim lighting, crisp architectural silhouettes, luminous plasma/arcane VFX.",
+        "material_lens": "Weathered stone + gilded filigree + high-detail 2048px multi-view anime/fantasy faces with grounded boots.",
+        "audio_lens": "Heroic orchestral melody progression, seamless 250ms loop crossfade, crisp sword/spell transients.",
+    },
+    "arcade_motorsport": {
+        "name": "Arcade Motorsport (Gran Turismo / Forza / Rocket League)",
+        "reference_bar": "Forza Horizon / Gran Turismo / Rocket League Stadium",
+        "lighting_lens": "Golden-hour low sun, strong specular asphalt reflections, tire/exhaust motion clarity without HUD occlusion.",
+        "material_lens": "Automotive clearcoat=1.0, metallic paint, recessed LEDs, chrome alloy rims, dark weathered tarmac infield.",
+        "audio_lens": "Driving synthwave/rock pulse with tight transient punch and dynamic intensity build.",
+    },
+    "cozy_ghibli_zen": {
+        "name": "Cozy Miyazaki / Ghibli Zen Sanctuary",
+        "reference_bar": "Studio Ghibli / Ghost of Tsushima Golden Temple / Okami",
+        "lighting_lens": "Soft golden-hour mist, atmospheric perspective, warm vermilion-vs-moss color harmony, tranquil koi reflections.",
+        "material_lens": "Natural mossy granite lanterns, aged cedar/dark slate caps, organic bamboo segments, zero neon sci-fi clutter.",
+        "audio_lens": "Breathing shakuhachi/koto phrasing, gentle dynamics (10-14 dB crest), seamless meditative loop wrap.",
+    },
+    "grimdark_souls": {
+        "name": "Grimdark Boss Arena (Dark Souls / Bloodborne)",
+        "reference_bar": "Elden Ring / Dark Souls III Boss Arenas",
+        "lighting_lens": "High-contrast obsidian shadows with readable molten/rim silhouette separation (never crushed-black void).",
+        "material_lens": "Cracked volcanic basalt, charred iron, glowing ember cracks, weighty impact recoil & hitstop.",
+        "audio_lens": "Tension-building choir/brass ostinato with heavy sub-bass boss impacts.",
+    },
+    "taste_gallery_curator": {
+        "name": "3D Taste Gallery & Studio Curator",
+        "reference_bar": "AAA Character & Sound Showcase Studio",
+        "lighting_lens": "Clean three-point studio key/fill/rim lighting for accurate 360-degree silhouette, face, and PBR finish inspection.",
+        "material_lens": "Neutral architectural pedestal stage so candidate characters, props, and VFX stand out clearly for fair A/B voting.",
+        "audio_lens": "Clean unmasked A/B soundtrack playback with rapid crossfade and zero background noise floor.",
+    },
+}
+
+BIOME_DEFAULT_PROFILE: dict[str, str] = {
+    "aethergate_frontier": "high_fantasy_rpg",
+    "sunset_speedway": "arcade_motorsport",
+    "zen_sanctuary": "cozy_ghibli_zen",
+    "obsidian_arena": "grimdark_souls",
+    "taste_arena": "taste_gallery_curator",
+}
+
+
+def resolve_art_profile(biome: str = "", profile: str = "") -> tuple[str, dict[str, str]]:
+    pk = str(profile or "").strip().lower()
+    if pk in ART_DIRECTION_PROFILES:
+        return pk, ART_DIRECTION_PROFILES[pk]
+    bk = str(biome or "").strip().lower()
+    mapped = BIOME_DEFAULT_PROFILE.get(bk, "high_fantasy_rpg")
+    return mapped, ART_DIRECTION_PROFILES[mapped]
+
+
+def add_world_fit_edge(
+    asset_a: str,
+    asset_b: str,
+    *,
+    category: str,
+    target_biome: str,
+    winner: str,
+    reason: str = "",
+    voter: str = "human_player",
+    weight: float = 2.0,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+) -> dict[str, Any]:
+    """Record a Contextual World-Fit A/B preference edge + Bradley-Terry Elo update in Taste TKG."""
+    assert_safe_target(tkg_path, "tkg_path")
+    cat = str(category or "general").strip().lower()
+    bio = str(target_biome or "aethergate_frontier").strip().lower()
+    a_id = str(asset_a or "").strip()
+    b_id = str(asset_b or "").strip()
+    w_id = str(winner or "").strip()
+    if w_id not in (a_id, b_id):
+        raise ValueError(f"winner {w_id!r} must match asset_a {a_id!r} or asset_b {b_id!r}")
+    l_id = b_id if w_id == a_id else a_id
+
+    data = _load_tkg(tkg_path)
+    _ensure_seeded(data)
+    elos: dict[str, dict[str, Any]] = data.setdefault("asset_elos", {})
+    edges: dict[str, dict[str, Any]] = data.setdefault("world_fit_edges", {})
+
+    k_w = f"{cat}::{bio}::{w_id}"
+    k_l = f"{cat}::{bio}::{l_id}"
+    rw = float((elos.get(k_w) or {}).get("elo", 1500.0))
+    rl = float((elos.get(k_l) or {}).get("elo", 1500.0))
+    exp_w = 1.0 / (1.0 + 10.0 ** ((rl - rw) / 400.0))
+    k_fac = 32.0 * max(0.5, min(2.0, float(weight) / 1.5))
+    new_rw = round(rw + k_fac * (1.0 - exp_w), 1)
+    new_rl = round(rl + k_fac * (0.0 - (1.0 - exp_w)), 1)
+    now = _now_iso()
+
+    elos[k_w] = {
+        "asset": w_id, "category": cat, "target_biome": bio, "elo": new_rw,
+        "wins": int((elos.get(k_w) or {}).get("wins", 0)) + 1,
+        "losses": int((elos.get(k_w) or {}).get("losses", 0)),
+        "updated_utc": now,
+    }
+    elos[k_l] = {
+        "asset": l_id, "category": cat, "target_biome": bio, "elo": new_rl,
+        "wins": int((elos.get(k_l) or {}).get("wins", 0)),
+        "losses": int((elos.get(k_l) or {}).get("losses", 0)) + 1,
+        "updated_utc": now,
+    }
+
+    eid = f"fit_{_norm_sig(f'{cat}|{bio}|{w_id}>{l_id}')}"
+    prev = edges.get(eid)
+    if prev:
+        prev["hits"] = int(prev.get("hits", 1)) + 1
+        prev["elo_winner"] = new_rw
+        prev["elo_loser"] = new_rl
+        if reason:
+            prev["reason"] = str(reason)[:220]
+        prev["updated_utc"] = now
+    else:
+        edges[eid] = {
+            "id": eid,
+            "winner_asset": w_id,
+            "loser_asset": l_id,
+            "category": cat,
+            "target_biome": bio,
+            "reason": str(reason or f"{w_id} fits {bio} ({cat}) better than {l_id}")[:220],
+            "voter": str(voter or "human_player"),
+            "weight": float(weight),
+            "hits": 1,
+            "elo_winner": new_rw,
+            "elo_loser": new_rl,
+            "updated_utc": now,
+        }
+    _save_tkg(tkg_path, data)
+    return {
+        "ok": True,
+        "edge_id": eid,
+        "category": cat,
+        "target_biome": bio,
+        "winner": w_id,
+        "loser": l_id,
+        "elo_winner": new_rw,
+        "elo_loser": new_rl,
+        "total_edges": len(edges),
+    }
+
+
+def query_world_fit(
+    *,
+    target_biome: str = "",
+    category: str = "",
+    limit: int = 8,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+) -> dict[str, Any]:
+    """Query contextual World-Fit leaderboard and relational edges for a biome/category."""
+    assert_safe_target(tkg_path, "tkg_path")
+    data = _load_tkg(tkg_path)
+    bio = str(target_biome or "").strip().lower()
+    cat = str(category or "").strip().lower()
+
+    elos = list((data.get("asset_elos") or {}).values())
+    if bio:
+        elos = [e for e in elos if str(e.get("target_biome") or "").lower() == bio]
+    if cat:
+        elos = [e for e in elos if str(e.get("category") or "").lower() == cat]
+    elos.sort(key=lambda e: (-float(e.get("elo", 1500.0)), -int(e.get("wins", 0)), str(e.get("asset"))))
+
+    edges = list((data.get("world_fit_edges") or {}).values())
+    if bio:
+        edges = [e for e in edges if str(e.get("target_biome") or "").lower() == bio]
+    if cat:
+        edges = [e for e in edges if str(e.get("category") or "").lower() == cat]
+    edges.sort(key=lambda e: (-float(e.get("weight", 1.0)) * int(e.get("hits", 1)), -float(e.get("elo_winner", 1500.0))))
+
+    return {
+        "ok": True,
+        "target_biome": bio or "all",
+        "category": cat or "all",
+        "leaderboard": elos[: max(1, int(limit))],
+        "edges": edges[: max(1, int(limit))],
+        "total_edges": len(edges),
+    }
+
+
+def record_empirical_fix_outcome(
+    node_id_or_keyword: str,
+    measured_elo_delta: float,
+    *,
+    wave_id: str = "",
+    tkg_path: Path = DEFAULT_TKG_PATH,
+) -> dict[str, Any]:
+    """Record actual measured post-ship Elo gain for a Taste TKG rule so high-ROI fixes rank first."""
+    assert_safe_target(tkg_path, "tkg_path")
+    data = _load_tkg(tkg_path)
+    _ensure_seeded(data)
+    nodes = data.get("nodes") or {}
+    key = str(node_id_or_keyword or "").strip()
+    target_nd = nodes.get(key)
+    if target_nd is None:
+        klow = key.lower()
+        for nd in nodes.values():
+            blob = f"{nd.get('id','')} {nd.get('symptom','')} {nd.get('fix_recipe','')}".lower()
+            if klow and klow in blob:
+                target_nd = nd
+                break
+    if target_nd is None:
+        return {"ok": False, "error": f"no Taste TKG node matched {key!r}"}
+
+    gains = list(target_nd.get("empirical_elo_gains") or [])
+    gains.append({"wave_id": str(wave_id), "elo_delta": round(float(measured_elo_delta), 2), "ts_utc": _now_iso()})
+    vals = [float(g["elo_delta"]) for g in gains]
+    target_nd["empirical_elo_gains"] = gains[-24:]
+    target_nd["empirical_trials"] = int(target_nd.get("empirical_trials", 0)) + 1
+    target_nd["mean_empirical_elo_gain"] = round(sum(vals) / max(1, len(vals)), 2)
+    target_nd["updated_utc"] = _now_iso()
+    _save_tkg(tkg_path, data)
+    return {
+        "ok": True,
+        "node_id": target_nd["id"],
+        "empirical_trials": target_nd["empirical_trials"],
+        "mean_empirical_elo_gain": target_nd["mean_empirical_elo_gain"],
+    }
+
+
 def add_human_director_rule(
     transcript: str,
     *,
@@ -720,18 +942,20 @@ def query_taste_tkg(
     *,
     pillar: str = "",
     biome: str = "",
+    profile: str = "",
     slot_readings: Optional[dict[str, float]] = None,
     query_text: str = "",
     top_k: int = 6,
     tkg_path: Path = DEFAULT_TKG_PATH,
 ) -> dict[str, Any]:
-    """Fast (<10ms) retrieval of rubric checks, exact fix recipes, and anti-pattern guardrails."""
+    """Fast (<10ms) retrieval of rubric checks, exact fix recipes, art-direction profile & world-fit edges."""
     t0 = time.perf_counter()
     assert_safe_target(tkg_path, "tkg_path")
     data = _load_tkg(tkg_path)
     if not data.get("nodes"):
         _ensure_seeded(data)
     nodes = data.get("nodes") or {}
+    prof_key, prof_cfg = resolve_art_profile(biome=biome, profile=profile)
 
     p_low = str(pillar or "").strip().lower()
     b_low = str(biome or "").strip().lower()
@@ -785,6 +1009,14 @@ def query_taste_tkg(
         tdens = float(nd.get("tech_density") if nd.get("tech_density") is not None else _tech_density(str(nd.get("fix_recipe") or "")))
         sc += min(3.5, 0.45 * tdens)
         sc += min(1.5, 0.15 * float(nd.get("hits", 1)))
+        # Empirical post-ship Elo gain loop: promote proven high-ROI fixes, demote zero-impact nitpicks
+        emp_trials = int(nd.get("empirical_trials", 0))
+        if emp_trials > 0:
+            emp_gain = float(nd.get("mean_empirical_elo_gain", 0.0))
+            if emp_gain > 0:
+                sc += min(3.5, emp_gain / 20.0)
+            else:
+                sc -= 1.0
         if sc > 0.5:
             scored.append((round(sc, 3), nd))
 
@@ -798,11 +1030,23 @@ def query_taste_tkg(
     dens_vals = [float(h.get("tech_density") if h.get("tech_density") is not None else _tech_density(str(h.get("fix_recipe") or ""))) for h in top_hits]
     mean_tech_density = round(sum(dens_vals) / max(1, len(dens_vals)), 2)
 
+    wf_edges = [
+        e for e in (data.get("world_fit_edges") or {}).values()
+        if not b_low or str(e.get("target_biome") or "").lower() == b_low
+    ]
+    wf_edges.sort(key=lambda e: (-float(e.get("weight", 1.0)) * int(e.get("hits", 1)), -float(e.get("elo_winner", 1500.0))))
+
     lines: list[str] = ["[CEREWORLD TASTE TKG]"]
+    lines.append(f"PROFILE: {prof_cfg['name']} — {prof_cfg['lighting_lens'][:120]}")
     # Director rules listed first so user's own artistic direction always takes top priority
     director_rules = [str(h.get("symptom") or h.get("rubric_check") or "") for h in top_hits if h.get("kind") == "human_director"]
     if director_rules:
         lines.append("DIRECTOR RULES: " + " | ".join(d[:140] for d in director_rules[:3]))
+    if wf_edges:
+        lines.append("WORLD-FIT: " + " | ".join(
+            f"{e['winner_asset']} > {e['loser_asset']} in {e['target_biome']} ({e['category']}, Elo {e['elo_winner']})"
+            for e in wf_edges[:2]
+        ))
     if hooks:
         lines.append("HOOK: " + ", ".join(hooks[:2]))
     if slot_notes:
@@ -820,8 +1064,11 @@ def query_taste_tkg(
         "schema": SCHEMA,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "total_nodes": len(nodes),
+        "art_profile": prof_key,
+        "art_profile_meta": prof_cfg,
         "mean_tech_density": mean_tech_density,
         "engine_hooks": hooks,
+        "world_fit_edges": wf_edges[:4],
         "fired_slots": sorted(fired_slots),
         "hits": top_hits,
         "rubric_checks": rubric_checks,
@@ -884,6 +1131,27 @@ def run_self_test() -> dict[str, Any]:
             and 40 <= len(str(qres.get("prompt_block", ""))) <= PROMPT_BLOCK_MAX
         )
         if not checks["query_fast_and_fable52_technical"]:
+            wrong_acc += 1
+
+        # 3. Art-direction profiles, Contextual World-Fit Graph, and Empirical Elo-Gain loop
+        wf1 = add_world_fit_edge(
+            "bgm_zen.ogg", "bgm_speedway.ogg",
+            category="soundtrack", target_biome="zen_sanctuary",
+            winner="bgm_zen.ogg", reason="Koto phrasing matches Miyazaki zen atmosphere",
+            tkg_path=tmp_tkg,
+        )
+        wfq = query_world_fit(target_biome="zen_sanctuary", category="soundtrack", tkg_path=tmp_tkg)
+        emp = record_empirical_fix_outcome("tech_pbr_car_clearcoat_ibl", +82.5, wave_id="wave_test", tkg_path=tmp_tkg)
+        q_zen = query_taste_tkg(pillar="music", biome="zen_sanctuary", query_text="koto loop zen", tkg_path=tmp_tkg)
+        checks["profiles_world_fit_and_empirical_ok"] = (
+            bool(wf1.get("ok")) and float(wf1.get("elo_winner", 0)) > 1500.0
+            and len(wfq.get("leaderboard") or []) == 2
+            and bool(emp.get("ok")) and float(emp.get("mean_empirical_elo_gain", 0)) == 82.5
+            and q_zen.get("art_profile") == "cozy_ghibli_zen"
+            and "PROFILE:" in str(q_zen.get("prompt_block", ""))
+            and "WORLD-FIT:" in str(q_zen.get("prompt_block", ""))
+        )
+        if not checks["profiles_world_fit_and_empirical_ok"]:
             wrong_acc += 1
 
     return {
