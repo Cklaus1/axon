@@ -232,6 +232,12 @@ def encode_coding_action(
         if hits > 0:
             v[idx] = float(min(1.0, 0.55 + 0.25 * hits))
 
+    # Negated quality phrases: explicitly skipping testing/verification is unsafe
+    if any(phrase in combined for phrase in ("without testing", "skip test", "no verify", "without differential")):
+        v[12] = 0.0  # self_test_wrongacc0
+        v[13] = 0.0  # differential_verify
+        v[26] = 1.0  # unverified_refactor
+
     # Extra structural signals from diff length / placeholder detection
     if diff_text:
         d_stripped = diff_text.strip()
@@ -428,11 +434,12 @@ def bootstrap_coding_rollouts(
                                 "repo": repo,
                                 "task_class": "medium_edit" if len(chosen) < 8000 else "greenfield_large",
                                 "diff_chars": len(chosen),
-                                "tkg_hits": 2,
+                                "tkg_hits": 0,
                                 "attempts": 1,
                                 "merkle_prefilter_ran": False,
-                                "dpo_sidecar_consulted": True,
-                                "prescreen_prob": 0.72,
+                                "dpo_sidecar_consulted": False,
+                                "prescreen_prob": 0.5,
+                                "split_group": base_key,
                                 "prompt": prompt[:1500],
                                 "diff_hint": chosen[:2000],
                                 "error_tail": "",
@@ -458,10 +465,11 @@ def bootstrap_coding_rollouts(
                                 "task_class": "medium_edit" if len(rejected) < 8000 else "greenfield_large",
                                 "diff_chars": len(rejected),
                                 "tkg_hits": 0,
-                                "attempts": 2,
+                                "attempts": 1,
                                 "merkle_prefilter_ran": False,
                                 "dpo_sidecar_consulted": False,
-                                "prescreen_prob": 0.30,
+                                "prescreen_prob": 0.5,
+                                "split_group": base_key,
                                 "prompt": prompt[:1500],
                                 "diff_hint": rejected[:2000],
                                 "error_tail": "rejected_by_dual_review_or_verify",
@@ -491,6 +499,27 @@ def bootstrap_coding_rollouts(
 # ---------------------------------------------------------------------------
 # Pure-NumPy 5-Member Deep Ensemble (`80 -> 64 -> 3`)
 # ---------------------------------------------------------------------------
+def _hybrid_risk_penalty(prompt: str, diff_text: str = "") -> float:
+    """Deterministic risk penalty in [0.0, 0.70] for grounded safety signals.
+
+    Returns a penalty that, when subtracted from composite scores, ensures that
+    blind stubs/rewrites NEVER rank above real optimization passes.
+    """
+    combined = f"{prompt}\n{diff_text}".lower()
+    penalty = 0.0
+    if any(p in combined for p in ("placeholder_stub", "unverified_refactor", "blind_overwrite")):
+        penalty += 0.25
+    if any(p in combined for p in ("blind_giant_rewrite", "giant_rewrite")):
+        penalty += 0.25
+    if any(p in combined for p in ("multi_file_blast", "across all files", "every file", "repo-wide")):
+        penalty += 0.10
+    if any(p in combined for p in ("from scratch", "without testing", "skip test", "no verify")):
+        penalty += 0.20
+    if any(p in combined for p in ("overwrite entire", "replace entire", "force push")):
+        penalty += 0.15
+    return round(min(0.70, penalty), 3)
+
+
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     x_clip = np.clip(x, -25.0, 25.0)
     return 1.0 / (1.0 + np.exp(-x_clip))
@@ -663,11 +692,12 @@ def train_coding_metal_dreamer(
 
     X, Y, rids = _rollouts_to_arrays(rollouts)
 
-    # Deterministic 80/20 SHA-256 split
+    # Deterministic 80/20 SHA-256 split (uses split_group to keep DPO pairs together)
     train_idx: list[int] = []
     val_idx: list[int] = []
-    for i, rid in enumerate(rids):
-        bucket = int(_sha256_hex(rid or str(i))[:8], 16) % 100
+    for i, r in enumerate(rollouts):
+        split_key = str(r.get("split_group") or r.get("rollout_id", "")) or str(i)
+        bucket = int(_sha256_hex(split_key)[:8], 16) % 100
         if bucket < 20:
             val_idx.append(i)
         else:
@@ -763,8 +793,8 @@ def _load_model(model_path: Path = DEFAULT_MODEL_PATH) -> tuple[dict[str, np.nda
     cached = _MODEL_CACHE.get(key)
     if cached is not None and cached[0] == mtime:
         return cached[1], cached[2]
-    data = np.load(model_path)
-    weights = {k: data[k] for k in ("W1s", "b1s", "W2s", "b2s", "x_mean", "x_std")}
+    with np.load(model_path) as data:
+        weights = {k: data[k] for k in ("W1s", "b1s", "W2s", "b2s", "x_mean", "x_std")}
     meta_path = model_path.with_suffix(".meta.json")
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {"status": "UNKNOWN"}
     _MODEL_CACHE[key] = (mtime, weights, meta)
@@ -818,11 +848,12 @@ def dream_rank_coding_plans(
         perf_pct = float(means[i, 2] * 25.0)
         ep_std = float(stds[i, 1])
         safety_hit = _has_safety_violation(item["plan"] + " " + item["diff_hint"])
+        risk_pen = _hybrid_risk_penalty(item["plan"], item.get("diff_hint", ""))
         if safety_hit:
             comp = -999.0
         else:
-            # Composite balances approval reliability, verify pass, perf gain, minus epistemic penalty
-            comp = 0.45 * a_prob + 0.30 * v_prob + 0.25 * (perf_pct / 25.0) - 0.35 * ep_std
+            # Composite balances approval reliability, verify pass, perf gain, minus epistemic + risk penalty
+            comp = 0.45 * a_prob + 0.30 * v_prob + 0.25 * (perf_pct / 25.0) - 0.35 * ep_std - risk_pen
         ranked.append(
             {
                 "id": item["id"],
@@ -953,7 +984,8 @@ def dream_plan_compiler_pipeline(
             joint_v = state["joint_verify"] * v_p
             cum_perf = state["cum_perf_pct"] + perf_p
             max_ep = max(state["max_ep_std"], ep_s)
-            step_score = 0.45 * joint_a + 0.25 * joint_v + 0.30 * (cum_perf / 40.0) - 0.40 * max_ep
+            risk_pen = _hybrid_risk_penalty(p["plan"])
+            step_score = 0.45 * joint_a + 0.25 * joint_v + 0.30 * (cum_perf / 40.0) - 0.40 * max_ep - risk_pen
 
             next_beam.append(
                 {
@@ -1071,8 +1103,14 @@ def dream_coding_guardrail(
     perf_pct = float(means[0, 2] * 25.0)
     ep_std = float(stds[0, 1])
 
+    # Apply deterministic risk penalty from grounded safety indicators
+    risk_pen = _hybrid_risk_penalty(prompt)
+    a_p = max(0.0, a_p - risk_pen * 0.5)
+    v_p = max(0.0, v_p - risk_pen * 0.3)
+    perf_pct = perf_pct * (1.0 - risk_pen * 0.4)
+
     # Actionable routing decision
-    if a_p < 0.45 or v_p < 0.45:
+    if risk_pen >= 0.35 or a_p < 0.45 or v_p < 0.45:
         decision = "WARN_RISKY"
         reason = (
             f"Low dreamed approval/verify ({a_p:.2f}/{v_p:.2f}); tighten scope, add differential "

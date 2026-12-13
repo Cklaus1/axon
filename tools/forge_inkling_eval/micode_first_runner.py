@@ -1752,6 +1752,45 @@ def _consult_dreamer_guardrail(prompt: str, domain: str) -> tuple[str, dict[str,
         return ("", None)
 
 
+def _consult_coding_metal_dreamer_guardrail(
+    prompt: str,
+    domain: str,
+    repo: str,
+    task_class: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Consult the Coding/Metal Dreamer v1.0 pre-edit guardrail.
+
+    Loads the dreamer module dynamically. Fails open: returns ('', None) on any
+    exception so the runner is never blocked by a missing or broken module.
+    """
+    try:
+        import importlib.util
+
+        dreamer_path = Path(__file__).resolve().parent / "axon_coding_metal_dreamer.py"
+        if not dreamer_path.exists():
+            return ("", None)
+        spec = importlib.util.spec_from_file_location(
+            "axon_coding_metal_dreamer", str(dreamer_path)
+        )
+        if spec is None or spec.loader is None:
+            return ("", None)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        res = mod.dream_coding_guardrail(
+            prompt=prompt[:4000],
+            domain=domain,
+            repo=repo,
+            task_class=task_class,
+        )
+        decision = str(res.get("decision", ""))
+        if decision in ("HARD_BLOCK", "WARN_RISKY", "PARALLEL_K4"):
+            reason = str(res.get("reason", "risk detected"))
+            return ("[CODING/METAL DREAMER v1.0 GUARDRAIL] " + decision + ": " + reason, res)
+        return ("", res)
+    except Exception:
+        return ("", None)
+
+
 def _create_isolated_workspace(repo: Path, tag: str) -> tuple[Path, bool]:
     """Create an isolated temporary workspace for parallel candidate execution.
 
@@ -2484,9 +2523,13 @@ def run_micode_first(
     impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
+    coding_dreamer_warn = ""
     if forge_dir == DEFAULT_FORGE_DIR:
         dreamer_warn, dreamer_meta = _consult_dreamer_guardrail(prompt, domain)
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint, dreamer_warn) if b]
+        coding_dreamer_warn, _cd_meta = _consult_coding_metal_dreamer_guardrail(
+            prompt, domain, str(repo), task_class
+        )
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
