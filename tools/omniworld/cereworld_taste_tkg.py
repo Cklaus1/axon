@@ -673,6 +673,49 @@ def record_wave_delta(
     return {"ok": True, "node_id": nid, "kind": kind, "elo_delta": round(delta, 2), "total_nodes": len(data["nodes"])}
 
 
+def add_human_director_rule(
+    transcript: str,
+    *,
+    pillar: str = "general",
+    biome: str = "all",
+    url: str = "",
+    tkg_path: Path = DEFAULT_TKG_PATH,
+) -> dict[str, Any]:
+    """Upsert a kind='human_director' node (weight=2.0, teachers=['human_director']) deduplicated by normalized signature."""
+    assert_safe_target(tkg_path, "tkg_path")
+    sig = _norm_sig(transcript)
+    nid = f"director_{sig}"
+    data = _load_tkg(tkg_path)
+    _ensure_seeded(data)
+    now = _now_iso()
+    if nid in data["nodes"]:
+        nd = data["nodes"][nid]
+        nd["hits"] = int(nd.get("hits", 1)) + 1
+        nd["updated_utc"] = now
+        _save_tkg(tkg_path, data)
+        return {"ok": True, "node_id": nid, "created": False, "total_nodes": len(data["nodes"])}
+    data["nodes"][nid] = {
+        "id": nid,
+        "kind": "human_director",
+        "pillar": str(pillar or "general").strip().lower(),
+        "biome": str(biome or "all").strip().lower(),
+        "wave_id": "human_feedback",
+        "elo_delta": 0.0,
+        "symptom": str(transcript)[:220],
+        "rubric_check": f"[DIRECTOR] {str(transcript)[:140]}",
+        "fix_recipe": str(transcript)[:280],
+        "url": str(url or ""),
+        "slot_triggers": [],
+        "keywords": sorted(_tokenize(transcript))[:16],
+        "teachers": ["human_director"],
+        "weight": 2.0,
+        "hits": 1,
+        "updated_utc": now,
+    }
+    _save_tkg(tkg_path, data)
+    return {"ok": True, "node_id": nid, "created": True, "total_nodes": len(data["nodes"])}
+
+
 def query_taste_tkg(
     *,
     pillar: str = "",
@@ -725,8 +768,11 @@ def query_taste_tkg(
         ntoks = set(nd.get("keywords") or []) | _tokenize(f"{nd.get('symptom','')} {nd.get('fix_recipe','')}")
         if q_toks and ntoks:
             sc += 0.9 * len(q_toks & ntoks)
-        # Prioritize verified high-Elo craft rules, anti-pattern guardrails, Fable-5.2/Neon technical density
-        if nkind == "anti_pattern":
+        # Human director rules always take top priority
+        if nkind == "human_director":
+            sc += 4.0
+            sc += float(nd.get("weight", 2.0))
+        elif nkind == "anti_pattern":
             sc += 2.2
         elif nkind in ("craft_rule", "musicality_rule"):
             sc += 1.8
@@ -753,6 +799,10 @@ def query_taste_tkg(
     mean_tech_density = round(sum(dens_vals) / max(1, len(dens_vals)), 2)
 
     lines: list[str] = ["[CEREWORLD TASTE TKG]"]
+    # Director rules listed first so user's own artistic direction always takes top priority
+    director_rules = [str(h.get("symptom") or h.get("rubric_check") or "") for h in top_hits if h.get("kind") == "human_director"]
+    if director_rules:
+        lines.append("DIRECTOR RULES: " + " | ".join(d[:140] for d in director_rules[:3]))
     if hooks:
         lines.append("HOOK: " + ", ".join(hooks[:2]))
     if slot_notes:
