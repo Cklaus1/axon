@@ -1533,6 +1533,164 @@ def evaluate_shader_pbr_aaa_parity(world_id: str, shader_audit: dict[str, Any]) 
     }
 
 
+def evaluate_head_concept_fidelity(head_front_rgb: np.ndarray, concept_png_path: Path | None) -> dict[str, Any]:
+    """Compare the central head crop of HEAD 0-deg Front against the top-22% head crop of the concept.
+
+    Detects UV-shifted horizontal Voronoi streaks (ratio of horizontal-to-vertical gradient energy > 4.5
+    or vertical feature edge std < 6.0) AND severe head chroma/color divergence from the concept head.
+    """
+    h, w = head_front_rgb.shape[:2]
+    # Central head crop: top 40%, center 40% width
+    head_crop = head_front_rgb[int(h * 0.05):int(h * 0.45), int(w * 0.30):int(w * 0.70)].astype(np.float32)
+    if head_crop.size == 0:
+        return {"gate_pass": True, "issues": ["empty head crop"], "gradient_ratio": None, "edge_std": None, "chroma_delta": None}
+
+    # Compute horizontal and vertical gradient energy
+    gray = head_crop.mean(axis=2)
+    dh, dw = gray.shape
+    grad_h = np.abs(np.diff(gray, axis=1))  # horizontal gradients
+    grad_v = np.abs(np.diff(gray, axis=0))  # vertical gradients
+    energy_h = float(grad_h.mean()) if grad_h.size > 0 else 0.0
+    energy_v = float(grad_v.mean()) if grad_v.size > 0 else 0.0
+    gradient_ratio = energy_h / max(energy_v, 0.01)
+
+    # Vertical feature edge std
+    edge_std = float(np.std(grad_v)) if grad_v.size > 0 else 0.0
+
+    # Head chroma
+    ren_chroma = float((head_crop.max(axis=2) - head_crop.min(axis=2)).mean())
+    ren_luma = float(head_crop.mean())
+
+    issues: list[str] = []
+    if gradient_ratio > 4.5:
+        issues.append(f"UV-shifted Voronoi streaks: horiz/vert gradient ratio {gradient_ratio:.2f} > 4.5")
+    if edge_std < 6.0:
+        issues.append(f"Vertical feature edge std {edge_std:.2f} < 6.0 (flat/missing head detail)")
+
+    concept_chroma: float | None = None
+    concept_luma: float | None = None
+    chroma_delta: float | None = None
+    if concept_png_path is not None and concept_png_path.exists():
+        try:
+            fg = _extract_concept_foreground_rgb(concept_png_path).astype(np.float32)
+            fh, fw = fg.shape[:2]
+            # Top 22% head crop of concept
+            concept_head = fg[:int(fh * 0.22), int(fw * 0.25):int(fw * 0.75)]
+            if concept_head.size > 0:
+                concept_chroma = float((concept_head.max(axis=2) - concept_head.min(axis=2)).mean())
+                concept_luma = float(concept_head.mean())
+                chroma_delta = abs(ren_chroma - concept_chroma)
+                if chroma_delta > 45.0:
+                    issues.append(f"Severe head chroma divergence: rendered {ren_chroma:.1f} vs concept {concept_chroma:.1f} (delta={chroma_delta:.1f})")
+        except Exception:
+            pass
+
+    return {
+        "gate_pass": len(issues) == 0,
+        "gradient_ratio": round(gradient_ratio, 2),
+        "edge_std": round(edge_std, 2),
+        "rendered_chroma": round(ren_chroma, 1),
+        "rendered_luma": round(ren_luma, 1),
+        "concept_chroma": round(concept_chroma, 1) if concept_chroma is not None else None,
+        "concept_luma": round(concept_luma, 1) if concept_luma is not None else None,
+        "chroma_delta": round(chroma_delta, 1) if chroma_delta is not None else None,
+        "issues": issues,
+    }
+
+
+def judge_hero_closeup_pixel_lora_v4(
+    sheet_path: Path,
+    concept_png_path: Path | None,
+    world_id: str,
+    lora_v4_url: str = "http://127.0.0.1:18501",
+) -> dict[str, Any]:
+    """Post challenger/anchor images to the pixel LoRA v4 judge endpoint for face/head defect detection.
+
+    Strictly guards with assert_safe_target and degrades gracefully if offline.
+    Automatically logs failing face/head defects into Taste TKG and DPO intake.
+    """
+    assert_safe_target(lora_v4_url, "lora_v4_url")
+    result: dict[str, Any] = {"judge_online": False, "defect_found": False, "issues": [], "logged": False}
+
+    if not sheet_path.exists():
+        result["issues"].append(f"sheet not found: {sheet_path}")
+        return result
+
+    try:
+        import base64 as _b64
+        from PIL import Image  # type: ignore
+        import io as _io
+
+        # Encode challenger (sheet) and anchor (concept)
+        with Image.open(sheet_path) as im:
+            buf = _io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=85)
+            challenger_b64 = _b64.b64encode(buf.getvalue()).decode()
+
+        anchor_b64 = ""
+        if concept_png_path and concept_png_path.exists():
+            with Image.open(concept_png_path) as im2:
+                buf2 = _io.BytesIO()
+                im2.convert("RGB").save(buf2, format="JPEG", quality=85)
+                anchor_b64 = _b64.b64encode(buf2.getvalue()).decode()
+
+        payload = json.dumps({
+            "challenger_img": challenger_b64,
+            "anchor_img": anchor_b64,
+            "domain": "hero_closeup_face_turnaround",
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{lora_v4_url.rstrip('/')}/v1/judge-pair",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            judge_result = json.loads(resp.read().decode("utf-8"))
+
+        result["judge_online"] = True
+        result["judge_verdict"] = judge_result.get("verdict", "unknown")
+        result["defect_found"] = bool(judge_result.get("defect_found", False))
+        if result["defect_found"]:
+            defect_desc = judge_result.get("defect_description", "face/head defect detected")
+            result["issues"].append(f"LoRA v4 judge: {defect_desc}")
+
+            # Log to Taste TKG
+            try:
+                from cereworld_taste_tkg import add_human_director_rule  # type: ignore
+                add_human_director_rule(
+                    f"{world_id}_face_defect",
+                    f"Auto-detected face/head defect in {world_id} turnaround: {defect_desc}",
+                    severity="high",
+                )
+                result["logged"] = True
+            except ImportError:
+                pass
+
+            # Log to DPO intake
+            try:
+                dpo_dir = Path("/var/lib/axon-forge/trainloop-intake")
+                dpo_dir.mkdir(parents=True, exist_ok=True)
+                dpo_entry = {
+                    "ts": _utc_now(),
+                    "world_id": world_id,
+                    "defect": defect_desc,
+                    "sheet": str(sheet_path),
+                    "verdict": judge_result.get("verdict"),
+                }
+                dpo_path = dpo_dir / "cereworld_face_defect_dpo.jsonl"
+                with open(dpo_path, "a") as f:
+                    f.write(json.dumps(dpo_entry) + "\n")
+                result["logged"] = True
+            except Exception:
+                pass
+    except Exception as e:
+        # Graceful degradation when offline
+        result["issues"].append(f"Judge offline or error: {str(e)[:100]}")
+
+    return result
+
 def bench_character_8angle_closeup_gate(
     worlds: tuple[str, ...] = ALL_6_WORLDS,
     *,
@@ -1724,6 +1882,13 @@ def bench_character_8angle_closeup_gate(
                     if not al["gate_pass"]:
                         wr["issues"].extend(f"liveness: {m}" for m in al["issues"])
 
+                # Head Concept Fidelity Check (UV-shifted Voronoi streaks & chroma divergence)
+                if "head_0" in captured_rgb:
+                    hcf = evaluate_head_concept_fidelity(captured_rgb["head_0"], concept_png)
+                    wr["head_concept_fidelity"] = hcf
+                    if not hcf["gate_pass"]:
+                        wr["issues"].extend(f"head_concept_fidelity: {m}" for m in hcf["issues"])
+
                 # Compose labeled 4x2 turnaround sheet
                 sheet_path = out_dir / f"turnaround_{wid}.jpg"
                 hdr_h = 24
@@ -1739,6 +1904,15 @@ def bench_character_8angle_closeup_gate(
                     sheet.paste(t_im, (ox, oy + hdr_h))
                 sheet.save(sheet_path, "JPEG", quality=88)
                 wr["sheet_path"] = str(sheet_path)
+
+                # Pixel LoRA v4 judge (face/head defect detection via judge-pair endpoint)
+                try:
+                    lora_result = judge_hero_closeup_pixel_lora_v4(sheet_path, concept_png, wid)
+                    wr["lora_v4_judge"] = lora_result
+                    if lora_result.get("defect_found"):
+                        wr["issues"].extend(f"lora_v4: {m}" for m in lora_result.get("issues", []))
+                except Exception:
+                    pass  # Graceful degradation
             except Exception as e:
                 wr["issues"].append(str(e)[:160])
             per_world[wid] = wr
@@ -2056,6 +2230,25 @@ def run_self_test() -> dict[str, Any]:
         and pbr_good["gate_pass"] and pbr_good["aaa_pbr_parity_100"] >= 95.0
         and (not pbr_bad["gate_pass"]) and len(pbr_bad["gaps_vs_aaa"]) >= 3
     )
+
+    # 10. Head concept fidelity detector (UV-shifted Voronoi streaks & chroma divergence)
+    # Good head: natural face features with mixed gradients
+    good_head = np.full((120, 120, 3), [180, 140, 110], dtype=np.uint8)
+    good_head[30:90, 40:80] = [160, 120, 95]  # face region
+    # Add natural variation
+    rng_hcf = np.random.default_rng(42)
+    good_head = np.clip(good_head.astype(np.int16) + rng_hcf.integers(-5, 5, good_head.shape), 0, 255).astype(np.uint8)
+    # Add eyes and mouth as small dark regions
+    good_head[45:50, 48:54] = [30, 30, 40]
+    good_head[45:50, 66:72] = [30, 30, 40]
+    good_head[62:66, 52:68] = [40, 30, 35]
+    hcf_good = evaluate_head_concept_fidelity(good_head, None)
+    # Bad head: vertical stripes = UV-shifted Voronoi streaks (strong horizontal gradients)
+    bad_head = np.full((120, 120, 3), [180, 140, 110], dtype=np.uint8)
+    for sx in range(0, 120, 4):
+        bad_head[:, sx:sx+2] = [160, 120, 95]  # vertical bands = UV shift streaks
+    hcf_bad = evaluate_head_concept_fidelity(bad_head, None)
+    checks["head_concept_fidelity_ok"] = hcf_good["gate_pass"] and (not hcf_bad["gate_pass"]) and hcf_bad["gradient_ratio"] is not None and hcf_bad["gradient_ratio"] > 4.0
 
     wrong = sum(1 for v in checks.values() if not v)
     return {

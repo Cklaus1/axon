@@ -67,6 +67,8 @@ import {
   updateWorldBiomeMap,
   resolveBiomeTheme,
   getActiveRaceState,
+  interactNeonHarbor,
+  getNeonHarborTelemetry,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 
 (function(){
@@ -4831,16 +4833,30 @@ if (navigator.getBattery) {
 
 // Resize listener
 // Expose cereWorldMeta for worldbench v2 gates
-window.__cereWorldMeta = () => ({
-  world_id: _initWorldId,
-  world_size_m: _worldSpec.size_m,
-  play_radius_m: _worldSpec.play_radius_m,
-  districts: _worldSpec.districts,
-  hero_glb: _heroSpec.hero,
-  guide_visible: Boolean(typeof melGroup !== 'undefined' && melGroup && melGroup.visible),
-  fantasy_foliage_visible: Boolean(typeof trunkInst !== 'undefined' && trunkInst && trunkInst.visible),
-  biome_theme: activeBiomeTheme,
-});
+window.__cereWorldMeta = () => {
+  const meta = {
+    world_id: _initWorldId,
+    world_size_m: _worldSpec.size_m,
+    play_radius_m: _worldSpec.play_radius_m,
+    districts: _worldSpec.districts,
+    hero_glb: _heroSpec.hero,
+    guide_visible: Boolean(typeof melGroup !== 'undefined' && melGroup && melGroup.visible),
+    fantasy_foliage_visible: Boolean(typeof trunkInst !== 'undefined' && trunkInst && trunkInst.visible),
+    biome_theme: activeBiomeTheme,
+  };
+  // Include live neon harbor telemetry when in neon_harbor world
+  if (_initWorldId === 'neon_harbor' && typeof getNeonHarborTelemetry === 'function') {
+    const neonTel = getNeonHarborTelemetry();
+    if (neonTel) {
+      meta.taxonomy = neonTel.taxonomy;
+      meta.atmosphere_features = neonTel.atmosphere_features;
+      meta.living_world = neonTel.living_world;
+      meta.interactivity = neonTel.interactivity;
+      meta.lore_shards = neonTel.lore_shards;
+    }
+  }
+  return meta;
+};
 
 
 window.addEventListener('resize', () => {
@@ -5059,6 +5075,8 @@ window.spawnLivingNpc3D = function(npc, optPos){
         scene.add(mb);
       }
     } else {
+      // Skip cloning 4 identical nyx_cyber_hero.glb avatars for neon_harbor (12 distinct umbrella-carrying Noir citizens populate it cleanly)
+      if (wid === 'neon_harbor') return;
       list.slice(0, 4).forEach((n, idx) => {
         const ang = (idx / 4) * Math.PI * 1.3 - 0.65;
         const rad = activeBiomeTheme === 'modern_racing' ? 12.5 : 8.8;
@@ -5753,6 +5771,19 @@ function animate(now){
     drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0, dt);
   }
 
+  // Dynamic 4-state BGM altitude/combat switching for neon_harbor
+  if (_initWorldId === 'neon_harbor' && typeof window.__cereSwitchBgm === 'function') {
+    const isCombat = Boolean(window.__cereCombatState && window.__cereCombatState.active);
+    let bgmState = 'neon_noir';
+    if (isCombat) bgmState = 'neon_pursuit';
+    else if (playerY > 18) bgmState = 'neon_rooftop';
+    else if (playerY > 8) bgmState = 'neon_skybridge';
+    if (window.__cereBgmState !== bgmState) {
+      window.__cereBgmState = bgmState;
+      window.__cereSwitchBgm(bgmState);
+    }
+  }
+
   // Update instanced soft ground contact shadows right under characters & car (zero extra draw calls!)
   {
     let ci = 0;
@@ -6288,17 +6319,26 @@ window.__cereShaderMaterialAudit = function() {
 };
 
 window.__cereNeonCameraSpot = (spot) => {
-  if (!window.__cereWasmBridge || !window.__cereWasmBridge.wasmActive) return { error: 'wasm not ready' };
   const spots = {
-    street_noodle: { x: -11, y: 2, z: -10, yaw: 0.5 },
-    skybridge_overlook: { x: 0, y: 26, z: 0, yaw: 1.2 },
-    megapyramid_skyline: { x: 40, y: 60, z: -80, yaw: 0.8 },
-    detective_alley: { x: 12, y: 2, z: -11, yaw: -0.3 },
+    street_noodle: { x: -11, y: 2, z: -10, yaw: 0.5, pitch: 0.15, dist: 10, label: 'Kuro Midnight Ramen & wet street' },
+    skybridge_overlook: { x: 0, y: 22, z: 0, yaw: 1.2, pitch: 0.3, dist: 18, label: 'Skybridges, holograms & monorail' },
+    megapyramid_skyline: { x: 40, y: 60, z: -80, yaw: 0.8, pitch: -0.15, dist: 30, label: 'Neo-Mayan Megapyramids, searchlight blimps & Spinners' },
+    detective_alley: { x: 12, y: 2, z: -11, yaw: -0.3, pitch: 0.12, dist: 8, label: 'Cyber-Clinic & neon rain alley' },
   };
   const cfg = spots[spot];
   if (!cfg) return { error: 'unknown spot: ' + spot };
-  if (window.__cereCameraPreset) window.__cereCameraPreset('neon_' + spot);
-  return { spot, cfg };
+  // Direct camera setup without requiring wasmActive
+  autoOrbit = false;
+  playerX = cfg.x; playerZ = cfg.z; playerY = cfg.y;
+  playerRotY = cfg.yaw;
+  goalTarget = target = [cfg.x, cfg.y, cfg.z];
+  yaw = cfg.yaw; pitch = cfg.pitch; dist = cfg.dist;
+  // Hide badges & portrait for clean cinematic framing
+  if (typeof _setAllNpcBadgesVisible === 'function') _setAllNpcBadgesVisible(false);
+  if (window.closeProximityPortrait) window.closeProximityPortrait();
+  // Sync camera
+  if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
+  return { spot, cfg, label: cfg.label };
 };
 
 })();
