@@ -1241,7 +1241,7 @@ try {
 updateEquippedWeaponVisual(savedHeroWeapon);
 
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
-const _GLB_VER = '20261213w7';
+const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
@@ -2794,10 +2794,8 @@ window.goRoom = function(id){
   const r = ROOMS[id] || ROOMS.sanctum;
   goalTarget = r.t.slice(); dist = r.d; yaw = r.y; pitch = r.p;
   playerX = r.px; playerZ = r.pz;
-  // Restore floating nameplates when traveling
-  const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = '';
-  document.querySelectorAll('.npc-label').forEach(el => el.style.display = '');
-  if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = true;
+  // Restore floating nameplates & 3D NPC badges when traveling
+  if (typeof _setAllNpcBadgesVisible === 'function') _setAllNpcBadgesVisible(true);
   const sel = document.getElementById('zoneSel');
   if (sel) sel.value = id;
   startZoneMusic(id);
@@ -3046,14 +3044,23 @@ window.resetSavedWorld = function(){
   selectedObj = null; updateEntStat();
   showToast('Reset saved 3D builds to clean starter world.', {});
 };
+function _setAllNpcBadgesVisible(vis){
+  const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = vis ? '' : 'none';
+  document.querySelectorAll('.npc-label').forEach(el => el.style.display = vis ? '' : 'none');
+  if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = !!vis;
+  if (typeof _livingNpcs3D !== 'undefined' && Array.isArray(_livingNpcs3D)) {
+    for (const ln of _livingNpcs3D) {
+      if (ln && ln.group) ln.group.traverse(o => { if (o.isSprite && o.userData && o.userData.livingNpc) o.visible = !!vis; });
+    }
+  }
+}
 window.inspectAvatarFace = function(){
-  goalTarget = [melActor.x, melActor.y + 1.52, melActor.z];
-  yaw = 0; pitch = 0.08; dist = 2.6;
+  goalTarget = target = [melActor.x, melActor.y + 1.56, melActor.z];
+  yaw = 0.04; pitch = 0.04; dist = 1.62;
   window.showProximityPortrait('melete');
-  // Hide floating nameplates during close-up face inspection
-  const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = 'none';
-  document.querySelectorAll('.npc-label').forEach(el => el.style.display = 'none');
-  if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = false;
+  // Hide ALL floating nameplates & 3D NPC badges during close-up face inspection
+  _setAllNpcBadgesVisible(false);
+  if (typeof __cereSyncCameraPresetSync === 'function') __cereSyncCameraPresetSync();
   showToast('Close-up camera framed on Mel Guardian face!', {});
 };
 
@@ -3946,21 +3953,17 @@ window.__cereCameraPreset = (preset) => {
     playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
     applyAtmosphere(0);
     goalTarget = target = [0, 1.45, 0.6]; yaw = 0.08; pitch = 0.24; dist = 12.8;
-    // Restore floating nameplates
-    const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = '';
-    document.querySelectorAll('.npc-label').forEach(el => el.style.display = '');
-    if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = true;
+    // Restore floating nameplates & 3D NPC badges
+    _setAllNpcBadgesVisible(true);
   } else if (preset === 'closeup_face_weapon') {
-    applyAtmosphere(2);
+    applyAtmosphere(0);
     updateEquippedWeaponVisual('aether_blade');
-    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = -2.95;
-    goalTarget = target = [playerX + 0.05, playerY + 1.44, playerZ];
-    yaw = -2.95; pitch = 0.03; dist = 1.40;
+    playerX = -2.2; playerZ = 5.4; playerY = groundHeightAt(playerX, playerZ); playerRotY = 0.0;
+    goalTarget = target = [playerX, playerY + 1.54, playerZ];
+    yaw = 0.08; pitch = 0.04; dist = 1.48;
     window.showProximityPortrait('melete');
-    // Hide floating nameplates during close-up
-    const bl = document.getElementById('bubbleLayer'); if (bl) bl.style.display = 'none';
-    document.querySelectorAll('.npc-label').forEach(el => el.style.display = 'none');
-    if (typeof melLabel !== 'undefined' && melLabel) melLabel.visible = false;
+    // Hide ALL floating nameplates & 3D NPC badges during close-up
+    _setAllNpcBadgesVisible(false);
   } else if (preset === 'closeup_vehicle') {
     window.closeProximityPortrait();
     applyAtmosphere(4);

@@ -54,7 +54,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "kael_hero_3d",
         "kind": "humanoid",
         "target_height": 1.82,
-        "target_tris": 10500,
+        "target_tris": 22000,
         "seed": 4108,
         "back_rgb": (20, 68, 56),
         "hair_rgb": (34, 28, 26),
@@ -73,7 +73,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "melete_guardian_hero",
         "kind": "humanoid",
         "target_height": 1.88,
-        "target_tris": 11000,
+        "target_tris": 22000,
         "seed": 4208,
         "back_rgb": (24, 96, 88),
         "hair_rgb": (175, 212, 218),
@@ -110,7 +110,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "lyra_npc_3d",
         "kind": "humanoid",
         "target_height": 1.76,
-        "target_tris": 8500,
+        "target_tris": 22000,
         "seed": 4408,
         "back_rgb": (36, 56, 114),
         "hair_rgb": (64, 42, 34),
@@ -127,7 +127,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "sable_npc_3d",
         "kind": "humanoid",
         "target_height": 1.80,
-        "target_tris": 8500,
+        "target_tris": 22000,
         "seed": 4508,
         "back_rgb": (118, 42, 36),
         "hair_rgb": (40, 32, 28),
@@ -144,7 +144,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "orion_npc_3d",
         "kind": "humanoid",
         "target_height": 1.85,
-        "target_tris": 9500,
+        "target_tris": 22000,
         "seed": 4608,
         "back_rgb": (38, 72, 48),
         "hair_rgb": (54, 44, 34),
@@ -162,7 +162,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "boss_sentinel_3d",
         "kind": "humanoid",
         "target_height": 2.32,
-        "target_tris": 4600,
+        "target_tris": 22000,
         "seed": 4707,
         "back_rgb": (36, 22, 30),
         "hair_rgb": (24, 24, 30),
@@ -382,15 +382,72 @@ def bleed_foreground_over_white(rgb_img: Image.Image, thresh: int = 232, passes:
     return Image.fromarray(arr, mode="RGB")
 
 
+def _build_humanoid_atlas(
+    front_bled: Image.Image,
+    *,
+    back_rgb: tuple[int, int, int],
+    hair_rgb: tuple[int, int, int],
+    back_crop: Image.Image | None = None,
+) -> tuple[bytes, bytes]:
+    """Create a 2048x2048 4-quadrant PBR UV atlas:
+    - TL (0..1024, 0..1024): Crisp 1024x1024 front body/armor
+    - TR (1024..2048, 0..1024): Real Z-Image-Turbo back-view cloak/armor/hair
+    - BL (0..1024, 1024..2048): 4x super-resolved 1024x1024 front face & head island
+    - BR (1024..2048, 1024..2048): Dedicated 1024x1024 back-of-head hair detail
+    """
+    atlas = Image.new("RGB", (2048, 2048), back_rgb)
+    f_rgb = front_bled.convert("RGB")
+    fw, fh = f_rgb.size
+    # TL: full front body
+    f_body = f_rgb.resize((1024, 1024), Image.Resampling.LANCZOS)
+    f_body = f_body.filter(ImageFilter.UnsharpMask(radius=1.2, percent=65, threshold=2))
+    atlas.paste(f_body, (0, 0))
+
+    # BL: dedicated 4x super-resolved front head & face (x in [0.18, 0.82], y in [0.00, 0.30])
+    hx0, hx1 = int(fw * 0.18), max(int(fw * 0.18) + 4, int(fw * 0.82))
+    hy1 = max(4, int(fh * 0.30))
+    f_head = f_rgb.crop((hx0, 0, hx1, hy1)).resize((1024, 1024), Image.Resampling.LANCZOS)
+    f_head = f_head.filter(ImageFilter.UnsharpMask(radius=1.4, percent=85, threshold=2))
+    atlas.paste(f_head, (0, 1024))
+
+    if back_crop is not None:
+        b_bled = bleed_foreground_over_white(back_crop, thresh=232, passes=320).convert("RGB")
+        bw, bh = b_bled.size
+        b_body = b_bled.resize((1024, 1024), Image.Resampling.LANCZOS)
+        b_body = b_body.filter(ImageFilter.UnsharpMask(radius=1.1, percent=55, threshold=2))
+        atlas.paste(b_body, (1024, 0))
+        bhx0, bhx1 = int(bw * 0.18), max(int(bw * 0.18) + 4, int(bw * 0.82))
+        bhy1 = max(4, int(bh * 0.30))
+        b_head = b_bled.crop((bhx0, 0, bhx1, bhy1)).resize((1024, 1024), Image.Resampling.LANCZOS)
+        b_head = b_head.filter(ImageFilter.UnsharpMask(radius=1.1, percent=55, threshold=2))
+        atlas.paste(b_head, (1024, 1024))
+    else:
+        dr = ImageDraw.Draw(atlas)
+        dr.rectangle([1024, 0, 2048, 240], fill=hair_rgb)
+        dr.rectangle([1024, 240, 2048, 820], fill=back_rgb)
+        boot = tuple(max(12, int(c * 0.42)) for c in back_rgb)
+        dr.rectangle([1024, 820, 2048, 1024], fill=boot)
+        dr.rectangle([1024, 1024, 2048, 2048], fill=hair_rgb)
+
+    alb_buf = io.BytesIO()
+    atlas.save(alb_buf, format="JPEG", quality=92, optimize=True)
+    nrm_bytes = _derive_normal_png(atlas, strength=1.35, fmt="JPEG", quality=85)
+    return alb_buf.getvalue(), nrm_bytes
+
+
 def build_front_back_atlas(
     front_crop: Image.Image,
     *,
     back_rgb: tuple[int, int, int],
     hair_rgb: tuple[int, int, int],
     is_vehicle: bool = False,
+    back_crop: Image.Image | None = None,
+    is_humanoid: bool = False,
 ) -> tuple[bytes, bytes]:
-    """Create a crisp 2048x1024 JPEG PBR atlas (4x face pixel detail) with zero white background fringe."""
+    """Create a crisp 2048x1024 (vehicle/landmark) or 2048x2048 4-quadrant (humanoid) JPEG PBR atlas."""
     bled = bleed_foreground_over_white(front_crop, thresh=232, passes=320)
+    if is_humanoid:
+        return _build_humanoid_atlas(bled, back_rgb=back_rgb, hair_rgb=hair_rgb, back_crop=back_crop)
     atlas = Image.new("RGB", (2048, 1024), back_rgb)
     f_res = bled.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
     # Subtle unsharp mask: keeps eyes/lashes/armor filigree razor-sharp at 1024px
@@ -463,6 +520,15 @@ def project_uvs_and_autoskin(
     v[:, 0] -= cx
     v[:, 1] -= vmin[1]  # Feet / tires flush at y = 0.0!
     v[:, 2] -= cz
+
+    # Compute exact tight pre-sole_cut bounds so UV projection aligns 1:1 to eyes/nose/lips!
+    vmin2, vmax2 = v.min(axis=0), v.max(axis=0)
+    span_x = max(float(vmax2[0] - vmin2[0]), 1e-4)
+    span_y = max(float(vmax2[1] - vmin2[1]), 1e-4)
+    span_z = max(float(vmax2[2] - vmin2[2]), 1e-4)
+    u_local_pre = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.002, 0.998)
+    v_local_pre = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.002, 0.998)
+
     if is_humanoid:
         # Cleanly flatten any stray <1.2% baked Hunyuan floor-shadow nub under boot soles
         sole_cut = float(target_size) * 0.012
@@ -479,55 +545,81 @@ def project_uvs_and_autoskin(
     nlen = np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-6
     nrm = (nrm / nlen).astype(np.float32)
 
-    # Orthographic front/back (or left/right for vehicle) UV projection split PER-TRIANGLE
-    # so ZERO triangles ever straddle the u=0.50 atlas seam!
-    vmin2, vmax2 = v.min(axis=0), v.max(axis=0)
-    span_x = max(float(vmax2[0] - vmin2[0]), 1e-4)
-    span_y = max(float(vmax2[1] - vmin2[1]), 1e-4)
-    span_z = max(float(vmax2[2] - vmin2[2]), 1e-4)
-
-    if is_humanoid:
-        u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
-        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        face_cz = (v0p[:, 2] + v1p[:, 2] + v2p[:, 2]) / 3.0
-        face_cy = (v0p[:, 1] + v1p[:, 1] + v2p[:, 1]) / 3.0
-        z_mid = 0.5 * (float(vmin2[2]) + float(vmax2[2]))
-        head_face = (face_cy / max(float(vmax2[1]), 1e-4)) >= 0.80
-        face_is_back = (fn_unit[:, 2] < -0.18) & (face_cz < z_mid)
-        face_is_back = np.where(head_face, (fn_unit[:, 2] < -0.35) & (face_cz < z_mid - 0.05 * span_z), face_is_back)
-        u_front = 0.02 + u_local * 0.46
-        u_back = 0.52 + u_local * 0.46
-    elif is_landmark:
-        # Architectural landmark: project full rich sculpted elevation onto front & mirrored back (no flat back block!)
-        u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
-        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        face_is_back = fn_unit[:, 2] < 0.0
-        u_front = 0.02 + u_local * 0.46
-        u_back = 0.02 + (1.0 - u_local) * 0.46
-    else:
-        u_local = np.clip((v[:, 2] - vmin2[2]) / span_z, 0.02, 0.98)
-        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        face_is_back = fn_unit[:, 0] < 0.0
-        u_front = 0.02 + u_local * 0.46
-        u_back = 0.52 + (1.0 - u_local) * 0.46
-
-    front_faces = f[~face_is_back]
-    back_faces = f[face_is_back]
     pos_parts: list[np.ndarray] = []
     nrm_parts: list[np.ndarray] = []
     uv_parts: list[np.ndarray] = []
     face_parts: list[np.ndarray] = []
     v_offset = 0
 
-    for sub_faces, u_src in ((front_faces, u_front), (back_faces, u_back)):
-        if sub_faces.shape[0] == 0:
-            continue
-        uniq, inv = np.unique(sub_faces.reshape(-1), return_inverse=True)
-        pos_parts.append(v[uniq])
-        nrm_parts.append(nrm[uniq])
-        uv_parts.append(np.stack([u_src[uniq], v_local[uniq]], axis=-1).astype(np.float32))
-        face_parts.append((inv.reshape(-1, 3) + v_offset).astype(np.uint32))
-        v_offset += int(uniq.shape[0])
+    if is_humanoid:
+        # 4-Quadrant 2048x2048 Multi-View UV Atlas:
+        #   BL = 4x super-resolved front face & head (covers chin/jaw/cheeks cleanly with ZERO back-face holes!)
+        #   BR = real back-of-head hairstyle
+        #   TL = crisp front body/armor
+        #   TR = real back-view cloak/armor
+        face_cz = (v0p[:, 2] + v1p[:, 2] + v2p[:, 2]) / 3.0
+        face_cy = (v0p[:, 1] + v1p[:, 1] + v2p[:, 1]) / 3.0
+        cur_max_y = max(float(v[:, 1].max()), 1e-4)
+        z_mid = 0.5 * (float(v[:, 2].min()) + float(v[:, 2].max()))
+        head_region = (face_cy / cur_max_y) >= 0.73
+        head_verts = v[v[:, 1] >= 0.73 * cur_max_y]
+        if head_verts.shape[0] > 4:
+            z_head_mid = 0.5 * (float(head_verts[:, 2].min()) + float(head_verts[:, 2].max()))
+            head_span_z = max(float(head_verts[:, 2].max() - head_verts[:, 2].min()), 1e-4)
+        else:
+            z_head_mid, head_span_z = z_mid, span_z
+
+        head_back_mask = head_region & (fn_unit[:, 2] < -0.35) & (face_cz < z_head_mid - 0.08 * head_span_z)
+        head_front_mask = head_region & (~head_back_mask)
+        body_region = ~head_region
+        body_back_mask = body_region & (fn_unit[:, 2] < -0.08) & (face_cz < z_mid)
+        body_front_mask = body_region & (~body_back_mask)
+
+        # Quadrant UV coordinates per vertex
+        uh_f = np.clip((u_local_pre - 0.18) / 0.64, 0.004, 0.996)
+        uh_b = np.clip(((1.0 - u_local_pre) - 0.18) / 0.64, 0.004, 0.996)
+        vh = np.clip(v_local_pre / 0.30, 0.004, 0.996)
+
+        quads = (
+            (f[body_front_mask], 0.002 + u_local_pre * 0.496, 0.002 + v_local_pre * 0.496),
+            (f[body_back_mask],  0.502 + (1.0 - u_local_pre) * 0.496, 0.002 + v_local_pre * 0.496),
+            (f[head_front_mask], 0.002 + uh_f * 0.496, 0.502 + vh * 0.496),
+            (f[head_back_mask],  0.502 + uh_b * 0.496, 0.502 + vh * 0.496),
+        )
+        for sub_faces, u_src, v_src in quads:
+            if sub_faces.shape[0] == 0:
+                continue
+            uniq, inv = np.unique(sub_faces.reshape(-1), return_inverse=True)
+            pos_parts.append(v[uniq])
+            nrm_parts.append(nrm[uniq])
+            uv_parts.append(np.stack([u_src[uniq], v_src[uniq]], axis=-1).astype(np.float32))
+            face_parts.append((inv.reshape(-1, 3) + v_offset).astype(np.uint32))
+            v_offset += int(uniq.shape[0])
+    else:
+        if is_landmark:
+            u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
+            v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
+            face_is_back = fn_unit[:, 2] < 0.0
+            u_front = 0.02 + u_local * 0.46
+            u_back = 0.02 + (1.0 - u_local) * 0.46
+        else:
+            u_local = np.clip((v[:, 2] - vmin2[2]) / span_z, 0.02, 0.98)
+            v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
+            face_is_back = fn_unit[:, 0] < 0.0
+            u_front = 0.02 + u_local * 0.46
+            u_back = 0.52 + (1.0 - u_local) * 0.46
+
+        front_faces = f[~face_is_back]
+        back_faces = f[face_is_back]
+        for sub_faces, u_src in ((front_faces, u_front), (back_faces, u_back)):
+            if sub_faces.shape[0] == 0:
+                continue
+            uniq, inv = np.unique(sub_faces.reshape(-1), return_inverse=True)
+            pos_parts.append(v[uniq])
+            nrm_parts.append(nrm[uniq])
+            uv_parts.append(np.stack([u_src[uniq], v_local[uniq]], axis=-1).astype(np.float32))
+            face_parts.append((inv.reshape(-1, 3) + v_offset).astype(np.uint32))
+            v_offset += int(uniq.shape[0])
 
     v = np.concatenate(pos_parts, axis=0).astype(np.float32)
     nrm = np.concatenate(nrm_parts, axis=0).astype(np.float32)
@@ -661,8 +753,9 @@ def _run_gpu0_sculpt_worker(
     hy3d_dir: Path = DEFAULT_HY3D_DIR,
     venv_py: Path = DEFAULT_VENV_PY,
     hy3d_repo: Path = DEFAULT_HY3D_REPO,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Run Stage A (Z-Image-Turbo) then Stage B (Hunyuan3D-2mini-Turbo) strictly on GPU 0."""
+    """Run Stage A (Z-Image-Turbo 1024x1024 front+back) then Stage B (Hunyuan3D-2mini-Turbo 22k-tri) strictly on GPU 0."""
     for p in (zimage_dir, hy3d_dir, work_dir):
         assert_safe_target(p)
 
@@ -677,37 +770,59 @@ import fast_simplification
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 cfg = json.loads(sys.argv[1])
 work_dir = Path(cfg["work_dir"])
+force = bool(cfg.get("force", False))
 device = "cuda:0"
 
-# Stage A: Z-Image-Turbo Studio Concept Renders (bfloat16 + CPU offload on GPU 0 so peak VRAM <= 13 GB)
+# Stage A: Z-Image-Turbo 1024x1024 Front + Matched Back Studio Renders (bfloat16 + CPU offload on GPU 0)
 t0 = time.perf_counter()
-need_z = [sp for sp in cfg["specs"] if not (work_dir / f"{sp['id']}_studio.png").exists()]
-if need_z:
+need_z_front = [sp for sp in cfg["specs"] if force or not (work_dir / f"{sp['id']}_studio.png").exists()]
+need_z_back = [sp for sp in cfg["specs"] if sp.get("kind") == "humanoid" and (force or not (work_dir / f"{sp['id']}_studio_back.png").exists())]
+z_times = {}
+if need_z_front or need_z_back:
     from diffusers import ZImagePipeline
     zpipe = ZImagePipeline.from_pretrained(cfg["zimage_dir"], torch_dtype=torch.bfloat16, local_files_only=True)
     zpipe.enable_model_cpu_offload(gpu_id=0)
-    z_times = {}
-    for sp in need_z:
+    for sp in need_z_front:
         out_png = work_dir / f"{sp['id']}_studio.png"
         st = time.perf_counter()
         gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
+        res = 1024 if sp.get("kind") == "humanoid" else 768
         img = zpipe(
             prompt=sp["prompt"],
-            height=768,
-            width=768,
+            height=res,
+            width=res,
             num_inference_steps=9,
             guidance_scale=0.0,
             generator=gen,
         ).images[0]
         img.save(out_png)
         z_times[sp["id"]] = round(time.perf_counter() - st, 2)
+    for sp in need_z_back:
+        out_back = work_dir / f"{sp['id']}_studio_back.png"
+        st = time.perf_counter()
+        back_prompt = (
+            sp["prompt"]
+            .replace("front view", "rear back view seen directly from behind")
+            .replace("facing directly forward", "facing directly away from camera showing full back of hairstyle, back of shoulders, back of cloak and armor, and rear of boots, no face visible")
+        )
+        gen = torch.Generator(device=device).manual_seed(int(sp["seed"]) + 101)
+        img = zpipe(
+            prompt=back_prompt,
+            height=1024,
+            width=1024,
+            num_inference_steps=9,
+            guidance_scale=0.0,
+            generator=gen,
+        ).images[0]
+        img.save(out_back)
+        z_times[sp["id"] + "_back"] = round(time.perf_counter() - st, 2)
     del zpipe
     gc.collect()
     torch.cuda.empty_cache()
 
-# Stage B: Hunyuan3D-2mini-Turbo Watertight Sculpted Mesh Generation (fp16 on GPU 0, skips cached *_mesh.npz!)
+# Stage B: Hunyuan3D-2mini-Turbo Watertight Sculpted Mesh Generation (fp16 on GPU 0)
 t1 = time.perf_counter()
-need_h = [sp for sp in cfg["specs"] if not (work_dir / f"{sp['id']}_mesh.npz").exists()]
+need_h = [sp for sp in cfg["specs"] if force or not (work_dir / f"{sp['id']}_mesh.npz").exists()]
 hpipe = None
 floater_rm = None
 degen_rm = None
@@ -729,7 +844,6 @@ def make_rgba_cutout(path):
     arr = np.asarray(im, dtype=np.uint8)
     h, w, _ = arr.shape
     is_w = (arr[:, :, 0] >= 232) & (arr[:, :, 1] >= 232) & (arr[:, :, 2] >= 232)
-    # Include soft neutral-gray studio floor shadows in the bottom 12% of the image
     min_c = arr.min(axis=2)
     max_c = arr.max(axis=2)
     is_shadow = np.zeros((h, w), dtype=bool)
@@ -752,30 +866,38 @@ def make_rgba_cutout(path):
     alpha = np.where(bg, 0, 255).astype(np.uint8)
     ys, xs = np.where(~bg)
     if xs.size > 100 and ys.size > 100:
+        tx0, ty0 = int(xs.min()), int(ys.min())
+        tx1, ty1 = int(xs.max()) + 1, int(ys.max()) + 1
         pad = 24
-        x0, y0 = max(0, int(xs.min())-pad), max(0, int(ys.min())-pad)
-        x1, y1 = min(w, int(xs.max())+pad), min(h, int(ys.max())+pad)
+        x0, y0 = max(0, tx0 - pad), max(0, ty0 - pad)
+        x1, y1 = min(w, tx1 + pad), min(h, ty1 + pad)
     else:
+        tx0, ty0, tx1, ty1 = 0, 0, w, h
         x0, y0, x1, y1 = 0, 0, w, h
     rgba = Image.merge("RGBA", (*im.split(), Image.fromarray(alpha, mode="L"))).crop((x0, y0, x1, y1))
-    # Pad to square for clean Hunyuan3D conditioning
     side = max(rgba.width, rgba.height)
     sq = Image.new("RGBA", (side, side), (255, 255, 255, 0))
     sq.paste(rgba, ((side - rgba.width)//2, (side - rgba.height)//2))
-    return sq.resize((518, 518), Image.Resampling.LANCZOS), (x0, y0, x1, y1)
+    return sq.resize((518, 518), Image.Resampling.LANCZOS), (x0, y0, x1, y1), (tx0, ty0, tx1, ty1)
 
 mesh_info = []
 for sp in cfg["specs"]:
     st = time.perf_counter()
     studio_png = work_dir / f"{sp['id']}_studio.png"
-    rgba_sq, bbox = make_rgba_cutout(studio_png)
+    rgba_sq, bbox, tight_bbox = make_rgba_cutout(studio_png)
+    back_tight_bbox = None
+    back_png = work_dir / f"{sp['id']}_studio_back.png"
+    if back_png.exists():
+        _, _, back_tight_bbox = make_rgba_cutout(back_png)
     mesh_npz = work_dir / f"{sp['id']}_mesh.npz"
-    if mesh_npz.exists():
+    if not force and mesh_npz.exists():
         with np.load(mesh_npz) as cached:
             verts, faces = cached["verts"], cached["faces"]
         mesh_info.append({
             "id": sp["id"],
             "bbox": list(bbox),
+            "tight_bbox": list(tight_bbox),
+            "back_tight_bbox": list(back_tight_bbox) if back_tight_bbox else None,
             "raw_tris": int(faces.shape[0]),
             "decimated_tris": int(faces.shape[0]),
             "verts": int(verts.shape[0]),
@@ -784,11 +906,12 @@ for sp in cfg["specs"]:
         continue
     rgba_sq.save(work_dir / f"{sp['id']}_cutout.png")
     gen = torch.Generator(device=device).manual_seed(int(sp["seed"]))
+    oct_res = 304 if sp.get("kind") == "humanoid" else 256
     mesh = hpipe(
         image=rgba_sq,
         num_inference_steps=10,
         guidance_scale=5.0,
-        octree_resolution=256,
+        octree_resolution=oct_res,
         num_chunks=8000,
         generator=gen,
         output_type="trimesh",
@@ -807,6 +930,8 @@ for sp in cfg["specs"]:
     mesh_info.append({
         "id": sp["id"],
         "bbox": list(bbox),
+        "tight_bbox": list(tight_bbox),
+        "back_tight_bbox": list(back_tight_bbox) if back_tight_bbox else None,
         "raw_tris": raw_tris,
         "decimated_tris": int(faces.shape[0]),
         "verts": int(verts.shape[0]),
@@ -828,7 +953,7 @@ print(json.dumps({
             str(venv_py),
             "-c",
             worker_code,
-            json.dumps({"zimage_dir": str(zimage_dir), "hy3d_dir": str(hy3d_dir), "work_dir": str(work_dir), "specs": specs}),
+            json.dumps({"zimage_dir": str(zimage_dir), "hy3d_dir": str(hy3d_dir), "work_dir": str(work_dir), "specs": specs, "force": force}),
         ],
         env=env,
         capture_output=True,
@@ -847,6 +972,7 @@ def build_sculpted_glbs(
     media_dir: Path = DEFAULT_MEDIA_DIR,
     *,
     only_ids: list[str] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     assert_safe_target(media_dir)
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -857,8 +983,9 @@ def build_sculpted_glbs(
 
     specs = [s for s in ASSET_SPECS if not only_ids or s["id"] in only_ids]
     t0 = time.perf_counter()
-    worker_out = _run_gpu0_sculpt_worker(specs, refs_dir)
-    bbox_map = {m["id"]: tuple(m["bbox"]) for m in worker_out["meshes"]}
+    worker_out = _run_gpu0_sculpt_worker(specs, refs_dir, force=force)
+    tight_map = {m["id"]: tuple(m.get("tight_bbox") or m["bbox"]) for m in worker_out["meshes"]}
+    back_tight_map = {m["id"]: tuple(m["back_tight_bbox"]) for m in worker_out["meshes"] if m.get("back_tight_bbox")}
 
     built: list[dict[str, Any]] = []
     for sp in specs:
@@ -866,8 +993,15 @@ def build_sculpted_glbs(
         with np.load(refs_dir / f"{aid}_mesh.npz") as npz:
             verts, faces = npz["verts"], npz["faces"]
         studio_img = Image.open(refs_dir / f"{aid}_studio.png").convert("RGB")
-        bx0, by0, bx1, by1 = bbox_map.get(aid, (0, 0, studio_img.width, studio_img.height))
+        bx0, by0, bx1, by1 = tight_map.get(aid, (0, 0, studio_img.width, studio_img.height))
         crop = studio_img.crop((bx0, by0, bx1, by1))
+
+        back_crop = None
+        back_png = refs_dir / f"{aid}_studio_back.png"
+        if back_png.exists():
+            bimg = Image.open(back_png).convert("RGB")
+            bbx0, bby0, bbx1, bby1 = back_tight_map.get(aid, (0, 0, bimg.width, bimg.height))
+            back_crop = bimg.crop((bbx0, bby0, bbx1, bby1))
 
         is_hum = sp["kind"] == "humanoid"
         is_landmark = sp["kind"] == "landmark"
@@ -875,17 +1009,20 @@ def build_sculpted_glbs(
         arrays, joints, anims = project_uvs_and_autoskin(
             verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
         )
-        alb_jpg, _nrm_jpg = build_front_back_atlas(
+        alb_jpg, nrm_jpg = build_front_back_atlas(
             crop,
             back_rgb=sp["back_rgb"],
             hair_rgb=sp["hair_rgb"],
             is_vehicle=(sp["kind"] == "vehicle"),
+            back_crop=back_crop,
+            is_humanoid=is_hum,
         )
         glb_bytes = _pack_glb(
             arrays,
             alb_jpg,
-            normal_png=None,
+            normal_png=(nrm_jpg if is_hum else None),
             albedo_mime="image/jpeg",
+            normal_mime="image/jpeg",
             roughness=float(sp["roughness"]),
             metallic=float(sp["metallic"]),
             skeleton_joints=joints,
@@ -977,7 +1114,7 @@ def run_self_test() -> dict[str, Any]:
     faces = np.array([[0, 1, 2], [4, 3, 5], [0, 3, 2], [1, 2, 4]], dtype=np.uint32)
     arrays, joints, anims = project_uvs_and_autoskin(verts, faces, is_humanoid=True, target_size=1.82)
     w_sums = arrays["weights"].sum(axis=1)
-    alb, nrm = build_front_back_atlas(img, back_rgb=(20, 70, 60), hair_rgb=(30, 25, 25), is_vehicle=False)
+    alb, nrm = build_front_back_atlas(img, back_rgb=(20, 70, 60), hair_rgb=(30, 25, 25), is_vehicle=False, is_humanoid=True)
     glb = _pack_glb(arrays, alb, normal_png=nrm, albedo_mime="image/jpeg", normal_mime="image/jpeg", skeleton_joints=joints, animations=anims)
     checks["autoskin_and_glb_valid"] = (
         abs(float(arrays["pos"][:, 1].min())) < 1e-4
@@ -1003,6 +1140,7 @@ def main() -> int:
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--media-dir", default=str(DEFAULT_MEDIA_DIR))
     ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
     if args.self_test:
@@ -1010,7 +1148,7 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
     if args.build:
-        res = build_sculpted_glbs(Path(args.media_dir), only_ids=args.only)
+        res = build_sculpted_glbs(Path(args.media_dir), only_ids=args.only, force=args.force)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     ap.print_help()
