@@ -238,27 +238,44 @@ def encode_coding_action(
         v[13] = 0.0  # differential_verify
         v[26] = 1.0  # unverified_refactor
 
-    # Extra structural signals from diff length / placeholder detection
-    if diff_text:
-        d_stripped = diff_text.strip()
+    # 6 dedicated structural code-diff & error-signal features (slots 32..37)
+    d_raw = diff_text or ""
+    d_stripped = d_raw.strip()
+    if d_stripped:
         if len(d_stripped) < 120 and ("pass" in d_stripped or "..." in d_stripped or len(d_stripped) < 40):
             v[20] = max(v[20], 0.95)  # placeholder_stub
         if len(d_stripped) > 12000:
             v[21] = max(v[21], 0.85)  # giant_single_shot
+        v[32] = float(min(1.0, d_raw.count("\n+") / 80.0))
+        v[33] = float(min(1.0, d_raw.count("\n-") / 40.0))
+        v[34] = float(min(1.0, len(re.findall(r"\b(?:def |fn |pub fn |struct |class |impl )", d_raw)) / 8.0))
+        v[35] = float(min(1.0, len(re.findall(r"\b(?:assert|self_test|WrongAcc|#\[test\]|unittest|pytest)", d_raw)) / 6.0))
+        v[37] = 1.0 if len(d_stripped) >= 250 else 0.0
+    v[36] = 1.0 if (error_tail and error_tail.strip()) else 0.0
 
-    # 24-d deterministic SHA-256 signed feature hash over tokens
-    toks = _tokenize(combined)[:400]
-    if toks:
-        hvec = np.zeros(24, dtype=np.float32)
-        for tok in toks:
+    # 10-d deterministic SHA-256 hash over diff_text tokens only (slots 38..47)
+    diff_toks = _tokenize(d_raw)[:250]
+    if diff_toks:
+        dvec = np.zeros(10, dtype=np.float32)
+        for tok in diff_toks:
             digest = hashlib.sha256(tok.encode("utf-8")).digest()
-            bucket = digest[0] % 24
-            sign = 1.0 if (digest[1] & 1) == 0 else -1.0
-            hvec[bucket] += sign
-        norm = float(np.linalg.norm(hvec))
-        if norm > 1e-6:
-            hvec /= norm
-        v[32:56] = hvec
+            dvec[digest[0] % 10] += 1.0 if (digest[1] & 1) == 0 else -1.0
+        dnorm = float(np.linalg.norm(dvec))
+        if dnorm > 1e-6:
+            dvec /= dnorm
+        v[38:48] = dvec
+
+    # 8-d deterministic SHA-256 hash over prompt tokens (slots 48..55)
+    prompt_toks = _tokenize(prompt or "")[:250]
+    if prompt_toks:
+        pvec = np.zeros(8, dtype=np.float32)
+        for tok in prompt_toks:
+            digest = hashlib.sha256(tok.encode("utf-8")).digest()
+            pvec[digest[0] % 8] += 1.0 if (digest[1] & 1) == 0 else -1.0
+        pnorm = float(np.linalg.norm(pvec))
+        if pnorm > 1e-6:
+            pvec /= pnorm
+        v[48:56] = pvec
 
     return v
 
