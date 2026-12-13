@@ -155,21 +155,24 @@ def _check_visible_overlaps(cdp: MinimalCDPClient, selectors: list[str]) -> dict
     ) or {"overlaps": 0, "pairs": [], "occPct": 0.0}
 
 
-def _capture_motion_burst(cdp: MinimalCDPClient, actions_js: list[str], interval_s: float = 0.42) -> list[bytes]:
-    """Capture a burst of PNG screenshots while executing each action JS snippet.
+def _capture_motion_burst(
+    cdp: MinimalCDPClient,
+    actions: list[tuple[str, Any]],
+    interval_s: float = 0.35,
+) -> list[bytes]:
+    """Capture a burst of real WebGL2 PNG frames while executing keyboard or JS actions.
 
-    Each action JS is evaluated (if non-empty), then a screenshot is taken after
-    ``interval_s`` seconds to let SwiftShader render the temporal motion frame.
-    Returns the list of raw PNG bytes (may be shorter than ``actions_js`` if a
-    screenshot failed).
+    Each entry in `actions` is a tuple `('key', ('w', 0.32))` or `('js', '...')`.
     """
     frames: list[bytes] = []
-    for js in actions_js:
-        if js and js.strip():
-            try:
-                cdp.eval_js(js)
-            except Exception:
-                pass
+    for kind, arg in actions:
+        try:
+            if kind == "key" and isinstance(arg, tuple) and len(arg) == 2:
+                cdp.press_key(str(arg[0]), hold_s=float(arg[1]))
+            elif kind == "js" and isinstance(arg, str) and arg.strip():
+                cdp.eval_js(arg)
+        except Exception:
+            pass
         time.sleep(interval_s)
         try:
             png = cdp.screenshot_png()
@@ -238,18 +241,18 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p1.append(f"Zone/Sky switch barely changed viewport ({diff}%)")
     # Capture 8-frame burst while walking/turning in Sanctum so Aurelia + Kael + NPCs animate
     cdp.eval_js("window.goRoom('sanctum');")
-    time.sleep(0.5)
-    walk_actions = [
-        "window.avatarWalk('forward', 0.6);",
-        "window.avatarWalk('forward', 0.6);",
-        "window.avatarWalk('left', 0.4);",
-        "window.avatarWalk('right', 0.4);",
-        "window.avatarWalk('forward', 0.5);",
-        "window.avatarWalk('backward', 0.3);",
-        "window.avatarTurn(45);",
-        "window.avatarTurn(-45);",
+    time.sleep(0.6)
+    walk_actions: list[tuple[str, Any]] = [
+        ("key", ("w", 0.32)),
+        ("key", ("w", 0.32)),
+        ("key", ("a", 0.28)),
+        ("key", ("w", 0.32)),
+        ("key", ("d", 0.28)),
+        ("key", ("s", 0.28)),
+        ("key", (" ", 0.15)),
+        ("key", ("w", 0.30)),
     ]
-    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.42)
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
     return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1, "video_burst": burst}
 
 
@@ -309,6 +312,18 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     time.sleep(0.3)
     png_drive = cdp.screenshot_png()
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
+    # Capture 8-frame live driving & steering burst while still inside Crimson GT Coupe
+    drive_actions: list[tuple[str, Any]] = [
+        ("key", ("w", 0.36)),
+        ("key", ("w", 0.36)),
+        ("key", ("a", 0.28)),
+        ("key", ("w", 0.36)),
+        ("key", ("d", 0.28)),
+        ("key", ("w", 0.36)),
+        ("key", ("d", 0.24)),
+        ("key", ("w", 0.36)),
+    ]
+    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
     cdp.eval_js("window.exitVehicle();")
     checks.update({"walk_diff_pct": walk_diff, "drive_on": drive_res.get("on"), "world": drive_res.get("world"), "speed_txt": spd})
     if walk_diff < 0.25:
@@ -317,19 +332,6 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         p0.append("Failed to enter Crimson GT Coupe vehicle")
     if drive_res.get("world") != "sunset_speedway":
         p1.append(f"Sunset Speedway WorldPack did not load ({drive_res.get('world')})")
-    # Capture 8-frame burst accelerating & steering in Crimson GT Coupe
-    drive_actions = [
-        "window.driveAccel(0.8);",
-        "window.driveAccel(0.8);",
-        "window.driveSteer(-0.5);",
-        "window.driveAccel(1.0);",
-        "window.driveSteer(0.5);",
-        "window.driveAccel(0.9);",
-        "window.driveAccel(1.0);",
-        "window.driveSteer(0.0);",
-    ]
-    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.42)
-    cdp.eval_js("window.exitVehicle();")
     return {"page": "/v1/media/omni-viewer?world=sunset_speedway", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png_drive, "video_burst": burst}
 
 
@@ -368,21 +370,22 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
         p1.append(f"10s Ghost Future trigger failed: {res.get('d2')}")
     if not res.get("mapOpen"):
         p2.append("Minimap did not open on toggleMinimap()")
-    # Switch to arena and capture 8-frame combat VFX burst (sword slash, spell cast, dodge jump)
+    # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge jump)
     cdp.eval_js("window.goRoom('arena');")
-    time.sleep(0.6)
-    combat_actions = [
-        "document.getElementById('btnSkill1')?.click();",
-        "document.getElementById('btnSkill2')?.click();",
-        "window.dodgeJump();",
-        "document.getElementById('btnSkill1')?.click();",
-        "window.castSpell();",
-        "document.getElementById('btnSkill2')?.click();",
-        "window.meleeSlash();",
-        "window.dodgeJump();",
+    time.sleep(0.7)
+    combat_actions: list[tuple[str, Any]] = [
+        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
+        ("key", (" ", 0.16)),
+        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
+        ("key", ("d", 0.25)),
+        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'basic_strike');"),
+        ("key", (" ", 0.16)),
     ]
-    combat_burst = _capture_motion_burst(cdp, combat_actions, interval_s=0.42)
-    return {"page": "/v1/media/omni-viewer (Rift + Ghost + Map + Combat)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "combat_png": cdp.screenshot_png(), "video_burst": combat_burst}
+    combat_burst = _capture_motion_burst(cdp, combat_actions, interval_s=0.35)
+    combat_snap = combat_burst[min(1, len(combat_burst) - 1)] if combat_burst else cdp.screenshot_png()
+    return {"page": "/v1/media/omni-viewer (Rift + Ghost + Map + Combat)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": combat_snap, "combat_png": combat_snap, "video_burst": combat_burst}
 
 
 def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -404,18 +407,18 @@ def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=cklaus"})
     _wait_omni_ready(cdp, wait_glb=True, timeout_s=10.0)
     zen_png = cdp.screenshot_png()
-    walk_actions = [
-        "window.avatarWalk('forward', 0.5);",
-        "window.avatarWalk('forward', 0.5);",
-        "window.avatarWalk('left', 0.3);",
-        "window.avatarWalk('forward', 0.4);",
-        "window.avatarWalk('right', 0.3);",
-        "window.avatarWalk('forward', 0.5);",
-        "window.avatarTurn(30);",
-        "window.avatarWalk('forward', 0.4);",
+    walk_actions: list[tuple[str, Any]] = [
+        ("key", ("w", 0.32)),
+        ("key", ("w", 0.32)),
+        ("key", ("a", 0.28)),
+        ("key", ("w", 0.32)),
+        ("key", ("d", 0.28)),
+        ("key", ("w", 0.32)),
+        ("key", ("s", 0.28)),
+        ("key", ("w", 0.30)),
     ]
-    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.42)
-    return {"page": "/v1/media/omni-viewer (Epistemic Rumors + Zen Sanctuary)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": cdp.screenshot_png(), "zen_png": zen_png, "video_burst": burst}
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
+    return {"page": "/v1/media/omni-viewer (Epistemic Rumors + Zen Sanctuary)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": zen_png, "zen_png": zen_png, "video_burst": burst}
 
 
 def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
@@ -822,6 +825,60 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
             sp = make_contact_sheet(chunk, out_dir / f"sheet_{si + 1}.png")
             sheets.append(str(sp))
 
+    elo_arena: dict[str, Any] = {}
+    published_files: list[str] = []
+    if run_elo_arena:
+        p02 = results_by_name.get("02_graphics_art_critic", {})
+        p03 = results_by_name.get("03_ui_ux_designer", {})
+        p04 = results_by_name.get("04_speedrunner_driver", {})
+        p06 = results_by_name.get("06_explorer_rift_raider", {})
+        p07 = results_by_name.get("07_roleplay_rumor_tester", {})
+        p13 = results_by_name.get("13_audio_voice_critic", {})
+        p15 = results_by_name.get("15_avatar_stylist", {})
+        captures = {
+            "visuals_aethergate": p02.get("screenshot", ""),
+            "visuals_sunset_speedway": p04.get("screenshot", ""),
+            "visuals_zen_sanctuary": p07.get("zen_png") or p07.get("screenshot", ""),
+            "anim_aethergate_mp4": p02.get("burst_mp4", ""),
+            "anim_aethergate_strip": p02.get("burst_strip", ""),
+            "anim_zen_mp4": p07.get("burst_mp4", ""),
+            "anim_zen_strip": p07.get("burst_strip", ""),
+            "combat_mp4": p06.get("burst_mp4", ""),
+            "combat_strip": p06.get("burst_strip", ""),
+            "driving_mp4": p04.get("burst_mp4", ""),
+            "driving_strip": p04.get("burst_strip", ""),
+            "hud_img": p03.get("screenshot", ""),
+            "avatar_img": p15.get("screenshot", ""),
+            "voice_wav": p13.get("voice_wav", ""),
+            "music_tracks": {
+                k: str(DEFAULT_MEDIA_DIR / f"{k}.ogg")
+                for k in ("bgm_sanctum", "bgm_arena", "bgm_speedway", "bgm_zen", "bgm_bazaar", "bgm_observatory")
+                if (DEFAULT_MEDIA_DIR / f"{k}.ogg").is_file()
+            },
+            "sfx_tracks": {
+                k: str(DEFAULT_MEDIA_DIR / f"{k}.ogg")
+                for k in ("sfx_sword_slash", "sfx_spell_cast", "sfx_car_rev", "sfx_level_up", "sfx_chest_open")
+                if (DEFAULT_MEDIA_DIR / f"{k}.ogg").is_file()
+            },
+        }
+        elo_arena = evaluate_multiworld_elo_arena(router_url=base, captures=captures, out_dir=out_dir)
+
+    if publish_media:
+        DEFAULT_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        pub_map = [
+            (results_by_name.get("02_graphics_art_critic", {}).get("burst_mp4", ""), "playtest_16agent_aethergate_anim.mp4"),
+            (results_by_name.get("06_explorer_rift_raider", {}).get("burst_mp4", ""), "playtest_16agent_aethergate_combat.mp4"),
+            (results_by_name.get("04_speedrunner_driver", {}).get("burst_mp4", ""), "playtest_16agent_speedway_drive.mp4"),
+            (results_by_name.get("07_roleplay_rumor_tester", {}).get("burst_mp4", ""), "playtest_16agent_zen_sanctuary.mp4"),
+        ]
+        for si, sp in enumerate(sheets):
+            pub_map.append((sp, f"playtest_16agent_sheet_{si + 1}.png"))
+        for src_s, dst_name in pub_map:
+            if src_s and Path(src_s).is_file():
+                dst = DEFAULT_MEDIA_DIR / dst_name
+                shutil.copy2(src_s, dst)
+                published_files.append(dst_name)
+
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -837,18 +894,31 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
         "p1_defects": all_p1,
         "p2_defects": all_p2,
         "contact_sheets": sheets,
+        "published_media": published_files,
+        "elo_arena": elo_arena,
         "personas": ordered,
     }
     (out_dir / "playtest_16agent_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = [
-        "# CereWorld 16-Agent Real-Browser Playtest Report",
+        "# CereWorld 16-Agent Real-Browser Playtest & Blind A/B Elo Report",
         "",
         f"- **Average Persona Score:** **`{avg_score} / 100`** | **Wall Time:** `{report['wall_ms']} ms`",
         f"- **Console Errors:** `{total_err}` | **P0:** `{len(all_p0)}` | **P1:** `{len(all_p1)}` | **P2:** `{len(all_p2)}`",
+    ]
+    if elo_arena:
+        md.append(
+            f"- **Blind A/B Elo Mean:** **`{elo_arena.get('mean_elo')}`** | **Min Elo:** **`{elo_arena.get('min_elo')}`** | "
+            f"**V-JEPA 2 Motion:** **`{elo_arena.get('mean_vjepa_motion_100')}/100`** | **AAA Ready:** `{elo_arena.get('overall_aaa_ready')}`"
+        )
+        md.extend(["", "## Multi-World Blind A/B Elo Table (AAA Gate >= 1650)", "", "| Pillar | Elo | Tier | Top Defects |", "|---|---:|---|---|"])
+        for row in elo_arena.get("ranked_priorities", []):
+            defs = "; ".join(row.get("top_defects") or []) or "—"
+            md.append(f"| `{row['pillar']}` | **{row['elo']}** | {row['tier']} | {defs} |")
+    md.extend([
         "",
         "| Persona | Page | Score | P0 | P1 | P2 |",
         "|---|---|---:|---:|---:|---:|",
-    ]
+    ])
     for r in ordered:
         md.append(f"| `{r['persona']}` | {r['page']} | **{r['persona_score_100']}** | {len(r['p0_defects'])} | {len(r['p1_defects'])} | {len(r['p2_defects'])} |")
     if all_p0:
@@ -893,13 +963,21 @@ def main() -> int:
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--router-url", default="http://127.0.0.1:18496")
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/benchmarks/gameworldbench/playtest_16agent")
+    ap.add_argument("--no-elo", action="store_true", help="Skip Multi-World Blind A/B Elo Arena judging")
+    ap.add_argument("--publish-media", action="store_true", help="Copy .mp4 clips & contact sheets to /var/lib/axon-forge/media/")
     args = ap.parse_args()
     if args.self_test:
         out = run_self_test()
         print(json.dumps(out, indent=2))
         return 0 if out["self_test_pass"] else 1
     if args.run:
-        rep = run_16agent_playtest(args.router_url, Path(args.out_dir))
+        rep = run_16agent_playtest(
+            args.router_url,
+            Path(args.out_dir),
+            run_elo_arena=not args.no_elo,
+            publish_media=args.publish_media,
+        )
+        elo = rep.get("elo_arena") or {}
         print(json.dumps({
             "ok": True,
             "avg_persona_score_100": rep["avg_persona_score_100"],
@@ -911,6 +989,13 @@ def main() -> int:
             "p1_defects": rep["p1_defects"],
             "p2_defects": rep["p2_defects"],
             "contact_sheets": rep["contact_sheets"],
+            "published_media": rep.get("published_media", []),
+            "elo_mean": elo.get("mean_elo"),
+            "elo_min": elo.get("min_elo"),
+            "vjepa_motion_100": elo.get("mean_vjepa_motion_100"),
+            "overall_aaa_ready": elo.get("overall_aaa_ready"),
+            "pillar_elos": elo.get("pillar_elos", {}),
+            "ranked_priorities": elo.get("ranked_priorities", []),
             "wall_ms": rep["wall_ms"],
         }, indent=2))
         return 0
