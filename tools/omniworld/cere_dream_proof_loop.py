@@ -128,22 +128,40 @@ def _extract_goal(obj_text: str) -> str | None:
     Looks for a Lean `theorem ... : ...` statement embedded in the fact text
     (the Lean-Workbook / miniF2F facts carry formal statements). Returns the
     formal statement with any `:= by sorry` suffix stripped, or None.
+    
+    Filters out tautologies (where hypothesis equals conclusion).
     """
     import re as _re
     if not obj_text:
         return None
-    m = _re.search(r"theorem\s+[A-Za-z_][A-Za-z0-9_]*\s*:?[^=]*", obj_text)
+    # Look for theorem statements (not just any colon)
+    m = _re.search(r"theorem\s+lean_workbook_\d+\s+[^:]+:", obj_text)
     if not m:
         return None
-    stmt = m.group(0).strip()
-    # Must look like a real proposition (has a colon and a type)
-    if ":" not in stmt:
-        return None
-    # Strip trailing `:= by sorry` if present
+    # Extract from 'theorem' to the end of the statement
+    start = m.start()
+    # Find the colon that ends the statement (before ':= by sorry')
+    stmt = obj_text[start:].strip()
+    # Strip trailing ':= by sorry' if present
     stmt = _re.sub(r":=\s*by\s*sorry\s*$", "", stmt).strip()
     if not stmt.endswith(":") and ":" in stmt:
         stmt = stmt + " := by"
-    return stmt if len(stmt) > 20 else None
+    
+    # Filter tautologies: if hypothesis contains the same expression as conclusion,
+    # skip it (it's trivially provable by 'exact h' but not a real theorem).
+    # Simple heuristic: if the statement has a hypothesis (h₁ : X) and the conclusion
+    # is identical to X, it's a tautology.
+    if _re.search(r"\(h\d*\s*:\s*(.+?)\)\s*:", stmt):
+        hyp = _re.search(r"\(h\d*\s*:\s*(.+?)\)\s*:", stmt).group(1)
+        # Extract conclusion (after the last colon)
+        parts = stmt.split(":")
+        if len(parts) >= 2:
+            concl = parts[-1].strip()
+            # If hypothesis and conclusion are the same, it's a tautology
+            if hyp.strip() == concl:
+                return None
+    
+    return stmt if len(stmt) > 30 else None
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +238,7 @@ def certify(proved: list[dict[str, Any]]) -> int:
                  llm_tokens_used, dedup_hash)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (asset_id, "mathematics", "dream_proof", "mathematical",
-                 p["hypothesis"][:200], "lean_proved", p["lean"][:500],
+                 p["hypothesis"][:200], "lean_proved", p["lean"],
                  p["id"], "lean_proved", p["lean"][:100],
                  None, None, "global", "global", "[]", "compiled_verified",
                  "cere_dream_proof_loop", "dream-proof-loop-v1", "verified", 0.99,
