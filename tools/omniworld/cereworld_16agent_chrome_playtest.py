@@ -223,7 +223,7 @@ def _capture_motion_burst(
 def p01_first_time_newbie(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=newbie_01"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     ov = _check_visible_overlaps(cdp, [".topbar", ".action-dock", "#inspector", "#gameHudPill"])
     checks["idle_hud_occ_pct"] = ov["occPct"]
     checks["idle_overlaps"] = ov["overlaps"]
@@ -339,7 +339,7 @@ def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=sunset_speedway&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     p_before = cdp.screenshot_png()
     cdp.press_key("w", hold_s=0.35)
     time.sleep(0.3)
@@ -398,7 +398,7 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p05_survival_architect(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     cdp.click_selector("#btnGameDrawer")
     time.sleep(0.4)
     res = cdp.eval_js(
@@ -415,7 +415,7 @@ def p05_survival_architect(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     cdp.click_selector("#btnGameDrawer")
     time.sleep(0.3)
     res = cdp.eval_js(
@@ -463,7 +463,7 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
 def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     cdp.click_selector("#btnGameDrawer")
     time.sleep(0.3)
     res = cdp.eval_js(
@@ -497,7 +497,7 @@ def p07_roleplay_rumor_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any
 def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     # Wait up to 2.5s for #btnEditorHub to become visible (RBAC fetch timing flake)
     _btn_ready = False
     for _ in range(25):
@@ -549,7 +549,7 @@ def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 
     # Reload persistence verification via fresh navigation
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus&reload=1"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     post = cdp.eval_js(
         "(() => ({ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10), "
         "saved: JSON.parse(localStorage.getItem('cereworld_omni_builds_v1') || '[]').length}))()"
@@ -575,7 +575,7 @@ def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p09_moderator_safety_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=lyra_mod"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     perms = cdp.eval_js(
         "(() => ({perms: window.__viewerPerms, edHidden: getComputedStyle(document.getElementById('btnEditorHub')).display === 'none'}))()"
     ) or {}
@@ -594,7 +594,7 @@ def p09_moderator_safety_tester(cdp: MinimalCDPClient, base: str) -> dict[str, A
 def p10_member_rbac_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=orion_scout&flag=bloom_postfx:0"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     # Poll up to 5.0s for the Member role to settle so concurrent load never races against the
     # default Owner perms before we read the RBAC surface state.
     deadline = time.monotonic() + 5.0
@@ -623,7 +623,7 @@ def p10_member_rbac_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p11_social_chat_huddle_tester(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     cdp.click_selector("#btnChatToggle")
     time.sleep(0.3)
     cdp.eval_js(
@@ -661,7 +661,7 @@ def p12_economy_exploit_hunter(cdp: MinimalCDPClient, base: str) -> dict[str, An
     _, s2 = _http_json(f"{base}/v1/engagement/streak/claim", "POST", {"user_id": "exploit_tester_12"})
     # 3. Unknown 3D prompt must show honest warning toast (not silent fake crystal)
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=False)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=12.0)
     # Poll up to 3s for #btnEditorHub visibility before clicking to avoid race with toast test
     _poll_deadline = time.monotonic() + 3.0
     while time.monotonic() < _poll_deadline:
