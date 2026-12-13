@@ -1852,6 +1852,16 @@ if (_initWorldId === 'aethergate_frontier') {
     window._obsOrreryRing.position.set(lx, ly + 7.9, lz);
     window._obsOrreryRing.rotation.x = Math.PI * 0.5;
     scene.add(window._obsOrreryRing);
+    // GLB landmark swap: sculpted observatory tower
+    if (typeof gltfLoader !== 'undefined') {
+      gltfLoader.load('/v1/media/files/observatory_tower_3d.glb', (gltf) => {
+        const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+        const s = 11.2 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
+        m.position.set(18, groundHeightAt(18, 14) - b.min.y, 14);
+        m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+        obsTower.visible = false; obsDome.visible = false; obsScope.visible = false;
+      }, undefined, () => {});
+    }
     // (b) Ironhaven Bazaar Market Pavilion: 3 striped canopies + 6 amber lanterns (2 instanced meshes)
     const bx = -15, bz = -13, by = groundHeightAt(bx, bz);
     const canopyGeo = new THREE.ConeGeometry(1.7, 1.2, 4);
@@ -1869,6 +1879,16 @@ if (_initWorldId === 'aethergate_frontier') {
     for (const cx of [-18, -15, -12]) { for (const cz of [-14.6, -11.4]) { po.position.set(cx, by + 1.2, cz); po.updateMatrix(); postInst.setMatrixAt(pi++, po.matrix); } }
     postInst.instanceMatrix.needsUpdate = true;
     scene.add(postInst);
+    // GLB landmark swap: hero bazaar stall (1 mesh, keeps tri budget safe)
+    if (typeof gltfLoader !== 'undefined') {
+      gltfLoader.load('/v1/media/files/bazaar_stall_3d.glb', (gltf) => {
+        const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+        const s = 5.4 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
+        m.position.set(-15, groundHeightAt(-15, -13) - b.min.y, -13); m.rotation.y = 0.25;
+        m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+        canopyInst.visible = false; postInst.visible = false;
+      }, undefined, () => {});
+    }
     const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
     const lanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.18, 8, 8), lanternMat, 6);
     const lo = new THREE.Object3D();
@@ -1876,6 +1896,27 @@ if (_initWorldId === 'aethergate_frontier') {
     for (const cx of [-18, -15, -12]) { for (const cz of [-14.6, -11.4]) { lo.position.set(cx, by + 1.9, cz); lo.updateMatrix(); lanternInst.setMatrixAt(li++, lo.matrix); } }
     lanternInst.instanceMatrix.needsUpdate = true;
     scene.add(lanternInst);
+  }
+}
+if (_initWorldId === 'zen_sanctuary') {
+  window.__cereZenGlbMounted = { pagoda: false, torii: false };
+  if (typeof gltfLoader !== 'undefined') {
+    gltfLoader.load('/v1/media/files/zen_pagoda_shrine_3d.glb', (gltf) => {
+      const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+      const s = 15.2 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
+      m.position.set(0, groundHeightAt(0, -22) - b.min.y, -22);
+      m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+      window.__cereZenGlbMounted.pagoda = true;
+      if (window.__cereZenPrimitiveRefs && window.__cereZenPrimitiveRefs.pagoda) window.__cereZenPrimitiveRefs.pagoda.visible = false;
+    }, undefined, () => {});
+    gltfLoader.load('/v1/media/files/zen_torii_gate_3d.glb', (gltf) => {
+      const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+      const s = 7.4 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
+      m.position.set(0, groundHeightAt(0, -11.5) - b.min.y, -11.5);
+      m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+      window.__cereZenGlbMounted.torii = true;
+      if (window.__cereZenPrimitiveRefs && window.__cereZenPrimitiveRefs.torii) window.__cereZenPrimitiveRefs.torii.visible = false;
+    }, undefined, () => {});
   }
 }
 window.enterWorldPortal = function(targetId){
@@ -1967,7 +2008,7 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   const sz = Math.abs(speed) > 8.5 ? 0.72 : 0.38;
   const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95 });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95, noGravity: true });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -2295,7 +2336,10 @@ window.toggleWorldAudio = function(){
   if (audioMuted && _bgmSrc) { try { _bgmSrc.stop(); } catch(_){} _bgmSrc = null; }
   if (!audioMuted) startZoneMusic(activeMusicZone);
   const b = document.getElementById('btnWorldAudio') || document.getElementById('btnAudio');
-  if (b) b.textContent = audioMuted ? 'Audio: OFF' : 'Audio: ON';
+  if (b) {
+    if (b.querySelector('svg')) { b.style.opacity = audioMuted ? '0.4' : '1'; b.title = audioMuted ? 'Audio: OFF' : 'Audio: ON'; }
+    else { b.textContent = audioMuted ? 'Audio: OFF' : 'Audio: ON'; }
+  }
 };
 window.__cereAudioEngine = {
   get activeZone(){ return activeMusicZone; },
@@ -3302,6 +3346,20 @@ window.rpgFight = async function(enemyId, skillId){
     spawnHitSparksVfx(toV.clone().add(new THREE.Vector3(0, 1.4, 0)), 0xfde047, true);
   }
   if (combatFlashLight) { combatFlashLight.position.set(toV.x, toV.y + 1.8, toV.z); combatFlashLight.color.setHex(vfxCol); combatFlashLight.intensity = 4.2; }
+  // Boss counter-attack: crimson ground shockwave + molten orange flash
+  if (isBossFight && em) {
+    const bossPos = em.position;
+    const shockRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.6, 1.4, 24),
+      new THREE.MeshBasicMaterial({ color: 0xdc2626, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+    );
+    shockRing.rotation.x = -Math.PI / 2;
+    shockRing.position.set(bossPos.x, groundHeightAt(bossPos.x, bossPos.z) + 0.1, bossPos.z);
+    shockRing.scale.setScalar(0.3);
+    scene.add(shockRing);
+    activeVfx.push({ kind: 'shockwave', mesh: shockRing, age: 0, maxAge: 0.9 });
+    if (combatFlashLight) { combatFlashLight.color.setHex(0xff5500); combatFlashLight.intensity = 7.5; }
+  }
   camShake = 0.24;
   const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: sk }) });
   const d = await r.json();
@@ -3477,7 +3535,7 @@ async function refreshPlayersRoster(){
       }
     }
     const btn = document.getElementById('btnPlayers');
-    if (btn) btn.textContent = window.__cereI18n.t('social') + ' (' + (humans.length + ai.length) + ')';
+    if (btn) { btn.title = window.__cereI18n.t('social') + ' (' + (humans.length + ai.length) + ')'; if (!btn.querySelector('svg')) btn.textContent = window.__cereI18n.t('social') + ' (' + (humans.length + ai.length) + ')'; }
     const hh = document.getElementById('plHumHead'); if (hh) hh.textContent = 'HUMANS (' + humans.length + ')';
     const ah = document.getElementById('plAiHead'); if (ah) ah.textContent = 'AI CITIZENS (' + ai.length + ')';
     const hBox = document.getElementById('plHumans');
@@ -3844,7 +3902,12 @@ window.setCereLocale = (lang) => {
   const d = CERE_I18N[code];
   const sel = document.getElementById('langSel');
   if (sel) sel.value = code;
-  const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  const setTxt = (id, txt) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.querySelector('svg')) { el.title = txt; el.setAttribute('aria-label', txt); }
+    else { el.textContent = txt; }
+  };
   setTxt('navWorldsLink', d.worlds);
   setTxt('btnViewMenu', d.view);
   setTxt('btnQuests', d.quests);
@@ -4570,6 +4633,15 @@ function animate(now){
   _pollGamepad(dt);
   const activePos = drivingEnt ? { x: drivingEnt.x, z: drivingEnt.z } : { x: playerX, z: playerZ };
   updateWorldBiomeMap(dt, tSec, activePos, drivingEnt ? driveSpeed : 0, !!drivingEnt, _handleRaceEvent);
+  // Wave 22B: load-order-safe hide of primitive Zen Torii/Pagoda once sculpted GLBs mount
+  if (_initWorldId === 'zen_sanctuary' && window.__cereZenPrimitiveRefs && window.__cereZenGlbMounted) {
+    if (window.__cereZenGlbMounted.pagoda && window.__cereZenPrimitiveRefs.pagoda && window.__cereZenPrimitiveRefs.pagoda.visible) {
+      window.__cereZenPrimitiveRefs.pagoda.visible = false;
+    }
+    if (window.__cereZenGlbMounted.torii && window.__cereZenPrimitiveRefs.torii && window.__cereZenPrimitiveRefs.torii.visible) {
+      window.__cereZenPrimitiveRefs.torii.visible = false;
+    }
+  }
   const rState = getActiveRaceState();
   // Wave 19B: guaranteed load-order-safe swap of Speedway rivalCar primitive with real sculpted sapphire-blue GLB clone
   if (_initWorldId === 'sunset_speedway' && rState && rState.rivalCar && rState.rivalCar.userData.isPrimitivePlaceholder && cachedCarTemplate) {
@@ -4598,6 +4670,7 @@ function animate(now){
     ln.group.rotation.y = Math.sin(tSec * 0.65 + ln.phase) * 0.42;
     ln.group.rotation.z = Math.sin(tSec * 1.4 + ln.phase) * 0.035;
     ln.group.scale.y = 1.0 + Math.sin(tSec * 2.2 + ln.phase) * 0.022;
+    drawRiggedHuman(ln.group, tSec * 1.8 + ln.phase, 0.0, dt);
   }
   for (const ent of _remotePeers.values()) {
     ent.group.position.x += (ent.tx - ent.group.position.x) * Math.min(1, dt * 8);
@@ -4873,7 +4946,7 @@ function animate(now){
         pa[k * 3] += fx.vels[k][0] * dt;
         pa[k * 3 + 1] += fx.vels[k][1] * dt;
         pa[k * 3 + 2] += fx.vels[k][2] * dt;
-        fx.vels[k][1] -= 7.5 * dt;
+        if (!fx.noGravity) fx.vels[k][1] -= 7.5 * dt;
       }
       fx.mesh.geometry.attributes.position.needsUpdate = true;
       fx.mesh.material.opacity = 1.0 - u;

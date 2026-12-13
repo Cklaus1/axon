@@ -328,8 +328,10 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 #canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;cursor:grab}
 #canvas:active{cursor:grabbing}
 .topbar{position:fixed;top:12px;left:14px;display:flex;gap:6px;align-items:center;z-index:22;background:linear-gradient(180deg,rgba(12,20,36,0.88),rgba(7,13,24,0.9));border:1px solid rgba(250,204,21,0.18);border-top:1px solid rgba(250,204,21,0.34);border-radius:13px;padding:5px 10px;backdrop-filter:blur(14px);box-shadow:0 8px 26px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.06)}
-.topbar .brand{color:#4fffe0;font-weight:800;font-size:12px;letter-spacing:0.6px;margin:0 3px}
-.topbar button,.topbar a,.topbar select,.action-dock button{background:rgba(15,27,46,0.86);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);border-radius:7px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap;transition:border-color .14s,background .14s}
+.topbar .brand{background:transparent;border:none;color:rgba(254,243,199,0.92);letter-spacing:1.8px;font-size:11px;font-weight:800;text-shadow:0 1px 6px rgba(0,0,0,0.95);margin:0 4px}
+.topbar select{background:rgba(8,14,26,0.38);color:#e2e8f0;border:1px solid rgba(251,191,36,0.24);border-radius:999px;padding:3px 9px;font-size:10px;font-weight:600;cursor:pointer;width:auto;height:28px}
+.topbar button,.topbar a,.action-dock button{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.84),rgba(8,13,24,0.92));color:#f8fafc;border:1.5px solid rgba(251,191,36,0.44);border-radius:50%;width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;text-decoration:none;transition:border-color .14s,background .14s,transform .12s;box-shadow:0 3px 10px rgba(0,0,0,0.48),inset 0 1px 0 rgba(255,235,180,0.14)}
+.topbar button svg,.topbar a svg,.action-dock button svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
 .topbar button:hover,.topbar a:hover,.topbar button.active,.action-dock button:hover,.action-dock button.active{background:rgba(20,74,92,0.88);border-color:#2dd4bf;color:#fff}
 .action-dock{position:fixed;top:12px;right:14px;display:flex;gap:6px;align-items:center;z-index:22;background:rgba(8,14,26,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:11px;padding:5px 9px;backdrop-filter:blur(12px)}
 #btnEditorHub{border-color:rgba(251,191,36,0.45);color:#fde68a}
@@ -396,7 +398,9 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;background:linear-gradient(180deg,rgba(10,16,28,0.82),rgba(6,10,18,0.88)) !important;border:1px solid rgba(251,191,36,0.40) !important;border-top:1.5px solid rgba(251,191,36,0.68) !important;border-radius:999px !important;padding:6px 14px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:9px !important;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
+#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;background:linear-gradient(90deg,rgba(8,14,26,0.78),rgba(8,14,26,0.34)) !important;border:none !important;border-left:2.5px solid rgba(251,191,36,0.82) !important;border-radius:5px !important;padding:5px 12px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:9px !important;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
+#hudRes{display:none}
+
 body.editor-open #gameHudPill{bottom:62px}
 #gameHudPill .gh-hp{color:#4ade80;font-weight:700;text-shadow:0 0 8px rgba(74,222,128,0.45)}
 #gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 3px rgba(0,0,0,0.5)}
@@ -534,19 +538,19 @@ body.mobile-mode #mobileTouchHud{display:block}
   #cereVoiceFbBtn,#cereBugSnapBtn{display:none !important}
 }
 body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !important}
-#desktopSkillOrbs{position:fixed;right:16px;bottom:54px;z-index:22;display:flex;gap:8px}
-#desktopSkillOrbs button{position:relative;width:50px;height:50px;border-radius:50%;border:2px solid rgba(251,191,36,0.65);background:rgba(10,20,36,0.72);backdrop-filter:blur(10px);color:#f8fafc;font-size:18px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:inset 0 1px 6px rgba(255,255,255,0.22),0 6px 18px rgba(0,0,0,0.55);transition:box-shadow .12s,border-color .12s,transform .1s}
-#desktopSkillOrbs button svg{width:23px;height:23px;filter:drop-shadow(0 1px 3px rgba(0,0,0,0.65))}
-#desktopSkillOrbs button:nth-child(1){background:radial-gradient(circle at 35% 30%,rgba(239,68,68,0.88),rgba(153,27,27,0.92))}
-#desktopSkillOrbs button:nth-child(2){background:radial-gradient(circle at 35% 30%,rgba(56,189,248,0.88),rgba(91,33,182,0.92))}
-#desktopSkillOrbs button:nth-child(3){background:radial-gradient(circle at 35% 30%,rgba(16,185,129,0.88),rgba(6,95,70,0.92))}
-#desktopSkillOrbs button:nth-child(4){background:radial-gradient(circle at 35% 30%,rgba(245,158,11,0.85),rgba(30,41,59,0.92))}
-#desktopSkillOrbs button:hover{border-color:#fde047;box-shadow:0 0 16px rgba(251,191,36,0.7);transform:translateY(-2px)}
+#desktopSkillOrbs{position:fixed;right:16px;bottom:22px;z-index:22;display:flex;gap:10px}
+#desktopSkillOrbs button{position:relative;width:52px;height:52px;border-radius:50%;border:2px solid rgba(251,191,36,0.78);background:radial-gradient(circle at 35% 28%,rgba(30,41,59,0.92),rgba(7,11,20,0.96));backdrop-filter:blur(10px);color:#f8fafc;font-size:18px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:inset 0 1px 6px rgba(255,235,180,0.22),0 6px 18px rgba(0,0,0,0.62);transition:box-shadow .12s,border-color .12s,transform .1s}
+#desktopSkillOrbs button svg{width:23px;height:23px;filter:drop-shadow(0 0 6px currentColor)}
+#desktopSkillOrbs button:nth-child(1){color:#f87171}
+#desktopSkillOrbs button:nth-child(2){color:#38bdf8}
+#desktopSkillOrbs button:nth-child(3){color:#34d399}
+#desktopSkillOrbs button:nth-child(4){color:#fbbf24}
+#desktopSkillOrbs button:hover{border-color:#fde047;box-shadow:0 0 18px rgba(251,191,36,0.75);transform:translateY(-2px)}
 .topbar,.action-dock{background:transparent !important;border:none !important;box-shadow:none !important;backdrop-filter:none !important}
-.topbar .brand,.topbar button,.topbar a,.topbar select,.action-dock button{text-shadow:0 1px 3px rgba(0,0,0,0.85)}
-.topbar .brand{background:rgba(8,14,26,0.72);border:1px solid rgba(251,191,36,0.38);border-radius:5px;padding:2px 8px;color:#fde68a;font-size:11px;letter-spacing:0.9px;text-shadow:0 1px 4px rgba(0,0,0,0.95)}
-.topbar button,.topbar a,.topbar select,.action-dock button{background:linear-gradient(180deg,rgba(12,18,30,0.78),rgba(6,10,18,0.84)) !important;backdrop-filter:blur(6px);border:1px solid rgba(251,191,36,0.30) !important;border-radius:5px !important;color:#f8fafc !important;font-size:10px;padding:3px 7px !important;letter-spacing:0.3px;box-shadow:inset 0 1px 0 rgba(255,235,180,0.10),0 2px 6px rgba(0,0,0,0.45) !important}
-#cereVoiceFbBtn{top:auto !important;bottom:10px !important;right:14px !important;opacity:0.20;font-size:9px;padding:2px 6px;transition:opacity .15s ease}
+.topbar .brand{background:transparent !important;border:none !important;padding:0 4px !important;color:rgba(254,243,199,0.92) !important;font-size:11px;letter-spacing:1.8px;text-shadow:0 1px 6px rgba(0,0,0,0.95)}
+.topbar select{background:rgba(8,14,26,0.40) !important;backdrop-filter:blur(6px);border:1px solid rgba(251,191,36,0.24) !important;border-radius:999px !important;color:#f1f5f9 !important;font-size:10px;padding:3px 9px !important;width:auto !important;height:28px !important}
+.topbar button,.topbar a,.action-dock button{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.82),rgba(8,13,24,0.90)) !important;backdrop-filter:blur(8px);border:1.5px solid rgba(251,191,36,0.44) !important;border-radius:50% !important;width:34px !important;height:34px !important;padding:0 !important;color:#fde68a !important;box-shadow:inset 0 1px 0 rgba(255,235,180,0.14),0 3px 10px rgba(0,0,0,0.5) !important}
+#cereVoiceFbBtn{top:52px !important;left:14px !important;right:auto !important;bottom:auto !important;opacity:0.16;font-size:9px;padding:2px 6px;transition:opacity .15s ease}
 #cereVoiceFbBtn:hover{opacity:1.0}
 .cd-flash{animation:cdPulse 0.45s ease}
 @keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}
@@ -564,7 +568,8 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
 #gameHudPill .gh-hp{color:#ffffff;font-weight:800;font-size:11px;text-shadow:0 1px 4px rgba(0,0,0,0.9)}
 #gameHudPill .gh-hp-bar{height:9px;width:155px;border:1px solid rgba(251,191,36,0.45);border-radius:999px;background:rgba(10,18,32,0.80)}
 #gameHudPill .gh-hp-bar>i{background:linear-gradient(90deg,#059669,#34d399 60%,#fbbf24)}
-#gameHudPill button{background:rgba(12,20,34,0.72);border:1px solid rgba(251,191,36,0.28);color:#c8dce8;font-size:10px;padding:3px 8px;border-radius:5px}
+#gameHudPill button{background:rgba(10,18,32,0.76);border:1px solid rgba(251,191,36,0.34);color:#fde68a;width:26px;height:26px;padding:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
+#gameHudPill button svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
 #driveBar.visible{background:linear-gradient(180deg,rgba(8,14,26,0.94),rgba(5,10,20,0.97));border:1.5px solid rgba(56,189,248,0.58);box-shadow:0 10px 30px rgba(0,0,0,0.6)}
 #driveSpeed{font-size:21px;font-weight:900;color:#38bdf8;letter-spacing:0.03em}
 @media (max-width:900px){#desktopSkillOrbs{display:none}}
@@ -604,8 +609,8 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
   </div>
 </div>
 <div class="topbar">
-  <a id="navWorldsLink" href="/v1/worlds/lobby" title="Back to CereWorld Lobby" aria-label="Back to CereWorld Lobby">← Worlds</a>
-  <span class="brand">CEREWORLD 3D</span>
+  <a id="navWorldsLink" href="/v1/worlds/lobby" title="Back to CereWorld Lobby" aria-label="Back to CereWorld Lobby"><svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg></a>
+  <span class="brand" id="tbBrand">CEREWORLD 3D</span>
   <select id="zoneSel" aria-label="Fast Travel Zone" onchange="goRoom(this.value)">
     <option value="sanctum">Sanctum</option>
     <option value="observatory">Observatory</option>
@@ -621,7 +626,7 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
     <option value="de">DE</option>
     <option value="fr">FR</option>
   </select>
-  <button id="btnViewMenu" type="button" aria-label="View and Quality Settings" onclick="toggleViewPopover()">View ▾</button>
+  <button id="btnViewMenu" type="button" title="View and Quality Settings" aria-label="View and Quality Settings" onclick="toggleViewPopover()"><svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg></button>
 </div>
 <div id="raceHudPill" style="display:none;position:fixed;top:56px;left:50%;transform:translateX(-50%);z-index:26;align-items:center;gap:10px;background:rgba(7,14,26,0.88);border:1px solid rgba(250,204,21,0.55);border-radius:999px;padding:6px 16px;color:#fef08a;font:700 12px/1.2 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
   <span>🏁</span><span id="raceHudText">LAP 1 · CP 0/6 · 0.0s · DRIFT 0</span>
@@ -665,11 +670,11 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
   <button type="button" title="Interact / Action" onclick="window.rpgInteractNearest && window.rpgInteractNearest()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg><span class="ds-key">E</span></button>
 </div>
 <div class="action-dock">
-  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>
-  <button id="btnPlayers" type="button" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick">Social</button>
-  <button id="btnHuddle" type="button" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay">Huddle</button>
-  <button id="btnGameDrawer" type="button" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures">Systems</button>
-  <button id="btnEditorHub" type="button" style="display:none" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)">Editor</button>
+  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends" aria-label="Quests"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
+  <button id="btnPlayers" type="button" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick" aria-label="Social"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+  <button id="btnHuddle" type="button" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay" aria-label="Huddle"><svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg></button>
+  <button id="btnGameDrawer" type="button" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures" aria-label="Systems"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg></button>
+  <button id="btnEditorHub" type="button" style="display:none" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)" aria-label="Editor"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></button>
 </div>
 <div id="editorDock">
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
@@ -1042,9 +1047,9 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
   <span class="gh-hp" id="hudHp">HP 100</span><span class="gh-hp-bar" aria-label="Health"><i id="hudHpFill"></i></span>
   <span class="gh-gold" id="hudGold">Gold 250</span>
   <span id="hudRes">Stone 40 · Wood 32</span>
-  <button id="btnChatToggle" type="button" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)">Chat</button>
-  <button type="button" onclick="toggleMinimap()">Map (M)</button>
-  <button id="btnWorldAudio" type="button" onclick="toggleWorldAudio()" title="Toggle 3D spatial footsteps, car engine & adaptive biome music">Audio: ON</button>
+  <button id="btnChatToggle" type="button" onclick="toggleChatBox()" title="Proximity Chat, /shout, /w @user (Enter)" aria-label="Chat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
+  <button type="button" onclick="toggleMinimap()" title="Toggle Minimap (M)" aria-label="Map"><svg viewBox="0 0 24 24"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg></button>
+  <button id="btnWorldAudio" type="button" onclick="toggleWorldAudio()" title="Toggle 3D spatial footsteps, car engine &amp; adaptive biome music" aria-label="Audio"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
 </div>
 <div class="panel collapsed" id="inspector">
   <div class="panel-head" onclick="toggleInspector()" title="Click to expand or collapse Inspector">

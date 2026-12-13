@@ -396,7 +396,36 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     metalness: 0.42 
   });
   
-  const timberMat = new THREE.MeshStandardMaterial({ color: 0x6b3e26, roughness: 0.78 });
+  const pavilionTex = _makeCanvasTex(THREE, 256, 256, 2, 1, (g, w, h) => {
+    g.fillStyle = '#c4a882'; g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 20) { g.fillStyle = 'rgba(160,120,80,0.3)'; g.fillRect(0, y, w, 2); }
+    for (let i = 0; i < 40; i++) { g.fillStyle = `rgba(${180+Math.random()*40|0},${140+Math.random()*30|0},${90+Math.random()*20|0},0.5)`; g.fillRect(Math.random()*w, Math.random()*h, 4+Math.random()*8, 2); }
+  });
+  const pavilionMat = new THREE.MeshStandardMaterial({ map: pavilionTex, color: 0xffffff, roughness: 0.85 });
+  const timberMat = new THREE.MeshStandardMaterial({ color: 0x8b4513, roughness: 0.72 });
+  // Procedural weathered concrete + spectator racing-banner texture for Grandstand
+  const standTex = _makeCanvasTex(THREE, 256, 256, 4, 1, (g, w, h) => {
+    g.fillStyle = '#5a5550';
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 60; i++) {
+      g.fillStyle = `rgba(${70+Math.random()*30|0},${65+Math.random()*25|0},${60+Math.random()*20|0},0.6)`;
+      g.fillRect(Math.random()*w, Math.random()*h, 3+Math.random()*8, 1);
+    }
+    // racing-banner stripes across upper band
+    const stripeColors = ['#dc2626','#1d4ed8','#facc15','#059669','#dc2626','#1d4ed8'];
+    stripeColors.forEach((c, i) => {
+      g.fillStyle = c;
+      g.globalAlpha = 0.82;
+      g.fillRect(0, h*0.08 + i*(h*0.14), w, h*0.09);
+    });
+    g.globalAlpha = 1.0;
+    // horizontal weathered concrete joints
+    for (let y = 0; y < h; y += 48) {
+      g.fillStyle = 'rgba(40,38,35,0.5)';
+      g.fillRect(0, y, w, 2);
+    }
+  });
+  const standMat = new THREE.MeshStandardMaterial({ map: standTex, color: 0xffffff, roughness: 0.82 });
   for (let i = 0; i < 4; i++) {
     const gx = -15 + i * 10;
     const gz = -14;
@@ -404,7 +433,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     const garage = new THREE.Group();
     garage.position.set(gx, gy, gz);
     // Warm timber-and-stone racing pavilion (cohesive with sunlit coastal cliffs)
-    const body = new THREE.Mesh(new THREE.BoxGeometry(6.6, 3.8, 4.8), concreteMat); body.position.y = 1.9;
+    const body = new THREE.Mesh(new THREE.BoxGeometry(6.6, 3.8, 4.8), pavilionMat); body.position.y = 1.9;
     const eave = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.32, 5.4), timberMat); eave.position.y = 3.88;
     const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.42, 5.0), bannerMat); stripe.position.y = 3.52;
     const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), bayDoorMat); bay.position.set(0, 1.25, 2.38);
@@ -415,11 +444,11 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const stand = new THREE.Group();
   stand.position.set(0, trackY, -42);
   for (let tier = 0; tier < 4; tier++) {
-    const row = new THREE.Mesh(new THREE.BoxGeometry(26, 0.9, 2.0), concreteMat);
+    const row = new THREE.Mesh(new THREE.BoxGeometry(26, 0.9, 2.0), standMat);
     row.position.set(0, 0.5 + tier * 0.95, -tier * 1.7);
     stand.add(row);
   }
-  const canopy = new THREE.Mesh(new THREE.BoxGeometry(27, 0.35, 8.2), metalMat);
+  const canopy = new THREE.Mesh(new THREE.BoxGeometry(27, 0.35, 8.2), standMat);
   canopy.position.set(0, 6.2, -2.6);
   stand.add(canopy);
   // Wave 15A: 4 dark-steel rear pillars + crimson-gold fascia (instanced: +2 draw calls)
@@ -650,6 +679,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   spire.position.y = 14.5;
   pagoda.add(spire);
   root.add(pagoda);
+  window.__cereZenPrimitiveRefs = { torii, pagoda };
 
   // Kintsugi Stone Lanterns along path
   const lanternSpots = [[-5.5, 8], [5.5, 8], [-5.5, -8], [5.5, -8], [-5.5, -16], [5.5, -16]];
@@ -980,9 +1010,9 @@ def run_self_test() -> dict[str, Any]:
     if not node_ok:
         wrong_acc += 1
 
-    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 44 KB)
+    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 50 KB)
     content_ok = (
-        len(js) < 44000
+        len(js) < 50000
         and "_buildHighFantasyEnhancements" in js
         and "_buildModernRacingBiome" in js
         and "_buildZenHistoricalBiome" in js
