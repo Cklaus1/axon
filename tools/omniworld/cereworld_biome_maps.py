@@ -741,18 +741,38 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     }
   });
   const bambooMat = new THREE.MeshStandardMaterial({ map: bambooTex, color: 0xffffff, roughness: 0.5 });
-  const bamInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.12, 0.16, 7.5, 6), bambooMat, 36);
+  const bamInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.08, 0.16, 7.6, 7), bambooMat, 36);
   const bd = new THREE.Object3D();
+  const culmBase = [];
   for (let i = 0; i < 36; i++) {
     const bx = 14 + (i % 6) * 1.9 + Math.sin(i) * 0.4;
     const bz = -10 + Math.floor(i / 6) * 2.4;
-    bd.position.set(bx, groundHeightAt(bx, bz) + 3.6, bz);
+    culmBase.push([bx, groundHeightAt(bx, bz), bz]);
+    bd.position.set(bx, groundHeightAt(bx, bz) + 3.8, bz);
     bd.rotation.set(Math.sin(i) * 0.05, 0, Math.cos(i) * 0.05);
     bd.updateMatrix();
     bamInst.setMatrixAt(i, bd.matrix);
   }
   bamInst.instanceMatrix.needsUpdate = true;
   root.add(bamInst);
+
+  // Lush organic foliage silhouettes: one extra InstancedMesh (108 instances = 3 frond clusters
+  // per culm near the top) for only +1 draw call.
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2d7a42, roughness: 0.65 });
+  const leafInst = new THREE.InstancedMesh(new THREE.ConeGeometry(0.68, 0.36, 5), leafMat, 108);
+  let li = 0;
+  for (let i = 0; i < 36; i++) {
+    const [bx, by, bz] = culmBase[i];
+    for (let k = 0; k < 3; k++) {
+      const ang = i * 0.7 + k * 2.09;
+      bd.position.set(bx + Math.sin(ang) * 0.22, by + [5.2, 6.2, 7.1][k], bz + Math.cos(ang) * 0.22);
+      bd.rotation.set(Math.cos(ang) * 0.55, ang, Math.sin(ang) * 0.55);
+      bd.updateMatrix();
+      leafInst.setMatrixAt(li++, bd.matrix);
+    }
+  }
+  leafInst.instanceMatrix.needsUpdate = true;
+  root.add(leafInst);
 
   const petalMat = new THREE.MeshBasicMaterial({ color: 0xf9a8d4, side: THREE.DoubleSide, transparent: true, opacity: 0.85 });
   const petalCount = 72;
@@ -1069,6 +1089,18 @@ def run_self_test() -> dict[str, Any]:
     )
     checks["all_4_biomes_and_racing_checkpoints_present"] = content_ok
     if not content_ok:
+        wrong_acc += 1
+
+    # 4. Zen bamboo grove: tapered culms + lush single-InstancedMesh foliage (3 frond clusters per culm)
+    foliage_ok = (
+        "new THREE.CylinderGeometry(0.08, 0.16, 7.6, 7)" in js
+        and "new THREE.InstancedMesh(new THREE.ConeGeometry(0.68, 0.36, 5), leafMat, 108)" in js
+        and "color: 0x2d7a42" in js
+        and "roughness: 0.65" in js
+        and "[5.2, 6.2, 7.1]" in js
+    )
+    checks["zen_bamboo_foliage_instanced"] = foliage_ok
+    if not foliage_ok:
         wrong_acc += 1
 
     return {

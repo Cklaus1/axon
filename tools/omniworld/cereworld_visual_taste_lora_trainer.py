@@ -151,6 +151,42 @@ def _format_council_prompt(domain: str, challenger_name: str, anchor_name: str, 
     )
 
 
+def _compact_critique_json(raw_json: str) -> str:
+    """Parse a JSON critique string and cap list critique fields so targets close well inside 260 tokens.
+
+    Limits `challenger_defects`, `challenger_fixes`, `b_defects`, `b_fixes` and
+    `keep_what_works` to at most 2 concise items (<=120 chars each) of valid JSON.
+    Non-parseable input is returned unchanged.
+    """
+    s = str(raw_json or "").strip()
+    if not s:
+        return s
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return s
+    if not isinstance(obj, dict):
+        return s
+    changed = False
+    for key in ("challenger_defects", "challenger_fixes", "b_defects", "b_fixes", "keep_what_works"):
+        val = obj.get(key)
+        if isinstance(val, list) and val:
+            capped = []
+            for item in val[:2]:
+                t = str(item).strip()
+                if not t:
+                    continue
+                if len(t) > 120:
+                    t = t[:117].rstrip() + "..."
+                capped.append(t)
+            if capped != val:
+                obj[key] = capped
+                changed = True
+    if not changed:
+        return s
+    return json.dumps(obj, ensure_ascii=True)
+
+
 def _extract_receipt_pair(rec: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Build a Fable-5.2 / Neon-preferred DPO pair from a 4-judge Council receipt."""
     c_scores = rec.get("council_scores") if isinstance(rec.get("council_scores"), dict) else {}
@@ -203,8 +239,8 @@ def _extract_receipt_pair(rec: dict[str, Any]) -> Optional[dict[str, Any]]:
         "source": f"council_receipt:{teacher}",
         "domain": domain,
         "prompt": prompt,
-        "chosen": json.dumps(chosen_obj, ensure_ascii=False),
-        "rejected": json.dumps(rejected_obj, ensure_ascii=False),
+        "chosen": _compact_critique_json(json.dumps(chosen_obj, ensure_ascii=False)),
+        "rejected": _compact_critique_json(json.dumps(rejected_obj, ensure_ascii=False)),
         "teacher_score": round(t_score, 3),
         "false_aaa": false_aaa,
         "weight": 1.8 if false_aaa else 1.2,
@@ -247,8 +283,8 @@ def load_taste_datasets(
             "source": "visual_taste_dpo",
             "domain": domain,
             "prompt": prompt,
-            "chosen": chosen,
-            "rejected": rejected,
+            "chosen": _compact_critique_json(chosen),
+            "rejected": _compact_critique_json(rejected),
             "teacher_score": round(t_score, 3),
             "false_aaa": false_aaa,
             "weight": 1.6 if false_aaa else 1.0,
@@ -788,6 +824,27 @@ def run_self_test() -> dict[str, Any]:
     td_low = count_tech_terms("Make the game look better overall")
     checks["dpo_loss_and_tech_density_ok"] = (loss_good < loss_bad and m_good > 0 and m_bad < 0 and td_high > td_low + 3.0)
     if not checks["dpo_loss_and_tech_density_ok"]:
+        wrong_acc += 1
+
+    # 4. Critique JSON compaction: list fields capped to 2 items of <=120 chars, closed JSON preserved
+    big = json.dumps({
+        "winner": "A", "challenger_score": 0.2,
+        "challenger_defects": [f"Defect {n} with a very long trailing explanation that must be truncated" for n in range(6)],
+        "challenger_fixes": ["x" * 200, "ok fix"],
+        "b_fixes": ["f1", "f2", "f3"],
+        "keep_what_works": ["k1"],
+    })
+    compacted = json.loads(_compact_critique_json(big))
+    compact_ok = (
+        len(compacted["challenger_defects"]) == 2
+        and all(len(d) <= 120 for d in compacted["challenger_defects"])
+        and len(compacted["challenger_fixes"]) == 2
+        and len(compacted["b_fixes"]) == 2
+        and compacted["keep_what_works"] == ["k1"]
+        and _compact_critique_json("not json") == "not json"
+    )
+    checks["critique_json_compaction_ok"] = compact_ok
+    if not compact_ok:
         wrong_acc += 1
 
     return {
