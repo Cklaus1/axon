@@ -1714,6 +1714,44 @@ def _extract_exact_traceback_repair_prompt(
     return "\n".join(parts)
 
 
+def _consult_dreamer_guardrail(prompt: str, domain: str) -> tuple[str, dict[str, Any] | None]:
+    """Consult the CereWorld Dreamer v2.0 PRE-EDIT guardrail.
+
+    Only engaged for omniworld/cereworld prompts or domains.  Fails open:
+    any ImportError or unexpected exception yields ``("", None)`` so the
+    runner is never blocked by a missing or broken dreamer module.
+    """
+    pl = prompt.lower()
+    dl = (domain or "").lower()
+    if not ("omniworld" in pl or "cereworld" in dl or "cereworld" in pl):
+        return ("", None)
+    try:
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[2]
+        dreamer_path = repo_root / "tools" / "omniworld" / "cereworld_world_model_dreamer.py"
+        if not dreamer_path.exists():
+            return ("", None)
+        spec = importlib.util.spec_from_file_location(
+            "cereworld_world_model_dreamer", str(dreamer_path)
+        )
+        if spec is None or spec.loader is None:
+            return ("", None)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        res = mod.dream_pre_edit_guardrail(
+            {"mean_10": 8.8, "elo_current": 1650.0}, prompt[:320]
+        )
+        if res.get("verdict") == "WARN_REGRESSION":
+            return (
+                "[DREAMER v2.0 PRE-EDIT GUARDRAIL] " + str(res.get("reason", "regression risk")),
+                res,
+            )
+        return ("", res)
+    except Exception:
+        return ("", None)
+
+
 def _create_isolated_workspace(repo: Path, tag: str) -> tuple[Path, bool]:
     """Create an isolated temporary workspace for parallel candidate execution.
 
@@ -2444,7 +2482,11 @@ def run_micode_first(
             super_tkg_block = super_tkg_block + "\n" + _boost_block if super_tkg_block else _boost_block
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if enable_cereworld_prescreen else ''
     impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint) if b]
+    dreamer_warn = ""
+    dreamer_meta: dict[str, Any] | None = None
+    if forge_dir == DEFAULT_FORGE_DIR:
+        dreamer_warn, dreamer_meta = _consult_dreamer_guardrail(prompt, domain)
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint, dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""

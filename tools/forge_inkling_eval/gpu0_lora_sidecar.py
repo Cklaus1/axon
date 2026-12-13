@@ -37,6 +37,7 @@ FORBIDDEN_GPU1_TOKENS: Final[tuple[str, ...]] = (
 DEFAULT_BASE_MODEL = "/var/cache/axon-weightlab/Qwen3.5-4B@851bf6e8"
 DEFAULT_REVIEWER_ADAPTER = "/var/lib/axon-forge/adapters/axon-reviewer-lora"
 DEFAULT_CODING_ADAPTER = "/var/lib/axon-forge/adapters/axon-lang-metal-coding-dpo-v6"
+DEFAULT_TASTE_ADAPTER = "/var/lib/axon-forge/adapters/cereworld-visual-taste-lora-v3"
 ADAPTER_FILENAME = "adapter_model.safetensors"
 MAX_REQUEST_BODY_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB
 DEFAULT_ALLOWED_ADAPTER_ROOT: Final[Path] = Path("/var/lib/axon-forge/adapters")
@@ -226,6 +227,7 @@ def validate_reviewer_adapter_safety(
 def discover_adapter_registry(
     reviewer_dir: Path,
     coding_dir: Path,
+    taste_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Discover available PEFT adapters and return metadata registry.
@@ -233,6 +235,9 @@ def discover_adapter_registry(
     Args:
         reviewer_dir: Directory containing axon-reviewer-lora adapter.
         coding_dir: Directory containing axon-lang-metal-coding-dpo adapter.
+        taste_dir: Optional directory containing the cereworld-visual-taste
+            LoRA adapter.  When omitted, the taste adapter is not registered
+            (fully backwards compatible with existing callers).
 
     Returns:
         Dictionary mapping adapter names to metadata dicts with keys:
@@ -270,6 +275,21 @@ def discover_adapter_registry(
         "present": coding_present,
         "adapter_sha256": coding_sha,
     }
+
+    # Taste adapter (optional; only registered when taste_dir is provided)
+    if taste_dir is not None:
+        taste_name = "cereworld-visual-taste-lora"
+        taste_path = Path(taste_dir)
+        taste_adapter_file = taste_path / ADAPTER_FILENAME
+        taste_present = taste_path.is_dir() and taste_adapter_file.is_file()
+        taste_sha = sha256_file(taste_adapter_file) if taste_present else ""
+
+        registry[taste_name] = {
+            "name": taste_name,
+            "path": str(taste_path),
+            "present": taste_present,
+            "adapter_sha256": taste_sha,
+        }
 
     return registry
 
@@ -567,11 +587,13 @@ class Gpu0LoraEngine:
         base_model: str = DEFAULT_BASE_MODEL,
         reviewer_adapter: str = DEFAULT_REVIEWER_ADAPTER,
         coding_adapter: str = DEFAULT_CODING_ADAPTER,
+        taste_adapter: str = DEFAULT_TASTE_ADAPTER,
         allowed_adapter_root: Path = DEFAULT_ALLOWED_ADAPTER_ROOT,
     ) -> None:
         self.base_model_path = base_model
         self.reviewer_adapter_path = reviewer_adapter
         self.coding_adapter_path = coding_adapter
+        self.taste_adapter_path = taste_adapter
         self.allowed_adapter_root = allowed_adapter_root
         self.lock = threading.Lock()
         self.tokenizer = None
@@ -596,7 +618,15 @@ class Gpu0LoraEngine:
         Raises:
             ValueError: If device is not cuda:0 or GPU-1 isolation violated.
         """
-        assert_gpu0_only(device, [self.base_model_path, self.reviewer_adapter_path, self.coding_adapter_path])
+        assert_gpu0_only(
+            device,
+            [
+                self.base_model_path,
+                self.reviewer_adapter_path,
+                self.coding_adapter_path,
+                self.taste_adapter_path,
+            ],
+        )
 
         # Lazy imports only here, never in self-test
         import torch
@@ -620,6 +650,7 @@ class Gpu0LoraEngine:
         self.registry = discover_adapter_registry(
             Path(self.reviewer_adapter_path),
             Path(self.coding_adapter_path),
+            taste_dir=Path(self.taste_adapter_path),
         )
 
         # Load adapters
@@ -1708,6 +1739,11 @@ def main() -> int:
         help=f"Coding adapter path (default: {DEFAULT_CODING_ADAPTER})",
     )
     parser.add_argument(
+        "--taste-adapter",
+        default=DEFAULT_TASTE_ADAPTER,
+        help=f"CereWorld visual-taste LoRA adapter path (default: {DEFAULT_TASTE_ADAPTER})",
+    )
+    parser.add_argument(
         "--allowed-adapter-root",
         type=Path,
         default=DEFAULT_ALLOWED_ADAPTER_ROOT,
@@ -1728,6 +1764,7 @@ def main() -> int:
         base_model=args.base_model,
         reviewer_adapter=args.reviewer_adapter,
         coding_adapter=args.coding_adapter,
+        taste_adapter=args.taste_adapter,
         allowed_adapter_root=args.allowed_adapter_root,
     )
     engine.start(device=args.device)
