@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -53,36 +54,38 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "kael_hero_3d",
         "kind": "humanoid",
         "target_height": 1.82,
-        "target_tris": 4200,
-        "seed": 4101,
+        "target_tris": 10500,
+        "seed": 4108,
         "back_rgb": (20, 68, 56),
         "hair_rgb": (34, 28, 26),
         "roughness": 0.44,
         "metallic": 0.28,
         "prompt": (
             "Full body character turnaround front view in clean A-pose, stylized AAA fantasy RPG adventurer hero "
-            "in Genshin Impact and World of Warcraft Dragonflight art style, handsome detailed face, dark windswept hair, "
-            "sculpted midnight-navy and gold filigree leather cuirass, emerald green traveler cloak, armored gauntlets, "
-            "tall dark leather boots, standing straight facing directly forward, centered full body head to toe, "
-            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+            "in Genshin Impact and World of Warcraft Dragonflight art style, crisp sharp detailed handsome face with clear eyes and jawline, dark windswept hair, "
+            "sculpted midnight-navy and gold filigree leather cuirass, short emerald green traveler tunic, armored gauntlets, "
+            "legs standing shoulder-width apart with clear wide open gap between two cleanly separated dark leather boots, flat boot soles, "
+            "standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no base pedestal, no floor shadow, no text"
         ),
     },
     {
         "id": "melete_guardian_hero",
         "kind": "humanoid",
         "target_height": 1.88,
-        "target_tris": 4500,
-        "seed": 4202,
+        "target_tris": 11000,
+        "seed": 4208,
         "back_rgb": (24, 96, 88),
         "hair_rgb": (175, 212, 218),
         "roughness": 0.38,
         "metallic": 0.32,
         "prompt": (
             "Full body character front view in clean A-pose, ethereal stylized AAA fantasy guardian heroine "
-            "in Genshin Impact and Zelda art style, serene expressive female face, flowing silver-teal hair, "
-            "luminous emerald crystal chest crest, sculpted teal silver and gold layered ceremonial robes and mantle, "
+            "in Genshin Impact and Zelda art style, crisp sharp expressive female face with clear detailed eyes, eyebrows, nose and lips, flowing silver-teal hair neatly framing shoulders, "
+            "luminous emerald crystal chest crest, sculpted teal silver and gold layered ceremonial robes, "
+            "legs standing slightly apart with two cleanly separated silver-teal boots visible below hem, flat boot soles, "
             "standing straight facing directly forward, centered full body head to toe, "
-            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no base pedestal, no floor shadow, no text"
         ),
     },
     {
@@ -107,51 +110,52 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "id": "lyra_npc_3d",
         "kind": "humanoid",
         "target_height": 1.76,
-        "target_tris": 3800,
-        "seed": 4404,
+        "target_tris": 8500,
+        "seed": 4408,
         "back_rgb": (36, 56, 114),
         "hair_rgb": (64, 42, 34),
         "roughness": 0.48,
         "metallic": 0.22,
         "prompt": (
             "Full body character front view in clean A-pose, stylized AAA fantasy astronomer sage woman "
-            "in Genshin Impact art style, warm friendly face, sapphire blue and starlight gold embroidered scholar coat, "
-            "brown leather boots, standing straight facing directly forward, centered full body head to toe, "
-            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+            "in Genshin Impact art style, crisp warm friendly face with detailed eyes, sapphire blue and starlight gold embroidered scholar coat, "
+            "legs shoulder-width apart with two cleanly separated brown leather boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no base pedestal, no floor shadow, no text"
         ),
     },
     {
         "id": "sable_npc_3d",
         "kind": "humanoid",
         "target_height": 1.80,
-        "target_tris": 3800,
-        "seed": 4505,
+        "target_tris": 8500,
+        "seed": 4508,
         "back_rgb": (118, 42, 36),
         "hair_rgb": (40, 32, 28),
         "roughness": 0.50,
         "metallic": 0.25,
         "prompt": (
             "Full body character front view in clean A-pose, stylized AAA medieval fantasy bazaar merchant artisan "
-            "in World of Warcraft Dragonflight art style, expressive face, rich crimson-burgundy and warm brass trimmed coat, "
-            "leather satchel belt, sturdy adventurer boots, standing straight facing directly forward, centered full body head to toe, "
-            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+            "in World of Warcraft Dragonflight art style, crisp expressive face with clear eyes, rich crimson-burgundy and warm brass trimmed coat, "
+            "leather satchel belt, legs shoulder-width apart with two cleanly separated adventurer boots, standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no base pedestal, no floor shadow, no text"
         ),
     },
     {
         "id": "orion_npc_3d",
         "kind": "humanoid",
         "target_height": 1.85,
-        "target_tris": 3800,
-        "seed": 4606,
+        "target_tris": 9500,
+        "seed": 4608,
         "back_rgb": (38, 72, 48),
         "hair_rgb": (54, 44, 34),
         "roughness": 0.42,
         "metallic": 0.45,
         "prompt": (
             "Full body character front view in clean A-pose, stylized AAA fantasy town sentinel ranger knight "
-            "in World of Warcraft Dragonflight art style, bronze and forest-green sculpted steel pauldrons and breastplate, "
-            "sturdy armored greaves and boots, standing straight facing directly forward, centered full body head to toe, "
-            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
+            "in World of Warcraft Dragonflight art style, crisp detailed heroic face, bronze and forest-green sculpted steel pauldrons and breastplate, "
+            "legs standing shoulder-width apart with clear gap between two cleanly separated armored greaves and flat-soled boots, "
+            "standing straight facing directly forward, centered full body head to toe, "
+            "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no base pedestal, no floor shadow, no text"
         ),
     },
     {
@@ -195,27 +199,34 @@ def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> t
     arr = np.asarray(rgb_img.convert("RGB"), dtype=np.uint8)
     h, w, _ = arr.shape
     is_white = (arr[:, :, 0] >= thresh) & (arr[:, :, 1] >= thresh) & (arr[:, :, 2] >= thresh)
+    # Include soft neutral-gray studio floor shadows in the bottom 12% of the image
+    min_c = arr.min(axis=2)
+    max_c = arr.max(axis=2)
+    is_shadow = np.zeros((h, w), dtype=bool)
+    bottom = int(h * 0.88)
+    is_shadow[bottom:] = (min_c[bottom:] >= 132) & ((max_c[bottom:] - min_c[bottom:]) <= 14)
+    is_bg = is_white | is_shadow
     bg = np.zeros((h, w), dtype=bool)
     # Seed BFS from all 4 image edges
     stack: list[tuple[int, int]] = []
     for x in range(w):
-        if is_white[0, x]:
+        if is_bg[0, x]:
             bg[0, x] = True
             stack.append((0, x))
-        if is_white[h - 1, x]:
+        if is_bg[h - 1, x]:
             bg[h - 1, x] = True
             stack.append((h - 1, x))
     for y in range(h):
-        if is_white[y, 0] and not bg[y, 0]:
+        if is_bg[y, 0] and not bg[y, 0]:
             bg[y, 0] = True
             stack.append((y, 0))
-        if is_white[y, w - 1] and not bg[y, w - 1]:
+        if is_bg[y, w - 1] and not bg[y, w - 1]:
             bg[y, w - 1] = True
             stack.append((y, w - 1))
     while stack:
         cy, cx = stack.pop()
         for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_white[ny, nx]:
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_bg[ny, nx]:
                 bg[ny, nx] = True
                 stack.append((ny, nx))
 
@@ -231,11 +242,45 @@ def remove_white_studio_background(rgb_img: Image.Image, thresh: int = 236) -> t
     return rgba, bbox
 
 
-def bleed_foreground_over_white(rgb_img: Image.Image, thresh: int = 232, passes: int = 18) -> Image.Image:
-    """Iteratively dilate foreground colors outward into white studio background so UV edges have zero white fringe."""
+def _erode_bool(mask: np.ndarray) -> np.ndarray:
+    """Erode a boolean mask inward by 1 pixel (4-neighbor AND); border pixels become False."""
+    eroded = mask.copy()
+    h, w = mask.shape
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        sh = np.roll(mask, shift=(dy, dx), axis=(0, 1))
+        if dy == 1:
+            sh[0, :] = False
+        elif dy == -1:
+            sh[-1, :] = False
+        if dx == 1:
+            sh[:, 0] = False
+        elif dx == -1:
+            sh[:, -1] = False
+        eroded &= sh
+    return eroded
+
+
+def bleed_foreground_over_white(rgb_img: Image.Image, thresh: int = 232, passes: int = 320) -> Image.Image:
+    """Iteratively dilate foreground colors outward into white studio background so UV edges have zero white fringe.
+
+    Before dilating, large masks are eroded inward by 2 pixels (4-neighbor AND erosion) to strip
+    the bright white anti-aliased halo around hair/shoulders; falls back to the original mask if
+    erosion empties it. The dilation loop runs until fg.all() so ZERO pure-white studio
+    background pixels remain anywhere in the atlas.
+    """
     arr = np.asarray(rgb_img.convert("RGB"), dtype=np.uint8).copy()
     rgba, _ = remove_white_studio_background(rgb_img, thresh=thresh)
     fg = np.asarray(rgba.split()[-1], dtype=np.uint8) > 128
+    # Strip the bright white anti-aliased halo: erode inward 2 px before dilating outward
+    if int(fg.sum()) > 500:
+        eroded = fg
+        for _ in range(2):
+            next_eroded = _erode_bool(eroded)
+            if not next_eroded.any():
+                break
+            eroded = next_eroded
+        if eroded.any():
+            fg = eroded
     # Also fill any interior bright specular cutout hole surrounded by foreground
     for _ in range(passes):
         if fg.all():
@@ -267,33 +312,33 @@ def build_front_back_atlas(
     hair_rgb: tuple[int, int, int],
     is_vehicle: bool = False,
 ) -> tuple[bytes, bytes]:
-    """Create a compact 1024x512 JPEG PBR atlas with zero white background fringe."""
-    bled = bleed_foreground_over_white(front_crop, thresh=232, passes=20)
-    atlas = Image.new("RGB", (1024, 512), back_rgb)
-    f_res = bled.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    """Create a crisp 2048x1024 JPEG PBR atlas (4x face pixel detail) with zero white background fringe."""
+    bled = bleed_foreground_over_white(front_crop, thresh=232, passes=320)
+    atlas = Image.new("RGB", (2048, 1024), back_rgb)
+    f_res = bled.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
     atlas.paste(f_res, (0, 0))
     if is_vehicle:
         # Mirror sleek vehicle profile cleanly for opposite side
-        atlas.paste(f_res.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (512, 0))
+        atlas.paste(f_res.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (1024, 0))
     else:
         # Clean back half: hair on top 22%, cloak/armor gradient below — zero face printed on back!
         dr = ImageDraw.Draw(atlas)
-        dr.rectangle([512, 0, 1024, 118], fill=hair_rgb)
-        dr.rectangle([512, 118, 1024, 410], fill=back_rgb)
+        dr.rectangle([1024, 0, 2048, 236], fill=hair_rgb)
+        dr.rectangle([1024, 236, 2048, 820], fill=back_rgb)
         boot = tuple(max(12, int(c * 0.42)) for c in back_rgb)
-        dr.rectangle([512, 410, 1024, 512], fill=boot)
+        dr.rectangle([1024, 820, 2048, 1024], fill=boot)
         # Subtle woven vertical fold shading on back cape
-        for x in range(512, 1024, 16):
-            delta = 9 if ((x - 512) // 16) % 2 == 0 else -8
+        for x in range(1024, 2048, 32):
+            delta = 9 if ((x - 1024) // 32) % 2 == 0 else -8
             col = tuple(max(0, min(255, c + delta)) for c in back_rgb)
-            dr.line([(x, 118), (x, 410)], fill=col, width=5)
+            dr.line([(x, 236), (x, 820)], fill=col, width=10)
         atlas = atlas.filter(ImageFilter.SMOOTH_MORE)
-        # Restore crisp unblurred front half
+        # Restore crisp unblurred 1024x1024 front half
         atlas.paste(f_res, (0, 0))
 
     alb_buf = io.BytesIO()
-    atlas.save(alb_buf, format="JPEG", quality=86, optimize=True)
-    nrm_bytes = _derive_normal_png(atlas, strength=1.8, fmt="JPEG", quality=82)
+    atlas.save(alb_buf, format="JPEG", quality=91, optimize=True)
+    nrm_bytes = _derive_normal_png(atlas, strength=1.5, fmt="JPEG", quality=84)
     return alb_buf.getvalue(), nrm_bytes
 
 
@@ -338,42 +383,70 @@ def project_uvs_and_autoskin(
     v[:, 0] -= cx
     v[:, 1] -= vmin[1]  # Feet / tires flush at y = 0.0!
     v[:, 2] -= cz
+    if is_humanoid:
+        # Cleanly flatten any stray <1.2% baked Hunyuan floor-shadow nub under boot soles
+        sole_cut = float(target_size) * 0.012
+        v[:, 1] = np.where(v[:, 1] < sole_cut, 0.0, v[:, 1] - sole_cut)
 
-    # Smooth vertex normals
+    # Smooth vertex normals (computed on welded mesh so shading stays seamless across UV cut!)
     nrm = np.zeros_like(v, dtype=np.float32)
     v0p, v1p, v2p = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     fn = np.cross(v1p - v0p, v2p - v0p)
+    fn_len = np.linalg.norm(fn, axis=1, keepdims=True) + 1e-6
+    fn_unit = fn / fn_len
     for col in range(3):
         np.add.at(nrm, f[:, col], fn)
     nlen = np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-6
     nrm = (nrm / nlen).astype(np.float32)
 
-    # Orthographic front/back (or left/right for vehicle) UV projection into 1024x512 atlas!
+    # Orthographic front/back (or left/right for vehicle) UV projection split PER-TRIANGLE
+    # so ZERO triangles ever straddle the u=0.50 atlas seam!
     vmin2, vmax2 = v.min(axis=0), v.max(axis=0)
     span_x = max(float(vmax2[0] - vmin2[0]), 1e-4)
     span_y = max(float(vmax2[1] - vmin2[1]), 1e-4)
     span_z = max(float(vmax2[2] - vmin2[2]), 1e-4)
-    uv = np.zeros((v.shape[0], 2), dtype=np.float32)
 
     if is_humanoid:
         u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
         v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        is_back = nrm[:, 2] < -0.18
-        uv[:, 0] = np.where(is_back, 0.52 + u_local * 0.46, 0.02 + u_local * 0.46)
-        uv[:, 1] = v_local
+        face_is_back = fn_unit[:, 2] < -0.18
+        u_front = 0.02 + u_local * 0.46
+        u_back = 0.52 + u_local * 0.46
     else:
-        # Side-profile projection along Z (length) & Y (height)
         u_local = np.clip((v[:, 2] - vmin2[2]) / span_z, 0.02, 0.98)
         v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
-        is_right = nrm[:, 0] >= 0.0
-        uv[:, 0] = np.where(is_right, 0.02 + u_local * 0.46, 0.52 + (1.0 - u_local) * 0.46)
-        uv[:, 1] = v_local
+        face_is_back = fn_unit[:, 0] < 0.0
+        u_front = 0.02 + u_local * 0.46
+        u_back = 0.52 + (1.0 - u_local) * 0.46
+
+    front_faces = f[~face_is_back]
+    back_faces = f[face_is_back]
+    pos_parts: list[np.ndarray] = []
+    nrm_parts: list[np.ndarray] = []
+    uv_parts: list[np.ndarray] = []
+    face_parts: list[np.ndarray] = []
+    v_offset = 0
+
+    for sub_faces, u_src in ((front_faces, u_front), (back_faces, u_back)):
+        if sub_faces.shape[0] == 0:
+            continue
+        uniq, inv = np.unique(sub_faces.reshape(-1), return_inverse=True)
+        pos_parts.append(v[uniq])
+        nrm_parts.append(nrm[uniq])
+        uv_parts.append(np.stack([u_src[uniq], v_local[uniq]], axis=-1).astype(np.float32))
+        face_parts.append((inv.reshape(-1, 3) + v_offset).astype(np.uint32))
+        v_offset += int(uniq.shape[0])
+
+    v = np.concatenate(pos_parts, axis=0).astype(np.float32)
+    nrm = np.concatenate(nrm_parts, axis=0).astype(np.float32)
+    uv = np.concatenate(uv_parts, axis=0).astype(np.float32)
+    f = np.concatenate(face_parts, axis=0).astype(np.uint32)
 
     arrays: dict[str, np.ndarray] = {
-        "pos": v.astype(np.float32),
-        "nrm": nrm.astype(np.float32),
-        "uv": uv.astype(np.float32),
-        "idx": f.reshape(-1).astype(np.uint32),
+        "pos": v,
+        "nrm": nrm,
+        "uv": uv,
+        "idx": f.reshape(-1),
     }
 
     if not is_humanoid:
@@ -407,9 +480,11 @@ def project_uvs_and_autoskin(
             j_arr[i, 0], j_arr[i, 1] = 2, 1
             w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
         elif yi < 0.47:
-            # Left / Right leg with smooth hip blend near pelvis
+            # Left / Right leg with smooth hip + centerline blend (prevents tearing close boots/skirts!)
             leg = 5 if xi < 0.0 else 6
-            t = min(1.0, max(0.0, (0.47 - yi) / 0.08))
+            t_hip = min(1.0, max(0.0, (0.47 - yi) / 0.10))
+            t_sep = min(1.0, max(0.0, (abs(xi) - 0.04) / 0.14))
+            t = t_hip * t_sep
             j_arr[i, 0], j_arr[i, 1] = leg, 0
             w_arr[i, 0], w_arr[i, 1] = t, 1.0 - t
         elif abs(xi) > 0.42 and yi >= 0.47:
@@ -427,23 +502,32 @@ def project_uvs_and_autoskin(
     arrays["joints"] = j_arr
     arrays["weights"] = w_arr
 
+    # Smooth 16-keyframe sinusoidal Walk & Idle tracks (zero metronome jitter or foot-clipping!)
+    walk_times = [round(i / 16.0, 4) for i in range(17)]
+    walk_phases = [2.0 * math.pi * (i / 16.0) for i in range(17)]
+    idle_times = [round(2.8 * (i / 16.0), 4) for i in range(17)]
+    idle_phases = [2.0 * math.pi * (i / 16.0) for i in range(17)]
+
     animations = [
         {
             "name": "Walk",
-            "times": [0.0, 0.25, 0.50, 0.75, 1.0],
+            "times": walk_times,
             "tracks": [
-                {"joint": 5, "quats": [_quat_x(0.0), _quat_x(0.42), _quat_x(0.0), _quat_x(-0.42), _quat_x(0.0)]},
-                {"joint": 6, "quats": [_quat_x(0.0), _quat_x(-0.42), _quat_x(0.0), _quat_x(0.42), _quat_x(0.0)]},
-                {"joint": 3, "quats": [_quat_x(0.0), _quat_x(-0.32), _quat_x(0.0), _quat_x(0.32), _quat_x(0.0)]},
-                {"joint": 4, "quats": [_quat_x(0.0), _quat_x(0.32), _quat_x(0.0), _quat_x(-0.32), _quat_x(0.0)]},
+                {"joint": 5, "quats": [_quat_x(0.24 * math.sin(ph)) for ph in walk_phases]},
+                {"joint": 6, "quats": [_quat_x(-0.24 * math.sin(ph)) for ph in walk_phases]},
+                {"joint": 3, "quats": [_quat_x(-0.20 * math.sin(ph)) for ph in walk_phases]},
+                {"joint": 4, "quats": [_quat_x(0.20 * math.sin(ph)) for ph in walk_phases]},
+                {"joint": 1, "quats": [_quat_y(0.05 * math.sin(ph)) for ph in walk_phases]},
             ],
         },
         {
             "name": "Idle",
-            "times": [0.0, 1.2, 2.4],
+            "times": idle_times,
             "tracks": [
-                {"joint": 1, "quats": [_quat_x(0.0), _quat_x(0.025), _quat_x(0.0)]},
-                {"joint": 2, "quats": [_quat_y(-0.07), _quat_y(0.07), _quat_y(-0.07)]},
+                {"joint": 1, "quats": [_quat_x(0.022 * math.sin(ph)) for ph in idle_phases]},
+                {"joint": 2, "quats": [_quat_y(0.075 * math.sin(ph)) for ph in idle_phases]},
+                {"joint": 3, "quats": [_quat_x(0.03 * math.sin(ph)) for ph in idle_phases]},
+                {"joint": 4, "quats": [_quat_x(-0.03 * math.sin(ph)) for ph in idle_phases]},
             ],
         },
         {
@@ -553,18 +637,25 @@ def make_rgba_cutout(path):
     arr = np.asarray(im, dtype=np.uint8)
     h, w, _ = arr.shape
     is_w = (arr[:, :, 0] >= 232) & (arr[:, :, 1] >= 232) & (arr[:, :, 2] >= 232)
+    # Include soft neutral-gray studio floor shadows in the bottom 12% of the image
+    min_c = arr.min(axis=2)
+    max_c = arr.max(axis=2)
+    is_shadow = np.zeros((h, w), dtype=bool)
+    bottom = int(h * 0.88)
+    is_shadow[bottom:] = (min_c[bottom:] >= 132) & ((max_c[bottom:] - min_c[bottom:]) <= 14)
+    is_bg = is_w | is_shadow
     bg = np.zeros((h, w), dtype=bool)
     st = []
     for x in range(w):
-        if is_w[0, x]: bg[0, x] = True; st.append((0, x))
-        if is_w[h-1, x]: bg[h-1, x] = True; st.append((h-1, x))
+        if is_bg[0, x]: bg[0, x] = True; st.append((0, x))
+        if is_bg[h-1, x]: bg[h-1, x] = True; st.append((h-1, x))
     for y in range(h):
-        if is_w[y, 0] and not bg[y, 0]: bg[y, 0] = True; st.append((y, 0))
-        if is_w[y, w-1] and not bg[y, w-1]: bg[y, w-1] = True; st.append((y, w-1))
+        if is_bg[y, 0] and not bg[y, 0]: bg[y, 0] = True; st.append((y, 0))
+        if is_bg[y, w-1] and not bg[y, w-1]: bg[y, w-1] = True; st.append((y, w-1))
     while st:
         cy, cx = st.pop()
         for ny, nx in ((cy-1,cx),(cy+1,cx),(cy,cx-1),(cy,cx+1)):
-            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_w[ny, nx]:
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and is_bg[ny, nx]:
                 bg[ny, nx] = True; st.append((ny, nx))
     alpha = np.where(bg, 0, 255).astype(np.uint8)
     ys, xs = np.where(~bg)
@@ -689,7 +780,7 @@ def build_sculpted_glbs(
         is_hum = sp["kind"] == "humanoid"
         target_sz = float(sp["target_height"] if is_hum else sp["target_length"])
         arrays, joints, anims = project_uvs_and_autoskin(verts, faces, is_humanoid=is_hum, target_size=target_sz)
-        alb_jpg, nrm_jpg = build_front_back_atlas(
+        alb_jpg, _nrm_jpg = build_front_back_atlas(
             crop,
             back_rgb=sp["back_rgb"],
             hair_rgb=sp["hair_rgb"],
@@ -698,9 +789,8 @@ def build_sculpted_glbs(
         glb_bytes = _pack_glb(
             arrays,
             alb_jpg,
-            normal_png=nrm_jpg,
+            normal_png=None,
             albedo_mime="image/jpeg",
-            normal_mime="image/jpeg",
             roughness=float(sp["roughness"]),
             metallic=float(sp["metallic"]),
             skeleton_joints=joints,
