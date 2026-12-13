@@ -810,6 +810,7 @@ _CERED_OPENAI_TOP_KEYS = frozenset({
 })
 
 CERED_MAX_TOKENS = 32768  # cered hard max_tokens limit; requests above clamp to avoid HTTP 400
+CERED_DEFAULT_MAX_TOKENS = 16384  # default completion ceiling when a client omits max_tokens; local thinking models (e.g. cereworld) truncate medium/large write/edit JSON tool calls below this
 
 _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "system": frozenset({"role", "content", "name"}),
@@ -1000,10 +1001,12 @@ def sanitize_qwen4_payload(
                     payload.pop(tok_k, None)
                 elif val > CERED_MAX_TOKENS:
                     payload[tok_k] = CERED_MAX_TOKENS
+        if "max_tokens" not in payload and "max_completion_tokens" not in payload:
+            payload["max_tokens"] = CERED_DEFAULT_MAX_TOKENS
     else:
         payload = {k: v for k, v in body.items() if k not in ("reasoning", "reasoning_effort", "store")}
         if payload.get("max_tokens") is None:
-            payload["max_tokens"] = 4096
+            payload["max_tokens"] = CERED_DEFAULT_MAX_TOKENS
         else:
             _mt = payload["max_tokens"]
             if isinstance(_mt, int) and not isinstance(_mt, bool) and _mt > CERED_MAX_TOKENS:
@@ -1079,6 +1082,25 @@ def sanitize_qwen4_payload(
         ctk.setdefault("enable_thinking", False)
         payload["chat_template_kwargs"] = ctk
     return payload
+
+
+def _sanitize_cered_body(
+    body: dict[str, Any],
+    *,
+    is_openai: bool = True,
+    target_model: str | None = None,
+) -> dict[str, Any]:
+    """Thin backward-compatible wrapper over :func:`sanitize_qwen4_payload`.
+
+    Preserves the historical ``_sanitize_cered_body(body, is_openai=...)`` calling
+    convention: ``is_openai=True`` maps to ``api_shape="openai"``, ``is_openai=False``
+    maps to ``api_shape="anthropic"``. ``target_model`` defaults to the body's model.
+    """
+    return sanitize_qwen4_payload(
+        body,
+        target_model=target_model or str(body.get("model") or "Qwen4-35B-A3B"),
+        api_shape="openai" if is_openai else "anthropic",
+    )
 
 
 def filter_qwen_tee_headers(
@@ -4223,7 +4245,7 @@ class FusenRouterEngine:
         oai_payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "max_tokens": int(clean_body.get("max_tokens") or (4096 if oai_tools else 2048)),
+            "max_tokens": min(int(clean_body.get("max_tokens") or (CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192)), CERED_MAX_TOKENS),
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
