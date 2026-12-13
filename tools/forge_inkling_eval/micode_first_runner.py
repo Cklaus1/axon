@@ -1791,6 +1791,38 @@ def _consult_coding_metal_dreamer_guardrail(
         return ("", None)
 
 
+def _record_coding_dreamer_reality_check(
+    domain: str,
+    prompt: str,
+    dreamed: dict[str, Any],
+    actual_verify_ok: bool,
+    actual_approve_ok: bool,
+) -> None:
+    """Fail-open helper: dynamically loads the dreamer module and calls record_coding_reality_check()."""
+    try:
+        import importlib.util
+
+        dreamer_path = Path(__file__).resolve().parent / "axon_coding_metal_dreamer.py"
+        if not dreamer_path.exists():
+            return
+        spec = importlib.util.spec_from_file_location(
+            "axon_coding_metal_dreamer_reality", str(dreamer_path)
+        )
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        mod.record_coding_reality_check(
+            domain=domain,
+            prompt=prompt[:4000],
+            dreamed=dreamed,
+            actual_verify_ok=actual_verify_ok,
+            actual_approve_ok=actual_approve_ok,
+        )
+    except Exception:
+        pass
+
+
 def _create_isolated_workspace(repo: Path, tag: str) -> tuple[Path, bool]:
     """Create an isolated temporary workspace for parallel candidate execution.
 
@@ -2524,11 +2556,20 @@ def run_micode_first(
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
     coding_dreamer_warn = ""
+    _cd_meta: dict[str, Any] | None = None
     if forge_dir == DEFAULT_FORGE_DIR:
         dreamer_warn, dreamer_meta = _consult_dreamer_guardrail(prompt, domain)
         coding_dreamer_warn, _cd_meta = _consult_coding_metal_dreamer_guardrail(
             prompt, domain, str(repo), task_class
         )
+    if _cd_meta and _cd_meta.get("decision") == "HARD_BLOCK":
+        return {
+            "ok": False,
+            "local_resolved": False,
+            "hard_blocked": True,
+            "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
+            "coding_dreamer": _cd_meta,
+        }
     ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
@@ -2545,6 +2586,9 @@ def run_micode_first(
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
+    # Uncertainty-guided parallel compute escalation from Coding/Metal Dreamer
+    if _cd_meta and _cd_meta.get("decision") == "PARALLEL_K4" and _cd_meta.get("model_status") == "ACTIVE" and not disable_auto_parallel_search and k_eff < 4:
+        k_eff = 4
     use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
     if use_parallel:
         k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
@@ -2766,6 +2810,12 @@ def run_micode_first(
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     local_resolved = bool(verify_ok and review_ok and last_diff.strip())
     ts_et = _now_et()
+
+    # Close the loop: record predicted vs. actual outcome for calibration drift tracking
+    if forge_dir == DEFAULT_FORGE_DIR and _cd_meta is not None:
+        _record_coding_dreamer_reality_check(
+            domain, prompt, _cd_meta, verify_ok, bool(review_ok and last_review_verdict == "APPROVE")
+        )
 
     if local_resolved:
         sft_written = False

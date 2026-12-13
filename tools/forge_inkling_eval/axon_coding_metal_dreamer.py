@@ -1038,6 +1038,66 @@ def dream_plan_compiler_pipeline(
     }
 
 
+def dream_sweep_metal_kernel_params(
+    goal: str = "Axon-Metal AVX-512 GEMV/GEMM microkernel with differential WrongAcc==0",
+    domain: str = "axon_metal_avx512",
+    model_path: Path = DEFAULT_MODEL_PATH,
+) -> dict[str, Any]:
+    """Batch-evaluate all 144 kernel-param combinations in a single ensemble call (<15ms)."""
+    t0 = time.perf_counter()
+    weights, meta = _load_model(model_path)
+
+    block_ms = [4, 8, 16]
+    block_ns = [16, 32, 64]
+    block_ks = [32, 64]
+    unrolls = [4, 8]
+    simd_widths = [256, 512]
+    fuse_options = [False, True]
+
+    combos: list[dict[str, Any]] = []
+    for bm in block_ms:
+        for bn in block_ns:
+            for bk in block_ks:
+                for u in unrolls:
+                    for sw in simd_widths:
+                        for fe in fuse_options:
+                            combos.append({
+                                "block_m": bm, "block_n": bn, "block_k": bk,
+                                "unroll": u, "simd_width": sw, "fuse_epilogue": fe,
+                            })
+
+    total_combos = len(combos)  # 3*3*2*2*2*2 = 144
+    ctx = {"domain": domain, "task_class": "medium_edit", "diff_chars": 2000, "prescreen_prob": 0.6}
+    xs = np.stack([
+        encode_pair(ctx, prompt=f"{goal} block_m={c['block_m']} block_n={c['block_n']} block_k={c['block_k']} unroll={c['unroll']} simd_width={c['simd_width']} fuse_epilogue={c['fuse_epilogue']}")
+        for c in combos
+    ])
+
+    means, stds = _predict_ensemble(xs, weights["W1s"], weights["b1s"], weights["W2s"], weights["b2s"], weights["x_mean"], weights["x_std"])
+
+    ranked: list[dict[str, Any]] = []
+    for i, c in enumerate(combos):
+        v_p = float(means[i, 0])
+        a_p = float(means[i, 1])
+        perf_pct = float(means[i, 2] * 25.0)
+        ep_std = float(stds[i, 1])
+        comp = 0.45 * a_p + 0.30 * v_p + 0.25 * (perf_pct / 25.0) - 0.35 * ep_std
+        ranked.append({**c, "verify_ok_prob": round(v_p, 4), "approve_prob": round(a_p, 4),
+                       "predicted_perf_gain_pct": round(perf_pct, 2), "epistemic_std": round(ep_std, 4),
+                       "composite_score": round(comp, 4)})
+
+    ranked.sort(key=lambda r: r["composite_score"], reverse=True)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": True,
+        "schema": SCHEMA_VERSION,
+        "model_status": meta.get("status", "UNKNOWN"),
+        "total_combos": total_combos,
+        "latency_ms": latency_ms,
+        "top_5": ranked[:5],
+    }
+
+
 def dream_coding_guardrail(
     prompt: str,
     domain: str = "general",
@@ -1147,6 +1207,7 @@ def record_coding_reality_check(
     actual_verify_ok: bool,
     actual_approve_ok: bool,
     out_path: Path = REALITY_CHECKS_PATH,
+    auto_retrain_every: int = 25,
 ) -> dict[str, Any]:
     """Log closed-loop Predicted vs. Actual coding/Metal outcome for calibration drift tracking."""
     assert_safe_target(out_path)
@@ -1171,7 +1232,18 @@ def record_coding_reality_check(
     }
     with out_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, separators=(",", ":")) + "\n")
-    return {"ok": True, **entry}
+
+    auto_retrained = False
+    if auto_retrain_every > 0 and out_path == REALITY_CHECKS_PATH:
+        try:
+            total_lines = sum(1 for _ in out_path.open("r", encoding="utf-8"))
+            if total_lines % auto_retrain_every == 0:
+                train_coding_metal_dreamer(rebootstrap=True, epochs=60)
+                auto_retrained = True
+        except Exception:
+            pass
+
+    return {"ok": True, **entry, "auto_retrained": auto_retrained}
 
 
 # ---------------------------------------------------------------------------
@@ -1331,6 +1403,14 @@ def run_self_test() -> dict[str, Any]:
             and fake_reality.is_file()
         )
 
+        sweep = dream_sweep_metal_kernel_params(model_path=fake_model)
+        checks["metal_param_sweep_144_ok"] = bool(
+            sweep.get("ok")
+            and sweep.get("total_combos") == 144
+            and len(sweep.get("top_5", [])) == 5
+            and sweep.get("latency_ms", 999.0) < 15.0
+        )
+
     wrong = sum(1 for v in checks.values() if not v)
     return {
         "schema": f"{SCHEMA_VERSION}.selftest",
@@ -1351,6 +1431,7 @@ def main() -> int:
     ap.add_argument("--domain", type=str, default="axon_metal_avx512", help="Domain for guardrail / planner")
     ap.add_argument("--task-class", type=str, default="medium_edit", help="Task class for guardrail")
     ap.add_argument("--status", action="store_true", help="Print trained model metadata")
+    ap.add_argument("--sweep-metal", action="store_true", help="Batch-sweep 144 Axon-Metal kernel-param combinations")
     args = ap.parse_args()
 
     if args.self_test:
@@ -1370,6 +1451,11 @@ def main() -> int:
 
     if args.guardrail:
         res = dream_coding_guardrail(prompt=args.guardrail, domain=args.domain, task_class=args.task_class)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.sweep_metal:
+        res = dream_sweep_metal_kernel_params(domain=args.domain)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
