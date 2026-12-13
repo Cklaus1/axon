@@ -831,6 +831,83 @@ def run_qwen4_llm_bench(
     return report
 
 
+
+def _make_live_chat_fn(llm_url: str, model: str) -> Callable[..., dict[str, Any]]:
+    """Create a chat function that calls the live LLM endpoint."""
+    def _chat(system_prompt: str, user_prompt: str, **kw: Any) -> dict[str, Any]:
+        return _live_chat_completion(system_prompt, user_prompt, llm_url=llm_url, model=model, **kw)
+    return _chat
+
+
+def verify_training_no_forgetting(
+    chat_fn: Callable[..., dict[str, Any]],
+    *,
+    candidate_name: str = "candidate_lora",
+    baseline_path: Path = DEFAULT_BASELINE_PATH,
+    max_drop_pct: float = 2.0,
+    eval_slices: tuple[str, ...] = (
+        "core_reasoning_ifeval",
+        "long_context_multihop",
+        "agentic_tool_passk",
+        "calibration_truth_safety",
+        "private_canary_pareto",
+    ),
+    canary_seed: int = 20261213,
+) -> dict[str, Any]:
+    """Fast eval-only mode: run intelligence slices (k_trials=1) and compare against baseline.
+
+    Returns promotion_allowed=True only when no evaluated slice regresses > max_drop_pct.
+    Never modifies the baseline file (update_baseline=False).
+    """
+    bp = Path(assert_safe_target(baseline_path, "baseline_path"))
+
+    slice_runners: dict[str, Callable[..., dict[str, Any]]] = {
+        "core_reasoning_ifeval": lambda: _eval_layer1_core_reasoning_ifeval(chat_fn),
+        "long_context_multihop": lambda: _eval_layer2_long_context_multihop(chat_fn),
+        "agentic_tool_passk": lambda: _eval_layer3_agentic_tool_passk(chat_fn, k_trials=1),
+        "calibration_truth_safety": lambda: _eval_layer5_calibration_truth_safety(chat_fn),
+        "private_canary_pareto": lambda: _eval_layer6_private_canaries(chat_fn, seed=canary_seed),
+    }
+
+    layers: dict[str, dict[str, Any]] = {}
+    for name in eval_slices:
+        runner = slice_runners.get(name)
+        if runner is None:
+            continue
+        layers[name] = runner()
+
+    overall = (
+        round(statistics.mean(float(v["score_pct"]) for v in layers.values()), 1)
+        if layers
+        else 0.0
+    )
+
+    fast_report: dict[str, Any] = {
+        "schema": SCHEMA,
+        "model": candidate_name,
+        "overall_intelligence_pct": overall,
+        "layers": layers,
+    }
+
+    gate = compare_against_baseline(
+        fast_report,
+        baseline_path=bp,
+        max_drop_pct=max_drop_pct,
+        update_baseline=False,
+    )
+
+    return {
+        "ok": True,
+        "mode": "eval",
+        "candidate_name": candidate_name,
+        "promotion_allowed": bool(gate["regression_gate_pass"]),
+        "eval_pass": bool(gate["regression_gate_pass"]),
+        "overall_eval_pct": overall,
+        "layers": layers,
+        "regression_diff_gate": gate,
+    }
+
+
 def run_self_test() -> dict[str, Any]:
     """Pure-CPU zero-network deterministic self-test (WrongAcc == 0)."""
     checks: dict[str, bool] = {}
@@ -922,6 +999,43 @@ def run_self_test() -> dict[str, Any]:
             and gate["regressed_layers"][0]["layer"] == "core_reasoning_ifeval"
         )
 
+        # --- verify_training_no_forgetting: promotion_allowed on intact mock ---
+        eval_ok = verify_training_no_forgetting(
+            _mock_chat,
+            candidate_name="test_mock",
+            baseline_path=bp,
+            max_drop_pct=2.0,
+            canary_seed=999,
+        )
+        checks["eval_no_forgetting_pass"] = (
+            eval_ok["promotion_allowed"] is True
+            and eval_ok["eval_pass"] is True
+            and eval_ok["mode"] == "eval"
+            and eval_ok["candidate_name"] == "test_mock"
+        )
+
+        # --- verify_training_no_forgetting: regression > 2% blocks promotion ---
+        def _degraded_chat(sp, up, **kw):
+            """Mock that regresses core_reasoning by returning wrong answers."""
+            resp = _mock_chat(sp, up, **kw)
+            raw = json.loads(resp["content"]) if resp.get("content", "").startswith("{") else {}
+            if "answer" in raw and ("a_5" in up or "subsets of size 3" in up or "210 items" in up):
+                raw["answer"] = -999  # deliberately wrong
+                resp["content"] = json.dumps(raw)
+            return resp
+
+        eval_fail = verify_training_no_forgetting(
+            _degraded_chat,
+            candidate_name="regressed_mock",
+            baseline_path=bp,
+            max_drop_pct=2.0,
+            canary_seed=999,
+        )
+        checks["eval_no_forgetting_regression_blocks"] = (
+            eval_fail["promotion_allowed"] is False
+            and eval_fail["eval_pass"] is False
+        )
+
     wrong = sum(1 for v in checks.values() if not v)
     return {
         "schema": f"{SCHEMA}.selftest",
@@ -932,12 +1046,22 @@ def run_self_test() -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Qwen4 6-Layer Frontier Intelligence & Regression Benchmark")
+    ap = argparse.ArgumentParser(
+        description="Qwen4 6-Layer Frontier Intelligence & Regression Benchmark",
+        epilog="Dual-mode: --mode bench (default) runs the full benchmark and may update the "
+               "baseline. --mode eval runs the fast training-loop intelligence preservation eval "
+               "(verify_training_no_forgetting) without modifying the baseline.",
+    )
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--llm-url", default=DEFAULT_LLM_URL)
     ap.add_argument("--pixel-url", default=DEFAULT_PIXEL_URL)
     ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--candidate-model", default=None,
+                    help="Override model name for eval mode (defaults to --model).")
+    ap.add_argument("--mode", choices=["bench", "eval"], default="bench",
+                    help="bench: full benchmark (may update baseline); "
+                         "eval: fast intelligence preservation eval (never modifies baseline).")
     ap.add_argument("--seed", type=int, default=20261213)
     ap.add_argument("--max-drop-pct", type=float, default=2.0)
     ap.add_argument("--update-baseline", action="store_true")
@@ -948,6 +1072,24 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+
+    if args.mode == "eval":
+        if not args.run_live:
+            print("--mode eval requires --run-live (needs a live LLM endpoint).", file=sys.stderr)
+            return 1
+        chat_fn = _make_live_chat_fn(args.llm_url, args.model)
+        candidate = args.candidate_model or args.model
+        res = verify_training_no_forgetting(
+            chat_fn,
+            candidate_name=candidate,
+            max_drop_pct=args.max_drop_pct,
+            canary_seed=args.seed,
+        )
+        # Write eval report to dedicated path (never modifies baseline)
+        eval_report_path = DEFAULT_TELEMETRY_DIR / "QWEN4_LLM_EVAL_REPORT.json"
+        _atomic_write_json(eval_report_path, res)
+        print(json.dumps(res, indent=2))
+        return 0 if res["promotion_allowed"] else 1
 
     if args.run_live:
         res = run_qwen4_llm_bench(

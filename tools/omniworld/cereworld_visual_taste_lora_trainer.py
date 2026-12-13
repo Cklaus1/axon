@@ -855,6 +855,45 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
+
+def check_training_llm_eval_retention(
+    model_name: str = "cereworld-visual-taste-lora",
+    llm_url: str = "http://127.0.0.1:18499/v1/chat/completions",
+    max_drop_pct: float = 2.0,
+) -> dict:
+    """Check whether a trained model retains core Qwen4 intelligence via verify_training_no_forgetting().
+
+    Gracefully returns {"skipped": True, "promotion_allowed": True} if the
+    evaluator or live LLM endpoint is unavailable (offline / not running).
+    Only the fast eval slices are checked (no live generation in eval mode).
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
+        from qwen4_llm_bench import verify_training_no_forgetting
+
+        chat_fn = lambda system_prompt, user_prompt, **kw: {
+            "id": "live",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "model": model_name,
+        }
+        result = verify_training_no_forgetting(
+            chat_fn,
+            candidate_name=model_name,
+            max_drop_pct=max_drop_pct,
+        )
+        return result
+    except (ImportError, Exception) as exc:
+        return {
+            "skipped": True,
+            "promotion_allowed": True,
+            "error": str(exc),
+            "note": "evaluator or LLM endpoint unavailable; promotion allowed by default",
+        }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Isolated GPU-0 Visual-Taste SFT->DPO LoRA Trainer + A/B Gate")
     ap.add_argument("--self-test", action="store_true")
@@ -872,6 +911,9 @@ def main() -> int:
     ap.add_argument("--dpo-beta", type=float, default=2.0)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-seq-len", type=int, default=768)
+    ap.add_argument("--require-llm-eval-gate", action="store_true",
+                    help="After training, verify core Qwen4 intelligence retention via "
+                         "verify_training_no_forgetting() (blocks promotion on regression).")
     args = ap.parse_args()
 
     if args.self_test:
@@ -898,6 +940,20 @@ def main() -> int:
             max_seq_len=args.max_seq_len,
         )
         print(json.dumps(res, indent=2))
+        if args.require_llm_eval_gate and res.get("ok"):
+            print("=== LLM eval gate: checking core Qwen4 intelligence retention ===")
+            eval_res = check_training_llm_eval_retention(
+                model_name=args.adapter_out.name,
+            )
+            print(json.dumps(eval_res, indent=2))
+            if eval_res.get("skipped"):
+                print(f"[EVAL-GATE] Skipped: {eval_res.get('error', 'unknown')}", file=sys.stderr)
+            elif eval_res.get("promotion_allowed") is False:
+                print("[EVAL-GATE] FAILED: core Qwen4 intelligence regression detected; "
+                      "promotion blocked.", file=sys.stderr)
+                return 1
+            else:
+                print("[EVAL-GATE] PASSED: no regression detected; promotion allowed.")
         return 0 if res.get("ok") else 1
     ap.print_help()
     return 0

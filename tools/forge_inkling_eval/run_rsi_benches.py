@@ -62,6 +62,7 @@ def run_all_rsi_benches(
     refresh_scorecard: bool = True,
     check_live_http: bool = True,
     probe_stack_live: bool = False,
+    mode: str = "bench",
 ) -> dict[str, Any]:
     telemetry_dir = forge_dir / "telemetry"
     telemetry_dir.mkdir(parents=True, exist_ok=True)
@@ -437,6 +438,7 @@ def run_all_rsi_benches(
     all_pass = metal_ok and all(bool(r.get("gate_pass", True)) for r in results.values())
     return {
         "schema": "axon.rsi_benches.summary/1",
+        "mode": mode,
         "metalbench_ok": metal_ok,
         "all_pass": all_pass,
         "gates": {k: bool(v.get("gate_pass", True)) for k, v in results.items()},
@@ -454,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe-stack-live", action="store_true", help="Enable live stack profiling probes in StackProfileBench")
     ap.add_argument("--no-scorecard", action="store_true")
     ap.add_argument("--no-live-http", action="store_true")
+    ap.add_argument("--mode", choices=["bench", "eval"], default="bench",
+                    help="bench: full benchmark run; eval: fast intelligence preservation eval only.")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -467,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         refresh_scorecard=not args.no_scorecard,
         check_live_http=not args.no_live_http,
         probe_stack_live=args.probe_stack_live,
+        mode=args.mode,
     )
     if args.json:
         print(json.dumps(summary, indent=2))
