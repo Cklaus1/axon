@@ -458,6 +458,7 @@ def collect_command_center(
             me_data = json.loads(micode_error_path.read_text(encoding="utf-8"))
             if isinstance(me_data, dict):
                 top = (me_data.get("top_signatures") or [{}])[0]
+                fleet = me_data.get("fleet") or {}
                 micode_error_info = {
                     "present": True,
                     "status": str(me_data.get("status") or "INFO"),
@@ -466,6 +467,8 @@ def collect_command_center(
                     "alert_count": me_data.get("alert_count", 0),
                     "top_signature": top.get("signature") if isinstance(top, dict) else None,
                     "top_hits": top.get("hits") if isinstance(top, dict) else 0,
+                    "fleet_failed_services": fleet.get("failed_services_total", 0),
+                    "fleet_issues": fleet.get("issues_total", 0),
                 }
         except Exception:
             micode_error_info = {"present": False}
@@ -542,7 +545,7 @@ def render_markdown(snap: dict[str, Any]) -> str:
         f"| Fusen Router | `tool_canary_ok={rt.get('tool_canary_ok')}` | `{'OK' if rt.get('tool_canary_ok') else 'WARN'}` |",
         f"| CereWorld Latest-Model Gate | `model={cw.get('expected_model')}` `post_ok={cw.get('post_chat_ok')}` `graft={cw.get('graft_loaded')}` `cfgs={cw.get('configs_aligned_count')}` | `{cw_badge}` |",
         f"| MiCode PerfBench | `bin={mp.get('binary_mb')}MB` `start={mp.get('startup_version_ms')}ms` `cpu={mp.get('harness_cpu_ms')}ms` `rss={mp.get('max_rss_mb')}MB` `kv_hit={mp.get('kv_cache_hit_ratio')}` | `{mp_badge}` |",
-        f"| MiCode Error Hunter | `traj={me.get('trajectories_scanned', 0)}` `trunc={me.get('tool_call_truncated_pct', 0.0)}%` `alerts={me.get('alert_count', 0)}` `top={me.get('top_signature') or 'none'}({me.get('top_hits', 0)})` | `{me_badge}` |",
+        f"| Fleet Error Hunter | `traj={me.get('trajectories_scanned', 0)}` `trunc={me.get('tool_call_truncated_pct', 0.0)}%` `alerts={me.get('alert_count', 0)}` `fleet_failed={me.get('fleet_failed_services', 0)}` `top={me.get('top_signature') or 'none'}({me.get('top_hits', 0)})` | `{me_badge}` |",
         f"| WeightLab Daemon | `device={wl.get('device', 'unchecked')}` `vram={wl.get('vram_allocated_mb', 0.0)}MB` `lineage={wl.get('lineage_rows', 0)}` | `{'OK' if (wl.get('ok') and str(wl.get('device', '')).startswith('cuda')) else ('OK (cpu-coexist)' if (wl.get('ok') and str(wl.get('device', '')) == 'cpu') else ('WARN' if wl.get('checked') else 'UNCHECKED'))}` |",
         f"| RLVR Contamination | `clean={rl.get('clean')}` `hits={rl.get('contamination_hits')}` | `{rl_badge}` |",
         f"| Causal Dispatch | `dispatched={cd.get('dispatched_count', cd.get('dispatched', cd.get('total', '—')))}` | `{'OK' if cd else 'MISSING'}` |",

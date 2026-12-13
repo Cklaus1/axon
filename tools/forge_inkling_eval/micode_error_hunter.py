@@ -260,12 +260,159 @@ def audit_logs(
     }
 
 
+FLEET_TARGETS: dict[str, list[tuple[str, str]]] = {
+    "megapc-wsl": [
+        ("MiRooms", "/opt/mirelay"),
+        ("MiOp", "/root/projects/op"),
+        ("MiNotes", "/root/projects/MiNotes"),
+        ("MiPoint", "/root/projects/Cklaus1-mipoint"),
+        ("MiHomes", "/root/projects/MiHomes"),
+        ("MiBot", "/root/projects/MiBot"),
+        ("micode", "/root/micode"),
+    ],
+    "evo": [],
+}
+
+
+def _audit_local_stack() -> dict[str, Any]:
+    """Read-only health & hidden-error audit for gpumaster Axon/LoopGate/CERE/MiRooms services."""
+    issues: list[dict[str, Any]] = []
+    failed_units: list[str] = []
+    try:
+        r = subprocess.run(
+            ["systemctl", "--failed", "--type=service", "--no-pager", "--no-legend"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            unit = next((p for p in parts if p.endswith(".service")), "")
+            if not unit or unit.startswith("apport-coredump") or unit == "plocate-updatedb.service":
+                continue
+            failed_units.append(unit)
+            issues.append({"host": "gpumaster", "subsystem": unit, "kind": "systemd_failed", "detail": line[:140]})
+    except Exception:
+        pass
+
+    cc_path = TELEMETRY_DIR / "RSI_COMMAND_CENTER.json"
+    if cc_path.is_file():
+        try:
+            cc = json.loads(cc_path.read_text(encoding="utf-8"))
+            cb = cc.get("compilebench") or {}
+            if cb.get("present") and int(cb.get("records") or 0) > int(cb.get("ok") or 0):
+                non_ok = int(cb.get("records") or 0) - int(cb.get("ok") or 0)
+                issues.append({
+                    "host": "gpumaster",
+                    "subsystem": "compilebench",
+                    "kind": "non_ok_records",
+                    "detail": f"{cb.get('ok')}/{cb.get('records')} OK ({non_ok} non-OK)",
+                })
+            rt = cc.get("fusen_router") or {}
+            if rt and rt.get("tool_canary_ok") is False:
+                issues.append({"host": "gpumaster", "subsystem": "fusen_router", "kind": "canary_failed", "detail": "tool_canary_ok=False"})
+            lg = cc.get("loopgate_rsi") or {}
+            if lg and str(lg.get("status") or "").lower() not in ("ok", "pass", ""):
+                issues.append({"host": "gpumaster", "subsystem": "loopgate_rsi", "kind": "non_ok_status", "detail": f"status={lg.get('status')}"})
+            mr = cc.get("metal_rsi") or {}
+            if mr and int(mr.get("wrong_acc") or 0) != 0:
+                issues.append({"host": "gpumaster", "subsystem": "axon_metal_rsi", "kind": "wrong_acc_nonzero", "detail": f"wrong_acc={mr.get('wrong_acc')}"})
+        except Exception:
+            pass
+
+    gpu1_active = _gpu1_cere_t4_active()
+    if not gpu1_active:
+        issues.append({"host": "gpumaster", "subsystem": "cere-t4.service", "kind": "gpu1_inactive", "detail": "GPU 1 prod service not active"})
+
+    return {
+        "host": "gpumaster",
+        "reachable": True,
+        "gpu1_cere_t4_active": gpu1_active,
+        "failed_services": failed_units,
+        "issue_count": len(issues),
+        "issues": issues[:12],
+    }
+
+
+def _audit_remote_host(host: str, repos: list[tuple[str, str]]) -> dict[str, Any]:
+    """Read-only SSH health & repo drift probe (fail-soft if unreachable)."""
+    repo_checks = " ".join(f'"{name}:{path}"' for name, path in repos)
+    script = f"""
+echo "HOST=$(hostname)"
+systemctl --failed --type=service --no-pager --no-legend 2>/dev/null | awk '{{for(i=1;i<=NF;i++) if($i ~ /\\.service$/) {{print "FAILED="$i; break}}}}' || true
+for spec in {repo_checks}; do
+  name="${{spec%%:*}}"; path="${{spec#*:}}"
+  if [ -d "$path/.git" ]; then
+    dirty=$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')
+    br=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
+    echo "REPO=$name|$br|$dirty|$path"
+  fi
+done
+"""
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", host, script],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+    except Exception as exc:
+        return {"host": host, "reachable": False, "error": str(exc)[:100], "failed_services": [], "repos": [], "issue_count": 0, "issues": []}
+
+    if r.returncode != 0:
+        return {"host": host, "reachable": False, "error": (r.stderr or f"ssh rc={r.returncode}").strip()[:120], "failed_services": [], "repos": [], "issue_count": 0, "issues": []}
+
+    failed_services: list[str] = []
+    repo_rows: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    for line in r.stdout.splitlines():
+        if line.startswith("FAILED="):
+            svc = line.split("=", 1)[1].strip()
+            if svc and not svc.startswith("apport-coredump") and svc != "dailyaidecheck.service":
+                failed_services.append(svc)
+                issues.append({"host": host, "subsystem": svc, "kind": "systemd_failed", "detail": f"{host}:{svc} failed"})
+        elif line.startswith("REPO="):
+            parts = line.split("=", 1)[1].split("|")
+            if len(parts) == 4:
+                name, br, dirty_s, path = parts
+                dirty = int(dirty_s) if dirty_s.isdigit() else 0
+                repo_rows.append({"name": name, "branch": br, "dirty_tracked": dirty, "path": path})
+                if dirty > 0:
+                    issues.append({"host": host, "subsystem": name, "kind": "dirty_repo", "detail": f"{dirty} modified tracked file(s) in {path}"})
+    return {
+        "host": host,
+        "reachable": True,
+        "failed_services": failed_services,
+        "repos": repo_rows,
+        "issue_count": len(issues),
+        "issues": issues[:12],
+    }
+
+
+def audit_fleet(*, include_remote: bool = True) -> dict[str, Any]:
+    hosts: list[dict[str, Any]] = [_audit_local_stack()]
+    if include_remote:
+        for host, repos in FLEET_TARGETS.items():
+            hosts.append(_audit_remote_host(host, repos))
+    total_failed = sum(len(h.get("failed_services") or []) for h in hosts)
+    total_issues = sum(int(h.get("issue_count") or 0) for h in hosts)
+    return {
+        "hosts": hosts,
+        "failed_services_total": total_failed,
+        "issues_total": total_issues,
+    }
+
+
 def render_audit_markdown(audit: dict[str, Any]) -> str:
+    fleet = audit.get("fleet") or {}
     lines = [
-        "# MiCode Hidden-Error Audit (Error-Hunter RSI Loop)",
+        "# MiCode & Fleet Hidden-Error Audit (Error-Hunter RSI Loop)",
         "",
         f"- **Updated (UTC):** `{audit['ts_utc']}` | **Window:** `{audit['window_hours']}h` | **Status:** `{audit['status']}`",
-        f"- **Scanned:** `trajectories={audit['trajectories_scanned']}` | `micode_runs={audit['receipts_scanned']}` | `local_resolution={audit.get('local_resolution_pct')}%` | `tool_call_truncated={audit['tool_call_truncated_runs']} ({audit['tool_call_truncated_pct']}%)`",
+        f"- **MiCode Scanned:** `trajectories={audit['trajectories_scanned']}` | `micode_runs={audit['receipts_scanned']}` | `local_resolution={audit.get('local_resolution_pct')}%` | `tool_call_truncated={audit['tool_call_truncated_runs']} ({audit['tool_call_truncated_pct']}%)`",
+        f"- **Fleet Health:** `failed_services={fleet.get('failed_services_total', 0)}` | `stack_issues={fleet.get('issues_total', 0)}`",
+        "",
+        "## MiCode Top Error Signatures",
         "",
         "| Signature | Hits | Runs Affected | Rate | Sample |",
         "|---|---:|---:|---:|---|",
@@ -277,6 +424,11 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
         )
     if not audit.get("top_signatures"):
         lines.append("| *(none)* | 0 | 0 | 0.0% | clean window |")
+    if fleet.get("hosts"):
+        lines.extend(["", "## Fleet Host & Active-Repo Health (`gpumaster` · `megapc-wsl` · `evo`)", "", "| Host | Reachable | Failed Services | Issues |", "|---|---|---|---:|"])
+        for h in fleet["hosts"]:
+            svcs = ", ".join(h.get("failed_services") or []) or "none"
+            lines.append(f"| `{h['host']}` | `{h.get('reachable')}` | `{svcs}` | {h.get('issue_count', 0)} |")
     af = audit.get("auto_fix")
     if af:
         lines.extend(["", f"- **Auto-Fix Action:** `{json.dumps(af, sort_keys=True)}`"])
@@ -497,6 +649,7 @@ def main() -> int:
     ap.add_argument("--write", action="store_true", help="Write MICODE_ERROR_AUDIT.{json,md}")
     ap.add_argument("--auto-fix", action="store_true", help="Attempt guarded micode-first auto-fix on top recurring alert")
     ap.add_argument("--dry-run", action="store_true", help="Dry-run auto-fix selection without mutating repos")
+    ap.add_argument("--no-remote", action="store_true", help="Skip SSH fleet probes (megapc-wsl, evo)")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests")
     args = ap.parse_args()
 
@@ -506,6 +659,9 @@ def main() -> int:
         return 0 if res.wasSuccessful() else 1
 
     audit = audit_logs(window_hours=args.window_hours)
+    audit["fleet"] = audit_fleet(include_remote=not args.no_remote)
+    if (audit["fleet"].get("failed_services_total") or 0) > 0 and audit["status"] == "OK":
+        audit["status"] = "WARN"
     if args.auto_fix:
         audit["auto_fix"] = attempt_guarded_autofix(audit, dry_run=args.dry_run)
     if args.write:
