@@ -1063,7 +1063,7 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
     <div class="stat-row"><span>FPS / Triangles</span><span id="perfStat">60 fps</span></div>
     <div class="stat-row"><span>Active Zone</span><span id="zoneStat">Emerald Sanctum</span></div>
     <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
-    <div class="stat-row"><span>WorldPack</span><select id="worldSel" onchange="switchWorldPack(this.value)" style="background:#081624;color:#4fffe0;border:1px solid rgba(46,232,200,.35);border-radius:5px;font-size:10px;padding:2px 5px;max-width:140px;"><option value="aethergate_frontier">Aethergate Frontier</option><option value="sunset_speedway">Sunset Speedway</option><option value="zen_sanctuary">Zen Sanctuary</option><option value="taste_arena">Taste Arena (Hot or Not)</option></select></div>
+    <div class="stat-row"><span>WorldPack</span><select id="worldSel" onchange="switchWorldPack(this.value)" style="background:#081624;color:#4fffe0;border:1px solid rgba(46,232,200,.35);border-radius:5px;font-size:10px;padding:2px 5px;max-width:140px;"><option value="aethergate_frontier">Aethergate Frontier</option><option value="sunset_speedway">Sunset Speedway</option><option value="zen_sanctuary">Zen Sanctuary</option><option value="taste_arena">Taste Arena (Hot or Not)</option><option value="neon_harbor">Neon Harbor</option><option value="sunken_catacombs">Sunken Rift Catacombs</option></select></div>
     <div class="stat-row"><span>A/B Cohort</span><span id="worldExpStat" style="color:#fcd34d;font-size:10px;">default</span></div>
     <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
     <div class="merkle" id="merkle">Merkle: syncing...</div>

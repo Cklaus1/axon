@@ -225,7 +225,9 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
         {
             "world_id": "aethergate_frontier",
             "title": "Aethergate Frontier",
-            "description": "Full 4-district living world with Emerald Sanctum, UV-textured Mel & Crimson GT, survival building, rumors, WFC dungeons & Ghost Futures.",
+            "genre": "high_fantasy_rpg",
+            "thumbnail_url": "/v1/media/files/thumb_aethergate_frontier.jpg",
+            "description": "Explore a sprawling fantasy realm of four living districts: the sacred Emerald Sanctum, the radiant city of Aurelia, the Starlight Observatory, the bustling Ironhaven Bazaar, and the gladiator grounds of the Obsidian Arena.",
             "default_atmos_idx": 0,
             "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
             "zones": [
@@ -259,7 +261,9 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
         {
             "world_id": "sunset_speedway",
             "title": "Sunset Speedway",
-            "description": "Golden-hour driving showcase framed on the UV-textured Crimson GT Coupe with warm amber HUD and streamlined racing controls.",
+            "genre": "arcade_motorsport",
+            "thumbnail_url": "/v1/media/files/thumb_sunset_speedway.jpg",
+            "description": "Race the Crimson GT Coupe along a sun-drenched coastal circuit at golden hour, drifting past the ocean through sweeping turns and a glowing start-finish straight.",
             "default_atmos_idx": 1,
             "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
             "zones": [
@@ -300,7 +304,9 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
         {
             "world_id": "zen_sanctuary",
             "title": "Zen Sanctuary",
-            "description": "Minimalist peaceful architectural builder & exploration world — zero combat clutter, serene sky-blue theme, survival building enabled.",
+            "genre": "cozy_ghibli_zen",
+            "thumbnail_url": "/v1/media/files/thumb_zen_sanctuary.jpg",
+            "description": "Wander a tranquil sakura dawn temple grounds: a tiered pagoda rises above a vermilion Torii gate, koi drift through a mirror-still pond, and a peaceful building awaits your quiet touch.",
             "default_atmos_idx": 0,
             "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
             "zones": [
@@ -337,7 +343,9 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
         {
             "world_id": "taste_arena",
             "title": "Taste Arena (Hot or Not)",
-            "description": "Playable 3D Taste Gallery: compare soundtracks, 2-4 rotating 3D characters, sculpted landmarks, and VFX styles to earn Gold, XP, and train CereWorld Taste TKG.",
+            "genre": "arcade_minigame",
+            "thumbnail_url": "/v1/media/files/thumb_taste_arena.jpg",
+            "description": "Step into the 3D Taste Gallery: compare soundtracks, rotating characters, sculpted landmarks, and visual effects to win votes and climb the Critic Leaderboard.",
             "default_atmos_idx": 0,
             "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
             "ui": {
@@ -369,6 +377,88 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
             },
             "entities": [],
             "spawn_catalog": ["avatar", "crystal"],
+        },
+        {
+            "world_id": "neon_harbor",
+            "title": "Neon Harbor",
+            "genre": "scifi_cyberpunk",
+            "thumbnail_url": "/v1/media/files/thumb_neon_harbor.jpg",
+            "description": "Drive a rain-slicked cyberpunk skyline: holo-barges glide between mega-towers while neon billboards bleed cyan and magenta across wet asphalt and harbor cranes.",
+            "default_atmos_idx": 4,
+            "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
+            "zones": [
+                {"id": "sanctum", "label": "Harbor Core", "target": [0, 2.0, 0], "yaw": 0.08, "pitch": 0.24, "dist": 12.5},
+                {"id": "arena", "label": "Skyline Loop", "target": [24, 2.0, 0], "yaw": 1.25, "pitch": 0.30, "dist": 16.5},
+                {"id": "bazaar", "label": "Night Market", "target": [-24, 2.0, 0], "yaw": -1.1, "pitch": 0.28, "dist": 14.5},
+            ],
+            "ui": {
+                "accent": "#22d3ee",
+                "panel_bg": "rgba(6,14,24,.86)",
+                "hud_density": "standard",
+                "portrait_engine": "zimage_turbo",
+                "brand_label": "NEON HARBOR",
+            },
+            "camera_modes": {
+                "allowed": ["3rd_person", "1st_person", "free_orbit"],
+                "default": "3rd_person",
+            },
+            "camera_framing": {"target": [0, 2.0, 0], "yaw": 0.08, "pitch": 0.24, "dist": 12.5},
+            "feature_flags": {
+                **DEFAULT_FEATURE_FLAGS,
+                "survival_building": False,
+                "epistemic_rumors": False,
+                "wfc_dungeon": False,
+                "ghost_futures": True,
+                "vehicle_driving": True,
+                "prompt_bar": True,
+            },
+            "assets": {
+                "mel_hero": "/v1/media/files/melete_guardian_hero.glb",
+                "starter_car": "/v1/media/files/crimson_coupe_hero.glb",
+            },
+            "entities": [
+                {"id": "starter_car", "name": "Crimson GT Coupe", "kind": "car", "position": [4.6, 0.0, 8.2], "asset": "starter_car", "drivable": True},
+            ],
+            "spawn_catalog": ["car", "boat", "tower", "portal", "crystal", "avatar"],
+        },
+        {
+            "world_id": "sunken_catacombs",
+            "title": "Sunken Rift Catacombs",
+            "genre": "horror_dungeon",
+            "thumbnail_url": "/v1/media/files/thumb_sunken_catacombs.jpg",
+            "description": "Descend into torchlit gothic stone crypts where braziers flicker across carved columns, purple fog drifts over a sunken rift, and an amethyst obelisk hums with ancient power.",
+            "default_atmos_idx": 3,
+            "atmosphere": ["Emerald Night", "Golden Sunset", "Cyber Storm"],
+            "zones": [
+                {"id": "sanctum", "label": "Crypt Floor", "target": [0, 2.0, 0], "yaw": 0.08, "pitch": 0.24, "dist": 11.8},
+                {"id": "observatory", "label": "Rift Obelisk", "target": [0, 3.0, -11.5], "yaw": 0.35, "pitch": 0.28, "dist": 14.0},
+            ],
+            "ui": {
+                "accent": "#a855f7",
+                "panel_bg": "rgba(12,6,20,.88)",
+                "hud_density": "minimal",
+                "portrait_engine": "zimage_turbo",
+                "brand_label": "SUNKEN CATACOMBS",
+            },
+            "camera_modes": {
+                "allowed": ["3rd_person", "1st_person", "free_orbit"],
+                "default": "3rd_person",
+            },
+            "camera_framing": {"target": [0, 2.0, 0], "yaw": 0.08, "pitch": 0.24, "dist": 11.8},
+            "feature_flags": {
+                **DEFAULT_FEATURE_FLAGS,
+                "survival_building": False,
+                "epistemic_rumors": True,
+                "wfc_dungeon": True,
+                "ghost_futures": False,
+                "vehicle_driving": False,
+                "prompt_bar": True,
+            },
+            "assets": {
+                "mel_hero": "/v1/media/files/melete_guardian_hero.glb",
+            },
+            "entities": [],
+            "spawn_catalog": ["crystal", "portal", "avatar"],
         },
     ]
     return {p["world_id"]: validate_worldpack(p) for p in raw_packs}
@@ -473,6 +563,8 @@ class WorldPackStore:
                 "title": pack["title"],
                 "description": pack.get("description", ""),
                 "accent": pack["ui"].get("accent", "#2dd4bf"),
+                "genre": pack.get("genre", "high_fantasy_rpg"),
+                "thumbnail_url": pack.get("thumbnail_url", f"/v1/media/files/thumb_{wid}.jpg"),
                 "source": "builtin",
                 "merkle_root": pack["merkle_root"],
                 "config_url": f"/v1/worlds/{wid}/config.json",
@@ -489,6 +581,8 @@ class WorldPackStore:
                         "title": pack["title"],
                         "description": pack.get("description", ""),
                         "accent": pack["ui"].get("accent", "#2dd4bf"),
+                        "genre": pack.get("genre", "high_fantasy_rpg"),
+                        "thumbnail_url": pack.get("thumbnail_url", f"/v1/media/files/thumb_{wid}.jpg"),
                         "source": "custom",
                         "merkle_root": pack["merkle_root"],
                         "config_url": f"/v1/worlds/{wid}/config.json",

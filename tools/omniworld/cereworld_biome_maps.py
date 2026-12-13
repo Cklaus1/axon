@@ -111,8 +111,9 @@ function _setFantasyVisibility(fantasyRefs, visible){
 
 export function resolveBiomeTheme(worldId, themeId){
   const t = String(themeId || '').trim().toLowerCase();
-  if (t === 'modern_racing' || t === 'zen_historical' || t === 'cyberpunk_scifi' || t === 'high_fantasy') return t;
+  if (t === 'modern_racing' || t === 'zen_historical' || t === 'cyberpunk_scifi' || t === 'high_fantasy' || t === 'gothic_catacombs') return t;
   const w = String(worldId || '').trim().toLowerCase();
+  if (w.includes('catacomb') || w.includes('crypt') || w.includes('dungeon') || w.includes('horror') || w.includes('rift')) return 'gothic_catacombs';
   if (w.includes('speedway') || w.includes('racing') || w.includes('drift')) return 'modern_racing';
   if (w.includes('zen') || w.includes('sanctuary') || w.includes('shrine')) return 'zen_historical';
   if (w.includes('cyber') || w.includes('neon') || w.includes('scifi') || w.includes('orbital')) return 'cyberpunk_scifi';
@@ -843,6 +844,61 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   });
 }
 
+function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
+  // Obsidian stone circular crypt floor
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x14101a, roughness: 0.78, metalness: 0.08 });
+  const floor = new THREE.Mesh(new THREE.CylinderGeometry(22, 23, 0.3, 40), stoneMat);
+  floor.position.y = 0.08;
+  floor.receiveShadow = true;
+  root.add(floor);
+
+  // 12 InstancedMesh carved Gothic crypt columns at r=12.5
+  const colMat = new THREE.MeshStandardMaterial({ color: 0x1b1622, roughness: 0.72 });
+  const cols = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.55, 0.7, 6.5, 7), colMat, 12);
+  const m4 = new THREE.Matrix4();
+  for (let i = 0; i < 12; i++){
+    const a = (i / 12) * Math.PI * 2;
+    m4.setPosition(Math.cos(a) * 12.5, 3.25, Math.sin(a) * 12.5);
+    cols.setMatrixAt(i, m4);
+  }
+  cols.instanceMatrix.needsUpdate = true;
+  cols.castShadow = true;
+  root.add(cols);
+
+  // Warm flickering orange/crimson brazier flames on columns (InstancedMesh spheres)
+  const brazMat = new THREE.MeshBasicMaterial({ color: 0xff5a1f });
+  const braz = new THREE.InstancedMesh(new THREE.SphereGeometry(0.32, 8, 6), brazMat, 12);
+  for (let i = 0; i < 12; i++){
+    const a = (i / 12) * Math.PI * 2;
+    m4.setPosition(Math.cos(a) * 12.5, 6.9, Math.sin(a) * 12.5);
+    braz.setMatrixAt(i, m4);
+  }
+  braz.instanceMatrix.needsUpdate = true;
+  root.add(braz);
+
+  // Central Sunken Rift Amethyst Obelisk at (0, y, -11.5)
+  const obelisk = new THREE.Group();
+  obelisk.position.set(0, groundHeightAt(0, -11.5), -11.5);
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.1, 2.2), stoneMat);
+  plinth.position.y = 0.55;
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(1.5), new THREE.MeshStandardMaterial({ color: 0x7c3aed, roughness: 0.28, metalness: 0.55, emissive: 0x4c1d95 }));
+  gem.position.y = 3.1;
+  const glow = new THREE.PointLight(0xa855f7, 2.1, 26);
+  glow.position.y = 3.4;
+  obelisk.add(plinth, gem, glow);
+  root.add(obelisk);
+
+  // Low-hanging purple-slate crypt fog glow discs
+  const fogMat = new THREE.MeshBasicMaterial({ color: 0x3b2a4d, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide });
+  for (let i = 0; i < 5; i++){
+    const a = (i / 5) * Math.PI * 2 + 0.6;
+    const d = new THREE.Mesh(new THREE.CircleGeometry(6.5, 20), fogMat);
+    d.rotation.x = -Math.PI / 2;
+    d.position.set(Math.cos(a) * 15, 0.45 + i * 0.2, Math.sin(a) * 15);
+    root.add(d);
+  }
+}
+
 export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeId, fantasyRefs){
   if (_activeBiomeGroup && scene) {
     scene.remove(_activeBiomeGroup);
@@ -871,6 +927,10 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
       _buildModernRacingBiome(THREE, root, groundHeightAt);
     } else if (theme === 'zen_historical') {
       _buildZenHistoricalBiome(THREE, root, groundHeightAt);
+    } else if (theme === 'cyberpunk_scifi') {
+      _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt);
+    } else if (theme === 'gothic_catacombs') {
+      _buildGothicCatacombsBiome(THREE, root, groundHeightAt);
     } else {
       _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt);
     }
