@@ -460,6 +460,7 @@ def run_precommit_visual_gate(
                 time.sleep(0.8)
                 png = cdp.screenshot_png()
                 probes_js = cdp.eval_js("window.__cereTasteProbes ? window.__cereTasteProbes() : null")
+                col_probe = cdp.eval_js("window.__cereCollisionProbe ? window.__cereCollisionProbe() : null")
                 errs = list(cdp.console_errors) + list(cdp.exceptions)
             finally:
                 cdp.close()
@@ -480,6 +481,14 @@ def run_precommit_visual_gate(
     failures: list[str] = []
     if errs:
         failures.append(f"console_errors={len(errs)}: {errs[:2]}")
+    if isinstance(col_probe, dict):
+        stacked = int(col_probe.get("stackedAvatarPairs") or 0)
+        if stacked > 0:
+            failures.append(f"stacked_avatars={stacked}")
+        if world == "aethergate_frontier":
+            for k_chk in ("testColumnBlocked", "testBuildingBlocked", "testAvatarBlocked"):
+                if not col_probe.get(k_chk):
+                    failures.append(f"collision_probe_failed:{k_chk}")
     sp_gap = float(res5d["probes"]["spatial_3d"]["max_ground_gap_m"])
     if sp_gap > max_ground_gap_m:
         failures.append(f"max_ground_gap_m={sp_gap} > {max_ground_gap_m}")
@@ -517,6 +526,7 @@ def run_precommit_visual_gate(
         "wall_s": round(time.perf_counter() - t0, 2),
         "world": world,
         "console_errors": len(errs),
+        "collision_probe": col_probe if isinstance(col_probe, dict) else None,
         "scores_10": res5d["scores_10"],
         "failures": failures,
         "measured_defects": res5d["measured_defects"][:6],

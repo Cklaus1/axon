@@ -478,6 +478,51 @@ def blind_ab_visual_match(
     }
 
 
+def judge_visual_pair_pixel_lora_v4(
+    challenger_img_path: Path,
+    anchor_img_path: Path,
+    *,
+    domain: str = "visuals_aethergate",
+    anchor_elo: float = 1950.0,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Invoke our promoted GPU-0 Pixel-Native Multimodal Visual-Taste LoRA v4 judge."""
+    assert_safe_target(challenger_img_path)
+    assert_safe_target(anchor_img_path)
+    script = Path(__file__).resolve().parent / "cereworld_multimodal_taste_lora_v4.py"
+    gpu_q = Path("/home/cklaus/projects/aicoding/cere/ai-cere/scripts/live/gpu_queue.py")
+    py_bin = Path("/opt/cere-layerb-venv/bin/python")
+    peft_site = "/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/lib/python3.12/site-packages"
+    if not (script.is_file() and gpu_q.is_file() and py_bin.is_file()):
+        return {"ok": False, "judge": "pixel_native_lora_v4", "error": "runtime_missing"}
+    cmd = [
+        "/usr/bin/python3", str(gpu_q),
+        "--lock", "/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock",
+        "--class", "short", "--",
+        "timeout", str(int(min(540, max(60, timeout_s)))),
+        "env", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES=0",
+        f"PYTHONPATH={peft_site}",
+        str(py_bin), str(script),
+        "--judge-pair", str(challenger_img_path), str(anchor_img_path),
+        "--domain", domain,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 15)
+        parsed = _parse_json_from_llm(proc.stdout or "")
+        if proc.returncode == 0 and parsed.get("ok"):
+            parsed["anchor_elo"] = float(anchor_elo)
+            parsed["anchor_name"] = Path(anchor_img_path).name
+            return parsed
+        return {
+            "ok": False,
+            "judge": "pixel_native_lora_v4",
+            "rc": proc.returncode,
+            "error": (proc.stderr or proc.stdout or "")[-300:],
+        }
+    except Exception as exc:
+        return {"ok": False, "judge": "pixel_native_lora_v4", "error": str(exc)[:240]}
+
+
 def blind_ab_visual_match_neon(
     *,
     domain: str,

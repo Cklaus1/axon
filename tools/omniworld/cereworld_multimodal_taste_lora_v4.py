@@ -732,10 +732,104 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
+def judge_pair_multimodal_lora_v4(
+    challenger_img: str | Path,
+    anchor_img: str | Path,
+    *,
+    domain: str = "visuals_aethergate",
+    criteria: str = "AAA lighting, PBR materials, animation clarity, silhouette, HUD contrast",
+    adapter_dir: Path = DEFAULT_ADAPTER_OUT,
+    base_model_dir: Path = DEFAULT_MODEL_DIR,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Run live GPU-0 pixel-native Blind A/B visual taste audit with promoted LoRA v4."""
+    c_path = Path(challenger_img)
+    a_path = Path(anchor_img)
+    assert_gpu0_only(device, [c_path, a_path, adapter_dir, base_model_dir])
+    if not c_path.is_file() or not a_path.is_file():
+        return {"ok": False, "schema": SCHEMA, "error": "missing challenger_img or anchor_img"}
+    if not Path(adapter_dir).is_dir():
+        return {"ok": False, "schema": SCHEMA, "error": f"adapter_dir not found: {adapter_dir}"}
+
+    import torch
+    from peft import PeftModel  # type: ignore
+    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration  # type: ignore
+
+    t0 = time.perf_counter()
+    dev = torch.device(device)
+    processor = AutoProcessor.from_pretrained(str(base_model_dir), trust_remote_code=True)
+    base = Qwen3_5ForConditionalGeneration.from_pretrained(
+        str(base_model_dir),
+        torch_dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        trust_remote_code=True,
+    ).to(dev)
+    model = PeftModel.from_pretrained(base, str(adapter_dir))
+    model.eval()
+
+    prompt = (
+        f"Blind A/B Pixel Audit — Domain: {domain}\n"
+        f"Image A (first image): Frozen Gold Reference | Image B (second image): CereWorld Challenger.\n"
+        f"Criteria: {criteria}\n"
+        'Inspect actual pixels and return strict compact JSON: '
+        '{"winner":"A|B|TIE","margin":"clear|slight|tie","challenger_score":0.0-1.0,'
+        '"challenger_defects":[...],"challenger_fixes":[...]}.'
+    )
+    p_in, p_len = _build_mm_inputs(processor, [str(a_path), str(c_path)], prompt, None)
+    batch = _move_inputs_to_device(p_in, dev)
+    tok = processor.tokenizer
+    eos_ids = [int(tok.eos_token_id)] if tok.eos_token_id is not None else []
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    if isinstance(im_end, int) and im_end >= 0 and im_end not in eos_ids:
+        eos_ids.append(im_end)
+
+    with torch.no_grad():
+        out_ids = model.generate(
+            **batch,
+            max_new_tokens=240,
+            do_sample=False,
+            use_cache=True,
+            repetition_penalty=1.08,
+            pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+            eos_token_id=eos_ids or None,
+        )
+    raw_txt = tok.decode(out_ids[0, p_len:], skip_special_tokens=True).strip()
+    parsed = parse_json_object(raw_txt)
+    winner = str(parsed.get("winner") or "TIE").strip().upper()
+    if winner not in ("A", "B", "TIE"):
+        winner = "TIE"
+    margin = str(parsed.get("margin") or "slight").strip().lower()
+    if margin not in ("clear", "slight", "tie"):
+        margin = "slight"
+    try:
+        ch_score = max(0.0, min(1.0, float(parsed.get("challenger_score"))))
+    except Exception:
+        ch_score = 0.0 if winner == "A" else (1.0 if winner == "B" else 0.5)
+    defects = [str(x).strip() for x in (parsed.get("challenger_defects") or []) if str(x).strip()][:4]
+    fixes = [str(x).strip() for x in (parsed.get("challenger_fixes") or []) if str(x).strip()][:4]
+
+    return {
+        "ok": bool(parsed),
+        "schema": SCHEMA,
+        "judge": "pixel_native_lora_v4",
+        "domain": domain,
+        "challenger_img": str(c_path),
+        "anchor_img": str(a_path),
+        "winner": winner,
+        "margin": margin,
+        "challenger_score": round(ch_score, 3),
+        "challenger_defects": defects,
+        "challenger_fixes": fixes,
+        "raw_text": raw_txt[:600],
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Pixel-Native Multimodal Visual-Taste LoRA v4 Trainer (GPU-0 only)")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU self-test (WrongAcc==0)")
     ap.add_argument("--train", action="store_true", help="Train Pixel-Native Multimodal LoRA v4 on GPU-0")
+    ap.add_argument("--judge-pair", nargs=2, metavar=("CHALLENGER_IMG", "ANCHOR_IMG"), help="Run live pixel-native LoRA v4 Blind A/B judge on two images")
+    ap.add_argument("--domain", type=str, default="visuals_aethergate")
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--sft-epochs", type=int, default=2)
@@ -751,6 +845,17 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
+
+    if args.judge_pair:
+        res = judge_pair_multimodal_lora_v4(
+            args.judge_pair[0],
+            args.judge_pair[1],
+            domain=args.domain,
+            adapter_dir=Path(args.adapter_out),
+            device=args.device,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.train:
         res = train_multimodal_visual_taste_lora_v4(
