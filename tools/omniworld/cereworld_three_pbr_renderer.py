@@ -2882,12 +2882,25 @@ window.rpgFight = async function(enemyId, skillId){
     goalTarget = [0.5 * (playerX + toV.x), Math.max(playerY, toV.y) + 1.35, 0.5 * (playerZ + toV.z)];
   }
   const fromV = new THREE.Vector3(playerX, playerY + 1.15, playerZ);
-  const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0xfacc15 : 0xff7b1a);
-  spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, vfxCol);
-  spawnSlashArcVfx(new THREE.Vector3(playerX, playerY + 0.25, playerZ), playerRotY + 0.42, 0xfde047);
-  spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), isSpell ? 0x38f8ff : 0xffaa2b);
-  spawnHitSparksVfx(toV, vfxCol);
-  if (typeof spawnShockwaveVfx === 'function') spawnShockwaveVfx(toV, vfxCol);
+  const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0x34d399 : 0xff7b1a);
+  if (sk === 'emerald_mend') {
+    const selfV = new THREE.Vector3(playerX, playerY, playerZ);
+    spawnSlashArcVfx(selfV, playerRotY, 0x34d399);
+    spawnHitSparksVfx(selfV, 0x34d399, true);
+    spawnFloatingDamage(selfV, '+95 HP', 'heal');
+  } else if (sk === 'star_bolt') {
+    spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), 0x38bdf8);
+    setTimeout(() => spawnSpellProjectileVfx(fromV.clone().add(new THREE.Vector3(0.3, 0.2, 0)), toV.clone().add(new THREE.Vector3(0, 1.25, 0)), 0xa855f7), 110);
+    spawnHitSparksVfx(toV, 0x38bdf8, true);
+  } else if (sk === 'aether_slash') {
+    spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, 0x2dd4bf);
+    spawnSlashArcVfx(new THREE.Vector3(playerX, playerY + 0.28, playerZ), playerRotY + 0.45, 0xfde047);
+    spawnHitSparksVfx(toV, 0x2dd4bf, true);
+  } else {
+    spawnSlashArcVfx(new THREE.Vector3(playerX, playerY, playerZ), playerRotY, 0xff9f1c);
+    spawnSlashArcVfx(new THREE.Vector3(playerX, playerY + 0.18, playerZ), playerRotY - 0.35, 0xfef08a);
+    spawnHitSparksVfx(toV, 0xff7b1a, true);
+  }
   if (combatFlashLight) { combatFlashLight.position.set(toV.x, toV.y + 1.8, toV.z); combatFlashLight.color.setHex(vfxCol); combatFlashLight.intensity = 4.2; }
   camShake = 0.24;
   const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: sk }) });
@@ -3737,13 +3750,14 @@ const RARITY_HEX = { common: 0xe2e8f0, uncommon: 0x4ade80, rare: 0x38bdf8, epic:
 window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){
   const col = RARITY_HEX[String(rarity || 'rare').toLowerCase()] || 0x38bdf8;
   const g = new THREE.Group();
+  x = Number(x) + 2.6; z = Number(z) + 1.5;
   const y = groundHeightAt(x, z);
   g.position.set(x, y, z);
   const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.14, 0.36, 6.2, 10, 1, true),
-    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+    new THREE.CylinderGeometry(0.04, 0.12, 2.0, 10, 1, true),
+    new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
   );
-  beam.position.y = 3.1;
+  beam.position.y = 1.0;
   const gem = new THREE.Mesh(
     new THREE.OctahedronGeometry(0.32, 0),
     new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.9, roughness: 0.2, metalness: 0.7 })
@@ -3759,6 +3773,7 @@ window.spawnLootBeam3D = function(x, z, label, rarity, itemSpec){
   g.traverse(o => { o.userData.lootDrop = drop; });
   scene.add(g);
   _activeLootBeams.push(drop);
+  while (_activeLootBeams.length > 2) { const old = _activeLootBeams.shift(); if (old && old.group) scene.remove(old.group); }
   return drop;
 };
 window.pickupLootBeam3D = function(drop){
@@ -3881,7 +3896,7 @@ const tmpCam = new THREE.Vector3(), tmpLook = new THREE.Vector3();
 
 function animate(now){
   requestAnimationFrame(animate);
-  const rawDt = Math.min(0.05, (now - lastT) / 1000);
+  const rawDt = Math.min(0.25, (now - lastT) / 1000);
   lastT = now;
   if (_hitstopTimer > 0) {
     _hitstopTimer = Math.max(0, _hitstopTimer - rawDt);

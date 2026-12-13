@@ -160,6 +160,18 @@ def _check_visible_overlaps(cdp: MinimalCDPClient, selectors: list[str]) -> dict
     ) or {"overlaps": 0, "pairs": [], "occPct": 0.0}
 
 
+def _grab_fast_canvas_jpeg(cdp: MinimalCDPClient) -> bytes:
+    """Zero-stall canvas JPEG capture: bypasses the CDP compositor entirely
+    by reading the live WebGL canvas buffer straight into a base64 JPEG."""
+    data_url = cdp.eval_js(
+        "(() => { const c = document.getElementById('canvas');"
+        "return c && c.toDataURL ? c.toDataURL('image/jpeg', 0.86) : ''; })()"
+    )
+    if isinstance(data_url, str) and data_url.startswith("data:image/jpeg;base64,"):
+        return base64.b64decode(data_url.split(",", 1)[1])
+    return cdp.screenshot_png()
+
+
 def _capture_motion_burst(
     cdp: MinimalCDPClient,
     actions: list[tuple[str, Any]],
@@ -168,7 +180,7 @@ def _capture_motion_burst(
     """Capture a burst of real WebGL2 frames while executing keyboard or JS actions.
 
     Each entry in `actions` is a tuple `('key', ('w', 0.32))` or `('js', '...')`.
-    Uses fast JPEG CDP capture to avoid blocking on SwiftShader rAF.
+    Uses fast canvas.toDataURL JPEG capture (zero compositor stall) with screenshot_png fallback.
     """
     frames: list[bytes] = []
     for kind, arg in actions:
@@ -181,10 +193,9 @@ def _capture_motion_burst(
             pass
         time.sleep(interval_s)
         try:
-            res_ss = cdp.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 85})
-            raw = base64.b64decode(res_ss.get('data', '')) if isinstance(res_ss, dict) and res_ss.get('data') else cdp.screenshot_png()
-            if raw and len(raw) > 100:
-                frames.append(raw)
+            frame = _grab_fast_canvas_jpeg(cdp)
+            if frame and len(frame) > 100:
+                frames.append(frame)
         except Exception:
             pass
     return frames

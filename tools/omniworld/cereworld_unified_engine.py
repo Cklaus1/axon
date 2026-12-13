@@ -535,10 +535,19 @@ body.mobile-mode #mobileTouchHud{display:block}
 }
 body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !important}
 #desktopSkillOrbs{position:fixed;right:14px;bottom:52px;z-index:22;display:flex;gap:7px}
-#desktopSkillOrbs button{position:relative;width:38px;height:38px;border-radius:50%;border:1.5px solid rgba(255,255,255,0.22);background:rgba(10,20,36,0.62);backdrop-filter:blur(8px);color:#e0f2fe;font-size:14px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 3px 10px rgba(0,0,0,0.4);transition:box-shadow .12s,border-color .12s,transform .1s}
+#desktopSkillOrbs button{position:relative;width:46px;height:46px;border-radius:50%;border:1.5px solid rgba(251,191,36,0.55);background:rgba(10,20,36,0.62);backdrop-filter:blur(8px);color:#e0f2fe;font-size:18px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.5);transition:box-shadow .12s,border-color .12s,transform .1s}
+#desktopSkillOrbs button:nth-child(1){background:linear-gradient(135deg,rgba(220,38,38,0.82),rgba(217,119,6,0.82))}
+#desktopSkillOrbs button:nth-child(2){background:linear-gradient(135deg,rgba(14,165,233,0.82),rgba(124,58,237,0.82))}
+#desktopSkillOrbs button:nth-child(3){background:linear-gradient(135deg,rgba(16,185,129,0.82),rgba(13,148,136,0.82))}
+#desktopSkillOrbs button:nth-child(4){background:linear-gradient(135deg,rgba(245,158,11,0.78),rgba(30,41,59,0.88))}
 #desktopSkillOrbs button:hover{border-color:#5eead4;box-shadow:0 0 12px rgba(94,234,212,0.6);transform:translateY(-2px)}
 #desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
 body.mobile-mode #desktopSkillOrbs{display:none}
+body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none !important}
+#gameHudPill{background:linear-gradient(180deg,rgba(10,18,32,0.92),rgba(6,11,22,0.96));border:1px solid rgba(251,191,36,0.42)}
+#gameHudPill .gh-hp-bar{height:10px;width:118px;border:1px solid rgba(251,191,36,0.5)}
+#driveBar.visible{background:linear-gradient(180deg,rgba(8,14,26,0.94),rgba(5,10,20,0.97));border:1.5px solid rgba(56,189,248,0.58);box-shadow:0 10px 30px rgba(0,0,0,0.6)}
+#driveSpeed{font-size:21px;font-weight:900;color:#38bdf8;letter-spacing:0.03em}
 @media (max-width:900px){#desktopSkillOrbs{display:none}}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important}

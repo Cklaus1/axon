@@ -196,6 +196,18 @@ def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = N
         return 0, {"error": str(exc)}
 
 
+def _grab_fast_canvas_jpeg(cdp: MinimalCDPClient) -> bytes:
+    """Zero-stall canvas JPEG capture: bypasses the CDP compositor entirely
+    by reading the live WebGL canvas buffer straight into a base64 JPEG."""
+    data_url = cdp.eval_js(
+        "(() => { const c = document.getElementById('canvas');"
+        "return c && c.toDataURL ? c.toDataURL('image/jpeg', 0.86) : ''; })()"
+    )
+    if isinstance(data_url, str) and data_url.startswith("data:image/jpeg;base64,"):
+        return base64.b64decode(data_url.split(",", 1)[1])
+    return cdp.screenshot_png()
+
+
 def _crop_face_square(png_bytes: bytes, cx_frac: float = 0.50, cy_frac: float = 0.36, side_frac: float = 0.54) -> Image.Image:
     im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
     w, h = im.size
@@ -332,10 +344,9 @@ def audit_per_attack_10s_elo(
                 cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
             elif step % 2 == 0:
                 cdp.eval_js(f"if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)});")
-            time.sleep(0.38)
-            # Fast JPEG capture avoids SwiftShader rAF bottleneck (~3.5s/frame)
-            res_ss = cdp.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 85})
-            raw = base64.b64decode(res_ss.get('data', '')) if isinstance(res_ss, dict) and res_ss.get('data') else cdp.screenshot_png()
+            time.sleep(0.42)
+            # Fast JPEG canvas capture avoids SwiftShader compositor stall (~3.5s/frame)
+            raw = _grab_fast_canvas_jpeg(cdp)
             if raw and len(raw) > 100:
                 frames.append(raw)
             step += 1
@@ -548,10 +559,12 @@ def audit_hud_exhaustive_elo(
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=sunset_speedway&player=cklaus"})
     _wait_ready(cdp, wait_glb=True, timeout_s=16.0)
     cdp.eval_js("window.driveLastBuilt();")
-    cdp.press_key("w", hold_s=0.5)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
+    time.sleep(1.1)
     _wait_raf(cdp, 2)
     state_metrics["driving_hud"] = _measure_ui(hud_sels)
     states_png.append(("6. Speedway Driving HUD", cdp.screenshot_png()))
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'w', bubbles:true}));")
 
     sheet_path = make_contact_sheet(states_png[:4], out_dir / "worldbench_hud_audit_sheet.png")
     studio_sheet_path = make_contact_sheet(states_png[4:6] + states_png[:2], out_dir / "worldbench_studio_hud_sheet.png")
