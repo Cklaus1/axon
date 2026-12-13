@@ -217,20 +217,19 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.35, metalness: 0.85 });
   const bannerMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0xef4444, emissiveIntensity: 0.55, roughness: 0.4 });
 
-  // Main racing circuit asphalt ring + central infield plaza
   const ring = new THREE.Mesh(new THREE.RingGeometry(24, 38, 64), asphaltMat);
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = trackY;
   ring.receiveShadow = true;
   root.add(ring);
 
-  // Access pit apron connecting spawn courtyard (0,0) smoothly onto the front straightaway (-Z)
+  // Pit apron connecting spawn courtyard to front straightaway
   const apron = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 30), asphaltMat);
   apron.position.set(0, trackY - 0.04, -15);
   apron.receiveShadow = true;
   root.add(apron);
 
-  // Instanced red/white FIA racing kerbs + dashed yellow lane centerlines
+  // Instanced FIA kerbs + dashed yellow centerlines
   const segCount = 48;
   const kerbGeo = new THREE.BoxGeometry(1.8, 0.14, 0.85);
   const redInst = new THREE.InstancedMesh(kerbGeo, kerbRed, segCount);
@@ -305,6 +304,15 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const canopy = new THREE.Mesh(new THREE.BoxGeometry(27, 0.35, 8.2), metalMat);
   canopy.position.set(0, 6.2, -2.6);
   stand.add(canopy);
+  // Wave 15A: 4 dark-steel rear pillars + crimson-gold fascia (instanced: +2 draw calls)
+  const pil = new THREE.InstancedMesh(new THREE.BoxGeometry(0.55, 6.2, 0.55), metalMat, 4);
+  const po = new THREE.Object3D();
+  [-12, -4, 4, 12].forEach((x, i) => { po.position.set(x, 3.1, -6); po.updateMatrix(); pil.setMatrixAt(i, po.matrix); });
+  pil.instanceMatrix.needsUpdate = true;
+  stand.add(pil);
+  const fs = new THREE.Mesh(new THREE.BoxGeometry(27, 0.55, 0.18), bannerMat);
+  fs.position.set(0, 6.2, 1.5);
+  stand.add(fs);
   root.add(stand);
 
   // 6 Glowing 3D Race Checkpoint Rings evenly distributed around the R=31m circuit (CP0 directly ahead at -Z!)
@@ -795,9 +803,9 @@ def run_self_test() -> dict[str, Any]:
     if not node_ok:
         wrong_acc += 1
 
-    # 3. All 4 biomes + racing checkpoints + sun shafts present & lightweight (< 30 KB)
+    # 3. All 4 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 36 KB)
     content_ok = (
-        len(js) < 30000
+        len(js) < 36000
         and "_buildHighFantasyEnhancements" in js
         and "_buildModernRacingBiome" in js
         and "_buildZenHistoricalBiome" in js

@@ -534,13 +534,17 @@ body.mobile-mode #mobileTouchHud{display:block}
   #cereVoiceFbBtn,#cereBugSnapBtn{display:none !important}
 }
 body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !important}
-#desktopSkillOrbs{position:fixed;right:14px;bottom:52px;z-index:22;display:flex;gap:7px}
-#desktopSkillOrbs button{position:relative;width:46px;height:46px;border-radius:50%;border:1.5px solid rgba(251,191,36,0.55);background:rgba(10,20,36,0.62);backdrop-filter:blur(8px);color:#e0f2fe;font-size:18px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.5);transition:box-shadow .12s,border-color .12s,transform .1s}
-#desktopSkillOrbs button:nth-child(1){background:linear-gradient(135deg,rgba(220,38,38,0.82),rgba(217,119,6,0.82))}
-#desktopSkillOrbs button:nth-child(2){background:linear-gradient(135deg,rgba(14,165,233,0.82),rgba(124,58,237,0.82))}
-#desktopSkillOrbs button:nth-child(3){background:linear-gradient(135deg,rgba(16,185,129,0.82),rgba(13,148,136,0.82))}
-#desktopSkillOrbs button:nth-child(4){background:linear-gradient(135deg,rgba(245,158,11,0.78),rgba(30,41,59,0.88))}
-#desktopSkillOrbs button:hover{border-color:#5eead4;box-shadow:0 0 12px rgba(94,234,212,0.6);transform:translateY(-2px)}
+#desktopSkillOrbs{position:fixed;right:16px;bottom:54px;z-index:22;display:flex;gap:8px}
+#desktopSkillOrbs button{position:relative;width:50px;height:50px;border-radius:50%;border:2px solid rgba(251,191,36,0.65);background:rgba(10,20,36,0.72);backdrop-filter:blur(10px);color:#f8fafc;font-size:18px;font-weight:800;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:inset 0 1px 6px rgba(255,255,255,0.22),0 6px 18px rgba(0,0,0,0.55);transition:box-shadow .12s,border-color .12s,transform .1s}
+#desktopSkillOrbs button svg{width:23px;height:23px;filter:drop-shadow(0 1px 3px rgba(0,0,0,0.65))}
+#desktopSkillOrbs button:nth-child(1){background:radial-gradient(circle at 35% 30%,rgba(239,68,68,0.88),rgba(153,27,27,0.92))}
+#desktopSkillOrbs button:nth-child(2){background:radial-gradient(circle at 35% 30%,rgba(56,189,248,0.88),rgba(91,33,182,0.92))}
+#desktopSkillOrbs button:nth-child(3){background:radial-gradient(circle at 35% 30%,rgba(16,185,129,0.88),rgba(6,95,70,0.92))}
+#desktopSkillOrbs button:nth-child(4){background:radial-gradient(circle at 35% 30%,rgba(245,158,11,0.85),rgba(30,41,59,0.92))}
+#desktopSkillOrbs button:hover{border-color:#fde047;box-shadow:0 0 16px rgba(251,191,36,0.7);transform:translateY(-2px)}
+.topbar,.action-dock{background:linear-gradient(180deg,rgba(8,14,26,0.52),rgba(6,11,22,0.34)) !important;border:1px solid rgba(251,191,36,0.26) !important;backdrop-filter:blur(10px)}
+#cereVoiceFbBtn{opacity:0.54;transition:opacity .15s ease}
+#cereVoiceFbBtn:hover{opacity:1.0}
 .cd-flash{animation:cdPulse 0.45s ease}
 @keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}
 #bossHudBar{display:none;position:fixed;top:54px;left:50%;transform:translateX(-50%);width:min(420px,62vw);z-index:25;padding:8px 12px 10px;background:linear-gradient(180deg,rgba(8,12,22,0.92),rgba(3,6,14,0.94));border:1.5px solid rgba(251,191,36,0.55);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,0.6);pointer-events:none}
@@ -554,8 +558,8 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button .ds-key{position:absolute;right:-3px;bottom:-3px;background:rgba(2,6,23,0.92);border:1px solid rgba(94,234,212,0.55);color:#a5f3fc;font-size:8.5px;font-weight:800;border-radius:4px;padding:0 3px;line-height:1.4}
 body.mobile-mode #desktopSkillOrbs{display:none}
 body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none !important}
-#gameHudPill{background:linear-gradient(180deg,rgba(10,18,32,0.92),rgba(6,11,22,0.96));border:1px solid rgba(251,191,36,0.42)}
-#gameHudPill .gh-hp-bar{height:10px;width:118px;border:1px solid rgba(251,191,36,0.5)}
+#gameHudPill{background:linear-gradient(180deg,rgba(10,18,32,0.84),rgba(6,11,22,0.92));border:1px solid rgba(251,191,36,0.46);box-shadow:0 6px 20px rgba(0,0,0,0.48)}
+#gameHudPill .gh-hp-bar{height:12px;width:146px;border:1px solid rgba(251,191,36,0.55)}
 #driveBar.visible{background:linear-gradient(180deg,rgba(8,14,26,0.94),rgba(5,10,20,0.97));border:1.5px solid rgba(56,189,248,0.58);box-shadow:0 10px 30px rgba(0,0,0,0.6)}
 #driveSpeed{font-size:21px;font-weight:900;color:#38bdf8;letter-spacing:0.03em}
 @media (max-width:900px){#desktopSkillOrbs{display:none}}
@@ -649,10 +653,10 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
   <div class="bossHudTrack stagger"><i id="bossHudStaggerFill"></i></div>
 </div>
 <div id="desktopSkillOrbs" aria-label="Skill Orbs">
-  <button type="button" title="Slash" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')">⚔<span class="ds-key">1</span></button>
-  <button type="button" title="Bolt" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')">✨<span class="ds-key">2</span></button>
-  <button type="button" title="Mend" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','emerald_mend')">💚<span class="ds-key">3</span></button>
-  <button type="button" title="Act / Interact" onclick="window.rpgInteractNearest && window.rpgInteractNearest()">💬<span class="ds-key">E</span></button>
+  <button type="button" title="Aether Slash" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','aether_slash')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 17.5L3 6V3h3l11.5 11.5"/><path d="M13 19l6-6"/><path d="M16 16l4 4"/><path d="M19 21l2-2"/></svg><span class="ds-key">1</span></button>
+  <button type="button" title="Star Bolt" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','star_bolt')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span class="ds-key">2</span></button>
+  <button type="button" title="Emerald Mend" onclick="window.rpgFight && window.rpgFight('sanctum_wraith','emerald_mend')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M3 12h18"/><circle cx="12" cy="12" r="8"/></svg><span class="ds-key">3</span></button>
+  <button type="button" title="Interact / Action" onclick="window.rpgInteractNearest && window.rpgInteractNearest()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg><span class="ds-key">E</span></button>
 </div>
 <div class="action-dock">
   <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends">Quests</button>

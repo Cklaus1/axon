@@ -975,7 +975,7 @@ function countGltfStats(root){
 
 // Preserve buildDetailedFace & drawRiggedHuman hooks (driving real THREE.AnimationMixer skeletal tracks!)
 function buildDetailedFace(){ return new THREE.Group(); }
-function drawRiggedHuman(holder, stridePhase, speed){
+function drawRiggedHuman(holder, stridePhase, speed, dt){
   const u = holder && holder.userData;
   if (!u || !u.walkAction || !u.idleAction) return;
   const moving = speed > 0.25;
@@ -987,6 +987,47 @@ function drawRiggedHuman(holder, stridePhase, speed){
     u.walkAction.fadeOut(0.18);
     u.idleAction.reset().fadeIn(0.18).play();
     u.isWalking = false;
+  }
+  // Wave 15A: expressive procedural skeletal & body motion on cached bone refs (NEVER frozen A-pose)
+  const bones = u.bones, mRoot = u.modelRoot;
+  const _dt = Math.min(0.1, dt || 0.016);
+  if (u.attackPoseT > 0) u.attackPoseT = Math.max(0, u.attackPoseT - _dt);
+  if (bones && mRoot) {
+    if (speed > 0.25) {
+      const sw = Math.sin(stridePhase), cw = Math.cos(stridePhase);
+      if (bones.LegL) bones.LegL.rotation.x = 0.58 * sw;
+      if (bones.LegR) bones.LegR.rotation.x = -0.58 * sw;
+      if (bones.ArmL) bones.ArmL.rotation.x = -0.52 * sw;
+      if (bones.ArmR) bones.ArmR.rotation.x = 0.52 * sw;
+      if (bones.Torso) { bones.Torso.rotation.x = 0.14; bones.Torso.rotation.y = 0.12 * cw; }
+      if (bones.Head) bones.Head.rotation.y = 0;
+      mRoot.position.y = (u.baseModelY || 0) + Math.abs(sw) * 0.08;
+    } else {
+      const br = Math.sin(stridePhase * 0.6);
+      if (bones.Torso) { bones.Torso.rotation.x = 0.02 + Math.sin(stridePhase * 1.7) * 0.018; bones.Torso.rotation.y = 0; }
+      if (bones.Head) bones.Head.rotation.y = 0.12 * br;
+      if (bones.ArmL) bones.ArmL.rotation.x = 0.14 * br;
+      if (bones.ArmR) bones.ArmR.rotation.x = -0.14 * br;
+      if (bones.LegL) bones.LegL.rotation.x = 0;
+      if (bones.LegR) bones.LegR.rotation.x = 0;
+      mRoot.position.y = (u.baseModelY || 0);
+    }
+    if (u.attackPoseT > 0) {
+      const p = Math.sin((0.55 - u.attackPoseT) * 11.4);
+      if (u.attackPoseKind === 'spell') {
+        if (bones.ArmL) bones.ArmL.rotation.x = -2.35 * Math.abs(p);
+        if (bones.ArmR) bones.ArmR.rotation.x = -2.35 * Math.abs(p);
+        if (bones.Torso) bones.Torso.rotation.x = -0.16;
+      } else if (u.attackPoseKind === 'dodge') {
+        if (bones.Torso) bones.Torso.rotation.x = 0.62;
+        if (bones.ArmL) bones.ArmL.rotation.x = 0.85 * p;
+        if (bones.ArmR) bones.ArmR.rotation.x = -0.85 * p;
+        mRoot.position.y = (u.baseModelY || 0) + Math.abs(p) * 0.05;
+      } else {
+        if (bones.ArmR) bones.ArmR.rotation.x = -1.45 * p;
+        if (bones.Torso) bones.Torso.rotation.y = 0.52 * p;
+      }
+    }
   }
 }
 
@@ -1004,6 +1045,7 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   if (isFinite(box.min.y)) {
     model.position.y -= box.min.y;
   }
+  targetHolder.userData.bones = {};
   model.traverse((o) => {
     if (o.isMesh || o.isSkinnedMesh) {
       o.castShadow = true; o.receiveShadow = false;
@@ -1015,8 +1057,14 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
         o.material.roughness = Math.min(cfg.maxRoughness, o.material.roughness || 0.45);
       }
     }
+    if (o.isBone) {
+      if (!targetHolder.userData.bones) targetHolder.userData.bones = {};
+      targetHolder.userData.bones[o.name] = o;
+    }
   });
   if (cfg.onStats) cfg.onStats(countGltfStats(model));
+  targetHolder.userData.modelRoot = model;
+  targetHolder.userData.baseModelY = model.position.y;
   targetHolder.clear();
   targetHolder.add(model);
   if (targetHolder === playerRig) {
@@ -1080,6 +1128,10 @@ function playHeroClip(clipName){
   const map = { AttackSlash: u.attackAction, SpellCast: u.spellAction, DodgeJump: u.dodgeAction };
   const act = map[clipName];
   if (act) act.reset().fadeIn(0.06).play();
+  if (clipName === 'AttackSlash' || clipName === 'SpellCast' || clipName === 'DodgeJump') {
+    u.attackPoseT = 0.55;
+    u.attackPoseKind = clipName === 'SpellCast' ? 'spell' : (clipName === 'DodgeJump' ? 'dodge' : 'cleave');
+  }
 }
 
 // Visible Equipped Weapon in Hand (swaps live by gear tier: apprentice_blade -> aether_blade -> legendary_spire_blade!)
@@ -1708,6 +1760,12 @@ function spawnSlashArcVfx(origin, rotY, colorHex){
   const core = new THREE.Mesh(new THREE.RingGeometry(0.76, 1.12, 24, 1, -1.0, 2.0), coreMat);
   core.position.z = 0.04;
   g.add(core);
+  // Wave 15A: bright pure-white HDR inner crescent core so weapon trails pop crisply against the dark arena
+  const whiteCoreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.96, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const whiteCore = new THREE.Mesh(new THREE.RingGeometry(0.95, 1.28, 26, 1, -1.08, 2.16), whiteCoreMat);
+  whiteCore.scale.setScalar(1.25);
+  whiteCore.position.z = 0.08;
+  g.add(whiteCore);
   g.scale.set(0.45, 0.45, 0.45);
   scene.add(g);
   activeVfx.push({ kind: 'slash', mesh: g, age: 0, maxAge: 0.42 });
@@ -4315,7 +4373,7 @@ function animate(now){
     const targetY = groundHeightAt(n.x, n.z);
     n.y = typeof n.y === 'number' ? n.y + (targetY - n.y) * Math.min(1, dt * 8.0) : targetY;
     n.rig.position.set(n.x, n.y, n.z);
-    drawRiggedHuman(n.rig, tSec * 3.6 + n.ang, 1.8);
+    drawRiggedHuman(n.rig, tSec * 3.6 + n.ang, 1.8, dt);
   }
 
   // Player WASD / Virtual Joystick or Vehicle Driving
@@ -4437,7 +4495,7 @@ function animate(now){
     playerRig.position.set(playerX, playerY, playerZ);
     playerRig.rotation.y = playerRotY;
     playerRig.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.011, 1.0);
-    drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0);
+    drawRiggedHuman(playerRig, playerStridePhase, mvLen > 0.01 ? 2.5 : 0.0, dt);
   }
 
   // Update instanced soft ground contact shadows right under characters & car (zero extra draw calls!)
