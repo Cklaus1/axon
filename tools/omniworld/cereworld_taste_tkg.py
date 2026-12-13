@@ -136,6 +136,21 @@ def _save_tkg(tkg_path: Path, data: dict[str, Any]) -> None:
 # Seeded Causal Craft Rules, Anti-Pattern Guardrails & Musicality Rules
 # ---------------------------------------------------------------------------
 
+PILLAR_ENGINE_HOOKS: dict[str, str] = {
+    "hud": "cereworld_unified_engine.py::#gameHudPill,.topbar,.action-dock",
+    "driving": "cereworld_three_pbr_renderer.py::starterCar,animate(drivingEnt)",
+    "attacks_combat_vfx": "cereworld_three_pbr_renderer.py::spawnSlashArcVfx,rpgFight",
+    "animations": "cereworld_three_pbr_renderer.py::drawRiggedHuman,melGroup,townNpcs",
+    "avatar_faces": "cereworld_hunyuan3d_sculpt_factory.py::project_uvs_and_autoskin,_build_humanoid_atlas",
+    "visuals_aethergate": "cereworld_three_pbr_renderer.py::arenaFloor,ROOMS.sanctum",
+    "visuals_sunset_speedway": "cereworld_biome_maps.py::_buildModernRacingBiome",
+    "visuals_zen_sanctuary": "cereworld_biome_maps.py::_buildZenSanctuaryBiome",
+    "zone_map_art_direction": "cereworld_three_pbr_renderer.py::ROOMS,goRoom,ATMOS_PRESETS",
+    "music": "fusen_specialist_lanes.py::evaluate_audio_taste,_OMNI_AUDIO_CRITIC_WORKER",
+    "sfx": "fusen_specialist_lanes.py::evaluate_audio_taste",
+}
+
+
 SEED_NODES: list[dict[str, Any]] = [
     {
         "id": "craft_zen_glb_harmonization",
@@ -334,6 +349,91 @@ SEED_NODES: list[dict[str, Any]] = [
         "slot_triggers": ["clap_margin"],
         "keywords": ["music", "instrument", "realism", "synthetic", "midi", "timbre", "artifacts", "omni"],
     },
+    # Fable-5.2 Technical Engineering Playbook Nodes (exact shader/PBR/CSS/DSP parameters + engine hooks)
+    {
+        "id": "tech_pbr_car_clearcoat_ibl",
+        "kind": "craft_rule",
+        "pillar": "driving",
+        "biome": "sunset_speedway",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 80.0,
+        "symptom": "Supercar fascia reads blocky/flat with low specular breakup or indistinct wheels/taillights",
+        "rubric_check": "Verify PBR clearcoat=1.0, clearcoatRoughness=0.08, metallic=0.65, roughness=0.22, recessed crimson emissive LEDs, 5-spoke chrome rims, and underbody contact shadow",
+        "fix_recipe": "Apply MeshPhysicalMaterial(clearcoat=1.0, clearcoatRoughness=0.08, metalness=0.65, roughness=0.22, envMapIntensity=1.25), emissive=0xff1122 (intensity=2.2) rear LEDs, metallic rim=0xd8dee6 (roughness=0.16), and 0.78m alpha-faded additive -Z flame cones",
+        "slot_triggers": ["vjepa_motion_100"],
+        "teachers": ["fable_5_2", "neon_frontier"],
+        "keywords": ["pbr", "clearcoat", "roughness", "metalness", "ibl", "car", "rim", "taillight", "driving"],
+    },
+    {
+        "id": "tech_hdr_blade_socket_ribbon",
+        "kind": "craft_rule",
+        "pillar": "attacks_combat_vfx",
+        "biome": "aethergate_frontier",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 90.0,
+        "symptom": "Weapon slash trail reads as flat opaque card without HDR bloom, directional sparks, or boss hit-react",
+        "rubric_check": "Verify tapered additive crescent/ribbon with blazing white core, impact PointLight intensity>=7.5, directional sparks, 0.06s hitstop, and visible boss recoil tilt",
+        "fix_recipe": "Build 256x256 angularly-tapered additive crescent ribbon tilted diagonally across boss chest, pair with impact PointLight(0xff6b24, intensity=8.2), 48 directional sparks, 0.06s hitstop, and boss recoil rotation.x=-0.26 + emissive=0xff4500 flash",
+        "slot_triggers": ["vjepa_motion_100", "pose"],
+        "teachers": ["fable_5_2", "neon_frontier"],
+        "keywords": ["hdr", "ribbon", "additive", "bloom", "emissive", "recoil", "slash", "vfx", "boss"],
+    },
+    {
+        "id": "tech_height_fog_sky_harmony",
+        "kind": "craft_rule",
+        "pillar": "zone_map_art_direction",
+        "biome": "all",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 75.0,
+        "symptom": "Distant dark hills read as flat pasted silhouettes or hero towers clip the top viewport edge",
+        "rubric_check": "Verify FogExp2 horizon color matches skybox horizon (delta_rgb<45), PCF shadow map 2048x2048 active, and landmark top ndc_y<=0.92 with sky headroom",
+        "fix_recipe": "Tune FogExp2 color to horizon sky tone (density=0.0068), enable 2048x2048 PCF directional shadows with bias=-0.0005 + ACESFilmicToneMapping exposure=1.20, and pull establishing ROOMS camera back 15-20% so landmark top ndc_y<=0.92",
+        "slot_triggers": ["geo3d"],
+        "teachers": ["fable_5_2", "neon_frontier"],
+        "keywords": ["fog", "pcf", "shadow", "aces", "ndc", "sky", "horizon", "framing", "camera", "zone"],
+    },
+    {
+        "id": "tech_wcag_hud_hierarchy",
+        "kind": "craft_rule",
+        "pillar": "hud",
+        "biome": "all",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 85.0,
+        "symptom": "HUD labels wash out over bright sky or mix cramped 10px stats and keybinds",
+        "rubric_check": "Enforce WCAG pixel contrast>=4.5 on all sky-adjacent HUD text, 14px bold Vitality/Gold hierarchy, 11px gold-rimmed keybind badges, and 0 DOM overlaps",
+        "fix_recipe": "Back sky-adjacent .topbar controls with rgba(7,12,22,0.82) + backdrop-filter:blur(8px) + 1px rgba(251,191,36,0.52) border, set #gameHudPill font-size:14px with 128pxx10px beveled HP bar, and style .ds-key as 19px #070c16 circles with 1.5px #fbbf24 border",
+        "slot_triggers": ["hud_legibility", "overlap_count", "hud_overdraw"],
+        "teachers": ["fable_5_2", "neon_frontier", "astra_6_3"],
+        "keywords": ["wcag", "contrast", "hud", "rgba", "14px", "11px", "keybind", "topbar", "legibility"],
+    },
+    {
+        "id": "tech_layered_idle_phase_offsets",
+        "kind": "craft_rule",
+        "pillar": "animations",
+        "biome": "aethergate_frontier",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 70.0,
+        "symptom": "Hero or foreground NPCs hold static frozen silhouettes across t1-t4",
+        "rubric_check": "Verify layered Torso/Head/Arm breathing + weight shift with per-NPC phase offsets, V-JEPA 2>=78, and foot_slide_m<=0.12",
+        "fix_recipe": "Drive layered skeletal idle in drawRiggedHuman (Torso.rotation.x=0.03+0.045*sin, Head.rotation.y=0.24*sin, ArmL/R=+-0.24*sin) with per-NPC phase offsets, continuous Aurelia gaze sweep + 4 orbiting arcane orbs, and patrol speed 0.22..0.28",
+        "slot_triggers": ["vjepa_motion_100", "pose"],
+        "teachers": ["fable_5_2", "neon_frontier"],
+        "keywords": ["bone", "rig", "idle", "phase", "breathing", "sway", "vjepa", "animations"],
+    },
+    {
+        "id": "tech_bgm_loop_mastering",
+        "kind": "musicality_rule",
+        "pillar": "music",
+        "biome": "all",
+        "wave_id": "fable52_playbook",
+        "elo_delta": 60.0,
+        "symptom": "BGM loop exhibits audible wrap seam, flat loudness, clipping, or synthetic MIDI artifacts",
+        "rubric_check": "Verify loop_seam_db<=3.0 dB, 0 clipped samples, dynamic crest 8..16 dB, loudness_arc_db>=2.0 dB, and Qwen2.5-Omni-7B musicality>=8.0/10",
+        "fix_recipe": "Master BGM to -1.5 dBFS peak with 10-14 dB crest, apply 250ms equal-power wrap crossfade on reverb tail (loop_seam_db<=2.5 dB), add A-B-A' harmonic modulation across 8-16 bars, and layer acoustic room reverb",
+        "slot_triggers": ["loop_seam_db", "clipping_events", "crest_db", "clap_margin"],
+        "teachers": ["fable_5_2", "neon_frontier"],
+        "keywords": ["loop_seam", "dbfs", "crest", "crossfade", "reverb", "music", "melody", "mastering"],
+    },
 ]
 
 
@@ -348,8 +448,16 @@ def _ensure_seeded(data: dict[str, Any]) -> int:
             entry.setdefault("hits", 1)
             entry.setdefault("teachers", ["cereworld_wave_telemetry"])
             entry.setdefault("updated_utc", now)
+            entry["engine_hook"] = entry.get("engine_hook") or PILLAR_ENGINE_HOOKS.get(str(entry.get("pillar") or ""), "")
+            entry["tech_density"] = round(_tech_density(str(entry.get("fix_recipe") or "")), 2)
             nodes[nid] = entry
             added += 1
+        else:
+            nd = nodes[nid]
+            if not nd.get("engine_hook"):
+                nd["engine_hook"] = PILLAR_ENGINE_HOOKS.get(str(nd.get("pillar") or ""), "")
+            if "tech_density" not in nd:
+                nd["tech_density"] = round(_tech_density(str(nd.get("fix_recipe") or "")), 2)
     return added
 
 
@@ -368,6 +476,36 @@ def _tokenize(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9_]+", str(text or "").lower()) if len(t) >= 3}
 
 
+# ---------------------------------------------------------------------------
+# Fable-5.2 technical engineering density
+# ---------------------------------------------------------------------------
+
+TECH_TERM_RE = re.compile(
+    r"""(?xi)
+      \b(pbr | clearcoat | roughness | metalness | emissive | ssao | pcf | pcss | ibl
+        | aces | hdr | bloom | uv | normal | bone | rig | socket | ribbon | additive
+        | wcag | contrast | loop_seam | dbfs | crest | crossfade | reverb | recoil
+        | ndc | fov | lod | instanced)\b
+    """,
+)
+# Unit-suffixed terms (px values, dB values) counted alongside bare tokens.
+TECH_UNIT_RE = re.compile(r"(?i)\b(\d+(?:\.\d+)?\s*(?:px|db|dbfs))\b")
+TECH_NUM_RE = re.compile(r"(?i)(?:0x[0-9a-f]{3,8}|\d+\.\d+|\d+(?:px|db|dbfs))")
+
+
+def _tech_density(text: str) -> float:
+    """Count unique engineering terms + numeric parameters in a recipe string.
+
+    Higher density means the recipe carries exact shader/PBR/CSS/DSP engineering
+    values rather than generic advice.
+    """
+    t = str(text or "")
+    terms = {m.group(0).lower() for m in TECH_TERM_RE.finditer(t)}
+    terms |= {m.group(0).lower().replace(" ", "") for m in TECH_UNIT_RE.finditer(t)}
+    nums = len(TECH_NUM_RE.findall(t))
+    return float(len(terms) + nums)
+
+
 def sync_taste_tkg(
     tkg_path: Path = DEFAULT_TKG_PATH,
     receipts_path: Path = DEFAULT_RECEIPTS_PATH,
@@ -380,18 +518,25 @@ def sync_taste_tkg(
     nodes = data["nodes"]
 
     receipts_read = 0
+    receipts_skipped_dup = 0
     ingested_new = 0
     updated_existing = 0
+    seen_sigs: set[str] = set(data.get("seen_receipt_sigs") or [])
     rpath = Path(receipts_path)
     if rpath.is_file():
         for raw in rpath.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = raw.strip()
             if not line:
                 continue
+            rec_sig = hashlib.sha1(line.encode("utf-8")).hexdigest()[:16]
+            if rec_sig in seen_sigs:
+                receipts_skipped_dup += 1
+                continue
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            seen_sigs.add(rec_sig)
             receipts_read += 1
             domain = str(rec.get("domain") or "general").strip().lower()
             biome = _infer_biome(domain)
@@ -421,12 +566,17 @@ def sync_taste_tkg(
             for teacher, fix_text in fix_pairs:
                 sig = _norm_sig(f"{domain}|{fix_text[:110]}")
                 nid = f"council_{sig}"
+                tdens = round(_tech_density(fix_text), 2)
+                hook = PILLAR_ENGINE_HOOKS.get(domain, "")
                 if nid in nodes:
                     nd = nodes[nid]
                     tset = set(nd.get("teachers") or [])
                     tset.add(teacher)
                     nd["teachers"] = sorted(tset)
                     nd["hits"] = int(nd.get("hits", 1)) + 1
+                    nd["tech_density"] = max(float(nd.get("tech_density", 0.0)), tdens)
+                    if hook and not nd.get("engine_hook"):
+                        nd["engine_hook"] = hook
                     nd["updated_utc"] = ts
                     updated_existing += 1
                 else:
@@ -440,6 +590,8 @@ def sync_taste_tkg(
                         "symptom": symptom,
                         "rubric_check": f"Inspect {domain}: {symptom[:140]}",
                         "fix_recipe": fix_text[:280],
+                        "engine_hook": hook,
+                        "tech_density": tdens,
                         "slot_triggers": [],
                         "keywords": sorted(_tokenize(f"{domain} {symptom} {fix_text}"))[:16],
                         "teachers": [teacher],
@@ -448,6 +600,13 @@ def sync_taste_tkg(
                     }
                     ingested_new += 1
 
+    # Backfill tech_density & engine_hook on any legacy nodes
+    for nd in nodes.values():
+        if "tech_density" not in nd:
+            nd["tech_density"] = round(_tech_density(str(nd.get("fix_recipe") or "")), 2)
+        if not nd.get("engine_hook"):
+            nd["engine_hook"] = PILLAR_ENGINE_HOOKS.get(str(nd.get("pillar") or ""), "")
+    data["seen_receipt_sigs"] = sorted(seen_sigs)
     _save_tkg(tkg_path, data)
     kind_counts: dict[str, int] = {}
     for nd in nodes.values():
@@ -459,6 +618,7 @@ def sync_taste_tkg(
         "tkg_path": str(tkg_path),
         "seeded_added": seeded,
         "receipts_read": receipts_read,
+        "receipts_skipped_dup": receipts_skipped_dup,
         "council_nodes_added": ingested_new,
         "council_nodes_updated": updated_existing,
         "total_nodes": len(nodes),
@@ -565,12 +725,19 @@ def query_taste_tkg(
         ntoks = set(nd.get("keywords") or []) | _tokenize(f"{nd.get('symptom','')} {nd.get('fix_recipe','')}")
         if q_toks and ntoks:
             sc += 0.9 * len(q_toks & ntoks)
-        # Prioritize verified high-Elo craft rules, anti-pattern guardrails & multi-teacher council consensus
+        # Prioritize verified high-Elo craft rules, anti-pattern guardrails, Fable-5.2/Neon technical density
         if nkind == "anti_pattern":
             sc += 2.2
         elif nkind in ("craft_rule", "musicality_rule"):
             sc += 1.8
-        sc += min(2.5, 0.5 * len(nd.get("teachers") or []))
+        t_list = set(nd.get("teachers") or [])
+        if "fable_5_2" in t_list:
+            sc += 2.2
+        if "neon_frontier" in t_list:
+            sc += 1.5
+        sc += min(2.0, 0.4 * len(t_list))
+        tdens = float(nd.get("tech_density") if nd.get("tech_density") is not None else _tech_density(str(nd.get("fix_recipe") or "")))
+        sc += min(3.5, 0.45 * tdens)
         sc += min(1.5, 0.15 * float(nd.get("hits", 1)))
         if sc > 0.5:
             scored.append((round(sc, 3), nd))
@@ -581,8 +748,13 @@ def query_taste_tkg(
     rubric_checks = [str(h.get("rubric_check") or "") for h in top_hits if h.get("rubric_check")]
     fix_recipes = [str(h.get("fix_recipe") or "") for h in top_hits if h.get("kind") != "anti_pattern" and h.get("fix_recipe")]
     guardrails = [f"{h.get('symptom')} -> {h.get('fix_recipe')}" for h in top_hits if h.get("kind") == "anti_pattern"]
+    hooks = sorted({str(h.get("engine_hook") or PILLAR_ENGINE_HOOKS.get(str(h.get("pillar") or ""), "")) for h in top_hits if (h.get("engine_hook") or PILLAR_ENGINE_HOOKS.get(str(h.get("pillar") or ""), ""))})
+    dens_vals = [float(h.get("tech_density") if h.get("tech_density") is not None else _tech_density(str(h.get("fix_recipe") or ""))) for h in top_hits]
+    mean_tech_density = round(sum(dens_vals) / max(1, len(dens_vals)), 2)
 
     lines: list[str] = ["[CEREWORLD TASTE TKG]"]
+    if hooks:
+        lines.append("HOOK: " + ", ".join(hooks[:2]))
     if slot_notes:
         lines.append("SLOT ALERTS: " + "; ".join(slot_notes[:3]))
     if guardrails:
@@ -590,7 +762,7 @@ def query_taste_tkg(
     if rubric_checks:
         lines.append("CHECKS: " + " | ".join(c[:130] for c in rubric_checks[:3]))
     if fix_recipes:
-        lines.append("PROVEN FIXES: " + " | ".join(f[:140] for f in fix_recipes[:2]))
+        lines.append("PROVEN FIXES: " + " | ".join(f[:165] for f in fix_recipes[:2]))
     prompt_block = "\n".join(lines)[:PROMPT_BLOCK_MAX]
 
     return {
@@ -598,6 +770,8 @@ def query_taste_tkg(
         "schema": SCHEMA,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "total_nodes": len(nodes),
+        "mean_tech_density": mean_tech_density,
+        "engine_hooks": hooks,
         "fired_slots": sorted(fired_slots),
         "hits": top_hits,
         "rubric_checks": rubric_checks,
@@ -627,8 +801,12 @@ def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cw_tkg_test_") as td:
         tmp_tkg = Path(td) / "taste_tkg.json"
         sres = sync_taste_tkg(tkg_path=tmp_tkg, receipts_path=DEFAULT_RECEIPTS_PATH)
+        sres2 = sync_taste_tkg(tkg_path=tmp_tkg, receipts_path=DEFAULT_RECEIPTS_PATH)
         checks["sync_ok"] = bool(sres.get("ok")) and int(sres.get("total_nodes", 0)) >= len(SEED_NODES)
+        checks["sync_idempotent"] = int(sres2.get("receipts_read", -1)) == 0 and int(sres2.get("council_nodes_updated", -1)) == 0
         if not checks["sync_ok"]:
+            wrong_acc += 1
+        if not checks["sync_idempotent"]:
             wrong_acc += 1
 
         dres = record_wave_delta(
@@ -643,18 +821,19 @@ def run_self_test() -> dict[str, Any]:
             wrong_acc += 1
 
         qres = query_taste_tkg(
-            pillar="hud", biome="aethergate_frontier",
-            slot_readings={"hud_overdraw": 0.85, "hud_legibility": 0.4},
-            query_text="topbar sky contrast feedback button",
+            pillar="driving", biome="sunset_speedway",
+            slot_readings={"vjepa_motion_100": 68.0},
+            query_text="pbr clearcoat car paint exhaust rims",
             tkg_path=tmp_tkg,
         )
-        checks["query_fast_and_grounded"] = (
+        checks["query_fast_and_fable52_technical"] = (
             bool(qres.get("ok"))
             and float(qres.get("latency_ms", 999.0)) < 50.0
-            and bool(qres.get("guardrails"))
+            and float(qres.get("mean_tech_density", 0.0)) >= 2.0
+            and "HOOK:" in str(qres.get("prompt_block", ""))
             and 40 <= len(str(qres.get("prompt_block", ""))) <= PROMPT_BLOCK_MAX
         )
-        if not checks["query_fast_and_grounded"]:
+        if not checks["query_fast_and_fable52_technical"]:
             wrong_acc += 1
 
     return {
