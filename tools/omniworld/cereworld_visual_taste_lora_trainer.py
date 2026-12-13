@@ -354,7 +354,7 @@ def compute_dpo_loss_scalar(
     logp_pi_rejected: float,
     logp_ref_chosen: float,
     logp_ref_rejected: float,
-    beta: float = 0.15,
+    beta: float = 2.0,
 ) -> tuple[float, float]:
     """Pure-Python exact DPO loss + implicit reward margin (for hermetic self-test)."""
     margin = (logp_pi_chosen - logp_ref_chosen) - (logp_pi_rejected - logp_ref_rejected)
@@ -368,7 +368,10 @@ def _build_chat_ids(tok: Any, prompt: str, response: Optional[str], max_len: int
         {"role": "system", "content": TASTE_SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
     ]
-    prefix_text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    try:
+        prefix_text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    except TypeError:
+        prefix_text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     prefix_ids = tok.encode(prefix_text, add_special_tokens=False)
     if response is None:
         return prefix_ids[-max_len:], len(prefix_ids[-max_len:])
@@ -402,7 +405,7 @@ def _seq_logprob_and_nll(model: Any, full_ids: list[int], prompt_len: int, dev: 
         mean_logp = tok_logp.mean()
         sum_logp = tok_logp.sum()
         nll = -mean_logp
-    return sum_logp, nll
+    return mean_logp, nll
 
 
 def _eval_split(
@@ -456,8 +459,9 @@ def _eval_split(
         with torch.no_grad():
             out_ids = model.generate(
                 input_ids=inp,
-                max_new_tokens=200,
+                max_new_tokens=360,
                 do_sample=False,
+                repetition_penalty=1.08,
                 pad_token_id=tok.pad_token_id,
                 eos_token_id=eos_ids or None,
             )
@@ -523,7 +527,7 @@ def train_visual_taste_lora(
     dpo_epochs: int = 1,
     sft_lr: float = 1e-4,
     dpo_lr: float = 3e-5,
-    dpo_beta: float = 0.15,
+    dpo_beta: float = 2.0,
     grad_accum: int = 4,
     max_seq_len: int = 768,
     seed: int = 42,
@@ -631,9 +635,9 @@ def train_visual_taste_lora(
             pi_r, _ = _seq_logprob_and_nll(model, r_ids, r_plen, dev, require_grad=True)
 
             margin = (pi_c - ref_c.detach()) - (pi_r - ref_r.detach())
-            # DPO + small NLL anchor (0.15) to preserve crisp JSON syntax
+            # DPO + NLL anchor (0.35) to preserve crisp JSON syntax
             w = min(2.0, max(0.8, float(row.get("weight", 1.0))))
-            dpo_loss = (-F.logsigmoid(dpo_beta * margin) + 0.15 * nll_c) * w
+            dpo_loss = (-F.logsigmoid(dpo_beta * margin) + 0.35 * nll_c) * w
             (dpo_loss / max(1, grad_accum)).backward()
             dpo_losses.append(float(dpo_loss.item()))
             dpo_margins.append(float(margin.item()))
@@ -778,8 +782,8 @@ def run_self_test() -> dict[str, Any]:
             wrong_acc += 1
 
     # 3. Exact DPO loss monotonicity & tech-density metric
-    loss_good, m_good = compute_dpo_loss_scalar(-1.0, -4.0, -2.0, -2.0, beta=0.15)
-    loss_bad, m_bad = compute_dpo_loss_scalar(-4.0, -1.0, -2.0, -2.0, beta=0.15)
+    loss_good, m_good = compute_dpo_loss_scalar(-1.0, -4.0, -2.0, -2.0, beta=2.0)
+    loss_bad, m_bad = compute_dpo_loss_scalar(-4.0, -1.0, -2.0, -2.0, beta=2.0)
     td_high = count_tech_terms("Set clearcoat=1.0, roughness=0.22, WCAG contrast>=4.5, 250ms crossfade")
     td_low = count_tech_terms("Make the game look better overall")
     checks["dpo_loss_and_tech_density_ok"] = (loss_good < loss_bad and m_good > 0 and m_bad < 0 and td_high > td_low + 3.0)
@@ -808,7 +812,7 @@ def main() -> int:
     ap.add_argument("--dpo-epochs", type=int, default=1)
     ap.add_argument("--sft-lr", type=float, default=1e-4)
     ap.add_argument("--dpo-lr", type=float, default=3e-5)
-    ap.add_argument("--dpo-beta", type=float, default=0.15)
+    ap.add_argument("--dpo-beta", type=float, default=2.0)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-seq-len", type=int, default=768)
     args = ap.parse_args()
