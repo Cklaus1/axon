@@ -398,16 +398,16 @@ video{width:100%;max-height:180px;margin-top:8px;border-radius:6px;border:1px so
 .sc-card canvas{width:100%;height:96px;border-radius:7px;background:radial-gradient(circle at 50% 42%,#17324a,#07101e);display:block}
 .sc-card .sc-name{font-size:11.5px;font-weight:700;color:#eefcff}
 .sc-card .sc-tag{font-size:10px;color:#7dd3fc}
-#gameHudPill{position:fixed;bottom:14px;left:14px;z-index:22;display:flex;align-items:center;background:linear-gradient(90deg,rgba(8,14,26,0.78),rgba(8,14,26,0.34)) !important;border:none !important;border-left:2.5px solid rgba(251,191,36,0.82) !important;border-radius:5px !important;padding:5px 12px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:9px !important;font-size:11px;color:#dffbff;backdrop-filter:blur(12px);box-shadow:0 8px 26px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.06);transition:bottom .16s ease}
+#gameHudPill{position:fixed;bottom:16px;left:16px;z-index:22;display:flex;align-items:center;background:linear-gradient(90deg,rgba(7,12,22,0.84),rgba(7,12,22,0.34)) !important;border:none !important;border-left:3px solid rgba(251,191,36,0.92) !important;border-radius:6px !important;padding:8px 16px !important;max-width:none !important;flex-wrap:nowrap !important;white-space:nowrap !important;gap:14px !important;font-size:14px !important;color:#f8fafc;backdrop-filter:blur(10px);box-shadow:0 8px 26px rgba(0,0,0,0.48);transition:bottom .16s ease}
 #hudRes{display:none}
 
 body.editor-open #gameHudPill{bottom:62px}
-#gameHudPill .gh-hp{color:#4ade80;font-weight:700;text-shadow:0 0 8px rgba(74,222,128,0.45)}
-#gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:44px;height:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(74,222,128,0.35);border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 3px rgba(0,0,0,0.5)}
-#gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#059669,#22c55e 55%,#4ade80);border-radius:999px;box-shadow:0 0 8px rgba(52,211,153,0.65);transition:width .18s ease}
-#gameHudPill .gh-gold{color:#fbbf24;font-weight:700}
-#gameHudPill button{background:rgba(15,34,54,0.9);color:#d8f8ff;border:1px solid rgba(148,163,184,0.28);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer}
-#gameHudPill button:hover,#gameHudPill button.active{border-color:#2dd4bf;color:#fff}
+#gameHudPill .gh-hp{color:#f8fafc !important;font-size:14px !important;font-weight:800 !important;letter-spacing:0.02em;text-shadow:0 1px 5px rgba(0,0,0,0.95)}
+#gameHudPill .gh-hp-bar{display:inline-flex;align-items:center;width:128px !important;height:10px !important;background:rgba(4,8,16,0.75) !important;border:1px solid rgba(251,191,36,0.55) !important;border-radius:999px;overflow:hidden;flex:0 0 auto;box-shadow:inset 0 1px 4px rgba(0,0,0,0.7)}
+#gameHudPill .gh-hp-bar>i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#10b981,#34d399 58%,#fbbf24) !important;border-radius:999px;box-shadow:0 0 10px rgba(52,211,153,0.65);transition:width .18s ease}
+#gameHudPill .gh-gold{color:#fde047 !important;font-size:14px !important;font-weight:800 !important;padding-left:12px !important;border-left:1px solid rgba(251,191,36,0.35) !important;text-shadow:0 1px 5px rgba(0,0,0,0.95)}
+#gameHudPill button{background:rgba(10,16,28,0.55) !important;color:#fde68a !important;border:1px solid rgba(251,191,36,0.36) !important;border-radius:50% !important;width:30px !important;height:30px !important;padding:0 !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;cursor:pointer}
+#gameHudPill button:hover,#gameHudPill button.active{border-color:#fde047 !important;color:#fff !important}
 #minimapWrap{position:fixed;top:54px;left:14px;z-index:21;display:none;background:rgba(5,12,24,0.88);border:1px solid rgba(46,232,200,0.45);border-radius:10px;padding:6px;backdrop-filter:blur(8px)}
 #minimapWrap.open{display:block}
 #minimapCv{width:152px;height:152px;border-radius:6px;display:block}
@@ -546,11 +546,12 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button:nth-child(3){color:#34d399}
 #desktopSkillOrbs button:nth-child(4){color:#fbbf24}
 #desktopSkillOrbs button:hover{border-color:#fde047;box-shadow:0 0 18px rgba(251,191,36,0.75);transform:translateY(-2px)}
-.topbar,.action-dock{background:transparent !important;border:none !important;box-shadow:none !important;backdrop-filter:none !important}
-.topbar .brand{background:rgba(8,14,26,0.72) !important;border:1px solid rgba(251,191,36,0.36) !important;border-radius:999px !important;padding:3px 10px !important;color:#fde68a !important;font-size:11px;letter-spacing:1.8px;text-shadow:0 1px 6px rgba(0,0,0,0.95)}
-.topbar select{background:rgba(8,14,26,0.40) !important;backdrop-filter:blur(6px);border:1px solid rgba(251,191,36,0.24) !important;border-radius:999px !important;color:#f1f5f9 !important;font-size:10px;padding:3px 9px !important;width:auto !important;height:28px !important}
-.topbar button,.topbar a,.action-dock button{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.82),rgba(8,13,24,0.90)) !important;backdrop-filter:blur(8px);border:1.5px solid rgba(251,191,36,0.44) !important;border-radius:50% !important;width:34px !important;height:34px !important;padding:0 !important;color:#fde68a !important;box-shadow:inset 0 1px 0 rgba(255,235,180,0.14),0 3px 10px rgba(0,0,0,0.5) !important}
-#cereVoiceFbBtn{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.82),rgba(8,13,24,0.90)) !important;border:1.5px solid rgba(251,191,36,0.44) !important;color:#fde68a !important;border-radius:999px !important;top:52px !important;right:14px !important;bottom:auto !important;left:auto !important;width:auto !important;height:auto !important;z-index:19 !important;opacity:0.62;font-size:9.5px;padding:3px 9px !important;box-shadow:0 3px 10px rgba(0,0,0,0.45) !important}
+.topbar,.action-dock{background:transparent !important;border:none !important;box-shadow:none !important;backdrop-filter:none !important;gap:10px !important}
+.topbar .brand{background:transparent !important;border:none !important;border-radius:0 !important;padding:0 4px !important;color:#fef3c7 !important;font-size:13px !important;font-weight:800 !important;letter-spacing:2.4px !important;text-shadow:0 2px 8px rgba(0,0,0,0.96),0 0 12px rgba(251,191,36,0.32) !important}
+.topbar select{background:transparent !important;backdrop-filter:none !important;border:none !important;border-bottom:1px solid rgba(251,191,36,0.38) !important;border-radius:0 !important;color:#fde68a !important;font-size:12px !important;font-weight:700 !important;padding:2px 6px !important;width:auto !important;height:26px !important;text-shadow:0 2px 6px rgba(0,0,0,0.96) !important;cursor:pointer}
+.topbar select option{background:#0b1220;color:#f8fafc}
+.topbar button,.topbar a,.action-dock button{background:radial-gradient(circle at 50% 50%,rgba(10,16,28,0.52),rgba(10,16,28,0.08)) !important;backdrop-filter:none !important;border:1px solid rgba(251,191,36,0.34) !important;border-radius:50% !important;width:34px !important;height:34px !important;padding:0 !important;color:#fde68a !important;filter:drop-shadow(0 2px 6px rgba(0,0,0,0.88)) !important;box-shadow:none !important}
+#cereVoiceFbBtn{background:rgba(8,14,26,0.55) !important;border:1px solid rgba(251,191,36,0.28) !important;color:#fde68a !important;border-radius:999px !important;top:52px !important;right:14px !important;bottom:auto !important;left:auto !important;width:auto !important;height:auto !important;z-index:19 !important;opacity:0.32;font-size:8.5px !important;padding:2px 7px !important;box-shadow:0 2px 8px rgba(0,0,0,0.4) !important}
 #cereVoiceFbBtn:hover{opacity:1.0}
 .cd-flash{animation:cdPulse 0.45s ease}
 @keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}

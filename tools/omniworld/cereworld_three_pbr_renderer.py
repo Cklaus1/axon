@@ -1263,9 +1263,9 @@ loadSkinnedCharacterGlb('/v1/media/files/melete_guardian_hero.glb?v=' + _GLB_VER
 
 // Roaming Town NPCs (patrol rings cleanly outside the raised dais lip so they never jitter or clip Aurelia!)
 const townNpcs = [
-  { name: 'Bazaar Merchant', glb: '/v1/media/files/sable_npc_3d.glb?v=' + _GLB_VER, x: -10.6, z: 2.0, ang: 0.3, r: 10.6, spd: 0.17, rig: new THREE.Group() },
-  { name: 'Arena Warden', glb: '/v1/media/files/orion_npc_3d.glb?v=' + _GLB_VER, x: 11.4, z: -2.2, ang: 2.2, r: 11.4, spd: 0.15, rig: new THREE.Group() },
-  { name: 'Starlight Scholar', glb: '/v1/media/files/lyra_npc_3d.glb?v=' + _GLB_VER, x: 6.2, z: 10.4, ang: 4.4, r: 12.2, spd: 0.14, rig: new THREE.Group() },
+  { name: 'Bazaar Merchant', glb: '/v1/media/files/sable_npc_3d.glb?v=' + _GLB_VER, x: -10.6, z: 2.0, ang: 0.3, r: 10.6, spd: 0.28, rig: new THREE.Group() },
+  { name: 'Arena Warden', glb: '/v1/media/files/orion_npc_3d.glb?v=' + _GLB_VER, x: 11.4, z: -2.2, ang: 2.2, r: 11.4, spd: 0.24, rig: new THREE.Group() },
+  { name: 'Starlight Scholar', glb: '/v1/media/files/lyra_npc_3d.glb?v=' + _GLB_VER, x: 6.2, z: 10.4, ang: 4.4, r: 12.2, spd: 0.22, rig: new THREE.Group() },
 ];
 for (const n of townNpcs) {
   n.y = groundHeightAt(n.x, n.z);
@@ -1524,7 +1524,11 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       } else if (nm.includes('rim')) {
         o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
       } else if (nm.includes('light')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.15, roughness: 0.12, metalness: 0.1 });
+        if (nm.includes('head')) {
+          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.4, roughness: 0.12, metalness: 0.1 });
+        } else {
+          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.10, metalness: 0.08 });
+        }
       } else {
         o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.24, metalness: 0.44, clearcoat: 0.82, clearcoatRoughness: 0.08, envMapIntensity: 1.05 });
       }
@@ -1540,23 +1544,49 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
   underShadow.position.y = 0.03;
   carWrap.add(underShadow);
-  // Wave 19B: expose sculpted wide rear tires & glowing dual chrome exhaust tips (no oversized flat black diffuser slab or static cones!)
+  // Wave 25B: sculpted wide tires + metallic chrome alloy rims + crimson brake calipers + volumetric supersonic nitro flame cones!
   const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.85, metalness: 0.06 });
-  for (const tx of [-0.82, 0.82]) {
-    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 14), tireMat);
-    tire.rotation.z = Math.PI / 2;
-    tire.position.set(tx, 0.36, -1.55);
-    carWrap.add(tire);
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.16, metalness: 0.94 });
+  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.32, metalness: 0.55 });
+  for (const tz of [-1.55, 1.35]) {
+    for (const tx of [-0.84, 0.84]) {
+      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 16), tireMat);
+      tire.rotation.z = Math.PI / 2;
+      tire.position.set(tx, 0.36, tz);
+      carWrap.add(tire);
+      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.30, 14), rimMat);
+      rim.rotation.z = Math.PI / 2;
+      rim.position.set(tx, 0.36, tz);
+      carWrap.add(rim);
+      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.14, 0.14), caliperMat);
+      cal.position.set(tx * 0.92, 0.38, tz - 0.10);
+      carWrap.add(cal);
+    }
   }
-  const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false });
+  const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false });
+  const flames = [];
+  const outerFlameGeo = new THREE.CylinderGeometry(0.02, 0.23, 1.95, 14, 1, true);
+  outerFlameGeo.rotateX(-Math.PI / 2);
+  outerFlameGeo.translate(0, 0, -0.98);
+  const innerFlameGeo = new THREE.CylinderGeometry(0.01, 0.11, 1.35, 12, 1, true);
+  innerFlameGeo.rotateX(-Math.PI / 2);
+  innerFlameGeo.translate(0, 0, -0.68);
   for (const ex of [-0.36, 0.36]) {
-    const tip = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.10, 12), tipMat);
+    const tip = new THREE.Mesh(new THREE.RingGeometry(0.05, 0.11, 14), tipMat);
     tip.position.set(ex, 0.28, -2.08);
     tip.rotation.y = Math.PI;
     carWrap.add(tip);
+    const outerFlame = new THREE.Mesh(outerFlameGeo, new THREE.MeshBasicMaterial({ color: 0xff7b1a, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    outerFlame.position.set(ex, 0.28, -2.08);
+    carWrap.add(outerFlame);
+    flames.push(outerFlame);
+    const innerFlame = new THREE.Mesh(innerFlameGeo, new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    innerFlame.position.set(ex, 0.28, -2.08);
+    carWrap.add(innerFlame);
+    flames.push(innerFlame);
   }
-  carWrap.userData.flameMeshes = [];
-  starterCar.flameMeshes = [];
+  carWrap.userData.flameMeshes = flames;
+  starterCar.flameMeshes = flames;
   const st = countGltfStats(m);
   carMeshStats = { carTex: st.hasTex, carTris: st.tris };
   cachedCarTemplate = carWrap.clone(true);
@@ -1726,50 +1756,66 @@ scene.add(arenaGroup);
   const arenaTex = (function(){
     const cv = document.createElement('canvas'); cv.width = 512; cv.height = 512;
     const ctx = cv.getContext('2d');
-    const bg = ctx.createRadialGradient(256, 256, 20, 256, 256, 256);
-    bg.addColorStop(0.0, '#2a2236');
-    bg.addColorStop(0.65, '#1d1828');
-    bg.addColorStop(1.0, '#120e1a');
+    const bg = ctx.createRadialGradient(256, 256, 24, 256, 256, 256);
+    bg.addColorStop(0.0, '#27232c');
+    bg.addColorStop(0.55, '#1d1b22');
+    bg.addColorStop(1.0, '#121116');
     ctx.fillStyle = bg; ctx.fillRect(0, 0, 512, 512);
-    // Radial ancient colosseum stone flagstones
-    ctx.strokeStyle = 'rgba(130, 118, 156, 0.28)';
+    // Weathered volcanic basalt stone grain & masonry blocks
+    for (let i = 0; i < 1600; i++) {
+      const gx = (i * 197) % 512, gy = (i * 353) % 512;
+      const sh = 24 + (i % 26);
+      ctx.fillStyle = `rgba(${sh+6},${sh+2},${sh},0.42)`;
+      ctx.fillRect(gx, gy, 3 + (i % 5), 2 + (i % 4));
+    }
+    // Carved ancient colosseum stone flagstones
+    ctx.strokeStyle = 'rgba(110, 104, 122, 0.32)';
     ctx.lineWidth = 2;
-    for (let r = 42; r <= 240; r += 38) {
+    for (let r = 46; r <= 240; r += 36) {
       ctx.beginPath(); ctx.arc(256, 256, r, 0, Math.PI * 2); ctx.stroke();
     }
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * Math.PI * 2;
       ctx.beginPath();
-      ctx.moveTo(256 + Math.cos(a) * 42, 256 + Math.sin(a) * 42);
+      ctx.moveTo(256 + Math.cos(a) * 46, 256 + Math.sin(a) * 46);
       ctx.lineTo(256 + Math.cos(a) * 248, 256 + Math.sin(a) * 248);
       ctx.stroke();
     }
-    // Glowing golden-amber concentric arcane boss runes
-    ctx.strokeStyle = 'rgba(255, 168, 56, 0.55)';
-    ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(256, 256, 116, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(256, 256, 198, 0, Math.PI * 2); ctx.stroke();
-    ctx.fillStyle = 'rgba(255, 196, 82, 0.65)';
-    for (let i = 0; i < 16; i++) {
-      const a = (i / 16) * Math.PI * 2;
-      ctx.save();
-      ctx.translate(256 + Math.cos(a) * 156, 256 + Math.sin(a) * 156);
-      ctx.rotate(a);
-      ctx.fillRect(-5, -12, 10, 24);
-      ctx.restore();
+    // Jagged glowing magma cracks radiating through volcanic stone
+    ctx.strokeStyle = 'rgba(255, 118, 36, 0.45)';
+    ctx.lineWidth = 2.2;
+    for (let c = 0; c < 10; c++) {
+      let a = (c / 10) * Math.PI * 2 + 0.2;
+      let rr = 34;
+      ctx.beginPath();
+      ctx.moveTo(256 + Math.cos(a) * rr, 256 + Math.sin(a) * rr);
+      for (let s = 0; s < 6; s++) {
+        rr += 32;
+        a += ((c + s) % 2 === 0 ? 0.11 : -0.09);
+        ctx.lineTo(256 + Math.cos(a) * rr, 256 + Math.sin(a) * rr);
+      }
+      ctx.stroke();
     }
+    // Subtle feathered amber arcane rune ring (no harsh flat vector target circles)
+    ctx.strokeStyle = 'rgba(255, 168, 56, 0.24)';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(256, 256, 152, 0, Math.PI * 2); ctx.stroke();
     const t = new THREE.CanvasTexture(cv);
     t.colorSpace = THREE.SRGBColorSpace;
     return t;
   })();
   const arenaFloor = new THREE.Mesh(
     new THREE.CircleGeometry(15.8, 48),
-    new THREE.MeshStandardMaterial({ map: arenaTex, roughness: 0.68, metalness: 0.22 })
+    new THREE.MeshStandardMaterial({ map: arenaTex, roughness: 0.78, metalness: 0.16 })
   );
   arenaFloor.rotation.x = -Math.PI / 2;
   arenaFloor.position.set(24.0, arenaY, -18.0);
   arenaFloor.receiveShadow = true;
   arenaGroup.add(arenaFloor);
+  // Warm molten-orange rim backlight behind Boss Korrath so his horned armor pops off dark hills!
+  const bossRimLight = new THREE.PointLight(0xff5a1f, 6.2, 16.0);
+  bossRimLight.position.set(24.8, arenaY + 3.1, -20.2);
+  arenaGroup.add(bossRimLight);
   const lavaRing = new THREE.Mesh(
     new THREE.RingGeometry(14.6, 15.4, 48),
     new THREE.MeshStandardMaterial({ color: 0xff6b24, emissive: 0xff5a1f, emissiveIntensity: 2.2, roughness: 0.28, metalness: 0.15, transparent: true, opacity: 0.94, side: THREE.DoubleSide })
@@ -1946,36 +1992,51 @@ let camShake = 0.0;
 
 function spawnSlashArcVfx(origin, rotY, colorHex){
   const g = new THREE.Group();
-  g.position.set(origin.x, origin.y + 1.15, origin.z);
-  g.rotation.set(-Math.PI / 2 + 0.25, rotY, 0);
-  // Wave 17B: feathered emissive gradient texture so slash trails glow with crisp HDR core & soft faded edges
-  const slashTex = (window._cereSlashTex = window._cereSlashTex || (function(){
-    const cv = document.createElement('canvas'); cv.width = 128; cv.height = 128;
+  g.position.set(origin.x, origin.y + 1.18, origin.z);
+  g.rotation.set(-Math.PI / 2 + 0.28, rotY, 0);
+  // Wave 25B: razor-sharp angularly-tapered crescent plasma ribbon texture (tapers cleanly to needle points at both ends!)
+  const slashTex = (window._cereCrescentSlashTex = window._cereCrescentSlashTex || (function(){
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
     const ctx = cv.getContext('2d');
-    const g = ctx.createRadialGradient(64, 64, 24, 64, 64, 64);
-    g.addColorStop(0.0, 'rgba(255,255,255,0.0)');
-    g.addColorStop(0.45, 'rgba(255,255,255,0.45)');
-    g.addColorStop(0.72, 'rgba(255,255,255,1.0)');
-    g.addColorStop(0.88, 'rgba(255,255,255,0.55)');
-    g.addColorStop(1.0, 'rgba(255,255,255,0.0)');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
-    return new THREE.CanvasTexture(cv);
+    ctx.clearRect(0, 0, 256, 256);
+    const cx = 128, cy = 128;
+    // Draw layered tapered crescent strokes from soft wide plasma halo -> razor-sharp blazing white blade core
+    const passes = [
+      { w: 34, alpha: 0.26, col: '255,255,255' },
+      { w: 18, alpha: 0.62, col: '255,255,255' },
+      { w: 7,  alpha: 1.00, col: '255,255,255' },
+    ];
+    for (const ps of passes) {
+      const steps = 64;
+      for (let i = 0; i < steps; i++) {
+        const u0 = i / steps, u1 = (i + 1) / steps;
+        const um = (u0 + u1) * 0.5;
+        const taper = Math.sin(um * Math.PI); // 0 at both tips, 1 at center!
+        const a0 = -1.25 + u0 * 2.50, a1 = -1.25 + u1 * 2.50;
+        const r = 96;
+        ctx.strokeStyle = `rgba(${ps.col},${(ps.alpha * taper * taper).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.8, ps.w * taper);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, a0, a1);
+        ctx.stroke();
+      }
+    }
+    const t = new THREE.CanvasTexture(cv);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
   })());
-  const outerMat = new THREE.MeshBasicMaterial({ map: slashTex, color: colorHex || 0x4fffe0, transparent: true, opacity: 0.82, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
-  const outer = new THREE.Mesh(new THREE.RingGeometry(0.78, 1.56, 30, 1, -1.2, 2.4), outerMat);
+  const outerMat = new THREE.MeshBasicMaterial({ map: slashTex, color: colorHex || 0x22d3ee, transparent: true, opacity: 0.92, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const outer = new THREE.Mesh(new THREE.PlaneGeometry(3.8, 3.8), outerMat);
   g.add(outer);
-  const coreMat = new THREE.MeshBasicMaterial({ map: slashTex, color: 0xffc857, transparent: true, opacity: 0.88, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
-  const core = new THREE.Mesh(new THREE.RingGeometry(0.82, 1.24, 26, 1, -1.05, 2.1), coreMat);
-  core.position.z = 0.04;
+  const coreMat = new THREE.MeshBasicMaterial({ map: slashTex, color: 0xffffff, transparent: true, opacity: 0.98, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+  const core = new THREE.Mesh(new THREE.PlaneGeometry(3.55, 3.55), coreMat);
+  core.position.z = 0.05;
+  core.rotation.z = 0.08;
   g.add(core);
-  const whiteCoreMat = new THREE.MeshBasicMaterial({ map: slashTex, color: 0xffffff, transparent: true, opacity: 0.96, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
-  const whiteCore = new THREE.Mesh(new THREE.RingGeometry(0.96, 1.22, 26, 1, -1.08, 2.16), whiteCoreMat);
-  whiteCore.scale.setScalar(1.22);
-  whiteCore.position.z = 0.08;
-  g.add(whiteCore);
-  g.scale.set(0.45, 0.45, 0.45);
+  g.scale.set(0.55, 0.55, 0.55);
   scene.add(g);
-  activeVfx.push({ kind: 'slash', mesh: g, age: 0, maxAge: 0.42 });
+  activeVfx.push({ kind: 'slash', mesh: g, age: 0, maxAge: 0.44 });
 }
 
 function spawnSpellProjectileVfx(fromPos, toPos, colorHex){
@@ -3371,19 +3432,21 @@ window.rpgFight = async function(enemyId, skillId){
     spawnHitSparksVfx(toV.clone().add(new THREE.Vector3(0, 1.4, 0)), 0xfde047, true);
   }
   if (combatFlashLight) { combatFlashLight.position.set(toV.x, toV.y + 1.8, toV.z); combatFlashLight.color.setHex(vfxCol); combatFlashLight.intensity = 4.2; }
-  // Boss counter-attack: crimson ground shockwave + molten orange flash
+  // Boss counter-attack: feathered molten ground shockwave + Boss Korrath recoil & armor hit-flash!
   if (isBossFight && em) {
+    em.userData._recoilT = 0.72;
+    em.userData._hitFlash = 0.72;
     const bossPos = em.position;
     const shockRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.6, 1.4, 24),
-      new THREE.MeshBasicMaterial({ color: 0xdc2626, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.RingGeometry(0.6, 1.35, 32),
+      new THREE.MeshBasicMaterial({ color: 0xff5a1f, transparent: true, opacity: 0.62, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
     );
     shockRing.rotation.x = -Math.PI / 2;
     shockRing.position.set(bossPos.x, groundHeightAt(bossPos.x, bossPos.z) + 0.1, bossPos.z);
     shockRing.scale.setScalar(0.3);
     scene.add(shockRing);
-    activeVfx.push({ kind: 'shockwave', mesh: shockRing, age: 0, maxAge: 0.9 });
-    if (combatFlashLight) { combatFlashLight.color.setHex(0xff5500); combatFlashLight.intensity = 7.5; }
+    activeVfx.push({ kind: 'shockwave', mesh: shockRing, age: 0, maxAge: 0.85 });
+    if (combatFlashLight) { combatFlashLight.color.setHex(0xff6b24); combatFlashLight.intensity = 8.2; }
   }
   camShake = 0.24;
   const r = await fetch('/v1/rpg/combat/engage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: activePlayerId, enemy_id: enemyId, skill_id: sk }) });
@@ -4187,13 +4250,19 @@ function _makeQuestBadgeSprite(symbol, bgHex, label){
   ctx.fillStyle = '#07101f'; ctx.font = '900 12px system-ui,sans-serif'; ctx.textAlign = 'center';
   ctx.shadowBlur = 0;
   ctx.fillText(symbol || '!', 90, 21);
-  ctx.shadowColor = 'rgba(0,0,0,0.95)';
-  ctx.shadowBlur = 5;
-  ctx.fillStyle = '#f8fafc'; ctx.font = '700 15px system-ui,sans-serif';
-  ctx.fillText(String(label || 'NPC').slice(0, 18), 90, 48);
+  ctx.shadowColor = 'rgba(0,0,0,0.96)';
+  ctx.shadowBlur = 6;
+  ctx.font = '800 17px system-ui,sans-serif';
+  ctx.lineWidth = 6;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(4,8,16,0.96)';
+  const lblTxt = String(label || 'NPC').slice(0, 18);
+  ctx.strokeText(lblTxt, 90, 49);
+  ctx.fillStyle = '#fef3c7';
+  ctx.fillText(lblTxt, 90, 49);
   const tex = new THREE.CanvasTexture(cv);
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
-  sp.scale.set(1.02, 0.38, 1);
+  sp.scale.set(1.24, 0.46, 1);
   return sp;
 }
 window.speakNpcVoice = async function(text, voiceId){
@@ -4708,39 +4777,70 @@ function animate(now){
   // Update all skeletal AnimationMixers (Hero, Aurelia, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);
 
-  // Organic living idle for Aurelia (smooth breathing + gentle look-at toward nearby player, never frozen!)
+  // Wave 25B: Expressive living Guardian spell-weaving idle for Aurelia + orbiting arcane orbs (never static!)
   {
     const mdx = playerX - melActor.x, mdz = playerZ - melActor.z;
     const mDist = Math.hypot(mdx, mdz);
-    const desiredYaw = mDist < 14.0 ? Math.atan2(mdx, mdz) : Math.sin(tSec * 0.45) * 0.45;
+    const baseYaw = mDist < 14.0 ? Math.atan2(mdx, mdz) : 0.0;
+    const desiredYaw = baseYaw + Math.sin(tSec * 1.15) * 0.46;
     let dYaw = desiredYaw - melGroup.rotation.y;
     while (dYaw > Math.PI) dYaw -= Math.PI * 2;
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-    melGroup.rotation.y += dYaw * Math.min(1, dt * 2.4);
-    melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 1.9) * 0.014, 1.0);
-    melGroup.position.y = melActor.y + Math.sin(tSec * 1.9) * 0.008;
-    // W20: lively visible skeletal idle so Aurelia breathes/sways visibly
-    drawRiggedHuman(melGroup, tSec * 1.4, 0.0, dt);
+    melGroup.rotation.y += dYaw * Math.min(1, dt * 3.0);
+    melGroup.rotation.z = Math.sin(tSec * 1.45) * 0.055;
+    melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.024, 1.0);
+    melGroup.position.y = melActor.y + Math.sin(tSec * 2.1) * 0.055;
+    drawRiggedHuman(melGroup, tSec * 1.8, 0.0, dt);
+    // 4 luminous golden-emerald arcane orbs orbiting smoothly around Aurelia's spell-weaving hands
+    if (!window._aureliaOrbs) {
+      window._aureliaOrbs = [];
+      const orbGeo = new THREE.SphereGeometry(0.09, 10, 10);
+      for (let oi = 0; oi < 4; oi++) {
+        const om = new THREE.Mesh(orbGeo, new THREE.MeshBasicMaterial({ color: oi % 2 === 0 ? 0x34d399 : 0xfde047, transparent: true, opacity: 0.88, blending: THREE.AdditiveBlending, depthWrite: false }));
+        scene.add(om);
+        window._aureliaOrbs.push(om);
+      }
+    }
+    for (let oi = 0; oi < window._aureliaOrbs.length; oi++) {
+      const om = window._aureliaOrbs[oi];
+      om.visible = melGroup.visible;
+      const oa = tSec * 1.85 + oi * (Math.PI * 0.5);
+      const orad = 0.95 + Math.sin(tSec * 2.4 + oi) * 0.16;
+      om.position.set(melActor.x + Math.cos(oa) * orad, melActor.y + 1.15 + Math.sin(oa * 1.5 + oi) * 0.34, melActor.z + Math.sin(oa) * orad);
+    }
   }
 
-  // W20: Boss Korrath & Arena Champions — dynamic skeletal combat stance so bosses never freeze
+  // Wave 25B: Boss Korrath & Arena Champions — dynamic skeletal combat stance + visceral hit-recoil & molten armor flash!
   for (const boss of rpgEnemyMeshes) {
+    const bPhase = tSec * 1.6;
+    if (boss.userData._recoilT && boss.userData._recoilT > 0) {
+      boss.userData._recoilT = Math.max(0, boss.userData._recoilT - dt);
+      const rNorm = boss.userData._recoilT / 0.72;
+      boss.rotation.x = -0.26 * Math.sin(rNorm * Math.PI);
+      boss.rotation.z = 0.16 * Math.sin(rNorm * Math.PI * 2.0);
+      boss.traverse(o => {
+        if (o.isMesh && o.material && o.material.emissive) {
+          o.material.emissive.setHex(rNorm > 0.08 ? 0xff4500 : 0x3f141c);
+          o.material.emissiveIntensity = rNorm > 0.08 ? (0.45 + rNorm * 1.65) : 0.45;
+        }
+      });
+    } else {
+      boss.rotation.x = Math.sin(bPhase * 0.85) * 0.045;
+      boss.rotation.z = Math.cos(bPhase * 0.65) * 0.035;
+    }
     const bones = (boss && boss.userData && boss.userData.bones) || (boss && boss.children && boss.children[0] && boss.children[0].userData && boss.children[0].userData.bones);
     if (!bones) continue;
-    const bPhase = tSec * 1.4;
-    // ArmR dynamic combat sway
-    if (bones.ArmR) bones.ArmR.rotation.x = Math.sin(bPhase * 1.2) * 0.18 - 0.06;
-    if (bones.ArmR) bones.ArmR.rotation.z = Math.cos(bPhase * 0.9) * 0.12;
-    // Torso breathing sway
-    if (bones.Torso) bones.Torso.rotation.x = Math.sin(bPhase * 0.7) * 0.04;
-    // Head subtle look
-    if (bones.Head) bones.Head.rotation.y = Math.sin(bPhase * 0.5) * 0.10;
-    // Periodic weapon raise every ~4s
-    const raiseT = (bPhase % 4.0);
-    if (raiseT < 0.6 && bones.ArmR) bones.ArmR.rotation.x -= (0.6 - raiseT) * 0.8;
-    // Brighten combatFlashLight on player hits (intensity decay handled elsewhere)
-    if (boss.userData._hitFlash && combatFlashLight) {
-      combatFlashLight.intensity = Math.max(combatFlashLight.intensity, 7.0);
+    // ArmR dynamic combat sway + overhead slam telegraph
+    if (bones.ArmR) bones.ArmR.rotation.x = Math.sin(bPhase * 1.35) * 0.28 - 0.12;
+    if (bones.ArmR) bones.ArmR.rotation.z = Math.cos(bPhase * 1.0) * 0.18;
+    if (bones.ArmL) bones.ArmL.rotation.x = -Math.sin(bPhase * 1.15) * 0.18;
+    if (bones.Torso) bones.Torso.rotation.x = Math.sin(bPhase * 0.85) * 0.06;
+    if (bones.Head) bones.Head.rotation.y = Math.sin(bPhase * 0.7) * 0.16;
+    const raiseT = (bPhase % 3.2);
+    if (raiseT < 0.75 && bones.ArmR) bones.ArmR.rotation.x -= (0.75 - raiseT) * 1.15;
+    if (boss.userData._hitFlash && boss.userData._hitFlash > 0) {
+      boss.userData._hitFlash = Math.max(0, boss.userData._hitFlash - dt);
+      if (combatFlashLight) combatFlashLight.intensity = Math.max(combatFlashLight.intensity, 7.5 * (boss.userData._hitFlash / 0.72));
     }
   }
 
@@ -4826,14 +4926,15 @@ function animate(now){
         drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (cornerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.5);
       }
     }
-    // Dynamically scale feathered additive plasma exhaust plumes when speed > 4.0
+    // Dynamically scale volumetric supersonic afterburner cones along -Z when speed > 4.0
     const fms = starterCar.flameMeshes;
     if (fms && fms.length >= 2) {
       const flameIntensity = Math.abs(driveSpeed) > 4.0 ? Math.min(1.0, (Math.abs(driveSpeed) - 4.0) / 14.0) : 0.0;
-      const flicker = 0.72 + Math.sin(tSec * 36.0) * 0.28;
-      for (const fm of fms) {
-        fm.material.opacity = flameIntensity * 0.62 * flicker;
-        fm.scale.set(0.7 + flameIntensity * 0.45, 0.7 + flameIntensity * 0.95, 0.7 + flameIntensity * 0.45);
+      const flicker = 0.74 + Math.sin(tSec * 38.0) * 0.26;
+      for (let fi = 0; fi < fms.length; fi++) {
+        const fm = fms[fi];
+        fm.material.opacity = flameIntensity * (fi % 2 === 1 ? 0.85 : 0.62) * flicker;
+        fm.scale.set(0.75 + flameIntensity * 0.35, 0.75 + flameIntensity * 0.35, 0.75 + flameIntensity * 1.25 * flicker);
       }
     }
     const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
