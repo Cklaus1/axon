@@ -58,6 +58,7 @@ from cereworld_multiworld_elo_arena import (  # noqa: E402
     assert_safe_target,
     assert_safe_url,
     blind_ab_visual_match,
+    dual_blind_ab_visual_match,
     elo_tier_label,
     make_4frame_strip,
     mux_frames_and_audio_to_mp4,
@@ -629,7 +630,7 @@ def audit_hud_exhaustive_elo(
 
 
 # ---------------------------------------------------------------------------
-# Pillar 4: Fresh Lv 1 -> Lv 3 End-to-End Gameplay Progression Benchmark
+# Pillar 4: Fresh Lv 1 -> Lv 10 End-to-End Action-RPG Progression Benchmark
 # ---------------------------------------------------------------------------
 
 def audit_gameplay_lv1_to_lv3(
@@ -642,23 +643,27 @@ def audit_gameplay_lv1_to_lv3(
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player={uid}"})
     _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
 
-    # Check initial fresh character state
-    # /v1/rpg/character takes ?user= (not ?user_id=) per fusen_router.py:7768.
+    # Check initial fresh character state (?user= per fusen_router.py)
     _, st0 = _http_json(f"{base}/v1/rpg/character?user={uid}")
-    start_lv = int(((st0.get("character") or st0).get("level") or 1))
+    ch0 = st0.get("character") or st0
+    start_lv = int(ch0.get("level") or 1)
+    start_hp = int(ch0.get("max_hp") or ch0.get("hp") or 100)
     cur_lv = start_lv
+    end_hp = start_hp
     t_lv2: float | None = None
     t_lv3: float | None = None
+    t_lv10: float | None = None
     skills_used: set[str] = set()
     victories = 0
     total_xp = 0
     loot_items: list[str] = []
     latencies_ms: list[float] = []
+    boss_hud_ok = False
     shots: list[tuple[str, bytes]] = [("Start (Lv 1)", cdp.screenshot_png())]
 
-    # Interact with nearby RPG world objects first (FTUE chest/gather loop)
+    # Stage 1: Sanctum Onboarding — interact with nearby RPG world objects (chests/gather loop)
     _, wo = _http_json(f"{base}/v1/rpg/world/objects")
-    objs = (wo.get("objects") or [])[:3]
+    objs = (wo.get("objects") or [])[:4]
     for obj in objs:
         oid = obj.get("object_id")
         if oid:
@@ -668,18 +673,18 @@ def audit_gameplay_lv1_to_lv3(
             if c_int == 200 and d_int.get("ok"):
                 total_xp += int(d_int.get("xp_gained", 0))
 
-    # Active combat loop cycling all 4 distinct skills + DodgeJump until Lv >= 3 (capped cleanly at 18 turns / 120s)
+    # Stage 2 & 3: Active 3-stage RPG loop cycling all 4 distinct skills + DodgeJump + Boss Raid until Lv >= 10
     skill_cycle = ["basic_strike", "aether_slash", "star_bolt", "emerald_mend"]
-    enemy_cycle = ["sanctum_wraith", "sanctum_wraith", "boss_arena_champion"]
+    enemy_cycle = ["sanctum_wraith", "boss_arena_champion", "boss_sanctum_sentinel"]
     cdp.eval_js("window.goRoom('arena');")
     time.sleep(0.5)
 
-    for turn in range(22):
-        if cur_lv >= 3 or (time.perf_counter() - t0) > 120.0:
+    for turn in range(72):
+        if cur_lv >= 10 or (time.perf_counter() - t0) > 220.0:
             break
         sk = skill_cycle[turn % len(skill_cycle)]
-        enemy_id = enemy_cycle[turn % len(enemy_cycle)]
-        if turn % 4 == 3:
+        enemy_id = enemy_cycle[0] if cur_lv < 3 else enemy_cycle[1 if (turn % 2 == 0) else 2]
+        if turn % 5 == 4:
             cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
         ti = time.perf_counter()
         c_f, d_f = _http_json(
@@ -688,10 +693,14 @@ def audit_gameplay_lv1_to_lv3(
             {"user_id": uid, "enemy_id": enemy_id, "skill_id": sk},
         )
         latencies_ms.append(round((time.perf_counter() - ti) * 1000.0, 1))
-        # Also animate visually in Chrome every 3 turns
-        if turn % 3 == 0:
+        # Visually animate in Chrome periodically & verify Elden-Ring Boss HP Bar on boss turns
+        if turn in (0, 4, 12, 24) or (cur_lv >= 3 and not boss_hud_ok):
             cdp.eval_js(f"if (window.rpgFight) window.rpgFight({json.dumps(enemy_id)}, {json.dumps(sk)});")
-            _wait_raf(cdp, 1)
+            time.sleep(0.35)
+            if str(enemy_id).startswith("boss_"):
+                bh = cdp.eval_js("Boolean(document.getElementById('bossHudBar')?.classList.contains('open'))")
+                if bh:
+                    boss_hud_ok = True
         if c_f == 200 and d_f.get("ok"):
             skills_used.add(sk)
             total_xp += int(d_f.get("xp_gained", 0))
@@ -701,59 +710,77 @@ def audit_gameplay_lv1_to_lv3(
                 loot_items.append(str(lt))
             ch = d_f.get("character") or {}
             new_lv = int(ch.get("level") or 0)
+            new_hp = int(ch.get("max_hp") or ch.get("hp") or 0)
             if new_lv <= 0:
-                # character not inlined in engage response -> refresh from GET /v1/rpg/character?user={uid}
                 _, st_c = _http_json(f"{base}/v1/rpg/character?user={uid}")
-                new_lv = int(((st_c.get("character") or st_c).get("level") or 0))
+                ch_c = st_c.get("character") or st_c
+                new_lv = int(ch_c.get("level") or 0)
+                new_hp = int(ch_c.get("max_hp") or ch_c.get("hp") or 0)
             if new_lv <= 0:
                 new_lv = cur_lv
+            if new_hp > end_hp:
+                end_hp = new_hp
             if new_lv >= 2 and t_lv2 is None:
                 t_lv2 = round(time.perf_counter() - t0, 2)
                 shots.append((f"Reached Lv {new_lv} ({t_lv2}s)", cdp.screenshot_png()))
             if new_lv >= 3 and t_lv3 is None:
                 t_lv3 = round(time.perf_counter() - t0, 2)
                 shots.append((f"Reached Lv {new_lv} ({t_lv3}s)", cdp.screenshot_png()))
+            if new_lv >= 10 and t_lv10 is None:
+                t_lv10 = round(time.perf_counter() - t0, 2)
+                shots.append((f"Reached Lv {new_lv} ({t_lv10}s)", cdp.screenshot_png()))
             cur_lv = new_lv
 
     elapsed_s = round(time.perf_counter() - t0, 2)
     mean_lat_ms = round(sum(latencies_ms) / max(1, len(latencies_ms)), 1)
     reached_lv3 = bool(cur_lv >= 3 and t_lv3 is not None and t_lv3 <= 180.0)
+    reached_lv10 = bool(cur_lv >= 10 and t_lv10 is not None and t_lv10 <= 240.0)
     all_4_skills = len(skills_used) == 4
     fast_feedback = mean_lat_ms <= 120.0
+    hp_scaled = bool(end_hp > start_hp)
 
-    # Honest composite gameplay score & Elo
+    # Honest composite gameplay score & Elo (rewards full Lv 1 -> Lv 10 arc)
     g_score = (
-        (40.0 if reached_lv3 else (22.0 if cur_lv >= 2 else 8.0))
+        (40.0 if reached_lv10 else (28.0 if reached_lv3 else (16.0 if cur_lv >= 2 else 6.0)))
         + (20.0 if all_4_skills else 5.0 * len(skills_used))
-        + (20.0 if fast_feedback else 10.0)
-        + (10.0 if victories >= 2 else 4.0)
+        + (15.0 if fast_feedback else 8.0)
+        + (10.0 if victories >= 4 else (5.0 if victories >= 2 else 2.0))
         + (10.0 if len(loot_items) >= 1 else 0.0)
+        + (5.0 if boss_hud_ok else 0.0)
     )
     g_elo = solve_elo_from_matches([
-        (BRONZE_ELO, 1.0 if cur_lv >= 2 else 0.25),
-        (SILVER_ELO, 1.0 if (reached_lv3 and all_4_skills) else 0.5),
+        (BRONZE_ELO, 1.0 if cur_lv >= 3 else 0.25),
+        (SILVER_ELO, 1.0 if (reached_lv10 and all_4_skills) else (0.75 if reached_lv3 else 0.25)),
         (GOLD_ELO, 0.5 if g_score >= 95.0 else (0.25 if g_score >= 82.0 else 0.0)),
     ])
     defects: list[str] = []
-    if not reached_lv3:
-        defects.append(f"Fresh Lv 1 player only reached Lv {cur_lv} in {elapsed_s}s (target: Lv 3 in <= 180s)")
+    if not reached_lv10:
+        defects.append(f"Fresh Lv 1 player reached Lv {cur_lv} in {elapsed_s}s (target: Lv 10 in <= 240s)")
     if not all_4_skills:
         defects.append(f"Only {len(skills_used)}/4 combat skills executed cleanly")
+    if not boss_hud_ok:
+        defects.append("Top-center Boss HP Bar (#bossHudBar) did not appear during boss fight")
     if not fast_feedback:
         defects.append(f"Mean combat action latency {mean_lat_ms}ms exceeds 120ms target")
 
-    prog_sheet = make_contact_sheet(shots[:4], out_dir / "worldbench_lv1_to_lv3_sheet.png") if len(shots) >= 2 else None
+    prog_sheet = make_contact_sheet(shots[:4], out_dir / "worldbench_lv1_to_lv10_sheet.png") if len(shots) >= 2 else None
     return {
-        "pillar": "gameplay_lv1_to_lv3",
+        "pillar": "gameplay_lv1_to_lv10",
         "elo": g_elo,
         "tier": elo_tier_label(g_elo),
         "gameplay_score_100": round(g_score, 1),
         "fresh_player_id": uid,
         "start_level": start_lv,
         "end_level": cur_lv,
+        "start_hp": start_hp,
+        "end_hp": end_hp,
+        "hp_scaled": hp_scaled,
+        "boss_hud_verified": boss_hud_ok,
         "reached_lv3_in_180s": reached_lv3,
+        "reached_lv10_in_240s": reached_lv10,
         "time_to_lv2_s": t_lv2,
         "time_to_lv3_s": t_lv3,
+        "time_to_lv10_s": t_lv10,
         "elapsed_s": elapsed_s,
         "victories": victories,
         "total_xp_gained": total_xp,
@@ -762,6 +789,218 @@ def audit_gameplay_lv1_to_lv3(
         "mean_action_latency_ms": mean_lat_ms,
         "progression_sheet_png": str(prog_sheet) if prog_sheet else "",
         "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 5: 4-Genre Gameplay Benchmarks (Racing, Cozy Zen, Studio Creator)
+# ---------------------------------------------------------------------------
+
+def audit_genre_gameplay_benchmarks(
+    cdp: MinimalCDPClient,
+    base: str,
+    out_dir: Path,
+    rpg_res: dict[str, Any],
+) -> dict[str, Any]:
+    """Run live real-browser gameplay verification across all 4 game genres."""
+    shots: list[tuple[str, bytes]] = []
+    defects: list[str] = []
+
+    # Genre 2: Arcade Racing (sunset_speedway — Drift-to-Nitro, Track Adherence, FOV kick, Boost Pads & Rival)
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=sunset_speedway&player=wb_racer"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    cdp.eval_js("if (window.driveLastBuilt) window.driveLastBuilt();")
+    time.sleep(0.35)
+    cdp.eval_js(
+        "window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));"
+        "window.dispatchEvent(new KeyboardEvent('keydown', {key:'Shift', bubbles:true}));"
+    )
+    time.sleep(1.5)
+    cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', bubbles:true}));")
+    time.sleep(0.5)
+    race_shot = cdp.screenshot_png()
+    shots.append(("Arcade Racing (Speedway)", race_shot))
+    race_tel = cdp.eval_js("window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}") or {}
+    race_stats = cdp.eval_js("window.__cereRaceStats || {}") or {}
+    cdp.eval_js(
+        "for (const k of ['w','d','Shift']) window.dispatchEvent(new KeyboardEvent('keyup', {key:k, bubbles:true}));"
+        "if (window.exitVehicle) window.exitVehicle();"
+    )
+    racing_ok = bool(
+        race_tel.get("driving")
+        and float(race_tel.get("speed_kmh") or 0) >= 60.0
+        and bool(race_tel.get("on_track"))
+        and float(race_tel.get("fov") or 52.0) >= 54.0
+    )
+    if not racing_ok:
+        defects.append(f"Arcade Racing gate failed telemetry: tel={race_tel} stats={race_stats}")
+
+    # Genre 3: Cozy Exploration (zen_sanctuary — 5 Lanterns, Temple Bell, Koi Meditation)
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=wb_zen"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    zen_res = cdp.eval_js(
+        "(() => { if (window.triggerZenRitual) { "
+        "window.triggerZenRitual('lantern'); window.triggerZenRitual('bell'); window.triggerZenRitual('meditate'); } "
+        "return window.__cereZenStats || {}; })()"
+    ) or {}
+    time.sleep(0.5)
+    shots.append(("Cozy Zen Rituals", cdp.screenshot_png()))
+    zen_ok = bool(
+        int(zen_res.get("lanternsLit") or 0) >= 1
+        and bool(zen_res.get("bellRung"))
+        and bool(zen_res.get("meditated"))
+        and int(zen_res.get("xpBuffPct") or 0) >= 15
+    )
+    if not zen_ok:
+        defects.append(f"Cozy Zen rituals incomplete: {zen_res}")
+
+    # Genre 4: 3D Studio Creator Round-Trip (Edit Mode, Zero Overlap, Duplicate/Undo/Redo/Delete)
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    for _ in range(10):
+        vis = cdp.eval_js("getComputedStyle(document.getElementById('btnEditorHub')).display !== 'none'")
+        if vis:
+            break
+        time.sleep(0.25)
+    studio_res = cdp.eval_js(
+        "(() => { if (window.toggleEditorHub) window.toggleEditorHub(true); "
+        "if (window.toggleEditMode) window.toggleEditMode(); "
+        "const rail = getComputedStyle(document.getElementById('studioToolRail')).display !== 'none'; "
+        "const insp = getComputedStyle(document.getElementById('studioInspector')).display !== 'none'; "
+        "const r1 = document.getElementById('editBar')?.getBoundingClientRect(); "
+        "const r2 = document.getElementById('gameHudPill')?.getBoundingClientRect(); "
+        "const ov = !!(r1 && r2 && r1.width > 0 && r2.width > 0 && !(r1.right <= r2.left || r2.right <= r1.left || r1.bottom <= r2.top || r2.bottom <= r1.top)); "
+        "const dup = !!(window.studioDuplicateSelected && window.studioDuplicateSelected()); "
+        "const undo = !!(window.studioUndo && window.studioUndo()); "
+        "const redo = !!(window.studioRedo && window.studioRedo()); "
+        "if (window.editDelete) window.editDelete(); "
+        "return {rail, insp, editBarOverlap: ov, dup, undo, redo}; })()"
+    ) or {}
+    time.sleep(0.35)
+    shots.append(("3D Studio Creator", cdp.screenshot_png()))
+    cdp.eval_js("if (window.toggleEditMode) window.toggleEditMode(); if (window.toggleEditorHub) window.toggleEditorHub(false);")
+    studio_ok = bool(
+        studio_res.get("rail")
+        and studio_res.get("insp")
+        and not studio_res.get("editBarOverlap")
+        and studio_res.get("undo")
+    )
+    if not studio_ok:
+        defects.append(f"3D Studio Creator round-trip failed: {studio_res}")
+
+    rpg_ok = bool(rpg_res.get("reached_lv10_in_240s") and len(rpg_res.get("skills_verified") or []) == 4)
+    genre_pass = {
+        "action_rpg_lv1_to_lv10": rpg_ok,
+        "arcade_racing_speedway": racing_ok,
+        "cozy_zen_rituals": zen_ok,
+        "studio_creator_roundtrip": studio_ok,
+    }
+    passed_cnt = sum(1 for v in genre_pass.values() if v)
+    elo = solve_elo_from_matches([
+        (BRONZE_ELO, 1.0 if passed_cnt >= 2 else 0.25),
+        (SILVER_ELO, 1.0 if passed_cnt >= 3 else 0.5),
+        (GOLD_ELO, 0.5 if passed_cnt == 4 else (0.25 if passed_cnt == 3 else 0.0)),
+    ])
+    sheet_path = make_contact_sheet(shots, out_dir / "worldbench_genre_gameplay_sheet.png") if shots else None
+    return {
+        "pillar": "genre_gameplay_4x",
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "genres_passed": passed_cnt,
+        "genres_total": 4,
+        "genre_pass": genre_pass,
+        "racing_telemetry": race_tel,
+        "racing_stats": race_stats,
+        "zen_stats": zen_res,
+        "studio_stats": studio_res,
+        "genre_sheet_png": str(sheet_path) if sheet_path else "",
+        "defects": defects,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 6: Art Direction & Map/Zone Design Audit (All 6 Live Zones)
+# ---------------------------------------------------------------------------
+
+def audit_zone_map_art_direction(
+    cdp: MinimalCDPClient,
+    base: str,
+    out_dir: Path,
+    bronze_img: Path,
+    anchors_dir: Path = DEFAULT_ANCHORS_DIR,
+) -> dict[str, Any]:
+    """Capture all 6 live map zones & judge sightlines, landmarks, cohesion via 4-Judge Council."""
+    zones: list[tuple[str, bytes]] = []
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
+    _wait_ready(cdp, wait_glb=True, timeout_s=16.0)
+    for room_key, label in (
+        ("sanctum", "1. Emerald Sanctum"),
+        ("observatory", "2. Starlight Observatory"),
+        ("arena", "3. Obsidian Arena"),
+        ("bazaar", "4. Ironhaven Bazaar"),
+    ):
+        cdp.eval_js(f"if (window.goRoom) window.goRoom({json.dumps(room_key)});")
+        time.sleep(0.75)
+        zones.append((label, cdp.screenshot_png()))
+
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=sunset_speedway&player=cklaus"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    zones.append(("5. Sunset Speedway", cdp.screenshot_png()))
+
+    cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=zen_sanctuary&player=cklaus"})
+    _wait_ready(cdp, wait_glb=False, timeout_s=14.0)
+    zones.append(("6. Zen Sanctuary", cdp.screenshot_png()))
+
+    # Build crisp 3x2 6-zone panoramic contact sheet
+    tile_w, tile_h = 480, 270
+    sheet = Image.new("RGB", (tile_w * 3, tile_h * 2), (10, 14, 22))
+    dr = ImageDraw.Draw(sheet)
+    for idx, (label, raw) in enumerate(zones[:6]):
+        im = Image.open(io.BytesIO(raw)).convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        r, c = divmod(idx, 3)
+        x0, y0 = c * tile_w, r * tile_h
+        sheet.paste(im, (x0, y0))
+        dr.rectangle([x0 + 6, y0 + 6, x0 + 210, y0 + 26], fill=(10, 16, 26))
+        dr.text((x0 + 12, y0 + 10), label, fill=(110, 235, 220))
+    sheet_path = out_dir / "worldbench_all_zones_sheet.png"
+    sheet.save(sheet_path, format="PNG")
+
+    criteria = (
+        "6-zone 3D map & art-direction audit: landmark sightlines & focal framing (no cropped hero structures), "
+        "strong visual distinctness across Sanctum/Observatory/Arena/Bazaar/Speedway/Zen, cohesive world palettes "
+        "(no clashing modern props in fantasy), grounded architecture & paths, and atmospheric depth"
+    )
+    matches: list[tuple[float, float]] = [(BRONZE_ELO, 1.0)]
+    logs: list[dict[str, Any]] = []
+    defects: list[str] = []
+    fixes: list[str] = []
+    gp = _pick_anchor_file(anchors_dir, "visuals", ("gold_genshin_1.jpg", "gold_wow_dragonflight_1.jpg"))
+    if gp is not None:
+        mg = dual_blind_ab_visual_match(
+            router_url=base,
+            domain="zone_map_art_direction",
+            challenger_img_path=sheet_path,
+            anchor_img_path=gp,
+            anchor_elo=GOLD_ELO,
+            criteria=criteria,
+            seed=985,
+            enable_neon=True,
+        )
+        matches.append((SILVER_ELO, 1.0 if len(zones) == 6 else 0.5))
+        matches.append((GOLD_ELO, float(mg["challenger_score"])))
+        logs.append(mg)
+        defects.extend(mg.get("challenger_defects") or [])
+        fixes.extend(mg.get("challenger_fixes") or [])
+    elo = solve_elo_from_matches(matches)
+    return {
+        "pillar": "zone_map_art_direction",
+        "elo": elo,
+        "tier": elo_tier_label(elo),
+        "zones_captured": len(zones),
+        "all_zones_sheet_png": str(sheet_path),
+        "matches": logs,
+        "defects": defects[:5],
+        "fixes": fixes[:5],
     }
 
 
@@ -788,6 +1027,8 @@ def run_worldbench_deep_suite(
         attacks_res = audit_per_attack_10s_elo(cdp, base, out_dir, bronze_img, duration_s=attack_duration_s)
         hud_res = audit_hud_exhaustive_elo(cdp, base, out_dir, bronze_img)
         gameplay_res = audit_gameplay_lv1_to_lv3(cdp, base, out_dir)
+        genre_res = audit_genre_gameplay_benchmarks(cdp, base, out_dir, gameplay_res)
+        zones_res = audit_zone_map_art_direction(cdp, base, out_dir, bronze_img)
         console_errors = list(cdp.console_errors) + list(cdp.exceptions)
 
     published: list[str] = []
@@ -797,7 +1038,9 @@ def run_worldbench_deep_suite(
             (faces_res.get("plate_png", ""), "worldbench_avatar_faces.png"),
             (hud_res.get("hud_sheet_png", ""), "worldbench_hud_audit_sheet.png"),
             (hud_res.get("studio_hud_sheet_png", ""), "worldbench_studio_hud_sheet.png"),
-            (gameplay_res.get("progression_sheet_png", ""), "worldbench_lv1_to_lv3_sheet.png"),
+            (gameplay_res.get("progression_sheet_png", ""), "worldbench_lv1_to_lv10_sheet.png"),
+            (genre_res.get("genre_sheet_png", ""), "worldbench_genre_gameplay_sheet.png"),
+            (zones_res.get("all_zones_sheet_png", ""), "worldbench_all_zones_sheet.png"),
         ]
         for sk, info in (attacks_res.get("attacks") or {}).items():
             pub_items.append((info.get("mp4", ""), f"worldbench_attack_{sk}.mp4"))
@@ -810,11 +1053,18 @@ def run_worldbench_deep_suite(
         "avatar_faces": float(faces_res["elo"]),
         "per_attack_10s": float(attacks_res["elo"]),
         "hud_exhaustive": float(hud_res["elo"]),
-        "gameplay_lv1_to_lv3": float(gameplay_res["elo"]),
+        "gameplay_lv1_to_lv10": float(gameplay_res["elo"]),
+        "genre_gameplay_4x": float(genre_res["elo"]),
+        "zone_map_art_direction": float(zones_res["elo"]),
     }
     mean_elo = round(sum(pillar_elos.values()) / len(pillar_elos), 1)
     min_elo = min(pillar_elos.values())
-    all_aaa = bool(min_elo >= AAA_ELO_GATE and len(console_errors) == 0 and gameplay_res["reached_lv3_in_180s"])
+    all_aaa = bool(
+        min_elo >= AAA_ELO_GATE
+        and len(console_errors) == 0
+        and gameplay_res["reached_lv10_in_240s"]
+        and genre_res["genres_passed"] == 4
+    )
 
     report = {
         "schema": SCHEMA,
@@ -831,20 +1081,26 @@ def run_worldbench_deep_suite(
         "per_attack_10s": attacks_res,
         "hud_exhaustive": hud_res,
         "gameplay_lv1_to_lv3": gameplay_res,
+        "gameplay_lv1_to_lv10": gameplay_res,
+        "genre_gameplay_4x": genre_res,
+        "zone_map_art_direction": zones_res,
     }
     (out_dir / "worldbench_deep_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = [
         "# CereWorld WorldBench Deep Suite Report",
         "",
         f"- **Mean Deep Elo:** **`{mean_elo}`** | **Min Elo:** **`{min_elo}`** | **All AAA (`>= 1650`):** `{all_aaa}` | **Console Errors:** `{len(console_errors)}`",
-        f"- **Lv 1 -> Lv 3 Progression:** `Lv {gameplay_res['start_level']} -> Lv {gameplay_res['end_level']}` (Lv 2: `{gameplay_res['time_to_lv2_s']}s`, Lv 3: `{gameplay_res['time_to_lv3_s']}s`, latency `{gameplay_res['mean_action_latency_ms']}ms`)",
+        f"- **Lv 1 -> Lv 10 Progression:** `Lv {gameplay_res['start_level']} -> Lv {gameplay_res['end_level']}` (Lv 2: `{gameplay_res['time_to_lv2_s']}s`, Lv 3: `{gameplay_res['time_to_lv3_s']}s`, Lv 10: `{gameplay_res['time_to_lv10_s']}s`, Boss HUD: `{gameplay_res['boss_hud_verified']}`, latency `{gameplay_res['mean_action_latency_ms']}ms`)",
+        f"- **4-Genre Gameplay Benchmarks:** **`{genre_res['genres_passed']}/4`** `{genre_res['genre_pass']}`",
         "",
         "| Pillar | Elo | Tier | Key Metric |",
         "|---|---:|---|---|",
         f"| `avatar_faces` | **{faces_res['elo']}** | {faces_res['tier']} | Kael + Aurelia close-up plate |",
         f"| `per_attack_10s` | **{attacks_res['elo']}** | {attacks_res['tier']} | 4 × 10s `.mp4` clips, V-JEPA2 `{attacks_res['mean_vjepa_motion_100']}/100` |",
         f"| `hud_exhaustive` | **{hud_res['elo']}** | {hud_res['tier']} | 6 states, `{hud_res['total_dom_overlaps']}` overlaps, `{hud_res['clean_gameplay_occ_pct']}%` occ, Studio `{hud_res['studio_editor_workflow_ok']}` |",
-        f"| `gameplay_lv1_to_lv3` | **{gameplay_res['elo']}** | {gameplay_res['tier']} | Score `{gameplay_res['gameplay_score_100']}/100`, Lv3 in `{gameplay_res['time_to_lv3_s']}s` |",
+        f"| `gameplay_lv1_to_lv10` | **{gameplay_res['elo']}** | {gameplay_res['tier']} | Score `{gameplay_res['gameplay_score_100']}/100`, Lv10 in `{gameplay_res['time_to_lv10_s']}s` |",
+        f"| `genre_gameplay_4x` | **{genre_res['elo']}** | {genre_res['tier']} | `{genre_res['genres_passed']}/4` genres passed (RPG/Racing/Zen/Studio) |",
+        f"| `zone_map_art_direction` | **{zones_res['elo']}** | {zones_res['tier']} | `{zones_res['zones_captured']}/6` zones judged by 4-Judge Council |",
     ]
     (out_dir / "worldbench_deep_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return report
@@ -899,9 +1155,17 @@ def main() -> int:
             "console_errors_count": rep["console_errors_count"],
             "pillar_elos": rep["pillar_elos"],
             "published_media": rep["published_media"],
-            "gameplay_lv1_to_lv3": {
-                k: rep["gameplay_lv1_to_lv3"][k]
-                for k in ("start_level", "end_level", "reached_lv3_in_180s", "time_to_lv2_s", "time_to_lv3_s", "skills_verified", "mean_action_latency_ms", "gameplay_score_100")
+            "gameplay_lv1_to_lv10": {
+                k: rep["gameplay_lv1_to_lv10"][k]
+                for k in ("start_level", "end_level", "reached_lv3_in_180s", "reached_lv10_in_240s", "time_to_lv2_s", "time_to_lv3_s", "time_to_lv10_s", "boss_hud_verified", "skills_verified", "mean_action_latency_ms", "gameplay_score_100")
+            },
+            "genre_gameplay_4x": {
+                k: rep["genre_gameplay_4x"][k]
+                for k in ("elo", "genres_passed", "genres_total", "genre_pass")
+            },
+            "zone_map_art_direction": {
+                k: rep["zone_map_art_direction"][k]
+                for k in ("elo", "tier", "zones_captured", "defects", "fixes")
             },
             "per_attack_summary": {
                 sk: {
