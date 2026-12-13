@@ -988,6 +988,33 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   const noirHemi = new THREE.HemisphereLight(0x38bdf8, 0x8a3b18, 1.45);
   root.add(noirHemi);
 
+  // ── Wave C: architectural silhouette trim toolkit (PBR metalNormal/metalRough, tagged userData.hasArchitecturalTrim) ──
+  const spireMat = _makeSolidPbrMat(THREE, 0x0e1626, { roughness: 0.3, metalness: 0.82 });
+  const hvacMat = _makeSolidPbrMat(THREE, 0x2a3448, { roughness: 0.38, metalness: 0.74 });
+  function _addCommsSpire(parent, x, y, z, h){
+    const spireG = new THREE.Group();
+    spireG.name = 'CommsSpire';
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.14, h, 6), spireMat);
+    mast.position.set(x, y + h / 2, z);
+    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 6), magNeon);
+    beacon.position.set(x, y + h, z);
+    spireG.add(mast, beacon);
+    spireG.userData.hasArchitecturalTrim = true;
+    parent.add(spireG);
+    return spireG;
+  }
+  function _addHvacRooftop(group, halfW, halfD, roofY, count){
+    for (let hi = 0; hi < count; hi++) {
+      const hx = -halfW + 0.6 + (hi % 2) * (halfW * 2 - 1.2);
+      const hz = -halfD + 0.6 + (hi % 3) * (halfD - 0.8);
+      const chiller = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.42, 0.72, 10), hvacMat);
+      chiller.position.set(hx, roofY + 0.36, hz);
+      const vent = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.3, 0.7), hvacMat);
+      vent.position.set(hx + 0.7, roofY + 0.15, hz + 0.5);
+      group.add(chiller, vent);
+    }
+  }
+
   // ── STREET LEVEL (y=0..10m) ──
   const cityGround = new THREE.Mesh(
     new THREE.PlaneGeometry(720, 720),
@@ -1039,6 +1066,28 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   awning.position.set(0, 4.75, 3.4); awning.rotation.x = 0.18; ramen.add(awning);
   const ramenSign = new THREE.Mesh(new THREE.BoxGeometry(5.6, 1.45, 0.22), _makeSolidPbrMat(THREE, 0xffffff, { map: signTex, emissiveMap: signTex, emissive: 0xffffff, emissiveIntensity: 1.05 }));
   ramenSign.position.set(0, 5.95, 3.1); ramen.add(ramenSign);
+  // Wave C trim: beveled stepped cornice lip + curved awning support ribs + rooftop exhaust ducts + steaming ramen bowls + AC condenser
+  const corniceLip = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.28, 6.9), spireMat);
+  corniceLip.position.set(0, 5.42, 0); ramen.add(corniceLip);
+  const corniceCap = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.22, 6.2), spireMat);
+  corniceCap.position.set(0, 5.66, 0); ramen.add(corniceCap);
+  for (let ri = 0; ri < 3; ri++) {
+    const rib = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.05, 6, 12, Math.PI / 2), spireMat);
+    rib.position.set(-2.4 + ri * 2.4, 4.35, 2.6); rib.rotation.y = Math.PI / 2;
+    ramen.add(rib);
+  }
+  _addHvacRooftop(ramen, 4.4, 3.3, 5.35, 2);
+  const exhaustDuct = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.26, 1.1, 8), hvacMat);
+  exhaustDuct.position.set(-2.9, 5.95, -2.2); ramen.add(exhaustDuct);
+  const acCondenser = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.7, 0.5), hvacMat);
+  acCondenser.position.set(-3.7, 1.6, 1.4); ramen.add(acCondenser);
+  const bowlMat = _makeSolidPbrMat(THREE, 0xfde68a, { roughness: 0.3, metalness: 0.1, emissive: 0xf59e0b, emissiveIntensity: 0.25 });
+  for (let bw = 0; bw < 3; bw++) {
+    const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.11, 0.12, 10), bowlMat);
+    bowl.position.set(-1.8 + bw * 1.8, 1.12, 0.8); ramen.add(bowl);
+  }
+  _addCommsSpire(ramen, 3.4, 5.66, -2.4, 2.6);
+  ramen.userData.hasArchitecturalTrim = true;
   root.add(ramen);
 
   // Enterable Chrome Cyber-Clinic & Detective Alley at (12, 0, -11)
@@ -1060,6 +1109,24 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     vend.position.set(-2.6 + vi * 2.6, 1.12, 3.15); clinic.add(vend);
   }
   const clinicLight = new THREE.PointLight(0x22d3ee, 3.6, 26); clinicLight.position.set(0, 4.2, 3.6); clinic.add(clinicLight);
+  // Wave C trim: stepped roofline cornice + rooftop HVAC chillers + comms spire + recessed balcony ledge railings
+  const clinicCornice = new THREE.Mesh(new THREE.BoxGeometry(8.1, 0.3, 5.7), spireMat);
+  clinicCornice.position.set(0, 6.32, 0); clinic.add(clinicCornice);
+  const clinicCornice2 = new THREE.Mesh(new THREE.BoxGeometry(7.4, 0.24, 5.0), spireMat);
+  clinicCornice2.position.set(0, 6.56, 0); clinic.add(clinicCornice2);
+  _addHvacRooftop(clinic, 3.8, 2.6, 6.3, 3);
+  _addCommsSpire(clinic, -3.0, 6.56, -1.8, 3.4);
+  const balconyLedge = new THREE.Mesh(new THREE.BoxGeometry(7.0, 0.18, 1.1), spireMat);
+  balconyLedge.position.set(0, 3.35, 3.0); clinic.add(balconyLedge);
+  const railInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.55, 0.05), spireMat, 10);
+  const railD = new THREE.Object3D();
+  for (let rli = 0; rli < 10; rli++) {
+    railD.position.set(-2.7 + rli * 0.6, 3.7, 3.42); railD.updateMatrix();
+    railInst.setMatrixAt(rli, railD.matrix);
+  }
+  railInst.instanceMatrix.needsUpdate = true;
+  clinic.add(railInst);
+  clinic.userData.hasArchitecturalTrim = true;
   root.add(clinic);
 
   // Overhead power cables between streetlamp poles (all PBR normal/roughness mapped!)
@@ -1110,7 +1177,39 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   }
   towerInst.instanceMatrix.needsUpdate = true;
   capInst.instanceMatrix.needsUpdate = true;
-  root.add(towerInst, capInst);
+  // Wave C: rooftop HVAC chiller + spire antenna instanced silhouettes on ALL 44 towers (layered Blade-Runner skyline)
+  const towerHvacInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.5, 0.62, 1.4, 8), hvacMat, nTowers * 2);
+  const towerSpireInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.05, 0.16, 4.2, 5), spireMat, nTowers);
+  const towerBeaconInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.28, 6, 5), magNeon, nTowers);
+  const tH = new THREE.Matrix4(), tQ = new THREE.Quaternion(), tS = new THREE.Vector3(), tP = new THREE.Vector3();
+  let hvIdx = 0;
+  for (let i = 0; i < nTowers; i++) {
+    const ring = i < 20 ? 0 : 1;
+    const ang = ((i % 22) / 22) * Math.PI * 2 + ring * 0.19;
+    const rad = ring === 0 ? (46 + (i % 4) * 14) : (104 + (i % 5) * 20);
+    const tx = Math.cos(ang) * rad;
+    const tz = Math.sin(ang) * rad;
+    const tw = 14 + (i * 5) % 14;
+    const td = 14 + (i * 7) % 14;
+    const th = (ring === 0 ? 44 : 68) + ((i * 19) % 62);
+    for (let k = 0; k < 2; k++) {
+      tP.set(tx + (k === 0 ? -tw * 0.22 : tw * 0.22), th + 1.05, tz + (k === 0 ? td * 0.2 : -td * 0.2));
+      tS.set(1.2, 1.5, 1.2);
+      tH.compose(tP, tQ, tS);
+      towerHvacInst.setMatrixAt(hvIdx++, tH);
+    }
+    tP.set(tx, th + 2.6, tz); tS.set(1, 1, 1);
+    tH.compose(tP, tQ, tS);
+    towerSpireInst.setMatrixAt(i, tH);
+    tP.set(tx, th + 4.8, tz);
+    tH.compose(tP, tQ, tS);
+    towerBeaconInst.setMatrixAt(i, tH);
+  }
+  towerHvacInst.instanceMatrix.needsUpdate = true;
+  towerSpireInst.instanceMatrix.needsUpdate = true;
+  towerBeaconInst.instanceMatrix.needsUpdate = true;
+  towerInst.userData.hasArchitecturalTrim = true;
+  root.add(towerInst, capInst, towerHvacInst, towerSpireInst, towerBeaconInst);
 
   // ── MID-LEVEL (y=10..28m) ──
   const bridgeMat = new THREE.MeshPhysicalMaterial({ color: 0x38bdf8, normalMap: metalNormal, roughnessMap: metalRough, transparent: true, opacity: 0.34, clearcoat: 0.85, emissive: 0x0ea5e9, emissiveIntensity: 0.45 });
