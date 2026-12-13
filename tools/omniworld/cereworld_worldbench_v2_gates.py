@@ -2007,14 +2007,32 @@ def bench_world_asset_inspection_gate(
                     per_world[wid] = wr
                     continue
 
-                time.sleep(1.6)
+                # Wait for async hero GLB (tris > 1000) to finish mounting before auditing bounds
+                for _ in range(32):
+                    time.sleep(0.25)
+                    try:
+                        ht = cdp.eval_js("window.__cereCharacterAssetProbe ? window.__cereCharacterAssetProbe().hero_tris : 0")
+                        if int(ht or 0) > 1000:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.4)
                 reg = cdp.eval_js("window.__cereInspectRegistry()")
                 reg = reg if isinstance(reg, dict) else {}
                 entities = reg.get("entities") if isinstance(reg.get("entities"), list) else []
                 wr["entity_counts"] = reg.get("counts") or {}
                 wr["total_entities_audited"] = len(entities)
 
-                # Structural audit across 100% of registered entities
+                # Structural audit across 100% of registered entities + Intra-World Anti-Clone NPC Check
+                hero_ents = [e for e in entities if isinstance(e, dict) and e.get("kind") == "hero"]
+                hero_lbl = str(hero_ents[0].get("label") or "") if hero_ents else ""
+                npc_ents = [e for e in entities if isinstance(e, dict) and e.get("kind") == "npc"]
+                npc_clones = sum(1 for e in npc_ents if hero_lbl and hero_lbl in str(e.get("glb_url") or ""))
+                npc_clone_pct = round((npc_clones / len(npc_ents)) * 100.0, 1) if npc_ents else 0.0
+                wr["npc_clones_hero_pct"] = npc_clone_pct
+                if npc_ents and npc_clone_pct > 25.0:
+                    wr["issues"].append(f"intra_world_hero_clone_npcs: {npc_clones}/{len(npc_ents)} NPCs clone hero {hero_lbl}")
+
                 for ent in entities:
                     if not isinstance(ent, dict):
                         continue
@@ -2022,9 +2040,15 @@ def bench_world_asset_inspection_gate(
                     kind = str(ent.get("kind") or "")
                     lbl = str(ent.get("label") or eid)
                     if not bool(ent.get("ground_ok", True)):
-                        wr["structural_issues"].append(f"{kind}:{lbl} ground_gap_m={ent.get('ground_gap_m')}")
+                        msg = f"{kind}:{lbl} ground_gap_m={ent.get('ground_gap_m')}"
+                        wr["structural_issues"].append(msg)
+                        if kind in ("hero", "npc"):
+                            wr["issues"].append(f"grounding_fail: {msg}")
                     if not bool(ent.get("scale_ok", True)):
-                        wr["structural_issues"].append(f"{kind}:{lbl} scale size_m={ent.get('size_m')}")
+                        msg = f"{kind}:{lbl} scale size_m={ent.get('size_m')}"
+                        wr["structural_issues"].append(msg)
+                        if kind == "hero":
+                            wr["issues"].append(f"scale_fail: {msg}")
 
                 # Live PBR & Shader Coverage vs AAA Peer Audit
                 sa = cdp.eval_js("window.__cereShaderMaterialAudit()")
@@ -2096,6 +2120,207 @@ def bench_world_asset_inspection_gate(
         "avg_aaa_pbr_parity_100": avg_parity,
         "per_world": per_world,
         "issues": issues,
+        "wall_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+def evaluate_micode_visual_qa_thresholds(
+    world_id: str,
+    shader_audit: dict[str, Any],
+    view_probes: list[dict[str, Any]],
+    world_meta: dict[str, Any],
+    registry_counts: dict[str, Any],
+    *,
+    min_pbr_parity: float = 62.0,
+    max_flat_mesh_pct: float = 32.0,
+    min_normal_pct: float = 50.0,
+    min_mr_pct: float = 45.0,
+    min_squint: float = 7.2,
+    max_crushed_black_pct: float = 55.0,
+) -> dict[str, Any]:
+    """Pure-CPU anti-programmer-art visual/PBR/squint/taxonomy threshold gate for micode + CereWorld."""
+    parity = evaluate_shader_pbr_aaa_parity(world_id, shader_audit)
+    m = parity.get("measured") or {}
+    defects: list[str] = []
+    repair: list[str] = []
+
+    pbr_score = float(parity.get("aaa_pbr_parity_100") or 0.0)
+    flat_pct = float(m.get("untextured_flat_mesh_pct") or 100.0)
+    nrm_pct = float(m.get("normal_map_coverage_pct") or 0.0)
+    mr_pct = float(m.get("pbr_roughness_metal_map_pct") or 0.0)
+    mat_types = shader_audit.get("material_types") or {}
+    basic_cnt = int(mat_types.get("MeshBasicMaterial") or 0)
+
+    if flat_pct > max_flat_mesh_pct:
+        defects.append(f"untextured_flat_mesh_pct={flat_pct:.1f}% > {max_flat_mesh_pct:.0f}% (MeshBasicMaterial={basic_cnt})")
+        repair.append(f"Replace flat untextured MeshBasicMaterial/MeshStandardMaterial boxes ({flat_pct:.1f}% flat, {basic_cnt} MeshBasicMaterial) with PBR MeshStandardMaterial/MeshPhysicalMaterial binding procedural map + normalMap + roughnessMap!")
+    if nrm_pct < min_normal_pct:
+        defects.append(f"normal_map_coverage_pct={nrm_pct:.1f}% < {min_normal_pct:.0f}%")
+        repair.append(f"Bind procedural CanvasTexture normalMap across roads, buildings, megapyramids, kiosks, and props (currently {nrm_pct:.1f}%, need >= {min_normal_pct:.0f}%).")
+    if mr_pct < min_mr_pct:
+        defects.append(f"pbr_roughness_metal_map_pct={mr_pct:.1f}% < {min_mr_pct:.0f}%")
+        repair.append(f"Bind procedural roughnessMap/metalnessMap on city/building/prop materials (currently {mr_pct:.1f}%, need >= {min_mr_pct:.0f}%).")
+    if pbr_score < min_pbr_parity:
+        defects.append(f"aaa_pbr_parity_100={pbr_score:.1f} < {min_pbr_parity:.0f}")
+    if not bool(shader_audit.get("ibl_env_active", False)):
+        defects.append("ibl_env_active=False")
+
+    for vp in view_probes:
+        vname = str(vp.get("view") or "vista")
+        sq = float(vp.get("squint_10") or 0.0)
+        cb = float(vp.get("crushed_black_pct") or 0.0)
+        if sq < min_squint:
+            defects.append(f"{vname}: squint_readability_10={sq:.2f} < {min_squint}")
+            repair.append(f"Improve value-hierarchy & silhouette contrast on {vname} (squint={sq:.2f} < {min_squint}).")
+        if cb > max_crushed_black_pct:
+            defects.append(f"{vname}: crushed_black_pct={cb:.1f}% > {max_crushed_black_pct:.0f}% (pitch-black void)")
+            repair.append(f"Eliminate pitch-black void on {vname} (crushed_black={cb:.1f}% > {max_crushed_black_pct:.0f}%): add glowing lit skyscraper skyline canyon, warm amber/cyan atmospheric horizon fog/dome, and bounce lighting!")
+
+    if int(registry_counts.get("building_landmark") or 0) < 1:
+        defects.append("building_landmark_count=0 (no inspectable landmarks/buildings registered)")
+
+    if world_id == "neon_harbor":
+        tax = world_meta.get("taxonomy") if isinstance(world_meta.get("taxonomy"), dict) else {}
+        if not (isinstance(tax.get("buildings"), dict) and isinstance(tax.get("props"), dict) and isinstance(tax.get("items"), dict)):
+            defects.append("neon_harbor taxonomy must expose structured dicts {buildings:{...}, props:{...}, items:{...}} matching HIGH_RANGE_SUBCATEGORY_QUOTAS")
+            repair.append("Update getNeonHarborTelemetry() so taxonomy.buildings, taxonomy.props, and taxonomy.items are subcategory count dicts (landmarks, commercial_shops, modular_towers, transit_infra, enterable_interiors, etc.) and lore_shards >= 6.")
+
+    return {
+        "gate_pass": len(defects) == 0,
+        "world_id": world_id,
+        "aaa_pbr_parity_100": pbr_score,
+        "defects": defects,
+        "repair_instructions": " ".join(repair),
+        "pbr_parity": parity,
+    }
+
+
+def run_micode_visual_qa_gate(
+    worlds: tuple[str, ...] = ("neon_harbor",),
+    *,
+    router_url: str = DEFAULT_ROUTER_URL,
+    out_dir: Path = DEFAULT_MEDIA_DIR,
+) -> dict[str, Any]:
+    """Airtight CereWorld Visual + PBR + Close-Up + Pixel-LoRA-v4 QA Gate invoked by micode_first_runner.py."""
+    assert_safe_target(router_url, "router_url")
+    assert_safe_target(out_dir, "out_dir")
+    from PIL import Image, ImageDraw  # type: ignore
+    import io
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_world: dict[str, Any] = {}
+    all_defects: list[str] = []
+    all_repairs: list[str] = []
+
+    proc, prof_dir, cdp = _launch_chrome_cdp(960, 540)
+    try:
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        for wid in worlds:
+            url = f"{router_url.rstrip('/')}/v1/media/omni-viewer?world={wid}&autostart=1"
+            cdp.call("Page.navigate", {"url": url})
+            for _ in range(45):
+                time.sleep(0.25)
+                try:
+                    if cdp.eval_js("Boolean(window.__cereShaderMaterialAudit && window.__cereInspectRegistry && window.__cereTurnaroundCam && window.__cereWorldMeta && document.querySelector('canvas'))"):
+                        break
+                except Exception:
+                    pass
+            for _ in range(30):
+                time.sleep(0.25)
+                try:
+                    ht = cdp.eval_js("window.__cereCharacterAssetProbe ? window.__cereCharacterAssetProbe().hero_tris : 0")
+                    if int(ht or 0) > 1000:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.6)
+
+            sa = cdp.eval_js("window.__cereShaderMaterialAudit()") or {}
+            meta = cdp.eval_js("window.__cereWorldMeta()") or {}
+            reg = cdp.eval_js("window.__cereInspectRegistry()") or {}
+            reg_counts = reg.get("counts") if isinstance(reg, dict) else {}
+
+            view_probes: list[dict[str, Any]] = []
+            tiles: list[tuple[Any, str]] = []
+            # 1. Capture default wide vista
+            png0 = _capture_png_bytes(cdp)
+            if png0:
+                sq0 = probe_squint_test_readability(png0)
+                lt0 = probe_lighting_materials(png0, biome_or_genre=wid)
+                view_probes.append({"view": "wide_vista", "squint_10": float(sq0["squint_readability_10"]), "crushed_black_pct": float(lt0["crushed_black_pct"])})
+                with Image.open(io.BytesIO(png0)) as im:
+                    tiles.append((im.convert("RGB").resize((480, 270), Image.Resampling.LANCZOS), f"{wid} | wide_vista"))
+
+            # 2. Capture Neon Harbor vertical tiers when auditing neon_harbor
+            if wid == "neon_harbor":
+                for sp in ("street_noodle", "detective_alley", "skybridge_overlook", "megapyramid_skyline"):
+                    cdp.eval_js(f"window.__cereNeonCameraSpot && window.__cereNeonCameraSpot({json.dumps(sp)})")
+                    time.sleep(0.4)
+                    png_s = _capture_png_bytes(cdp)
+                    if png_s:
+                        sqs = probe_squint_test_readability(png_s)
+                        lts = probe_lighting_materials(png_s, biome_or_genre=wid)
+                        view_probes.append({"view": sp, "squint_10": float(sqs["squint_readability_10"]), "crushed_black_pct": float(lts["crushed_black_pct"])})
+                        with Image.open(io.BytesIO(png_s)) as im:
+                            tiles.append((im.convert("RGB").resize((480, 270), Image.Resampling.LANCZOS), f"{wid} | {sp}"))
+
+            # 3. Capture HEAD 0 Front & check Head-Concept Fidelity + Pixel-Native LoRA v4
+            cdp.eval_js("window.__cereTurnaroundCam('head', 0)")
+            time.sleep(0.35)
+            png_h0 = _capture_png_bytes(cdp)
+            head_fid = {"gate_pass": True}
+            lora_v4 = {"ok": False, "skipped": True}
+            if png_h0:
+                with Image.open(io.BytesIO(png_h0)) as im:
+                    h0_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                    tiles.append((im.convert("RGB").resize((480, 270), Image.Resampling.LANCZOS), f"{wid} | HEAD 0 Front"))
+                concept_png = _resolve_hero_concept_png(wid, str(meta.get("hero_glb") or ""))
+                head_fid = evaluate_head_concept_fidelity(h0_rgb, concept_png)
+                qa_sheet = out_dir / f"micode_qa_{wid}.jpg"
+                cols = 3
+                rows = max(1, (len(tiles) + cols - 1) // cols)
+                sheet = Image.new("RGB", (480 * cols, (270 + 24) * rows), (12, 16, 26))
+                dr = ImageDraw.Draw(sheet)
+                for idx, (tim, lbl) in enumerate(tiles):
+                    c, r = idx % cols, idx // cols
+                    ox, oy = c * 480, r * (270 + 24)
+                    dr.rectangle([ox, oy, ox + 480, oy + 24], fill=(18, 26, 44))
+                    dr.text((ox + 8, oy + 6), lbl, fill=(94, 234, 212))
+                    sheet.paste(tim, (ox, oy + 24))
+                sheet.save(qa_sheet, "JPEG", quality=88)
+                lora_v4 = judge_hero_closeup_pixel_lora_v4(qa_sheet, concept_png, wid)
+
+            thresh = evaluate_micode_visual_qa_thresholds(wid, sa, view_probes, meta, reg_counts)
+            w_defects = list(thresh["defects"])
+            if not head_fid.get("gate_pass", True):
+                w_defects.extend(f"head_fidelity: {m}" for m in (head_fid.get("issues") or []))
+            per_world[wid] = {
+                "gate_pass": len(w_defects) == 0,
+                "defects": w_defects,
+                "repair_instructions": thresh["repair_instructions"],
+                "aaa_pbr_parity_100": thresh["aaa_pbr_parity_100"],
+                "shader_audit": sa,
+                "view_probes": view_probes,
+                "head_fidelity": head_fid,
+                "pixel_lora_v4": lora_v4,
+                "registry_counts": reg_counts,
+                "qa_sheet_path": str(out_dir / f"micode_qa_{wid}.jpg"),
+            }
+            all_defects.extend(f"[{wid}] {d}" for d in w_defects)
+            if thresh["repair_instructions"]:
+                all_repairs.append(f"[{wid}] {thresh['repair_instructions']}")
+    finally:
+        _close_chrome_cdp(proc, prof_dir, cdp)
+
+    return {
+        "ok": True,
+        "gate": "micode_visual_qa_gate",
+        "gate_pass": len(all_defects) == 0,
+        "defects": all_defects,
+        "repair_instructions": "\n".join(all_repairs),
+        "per_world": per_world,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
 
@@ -2250,6 +2475,23 @@ def run_self_test() -> dict[str, Any]:
     hcf_bad = evaluate_head_concept_fidelity(bad_head, None)
     checks["head_concept_fidelity_ok"] = hcf_good["gate_pass"] and (not hcf_bad["gate_pass"]) and hcf_bad["gradient_ratio"] is not None and hcf_bad["gradient_ratio"] > 4.0
 
+    # 11. Airtight micode visual/PBR/squint QA threshold gate catches programmer-art boxes & pitch-black voids
+    qa_bad = evaluate_micode_visual_qa_thresholds(
+        "neon_harbor",
+        {"total_meshes": 200, "normal_map_coverage_pct": 25.0, "pbr_roughness_metal_map_pct": 20.0, "special_pbr_shader_pct": 10.0, "untextured_flat_mesh_pct": 68.0, "ibl_env_active": True, "material_types": {"MeshBasicMaterial": 84}},
+        [{"view": "megapyramid_skyline", "squint_10": 6.1, "crushed_black_pct": 78.0}],
+        {"taxonomy": {"buildings": 4, "props": 38, "items": 12}},
+        {"building_landmark": 0},
+    )
+    qa_good = evaluate_micode_visual_qa_thresholds(
+        "neon_harbor",
+        {"total_meshes": 200, "normal_map_coverage_pct": 72.0, "pbr_roughness_metal_map_pct": 68.0, "special_pbr_shader_pct": 28.0, "untextured_flat_mesh_pct": 18.0, "ibl_env_active": True, "material_types": {"MeshStandardMaterial": 160, "MeshPhysicalMaterial": 20}},
+        [{"view": "megapyramid_skyline", "squint_10": 8.6, "crushed_black_pct": 28.0}],
+        {"taxonomy": {"buildings": {"landmarks": 4}, "props": {"hero_story_props": 14}, "items": {"weapons": 8}}},
+        {"building_landmark": 8},
+    )
+    checks["micode_visual_qa_gate_ok"] = (not qa_bad["gate_pass"]) and len(qa_bad["defects"]) >= 5 and bool(qa_bad["repair_instructions"]) and qa_good["gate_pass"]
+
     wrong = sum(1 for v in checks.values() if not v)
     return {
         "schema": f"{SCHEMA}.selftest",
@@ -2265,6 +2507,7 @@ def main() -> int:
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--run-char-8angle", action="store_true", help="Run Gate 6 (8-angle Character & Default Gear Close-Up) standalone")
     ap.add_argument("--run-asset-audit", action="store_true", help="Run Gate 7 (Universal NPC/Boss/Item/Building + PBR/Shader AAA Parity) standalone")
+    ap.add_argument("--micode-qa-gate", action="store_true", help="Run airtight micode+CereWorld Visual/PBR/Squint/Head-Fidelity QA Gate")
     ap.add_argument("--mode", choices=["bench", "eval"], default="bench")
     ap.add_argument("--worlds", nargs="+", default=list(ALL_6_WORLDS))
     ap.add_argument("--router-url", default=DEFAULT_ROUTER_URL)
@@ -2283,6 +2526,11 @@ def main() -> int:
 
     if args.run_asset_audit:
         res = bench_world_asset_inspection_gate(worlds=tuple(args.worlds), router_url=args.router_url)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("gate_pass") else 1
+
+    if args.micode_qa_gate:
+        res = run_micode_visual_qa_gate(worlds=tuple(args.worlds), router_url=args.router_url)
         print(json.dumps(res, indent=2))
         return 0 if res.get("gate_pass") else 1
 

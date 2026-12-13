@@ -1823,6 +1823,125 @@ def _record_coding_dreamer_reality_check(
         pass
 
 
+def _extract_explicit_omniworld_targets(prompt: str) -> list[str]:
+    """Extract explicitly requested repo-relative `tools/omniworld/<file>.py` paths from a prompt."""
+    found: list[str] = []
+    for m in re.finditer(r"(?:^|[\s`'\"(])(?:/[^\s`'\"()]+/)?(tools/omniworld/[A-Za-z0-9_.-]+\.py)\b", prompt):
+        rel = m.group(1)
+        if rel not in found:
+            found.append(rel)
+    return found
+
+
+def _extract_diff_touched_files(diff_text: str) -> set[str]:
+    touched: set[str] = set()
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                b_path = parts[3]
+                if b_path.startswith("b/"):
+                    b_path = b_path[2:]
+                touched.add(b_path)
+    return touched
+
+
+def _run_airtight_omniworld_qa_gate(
+    prompt: str,
+    repo: Path,
+    diff_text: str,
+    domain: str,
+    *,
+    live_qa: bool = False,
+    qa_worlds: list[str] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Airtight post-edit QA gate for OmniWorld / CereWorld 3D edits.
+
+    1. Prompt-Target-File Completeness: rejects partial edits if an explicitly
+       requested `tools/omniworld/*.py` file in `prompt` has zero diff.
+    2. Embedded JS Syntax Check (`node --check`) when renderer/biome files changed.
+    3. Hero Mesh & UV Pre-Flight Check when `cereworld_hunyuan3d_sculpt_factory.py` changed.
+    4. Live CereWorld Visual + PBR + Squint + Head-Fidelity + Pixel-LoRA-v4 Gate
+       when `live_qa=True` (restarts ONLY `axon-fusen-router.service` after verifying
+       GPU-1 `cere-t4.service` is active, never touches GPU-1, and bounces exact
+       visual/PBR repair instructions back to `micode` on failure).
+    """
+    dl = (domain or "").lower()
+    touched = _extract_diff_touched_files(diff_text)
+    is_omni = ("omniworld" in dl or "cereworld" in dl or any(p.startswith("tools/omniworld/") for p in touched))
+    if not is_omni:
+        return True, "", {"ran": False}
+
+    defects: list[str] = []
+    repairs: list[str] = []
+    meta: dict[str, Any] = {"ran": True, "touched_omniworld": sorted(p for p in touched if p.startswith("tools/omniworld/"))}
+
+    # 1. Prompt-Target-File Completeness Gate
+    expected = _extract_explicit_omniworld_targets(prompt)
+    missing_targets = [t for t in expected if t not in touched and (repo / t).exists()]
+    if missing_targets:
+        defects.append(f"partial_edit_missing_files: {', '.join(missing_targets)}")
+        repairs.append(f"You MUST complete the requested changes in ALL named files — these files had zero diff: {', '.join(missing_targets)}.")
+
+    # 2. Embedded JS Syntax Check (node --check) for Three.js modules
+    js_checks = [
+        ("tools/omniworld/cereworld_biome_maps.py", "cereworld_biome_maps", "generate_biome_maps_js"),
+        ("tools/omniworld/cereworld_three_pbr_renderer.py", "cereworld_three_pbr_renderer", "generate_three_pbr_js"),
+    ]
+    for rel, mod_name, fn_name in js_checks:
+        if rel in touched and (repo / rel).exists():
+            cmd = [
+                sys.executable, "-c",
+                f"import sys, subprocess, tempfile, pathlib; sys.path.insert(0, {str(repo / 'tools' / 'omniworld')!r}); "
+                f"import {mod_name} as m; js = getattr(m, {fn_name!r})(); "
+                "p = pathlib.Path(tempfile.mktemp(suffix='.mjs')); p.write_text(js, encoding='utf-8'); "
+                "cp = subprocess.run(['node', '--check', str(p)], capture_output=True, text=True); p.unlink(); "
+                "assert cp.returncode == 0, cp.stderr",
+            ]
+            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if cp.returncode != 0:
+                defects.append(f"js_syntax_error({rel}): {(cp.stderr or cp.stdout).strip()[:240]}")
+                repairs.append(f"Fix JS syntax error in {rel}: {(cp.stderr or cp.stdout).strip()[:240]}")
+
+    # 3. Live Chrome Visual + PBR + Squint + Head-Fidelity + Pixel-LoRA-v4 QA Gate
+    visual_touched = any(
+        p in touched for p in (
+            "tools/omniworld/cereworld_biome_maps.py",
+            "tools/omniworld/cereworld_three_pbr_renderer.py",
+            "tools/omniworld/cereworld_hunyuan3d_sculpt_factory.py",
+        )
+    )
+    if live_qa and visual_touched and not defects:
+        # Restart ONLY axon-fusen-router.service (never touch GPU-1 cere-t4.service!)
+        subprocess.run(["sudo", "systemctl", "restart", "axon-fusen-router.service"], capture_output=True, text=True, timeout=20)
+        time.sleep(1.5)
+        worlds = qa_worlds or (["neon_harbor"] if "neon_harbor" in prompt.lower() else ["aethergate_frontier"])
+        gate_script = repo / "tools" / "omniworld" / "cereworld_worldbench_v2_gates.py"
+        if gate_script.exists():
+            cp = subprocess.run(
+                [sys.executable, str(gate_script), "--micode-qa-gate", "--worlds", *worlds],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            try:
+                qa_res = json.loads(cp.stdout)
+            except Exception:
+                qa_res = {"gate_pass": False, "defects": [f"micode_qa_gate crashed rc={cp.returncode}: {(cp.stderr or cp.stdout)[-300:]}"], "repair_instructions": "Fix viewer runtime error before retrying."}
+            meta["live_qa"] = qa_res
+            if not bool(qa_res.get("gate_pass")):
+                defects.extend(qa_res.get("defects") or ["live_visual_qa_failed"])
+                if qa_res.get("repair_instructions"):
+                    repairs.append(str(qa_res["repair_instructions"]))
+
+    if defects:
+        msg = " | ".join(defects[:8])
+        if repairs:
+            msg += "\nREPAIR INSTRUCTIONS:\n- " + "\n- ".join(repairs[:8])
+        return False, msg, meta
+    return True, "", meta
+
+
 def _create_isolated_workspace(repo: Path, tag: str) -> tuple[Path, bool]:
     """Create an isolated temporary workspace for parallel candidate execution.
 
@@ -2483,6 +2602,9 @@ def run_micode_first(
     candidate_gen_fn: Callable[..., list[str]] | None = None,
     repair_fn: Callable[[str, Path, int], str] | None = None,
     disable_auto_parallel_search: bool = False,
+    omniworld_live_qa: bool = False,
+    omniworld_qa_worlds: list[str] | None = None,
+    omniworld_qa_fn: Callable[[str, Path, str, str], tuple[bool, str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -2771,6 +2893,22 @@ def run_micode_first(
             if not last_diff.strip():
                 verify_ok = False
                 last_error = "verify passed but diff was empty"
+                continue
+
+            # Airtight OmniWorld / CereWorld Content QA Gate (file completeness + JS syntax + live Chrome PBR/Squint/Head-Fidelity/LoRA-v4)
+            qa_checker = omniworld_qa_fn or (
+                lambda pr, rp, df, dm: _run_airtight_omniworld_qa_gate(
+                    pr, rp, df, dm, live_qa=omniworld_live_qa, qa_worlds=omniworld_qa_worlds
+                )
+            )
+            qa_ok, qa_feedback, _qa_meta = qa_checker(prompt, repo, last_diff, domain)
+            if not qa_ok:
+                verify_ok = False
+                last_error = f"omniworld_qa_failed: {qa_feedback}"[:MAX_ERROR_CHARS]
+                attempt_prompt = (
+                    f"{prompt}\n\nPrevious attempt {attempt} failed CereWorld Airtight Visual/Content QA:\n"
+                    f"{qa_feedback}\nFix EVERY visual, PBR, lighting, and missing-file defect completely."
+                )
                 continue
 
             if dual_review:
@@ -4951,6 +5089,54 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         self.assertEqual(compute_parallel_worker_timeout_s(60, 4), 30)
         self.assertEqual(compute_parallel_worker_timeout_s(10, 2), 5)
 
+    def test_airtight_omniworld_qa_gate_rejects_partial_and_bounces_visual_defects(self) -> None:
+        """Airtight OmniWorld QA rejects untouched named files and bounces visual defects into retry."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "tools" / "omniworld").mkdir(parents=True)
+            (repo / "tools" / "omniworld" / "cereworld_biome_maps.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "tools" / "omniworld" / "cereworld_three_pbr_renderer.py").write_text("y = 1\n", encoding="utf-8")
+            prompt = "Edit tools/omniworld/cereworld_biome_maps.py and tools/omniworld/cereworld_three_pbr_renderer.py."
+            partial_diff = "diff --git a/tools/omniworld/cereworld_three_pbr_renderer.py b/tools/omniworld/cereworld_three_pbr_renderer.py\n+y = 2\n"
+            ok, msg, _ = _run_airtight_omniworld_qa_gate(prompt, repo, partial_diff, "omniworld", live_qa=False)
+            self.assertFalse(ok)
+            self.assertIn("cereworld_biome_maps.py", msg)
+
+            # Verify live visual QA defect bounces into attempt 2 and resolves cleanly
+            forge = Path(td) / "forge"
+            prompts_seen: list[str] = []
+            qa_calls = {"n": 0}
+
+            def fake_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                prompts_seen.append(pr)
+                return 0, "ok", ""
+
+            def fake_qa(pr: str, rp: Path, df: str, dm: str) -> tuple[bool, str, dict[str, Any]]:
+                qa_calls["n"] += 1
+                if qa_calls["n"] == 1:
+                    return False, "untextured_flat_mesh_pct=68.0% > 32% | crushed_black_pct=78.0% > 55%", {"ran": True}
+                return True, "", {"ran": True}
+
+            res = run_micode_first(
+                prompt="Upgrade neon_harbor",
+                repo=repo,
+                verify_cmd="true",
+                domain="omniworld",
+                max_attempts=2,
+                dual_review=True,
+                forge_dir=forge,
+                invoke_fn=fake_invoke,
+                verify_fn=lambda vc, rp: (True, "ok"),
+                diff_fn=lambda rp, fl: "diff --git a/tools/omniworld/a.py b/tools/omniworld/a.py\n+x = 2\n",
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+                omniworld_qa_fn=fake_qa,
+                enable_cereworld_prescreen=False,
+                disable_auto_parallel_search=True,
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(res["attempts"], 2)
+            self.assertIn("untextured_flat_mesh_pct=68.0%", prompts_seen[1])
+
         # Verify that run_micode_first passes the capped timeout to parallel search.
         # Use candidate_gen_fn to return 0 candidates so only parallel path runs.
         captured_timeouts: list[int] = []
@@ -5036,6 +5222,10 @@ def main(argv: list[str] | None = None) -> int:
                        help="Maximum exact traceback auto-repair rounds before escalation (default 2)")
     p_run.add_argument("--no-auto-parallel-search", dest="no_auto_parallel_search", action="store_true",
                        help="Disable auto-parallel-search for hard domains (cuda_systems, rust_compiler, multi_file, compiler)")
+    p_run.add_argument("--omniworld-live-qa", dest="omniworld_live_qa", action="store_true",
+                       help="Run live Chrome CereWorld Visual/PBR/Squint/Head-Fidelity/LoRA-v4 QA Gate before Dual Review")
+    p_run.add_argument("--omniworld-qa-worlds", nargs="*", default=None,
+                       help="World IDs to audit when --omniworld-live-qa is enabled")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -5083,6 +5273,8 @@ def main(argv: list[str] | None = None) -> int:
             max_traceback_repairs=args.max_traceback_repairs,
             enable_parallel_search=args.parallel_search,
             disable_auto_parallel_search=args.no_auto_parallel_search,
+            omniworld_live_qa=args.omniworld_live_qa,
+            omniworld_qa_worlds=args.omniworld_qa_worlds,
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2

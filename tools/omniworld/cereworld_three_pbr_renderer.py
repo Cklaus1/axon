@@ -5022,8 +5022,15 @@ window.spawnLivingNpc3D = function(npc, optPos){
     return existing.group;
   }
   const g = new THREE.Group();
-  const genreNpcGlb = (_initWorldId !== 'aethergate_frontier' && _heroSpec && _heroSpec.hero) ? _heroSpec.hero : null;
-  const rigUrl = genreNpcGlb || RIG_GLB_MAP[String(npc.rig_preset || 'melete')] || RIG_GLB_MAP.melete;
+  // Use distinct varied NPC rigs instead of cloning the player's exact hero GLB!
+  const _nonHeroRigPool = [
+    '/v1/media/files/sable_npc_3d.glb?v=' + _GLB_VER,
+    '/v1/media/files/orion_npc_3d.glb?v=' + _GLB_VER,
+    '/v1/media/files/lyra_npc_3d.glb?v=' + _GLB_VER,
+    '/v1/media/files/melete_guardian_hero.glb?v=' + _GLB_VER,
+  ];
+  const rigUrl = RIG_GLB_MAP[String(npc.rig_preset || '')] || _nonHeroRigPool[_livingNpcs3D.length % _nonHeroRigPool.length];
+  g.userData.glbUrl = rigUrl;
   let x, z;
   if (optPos && typeof optPos.x === 'number' && typeof optPos.z === 'number') {
     x = optPos.x; z = optPos.z;
@@ -5051,7 +5058,7 @@ window.spawnLivingNpc3D = function(npc, optPos){
 (async function hydrateWorldLivingNpcs(){
   try {
     const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
-    if (wid === 'zen_sanctuary' || wid === 'taste_arena') return;
+    if (wid === 'zen_sanctuary' || wid === 'taste_arena' || wid === 'neon_harbor') return;
     const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs');
     if (!r.ok) return;
     const d = await r.json();
@@ -6136,6 +6143,7 @@ window.__cereInspectRegistry = function() {
       id: id,
       kind: kind,
       label: label,
+      glb_url: (obj3d.userData && obj3d.userData.glbUrl) ? String(obj3d.userData.glbUrl) : '',
       center: st.center,
       size_m: st.size,
       ground_gap_m: gGap,
@@ -6218,10 +6226,22 @@ window.__cereInspectRegistry = function() {
     typeof contactShadowsInst !== 'undefined' ? contactShadowsInst : null,
   ]);
   var bldgIdx = 0;
+  var _candObjs = [];
   for (var ci = 0; ci < scene.children.length; ci++) {
-    var ch = scene.children[ci];
+    var topCh = scene.children[ci];
+    if (!topCh || !topCh.visible) continue;
+    if (topCh.name && topCh.name.indexOf('CereWorldBiome_') === 0 && topCh.children && topCh.children.length) {
+      for (var bi = 0; bi < topCh.children.length; bi++) {
+        _candObjs.push(topCh.children[bi]);
+      }
+    } else {
+      _candObjs.push(topCh);
+    }
+  }
+  for (var ci2 = 0; ci2 < _candObjs.length; ci2++) {
+    var ch = _candObjs[ci2];
     if (!ch || !ch.visible || seenObjs.has(ch) || skipObjs.has(ch)) continue;
-    if (ch.isLight || ch.isCamera || ch.isPoints || ch.isSprite) continue;
+    if (ch.isLight || ch.isCamera || ch.isPoints || ch.isSprite || ch.isLineSegments) continue;
     if (ch.name && skipNames[ch.name]) continue;
     var cst = _cereMeasureObjStats(ch);
     if (cst.meshes === 0 || cst.box.isEmpty()) continue;
