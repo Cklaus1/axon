@@ -258,7 +258,7 @@ def _default_studio_config_for_world(world_id: str) -> dict[str, Any]:
     p = presets.get(wid, presets["aethergate_frontier"])
     nl, nm, ms, si, bx = p["npc_lead"], p["npc_merch"], p["mission"], p["store_item"], p["box"]
 
-    return {
+    cfg = {
         "schema": SCHEMA,
         "world_id": wid,
         "updated_utc": _utc_now(),
@@ -348,6 +348,165 @@ def _default_studio_config_for_world(world_id: str) -> dict[str, Any]:
             "spatial_audio": True,
         },
     }
+    if wid == "neon_harbor":
+        cfg = _enrich_neon_harbor_noir_flagship(cfg)
+    return cfg
+
+
+def _enrich_neon_harbor_noir_flagship(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade neon_harbor into a High-Range Noir Flagship content bundle.
+
+    Live-data surface consumed by the 16-Dimension AAA World Scorecard:
+      - 4-Act Rogue-Synth Investigation missions (dim 4/6/16)
+      - 4 distinct Noir NPC dialogue trees with multi-branch depth (dim 5/16)
+      - High-range item catalog spanning all 5 subcategories (dim 8/11)
+      - 6 readable noir lore shards (dim 16)
+      - 4 adaptive noir BGM states (dim 9)
+    """
+    cfg["missions"] = [
+        {
+            "mission_id": "m_neon_act1_noodle_clue",
+            "title": "Act I: Noodle Stall Cipher",
+            "objective": "Interrogate Kuro at the Midnight Noodle Stall and decode the encrypted ramen-broth recipe card.",
+            "trigger_type": "on_interact_npc",
+            "target_count": 1,
+            "reward_xp": 420,
+            "reward_gold": 180,
+            "reward_item": "Midnight Ramen Bowl",
+            "enabled": True,
+        },
+        {
+            "mission_id": "m_neon_act2_skybridge_relay",
+            "title": "Act II: Skybridge Relay Blackout",
+            "objective": "Scale the harbor skybridge relay towers and restore 4 data conduits before the sweep closes in.",
+            "trigger_type": "on_enter_zone",
+            "target_count": 4,
+            "reward_xp": 560,
+            "reward_gold": 260,
+            "reward_item": "Monorail Data Shard",
+            "enabled": True,
+        },
+        {
+            "mission_id": "m_neon_act3_alley_pursuit",
+            "title": "Act III: Alley Pursuit",
+            "objective": "Chase the rogue synth informant Echo through the rain-slick market alleys and corner her at the freight lift.",
+            "trigger_type": "on_finish_lap",
+            "target_count": 2,
+            "reward_xp": 680,
+            "reward_gold": 320,
+            "reward_item": "Neon Katana",
+            "enabled": True,
+        },
+        {
+            "mission_id": "m_neon_act4_rooftop_confrontation",
+            "title": "Act IV: Rooftop Confrontation",
+            "objective": "Confront the architect of the Tyrell Sector outage on the monsoon-lashed harbor rooftop and choose the city's fate.",
+            "trigger_type": "on_defeat_boss",
+            "target_count": 1,
+            "reward_xp": 900,
+            "reward_gold": 480,
+            "reward_item": "Chrome Trenchcoat",
+            "enabled": True,
+        },
+        {
+            "mission_id": "m_neon_side_cipher_routes",
+            "title": "Side: Cipher Courier Routes",
+            "objective": "Deliver 3 encrypted courier packets between safehouses without triggering syndicate sweeps.",
+            "trigger_type": "on_interact_npc",
+            "target_count": 3,
+            "reward_xp": 260,
+            "reward_gold": 120,
+            "reward_item": "Overclocked Deck Chip",
+            "enabled": True,
+        },
+    ]
+    cfg["dialogue"] = [
+        {
+            "npc_id": "kuro_midnight_chef",
+            "name": "Kuro — Midnight Noodle Chef",
+            "role": "Quest Guide",
+            "voice_emotion": "warm_mystical",
+            "greeting": "The rain washes what the city forgets. Sit. Eat. Ask.",
+            "branches": [
+                {"choice": "What do you know about the outage?", "reply": "The broth recipe card holds a cipher. Four stars, four towers, one blackout that never was an accident.", "quest_hook": "m_neon_act1_noodle_clue"},
+                {"choice": "Who built the skybridges?", "reply": "Tyrell Sector. They say the relay towers sing at night. Listen close enough and you'll hear the lie in the signal.", "quest_hook": "m_neon_act2_skybridge_relay"},
+                {"choice": "Any word on the rogue synth?", "reply": "Echo moves like static between alleys. If you chase her, bring rain in your lungs — she never stops running.", "quest_hook": "m_neon_act3_alley_pursuit"},
+                {"choice": "What's on the menu tonight?", "reply": "Midnight ramen, chrome-garnished. Eat first. The city gets honest only after the broth cools.", "quest_hook": ""},
+            ],
+        },
+        {
+            "npc_id": "dr_sera_clinic",
+            "name": "Dr. Sera — Chrome Cyber-Clinic",
+            "role": "Fixer Medic",
+            "voice_emotion": "cool_tactical",
+            "greeting": "Chrome doesn't heal, it negotiates. Sit still and I'll make the deal painless.",
+            "branches": [
+                {"choice": "Can you patch my optics?", "reply": "Cyan optical visor, fresh firmware, no questions. The clinic keeps its ledger in the rain.", "quest_hook": ""},
+                {"choice": "What is a rogue synth?", "reply": "A memory with legs. Some call it Echo. I call it the only patient who kept its receipts.", "quest_hook": "m_neon_act3_alley_pursuit"},
+                {"choice": "Sell me cyberware.", "reply": "Subdermal plating, neural lace, ocular boosters — stock by the rain gauge.", "quest_hook": ""},
+                {"choice": "Who else comes here at 3AM?", "reply": "Runners with static in their teeth. And sometimes... someone who shouldn't have a pulse at all.", "quest_hook": "m_neon_act4_rooftop_confrontation"},
+            ],
+        },
+        {
+            "npc_id": "det_vance_precinct",
+            "name": "Detective Vance — Harbor Precinct",
+            "role": "Lawman",
+            "voice_emotion": "somber_intense",
+            "greeting": "Badge's tarnished, the harbor's not. Keep your head dry and your alibis wet-proof.",
+            "branches": [
+                {"choice": "Any leads on the blackout?", "reply": "The relay log says the outage started at the noodle stall. Coincidence? In this city, everything is a setup.", "quest_hook": "m_neon_act1_noodle_clue"},
+                {"choice": "Can I borrow your sidearm?", "reply": "Neon katana, registered, humming. Don't make me regret the paperwork.", "quest_hook": "m_neon_act3_alley_pursuit"},
+                {"choice": "What happens on the rooftop?", "reply": "Someone has to end it where the storm can hear. Bring witnesses, or bring a shovel.", "quest_hook": "m_neon_act4_rooftop_confrontation"},
+                {"choice": "Why do you still take the case?", "reply": "Because the rain keeps washing the evidence away, and someone has to hold the flashlight.", "quest_hook": ""},
+            ],
+        },
+        {
+            "npc_id": "echo_informant",
+            "name": "Echo — Rogue Synth Informant",
+            "role": "Informant",
+            "voice_emotion": "mysterious",
+            "greeting": "You're looking for the signal in the rain. I am the signal in the rain.",
+            "branches": [
+                {"choice": "Why did you steal the data shard?", "reply": "I didn't steal it. I recovered it. The monorail log was going to be deleted by people who own delete buttons.", "quest_hook": "m_neon_act2_skybridge_relay"},
+                {"choice": "Who is the architect?", "reply": "The one who signs the outage reports. Rooftop level. Bring your own ending — mine is on loan.", "quest_hook": "m_neon_act4_rooftop_confrontation"},
+                {"choice": "Can I trust you?", "reply": "Trust is a currency I overdrafted. But my shards don't lie. They only remember.", "quest_hook": ""},
+                {"choice": "What do you remember?", "reply": "Every transfer, every blackout, every name that was scrubbed. I remember in hexadecimal.", "quest_hook": "m_neon_side_cipher_routes"},
+            ],
+        },
+    ]
+    cfg["economy"]["store_items"] = [
+        # weapons (3)
+        {"item_id": "item_neon_katana", "name": "Neon Katana", "category": "weapons", "price": 260, "rarity": "epic", "stock": 8},
+        {"item_id": "item_arc_pistol", "name": "Arc-Static Sidearm", "category": "weapons", "price": 190, "rarity": "rare", "stock": 14},
+        {"item_id": "item_mono_blade", "name": "Monofilament Letter Opener", "category": "weapons", "price": 320, "rarity": "legendary", "stock": 4},
+        # outfits_cyberware (4)
+        {"item_id": "item_chrome_trenchcoat", "name": "Chrome Trenchcoat", "category": "outfits_cyberware", "price": 240, "rarity": "epic", "stock": 10},
+        {"item_id": "item_cyan_optical_visor", "name": "Cyan Optical Visor", "category": "outfits_cyberware", "price": 210, "rarity": "epic", "stock": 15},
+        {"item_id": "item_neural_lace", "name": "Subdermal Neural Lace", "category": "outfits_cyberware", "price": 175, "rarity": "rare", "stock": 18},
+        {"item_id": "item_reflex_wiring", "name": "Street Reflex Wiring Kit", "category": "outfits_cyberware", "price": 290, "rarity": "legendary", "stock": 5},
+        # consumables_mods (3)
+        {"item_id": "item_midnight_ramen", "name": "Midnight Ramen Bowl", "category": "consumables_mods", "price": 35, "rarity": "common", "stock": 60},
+        {"item_id": "item_stim_patch", "name": "Street Stim Patch", "category": "consumables_mods", "price": 55, "rarity": "common", "stock": 99},
+        {"item_id": "item_overclock_chip", "name": "Overclocked Deck Chip", "category": "consumables_mods", "price": 140, "rarity": "rare", "stock": 22},
+        # lore_relics (2)
+        {"item_id": "item_monorail_shard", "name": "Monorail Data Shard", "category": "lore_relics", "price": 300, "rarity": "epic", "stock": 6},
+        {"item_id": "item_tyrell_ledger", "name": "Tyrell Sector Outage Ledger", "category": "lore_relics", "price": 340, "rarity": "legendary", "stock": 3},
+        # vehicles_mounts (2)
+        {"item_id": "item_spinner_interceptor", "name": "Spinner-9 Aerial Interceptor", "category": "vehicles_mounts", "price": 420, "rarity": "legendary", "stock": 4},
+        {"item_id": "item_harbor_hoverbike", "name": "Harbor Rain-Hoverbike", "category": "vehicles_mounts", "price": 280, "rarity": "epic", "stock": 7},
+    ]
+    cfg["lore_shards"] = [
+        "Shard 01: Tyrell Sector Outage — the blackout that never was an accident.",
+        "Shard 02: Relay Tower Hymn — the skybridge signal that sings lies at night.",
+        "Shard 03: Kuro's Cipher — four stars, four towers, one broth recipe.",
+        "Shard 04: Echo's Receipts — the memory with legs kept every transfer log.",
+        "Shard 05: Vance's Closed Case — the file the precinct never sealed.",
+        "Shard 06: Rooftop Protocol — where the storm gets the last word.",
+    ]
+    cfg["atmosphere_and_audio"]["bgm_adaptive_states"] = [
+        "bgm_neon_noir", "bgm_neon_skybridge", "bgm_neon_pursuit", "bgm_neon_rooftop",
+    ]
+    return cfg
 
 
 def validate_studio_config(cfg: dict[str, Any]) -> dict[str, Any]:

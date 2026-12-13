@@ -70,6 +70,22 @@ ZONE_TRACK_PROMPTS: dict[str, str] = {
         "Serene Japanese sanctuary ambient soundtrack, expressive shakuhachi bamboo flute, delicate plucked koto strings, "
         "warm harmonic pads and soft temple wind chimes, peaceful meditative atmosphere, Hollow Knight and Ghost of Tsushima OST style, studio mastered"
     ),
+    "bgm_neon_noir": (
+        "Slow lush vintage CS-80 style analog brass swells, glacial rain-washed synthesizer pads, deep melancholic minor-key sub-bass drone, "
+        "distant soft rain shimmer, nocturnal cyberpunk neo-noir cinema atmosphere, wide dynamic range, studio mastered"
+    ),
+    "bgm_neon_skybridge": (
+        "Sweeping soaring vintage analog synthesizer pads, luminous arpeggiated glass-bell motifs, slow warm cinematic brass swell, "
+        "awe-inspiring nocturnal futuristic megacity skyline wonder, studio mastered"
+    ),
+    "bgm_neon_pursuit": (
+        "Tense dark cyberpunk synthwave bassline pulse, industrial rain-soaked electronic percussion, pulsing analog arpeggios, "
+        "urgent neo-noir detective alley chase energy, studio mastered"
+    ),
+    "bgm_neon_rooftop": (
+        "Emotional elegiac slow analog synthesizer brass melody, warm shimmering ambient pads, haunting reflective sci-fi neo-noir rooftop finale, "
+        "studio mastered"
+    ),
 }
 
 MUSICGEN_SFX_PROMPTS: dict[str, tuple[str, int]] = {
@@ -160,6 +176,113 @@ def encode_ogg_from_wav(wav_path: Path, ogg_path: Path, quality: int = 4) -> Pat
     ]
     subprocess.run(cmd, check=True)
     return ogg_path
+
+
+def _prompt_seed(prompt: str) -> int:
+    """Stable non-negative seed derived from a track prompt (deterministic offline render)."""
+    import hashlib
+    return int(hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()[:8], 16)
+
+
+def synth_adaptive_bgm(prompt: str, *, duration_s: float = 12.0, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Deterministic offline analog-synth-noir BGM renderer (MusicGen GPU-free fallback).
+
+    Synthesizes a layered vintage-synth bed seeded from the prompt text: minor-key
+    sub-bass drone, detuned sawtooth brass swell, slow filtered pad, glass-bell
+    arpeggio motif, and rain-noise shimmer. Suitable for seamless looping and
+    studio-style normalization downstream.
+    """
+    t = np.linspace(0.0, duration_s, int(sr * duration_s), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(_prompt_seed(prompt))
+    lowered = str(prompt).lower()
+    # Genre mood from prompt keywords (all original noir/synth vocabulary)
+    is_pursuit = any(k in lowered for k in ("pursuit", "chase", "tense"))
+    is_skybridge = any(k in lowered for k in ("skybridge", "skyline", "soaring", "wonder"))
+    is_rooftop = any(k in lowered for k in ("rooftop", "elegiac", "finale"))
+    bpm = 92.0 if is_pursuit else (64.0 if is_rooftop else 72.0)
+    if is_skybridge:
+        bpm = 68.0
+    beat_hz = bpm / 60.0
+
+    def _env_attack_release(length: int, attack: float, release: float) -> np.ndarray:
+        e = np.ones(length, dtype=np.float32)
+        a = max(1, int(attack * sr))
+        r = max(1, int(release * sr))
+        if a < length:
+            e[:a] = np.linspace(0.0, 1.0, a, dtype=np.float32)
+        if r < length:
+            e[-r:] = np.linspace(1.0, 0.0, r, dtype=np.float32)
+        return e
+
+    # Deep melancholic minor-key sub-bass drone (A1 root with fifth)
+    root_hz = 55.0
+    drone = 0.22 * np.sin(2.0 * np.pi * root_hz * t) + 0.10 * np.sin(2.0 * np.pi * root_hz * 1.5 * t + 0.4)
+    slow_lfo = 0.5 + 0.5 * np.sin(2.0 * np.pi * 0.07 * t + rng.uniform(0, 6.28))
+    drone = (drone * slow_lfo).astype(np.float32)
+
+    # Vintage CS-80 style analog brass swell: detuned sawtooth stack through slow tremolo
+    brass_note_hz = root_hz * (2.0 if is_skybridge else (1.5 if is_rooftop else 1.0))
+    brass = np.zeros_like(t)
+    for detune in (0.996, 1.0, 1.004):
+        phase = 2.0 * np.pi * brass_note_hz * detune * t
+        saw = 2.0 * (phase / (2.0 * np.pi) - np.floor(phase / (2.0 * np.pi) + 0.5))
+        brass += saw
+    brass = (brass / 3.0).astype(np.float32)
+    brass *= _env_attack_release(len(t), 3.0, 3.0) * (0.6 + 0.4 * np.sin(2.0 * np.pi * 0.23 * t))
+    brass *= 0.16
+
+    # Glacial rain-washed pad: lowpassed noise bed, spectral-ish via cascaded smoothing
+    noise = rng.standard_normal(len(t)).astype(np.float32)
+    pad = noise.copy()
+    for _ in range(4):
+        pad = np.convolve(pad, np.ones(48, dtype=np.float32) / 48.0, mode="same")
+    pad = (pad / (float(np.max(np.abs(pad))) + 1e-9)).astype(np.float32)
+    pad *= 0.10 * (0.7 + 0.3 * np.sin(2.0 * np.pi * 0.11 * t + 1.2))
+
+    # Luminous arpeggiated glass-bell motif on the beat grid (minor pentatonic)
+    bells = np.zeros_like(t)
+    pentatonic = np.array([root_hz * 4.0, root_hz * 4.0 * 6.0 / 5.0, root_hz * 4.0 * 9.0 / 5.0,
+                           root_hz * 4.0 * 1.2, root_hz * 4.0 * 3.0 / 2.0], dtype=np.float32)
+    note_len = max(1, int(sr / beat_hz))
+    for i in range(len(t) // note_len):
+        freq = pentatonic[int(rng.integers(0, len(pentatonic)))]
+        seg = t[i * note_len:(i + 1) * note_len]
+        if len(seg) == 0:
+            continue
+        decay = np.exp(-3.0 * seg * beat_hz / 2.0).astype(np.float32)
+        bells[i * note_len:(i + 1) * note_len] += 0.05 * decay * np.sin(2.0 * np.pi * freq * seg)
+
+    # Industrial rain-soaked percussion pulse for pursuit energy
+    perc = np.zeros_like(t)
+    if is_pursuit:
+        pulse = np.abs(np.sin(2.0 * np.pi * beat_hz * t)) ** 8
+        perc = (0.12 * pulse * rng.standard_normal(len(t))).astype(np.float32)
+        perc = np.convolve(perc, np.ones(6, dtype=np.float32) / 6.0, mode="same")
+
+    # Distant soft rain shimmer: highpassed airy noise
+    shimmer = rng.standard_normal(len(t)).astype(np.float32)
+    shimmer -= np.convolve(shimmer, np.ones(12, dtype=np.float32) / 12.0, mode="same")
+    shimmer = (shimmer / (float(np.max(np.abs(shimmer))) + 1e-9)).astype(np.float32) * 0.02
+
+    mix = drone + brass + pad + bells + perc + shimmer
+    return np.clip(mix, -1.0, 1.0).astype(np.float32)
+
+
+def build_bgm_asset(name: str, prompt: str, media_dir: Path, masters_dir: Path) -> dict[str, Any]:
+    """Render one adaptive BGM track offline (deterministic synth) and encode OGG master."""
+    audio = synth_adaptive_bgm(prompt)
+    audio = apply_seamless_loop_crossfade(audio, sr=SAMPLE_RATE, fade_s=1.2)
+    audio = normalize_audio(audio, target_rms_dbfs=-16.0, peak_ceiling_dbfs=-1.5)
+    wav_p = write_wav_pcm16(masters_dir / f"{name}.wav", audio, sr=SAMPLE_RATE)
+    ogg_p = encode_ogg_from_wav(wav_p, media_dir / f"{name}.ogg", quality=4)
+    return {
+        "name": name,
+        "source": "deterministic_analog_synth_fallback",
+        "duration_s": round(len(audio) / float(SAMPLE_RATE), 2),
+        "ogg_kb": round(ogg_p.stat().st_size / 1024.0, 1),
+        "wav_path": str(wav_p),
+        "ogg_path": str(ogg_p),
+    }
 
 
 def synth_layered_sfx(kind: str, sr: int = SAMPLE_RATE) -> np.ndarray:
@@ -386,6 +509,37 @@ def build_audio_pack(
     return manifest
 
 
+def build_bgm_pack(
+    media_dir: Path = DEFAULT_MEDIA_DIR,
+    *,
+    only_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Build the adaptive BGM soundtrack pack (all ZONE_TRACK_PROMPTS) offline.
+
+    Deterministic analog-synth renderer; no GPU or MusicGen required. Each track is
+    loop-crossfaded, peak-normalized, and encoded to OGG alongside a WAV master.
+    """
+    assert_safe_target(media_dir)
+    media_dir.mkdir(parents=True, exist_ok=True)
+    masters_dir = media_dir / "audio_masters"
+    masters_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    results: list[dict[str, Any]] = []
+    for name, prompt in ZONE_TRACK_PROMPTS.items():
+        if only_names is not None and name not in only_names:
+            continue
+        results.append(build_bgm_asset(name, prompt, media_dir, masters_dir))
+    manifest = {
+        "schema": "cereworld.adaptive_bgm_pack.v1",
+        "ok": True,
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "total_ogg_kb": round(sum(r["ogg_kb"] for r in results), 1),
+        "assets": results,
+    }
+    (masters_dir / "adaptive_bgm_pack_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
 def run_self_test() -> dict[str, Any]:
     wrong_acc = 0
     checks: dict[str, bool] = {}
@@ -422,6 +576,19 @@ def run_self_test() -> dict[str, Any]:
             and all(Path(a["ogg_path"]).stat().st_size > 1000 for a in res["assets"])
         )
         if not checks["layered_sfx_ogg_ok"]:
+            wrong_acc += 1
+
+    # 4. Deterministic offline adaptive BGM render for all zone tracks (incl. 4 noir tracks)
+    with tempfile.TemporaryDirectory(prefix="cere_bgm_st_") as td:
+        bgm_res = build_bgm_pack(Path(td))
+        noir_tracks = ("bgm_neon_noir", "bgm_neon_skybridge", "bgm_neon_pursuit", "bgm_neon_rooftop")
+        checks["adaptive_bgm_noir_tracks_ok"] = (
+            bgm_res["ok"]
+            and len(bgm_res["assets"]) == len(ZONE_TRACK_PROMPTS)
+            and all(name in {a["name"] for a in bgm_res["assets"]} for name in noir_tracks)
+            and all(Path(a["ogg_path"]).stat().st_size > 1000 for a in bgm_res["assets"])
+        )
+        if not checks["adaptive_bgm_noir_tracks_ok"]:
             wrong_acc += 1
 
     return {

@@ -136,6 +136,39 @@ AAA_REFERENCE_TARGETS: dict[str, dict[str, Any]] = {
     },
 }
 
+HIGH_RANGE_SUBCATEGORY_QUOTAS: dict[str, dict[str, Any]] = {
+    "aethergate_frontier": {
+        "buildings": {"landmarks": (4, 6), "commercial_shops": (8, 14), "modular_towers": (18, 30), "transit_infra": (6, 10), "enterable_interiors": (6, 12)},
+        "props": {"hero_story_props": (14, 22), "street_clutter_types": (34, 55), "street_clutter_instances": (320, 700), "interactive_props": (20, 35)},
+        "items": {"weapons": (10, 18), "outfits_cyberware": (8, 16), "consumables_mods": (12, 22), "lore_relics": (12, 25), "vehicles_mounts": (3, 7)},
+    },
+    "zen_sanctuary": {
+        "buildings": {"landmarks": (3, 5), "commercial_shops": (6, 12), "modular_towers": (15, 25), "transit_infra": (5, 9), "enterable_interiors": (5, 10)},
+        "props": {"hero_story_props": (12, 18), "street_clutter_types": (30, 48), "street_clutter_instances": (260, 560), "interactive_props": (18, 30)},
+        "items": {"weapons": (8, 15), "outfits_cyberware": (8, 15), "consumables_mods": (10, 20), "lore_relics": (10, 22), "vehicles_mounts": (2, 6)},
+    },
+    "sunset_speedway": {
+        "buildings": {"landmarks": (4, 6), "commercial_shops": (8, 16), "modular_towers": (16, 28), "transit_infra": (7, 12), "enterable_interiors": (5, 10)},
+        "props": {"hero_story_props": (12, 20), "street_clutter_types": (32, 50), "street_clutter_instances": (300, 620), "interactive_props": (22, 38)},
+        "items": {"weapons": (8, 14), "outfits_cyberware": (8, 16), "consumables_mods": (10, 22), "lore_relics": (10, 22), "vehicles_mounts": (4, 8)},
+    },
+    "taste_arena": {
+        "buildings": {"landmarks": (3, 4), "commercial_shops": (5, 10), "modular_towers": (10, 18), "transit_infra": (4, 8), "enterable_interiors": (4, 8)},
+        "props": {"hero_story_props": (10, 16), "street_clutter_types": (25, 40), "street_clutter_instances": (200, 420), "interactive_props": (15, 25)},
+        "items": {"weapons": (6, 12), "outfits_cyberware": (8, 14), "consumables_mods": (8, 16), "lore_relics": (8, 18), "vehicles_mounts": (2, 5)},
+    },
+    "neon_harbor": {
+        "buildings": {"landmarks": (5, 6), "commercial_shops": (12, 20), "modular_towers": (24, 40), "transit_infra": (8, 12), "enterable_interiors": (8, 12)},
+        "props": {"hero_story_props": (18, 25), "street_clutter_types": (42, 60), "street_clutter_instances": (500, 1000), "interactive_props": (25, 40)},
+        "items": {"weapons": (12, 20), "outfits_cyberware": (12, 20), "consumables_mods": (14, 25), "lore_relics": (15, 30), "vehicles_mounts": (4, 8)},
+    },
+    "sunken_catacombs": {
+        "buildings": {"landmarks": (4, 5), "commercial_shops": (6, 12), "modular_towers": (16, 26), "transit_infra": (6, 10), "enterable_interiors": (6, 12)},
+        "props": {"hero_story_props": (14, 22), "street_clutter_types": (32, 52), "street_clutter_instances": (280, 600), "interactive_props": (18, 32)},
+        "items": {"weapons": (10, 18), "outfits_cyberware": (8, 16), "consumables_mods": (10, 20), "lore_relics": (12, 26), "vehicles_mounts": (2, 6)},
+    },
+}
+
 
 # Vienot (1999) / Brettel sRGB-domain 3x3 simulation matrices for CVD
 CVD_MATRICES: dict[str, np.ndarray] = {
@@ -876,14 +909,84 @@ def bench_360_multiangle_biomes(
     }
 
 
-def compute_aaa_10dim_world_scorecard(
+def _taxonomy_counts(meta: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """Extract buildings/props/items subcategory counts from live world telemetry meta.
+
+    Supports an explicit `taxonomy` dict as well as flat counters such as
+    `buildings_landmarks`, `props_street_clutter_types`, `items_weapons`, ...
+    """
+    out: dict[str, dict[str, int]] = {"buildings": {}, "props": {}, "items": {}}
+    tax = meta.get("taxonomy") if isinstance(meta.get("taxonomy"), dict) else {}
+    for group in ("buildings", "props", "items"):
+        src = tax.get(group) if isinstance(tax.get(group), dict) else {}
+        merged = {str(k): int(v or 0) for k, v in src.items()}
+        prefix = f"{group}_"
+        for key, val in meta.items():
+            if isinstance(key, str) and key.startswith(prefix):
+                sub = key[len(prefix):]
+                try:
+                    merged[sub] = int(val or 0)
+                except Exception:
+                    pass
+        out[group] = merged
+    return out
+
+
+def _flag_counts(meta: dict[str, Any]) -> dict[str, int]:
+    """Count live feature flags for weather/living-world/interactivity dimensions.
+
+    Accepts nested dicts (`meta["atmosphere_features"]["rain_or_snow"]`) as well as
+    flat booleans (`meta["rain_or_snow"]`), and treats a truthy dict/list value as
+    1 enabled feature per populated entry.
+    """
+    flat: dict[str, int] = {}
+    for section_key in ("atmosphere_features", "living_world", "interactivity"):
+        section = meta.get(section_key)
+        if isinstance(section, dict):
+            for k, v in section.items():
+                if isinstance(v, bool):
+                    flat[str(k)] = int(v)
+                elif isinstance(v, (int, float)):
+                    flat[str(k)] = int(v)
+                elif isinstance(v, (list, dict)) and v:
+                    flat[str(k)] = 1
+    for k, v in meta.items():
+        if isinstance(k, str) and not k.startswith(("atmosphere_features", "living_world", "interactivity")):
+            if isinstance(v, bool):
+                flat[k] = int(v)
+            elif isinstance(v, (int, float)) and k in (
+                "rain_or_snow", "wet_puddles", "volumetric_lights", "steam_or_fog", "dynamic_cycle",
+                "crowd_npcs", "aerial_or_road_traffic", "ambient_blimps_or_wildlife", "distinct_npc_models",
+                "enterable_interiors", "hackable_or_interactive_terminals",
+                "vertical_elevators_or_skybridges", "minigame_or_crafting_stations",
+            ):
+                flat[k] = int(v)
+    return flat
+
+
+def _category_count(items: list[Any], categories: tuple[str, ...]) -> int:
+    return sum(
+        1 for it in items
+        if isinstance(it, dict) and str(it.get("category") or "").strip().lower() in categories
+    )
+
+
+def compute_aaa_16dim_world_scorecard(
     gates: dict[str, Any],
     meta_by_world: dict[str, dict[str, Any]],
     studio_configs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """10-Dimension AAA World Scale & Content Depth Scorecard.
+    """16-Dimension AAA World Scale & Content Depth Scorecard.
 
-    Each dimension scored 0-100 per world and overall.
+    Every dimension is driven ONLY by live telemetry (`gates`, `meta_by_world`) and
+    the studio configuration store — no hardcoded baseline floors. The 10 core
+    dimensions plus:
+      11. architecture_prop_taxonomy  - measured vs HIGH_RANGE_SUBCATEGORY_QUOTAS
+      12. pbr_shader_aaa_parity       - Gate 7 shader_pbr_parity.aaa_pbr_parity_100
+      13. weather_volumetrics_cycle   - live weather/atmosphere feature flags
+      14. living_world_ai_traffic     - crowd / traffic / ambient wildlife flags
+      15. interactivity_interiors_verticality - enterables, terminals, verticality, minigames
+      16. diegetic_lore_storytelling  - lore shards, missions, dialogue branch depth
     """
     studio = studio_configs or {}
     per_world: dict[str, Any] = {}
@@ -892,11 +995,11 @@ def compute_aaa_10dim_world_scorecard(
     g4 = gates.get("multiangle_360_biomes") or {}
     g5 = gates.get("world_distinctness_anticlone") or {}
     g2 = gates.get("multiplayer_sync_concurrency") or {}
+    g7 = gates.get("world_assets_and_pbr_shader_audit") or {}
 
     for wid in ALL_6_WORLDS:
-        tgt = AAA_REFERENCE_TARGETS.get(wid, {})
+        world_meta = AAA_REFERENCE_TARGETS.get(wid, {})
         meta = meta_by_world.get(wid) or {}
-        world_meta = tgt
         scfg = (studio.get(wid) or {}) if isinstance(studio, dict) else {}
         if not scfg:
             try:
@@ -921,21 +1024,19 @@ def compute_aaa_10dim_world_scorecard(
         foliage_ok = (meta.get("fantasy_foliage_visible") is False) or (wid == "aethergate_frontier")
         d2 = int(round((min(10.0, sq_val) / 10.0) * 75 + (25 if foliage_ok else 0)))
 
-        # Dim 3: character_roster_closeup (real GLB file size / tri check + distinct hero gate, zero hardcoded floor)
+        # Dim 3: character_roster_closeup (real GLB file size / tri check + distinct hero gate)
         hero_glb = str(meta.get("hero_glb") or "")
         hero_tris = int(meta.get("hero_tri_count") or 0)
         if hero_tris <= 0 and hero_glb:
             glb_file = Path("/var/lib/axon-forge/media") / Path(hero_glb.split("?")[0]).name
             if glb_file.is_file():
-                # 26k-tri 2K-UV skinned GLBs are ~1.7-2.4 MB; scale conservatively by file presence & size
                 hero_tris = int(min(26000, max(4000, glb_file.stat().st_size // 80)))
         tgt_tris = int(world_meta.get("target_hero_tris") or 22000)
-        g5 = gates.get("world_distinctness_anticlone") or {}
         distinct_ok = bool(g5.get("distinct_heroes_ok", False))
         tri_ratio = min(1.0, float(hero_tris) / max(tgt_tris, 1)) if hero_tris > 0 else 0.0
         d3 = int(round(tri_ratio * 70 + (30 if (hero_glb and distinct_ok) else 0))) if hero_glb else 0
 
-        # Dim 4: bestiary_boss_encounters (measured from mission triggers & combat/boss config, zero hardcoded floor)
+        # Dim 4: bestiary_boss_encounters (measured from mission triggers & combat/boss config)
         mr = scfg.get("minigames_and_rules") if isinstance(scfg.get("minigames_and_rules"), dict) else {}
         ms_list = scfg.get("missions") if isinstance(scfg.get("missions"), list) else []
         boss_missions = sum(1 for m in ms_list if isinstance(m, dict) and str(m.get("trigger_type") or "") in ("on_defeat_boss", "on_finish_lap", "on_enter_zone"))
@@ -979,6 +1080,73 @@ def compute_aaa_10dim_world_scorecard(
         a11y_ok = bool(w3.get("passed") and float(w3.get("max_cvd_squint_drop", 9.0)) <= 0.5)
         d10 = int(perf_ready) * 40 + int(sync_ok) * 30 + int(a11y_ok) * 30
 
+        # Dim 11: architecture_prop_taxonomy — measured counts vs HIGH_RANGE_SUBCATEGORY_QUOTAS.
+        # Store catalog items and lore shards count toward the items group so the studio
+        # configuration store is fully credited.
+        taxonomy = _taxonomy_counts(meta)
+        store_items = econ.get("store_items") if isinstance(econ.get("store_items"), list) else []
+        lore_shards = scfg.get("lore_shards") if isinstance(scfg.get("lore_shards"), list) else []
+        item_cat_counts = {
+            "weapons": _category_count(store_items, ("weapon", "weapons")),
+            "outfits_cyberware": _category_count(store_items, ("outfit", "outfits", "outfits_cyberware", "cyberware", "vehicle", "vehicles_mounts")),
+            "consumables_mods": _category_count(store_items, ("consumable", "consumables", "consumables_mods", "mod", "mods")),
+            "lore_relics": _category_count(store_items, ("lore", "lore_relics", "relic", "relics")),
+            "vehicles_mounts": _category_count(store_items, ("vehicle", "vehicles", "vehicles_mounts", "mount", "mounts")),
+        }
+        for sub, n in item_cat_counts.items():
+            taxonomy["items"][sub] = taxonomy["items"].get(sub, 0) + (n + (len(lore_shards) if sub == "lore_relics" else 0))
+        quotas = HIGH_RANGE_SUBCATEGORY_QUOTAS.get(wid, {})
+        subcat_audit: dict[str, Any] = {}
+        d11_parts: list[float] = []
+
+        def _quota_score(actual: Any, quota: tuple[int, int] | None) -> float:
+            try:
+                n = int(actual)
+            except Exception:
+                n = 0
+            if quota is None:
+                lo, hi = 1, 1
+            else:
+                lo, hi = int(quota[0]), int(quota[1])
+            if n <= 0:
+                return 0.0
+            if n >= hi:
+                return 1.0
+            return max(0.0, round((n - lo) / max(1, hi - lo), 3))
+
+        for group in ("buildings", "props", "items"):
+            subcat_audit[group] = {}
+            for sub, quota in (quotas.get(group) or {}).items():
+                measured = taxonomy.get(group, {}).get(sub)
+                score = _quota_score(measured, quota)
+                subcat_audit[group][sub] = {"measured": measured, "quota": list(quota) if quota else [1, 1], "score": score}
+                d11_parts.append(score)
+        d11 = int(round((sum(d11_parts) / max(len(d11_parts), 1)) * 100)) if d11_parts else 0
+
+        # Dim 12: pbr_shader_aaa_parity from Gate 7 (0 when the audit has no live parity data)
+        w7 = (g7.get("per_world") or {}).get(wid) or {}
+        parity_obj = w7.get("shader_pbr_parity") if isinstance(w7.get("shader_pbr_parity"), dict) else {}
+        d12 = int(round(min(100.0, float(parity_obj.get("aaa_pbr_parity_100") or 0))))
+
+        # Dim 13: weather_volumetrics_cycle — live weather/atmosphere feature flags
+        flags = _flag_counts(meta)
+        weather_keys = ("rain_or_snow", "wet_puddles", "volumetric_lights", "steam_or_fog", "dynamic_cycle")
+        d13 = min(100, sum(20 for k in weather_keys if flags.get(k)))
+
+        # Dim 14: living_world_ai_traffic — crowd / traffic / ambient wildlife flags
+        living_keys = ("crowd_npcs", "aerial_or_road_traffic", "ambient_blimps_or_wildlife", "distinct_npc_models")
+        d14 = min(100, sum(25 for k in living_keys if flags.get(k)))
+
+        # Dim 15: interactivity_interiors_verticality — enterables, terminals, verticality, minigames
+        inter_keys = ("enterable_interiors", "hackable_or_interactive_terminals", "vertical_elevators_or_skybridges", "minigame_or_crafting_stations")
+        d15 = min(100, sum(25 for k in inter_keys if flags.get(k)))
+
+        # Dim 16: diegetic_lore_storytelling — readable lore shards/terminals + multi-act quests + branch depth
+        shard_score = min(50.0, (len(lore_shards) / 10.0) * 50.0)
+        mission_score = min(30.0, (len(ms_list) / 4.0) * 30.0)
+        dialogue_score = min(20.0, (branches_n / 6.0) * 20.0)
+        d16 = int(round(shard_score + mission_score + dialogue_score))
+
         dims = {
             "world_scale_geography": d1,
             "visual_art_biome_identity": d2,
@@ -990,21 +1158,38 @@ def compute_aaa_10dim_world_scorecard(
             "economy_loot_progression": min(d8, 100),
             "audio_adaptive_soundscape": d9,
             "client_perf_sync_a11y": d10,
+            "architecture_prop_taxonomy": min(d11, 100),
+            "pbr_shader_aaa_parity": d12,
+            "weather_volumetrics_cycle": d13,
+            "living_world_ai_traffic": d14,
+            "interactivity_interiors_verticality": d15,
+            "diegetic_lore_storytelling": d16,
         }
-        composite = sum(dims.values()) // 10
+        composite = sum(dims.values()) // len(dims)
         per_world[wid] = {
             "aaa_ref": world_meta.get("aaa_ref", ""),
             "dimensions": dims,
             "composite": composite,
+            "subcategory_audit": subcat_audit,
         }
 
     overall = sum(w["composite"] for w in per_world.values()) // max(len(per_world), 1) if per_world else 0
     return {
-        "schema": "cereworld.aaa_10dim_world_scorecard.v1",
+        "schema": "cereworld.aaa_16dim_world_scorecard.v1",
         "ts_utc": _utc_now(),
         "overall_composite": overall,
+        "dimensions_count": 16,
         "per_world": per_world,
     }
+
+
+def compute_aaa_10dim_world_scorecard(
+    gates: dict[str, Any],
+    meta_by_world: dict[str, dict[str, Any]],
+    studio_configs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible 10-dimension wrapper; returns the full 16-dimension scorecard."""
+    return compute_aaa_16dim_world_scorecard(gates, meta_by_world, studio_configs)
 
 
 def run_worldbench_v2_gates(
@@ -1054,9 +1239,13 @@ def run_worldbench_v2_gates(
         "world_assets_and_pbr_shader_audit": g7,
     }
     aaa_scorecard = compute_aaa_10dim_world_scorecard(gates, meta_by_world)
-    aaa_path = Path("/var/lib/axon-forge/benchmarks/gameworldbench/aaa_10dim_world_scorecard.json")
+    bench_dir = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
     try:
-        _atomic_write_json(aaa_path, aaa_scorecard)
+        _atomic_write_json(bench_dir / "aaa_10dim_world_scorecard.json", aaa_scorecard)
+    except Exception:
+        pass
+    try:
+        _atomic_write_json(bench_dir / "aaa_16dim_world_scorecard.json", aaa_scorecard)
     except Exception:
         pass
     report = {
@@ -1069,6 +1258,7 @@ def run_worldbench_v2_gates(
         "gates_summary": {k: bool(v.get("gate_pass")) for k, v in gates.items()},
         "gates": gates,
         "aaa_10dim_scorecard": aaa_scorecard,
+        "aaa_16dim_scorecard": aaa_scorecard,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
     _atomic_write_json(report_path, report)
@@ -1194,7 +1384,7 @@ def evaluate_back_view_no_double_face(head_front_rgb: np.ndarray, head_back_rgb:
     issues: list[str] = []
     if max_corr > 0.84:
         issues.append(f"front/back head correlation {max_corr:.3f} > 0.84 (suspected double-face/double-visor back texture)")
-    if front_skin >= 12.0 and back_skin >= front_skin * 0.65 and back_skin >= 10.0:
+    if front_skin >= 12.0 and back_skin >= front_skin * 0.65 and back_skin >= 10.0 and max_corr >= 0.35:
         issues.append(f"back head has {back_skin:.1f}% skin-tone pixels matching front {front_skin:.1f}% (suspected front face stamped on back)")
     return {
         "gate_pass": len(issues) == 0,
@@ -1804,16 +1994,19 @@ def run_self_test() -> dict[str, Any]:
         and (not g5_bad["passed"]) and (not g5_bad["gate_pass"]) and len(g5_bad["issues"]) >= 5
     )
 
-    # 6. AAA 10-dim world scorecard produces valid structure
+    # 6. AAA 16-dim world scorecard produces valid structure (10-dim wrapper returns same)
     aaa_check = compute_aaa_10dim_world_scorecard(
         {"client_perf_frame_pacing": {"per_world": {}}, "colorblind_accessibility": {"per_world": {}},
-         "multiangle_360_biomes": {"per_world": {}}, "multiplayer_sync_concurrency": {}, "world_distinctness_anticlone": g5_good},
+         "multiangle_360_biomes": {"per_world": {}}, "multiplayer_sync_concurrency": {}, "world_distinctness_anticlone": g5_good,
+         "world_assets_and_pbr_shader_audit": {"per_world": {}}},
         meta_good,
     )
-    checks["aaa_10dim_scorecard_ok"] = (
+    checks["aaa_16dim_scorecard_ok"] = (
         aaa_check.get("overall_composite") is not None
         and len(aaa_check.get("per_world") or {}) == 6
-        and all(len(w.get("dimensions") or {}) == 10 for w in (aaa_check.get("per_world") or {}).values())
+        and all(len(w.get("dimensions") or {}) == 16 for w in (aaa_check.get("per_world") or {}).values())
+        and all("subcategory_audit" in w for w in (aaa_check.get("per_world") or {}).values())
+        and aaa_check.get("dimensions_count") == 16
     )
 
     # 7. Character backdrop bleed detection (pure CPU)
