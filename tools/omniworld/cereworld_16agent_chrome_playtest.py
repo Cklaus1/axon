@@ -175,6 +175,9 @@ def _capture_motion_burst(
             pass
         time.sleep(interval_s)
         try:
+            cdp.eval_js(
+                "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
             png = cdp.screenshot_png()
             if png and len(png) > 100:
                 frames.append(png)
@@ -220,7 +223,7 @@ def p01_first_time_newbie(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    st = _wait_omni_ready(cdp, wait_glb=True, timeout_s=10.0)
+    st = _wait_omni_ready(cdp, wait_glb=True, timeout_s=18.0)
     glb = st.get("glb") or {}
     png1 = cdp.screenshot_png()
     vis = analyze_screenshot_quality(png1)
@@ -243,14 +246,14 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     cdp.eval_js("window.goRoom('sanctum');")
     time.sleep(0.6)
     walk_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.32)),
-        ("key", ("w", 0.32)),
-        ("key", ("a", 0.28)),
-        ("key", ("w", 0.32)),
-        ("key", ("d", 0.28)),
-        ("key", ("s", 0.28)),
-        ("key", (" ", 0.15)),
-        ("key", ("w", 0.30)),
+        ("key", ("w", 0.45)),
+        ("js", "window.cycleAtmos();"),
+        ("key", ("a", 0.38)),
+        ("key", ("w", 0.45)),
+        ("js", "window.triggerDodgeRoll();"),
+        ("key", ("d", 0.38)),
+        ("key", (" ", 0.22)),
+        ("key", ("w", 0.45)),
     ]
     burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
     return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1, "video_burst": burst}
@@ -316,14 +319,14 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
     # Capture 8-frame live driving & steering burst while still inside Crimson GT Coupe
     drive_actions: list[tuple[str, Any]] = [
-        ("key", ("w", 0.55)),
-        ("key", ("w", 0.55)),
+        ("key", ("w", 0.65)),
+        ("key", ("w", 0.65)),
         ("key", ("a", 0.28)),
-        ("key", ("w", 0.55)),
+        ("key", ("w", 0.65)),
         ("key", ("d", 0.28)),
-        ("key", ("w", 0.55)),
+        ("key", ("w", 0.65)),
         ("key", ("d", 0.24)),
-        ("key", ("w", 0.55)),
+        ("key", ("w", 0.65)),
     ]
     burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
     cdp.eval_js("window.exitVehicle();")
@@ -375,18 +378,23 @@ def p06_explorer_rift_raider(cdp: MinimalCDPClient, base: str) -> dict[str, Any]
     # Close Systems drawer so the combat VFX burst is not obscured by the UI drawer
     cdp.eval_js("document.getElementById('gameDrawer')?.classList.remove('open'); document.getElementById('minimapWrap')?.classList.remove('open');")
     time.sleep(0.2)
-    # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge jump)
+    # Switch to arena and capture 8-frame live combat VFX burst (sword slash, spell cast, dodge roll)
     cdp.eval_js("window.goRoom('arena');")
-    time.sleep(0.7)
+    time.sleep(0.5)
+    cdp.eval_js(
+        "document.getElementById('gameDrawer')?.classList.remove('open'); "
+        "document.getElementById('minimapWrap')?.classList.remove('open');"
+    )
+    time.sleep(0.4)
     combat_actions: list[tuple[str, Any]] = [
-        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
-        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
-        ("key", (" ", 0.16)),
-        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
-        ("key", ("d", 0.25)),
-        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
         ("js", "window.rpgFight('boss_arena_champion', 'basic_strike');"),
-        ("key", (" ", 0.16)),
+        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'emerald_mend');"),
+        ("js", "window.triggerDodgeRoll();"),
+        ("js", "window.rpgFight('boss_arena_champion', 'basic_strike');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'aether_slash');"),
+        ("js", "window.rpgFight('boss_arena_champion', 'star_bolt');"),
     ]
     combat_burst = _capture_motion_burst(cdp, combat_actions, interval_s=0.35)
     combat_snap = combat_burst[min(1, len(combat_burst) - 1)] if combat_burst else cdp.screenshot_png()
@@ -448,6 +456,30 @@ def p08_world_owner_creator(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
         "(() => ({ent: parseInt(document.getElementById('entStat')?.textContent || '0', 10), "
         "saved: JSON.parse(localStorage.getItem('cereworld_omni_builds_v1') || '[]').length}))()"
     ) or {}
+
+    # Exercise the AAA 3D World Studio Editor on the spawned blue sports car
+    err_before = len(getattr(cdp, "console_errors", []) or [])
+    studio_res = cdp.eval_js(
+        "(() => { try { "
+        "const before = parseInt(document.getElementById('entStat')?.textContent || '0', 10); "
+        "window.toggleEditMode(); "
+        "window.setEditTool('move'); "
+        "window.editRotate(0.4); "
+        "window.editScale(1.15); "
+        "window.editSetMaterial('clearcoat'); "
+        "window.editDuplicate(); "
+        "const dup = parseInt(document.getElementById('entStat')?.textContent || '0', 10); "
+        "window.editUndo(); "
+        "window.toggleEditMode(); "
+        "const after = parseInt(document.getElementById('entStat')?.textContent || '0', 10); "
+        "return {before, dup, after, ok: dup === before + 1 && after === before}; "
+        "} catch (e) { return {error: String(e), ok: false}; } })()"
+    ) or {}
+    studio_no_errors = len(getattr(cdp, "console_errors", []) or []) == err_before
+    checks["studio_editor_ok"] = bool(studio_res.get("ok") and studio_no_errors)
+    if not (studio_res.get("ok") and studio_no_errors):
+        p0.append(f"AAA 3D World Studio Editor failed: {studio_res} (errors_before={err_before}, errors_after={len(getattr(cdp, 'console_errors', []) or [])})")
+
     # Reload persistence verification via fresh navigation
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus&reload=1"})
     _wait_omni_ready(cdp, wait_glb=False)
