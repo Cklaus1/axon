@@ -176,6 +176,83 @@ ASSET_SPECS: list[dict[str, Any]] = [
             "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no floor shadow, no text"
         ),
     },
+    {
+        "id": "observatory_tower_3d",
+        "kind": "landmark",
+        "target_height": 11.5,
+        "target_tris": 5200,
+        "seed": 5101,
+        "back_rgb": (68, 72, 92),
+        "hair_rgb": (180, 125, 42),
+        "roughness": 0.55,
+        "metallic": 0.35,
+        "prompt": (
+            "Stylized AAA fantasy medieval stone celestial observatory tower in Genshin Impact and Elden Ring art style, "
+            "carved mossy grey stone masonry cylinder with arched gothic windows, "
+            "ornate gleaming hammered brass astronomical dome roof, protruding brass telescope tube, gold celestial trim, "
+            "front architectural elevation, centered, "
+            "isolated on a pure solid flat white #FFFFFF studio background, "
+            "soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "bazaar_stall_3d",
+        "kind": "landmark",
+        "target_height": 4.2,
+        "target_tris": 4600,
+        "seed": 5202,
+        "back_rgb": (132, 42, 34),
+        "hair_rgb": (168, 124, 54),
+        "roughness": 0.50,
+        "metallic": 0.25,
+        "prompt": (
+            "Stylized AAA medieval fantasy bazaar merchant market stall in World of Warcraft Dragonflight art style, "
+            "carved dark oak timber frame with draped rich crimson and gold striped cloth awning canopy, "
+            "warm glowing brass hanging lanterns, colorful woven rugs, spice baskets and wooden supply crates on counter, "
+            "front 3/4 view, centered, "
+            "isolated on a pure solid flat white #FFFFFF studio background, "
+            "soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "zen_pagoda_shrine_3d",
+        "kind": "landmark",
+        "target_height": 15.5,
+        "target_tris": 5600,
+        "seed": 5303,
+        "back_rgb": (138, 38, 30),
+        "hair_rgb": (36, 44, 58),
+        "roughness": 0.45,
+        "metallic": 0.45,
+        "prompt": (
+            "Stylized AAA traditional Japanese three-tier cedar and vermilion pagoda temple shrine "
+            "in Ghost of Tsushima and Genshin Impact Inazuma art style, "
+            "curved dark slate tiled upturned eaves on all three tiers, "
+            "carved dark cedar wood pillars, warm glowing shoji paper lantern windows, "
+            "ornate bronze roof spire, stone foundation base, front elevation, centered, "
+            "isolated on a pure solid flat white #FFFFFF studio background, "
+            "soft even studio lighting, no floor shadow, no text"
+        ),
+    },
+    {
+        "id": "zen_torii_gate_3d",
+        "kind": "landmark",
+        "target_height": 7.2,
+        "target_tris": 3800,
+        "seed": 5404,
+        "back_rgb": (168, 34, 28),
+        "hair_rgb": (32, 38, 48),
+        "roughness": 0.50,
+        "metallic": 0.15,
+        "prompt": (
+            "Stylized AAA traditional Japanese grand vermilion Torii shrine gate in Ghost of Tsushima art style, "
+            "gracefully curved dark charcoal tiled kasagi top lintel beam, "
+            "weathered vermilion lacquered twin wooden pillars with central black-and-gold inscribed plaque, "
+            "carved mossy grey granite base plinths, straight front elevation, centered, "
+            "isolated on a pure solid flat white #FFFFFF studio background, "
+            "soft even studio lighting, no floor shadow, no text"
+        ),
+    },
 ]
 
 
@@ -350,6 +427,7 @@ def project_uvs_and_autoskin(
     *,
     is_humanoid: bool,
     target_size: float,
+    is_landmark: bool = False,
 ) -> tuple[dict[str, np.ndarray], list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
     """Normalize sculpted mesh, compute smooth normals, front/back UVs, and 9-bone humanoid skinning."""
     v = np.asarray(verts, dtype=np.float32).copy()
@@ -360,9 +438,9 @@ def project_uvs_and_autoskin(
     vmax = v.max(axis=0)
     ext = np.maximum(vmax - vmin, 1e-5)
 
-    if is_humanoid:
+    if is_humanoid or is_landmark:
         # Ensure tallest axis is Y; if Hunyuan output is slightly Z-up, rotate cleanly
-        if ext[2] > ext[1] * 1.15:
+        if is_humanoid and ext[2] > ext[1] * 1.15:
             v = v[:, [0, 2, 1]]
             v[:, 2] *= -1.0
             vmin, vmax = v.min(axis=0), v.max(axis=0)
@@ -419,6 +497,13 @@ def project_uvs_and_autoskin(
         face_is_back = np.where(head_face, (fn_unit[:, 2] < -0.35) & (face_cz < z_mid - 0.05 * span_z), face_is_back)
         u_front = 0.02 + u_local * 0.46
         u_back = 0.52 + u_local * 0.46
+    elif is_landmark:
+        # Architectural landmark: project full rich sculpted elevation onto front & mirrored back (no flat back block!)
+        u_local = np.clip((v[:, 0] - vmin2[0]) / span_x, 0.02, 0.98)
+        v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
+        face_is_back = fn_unit[:, 2] < 0.0
+        u_front = 0.02 + u_local * 0.46
+        u_back = 0.02 + (1.0 - u_local) * 0.46
     else:
         u_local = np.clip((v[:, 2] - vmin2[2]) / span_z, 0.02, 0.98)
         v_local = np.clip(1.0 - (v[:, 1] - vmin2[1]) / span_y, 0.02, 0.98)
@@ -785,13 +870,16 @@ def build_sculpted_glbs(
         crop = studio_img.crop((bx0, by0, bx1, by1))
 
         is_hum = sp["kind"] == "humanoid"
-        target_sz = float(sp["target_height"] if is_hum else sp["target_length"])
-        arrays, joints, anims = project_uvs_and_autoskin(verts, faces, is_humanoid=is_hum, target_size=target_sz)
+        is_landmark = sp["kind"] == "landmark"
+        target_sz = float(sp["target_height"] if (is_hum or is_landmark) else sp["target_length"])
+        arrays, joints, anims = project_uvs_and_autoskin(
+            verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
+        )
         alb_jpg, _nrm_jpg = build_front_back_atlas(
             crop,
             back_rgb=sp["back_rgb"],
             hair_rgb=sp["hair_rgb"],
-            is_vehicle=not is_hum,
+            is_vehicle=(sp["kind"] == "vehicle"),
         )
         glb_bytes = _pack_glb(
             arrays,
