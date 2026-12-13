@@ -176,11 +176,14 @@ def _capture_motion_burst(
     cdp: MinimalCDPClient,
     actions: list[tuple[str, Any]],
     interval_s: float = 0.35,
+    include_hud: bool = False,
 ) -> list[bytes]:
     """Capture a burst of real WebGL2 frames while executing keyboard or JS actions.
 
     Each entry in `actions` is a tuple `('key', ('w', 0.32))` or `('js', '...')`.
     Uses fast canvas.toDataURL JPEG capture (zero compositor stall) with screenshot_png fallback.
+    When include_hud=True, capture full-page JPEG via Page.captureScreenshot so the
+    live Motorsport Speedometer / Gear / Nitro / Lap HUD is visible in the frames.
     """
     frames: list[bytes] = []
     for kind, arg in actions:
@@ -193,7 +196,19 @@ def _capture_motion_burst(
             pass
         time.sleep(interval_s)
         try:
-            frame = _grab_fast_canvas_jpeg(cdp)
+            if include_hud:
+                frame = None
+                try:
+                    out = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 82})
+                    b64 = out.get("data", "")
+                    if b64:
+                        frame = base64.b64decode(b64)
+                except Exception:
+                    frame = None
+                if not frame:
+                    frame = cdp.screenshot_png()
+            else:
+                frame = _grab_fast_canvas_jpeg(cdp)
             if frame and len(frame) > 100:
                 frames.append(frame)
         except Exception:
@@ -263,16 +278,20 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     # Hold 'w' keydown during burst so Kael + NPCs visibly move/lunge across every frame
     cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', {key:'w', bubbles:true}));")
     walk_actions: list[tuple[str, Any]] = [
+        ("key", ("w", 0.22)),
         ("js", "window.triggerDodgeRoll();"),
-        ("key", ("a", 0.20)),
+        ("key", ("w", 0.22)),
+        ("js", "if (window.rpgFight) window.rpgFight('sanctum_wraith', 'aether_slash');"),
+        ("key", ("w", 0.22)),
         ("js", "window.triggerDodgeRoll();"),
-        ("key", ("d", 0.20)),
+        ("key", ("w", 0.22)),
+        ("js", "if (window.rpgFight) window.rpgFight('sanctum_wraith', 'aether_slash');"),
+        ("key", ("w", 0.22)),
         ("js", "window.triggerDodgeRoll();"),
-        ("key", ("a", 0.18)),
-        ("js", "window.triggerDodgeRoll();"),
-        ("key", ("d", 0.18)),
+        ("key", ("w", 0.22)),
+        ("js", "if (window.rpgFight) window.rpgFight('sanctum_wraith', 'aether_slash');"),
     ]
-    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.35)
+    burst = _capture_motion_burst(cdp, walk_actions, interval_s=0.22)
     # Dispatch 'w' keyup cleanly after burst
     cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keyup', {key:'w', bubbles:true}));")
     return {"page": "/v1/media/omni-viewer (4 zones + 3 skies)", "checks": checks, "p0": p0, "p1": p1, "p2": p2, "png": png1, "video_burst": burst}
@@ -351,18 +370,20 @@ def p04_speedrunner_driver(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     # Capture png_drive AFTER 1.4s acceleration ramp (>60 km/h, nitro sparks)
     png_drive = cdp.screenshot_png()
     spd = cdp.eval_js("document.getElementById('driveSpeed')?.textContent || ''")
-    # Capture 8-frame burst: alternate subtle steer 'a'/'d' + Shift boost while 'w' stays held
+    # Capture 10-frame burst: throttle+boost+steer so HUD shows and pads sweep by
     drive_actions: list[tuple[str, Any]] = [
+        ("key", ("w", 0.22)),
+        ("key", ("Shift", 0.22)),
         ("key", ("a", 0.18)),
         ("key", ("Shift", 0.22)),
         ("key", ("d", 0.18)),
-        ("key", ("Shift", 0.22)),
+        ("key", ("Shift", 0.25)),
+        ("key", ("w", 0.22)),
         ("key", ("a", 0.15)),
         ("key", ("Shift", 0.25)),
         ("key", ("d", 0.15)),
-        ("key", ("Shift", 0.25)),
     ]
-    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.32)
+    burst = _capture_motion_burst(cdp, drive_actions, interval_s=0.25, include_hud=True)
     checks['driving_telemetry'] = cdp.eval_js('window.__cereDrivingTelemetry ? window.__cereDrivingTelemetry() : {}')
     # Release all keys cleanly before exiting vehicle
     for k in ("w", "a", "d", "Shift"):

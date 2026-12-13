@@ -345,7 +345,7 @@ def audit_per_attack_10s_elo(
                 cdp.eval_js("if (window.triggerDodgeRoll) window.triggerDodgeRoll();")
             elif step % 2 == 0:
                 cdp.eval_js(f"if (window.rpgFight) window.rpgFight('boss_arena_champion', {json.dumps(skill_id)});")
-            time.sleep(0.42)
+            time.sleep(0.22)
             # Fast JPEG canvas capture avoids SwiftShader compositor stall (~3.5s/frame)
             raw = _grab_fast_canvas_jpeg(cdp)
             if raw and len(raw) > 100:
