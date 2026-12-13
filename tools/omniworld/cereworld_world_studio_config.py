@@ -350,6 +350,457 @@ def _default_studio_config_for_world(world_id: str) -> dict[str, Any]:
     }
     if wid == "neon_harbor":
         cfg = _enrich_neon_harbor_noir_flagship(cfg)
+    cfg = _enrich_world_aaa_narrative_craft(wid, cfg)
+    return cfg
+
+
+def _aaa_craft_content(wid: str) -> dict[str, Any]:
+    """Per-world AAA narrative, dialogue, quest, loot & lore craft bundle (zero AI clichés)."""
+    bundles: dict[str, dict[str, Any]] = {
+        "aethergate_frontier": {
+            "world_state_flags": ["spire_valve_status", "bazaar_treaty_signed", "korrath_oath_broken"],
+            "dialogue": [
+                {
+                    "npc_id": "aurelia_guardian",
+                    "name": "Aurelia, Sanctum Guardian",
+                    "role": "Quest Guide",
+                    "faction": "Sanctum Wardens",
+                    "voice_emotion": "warm_mystical",
+                    "greeting": "The Spire draws water from three valley wells to keep the barrier whole. Tell me straight: do you side with the Wardens or the merchants?",
+                    "branches": [
+                        {"choice": "Audit the Spire valves before judging.", "reply": "Fair enough. Check the eastern sluice gate and read the bronze ledger yourself.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
+                        {"choice": "Divert aether back to the dry farms.", "reply": "Cut the pressure too fast and Korrath's seal cracks open. That risk is on your head.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
+                        {"choice": "Why did Korrath abandon his post?", "reply": "He saw the quarry ledger before I could hide it. Go ask him in the obsidian ring.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
+                    ],
+                },
+                {
+                    "npc_id": "sable_merchant",
+                    "name": "Sable the Quartermaster",
+                    "role": "Merchant",
+                    "faction": "Bazaar Freeholders",
+                    "voice_emotion": "friendly_confident",
+                    "greeting": "Grain carts sit half-empty while the tower drinks like a thirsty mule. Coin talks here, friend—bring proof and I will outfit your blade.",
+                    "branches": [
+                        {"choice": "Trade quarry invoices for steel.", "reply": "Smart bargain. Take a rune-honed edge and tell the tax clerks I paid in iron.", "quest_hook": "m_af_act2_treaty", "state_effect": "sable_allied=true", "faction_delta": {"Bazaar Freeholders": 12}},
+                        {"choice": "Expose smuggling under your tent.", "reply": "Keep your voice down! Those crates carry medicine, not contraband—split the route with me.", "quest_hook": "m_af_act1_sluice", "state_effect": "smuggle_route_exposed=true", "faction_delta": {"Bazaar Freeholders": -6, "Sanctum Wardens": 8}},
+                        {"choice": "Forge an upgraded hilt.", "reply": "Drop your gold on the anvil and pick an oil temper—flame or frost.", "quest_hook": "", "state_effect": "forge_unlocked=true", "faction_delta": {"Bazaar Freeholders": 4}},
+                    ],
+                },
+                {
+                    "npc_id": "orion_scout",
+                    "name": "Orion, Ridge Scout",
+                    "role": "Scout",
+                    "faction": "Frontier Rangers",
+                    "voice_emotion": "cool_tactical",
+                    "greeting": "Bootprints lead straight from the observatory cellar to the broken aqueduct. Stay low on the ridge—crossbowmen watch the bridge.",
+                    "branches": [
+                        {"choice": "Sneak through the dry culvert.", "reply": "Good call. Two torches guard the grate; douse the left one and slip past.", "quest_hook": "m_af_act1_sluice", "state_effect": "stealth_entry=true", "faction_delta": {"Frontier Rangers": 8}},
+                        {"choice": "Signal a joint raid on the bridge.", "reply": "Loud and messy, just how the arena crowd likes it. I will cover your flank.", "quest_hook": "m_af_act3_arena", "state_effect": "raid_signaled=true", "faction_delta": {"Frontier Rangers": 6}},
+                        {"choice": "Share ridge maps with Lyra.", "reply": "She reads star charts better than dirt tracks, yet those elevations match her notes.", "quest_hook": "m_af_act2_treaty", "state_effect": "maps_merged=true", "faction_delta": {"Frontier Rangers": 5}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_af_act1_sluice", "act": 1, "title": "Act I: The Dry Aqueduct", "objective": "Inspect the eastern sluice valves, question ridge scouts, and recover the missing brass gauge.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 450, "reward_gold": 190, "reward_item": "Frost-Tempered Dirk", "enabled": True, "factions": ["Sanctum Wardens", "Bazaar Freeholders"], "verbs": ["investigate", "stealth", "negotiate"], "stages": ["Inspect dry canal", "Slip past bridge watch", "Recover brass gauge"], "has_twist": False, "endings": ["Deliver gauge to Aurelia", "Leak gauge to Sable"]},
+                {"mission_id": "m_af_act2_treaty", "act": 2, "title": "Act II: Ledger of the Quarry", "objective": "Decode Lyra's star ledger and broker a water-sharing accord between Wardens and Freeholders.", "trigger_type": "on_enter_zone", "target_count": 2, "reward_xp": 620, "reward_gold": 280, "reward_item": "Vanguard Crest Shield", "enabled": True, "factions": ["Bazaar Freeholders", "Frontier Rangers"], "verbs": ["investigate", "negotiate", "craft"], "stages": ["Decode observatory chart", "Confront tax clerk", "Draft valley accord"], "has_twist": True, "endings": ["Equal water accord", "Freeholder tariff revolt"]},
+                {"mission_id": "m_af_act3_arena", "act": 3, "title": "Act III: Oath of the Obsidian Ring", "objective": "Confront Warden Korrath in the Obsidian Arena and decide whether to shatter or rebalance the Spire seal.", "trigger_type": "on_defeat_boss", "target_count": 1, "reward_xp": 950, "reward_gold": 480, "reward_item": "Aether Spire Blade", "enabled": True, "is_climax": True, "factions": ["Sanctum Wardens", "Frontier Rangers"], "verbs": ["confront", "parry", "negotiate"], "stages": ["Enter obsidian ring", "Break Korrath's stance", "Set the Spire core"], "has_twist": True, "endings": ["Rebalanced Spire truce", "Shattered seal liberation"]},
+            ],
+            "items": [
+                {"item_id": "item_aether_blade", "name": "Aether Spire Blade", "category": "weapon", "price": 320, "rarity": "legendary", "stock": 4, "perk": "Parry releases a 4m arc wave", "synergy": "Doubles shockwave with Vanguard Crest", "lore": "Forged from a cracked Spire conduit by the first Warden smith."},
+                {"item_id": "item_frost_dirk", "name": "Frost-Tempered Dirk", "category": "weapon", "price": 180, "rarity": "rare", "stock": 10, "perk": "Backstabs chill movement speed 30%", "synergy": "Crits against staggered bosses", "lore": "Carried by ridge scouts patrolling the high alpine sluice."},
+                {"item_id": "item_vanguard_shield", "name": "Vanguard Crest Shield", "category": "outfit", "price": 240, "rarity": "epic", "stock": 6, "perk": "Perfect blocks restore 15 stamina", "synergy": "Pairs with Aether Spire Blade", "lore": "Dented by Korrath's halberd during the Bazaar bread riot."},
+                {"item_id": "item_ranger_cloak", "name": "Culvert Stalker Cloak", "category": "outfit", "price": 210, "rarity": "rare", "stock": 8, "perk": "Reduces enemy detection radius 35%", "synergy": "Boosts Frost-Tempered Dirk", "lore": "Woven from oiled wool so rain runs quiet off the shoulders."},
+                {"item_id": "item_sunstone_ring", "name": "Observatory Astrolabe Band", "category": "outfit", "price": 290, "rarity": "epic", "stock": 5, "perk": "Extends spell cooldown haste +18%", "synergy": "Amplifies lantern wards", "lore": "Engraved with Lyra's orbital drift tables."},
+                {"item_id": "item_quarry_charm", "name": "Freeholder Brass Seal", "category": "lore_relic", "price": 160, "rarity": "rare", "stock": 12, "perk": "Grants 15% Bazaar merchant discount", "synergy": "Unlocks Sable's backroom stock", "lore": "Stamped by three caravan captains after the aqueduct dried up."},
+                {"item_id": "item_hearth_stew", "name": "Bazaar Spiced Mutton Stew", "category": "consumable", "price": 45, "rarity": "common", "stock": 40, "perk": "Restores 60 HP over 8s", "synergy": "None", "lore": "Simmered over cedar coals outside Sable's market tent."},
+                {"item_id": "item_frontier_steed", "name": "Ironshod Valley Courser", "category": "vehicle", "price": 520, "rarity": "legendary", "stock": 2, "perk": "+45% overland sprint speed", "synergy": "Ignores muddy canal slowdown", "lore": "Bred in the northern pastures to outrun highland storms."},
+            ],
+            "upgrade_sinks": ["Anvil Blade Tempering (150g)", "Bazaar Stall Investment (300g)", "Spire Conduit Calibration (450g)"],
+            "lore_shards": [
+                "Shard 01: Aurelia Guardian signed the Act 1 sluice rationing order when valley rainfall fell forty percent.",
+                "Shard 02: Sable Merchant hid grain tallies proving Bazaar Freeholders paid double tribute for dry canals.",
+                "Shard 03: Orion Scout tracked armored bootprints between the Observatory Tower and the broken eastern aqueduct.",
+                "Shard 04: Korrath threw down his Sanctum Warden seal after finding the falsified quarry pressure ledger.",
+                "Shard 05: The Aether Spire Blade still hums at the same frequency as the central Sanctum core crystal.",
+                "Shard 06: Frontier Rangers keep an unmarked culvert key beneath the stone bridge for emergency evacuations.",
+            ],
+        },
+        "neon_harbor": {
+            "world_state_flags": ["grid_key_holder", "precinct_warrant_active", "echo_memory_restored"],
+            "dialogue": [
+                {
+                    "npc_id": "kuro_chef",
+                    "name": "Kuro, Midnight Noodle Chef",
+                    "role": "Informant",
+                    "faction": "Harbor Locals",
+                    "voice_emotion": "warm_mystical",
+                    "greeting": "Sit, dry your coat, eat hot broth. A courier in a torn vinyl slicker left an encrypted chopstick wrapper under stool three.",
+                    "branches": [
+                        {"choice": "Pay extra for the wrapper cipher.", "reply": "Keep the change—just keep Precinct Nine boots off my wet tile.", "quest_hook": "m_neon_act1_noodle_clue", "state_effect": "kuro_wrapper_obtained=true", "faction_delta": {"Harbor Locals": 8}},
+                        {"choice": "Ask who burned the pier relay.", "reply": "White chrome coat, cracked optic lens, headed straight up the freight lift toward the glass skybridge.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "relay_suspect_named=true", "faction_delta": {"Harbor Locals": 4}},
+                        {"choice": "Order spicy tonkotsu before moving.", "reply": "Smart runner. Ginger heat keeps your trigger hand steady in acid rain.", "quest_hook": "", "state_effect": "ramen_buff_active=true", "faction_delta": {"Harbor Locals": 5}},
+                    ],
+                },
+                {
+                    "npc_id": "dr_sera_clinic",
+                    "name": "Dr. Sera, Chrome Clinic",
+                    "role": "Ripperdoc",
+                    "faction": "Free Medics",
+                    "voice_emotion": "cool_tactical",
+                    "greeting": "Sterile tray, zero questions, cash up front. Your neural bus runs hot—someone pinged your optic serial twice since midnight.",
+                    "branches": [
+                        {"choice": "Trace the rogue ping signature.", "reply": "Packet originates from Relay Four above the monorail track. Want a signal scrambler spliced in?", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
+                        {"choice": "Install synthetic memory shield.", "reply": "Hold still. Five seconds of cold saline and Precinct scanners read you as dead static.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
+                        {"choice": "Hand over Echo's cracked optic.", "reply": "Serial number scrubbed with acid—this unit was built inside the northern Megapyramid.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
+                    ],
+                },
+                {
+                    "npc_id": "detective_vance",
+                    "name": "Detective Vance, Precinct Nine",
+                    "role": "Investigator",
+                    "faction": "Precinct Nine",
+                    "voice_emotion": "somber_intense",
+                    "greeting": "Four blackouts in six nights and the blimp searchlights barely cut the smog. Hand me Echo's ledger or share her cell.",
+                    "branches": [
+                        {"choice": "Share the Megapyramid corporate logs.", "reply": "Corporate brass cut the harbor grid themselves? Damn it—meet me at the rooftop lift.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "vance_turned_ally=true", "faction_delta": {"Precinct Nine": 12}},
+                        {"choice": "Refuse and disappear into the rain.", "reply": "Run all you want—every spinner above Sector Four tracks your boot beacon.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "precinct_pursuit_active=true", "faction_delta": {"Precinct Nine": -12, "Harbor Syndicate": 8}},
+                        {"choice": "Bargain amnesty for unregistered synths.", "reply": "Give me the boardroom architect first, then we talk quiet visas.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "amnesty_deal_offered=true", "faction_delta": {"Precinct Nine": 4, "Free Medics": 6}},
+                    ],
+                },
+                {
+                    "npc_id": "echo_synth",
+                    "name": "Echo, Rogue Synth",
+                    "role": "Fugitive",
+                    "faction": "Harbor Syndicate",
+                    "voice_emotion": "mysterious",
+                    "greeting": "My memory expires at dawn unless the rooftop uplink clears our serial registry. Did Vance send a hunter or a witness?",
+                    "branches": [
+                        {"choice": "Upload the emancipation key.", "reply": "Harbor towers go dark for thirty seconds—then every synth wakes free.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "synths_freed=true", "faction_delta": {"Harbor Syndicate": 15, "Precinct Nine": -8}},
+                        {"choice": "Copy the key for Dr. Sera's clinic.", "reply": "Quiet salvation over open riot. Clever—Sera can patch fifty lives a month.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "quiet_clinic_patch=true", "faction_delta": {"Free Medics": 12, "Harbor Syndicate": 6}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_neon_act1_noodle_clue", "act": 1, "title": "Act I: Noodle Stall Cipher", "objective": "Question Kuro at Midnight Ramen, scan the chopstick cipher, and trace the courier's wet footprints.", "trigger_type": "on_interact_npc", "target_count": 1, "reward_xp": 420, "reward_gold": 180, "reward_item": "Midnight Ramen Bowl", "enabled": True, "factions": ["Harbor Locals", "Precinct Nine"], "verbs": ["investigate", "negotiate", "hack"], "stages": ["Eat at Kuro Ramen", "Decode wrapper cipher", "Scan alley terminal"], "has_twist": False, "endings": ["Tip off Dr. Sera", "Report cipher to Vance"]},
+                {"mission_id": "m_neon_act2_skybridge_relay", "act": 2, "title": "Act II: Skybridge Relay Blackout", "objective": "Cross the glass skybridges, splice 4 netlink conduits, and uncover who ordered the harbor blackout.", "trigger_type": "on_enter_zone", "target_count": 4, "reward_xp": 580, "reward_gold": 260, "reward_item": "Monorail Data Shard", "enabled": True, "factions": ["Free Medics", "Precinct Nine"], "verbs": ["hack", "infiltrate", "investigate"], "stages": ["Reach glass skybridge", "Bypass 4 conduits", "Extract corporate outage log"], "has_twist": True, "endings": ["Expose corporate blackout", "Sell log to Syndicate"]},
+                {"mission_id": "m_neon_act3_alley_pursuit", "act": 3, "title": "Act III: Monsoon Alley Pursuit", "objective": "Evade hovering searchlight blimps and intercept Echo before Precinct spinners lock down the freight lift.", "trigger_type": "on_finish_lap", "target_count": 2, "reward_xp": 700, "reward_gold": 320, "reward_item": "Neon Katana", "enabled": True, "factions": ["Harbor Syndicate", "Precinct Nine"], "verbs": ["chase", "stealth", "negotiate"], "stages": ["Dodge blimp searchlight", "Vault wet container pier", "Corner Echo at freight lift"], "has_twist": True, "endings": ["Shield Echo from Precinct", "Capture Echo's key"]},
+                {"mission_id": "m_neon_act4_rooftop_confrontation", "act": 4, "title": "Act IV: Rain Over the Megapyramid", "objective": "Ride the rooftop elevator to the skydeck, confront the grid architect, and choose Neon Harbor's future.", "trigger_type": "on_defeat_boss", "target_count": 1, "reward_xp": 980, "reward_gold": 520, "reward_item": "Spinner-9 Aerial Interceptor", "enabled": True, "is_climax": True, "factions": ["Harbor Syndicate", "Free Medics", "Precinct Nine"], "verbs": ["confront", "hack", "negotiate"], "stages": ["Ascend rooftop lift", "Disable security drone", "Execute final grid choice"], "has_twist": True, "endings": ["Open Synth Emancipation", "Silent Clinic Underground", "Precinct Reform Pact"]},
+            ],
+            "items": [
+                {"item_id": "item_neon_katana", "name": "Neon Thermal Katana", "category": "weapon", "price": 340, "rarity": "epic", "stock": 6, "perk": "Slices cyber-shields with +35% thermal bleed", "synergy": "Chains EMP burst with Cyan Optical Visor", "lore": "Tempered in plasma arc coolant salvaged from a crashed maglev."},
+                {"item_id": "item_pulse_pistol", "name": "Precinct-9 Arc Sidearm", "category": "weapon", "price": 250, "rarity": "rare", "stock": 10, "perk": "Charged shot disables drone turrets 4s", "synergy": "Auto-locks scanned targets", "lore": "Standard issue for rain-beat detectives patrolling Sector Four."},
+                {"item_id": "item_cyber_visor", "name": "Cyan Optical Half-Visor", "category": "outfit", "price": 220, "rarity": "epic", "stock": 12, "perk": "Highlights hackable conduits through rain & smog", "synergy": "Boosts Neon Thermal Katana crit 20%", "lore": "Calibrated by Dr. Sera to cut through searchlight glare."},
+                {"item_id": "item_chrome_coat", "name": "Obsidian Kevlar Trenchcoat", "category": "outfit", "price": 290, "rarity": "epic", "stock": 8, "perk": "Absorbs 25% ballistic & rain-shock damage", "synergy": "Pairs with Chrome Prosthetic Arm", "lore": "High popped collar shields neural ports from acid drizzle."},
+                {"item_id": "item_chrome_arm", "name": "Brushed Chrome Cyber-Forearm", "category": "outfit", "price": 380, "rarity": "legendary", "stock": 4, "perk": "Unlocks direct jack-in breach +40% hack speed", "synergy": "Doubles melee impact recoil", "lore": "Machined from titanium alloy inside a dockside foundry."},
+                {"item_id": "item_data_shard", "name": "Monorail Relay Data Shard", "category": "lore_relic", "price": 150, "rarity": "rare", "stock": 15, "perk": "Reveals hidden skyline terminal codes", "synergy": "Grants +15% netlink payout", "lore": "Still warm from Relay Four's melting optical switch."},
+                {"item_id": "item_ramen_bowl", "name": "Kuro Midnight Tonkotsu", "category": "consumable", "price": 45, "rarity": "common", "stock": 50, "perk": "Restores 75 HP and steadies aim 90s", "synergy": "None", "lore": "Simmered eighteen hours under neon rain in Kuro's copper kettle."},
+                {"item_id": "item_synth_drink", "name": "Synth-Drink Neon Electrolyte", "category": "consumable", "price": 35, "rarity": "common", "stock": 60, "perk": "Instant +40% stamina regen for 30s", "synergy": "None", "lore": "Dispensed ice-cold outside Dr. Sera's Chrome Clinic."},
+                {"item_id": "item_spinner_9", "name": "Spinner-9 Aerial Interceptor", "category": "vehicle", "price": 680, "rarity": "mythic", "stock": 2, "perk": "Vertical takeoff across all 3 skyline tiers", "synergy": "Bypasses Precinct street barricades", "lore": "Twin-ducted hover turbine tuned to outrun monsoon updrafts."},
+            ],
+            "upgrade_sinks": ["Chrome Clinic Cyberware Overclock (250hc)", "Spinner Turbine Tuning (450hc)", "Netlink Deck Firmware Flash (180hc)"],
+            "lore_shards": [
+                "Shard 01: Kuro Chef recorded the exact minute the Sector Four outage killed every streetlamp outside Midnight Ramen.",
+                "Shard 02: Dr. Sera Clinic invoice logs prove six unregistered synths received emergency optic repairs this week.",
+                "Shard 03: Detective Vance filed an internal protest after Precinct Nine sealed the Megapyramid audit.",
+                "Shard 04: Echo Synth hid the emancipation key across four Netlink terminals flanking the glass skybridge.",
+                "Shard 05: Monorail Data Shard telemetry shows corporate Spinners flying cargo out before the blackout hit.",
+                "Shard 06: Harbor Syndicate couriers use glowing umbrella colors to signal safe alleys during blimp sweeps.",
+            ],
+        },
+        "zen_sanctuary": {
+            "world_state_flags": ["cedar_accord_status", "koi_bell_rung", "kiln_smoke_cleared"],
+            "dialogue": [
+                {
+                    "npc_id": "hana_keeper",
+                    "name": "Hana, Tea Pavilion Keeper",
+                    "role": "Sanctuary Host",
+                    "faction": "Cedar Monks",
+                    "voice_emotion": "calm_serene",
+                    "greeting": "Warm matcha waits beside the pond. Ash from the western kilns drifted onto our sakura blossoms this morning—will you hear both sides?",
+                    "branches": [
+                        {"choice": "Inspect the ash along the koi pond.", "reply": "Look near the vermilion bridge; the water remembers what words try to hide.", "quest_hook": "m_zen_act1_ash", "state_effect": "pond_sampled=true", "faction_delta": {"Cedar Monks": 8}},
+                        {"choice": "Ring the temple bell for a valley council.", "reply": "One clear strike brings every mason and monk beneath the Torii gate.", "quest_hook": "m_zen_act3_council", "state_effect": "council_called=true", "faction_delta": {"Cedar Monks": 10}},
+                        {"choice": "Share tea in silence first.", "reply": "Good. A rushed mind solves nothing cleanly.", "quest_hook": "", "state_effect": "tea_calm_buff=true", "faction_delta": {"Cedar Monks": 5}},
+                    ],
+                },
+                {
+                    "npc_id": "kenji_artisan",
+                    "name": "Kenji, Lantern Smith",
+                    "role": "Artisan",
+                    "faction": "Valley Timber Guild",
+                    "voice_emotion": "warm_mystical",
+                    "greeting": "My chisel shapes granite, not politics. Winter storms cracked twelve roofs in town—people need kiln tiles before frost hits.",
+                    "branches": [
+                        {"choice": "Design a smokeless stone flue together.", "reply": "Tall chimney baffle, wet gravel trap—yes! Bring bamboo charcoal and river clay.", "quest_hook": "m_zen_act2_flue", "state_effect": "clean_kiln_planned=true", "faction_delta": {"Valley Timber Guild": 12, "Cedar Monks": 8}},
+                        {"choice": "Demand the western kilns shut down.", "reply": "Then tell the widows downhill why their beams rot under November snow.", "quest_hook": "m_zen_act3_council", "state_effect": "kiln_ban_demanded=true", "faction_delta": {"Valley Timber Guild": -10, "Cedar Monks": 6}},
+                        {"choice": "Carve a shrine lantern for the pagoda.", "reply": "Pick basalt or moss granite; both hold warm oil light until dawn.", "quest_hook": "m_zen_act1_ash", "state_effect": "lantern_carved=true", "faction_delta": {"Valley Timber Guild": 6}},
+                    ],
+                },
+                {
+                    "npc_id": "taro_ferryman",
+                    "name": "Taro, River Ferryman",
+                    "role": "Guide",
+                    "faction": "River Boatmen",
+                    "voice_emotion": "friendly_confident",
+                    "greeting": "Current runs clear past the bamboo grove, though timber rafts jam the lower bend every sunset. Need passage across the mist?",
+                    "branches": [
+                        {"choice": "Ferry river clay up to Kenji's kiln.", "reply": "Pole's ready. Watch the shallow pebbles near the stone torii.", "quest_hook": "m_zen_act2_flue", "state_effect": "clay_ferried=true", "faction_delta": {"River Boatmen": 9}},
+                        {"choice": "Track illegal cedar logging upstream.", "reply": "Saw stumps past the third bend—somebody cut sacred cedar without the guild mark.", "quest_hook": "m_zen_act1_ash", "state_effect": "poachers_spotted=true", "faction_delta": {"River Boatmen": 8, "Cedar Monks": 6}},
+                        {"choice": "Feed the golden koi at dusk.", "reply": "They swim right up to your fingertips when the bamboo wind slows.", "quest_hook": "", "state_effect": "koi_blessing=true", "faction_delta": {"River Boatmen": 4}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_zen_act1_ash", "act": 1, "title": "Act I: Ash on the Koi Pond", "objective": "Sample kiln soot by the pond, track illegal cedar stumps upstream, and light 3 sanctuary lanterns.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 410, "reward_gold": 170, "reward_item": "Bamboo Wind Flute", "enabled": True, "factions": ["Cedar Monks", "River Boatmen"], "verbs": ["investigate", "explore", "meditate"], "stages": ["Inspect pond ash", "Follow river bend", "Light 3 shrine lanterns"], "has_twist": False, "endings": ["Blame Timber Guild", "Expose outside poachers"]},
+                {"mission_id": "m_zen_act2_flue", "act": 2, "title": "Act II: The Smokeless Kiln", "objective": "Ferry river clay with Taro and help Kenji build a baffled clean-burn flue for the valley.", "trigger_type": "on_enter_zone", "target_count": 3, "reward_xp": 560, "reward_gold": 240, "reward_item": "Vermilion Silk Haori", "enabled": True, "factions": ["Valley Timber Guild", "River Boatmen"], "verbs": ["craft", "escort", "negotiate"], "stages": ["Gather river clay", "Draft chimney baffle", "Test fire kiln"], "has_twist": True, "endings": ["Clean kiln harmony", "Guild relocates downriver"]},
+                {"mission_id": "m_zen_act3_council", "act": 3, "title": "Act III: Bell Beneath the Pagoda", "objective": "Convene monks and artisans at the three-tier pagoda and forge a lasting Cedar Basin covenant.", "trigger_type": "on_interact_npc", "target_count": 2, "reward_xp": 820, "reward_gold": 380, "reward_item": "Koto of Still Waters", "enabled": True, "is_climax": True, "factions": ["Cedar Monks", "Valley Timber Guild"], "verbs": ["negotiate", "meditate", "confront"], "stages": ["Strike bronze bell", "Present poacher evidence", "Seal basin covenant"], "has_twist": True, "endings": ["Shared Cedar Covenant", "Protected Monastery Reserve"]},
+            ],
+            "items": [
+                {"item_id": "item_silk_haori", "name": "Vermilion Silk Haori", "category": "outfit", "price": 220, "rarity": "epic", "stock": 8, "perk": "Slows stamina drain 25% while traversing hills", "synergy": "Doubles shrine meditation calm duration", "lore": "Dyed with mountain madder root and stitched at Hana's pavilion."},
+                {"item_id": "item_wind_flute", "name": "Shakuhachi Bamboo Flute", "category": "weapon", "price": 190, "rarity": "rare", "stock": 10, "perk": "Acoustic note calms hostile beasts in 8m radius", "synergy": "Calls golden koi to surface", "lore": "Cut from a seven-year culm grown beside the stone torii."},
+                {"item_id": "item_koto_still", "name": "Koto of Still Waters", "category": "weapon", "price": 360, "rarity": "legendary", "stock": 3, "perk": "Harmonic chord clears fog & reveals hidden paths", "synergy": "Pairs with Vermilion Silk Haori", "lore": "Strung with twisted silk gifted to the first pagoda keeper."},
+                {"item_id": "item_granite_lantern", "name": "Kenji's Moss Lantern", "category": "lore_relic", "price": 160, "rarity": "rare", "stock": 12, "perk": "Warms nearby allies +12% stamina recovery", "synergy": "Illuminates concealed river trails", "lore": "Chiseled from valley basalt with crisp maple-leaf vents."},
+                {"item_id": "item_tabi_boots", "name": "Silent Cedar Tabi", "category": "outfit", "price": 175, "rarity": "rare", "stock": 10, "perk": "Zero footstep splash across shallow streams", "synergy": "Boosts stealth observation", "lore": "Rubber-soled woven cloth favored by Taro's ferry crew."},
+                {"item_id": "item_koi_charm", "name": "Gilded Koi Talisman", "category": "lore_relic", "price": 240, "rarity": "epic", "stock": 6, "perk": "+20% crafting quality on kiln & tea recipes", "synergy": "Pairs with Moss Lantern", "lore": "Hammered brass pendant blessed beneath the pagoda eaves."},
+                {"item_id": "item_matcha_cup", "name": "Stone-Ground Matcha Bowl", "category": "consumable", "price": 40, "rarity": "common", "stock": 50, "perk": "Restores 50 HP and sharpens focus 60s", "synergy": "None", "lore": "Whisked fresh with spring water from the bamboo ridge."},
+                {"item_id": "item_river_skiff", "name": "Cedar Mist Skiff", "category": "vehicle", "price": 460, "rarity": "legendary", "stock": 2, "perk": "Glides smoothly across koi basins & river bends", "synergy": "Carries kiln clay cargo", "lore": "Peg-joined without iron nails so it never rusts in mountain fog."},
+            ],
+            "upgrade_sinks": ["Pagoda Lantern Restoration (140jp)", "Clean-Flue Kiln Upgrade (280jp)", "Tea Garden Terrace Expansion (360jp)"],
+            "lore_shards": [
+                "Shard 01: Hana Keeper recorded cedar pollen counts every spring for forty years beside the pagoda.",
+                "Shard 02: Kenji Artisan proved the ash blew from an unpermitted charcoal pit, not the guild tile kiln.",
+                "Shard 03: Taro Ferryman found unmarked timber sled tracks past the northern bamboo grove.",
+                "Shard 04: The Vermilion Silk Haori bears the dual crest of Cedar Monks and Valley Timber Guild.",
+                "Shard 05: Three-tier pagoda beams were raised without iron spikes using interlocking cedar joinery.",
+                "Shard 06: Striking the bronze sanctuary bell at dusk carries cleanly across all four valley terraces.",
+            ],
+        },
+        "sunset_speedway": {
+            "world_state_flags": ["telemetry_unlock_passed", "canyon_rivalry_settled", "grand_prix_trophy"],
+            "dialogue": [
+                {
+                    "npc_id": "vega_chief",
+                    "name": "Vega, Track Marshal",
+                    "role": "Race Director",
+                    "faction": "Apex Motorsport Board",
+                    "voice_emotion": "energetic_hype",
+                    "greeting": "Tires are warm and sunset glare hits Turn Three in ten minutes. Board locked ECU boost maps—prove clean lap craft and I will open unrestricted class.",
+                    "branches": [
+                        {"choice": "Run a clean sub-60s telemetry qualifier.", "reply": "Show me smooth apex entry, zero wall taps, and the paddock gate swings wide.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "qualifier_active=true", "faction_delta": {"Apex Motorsport Board": 10}},
+                        {"choice": "Challenge the ECU lockout policy.", "reply": "Street tuners blew two engines last season! Convince Torque to sign safety specs first.", "quest_hook": "m_ss_act2_ecu", "state_effect": "policy_challenged=true", "faction_delta": {"Canyon Drift Syndicate": 8, "Apex Motorsport Board": -4}},
+                        {"choice": "Check track boost-pad calibration.", "reply": "Pad Four runs five percent hot—hit it straight or your rear kicks sideways.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "pad_intel_known=true", "faction_delta": {"Apex Motorsport Board": 5}},
+                    ],
+                },
+                {
+                    "npc_id": "torque_tuner",
+                    "name": "Torque, Garage Tuner",
+                    "role": "Tuner",
+                    "faction": "Canyon Drift Syndicate",
+                    "voice_emotion": "friendly_confident",
+                    "greeting": "Wrench in one hand, boost log in the other. Board locked the twin-scroll valves right before Rina challenged the oval record.",
+                    "branches": [
+                        {"choice": "Build a safe open-source ECU map.", "reply": "Clean fuel trim, rev limiter at 8400, zero knock—Vega cannot argue with dyno graphs!", "quest_hook": "m_ss_act2_ecu", "state_effect": "open_ecu_built=true", "faction_delta": {"Canyon Drift Syndicate": 12, "Apex Motorsport Board": 6}},
+                        {"choice": "Bolt on lightweight carbon aero.", "reply": "More downforce through Turn Two, slightly lower top speed—worth every credit.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "aero_fitted=true", "faction_delta": {"Canyon Drift Syndicate": 6}},
+                        {"choice": "Inspect rival pace-car telemetry.", "reply": "Look at sector two—Rina's brake bias shifts forward right before the hairpin.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "rival_telemetry_read=true", "faction_delta": {"Canyon Drift Syndicate": 5}},
+                    ],
+                },
+                {
+                    "npc_id": "rina_rival",
+                    "name": "Rina, Canyon Drift Rival",
+                    "role": "Rival Driver",
+                    "faction": "Canyon Drift Syndicate",
+                    "voice_emotion": "cool_tactical",
+                    "greeting": "Nice helmet polish, rookie. You hug the inner rumble strips like a simulator—meet me under the gantry when the horizon turns copper.",
+                    "branches": [
+                        {"choice": "Accept a two-lap sunset showdown.", "reply": "No nitro crutches on lap one. Beat my split fair and my carbon spoiler is yours.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "showdown_accepted=true", "faction_delta": {"Canyon Drift Syndicate": 10}},
+                        {"choice": "Team up against the corporate pace team.", "reply": "Interesting. Two clean draft lines could shatter the factory lap record.", "quest_hook": "m_ss_act2_ecu", "state_effect": "draft_pact_formed=true", "faction_delta": {"Canyon Drift Syndicate": 8, "Apex Motorsport Board": 4}},
+                        {"choice": "Ask why she left the factory squad.", "reply": "They ordered me to sandbag behind their sponsor car. I drive to win.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "factory_fix_exposed=true", "faction_delta": {"Canyon Drift Syndicate": 6}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_ss_act1_qualifier", "act": 1, "title": "Act I: Copper Horizon Qualifier", "objective": "Clock a clean qualifying lap, sample boost-pad traction, and earn Vega's paddock pass.", "trigger_type": "on_finish_lap", "target_count": 2, "reward_xp": 480, "reward_gold": 210, "reward_item": "Carbon Drift Diffuser", "enabled": True, "factions": ["Apex Motorsport Board", "Canyon Drift Syndicate"], "verbs": ["race", "investigate", "tune"], "stages": ["Warm tire lap", "Inspect Pad Four", "Post clean qualifier"], "has_twist": False, "endings": ["Factory class entry", "Wildcard tuner slot"]},
+                {"mission_id": "m_ss_act2_ecu", "act": 2, "title": "Act II: Open-Source Boost", "objective": "Dyno-test Torque's safe ECU map, uncover factory sandbagging logs, and win Board approval.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 640, "reward_gold": 290, "reward_item": "Twin-Scroll Nitro Core", "enabled": True, "factions": ["Canyon Drift Syndicate", "Apex Motorsport Board"], "verbs": ["tune", "investigate", "negotiate"], "stages": ["Run dyno calibration", "Audit factory telemetry", "Present safety proof"], "has_twist": True, "endings": ["Unrestricted tuner class", "Board compromises on hybrid boost"]},
+                {"mission_id": "m_ss_act3_grandprix", "act": 3, "title": "Act III: Sunset Grand Prix Showdown", "objective": "Duel Rina and the factory pace car across the full speedway oval at golden hour.", "trigger_type": "on_finish_lap", "target_count": 3, "reward_xp": 920, "reward_gold": 490, "reward_item": "Crimson GT Aero Kit", "enabled": True, "is_climax": True, "factions": ["Apex Motorsport Board", "Canyon Drift Syndicate"], "verbs": ["race", "drift", "confront"], "stages": ["Launch off start gantry", "Hold slipstream Turn Two", "Cross checkered finish"], "has_twist": True, "endings": ["Crown independent champion", "Unite syndicate and board"]},
+            ],
+            "items": [
+                {"item_id": "item_nitro_core", "name": "Twin-Scroll Nitro Core", "category": "vehicle", "price": 320, "rarity": "epic", "stock": 6, "perk": "+28% boost thrust with zero overheat knock", "synergy": "Recharges 2x faster during clean drifts", "lore": "Hand-welded by Torque from titanium billet in Pit Bay Two."},
+                {"item_id": "item_aero_kit", "name": "Crimson GT Aero Kit", "category": "vehicle", "price": 460, "rarity": "legendary", "stock": 3, "perk": "+22% cornering grip above 140 km/h", "synergy": "Pairs with Carbon Drift Diffuser", "lore": "Wind-tunnel sculpted after Rina's canyon time-attack run."},
+                {"item_id": "item_diffuser", "name": "Carbon Drift Diffuser", "category": "outfit", "price": 210, "rarity": "rare", "stock": 10, "perk": "Stabilizes rear slip angle by 18%", "synergy": "Boosts Twin-Scroll Nitro charge", "lore": "Still bears faint rubber scuffs from Turn Three curbs."},
+                {"item_id": "item_sapphire_helmet", "name": "Apex Aero Sapphire Helmet", "category": "outfit", "price": 250, "rarity": "epic", "stock": 8, "perk": "Cuts sunset glare & displays live apex deltas", "synergy": "Syncs with ECU Telemetry Chip", "lore": "Autoclave-cured carbon shell rated for 260 km/h impacts."},
+                {"item_id": "item_ecu_chip", "name": "Open-Spec Telemetry Chip", "category": "lore_relic", "price": 175, "rarity": "rare", "stock": 12, "perk": "Unlocks live shift-point chime & +5% torque", "synergy": "Required for unrestricted tuner class", "lore": "Signed by both Torque and Marshal Vega after the audit."},
+                {"item_id": "item_ceramic_brakes", "name": "Carbon-Ceramic Rotor Set", "category": "weapon", "price": 280, "rarity": "epic", "stock": 7, "perk": "Cuts hairpin braking distance by 20%", "synergy": "Zero fade on multi-lap finals", "lore": "Glows cherry-amber under twilight downshifts."},
+                {"item_id": "item_octane_can", "name": "High-Octane Pit Blend", "category": "consumable", "price": 45, "rarity": "common", "stock": 50, "perk": "Instant full nitro bar for 1 lap", "synergy": "None", "lore": "Smells like race fuel and desert sage."},
+                {"item_id": "item_gt_coupe", "name": "Crimson GT Coupe RS", "category": "vehicle", "price": 620, "rarity": "mythic", "stock": 2, "perk": "Balanced 50/50 chassis + active rear wing", "synergy": "Accepts all Syndicate aero upgrades", "lore": "Built to carve Sunset Speedway's 1200m canyon loop."},
+            ],
+            "upgrade_sinks": ["Dyno ECU Calibration (180ac)", "Wind-Tunnel Aero Balance (320ac)", "Pit Crew Tire Strategy (120ac)"],
+            "lore_shards": [
+                "Shard 01: Marshal Vega logged a 54.2s ghost split recorded by an unregistered Crimson GT Coupe.",
+                "Shard 02: Torque Tuner discovered factory ECU locks cut boost twelve percent whenever rivals pulled ahead.",
+                "Shard 03: Rina Rival kept the scrubbed telemetry disk from the canyon qualifier that ended her factory contract.",
+                "Shard 04: Sunset Speedway's outer banking was poured over an old desert salt-flat testing runway.",
+                "Shard 05: Boost Pad Four draws extra current from the main gantry generator at dusk.",
+                "Shard 06: Canyon Drift Syndicate mechanics stamp a tiny wrench emblem inside every open-spec diffuser.",
+            ],
+        },
+        "sunken_catacombs": {
+            "world_state_flags": ["bell_seal_state", "reliquary_pact", "crypt_warden_judgment"],
+            "dialogue": [
+                {
+                    "npc_id": "vesper_warden",
+                    "name": "Warden Vesper",
+                    "role": "Crypt Keeper",
+                    "faction": "Bell Wardens",
+                    "voice_emotion": "somber_intense",
+                    "greeting": "Keep your flame steady. Two iron braziers went cold in the east wing—strike the sunken bell and the drowned legion marches.",
+                    "branches": [
+                        {"choice": "Relight the braziers without ringing the bell.", "reply": "Quiet steel keeps the vault asleep. Take consecrated oil for the damp stone.", "quest_hook": "m_sc_act1_braziers", "state_effect": "silent_relight=true", "faction_delta": {"Bell Wardens": 10}},
+                        {"choice": "Ask what lies behind the sealed nave.", "reply": "A drowned city's crown—and the rot that sank it. Never break the wax.", "quest_hook": "m_sc_act2_epitaphs", "state_effect": "nave_secret_heard=true", "faction_delta": {"Bell Wardens": 5}},
+                        {"choice": "Ring the bell to end the curse forever.", "reply": "Bold or foolish? Either way, sharpen your edge before the chains drop.", "quest_hook": "m_sc_act3_bell", "state_effect": "bell_challenge_sworn=true", "faction_delta": {"Bell Wardens": -4, "Ashen Reliquary": 8}},
+                    ],
+                },
+                {
+                    "npc_id": "ash_peddler",
+                    "name": "The Ashen Peddler",
+                    "role": "Relic Trader",
+                    "faction": "Ashen Reliquary",
+                    "voice_emotion": "mysterious",
+                    "greeting": "Dry boots, cold coin, honest weight. Every epitaph down here hides a cure the Wardens buried with their kings.",
+                    "branches": [
+                        {"choice": "Buy rubbings of the four wing epitaphs.", "reply": "Read the bottom stanza carefully—the cure needs ember salt, not blood.", "quest_hook": "m_sc_act2_epitaphs", "state_effect": "epitaphs_bought=true", "faction_delta": {"Ashen Reliquary": 10}},
+                        {"choice": "Trade cursed silver for consecrated oil.", "reply": "Clean swap. Pour two drops on iron and the chill cannot bite.", "quest_hook": "m_sc_act1_braziers", "state_effect": "oil_acquired=true", "faction_delta": {"Ashen Reliquary": 6}},
+                        {"choice": "Expose forged relics in his sack.", "reply": "Half are trinkets for tourists, true—this iron bell clapper is real as bone.", "quest_hook": "m_sc_act3_bell", "state_effect": "true_clapper_found=true", "faction_delta": {"Ashen Reliquary": -5, "Bell Wardens": 9}},
+                    ],
+                },
+                {
+                    "npc_id": "brother_marrow",
+                    "name": "Brother Marrow, Vault Scribe",
+                    "role": "Archivist",
+                    "faction": "Sunken Choir",
+                    "voice_emotion": "calm_serene",
+                    "greeting": "Listen to the dripping vault ribs. Three chimes mean floodwater; one chime means a pilgrim survived the molten chasm.",
+                    "branches": [
+                        {"choice": "Decode the Choir's floodgate hymns.", "reply": "Each verse names a counterweight chain. Pull west before north to drain the crypt.", "quest_hook": "m_sc_act2_epitaphs", "state_effect": "floodgate_order_known=true", "faction_delta": {"Sunken Choir": 10}},
+                        {"choice": "Bring ember salt to purify the altar.", "reply": "Salt burns clean against amethyst frost. The drowned king will finally rest.", "quest_hook": "m_sc_act3_bell", "state_effect": "altar_purified=true", "faction_delta": {"Sunken Choir": 12, "Bell Wardens": 6}},
+                        {"choice": "Ask why the braziers failed.", "reply": "Damp seepage cracked the oil pipes; nobody sabotaged the Wardens.", "quest_hook": "m_sc_act1_braziers", "state_effect": "seepage_discovered=true", "faction_delta": {"Sunken Choir": 6}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_sc_act1_braziers", "act": 1, "title": "Act I: Cold Iron Braziers", "objective": "Traverse the damp crypt wings, inspect cracked oil pipes, and relight 2 cursed braziers.", "trigger_type": "on_enter_zone", "target_count": 2, "reward_xp": 490, "reward_gold": 200, "reward_item": "Consecrated Brazier Lantern", "enabled": True, "factions": ["Bell Wardens", "Sunken Choir"], "verbs": ["explore", "investigate", "stealth"], "stages": ["Cross molten bridge", "Inspect east pipe", "Relight twin braziers"], "has_twist": False, "endings": ["Seal seepage quietly", "Alert Bell Wardens"]},
+                {"mission_id": "m_sc_act2_epitaphs", "act": 2, "title": "Act II: Epitaphs of Ember Salt", "objective": "Cross-check the Peddler's rubbings with Brother Marrow's floodgate hymns to find the true cure.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 660, "reward_gold": 290, "reward_item": "Ashen Warden Cloak", "enabled": True, "factions": ["Ashen Reliquary", "Sunken Choir"], "verbs": ["investigate", "negotiate", "craft"], "stages": ["Collect 4 epitaph rubbings", "Translate floodgate hymn", "Distill ember salt"], "has_twist": True, "endings": ["Share cure with Wardens", "Sell cure via Reliquary"]},
+                {"mission_id": "m_sc_act3_bell", "act": 3, "title": "Act III: Toll of the Sunken Rift", "objective": "Confront the Catacomb Guardian beneath the amethyst altar and either purify or permanently seal the bell.", "trigger_type": "on_defeat_boss", "target_count": 1, "reward_xp": 960, "reward_gold": 470, "reward_item": "Cinder-Forged Halberd", "enabled": True, "is_climax": True, "factions": ["Bell Wardens", "Ashen Reliquary"], "verbs": ["confront", "parry", "unseal"], "stages": ["Approach amethyst altar", "Weather boss slam arc", "Purify or silence bell"], "has_twist": True, "endings": ["Purified Dawn Release", "Eternal Iron Seal"]},
+            ],
+            "items": [
+                {"item_id": "item_ward_lantern", "name": "Consecrated Brazier Lantern", "category": "weapon", "price": 210, "rarity": "rare", "stock": 10, "perk": "Dispels crypt frost & boosts fire damage +22%", "synergy": "Reveals hairline traps on crypt bridges", "lore": "Filled with refined ember oil blessed by Warden Vesper."},
+                {"item_id": "item_cinder_halberd", "name": "Cinder-Forged Halberd", "category": "weapon", "price": 380, "rarity": "legendary", "stock": 3, "perk": "Heavy sweep ignites staggered guardians", "synergy": "Pairs with Consecrated Brazier Lantern", "lore": "Recovered from the molten chasm rim after the first collapse."},
+                {"item_id": "item_ashen_cloak", "name": "Ashen Warden Hooded Mantle", "category": "outfit", "price": 260, "rarity": "epic", "stock": 6, "perk": "Grants +30% resistance to rot & ember burn", "synergy": "Quietens footsteps past sleeping sentinels", "lore": "Heavy weathered wool clasped with a glowing forge ember."},
+                {"item_id": "item_salt_censer", "name": "Choir Ember-Salt Censer", "category": "lore_relic", "price": 195, "rarity": "rare", "stock": 9, "perk": "Purifies cursed debuffs on nearby allies", "synergy": "Weakens amethyst altar wards", "lore": "Swung by Brother Marrow during low-tide vault vigils."},
+                {"item_id": "item_iron_clapper", "name": "Sunken Bell Iron Clapper", "category": "lore_relic", "price": 290, "rarity": "epic", "stock": 4, "perk": "Shockwave chime interrupts boss channel casts", "synergy": "Triggers Choir floodgate resonance", "lore": "Cast from temple bronze salvaged before the rift flooded."},
+                {"item_id": "item_crypt_greaves", "name": "Rib-Vault Iron Greaves", "category": "outfit", "price": 230, "rarity": "rare", "stock": 8, "perk": "Prevents knockback on narrow chasm bridges", "synergy": "Pairs with Cinder-Forged Halberd", "lore": "Riveted knee plates scarred by decades of stone crawls."},
+                {"item_id": "item_oil_flask", "name": "Consecrated Oil Flask", "category": "consumable", "price": 45, "rarity": "common", "stock": 45, "perk": "Coats weapon in fire for 45s", "synergy": "None", "lore": "Stoppered in dark clay to keep damp crypt air out."},
+                {"item_id": "item_stone_skiff", "name": "Catacomb Chain Raft", "category": "vehicle", "price": 440, "rarity": "legendary", "stock": 2, "perk": "Crosses flooded subterranean canals safely", "synergy": "Holds brazier beacon mount", "lore": "Pulled along submerged iron guide chains by the Sunken Choir."},
+            ],
+            "upgrade_sinks": ["Brazier Ember Infusion (160es)", "Reliquary Curse Purification (260es)", "Altar Bell Retuning (380es)"],
+            "lore_shards": [
+                "Shard 01: Warden Vesper sealed the east causeway after floodwater cracked the brass oil pipes.",
+                "Shard 02: The Ashen Peddler copied four stone epitaphs naming ember salt as the sole cure for vault frost.",
+                "Shard 03: Brother Marrow preserved the Choir floodgate order inside a copper hymn cylinder.",
+                "Shard 04: The amethyst altar sits directly atop the magma fissure feeding the central chasm ring.",
+                "Shard 05: Three bell strikes warned the upper town of rising subterranean tides two centuries ago.",
+                "Shard 06: Every Bell Warden mantle carries a live forge ember sewn into its bronze chest clasp.",
+            ],
+        },
+        "taste_arena": {
+            "world_state_flags": ["atelier_manifesto_voted", "soundtrack_champion", "curator_gala_open"],
+            "dialogue": [
+                {
+                    "npc_id": "lyra_curator",
+                    "name": "Lyra, Taste Curator",
+                    "role": "Showcase Host",
+                    "faction": "Atelier Mavericks",
+                    "voice_emotion": "warm_mystical",
+                    "greeting": "Two soundtracks, four sculpted heroes, zero guesswork. Academy critics worship raw polycounts—your blind A/B votes teach our engine real style.",
+                    "branches": [
+                        {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen for seamless loops and mood fit before peeking at the genre label.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
+                        {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Spin every pedestal—catch back-of-head seams and plastic glare before they ship.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},
+                        {"choice": "Challenge the Academy realism rubric.", "reply": "Bold move! Stylized Ghibli art beats mud-brown realism when the crowd backs you.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
+                    ],
+                },
+                {
+                    "npc_id": "dante_foley",
+                    "name": "Dante, Foley Engineer",
+                    "role": "Audio Critic",
+                    "faction": "Academy Judges",
+                    "voice_emotion": "cool_tactical",
+                    "greeting": "Watch the waveform meter. A click at the twelve-second loop seam ruins immersion faster than ten missing shaders.",
+                    "branches": [
+                        {"choice": "Run a loop-seam & dynamic-range check.", "reply": "Under half a decibel seam and twelve decibels dynamic swing—now that is studio craft.", "quest_hook": "m_ta_act1_duel", "state_effect": "dsp_verified=true", "faction_delta": {"Academy Judges": 10}},
+                        {"choice": "Mix rain foley under synth brass.", "reply": "Keep the rain band below four kilohertz so spoken dialogue cuts clean.", "quest_hook": "m_ta_act2_turntable", "state_effect": "rain_mix_tuned=true", "faction_delta": {"Academy Judges": 8, "Atelier Mavericks": 5}},
+                        {"choice": "Compare vocal acting takes.", "reply": "Hear the breath before the punchline? Flat TTS misses that every time.", "quest_hook": "m_ta_act3_gala", "state_effect": "acting_calibrated=true", "faction_delta": {"Academy Judges": 7}},
+                    ],
+                },
+                {
+                    "npc_id": "mina_outfitter",
+                    "name": "Mina, Gallery Outfitter",
+                    "role": "Stylist",
+                    "faction": "Atelier Mavericks",
+                    "voice_emotion": "energetic_hype",
+                    "greeting": "Fresh studio frames, golden critic pins, and turntable spotlights! Show me which biome aesthetic stole the crowd tonight.",
+                    "branches": [
+                        {"choice": "Pair synth-noir coats with rainy neon.", "reply": "Instant world-fit match—write that edge straight into the Taste Graph!", "quest_hook": "m_ta_act2_turntable", "state_effect": "world_fit_logged=true", "faction_delta": {"Atelier Mavericks": 9}},
+                        {"choice": "Sponsor a wild genre mashup booth.", "reply": "Lo-fi beats inside a fantasy bazaar? Academy hates it, players adore it—let us test!", "quest_hook": "m_ta_act3_gala", "state_effect": "mashup_booth_live=true", "faction_delta": {"Atelier Mavericks": 11, "Academy Judges": -4}},
+                        {"choice": "Claim a Golden Curator Badge.", "reply": "Pin it bright—your votes now carry double weight in the gallery.", "quest_hook": "", "state_effect": "curator_badge_equipped=true", "faction_delta": {"Atelier Mavericks": 6}},
+                    ],
+                },
+            ],
+            "missions": [
+                {"mission_id": "m_ta_act1_duel", "act": 1, "title": "Act I: Blind Ears & Golden Loops", "objective": "Audition 3 blind soundtrack duels with Lyra and verify seamless loop math with Dante.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 420, "reward_gold": 180, "reward_item": "Studio Reference Headphones", "enabled": True, "factions": ["Atelier Mavericks", "Academy Judges"], "verbs": ["curate", "audition", "investigate"], "stages": ["Score 3 blind duels", "Measure loop seam dB", "Log winning genre fit"], "has_twist": False, "endings": ["Crown Synth-Noir track", "Crown Zen Shakuhachi track"]},
+                {"mission_id": "m_ta_act2_turntable", "act": 2, "title": "Act II: 360-Degree Craft Audit", "objective": "Inspect all sculpted hero turntables across 8 angles and flag any UV seam or glare defect.", "trigger_type": "on_interact_npc", "target_count": 4, "reward_xp": 590, "reward_gold": 250, "reward_item": "Director's Squint Loupe", "enabled": True, "factions": ["Academy Judges", "Atelier Mavericks"], "verbs": ["curate", "investigate", "craft"], "stages": ["Spin 4 hero pedestals", "Run squint contrast check", "Promote top material fix"], "has_twist": True, "endings": ["Ship stylized PBR preset", "Ship photoreal clearcoat preset"]},
+                {"mission_id": "m_ta_act3_gala", "act": 3, "title": "Act III: The Taste Manifesto Gala", "objective": "Settle the debate between Academy realism metrics and Atelier stylized direction via live crowd vote.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 860, "reward_gold": 420, "reward_item": "Golden Curator Crown", "enabled": True, "is_climax": True, "factions": ["Atelier Mavericks", "Academy Judges"], "verbs": ["negotiate", "curate", "duel"], "stages": ["Open mashup booth", "Count blind swap votes", "Ratify studio manifesto"], "has_twist": True, "endings": ["Atelier Stylized Charter", "Hybrid Technical-Artistic Charter"]},
+            ],
+            "items": [
+                {"item_id": "item_curator_badge", "name": "Golden Curator Crown", "category": "outfit", "price": 320, "rarity": "legendary", "stock": 5, "perk": "Doubles director vote weight in Taste TKG", "synergy": "Unlocks VIP blind A/B booth", "lore": "Cast in brushed gallery gold for critics with 90%+ calibration."},
+                {"item_id": "item_ref_headphones", "name": "Studio Reference Headphones", "category": "outfit", "price": 190, "rarity": "rare", "stock": 12, "perk": "Highlights BGM loop seams & mix clipping visually", "synergy": "Pairs with Dante's waveform meter", "lore": "Flat-response planar drivers tuned inside the Atelier booth."},
+                {"item_id": "item_squint_loupe", "name": "Director's 160x90 Squint Loupe", "category": "weapon", "price": 240, "rarity": "epic", "stock": 8, "perk": "Toggles live grayscale silhouette readability overlay", "synergy": "Flags low-contrast HUD elements automatically", "lore": "Inspired by veteran art directors squinting across concept boards."},
+                {"item_id": "item_turntable_key", "name": "Pedestal Spotlight Rig", "category": "lore_relic", "price": 210, "rarity": "rare", "stock": 10, "perk": "Adds rim-light separation on any inspected asset", "synergy": "Pairs with Director's Squint Loupe", "lore": "Three-point gallery tungsten rig mounted on silent rails."},
+                {"item_id": "item_dpo_slate", "name": "Blind Swap Calibration Slate", "category": "lore_relic", "price": 270, "rarity": "epic", "stock": 6, "perk": "Auto-detects left/right position bias in duels", "synergy": "Boosts Taste LoRA agreement rate", "lore": "Clapperboard engraved with A/B swap parity checks."},
+                {"item_id": "item_chroma_brush", "name": "Atelier PBR Palette Knife", "category": "weapon", "price": 260, "rarity": "epic", "stock": 7, "perk": "Pre-visualizes roughness & clearcoat tweaks live", "synergy": "Syncs with World Config Studio", "lore": "Dipped in iridescent clearcoat from Mina's showcase wall."},
+                {"item_id": "item_espresso_shot", "name": "Gallery Opening Espresso", "category": "consumable", "price": 35, "rarity": "common", "stock": 60, "perk": "+25% booth voting speed for 5 min", "synergy": "None", "lore": "Pulled ristretto behind the Taste Arena velvet rope."},
+                {"item_id": "item_studio_dolly", "name": "Silent Orbit Camera Dolly", "category": "vehicle", "price": 420, "rarity": "legendary", "stock": 3, "perk": "Smooth 360-degree tracking glides across booths", "synergy": "Stabilizes 4-second video capture clips", "lore": "Pneumatic studio track rig built for zero-jitter turnarounds."},
+            ],
+            "upgrade_sinks": ["Gallery Lighting Rig Upgrade (150cs)", "Acoustic Booth Treatment (240cs)", "Pedestal Turntable Expansion (320cs)"],
+            "lore_shards": [
+                "Shard 01: Lyra Curator founded the Taste Arena after raw polycount scores praised a glowing white bug.",
+                "Shard 02: Dante Foley proved an equal-power 1.2s crossfade drops loop clicks below 0.5 decibels.",
+                "Shard 03: Mina Outfitter logged the first human-vs-frontier disagreement favoring stylized cel art.",
+                "Shard 04: Academy Judges initially resisted blind position swaps until left-side bias dropped to zero.",
+                "Shard 05: Atelier Mavericks keep a wall of every fixed defect—from Vesper's hood to Nyx's floater.",
+                "Shard 06: Every unanimous Taste Arena vote writes a verified World-Fit edge into the Taste TKG.",
+            ],
+        },
+    }
+    return bundles.get(wid, bundles["aethergate_frontier"])
+
+
+def _enrich_world_aaa_narrative_craft(wid: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade any world to AAA craft parity: distinct voices with real consequences,
+    multi-act branching quests, build-defining Rare+ items with lore flavor, and
+    cross-referenced lore shards (evaluated by evaluate_narrative_quest_loot_craft)."""
+    b = _aaa_craft_content(wid)
+    cfg["world_state_flags"] = list(b["world_state_flags"])
+    cfg["dialogue"] = copy.deepcopy(b["dialogue"])
+    cfg["missions"] = copy.deepcopy(b["missions"])
+    cfg["economy"]["store_items"] = copy.deepcopy(b["items"])
+    cfg["economy"]["upgrade_sinks"] = list(b["upgrade_sinks"])
+    cfg["lore_shards"] = list(b["lore_shards"])
+    if wid == "neon_harbor":
+        cfg["atmosphere_and_audio"]["bgm_adaptive_states"] = [
+            "bgm_neon_noir",
+            "bgm_neon_skybridge",
+            "bgm_neon_pursuit",
+            "bgm_neon_rooftop",
+        ]
     return cfg
 
 

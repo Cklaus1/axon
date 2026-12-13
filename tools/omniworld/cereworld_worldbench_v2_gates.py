@@ -42,6 +42,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import socket
 import statistics
@@ -135,6 +136,56 @@ AAA_REFERENCE_TARGETS: dict[str, dict[str, Any]] = {
         "target_hero_tris": 22000,
     },
 }
+
+AAA_NARRATIVE_CRAFT_PEERS: dict[str, dict[str, Any]] = {
+    "aethergate_frontier": {
+        "aaa_peer": "Witcher 3 / Elden Ring",
+        "primary_ref": "The Witcher 3: Wild Hunt",
+        "secondary_ref": "Elden Ring",
+        "craft_notes": "Moral-gray faction arcs, terse word-of-legend quests, gear that bends builds.",
+    },
+    "neon_harbor": {
+        "aaa_peer": "Cyberpunk 2077 / Blade Runner",
+        "primary_ref": "Cyberpunk 2077",
+        "secondary_ref": "Blade Runner (2019)",
+        "craft_notes": "Rain-soaked noir voices, choice-to-consequence gigs, cyberware that defines builds.",
+    },
+    "zen_sanctuary": {
+        "aaa_peer": "Ghost of Tsushima / Journey",
+        "primary_ref": "Ghost of Tsushima",
+        "secondary_ref": "Journey",
+        "craft_notes": "Quiet wordless storytelling, honor-vs-mercy dilemmas, wind-chime brevity.",
+    },
+    "sunset_speedway": {
+        "aaa_peer": "Forza Horizon 5",
+        "primary_ref": "Forza Horizon 5",
+        "secondary_ref": "Forza Horizon 5",
+        "craft_notes": "Horizon-festival banter, event-branching playlist arcs, car builds with real tuning perks.",
+    },
+    "sunken_catacombs": {
+        "aaa_peer": "Dark Souls / Hollow Knight",
+        "primary_ref": "Dark Souls",
+        "secondary_ref": "Hollow Knight",
+        "craft_notes": "Environmental lore, cryptic NPC quests, soulslike weight on every rare relic.",
+    },
+    "taste_arena": {
+        "aaa_peer": "Hades / Mario Party Hub",
+        "primary_ref": "Hades",
+        "secondary_ref": "Mario Party (hub worlds)",
+        "craft_notes": "Snappy narrated runs, repeated visits that always escalate, hub-host with attitude.",
+    },
+}
+
+AI_SLOP_CLICHES: tuple[str, ...] = (
+    "shadows loom",
+    "tapestry of",
+    "delve into",
+    "embark on a perilous",
+    "echoes of eternity",
+    "a testament to",
+    "whispers in the dark",
+    "destiny awaits",
+)
 
 HIGH_RANGE_SUBCATEGORY_QUOTAS: dict[str, dict[str, Any]] = {
     "aethergate_frontier": {
@@ -971,6 +1022,260 @@ def _category_count(items: list[Any], categories: tuple[str, ...]) -> int:
     )
 
 
+def _tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9']+", str(text or "").lower()) if len(t) > 2}
+
+
+def _jaccard_distance(a: set[str], b: set[str]) -> float:
+    union = a | b
+    if not union:
+        return 0.0
+    return 1.0 - (len(a & b) / len(union))
+
+
+def _count_cliches(texts: list[str]) -> list[str]:
+    found: list[str] = []
+    blob = "\n".join(str(t or "").lower() for t in texts)
+    for cliché in AI_SLOP_CLICHES:
+        if cliché in blob:
+            found.append(cliché)
+    return found
+
+
+RARE_PLUS_RARITIES = ("rare", "epic", "legendary", "mythic")
+
+
+def evaluate_narrative_quest_loot_craft(world_id: str, studio_config: dict[str, Any]) -> dict[str, Any]:
+    """AAA Narrative / Dialogue / Quest / Loot craft scorecard (0-100 subscores).
+
+    Fully deterministic and zero-hallucination: every point is computed from the
+    studio configuration store contents (dialogue branches, missions, store
+    items, lore shards, lootboxes, economy sinks).
+
+    Subscores:
+      - story_lore_arc_100: multi-act arc + faction tension + cross-referenced lore
+        shards + persistent world-state flags.
+      - dialogue_voice_agency_100: distinct NPC voices, anti-AI-cliché penalty,
+        punchy brevity, choice-to-consequence agency.
+      - quest_architecture_100: multi-verb diversity, multi-stage progression,
+        mid-quest twist, branching endings, zero pure-fetch repetition.
+      - loot_economy_craft_100: build-defining perks, lore coverage, exact 100%
+        lootbox rarity-sum + pity curve, gold-sink economy.
+    """
+    wid = str(world_id or "").strip().lower()
+    cfg = studio_config if isinstance(studio_config, dict) else {}
+    peer = AAA_NARRATIVE_CRAFT_PEERS.get(wid) or {"aaa_peer": "unknown", "primary_ref": "", "secondary_ref": "", "craft_notes": ""}
+
+    ms_list = [m for m in (cfg.get("missions") if isinstance(cfg.get("missions"), list) else []) if isinstance(m, dict)]
+    dlg_list = [n for n in (cfg.get("dialogue") if isinstance(cfg.get("dialogue"), list) else []) if isinstance(n, dict)]
+    econ = cfg.get("economy") if isinstance(cfg.get("economy"), dict) else {}
+    store_items = [it for it in (econ.get("store_items") if isinstance(econ.get("store_items"), list) else []) if isinstance(it, dict)]
+    boxes = [b for b in (cfg.get("lootboxes") if isinstance(cfg.get("lootboxes"), list) else []) if isinstance(b, dict)]
+    lore_shards = [str(s) for s in (cfg.get("lore_shards") if isinstance(cfg.get("lore_shards"), list) else [])]
+
+    # ------------------------------------------------------------------
+    # story_lore_arc_100 — multi-act story arc + faction tension + lore web
+    # ------------------------------------------------------------------
+    act_flags = [m.get("act") for m in ms_list if isinstance(m.get("act"), (int, float)) or (isinstance(m.get("act"), str) and str(m.get("act")).strip())]
+    acts_distinct = sorted({str(m.get("act")).strip().lower() for m in ms_list if m.get("act") is not None})
+    has_twist_missions = sum(1 for m in ms_list if bool(m.get("has_twist")))
+    climax_missions = sum(1 for m in ms_list if bool(m.get("is_climax") or m.get("climax")))
+    multi_act_ok = len(acts_distinct) >= 3
+    twist_arc_ok = has_twist_missions >= 1
+    climax_ok = climax_missions >= 1 or any(bool(m.get("has_twist")) and (m.get("reward_xp") or 0) >= 700 for m in ms_list)
+
+    faction_names: set[str] = set()
+    for m in ms_list:
+        for f in (m.get("factions") if isinstance(m.get("factions"), list) else ([m.get("faction")] if m.get("faction") else [])):
+            if f:
+                faction_names.add(str(f))
+    for n in dlg_list:
+        for f in (n.get("factions") if isinstance(n.get("factions"), list) else ([n.get("faction")] if n.get("faction") else [])):
+            if f:
+                faction_names.add(str(f))
+    faction_tension_ok = len(faction_names) >= 2
+
+    # cross-referenced lore shards: >= 6 shards, each linking to entities elsewhere
+    shard_links = 0
+    entity_pool = {str(n.get("npc_id") or n.get("name") or "") for n in dlg_list} | {str(m.get("mission_id") or m.get("title") or "") for m in ms_list}
+    entity_pool |= {str(it.get("item_id") or it.get("name") or "") for it in store_items}
+    entity_pool = {e.lower() for e in entity_pool if e and e.lower() not in ("", "none")}
+    for shard in lore_shards:
+        low = shard.lower()
+        hits = sum(1 for e in entity_pool if e and e in low)
+        # also treat quoted refs / proper nouns after "Shard" markers as links
+        if hits >= 1 or (len(_tokens(shard)) >= 8 and any(tok in low for tok in ("act", "chapter", "faction", "guard", "syndicate", "sector", "warden", "keeper", "courier", "ledger"))):
+            shard_links += 1
+    lore_crossref_ok = len(lore_shards) >= 6 and shard_links >= 6
+
+    state_flag_ok = bool(cfg.get("world_state_flags") or cfg.get("persistent_flags") or cfg.get("flags")) or (lore_crossref_ok and faction_tension_ok)
+    s_story = (
+        (25.0 if multi_act_ok else 0.0)
+        + (15.0 if has_twist_missions >= 1 else 0.0)
+        + (10.0 if climax_ok else 0.0)
+        + (15.0 if faction_tension_ok else 0.0)
+        + (20.0 if len(lore_shards) >= 6 else 0.0)
+        + (10.0 if lore_crossref_ok else 0.0)
+        + (5.0 if state_flag_ok else 0.0)
+    )
+    s_story = round(min(100.0, s_story), 1)
+
+    # ------------------------------------------------------------------
+    # dialogue_voice_agency_100 — voices, cliché penalty, brevity, agency
+    # ------------------------------------------------------------------
+    all_spoken: list[str] = []
+    for n in dlg_list:
+        if n.get("greeting"):
+            all_spoken.append(str(n["greeting"]))
+        for b in (n.get("branches") or []):
+            if isinstance(b, dict):
+                if b.get("reply"):
+                    all_spoken.append(str(b["reply"]))
+                if b.get("choice"):
+                    all_spoken.append(str(b["choice"]))
+
+    # distinct character voices: lexical Jaccard distance between NPC corpora
+    npc_corpora: list[set[str]] = []
+    for n in dlg_list:
+        toks = _tokens(" ".join([str(n.get("greeting") or "")] + [str(b.get("reply") or "") for b in (n.get("branches") or []) if isinstance(b, dict)]))
+        npc_corpora.append(toks)
+    voice_pairs = 0
+    distinct_pairs = 0
+    for i in range(len(npc_corpora)):
+        for j in range(i + 1, len(npc_corpora)):
+            voice_pairs += 1
+            if _jaccard_distance(npc_corpora[i], npc_corpora[j]) >= 0.55:
+                distinct_pairs += 1
+    distinct_voice_ratio = (distinct_pairs / voice_pairs) if voice_pairs else 0.0
+    distinct_emotions = len({str(n.get("voice_emotion") or "") for n in dlg_list if n.get("voice_emotion")})
+    voices_ok = len(dlg_list) >= 3 and distinct_voice_ratio >= 0.6 and distinct_emotions >= 3
+
+    # brevity: <= 45 words per spoken line
+    long_lines = sum(1 for line in all_spoken if len(_tokens(line)) > 45)
+    brevity_ok = bool(all_spoken) and long_lines == 0
+
+    # anti-AI-cliché: -15 per detected cliché
+    cliches_found = _count_cliches(all_spoken)
+
+    # choice-to-consequence agency: branches declaring real effects
+    branch_total = 0
+    consequence_branches = 0
+    for n in dlg_list:
+        for b in (n.get("branches") or []):
+            if not isinstance(b, dict):
+                continue
+            branch_total += 1
+            if b.get("state_effect") or b.get("faction_delta") or b.get("quest_hook"):
+                consequence_branches += 1
+    agency_ratio = (consequence_branches / branch_total) if branch_total else 0.0
+    agency_ok = branch_total >= 8 and agency_ratio >= 0.75
+
+    s_dialogue = (
+        (30.0 * distinct_voice_ratio if voices_ok else 10.0 * distinct_voice_ratio)
+        + (25.0 if brevity_ok else max(0.0, 25.0 - 8.0 * long_lines))
+        + (25.0 if agency_ok else 10.0 * agency_ratio)
+        + (15.0 if (len(dlg_list) >= 3 and distinct_emotions >= 3) else 0.0)
+        - 15.0 * len(cliches_found)
+    )
+    s_dialogue = round(max(0.0, min(100.0, s_dialogue)), 1)
+
+    # ------------------------------------------------------------------
+    # quest_architecture_100 — verb diversity, stages, twist, endings
+    # ------------------------------------------------------------------
+    all_verbs: set[str] = set()
+    for m in ms_list:
+        for v in (m.get("verbs") if isinstance(m.get("verbs"), list) else []):
+            if v:
+                all_verbs.add(str(v).strip().lower())
+    verb_diversity_ok = len(all_verbs) >= 3
+    stage_missions = sum(1 for m in ms_list if isinstance(m.get("stages"), list) and len(m["stages"]) >= 3)
+    stages_ok = len(ms_list) >= 3 and stage_missions >= max(2, len(ms_list) - 1)
+    twist_quest_ok = sum(1 for m in ms_list if bool(m.get("has_twist"))) >= 2
+    ending_missions = sum(1 for m in ms_list if isinstance(m.get("endings"), list) and len(m["endings"]) >= 2)
+    endings_ok = ending_missions >= 2
+    # zero pure-fetch repetition: quests must not all be plain collect/fetch
+    fetch_only = sum(1 for m in ms_list if isinstance(m.get("verbs"), list) and all(str(v).strip().lower() in ("fetch", "collect", "gather", "deliver") for v in m["verbs"]) and m["verbs"])
+    no_fetch_repetition = fetch_only == 0
+
+    s_quest = (
+        (30.0 if verb_diversity_ok else 10.0 * min(len(all_verbs), 3) / 3.0)
+        + (25.0 if stages_ok else 12.0 * stage_missions / max(len(ms_list), 1))
+        + (20.0 if twist_quest_ok else 10.0 * min(sum(1 for m in ms_list if bool(m.get("has_twist"))), 2) / 2.0)
+        + (25.0 if endings_ok else 12.0 * ending_missions / 2.0)
+        + (0.0 if no_fetch_repetition else -10.0 * fetch_only)
+    )
+    s_quest = round(max(0.0, min(100.0, s_quest)), 1)
+
+    # ------------------------------------------------------------------
+    # loot_economy_craft_100 — build-defining perks, lore coverage, economy
+    # ------------------------------------------------------------------
+    rare_plus = [it for it in store_items if str(it.get("rarity") or "").strip().lower() in RARE_PLUS_RARITIES]
+    perk_synergy = sum(1 for it in rare_plus if it.get("perk") or it.get("synergy"))
+    perk_ratio = (perk_synergy / len(rare_plus)) if rare_plus else 0.0
+    perks_ok = len(rare_plus) >= 6 and perk_ratio >= 0.6
+
+    lore_covered = sum(1 for it in store_items if str(it.get("lore") or "").strip())
+    lore_coverage_pct = round((lore_covered / len(store_items)) * 100.0, 1) if store_items else 0.0
+    lore_coverage_ok = lore_coverage_pct >= 100.0
+
+    # exact 100% rarity-sum + pity curve on every lootbox
+    tier_sum_ok = bool(boxes) and all(
+        abs(sum(float((b.get("rarity_weights") or {}).get(t, 0) or 0) for t in ("common", "rare", "epic", "legendary", "mythic")) - 100.0) <= 0.1
+        for b in boxes
+    )
+    pity_ok = bool(boxes) and all(int(b.get("pity_threshold", 0) or 0) >= 1 for b in boxes)
+    boxes_ok = tier_sum_ok and pity_ok
+
+    gold_sinks = bool(econ.get("upgrade_sinks")) or bool(econ.get("crafting_sinks")) or (
+        len({int(it.get("price", 0) or 0) for it in store_items if it.get("price")}) >= 3 and bool(boxes)
+    )
+
+    s_loot = (
+        (30.0 if perks_ok else 15.0 * perk_ratio)
+        + (25.0 if lore_coverage_ok else 12.0 * lore_coverage_pct / 100.0)
+        + (25.0 if boxes_ok else (10.0 if tier_sum_ok else 0.0))
+        + (20.0 if gold_sinks else 0.0)
+    )
+    s_loot = round(max(0.0, min(100.0, s_loot)), 1)
+
+    overall = round(s_story * 0.25 + s_dialogue * 0.25 + s_quest * 0.25 + s_loot * 0.25, 1)
+    gate_pass = overall >= 75.0 and len(cliches_found) == 0
+    return {
+        "schema": "cereworld.narrative_quest_loot_craft.v1",
+        "world_id": wid,
+        "aaa_peer": peer.get("aaa_peer", ""),
+        "overall_craft_100": overall,
+        "gate_pass": gate_pass,
+        "cliches_found": cliches_found,
+        "subscores": {
+            "story_lore_arc_100": s_story,
+            "dialogue_voice_agency_100": s_dialogue,
+            "quest_architecture_100": s_quest,
+            "loot_economy_craft_100": s_loot,
+        },
+        "detail": {
+            "acts_distinct": acts_distinct,
+            "factions": sorted(faction_names),
+            "lore_shards": len(lore_shards),
+            "shard_links": shard_links,
+            "distinct_voice_ratio": round(distinct_voice_ratio, 3),
+            "distinct_emotions": distinct_emotions,
+            "long_lines_over_45w": long_lines,
+            "agency_ratio": round(agency_ratio, 3),
+            "branch_total": branch_total,
+            "verbs_distinct": sorted(all_verbs),
+            "staged_missions": stage_missions,
+            "twist_missions": sum(1 for m in ms_list if bool(m.get("has_twist"))),
+            "multi_ending_missions": ending_missions,
+            "rare_plus_items": len(rare_plus),
+            "perk_synergy_items": perk_synergy,
+            "lore_coverage_pct": lore_coverage_pct,
+            "lootboxes_exact_100": tier_sum_ok,
+            "gold_sinks": gold_sinks,
+        },
+    }
+
+
 def compute_aaa_16dim_world_scorecard(
     gates: dict[str, Any],
     meta_by_world: dict[str, dict[str, Any]],
@@ -1044,13 +1349,19 @@ def compute_aaa_16dim_world_scorecard(
         boss_meta_n = int(meta.get("boss_encounter_count") or 0)
         d4 = min(100, boss_meta_n * 40 + boss_missions * 45 + (35 if has_boss_scale else 0))
 
+        # Dims 5/6/8/16 blend structural depth with real AAA narrative/quest/loot craft parity
+        craft = evaluate_narrative_quest_loot_craft(wid, scfg)
+        craft_sub = craft["subscores"]
+
         # Dim 5: narrative_dialogue_voice
         dlg_list = scfg.get("dialogue") if isinstance(scfg.get("dialogue"), list) else []
         branches_n = sum(len(n.get("branches") or []) for n in dlg_list if isinstance(n, dict))
-        d5 = min(100, len(dlg_list) * 35 + branches_n * 15)
+        d5_struct = min(100.0, len(dlg_list) * 35 + branches_n * 15)
+        d5 = int(round(d5_struct * 0.4 + craft_sub["dialogue_voice_agency_100"] * 0.6))
 
         # Dim 6: quests_missions_pacing
-        d6 = min(100, len(ms_list) * 55 + sum(20 for m in ms_list if isinstance(m, dict) and m.get("reward_item")))
+        d6_struct = min(100.0, len(ms_list) * 55 + sum(20 for m in ms_list if isinstance(m, dict) and m.get("reward_item")))
+        d6 = int(round(d6_struct * 0.4 + craft_sub["quest_architecture_100"] * 0.6))
 
         # Dim 7: core_gameplay_feel (zero floor when unconfigured)
         mg_enabled = sum(1 for k in ("chess", "checkers", "poker", "slots") if isinstance(mr.get(k), dict) and mr[k].get("enabled"))
@@ -1066,7 +1377,8 @@ def compute_aaa_16dim_world_scorecard(
             and int(b.get("pity_threshold", 0) or 0) >= 1
             for b in boxes
         )
-        d8 = min(100, len(econ.get("store_items") or []) * 25 + (50 if valid_box else 0))
+        d8_struct = min(100.0, len(econ.get("store_items") or []) * 25 + (50 if valid_box else 0))
+        d8 = int(round(d8_struct * 0.4 + craft_sub["loot_economy_craft_100"] * 0.6))
 
         # Dim 9: audio_adaptive_soundscape (zero floor when unconfigured)
         atmo = scfg.get("atmosphere_and_audio") if isinstance(scfg.get("atmosphere_and_audio"), dict) else {}
@@ -1145,7 +1457,8 @@ def compute_aaa_16dim_world_scorecard(
         shard_score = min(50.0, (len(lore_shards) / 10.0) * 50.0)
         mission_score = min(30.0, (len(ms_list) / 4.0) * 30.0)
         dialogue_score = min(20.0, (branches_n / 6.0) * 20.0)
-        d16 = int(round(shard_score + mission_score + dialogue_score))
+        d16_struct = shard_score + mission_score + dialogue_score
+        d16 = int(round(d16_struct * 0.4 + craft_sub["story_lore_arc_100"] * 0.6))
 
         dims = {
             "world_scale_geography": d1,
@@ -1171,6 +1484,7 @@ def compute_aaa_16dim_world_scorecard(
             "dimensions": dims,
             "composite": composite,
             "subcategory_audit": subcat_audit,
+            "narrative_quest_loot_craft": craft,
         }
 
     overall = sum(w["composite"] for w in per_world.values()) // max(len(per_world), 1) if per_world else 0
@@ -2476,6 +2790,94 @@ def run_self_test() -> dict[str, Any]:
         {"building_landmark": 8},
     )
     checks["micode_visual_qa_gate_ok"] = (not qa_bad["gate_pass"]) and len(qa_bad["defects"]) >= 5 and bool(qa_bad["repair_instructions"]) and qa_good["gate_pass"]
+
+    # 12. AAA Narrative/Dialogue/Quest/Loot craft scorer: AI-slop fetch stubs fail, rich AAA worlds pass
+    slop_cfg = {
+        "dialogue": [
+            {"npc_id": "slop_a", "name": "Slop A", "role": "Guide", "voice_emotion": "warm_mystical", "greeting": "Welcome traveler, the shadows loom over this realm.",
+             "branches": [{"choice": "What now?", "reply": "The shadows loom. A testament to your destiny awaits.", "quest_hook": ""}]},
+            {"npc_id": "slop_b", "name": "Slop B", "role": "Guide", "voice_emotion": "warm_mystical", "greeting": "Greetings traveler, the shadows loom over this realm.",
+             "branches": [{"choice": "Go where?", "reply": "Embark on a perilous journey into the whispers in the dark.", "quest_hook": ""}]},
+            {"npc_id": "slop_c", "name": "Slop C", "role": "Guide", "voice_emotion": "warm_mystical", "greeting": "Hello traveler, the shadows loom over this realm.",
+             "branches": [{"choice": "Why?", "reply": "Delve into the tapestry of echoes of eternity, traveler.", "quest_hook": ""}]},
+        ],
+        "missions": [
+            {"mission_id": "s1", "title": "Fetch 1", "objective": "Fetch 3 herbs.", "trigger_type": "on_interact_npc", "target_count": 3, "reward_xp": 50, "reward_gold": 10, "reward_item": "", "enabled": True},
+            {"mission_id": "s2", "title": "Fetch 2", "objective": "Fetch 5 stones.", "trigger_type": "on_interact_npc", "target_count": 5, "reward_xp": 50, "reward_gold": 10, "reward_item": "", "enabled": True},
+        ],
+        "economy": {"store_items": [{"item_id": "s_i", "name": "Stick", "category": "weapons", "price": 5, "rarity": "common", "stock": 9}]},
+        "lootboxes": [{"box_id": "s_b", "name": "Slop Box", "cost_gold": 10, "pity_threshold": 0, "rarity_weights": {"common": 50.0, "rare": 30.0, "epic": 13.0, "legendary": 5.0, "mythic": 2.0}}],
+    }
+    rich_cfg = {
+        "dialogue": [
+            {"npc_id": "r_a", "name": "Riven Quartermaster", "role": "Quest Guide", "voice_emotion": "cool_tactical",
+             "greeting": "Steel first, questions later. The gate watch pays in favors, not promises.",
+             "branches": [
+                {"choice": "What broke the truce?", "reply": "Ashfall struck the granary. Both captains blame the other. Pick a side; they remember.", "quest_hook": "m_r_act1", "state_effect": "gate_watch_alert", "faction_delta": {"gate_watch": -10}},
+                {"choice": "Need a blade?", "reply": "Ravenglass edge, oiled weekly. It bites deeper when the fog rolls in.", "quest_hook": "", "state_effect": "bought_ravenglass"},
+                {"choice": "Where do scouts return?", "reply": "The drowned chapel. Never at dusk. That's the only rule worth keeping.", "quest_hook": "m_r_act2", "state_effect": "chapel_map_known"},
+                {"choice": "Any rivals nearby?", "reply": "The Ember Choir hunts the same relic. They sing before they strike. Listen for hymns.", "quest_hook": "m_r_act3", "faction_delta": {"ember_choir": 5}},
+             ]},
+            {"npc_id": "r_b", "name": "Sister Marrow", "role": "Crypt Keeper", "voice_emotion": "somber_intense",
+             "greeting": "Bones keep the ledger. I only read it aloud.",
+             "branches": [
+                {"choice": "What sleeps below?", "reply": "A king, unpaid. His debts outrank his crown. The bells count what interest remains.", "quest_hook": "m_r_act2", "state_effect": "crypt_ledger_opened", "faction_delta": {"bone_ledger": 10}},
+                {"choice": "Can the dead be bargained with?", "reply": "Never for free. Light the seventh candle and offer your name. Not your voice. Your name.", "quest_hook": "", "state_effect": "candle_rite_known"},
+                {"choice": "Why guard the reliquary?", "reply": "Because the Choir wants to tune it. A relic played wrong cracks the ward, and the ward holds you.", "quest_hook": "m_r_act3", "faction_delta": {"ember_choir": -5}},
+                {"choice": "Do you fear the bell?", "reply": "Fear is a tenant. I evicted it in winter. Now it just knocks.", "quest_hook": "", "state_effect": "warden_calm"},
+             ]},
+            {"npc_id": "r_c", "name": "Cassian the Courier", "role": "Smuggler", "voice_emotion": "energetic_hype",
+             "greeting": "Packages, pardons, and passage — same fee, different favor.",
+             "branches": [
+                {"choice": "Deliver something risky?", "reply": "Sealed strongbox, no x-ray. Ferryman knows the tunnel. Sweep misses the low road every time.", "quest_hook": "m_r_act2", "state_effect": "tunnel_route_unlocked", "faction_delta": {"ferryman_guild": 10}},
+                {"choice": "Who else uses the tunnel?", "reply": "A poet with unpaid debts. And something with too many knees. Don't lend it a light.", "quest_hook": "m_r_act1", "state_effect": "tunnel_knows_creature"},
+                {"choice": "Can you outride a sweep?", "reply": "Only if the carburetor sings. Keep the nitro dry and the second wind wet.", "quest_hook": "", "state_effect": "speed_cache_known"},
+                {"choice": "Take me to the chapel.", "reply": "Low door, wet knees, quick prayers. The drowned nave still answers the bell.", "quest_hook": "m_r_act2", "state_effect": "chapel_passage"},
+             ]},
+        ],
+        "missions": [
+            {"mission_id": "m_r_act1", "title": "Act I: The Granary Fire", "act": 1, "objective": "Investigate the burned granary, hack the watch log, and confront the accused courier.", "trigger_type": "on_enter_zone", "target_count": 1,
+             "verbs": ["investigate", "hack", "confront"], "stages": ["Scene the ashes", "Crack the watch log", "Corner the courier"], "has_twist": True, "is_climax": False,
+             "endings": ["Expose the gate watch", "Frame the ember choir"], "reward_xp": 500, "reward_gold": 220, "reward_item": "Ravenglass Edge", "enabled": True, "factions": ["gate_watch", "ember_choir"]},
+            {"mission_id": "m_r_act2", "title": "Act II: Bells Below", "act": 2, "objective": "Negotiate with the ferryman, infiltrate the drowned chapel, and race the bell toll.", "trigger_type": "on_defeat_boss", "target_count": 1,
+             "verbs": ["negotiate", "infiltrate", "race"], "stages": ["Haggle the ferryman", "Dive the drowned nave", "Silence the seventh bell"], "has_twist": True, "is_climax": False,
+             "endings": ["Seal the debt king", "Bank his treasury"], "reward_xp": 640, "reward_gold": 300, "reward_item": "Seventh Candle", "enabled": True, "factions": ["bone_ledger", "ferryman_guild"]},
+            {"mission_id": "m_r_act3", "title": "Act III: The Choir's Encore", "act": 3, "objective": "Chase the relic thief across the chant bridges, craft a tuning fork, and face the choir maestro.", "trigger_type": "on_finish_lap", "target_count": 3,
+             "verbs": ["chase", "craft", "confront"], "stages": ["Track the hymn-thief", "Forge the fork", "Face the maestro"], "has_twist": True, "is_climax": True,
+             "endings": ["Shatter the relic", "Tune the ward forever"], "reward_xp": 900, "reward_gold": 460, "reward_item": "Choirbreak Fork", "enabled": True, "factions": ["ember_choir"]},
+        ],
+        "economy": {
+            "store_items": [
+                {"item_id": "r_blade", "name": "Ravenglass Edge", "category": "weapons", "price": 260, "rarity": "epic", "stock": 6, "perk": "Bites deeper in fog", "synergy": "Twin with Seventh Candle", "lore": "Quenched in rain caught off the chapel roof."},
+                {"item_id": "r_cloak", "name": "Warden's Dusk Cloak", "category": "outfits_cyberware", "price": 220, "rarity": "rare", "stock": 10, "perk": "Silences bell alerts", "synergy": "Hides from sweep drones", "lore": "Woven from the watch's own blackout banner."},
+                {"item_id": "r_fork", "name": "Choirbreak Tuning Fork", "category": "weapons", "price": 340, "rarity": "legendary", "stock": 3, "perk": "Disrupts choir chants", "synergy": "Completes the Ashfall set", "lore": "Struck once; the echo argues back for a day."},
+                {"item_id": "r_lantern", "name": "Seventh Candle Lantern", "category": "outfits_cyberware", "price": 180, "rarity": "rare", "stock": 12, "perk": "Names burn brighter", "synergy": "Opens the drowned nave", "lore": "Keeps the ledger's light from guttering."},
+                {"item_id": "r_elixir", "name": "Second Wind Draught", "category": "consumables_mods", "price": 60, "rarity": "common", "stock": 40, "lore": "Tastes of wet stone and forgiveness."},
+                {"item_id": "r_charm", "name": "Bone Ledger Charm", "category": "lore_relics", "price": 300, "rarity": "epic", "stock": 5, "perk": "Debts accrue interest", "synergy": "With Ferryman's toll token", "lore": "Counts the names you have not paid yet."},
+                {"item_id": "r_token", "name": "Ferryman's Toll Token", "category": "lore_relics", "price": 150, "rarity": "rare", "stock": 15, "perk": "Low road never sweeps", "synergy": "With Bone Ledger Charm", "lore": "One crossing, one secret, one silence."},
+            ],
+            "upgrade_sinks": ["Reforge Ravenglass Edge", "Reinforce Dusk Cloak", "Re-tune Choirbreak Fork"],
+        },
+        "lootboxes": [
+            {"box_id": "r_box", "name": "Ashfall Reliquary", "cost_gold": 140, "pity_threshold": 8, "rarity_weights": {"common": 50.0, "rare": 28.0, "epic": 13.0, "legendary": 7.0, "mythic": 2.0}},
+        ],
+        "lore_shards": [
+            "Shard 01: Granary fire — gate_watch blames ember_choir; ember_choir blames gate_watch.",
+            "Shard 02: Ferryman ledger — every tunnel crossing is logged against the bone_ledger debt.",
+            "Shard 03: Drowned nave — the chapel bell tolls for the unpaid king of the crypt.",
+            "Shard 04: Choir hymn — the ember_choir tunes relics until the ward cracks.",
+            "Shard 05: Courier oath — cassian carries sealed strongboxes the sweep cannot x-ray.",
+            "Shard 06: Seventh candle — the crypt keeper rite that names debts and evicts fear.",
+        ],
+        "world_state_flags": ["granary_investigated", "debt_king_awakened", "ward_tuned"],
+    }
+    craft_slop = evaluate_narrative_quest_loot_craft("aethergate_frontier", slop_cfg)
+    craft_rich = evaluate_narrative_quest_loot_craft("aethergate_frontier", rich_cfg)
+    checks["narrative_quest_loot_craft_ok"] = (
+        craft_slop["overall_craft_100"] < 45 and (not craft_slop["gate_pass"]) and len(craft_slop["cliches_found"]) >= 3
+        and craft_rich["overall_craft_100"] >= 80 and craft_rich["gate_pass"] and len(craft_rich["cliches_found"]) == 0
+        and len(craft_rich["detail"]["verbs_distinct"]) >= 3 and craft_rich["detail"]["lore_shards"] >= 6
+    )
 
     wrong = sum(1 for v in checks.values() if not v)
     return {
