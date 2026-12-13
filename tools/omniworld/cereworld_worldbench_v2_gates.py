@@ -1487,11 +1487,19 @@ def compute_aaa_16dim_world_scorecard(
             "narrative_quest_loot_craft": craft,
         }
 
+    g8 = gates.get("aaa_6gap_frontier_benches") or {}
+    g8_pw = g8.get("per_world") if isinstance(g8.get("per_world"), dict) else {}
+    for wid, wdata in per_world.items():
+        if wid in g8_pw and isinstance(g8_pw[wid], dict):
+            wdata["aaa_6gap_scores"] = g8_pw[wid].get("scores_summary") or {}
+            wdata["aaa_6gap_composite"] = g8_pw[wid].get("composite_6gap_100")
+
     overall = sum(w["composite"] for w in per_world.values()) // max(len(per_world), 1) if per_world else 0
     return {
         "schema": "cereworld.aaa_16dim_world_scorecard.v1",
         "ts_utc": _utc_now(),
         "overall_composite": overall,
+        "overall_6gap_100": g8.get("overall_6gap_100"),
         "dimensions_count": 16,
         "per_world": per_world,
     }
@@ -1543,6 +1551,13 @@ def run_worldbench_v2_gates(
     except Exception as e:
         g7 = {"gate": "world_assets_and_pbr_shader_audit", "gate_pass": False, "error": str(e)[:200], "per_world": {}, "issues": [str(e)[:200]]}
 
+    # Gate 8: Frontier AAA 6-Gap Benches (Silhouette, Kinesthetics, Live Audio/Foley, Systemic Reactivity, 10h Economy Sim, 4s Video-Elo)
+    try:
+        from cereworld_aaa_6gap_benches import run_aaa_6gap_benches  # noqa: E402
+        g8 = run_aaa_6gap_benches(worlds=worlds, router_url=router_url, run_chrome=True)
+    except Exception as e:
+        g8 = {"gate": "aaa_6gap_frontier_benches", "gate_pass": False, "error": str(e)[:200], "per_world": {}, "issues": [str(e)[:200]]}
+
     gates = {
         "client_perf_frame_pacing": g1,
         "multiplayer_sync_concurrency": g2,
@@ -1551,6 +1566,7 @@ def run_worldbench_v2_gates(
         "world_distinctness_anticlone": g5,
         "character_8angle_closeup": g6,
         "world_assets_and_pbr_shader_audit": g7,
+        "aaa_6gap_frontier_benches": g8,
     }
     aaa_scorecard = compute_aaa_10dim_world_scorecard(gates, meta_by_world)
     bench_dir = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
@@ -2878,6 +2894,11 @@ def run_self_test() -> dict[str, Any]:
         and craft_rich["overall_craft_100"] >= 80 and craft_rich["gate_pass"] and len(craft_rich["cliches_found"]) == 0
         and len(craft_rich["detail"]["verbs_distinct"]) >= 3 and craft_rich["detail"]["lore_shards"] >= 6
     )
+
+    # 13. Frontier AAA 6-Gap Benches self-test
+    from cereworld_aaa_6gap_benches import run_self_test as _run_6gap_selftest  # noqa: E402
+    st6 = _run_6gap_selftest()
+    checks["aaa_6gap_benches_ok"] = bool(st6.get("self_test_pass") and int(st6.get("WrongAcc", 1)) == 0)
 
     wrong = sum(1 for v in checks.values() if not v)
     return {
