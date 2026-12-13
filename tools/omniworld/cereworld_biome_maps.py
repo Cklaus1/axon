@@ -405,25 +405,32 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const timberMat = new THREE.MeshStandardMaterial({ color: 0x8b4513, roughness: 0.72 });
   // Procedural weathered concrete + spectator racing-banner texture for Grandstand
   const standTex = _makeCanvasTex(THREE, 256, 256, 4, 1, (g, w, h) => {
-    g.fillStyle = '#5a5550';
+    // Dark slate concrete base
+    g.fillStyle = '#1e2228';
     g.fillRect(0, 0, w, h);
-    for (let i = 0; i < 60; i++) {
-      g.fillStyle = `rgba(${70+Math.random()*30|0},${65+Math.random()*25|0},${60+Math.random()*20|0},0.6)`;
-      g.fillRect(Math.random()*w, Math.random()*h, 3+Math.random()*8, 1);
+    // Weathered noise grain
+    for (let i = 0; i < 200; i++) {
+      g.fillStyle = `rgba(${30+Math.random()*20|0},${32+Math.random()*18|0},${36+Math.random()*16|0},0.7)`;
+      g.fillRect(Math.random()*w, Math.random()*h, 2+Math.random()*5, 1);
     }
-    // racing-banner stripes across upper band
-    const stripeColors = ['#dc2626','#1d4ed8','#facc15','#059669','#dc2626','#1d4ed8'];
-    stripeColors.forEach((c, i) => {
-      g.fillStyle = c;
-      g.globalAlpha = 0.82;
-      g.fillRect(0, h*0.08 + i*(h*0.14), w, h*0.09);
-    });
-    g.globalAlpha = 1.0;
-    // horizontal weathered concrete joints
-    for (let y = 0; y < h; y += 48) {
-      g.fillStyle = 'rgba(40,38,35,0.5)';
-      g.fillRect(0, y, w, 2);
+    // Architectural tier rows (dark-slate concrete)
+    const tierH = h / 6;
+    for (let t = 0; t < 6; t++) {
+      const ty = t * tierH;
+      g.fillStyle = (t % 2 === 0) ? 'rgba(34,38,44,0.95)' : 'rgba(28,32,38,0.95)';
+      g.fillRect(0, ty, w, tierH);
+      // Shadow under tier lip
+      g.fillStyle = 'rgba(0,0,0,0.30)';
+      g.fillRect(0, ty, w, 3);
+      // Subtle edge highlight
+      g.fillStyle = 'rgba(55,60,68,0.5)';
+      g.fillRect(0, ty + 3, w, 1);
     }
+    // FIA racing fascia accent band (crimson/gold/white) at front edge
+    const bandY = h - 18;
+    g.fillStyle = '#dc2626'; g.fillRect(0, bandY, w, 6);
+    g.fillStyle = '#fbbf24'; g.fillRect(0, bandY + 6, w, 6);
+    g.fillStyle = '#f8fafc'; g.fillRect(0, bandY + 12, w, 6);
   });
   const standMat = new THREE.MeshStandardMaterial({ map: standTex, color: 0xffffff, roughness: 0.82 });
   for (let i = 0; i < 4; i++) {
@@ -595,6 +602,25 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   pondRim.rotation.x = -Math.PI / 2;
   pondRim.position.set(-14, pondY + 0.04, -4);
   root.add(pondRim);
+  // Natural mossy-stone border rim & weathered granite lanterns (declared before pondRimTorus!)
+  const mossStoneTex = _makeCanvasTex(THREE, 128, 128, 2, 2, (g, w, h) => {
+    g.fillStyle = '#5c6358';
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 300; i++) {
+      g.fillStyle = `rgba(${60+Math.random()*30|0},${70+Math.random()*25|0},${55+Math.random()*20|0},0.7)`;
+      g.fillRect(Math.random()*w, Math.random()*h, 2+Math.random()*4, 1+Math.random()*3);
+    }
+    for (let i = 0; i < 60; i++) {
+      g.fillStyle = `rgba(${40+Math.random()*20|0},${80+Math.random()*40|0},${30+Math.random()*15|0},0.35)`;
+      g.fillRect(Math.random()*w, Math.random()*h, 3+Math.random()*6, 2+Math.random()*5);
+    }
+  });
+  const lanternStoneMat = new THREE.MeshStandardMaterial({ map: mossStoneTex, color: 0xffffff, roughness: 0.88 });
+  const pondRimTorus = new THREE.Mesh(new THREE.TorusGeometry(9.6, 0.28, 8, 40), lanternStoneMat);
+  pondRimTorus.rotation.x = -Math.PI / 2;
+  pondRimTorus.position.set(-14, pondY + 0.10, -4);
+  pondRimTorus.scale.set(1, 1, 0.4);
+  root.add(pondRimTorus);
 
   // Lily pads floating on pond
   for (let i = 0; i < 8; i++) {
@@ -681,20 +707,35 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   root.add(pagoda);
   window.__cereZenPrimitiveRefs = { torii, pagoda };
 
-  // Kintsugi Stone Lanterns along path
+  // Kintsugi Stone Lanterns along path — mossy weathered granite (uses lanternStoneMat defined above)
   const lanternSpots = [[-5.5, 8], [5.5, 8], [-5.5, -8], [5.5, -8], [-5.5, -16], [5.5, -16]];
   lanternSpots.forEach(([lx, lz]) => {
     const g = new THREE.Group();
     g.position.set(lx, groundHeightAt(lx, lz), lz);
-    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 1.6, 8), stone); ped.position.y = 0.8;
+    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.42, 1.6, 8), lanternStoneMat); ped.position.y = 0.8;
     const box = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.56, 0.56), lanternGlow); box.position.y = 1.85;
-    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.78, 0.5, 4), stone); cap.rotation.y = Math.PI / 4; cap.position.y = 2.38;
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.78, 0.5, 4), darkRoof); cap.rotation.y = Math.PI / 4; cap.position.y = 2.38;
     g.add(ped, box, cap);
     root.add(g);
   });
 
-  // Instanced Bamboo Groves + Animated Falling Sakura Petals
-  const bambooMat = new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.5 });
+  // Instanced Bamboo Groves + Animated Falling Sakura Petals — segmented dark-jade bamboo
+  const bambooTex = _makeCanvasTex(THREE, 64, 256, 1, 3, (g, w, h) => {
+    g.fillStyle = '#1a5c32';
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 120; i++) {
+      g.fillStyle = `rgba(${20+Math.random()*25|0},${70+Math.random()*30|0},${25+Math.random()*20|0},0.5)`;
+      g.fillRect(Math.random()*w, Math.random()*h, 1+Math.random()*3, 1);
+    }
+    // Crisp darker horizontal bamboo node rings
+    for (let y = 0; y < h; y += 48) {
+      g.fillStyle = 'rgba(10,40,18,0.85)';
+      g.fillRect(0, y, w, 3);
+      g.fillStyle = 'rgba(40,120,60,0.4)';
+      g.fillRect(0, y + 3, w, 1);
+    }
+  });
+  const bambooMat = new THREE.MeshStandardMaterial({ map: bambooTex, color: 0xffffff, roughness: 0.5 });
   const bamInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.12, 0.16, 7.5, 6), bambooMat, 36);
   const bd = new THREE.Object3D();
   for (let i = 0; i < 36; i++) {

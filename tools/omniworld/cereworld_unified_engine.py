@@ -547,10 +547,10 @@ body.mobile-mode #cereVoiceFbBtn,body.mobile-mode #cereBugSnapBtn{display:none !
 #desktopSkillOrbs button:nth-child(4){color:#fbbf24}
 #desktopSkillOrbs button:hover{border-color:#fde047;box-shadow:0 0 18px rgba(251,191,36,0.75);transform:translateY(-2px)}
 .topbar,.action-dock{background:transparent !important;border:none !important;box-shadow:none !important;backdrop-filter:none !important}
-.topbar .brand{background:transparent !important;border:none !important;padding:0 4px !important;color:rgba(254,243,199,0.92) !important;font-size:11px;letter-spacing:1.8px;text-shadow:0 1px 6px rgba(0,0,0,0.95)}
+.topbar .brand{background:rgba(8,14,26,0.72) !important;border:1px solid rgba(251,191,36,0.36) !important;border-radius:999px !important;padding:3px 10px !important;color:#fde68a !important;font-size:11px;letter-spacing:1.8px;text-shadow:0 1px 6px rgba(0,0,0,0.95)}
 .topbar select{background:rgba(8,14,26,0.40) !important;backdrop-filter:blur(6px);border:1px solid rgba(251,191,36,0.24) !important;border-radius:999px !important;color:#f1f5f9 !important;font-size:10px;padding:3px 9px !important;width:auto !important;height:28px !important}
 .topbar button,.topbar a,.action-dock button{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.82),rgba(8,13,24,0.90)) !important;backdrop-filter:blur(8px);border:1.5px solid rgba(251,191,36,0.44) !important;border-radius:50% !important;width:34px !important;height:34px !important;padding:0 !important;color:#fde68a !important;box-shadow:inset 0 1px 0 rgba(255,235,180,0.14),0 3px 10px rgba(0,0,0,0.5) !important}
-#cereVoiceFbBtn{top:52px !important;left:14px !important;right:auto !important;bottom:auto !important;opacity:0.16;font-size:9px;padding:2px 6px;transition:opacity .15s ease}
+#cereVoiceFbBtn{background:radial-gradient(circle at 38% 32%,rgba(28,38,56,0.82),rgba(8,13,24,0.90)) !important;border:1.5px solid rgba(251,191,36,0.44) !important;color:#fde68a !important;border-radius:999px !important;top:52px !important;left:14px !important;z-index:19 !important;opacity:0.28;font-size:9.5px;padding:3px 8px !important;box-shadow:0 3px 10px rgba(0,0,0,0.45) !important}
 #cereVoiceFbBtn:hover{opacity:1.0}
 .cd-flash{animation:cdPulse 0.45s ease}
 @keyframes cdPulse{0%{box-shadow:0 0 0 0 rgba(251,191,36,0.85);transform:scale(1.0)}45%{box-shadow:0 0 18px 6px rgba(251,191,36,0.55);transform:scale(1.12)}100%{box-shadow:0 4px 14px rgba(0,0,0,0.5);transform:scale(1.0)}}

@@ -193,15 +193,15 @@ const ATMOS_PRESETS = [
   {
     name: 'Zen Dawn Mist',
     skyUrl: '/v1/media/files/sky_zen_sanctuary_opt.jpg',
-    fogCol: 0x625a6b,
-    fogDensity: 0.0074,
-    sunCol: 0xffe9dc,
-    sunInt: 2.65,
-    sunPos: [28, 38, -32],
-    hemiSky: 0xfad2d8,
-    hemiGround: 0x4a5e4c,
-    hemiInt: 1.32,
-    exposure: 1.28,
+    fogCol: 0x6f5862,
+    fogDensity: 0.0068,
+    sunCol: 0xffd28a,
+    sunInt: 2.35,
+    sunPos: [34, 24, -26],
+    hemiSky: 0xffdfb8,
+    hemiGround: 0x3b4d3e,
+    hemiInt: 1.15,
+    exposure: 1.20,
   },
   {
     name: 'Obsidian Boss Storm',
@@ -1858,7 +1858,18 @@ if (_initWorldId === 'aethergate_frontier') {
         const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
         const s = 11.2 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
         m.position.set(18, groundHeightAt(18, 14) - b.min.y, 14);
-        m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+        m.traverse(o => {
+          if (o.isMesh) {
+            o.castShadow = true; o.receiveShadow = true;
+            if (o.material) {
+              o.material.envMapIntensity = 1.45;
+              if (o.material.emissive) {
+                o.material.emissive.setHex(0x3a486b);
+                o.material.emissiveIntensity = 0.24;
+              }
+            }
+          }
+        }); scene.add(m);
         obsTower.visible = false; obsDome.visible = false; obsScope.visible = false;
       }, undefined, () => {});
     }
@@ -1885,7 +1896,7 @@ if (_initWorldId === 'aethergate_frontier') {
         const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
         const s = 5.4 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
         m.position.set(-15, groundHeightAt(-15, -13) - b.min.y, -13); m.rotation.y = 0.25;
-        m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); scene.add(m);
+        m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; if (o.material) o.material.envMapIntensity = 1.25; } }); scene.add(m);
         canopyInst.visible = false; postInst.visible = false;
       }, undefined, () => {});
     }
@@ -2103,7 +2114,7 @@ const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 1.65, 0.6],   d: 14.2, y: 0.08, p: 0.20, px: -2.2, pz: 5.4 },
   observatory: { name: 'Starlight Observatory', t: [18, 4.4, 14],    d: 23.0, y: -0.65, p: 0.18, px: 14.0, pz: 10.0 },
   arena:       { name: 'Obsidian Arena',        t: [24, 1.8, -18],   d: 15.5, y: -0.75, p: 0.26, px: 13.0, pz: -12.0 },
-  bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.2, -13],   d: 8.5, y: -0.25, p: 0.22, px: -14.5, pz: -10.5 },
+  bazaar:      { name: 'Ironhaven Bazaar',      t: [-15, 2.3, -13],   d: 11.8, y: -0.35, p: 0.20, px: -14.5, pz: -10.5 },
 };
 
 function resolveWorldCollisions(nx, nz){
@@ -2721,8 +2732,8 @@ window.goRoom = function(id){
   // Wave 16A: per-zone lighting/fog shifts
   if (id === 'observatory') {
     scene.fog = new THREE.FogExp2(0x1a1040, 0.0052);
-    if (scene.environment) scene.environmentIntensity = 0.6;
-    sunLight.color.setHex(0x818cf8); sunLight.intensity = 1.25;
+    if (scene.environment) scene.environmentIntensity = 0.95;
+    sunLight.color.setHex(0xa5b4fc); sunLight.intensity = 1.65;
   } else if (id === 'bazaar') {
     scene.fog = new THREE.FogExp2(0x3a2810, 0.0060);
     if (scene.environment) scene.environmentIntensity = 1.1;
@@ -3311,25 +3322,36 @@ window.rpgFight = async function(enemyId, skillId){
   const vfxCol = sk === 'star_bolt' ? 0x38bdf8 : (sk === 'emerald_mend' ? 0x34d399 : 0xff7b1a);
   if (sk === 'emerald_mend') {
     const selfV = new THREE.Vector3(playerX, playerY, playerZ);
-    // Wave 19B: radiant vertical translucent emerald-gold healing aura pillar + rising sparkling golden motes around Kael
+    // Wave 23B: slim vertically-feathered soft healing aura hugging Kael (zero hard translucent plane!)
+    if (!window._cereHealAuraTex) {
+      const hc = document.createElement('canvas'); hc.width = 64; hc.height = 128;
+      const hctx = hc.getContext('2d');
+      const hg = hctx.createLinearGradient(0, 0, 0, 128);
+      hg.addColorStop(0.0, 'rgba(52,211,153,0.0)');
+      hg.addColorStop(0.28, 'rgba(52,211,153,0.45)');
+      hg.addColorStop(0.62, 'rgba(253,224,71,0.55)');
+      hg.addColorStop(1.0, 'rgba(52,211,153,0.0)');
+      hctx.fillStyle = hg; hctx.fillRect(0, 0, 64, 128);
+      window._cereHealAuraTex = new THREE.CanvasTexture(hc);
+    }
     const healPillar = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.88, 1.12, 3.8, 20, 1, true),
-      new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.CylinderGeometry(0.46, 0.58, 2.3, 24, 1, true),
+      new THREE.MeshBasicMaterial({ map: window._cereHealAuraTex, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
     );
-    healPillar.position.set(playerX, playerY + 1.9, playerZ);
+    healPillar.position.set(playerX, playerY + 1.15, playerZ);
     scene.add(healPillar);
-    activeVfx.push({ kind: 'pillar', mesh: healPillar, age: 0, maxAge: 1.45 });
-    // W21B: bright glowing golden-emerald runic ground ring
+    activeVfx.push({ kind: 'pillar', mesh: healPillar, age: 0, maxAge: 1.1 });
+    // W23B: clean glowing golden-emerald runic ground ring tightly centered under Kael
     const runicRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.95, 1.55, 32),
-      new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.RingGeometry(0.68, 1.08, 32),
+      new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.60, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
     );
     runicRing.rotation.x = -Math.PI / 2;
     runicRing.position.set(playerX, playerY + 0.08, playerZ);
     scene.add(runicRing);
-    activeVfx.push({ kind: 'shockwave', mesh: runicRing, age: 0, maxAge: 1.45 });
+    activeVfx.push({ kind: 'shockwave', mesh: runicRing, age: 0, maxAge: 1.1 });
     spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 0.7, 0)), 0x34d399, false);
-    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.6, 0)), 0xfde047, true);
+    spawnHitSparksVfx(selfV.clone().add(new THREE.Vector3(0, 1.5, 0)), 0xfde047, true);
     spawnFloatingDamage(selfV, '+95 HP', 'heal');
   } else if (sk === 'star_bolt') {
     spawnSpellProjectileVfx(fromV, toV.clone().add(new THREE.Vector3(0, 1.35, 0)), 0x38bdf8);
@@ -4760,39 +4782,45 @@ function animate(now){
     }
     const boostEl2 = document.getElementById('driveBoostFill');
     if (boostEl2) boostEl2.style.width = Math.round(nitroCharge) + '%';
-    // Subtle chassis turn lean into the corner, easing back upright when straight
-    drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (-carSteer * 0.055 - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 7.0);
+    // Dynamic chassis turn roll into the corner, easing back upright when straight
+    const targetSteerLean = Math.max(-0.14, Math.min(0.14, -carSteer * 0.11));
+    drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (targetSteerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 7.5);
     const [nx, nz] = resolveWorldCollisions(
       drivingEnt.x + Math.sin(drivingEnt.rotY) * driveSpeed * dt,
       drivingEnt.z + Math.cos(drivingEnt.rotY) * driveSpeed * dt
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
-    // Sunset Speedway track realism: off-road drag + soft trackside barriers on the FIA tarmac oval
+    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto dark asphalt (never riding outer FIA curbs!)
     if (_initWorldId === 'sunset_speedway') {
-      const rad = Math.hypot(drivingEnt.x, drivingEnt.z);
-      if (rad < 23.0 || rad > 39.0) {
-        driveSpeed *= Math.pow(0.78, dt);
-        const clampedR = Math.max(23.5, Math.min(38.5, rad));
+      let rad = Math.hypot(drivingEnt.x, drivingEnt.z);
+      if (rad < 25.0 || rad > 36.0) {
+        driveSpeed *= Math.pow(0.86, dt);
+        const clampedR = Math.max(25.2, Math.min(35.8, rad));
         const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
         drivingEnt.x = Math.cos(ang) * clampedR;
         drivingEnt.z = Math.sin(ang) * clampedR;
+        rad = clampedR;
         // Track-tangent wall-slide: smoothly align heading with the oval tangent
         const tanRot = Math.atan2(-Math.sin(ang), Math.cos(ang));
         let diffR = tanRot - drivingEnt.rotY;
         while (diffR > Math.PI) diffR -= Math.PI * 2;
         while (diffR < -Math.PI) diffR += Math.PI * 2;
-        drivingEnt.rotY += diffR * Math.min(1, dt * 6.5);
+        drivingEnt.rotY += diffR * Math.min(1, dt * 7.5);
       }
-      // Speedway oval curve-following & center-lane assist (keeps Crimson GT carving cleanly down r=31 asphalt center!)
-      if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.15 && Math.abs(driveSpeed) > 4.0) {
+      // Wave 23B: fixed inward sign (tanRot - laneBias) + gentle radial pull toward r=30.5 asphalt centerline + dynamic banking roll
+      if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.18 && Math.abs(driveSpeed) > 4.0) {
         const ang = Math.atan2(drivingEnt.z, drivingEnt.x);
-        const laneBias = Math.max(-0.32, Math.min(0.32, (rad - 31.0) * 0.075));
-        const tanRot = Math.atan2(-Math.sin(ang), Math.cos(ang)) + laneBias;
+        const laneBias = Math.max(-0.38, Math.min(0.38, (rad - 30.5) * 0.12));
+        const tanRot = Math.atan2(-Math.sin(ang), Math.cos(ang)) - laneBias;
         let diffC = tanRot - drivingEnt.rotY;
         while (diffC > Math.PI) diffC -= Math.PI * 2;
         while (diffC < -Math.PI) diffC += Math.PI * 2;
-        drivingEnt.rotY += diffC * Math.min(1, dt * 2.4);
-        drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (diffC * 0.09 - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.0);
+        drivingEnt.rotY += diffC * Math.min(1, dt * 5.2);
+        const pullR = rad + (30.5 - rad) * Math.min(1, dt * 1.45);
+        drivingEnt.x = Math.cos(ang) * pullR;
+        drivingEnt.z = Math.sin(ang) * pullR;
+        const cornerLean = Math.max(-0.14, Math.min(0.14, -0.065 + diffC * 0.18));
+        drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (cornerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.5);
       }
     }
     // Dynamically scale feathered additive plasma exhaust plumes when speed > 4.0
@@ -4822,12 +4850,12 @@ function animate(now){
       fov: Number(camera.fov.toFixed(1)),
       driving: !!drivingEnt
     });
-    // Smooth arcade chase camera behind rear bumper
+    // Smooth arcade chase camera behind rear bumper with cornering drift lag
     const wantYaw = drivingEnt.rotY + Math.PI;
     let dYaw = wantYaw - yaw;
     while (dYaw > Math.PI) dYaw -= Math.PI * 2;
     while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-    yaw += dYaw * Math.min(1, dt * 4.5);
+    yaw += dYaw * Math.min(1, dt * 2.4);
     goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
     // Vivid dual-tailpipe additive nitro exhaust streams at speed (no static grey cones!)
     if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 16) !== Math.floor((tSec - dt) * 16)) {
