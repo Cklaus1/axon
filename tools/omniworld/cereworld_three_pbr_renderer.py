@@ -1256,7 +1256,7 @@ loadSkinnedCharacterGlb('/v1/media/files/kael_hero_3d.glb?v=' + _GLB_VER, player
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 
 // Melete / Aurelia Guardian Hero (live skeletal-rigged Idle + gentle breathing & player look-at!)
-const melActor = { x: 0.0, y: 0.62, z: 0.4, rotY: 0.0 };
+const melActor = { x: 0.0, y: groundHeightAt(0.0, 0.4), z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
@@ -5376,7 +5376,8 @@ function animate(now){
     melGroup.rotation.y += dYaw * Math.min(1, dt * 3.0);
     melGroup.rotation.z = Math.sin(tSec * 1.45) * 0.055;
     melGroup.scale.set(1.0, 1.0 + Math.sin(tSec * 2.1) * 0.024, 1.0);
-    melGroup.position.y = melActor.y + Math.sin(tSec * 2.1) * 0.10;
+    melActor.y = groundHeightAt(melActor.x, melActor.z);
+    melGroup.position.y = melActor.y + Math.sin(tSec * 2.1) * 0.04;
     drawRiggedHuman(melGroup, tSec * 1.8, 0.0, dt);
     // 4 luminous golden-emerald arcane orbs orbiting smoothly around Aurelia's spell-weaving hands
     if (!window._aureliaOrbs) {
