@@ -526,16 +526,47 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     sp.position.set(sx, groundHeightAt(sx, sz) + 0.06, sz);
     root.add(sp);
   }
-  // Curved red wooden footbridge across pond
+  // Arched Zen curved footbridge — dark-cedar planks + instanced balusters + handrails + bronze finials
+  const balusterGeo = new THREE.BoxGeometry(0.09, 0.62, 0.09);
+  const handrailGeo = new THREE.BoxGeometry(1.38, 0.08, 0.10);
+  const finialGeo = new THREE.SphereGeometry(0.08, 6, 4);
+  const bronzeMat = new THREE.MeshStandardMaterial({ color: 0xcd7f32, metalness: 0.7, roughness: 0.35 });
+  const balusterCount = 9 * 2 * 4;
+  const balusterInst = new THREE.InstancedMesh(balusterGeo, cedar, balusterCount);
+  balusterInst.castShadow = true;
+  let bi = 0;
+  const dummy = new THREE.Object3D();
   for (let s = -4; s <= 4; s++) {
     const archY = Math.cos((s / 4.5) * (Math.PI / 2)) * 1.15;
+    const bx = -14 + s * 1.35;
     const plank = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.2, 1.35), cedar);
-    plank.position.set(-14 + s * 1.35, pondY + 0.35 + archY, -4);
-    const railL = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.75, 0.14), vermilion);
-    railL.position.set(-14 + s * 1.35, pondY + 0.78 + archY, -5.25);
-    const railR = railL.clone(); railR.position.z = -2.75;
-    root.add(plank, railL, railR);
+    plank.position.set(bx, pondY + 0.35 + archY, -4);
+    root.add(plank);
+    // handrails
+    const hlL = new THREE.Mesh(handrailGeo, cedar);
+    hlL.position.set(bx, pondY + 0.72 + archY, -5.25);
+    const hlR = new THREE.Mesh(handrailGeo, cedar);
+    hlR.position.set(bx, pondY + 0.72 + archY, -2.75);
+    root.add(hlL, hlR);
+    // finials
+    const fL = new THREE.Mesh(finialGeo, bronzeMat);
+    fL.position.set(bx, pondY + 0.80 + archY, -5.25);
+    const fR = new THREE.Mesh(finialGeo, bronzeMat);
+    fR.position.set(bx, pondY + 0.80 + archY, -2.75);
+    root.add(fL, fR);
+    // 4 balusters per side
+    for (let b = 0; b < 4; b++) {
+      const t = (b - 1.5) / 1.5;
+      dummy.position.set(bx + t * 0.5, pondY + 0.42 + archY, -5.25);
+      dummy.updateMatrix();
+      balusterInst.setMatrixAt(bi++, dummy.matrix);
+      dummy.position.set(bx + t * 0.5, pondY + 0.42 + archY, -2.75);
+      dummy.updateMatrix();
+      balusterInst.setMatrixAt(bi++, dummy.matrix);
+    }
   }
+  balusterInst.instanceMatrix.needsUpdate = true;
+  root.add(balusterInst);
 
   // 3-Tier Cedar Pagoda Shrine at (0, -22)
   const pagoda = new THREE.Group();

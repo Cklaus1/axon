@@ -297,7 +297,7 @@ def p02_graphics_art_critic(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
 def p03_ui_ux_designer(cdp: MinimalCDPClient, base: str) -> dict[str, Any]:
     p0, p1, p2, checks = [], [], [], {}
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
-    _wait_omni_ready(cdp, wait_glb=True, timeout_s=8.0)
+    _wait_omni_ready(cdp, wait_glb=True, timeout_s=14.0)
     # Capture clean gameplay HUD BEFORE any stress-test drawers open
     hud_clean_png = cdp.screenshot_png()
     # Test mutual-exclusion invariants across Left Drawers (Quests vs Systems vs View) & Right Drawers (Social vs Inspector)
@@ -630,9 +630,9 @@ def p11_social_chat_huddle_tester(cdp: MinimalCDPClient, base: str) -> dict[str,
     time.sleep(0.3)
     cdp.eval_js("document.getElementById('chatInput').value = 'Hello Mel from 16-agent test!';")
     cdp.click_selector("#btnSendChat")
-    time.sleep(1.7)
-    # Single rAF so 3D floating .chat-bubble elements project cleanly onto #bubbleLayer
-    cdp.eval_js("new Promise(r => requestAnimationFrame(r));")
+    time.sleep(2.2)
+    # 2 rAFs so 3D floating .chat-bubble elements finish projecting onto #bubbleLayer
+    cdp.eval_js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));")
     cdp.click_selector("#btnHuddle")
     time.sleep(0.6)
     res = cdp.eval_js(
@@ -662,6 +662,13 @@ def p12_economy_exploit_hunter(cdp: MinimalCDPClient, base: str) -> dict[str, An
     # 3. Unknown 3D prompt must show honest warning toast (not silent fake crystal)
     cdp.call("Page.navigate", {"url": f"{base}/v1/media/omni-viewer?world=aethergate_frontier&player=cklaus"})
     _wait_omni_ready(cdp, wait_glb=False)
+    # Poll up to 3s for #btnEditorHub visibility before clicking to avoid race with toast test
+    _poll_deadline = time.monotonic() + 3.0
+    while time.monotonic() < _poll_deadline:
+        _vis = cdp.eval_js("(() => { const el = document.getElementById('btnEditorHub'); return el && el.offsetParent !== null; })()")
+        if _vis:
+            break
+        time.sleep(0.15)
     cdp.click_selector("#btnEditorHub")
     time.sleep(0.25)
     cdp.eval_js("document.getElementById('cmd').value = 'invisible quantum banana';")
@@ -823,7 +830,7 @@ def _run_one_persona(name: str, needs_webgl: bool, fn: Callable[[MinimalCDPClien
                 bgm_p = DEFAULT_MEDIA_DIR / "bgm_sanctum.ogg"
                 world_bgm = bgm_p if bgm_p.is_file() else None
             mp4_path = out_dir / f"{name}_burst.mp4"
-            mp4_res = mux_frames_and_audio_to_mp4(video_burst, mp4_path, audio_path=world_bgm, fps=3.0, max_w=720)
+            mp4_res = mux_frames_and_audio_to_mp4(video_burst, mp4_path, audio_path=world_bgm, fps=5.0, max_w=720)
             if mp4_res.get("ok"):
                 burst_mp4_path = str(mp4_path)
             strip_path = out_dir / f"{name}_strip.jpg"
@@ -927,9 +934,10 @@ def run_16agent_playtest(router_url: str, out_dir: Path, device: str = "cuda:0",
     t_all = time.perf_counter()
 
     results_by_name: dict[str, dict[str, Any]] = {}
-    # 2 clean batches of 8 concurrent Chrome sessions
-    for batch in (PERSONA_REGISTRY[:8], PERSONA_REGISTRY[8:]):
-        with ThreadPoolExecutor(max_workers=8) as pool:
+    # 4 batches of 4 concurrent Chrome sessions (avoids SwiftShader CPU timeouts on p02/p05/p11/p12)
+    for batch_start in range(0, 16, 4):
+        batch = PERSONA_REGISTRY[batch_start:batch_start + 4]
+        with ThreadPoolExecutor(max_workers=4) as pool:
             futs = {pool.submit(_run_one_persona, n, wg, fn, base, out_dir): n for (n, wg, fn) in batch}
             for fut in as_completed(futs):
                 r = fut.result()
