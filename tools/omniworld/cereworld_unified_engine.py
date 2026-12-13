@@ -1063,7 +1063,7 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
     <div class="stat-row"><span>FPS / Triangles</span><span id="perfStat">60 fps</span></div>
     <div class="stat-row"><span>Active Zone</span><span id="zoneStat">Emerald Sanctum</span></div>
     <div class="stat-row"><span>Entities</span><span id="entStat">0</span></div>
-    <div class="stat-row"><span>WorldPack</span><select id="worldSel" onchange="switchWorldPack(this.value)" style="background:#081624;color:#4fffe0;border:1px solid rgba(46,232,200,.35);border-radius:5px;font-size:10px;padding:2px 5px;max-width:140px;"><option value="aethergate_frontier">Aethergate Frontier</option><option value="sunset_speedway">Sunset Speedway</option><option value="zen_sanctuary">Zen Sanctuary</option></select></div>
+    <div class="stat-row"><span>WorldPack</span><select id="worldSel" onchange="switchWorldPack(this.value)" style="background:#081624;color:#4fffe0;border:1px solid rgba(46,232,200,.35);border-radius:5px;font-size:10px;padding:2px 5px;max-width:140px;"><option value="aethergate_frontier">Aethergate Frontier</option><option value="sunset_speedway">Sunset Speedway</option><option value="zen_sanctuary">Zen Sanctuary</option><option value="taste_arena">Taste Arena (Hot or Not)</option></select></div>
     <div class="stat-row"><span>A/B Cohort</span><span id="worldExpStat" style="color:#fcd34d;font-size:10px;">default</span></div>
     <div id="usda" style="color:#93c5fd;margin-top:5px;">OpenUSD: live</div>
     <div class="merkle" id="merkle">Merkle: syncing...</div>
@@ -1106,6 +1106,41 @@ body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-ev
 <div id="prompt" style="display:none">
   <input id="cmd" type="text" placeholder="Add to 3D world: 'red sports car', 'my avatar Mel', 'house', 'tree', 'portal', 'boat', 'fountain', 'tower'..." />
   <button id="btnBuild3D" onclick="sendCmd()">Build in 3D</button>
+</div>
+<div id="tasteArenaPanel" style="display:none;position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:26;width:min(920px,95vw);background:rgba(7,12,22,0.90);backdrop-filter:blur(10px);border:1px solid rgba(251,191,36,0.52);border-radius:14px;padding:10px 14px;color:#f8fafc;box-shadow:0 12px 32px rgba(0,0,0,0.68);font-family:Inter,system-ui,sans-serif;">
+  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span style="font-weight:800;font-size:13px;letter-spacing:.06em;color:#fde68a;">TASTE ARENA · 3D HOT OR NOT &amp; A/B STUDIO</span>
+      <span id="taRankStat" style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:rgba(251,191,36,0.16);border:1px solid rgba(251,191,36,0.45);color:#fef08a;">Apprentice Taster · 0g · 0 XP</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+      <button type="button" class="ta-btn" data-cat="soundtrack" onclick="tasteArenaSetCategory('soundtrack')" style="background:#0f1d34;color:#e2e8f0;border:1px solid rgba(56,189,248,.45);border-radius:7px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">🎵 Soundtracks</button>
+      <button type="button" class="ta-btn" data-cat="character" onclick="tasteArenaSetCategory('character')" style="background:#0f1d34;color:#e2e8f0;border:1px solid rgba(251,191,36,.45);border-radius:7px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">🧑 Characters (2-4)</button>
+      <button type="button" class="ta-btn" data-cat="prop_landmark" onclick="tasteArenaSetCategory('prop_landmark')" style="background:#0f1d34;color:#e2e8f0;border:1px solid rgba(52,211,153,.45);border-radius:7px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">🏛️ Landmarks</button>
+      <button type="button" class="ta-btn" data-cat="vfx_style" onclick="tasteArenaSetCategory('vfx_style')" style="background:#0f1d34;color:#e2e8f0;border:1px solid rgba(244,114,182,.45);border-radius:7px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">✨ VFX/Style</button>
+    </div>
+  </div>
+  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      <button type="button" onclick="tasteArenaSetMode('ab')" style="background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,.4);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;">Compare 2 (A/B)</button>
+      <button type="button" onclick="tasteArenaSetMode('showdown4')" style="background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,.4);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;">4-Way Showdown</button>
+      <button type="button" onclick="tasteArenaSetMode('hot_or_not')" style="background:#1e293b;color:#f8fafc;border:1px solid rgba(249,115,22,.5);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;">🔥 Hot or Not</button>
+      <select id="taTargetBiome" onchange="tasteArenaSetBiome(this.value)" style="background:#0b1526;color:#fde68a;border:1px solid rgba(251,191,36,.45);border-radius:6px;padding:3px 7px;font-size:11px;font-weight:700;">
+        <option value="aethergate_frontier">Target: Aethergate (RPG)</option>
+        <option value="sunset_speedway">Target: Speedway (Racing)</option>
+        <option value="zen_sanctuary">Target: Zen Sanctuary (Ghibli)</option>
+        <option value="obsidian_arena">Target: Obsidian Arena (Boss)</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <input id="taReasonInput" type="text" placeholder="Optional quick taste note (e.g. 'fits Zen mood', 'crisp silhouette')..." style="background:#0b1526;color:#f8fafc;border:1px solid rgba(148,163,184,.35);border-radius:6px;padding:4px 8px;font-size:11px;width:230px;" />
+      <button type="button" onclick="tasteArenaToggleLeaderboard()" style="background:rgba(251,191,36,0.18);color:#fde68a;border:1px solid rgba(251,191,36,.5);border-radius:6px;padding:4px 9px;font-size:11px;font-weight:700;cursor:pointer;">🏆 Elo Board</button>
+      <button type="button" onclick="tasteArenaNextDuel()" style="background:#0284c7;color:#fff;border:none;border-radius:6px;padding:4px 9px;font-size:11px;font-weight:700;cursor:pointer;">Next Duel ↻</button>
+    </div>
+  </div>
+  <div id="taQuestion" style="font-size:12px;font-weight:700;color:#bae6fd;margin-bottom:7px;">Loading Taste Arena duel...</div>
+  <div id="taCards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;"></div>
+  <div id="taLeaderboard" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid rgba(148,163,184,.25);max-height:140px;overflow-y:auto;font-size:11px;color:#cbd5e1;"></div>
 </div>
 """
     from cereworld_three_pbr_renderer import render_three_pbr_engine_js, render_three_pbr_importmap_html

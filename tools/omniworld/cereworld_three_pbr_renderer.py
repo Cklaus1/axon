@@ -1270,8 +1270,8 @@ const townNpcs = [
 for (const n of townNpcs) {
   n.y = groundHeightAt(n.x, n.z);
   n.rig.position.set(n.x, n.y, n.z);
-  // Keep Zen Sanctuary peaceful & uncluttered (hide medieval roaming knights there)
-  n.rig.visible = (_initWorldId !== 'zen_sanctuary');
+  // Keep Zen Sanctuary & Taste Arena peaceful & uncluttered (hide medieval roaming knights there)
+  n.rig.visible = (_initWorldId !== 'zen_sanctuary' && _initWorldId !== 'taste_arena');
   scene.add(n.rig);
   loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }
@@ -1849,22 +1849,23 @@ scene.add(arenaGroup);
   }
 }
 
-// Diegetic 3D World-Travel Portals (3 Aether Gateways in ONLY 2 instanced draw calls!)
+// Diegetic 3D World-Travel Portals (4 Aether Gateways in ONLY 2 instanced draw calls!)
 window.__cerePortals = [
   { id: 'portal_speedway', target: 'sunset_speedway', x: -13.5, z: -9.5, rotY: 0.65, hex: 0xf59e0b, label: 'Sunset Speedway' },
   { id: 'portal_zen', target: 'zen_sanctuary', x: 13.5, z: -9.5, rotY: -0.65, hex: 0xf472b6, label: 'Zen Sanctuary' },
   { id: 'portal_rift', target: 'wfc_dungeon', x: 0.0, z: -15.5, rotY: 0.0, hex: 0xa855f7, label: 'Sunken Rift Dungeon' },
+  { id: 'portal_taste', target: 'taste_arena', x: 0.0, z: 11.2, rotY: Math.PI, hex: 0xfbbf24, label: 'Taste Arena (Hot or Not)' },
 ];
 if (_initWorldId === 'aethergate_frontier') {
   const pArchInst = new THREE.InstancedMesh(
     new THREE.TorusGeometry(1.45, 0.16, 10, 24, Math.PI),
     new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x1e293b, emissiveIntensity: 0.3, roughness: 0.65, metalness: 0.45 }),
-    3
+    4
   );
   const pCoreInst = new THREE.InstancedMesh(
     new THREE.PlaneGeometry(0.9, 2.6),
     new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
-    3
+    4
   );
   const pd = new THREE.Object3D();
   const pc = new THREE.Color();
@@ -2181,6 +2182,246 @@ let autoOrbit = false;
 const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
+// Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
+if (_initWorldId === 'taste_arena') {
+  target = [0, 1.85, -1.6]; goalTarget = [0, 1.85, -1.6]; dist = 11.4; pitch = 0.18; yaw = 0.0;
+  if (typeof melGroup !== 'undefined' && melGroup) melGroup.visible = false;
+  if (typeof playerGroup !== 'undefined' && playerGroup) playerGroup.visible = false;
+  if (typeof bossGroup !== 'undefined' && bossGroup) bossGroup.visible = false;
+  const stageGroup = new THREE.Group();
+  const baseY = groundHeightAt(0, -1.6);
+  const dais = new THREE.Mesh(
+    new THREE.CylinderGeometry(8.8, 9.4, 0.38, 48),
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.28, metalness: 0.65 })
+  );
+  dais.position.set(0, baseY + 0.19, -1.6);
+  dais.receiveShadow = true;
+  const goldTrim = new THREE.Mesh(
+    new THREE.TorusGeometry(8.75, 0.08, 12, 64),
+    new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.9 })
+  );
+  goldTrim.rotation.x = Math.PI / 2;
+  goldTrim.position.set(0, baseY + 0.40, -1.6);
+  const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);
+  studioKey.position.set(4.5, baseY + 7.5, 4.5);
+  const studioFill = new THREE.PointLight(0x38bdf8, 2.2, 26);
+  studioFill.position.set(-5.5, baseY + 5.5, 3.5);
+  const studioRim = new THREE.PointLight(0xfbbf24, 2.4, 26);
+  studioRim.position.set(0, baseY + 6.0, -7.5);
+  stageGroup.add(dais, goldTrim, studioKey, studioFill, studioRim);
+  const pedestalsGroup = new THREE.Group();
+  stageGroup.add(pedestalsGroup);
+  scene.add(stageGroup);
+
+  const taState = {
+    category: 'character',
+    target_biome: 'aethergate_frontier',
+    mode: 'showdown4',
+    duel: null,
+    audioEl: null,
+    playingSlot: '',
+    turntables: [],
+  };
+  window.__cereTasteStage = { stageGroup, pedestalsGroup, baseY, taState };
+
+  function _clearPedestals() {
+    while (pedestalsGroup.children.length) {
+      pedestalsGroup.remove(pedestalsGroup.children[0]);
+    }
+    taState.turntables = [];
+  }
+
+  window.loadTasteArenaDuel = function(duel) {
+    taState.duel = duel;
+    _clearPedestals();
+    const opts = (duel && duel.options) || [];
+    const n = opts.length;
+    const xs = n === 1 ? [0] : (n === 2 ? [-2.7, 2.7] : (n === 3 ? [-3.6, 0, 3.6] : [-4.6, -1.55, 1.55, 4.6]));
+    const slotHex = [0x38bdf8, 0xfbbf24, 0x34d399, 0xf472b6];
+    opts.forEach((opt, i) => {
+      const px = xs[i] !== undefined ? xs[i] : 0;
+      const pz = -1.6 + (n === 4 ? (i === 0 || i === 3 ? 0.55 : -0.35) : 0);
+      const col = slotHex[i % slotHex.length];
+      const ped = new THREE.Group();
+      ped.position.set(px, baseY + 0.38, pz);
+      const plinth = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.18, 1.32, 0.34, 32),
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.32, metalness: 0.72 })
+      );
+      plinth.position.y = 0.17;
+      plinth.receiveShadow = true;
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(1.22, 0.045, 10, 48),
+        new THREE.MeshBasicMaterial({ color: col })
+      );
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.35;
+      const pivot = new THREE.Group();
+      pivot.position.y = 0.36;
+      ped.add(plinth, ring, pivot);
+      pedestalsGroup.add(ped);
+      taState.turntables.push({ pivot, ring, slot: opt.slot, kind: opt.media_type });
+
+      if (opt.media_type === 'glb' && opt.media_url && typeof gltfLoader !== 'undefined') {
+        const sep = opt.media_url.indexOf('?') >= 0 ? '&' : '?';
+        gltfLoader.load(opt.media_url + sep + 'v=' + _GLB_VER, (gltf) => {
+          const m = gltf.scene;
+          const b = new THREE.Box3().setFromObject(m);
+          const sz = b.getSize(new THREE.Vector3());
+          const s = 2.45 / Math.max(0.15, sz.y);
+          m.scale.setScalar(s);
+          b.setFromObject(m);
+          const ctr = b.getCenter(new THREE.Vector3());
+          m.position.set(-ctr.x, -b.min.y, -ctr.z);
+          m.traverse((o) => {
+            if (o.isMesh) {
+              o.castShadow = true; o.receiveShadow = true;
+              if (o.material) o.material.envMapIntensity = 1.25;
+            }
+          });
+          pivot.add(m);
+        }, undefined, () => {});
+      } else {
+        // Glowing animated equalizer crystal orb for Soundtracks / VFX showcases
+        const orb = new THREE.Mesh(
+          new THREE.IcosahedronGeometry(0.72, 2),
+          new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.75, roughness: 0.2, metalness: 0.85, wireframe: opt.media_type === 'audio' })
+        );
+        orb.position.y = 1.35;
+        const halo = new THREE.Mesh(
+          new THREE.TorusGeometry(0.95, 0.04, 10, 36),
+          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85 })
+        );
+        halo.position.y = 1.35;
+        pivot.add(orb, halo);
+      }
+    });
+    _renderTasteArenaHud(duel);
+  };
+
+  function _escHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function _renderTasteArenaHud(duel) {
+    const qEl = document.getElementById('taQuestion');
+    const cEl = document.getElementById('taCards');
+    if (qEl) qEl.textContent = (duel && duel.prompt_question) || 'Taste Arena Ready';
+    if (!cEl) return;
+    const opts = (duel && duel.options) || [];
+    const isHon = duel && duel.mode === 'hot_or_not';
+    cEl.innerHTML = opts.map((o) => {
+      const meta = o.bpm_band ? (o.bpm_band + ' · ' + (o.instruments || '')) : (o.role || (o.style_tags || []).join(', '));
+      const listenBtn = o.media_type === 'audio'
+        ? `<button type="button" onclick="tasteArenaPlayAudio('${_escHtml(o.media_url)}','${_escHtml(o.slot)}')" style="background:#0ea5e9;color:#fff;border:none;border-radius:6px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">▶ Listen ${o.slot}</button>`
+        : '';
+      const voteBtns = isHon
+        ? `<button type="button" onclick="tasteArenaVote('${_escHtml(o.id)}','hot')" style="flex:1;background:#16a34a;color:#fff;border:none;border-radius:6px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">🔥 HOT (Fits!)</button><button type="button" onclick="tasteArenaVote('${_escHtml(o.id)}','not')" style="flex:1;background:#dc2626;color:#fff;border:none;border-radius:6px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">❄️ NOT</button>`
+        : `<button type="button" onclick="tasteArenaVote('${_escHtml(o.id)}','')" style="flex:1;background:linear-gradient(90deg,#f59e0b,#eab308);color:#0f172a;border:none;border-radius:6px;padding:5px 8px;font-size:11px;font-weight:900;cursor:pointer;">★ Pick Option ${_escHtml(o.slot)}</button>`;
+      return `<div style="background:rgba(15,23,42,0.88);border:1px solid ${o.accent_hex || '#fbbf24'}66;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:5px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-weight:800;font-size:12px;color:${o.accent_hex || '#fde68a'};">[${_escHtml(o.slot)}] ${_escHtml(o.label)}</span>
+          <span style="font-size:10px;color:#94a3b8;font-weight:700;">Elo ${Math.round(o.elo || 1500)}</span>
+        </div>
+        <div style="font-size:10px;color:#cbd5e1;line-height:1.3;">${_escHtml(meta)}</div>
+        <div style="display:flex;gap:6px;margin-top:2px;">${listenBtn}${voteBtns}</div>
+      </div>`;
+    }).join('');
+  }
+
+  window.tasteArenaPlayAudio = function(url, slot) {
+    try {
+      if (taState.audioEl) { taState.audioEl.pause(); taState.audioEl = null; }
+      const a = new Audio(url);
+      a.loop = true; a.volume = 0.72;
+      a.play().catch(() => {});
+      taState.audioEl = a;
+      taState.playingSlot = slot;
+      if (typeof showToast === 'function') showToast('🎵 Playing Option ' + slot + ' soundtrack...', { duration: 1800 });
+    } catch (_) {}
+  };
+
+  window.tasteArenaNextDuel = async function() {
+    try {
+      const q = `/v1/taste-arena/duels?category=${encodeURIComponent(taState.category)}&biome=${encodeURIComponent(taState.target_biome)}&mode=${encodeURIComponent(taState.mode)}`;
+      const r = await fetch(q);
+      if (r.ok) {
+        const d = await r.json();
+        window.loadTasteArenaDuel(d);
+      }
+    } catch (_) {}
+  };
+
+  window.tasteArenaSetCategory = function(cat) {
+    taState.category = cat;
+    if (cat === 'soundtrack' && taState.mode === 'showdown4') taState.mode = 'ab';
+    window.tasteArenaNextDuel();
+  };
+  window.tasteArenaSetMode = function(mode) { taState.mode = mode; window.tasteArenaNextDuel(); };
+  window.tasteArenaSetBiome = function(bio) { taState.target_biome = bio; window.tasteArenaNextDuel(); };
+
+  window.tasteArenaVote = async function(winnerId, hotVerdict) {
+    const duel = taState.duel;
+    if (!duel) return;
+    const reasonEl = document.getElementById('taReasonInput');
+    const reason = reasonEl ? reasonEl.value.trim() : '';
+    const optIds = (duel.options || []).map((o) => o.id);
+    try {
+      const r = await fetch('/v1/taste-arena/vote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          category: duel.category,
+          target_biome: duel.target_biome,
+          option_ids: optIds,
+          winner_id: winnerId,
+          mode: duel.mode,
+          hot_verdict: hotVerdict || '',
+          reason,
+          voter: typeof activePlayerId !== 'undefined' ? activePlayerId : 'cklaus',
+        }),
+      });
+      if (r.ok) {
+        const res = await r.json();
+        const ps = res.player_stats || {};
+        const rk = document.getElementById('taRankStat');
+        if (rk) rk.textContent = `${ps.critic_rank || 'Apprentice Taster'} · ${ps.gold_earned || 0}g · ${ps.xp_earned || 0} XP · Streak ${ps.streak || 0}`;
+        if (reasonEl) reasonEl.value = '';
+        if (typeof showToast === 'function') showToast(`★ Taste Vote Saved! +${(res.reward || {}).gold || 25}g · +${(res.reward || {}).xp || 40} XP (TKG Edges: ${res.world_fit_total_edges || 0})`, { duration: 2400 });
+        window.tasteArenaNextDuel();
+      }
+    } catch (_) {}
+  };
+
+  window.tasteArenaToggleLeaderboard = async function() {
+    const lb = document.getElementById('taLeaderboard');
+    if (!lb) return;
+    const show = lb.style.display === 'none';
+    lb.style.display = show ? 'block' : 'none';
+    if (!show) return;
+    try {
+      const r = await fetch(`/v1/taste-arena/leaderboard?biome=${encodeURIComponent(taState.target_biome)}&category=${encodeURIComponent(taState.category)}&voter=${encodeURIComponent(typeof activePlayerId !== 'undefined' ? activePlayerId : 'cklaus')}`);
+      if (r.ok) {
+        const d = await r.json();
+        const rows = (d.leaderboard || []).slice(0, 8).map((e, i) =>
+          `<div style="display:flex;justify-content:space-between;padding:2px 0;"><span>#${i + 1} <b>${_escHtml(e.asset)}</b> (${_escHtml(e.target_biome)})</span><span style="color:#fde68a;">Elo ${e.elo} (${e.wins}W-${e.losses}L)</span></div>`
+        ).join('');
+        lb.innerHTML = rows || '<div>Vote on a duel above to populate the live Bradley-Terry Elo Leaderboard!</div>';
+      }
+    } catch (_) {}
+  };
+
+  window.__tasteArenaInit = function() {
+    const p = document.getElementById('tasteArenaPanel');
+    if (p) p.style.display = 'block';
+    const dock = document.getElementById('actionDock');
+    if (dock) dock.style.display = 'none';
+    const pill = document.getElementById('gameHudPill');
+    if (pill) pill.style.display = 'none';
+    window.tasteArenaNextDuel();
+  };
+  setTimeout(() => { if (window.__tasteArenaInit) window.__tasteArenaInit(); }, 180);
+}
 
 const ROOMS = {
   sanctum:     { name: 'Emerald Sanctum',       t: [0, 2.5, 0.6],   d: 18.6, y: 0.08, p: 0.14, px: -2.2, pz: 5.4 },
@@ -4831,6 +5072,13 @@ function animate(now){
     }
     if (window.__cereZenGlbMounted.torii && window.__cereZenPrimitiveRefs.torii && window.__cereZenPrimitiveRefs.torii.visible) {
       window.__cereZenPrimitiveRefs.torii.visible = false;
+    }
+  }
+  // Wave 33B: gently rotate live Taste Arena 360-degree showcase turntables
+  if (_initWorldId === 'taste_arena' && window.__cereTasteStage && window.__cereTasteStage.taState) {
+    const tts = window.__cereTasteStage.taState.turntables || [];
+    for (let ti = 0; ti < tts.length; ti++) {
+      if (tts[ti].pivot) tts[ti].pivot.rotation.y += dt * (tts[ti].kind === 'audio' ? 0.95 : 0.42);
     }
   }
   const rState = getActiveRaceState();

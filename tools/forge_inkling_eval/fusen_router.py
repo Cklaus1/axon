@@ -10676,6 +10676,9 @@ def make_handler(engine: FusenRouterEngine):
                         media_url_or_b64=str(body.get("url") or body.get("audio_url") or body.get("audio_b64") or ""),
                         kind=str(body.get("kind") or "auto"),
                         mode=str(body.get("mode") or "fast"),
+                        image_url_or_b64=body.get('image_url_or_b64') or body.get('image_b64'),
+                        target_biome=body.get('target_biome'),
+                        asset_id=body.get('asset_id') or body.get('filename')
                     )
                     self._send(200, "application/json", json.dumps(res).encode("utf-8"))
                 except SpecialistSafetyError as exc:
