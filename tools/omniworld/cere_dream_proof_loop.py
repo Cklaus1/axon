@@ -110,29 +110,61 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 30.0,
 # Phase 1: DREAM — harvest TKG, generate inductive-proof candidates
 # ---------------------------------------------------------------------------
 
-def dream(harvest_limit: int = 200, seed: int = 7) -> list[dict[str, Any]]:
+DREAM_LOCAL_MIRROR = "/tmp/cere_tkg_v2_math_mirror.sqlite"
+
+
+def _ensure_math_mirror(force: bool = False) -> str:
+    """Mirror the mathematics slice of the NAS TKG v2 into /tmp.
+
+    The NAS sqlite takes ~2s per full scan; the dream harvest only needs the
+    `domain='mathematics' AND verification_status='verified'` rows. Mirroring
+    once per day turns 5 NAS queries into one local query (~ms).
+    """
+    mirror = Path(DREAM_LOCAL_MIRROR)
+    if mirror.exists() and not force:
+        age_h = (time.time() - mirror.stat().st_mtime) / 3600.0
+        if age_h < 24.0:
+            return str(mirror)
     db = sqlite3.connect(NAS_TKG_V2)
     cur = db.cursor()
-    
-    # First, try to get facts from the required subdomains specifically
+    rows = cur.execute(
+        "SELECT subdomain, subject, object FROM knowledge_assets "
+        "WHERE domain='mathematics' AND verification_status='verified'").fetchall()
+    db.close()
+    if mirror.exists():
+        mirror.unlink()
+    mdb = sqlite3.connect(str(mirror))
+    mdb.execute("CREATE TABLE knowledge_assets (subdomain TEXT, subject TEXT, object TEXT)")
+    mdb.executemany("INSERT INTO knowledge_assets VALUES (?,?,?)", rows)
+    mdb.commit()
+    mdb.close()
+    return str(mirror)
+
+
+def dream(harvest_limit: int = 200, seed: int = 7) -> list[dict[str, Any]]:
+    try:
+        db_path = _ensure_math_mirror()
+    except Exception:
+        db_path = NAS_TKG_V2
+    db = sqlite3.connect(db_path)
+    cur = db.cursor()
+
+    # Single query: required subdomains first, then random fill — all local.
     required_subdomains = ["number_theory", "algebra", "inequalities", "general_math"]
-    rows = []
-    
+    rows: list[tuple[str, str, str]] = []
     for subdomain in required_subdomains:
         cur.execute(
             "SELECT subdomain, subject, object FROM knowledge_assets "
-            "WHERE domain='mathematics' AND verification_status='verified' AND subdomain=? "
-            "ORDER BY RANDOM() LIMIT ?", (subdomain, harvest_limit // len(required_subdomains)))
+            "WHERE subdomain=? ORDER BY RANDOM() LIMIT ?",
+            (subdomain, harvest_limit // len(required_subdomains)))
         rows.extend(cur.fetchall())
-    
-    # If we still don't have enough, fill with random facts
+
     if len(rows) < harvest_limit:
         cur.execute(
             "SELECT subdomain, subject, object FROM knowledge_assets "
-            "WHERE domain='mathematics' AND verification_status='verified' "
             "ORDER BY RANDOM() LIMIT ?", (harvest_limit - len(rows),))
         rows.extend(cur.fetchall())
-    
+
     db.close()
 
     by_sub: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -781,10 +813,14 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                         "difficulty": difficulty,
                     }
 
-            # Corpus retrieval fallback
-            from cere_tactic_policy import prove_with_policy
-            with _batch_lock:
-                res = prove_with_policy(policy, goal, k=policy_k)
+            # Corpus retrieval: prefer the precomputed cross-goal batch;
+            # fall back to the per-goal path when the batch missed this goal.
+            if goal in policy_batch_results:
+                res = policy_batch_results[goal]
+            else:
+                from cere_tactic_policy import prove_with_policy
+                with _batch_lock:
+                    res = prove_with_policy(policy, goal, k=policy_k)
             if res["proved"]:
                 try:
                     cache_proof(goal, res["tactic_proof"])
@@ -806,20 +842,30 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                 pass
             return None
 
-        # Cross-goal auto-search batching: pack the full (goal x tactic)
-        # matrix into ONE lean invocation per mathlib mode instead of one
-        # process per goal (~2s each, mathlib goals pay import overhead).
+        # Cross-goal batching: pack the full (goal x tactic) auto-search
+        # matrix AND the (goal x proposal) corpus-retrieval matrix into few
+        # lean invocations instead of one process per goal per stage (~2s
+        # each; mathlib goals pay `import Mathlib` elaboration every time).
+        _pending_goals = [r.get("formal_goal", "") for r in sampled if r.get("formal_goal")]
+        _pending_goals = [g for g in _pending_goals if _sha256(g)[:32] not in cached_goals]
         auto_batch_results: dict[str, dict[str, Any]] = {}
-        if use_auto_search:
+        policy_batch_results: dict[str, dict[str, Any]] = {}
+        if use_auto_search and _pending_goals:
             try:
                 from cere_tactic_policy import try_auto_tactics_batched
-                _auto_goals = [r.get("formal_goal", "") for r in sampled if r.get("formal_goal")]
-                # Only batch goals that are not cache hits.
-                _auto_goals = [g for g in _auto_goals if _sha256(g)[:32] not in cached_goals]
-                if _auto_goals:
-                    auto_batch_results = try_auto_tactics_batched(_auto_goals, per_tactic_timeout=5.0)
+                auto_batch_results = try_auto_tactics_batched(_pending_goals, per_tactic_timeout=5.0)
             except Exception:
                 auto_batch_results = {}
+        if policy is not None and _pending_goals:
+            # Only goals the auto-search did NOT prove need corpus retrieval.
+            _corpus_goals = [g for g in _pending_goals
+                             if not auto_batch_results.get(g, {}).get("proved")]
+            if _corpus_goals:
+                try:
+                    from cere_tactic_policy import prove_with_policy_batched
+                    policy_batch_results = prove_with_policy_batched(policy, _corpus_goals, k=policy_k)
+                except Exception:
+                    policy_batch_results = {}
 
         # Run PATH A records in parallel; every call site is timeout-bounded,
         # so a hung goal cannot stall the loop. Kernel batch checks are

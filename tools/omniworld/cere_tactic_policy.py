@@ -576,6 +576,58 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
             "proposals_tried": len(proposals)}
 
 
+def prove_with_policy_batched(policy: "TacticPolicy", goals: list[str], k: int = 6,
+                              per_item_timeout: float = 20.0) -> dict[str, dict[str, Any]]:
+    """Batch corpus-retrieval verification across MANY goals in few lean calls.
+
+    Each goal contributes up to k proposal theorems; all of them are packed
+    into the batch checker (which groups by mathlib mode), so N goals cost
+    ~2 lean invocations instead of N*2. Returns {goal: result} with the same
+    shape as `prove_with_policy` (first passing proposal wins per goal).
+    """
+    if not goals:
+        return {}
+    # Build the (goal, rank, ident, src, prop) matrix.
+    matrix: list[tuple[str, int, str, str, dict[str, Any]]] = []
+    for goal in goals:
+        proposals = policy.propose(goal, k=k)
+        ident = sanitize_ident(goal)
+        lemma_body = goal.strip()
+        if not re.search(r":=\s*by\s*$", lemma_body):
+            lemma_body = re.sub(r":=\s*by\s*sorry\s*$", "", lemma_body)
+            if not re.search(r":=\s*by\s*$", lemma_body):
+                lemma_body = lemma_body + " := by"
+        for rank, prop in enumerate(proposals):
+            prop_ident = f"{ident}__p{rank}_{_sha256(prop['tactic_proof'])[:6]}"
+            full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
+            matrix.append((goal, rank, prop_ident, full_src, prop))
+
+    results = batch_kernel_check([(m[2], m[3]) for m in matrix], timeout_s=per_item_timeout)
+
+    out: dict[str, dict[str, Any]] = {}
+    for (goal, rank, ident_c, full_src, prop), kr in zip(matrix, results):
+        if goal in out and out[goal].get("proved"):
+            continue  # a passing proposal already recorded for this goal
+        if kr["passed"] and goal not in out:
+            out[goal] = {
+                "proved": True,
+                "rank": rank,
+                "similarity": prop["similarity"],
+                "tactic_proof": prop["tactic_proof"],
+                "tactic_head": prop["tactic_head"],
+                "source_goal": prop["source_goal"],
+                "kernel_wall_ms": kr["wall_ms"],
+                "lean_source": full_src,
+            }
+        elif goal not in out:
+            out[goal] = {"proved": False, "reason": "all_proposals_rejected_by_kernel",
+                         "proposals_tried": 0}
+    for goal in goals:
+        out.setdefault(goal, {"proved": False, "reason": "no_similar_corpus_records",
+                              "proposals_tried": 0})
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Lean auto-search: try built-in tactics before corpus retrieval
 # ---------------------------------------------------------------------------
