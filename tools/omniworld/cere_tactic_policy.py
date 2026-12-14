@@ -283,17 +283,20 @@ class LeanBatchChecker:
                   for i in range(0, len(items), LEAN_BATCH_SIZE)]
         for ci, chunk in enumerate(chunks):
             f = td / f"batch_{int(time.time()*1000)}_{ci}_{os.getpid()}.lean"
-            # Each item's source may already carry `import` lines; only the
-            # first item's imports are kept (batch files share a preamble).
+            # Batch files share ONE preamble. If any item in the chunk carries
+            # an `import` line (or the checker is in mathlib mode), the whole
+            # batch gets `import Mathlib` — keeping only the first item's import
+            # made every later item fail with "unknown tactic" for mathlib-only
+            # tactics (ring/linarith/aesop/norm_num).
             preamble = ""
             bodies: list[str] = []
+            any_import = False
             for ident, src in chunk:
                 src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
-                if re.search(r"^\s*import\s", src, re.MULTILINE) and not preamble:
-                    preamble = src[:src.index(re.search(r"^\s*import", src, re.MULTILINE).group(0))]
-                    preamble += re.search(r"^\s*import[^\n]*\n", src, re.MULTILINE).group(0)
+                if re.search(r"^\s*import\s", src, re.MULTILINE):
+                    any_import = True
                 bodies.append(src_stripped.strip())
-            if self.use_mathlib and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
+            if (self.use_mathlib or any_import) and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
                 preamble = "import Mathlib\n\n" + preamble
             f.write_text(preamble + "\n\n".join(bodies) + "\n")
             # Map line numbers -> item indices.
@@ -556,6 +559,9 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
             lemma_body = re.sub(r":=\s*by\s*sorry\s*$", "", lemma_body)
             if not re.search(r":=\s*by\s*$", lemma_body):
                 lemma_body = lemma_body + " := by"
+        # Rename the declaration to the unique prop_ident (batch files must not
+        # contain duplicate declaration names).
+        lemma_body = re.sub(r"^(\s*(?:theorem|def|lemma))\s+\S+", rf"\1 {prop_ident}", lemma_body, count=1)
         full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
         candidates.append((rank, prop_ident, full_src, prop))
 
@@ -599,15 +605,20 @@ def prove_with_policy_batched(policy: "TacticPolicy", goals: list[str], k: int =
                 lemma_body = lemma_body + " := by"
         for rank, prop in enumerate(proposals):
             prop_ident = f"{ident}__p{rank}_{_sha256(prop['tactic_proof'])[:6]}"
-            full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
+            # Unique declaration name per proposal (duplicate names poison the batch).
+            src_body = re.sub(r"^(\s*(?:theorem|def|lemma))\s+\S+", rf"\1 {prop_ident}", lemma_body, count=1)
+            full_src = src_body + "\n  " + prop["tactic_proof"] + "\n"
             matrix.append((goal, rank, prop_ident, full_src, prop))
 
-    results = batch_kernel_check([(m[2], m[3]) for m in matrix], timeout_s=per_item_timeout)
+    # Scale batch timeout with matrix size (same rationale as auto-search).
+    _batch_timeout2 = min(300.0, max(30.0, per_item_timeout * len(matrix) / 4))
+    results = batch_kernel_check([(m[2], m[3]) for m in matrix], timeout_s=_batch_timeout2)
 
     out: dict[str, dict[str, Any]] = {}
+    # Two passes: passes first (first winning proposal per goal), then failures.
+    # Recording failures in the same pass would poison a goal on its first
+    # rejected proposal and skip later proposals that would prove it.
     for (goal, rank, ident_c, full_src, prop), kr in zip(matrix, results):
-        if goal in out and out[goal].get("proved"):
-            continue  # a passing proposal already recorded for this goal
         if kr["passed"] and goal not in out:
             out[goal] = {
                 "proved": True,
@@ -619,11 +630,8 @@ def prove_with_policy_batched(policy: "TacticPolicy", goals: list[str], k: int =
                 "kernel_wall_ms": kr["wall_ms"],
                 "lean_source": full_src,
             }
-        elif goal not in out:
-            out[goal] = {"proved": False, "reason": "all_proposals_rejected_by_kernel",
-                         "proposals_tried": 0}
     for goal in goals:
-        out.setdefault(goal, {"proved": False, "reason": "no_similar_corpus_records",
+        out.setdefault(goal, {"proved": False, "reason": "all_proposals_rejected_by_kernel",
                               "proposals_tried": 0})
     return out
 
@@ -675,7 +683,9 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float
         (f"{ident}__{ti}_{re.sub(r'[^A-Za-z0-9_]', '_', tactic)}", lemma_body + "\n  " + tactic + "\n")
         for ti, tactic in enumerate(AUTO_TACTICS)
     ]
-    per_tactic_timeout = max(3.0, min(timeout_s, overall_timeout_s / max(1, len(AUTO_TACTICS))))
+    # Batch timeout scales with batch size (mathlib import alone costs ~1.9s;
+    # a fixed per-tactic budget starves the batch). ~1.25s/item, floor 30s.
+    per_tactic_timeout = min(300.0, max(30.0, overall_timeout_s * len(sources) / 4))
     results = batch_kernel_check(sources, timeout_s=per_tactic_timeout)
     for tactic, kr in zip(AUTO_TACTICS, results):
         if kr["passed"]:
@@ -721,15 +731,28 @@ def try_auto_tactics_batched(goals: list[str], per_tactic_timeout: float = 5.0) 
             lemma_body += " := by"
         for ti, tactic in enumerate(AUTO_TACTICS):
             ident_t = f"{ident}__{ti}_{re.sub(r'[^A-Za-z0-9_]', '_', tactic)}"
-            items.append((ident_t, lemma_body + "\n  " + tactic + "\n"))
+            # Rename the theorem inside the source to the unique ident: every
+            # item in the batch file must declare a DISTINCT name or Lean
+            # rejects the whole file with "has already been declared".
+            src_body = re.sub(r"^(\s*theorem)\s+\S+", rf"\1 {ident_t}", lemma_body, count=1)
+            if src_body == lemma_body:
+                # def variant
+                src_body = re.sub(r"^(\s*def)\s+\S+", rf"\1 {ident_t}", lemma_body, count=1)
+            items.append((ident_t, src_body + "\n  " + tactic + "\n"))
             item_goal.append(goal)
             item_tactic.append(tactic)
-    results = batch_kernel_check(items, timeout_s=per_tactic_timeout)
+    # Batch timeout scales with batch size: a 95-item mathlib batch cannot fit
+    # in a single 5s budget (measured TIMEOUT at 5000ms). Allow ~1.25s/item,
+    # floor 30s, cap 300s.
+    _batch_timeout = min(300.0, max(30.0, per_tactic_timeout * len(items) / 4))
+    results = batch_kernel_check(items, timeout_s=_batch_timeout)
     out: dict[str, dict[str, Any]] = {}
+    # Two passes: first record every PASSING tactic (first win per goal), then
+    # fill failures. A single pass with setdefault-in-else poisons a goal the
+    # moment its first tactic fails, so later tactics that WOULD prove it are
+    # skipped by the `goal in out` guard.
     for goal, tactic, kr in zip(item_goal, item_tactic, results):
-        if goal in out:
-            continue  # first passing tactic wins per goal
-        if kr["passed"]:
+        if kr["passed"] and goal not in out:
             out[goal] = {
                 "proved": True,
                 "method": "auto_search",
@@ -737,12 +760,12 @@ def try_auto_tactics_batched(goals: list[str], per_tactic_timeout: float = 5.0) 
                 "kernel_wall_ms": kr["wall_ms"],
                 "lean_source": re.sub(r":=\s*by.*$", "", goal.strip()) + "\n  " + tactic + "\n",
             }
-        else:
-            out.setdefault(goal, {
-                "proved": False,
-                "method": "auto_search",
-                "reason": "all_auto_tactics_failed",
-            })
+    for goal in goals:
+        out.setdefault(goal, {
+            "proved": False,
+            "method": "auto_search",
+            "reason": "all_auto_tactics_failed",
+        })
     # Guarantee every input goal has an entry.
     for goal in goals:
         out.setdefault(goal, {"proved": False, "method": "auto_search",
