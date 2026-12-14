@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""ArchEvolve-Code RSI Domains: 10 additional model-family domains for operator evolution.
+"""ArchEvolve-Code RSI Domains: 13 additional model-family domains for operator evolution.
 
-Provides 20 specialized vectorized seed architectures (2 per domain) and fast,
-un-gameable PyTorch benchmarks across 10 RSI domains:
+Provides 26 specialized vectorized seed architectures (2 per domain) and fast,
+un-gameable PyTorch benchmarks across 13 RSI domains:
   - verifier   (Discriminative Critics & Process Reward Models; strictly causal)
   - surrogate  (Neural Arch / Hardware Cost Models; bidirectional feature graph)
   - router     (Contextual Bandits & Early-Exit Stopping Policies)
@@ -13,6 +13,9 @@ un-gameable PyTorch benchmarks across 10 RSI domains:
   - timeseries (Strictly-Causal Probabilistic Forecasting; strictly causal)
   - graph      (Message-Passing Node/Graph Property Prediction)
   - hypernet   (Fast-Weight / In-Context Adaptation)
+  - pde_field  (Fourier Neural Operator PDE Surrogates; non-causal)
+  - causal_uplift (DragonNet-style Causal Inference & Uplift Modeling)
+  - formal_prover (Symbolic Tactic-Selection Theorem Proving; strictly causal)
 
 Strictly CPU / GPU-0 only. Zero top-level circular imports with archevolve_code.
 """
@@ -38,10 +41,11 @@ import torch.nn.functional as F
 RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "verifier", "surrogate", "router", "encoder", "diffusion",
     "control", "codec", "timeseries", "graph", "hypernet",
+    "pde_field", "causal_uplift", "formal_prover",
 )
 
 # ---------------------------------------------------------------------------
-# 20 Specialized Seed Architectures (2 per domain)
+# 26 Specialized Seed Architectures (2 per domain)
 # ---------------------------------------------------------------------------
 
 RSI_SEED_SOURCES: Dict[str, str] = {
@@ -767,6 +771,221 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.35 * self.mlp(rot)
 ''',
 
+    # --- PDE_FIELD domain (is_causal=False: Fourier Neural Operator PDE surrogate) ---
+    "pde_fourier_spectral_fno": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + 1D Fourier Neural Operator spectral convolution along spatial axis T."""
+    operator_kind = "token_mixer"
+    domain_mode = "pde_field"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.wr = nn.Parameter(torch.randn(6, d_model, d_model) * 0.02)
+        self.wi = nn.Parameter(torch.randn(6, d_model, d_model) * 0.02)
+        self.bypass = nn.Linear(d_model, d_model, bias=True)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        xf = torch.fft.rfft(h.float(), dim=1)  # [B, T//2+1, D] complex
+        m = min(6, xf.shape[1])
+        real_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].real, self.wr[:m])
+        imag_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].imag, self.wi[:m])
+        out_ft = torch.zeros_like(xf)
+        out_ft[:, :m, :] = torch.complex(real_mix, imag_mix)
+        spectral_out = torch.fft.irfft(out_ft, n=T, dim=1).to(x.dtype)
+        bypass_out = self.bypass(h)
+        return x + 0.4 * (spectral_out + F.silu(bypass_out))
+''',
+
+    "pde_householder_conservation_conv": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + periodic wrap-around depthwise Conv1d + Householder rotation + zero-mean flux."""
+    operator_kind = "token_mixer"
+    domain_mode = "pde_field"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=0, groups=d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        # Periodic wrap-around: manually pad with wrap-around then conv (padding=0)
+        if T >= 2:
+            h_wrap = torch.cat([h[:, -2:, :], h, h[:, :2, :]], dim=1)
+        else:
+            h_wrap = F.pad(h.transpose(1, 2), (2, 2), mode="replicate").transpose(1, 2)
+        conv_out = self.conv(h_wrap.transpose(1, 2)).transpose(1, 2)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(conv_out.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(conv_out.dtype)
+        rot = conv_out - 2.0 * (conv_out * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        # Conservative flux: zero-mean update
+        delta = rot - rot.mean(dim=1, keepdim=True)
+        return x + 0.4 * delta
+''',
+
+    # --- CAUSAL_UPLIFT domain (is_causal=False: DragonNet-style causal inference) ---
+    "causal_dragonnet_propensity_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + bidirectional SDPA + deconfounded bottleneck + dual potential-outcome gated residual."""
+    operator_kind = "token_mixer"
+    domain_mode = "causal_uplift"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.bottleneck = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU())
+        self.outcome_gate = nn.Linear(d_model, d_model)
+        self.treatment_gate = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        H = self.n_heads
+        hd = D // H
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn_merged = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        # Deconfounded representation bottleneck
+        phi = self.bottleneck(attn_merged)
+        # Dual potential-outcome gated residual
+        y0_gate = torch.sigmoid(self.outcome_gate(phi))
+        y1_gate = torch.sigmoid(self.treatment_gate(phi))
+        fused = y0_gate * phi + y1_gate * attn_merged
+        return x + 0.4 * self.out_proj(fused)
+''',
+
+    "causal_householder_deconfounder": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + Householder orthogonal covariate projection + deconfounder gate + SwiGLU + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "causal_uplift"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.deconf_gate = nn.Parameter(torch.zeros(d_model))
+        self.swiglu_gate = nn.Linear(d_model, d_model)
+        self.swiglu_val = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(h.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(h.dtype)
+        rot = h - 2.0 * (h * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        # Confounder mean-centering gate
+        deconf = h - torch.sigmoid(self.deconf_gate) * h.mean(dim=1, keepdim=True)
+        # SwiGLU readout
+        gate = F.silu(self.swiglu_gate(deconf + rot))
+        val = self.swiglu_val(deconf + rot)
+        fused = gate * val
+        return x + 0.4 * self.out_proj(fused)
+''',
+
+    # --- FORMAL_PROVER domain (is_causal=True: symbolic tactic-selection theorem proving) ---
+    "prover_tree_belief_gru": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + GRU + strictly-causal prefix goal-stack summary + gated SwiGLU tactic belief."""
+    operator_kind = "token_mixer"
+    domain_mode = "formal_prover"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.goal_stack_proj = nn.Linear(d_model, d_model)
+        self.tactic_gate = nn.Linear(d_model, d_model)
+        self.tactic_val = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        # Strictly-causal prefix goal-stack summary via cumsum
+        steps = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        prefix_goal = torch.cumsum(gru_out, dim=1) / steps
+        goal_signal = self.goal_stack_proj(prefix_goal)
+        # Gated SwiGLU tactic belief residual
+        gate = F.silu(self.tactic_gate(gru_out + goal_signal))
+        val = self.tactic_val(gru_out + goal_signal)
+        fused = gate * val
+        return x + 0.4 * self.out_proj(fused)
+''',
+
+    "prover_householder_symbolic_gate": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + GRU + Householder rotation + strictly-causal step-progress gate + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "formal_prover"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.progress_proj = nn.Linear(d_model, d_model)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(gru_out.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(gru_out.dtype)
+        rot = gru_out - 2.0 * (gru_out * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        # Strictly-causal step-progress gate: shift h right by 1 position
+        h_prev = F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        progress_signal = self.progress_proj(h - h_prev)
+        progress_gate = torch.sigmoid(progress_signal)
+        return x + 0.35 * rot * progress_gate
+''',
+
 }
 
 
@@ -1029,8 +1248,122 @@ def _make_hypernet_batch(
     return support.to(device), W.to(device), (x_q.to(device), y_q.to(device))
 
 
+def _make_pde_field_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """1D periodic advection-diffusion PDE: predict u(x, dt) from initial condition u0.
+    in_dim=4 ([u0, sin(grid), cos(grid), nu]), out_dim=1.
+    Exact spectral evolution: exp(-(nu*k^2 + 1j*c*k)*dt) applied to rfft(u0).
+    """
+    T = seq_len
+    grid = torch.linspace(0.0, 2.0 * math.pi, T).unsqueeze(0).unsqueeze(-1)  # [1, T, 1]
+    # Batch of initial conditions
+    u0 = torch.randn(batch_size, T, 1, generator=gen)  # [B, T, 1]
+    nu = torch.rand(batch_size, 1, 1, generator=gen) * 0.1 + 0.01  # diffusion coefficient
+    c = torch.ones(batch_size, 1, 1) * 0.5  # advection speed
+    # Input: [u0, sin(grid), cos(grid), nu_broadcast]
+    sin_g = torch.sin(grid).expand(batch_size, T, 1)
+    cos_g = torch.cos(grid).expand(batch_size, T, 1)
+    nu_b = nu.expand(batch_size, T, 1)
+    x = torch.cat([u0, sin_g, cos_g, nu_b], dim=-1)  # [B, T, 4]
+    # Exact spectral solution in Fourier space
+    dt = 0.1
+    u0_flat = u0.squeeze(-1)  # [B, T]
+    U_hat = torch.fft.rfft(u0_flat, dim=-1)  # [B, T//2+1]
+    k = torch.fft.rfftfreq(T, d=1.0 / T).unsqueeze(0)  # [1, T//2+1] integer frequencies
+    # Decay factor: exp(-(nu*k^2 + i*c*k)*dt), shape [B, T//2+1]
+    decay = torch.exp(-(nu.squeeze(-1) * (k ** 2) + 1j * c.squeeze(-1) * k) * dt)
+    U_dt = U_hat * decay
+    u_dt = torch.fft.irfft(U_dt, n=T, dim=-1).unsqueeze(-1)  # [B, T, 1]
+    return x.to(device), u_dt.to(device)
+
+
+def _make_causal_uplift_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Confounded observational data with observed confounding (z depends on x_c).
+    T=8 covariate tokens, in_dim=6, out_dim=3 ([y0_hat, y1_hat, prop_logit]).
+    Returns (x_cov [B,T,6], y_obs [B], t [B], tau_true [B], z [B]).
+    """
+    T = seq_len  # 8
+    x_c = torch.randn(batch_size, T, 4, generator=gen)  # covariates [B, T, 4]
+    # Observed confounding: z is a function of x_c (not independent)
+    z = 0.5 * x_c[:, :, 0].mean(dim=-1) + 0.3 * x_c[:, :, 1].mean(dim=-1) + 0.1 * torch.randn(batch_size, generator=gen)
+    # Treatment probability driven by z
+    p_treat = torch.sigmoid(1.2 * z)
+    t = (torch.rand(batch_size, generator=gen) < p_treat).float()  # [B]
+    # Baseline outcome
+    y0 = 0.4 * z + 0.2 * x_c[:, :, 2].mean(dim=-1) + 0.1 * torch.randn(batch_size, generator=gen)
+    # True heterogeneous uplift
+    tau = 0.8 * x_c[:, 0, 0] - 0.6 * x_c[:, 1, 1] + 0.5 * torch.sin(x_c[:, 2, 2])
+    # Potential outcomes
+    y1 = y0 + tau
+    # Observed outcome (factual only)
+    y_obs = t * y1 + (1.0 - t) * y0
+    # Covariate tokens: [B, T, 4] + broadcast confounder proxy + pairwise interaction = in_dim=6 (NO treatment leakage!)
+    z_exp = z.view(batch_size, 1, 1).expand(batch_size, T, 1)
+    inter_feat = (x_c[:, :, 0:1] * x_c[:, :, 1:2]).clamp(-3.0, 3.0)
+    x_cov = torch.cat([x_c, z_exp, inter_feat], dim=-1)  # [B, T, 6]
+    return x_cov.to(device), y_obs.to(device), t.to(device), tau.to(device), z.to(device)
+
+
+def _make_formal_prover_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic symbolic-rewrite proof states with 6 tactics.
+    in_dim=12, out_dim=7 (6 tactic logits + 1 validity logit). T=12 proof steps.
+    6 rewrite rules: cancel, commute, factor, distribute, substitute, qed.
+    Returns (x [B,T,12], tactic_labels [B,T], valid_labels [B,T], kernel_rules [B,T]).
+    """
+    T = seq_len  # 12
+    n_tactics = 6
+    # Generate random algebraic expression vectors as proof state encodings
+    # Each state encodes an expression whose valid reducing tactic is deterministic
+    state_raw = torch.randn(batch_size, T, 8, generator=gen)
+    # Deterministic rule kernel: assign tactic based on state properties
+    # Rule 0 (cancel): if state[0] is large positive -> cancel
+    # Rule 1 (commute): if state[1] is large negative -> commute
+    # Rule 2 (factor): if state[2] has high variance -> factor
+    # Rule 3 (distribute): if state[3] is near zero -> distribute
+    # Rule 4 (substitute): if state[4] > threshold -> substitute
+    # Rule 5 (qed): if state[5] < threshold -> qed (final step)
+    tactic_labels = torch.zeros(batch_size, T, dtype=torch.long)
+    valid_labels = torch.ones(batch_size, T)
+    kernel_rules = torch.zeros(batch_size, T, dtype=torch.long)
+
+    for b in range(batch_size):
+        for t in range(T):
+            s = state_raw[b, t]
+            # Deterministic rule selection based on state features
+            if s[0] > 1.0:
+                rule = 0  # cancel
+            elif s[1] < -1.0:
+                rule = 1  # commute
+            elif float(s[2:5].var().item()) > 1.0:
+                rule = 2  # factor
+            elif abs(s[3]) < 0.3:
+                rule = 3  # distribute
+            elif s[4] > 0.5:
+                rule = 4  # substitute
+            else:
+                rule = 5  # qed
+            tactic_labels[b, t] = rule
+            kernel_rules[b, t] = rule
+            # Validity: all steps valid except some negative examples
+            valid_labels[b, t] = 1.0 if t < T - 1 else (1.0 if rule == 5 else 0.0)
+
+    # Input: state_raw [B, T, 8] + position encoding [B, T, 4] = in_dim=12
+    pos = torch.arange(T, dtype=torch.float32).unsqueeze(0).expand(batch_size, T)
+    pos_enc = torch.stack([
+        torch.sin(pos * 0.1), torch.cos(pos * 0.1),
+        torch.sin(pos * 0.3), torch.cos(pos * 0.3),
+    ], dim=-1)  # [B, T, 4]
+    x = torch.cat([state_raw, pos_enc], dim=-1)  # [B, T, 12]
+    return x.to(device), tactic_labels.to(device), valid_labels.to(device), kernel_rules.to(device)
+
+
 # ---------------------------------------------------------------------------
-# Unified 10-Domain Evaluator
+# Unified 13-Domain Evaluator
 # ---------------------------------------------------------------------------
 
 def eval_operator_rsi_domain(
@@ -1066,6 +1399,9 @@ def eval_operator_rsi_domain(
         "timeseries": (8, 3),   # 8-dim series -> 3 quantiles (P10, P50, P90)
         "graph": (12, 2),       # 4 node feat + 8 adj -> 2 node props
         "hypernet": (12, 32),   # 8 x + 4 y -> 32 (dW [8,4] flattened)
+        "pde_field": (4, 1),    # [u0, sin, cos, nu] -> u_dt
+        "causal_uplift": (6, 3), # covariates -> [y0_hat, y1_hat, prop_logit]
+        "formal_prover": (12, 7), # state -> 6 tactic logits + 1 validity
     }
     in_dim, out_dim = dims[domain]
     model = MiniRSIBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
@@ -1191,7 +1527,46 @@ def eval_operator_rsi_domain(
             y_pred = torch.bmm(x_q, dW)
             loss = F.mse_loss(y_pred, y_q)
 
-        else:  # diffusion (rectified flow velocity matching)
+        elif domain == "pde_field":
+            x_pde, u_dt = _make_pde_field_batch(batch_size, seq_len, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_pde, return_hidden=True)
+            else:
+                pred_seq = model(x_pde)
+            # pred_seq: [B, T, 1] -> predict u_dt
+            loss = F.mse_loss(pred_seq, u_dt) + 0.2 * (pred_seq.mean(dim=1) - u_dt.mean(dim=1)).pow(2).mean()
+
+        elif domain == "causal_uplift":
+            x_cov, y_obs, t_binary, tau_true, z_vals = _make_causal_uplift_batch(batch_size, seq_len, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_cov, return_hidden=True)
+            else:
+                pred_seq = model(x_cov)
+            # pred_seq: [B, T, 3] -> [y0_hat, y1_hat, prop_logit]
+            # Pool over T: take mean for outcome heads, last step for propensity
+            y0_hat = pred_seq[:, :, 0].mean(dim=1)  # [B]
+            y1_hat = pred_seq[:, :, 1].mean(dim=1)  # [B]
+            prop_logit = pred_seq[:, -1, 2]  # [B]
+            # Factual DragonNet loss (ONLY factual y_obs during training!)
+            y_pred_obs = t_binary * y1_hat + (1.0 - t_binary) * y0_hat
+            loss_outcome = F.mse_loss(y_pred_obs, y_obs)
+            loss_prop = F.binary_cross_entropy_with_logits(prop_logit, t_binary)
+            loss = loss_outcome + 0.5 * loss_prop
+
+        elif domain == "formal_prover":
+            x_prf, tactic_lbl, valid_lbl, kernel_rls = _make_formal_prover_batch(batch_size, seq_len, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_prf, return_hidden=True)
+            else:
+                pred_seq = model(x_prf)
+            # pred_seq: [B, T, 7] -> 6 tactic logits + 1 validity logit
+            tactic_logits = pred_seq[:, :, :6]  # [B, T, 6]
+            validity_logit = pred_seq[:, :, 6]  # [B, T]
+            loss_tactic = F.cross_entropy(tactic_logits.reshape(-1, 6), tactic_lbl.reshape(-1))
+            loss_valid = F.binary_cross_entropy_with_logits(validity_logit, valid_lbl)
+            loss = loss_tactic + 0.3 * loss_valid
+
+        elif domain == "diffusion":  # diffusion (rectified flow velocity matching)
             x0 = _make_diffusion_batch(batch_size, seq_len, 12, gen_tr, device)
             eps = torch.randn(batch_size, seq_len, 12, generator=gen_tr).to(device)
             t_val = torch.rand(batch_size, 1, 1, generator=gen_tr).to(device)
@@ -1214,7 +1589,14 @@ def eval_operator_rsi_domain(
     if device.type == "cuda":
         torch.cuda.synchronize()
     wall_s = max(1e-4, time.perf_counter() - t0)
-    seq_tokens = seq_len if domain in ("verifier", "diffusion", "control", "timeseries", "graph") else (16 if domain == "codec" else 12)
+    if domain in ("verifier", "diffusion", "control", "timeseries", "pde_field", "causal_uplift", "formal_prover"):
+        seq_tokens = seq_len
+    elif domain == "graph":
+        seq_tokens = 8  # 8 nodes
+    elif domain == "codec":
+        seq_tokens = 16
+    else:
+        seq_tokens = 12
     speed = (steps * batch_size * seq_tokens) / wall_s
 
     # Evaluation
@@ -1381,7 +1763,48 @@ def eval_operator_rsi_domain(
             primary_str = f"R2={adapt_r2:.3f} qmse={q_mse:.4f}"
             extra = {"adapt_r2": round(adapt_r2, 4), "q_mse": round(q_mse, 5)}
 
-        else:  # diffusion: compare 1-step vs 2-step parallel Euler flow denoising
+        elif domain == "pde_field":
+            x_ev, u_dt_ev = _make_pde_field_batch(batch_size, seq_len, gen_va, device)
+            pred_ev = model(x_ev)
+            rel_l2 = float((pred_ev - u_dt_ev).norm() / u_dt_ev.norm().clamp(min=1e-6))
+            cons_err = float((pred_ev.mean(dim=1) - u_dt_ev.mean(dim=1)).abs().mean())
+            iso_score = (min(6.0, 1.0 / (0.1 + rel_l2)) + min(4.0, 1.0 / (0.1 + cons_err * 5.0))) * math.log1p(speed / 1000.0)
+            capability = max(0.0, min(1.0, 1.0 / (1.0 + rel_l2)))
+            speed_unit = "pde/s"
+            primary_str = f"l2={rel_l2:.4f} cons={cons_err:.4f}"
+            extra = {"rel_l2": round(rel_l2, 5), "cons_err": round(cons_err, 5)}
+
+        elif domain == "causal_uplift":
+            x_ev, y_obs_ev, t_ev, tau_ev, z_ev = _make_causal_uplift_batch(batch_size, seq_len, gen_va, device)
+            pred_ev = model(x_ev)
+            y0_hat = pred_ev[:, :, 0].mean(dim=1)
+            y1_hat = pred_ev[:, :, 1].mean(dim=1)
+            tau_hat = y1_hat - y0_hat
+            pehe = float(torch.sqrt(F.mse_loss(tau_hat, tau_ev)))
+            cate_corr = _pearson_corr(tau_hat, tau_ev)
+            iso_score = (max(0.05, cate_corr) * 4.0 + min(6.0, 1.0 / (0.15 + pehe))) * math.log1p(speed / 1000.0)
+            capability = max(0.0, min(1.0, cate_corr))
+            speed_unit = "upl/s"
+            primary_str = f"corr={cate_corr:.3f} pehe={pehe:.3f}"
+            extra = {"cate_corr": round(cate_corr, 4), "pehe": round(pehe, 4)}
+
+        elif domain == "formal_prover":
+            x_ev, tactic_lbl_ev, valid_lbl_ev, kernel_rls_ev = _make_formal_prover_batch(batch_size, seq_len, gen_va, device)
+            pred_ev = model(x_ev)
+            tactic_logits = pred_ev[:, :, :6]
+            chosen = tactic_logits.argmax(dim=-1)  # [B, T]
+            # Step-level tactic accuracy
+            tactic_acc = float((chosen == tactic_lbl_ev).float().mean().item())
+            # Kernel-checked proof accuracy on final 4 critical steps
+            kernel_pass = (chosen[:, -4:] == kernel_rls_ev[:, -4:]).all(dim=-1).float()  # [B]
+            proof_acc = float(kernel_pass.mean().item())
+            iso_score = (proof_acc * 5.0 + tactic_acc * 3.0) * math.log1p(speed / 1000.0)
+            capability = proof_acc
+            speed_unit = "prf/s"
+            primary_str = f"prf={proof_acc:.3f} tac={tactic_acc:.3f}"
+            extra = {"tactic_acc": round(tactic_acc, 4), "proof_acc": round(proof_acc, 4)}
+
+        elif domain == "diffusion":  # diffusion: compare 1-step vs 2-step parallel Euler flow denoising
             x0 = _make_diffusion_batch(batch_size * 2, seq_len, 12, gen_va, device)
             eps = torch.randn(x0.shape, generator=gen_va).to(device)
             # 1-step from t=1.0 -> 0.0
@@ -1463,6 +1886,9 @@ def run_self_test() -> Dict[str, Any]:
         "timeseries": "timeseries_revin_multiscale_conv",
         "graph": "graph_edge_gated_mpnn",
         "hypernet": "hypernet_lora_cross_context_gen",
+        "pde_field": "pde_fourier_spectral_fno",
+        "causal_uplift": "causal_dragonnet_propensity_mixer",
+        "formal_prover": "prover_tree_belief_gru",
     }
     for dom, sname in sample_by_domain.items():
         cls, _ = compile_candidate_source(RSI_SEED_SOURCES[sname])
@@ -1495,7 +1921,7 @@ def run_self_test() -> Dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ArchEvolve-Code 10 Extra RSI Model-Family Domains")
+    ap = argparse.ArgumentParser(description="ArchEvolve-Code 13 Extra RSI Model-Family Domains")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
