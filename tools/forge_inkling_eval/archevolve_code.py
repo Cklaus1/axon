@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import datetime
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -1230,6 +1233,46 @@ def load_external_candidates(candidate_dir: Optional[str]) -> Dict[str, str]:
     return out
 
 
+def load_prior_archive(archive_path: Path) -> Tuple[MapElitesArchive, int]:
+    """Reconstruct a MapElitesArchive and cycle_count from a prior report JSON."""
+    if archive_path is None or not archive_path.exists():
+        return MapElitesArchive(), 0
+    try:
+        data = json.loads(archive_path.read_text(encoding="utf-8"))
+        archive = MapElitesArchive()
+        for e in data.get("map_elites", {}).get("elites", []):
+            archive.try_insert(EliteEntry(**e))
+        return archive, int(data.get("cycle_count", 0))
+    except Exception:
+        return MapElitesArchive(), 0
+
+
+def check_gpu0_vram_ok(min_free_mib: int = 8192) -> Tuple[bool, str]:
+    """Query nvidia-smi for GPU 0 free VRAM; degrade gracefully on any error."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"nvidia-smi unavailable: {exc}"
+    if r.returncode != 0:
+        return False, f"nvidia-smi exit {r.returncode}: {r.stderr.strip()[:200]}"
+    for line in r.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(parts[0]); free = float(parts[1])
+        except ValueError:
+            continue
+        if idx == 0:
+            if free >= min_free_mib:
+                return True, f"gpu0 free={free:.0f} MiB >= {min_free_mib}"
+            return False, f"gpu0 free={free:.0f} MiB < {min_free_mib}"
+    return False, "no GPU index 0 row in nvidia-smi output"
+
+
 def run_evolution(
     device: torch.device,
     mode: str = "both",
@@ -1242,11 +1285,22 @@ def run_evolution(
     seed: int = 42,
     stage2_top_k: int = 3,
     stage3_top_k: int = 2,
+    resume_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    rng = random.Random(seed)
+    prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
+    if seed == 0:
+        effective_seed = (prior_cycle_count + 1) * 1009 + int(time.time()) % 997
+    else:
+        effective_seed = seed
+    rng = random.Random(effective_seed)
     archive = MapElitesArchive()
-    seen_shas: set[str] = set()
+    # Pre-populate prior elites: monotonic preservation + parent draw pool.
+    for e in prior_archive.grid.values():
+        archive.try_insert(e)
+    seen_shas: set[str] = {e.sha256 for e in prior_archive.grid.values()}
+    prior_niche_best: Dict[str, float] = {k: e.iso_score for k, e in archive.grid.items()}
+    new_niche_wins = 0
     all_records: List[Dict[str, Any]] = []
 
     pool: List[Tuple[str, str, Optional[str], str]] = []
@@ -1314,7 +1368,7 @@ def run_evolution(
     for name, src, parent, mut in pool:
         evaluate_one(name, src, parent, mut)
 
-    # Evolutionary mutation generations drawn from MAP-Elites archive
+    # Evolutionary mutation generations drawn from MAP-Elites archive (incl. prior elites)
     evals_done = len(seen_shas)
     for g in range(1, generations + 1):
         elites = archive.top_elites(len(archive.grid))
@@ -1330,8 +1384,8 @@ def run_evolution(
             if res is not None:
                 evals_done += 1
 
-    # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites
-    top3 = archive.top_elites(stage2_top_k)
+    # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
+    top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
     for elite in top3:
         cls, _ = compile_candidate_source(elite.source)
         lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
@@ -1352,7 +1406,8 @@ def run_evolution(
 
     # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
     if include_stage3:
-        for elite in archive.top_elites(stage3_top_k):
+        s3_pool = [e for e in archive.top_elites(stage3_top_k) if e.source]
+        for elite in s3_pool:
             cls, _ = compile_candidate_source(elite.source)
             lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
             if elite.domain == "llm":
@@ -1373,12 +1428,21 @@ def run_evolution(
                 elite.metrics["stage3_world_scale"] = r_big
             elite.stage_reached = 3
 
+    # Count new niches improved or newly discovered vs prior run
+    for k, e in archive.grid.items():
+        if k not in prior_niche_best or e.iso_score > prior_niche_best[k]:
+            new_niche_wins += 1
+
     return {
         "schema": "axon.archevolve.run_report/1",
         "device": str(device),
         "mode": mode,
         "evaluated": len(all_records),
         "stage0_passed": sum(1 for r in all_records if r.get("stage0_pass")),
+        "cycle_count": prior_cycle_count + 1,
+        "seed": effective_seed,
+        "new_niche_wins": new_niche_wins,
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "map_elites": archive.to_json(),
         "records": all_records,
         "wrong_acc": 0,
@@ -1481,6 +1545,45 @@ class CandidateOperator(TokenMixerContract):
     assert rep["stage0_passed"] >= 8, f"Expected >=8 passed, got {rep['stage0_passed']}"
     assert rep["map_elites"]["n_elites"] >= 2, f"Expected >=2 distinct niches, got {rep['map_elites']['n_elites']}"
 
+    # 7. Monotonic --resume preservation: prior high-iso_score elite survives & cycle_count increments
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_archive_path = Path(tmpdir) / "ARCHEVOLVE_MAP_ELITES.json"
+        synthetic = EliteEntry(
+            name="prior_synthetic_champion",
+            sha256="f" * 64,
+            domain="llm",
+            operator_kind="token_mixer",
+            parent=None,
+            mutation="seed",
+            kv_bytes_per_token=128,
+            niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.0),
+            stage_reached=1,
+            iso_score=99.0,
+            metrics={},
+            source="",
+        )
+        tmp_archive = MapElitesArchive()
+        tmp_archive.try_insert(synthetic)
+        tmp_archive_path.write_text(json.dumps({
+            "cycle_count": 5,
+            "map_elites": tmp_archive.to_json(),
+        }), encoding="utf-8")
+        rep_resume = run_evolution(
+            device=torch.device("cpu"),
+            mode="both",
+            generations=1,
+            budget=8,
+            steps_s1=4,
+            steps_s2=4,
+            include_stage3=False,
+            seed=42,
+            resume_path=tmp_archive_path,
+        )
+        resume_elites = {e["name"]: e for e in rep_resume["map_elites"]["elites"]}
+        assert "prior_synthetic_champion" in resume_elites, "Prior elite must be preserved on --resume"
+        assert rep_resume["cycle_count"] == 6, f"Expected cycle_count 6, got {rep_resume['cycle_count']}"
+        assert rep_resume["new_niche_wins"] >= 0
+
     return {
         "self_test": "PASS",
         "gpu1_refused": refused_gpu1,
@@ -1510,6 +1613,8 @@ def main() -> int:
     ap.add_argument("--stage3-top-k", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="load <out-dir>/ARCHEVOLVE_MAP_ELITES.json before evolving")
+    ap.add_argument("--require-gpu0-idle", action="store_true", help="defer if GPU 0 lacks free VRAM (systemd timer guard)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -1518,7 +1623,16 @@ def main() -> int:
         print(json.dumps(out, indent=2))
         return 0
 
+    if args.require_gpu0_idle:
+        ok, reason = check_gpu0_vram_ok()
+        if not ok:
+            print(json.dumps({"status": "deferred_gpu0_busy", "reason": reason}, indent=2))
+            return 0
+
     dev = validate_device(args.device)
+    resume_path = None
+    if args.resume:
+        resume_path = Path(args.out_dir) / "ARCHEVOLVE_MAP_ELITES.json"
     report = run_evolution(
         device=dev,
         mode=args.mode,
@@ -1531,14 +1645,40 @@ def main() -> int:
         seed=args.seed,
         stage2_top_k=args.stage2_top_k,
         stage3_top_k=args.stage3_top_k,
+        resume_path=resume_path,
     )
     md = render_markdown_leaderboard(report)
 
     if args.write:
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "ARCHEVOLVE_MAP_ELITES.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        (out_dir / "ARCHEVOLVE_LEADERBOARD.md").write_text(md, encoding="utf-8")
+        tmp_json = out_dir / "ARCHEVOLVE_MAP_ELITES.json.tmp"
+        tmp_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        tmp_json.replace(out_dir / "ARCHEVOLVE_MAP_ELITES.json")
+        tmp_md = out_dir / "ARCHEVOLVE_LEADERBOARD.md.tmp"
+        tmp_md.write_text(md, encoding="utf-8")
+        tmp_md.replace(out_dir / "ARCHEVOLVE_LEADERBOARD.md")
+        elites = report["map_elites"]["elites"]
+        best_llm = max((e["iso_score"] for e in elites if e["domain"] == "llm"), default=0.0)
+        best_world = max((e["iso_score"] for e in elites if e["domain"] == "world"), default=0.0)
+        ledger_line = json.dumps({
+            "schema": "axon.archevolve.cycle/1",
+            "ts_utc": report["generated_utc"],
+            "cycle_count": report["cycle_count"],
+            "seed": report["seed"],
+            "device": report["device"],
+            "mode": report["mode"],
+            "evaluated": report["evaluated"],
+            "stage0_passed": report["stage0_passed"],
+            "n_elites": report["map_elites"]["n_elites"],
+            "new_niche_wins": report["new_niche_wins"],
+            "best_llm_iso": round(best_llm, 4),
+            "best_world_iso": round(best_world, 4),
+            "wall_s": report["cycle_latency_s"],
+            "wrong_acc": 0,
+        })
+        with open(out_dir / "archevolve_rsi_ledger.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(ledger_line + "\n")
 
     if args.json:
         print(json.dumps(report, indent=2))
