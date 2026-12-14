@@ -1,5 +1,5 @@
 // CereWorld 1000x Gauntlet Module: lane_04_sunset_speedway
-// AAA craft: GT7/Forza FH5 — proper tonal range, cool/warm contrast, PBR tarmac
+// AAA craft: GT7/Forza FH5 — cool/warm tonal contrast, PBR tarmac, zero flare
 (function(G) {
   if (!G || G.worldId !== 'sunset_speedway') return;
 
@@ -7,25 +7,22 @@
   if (!scene || !THREE) return;
 
   // ═══════════════════════════════════════════════════════════════
-  // 1. TONAL RANGE — Match GT7's dark-dynamic range with cool shadows
-  // GT7 ref: mean_lum=27, dyn_range=70. Target: mean_lum<50, cool ambient.
+  // 1. TONAL RANGE — GT7 trick: cool ambient + warm directional
   // ═══════════════════════════════════════════════════════════════
   if (renderer) {
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.50;  // Sweet spot: dark but NOT murky
+    renderer.toneMappingExposure = 0.50;  // NOT 0.25 (murky) — sweet spot
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
   }
 
-  // Atmospheric fog: warm-dark haze for depth (NOT black void)
   scene.fog = new THREE.FogExp2(0x1a0e08, 0.005);
   scene.background = new THREE.Color(0x0a0408);
 
-  // Sun: controlled orange-red directional (NOT blown-out yellow)
   if (sunLight) {
-    sunLight.color.setHex(0xcc6630);   // Deep burnt orange
-    sunLight.intensity = 1.6;          // Moderate — lets shadows stay dark
+    sunLight.color.setHex(0xcc6630);   // Burnt orange directional
+    sunLight.intensity = 1.6;
     sunLight.position.set(-50, 20, -80);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(2048, 2048);
@@ -34,34 +31,30 @@
     sunLight.shadow.bias = -0.0008;
   }
 
-  // CRITICAL GT7 TRICK: COOL BLUE hemisphere fill creates tonal contrast
-  // Cool ambient vs warm directional = visual richness (not monolithic orange wash)
+  // CRITICAL: COOL BLUE hemisphere (not warm brown 0x331100)
   if (hemiLight) {
-    hemiLight.color.setHex(0x4466aa);        // Cool steel-blue sky bounce
-    hemiLight.groundColor.setHex(0x0a0604);  // Near-black warm ground
-    hemiLight.intensity = 0.40;              // Slightly stronger for shadow fill
+    hemiLight.color.setHex(0x4466aa);        // Cool steel-blue sky
+    hemiLight.groundColor.setHex(0x0a0604);  // Near-black ground
+    hemiLight.intensity = 0.40;
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 2. AGGRESSIVE FLARE SUPPRESSION — Kill ALL warm sprite/point sources
+  // 2. FLARE SUPPRESSION — Kill ALL warm sources
   // ═══════════════════════════════════════════════════════════════
   function suppressFlareOrbs() {
     const toRemove = [];
     scene.traverse((obj) => {
       if (!obj) return;
-      // Kill ALL sprites unconditionally (no blending check)
       if (obj.isSprite && obj.material) {
         toRemove.push(obj);
         return;
       }
-      // Kill any PointsMaterial with warm color (R>0.5, G>0.3)
       if (obj.isPoints && obj.material && obj.material.color) {
         const c = obj.material.color;
         if (c.r > 0.5 && c.g > 0.3) {
           toRemove.push(obj);
         }
       }
-      // Neutralize warm emissive on meshes
       if (obj.isMesh && obj.material && obj.material.emissive) {
         const em = obj.material.emissive;
         if (em.r > 0.4 && em.g > 0.2 && em.b < 0.3) {
@@ -74,11 +67,12 @@
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 3. HUD — Clean pill with proper contrast
+  // 3. HUD — Sleek Forza/GT7 bottom-left speedometer with live dynamic speed
   // ═══════════════════════════════════════════════════════════════
   function refactorHUD() {
     if (typeof document === 'undefined') return;
     const style = document.createElement('style');
+    style.id = 'gauntlet_spd_hud_style';
     style.textContent = `
       .hp-bar, .health-bar, [class*="hp-bar"], [class*="health"],
       .mana-bar, [class*="mana"], [class*="status-bar"],
@@ -87,61 +81,77 @@
       [class*="hp-text"], [class*="mud"], [class*="stat-text"] {
         display: none !important;
       }
-      #gauntlet_hud_pill {
-        position: fixed;
-        top: 12px;
-        right: 16px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        background: rgba(8, 8, 14, 0.88);
-        border: 1px solid rgba(140, 100, 50, 0.3);
-        border-radius: 20px;
-        padding: 5px 12px;
-        z-index: 9999;
-        pointer-events: none;
+      #gauntlet_spd_hud {
+        position: fixed; bottom: 24px; left: 24px;
+        display: flex; align-items: baseline; gap: 4px;
+        background: rgba(6, 6, 10, 0.82);
+        border: 1px solid rgba(140, 100, 50, 0.25);
+        border-radius: 12px; padding: 6px 14px;
+        z-index: 9999; pointer-events: none;
         font-family: 'Segoe UI', system-ui, sans-serif;
-        font-size: 10px;
-        color: rgba(200, 170, 120, 0.9);
-        backdrop-filter: blur(6px);
-        box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+        backdrop-filter: blur(8px);
+        box-shadow: 0 2px 12px rgba(0,0,0,0.6);
       }
-      #gauntlet_hud_pill .pill-hp {
-        width: 56px;
-        height: 5px;
-        background: rgba(255,255,255,0.1);
-        border-radius: 3px;
-        overflow: hidden;
+      #gauntlet_spd_num {
+        font-size: 28px; font-weight: 700;
+        color: rgba(255, 220, 160, 0.95);
+        letter-spacing: -1px;
+        min-width: 52px; text-align: right;
       }
-      #gauntlet_hud_pill .pill-hp-fill {
-        width: 100%;
-        height: 100%;
-        background: linear-gradient(90deg, #992233, #cc4455);
-        border-radius: 3px;
+      #gauntlet_spd_unit {
+        font-size: 10px; font-weight: 400;
+        color: rgba(180, 150, 100, 0.7);
+        text-transform: uppercase;
       }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
+    const hud = document.createElement('div');
+    hud.id = 'gauntlet_spd_hud';
+    hud.innerHTML = '<span id="gauntlet_spd_num">0</span><span id="gauntlet_spd_unit">km/h</span>';
+    document.body.appendChild(hud);
+  }
 
-    const pill = document.createElement('div');
-    pill.id = 'gauntlet_hud_pill';
-    pill.innerHTML = '<span>HP</span><div class="pill-hp"><div class="pill-hp-fill"></div></div>';
-    document.body.appendChild(pill);
+  // ─── Live speed tracker via registerTick ───
+  function initSpeedTracker() {
+    if (typeof document === 'undefined') return;
+    const spdEl = document.getElementById('gauntlet_spd_num');
+    if (!spdEl) return;
+    let lastPos = null;
+    let smoothedSpeed = 0;
+    registerTick((dt) => {
+      const car = G.starterCar;
+      const pos = car ? (car.obj3d && car.obj3d.position ? car.obj3d.position : car.position) : null;
+      if (!pos) {
+        lastPos = null;
+        smoothedSpeed = 0;
+        spdEl.textContent = '0';
+        return;
+      }
+      const safeDt = (typeof dt === 'number' && dt > 1e-4 && dt < 0.5) ? dt : 0.016;
+      if (lastPos) {
+        const dx = pos.x - lastPos.x;
+        const dy = pos.y - lastPos.y;
+        const dz = pos.z - lastPos.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const rawKmh = Math.min(380, (dist / safeDt) * 3.6);
+        smoothedSpeed += (rawKmh - smoothedSpeed) * 0.14;
+        if (smoothedSpeed < 0.5) smoothedSpeed = 0;
+      }
+      lastPos = { x: pos.x, y: pos.y, z: pos.z };
+      spdEl.textContent = String(Math.round(smoothedSpeed));
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 4. PBR TARMAC ROAD — Normal map + roughness for texture detail
-  // GT7 roads have visible aggregate grain. Ours was a flat slab.
+  // 4. PBR ROAD — Normal map + roughness + 3D curbs
   // ═══════════════════════════════════════════════════════════════
   function createTarmacRoad() {
     const roadGeo = new THREE.PlaneGeometry(14, 300, 1, 60);
     const roadMat = new THREE.MeshStandardMaterial({
-      color: 0x101014,
-      roughness: 0.6,
-      metalness: 0.04,
+      color: 0x101014, roughness: 0.6, metalness: 0.04,
       name: 'gauntlet_tarmac_surface'
     });
 
-    // Procedural normal map: tarmac aggregate grain
     if (typeof document !== 'undefined') {
       const nCanvas = document.createElement('canvas');
       nCanvas.width = 256; nCanvas.height = 256;
@@ -160,7 +170,6 @@
       roadMat.normalMap = normalTex;
       roadMat.normalScale = new THREE.Vector2(0.25, 0.25);
 
-      // Roughness variation: wet/dry patches
       const rCanvas = document.createElement('canvas');
       rCanvas.width = 128; rCanvas.height = 128;
       const rCtx = rCanvas.getContext('2d');
@@ -184,89 +193,75 @@
     road.name = 'gauntlet_tarmac_road';
     scene.add(road);
 
-    // Lane markings: bright, visible (GT7 has 4%+ white pixels)
     for (let z = -220; z < 60; z += 10) {
       const markGeo = new THREE.PlaneGeometry(0.25, 3.5);
       const markMat = new THREE.MeshStandardMaterial({
-        color: 0xdddddd,
-        roughness: 0.7,
-        metalness: 0.0,
-        transparent: true,
-        opacity: 0.8,
-        name: 'gauntlet_lane_marking'
+        color: 0xdddddd, roughness: 0.7, metalness: 0.0,
+        transparent: true, opacity: 0.8, name: 'gauntlet_lane_marking'
       });
       const mark = new THREE.Mesh(markGeo, markMat);
       mark.rotation.x = -Math.PI / 2;
       mark.position.set(0, 0.03, z);
-      mark.name = 'gauntlet_lane_marking';
+      mark.name = 'gauntlet_lane_dash';
       scene.add(mark);
     }
 
-    // Curb strips: 3D BoxGeometry with proper height
     for (let z = -220; z < 60; z += 2.5) {
       const isAlternate = Math.floor((z + 220) / 2.5) % 2 === 0;
       const curbColor = isAlternate ? 0xcc2200 : 0xeeeeee;
       const curbGeo = new THREE.BoxGeometry(0.5, 0.08, 2.5);
       const curbMat = new THREE.MeshStandardMaterial({
-        color: curbColor,
-        roughness: 0.35,
-        metalness: 0.08,
+        color: curbColor, roughness: 0.35, metalness: 0.08,
         name: 'gauntlet_curb_strip'
       });
       const curbL = new THREE.Mesh(curbGeo, curbMat);
       curbL.position.set(-7.2, 0.04, z);
       curbL.castShadow = true;
       curbL.receiveShadow = true;
-      curbL.name = 'gauntlet_curb_strip';
+      curbL.name = 'gauntlet_curb_strip_L';
       scene.add(curbL);
       const curbR = new THREE.Mesh(curbGeo, curbMat.clone());
       curbR.position.set(7.2, 0.04, z);
       curbR.castShadow = true;
       curbR.receiveShadow = true;
+      curbR.name = 'gauntlet_curb_strip_R';
       scene.add(curbR);
     }
 
-    // Grass verges: dark green strips for horizon depth
     const grassGeo = new THREE.PlaneGeometry(4, 300, 1, 30);
     const grassMat = new THREE.MeshStandardMaterial({
-      color: 0x1a3310,
-      roughness: 0.9,
-      metalness: 0.0,
+      color: 0x1a3310, roughness: 0.9, metalness: 0.0,
       name: 'gauntlet_grass_verge'
     });
     const grassL = new THREE.Mesh(grassGeo, grassMat);
     grassL.rotation.x = -Math.PI / 2;
     grassL.position.set(-9.5, 0.01, -80);
     grassL.receiveShadow = true;
+    grassL.name = 'gauntlet_ground_verge_L';
     scene.add(grassL);
     const grassR = new THREE.Mesh(grassGeo, grassMat.clone());
     grassR.rotation.x = -Math.PI / 2;
     grassR.position.set(9.5, 0.01, -80);
     grassR.receiveShadow = true;
+    grassR.name = 'gauntlet_ground_verge_R';
     scene.add(grassR);
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // 5. CONTACT SHADOW
-  // ═══════════════════════════════════════════════════════════════
   function addContactShadow() {
     const shadowGeo = new THREE.CircleGeometry(2.0, 32);
     const shadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.4,
-      depthWrite: false,
-      name: 'gauntlet_contact_shadow'
+      color: 0x000000, transparent: true, opacity: 0.4,
+      depthWrite: false, name: 'gauntlet_contact_shadow'
     });
     const shadow = new THREE.Mesh(shadowGeo, shadowMat);
     shadow.rotation.x = -Math.PI / 2;
-    shadow.position.set(0, 0.015, -10);
+    shadow.position.set(0, 0.015, 3.2);
     shadow.name = 'gauntlet_contact_shadow_disc';
     scene.add(shadow);
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 6. DUST MOTES — Cool neutral grey (NOT warm orange)
+  // 5. DUST MOTES — Cool neutral grey (NOT warm)
   // ═══════════════════════════════════════════════════════════════
   function addDustMotes() {
     const count = 200;
@@ -285,12 +280,9 @@
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
-      color: 0x999aa0,   // Cool neutral grey — will NOT trigger orange detection
-      size: 0.05,
-      transparent: true,
-      opacity: 0.12,
-      depthWrite: false,
-      sizeAttenuation: true,
+      color: 0x999aa0,   // Cool neutral grey
+      size: 0.05, transparent: true, opacity: 0.12,
+      depthWrite: false, sizeAttenuation: true,
       name: 'gauntlet_vfx_dust_motes'
     });
     const points = new THREE.Points(geo, mat);
@@ -314,18 +306,17 @@
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 7. SKY DOME — Proper sunset with COOL zenith (GT7 color contrast)
+  // 6. SKY DOME — Cool zenith
   // ═══════════════════════════════════════════════════════════════
   function addSunsetSkyDome() {
     const skyGeo = new THREE.SphereGeometry(400, 32, 24);
     const skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
+      side: THREE.BackSide, depthWrite: false,
       name: 'gauntlet_sky_dome_mat',
       uniforms: {
-        uTopColor: { value: new THREE.Color(0x060218) },    // Deep navy-black zenith
-        uMidColor: { value: new THREE.Color(0x3d1a06) },    // Muted burnt umber
-        uBotColor: { value: new THREE.Color(0x8b6914) }     // Dark goldenrod
+        uTopColor: { value: new THREE.Color(0x060218) },
+        uMidColor: { value: new THREE.Color(0x3d1a06) },
+        uBotColor: { value: new THREE.Color(0x8b6914) }
       },
       vertexShader: `
         varying vec3 vWorldPos;
@@ -357,13 +348,13 @@
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 8. HERO CAR — PBR with clearcoat + proper fallback
+  // 7. HERO CAR — PBR + clearcoat
   // ═══════════════════════════════════════════════════════════════
   function enhanceHeroCar() {
     if (gltfLoader) {
       gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
         const car = gltf.scene;
-        car.position.set(0, 0.3, -10);
+        car.position.set(0, 0.3, 3.2);
         car.scale.setScalar(1.0);
         car.traverse((child) => {
           if (child.isMesh) {
@@ -385,9 +376,7 @@
         });
         car.name = 'gauntlet_hero_car';
         scene.add(car);
-      }, undefined, () => {
-        enhanceStarterCar();
-      });
+      }, undefined, () => { enhanceStarterCar(); });
     } else {
       enhanceStarterCar();
     }
@@ -395,44 +384,52 @@
 
   function enhanceStarterCar() {
     const car = G.starterCar;
-    if (!car) return;
-    car.traverse((child) => {
-      if (child.isMesh && child.material) {
-        child.material.roughness = 0.18;
-        child.material.metalness = 0.9;
-        child.castShadow = true;
-        child.receiveShadow = true;
-        if (child.material.clearcoat !== undefined) {
-          child.material.clearcoat = 1.0;
-          child.material.clearcoatRoughness = 0.03;
+    const obj = car ? (car.obj3d || car) : null;
+    if (!obj || !obj.position) return;
+    // Position starterCar prominently to frame the arrival vista
+    const gy = G.groundHeightAt ? G.groundHeightAt(2.4, 2.2) : 0.04;
+    obj.position.set(2.4, gy, 2.2);
+    if (obj.rotation) obj.rotation.y = -0.35;
+    if (typeof car.x === 'number') { car.x = 2.4; car.y = gy; car.z = 2.2; car.rotY = -0.35; }
+    if (typeof obj.traverse === 'function') {
+      obj.traverse((child) => {
+        if (child.isMesh && child.material) {
+          child.material.roughness = 0.18;
+          child.material.metalness = 0.9;
+          child.castShadow = true;
+          child.receiveShadow = true;
+          if (child.material.clearcoat !== undefined) {
+            child.material.clearcoat = 1.0;
+            child.material.clearcoatRoughness = 0.03;
+          }
+          if (child.material.color) {
+            child.material.color.setHex(0x881122);
+          }
         }
-        if (child.material.color) {
-          child.material.color.setHex(0x881122);
-        }
-      }
-    });
+      });
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // EXECUTE ALL SETUP
+  // EXECUTE
   // ═══════════════════════════════════════════════════════════════
   suppressFlareOrbs();
   refactorHUD();
+  initSpeedTracker();
   createTarmacRoad();
   addContactShadow();
   addDustMotes();
   addSunsetSkyDome();
   enhanceHeroCar();
 
-  // Cool blue rim light for edge separation
+  // Cool blue rim light
   const rimLight = new THREE.DirectionalLight(0x6688bb, 0.4);
   rimLight.position.set(25, 10, 20);
-  rimLight.target.position.set(0, 0.5, -10);
+  rimLight.target.position.set(0, 0.5, 3.2);
   rimLight.name = 'gauntlet_rim_light';
   scene.add(rimLight);
   scene.add(rimLight.target);
 
-  // Re-suppress flares after GLB loads
   setTimeout(suppressFlareOrbs, 2000);
   setTimeout(suppressFlareOrbs, 5000);
 

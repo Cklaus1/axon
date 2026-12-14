@@ -24,22 +24,23 @@ if (G.worldId === 'zen_sanctuary') {
 
   // ------------------------------------------------------------------------
   // 0. PER-FRAME ATMOSPHERE OVERRIDE: beat the engine's applyAtmosphere(2)
-  //    The engine sets exposure=1.16, warm fog 0x6f5862, gold sun 2.35.
-  //    We force our dusk values every tick so they survive the override.
+  //    Ghost of Tsushima sunlit blue-gold sky — luminous and serene
   // ------------------------------------------------------------------------
   const DUSK = {
-    exposure: 0.42,
-    fogColor: 0x2a3a4e,        // cool blue-grey dusk mist
-    fogDensity: 0.0065,
-    sunColor: 0xc89868,         // muted warm dusk accent
-    sunIntensity: 0.85,         // low - ref is dusk, not golden hour
-    sunPos: [-38, 10, -30],     // very low raking sidelight
-    hemiSkyColor: 0x5a7a96,     // cool blue-teal sky (ref dominant RGB [44,65,78])
-    hemiGroundColor: 0x1e1a16,  // dark earthy ground
-    hemiIntensity: 0.40,        // low ambient - deep shadows
+    exposure: 0.95,
+    fogColor: 0xb8cfe0,        // luminous misty blue-grey
+    fogDensity: 0.0036,
+    sunColor: 0xffe4b5,         // warm golden sun
+    sunIntensity: 2.1,          // bright sunlit
+    sunPos: [-38, 10, -30],     // low raking sidelight
+    hemiSkyColor: 0x9ad0f5,     // bright blue sky
+    hemiGroundColor: 0x6b5c3e,  // warm earthy ground bounce
+    hemiIntensity: 1.15,        // strong ambient
+    bgColor: 0x7cb4dc           // luminous blue-gold sky
   };
 
   let _duskApplied = false;
+  let _duskSettleScheduled = false;
   const _applyDusk = () => {
     // Force exposure every frame (engine may reset it)
     if (renderer) renderer.toneMappingExposure = DUSK.exposure;
@@ -60,14 +61,22 @@ if (G.worldId === 'zen_sanctuary') {
       G.hemiLight.groundColor.setHex(DUSK.hemiGroundColor);
       G.hemiLight.intensity = DUSK.hemiIntensity;
     }
-    // Override scene background to a cool dusk color (engine sets sky texture)
-    // We use a dark cool blue-grey to match the ref's cool palette
+    // Set background once
     if (!_duskApplied) {
-      scene.background = new THREE.Color(0x1a2530);
+      scene.background = new THREE.Color(DUSK.bgColor);
       _duskApplied = true;
     }
+    // Schedule settle re-apply once to survive async applyAtmosphere
+    if (!_duskSettleScheduled) {
+      _duskSettleScheduled = true;
+      setTimeout(() => {
+        scene.background = new THREE.Color(DUSK.bgColor);
+        if (scene.fog) { scene.fog.color.setHex(DUSK.fogColor); scene.fog.density = DUSK.fogDensity; }
+        if (renderer) renderer.toneMappingExposure = DUSK.exposure;
+      }, 400);
+    }
   };
-  // Apply once immediately (may be overridden by bootWorld)
+  // Apply once immediately
   _applyDusk();
   // Then force every frame via registerTick
   G.registerTick(() => { _applyDusk(); });

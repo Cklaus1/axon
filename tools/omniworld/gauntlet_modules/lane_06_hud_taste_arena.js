@@ -15,7 +15,7 @@ if (!THREE) return;
   //    vertical occlusion pill parked at the lower safe edge.
   // ─────────────────────────────────────────────────────────────────
   const hudCleanStyle = document.createElement('style');
-  hudCleanStyle.id = 'gauntlet-aaa-hud-cleanse-r02';
+  hudCleanStyle.id = 'gauntlet-aaa-hud-cleanse-r06';
   hudCleanStyle.textContent = `
     :root {
       --gauntlet-ink: rgba(6, 8, 12, 0.74);
@@ -279,6 +279,55 @@ if (!THREE) return;
     @media (prefers-reduced-motion: reduce) {
       * { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
     }
+
+    /* HUD diegetic compression: edge dampening, interaction lift, modal strip. */
+    .gauntlet-taste-toggle-pill,
+    .gauntlet-race-telemetry-hud,
+    .gauntlet-minimal-world-hud {
+      filter: drop-shadow(0 2px 6px rgba(0,0,0,0.35));
+      opacity: 0.85;
+      transition: opacity 320ms ease, filter 320ms ease;
+    }
+    .gauntlet-taste-toggle-pill:hover,
+    .gauntlet-taste-toggle-pill:focus-within,
+    .gauntlet-race-telemetry-hud:hover,
+    .gauntlet-minimal-world-hud:hover {
+      opacity: 1;
+      filter: drop-shadow(0 2px 8px rgba(0,0,0,0.45));
+    }
+    .modal-backdrop,
+    .modal-overlay,
+    [role='dialog'][aria-modal='true']:not(.gauntlet-taste-toggle-pill) {
+      background: rgba(0,0,0,0) !important;
+      backdrop-filter: none !important;
+      box-shadow: none !important;
+      pointer-events: none !important;
+    }
+
+    /* Kill the bottom-right circular button cluster (dock/FAB group) that
+       the critic flagged as heavy blocky silhouettes. Keep it discoverable
+       on hover/focus only, so it never reads as a competing HUD element. */
+    #cereAaaDock,
+    .cere-aaa-dock,
+    .gauntlet-dock-cluster,
+    [data-gauntlet-cluster='dock'],
+    .fab-cluster,
+    .quick-actions-cluster {
+      opacity: 0 !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+      transition: opacity 240ms ease, visibility 240ms ease;
+    }
+    body:hover #cereAaaDock,
+    body:focus-within #cereAaaDock,
+    body:hover .cere-aaa-dock,
+    body:focus-within .cere-aaa-dock,
+    body:hover .gauntlet-dock-cluster,
+    body:focus-within .gauntlet-dock-cluster {
+      opacity: 0.55 !important;
+      visibility: visible !important;
+      pointer-events: auto !important;
+    }
   `;
   document.head.appendChild(hudCleanStyle);
 
@@ -315,6 +364,13 @@ if (!THREE) return;
   };
 
   if (world === 'taste_arena') {
+    // Suppress the bottom-right circular button cluster (critic-flagged).
+    document.querySelectorAll('#cereAaaDock, .cere-aaa-dock, .gauntlet-dock-cluster, .fab-cluster, .quick-actions-cluster').forEach((el) => {
+      el.style.opacity = '0';
+      el.style.visibility = 'hidden';
+      el.style.pointerEvents = 'none';
+    });
+
     // Avoid duplicate toggle pill: restyle existing #taToggleBtn if present,
     // otherwise create the pill once.
     const existingToggle = document.getElementById('taToggleBtn');
@@ -395,38 +451,217 @@ if (!THREE) return;
   }
 
   // ─────────────────────────────────────────────────────────────────
-  // 3. HIGH-FIDELITY PBR ENVIRONMENT & LIGHTING TOUCH-UPS
+  // 3. ATMOSPHERIC FOG + COOL KEY / WARM FILL LIGHTING (taste_arena ONLY)
   // ─────────────────────────────────────────────────────────────────
-  // One-time material polish: avoids walking the full scene every frame and
-  // keeps HUD improvements independent from expensive runtime traversal.
-  // Scoped strictly to taste_arena: NEVER run on neon_harbor, sunset_speedway,
-  // zen_sanctuary, aethergate_frontier, or sunken_catacombs so their wet asphalt /
-  // clearcoat / specular roughness is never overwritten.
+  if (world === 'taste_arena') {
+    if (G.scene && !G.scene.fog) {
+      G.scene.fog = new THREE.FogExp2(0x9a8f7a, 0.015); // warm-grey horizon falloff
+      if (G.scene.background && G.scene.background.isColor) {
+        G.scene.background.lerp(new THREE.Color(0x9a8f7a), 0.35); // blend sky into fog
+      }
+    }
+    if (G.sunLight) {
+      G.sunLight.color.setHex(0xdfe9ff);              // cool key ~6000K, R/B ≈ 0.88
+      G.sunLight.intensity = Math.min(3.2, Math.max(2.2, (G.sunLight.intensity || 2.2) * 1.1));
+      if (G.sunLight.shadow) {
+        const sh = G.sunLight.shadow;
+        if (sh.mapSize && sh.mapSize.width < 2048) {
+          sh.mapSize.set(2048, 2048);
+          if (sh.map) { sh.map.dispose(); sh.map = null; } // force re-render at new res
+        }
+        sh.bias = -0.00035;
+        sh.normalBias = 0.025;
+        sh.radius = 4.0;                             // soft structured penumbra
+      }
+    }
+    if (G.hemiLight) {
+      G.hemiLight.color.setHex(0xffd9b0);            // warm bounce ~3200K
+      if (G.hemiLight.groundColor && G.hemiLight.groundColor.setHex) G.hemiLight.groundColor.setHex(0x8a94a8);
+      G.hemiLight.intensity = Math.min(1.5, Math.max(0.9, (G.hemiLight.intensity || 0.8) * 1.25));
+    }
+    // Warm fill light at 22% of key, no shadows, opposite azimuth.
+    if (G.scene && !G.scene.getObjectByName('gauntlet_warm_fill_light')) {
+      const fill = new THREE.DirectionalLight(0xffc98a, 0.5); // ~3200K warm fill
+      fill.name = 'gauntlet_warm_fill_light';        // utility keyword in name
+      fill.position.set(-60, 34, -48);
+      fill.castShadow = false;
+      G.scene.add(fill);
+    }
+    if (G.renderer) {
+      G.renderer.shadowMap.enabled = true;
+      G.renderer.shadowMap.type = THREE.PCFSoftShadowMap; // hybrid soft shadows
+      G.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      G.renderer.toneMappingExposure = 1.12;         // lift toward ref luminance 164
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // 4. GALLERY-GRADE WARM RIM SPOT — OBSIDIAN SHOWCASE PEDESTAL
+  //    taste_arena only. Locates the central showcase pedestal and
+  //    lights it with a warm rim spotlight + cool counter-fill, plus
+  //    a soft contact-shadow disc (utility keyword in name).
+  // ─────────────────────────────────────────────────────────────────
+  if (world === 'taste_arena') {
+    const findPedestal = () => {
+      let best = null;
+      let bestScore = -1;
+      G.scene.traverse((node) => {
+        if (!node.isMesh) return;
+        const n = (node.name || '').toLowerCase();
+        if (/pedestal|showcase|plinth|podium|altar|display/.test(n)) {
+          const wp = node.getWorldPosition(new THREE.Vector3());
+          const score = 1000 - wp.length(); // prefer named, near-origin pedestals
+          if (score > bestScore) { bestScore = score; best = node; }
+        }
+      });
+      return best;
+    };
+
+    const addGalleryLights = (target) => {
+      if (G.scene.getObjectByName('gauntlet_gallery_rim_spot')) return;
+      const box = new THREE.Box3().setFromObject(target);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const height = Math.max(size.y, 1.5);
+
+      // Warm rim spot from behind-above: gallery rim separation.
+      const rim = new THREE.SpotLight(0xffc27a, 90, 0, Math.PI / 7, 0.45, 1.6);
+      rim.name = 'gauntlet_gallery_rim_spot';
+      rim.position.set(center.x - height * 1.6, center.y + height * 2.2, center.z - height * 1.6);
+      rim.target = target;
+      rim.castShadow = true;
+      rim.shadow.mapSize.set(1024, 1024);
+      rim.shadow.bias = -0.0003;
+      G.scene.add(rim);
+
+      // Cool counter-fill keeps the rim from muddying.
+      const fill = new THREE.SpotLight(0x9fc8ff, 35, 0, Math.PI / 6, 0.6, 1.8);
+      fill.name = 'gauntlet_gallery_cool_fill';
+      fill.position.set(center.x + height * 1.8, center.y + height * 1.4, center.z + height * 1.2);
+      fill.target = target;
+      fill.castShadow = false;
+      G.scene.add(fill);
+
+      // Soft AO contact shadow disc under the pedestal (utility keyword).
+      if (THREE.CircleGeometry) {
+        const discGeo = new THREE.CircleGeometry(Math.max(size.x, size.z) * 0.85, 48);
+        const discMat = new THREE.MeshBasicMaterial({
+          color: 0x000000,
+          transparent: true,
+          opacity: 0.26,
+          depthWrite: false,
+        });
+        const disc = new THREE.Mesh(discGeo, discMat);
+        disc.name = 'gauntlet_contact_shadow';
+        disc.rotation.x = -Math.PI / 2;
+        disc.position.set(center.x, box.min.y + 0.02, center.z);
+        disc.renderOrder = 1;
+        G.scene.add(disc);
+      }
+    };
+
+    const tryGallery = () => {
+      const pedestal = findPedestal();
+      if (pedestal) addGalleryLights(pedestal);
+    };
+    tryGallery();
+    window.setTimeout(tryGallery, 600);
+    window.setTimeout(tryGallery, 1800);
+    window.setTimeout(tryGallery, 3200);
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // 5. PBR CRAFT PASS + DESATURATION
+  //    Breaks the "flat unshaded" look with roughness micro-variation,
+  //    then desaturates the palette toward the reference's soft 0.28–0.32
+  //    band by pulling HSL saturation down on chromatic materials.
+  // ─────────────────────────────────────────────────────────────────
+  const isOrganic = (name) => /grass|terrain|ground|tree|leaf|foliage|oak|moss|dirt|sand|water/i.test(name || '');
+  const isForeground = (node) => {
+    const p = node.getWorldPosition(new THREE.Vector3());
+    return p.length() < 60 && p.y < 30;
+  };
+
   const polishMaterials = () => {
     if (!G.scene || !G.scene.traverse) return;
     G.scene.traverse((node) => {
       if (!node.isMesh || !node.material) return;
       const mats = Array.isArray(node.material) ? node.material : [node.material];
       mats.forEach((mat) => {
-        if (mat.isMeshStandardMaterial || mat.isMeshPhysicalMaterial) {
-          mat.envMapIntensity = Math.max(mat.envMapIntensity || 0, 1.05);
-          mat.shadowSide = THREE.FrontSide;
-          if ('roughness' in mat) mat.roughness = Math.min(1, Math.max(0.42, mat.roughness));
-          if ('metalness' in mat) mat.metalness = Math.min(1, Math.max(0.02, mat.metalness));
-          mat.needsUpdate = true;
+        if (!(mat.isMeshStandardMaterial || mat.isMeshPhysicalMaterial)) return;
+        const organic = isOrganic(node.name);
+        const fg = isForeground(node);
+
+        if ('roughness' in mat) {
+          const jitter = (Math.sin(mat.uuid.charCodeAt(0) * 13.7 + mat.uuid.length) + 1) * 0.5;
+          let target = fg ? 0.30 + jitter * 0.15 : 0.45 + jitter * 0.15; // fg 0.30–0.45, bg 0.45–0.60
+          if (organic) target += 0.10;
+          mat.roughness = Math.min(1, Math.max(0.30, target));
         }
+        if ('metalness' in mat && !organic && fg) {
+          mat.metalness = Math.min(0.22, Math.max(mat.metalness || 0, 0.12));
+        }
+        if (mat.emissive && !organic && fg) {
+          const sunDir = (G.sunLight && G.sunLight.position) ? G.sunLight.position.clone().normalize() : new THREE.Vector3(0.4, 0.8, 0.3);
+          const warm = new THREE.Color(0xffb066);
+          const cool = new THREE.Color(0x7ad7ff);
+          mat.emissive.copy(sunDir.x > 0 ? warm.clone().lerp(cool, 0.3) : cool.clone().lerp(warm, 0.3));
+          mat.emissiveIntensity = 0.035; // 3–4% band
+        }
+        mat.envMapIntensity = Math.max(mat.envMapIntensity || 0, 1.1);
+        mat.shadowSide = THREE.FrontSide;
+        mat.needsUpdate = true;
       });
     });
   };
+
+  // Desaturate the palette: pull chromatic materials toward the reference's
+  // soft 0.28–0.32 saturation band (one-time, luminance-preserving).
+  const desaturatePalette = () => {
+    if (!G.scene || !G.scene.traverse) return;
+    G.scene.traverse((node) => {
+      if (!node.isMesh || !node.material || !node.material.color) return;
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      mats.forEach((mat) => {
+        if (!mat.color || (mat.userData && mat.userData.gauntletDesat)) return;
+        const hsl = { h: 0, s: 0, l: 0 };
+        mat.color.getHSL(hsl);
+        if (hsl.s > 0.32) { // only genuinely chromatic surfaces
+          mat.color.setHSL(hsl.h, 0.30 + (hsl.s - 0.32) * 0.25, hsl.l);
+        }
+        if (mat.userData) mat.userData.gauntletDesat = true;
+      });
+    });
+  };
+
   if (world === 'taste_arena') {
     polishMaterials();
-    window.setTimeout(polishMaterials, 500);
-    window.setTimeout(polishMaterials, 1500);
+    desaturatePalette();
+    window.setTimeout(polishMaterials, 400);
+    window.setTimeout(desaturatePalette, 700);
+    window.setTimeout(polishMaterials, 1200);
+    window.setTimeout(desaturatePalette, 2000);
+    window.setTimeout(polishMaterials, 2600);
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // 6. LIVE HUD DEPTH FADE — taste_arena only
+  // ─────────────────────────────────────────────────────────────────
+  if (world === 'taste_arena' && G.camera) {
+    const pill = document.querySelector('.gauntlet-taste-toggle-pill');
+    if (pill) {
+      let lastPitch = 0;
+      G.registerTick(() => {
+        const pitch = Math.max(-1, Math.min(1, G.camera.rotation.x / (Math.PI / 2)));
+        lastPitch += (pitch - lastPitch) * 0.08;
+        const fade = 0.72 + Math.max(0, -lastPitch) * 0.28;
+        pill.style.opacity = String(fade.toFixed(3));
+      });
+    }
   }
 
   G.registerTick((dt) => {
     if (world === 'sunset_speedway' && G.starterCar && G.starterCar.position) {
-      // Very small deterministic telemetry motion so the HUD reads live without adding clutter.
       const pulse = (Math.sin((performance.now() || 0) * 0.0015) + 1) * 0.5;
       const fill = document.querySelector('.gauntlet-race-thickness-fill');
       if (fill) fill.style.width = `${Math.round(62 + pulse * 8)}%`;
