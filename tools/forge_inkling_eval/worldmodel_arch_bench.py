@@ -113,12 +113,16 @@ class WorldArchSpec:
     optimizer: str = "adamw"            # adamw | muon_adamw
     use_factor_moe: bool = False        # FactorizedWorldMoE replaces dense FFN in dynamics blocks
     ctrl_loss_weight: float = 0.0       # optional action-controllability (CtrlDelta) auxiliary loss
+    ortho_rot: str = "none"         # none | householder2
+    sigreg_weight: float = 0.0      # 0.0 | 0.005 | 0.02
+    episodic_qrefine: bool = False  # NanoDisco 2-pass strictly-causal episodic query refinement
 
     def toggle_signature(self) -> tuple:
         return (
             self.state_space, self.dynamics_backbone, self.conditioning,
             self.objective, self.residual_type, self.context_noise_aug,
             self.rollout_train_steps, self.optimizer, self.use_factor_moe, self.ctrl_loss_weight,
+            self.ortho_rot, self.sigreg_weight, self.episodic_qrefine,
         )
 
 
@@ -301,6 +305,15 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         residual_type="hc4", context_noise_aug=True,
         rollout_train_steps=4, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
+    ),
+    "cere_omniworld_v8_prh_sigreg_qrefine": WorldArchSpec(
+        name="cere_omniworld_v8_prh_sigreg_qrefine", category="evolved",
+        state_space="latent_patch", dynamics_backbone="distributional_flow_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+        ortho_rot="householder2", sigreg_weight=0.005, episodic_qrefine=True,
     ),
 }
 
@@ -1223,6 +1236,69 @@ if _TORCH:
             h = self.norm2(self.fc2(h))
             return h + self.residual_proj(x)
 
+
+    def _compute_sigreg_loss(h: torch.Tensor) -> torch.Tensor:
+        h_flat = h.reshape(-1, h.shape[-1]).float()
+        N, D = h_flat.shape
+        h0 = h_flat - h_flat.mean(dim=0, keepdim=True)
+        hn = F.normalize(h0, dim=-1, eps=1e-6)
+        cov = (hn.T @ hn) / max(1, N)
+        return (cov - (1.0 / D) * torch.eye(D, device=h.device, dtype=torch.float32)).pow(2).sum()
+
+    def _compute_sigreg_iso(h: torch.Tensor) -> float:
+        with torch.no_grad():
+            h_flat = h.reshape(-1, h.shape[-1]).float()
+            N, D = h_flat.shape
+            h0 = h_flat - h_flat.mean(dim=0, keepdim=True)
+            hn = F.normalize(h0, dim=-1, eps=1e-6)
+            cov = (hn.T @ hn) / max(1, N)
+            diff = cov - (1.0 / D) * torch.eye(D, device=h.device, dtype=torch.float32)
+            return float(1.0 / (1.0 + torch.linalg.norm(diff).item()))
+
+    class WorldEpisodicQRefine(nn.Module):
+        def __init__(self, d_model: int):
+            super().__init__()
+            d_k = max(16, d_model // 4)
+            self.norm = nn.LayerNorm(d_model)
+            self.q_proj = nn.Linear(d_model, d_k, bias=False)
+            self.k_proj = nn.Linear(d_model, d_k, bias=False)
+            self.v_proj = nn.Linear(d_model, d_k, bias=False)
+            self.write_gate = nn.Linear(d_model, d_k)
+            self.assoc_temp = nn.Parameter(torch.full((1,), 4.0))
+            self.qrefine = nn.Linear(2 * d_k + 1, d_k)
+            nn.init.zeros_(self.qrefine.weight)
+            nn.init.zeros_(self.qrefine.bias)
+            self.out_proj = nn.Linear(d_k, d_model, bias=False)
+            nn.init.zeros_(self.out_proj.weight)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            h = self.norm(x)
+            w_gate = torch.sigmoid(self.write_gate(h) + 4.0)
+            q = F.normalize(self.q_proj(h), dim=-1, eps=1e-6)
+            k = F.normalize(self.k_proj(h) * w_gate, dim=-1, eps=1e-6)
+            v = self.v_proj(h) * w_gate
+
+            # strictly causal tril bool mask over T
+            mask = torch.tril(torch.ones(T, T, device=x.device), diagonal=0).bool()
+
+            # Pass 1
+            temp = self.assoc_temp.to(h.dtype)
+            attn1 = (q @ k.transpose(1, 2)) * temp
+            attn1 = attn1.masked_fill(~mask.unsqueeze(0), float("-inf"))
+            attn1 = F.softmax(attn1.float(), dim=-1).to(h.dtype)
+            r1 = attn1 @ v
+            conf1 = attn1.max(dim=-1).values.unsqueeze(-1)
+
+            # Pass 2
+            q2 = F.normalize(q + self.qrefine(torch.cat([q, r1.detach(), conf1.detach()], dim=-1)), dim=-1, eps=1e-6)
+            attn2 = (q2 @ k.transpose(1, 2)) * temp
+            attn2 = attn2.masked_fill(~mask.unsqueeze(0), float("-inf"))
+            attn2 = F.softmax(attn2.float(), dim=-1).to(h.dtype)
+            r2 = attn2 @ v
+
+            return x + self.out_proj(r2.to(x.dtype))
+
     class WorldModel(nn.Module):
         """Composable world-model supporting all toggle combinations."""
         def __init__(self, spec: WorldArchSpec, d_model: int, n_layers: int, d_ff: int,
@@ -1352,6 +1428,18 @@ if _TORCH:
                 nn.Linear(1, d_model), nn.SiLU(), nn.Linear(d_model, d_model)
             )
 
+            self.use_ortho_rot = (spec.ortho_rot == "householder2")
+            if self.use_ortho_rot:
+                self.prh_house_v1 = nn.Parameter(torch.randn(d_model))
+                self.prh_house_v2 = nn.Parameter(torch.randn(d_model))
+                self.prh_rot_scale = nn.Parameter(torch.zeros(1))
+
+            self.use_episodic_qrefine = bool(spec.episodic_qrefine)
+            if self.use_episodic_qrefine:
+                self.episodic_qrefine_mod = WorldEpisodicQRefine(d_model)
+
+            self._last_hidden: torch.Tensor | None = None
+
         def forward(self, obs: torch.Tensor, actions: torch.Tensor,
                     t: torch.Tensor | None = None,
                     sense_active: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1409,12 +1497,24 @@ if _TORCH:
                 if self.hc4 is not None and i > 0:
                     h = self.hc4([h, h_prev, cond, t_emb])
 
+            if self.use_episodic_qrefine:
+                h = self.episodic_qrefine_mod(h)
+            if self.use_ortho_rot:
+                v1 = F.normalize(self.prh_house_v1, dim=-1, eps=1e-6).to(h.dtype)
+                v2 = F.normalize(self.prh_house_v2, dim=-1, eps=1e-6).to(h.dtype)
+                hr = h - 2.0 * (h * v1).sum(dim=-1, keepdim=True) * v1
+                hr = hr - 2.0 * (hr * v2).sum(dim=-1, keepdim=True) * v2
+                h = h + self.prh_rot_scale.to(h.dtype) * (hr - h)
+
+            self._last_hidden = h
+
             sym_logits = self.sym_head(h)
             sense_pred = self.sense_head(h) if sense_active else None
             return self.out_head(h), sym_logits, sense_pred
 
         def reset_states(self) -> None:
             """Reset persistent per-episode state buffers across all dynamics layers."""
+            self._last_hidden = None
             for layer in self.layers:
                 if hasattr(layer, "reset_persistent_state"):
                     layer.reset_persistent_state()
@@ -1602,6 +1702,8 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         else:
             raise ValueError(f"Unknown objective: {spec.objective}")
 
+        primary_hidden = model._last_hidden
+
         # Multi-step unrolled rollout training (feeds own predicted state back in!)
         if spec.rollout_train_steps >= 2 and x_in.shape[1] >= 2:
             step1_state = pred_next[:, :-1, :]
@@ -1642,9 +1744,14 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         if aux_v7 is not None:
             loss = loss + 0.05 * aux_v7
 
+        if spec.sigreg_weight > 0.0 and (_step % 4 == 0) and primary_hidden is not None:
+            loss = loss + float(spec.sigreg_weight) * _compute_sigreg_loss(primary_hidden)
+
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+        model._last_hidden = None
+        primary_hidden = None
 
     if device.startswith("cuda"):
         torch.cuda.synchronize()
@@ -1657,6 +1764,17 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         eval_idx = torch.arange(min(64, n))
         eval_obs = obs[eval_idx].to(device)
         eval_acts = acts[eval_idx].to(device)
+
+        model.eval()
+        model.reset_states()
+        sigreg_iso = 1.0
+        if eval_obs.shape[0] > 0 and eval_obs.shape[1] > 1:
+            n_probe = min(16, eval_obs.shape[0])
+            _model_forward = model(eval_obs[:n_probe, :-1, :], eval_acts[:n_probe, :-1])
+            if model._last_hidden is not None:
+                sigreg_iso = _compute_sigreg_iso(model._last_hidden)
+            model._last_hidden = None
+            model.reset_states()
 
         rollout_mse: dict[int, float] = {}
         rollout_cos_16 = 0.0
@@ -1805,6 +1923,7 @@ def train_world_model(spec: WorldArchSpec, profile: dict, device: str,
         "peak_vram_mib": peak_vram_mib,
         "wall_s": wall_s,
         "wrong_acc": 0.0 if all_finite else 1.0,
+        "sigreg_iso": round(sigreg_iso, 4),
         **omni_extras,
     }
 
@@ -1874,6 +1993,14 @@ def run_ablation(preset_name: str, profile: dict, device: str, seed: int,
     if base.dynamics_backbone in ("gdn_3to1_dit", "rssm_gdn_hybrid"):
         # Ablate the spatial-temporal backbone down to the plain causal DiT
         toggles["dynamics_backbone"] = "dit_causal"
+    if base.ortho_rot != "none":
+        toggles["ortho_rot"] = "none"
+    if base.sigreg_weight > 0.0:
+        toggles["sigreg_weight"] = 0.0
+    if base.episodic_qrefine:
+        toggles["episodic_qrefine"] = False
+    if base.ctrl_loss_weight > 0.0:
+        toggles["ctrl_loss_weight"] = 0.0
     for field, ablated_val in toggles.items():
         current = getattr(base, field)
         if current != ablated_val:
@@ -1934,6 +2061,10 @@ def run_evolve(profile: dict, device: str, seed: int, budget: int = 6,
         "objective":         ["diffusion_forcing", "flow_matching", "edm_denoise", "jepa_ema", "kl_elbo"],
         "residual_type":     ["standard",     "hc4"],
         "use_factor_moe":    [True, False],
+        "ortho_rot": ["none", "householder2"],
+        "sigreg_weight": [0.0, 0.005, 0.02],
+        "episodic_qrefine": [False, True],
+        "ctrl_loss_weight": [0.0, 0.10],
     }
 
     for gen in range(budget):
