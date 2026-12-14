@@ -2113,6 +2113,8 @@ def run_evolution(
     stage3_top_k: int = 2,
     resume_path: Optional[Path] = None,
     resume_report_path: Optional[Path] = None,
+    synthesize_rem: bool = False,
+    telemetry_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
@@ -2161,6 +2163,13 @@ def run_evolution(
     pool: List[Tuple[str, str, Optional[str], str]] = []
     for name, src in SEED_SOURCES.items():
         pool.append((name, src, None, "seed"))
+    # (D) Optional REM paper-to-candidate synthesis before loading external candidates
+    if synthesize_rem and candidate_dir is not None:
+        try:
+            from archevolve_stage3_telemetry import synthesize_rem_paper_candidates
+            synthesize_rem_paper_candidates(candidate_out_dir=Path(candidate_dir))
+        except Exception:
+            pass  # best-effort; never break evolution on synthesis failure
     for name, src in load_external_candidates(candidate_dir).items():
         pool.append((name, src, None, "external"))
 
@@ -2369,7 +2378,29 @@ def run_evolution(
 
     # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
     if include_stage3:
-        s3_pool = [e for e in archive.top_elites(stage3_top_k) if e.source]
+        # (B) Global scale bias: ensure core RSI domains are never starved by high-scale domains.
+        # Build s3_pool by taking up to 1 top compilable elite from each priority domain,
+        # PLUS filling remaining unique elites from archive.top_elites(stage3_top_k).
+        _priority_domains = ("llm", "world", "verifier", "router", "surrogate")
+        _s3_seen_shas: set = set()
+        _s3_pool: List[EliteEntry] = []
+        # First pass: 1 elite per priority domain
+        for _dom in _priority_domains:
+            if _dom not in active_domains:
+                continue
+            _dom_elites = [e for e in archive.top_elites(len(archive.grid)) if e.source and e.domain == _dom]
+            if _dom_elites:
+                _top = _dom_elites[0]
+                if _top.sha256 not in _s3_seen_shas:
+                    _s3_seen_shas.add(_top.sha256)
+                    _s3_pool.append(_top)
+        # Second pass: fill remaining slots from overall top elites
+        for e in archive.top_elites(stage3_top_k):
+            if e.source and e.sha256 not in _s3_seen_shas:
+                _s3_seen_shas.add(e.sha256)
+                _s3_pool.append(e)
+        s3_pool = _s3_pool
+
         for elite in s3_pool:
             cls, _ = compile_candidate_source(elite.source)
             lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
@@ -2404,8 +2435,17 @@ def run_evolution(
                 )
                 elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
             elite.stage_reached = 3
-
-    # Count new niches improved or newly discovered vs prior run
+            # (C) Real telemetry evaluation for RSI sublayers
+            if elite.domain in ("verifier", "router", "surrogate") and telemetry_dir is not None:
+                try:
+                    from archevolve_stage3_telemetry import eval_stage3_real_telemetry
+                    _telem_res = eval_stage3_real_telemetry(
+                        elite.domain, cls, device=device, telemetry_dir=telemetry_dir,
+                        d_model=64, steps=max(10, steps_s2 // 2), lr=lr, seed=effective_seed,
+                    )
+                    elite.metrics["stage3_real_telemetry"] = _telem_res
+                except Exception:
+                    pass  # best-effort telemetry; never break evolution
     for k, e in archive.grid.items():
         if k not in prior_niche_best or e.iso_score > prior_niche_best[k]:
             new_niche_wins += 1
@@ -2765,6 +2805,8 @@ def main() -> int:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--resume", action="store_true", help="load <out-dir>/ARCHEVOLVE_MAP_ELITES.json before evolving")
     ap.add_argument("--require-gpu0-idle", action="store_true", help="defer if GPU 0 lacks free VRAM (systemd timer guard)")
+    ap.add_argument("--synthesize-rem", action="store_true", help="Run REM paper-to-candidate synthesis before loading external candidates")
+    ap.add_argument("--telemetry-dir", type=Path, default=Path("/var/lib/axon-forge/telemetry"), help="Directory for stage3 real telemetry evaluation")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -2799,6 +2841,8 @@ def main() -> int:
         stage3_top_k=args.stage3_top_k,
         resume_path=resume_path,
         resume_report_path=resume_report_path,
+        synthesize_rem=args.synthesize_rem,
+        telemetry_dir=args.telemetry_dir if args.include_stage3 else None,
     )
     md = render_markdown_leaderboard(report)
 
