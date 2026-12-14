@@ -46,7 +46,7 @@ def render_three_pbr_importmap_html() -> str:
 
 def render_three_pbr_engine_js() -> str:
     """Return the complete ES-module Three.js PBR engine script body."""
-    return r"""
+    _base_js = r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
@@ -428,6 +428,13 @@ function groundHeightAt(x, z){
   const yBase = Math.max(-0.2, Math.min(7.5, hill + wave * Math.min(1.0, (d - 15.0) / 14.0)));
   if (dBoss < 16.0) return 1.05;
   if (dBoss < 19.5) { const t = (dBoss - 16.0) / 3.5; return 1.05 * (1 - t) + yBase * t; }
+  // Multi-octave perimeter mountain ridges for outdoor worlds beyond d=52
+  if (d > 52.0 && _initWorldId !== 'neon_harbor' && _initWorldId !== 'sunken_catacombs') {
+    const mT = Math.min(1.0, (d - 52.0) / 95.0);
+    const ridge = mT * mT * (26.0 + 12.0 * Math.sin(Math.atan2(z, x) * 5.0 + 0.7) + 7.5 * Math.cos(Math.atan2(z, x) * 11.0 - 0.4) + 4.0 * Math.sin(x * 0.045 + z * 0.038));
+    const blended = Math.min(44.0, yBase + ridge * mT);
+    return Math.max(yBase, blended);
+  }
   return yBase;
 }
 
@@ -654,7 +661,7 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
   const colCapInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.76, 0.50, 0.55, 12), matRuin, nCols);
   const lanternMat = new THREE.MeshStandardMaterial({ color: 0xffd788, emissive: 0xffa638, emissiveIntensity: 1.8, roughness: 0.2 });
   const colLanternInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.20, 12, 12), lanternMat, nCols);
-  const lanternGlowMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const lanternGlowMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, opacity: 0.36, blending: THREE.AdditiveBlending, depthWrite: false });
   colBaseInst.receiveShadow = true;
   colShaftInst.castShadow = true; colShaftInst.receiveShadow = true;
   const d = new THREE.Object3D();
@@ -671,8 +678,9 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
     d.position.set(lx, 3.10, lz); d.updateMatrix(); colLanternInst.setMatrixAt(i, d.matrix);
     const sp = new THREE.Sprite(lanternGlowMat);
     sp.position.set(lx, 3.10, lz);
-    sp.scale.set(2.2, 2.2, 1);
+    sp.scale.set(0.95, 0.95, 1);
     scene.add(sp);
+    fantasyBiomeRefs.push(sp);
   }
   colBaseInst.instanceMatrix.needsUpdate = true;
   colShaftInst.instanceMatrix.needsUpdate = true;
@@ -1407,8 +1415,8 @@ const contactShadowTex = (function(){
   const cv = document.createElement('canvas'); cv.width = 128; cv.height = 128;
   const ctx = cv.getContext('2d');
   const g = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-  g.addColorStop(0.0, 'rgba(6,10,16,0.58)');
-  g.addColorStop(0.55, 'rgba(6,10,16,0.28)');
+  g.addColorStop(0.0, 'rgba(4,8,14,0.74)');
+  g.addColorStop(0.55, 'rgba(4,8,14,0.38)');
   g.addColorStop(1.0, 'rgba(6,10,16,0.0)');
   ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
   const t = new THREE.CanvasTexture(cv);
@@ -1430,8 +1438,8 @@ gltfLoader.load('/v1/media/files/ornate_chest_3d.glb', (gltf) => {
     if (g.userData?.rpgObj?.kind === 'chest') {
       g.clear();
       g.add(cachedChestTemplate.clone(true));
-      const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
-      glow.position.y = 0.9; glow.scale.set(1.5, 1.5, 1);
+      const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false }));
+      glow.position.y = 0.9; glow.scale.set(0.68, 0.68, 1);
       g.add(glow);
     }
   }
@@ -1620,9 +1628,9 @@ function addSpawnedMesh(archKind, x, z, col, label, kind, skipSave){
 // - sunset_speedway: squarely on the asphalt racing straightaway facing CP0 & Start/Finish gantry!
 // - zen_sanctuary: hidden cleanly so the Japanese temple stays pure & tranquil!
 // - aethergate_frontier: parked cleanly on dry stone courtyard (6.0, 6.2), well clear of the river!
-const _carInitX = _initWorldId === 'sunset_speedway' ? 0.0 : 6.8;
-const _carInitZ = _initWorldId === 'sunset_speedway' ? -31.0 : 6.8;
-const _carInitRot = _initWorldId === 'sunset_speedway' ? Math.PI * 0.5 : 0.785;
+const _carInitX = _initWorldId === 'sunset_speedway' ? 2.8 : 6.8;
+const _carInitZ = _initWorldId === 'sunset_speedway' ? 2.4 : 6.8;
+const _carInitRot = _initWorldId === 'sunset_speedway' ? -0.35 : 0.785;
 const starterCar = addSpawnedMesh('car', _carInitX, _carInitZ, [0.86, 0.14, 0.18], 'Crimson Sports Car (Starter)', 'car', true);
 starterCar.isStarter = true;
 starterCar.rotY = _carInitRot;
@@ -1804,7 +1812,7 @@ const rpgPropGeos = {
 };
 const rpgOreMat = new THREE.MeshStandardMaterial({ color: 0x262f3d, emissive: 0xd97706, emissiveIntensity: 0.35, roughness: 0.65, metalness: 0.45 });
 const rpgHerbMat = new THREE.MeshStandardMaterial({ color: 0x38d890, emissive: 0x106848, emissiveIntensity: 0.45, roughness: 0.55 });
-const rpgWarmSpriteMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+const rpgWarmSpriteMat = new THREE.SpriteMaterial({ map: warmGlowTex, transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false });
 
 function buildInteractiveObject3D(obj){
   const g = new THREE.Group();
@@ -1820,7 +1828,7 @@ function buildInteractiveObject3D(obj){
       g.add(box);
     }
     const glow = new THREE.Sprite(rpgWarmSpriteMat);
-    glow.position.y = 0.88; glow.scale.set(1.4, 1.4, 1);
+    glow.position.y = 0.88; glow.scale.set(0.68, 0.68, 1);
     g.add(glow);
   } else if (k === 'ore_vein') {
     const rock = new THREE.Mesh(rpgPropGeos.ore, rpgOreMat);
@@ -1839,7 +1847,7 @@ function buildInteractiveObject3D(obj){
     const anvil = new THREE.Mesh(rpgPropGeos.anvil, forgeMat);
     anvil.position.y = 0.42; anvil.castShadow = true; anvil.receiveShadow = true;
     const emberGlow = new THREE.Sprite(rpgWarmSpriteMat);
-    emberGlow.position.y = 0.96; emberGlow.scale.set(1.15, 1.15, 1);
+    emberGlow.position.y = 0.96; emberGlow.scale.set(0.62, 0.62, 1);
     g.add(anvil, emberGlow);
   } else {
     const gate = new THREE.Mesh(rpgPropGeos.gate, matRuin);
@@ -2644,13 +2652,25 @@ if (_initWorldId === 'taste_arena') {
 
   window.__tasteArenaInit = function() {
     const p = document.getElementById('tasteArenaPanel');
-    if (p) p.style.display = 'block';
+    if (p) p.style.display = 'none';
     const dock = document.getElementById('actionDock');
     if (dock) dock.style.display = 'none';
     const pill = document.getElementById('gameHudPill');
     if (pill) pill.style.display = 'none';
     document.querySelectorAll('.action-dock').forEach(el => { el.style.display = 'none'; });
-    window.tasteArenaNextDuel();
+    // Inject sleek floating toggle pill
+    if (!document.getElementById('taToggleBtn')) {
+      const btn = document.createElement('button');
+      btn.id = 'taToggleBtn';
+      btn.textContent = '\u2605 Taste Duel Studio';
+      btn.style.cssText = 'position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:27;padding:7px 18px;border-radius:20px;background:rgba(180,80,255,0.82);color:#fff;font-size:13px;font-weight:600;border:none;cursor:pointer;backdrop-filter:blur(4px);box-shadow:0 2px 12px rgba(0,0,0,0.4);';
+      document.body.appendChild(btn);
+      btn.addEventListener('click', function() {
+        const panel = document.getElementById('tasteArenaPanel');
+        if (panel) panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+        window.tasteArenaNextDuel();
+      });
+    }
   };
   setTimeout(() => { if (window.__tasteArenaInit) window.__tasteArenaInit(); }, 180);
 }
@@ -6519,6 +6539,8 @@ function animate(now){
   lastT = now;
   // Wave S3: facial morph animation tick (blink + jaw)
   if (window.__cereFacialAnim) window.__cereFacialAnim.tick(now);
+  // Wave 1: Gauntlet module ticks
+  if (window.__cereGauntlet) window.__cereGauntlet.runTicks(rawDt, now * 0.001);
   if (_hitstopTimer > 0) {
     _hitstopTimer = Math.max(0, _hitstopTimer - rawDt);
     return;
@@ -7717,8 +7739,43 @@ window.__cereNeonCameraSpot = (spot) => {
   return { spot, cfg, label: cfg.label };
 };
 
+// === Wave 1: Dynamic Gauntlet Subcomponent Module Loader API ===
+const _gauntletTicks = [];
+window.__cereGauntlet = {
+  THREE, scene, camera, renderer, sunLight, hemiLight, TerrainMesh, matGrass, matStone,
+  starterCar, gltfLoader, worldId: _initWorldId, groundHeightAt, fantasyBiomeRefs,
+  loadedModules: [], moduleErrors: [],
+  registerTick: (fn) => { if (typeof fn === 'function') _gauntletTicks.push(fn); },
+  runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
+};
+
 })();
 """
+    # --- Dynamic Gauntlet Module Injection ---
+    _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
+    _injection = ''
+    if _gauntlet_dir.is_dir():
+        _module_parts = []
+        for _mod_file in sorted(_gauntlet_dir.glob('*.js')):
+            try:
+                _src = _mod_file.read_text(encoding='utf-8')
+            except Exception:
+                continue
+            _stem = _mod_file.stem
+            _module_parts.append(
+                "try { (function(G) {\n" + _src + "\n})(window.__cereGauntlet);"
+                f" window.__cereGauntlet.loadedModules.push('{_stem}');"
+                f" }} catch(e) {{ window.__cereGauntlet.moduleErrors.push({{mod:'{_stem}', err:String(e)}}); }}"
+            )
+        if _module_parts:
+            # Inject right before the final })(); that closes the IIFE
+            _marker = '\n})();\n'
+            _idx = _base_js.rfind(_marker)
+            if _idx != -1:
+                _injection = '\n' + '\n'.join(_module_parts) + '\n'
+    if _injection:
+        _base_js = _base_js[:_idx] + _injection + _base_js[_idx:] if (_idx := _base_js.rfind('\n})();\n')) != -1 else _base_js
+    return _base_js
 
 
 def build_three_pbr_js() -> str:
