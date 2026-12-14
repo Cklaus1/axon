@@ -810,7 +810,7 @@ _CERED_OPENAI_TOP_KEYS = frozenset({
 })
 
 CERED_MAX_TOKENS = 32768  # cered hard max_tokens limit; requests above clamp to avoid HTTP 400
-CERED_DEFAULT_MAX_TOKENS = 16384  # default completion ceiling when a client omits max_tokens; local thinking models (e.g. cereworld) truncate medium/large write/edit JSON tool calls below this
+CERED_DEFAULT_MAX_TOKENS = 32768  # match hard cap — local thinking models (cereworld) need full budget for write/edit JSON tool calls
 
 _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "system": frozenset({"role", "content", "name"}),
@@ -974,6 +974,7 @@ def sanitize_qwen4_payload(
     api_shape: str = "openai",
 ) -> dict[str, Any]:
     """Sanitize request payload for CERE Qwen4 (`cered` validate.rs strict subset) so 400s never fire on failover."""
+    has_tools = bool(body.get("tools"))
     if api_shape == "openai":
         payload = {k: v for k, v in body.items() if k in _CERED_OPENAI_TOP_KEYS}
         if "messages" in payload:
@@ -1001,6 +1002,10 @@ def sanitize_qwen4_payload(
                     payload.pop(tok_k, None)
                 elif val > CERED_MAX_TOKENS:
                     payload[tok_k] = CERED_MAX_TOKENS
+                elif has_tools and 1024 <= val < CERED_MAX_TOKENS:
+                    # lift mid-sized caps so thinking + large tool-call arguments do not truncate
+                    # (tiny canary/probe caps < 1024 preserved)
+                    payload[tok_k] = CERED_MAX_TOKENS
         if "max_tokens" not in payload and "max_completion_tokens" not in payload:
             payload["max_tokens"] = CERED_DEFAULT_MAX_TOKENS
     else:
@@ -1009,8 +1014,12 @@ def sanitize_qwen4_payload(
             payload["max_tokens"] = CERED_DEFAULT_MAX_TOKENS
         else:
             _mt = payload["max_tokens"]
-            if isinstance(_mt, int) and not isinstance(_mt, bool) and _mt > CERED_MAX_TOKENS:
-                payload["max_tokens"] = CERED_MAX_TOKENS
+            if isinstance(_mt, int) and not isinstance(_mt, bool):
+                if _mt > CERED_MAX_TOKENS:
+                    payload["max_tokens"] = CERED_MAX_TOKENS
+                elif has_tools and 1024 <= _mt < CERED_MAX_TOKENS:
+                    # lift mid-sized caps so thinking + large tool-call arguments do not truncate
+                    payload["max_tokens"] = CERED_MAX_TOKENS
 
         # cered's chat template fails to render (400 template_error) when Anthropic
         # `output_config.effort` (low/medium/high) is forwarded from claude-code; dropping
@@ -4242,10 +4251,18 @@ class FusenRouterEngine:
         oai_msgs = _anthropic_to_openai_messages(clean_body) if api_shape == "anthropic" else (clean_body.get("messages") or [])
         oai_tools = _anthropic_to_openai_tools(clean_body)
         oai_tool_choice = _anthropic_to_openai_tool_choice(clean_body)
+        _raw_mt = clean_body.get("max_tokens")
+        if isinstance(_raw_mt, int) and not isinstance(_raw_mt, bool) and _raw_mt > 0:
+            _oai_mt = _raw_mt
+        else:
+            _oai_mt = CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192
+        if oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
+            # lift mid-sized caps for tool-bearing calls (preserves tiny canary caps < 1024)
+            _oai_mt = CERED_MAX_TOKENS
         oai_payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "max_tokens": min(int(clean_body.get("max_tokens") or (CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192)), CERED_MAX_TOKENS),
+            "max_tokens": min(_oai_mt, CERED_MAX_TOKENS),
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
