@@ -519,6 +519,35 @@ def evaluate_smallmodel_fastpath(
     }
 
 
+def resolve_smallmodel_fastpath_enabled(
+    allow_smallmodel_fastpath: bool | None,
+    *,
+    env_value: str | None = None,
+    lora_primary_ready: bool | None = None,
+) -> bool:
+    """Resolve whether selective fast-path should be active.
+
+    Priority:
+      1. Explicit `allow_smallmodel_fastpath` (non-None) wins over env.
+      2. Env `AXON_SMALLMODEL_FASTPATH` (or passed `env_value`):
+         - "0"/"false"/"no"/"off" -> False
+         - "1"/"true"/"yes"/"on"  -> True
+      3. Default ("auto" or unrecognized): defer to `lora_primary_ready`.
+         If `lora_primary_ready` is None, probe the host calibration receipt.
+    """
+    if allow_smallmodel_fastpath is not None:
+        return bool(allow_smallmodel_fastpath)
+    raw = (env_value if env_value is not None else os.environ.get("AXON_SMALLMODEL_FASTPATH", "auto")).strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    # "auto" or unrecognized -> defer to primary-readiness
+    if lora_primary_ready is not None:
+        return bool(lora_primary_ready)
+    return _is_lora_reviewer_primary_ready(calibrated_tau_enforced=True)
+
+
 def _is_lora_reviewer_graduated(receipt_path: Path | None = None) -> bool:
     """Check whether the LoRA reviewer has passed safety and balanced graduation criteria.
 
@@ -1023,10 +1052,9 @@ def run_dual_review(
         except Exception:
             smallmodel_shadow = None
 
-    fastpath_enabled = (
-        bool(allow_smallmodel_fastpath)
-        if allow_smallmodel_fastpath is not None
-        else (os.environ.get("AXON_SMALLMODEL_FASTPATH", "0") == "1")
+    fastpath_enabled = resolve_smallmodel_fastpath_enabled(
+        allow_smallmodel_fastpath,
+        lora_primary_ready=(False if local_fn is not None else None),
     )
     cal_report: dict[str, Any] | None = None
     eff_cal_path = calibration_report_path
@@ -1563,6 +1591,45 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertEqual(neon_calls["n"], 1)
             self.assertFalse(out_rej["receipt"]["smallmodel_fastpath_applied"])
+
+    def test_resolve_smallmodel_fastpath_auto_mode(self) -> None:
+        """Hermetic: resolve_smallmodel_fastpath_enabled auto-mode and gate interaction."""
+        # 1. Explicit allow_smallmodel_fastpath overrides env
+        self.assertTrue(resolve_smallmodel_fastpath_enabled(True, env_value="0"))
+        self.assertFalse(resolve_smallmodel_fastpath_enabled(False, env_value="1"))
+
+        # 2. env_value="0" -> False
+        self.assertFalse(resolve_smallmodel_fastpath_enabled(None, env_value="0"))
+        # 3. env_value="1" -> True
+        self.assertTrue(resolve_smallmodel_fastpath_enabled(None, env_value="1"))
+        # 4. env_value="auto" -> defers to lora_primary_ready
+        self.assertTrue(resolve_smallmodel_fastpath_enabled(None, env_value="auto", lora_primary_ready=True))
+        self.assertFalse(resolve_smallmodel_fastpath_enabled(None, env_value="auto", lora_primary_ready=False))
+
+        # 5. Even when fastpath_enabled=True under "auto", evaluate_smallmodel_fastpath
+        #    STILL returns applied=False when calibration samples < 100
+        good_sm = {"available": True, "decision": ndv.VERDICT_APPROVE, "confidence": 0.91,
+                   "probs": {"APPROVE": 0.91, "CHANGES_REQUESTED": 0.09}}
+        low_samples_cal = {
+            "active_version_smallmodel_shadow": {
+                "present": True, "samples": 34, "roc_auc": 0.81,
+                "ece": 0.08, "max_coverage_at_2pct_risk_pct": 18.5,
+                "recommended_approve_threshold": 0.80,
+            }
+        }
+        # Pick a non-audit-sampled diff
+        clean_diff = "+++ b/tools/auto_helper.py\n@@ -1 +1 @@\n+x = 99\n"
+        while (int(hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()[:8], 16) % 10) == 0:
+            clean_diff += "# pad\n"
+
+        r = evaluate_smallmodel_fastpath(
+            diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=good_sm, calibration_report=low_samples_cal,
+            fastpath_enabled=True,
+        )
+        self.assertFalse(r["applied"])
+        self.assertTrue(any("calibration_samples" in x and "lt_100" in x for x in r["reasons"]))
+
 
     def test_static_checks_block_added_test_skips(self) -> None:
         """Hermetic: run_static_diff_checks blocks newly added #[ignore] and @pytest.mark.skip."""
