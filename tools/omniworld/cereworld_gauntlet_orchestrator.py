@@ -73,7 +73,10 @@ LANES: dict[str, dict[str, Any]] = {
         "mission": (
             "Upgrade global lighting, atmospheric depth fog, directional shadow crispness, "
             "grounded contact AO, and rich distant mountain/skyline silhouettes across outdoor worlds "
-            "using smooth procedural shaders/terrain/sky dome accents (ZERO blocky BoxGeometry/primitive buildings!)."
+            "using smooth procedural shaders/terrain/sky dome accents (ZERO blocky BoxGeometry/primitive buildings!). "
+            "Match Zelda BotW luminous blue-gold sky and soft blue aerial mountain mist (FogExp2 0x88b4d8, 0.0042), "
+            "tag upgraded PBR materials idempotently (mat.userData._pbrUpgraded = true), "
+            "and polish cobblestone normal/roughness contrast."
         ),
     },
     "lane_02_neon_harbor": {
@@ -81,10 +84,12 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18602,
         "aaa_bar": "Cyberpunk 2077 (Night City)",
         "mission": (
-            "Transform neon_harbor into a dense Cyberpunk 2077 neon canyon: deep volumetric cyan/magenta "
-            "night mist, wet asphalt puddle specular reflections, dense cloned neon_megatower_3d.glb perimeter "
-            "skyline eliminating any empty horizon gap, animated distant aerial spinner traffic light trails, "
-            "and moody cyan/magenta key/rim street lighting (ZERO blocky primitives, 0% blocky_asset_pct!)."
+            "Transform neon_harbor into a dense Cyberpunk 2077 neon canyon: replace the magenta-red sun (0xff0066) "
+            "with Blade Runner cyan/teal volumetric mist (0x061926) and cool cyan key/rim lighting (0x38bdf8). "
+            "Hide the stark white circular floor ring. Tint wet asphalt dark charcoal-blue with cyan/violet puddle reflections. "
+            "Pack 24+ cloned neon_megatower_3d.glb towers + glowing vertical gauntlet_holo_billboard signs around r=34..78m "
+            "for zero empty horizon gap. Animated distant aerial spinner traffic light trails. "
+            "ZERO blocky primitives, 0% blocky_asset_pct!"
         ),
     },
     "lane_03_zen_sanctuary": {
@@ -92,10 +97,13 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18603,
         "aaa_bar": "Ghost of Tsushima / Studio Ghibli",
         "mission": (
-            "Transform zen_sanctuary into Ghost of Tsushima golden-hour serenity: warm directional sunlight "
-            "with crisp shadows, drifting cherry blossom petals & atmospheric golden mist particles, "
-            "shimmering reflective koi pond ripples, layered misty mountain horizon tinting, and tranquil "
-            "sculpted sakura grove depth (ZERO blocky primitives, ZERO oversized orange flare orbs!)."
+            "Transform zen_sanctuary into Ghost of Tsushima golden-hour serenity: restore luminous "
+            "Ghost of Tsushima sunlit blue-gold sky (NOT black dusk sky!) matching sunlit temple courtyard reference. "
+            "Tint the harsh white concrete koi-pond rim to mossy weathered dark stone. "
+            "Add clustered sculpted sakura/oak trees climbing the golden mountain slopes. "
+            "Soft blue-gold aerial haze. Drifting cherry blossom petals & atmospheric golden mist particles. "
+            "Shimmering reflective koi pond ripples. Layered misty mountain horizon tinting. "
+            "Tranquil sculpted sakura grove depth (ZERO blocky primitives, ZERO oversized orange flare orbs!)."
         ),
     },
     "lane_04_sunset_speedway": {
@@ -104,10 +112,14 @@ LANES: dict[str, dict[str, Any]] = {
         "aaa_bar": "Gran Turismo 7 / Forza Horizon 5",
         "mission": (
             "Transform sunset_speedway into Gran Turismo 7 / Forza Horizon 5 motorsport craft: "
-            "crisp golden sunset rim-lighting on the hero Crimson GT Coupe (clearcoat Fresnel gleam, "
-            "subtle ground shadow beneath chassis, realistic warm tarmac specular sheen), animated subtle "
-            "heat-haze/dust motes along trackside, clean racing-circuit trackside atmosphere, and smooth "
-            "chase-camera readiness (ZERO blocky primitives, ZERO fantasy flare orbs!)."
+            "Hide fantasy RPG HUD (#gameHudPill HP/Gold and #desktopSkillOrbs sword/lightning) on sunset_speedway "
+            "and replace with a sleek minimal Gran Turismo 7 digital racing telemetry badge (KM/H, GEAR, LAP). "
+            "Soften the abrupt grey pit-apron seam into dark textured asphalt. "
+            "Frame the clearcoat Crimson GT Coupe prominently at z=3.2 facing the Start/Finish gantry. "
+            "Crisp golden sunset rim-lighting on the hero Crimson GT Coupe (clearcoat Fresnel gleam, "
+            "subtle ground shadow beneath chassis, realistic warm tarmac specular sheen). "
+            "Animated subtle heat-haze/dust motes along trackside, clean racing-circuit trackside atmosphere, "
+            "and smooth chase-camera readiness (ZERO blocky primitives, ZERO fantasy flare orbs!)."
         ),
     },
     "lane_05_combat_kinesthetics": {
@@ -115,8 +127,10 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18605,
         "aaa_bar": "Dark Souls / Elden Ring / Super Smash Bros. Ultimate",
         "mission": (
-            "Elevate sunken_catacombs & combat kinesthetics to Dark Souls / Smash Bros AAA craft: "
-            "rich gothic volumetric torchlight shafts & floating ember motes, moody dark atmospheric fog "
+            "Preserve the Dark Souls torchlit gothic atmosphere and elevate combat kinesthetics: "
+            "add deeper gothic fog depth, drifting ember/ash particles, volumetric torch shafts, "
+            "and responsive hitstop + HDR additive slash sparks. "
+            "Rich gothic volumetric torchlight shafts & floating ember motes, moody dark atmospheric fog "
             "eliminating flat empty void sky/floor grid harshness, crisp hitstop & camera micro-shake hooks, "
             "and HDR additive slash spark bursts (ZERO blocky primitives!)."
         ),
@@ -126,10 +140,12 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18606,
         "aaa_bar": "Ghost of Tsushima / Zelda BotW / Gran Turismo 7 Minimal Diegetic HUD",
         "mission": (
-            "Make HUD & Taste Arena UX ultra-clean AAA across all worlds: ensure taste_arena opens with "
-            "0% viewport modal occlusion (sleek compact bottom toggle pill), give sunset_speedway a clean "
-            "motorsport telemetry styling (hiding fantasy HP/Gold/sword clutter in racing mode), and give "
-            "zen_sanctuary & neon_harbor refined minimal translucent HUD styling with razor-sharp contrast!"
+            "Keep 0% modal occlusion, zero RPG HUD clutter on taste_arena, single clean bottom studio pill, "
+            "and gallery-grade warm rim spotlighting on the obsidian showcase pedestal. "
+            "Ensure taste_arena opens with 0% viewport modal occlusion (sleek compact bottom toggle pill), "
+            "give sunset_speedway a clean motorsport telemetry styling (hiding fantasy HP/Gold/sword clutter "
+            "in racing mode), and give zen_sanctuary & neon_harbor refined minimal translucent HUD styling "
+            "with razor-sharp contrast!"
         ),
     },
 }
@@ -172,6 +188,16 @@ def _start_lane_preview_server(lane: str, port: int, staging_js: Path) -> tuple[
                     # Inject candidate module right before final closing module IIFE if override file exists
                     if staging_js.is_file():
                         cand_code = staging_js.read_text(encoding="utf-8", errors="replace")
+
+                        # Strip any existing live module block for this lane to prevent double execution.
+                        # Live modules are bracketed by explicit GAUNTLET_START/END markers emitted in the renderer.
+                        _live_marker_re = re.compile(
+                            rb"//\s*\[GAUNTLET_START:" + re.escape(lane.encode()) + rb"\][\s\S]*?"
+                            rb"//\s*\[GAUNTLET_END:" + re.escape(lane.encode()) + rb"\]",
+                            re.DOTALL,
+                        )
+                        html_bytes = _live_marker_re.sub(b"", html_bytes)
+
                         inject = (
                             f"\n// [GAUNTLET_PREVIEW:{lane}]\n"
                             f"try {{ (function(G){{\n{cand_code}\n}})(window.__cereGauntlet); "
@@ -407,7 +433,12 @@ def run_gauntlet_lane(lane: str, *, max_rounds: int = 4, builder_timeout_s: int 
         # Round 0 Baseline capture & double-blind judge
         base_play = play_and_capture_world(world_id, base_url=preview_url, out_dir=captures_dir / "round_00_base")
         base_judge = (
-            double_blind_judge(Path(base_play["images"]["arrival"]), primary_ref, lane=lane)
+            double_blind_judge(
+                Path(base_play["images"]["arrival"]),
+                primary_ref,
+                lane=lane,
+                dom_ui_occlusion_pct=(base_play.get('telemetry') or {}).get('dom_ui_occlusion_pct'),
+            )
             if primary_ref
             else {"ok": False, "gauntlet_score_100": 0.0, "exact_defects": [], "required_fixes": []}
         )
@@ -495,7 +526,12 @@ def run_gauntlet_lane(lane: str, *, max_rounds: int = 4, builder_timeout_s: int 
             # 2. SEPARATE PERSISTENT BLIND CRITIC MICODE SESSION (ZERO BUILDER CODE/REASONING!)
             live_arrival = Path(play_res["images"]["arrival"])
             judge_res = (
-                double_blind_judge(live_arrival, primary_ref, lane=lane)
+                double_blind_judge(
+                    live_arrival,
+                    primary_ref,
+                    lane=lane,
+                    dom_ui_occlusion_pct=(play_res.get('telemetry') or {}).get('dom_ui_occlusion_pct'),
+                )
                 if primary_ref
                 else {"ok": False, "gauntlet_score_100": 0.0}
             )
@@ -530,7 +566,7 @@ def run_gauntlet_lane(lane: str, *, max_rounds: int = 4, builder_timeout_s: int 
             changed = staging_js.read_text(encoding="utf-8", errors="replace").strip() != cand_backup.strip()
 
             # SHIP FAST & OFTEN: Promote live immediately whenever candidate beats or matches champion with real craft improvement!
-            improved = changed and (new_score >= state["best_score"] - 0.5) and (
+            improved = changed and (new_score >= state["best_score"]) and (
                 new_score > state["best_score"]
                 or float((judge_res.get("metrics") or {}).get("ui_occlusion_pct") or 99.0) < state["ui_occlusion_pct"] - 1.0
                 or float((judge_res.get("metrics") or {}).get("orange_flare_blob_pct") or 99.0) < state["orange_flare_blob_pct"] - 0.2

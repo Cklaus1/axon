@@ -284,6 +284,92 @@ def play_and_capture_world(
         flare_pct = _measure_orange_flare_blob_pct(arr_arrival)
         horizon_100 = _measure_horizon_relief_100(arr_arrival)
 
+        # Real DOM UI occlusion: query actual fixed/absolute HTML elements overlapping the central gameplay box.
+        # Fix reviewer issues: skip transparent layout wrappers, avoid double-counting nested elements, and
+        # normalize by the gameplay box area rather than viewport area.
+        dom_ui_occ = cdp.eval_js(
+            """(function(){
+                var vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+                /* central gameplay box: y 18%-92%, x 5%-95% */
+                var boxTop = vh * 0.18, boxBot = vh * 0.92;
+                var boxLeft = vw * 0.05, boxRight = vw * 0.95;
+                var boxArea = (boxRight - boxLeft) * (boxBot - boxTop);
+                if (boxArea <= 0) return 0.0;
+
+                /* Coarse occupancy grid (one boolean per 2% cell) to compute union area and avoid double-counting. */
+                var CELL = Math.max(4, Math.floor(Math.min(vw, vh) / 50));
+                var cols = Math.ceil(vw / CELL), rows = Math.ceil(vh / CELL);
+                var grid = new Uint8Array(cols * rows);
+
+                function isTransparentWrapper(el, cs) {
+                    var bg = cs.backgroundColor || '';
+                    var transparent = (bg === '' || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)');
+                    if (!transparent) return false;
+                    /* Still require it to have no border, no background-image, and no direct text content. */
+                    if (cs.backgroundImage && cs.backgroundImage !== 'none') return false;
+                    var bw = parseFloat(cs.borderTopWidth) || 0;
+                    var br = parseFloat(cs.borderRightWidth) || 0;
+                    var bb = parseFloat(cs.borderBottomWidth) || 0;
+                    var bl = parseFloat(cs.borderLeftWidth) || 0;
+                    if (bw > 0 || br > 0 || bb > 0 || bl > 0) return false;
+                    /* Direct text only (ignore elements whose text is in children). */
+                    var direct = '';
+                    for (var n = el.firstChild; n; n = n.nextSibling) {
+                        if (n.nodeType === 3) direct += n.textContent || '';
+                    }
+                    if (direct.trim().length > 0) return false;
+                    return true;
+                }
+
+                var els = document.querySelectorAll('*');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var tag = el.tagName ? el.tagName.toUpperCase() : '';
+                    if (tag === 'CANVAS' || tag === 'VIDEO') continue;
+                    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    if (!cs) continue;
+                    if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+                    /* Skip transparent layout wrappers (full-viewport HUD containers). */
+                    if (isTransparentWrapper(el, cs)) continue;
+
+                    var rect = el.getBoundingClientRect();
+                    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+
+                    var ovL = Math.max(rect.left, boxLeft);
+                    var ovR = Math.min(rect.right, boxRight);
+                    var ovT = Math.max(rect.top, boxTop);
+                    var ovB = Math.min(rect.bottom, boxBot);
+                    if (ovR <= ovL || ovB <= ovT) continue;
+
+                    var c0 = Math.max(0, Math.floor(ovL / CELL));
+                    var c1 = Math.min(cols - 1, Math.floor((ovR - 1) / CELL));
+                    var r0 = Math.max(0, Math.floor(ovT / CELL));
+                    var r1 = Math.min(rows - 1, Math.floor((ovB - 1) / CELL));
+                    for (var r = r0; r <= r1; r++) {
+                        var rowOff = r * cols;
+                        for (var c = c0; c <= c1; c++) {
+                            grid[rowOff + c] = 1;
+                        }
+                    }
+                }
+
+                var occupied = 0;
+                for (var k = 0; k < grid.length; k++) {
+                    if (!grid[k]) continue;
+                    /* Only count cells whose centre falls inside the gameplay box. */
+                    var cy = (Math.floor(k / cols) + 0.5) * CELL;
+                    var cx = (k % cols + 0.5) * CELL;
+                    if (cy >= boxTop && cy <= boxBot && cx >= boxLeft && cx <= boxRight) {
+                        occupied++;
+                    }
+                }
+                var pct = (occupied * CELL * CELL) / boxArea * 100.0;
+                return Math.round(Math.min(100.0, Math.max(0.0, pct)) * 10.0) / 10.0;
+            })()"""
+        )
+        dom_ui_occlusion_pct = float(dom_ui_occ) if dom_ui_occ is not None else 0.0
+
         return {
             "ok": True,
             "schema": f"{SCHEMA}.play",
@@ -305,6 +391,7 @@ def play_and_capture_world(
                 "blocky_asset_pct": float(craft.get("blocky_asset_pct") or 0.0),
                 "sculpted_glb_asset_pct": float(craft.get("sculpted_glb_asset_pct") or 0.0),
                 "ui_occlusion_pct": ui_occ,
+                "dom_ui_occlusion_pct": dom_ui_occlusion_pct,
                 "orange_flare_blob_pct": flare_pct,
                 "horizon_relief_100": horizon_100,
                 "perf": perf if isinstance(perf, dict) else {},
@@ -322,6 +409,7 @@ def double_blind_judge(
     lane: str,
     criteria: str = "AAA lighting, horizon depth, PBR material richness, silhouette separation, zero UI clutter, zero visual artifacts",
     lora_url: str = DEFAULT_LORA_V4_URL,
+    dom_ui_occlusion_pct: float | None = None,
 ) -> dict[str, Any]:
     """True double-blind A/B Gauntlet critic: randomized forward + reversed GPU-0 vision pass + encoder + pixel craft."""
     assert_safe_target(lora_url, "lora_v4_url")
@@ -338,7 +426,10 @@ def double_blind_judge(
 
     # 1. Pixel craft & NAS visual distribution diagnostics
     parity = _compute_nas_visual_parity(live_rgb, ref_rgb)
-    ui_occ = _measure_ui_occlusion_pct(live_rgb)
+    if dom_ui_occlusion_pct is not None:
+        ui_occ = float(dom_ui_occlusion_pct)
+    else:
+        ui_occ = _measure_ui_occlusion_pct(live_rgb)
     flare_pct = _measure_orange_flare_blob_pct(live_rgb)
     horizon_live = _measure_horizon_relief_100(live_rgb)
     horizon_ref = _measure_horizon_relief_100(ref_rgb)
@@ -498,7 +589,12 @@ def main() -> int:
             play_res = play_and_capture_world(wid, base_url=args.base_url, out_dir=args.out_dir / wid)
             refs = resolve_aaa_refs_for_lane(lane, world_id=wid, limit=1)
             judge_res = (
-                double_blind_judge(Path(play_res["images"]["arrival"]), refs[0], lane=lane)
+                double_blind_judge(
+                    Path(play_res["images"]["arrival"]),
+                    refs[0],
+                    lane=lane,
+                    dom_ui_occlusion_pct=(play_res.get('telemetry') or {}).get('dom_ui_occlusion_pct'),
+                )
                 if refs
                 else {"ok": False, "error": "no_ref"}
             )
