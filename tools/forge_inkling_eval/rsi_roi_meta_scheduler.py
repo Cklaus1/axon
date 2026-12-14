@@ -219,6 +219,7 @@ def compute_roi_schedule(
     schedule_out: Path | None = None,
     report_out: Path | None = None,
     dry_run: bool = False,
+    paper_catalog_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute UCB1 ROI priority rankings and dynamic backoff/boost directives across RSI loops."""
     now = now_utc or dt.datetime.now(UTC_TZ)
@@ -333,15 +334,52 @@ def compute_roi_schedule(
     _DEFAULT_QUEUE_KEY = "axon_archevolve"
 
     paper_queue: dict[str, list[str]] = {}
+    top_code_backed: list[str] = []
+
+    def _as_paper_ids(items: list[Any]) -> list[str]:
+        ids: list[str] = []
+        for item in items:
+            if isinstance(item, dict) and "paper_id" in item:
+                ids.append(str(item["paper_id"]))
+            else:
+                ids.append(str(item))
+        return ids
+
     pq_path = tdir / "rsi_paper_intake_queue.json"
     try:
         pq_raw = json.loads(pq_path.read_text(encoding="utf-8"))
         if isinstance(pq_raw, dict):
+            nested = pq_raw.get("by_rsi_loop")
+            if isinstance(nested, dict):
+                # Production nested schema: {"by_rsi_loop": {loop_key: [paper_ids]}}
+                for k, v in nested.items():
+                    if isinstance(v, list):
+                        paper_queue[k] = _as_paper_ids(v)
+                if isinstance(pq_raw.get("top_code_backed"), list):
+                    top_code_backed = _as_paper_ids(pq_raw["top_code_backed"])
+            # Flat legacy/test schema: top-level {loop_key: [paper_ids]}
             for k, v in pq_raw.items():
-                if isinstance(v, list):
-                    paper_queue[k] = [str(x) for x in v]
+                if isinstance(v, list) and k not in paper_queue:
+                    paper_queue[k] = _as_paper_ids(v)
     except (OSError, ValueError, KeyError):
         pass
+
+    # Best-effort paper catalog lookup: {paper_id: title}.
+    # Hermetic: only read the host NAS catalog when explicitly asked or when
+    # running against the default telemetry dir.
+    title_by_id: dict[str, str] = {}
+    catalog_path = paper_catalog_path if paper_catalog_path is not None else (
+        Path("/mnt/nas/AI-Dev/research/daily_papers/catalog.jsonl") if tdir == DEFAULT_TELEMETRY_DIR else None
+    )
+    if catalog_path is not None:
+        try:
+            for row in _read_jsonl(catalog_path):
+                pid = row.get("paper_id") or row.get("id")
+                title = row.get("title") or ""
+                if pid and title:
+                    title_by_id[str(pid)] = str(title)
+        except (OSError, ValueError):
+            pass
 
     burst_loops = [r["loop"] for r in ranked if r["attention_mode"] == "burst"]
     saturated_loops = [r["loop"] for r in ranked if r["attention_mode"] == "backoff_saturated"]
@@ -363,21 +401,27 @@ def compute_roi_schedule(
     for r in ranked:
         if r["attention_mode"] == "backoff_saturated":
             qkey = _PAPER_QUEUE_BY_LOOP.get(r["loop"], _DEFAULT_QUEUE_KEY)
-            papers = paper_queue.get(qkey, [])[:3]
+            papers = (paper_queue.get(qkey) or top_code_backed)[:3]
             outer_loop_triggers.append({
                 "loop": r["loop"],
                 "trigger_reason": f"zero_gain_streak={r['zero_gain_streak']}, attention_mode=backoff_saturated",
                 "action": "synthesize_new_candidates_from_papers",
                 "recommended_papers": papers,
+                "recommended_paper_details": [
+                    {"paper_id": pid, "title": title_by_id.get(pid, "")} for pid in papers
+                ],
             })
         elif r["attention_mode"] == "explore" and r["runs_7d"] == 0:
             qkey = _PAPER_QUEUE_BY_LOOP.get(r["loop"], _DEFAULT_QUEUE_KEY)
-            papers = paper_queue.get(qkey, [])[:3]
+            papers = (paper_queue.get(qkey) or top_code_backed)[:3]
             outer_loop_triggers.append({
                 "loop": r["loop"],
                 "trigger_reason": "explore_cold_start with 0 runs in 7d window",
                 "action": "synthesize_new_candidates_from_papers",
                 "recommended_papers": papers,
+                "recommended_paper_details": [
+                    {"paper_id": pid, "title": title_by_id.get(pid, "")} for pid in papers
+                ],
             })
 
     attention_schema = {
@@ -441,7 +485,18 @@ def compute_roi_schedule(
             lines.append("| Loop | Trigger Reason | Action | Recommended Papers |")
             lines.append("|---|---|---|---|")
             for trig in attention_schema["outer_loop_triggers"]:
-                papers_str = ", ".join(f"`{p}`" for p in trig["recommended_papers"]) or "none"
+                paper_cells = []
+                for p in trig["recommended_papers"]:
+                    detail = next(
+                        (d for d in trig.get("recommended_paper_details", []) if d.get("paper_id") == p),
+                        None,
+                    )
+                    title = (detail or {}).get("title") or ""
+                    if title:
+                        paper_cells.append(f"`{p}` ({title[:48]})")
+                    else:
+                        paper_cells.append(f"`{p}`")
+                papers_str = ", ".join(paper_cells) or "none"
                 lines.append(
                     f"| `{trig['loop']}` | {trig['trigger_reason']} | `{trig['action']}` | {papers_str} |"
                 )
@@ -521,6 +576,81 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("cere_math_rsi", trig_loops)
             cere_trig = next(t for t in sched["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi")
             self.assertEqual(cere_trig["recommended_papers"], ["paper_001", "paper_002", "paper_003"])
+
+    def test_nested_paper_queue_and_catalog_titles(self) -> None:
+        now = dt.datetime(2026, 12, 5, 6, 0, tzinfo=UTC_TZ)
+        with tempfile.TemporaryDirectory(prefix="roi_nested_pq_") as td:
+            tmp = Path(td)
+            # Saturated cere_math_rsi (4 zero-new runs)
+            (tmp / "cere_math_rsi_ledger.jsonl").write_text(
+                "\n".join(
+                    json.dumps({"ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "wall_ms": 500, "rlvr_export": {"appended_new": 0}})
+                    for _ in range(4)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            mem = tmp / "meminfo"
+            mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
+            # Production nested intake-queue schema
+            (tmp / "rsi_paper_intake_queue.json").write_text(
+                json.dumps({
+                    "schema": "axon.rsi_paper_intake_queue/1",
+                    "by_rsi_loop": {
+                        "cere_math_rsi": ["arxiv:2612.00001", "arxiv:2612.00002"],
+                    },
+                    "top_code_backed": ["arxiv:2612.99999"],
+                })
+                + "\n",
+                encoding="utf-8",
+            )
+            catalog = tmp / "catalog.jsonl"
+            catalog.write_text(
+                json.dumps({"paper_id": "arxiv:2612.00001", "title": "Modular Arithmetic for Zero-Gain Loops"}) + "\n"
+                + json.dumps({"paper_id": "arxiv:2612.00002", "title": "Candidate Synthesis via Curvature Bounds"}) + "\n",
+                encoding="utf-8",
+            )
+            report = tmp / "RSI_ROI_META_SCHEDULER.md"
+            sched = compute_roi_schedule(
+                telemetry_dir=tmp,
+                now_utc=now,
+                meminfo_path=mem,
+                paper_catalog_path=catalog,
+                report_out=report,
+            )
+            trig = next(
+                t for t in sched["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi"
+            )
+            # Nested schema resolves cleanly (no "none") for a saturated loop
+            self.assertEqual(
+                trig["recommended_papers"], ["arxiv:2612.00001", "arxiv:2612.00002"]
+            )
+            details = {d["paper_id"]: d["title"] for d in trig["recommended_paper_details"]}
+            self.assertEqual(details["arxiv:2612.00001"], "Modular Arithmetic for Zero-Gain Loops")
+            self.assertEqual(details["arxiv:2612.00002"], "Candidate Synthesis via Curvature Bounds")
+            # Unknown paper still gets an entry with empty title
+            self.assertEqual(trig["recommended_paper_details"][0]["title"], "Modular Arithmetic for Zero-Gain Loops")
+            md = report.read_text(encoding="utf-8")
+            self.assertIn("`arxiv:2612.00001` (Modular Arithmetic for Zero-Gain Loops)", md)
+            self.assertNotIn("none", md.split("Recommended Papers")[1] if "Recommended Papers" in md else "")
+
+            # Fallback: loop key absent -> top_code_backed used instead of empty
+            (tmp / "rsi_paper_intake_queue.json").write_text(
+                json.dumps({
+                    "schema": "axon.rsi_paper_intake_queue/1",
+                    "by_rsi_loop": {},
+                    "top_code_backed": ["arxiv:2612.99999"],
+                })
+                + "\n",
+                encoding="utf-8",
+            )
+            sched2 = compute_roi_schedule(
+                telemetry_dir=tmp, now_utc=now, meminfo_path=mem, dry_run=True
+            )
+            trig2 = next(
+                t for t in sched2["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi"
+            )
+            self.assertEqual(trig2["recommended_papers"], ["arxiv:2612.99999"])
 
 
 def main(argv: list[str] | None = None) -> int:
