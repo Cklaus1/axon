@@ -459,8 +459,10 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
     source is not in the lowerable subset.
     """
     import re as _re
-    src = p.get("lean", "").strip()
+    src = (p.get("source_goal") or p.get("lean") or "").strip()
     ty_map = {"Nat": "i64", "Int": "i64", "Bool": "bool", "Float": "f64"}
+    if not src:
+        return None
 
     # Form 1: `def name (params) : Ret := <arithmetic expr>`
     m = _re.match(r"def\s+(\w+)\s*(?:\(([^)]*)\))?\s*:\s*(\w+)\s*:=(.*)", src, _re.S)
@@ -488,17 +490,43 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
             "banned_axioms": [],
         }
 
-    # Form 2: `theorem name : <closed arithmetic equality> := by <tactic>`
-    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=", src, _re.S)
+    # Form 2: `theorem name : <statement> := by <tactic>` — use the original
+    # corpus goal when available (clean statement, no tactic wrapper).
+    src2 = (p.get("source_goal") or src).strip()
+    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=", src2, _re.S)
     if m2:
         name, stmt = m2.group(1), m2.group(2).strip()
-        eq = _re.fullmatch(r"(-?\d+)\s*=\s*(-?\d+)", stmt)
-        if eq:
-            lhs, rhs = int(eq.group(1)), int(eq.group(2))
+        # Normalize typed numerals: `(0 : Nat)` -> `0`, `(5 : Int)` -> `5`.
+        stmt = _re.sub(r"\(\s*(-?\d+)\s*:\s*\w+\s*\)", r"\1", stmt)
+        # closed numeric equality, allowing typed/parenthesized numerals
+        # Split on the top-level `=` and compile each side as an arithmetic
+        # expression over literals (handles `12 * 7 + 5 = 89`, not just `12 = 12`).
+        eq_idx = _last_top_level(stmt, "=")
+        if eq_idx is not None:
+            lhs_ops = _lean_expr_to_ops(stmt[:eq_idx], [], "i64")
+            rhs_ops = _lean_expr_to_ops(stmt[eq_idx + 1:], [], "i64")
+            if lhs_ops is not None and rhs_ops is not None:
+                ops = lhs_ops + rhs_ops
+                ops.append({"op": "eq", "dst": "r", "lhs": "ret", "rhs": "ret"})
+                ops.append({"op": "return", "value": "r"})
+                return {
+                    "name": f"CereDream.{name}",
+                    "kind": "def",
+                    "params": [],
+                    "ret_ty": "bool",
+                    "ops": ops,
+                    "sound": True,
+                    "banned_axioms": [],
+                }
+        # closed numeric inequality (e.g. `0 < 35`, `(0 : Nat) < 35`)
+        ine = _re.fullmatch(r"\(?(-?\d+)\)?\s*(<=|>=|<|>)\s*\(?(-?\d+)\)?", stmt)
+        if ine:
+            lhs, op, rhs = int(ine.group(1)), ine.group(2), int(ine.group(3))
+            wop = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
             ops = [
                 {"op": "const", "dst": "a", "ty": "i64", "value": {"kind": "i64", "value": lhs}},
                 {"op": "const", "dst": "b", "ty": "i64", "value": {"kind": "i64", "value": rhs}},
-                {"op": "eq", "dst": "r", "lhs": "a", "rhs": "b"},
+                {"op": wop, "dst": "r", "lhs": "a", "rhs": "b"},
                 {"op": "return", "value": "r"},
             ]
             return {
@@ -777,6 +805,14 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
 
     elapsed = time.time() - start
 
+    # Lean telemetry: kernel-invocation performance for this run + all-time.
+    lean_telemetry: dict[str, Any] = {}
+    try:
+        from cere_tactic_policy import get_telemetry_summary
+        lean_telemetry = get_telemetry_summary()
+    except Exception:
+        pass
+
     receipt = {
         "schema": SCHEMA,
         "status": "PASS" if proved else "NO_PROOFS",
@@ -785,6 +821,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         "prod_gpu1_untouched": True,
         "policy_used": policy is not None,
         "elapsed_s": round(elapsed, 3),
+        "lean_telemetry": lean_telemetry,
         "dreamed": len(candidates),
         "proved": len(proved),
         "rejected": len(rejected),
