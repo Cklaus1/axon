@@ -249,7 +249,7 @@ def compute_roi_schedule(
         ("axon_gpu_superopt_worker", _recent("gpu_superopt_worker_ledger.jsonl"), 1440, True),
         ("axon_metal_rsi", _recent_path(tdir.parent / "metal_rsi" / "compounding_history.jsonl"), 60, True),
         ("axon_superopt_pr_factory", _recent("superopt_pr_factory_ledger.jsonl"), 360, False),
-        ("axon_archevolve", _recent("archevolve_rsi_ledger.jsonl"), 360, False),
+        ("axon_archevolve", _recent("archevolve_rsi_ledger.jsonl"), 120, False),
         ("cere_math_rsi", _recent("cere_math_rsi_ledger.jsonl"), 180, False),
         ("axon_looped_v5_rsi", _recent("looped_rsi_ledger.jsonl"), 180, True),
         ("on_policy_rlvr", _recent("on_policy_rlvr_ledger.jsonl"), 180, True),
@@ -290,18 +290,103 @@ def compute_roi_schedule(
             rec_cadence = m["default_cadence_min"]
             reason += "; swap_saturated>=85%"
 
+        if directive == "boost":
+            if m["roi_score"] >= 5.0:
+                attention_mode = "burst"
+                burst_cadence = max(15, m["default_cadence_min"] // 4)
+            else:
+                attention_mode = "burst"
+                burst_cadence = max(30, m["default_cadence_min"] // 2)
+            rec_cadence = burst_cadence
+        elif directive == "backoff_saturated":
+            attention_mode = "backoff_saturated"
+        elif directive == "explore_cold_start":
+            attention_mode = "explore"
+        else:
+            attention_mode = "steady"
+
         ranked.append(
             {
                 **m,
                 "ucb_priority": round(ucb, 4),
                 "directive": directive,
                 "recommended_cadence_min": rec_cadence,
+                "attention_mode": attention_mode,
                 "reason": reason,
             }
         )
 
     ranked.sort(key=lambda x: (-x["ucb_priority"], x["loop"]))
     max_gpu0_concurrency = 1 if swap_info["swap_saturated"] else 2
+
+    # --- Attention Schema (AST) tracking layer ---
+    _PAPER_QUEUE_BY_LOOP: dict[str, str] = {
+        "axon_archevolve": "axon_archevolve",
+        "cere_math_rsi": "cere_math_rsi",
+        "axon_superopt_worker": "compilebench_metalbench",
+        "axon_metal_rsi": "compilebench_metalbench",
+        "axon_superopt_pr_factory": "compilebench_metalbench",
+        "autoresearch_micode": "micode_coding_tkg",
+        "loopgate_rsi_fast": "micode_coding_tkg",
+        "loopgate_rsi_nightly": "micode_coding_tkg",
+    }
+    _DEFAULT_QUEUE_KEY = "axon_archevolve"
+
+    paper_queue: dict[str, list[str]] = {}
+    pq_path = tdir / "rsi_paper_intake_queue.json"
+    try:
+        pq_raw = json.loads(pq_path.read_text(encoding="utf-8"))
+        if isinstance(pq_raw, dict):
+            for k, v in pq_raw.items():
+                if isinstance(v, list):
+                    paper_queue[k] = [str(x) for x in v]
+    except (OSError, ValueError, KeyError):
+        pass
+
+    burst_loops = [r["loop"] for r in ranked if r["attention_mode"] == "burst"]
+    saturated_loops = [r["loop"] for r in ranked if r["attention_mode"] == "backoff_saturated"]
+
+    total_all_runs = sum(r["runs_7d"] for r in ranked)
+    attention_concentration_hhi = 0.0
+    if total_all_runs > 0:
+        attention_concentration_hhi = sum(
+            (r["runs_7d"] / total_all_runs) ** 2 for r in ranked
+        )
+
+    gain_burst_steady = sum(
+        r["total_verified_gain"] for r in ranked if r["attention_mode"] in ("burst", "steady")
+    )
+    gain_all = sum(r["total_verified_gain"] for r in ranked)
+    voi_efficiency_ratio = round(gain_burst_steady / max(1e-6, gain_all), 4)
+
+    outer_loop_triggers: list[dict[str, Any]] = []
+    for r in ranked:
+        if r["attention_mode"] == "backoff_saturated":
+            qkey = _PAPER_QUEUE_BY_LOOP.get(r["loop"], _DEFAULT_QUEUE_KEY)
+            papers = paper_queue.get(qkey, [])[:3]
+            outer_loop_triggers.append({
+                "loop": r["loop"],
+                "trigger_reason": f"zero_gain_streak={r['zero_gain_streak']}, attention_mode=backoff_saturated",
+                "action": "synthesize_new_candidates_from_papers",
+                "recommended_papers": papers,
+            })
+        elif r["attention_mode"] == "explore" and r["runs_7d"] == 0:
+            qkey = _PAPER_QUEUE_BY_LOOP.get(r["loop"], _DEFAULT_QUEUE_KEY)
+            papers = paper_queue.get(qkey, [])[:3]
+            outer_loop_triggers.append({
+                "loop": r["loop"],
+                "trigger_reason": "explore_cold_start with 0 runs in 7d window",
+                "action": "synthesize_new_candidates_from_papers",
+                "recommended_papers": papers,
+            })
+
+    attention_schema = {
+        "burst_loops": burst_loops,
+        "saturated_loops": saturated_loops,
+        "attention_concentration_hhi": round(attention_concentration_hhi, 4),
+        "voi_efficiency_ratio": voi_efficiency_ratio,
+        "outer_loop_triggers": outer_loop_triggers,
+    }
 
     schedule = {
         "schema": SCHEMA_SCHEDULE,
@@ -312,6 +397,7 @@ def compute_roi_schedule(
         "max_gpu0_concurrency": max_gpu0_concurrency,
         "boosted_loops": [r["loop"] for r in ranked if r["directive"] == "boost"],
         "backed_off_loops": [r["loop"] for r in ranked if r["directive"] == "backoff_saturated"],
+        "attention_schema": attention_schema,
         "loops": ranked,
     }
 
@@ -339,6 +425,29 @@ def compute_roi_schedule(
                 f"{r['total_gpu_kwh']:.4f} | {r['roi_score']:.3f} | **{r['ucb_priority']:.3f}** | "
                 f"{r['zero_gain_streak']} | `{r['directive']}` | {r['default_cadence_min']} -> {r['recommended_cadence_min']} |"
             )
+
+        # Attention Schema & Outer-Loop Triggers section
+        lines.extend([
+            "",
+            "## Attention Schema & Outer-Loop Triggers",
+            "",
+            f"- **Burst loops:** `{', '.join(attention_schema['burst_loops']) or 'none'}`",
+            f"- **Saturated loops:** `{', '.join(attention_schema['saturated_loops']) or 'none'}`",
+            f"- **Attention concentration (HHI):** `{attention_schema['attention_concentration_hhi']:.4f}`",
+            f"- **VOI efficiency ratio:** `{attention_schema['voi_efficiency_ratio']:.4f}`",
+            "",
+        ])
+        if attention_schema["outer_loop_triggers"]:
+            lines.append("| Loop | Trigger Reason | Action | Recommended Papers |")
+            lines.append("|---|---|---|---|")
+            for trig in attention_schema["outer_loop_triggers"]:
+                papers_str = ", ".join(f"`{p}`" for p in trig["recommended_papers"]) or "none"
+                lines.append(
+                    f"| `{trig['loop']}` | {trig['trigger_reason']} | `{trig['action']}` | {papers_str} |"
+                )
+        else:
+            lines.append("_No outer-loop triggers active._")
+
         rtmp = r_out.with_suffix(f".md.tmp.{os.getpid()}")
         rtmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(rtmp, r_out)
@@ -382,6 +491,16 @@ class _SelfTest(unittest.TestCase):
             )
             mem = tmp / "meminfo"
             mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
+            # Synthetic paper intake queue for attention schema
+            (tmp / "rsi_paper_intake_queue.json").write_text(
+                json.dumps({
+                    "cere_math_rsi": ["paper_001", "paper_002", "paper_003", "paper_004"],
+                    "axon_archevolve": ["ax_paper_01", "ax_paper_02"],
+                    "compilebench_metalbench": ["cb_paper_01"],
+                    "micode_coding_tkg": ["mc_paper_01", "mc_paper_02"],
+                }) + "\n",
+                encoding="utf-8",
+            )
             sched = compute_roi_schedule(telemetry_dir=tmp, now_utc=now, meminfo_path=mem)
             by_name = {r["loop"]: r for r in sched["loops"]}
             self.assertEqual(by_name["cere_math_rsi"]["directive"], "backoff_saturated")
@@ -393,6 +512,15 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("axon_archevolve", by_name)
             self.assertGreater(by_name["axon_archevolve"]["total_verified_gain"], 0.0)
             self.assertEqual(by_name["axon_archevolve"]["zero_gain_streak"], 0)
+
+            # Attention schema assertions
+            self.assertIn("attention_schema", sched)
+            self.assertEqual(by_name["on_policy_rlvr"]["attention_mode"], "burst")
+
+            trig_loops = [t["loop"] for t in sched["attention_schema"]["outer_loop_triggers"]]
+            self.assertIn("cere_math_rsi", trig_loops)
+            cere_trig = next(t for t in sched["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi")
+            self.assertEqual(cere_trig["recommended_papers"], ["paper_001", "paper_002", "paper_003"])
 
 
 def main(argv: list[str] | None = None) -> int:
