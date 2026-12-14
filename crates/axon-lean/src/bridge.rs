@@ -44,6 +44,7 @@ fn lower_value(v: &LeanValueWire) -> Result<Expr> {
         LeanValueWire::Bool(b) => Ok(Expr::bool(*b)),
         LeanValueWire::I64(i) => Ok(Expr::int(*i)),
         LeanValueWire::F64(f) => Ok(Expr::float(*f)),
+        LeanValueWire::Var(name) => Ok(Expr::var(name.clone())),
     }
 }
 
@@ -95,10 +96,14 @@ pub fn lower_lean_decls_json(json: &str) -> Result<(PolyModule, LeanLowerReport)
         for op in &decl.ops {
             match op {
                 LeanOpWire::Const { dst, ty, value } => {
+                    let init = match value {
+                        Some(v) => lower_value(v)?,
+                        None => Expr::int(0),
+                    };
                     body.push(Stmt::VarDecl {
                         name: dst.clone(),
                         ty: Some(lower_ty(*ty)),
-                        init: lower_value(value)?,
+                        init,
                     });
                 }
                 LeanOpWire::Add { dst, lhs, rhs } => body.push(bin_stmt(BinOp::Add, dst, lhs, rhs)),

@@ -28,6 +28,8 @@ pub enum LeanValueWire {
     Bool(bool),
     I64(i64),
     F64(f64),
+    /// Reference to a parameter (resolved at lowering time to `Expr::var`).
+    Var(String),
 }
 
 /// One SSA-style operation inside a Lean definition body.
@@ -38,7 +40,11 @@ pub enum LeanValueWire {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LeanOpWire {
-    Const { dst: String, ty: LeanTypeWire, value: LeanValueWire },
+    Const {
+        dst: String,
+        ty: LeanTypeWire,
+        value: Option<LeanValueWire>,
+    },
     Add { dst: String, lhs: String, rhs: String },
     Sub { dst: String, lhs: String, rhs: String },
     Mul { dst: String, lhs: String, rhs: String },

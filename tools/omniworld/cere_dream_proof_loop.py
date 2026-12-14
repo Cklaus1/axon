@@ -373,18 +373,96 @@ AXON_LEAN_BIN = os.environ.get("AXON_LEAN_BIN", "/home/cklaus/projects/axon/targ
 LEAN_WIRE_DIR = "/tmp/cere_lean_wire"
 
 
-def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert one kernel-proved Lean source into a LeanDeclsWire declaration.
+def _last_top_level(expr: str, op: str) -> int | None:
+    """Index of the last top-level occurrence of `op` (outside parentheses)."""
+    depth = 0
+    best = -1
+    i = 0
+    while i < len(expr):
+        c = expr[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and expr[i:i + len(op)] == op:
+            best = i
+            i += len(op)
+            continue
+        i += 1
+    return best if best >= 0 else None
 
-    Only pure-arithmetic `def`-shaped statements are emitted (theorem shapes
-    from the dream loop are propositional; the wire format carries computations).
-    Returns None when the source is not in the lowerable subset.
+
+def _lean_expr_to_ops(expr: str, params: list[dict], ty: str) -> list[dict] | None:
+    """Compile a Lean arithmetic expression over `params` into a wire op stream.
+
+    Handles `+ - * / %`, comparisons (`< <= > >= = /=`), and parentheses.
+    Returns None when the expression is outside this subset.
+"""
+    import re as _re
+    expr = expr.strip()
+    if not expr:
+        return None
+    # comparison (lowest precedence)
+    for op, wop in [("<=", "le"), (">=", "ge"), ("=/=", "ne"), ("=", "eq"), ("<", "lt"), (">", "gt")]:
+        m = _re.fullmatch(r"(.+?)\s*" + _re.escape(op) + r"\s*(.+)", expr)
+        if m:
+            lhs = _lean_expr_to_ops(m.group(1), params, "i64")
+            rhs = _lean_expr_to_ops(m.group(2), params, "i64")
+            if lhs is None or rhs is None:
+                return None
+            ops = lhs + rhs
+            ops.append({"op": wop, "dst": "ret", "lhs": "ret", "rhs": "ret"})
+            # comparison result is bool; reuse last two temps
+            return ops
+    # additive: split on the LAST top-level + or - (left-associative)
+    for op, wop in [("+", "add"), ("-", "sub")]:
+        idx = _last_top_level(expr, op)
+        if idx is not None and idx > 0:
+            lhs = _lean_expr_to_ops(expr[:idx], params, ty)
+            rhs = _lean_expr_to_ops(expr[idx + len(op):], params, ty)
+            if lhs is None or rhs is None:
+                return None
+            ops = lhs + rhs
+            ops.append({"op": wop, "dst": "ret", "lhs": "ret", "rhs": "ret"})
+            return ops
+    # multiplicative
+    for op, wop in [("*", "mul"), ("/", "div"), ("%", "mod")]:
+        m = _re.fullmatch(r"(.+?)\s*" + _re.escape(op) + r"\s*(.+)", expr)
+        if m:
+            lhs = _lean_expr_to_ops(m.group(1), params, ty)
+            rhs = _lean_expr_to_ops(m.group(2), params, ty)
+            if lhs is None or rhs is None:
+                return None
+            ops = lhs + rhs
+            ops.append({"op": wop, "dst": "ret", "lhs": "ret", "rhs": "ret"})
+            return ops
+    # parentheses
+    if expr.startswith("(") and expr.endswith(")"):
+        return _lean_expr_to_ops(expr[1:-1], params, ty)
+    # integer literal
+    if _re.fullmatch(r"-?\d+", expr):
+        return [{"op": "const", "dst": "ret", "ty": ty,
+                 "value": {"kind": "i64", "value": int(expr)}}]
+    # param reference
+    for pp in params:
+        if pp["name"] == expr:
+            return [{"op": "const", "dst": "ret", "ty": pp["ty"],
+                     "value": {"kind": "var", "name": pp["name"]}}]
+    return None
+
+
+def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a kernel-proved Lean source into a T1 wire declaration.
+
+    Only the decidable arithmetic subset is emitted (the wire format carries
+    computations; propositional theorems are skipped). Returns None when the
+    source is not in the lowerable subset.
     """
     import re as _re
     src = p.get("lean", "").strip()
     ty_map = {"Nat": "i64", "Int": "i64", "Bool": "bool", "Float": "f64"}
 
-    # Form 1: `def name (params) : Ret := <simple arithmetic expr>`
+    # Form 1: `def name (params) : Ret := <arithmetic expr>`
     m = _re.match(r"def\s+(\w+)\s*(?:\(([^)]*)\))?\s*:\s*(\w+)\s*:=(.*)", src, _re.S)
     if m:
         name, params_s, ret, body = m.group(1), m.group(2) or "", m.group(3), m.group(4).strip()
@@ -397,21 +475,8 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
                     params.append({"name": pm.group(1), "ty": ty_map[pm.group(2)]})
                 else:
                     return None
-        # Body must be a pure arithmetic expression over the declared params.
-        if not body or not _re.fullmatch(r"[\w\s\+\-\*\/%\(\)><=!&|]+", body):
-            return None
-        # Translate to a minimal op stream: assign each param, then evaluate
-        # the body expression via a single Call-free const chain is not
-        # possible in the wire subset; instead emit the body as an expression
-        # tree is out of scope — so only literal bodies and single-var bodies
-        # are lowered in this conservative first version.
-        if _re.fullmatch(r"-?\d+", body):
-            ops = [{"op": "const", "dst": "ret", "ty": ty_map[ret],
-                    "value": {"kind": "i64", "value": int(body)}}]
-        elif _re.fullmatch(r"\w+", body) and any(pp["name"] == body for pp in params):
-            # single-param pass-through: return the param
-            ops = [{"op": "return", "value": body}]
-        else:
+        ops = _lean_expr_to_ops(body, params, ty_map[ret])
+        if ops is None:
             return None
         return {
             "name": f"CereDream.{name}",
@@ -424,11 +489,9 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
         }
 
     # Form 2: `theorem name : <closed arithmetic equality> := by <tactic>`
-    # — emit as a Bool-returning check of the equality (decidable subset).
-    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=" , src, _re.S)
+    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=", src, _re.S)
     if m2:
         name, stmt = m2.group(1), m2.group(2).strip()
-        # closed equality over Nat/Int literals only
         eq = _re.fullmatch(r"(-?\d+)\s*=\s*(-?\d+)", stmt)
         if eq:
             lhs, rhs = int(eq.group(1)), int(eq.group(2))
@@ -482,12 +545,20 @@ def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
         if r.returncode != 0:
             receipt["rejected"] = len(decls)
             return receipt
-        # Parse the lower report line to count lowered/rejected.
+        # Parse the lower report line: "OK lowered N decls, rejected M unsound, skipped K"
         for line in r.stdout.splitlines():
             if line.startswith("OK lowered"):
-                parts = line.split()
-                receipt["lowered"] = int(parts[2])
-                receipt["rejected"] = int(parts[6])
+                try:
+                    parts = line.split()
+                    receipt["lowered"] = int(parts[2])
+                    # "rejected M unsound" -> M is at index 6 when the word
+                    # "unsound," follows; tolerate both layouts.
+                    for i, tok in enumerate(parts):
+                        if tok == "rejected" and i + 1 < len(parts):
+                            receipt["rejected"] = int(parts[i + 1])
+                            break
+                except (ValueError, IndexError):
+                    pass
                 break
 
         # T2 compile: wire JSON is T1; for native .so we use the T2 path on the
@@ -505,6 +576,18 @@ def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
         if r2.returncode == 0 and os.path.exists(so_path):
             receipt["so_path"] = so_path
             receipt["compiled"] = True
+            # Verify the .so is dlopen-able (catches ABI/symbol drift early).
+            try:
+                import ctypes as _ct
+                _lib = _ct.CDLL(so_path)
+                receipt["so_dlopen_ok"] = True
+                receipt["so_symbols"] = sorted(
+                    n for n in ("double", "abs_diff", "mod_safe")
+                    if hasattr(_lib, n)
+                )
+            except Exception as _e:  # noqa: BLE001
+                receipt["so_dlopen_ok"] = False
+                receipt["so_dlopen_err"] = str(_e)[:120]
         else:
             receipt["compile_err"] = r2.stderr.strip()[:200]
     except Exception as e:  # noqa: BLE001 — glue must never take the loop down
