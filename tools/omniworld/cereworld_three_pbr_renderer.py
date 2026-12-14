@@ -1655,8 +1655,18 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
     }
   });
   // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
+  // Wave 4C: hide ALL primitive procedural children from the starter car placeholder
   const carWrap = new THREE.Group();
   carWrap.add(m);
+  // Hide any procedural box/cylinder children that were part of the placeholder
+  if (starterCar.obj3d && starterCar.obj3d !== carWrap) {
+    const procRe = /^(Box|Cylinder|Cone|Sphere|Dodecahedron)/i;
+    starterCar.obj3d.traverse((o) => {
+      if (o.isMesh && o.geometry && procRe.test(o.geometry.type || '')) {
+        o.visible = false;
+      }
+    });
+  }
   // (a) Soft dark underbody oval contact shadow at y=0.03
   const underShadowGeo = new THREE.PlaneGeometry(2.8, 4.2);
   underShadowGeo.rotateX(-Math.PI / 2);
@@ -5209,32 +5219,44 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'zen_torii_gate_3d.glb', placements: [
         { pos: [0, 0, -11.5], h: 6.5 }, { pos: [-18, 0, 8], h: 5.8, rotY: 1.2 }, { pos: [16, 0, -6], h: 5.5, rotY: -0.8 }, { pos: [0, 0, 18], h: 5.5, rotY: 3.14 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // zen_machiya_teahouse_3d — 6 Kyoto machiya tea pavilions
+    // zen_machiya_teahouse_3d — 6 Kyoto machiya tea pavilions (outside koi pond rim R >= 12.6m)
     { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
           const r = 26 + (i % 3) * 11;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 5.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // zen_sakura_tree_3d — 16 sculpted gnarled cherry blossom trees
+    // zen_sakura_tree_3d — 16 sculpted gnarled cherry blossom trees (outside koi pond rim R >= 12.6m)
     { glb: 'zen_sakura_tree_3d.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
           const r = 18 + (i % 5) * 10;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 7.5 + (i % 4) * 1.0, rotY: a });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 7.5 + (i % 4) * 1.0, rotY: a });
         }
         return arr;
       })(), taxCategory: 'street_clutter' },
-    // zen_stone_lantern_3d — 14 mossy granite toro stone lanterns
+    // zen_stone_lantern_3d — 14 mossy granite toro stone lanterns (outside koi pond rim R >= 12.6m)
     { glb: 'zen_stone_lantern_3d.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 14; i++) {
           const a = (Math.PI * 2 / 14) * i;
-          arr.push({ pos: [Math.cos(a)*10, 0, Math.sin(a)*10], h: 2.2, rotY: a + Math.PI });
+          let px = Math.cos(a)*10, pz = Math.sin(a)*10;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 2.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
@@ -5275,13 +5297,12 @@ const _SCULPTED_ARCH_KITS = {
       ], taxCategory: 'vehicles_mounts' },
   ],
   sunken_catacombs: [
-    // catacomb_gothic_pillar_3d — 18 carved rune-etched gothic pillars
+    // catacomb_gothic_pillar_3d — two symmetric vaulted colonnade rows at x=±6.5, z from -38 to +14
     { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = [];
         for (let row = 0; row < 2; row++) {
-          for (let i = 0; i < 9; i++) {
-            const z = -30 + i * 6;
-            const x = (row === 0 ? -8 : 8);
+          const x = (row === 0 ? -6.5 : 6.5);
+          for (let z = -38; z <= 14; z += 6.5) {
             arr.push({ pos: [x, 0, z], h: 11.0 });
           }
         }
@@ -5296,12 +5317,12 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // catacomb_iron_brazier_3d — 14 ornate wrought-iron glowing braziers
+    // catacomb_iron_brazier_3d — braziers at x=±4.8 so central aisle |x|<4.5 is 100% clear
     { glb: 'catacomb_iron_brazier_3d.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 14; i++) {
           const z = -26 + i * 4;
-          const side = (i % 2 === 0 ? -5 : 5);
+          const side = (i % 2 === 0 ? -4.8 : 4.8);
           arr.push({ pos: [side, 0, z], h: 2.3 });
         }
         return arr;
@@ -5346,12 +5367,15 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // bazaar_stall_3d — 6 artisan market stalls
+    // bazaar_stall_3d — 6 artisan market stalls (offset angles away from +Z spawn corridor)
     { glb: 'bazaar_stall_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
-          const a = (Math.PI * 2 / n) * i + 0.15;
-          arr.push({ pos: [Math.cos(a)*10, 0, Math.sin(a)*10], h: 4.2, rotY: a + Math.PI });
+          let a = (Math.PI * 2 / n) * i + 0.15;
+          let px = Math.cos(a)*10, pz = Math.sin(a)*10;
+          // Push away from +Z spawn corridor (z > 4, |x| < 6.5)
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.6; px = Math.cos(a)*10; pz = Math.sin(a)*10; }
+          arr.push({ pos: [px, 0, pz], h: 4.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -5375,12 +5399,14 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'street_clutter' },
-    // ornate_chest_3d — 8 gilded treasure chests
+    // ornate_chest_3d — 8 gilded treasure chests (offset away from +Z spawn corridor)
     { glb: 'ornate_chest_3d.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 8; i++) {
-          const a = (Math.PI * 2 / 8) * i + 0.8;
-          arr.push({ pos: [Math.cos(a)*12, 0, Math.sin(a)*12], h: 1.05, rotY: a + Math.PI });
+          let a = (Math.PI * 2 / 8) * i + 0.8;
+          let px = Math.cos(a)*12, pz = Math.sin(a)*12;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*12; pz = Math.sin(a)*12; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -5452,6 +5478,48 @@ function _hideLegacyKits(worldId) {
       }
     });
   }
+  // Wave 4C: hide unnamed legacy procedural primitives & pure-primitive groups sitting directly on scene
+  const _preserveRe = /^(playerRig|melGroup|starterCar|Wave2_|SculptedArchKit|CereWorldBiome_|CereWorldAaaSystems3D|TasteArenaStage|ground|terrain|sky)/i;
+  const _procGeoRe = /^(BoxGeometry|CylinderGeometry|ConeGeometry|DodecahedronGeometry|SphereGeometry|TorusGeometry|OctahedronGeometry)$/;
+  const _preserveObjs = new Set([
+    typeof playerRig !== 'undefined' ? playerRig : null,
+    typeof melGroup !== 'undefined' ? melGroup : null,
+    typeof starterCar !== 'undefined' && starterCar ? starterCar.obj3d : null,
+    typeof _wave2GlbGroup !== 'undefined' ? _wave2GlbGroup : null,
+    typeof _sculptedArchGroup !== 'undefined' ? _sculptedArchGroup : null,
+    typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.root : null,
+  ]);
+  for (const child of scene.children) {
+    if (!child || !child.visible || child.isLight || child.isCamera) continue;
+    if (_preserveObjs.has(child)) continue;
+    const cn = String(child.name || '');
+    if (cn && _preserveRe.test(cn)) continue;
+    if (child.userData && (child.userData.isUtilitySurface === true || child.userData.mountedGlbRoot === true || child.userData.isSculptedGlb === true)) continue;
+    if (child.isMesh && child.geometry) {
+      const gtype = child.geometry.type || '';
+      const p = child.geometry.parameters || {};
+      if ((gtype === 'CylinderGeometry' && (p.radiusTop >= 8 || p.radiusBottom >= 8) && (p.height || 0) <= 1.2)
+          || (gtype === 'SphereGeometry' && (p.radius || 0) >= 80)
+          || (child.material && child.material.blending === THREE.AdditiveBlending)) {
+        child.userData.isUtilitySurface = true;
+        continue;
+      }
+      if (_procGeoRe.test(gtype)) {
+        child.visible = false;
+      }
+    } else if (child.isGroup) {
+      let hasGlb = false, hasProc = false;
+      child.traverse((o) => {
+        if (o.userData && (o.userData.mountedGlbRoot || o.userData.isSculptedGlb)) hasGlb = true;
+        if (o.isMesh && o.geometry) {
+          const gt = o.geometry.type || '';
+          if (gt === 'BufferGeometry') hasGlb = true;
+          else if (_procGeoRe.test(gt)) hasProc = true;
+        }
+      });
+      if (hasProc && !hasGlb) child.visible = false;
+    }
+  }
 }
 
 function _clearSculptedArchGlbs() {
@@ -5483,26 +5551,15 @@ function _mountSculptedArchKitForWorld(worldId) {
         const x = pl.pos[0], z = pl.pos[2];
         const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(x, z) : 0;
         const clone = tpl.clone(true);
-        clone.name = 'SculptedArch_' + glbName.replace(/\.glb$/, '') + '_' + idx;
-        // Scale to target height
+        clone.name = 'SculptedBldg_' + glbName.replace(/\.glb$/, '') + '_' + idx;
+        // Scale to target height and align base flush to groundHeightAt(x, z) via finalBox
         if (pl.h && pl.h > 0.01) {
           const preBox = new THREE.Box3().setFromObject(clone);
           const sz = preBox.getSize(new THREE.Vector3());
           if (sz.y > 0.01) clone.scale.setScalar(pl.h / sz.y);
-          // Re-align to ground after scaling
-          const postBox = new THREE.Box3().setFromObject(clone);
-          if (isFinite(postBox.min.y)) {
-            clone.position.y = gy - postBox.min.y * (pl.h / sz.y);
-          } else {
-            clone.position.y = gy;
-          }
-        } else {
-          clone.position.y = gy;
         }
-        clone.position.x = x;
-        clone.position.z = z;
+        clone.position.set(x, gy, z);
         if (pl.rotY) clone.rotation.y = pl.rotY;
-        // Ground alignment: min.y == 0 at groundHeightAt
         const finalBox = new THREE.Box3().setFromObject(clone);
         if (isFinite(finalBox.min.y)) {
           clone.position.y += (gy - finalBox.min.y);
@@ -5547,10 +5604,38 @@ function _mountSculptedArchKitForWorld(worldId) {
         });
         _archGlbCache.set(glbName, root);
         doMount(root);
-        _rebuildDynamicBiomeColliders();
       }, undefined, () => { /* GLB still building; procedural stays visible */ });
     }
   });
+}
+
+// Wave 4C: Tag strictly verified flat utility surfaces & additive VFX (never solid 3D buildings/props!)
+function _tagUtilitySurfaces() {
+  if (!scene) return;
+  const _utilNameRe = /ground|terrain|floor|road|asphalt|track|curb|dash|water|pond|sky|star|cloud|rain|steam|petal|shadow|contact|beam|shaft|ring|aura|glow|vfx|particle|marker|orb|plaque|sign|billboard|holo|dais|stage|carpet|grid|backdrop|studio|plaza|firefly|mote|ripple|flame|exhaust|portal|orrery/i;
+  scene.traverse((o) => {
+    if (!o || !o.isMesh || !o.geometry) return;
+    if (o.userData && (o.userData.isUtilitySurface === true || o.userData.mountedGlbRoot === true || o.userData.isSculptedGlb === true)) return;
+    const gtype = o.geometry.type || '';
+    for (let p = o; p; p = p.parent) {
+      if (p.userData && (p.userData.mountedGlbRoot === true || p.userData.isSculptedGlb === true)) return;
+      if (p.name && _utilNameRe.test(p.name)) {
+        o.userData.isUtilitySurface = true;
+        return;
+      }
+    }
+    if (gtype === 'PlaneGeometry' || gtype === 'RingGeometry' || gtype === 'CircleGeometry') {
+      o.userData.isUtilitySurface = true;
+      return;
+    }
+    const mat = o.material;
+    if (mat && mat.blending === THREE.AdditiveBlending) {
+      o.userData.isUtilitySurface = true;
+    }
+  });
+  if (typeof starterCar !== 'undefined' && starterCar && Array.isArray(starterCar.flameMeshes)) {
+    for (const fm of starterCar.flameMeshes) { if (fm) fm.userData.isUtilitySurface = true; }
+  }
 }
 
 // Live traversal of mounted GLB roots & scene objects (zero over-counting of
@@ -5803,8 +5888,9 @@ window.switchWorldBiome = function(themeId){
     }
   }
   // Wave 4: post-mount settle timer to catch async-loaded static buildings/props/pedestals
+  _tagUtilitySurfaces();
   _rebuildDynamicBiomeColliders();
-  setTimeout(() => { ensureScenePbrMaps(THREE, scene, activeBiomeTheme); _rebuildDynamicBiomeColliders(); }, 1200);
+  setTimeout(() => { ensureScenePbrMaps(THREE, scene, activeBiomeTheme); _tagUtilitySurfaces(); _rebuildDynamicBiomeColliders(); }, 1200);
   return info;
 };
 window.switchWorldBiome(activeBiomeTheme);

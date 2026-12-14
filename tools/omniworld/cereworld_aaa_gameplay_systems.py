@@ -843,6 +843,7 @@ export function initAaaGameplaySystems(ctx){
   // ── 3D Visual Props in Scene (all inside dedicated group) ──
   const aaa3dGroup = new THREE.Group();
   aaa3dGroup.name = 'CereWorldAaaSystems3D';
+  aaa3dGroup.userData.isUtilitySurface = true;
   scene.add(aaa3dGroup);
 
   // #1 3D Lock-On Reticle Ring
@@ -852,6 +853,7 @@ export function initAaaGameplaySystems(ctx){
   );
   lockReticle.rotation.x = Math.PI / 2;
   lockReticle.visible = false;
+  lockReticle.userData.isUtilitySurface = true;
   aaa3dGroup.add(lockReticle);
 
   // #1 Parry Golden Flash Ring
@@ -861,6 +863,7 @@ export function initAaaGameplaySystems(ctx){
   );
   parryFlash.rotation.x = -Math.PI / 2;
   parryFlash.visible = false;
+  parryFlash.userData.isUtilitySurface = true;
   aaa3dGroup.add(parryFlash);
 
   // #3 3D Diegetic Wayfinding Motes (16 flowing biome-colored motes — single InstancedMesh, 1 draw call)
@@ -868,6 +871,7 @@ export function initAaaGameplaySystems(ctx){
   const wayMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4, transparent: true, opacity: 0.88 });
   const wayMotesMesh = new THREE.InstancedMesh(wayGeo, wayMat, 16);
   wayMotesMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  wayMotesMesh.userData.isUtilitySurface = true;
   aaa3dGroup.add(wayMotesMesh);
   const _wayDummy = new THREE.Object3D();
   const wayMotes = { length: 16, mesh: wayMotesMesh, dummy: _wayDummy };
@@ -879,6 +883,7 @@ export function initAaaGameplaySystems(ctx){
   );
   bossTelegraphRing.rotation.x = -Math.PI / 2;
   bossTelegraphRing.visible = false;
+  bossTelegraphRing.userData.isUtilitySurface = true;
   aaa3dGroup.add(bossTelegraphRing);
 
   // #7 3D Biome Glider / Cyber-Hover Wings + Double-Jump Ring
@@ -888,6 +893,7 @@ export function initAaaGameplaySystems(ctx){
   const wR = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.05, 0.55), wingMat); wR.position.set(0.85, 1.45, -0.2); wR.rotation.z = -0.14;
   gliderWings.add(wL, wR);
   gliderWings.visible = false;
+  gliderWings.userData.isUtilitySurface = true;
   aaa3dGroup.add(gliderWings);
 
   const jumpRing = new THREE.Mesh(
@@ -896,6 +902,7 @@ export function initAaaGameplaySystems(ctx){
   );
   jumpRing.rotation.x = -Math.PI / 2;
   jumpRing.visible = false;
+  jumpRing.userData.isUtilitySurface = true;
   aaa3dGroup.add(jumpRing);
 
   // #9 3D World Event Beacon Pillar
@@ -904,6 +911,7 @@ export function initAaaGameplaySystems(ctx){
     new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false })
   );
   eventBeacon.visible = false;
+  eventBeacon.userData.isUtilitySurface = true;
   aaa3dGroup.add(eventBeacon);
 
   // #11 3D Holographic Speedway Ghost Replay Car
@@ -915,6 +923,7 @@ export function initAaaGameplaySystems(ctx){
   ghostCabin.position.set(0, 0.98, -0.15);
   ghostCar.add(ghostBody, ghostCabin);
   ghostCar.visible = false;
+  ghostCar.userData.isUtilitySurface = true;
   aaa3dGroup.add(ghostCar);
 
   // ── Helper: Skill Stat Multipliers ──

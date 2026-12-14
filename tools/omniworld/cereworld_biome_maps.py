@@ -797,6 +797,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   pond.userData.isUtilitySurface = true;
   root.add(pond);
   const pondRim = new THREE.Mesh(new THREE.RingGeometry(10.2, 11.4, 36), stone);
+  pondRim.userData.isUtilitySurface = true;
   pondRim.rotation.x = -Math.PI / 2;
   pondRim.position.set(-14, pondY + 0.04, -4);
   root.add(pondRim);
@@ -834,12 +835,15 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   const koiTailMat = new THREE.MeshStandardMaterial({ color: 0xfb923c, emissive: 0xf97316, emissiveIntensity: 0.25, roughness: 0.4 });
   for (let k = 0; k < 4; k++) {
     const koiGroup = new THREE.Group();
+    koiGroup.userData.isUtilitySurface = true;
     // Body: tapered sphere stretched along Z
     const body = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), koiBodyMat);
+    body.userData.isUtilitySurface = true;
     body.scale.set(0.65, 0.55, 2.2);
     koiGroup.add(body);
     // Tail fin: cone at rear
     const tail = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 4), koiTailMat);
+    tail.userData.isUtilitySurface = true;
     tail.rotation.x = Math.PI / 2;
     tail.position.set(0, 0, -0.34);
     koiGroup.add(tail);
@@ -1517,18 +1521,20 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   flamePositions.forEach(([fx, , fz], fi) => {
     const stack = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 2.8, 42, 8), stackMat);
     stack.name = 'RefineryStack_' + fi;
-    stack.position.set(fx, 21, fz); root.add(stack);
+    stack.position.set(fx, 21, fz); neonKit.add(stack);
     const flame = new THREE.Mesh(new THREE.SphereGeometry(3.4, 8, 8), flameMat);
-    flame.position.set(fx, 44, fz); root.add(flame);
+    flame.userData.isUtilitySurface = true;
+    flame.position.set(fx, 44, fz); neonKit.add(flame);
     _neonFlames.push(flame);
   });
 
-  // 2 Hovering Searchlight Ad-Blimps
+  // 2 Hovering Searchlight Ad-Blimps (distant sky atmosphere)
   _neonBlimps = [];
   const blimpHullMat = _makeSolidPbrMat(THREE, 0x24304a, { map: facadeTex.albedo, emissiveMap: facadeTex.emissive, emissive: 0x38bdf8, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.6 });
   [[-40, 52, -60], [50, 64, 70]].forEach(([bx, by, bz], bi) => {
     const blimp = new THREE.Group(); blimp.name = 'SearchlightBlimp_' + bi; blimp.position.set(bx, by, bz);
     const hull = new THREE.Mesh(new THREE.SphereGeometry(9, 14, 10), blimpHullMat);
+    hull.userData.isUtilitySurface = true;
     hull.scale.set(1.1, 0.42, 0.62); blimp.add(hull);
     const coneMat = new THREE.ShaderMaterial({
       uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color(bi === 0 ? 0x22d3ee : 0xf59e0b) } },
@@ -1539,17 +1545,19 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
     });
     const cone = new THREE.Mesh(new THREE.ConeGeometry(16, 44, 16, 1, true), coneMat);
+    cone.userData.isUtilitySurface = true;
     cone.position.set(0, -22, 0); cone.rotation.x = Math.PI; blimp.add(cone);
     root.add(blimp);
     _neonBlimps.push({ group: blimp, cone, shader: coneMat });
   });
 
-  // 24 Multi-Altitude Flying Aerial Spinners (PBR mapped!)
+  // 24 Multi-Altitude Distant Sky-Lane Light Trails (PBR mapped!)
   _neonSpinners = { data: [], mesh: null };
   const spinnerGeo = new THREE.ConeGeometry(0.65, 2.8, 4);
   spinnerGeo.rotateX(Math.PI / 2);
   const spinnerMat = _makeSolidPbrMat(THREE, 0x334155, { roughness: 0.22, metalness: 0.8, emissive: 0x38bdf8, emissiveIntensity: 0.75 });
   const spinnerInst = new THREE.InstancedMesh(spinnerGeo, spinnerMat, 24);
+  spinnerInst.userData.isUtilitySurface = true;
   const skyLanes = [18, 34, 54];
   const sd = new THREE.Object3D();
   for (let si = 0; si < 24; si++) {
@@ -1655,6 +1663,24 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
 
   root.add(neonKit);
 
+  // Tag translucent glowing neon rain umbrellas carried by sculpted GLB citizens & sky dome as utility/accessory
+  if (_neonCrowd && Array.isArray(_neonCrowd.meshes)) {
+    for (const cm of _neonCrowd.meshes) {
+      cm.traverse((o) => {
+        if (o && o.isMesh && o.geometry && /ConeGeometry|CylinderGeometry/.test(o.geometry.type || '')) {
+          o.userData.isUtilitySurface = true;
+        }
+      });
+    }
+  }
+  root.traverse((o) => {
+    if (!o || !o.isMesh || !o.geometry) return;
+    const gtype = o.geometry.type || '';
+    if (gtype === 'SphereGeometry' && o.geometry.parameters && o.geometry.parameters.radius >= 100) {
+      o.userData.isUtilitySurface = true;
+    }
+  });
+
   _neonHarborMounted = true;
 }
 
@@ -1701,6 +1727,7 @@ function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
   root.add(cavernFloor);
 
   const cavernDome = new THREE.Mesh(new THREE.SphereGeometry(240, 28, 18, 0, Math.PI * 2, 0, Math.PI * 0.52), vaultMat);
+  cavernDome.userData.isUtilitySurface = true;
   cavernDome.position.y = -4;
   root.add(cavernDome);
 
