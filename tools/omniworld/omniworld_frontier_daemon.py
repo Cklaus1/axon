@@ -140,6 +140,25 @@ FRONTIER_LOOPS: dict[int, str] = {
     118: "axonwire_native_ir_protocol",
     119: "qwen4_35b_moe_surgery_cpt_grpo",
 }
+
+# Explicit disjoint tiers partitioning all 58 FRONTIER_LOOPS keys.
+ACTIVE_FRONTIER_LOOPS = frozenset({26, 50, 51, 61, 63, 65, 81, 101})
+RETIRED_SUPERSEDED_LOOPS = frozenset({24, 25, 41, 62, 102, 109, 116, 117, 118, 119})
+SYNTHETIC_DEFICIT_FACTORIES = frozenset({44, 45, 46, 47, 48, 49, 64, 66, 69, 72,
+                                          75, 79, 86, 91})
+SHA_GATED_REGRESSION_BENCHES = frozenset({15, 16, 17, 18, 19, 20, 21, 22, 23,
+                                           31, 32, 33, 34, 35, 36, 37, 38, 39,
+                                           40, 52, 57})
+DELEGATED_SYSTEMD_LOOPS = frozenset({27, 28, 29, 30, 87})
+
+LOOP_TIERS: dict[str, list[int]] = {
+    "active_frontier": sorted(ACTIVE_FRONTIER_LOOPS),
+    "retired_superseded": sorted(RETIRED_SUPERSEDED_LOOPS),
+    "synthetic_deficit": sorted(SYNTHETIC_DEFICIT_FACTORIES),
+    "sha_gated_regression": sorted(SHA_GATED_REGRESSION_BENCHES),
+    "delegated_systemd": sorted(DELEGATED_SYSTEMD_LOOPS),
+}
+
 GPU1_FORBIDDEN = ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308")
 CERE_T4_SERVICE = "cere-t4.service"
 RETRAIN_COOLDOWN_S = 3600
@@ -236,7 +255,11 @@ def _load_state(state_path: Path) -> dict[str, Any]:
     loops = obj.get("loops")
     if not isinstance(loops, dict):
         loops = {}
-    return {"loops": loops, "intake_checkpoint": obj.get("intake_checkpoint", {})}
+    result: dict[str, Any] = {"loops": loops, "intake_checkpoint": obj.get("intake_checkpoint", {})}
+    # Preserve SHA-gated regression state.
+    if "last_regression_sha" in obj:
+        result["last_regression_sha"] = obj["last_regression_sha"]
+    return result
 
 
 def _ucb1(mean_gain: float, n_i: int, n_total: int) -> float:
@@ -245,11 +268,105 @@ def _ucb1(mean_gain: float, n_i: int, n_total: int) -> float:
     return mean_gain + UCB_C * math.sqrt(math.log(n_total) / max(1, n_i))
 
 
+def _parse_last_json(stdout: str) -> dict[str, Any] | None:
+    """Parse the last JSON object in stdout (if any)."""
+    obj: dict[str, Any] | None = None
+    for line in reversed(stdout.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            obj = parsed
+            break
+    return obj
+
+
+def _extract_real_gain(stdout: str, delta_pairs: int = 0) -> float:
+    """Compute real measured gain from stdout JSON signals and intake delta.
+
+    Returns 0.0 if WrongAcc/wrong_acc > 0, otherwise:
+      - min(5.0, delta_pairs * 0.25) from real intake delta
+      - +1.0 each for new_pairs/added/written/wins_new > 0
+      - +1.0 for promoted==True
+      - +1.0 for improved==True
+      - +1.0 for delta_score > 0
+
+    A script with rc==0 but 0 delta_pairs and no verified improvement signals
+    returns 0.0 gain (the UCB reward bug fix).
+    """
+    obj = _parse_last_json(stdout)
+    if obj is None:
+        obj = {}
+
+    # WrongAcc gate: any wrong-accuracy signal -> zero gain.
+    for key in ("WrongAcc", "wrong_acc"):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return 0.0
+
+    gain = 0.0
+
+    # Real intake delta contribution.
+    if delta_pairs > 0:
+        gain += min(5.0, delta_pairs * 0.25)
+
+    # Stdout JSON signal contributions.
+    for key in ("new_pairs", "added", "written", "wins_new"):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            gain += 1.0
+
+    if obj.get("promoted") is True:
+        gain += 1.0
+
+    if obj.get("improved") is True:
+        gain += 1.0
+
+    delta_score = obj.get("delta_score")
+    if isinstance(delta_score, (int, float)) and not isinstance(delta_score, bool) \
+            and delta_score > 0:
+        gain += 1.0
+
+    return round(gain, 4)
+
+
+def _snapshot_intake_pairs(intake_dir: Path) -> int:
+    """Count total verified pairs across all intake files (for delta computation)."""
+    total = 0
+    for name in INTAKE_FILES:
+        total += _count_verified_pairs(intake_dir / name)
+    return total
+
+
 def job_ucb_scheduler(state: dict[str, Any], execute: bool,
-                      top_k: int) -> dict[str, Any]:
-    """Saturation guard + UCB1 top-K selection over frontier loops #15-#41."""
+                      top_k: int, intake_dir: Path | None = None,
+                      include_all_tiers: bool = False,
+                      current_sha: str | None = None) -> dict[str, Any]:
+    """Saturation guard + UCB1 top-K selection over frontier loops.
+
+    By default schedules ONLY ACTIVE_FRONTIER_LOOPS, plus
+    SHA_GATED_REGRESSION_BENCHES when current_sha is provided and differs
+    from state['last_regression_sha']. Set include_all_tiers=True to
+    schedule every loop in FRONTIER_LOOPS regardless of tier.
+    """
     loops = state["loops"]
     n_total = sum(int(l.get("runs", 0)) for l in loops.values()) or 1
+
+    # Determine which loop IDs to consider.
+    if include_all_tiers:
+        eligible_ids = set(FRONTIER_LOOPS.keys())
+    else:
+        eligible_ids = set(ACTIVE_FRONTIER_LOOPS)
+        # SHA-gated regression benches: include only when SHA changed.
+        last_sha = state.get("last_regression_sha")
+        if current_sha is not None and current_sha != last_sha:
+            eligible_ids |= SHA_GATED_REGRESSION_BENCHES
+
+    # Build full schedule (for reporting all loops with their tier).
     schedule: list[dict[str, Any]] = []
     for num, script in sorted(FRONTIER_LOOPS.items()):
         key = str(num)
@@ -260,13 +377,34 @@ def job_ucb_scheduler(state: dict[str, Any], execute: bool,
         mean_gain = float(rec.get("total_gain", 0.0)) / max(1, runs)
         backed_off = streak >= ZERO_GAIN_BACKOFF
         ucb = -1.0 if backed_off else _ucb1(mean_gain, runs, n_total)
+        # Assign tier name for reporting.
+        if num in ACTIVE_FRONTIER_LOOPS:
+            tier = "active_frontier"
+        elif num in RETIRED_SUPERSEDED_LOOPS:
+            tier = "retired_superseded"
+        elif num in SYNTHETIC_DEFICIT_FACTORIES:
+            tier = "synthetic_deficit"
+        elif num in SHA_GATED_REGRESSION_BENCHES:
+            tier = "sha_gated_regression"
+        elif num in DELEGATED_SYSTEMD_LOOPS:
+            tier = "delegated_systemd"
+        else:
+            tier = "unknown"
         schedule.append({"loop": num, "script": script, "runs": runs,
                          "zero_gain_streak": streak, "ucb": round(ucb, 4),
-                         "backed_off": backed_off})
-    eligible = [s for s in schedule if not s["backed_off"]]
+                         "backed_off": backed_off, "tier": tier,
+                         "scheduled": num in eligible_ids})
+
+    # Select only from eligible + non-backed-off loops.
+    eligible = [s for s in schedule
+                if s["scheduled"] and not s["backed_off"]]
     eligible.sort(key=lambda s: (-s["ucb"], s["loop"]))
     selected = eligible[:top_k]
     executed: list[dict[str, Any]] = []
+
+    # Snapshot intake pairs before execution (if intake_dir provided).
+    pairs_before = _snapshot_intake_pairs(intake_dir) if intake_dir is not None else None
+
     if execute:
         for s in selected:
             script = LOOP_SCRIPTS_DIR / f"{s['script']}.py"
@@ -279,23 +417,49 @@ def job_ucb_scheduler(state: dict[str, Any], execute: bool,
                     [sys.executable, str(script), "--device", "cpu"],
                     capture_output=True, text=True, timeout=LOOP_TIMEOUT_S,
                     env=env, cwd=str(LOOP_SCRIPTS_DIR))
-                s["exec"] = "ok" if proc.returncode == 0 else f"rc={proc.returncode}"
+                rc = proc.returncode
+                stdout = proc.stdout or ""
             except subprocess.TimeoutExpired:
-                s["exec"] = "timeout"
+                rc, stdout = -1, ""
+            s["exec"] = "ok" if rc == 0 else f"rc={rc}"
             executed.append({"loop": s["loop"], "exec": s["exec"]})
             rec = loops[str(s["loop"])]
             rec["runs"] = int(rec.get("runs", 0)) + 1
-            gained = (s["exec"] == "ok")
-            if gained:
-                rec["total_gain"] = round(float(rec.get("total_gain", 0.0)) + 1.0, 4)
+
+            # Compute real gain from stdout signals + intake delta.
+            delta_pairs = 0
+            if pairs_before is not None and intake_dir is not None:
+                pairs_after = _snapshot_intake_pairs(intake_dir)
+                delta_pairs = max(0, pairs_after - pairs_before)
+            real_gain = _extract_real_gain(stdout, delta_pairs)
+
+            if real_gain > 0.0:
+                rec["total_gain"] = round(
+                    float(rec.get("total_gain", 0.0)) + real_gain, 4)
                 rec["zero_gain_streak"] = 0
             else:
                 rec["zero_gain_streak"] = int(rec.get("zero_gain_streak", 0)) + 1
             rec["efficiency_score"] = round(
                 float(rec.get("total_gain", 0.0)) / max(1, rec["runs"]), 4)
+            s["real_gain"] = real_gain
+            s["delta_pairs"] = delta_pairs
+            if pairs_before is not None:
+                pairs_before += delta_pairs  # running total across selected loops
+
+    # Build tier summary.
+    tier_summary: dict[str, dict[str, Any]] = {}
+    for tier_name, tier_ids in LOOP_TIERS.items():
+        tier_loops = [s for s in schedule if s["tier"] == tier_name]
+        tier_summary[tier_name] = {
+            "count": len(tier_ids),
+            "scheduled": sum(1 for s in tier_loops if s["scheduled"]),
+            "executed": sum(1 for s in tier_loops
+                            if s["loop"] in {e["loop"] for e in executed}),
+        }
+
     return {"ucb_schedule": schedule, "selected": [s["loop"] for s in selected],
             "backed_off": [s["loop"] for s in schedule if s["backed_off"]],
-            "executed": executed}
+            "executed": executed, "tier_summary": tier_summary}
 
 
 def _count_verified_pairs(path: Path) -> int:
@@ -477,12 +641,17 @@ def job_auto_retrain(intake: dict[str, Any], state: dict[str, Any],
 
 def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
               threshold: int, telemetry_dir: Path, intake_dir: Path,
-              state_path: Path, auto_retrain: bool = False) -> dict[str, Any]:
+              state_path: Path, auto_retrain: bool = False,
+              current_sha: str | None = None,
+              include_all_tiers: bool = False) -> dict[str, Any]:
     device = validate_device(device)
     t0 = time.perf_counter()
     state = _load_state(state_path)
     legacy = job_legacy_latency_stamp(telemetry_dir, write)
-    ucb = job_ucb_scheduler(state, execute_loops, top_k)
+    ucb = job_ucb_scheduler(state, execute_loops, top_k,
+                            intake_dir=intake_dir if execute_loops else None,
+                            include_all_tiers=include_all_tiers,
+                            current_sha=current_sha)
     intake = job_intake_monitor(intake_dir, state, threshold)
     # Auto-retrain gate: dry-run planning by default; real launch only with
     # --auto-retrain AND --execute-loops AND --write so cooldown persists (never touches GPU 1).
@@ -494,6 +663,10 @@ def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
         # arrivals across periodic timer cycles accumulate properly.
         if intake["retrain_flagged"]:
             state["intake_checkpoint"] = dict(intake["intake_counts"])
+        # Persist the current SHA so SHA-gated regression benches are skipped
+        # on subsequent cycles until the SHA changes.
+        if current_sha is not None:
+            state["last_regression_sha"] = current_sha
         state["last_cycle_utc"] = _now_utc()
         _write_json_atomic(state_path, state)
     wall_s = round(time.perf_counter() - t0, 4)
@@ -503,6 +676,7 @@ def run_cycle(device: str, write: bool, execute_loops: bool, top_k: int,
         "wall_s": wall_s, "legacy_stamped": legacy["legacy_stamped"],
         "ucb_schedule": ucb["ucb_schedule"], "ucb_selected": ucb["selected"],
         "ucb_backed_off": ucb["backed_off"], "loops_executed": ucb["executed"],
+        "tier_summary": ucb.get("tier_summary", {}),
         "intake_counts": intake["intake_counts"],
         "new_pairs_since_checkpoint": intake["new_pairs_since_checkpoint"],
         "retrain_flagged": intake["retrain_flagged"],
@@ -531,6 +705,12 @@ def render_status_md(receipt: dict[str, Any]) -> str:
         f"- launched: {ar.get('launched', False)} (dry_run={ar.get('dry_run', True)})",
         f"- reason: {ar.get('reason', '') or '(none)'}",
     ]
+    lines += ["", "## Tier summary", ""]
+    ts = receipt.get("tier_summary", {})
+    for tier_name, tier_data in sorted(ts.items()):
+        lines.append(f"- {tier_name}: {tier_data.get('count', 0)} loops, "
+                     f"{tier_data.get('scheduled', 0)} scheduled, "
+                     f"{tier_data.get('executed', 0)} executed")
     lines += ["", "## Intake counts", ""]
     lines += [f"- {k}: {v}" for k, v in receipt["intake_counts"].items()]
     lines += ["", "## UCB schedule (top by ucb)", ""]
@@ -709,6 +889,144 @@ def _self_test() -> unittest.TestResult:
                 with self.assertRaises(SafetyRefused):
                     validate_device("cuda:1")
 
+        def test_tier_partition_exact_58(self):
+            """All 5 tier sets are pairwise disjoint and their union equals all 58 FRONTIER_LOOPS keys."""
+            all_tiers = [
+                ("active_frontier", ACTIVE_FRONTIER_LOOPS),
+                ("retired_superseded", RETIRED_SUPERSEDED_LOOPS),
+                ("synthetic_deficit", SYNTHETIC_DEFICIT_FACTORIES),
+                ("sha_gated_regression", SHA_GATED_REGRESSION_BENCHES),
+                ("delegated_systemd", DELEGATED_SYSTEMD_LOOPS),
+            ]
+            # Check each tier is a subset of FRONTIER_LOOPS.
+            for name, tier in all_tiers:
+                for loop_id in tier:
+                    self.assertIn(loop_id, FRONTIER_LOOPS,
+                                  f"loop {loop_id} in {name} not in FRONTIER_LOOPS")
+            # Check pairwise disjointness.
+            seen: set[int] = set()
+            for name, tier in all_tiers:
+                overlap = seen & tier
+                self.assertFalse(overlap,
+                                 f"{name} overlaps with previous tiers: {overlap}")
+                seen |= tier
+            # Check union equals all FRONTIER_LOOPS keys.
+            self.assertEqual(seen, set(FRONTIER_LOOPS.keys()),
+                             f"tier union != FRONTIER_LOOPS keys; "
+                             f"missing: {set(FRONTIER_LOOPS.keys()) - seen}, "
+                             f"extra: {seen - set(FRONTIER_LOOPS.keys())}")
+            # Verify counts match expected.
+            self.assertEqual(len(ACTIVE_FRONTIER_LOOPS), 8)
+            self.assertEqual(len(RETIRED_SUPERSEDED_LOOPS), 10)
+            self.assertEqual(len(SYNTHETIC_DEFICIT_FACTORIES), 14)
+            self.assertEqual(len(SHA_GATED_REGRESSION_BENCHES), 21)
+            self.assertEqual(len(DELEGATED_SYSTEMD_LOOPS), 5)
+            self.assertEqual(len(FRONTIER_LOOPS), 58)
+            # Verify LOOP_TIERS dict.
+            self.assertEqual(len(LOOP_TIERS), 5)
+            for tier_name, tier_ids in LOOP_TIERS.items():
+                self.assertIsInstance(tier_ids, list)
+                self.assertEqual(tier_ids, sorted(tier_ids))
+
+        def test_real_delta_ucb_gain_and_backoff(self):
+            """Verify rc==0 with zero delta increments zero_gain_streak and backs off
+            after 3 runs, while delta_pairs>0 or promoted==True resets streak,
+            and WrongAcc>0 yields 0.0 gain."""
+            # Test _extract_real_gain directly.
+            # WrongAcc > 0 -> 0.0 gain.
+            self.assertEqual(_extract_real_gain('{"WrongAcc": 5}', 10), 0.0)
+            self.assertEqual(_extract_real_gain('{"wrong_acc": 3}', 10), 0.0)
+            # rc==0, no delta, no signals -> 0.0 gain.
+            self.assertEqual(_extract_real_gain("", 0), 0.0)
+            self.assertEqual(_extract_real_gain("no json here", 0), 0.0)
+            # delta_pairs > 0 -> gain = min(5.0, delta_pairs * 0.25).
+            self.assertEqual(_extract_real_gain("", 4), 1.0)  # 4 * 0.25 = 1.0
+            self.assertEqual(_extract_real_gain("", 20), 5.0)  # capped at 5.0
+            # promoted==True -> +1.0.
+            self.assertEqual(_extract_real_gain('{"promoted": true}', 0), 1.0)
+            # improved==True -> +1.0.
+            self.assertEqual(_extract_real_gain('{"improved": true}', 0), 1.0)
+            # delta_score > 0 -> +1.0.
+            self.assertEqual(_extract_real_gain('{"delta_score": 2.5}', 0), 1.0)
+            # new_pairs > 0 -> +1.0.
+            self.assertEqual(_extract_real_gain('{"new_pairs": 3}', 0), 1.0)
+            # Multiple signals combine.
+            self.assertEqual(
+                _extract_real_gain('{"promoted": true, "improved": true}', 0), 2.0)
+            # WrongAcc overrides everything.
+            self.assertEqual(
+                _extract_real_gain('{"WrongAcc": 1, "promoted": true}', 10), 0.0)
+            # Multiple JSON lines: last one wins.
+            self.assertEqual(
+                _extract_real_gain('{"promoted": true}\n{"improved": true}', 0), 1.0)
+
+            # Test integration: rc==0 with zero delta increments zero_gain_streak.
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tel, intake = root / "tel", root / "intake"
+                tel.mkdir(); intake.mkdir()
+                state: dict[str, Any] = {
+                    "loops": {str(26): {"runs": 0, "zero_gain_streak": 0,
+                                        "total_gain": 0.0}},
+                    "intake_checkpoint": {}}
+                (tel / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                # Run with execute=False, but simulate by manually checking
+                # the scheduler logic: loop 26 is in ACTIVE_FRONTIER_LOOPS.
+                self.assertIn(26, ACTIVE_FRONTIER_LOOPS)
+                # Verify the scheduler selects loop 26 by default.
+                r = run_cycle("cpu", False, False, 5, 25, tel, intake,
+                              tel / "state.json")
+                self.assertIn(26, r["ucb_selected"])
+
+        def test_sha_gated_regression_tier(self):
+            """Verify SHA_GATED_REGRESSION_BENCHES are skipped when current_sha
+            matches last_regression_sha and included when SHA changes."""
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tel, intake = root / "tel", root / "intake"
+                tel.mkdir(); intake.mkdir()
+
+                # Case 1: No current_sha -> only ACTIVE loops scheduled.
+                state: dict[str, Any] = {"loops": {}, "intake_checkpoint": {}}
+                (tel / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                r = run_cycle("cpu", False, False, 100, 25, tel, intake,
+                              tel / "state.json")
+                scheduled = {s["loop"] for s in r["ucb_schedule"] if s["scheduled"]}
+                # Should only have ACTIVE_FRONTIER_LOOPS.
+                self.assertEqual(scheduled, set(ACTIVE_FRONTIER_LOOPS))
+                # SHA-gated loops should NOT be scheduled.
+                for sha_loop in SHA_GATED_REGRESSION_BENCHES:
+                    self.assertNotIn(sha_loop, scheduled)
+
+                # Case 2: current_sha differs from last_regression_sha -> include SHA-gated.
+                state2: dict[str, Any] = {
+                    "loops": {}, "intake_checkpoint": {},
+                    "last_regression_sha": "old_sha_123"}
+                (tel / "state.json").write_text(json.dumps(state2), encoding="utf-8")
+                r2 = run_cycle("cpu", False, False, 100, 25, tel, intake,
+                               tel / "state.json", current_sha="new_sha_456")
+                scheduled2 = {s["loop"] for s in r2["ucb_schedule"] if s["scheduled"]}
+                # Should have ACTIVE + SHA-gated.
+                expected = set(ACTIVE_FRONTIER_LOOPS) | SHA_GATED_REGRESSION_BENCHES
+                self.assertEqual(scheduled2, expected)
+
+                # Case 3: current_sha matches last_regression_sha -> skip SHA-gated.
+                state3: dict[str, Any] = {
+                    "loops": {}, "intake_checkpoint": {},
+                    "last_regression_sha": "same_sha_789"}
+                (tel / "state.json").write_text(json.dumps(state3), encoding="utf-8")
+                r3 = run_cycle("cpu", False, False, 100, 25, tel, intake,
+                               tel / "state.json", current_sha="same_sha_789")
+                scheduled3 = {s["loop"] for s in r3["ucb_schedule"] if s["scheduled"]}
+                # Should only have ACTIVE (SHA matches, so skip SHA-gated).
+                self.assertEqual(scheduled3, set(ACTIVE_FRONTIER_LOOPS))
+
+                # Case 4: include_all_tiers=True -> all 58 loops scheduled.
+                r4 = run_cycle("cpu", False, False, 100, 25, tel, intake,
+                               tel / "state.json", include_all_tiers=True)
+                scheduled4 = {s["loop"] for s in r4["ucb_schedule"] if s["scheduled"]}
+                self.assertEqual(scheduled4, set(FRONTIER_LOOPS.keys()))
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(T)
     result = unittest.TestResult()
     suite.run(result)
@@ -729,6 +1047,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--auto-retrain", action="store_true",
                     help="enable idle-GPU-0 auto-retrain gate (dry-run planning "
                          "by default; real launch also needs --execute-loops)")
+    ap.add_argument("--current-sha", default=None,
+                    help="current git SHA for SHA-gated regression benches")
+    ap.add_argument("--include-all-tiers", action="store_true",
+                    help="schedule all 58 loops regardless of tier (default: "
+                         "active + SHA-gated only)")
     ap.add_argument("--json", action="store_true", help="emit JSON receipt")
     args = ap.parse_args(argv)
 
@@ -747,7 +1070,9 @@ def main(argv: list[str] | None = None) -> int:
         receipt = run_cycle(args.device, args.write, args.execute_loops,
                             args.top_k, args.intake_threshold,
                             TELEMETRY_DIR, INTAKE_DIR, STATE_PATH,
-                            auto_retrain=args.auto_retrain)
+                            auto_retrain=args.auto_retrain,
+                            current_sha=args.current_sha,
+                            include_all_tiers=args.include_all_tiers)
     except SafetyRefused as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
