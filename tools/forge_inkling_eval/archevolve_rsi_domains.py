@@ -17,6 +17,12 @@ un-gameable PyTorch benchmarks across 13 RSI domains:
   - causal_uplift (DragonNet-style Causal Inference & Uplift Modeling)
   - formal_prover (Symbolic Tactic-Selection Theorem Proving; strictly causal)
 
+Plus 14 additional generative model-family domains (28 specialized seed
+architectures) registered and delegated from archevolve_gen_domains.py:
+  speech_duplex, image_2d_dit, video_av_dit, music_sfx, geom_3d_motion,
+  structured_gen, bio_materials_gen, vla_action_gen, tabular_synth_gen,
+  genomic_seq, human_tom, physio_ode, neuro_spiking, virtual_cell
+
 Strictly CPU / GPU-0 only. Zero top-level circular imports with archevolve_code.
 """
 
@@ -34,6 +40,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# Make sibling modules importable (archevolve_code, archevolve_gen_domains).
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from archevolve_gen_domains import (  # noqa: E402
+    GEN_DOMAINS,
+    GEN_SEED_SOURCES,
+    eval_operator_gen_domain,
+)
+
 # ---------------------------------------------------------------------------
 # Module Exports
 # ---------------------------------------------------------------------------
@@ -42,7 +59,7 @@ RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "verifier", "surrogate", "router", "encoder", "diffusion",
     "control", "codec", "timeseries", "graph", "hypernet",
     "pde_field", "causal_uplift", "formal_prover",
-)
+) + GEN_DOMAINS
 
 # ---------------------------------------------------------------------------
 # 26 Specialized Seed Architectures (2 per domain)
@@ -988,6 +1005,9 @@ class CandidateOperator(TokenMixerContract):
 
 }
 
+# Merge the 14 generative domains' seeds into the RSI seed registry.
+RSI_SEED_SOURCES.update(GEN_SEED_SOURCES)
+
 
 # ---------------------------------------------------------------------------
 # Shared Mini Harness & Pure-Torch Metric Helpers
@@ -1381,6 +1401,13 @@ def eval_operator_rsi_domain(
     prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """Train and evaluate a CandidateOperator on one of the 10 RSI model-family benchmarks."""
+    if domain in GEN_DOMAINS:
+        return eval_operator_gen_domain(
+            domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
+            steps=steps, lr=lr, seq_len=seq_len, batch_size=batch_size,
+            seed=seed, sigreg_fn=sigreg_fn, prh_fn=prh_fn,
+        )
+
     if domain not in RSI_EXTRA_DOMAINS:
         raise ValueError(f"Unsupported RSI extra domain: {domain!r}; expected one of {RSI_EXTRA_DOMAINS}")
 
@@ -1890,6 +1917,25 @@ def run_self_test() -> Dict[str, Any]:
         "causal_uplift": "causal_dragonnet_propensity_mixer",
         "formal_prover": "prover_tree_belief_gru",
     }
+    # Add one representative seed per generative domain (first seed whose
+    # source declares a matching domain_mode) so the self-test covers all
+    # 27 extra domains (13 RSI + 14 generative).
+    _gen_rep_by_domain: Dict[str, str] = {}
+    for _gname, _gsrc in GEN_SEED_SOURCES.items():
+        _dm = "ns"
+        for _line in _gsrc.splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("domain_mode"):
+                try:
+                    _dm = _stripped.split("=", 1)[1].strip().strip("'\"").strip()
+                except Exception:
+                    pass
+                break
+        if _dm not in _gen_rep_by_domain:
+            _gen_rep_by_domain[_dm] = _gname
+    for _gdom in GEN_DOMAINS:
+        if _gdom in _gen_rep_by_domain:
+            sample_by_domain[_gdom] = _gen_rep_by_domain[_gdom]
     for dom, sname in sample_by_domain.items():
         cls, _ = compile_candidate_source(RSI_SEED_SOURCES[sname])
         r = eval_operator_rsi_domain(
