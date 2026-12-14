@@ -285,6 +285,58 @@ def audit_causal_attribution(
     rt, rn = _rate(tkg), _rate(tkg_no)
     tkg_uplift = round(rt - rn, 4) if (rt is not None and rn is not None) else None
 
+    # Stratified MH uplift for prescreen (deconfounded by task_class + domain)
+    prescreen_eligible = [r for r in receipts if isinstance(r.get("cereworld_prescreen"), dict)]
+    prescreen_strat_treated = lambda r: _prescreen_prob(r) >= 0.5
+    prescreen_strat = _compute_stratified_uplift(
+        prescreen_eligible, prescreen_strat_treated,
+        lambda r: (str(r.get("task_class") or "unknown"), str(r.get("domain") or "unknown"))
+    )
+    if prescreen_strat["used_strata"] == 0:
+        prescreen_strat = _compute_stratified_uplift(
+            prescreen_eligible, prescreen_strat_treated,
+            lambda r: str(r.get("task_class") or "unknown")
+        )
+        prescreen_strat["strata_mode"] = "task_class"
+    else:
+        prescreen_strat["strata_mode"] = "domain_task_class"
+
+    prescreen_confounding_delta = (
+        round(prescreen_uplift - prescreen_strat["stratified_uplift"], 4)
+        if (prescreen_uplift is not None and prescreen_strat["stratified_uplift"] is not None)
+        else None
+    )
+    prescreen_by_task_class = _compute_by_task_class(prescreen_eligible, prescreen_strat_treated)
+
+    # Stratified MH uplift for TKG (deconfounded by task_class + domain)
+    tkg_treated = lambda r: int(r.get("coding_super_tkg_hits") or 0) > 0
+    tkg_strat = _compute_stratified_uplift(
+        receipts, tkg_treated,
+        lambda r: (str(r.get("task_class") or "unknown"), str(r.get("domain") or "unknown"))
+    )
+    if tkg_strat["used_strata"] == 0:
+        tkg_strat = _compute_stratified_uplift(
+            receipts, tkg_treated,
+            lambda r: str(r.get("task_class") or "unknown")
+        )
+        tkg_strat["strata_mode"] = "task_class"
+    else:
+        tkg_strat["strata_mode"] = "domain_task_class"
+
+    tkg_confounding_delta = (
+        round(tkg_uplift - tkg_strat["stratified_uplift"], 4)
+        if (tkg_uplift is not None and tkg_strat["stratified_uplift"] is not None)
+        else None
+    )
+    tkg_by_task_class = _compute_by_task_class(receipts, tkg_treated)
+
+    # Randomized A/B holdout ATE
+    randomized_ab = {
+        "tkg": _compute_randomized_ab_ate(receipts, "tkg_arm"),
+        "prescreen": _compute_randomized_ab_ate(receipts, "prescreen_arm"),
+    }
+
+    reviews = _read_jsonl(review_history_path)
     reviews = _read_jsonl(review_history_path)
     tail = reviews[-recent_window:] if recent_window > 0 else reviews
     n = len(tail)
@@ -300,6 +352,14 @@ def audit_causal_attribution(
     far = false_approve_rate if false_approve_rate is not None else 1.0
     status = "HEALTHY" if (far <= 0.15 and lrr >= 0.50) else "NEEDS_RECALIBRATION"
 
+
+    # Recalibration reasons
+    reasons = []
+    if far > 0.15:
+        reasons.append(f"false_approve_rate={far:.4f}>0.15")
+    if lrr < 0.50:
+        reasons.append(f"local_resolution_rate_recent={lrr:.4f}<0.50")
+
     return {
         "schema": SCHEMA_CAUSAL,
         "ts_et": _now_et(),
@@ -310,8 +370,14 @@ def audit_causal_attribution(
             "local_resolution_rate_recent": local_recent,
             "prescreen_uplift": prescreen_uplift,
             "prescreen": {"n_high": len(high), "n_low": len(low)},
+            "prescreen_stratified": prescreen_strat,
+            "prescreen_confounding_delta": prescreen_confounding_delta,
+            "prescreen_by_task_class": prescreen_by_task_class,
             "tkg_uplift": tkg_uplift,
             "tkg": {"n_tkg": len(tkg), "n_no_tkg": len(tkg_no)},
+            "tkg_stratified": tkg_strat,
+            "tkg_confounding_delta": tkg_confounding_delta,
+            "tkg_by_task_class": tkg_by_task_class,
         },
         "dual_review": {
             "total_reviews": len(reviews),
@@ -321,6 +387,8 @@ def audit_causal_attribution(
             "false_reject_rate": false_reject_rate,
             "verify_ok_rate": verify_ok_rate,
         },
+        "randomized_ab": randomized_ab,
+        "recalibration_reasons": reasons,
         "causal_faithfulness_status": status,
     }
 
@@ -336,6 +404,121 @@ def _prescreen_prob(rec: Dict[str, Any]) -> float:
 
 
 # ---------------------------------------------------------------------------
+
+
+def _compute_stratified_uplift(
+    rows: List[Dict[str, Any]],
+    treated_fn: Any,
+    strata_fn: Any,
+    min_per_arm: int = 2,
+) -> Dict[str, Any]:
+    """Mantel-Haenszel stratified uplift controlling for confounders."""
+    by_stratum: Dict[Any, List[Dict[str, Any]]] = {}
+    for r in rows:
+        key = strata_fn(r)
+        if key not in by_stratum:
+            by_stratum[key] = []
+        by_stratum[key].append(r)
+
+    num, den, used_strata, covered_n = 0.0, 0.0, 0, 0
+
+    for stratum_rows in by_stratum.values():
+        t_rows = [r for r in stratum_rows if treated_fn(r)]
+        c_rows = [r for r in stratum_rows if not treated_fn(r)]
+        n_t, n_c = len(t_rows), len(c_rows)
+
+        if n_t < min_per_arm or n_c < min_per_arm:
+            continue
+
+        ok_t = sum(1 for r in t_rows if r.get("local_resolved") is True)
+        ok_c = sum(1 for r in c_rows if r.get("local_resolved") is True)
+
+        w = (n_t * n_c) / (n_t + n_c)
+        risk_t = ok_t / n_t
+        risk_c = ok_c / n_c
+
+        num += w * (risk_t - risk_c)
+        den += w
+        used_strata += 1
+        covered_n += n_t + n_c
+
+    stratified_uplift = round(num / den, 4) if den > 0 else None
+
+    return {
+        "stratified_uplift": stratified_uplift,
+        "used_strata": used_strata,
+        "covered_n": covered_n,
+        "total_n": len(rows),
+    }
+
+
+def _compute_by_task_class(
+    rows: List[Dict[str, Any]],
+    treated_fn: Any,
+) -> Dict[str, Dict[str, Any]]:
+    """Breakdown by task_class for confounding diagnostics."""
+    by_class: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        tc = str(r.get("task_class") or "unknown")
+        if tc not in by_class:
+            by_class[tc] = []
+        by_class[tc].append(r)
+
+    result = {}
+    for tc, class_rows in by_class.items():
+        t_rows = [r for r in class_rows if treated_fn(r)]
+        c_rows = [r for r in class_rows if not treated_fn(r)]
+
+        n_t, n_c = len(t_rows), len(c_rows)
+        rt = round(sum(1 for r in t_rows if r.get("local_resolved") is True) / n_t, 4) if n_t > 0 else None
+        rc = round(sum(1 for r in c_rows if r.get("local_resolved") is True) / n_c, 4) if n_c > 0 else None
+        uplift = round(rt - rc, 4) if (rt is not None and rc is not None) else None
+
+        result[tc] = {
+            "n_treated": n_t,
+            "rate_treated": rt,
+            "n_control": n_c,
+            "rate_control": rc,
+            "uplift": uplift,
+        }
+
+    return result
+
+
+def _compute_randomized_ab_ate(
+    rows: List[Dict[str, Any]],
+    arm_key: str,
+) -> Dict[str, Any]:
+    """Randomized A/B holdout analysis for causal ATE estimation."""
+    treatment_rows = []
+    control_rows = []
+
+    for r in rows:
+        ab = r.get("causal_ab")
+        if not isinstance(ab, dict):
+            continue
+        arm = ab.get(arm_key)
+        if arm == "treatment":
+            treatment_rows.append(r)
+        elif arm == "control_holdout":
+            control_rows.append(r)
+
+    n_t, n_c = len(treatment_rows), len(control_rows)
+    rt = round(sum(1 for r in treatment_rows if r.get("local_resolved") is True) / n_t, 4) if n_t > 0 else None
+    rc = round(sum(1 for r in control_rows if r.get("local_resolved") is True) / n_c, 4) if n_c > 0 else None
+
+    ate = round(rt - rc, 4) if (rt is not None and rc is not None) else None
+    powered = bool(n_t >= 10 and n_c >= 10)
+
+    return {
+        "n_treatment": n_t,
+        "rate_treatment": rt,
+        "n_control": n_c,
+        "rate_control": rc,
+        "ate": ate,
+        "powered": powered,
+    }
+
 # Function 3 — EditSwap / skill-graft promotion queue
 # ---------------------------------------------------------------------------
 
