@@ -1540,22 +1540,21 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     _neonSteam.push({ mesh: steam, baseY: steam.position.y, phase: Math.random() * Math.PI * 2 });
   }
 
-  // ── LIVING CROWD: 12 Distinct PBR Umbrella-Carrying Noir Citizens ──
+  // ── LIVING CROWD: 8 Skeletal-Animated Umbrella-Carrying Citizens (rig holders for GLB mounting) ──
   _neonCrowd = { data: [], meshes: [] };
-  const coatColors = [0x1e293b, 0x312e81, 0x3b0764, 0x1c1917, 0x292524, 0x1e3a5f, 0x362018, 0x1a2740, 0x2d1b3e, 0x1a2e1a, 0x2e1a1a, 0x1a1a2e];
-  const headPbr = _makeSolidPbrMat(THREE, 0xd4a574, { roughness: 0.62, metalness: 0.0 });
   const umbMats = [cyanNeon, amberNeon, magNeon];
-  for (let ci = 0; ci < 12; ci++) {
+  for (let ci = 0; ci < 8; ci++) {
     const citizen = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.30, 1.4, 8), _makeSolidPbrMat(THREE, coatColors[ci], { roughness: 0.55, metalness: 0.25 }));
-    body.position.y = 0.7; citizen.add(body);
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 8), headPbr);
-    head.position.y = 1.6; citizen.add(head);
-    const umbrella = new THREE.Mesh(new THREE.ConeGeometry(0.62, 0.28, 10), umbMats[ci % 3]);
-    umbrella.position.y = 2.18; citizen.add(umbrella);
+    // Rain umbrella: handle + translucent glowing dome
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.52, 6), _makeSolidPbrMat(THREE, 0x1a1a2e, { roughness: 0.3, metalness: 0.85 }));
+    handle.position.set(0.26, 1.55, 0.08); citizen.add(handle);
+    const dome = new THREE.Mesh(new THREE.ConeGeometry(0.68, 0.24, 12, 1, true), new THREE.MeshPhysicalMaterial({ color: umbMats[ci % 3].color, emissive: umbMats[ci % 3].emissive, emissiveIntensity: 0.6, transparent: true, opacity: 0.72, roughness: 0.25, metalness: 0.1, side: THREE.DoubleSide }));
+    dome.position.set(0.26, 2.08, 0.08); citizen.add(dome);
+    // Rig holder for real skeletal GLB mounting by cereworld_three_pbr_renderer.py
+    const rigHolder = new THREE.Group(); rigHolder.name = "NeonCitizenRig"; citizen.add(rigHolder);
     const loopRadius = 15 + (ci % 4) * 8;
     const loopSpeed = 0.08 + (ci % 5) * 0.03;
-    const loopPhase = (ci / 12) * Math.PI * 2;
+    const loopPhase = (ci / 8) * Math.PI * 2;
     citizen.position.set(Math.cos(loopPhase) * loopRadius, 0, Math.sin(loopPhase) * loopRadius);
     root.add(citizen);
     _neonCrowd.data.push({ radius: loopRadius, speed: loopSpeed, phase: loopPhase });
@@ -1877,6 +1876,8 @@ export function interactNeonHarbor(px, pz){
   }
   return { ok: false, kind: 'none', msg: 'Nothing nearby to interact with.' };
 }
+
+export function getNeonCrowdCitizens(){ return (_neonCrowd && Array.isArray(_neonCrowd.meshes)) ? _neonCrowd.meshes : []; }
 
 export function getNeonHarborTelemetry(sceneCounts){
   if (!_neonHarborMounted) return null;

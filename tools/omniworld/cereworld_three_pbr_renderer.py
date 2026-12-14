@@ -71,6 +71,7 @@ import {
   getNeonHarborTelemetry,
   getWorldBiomeTelemetry,
   ensureScenePbrMaps,
+  getNeonCrowdCitizens,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 
@@ -5156,6 +5157,18 @@ window.switchWorldBiome = function(themeId){
   };
   const mountWid = themeToWorld[info.theme] || wid;
   _mountWave2GlbForWorld(mountWid);
+  // Mount real skeletal-animated cyberpunk GLBs into Neon Harbor citizen rig holders
+  if (mountWid === "neon_harbor") {
+    const citizens = getNeonCrowdCitizens();
+    const glbPool = ["detective_vance_npc.glb", "dr_sera_clinic_npc.glb", "kuro_chef_npc.glb", "echo_synth_npc.glb"];
+    for (let i = 0; i < citizens.length; i++) {
+      const rigHolder = citizens[i].getObjectByName("NeonCitizenRig");
+      if (rigHolder) {
+        const glb = glbPool[i % glbPool.length];
+        loadSkinnedCharacterGlb("/v1/media/files/" + glb + "?v=" + _GLB_VER, rigHolder, "Walk", { targetHeight: 1.76, envMapIntensity: 1.2 });
+      }
+    }
+  }
   // Wave 4: post-mount settle timer to catch async-loaded static buildings/props/pedestals
   setTimeout(() => ensureScenePbrMaps(THREE, scene, activeBiomeTheme), 1200);
   return info;

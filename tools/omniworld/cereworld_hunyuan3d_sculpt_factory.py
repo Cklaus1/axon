@@ -387,16 +387,16 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "kind": "humanoid",
     "target_height": 1.75,
     "target_tris": 18000,
-    "seed": 6104,
-    "back_rgb": (36, 92, 96),
-    "hair_rgb": (228, 232, 238),
+    "seed": 6199,
+    "back_rgb": (28, 72, 82),
+    "hair_rgb": (46, 34, 82),
     "roughness": 0.24,
     "metallic": 0.58,
     "prompt": (
-        "Sleek futuristic fugitive bio-synth android NPC woman in clean A-pose facing forward, "
-        "expressive detailed face with clear eyes, luminous porcelain skin with silver seam lines, "
-        "translucent teal jacket over a matte silver bodysuit, glowing teal panel seams, "
-        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated pale silver boots, flat boot soles, "
+        "Full voluminous layered midnight-violet cyberpunk shoulder-length bob hair with electric-cyan streaks framing her face and neck, "
+        "expressive detailed face with clear eyes, "
+        "sleek translucent dark-teal trench jacket over matte silver-and-navy cyber bodysuit, glowing cyan panel seams, "
+        "arms held out in clean A-pose, legs shoulder-width apart with two cleanly separated dark silver boots, flat boot soles, "
         "standing straight facing directly forward, centered full body head to toe, "
         "isolated on a pure solid flat white #FFFFFF studio background, soft even studio lighting, no pedestal, no floor shadow, no text"
     ),
@@ -558,17 +558,18 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "kind": "vehicle",
     "target_length": 4.8,
     "target_tris": 14000,
-    "seed": 6601,
+    "seed": 6699,
     "back_rgb": (18, 22, 30),
     "hair_rgb": (36, 214, 236),
     "roughness": 0.22,
     "metallic": 0.70,
     "prompt": (
-        "Sleek angular twin-ducted futuristic flying police interceptor hovercar, three-quarter side view, "
+        "Hovering cleanly mid-air with open pure white space underneath the dark chassis belly, "
         "matte-obsidian carbon hull with sharp faceted paneling, glowing cyan intake turbines under the flanks, "
         "amber forward headlights, lifted ducted fan rotors with no landing gear contact, "
+        "zero cast shadow, zero floor reflection, zero ground puddle, no base, no pedestal, "
         "centered horizontally, "
-        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no text"
     ),
 },
 {
