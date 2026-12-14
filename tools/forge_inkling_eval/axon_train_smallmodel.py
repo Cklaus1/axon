@@ -186,6 +186,10 @@ class AxonSmallModelConfig:
     # QK-Norm always uses _rms_norm regardless of this flag.
     use_layernorm: bool = False
     grad_ckpt: bool = False
+    # Zero-drift Mish damped residual refiner for decision head pooling.
+    # When > 0, a zero-init fc2 makes the refiner an exact identity at step 0,
+    # so all existing checkpoints stay bit-identical (decision_resid_damp == 0.0).
+    decision_resid_damp: float = 0.0
 
     def estimated_params(self) -> int:
         # Transformer blocks (~12 * d^2 per layer) + embeddings + optional untied lm_head + low-rank VE
@@ -826,6 +830,15 @@ def _get_axon_model_class():
             self.decision_head = (
                 nn.Linear(cfg.n_embd, cfg.num_decision_classes) if cfg.num_decision_classes > 0 else None
             )
+            # Zero-drift Mish damped residual refiner for decision head pooling.
+            # fc2 zero-init -> exact identity at step 0; all existing checkpoints stay bit-identical.
+            if cfg.num_decision_classes > 0 and float(cfg.decision_resid_damp) > 0.0:
+                self.decision_refine_fc1 = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                self.decision_refine_fc2 = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+                nn.init.zeros_(self.decision_refine_fc2.weight)
+            else:
+                self.decision_refine_fc1 = None
+                self.decision_refine_fc2 = None
             self.engram = _EngramNgramMemory(cfg.engram_table_size, cfg.n_embd) if cfg.use_engram else None
             # ConceptPred winner: continuous latent refinement (coconut). Zero-init `coconut_fc2` makes the
             # refiner an exact identity at step 0; when `coconut_latent_steps == 0` no module exists, so all
@@ -916,6 +929,8 @@ def _get_axon_model_class():
                 raise ValueError("Model has no decision_head (num_decision_classes == 0)")
             h = self.forward_hidden(ids)
             pooled = h.mean(dim=1)
+            if self.decision_refine_fc1 is not None and self.decision_refine_fc2 is not None:
+                pooled = pooled + float(self.cfg.decision_resid_damp) * self.decision_refine_fc2(F.mish(self.decision_refine_fc1(pooled)))
             return self.decision_head(pooled)
 
         def forward_last_logits(

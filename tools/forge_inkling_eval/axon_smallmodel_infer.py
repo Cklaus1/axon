@@ -302,6 +302,13 @@ def _native_can_serve(cfg_doc: dict[str, Any]) -> bool:
         return False
     if eagle_dim > 0:
         return False
+    # Parity guard: native engine cannot serve the Mish damped residual refiner yet
+    try:
+        drd = float(cfg_doc.get("decision_resid_damp") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if drd > 0.0:
+        return False
     return True
 
 

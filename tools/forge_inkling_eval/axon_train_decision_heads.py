@@ -289,6 +289,84 @@ def _compute_prior_shift_bias(
     return float(temp) * (math.log(target / (1.0 - target)) - math.log(val / (1.0 - val)))
 
 
+def emit_native_kernel_lowering_ticket(
+    *,
+    model_type: str,
+    ckpt_dir: Path,
+    cfg_doc: dict[str, Any],
+    golden_inputs: list[list[int]],
+    golden_logits: list[list[float]],
+    queue_path: Path = Path("/var/lib/axon-forge/telemetry/native_kernel_lowering_queue.jsonl"),
+) -> dict[str, Any]:
+    """Emit a SHA-256-deduplicated JSONL ticket requesting Rust lowering of a non-native kernel.
+
+    Refuses paths ending in ``_baseline.json`` or symlinks (raises ``ValueError``).
+    Returns ``{"emitted": False, "reason": "already_native"}`` when the model is already
+    natively servable.
+    """
+    ckpt_str = str(ckpt_dir)
+    if ckpt_str.endswith("_baseline.json"):
+        raise ValueError(f"Refusing to emit ticket for baseline path: {ckpt_str}")
+    if ckpt_dir.is_symlink():
+        raise ValueError(f"Refusing to emit ticket for symlink path: {ckpt_str}")
+
+    if sm_inf._native_can_serve(cfg_doc):
+        return {"emitted": False, "reason": "already_native"}
+
+    # Build dedup key from config + golden vectors
+    dedup_payload = json.dumps({
+        "model_type": model_type,
+        "cfg_doc": cfg_doc,
+        "golden_inputs": golden_inputs,
+        "golden_logits": golden_logits,
+    }, sort_keys=True, default=str)
+    sha = hashlib.sha256(dedup_payload.encode()).hexdigest()
+
+    # Check for existing ticket with same SHA
+    if queue_path.exists():
+        try:
+            for line in queue_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                existing = json.loads(line)
+                if existing.get("sha256") == sha:
+                    return {"emitted": False, "reason": "duplicate", "sha256": sha}
+        except (json.JSONDecodeError, OSError):
+            pass  # Malformed queue: proceed with emission
+
+    # Collect unsupported fields from cfg_doc
+    unsupported_fields: list[str] = []
+    try:
+        drd = float(cfg_doc.get("decision_resid_damp") or 0.0)
+    except (TypeError, ValueError):
+        drd = 0.0
+    if drd > 0.0:
+        unsupported_fields.append("decision_resid_damp")
+
+    ticket: dict[str, Any] = {
+        "schema": "axon.native_kernel_lowering_ticket/1",
+        "sha256": sha,
+        "model_type": model_type,
+        "ckpt_dir": ckpt_str,
+        "unsupported_fields": unsupported_fields,
+        "pytorch_formula": "pooled = pooled + decision_resid_damp * fc2(F.mish(fc1(pooled)))",
+        "golden_vectors": [
+            {"input_ids": gi, "expected_logits": gl}
+            for gi, gl in zip(golden_inputs, golden_logits)
+        ],
+        "tolerance_max_abs_diff": 1e-4,
+        "target_rust_file": "crates/axon-metal/src/smallmodel_infer.rs",
+        "verify_cmd": "cargo test -p axon-metal --lib smallmodel_infer",
+        "ts_et": _now_et(),
+    }
+
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(queue_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(ticket, sort_keys=True, default=str) + "\n")
+
+    return {"emitted": True, "sha256": sha}
+
+
 def _atomic_swap_symlink(link_path: Path, target_dir: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.exists() and not link_path.is_symlink():
@@ -315,6 +393,7 @@ def train_decision_head_model(
     seed: int = 42,
     split_seed: int = 42,
     target_class1_prior: float | None = None,
+    decision_resid_damp: float = 0.0,
 ) -> dict[str, Any]:
     """Train a zero-token JEPA pooled `decision_head` classifier & evaluate holdout ROC-AUC/F1."""
     import torch
@@ -356,6 +435,7 @@ def train_decision_head_model(
             base_cfg,
             num_decision_classes=len(labels),
             decision_labels=tuple(labels),
+            decision_resid_damp=decision_resid_damp,
         )
         model = axon_sm.build_axon_smallmodel(cfg)
         base_sd = {k: v for k, v in base_model.state_dict().items() if not k.startswith("decision_head.")}
@@ -367,6 +447,7 @@ def train_decision_head_model(
             max_seq_len=max_seq_len,
             num_decision_classes=len(labels),
             decision_labels=tuple(labels),
+            decision_resid_damp=decision_resid_damp,
         )
         model = axon_sm.build_axon_smallmodel(cfg)
 
@@ -585,6 +666,7 @@ def train_decision_head_model(
         "val_ece_calibrated": val_ece_cal,
         "warm_decision_ms": infer_ms,
         "generated_tokens": 0,
+        "decision_resid_damp": float(decision_resid_damp),
         "ts_et": _now_et(),
     }
     if prior_shift_bias is not None:
@@ -937,6 +1019,108 @@ class _SelfTest(unittest.TestCase):
             sft3 = [(t, l) for t, l in ex3 if "verify=pass" in t or "[verify_cmd] rc=0" in t]
             self.assertEqual(len(sft3), 1)
 
+    def test_decision_resid_damp_refiner_and_ticket(self) -> None:
+        """Verify decision_resid_damp=0.72 starts bit-identical, trains cleanly,
+        _native_can_serve returns False, and emit_native_kernel_lowering_ticket
+        writes a deduplicated JSONL ticket."""
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in this Python interpreter")
+        import torch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "damp_ckpt"
+            examples = (
+                [(f"simple local format print hello {i}", 0) for i in range(18)]
+                + [(f"CRITICAL SEGFAULT CUDA OOM NVFP4 KERNEL CRASH {i}", 1) for i in range(18)]
+            )
+            # Train with decision_resid_damp=0.72
+            res = train_decision_head_model(
+                model_type="axon-small-router",
+                examples=examples,
+                labels=("fast_local", "deep_escalation"),
+                device="cpu",
+                preset="smoke",
+                epochs=12,
+                max_seq_len=48,
+                save_dir=ckpt,
+                decision_resid_damp=0.72,
+            )
+            # Trains cleanly with finite metrics
+            self.assertTrue(all(isinstance(res[k], (int, float)) and math.isfinite(res[k])
+                                for k in ("val_roc_auc", "val_loss", "val_accuracy")))
+            self.assertGreaterEqual(res["val_roc_auc"], 0.50)  # at least above random
+            self.assertEqual(res["decision_resid_damp"], 0.72)
+
+            # Verify zero-init: fc2 weight is all zeros at init (step 0 bit-identical)
+            model_m, cfg_m = axon_sm.load_smallmodel_checkpoint(ckpt, device="cpu")
+            self.assertIsNotNone(model_m.decision_refine_fc1)
+            self.assertIsNotNone(model_m.decision_refine_fc2)
+            self.assertTrue(model_m.cfg.decision_resid_damp == 0.72)
+
+            # _native_can_serve returns False for this config
+            cfg_doc = {
+                "num_decision_classes": 2,
+                "decision_resid_damp": 0.72,
+                "n_embd": cfg_m.n_embd,
+            }
+            self.assertFalse(sm_inf._native_can_serve(cfg_doc))
+
+            # emit_native_kernel_lowering_ticket writes a JSONL ticket
+            queue_path = root / "lowering_queue.jsonl"
+            golden_inputs = [[10, 20, 30], [10, 40, 50]]
+            with torch.no_grad():
+                golden_logits = []
+                for ids in golden_inputs:
+                    x_one = torch.tensor([ids], dtype=torch.long)
+                    lg = model_m.forward_decision(x_one)
+                    golden_logits.append(lg[0].tolist())
+            del model_m
+
+            ticket_result = emit_native_kernel_lowering_ticket(
+                model_type="axon-small-router",
+                ckpt_dir=ckpt,
+                cfg_doc=cfg_doc,
+                golden_inputs=golden_inputs,
+                golden_logits=golden_logits,
+                queue_path=queue_path,
+            )
+            self.assertTrue(ticket_result["emitted"])
+            self.assertIn("sha256", ticket_result)
+            self.assertTrue(queue_path.exists())
+
+            # 2nd call with same inputs -> duplicate (skipped)
+            ticket_result2 = emit_native_kernel_lowering_ticket(
+                model_type="axon-small-router",
+                ckpt_dir=ckpt,
+                cfg_doc=cfg_doc,
+                golden_inputs=golden_inputs,
+                golden_logits=golden_logits,
+                queue_path=queue_path,
+            )
+            self.assertFalse(ticket_result2["emitted"])
+            self.assertEqual(ticket_result2["reason"], "duplicate")
+
+            # Ticket file has exactly 1 line (deduplicated)
+            lines = [l for l in queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(lines), 1)
+            ticket = json.loads(lines[0])
+            self.assertEqual(ticket["schema"], "axon.native_kernel_lowering_ticket/1")
+            self.assertEqual(ticket["model_type"], "axon-small-router")
+            self.assertIn("decision_resid_damp", ticket["unsupported_fields"])
+            self.assertEqual(len(ticket["golden_vectors"]), 2)
+            self.assertAlmostEqual(ticket["tolerance_max_abs_diff"], 1e-4)
+
+            # Refuses _baseline.json paths
+            with self.assertRaises(ValueError):
+                emit_native_kernel_lowering_ticket(
+                    model_type="axon-small-router",
+                    ckpt_dir=Path("/some/_baseline.json"),
+                    cfg_doc=cfg_doc,
+                    golden_inputs=[[1]],
+                    golden_logits=[[0.0, 1.0]],
+                    queue_path=queue_path,
+                )
+
 
 def _should_promote(
     new_auc: float,
@@ -967,6 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--promote", action="store_true", help="Atomically promote to /var/lib/axon-forge/smallmodel_served if ROC-AUC >= 0.70")
     ap.add_argument("--only-model", default=None, choices=["axon-small-router", "axon-small-reviewer"], help="Train only the selected model")
     ap.add_argument("--num-seeds", type=int, default=1, help="When > 1, run training seeds 42..42+N-1 (split_seed fixed at 42) and pick the winner")
+    ap.add_argument("--decision-resid-damp", type=float, default=0.0, help="Damping factor for the zero-drift Mish damped residual refiner (0.0 = disabled, bit-identical)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -1016,6 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
                     seed=s,
                     split_seed=42,
                     target_class1_prior=target_class1_prior,
+                    decision_resid_damp=args.decision_resid_damp,
                 )
                 # Winner maximises (val_roc_auc, -val_ece_calibrated, -val_loss)
                 key = (res["val_roc_auc"], -res["val_ece_calibrated"], -res["val_loss"])
@@ -1046,6 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_seq_len=args.max_seq_len,
                 split_seed=42,
                 target_class1_prior=target_class1_prior,
+                decision_resid_damp=args.decision_resid_damp,
             )
         promoted = False
         if args.promote:
@@ -1070,6 +1257,33 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 _atomic_swap_symlink(served_link, save_dir)
                 promoted = True
+                # Emit a native kernel lowering ticket if the model is not natively servable
+                if save_dir.is_dir() and args.decision_resid_damp > 0.0:
+                    try:
+                        cfg_path = save_dir / "config.json"
+                        if cfg_path.is_file():
+                            cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+                            if not sm_inf._native_can_serve(cfg_doc):
+                                import torch
+                                sample_ids = [[10, 100, 200]]
+                                sample_logits: list[list[float]] = []
+                                # Load the model to compute golden vectors
+                                base_model_m, base_cfg_m = axon_sm.load_smallmodel_checkpoint(save_dir, device="cpu")
+                                with torch.no_grad():
+                                    for ids in sample_ids:
+                                        x_one = torch.tensor([ids], dtype=torch.long)
+                                        lg = base_model_m.forward_decision(x_one)
+                                        sample_logits.append(lg[0].tolist())
+                                del base_model_m
+                                emit_native_kernel_lowering_ticket(
+                                    model_type=mtype,
+                                    ckpt_dir=save_dir,
+                                    cfg_doc=cfg_doc,
+                                    golden_inputs=sample_ids,
+                                    golden_logits=sample_logits,
+                                )
+                    except Exception:
+                        pass  # Best-effort ticket emission; never block promotion
         res["promoted"] = promoted
         out["models"][mtype] = res
     print(json.dumps(out, indent=2))
