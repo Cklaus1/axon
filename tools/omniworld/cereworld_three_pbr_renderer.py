@@ -407,6 +407,14 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // ---------------------------------------------------------------------------
 function groundHeightAt(x, z){
   const d = Math.hypot(x, z);
+  if (_initWorldId === "taste_arena" && Math.hypot(x, z + 1.6) <= 8.95) {
+    let h = 0;
+    if (d < 4.2) h = 0.62;
+    else if (d < 7.8) h = 0.30;
+    else if (d < 15.5) h = 0.04;
+    else h = 0;
+    return h + 0.38;
+  }
   if (_initWorldId === "sunset_speedway" && d < 46.0) return 0.04;
   if (d < 4.2) return 0.62;
   if (d < 7.8) return 0.30;

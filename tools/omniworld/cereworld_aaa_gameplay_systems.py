@@ -864,7 +864,7 @@ export function initAaaGameplaySystems(ctx){
   aaa3dGroup.add(parryFlash);
 
   // #3 3D Diegetic Wayfinding Motes (16 flowing biome-colored motes — single InstancedMesh, 1 draw call)
-  const wayGeo = new THREE.OctahedronGeometry(0.14, 0);
+  const wayGeo = new THREE.OctahedronGeometry(0.075, 0);
   const wayMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4, transparent: true, opacity: 0.88 });
   const wayMotesMesh = new THREE.InstancedMesh(wayGeo, wayMat, 16);
   wayMotesMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -1907,7 +1907,7 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
   const tz = st ? Number(st.z || -12) : s.boss.z;
   const gh = inn.ctx.groundHeightAt || (() => 0);
   for (let i = 0; i < inn.wayMotes.length; i++) {
-    const frac = ((i / inn.wayMotes.length) + (elapsed * 0.22)) % 1.0;
+    const frac = 0.16 + 0.84 * (((i / 16) + (elapsed * 0.22)) % 1.0);
     const mx = px + (tx - px) * frac;
     const mz = pz + (tz - pz) * frac;
     const my = gh(mx, mz) + 0.85 + Math.sin(frac * Math.PI) * 1.15 + Math.sin(elapsed * 3.0 + i) * 0.12;

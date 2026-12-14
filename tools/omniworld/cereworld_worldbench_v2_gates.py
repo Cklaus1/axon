@@ -2114,7 +2114,10 @@ def bench_character_8angle_closeup_gate(
                         "(function(){ var p=document.getElementById('tasteArenaPanel');"
                         "if(p) p.style.display='none';"
                         "var a=document.getElementById('cereAaaSystemsRoot');"
-                        "if(a) a.style.display='none'; return true; })()"
+                        "if(a) a.style.display='none';"
+                        "if(window.__cereAaaSystems && window.__cereAaaSystems.aaa3dGroup)"
+                        "  window.__cereAaaSystems.aaa3dGroup.visible = false;"
+                        "return true; })()"
                     )
                 except Exception:
                     pass

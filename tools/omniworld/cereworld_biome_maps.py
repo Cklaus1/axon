@@ -1950,9 +1950,18 @@ export function getWorldBiomeTelemetry(scene, worldId, theme, aaaSys, dynCounts)
   let livingNpcCount = 0;
   let bossGlbCount = 0;
   let hasWaterSurface = false;
+  function isActuallyVisible(o){
+    let p = o;
+    while (p) {
+      if (p.visible === false) return false;
+      p = p.parent;
+    }
+    return true;
+  }
   if (scene && typeof scene.traverse === 'function') {
     scene.traverse(function(o){
-      if (!o || !o.visible) return;
+      if (!o) return;
+      if (!isActuallyVisible(o)) return;
       const n = o.isInstancedMesh ? Number(o.count || 0) : 1;
       if (o.isInstancedMesh) instancedTotal += n;
       else if (o.isMesh) uniqueMeshGroups++;
@@ -2001,7 +2010,7 @@ export function getWorldBiomeTelemetry(scene, worldId, theme, aaaSys, dynCounts)
       props: {
         hero_story_props: tax.hero_story_prop + (Number(_sp.hero_story_props) || 0),
         street_clutter_types: tax.street_clutter_types + uniqueMeshGroups,
-        street_clutter_instances: tax.street_clutter + instancedTotal,
+        street_clutter_instances: Math.max(tax.street_clutter, instancedTotal),
         interactive_props: interactiveTotal,
       },
       items: {
