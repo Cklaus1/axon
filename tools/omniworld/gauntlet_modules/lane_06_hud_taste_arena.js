@@ -229,8 +229,8 @@ if (!THREE) return;
       pointer-events: none;
       z-index: 99998;
     }
-    .gauntlet-zen-hud { top: max(18px, env(safe-area-inset-top)); right: max(18px, env(safe-area-inset-right)); }
-    .gauntlet-neon-hud { top: max(18px, env(safe-area-inset-top)); left: max(18px, env(safe-area-inset-left)); }
+    .gauntlet-zen-hud { bottom: max(18px, env(safe-area-inset-bottom)); left: max(18px, env(safe-area-inset-left)); }
+    .gauntlet-neon-hud { bottom: max(18px, env(safe-area-inset-bottom)); left: max(18px, env(safe-area-inset-left)); }
     .gauntlet-hud-dot {
       width: 6px;
       height: 6px;
@@ -406,22 +406,7 @@ if (!THREE) return;
 
   if (world === 'sunset_speedway') {
     document.body.classList.add('gauntlet-racing-mode');
-    const raceHud = addHud(
-      'gauntlet-race-telemetry-hud',
-      `
-        <div class="gauntlet-race-speed-gauge">
-          <div class="gauntlet-race-speed-num">284</div>
-          <div class="gauntlet-race-speed-unit">KM/H</div>
-        </div>
-        <div class="gauntlet-race-side">
-          <div class="gauntlet-race-label">AERO GRIP</div>
-          <div class="gauntlet-race-thickness-bar"><div class="gauntlet-race-thickness-fill"></div></div>
-          <div class="gauntlet-race-sector">S2 · CLEAN LINE</div>
-        </div>
-      `,
-      'Sunset Speedway motorsport telemetry'
-    );
-    raceHud.setAttribute('aria-hidden', 'false');
+    // Live dynamic speedometer HUD is owned by lane_04_sunset_speedway (#gauntlet_spd_hud)
   }
 
   if (world === 'zen_sanctuary') {

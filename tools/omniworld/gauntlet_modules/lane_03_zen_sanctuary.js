@@ -155,8 +155,8 @@ if (G.worldId === 'zen_sanctuary') {
       // Feather the ridge top into mist
       ctx.globalCompositeOperation = 'destination-out';
       const fade = ctx.createLinearGradient(0, 40, 0, 130);
-      fade.addColorStop(0, 'rgba(0,0,0,0.9)');
-      fade.addColorStop(1, 'rgba(0,0,0,0)');
+      fade.addColorStop(0, 'rgba(124,180,220,0.0)');
+      fade.addColorStop(1, 'rgba(124,180,220,0.0)');
       ctx.fillStyle = fade;
       ctx.fillRect(0, 0, 1024, 130);
       const tex = new THREE.CanvasTexture(cv);
@@ -165,9 +165,9 @@ if (G.worldId === 'zen_sanctuary') {
     };
 
     const ridgeLayers = [
-      { dist: 300, w: 1400, h: 190, y: 26, col: '#2a2820', top: '#4a4038', peak: 62, op: 0.80 },
-      { dist: 220, w: 1200, h: 150, y: 18, col: '#1e1c18', top: '#3a3028', peak: 78, op: 0.88 },
-      { dist: 150, w: 1000, h: 110, y: 11, col: '#141210', top: '#2a2420', peak: 55, op: 0.92 },
+      { dist: 300, w: 1400, h: 190, y: 26, col: '#7fa8cc', top: '#a8cbe4', peak: 62, op: 0.28 },
+      { dist: 220, w: 1200, h: 150, y: 18, col: '#6992b8', top: '#94bcd8', peak: 78, op: 0.32 },
+      { dist: 150, w: 1000, h: 110, y: 11, col: '#5a7ea0', top: '#8fb4d4', peak: 55, op: 0.36 },
     ];
     ridgeLayers.forEach((L, i) => {
       const tex = makeRidgeTexture(L.col, L.top, L.peak);

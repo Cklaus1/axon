@@ -346,11 +346,28 @@ if (G.worldId === 'neon_harbor') {
   }
   pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
   pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+  let _mistMap = null;
+  if (typeof document !== 'undefined') {
+    const mc = document.createElement('canvas');
+    mc.width = mc.height = 32;
+    const mctx = mc.getContext('2d');
+    if (mctx) {
+      const mg = mctx.createRadialGradient(16, 16, 1, 16, 16, 15);
+      mg.addColorStop(0, 'rgba(255,255,255,0.95)');
+      mg.addColorStop(0.45, 'rgba(255,255,255,0.35)');
+      mg.addColorStop(1, 'rgba(255,255,255,0.0)');
+      mctx.fillStyle = mg;
+      mctx.fillRect(0, 0, 32, 32);
+      _mistMap = new THREE.CanvasTexture(mc);
+    }
+  }
   const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({
-    size: 2.4,
+    size: 0.65,
+    map: _mistMap,
+    alphaTest: 0.01,
     vertexColors: true,
     transparent: true,
-    opacity: 0.45,
+    opacity: 0.42,
     blending: THREE.AdditiveBlending,
     depthWrite: false
   }));
