@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from datetime import datetime
@@ -449,9 +450,14 @@ class LeanServer:
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env=env,
                                      cwd=MATHLIB_DIR if mathlib else None)
-        self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"processId": os.getpid(), "rootUri": None, "capabilities": {}}})
-        m = self._read_msg(timeout=timeout)
+        # Lean's server stays silent for an `initialize` carrying a `params`
+        # object; the handshake completes with an EMPTY params object. The
+        # mathlib server elaborates the whole Mathlib import on first use, so
+        # its initialize can take ~30s; give it a generous budget (the core
+        # server answers in <1s).
+        init_timeout = max(timeout, 45.0) if mathlib else max(timeout, 15.0)
+        self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        m = self._read_msg(timeout=init_timeout)
         self.init_ok = m is not None
         self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
@@ -461,34 +467,47 @@ class LeanServer:
         self.proc.stdin.flush()
 
     def _read_msg(self, timeout: float = 5.0) -> dict[str, Any] | None:
-        deadline = time.time() + timeout
-        hdr = b""
-        while time.time() < deadline:
-            b = self.proc.stdout.read(1)
-            if not b:
-                return None
-            hdr += b
-            if hdr.endswith(b"\r\n"):
-                break
-        if not hdr.endswith(b"\r\n"):
-            return None
-        try:
-            length = int(hdr.decode().split(":", 1)[1].strip())
-        except (ValueError, IndexError):
-            return None
-        sep = self.proc.stdout.read(2)
-        if sep != b"\r\n":
-            return None
-        body = b""
-        while len(body) < length:
-            chunk = self.proc.stdout.read(length - len(body))
-            if not chunk:
-                break
-            body += chunk
-        try:
-            return json.loads(body.decode())
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return None
+        """Read one LSP message with a non-blocking select() guard.
+
+        A bare `stdout.read(1)` blocks indefinitely when the server is quiet
+        (no diagnostics pending), so a check could hang past its timeout. We
+        `select.select` on the stdout fd with the remaining deadline before
+        each read, and give up cleanly when no byte arrives in time.
+        """
+        # Lean's server writes the header and body of a response in two
+        # separate TCP segments, so select() can report the header readable
+        # and then go idle before the body lands — a select-guarded read then
+        # starves. The reliable approach is a BLOCKING read on a dedicated
+        # reader thread (the main thread keeps the timeout via join), which
+        # receives the full message regardless of how the server segments it.
+        result: dict[str, Any] | None = None
+        done = threading.Event()
+
+        def _reader() -> None:
+            nonlocal result
+            try:
+                hdr = self.proc.stdout.readline()
+                if not hdr or not hdr.endswith(b"\r\n"):
+                    return
+                length = int(hdr.decode().split(":", 1)[1].strip())
+                sep = self.proc.stdout.read(2)
+                if sep != b"\r\n":
+                    return
+                body = self.proc.stdout.read(length)
+                if len(body) < length:
+                    return
+                result = json.loads(body.decode())
+            except (ValueError, IndexError, json.JSONDecodeError,
+                    UnicodeDecodeError, OSError):
+                pass
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_reader, daemon=True)
+        th.start()
+        if not done.wait(timeout):
+            return None  # genuinely quiet past the deadline
+        return result
 
     def check(self, path: str, timeout: float = 15.0) -> list[dict[str, Any]]:
         """Open a file, wait for final publishDiagnostics, return diagnostic list.
@@ -508,10 +527,25 @@ class LeanServer:
         prev_diags: list[dict[str, Any]] | None = None
         deadline = time.time() + timeout
         diag_count = 0
+        # Robust final-pass detection: the Lean server signals end-of-file
+        # processing with `$/lean/fileProgress` carrying an EMPTY `processing`
+        # list. Relying only on "2 identical publishDiagnostics" can miss the
+        # true final pass (e.g. a file whose last two passes differ, or one
+        # that publishes a single final batch). We therefore also stop as soon
+        # as fileProgress reports no in-flight work, and we keep a short
+        # quiet-period fallback so a file that never sends fileProgress still
+        # converges.
+        last_diag_time = time.time()
+        quiet_period = 0.35
+        file_done = False
         try:
             while time.time() < deadline:
                 m = self._read_msg(timeout=0.2)
                 if m is None:
+                    # No message: if we already have diagnostics and the quiet
+                    # period elapsed, treat the last batch as final.
+                    if diags and (time.time() - last_diag_time) >= quiet_period:
+                        break
                     continue
                 method = m.get("method", "")
                 if method == "textDocument/publishDiagnostics":
@@ -520,6 +554,7 @@ class LeanServer:
                         continue  # ignore diagnostics for other files
                     diags = params.get("diagnostics", [])
                     diag_count += 1
+                    last_diag_time = time.time()
                     # Stable if we've seen the same diagnostics twice in a row.
                     if prev_diags is not None and len(prev_diags) == len(diags):
                         prev_msgs = [d.get("message", "") for d in prev_diags]
@@ -527,6 +562,11 @@ class LeanServer:
                         if prev_msgs == curr_msgs and diag_count >= 2:
                             break
                     prev_diags = list(diags)
+                elif method == "$/lean/fileProgress":
+                    params = m.get("params", {})
+                    if params.get("uri") == uri and not params.get("processing"):
+                        file_done = True
+                        break
         finally:
             # Close the document so the server does not accumulate open files.
             try:

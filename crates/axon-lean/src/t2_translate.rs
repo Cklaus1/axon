@@ -43,22 +43,14 @@ pub fn translate_lean_to_rust(lean_src: &str, module_name: &str) -> Result<Strin
 
     let mut fns: Vec<String> = Vec::new();
 
-    for raw_line in lean_src.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("--") || line.starts_with("import") || line.starts_with("open") || line.starts_with("namespace") || line.starts_with("end") {
-            continue;
-        }
-        for banned in ["sorry", "axiom", "native_decide", "unsafe", "partial", "macro", "elab"] {
-            if line.contains(banned) {
-                return Err(T2Error::Banned(format!("'{banned}' in line: {line}")));
-            }
-        }
-        if let Some(fn_def) = parse_lean_def_scan(line) {
-            let rust_fn = translate_fn(&fn_def, module_name)?;
-            fns.push(rust_fn);
-        } else {
-            return Err(T2Error::Unsupported(format!("line not in decidable subset: {line}")));
-        }
+    // Statement-level parsing: scan the WHOLE source for `theorem`/`def`
+    // declarations (multi-line bodies included), rather than rejecting any
+    // line that is not a complete single-line declaration. Most real Lean
+    // theorems wrap their body across lines; the line-based scanner aborted
+    // the entire file on the first wrapped declaration.
+    for def in scan_lean_defs(lean_src)? {
+        let rust_fn = translate_fn(&def, module_name)?;
+        fns.push(rust_fn);
     }
 
     if fns.is_empty() {
@@ -77,6 +69,122 @@ struct LeanFnDef {
     params: Vec<(String, String)>, // (name, lean_type)
     ret_lean_ty: String,
     body_expr: String,
+}
+
+/// Scan the whole Lean source for `theorem`/`def` declarations, returning one
+/// `LeanFnDef` per declaration. Multi-line declarations are supported: the
+/// scanner tracks `(`/`)`/`--`/whitespace so a body wrapped across lines is
+/// captured whole. Banned constructs anywhere in a declaration reject the
+/// file; constructs outside the decidable subset are skipped (the file still
+/// compiles the rest), so one exotic theorem cannot abort the whole file.
+fn scan_lean_defs(src: &str) -> Result<Vec<LeanFnDef>, T2Error> {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut defs: Vec<LeanFnDef> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip whitespace and line comments.
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '-' && i + 1 < n && chars[i + 1] == '-' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Read one word.
+        let wstart = i;
+        while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '\'') {
+            i += 1;
+        }
+        let word: String = chars[wstart..i].iter().collect();
+        if word != "theorem" && word != "def" {
+            // Not a declaration keyword: skip to the next line so we do not
+            // misparse stray identifiers (imports, open, namespace, ...).
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Whitespace after the keyword.
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        // Declaration name.
+        let name_start = i;
+        while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.' || chars[i] == '\'') {
+            i += 1;
+        }
+        let name: String = chars[name_start..i].iter().collect();
+        if name.is_empty() {
+            return Err(T2Error::Unsupported("declaration without a name".into()));
+        }
+        // Capture everything up to the declaration terminator. A declaration
+        // ends at the first top-level `:=` (the body marker) followed by the
+        // body, which runs to the next top-level `theorem`/`def`/EOF or a
+        // line-comment. We capture the full remainder of the statement: from
+        // here to the next declaration keyword at depth 0, or to a line that
+        // starts a new declaration.
+        let mut depth = 0i32;
+        let mut j = i;
+        let mut in_comment = false;
+        loop {
+            if j >= n {
+                break;
+            }
+            let c = chars[j];
+            if in_comment {
+                if c == '\n' {
+                    in_comment = false;
+                }
+                j += 1;
+                continue;
+            }
+            if c == '-' && j + 1 < n && chars[j + 1] == '-' {
+                in_comment = true;
+                j += 2;
+                continue;
+            }
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+            // A new declaration keyword at depth 0 terminates this one.
+            if depth == 0 && (c == 't' || c == 'd') {
+                let mut k = j;
+                let mut w = String::new();
+                while k < n && (chars[k].is_alphanumeric() || chars[k] == '_' || chars[k] == '\'') {
+                    w.push(chars[k]);
+                    k += 1;
+                }
+                if (w == "theorem" || w == "def") && (j == 0 || chars[j - 1].is_whitespace()) {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let decl_text: String = chars[i..j].iter().collect();
+        // Banned-construct gate over the whole declaration.
+        for banned in ["sorry", "axiom", "native_decide", "unsafe", "partial", "macro", "elab"] {
+            if decl_text.contains(banned) {
+                return Err(T2Error::Banned(format!("'{banned}' in declaration: {name}")));
+            }
+        }
+        // Parse the captured declaration text (name, params, return type, body).
+        let full: String = format!("{word} {name} {decl_text}");
+        match parse_lean_def_scan(&full) {
+            Some(def) => defs.push(def),
+            None => {
+                // Outside the decidable subset: skip this declaration and keep
+                // scanning rather than aborting the whole file.
+            }
+        }
+        i = j;
+    }
+    Ok(defs)
 }
 
 /// Parse one Lean `def`/`theorem` line of the decidable subset.
@@ -311,6 +419,21 @@ mod tests {
     #[test]
     fn rejects_sorry() {
         let lean = "theorem bad (x : Nat) : Nat := sorry\n";
+        let err = translate_lean_to_rust(lean, "demo").unwrap_err();
+        assert!(matches!(err, T2Error::Banned(_)));
+    }
+
+    #[test]
+    fn translates_multi_line_declaration() {
+        let lean = "theorem wrapped\n  (a : Nat)\n  (b : Nat) :\n  Nat :=\n  if a > b then a - b else b - a\n";
+        let rust = translate_lean_to_rust(lean, "demo").unwrap();
+        assert!(rust.contains("pub extern \"C\" fn wrapped(a: i64, b: i64) -> i64"));
+        assert!(rust.contains("if (a > b)"));
+    }
+
+    #[test]
+    fn rejects_banned_in_multiline_declaration() {
+        let lean = "theorem wrapped\n  (x : Nat) :\n  Nat :=\n  sorry\n";
         let err = translate_lean_to_rust(lean, "demo").unwrap_err();
         assert!(matches!(err, T2Error::Banned(_)));
     }
