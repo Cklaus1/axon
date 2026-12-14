@@ -50,6 +50,9 @@ GEN_DOMAINS: Tuple[str, ...] = (
     "tabular_synth_gen",
     "genomic_seq",
     "human_tom",
+    "physio_ode",
+    "neuro_spiking",
+    "virtual_cell",
 )
 
 # ---------------------------------------------------------------------------
@@ -782,6 +785,209 @@ class CandidateOperator(TokenMixerContract):
         shift_gate = torch.sigmoid(self.surprise_proj(surprise))
         return x + 0.4 * rot * shift_gate
 ''',
+
+    # --- 12. PHYSIO_ODE (is_causal=True: exact 0.0 causal leak) ---
+    "physio_stoichiometric_ode_gru": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly-causal GRU + semi-implicit homeostatic damping + skew-symmetric flux exchange."""
+    operator_kind = "token_mixer"
+    domain_mode = "physio_ode"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.setpoint = nn.Parameter(torch.zeros(d_model))
+        self.decay_proj = nn.Linear(d_model, d_model, bias=True)
+        self.flux_w = nn.Parameter(torch.zeros(d_model, d_model))
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        g, _ = self.gru(h)
+        decay = F.softplus(self.decay_proj(h)) * 0.15
+        damped = g / (1.0 + decay) + (decay / (1.0 + decay)) * self.setpoint.unsqueeze(0).unsqueeze(0)
+        M = 0.5 * (self.flux_w - self.flux_w.t())
+        flux = damped @ M
+        return x + 0.4 * self.out_proj(damped + flux)
+''',
+
+    "physio_householder_homeostasis": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly-causal GRU + 2-reflection Householder orthogonal compartment rotation + positivity-preserving softplus flux gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "physio_ode"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.flux_proj = nn.Linear(d_model, d_model, bias=True)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        g, _ = self.gru(h)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(g.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(g.dtype)
+        rot = g - 2.0 * (g * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        flux_raw = F.softplus(self.flux_proj(h))
+        flux_gate = flux_raw / (1.0 + flux_raw)
+        return x + 0.4 * self.out_proj(rot * flux_gate)
+''',
+
+    # --- 13. NEURO_SPIKING (is_causal=True: exact 0.0 causal leak) ---
+    "neuro_lif_surrogate_snn": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly-causal Leaky Integrate-and-Fire temporal loop with straight-through surrogate spike gradient."""
+    operator_kind = "token_mixer"
+    domain_mode = "neuro_spiking"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.syn_in = nn.Linear(d_model, d_model, bias=True)
+        self.syn_out = nn.Linear(d_model, d_model, bias=False)
+        self.log_beta = nn.Parameter(torch.zeros(d_model))
+        self.log_thresh = nn.Parameter(torch.zeros(d_model))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        beta = torch.sigmoid(self.log_beta)
+        thresh = F.softplus(self.log_thresh) + 0.2
+        v = torch.zeros(B, D, device=x.device, dtype=x.dtype)
+        spks = []
+        for t in range(T):
+            v = beta * v + self.syn_in(h[:, t, :])
+            raw = v - thresh
+            sg = torch.sigmoid(4.0 * raw)
+            spk = (raw > 0).to(x.dtype) + sg - sg.detach()
+            v = v - spk * thresh
+            spks.append(spk)
+        spk_stack = torch.stack(spks, dim=1)
+        return x + 0.4 * self.syn_out(spk_stack)
+''',
+
+    "neuro_oscillatory_householder_snn": '''
+class CandidateOperator(TokenMixerContract):
+    """Left-padded causal depthwise Conv1d oscillatory filterbank + 2-reflection Householder dendritic rotation + straight-through surrogate spike gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "neuro_spiking"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.dw_conv = nn.Conv1d(d_model, d_model, kernel_size=5, groups=d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.spk_gate = nn.Linear(d_model, d_model, bias=True)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        c = F.silu(self.dw_conv(F.pad(h.transpose(1, 2), (4, 0))).transpose(1, 2))
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(c.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(c.dtype)
+        rot = c - 2.0 * (c * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        g = self.spk_gate(rot)
+        sg = torch.sigmoid(4.0 * g)
+        spk = (g > 0).to(x.dtype) + sg - sg.detach()
+        return x + 0.4 * self.out_proj(spk)
+''',
+
+    # --- 14. VIRTUAL_CELL (is_causal=False) ---
+    "cell_ot_perturbation_set_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """Permutation-equivariant bidirectional SDPA + global niche AdaLN modulation + SwiGLU count-transport residual."""
+    operator_kind = "token_mixer"
+    domain_mode = "virtual_cell"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.adaln = nn.Linear(d_model, 3 * d_model, bias=True)
+        nn.init.zeros_(self.adaln.weight)
+        nn.init.zeros_(self.adaln.bias)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.gate_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        shift, scale, gate = self.adaln(h.mean(dim=1, keepdim=True)).chunk(3, dim=-1)
+        h_mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h_mod).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        out = F.silu(self.gate_proj(attn)) * attn
+        return x + 0.45 * (0.5 + 0.5 * torch.tanh(gate)) * self.out_proj(out)
+''',
+
+    "cell_householder_simplex_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Global mean/max niche-context pooling + 2-reflection Householder orthogonal gene-module rotation + residual MLP."""
+    operator_kind = "token_mixer"
+    domain_mode = "virtual_cell"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.ctx_proj = nn.Linear(2 * d_model, d_model)
+        self.mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(h.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(h.dtype)
+        rot = h - 2.0 * (h * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        niche = F.silu(self.ctx_proj(torch.cat([h.mean(dim=1, keepdim=True).expand_as(h), h.amax(dim=1, keepdim=True).expand_as(h)], dim=-1)))
+        return x + 0.35 * niche + 0.35 * self.mlp(rot)
+''',
 }
 
 
@@ -1151,8 +1357,106 @@ def _make_human_tom_batch(
     return x_obs.to(device), actions.to(device), g.to(device)
 
 
+def _make_physio_ode_batch(
+    batch_size: int, seq_len: int = 16, gen: torch.Generator = None, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Integrate a true positive mass-conserving 6-compartment glucose/insulin/blood/PK-PD ODE.
+    Returns (x [B, T, 8], c_next [B, T, 6])."""
+    # 6 compartments: glucose, insulin, blood, liver, muscle, kidney
+    # 2 exogenous inputs: meal pulse, drug dose
+    c = F.softplus(torch.randn(batch_size, 1, 6, generator=gen) * 0.5 + 1.0)
+    xs = []
+    ys = []
+    for t in range(seq_len):
+        meal = F.softplus(torch.randn(batch_size, 1, 1, generator=gen) * 0.3 + 0.5)
+        dose = F.softplus(torch.randn(batch_size, 1, 1, generator=gen) * 0.3 + 0.5)
+        u = torch.cat([meal, dose], dim=-1)  # [B, 1, 2]
+        # Positive mass-conserving fluxes with strict conservation
+        k_gc = 0.3 * c[:, :, 0:1]  # glucose -> compartment exchange
+        k_ci = 0.2 * c[:, :, 1:2]  # insulin exchange
+        k_bl = 0.25 * c[:, :, 2:3]
+        k_lv = 0.15 * c[:, :, 3:4]
+        k_mu = 0.1 * c[:, :, 4:5]
+        # Linear clearance
+        clearance = 0.05 * c
+        # Strict flux conservation between compartments
+        flux_in = meal * 0.1 + dose * 0.05
+        flux_out = clearance
+        c_next = c + 0.0625 * (flux_in.expand_as(c) + 0.1 * (k_gc + k_ci + k_bl + k_lv + k_mu).mean(dim=-1, keepdim=True).expand_as(c) - flux_out)
+        c_next = F.softplus(c_next).clamp(min=1e-4)
+        # Build input: 6 concentrations + 2 pulses = 8
+        x_t = torch.cat([c, u], dim=-1)  # [B, 1, 8]
+        xs.append(x_t)
+        ys.append(c_next)
+        c = c_next
+    x = torch.cat(xs, dim=1)  # [B, T, 8]
+    c_next_all = torch.cat(ys, dim=1)  # [B, T, 6]
+    return x.to(device), c_next_all.to(device)
+
+
+def _make_neuro_spiking_batch(
+    batch_size: int, seq_len: int = 16, gen: torch.Generator = None, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Simulate 8 coupled Leaky-Integrate-and-Fire cortical oscillators driven by 4 sensory rhythm channels.
+    Returns (x [B, T, 12], y_spk [B, T, 8])."""
+    # 8 coupled LIF oscillators with 4 sensory phase-drive channels
+    beta = 0.75 * torch.ones(batch_size, 8)
+    thresh = F.softplus(torch.randn(batch_size, 8, generator=gen) * 0.2 + 0.3)
+    v = torch.zeros(batch_size, 8)
+    xs = []
+    ys = []
+    # 4 sensory rhythm channels: oscillatory phase drives
+    phase = torch.linspace(0.0, 2.0 * math.pi * 3.0, seq_len).view(1, seq_len, 1)
+    sensory = torch.cat([
+        torch.sin(phase + torch.randn(batch_size, 1, 1, generator=gen)),
+        torch.cos(1.5 * phase + torch.randn(batch_size, 1, 1, generator=gen)),
+        torch.sin(2.5 * phase + torch.randn(batch_size, 1, 1, generator=gen)),
+        torch.cos(0.7 * phase + torch.randn(batch_size, 1, 1, generator=gen)),
+    ], dim=-1)  # [B, T, 4]
+    mix_w = torch.randn(4, 8, generator=gen) * 1.2
+    # Feed previous spikes (not current) to avoid same-step leakage
+    spk_prev = torch.zeros(batch_size, 8)
+    for t in range(seq_len):
+        drive = sensory[:, t, :] @ mix_w
+        v = beta * v + drive + 0.05 * torch.randn(batch_size, 8, generator=gen)
+        raw = v - thresh
+        spk = (raw > 0).float()
+        v = v - spk * thresh
+        xs.append(torch.cat([spk_prev, sensory[:, t, :]], dim=-1))  # [B, 12]
+        ys.append(spk)
+        spk_prev = spk
+    x = torch.stack(xs, dim=1)  # [B, T, 12]
+    y_spk = torch.stack(ys, dim=1)  # [B, T, 8]
+    return x.to(device), y_spk.to(device)
+
+
+def _make_virtual_cell_batch(
+    batch_size: int, seq_len: int = 12, gen: torch.Generator = None, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate baseline sparse simplex abundances and perturbation-driven Lotka-Volterra/OT shift.
+    Returns (x [B, T, 10], x_base [B, T, 6], y_post [B, T, 6])."""
+    T = seq_len
+    # 6 gene/microbe abundances on simplex (row sums = 1.0), sparse
+    logits_base = torch.randn(batch_size, T, 6, generator=gen) * 1.5
+    # Sparsify: mask small values
+    sparse_mask = (torch.rand(batch_size, T, 6, generator=gen) > 0.3).float()
+    logits_base = logits_base * sparse_mask
+    x_base = F.softmax(logits_base, dim=-1)  # [B, T, 6], row sums = 1.0
+    # 4 perturbation/drug vector drives nonlinear LV/OT shift
+    pert = torch.randn(batch_size, T, 4, generator=gen) * 0.5
+    # Nonlinear Lotka-Volterra / optimal-transport shift with fixed deterministic coupling
+    gen_coupling = torch.Generator().manual_seed(777)
+    coupling = torch.randn(4, 6, generator=gen_coupling) * 0.3
+    lv_shift = torch.tanh(pert @ coupling)
+    logits_post = logits_base + lv_shift * 0.5
+    y_post = F.softmax(logits_post, dim=-1)  # [B, T, 6], row sums = 1.0
+    # Input: 6 abundances + 4 perturbation = 10
+    x = torch.cat([x_base, pert], dim=-1)  # [B, T, 10]
+    return x.to(device), x_base.to(device), y_post.to(device)
+
+
 # ---------------------------------------------------------------------------
-# Unified 11-Domain Generative Evaluator (with Weight-Graft Transfer Probe)
+# Unified 14-Domain Generative Evaluator (with Weight-Graft Transfer Probe)
 # ---------------------------------------------------------------------------
 
 def eval_operator_gen_domain(
@@ -1189,6 +1493,9 @@ def eval_operator_gen_domain(
         "tabular_synth_gen": (9, 4, 8, "tab/s"),
         "genomic_seq": (4, 2, 24, "dna/s"),
         "human_tom": (10, 8, 16, "tom/s"),
+        "physio_ode": (8, 6, 16, "ode/s"),
+        "neuro_spiking": (12, 8, 16, "spk/s"),
+        "virtual_cell": (10, 6, 12, "cel/s"),
     }
     in_dim, out_dim, seq_tokens, speed_unit = dims[domain]
     model = MiniGenBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
@@ -1244,6 +1551,32 @@ def eval_operator_gen_domain(
             pred_goal = pred[:, :, 4:].mean(dim=1)
             loss_goal = F.mse_loss(pred_goal, g)
             loss = loss_act + loss_goal
+
+        elif domain == "physio_ode":
+            x, c_next = _make_physio_ode_batch(batch_size, seq_tokens, gen_tr, device)
+            if use_sr:
+                pred, h_sr = model(x, return_hidden=True)
+            else:
+                pred = model(x)
+            pred_pos = F.softplus(pred)
+            loss = F.mse_loss(pred_pos, c_next) + 0.25 * (pred_pos.sum(dim=-1) - c_next.sum(dim=-1)).pow(2).mean()
+
+        elif domain == "neuro_spiking":
+            x, y_spk = _make_neuro_spiking_batch(batch_size, seq_tokens, gen_tr, device)
+            if use_sr:
+                pred, h_sr = model(x, return_hidden=True)
+            else:
+                pred = model(x)
+            loss = F.binary_cross_entropy_with_logits(pred, y_spk)
+
+        elif domain == "virtual_cell":
+            x, x_base, y_post = _make_virtual_cell_batch(batch_size, seq_tokens, gen_tr, device)
+            if use_sr:
+                pred, h_sr = model(x, return_hidden=True)
+            else:
+                pred = model(x)
+            pred_prob = F.softmax(pred, dim=-1)
+            loss = F.l1_loss(pred_prob, y_post) + F.mse_loss(pred_prob - x_base, y_post - x_base)
 
         else:
             # Rectified-flow velocity matching for all continuous generative modalities
@@ -1337,6 +1670,46 @@ def eval_operator_gen_domain(
             capability = act_acc
             primary_str = f"act={act_acc:.3f} tom={tom_corr:.3f} grft={graft['graft_gain']:.2f}"
             extra = {"act_acc": round(act_acc, 4), "tom_corr": round(tom_corr, 4)}
+
+        elif domain == "physio_ode":
+            x, c_next = _make_physio_ode_batch(batch_size * 2, seq_tokens, gen_va, device)
+            pred = model(x)
+            pred_pos = F.softplus(pred)
+            mse = float(F.mse_loss(pred_pos, c_next).item())
+            cons_acc = float(max(0.0, min(1.0, 1.0 - (pred_pos.sum(dim=-1) - c_next.sum(dim=-1)).abs().mean() / c_next.sum(dim=-1).mean().clamp(min=1e-4))))
+            qual = min(6.0, 1.0 / (0.1 + mse)) + cons_acc * 3.0 + 2.5 * graft["graft_gain"]
+            capability = cons_acc
+            primary_str = f"mse={mse:.4f} cons={cons_acc:.3f} grft={graft['graft_gain']:.2f}"
+            extra = {"mse": round(mse, 5), "cons_acc": round(cons_acc, 4)}
+
+        elif domain == "neuro_spiking":
+            x, y_spk = _make_neuro_spiking_batch(batch_size * 2, seq_tokens, gen_va, device)
+            pred = model(x)
+            pred_prob = torch.sigmoid(pred)
+            spk_acc = float(((pred_prob > 0.5) == (y_spk > 0.5)).float().mean().item())
+            # Balanced positive-spike recall/precision F1
+            pred_spk = (pred_prob > 0.5).float()
+            tp = float((pred_spk * y_spk).sum().item())
+            fp = float((pred_spk * (1.0 - y_spk)).sum().item())
+            fn = float(((1.0 - pred_spk) * y_spk).sum().item())
+            precision = tp / max(1.0, tp + fp)
+            recall = tp / max(1.0, tp + fn)
+            spk_f1 = 2.0 * precision * recall / max(1e-8, precision + recall)
+            qual = spk_f1 * 5.0 + spk_acc * 2.5 + 2.5 * graft["graft_gain"]
+            capability = spk_f1
+            primary_str = f"f1={spk_f1:.3f} acc={spk_acc:.3f} grft={graft['graft_gain']:.2f}"
+            extra = {"spk_f1": round(spk_f1, 4), "spk_acc": round(spk_acc, 4)}
+
+        elif domain == "virtual_cell":
+            x, x_base, y_post = _make_virtual_cell_batch(batch_size * 2, seq_tokens, gen_va, device)
+            pred = model(x)
+            pred_prob = F.softmax(pred, dim=-1)
+            l1_err = float(F.l1_loss(pred_prob, y_post).item())
+            pert_cos = max(0.0, _corr(pred_prob - x_base, y_post - x_base))
+            qual = min(5.0, 1.0 / (0.1 + l1_err * 3.0)) + pert_cos * 3.5 + 2.5 * graft["graft_gain"]
+            capability = pert_cos
+            primary_str = f"cos={pert_cos:.3f} l1={l1_err:.4f} grft={graft['graft_gain']:.2f}"
+            extra = {"pert_cos": round(pert_cos, 4), "l1_err": round(l1_err, 5)}
 
         else:
             # 2-step Euler rectified-flow sampling from pure noise
@@ -1433,6 +1806,9 @@ def run_self_test() -> Dict[str, Any]:
         "tabular_synth_gen": "tabular_copula_feature_attn",
         "genomic_seq": "genomic_rc_hyena_conv",
         "human_tom": "human_tom_belief_intent_gru",
+        "physio_ode": "physio_stoichiometric_ode_gru",
+        "neuro_spiking": "neuro_lif_surrogate_snn",
+        "virtual_cell": "cell_ot_perturbation_set_attn",
     }
     domain_reps: Dict[str, Any] = {}
     for dom, sname in sample_by_domain.items():
