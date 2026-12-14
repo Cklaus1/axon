@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -258,6 +258,68 @@ def fetch_hf_daily_papers(timeout_s: int = 20) -> List[Dict[str, Any]]:
         print(f"Warning: Failed to fetch HF Daily Papers: {e}", file=sys.stderr)
         return []
 
+
+def fetch_hf_daily_papers_backfill(
+    backfill_days: int,
+    *,
+    step_days: Optional[int] = None,
+    sleep_s: float = 0.15,
+) -> List[Dict[str, Any]]:
+    """Fetch HF Daily Papers for each backfill date, deduplicating by paper_id."""
+    dates = generate_backfill_dates(backfill_days, step_days=step_days)
+    seen_ids: set = set()
+    all_papers: List[Dict[str, Any]] = []
+    for date_str in dates:
+        url = f"https://huggingface.co/api/daily_papers?date={date_str}"
+        headers = {
+            'User-Agent': 'AxonResearchIntake/1.0 (https://github.com/axon-research)',
+        }
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as response:
+                json_text = response.read().decode('utf-8', errors='replace')
+                papers = parse_hf_daily_papers(json_text)
+                for paper in papers:
+                    pid = paper.get('paper_id', '')
+                    if pid and pid not in seen_ids:
+                        seen_ids.add(pid)
+                        all_papers.append(paper)
+        except Exception as e:
+            print(f"Warning: Skipping HF backfill {date_str}: {e}", file=sys.stderr)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+    return all_papers
+
+# ---------------------------------------------------------------------------
+# Backfill Date Generation
+# ---------------------------------------------------------------------------
+
+def generate_backfill_dates(
+    backfill_days: int,
+    *,
+    end_date: Optional[datetime] = None,
+    step_days: Optional[int] = None,
+) -> List[str]:
+    """Return YYYY-MM-DD date strings walking back *backfill_days* calendar days.
+
+    Skips Saturday/Sunday (HF Daily Papers publishes weekdays only).
+    Default *step_days* is 2 when *backfill_days* > 90, else 1.
+    """
+    if step_days is None:
+        step_days = 2 if backfill_days > 90 else 1
+    if end_date is None:
+        end_date = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    dates: List[str] = []
+    current = end_date
+    remaining = backfill_days
+    while remaining > 0:
+        if current.weekday() < 5:  # Mon(0)..Fri(4)
+            dates.append(current.strftime('%Y-%m-%d'))
+            remaining -= 1
+        current -= timedelta(days=step_days)
+    return dates
+
+
 # ---------------------------------------------------------------------------
 # Multi-Tagging Classifier & Priority Scorer
 # ---------------------------------------------------------------------------
@@ -397,6 +459,36 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
     if any(_word_in_text(word, combined) for word in ['climate', 'material', 'mining', 'sustainability', 'environment']):
         industries.add('climate_materials_mining')
     
+    # Training recipe tags
+    recipe_tags = set()
+    if any(_word_in_text(word, combined) for word in ['muon', 'soap', 'adamw', 'shampoo', 'prodigy', 'schedule-free', 'schedule free', 'optimizer']):
+        recipe_tags.add('optimizer')
+    if any(_word_in_text(word, combined) for word in ['grpo', 'dapo', 'ppo', 'rlvr', 'dpo', 'reinforcement learning', 'self-play', 'self play']):
+        recipe_tags.add('rl_policy')
+    if any(_word_in_text(word, combined) for word in ['calibration', 'ece', 'brier', 'focal', 'temperature scaling', 'label smoothing', 'isotropy', 'sigreg']):
+        recipe_tags.add('loss_calibration')
+    if any(_word_in_text(word, combined) for word in ['curriculum', 'data filtering', 'synthetic data', 'distillation']):
+        recipe_tags.add('curriculum_data')
+    if any(_word_in_text(word, combined) for word in ['process reward', 'prm', 'verifier', 'critic', 'reward model']):
+        recipe_tags.add('prm_verifier')
+    if any(_word_in_text(word, combined) for word in ['test-time', 'test time', 'mcts', 'beam search', 'best-of-n', 'best of n', 'parallel search']):
+        recipe_tags.add('test_time_scaling')
+    
+    # Systems / kernel tags
+    systems_tags = set()
+    if any(_word_in_text(word, combined) for word in ['fp4', 'fp8', 'int4', 'quantization', 'nvfp4']):
+        systems_tags.add('quantization_fp4_fp8')
+    if any(_word_in_text(word, combined) for word in ['triton', 'cuda', 'kernel', 'flashattention', 'gemm', 'warp', 'blackwell', 'sm120']):
+        systems_tags.add('gpu_kernel_sm120')
+    if any(_word_in_text(word, combined) for word in ['kv cache', 'kv-cache', 'pagedattention', 'paged attention', 'compression']):
+        systems_tags.add('kv_cache')
+    if any(_word_in_text(word, combined) for word in ['speculative decoding', 'speculative', 'draft model', 'eagle', 'medusa']):
+        systems_tags.add('speculative_decode')
+    if any(_word_in_text(word, combined) for word in ['avx', 'simd', 'vectorization', 'cpu inference']):
+        systems_tags.add('avx512_simd')
+    if any(_word_in_text(word, combined) for word in ['compiler', 'superoptimization', 'mlir', 'llvm', 'codegen']):
+        systems_tags.add('compiler_ir')
+    
     # RSI loops
     rsi_loops = set()
     if 'llm' in archevolve_domains or 'verifier' in archevolve_domains:
@@ -415,6 +507,8 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         rsi_loops.add('micode_coding_tkg')
     if industries:  # Any industry match
         rsi_loops.add('industry_vertical_tkg')
+    if recipe_tags:
+        rsi_loops.add('recipe_evolve')
     
     # Priority score
     has_code = bool(paper.get('code_urls', []))
@@ -429,16 +523,193 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
     priority_score += len(archevolve_domains) * 1.2
     priority_score += len(rsi_loops) * 0.6
     priority_score += len(industries) * 0.4
+    priority_score += len(recipe_tags) * 0.8
+    priority_score += len(systems_tags) * 0.8
     
     # Update paper dict
     paper['tracks'] = sorted(list(tracks))
     paper['archevolve_domains'] = sorted(list(archevolve_domains))
     paper['industries'] = sorted(list(industries))
     paper['rsi_loops'] = sorted(list(rsi_loops))
+    paper['recipe_tags'] = sorted(list(recipe_tags))
+    paper['systems_tags'] = sorted(list(systems_tags))
     paper['has_code'] = has_code
     paper['priority_score'] = round(priority_score, 2)
     
     return paper
+
+
+# ---------------------------------------------------------------------------
+# SQLite FTS5 Research TKG Builder
+# ---------------------------------------------------------------------------
+
+def build_research_tkg(papers: List[Dict[str, Any]], db_path: Path) -> Dict[str, Any]:
+    """Build a SQLite FTS5 research knowledge graph at *db_path*.
+
+    Uses a temp file + atomic replace. Refuses symlinks and *_baseline.json.
+    """
+    import sqlite3
+
+    # Guard
+    if db_path.name.endswith('_baseline.json'):
+        raise ValueError("Refusing to write to _baseline.json files")
+    if db_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink: {db_path}")
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_path_str = tempfile.mkstemp(
+        suffix='.sqlite.tmp', dir=str(db_path.parent)
+    )
+    tmp_path = Path(tmp_path_str)
+    os.close(tmp_fd)
+
+    try:
+        conn = sqlite3.connect(str(tmp_path))
+        cur = conn.cursor()
+
+        # -- papers table --
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS papers (
+                paper_id TEXT PRIMARY KEY,
+                arxiv_id TEXT,
+                title TEXT,
+                published TEXT,
+                summary TEXT,
+                abs_url TEXT,
+                pdf_url TEXT,
+                hf_upvotes INTEGER,
+                has_code INTEGER,
+                priority_score REAL,
+                tracks_json TEXT,
+                domains_json TEXT,
+                industries_json TEXT,
+                rsi_loops_json TEXT,
+                recipe_tags_json TEXT,
+                systems_tags_json TEXT,
+                code_urls_json TEXT
+            )
+        ''')
+
+        # -- claims table --
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS claims (
+                claim_id TEXT PRIMARY KEY,
+                paper_id TEXT,
+                predicate TEXT,
+                object TEXT,
+                published TEXT,
+                confidence REAL
+            )
+        ''')
+
+        # -- FTS5 table --
+        cur.execute('''
+            CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(
+                paper_id UNINDEXED,
+                title,
+                summary,
+                domains,
+                industries,
+                recipe_tags,
+                systems_tags
+            )
+        ''')
+
+        for paper in papers:
+            pid = paper.get('paper_id', '')
+            cur.execute(
+                'INSERT OR REPLACE INTO papers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    pid,
+                    paper.get('arxiv_id', ''),
+                    paper.get('title', ''),
+                    paper.get('published', ''),
+                    paper.get('summary', ''),
+                    paper.get('abs_url', ''),
+                    paper.get('pdf_url', ''),
+                    paper.get('hf_upvotes', 0),
+                    1 if paper.get('has_code') else 0,
+                    paper.get('priority_score', 0.0),
+                    json.dumps(paper.get('tracks', [])),
+                    json.dumps(paper.get('archevolve_domains', [])),
+                    json.dumps(paper.get('industries', [])),
+                    json.dumps(paper.get('rsi_loops', [])),
+                    json.dumps(paper.get('recipe_tags', [])),
+                    json.dumps(paper.get('systems_tags', [])),
+                    json.dumps(paper.get('code_urls', [])),
+                ),
+            )
+
+            # Typed temporal edges (claims)
+            published = paper.get('published', '')
+            confidence = min(1.0, paper.get('priority_score', 0.0) / 20.0)
+
+            for domain in paper.get('archevolve_domains', []):
+                cid = f"{pid}:TARGETS_DOMAIN:{domain}"
+                cur.execute(
+                    'INSERT OR REPLACE INTO claims VALUES (?,?,?,?,?,?)',
+                    (cid, pid, 'TARGETS_DOMAIN', domain, published, confidence),
+                )
+
+            for industry in paper.get('industries', []):
+                cid = f"{pid}:APPLIES_TO_INDUSTRY:{industry}"
+                cur.execute(
+                    'INSERT OR REPLACE INTO claims VALUES (?,?,?,?,?,?)',
+                    (cid, pid, 'APPLIES_TO_INDUSTRY', industry, published, confidence),
+                )
+
+            for rt in paper.get('recipe_tags', []):
+                cid = f"{pid}:PROPOSES_RECIPE:{rt}"
+                cur.execute(
+                    'INSERT OR REPLACE INTO claims VALUES (?,?,?,?,?,?)',
+                    (cid, pid, 'PROPOSES_RECIPE', rt, published, confidence),
+                )
+
+            for st in paper.get('systems_tags', []):
+                cid = f"{pid}:PROPOSES_SYSTEMS_TRICK:{st}"
+                cur.execute(
+                    'INSERT OR REPLACE INTO claims VALUES (?,?,?,?,?,?)',
+                    (cid, pid, 'PROPOSES_SYSTEMS_TRICK', st, published, confidence),
+                )
+
+            if paper.get('has_code') and paper.get('code_urls'):
+                for url in paper['code_urls']:
+                    cid = f"{pid}:HAS_CODE_REPO:{url}"
+                    cur.execute(
+                        'INSERT OR REPLACE INTO claims VALUES (?,?,?,?,?,?)',
+                        (cid, pid, 'HAS_CODE_REPO', url, published, confidence),
+                    )
+
+            # FTS5 row
+            cur.execute(
+                'INSERT OR REPLACE INTO papers_fts VALUES (?,?,?,?,?,?,?)',
+                (
+                    pid,
+                    paper.get('title', ''),
+                    paper.get('summary', ''),
+                    ' '.join(paper.get('archevolve_domains', [])),
+                    ' '.join(paper.get('industries', [])),
+                    ' '.join(paper.get('recipe_tags', [])),
+                    ' '.join(paper.get('systems_tags', [])),
+                ),
+            )
+
+        conn.commit()
+        conn.close()
+
+        # Atomic replace
+        os.replace(str(tmp_path), str(db_path))
+
+        return {
+            'status': 'success',
+            'db_path': str(db_path),
+            'papers': len(papers),
+        }
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
 
 # ---------------------------------------------------------------------------
 # Deduplication, NAS Archiving & RSI Queue Emission
@@ -452,6 +723,9 @@ def run_intake(
     sleep_s: float = 3.0,
     download_top_pdfs: int = 0,
     date_str: Optional[str] = None,
+    backfill_days: int = 0,
+    hf_step_days: Optional[int] = None,
+    tkg_db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run the complete intake pipeline with deduplication and archiving."""
     
@@ -465,9 +739,10 @@ def run_intake(
     # Fetch papers if not provided
     if papers is None:
         papers = []
+        effective_max = max(max_per_group, 50) if backfill_days > 0 else max_per_group
         for group_name, query in ARXIV_QUERY_GROUPS:
             print(f"Fetching {group_name}...", file=sys.stderr)
-            group_papers = fetch_arxiv_group(query, max_results=max_per_group)
+            group_papers = fetch_arxiv_group(query, max_results=effective_max)
             papers.extend(group_papers)
             if sleep_s > 0:
                 time.sleep(sleep_s)
@@ -476,6 +751,14 @@ def run_intake(
         print("Fetching HF Daily Papers...", file=sys.stderr)
         hf_papers = fetch_hf_daily_papers()
         papers.extend(hf_papers)
+        
+        # Backfill HF Daily Papers if requested
+        if backfill_days > 0:
+            print(f"Backfilling {backfill_days} days of HF Daily Papers...", file=sys.stderr)
+            backfill_papers = fetch_hf_daily_papers_backfill(
+                backfill_days, step_days=hf_step_days, sleep_s=0.15
+            )
+            papers.extend(backfill_papers)
     
     # Load existing catalog for deduplication
     catalog_path = nas_dir / 'catalog.jsonl'
@@ -701,11 +984,76 @@ def run_intake(
         json.dump(queue_data, f, separators=(',', ':'))
     os.replace(queue_tmp, queue_path)
     
+    # Build SQLite FTS5 research TKG
+    tkg_db = nas_dir / 'research_tkg.sqlite'
+    build_research_tkg(all_papers, tkg_db)
+    if tkg_db_path is not None and tkg_db_path != tkg_db:
+        build_research_tkg(all_papers, tkg_db_path)
+    
+    # Emit training_recipes_queue.json
+    recipe_papers = [p for p in all_papers if p.get('recipe_tags')][:50]
+    recipe_queue_path = queue_path.parent / 'training_recipes_queue.json'
+    recipe_queue_tmp = recipe_queue_path.with_suffix('.tmp')
+    recipe_queue_data = [
+        {
+            'paper_id': p['paper_id'],
+            'title': p.get('title', ''),
+            'published': p.get('published', ''),
+            'recipe_tags': p.get('recipe_tags', []),
+            'archevolve_domains': p.get('archevolve_domains', []),
+            'code_urls': p.get('code_urls', []),
+            'priority_score': p.get('priority_score', 0),
+            'hf_upvotes': p.get('hf_upvotes', 0),
+        }
+        for p in recipe_papers
+    ]
+    with open(recipe_queue_tmp, 'w', encoding='utf-8') as f:
+        json.dump(recipe_queue_data, f, indent=2)
+    os.replace(recipe_queue_tmp, recipe_queue_path)
+    
+    # Emit superopt_research_challenger_queue.json
+    superopt_papers = [
+        p for p in all_papers
+        if p.get('systems_tags') or 'compilebench_metalbench' in p.get('rsi_loops', [])
+    ][:50]
+    lowering_queue_path = queue_path.parent / 'native_kernel_lowering_queue.jsonl'
+    lowering_tickets: List[Dict[str, Any]] = []
+    if lowering_queue_path.exists():
+        with open(lowering_queue_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        lowering_tickets.append(json.loads(line))
+                    except Exception:
+                        pass
+    superopt_queue_path = queue_path.parent / 'superopt_research_challenger_queue.json'
+    superopt_queue_tmp = superopt_queue_path.with_suffix('.tmp')
+    superopt_queue_data = {
+        'papers': [
+            {
+                'paper_id': p['paper_id'],
+                'title': p.get('title', ''),
+                'published': p.get('published', ''),
+                'systems_tags': p.get('systems_tags', []),
+                'rsi_loops': p.get('rsi_loops', []),
+                'priority_score': p.get('priority_score', 0),
+            }
+            for p in superopt_papers
+        ],
+        'lowering_tickets': lowering_tickets,
+    }
+    with open(superopt_queue_tmp, 'w', encoding='utf-8') as f:
+        json.dump(superopt_queue_data, f, indent=2)
+    os.replace(superopt_queue_tmp, superopt_queue_path)
+    
     return {
         "status": "success",
         "total_catalog": len(all_papers),
         "new_today": len(today_papers),
         "date": date_str,
+        "tkg_db": str(tkg_db),
+        "training_recipes_queue": str(recipe_queue_path),
+        "superopt_queue": str(superopt_queue_path),
     }
 
 # ---------------------------------------------------------------------------
@@ -828,6 +1176,104 @@ def run_self_test() -> Dict[str, Any]:
     
     all_papers = arxiv_papers + hf_papers
     
+    # ---- New hermetic tests ----
+    
+    # Test 1: generate_backfill_dates determinism (no network)
+    from datetime import datetime as _dt
+    fixed_end = _dt(2023, 6, 15, tzinfo=timezone.utc)  # Thursday
+    dates_7 = generate_backfill_dates(7, end_date=fixed_end, step_days=1)
+    assert len(dates_7) == 7, f"Expected 7 dates, got {len(dates_7)}"
+    # All dates should be weekdays (Mon-Fri)
+    for d in dates_7:
+        dt = _dt.strptime(d, '%Y-%m-%d')
+        assert dt.weekday() < 5, f"Backfill date {d} is a weekend day"
+    # Deterministic: running again with same end_date gives same result
+    dates_7b = generate_backfill_dates(7, end_date=fixed_end, step_days=1)
+    assert dates_7 == dates_7b, "generate_backfill_dates not deterministic"
+    # Large backfill should use step_days=2 by default
+    dates_100 = generate_backfill_dates(100, end_date=fixed_end)
+    # step_days=2 means we skip every other day, so 100 weekday dates span more calendar days
+    assert len(dates_100) == 100, f"Expected 100 dates, got {len(dates_100)}"
+    
+    # Test 2: classify_paper detects recipe_tags and systems_tags
+    test_paper = {
+        'paper_id': 'arxiv:test_recipe',
+        'title': 'Muon Optimizer with GRPO and FP8 Quantization',
+        'summary': 'We use muon optimizer with GRPO reinforcement learning and fp8 quantization for efficient training with triton kernels.',
+        'categories': ['cs.LG'],
+        'code_urls': [],
+        'hf_upvotes': 0,
+    }
+    classified = classify_paper(dict(test_paper))
+    assert 'optimizer' in classified.get('recipe_tags', []), f"Missing optimizer tag: {classified.get('recipe_tags')}"
+    assert 'rl_policy' in classified.get('recipe_tags', []), f"Missing rl_policy tag: {classified.get('recipe_tags')}"
+    assert 'quantization_fp4_fp8' in classified.get('systems_tags', []), f"Missing quantization tag: {classified.get('systems_tags')}"
+    assert 'gpu_kernel_sm120' in classified.get('systems_tags', []), f"Missing gpu_kernel tag: {classified.get('systems_tags')}"
+    assert 'recipe_evolve' in classified.get('rsi_loops', []), f"Missing recipe_evolve in rsi_loops: {classified.get('rsi_loops')}"
+    
+    # Test 3: run_intake with SQLite TKG, training_recipes_queue, and superopt queue
+    # Create a synthetic paper with recipe_tags and systems_tags that will survive classification
+    recipe_paper = {
+        'paper_id': 'arxiv:test_systems',
+        'title': 'CUDA Kernel Optimization with Compiler IR',
+        'summary': 'We optimize CUDA kernels using compiler IR techniques with speculative decoding via draft model for faster inference.',
+        'categories': ['cs.PL', 'cs.AR'],
+        'code_urls': ['https://github.com/test/kernel-opt'],
+        'hf_upvotes': 15,
+    }
+    recipe_classified = classify_paper(dict(recipe_paper))
+    
+    # Create a temp native_kernel_lowering_queue.jsonl
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmpdir2:
+        nas_dir2 = Path(tmpdir2) / 'nas2'
+        queue_path2 = Path(tmpdir2) / 'queue.json'
+        lowering_path = Path(tmpdir2) / 'native_kernel_lowering_queue.jsonl'
+        
+        # Write a lowering ticket
+        with open(lowering_path, 'w') as f:
+            f.write(json.dumps({'ticket_id': 'TKT-001', 'kernel': 'flash_attn', 'status': 'pending'}) + '\n')
+        
+        # Run intake with synthetic papers + a tkg_db_path
+        tkg_db_path = Path(tmpdir2) / 'custom_tkg.sqlite'
+        result3 = run_intake(
+            nas_dir=nas_dir2,
+            queue_path=queue_path2,
+            papers=[recipe_classified],
+            date_str='2023-06-15',
+            tkg_db_path=tkg_db_path,
+        )
+        
+        # Verify SQLite TKG was built and queryable via FTS5
+        assert (nas_dir2 / 'research_tkg.sqlite').exists(), "research_tkg.sqlite missing in nas_dir"
+        assert tkg_db_path.exists(), "custom tkg_db_path not created"
+        
+        conn = sqlite3.connect(str(nas_dir2 / 'research_tkg.sqlite'))
+        cur = conn.cursor()
+        # Verify FTS5 MATCH works
+        cur.execute("SELECT paper_id FROM papers_fts WHERE papers_fts MATCH 'CUDA'")
+        fts_rows = cur.fetchall()
+        conn.close()
+        assert len(fts_rows) > 0, "FTS5 MATCH 'CUDA' returned no results"
+        
+        # Verify training_recipes_queue.json exists
+        recipe_queue = queue_path2.parent / 'training_recipes_queue.json'
+        assert recipe_queue.exists(), "training_recipes_queue.json missing"
+        with open(recipe_queue) as f:
+            rq_data = json.load(f)
+            assert isinstance(rq_data, list), "training_recipes_queue should be a list"
+        
+        # Verify superopt_research_challenger_queue.json exists and includes lowering ticket
+        superopt_queue = queue_path2.parent / 'superopt_research_challenger_queue.json'
+        assert superopt_queue.exists(), "superopt_research_challenger_queue.json missing"
+        with open(superopt_queue) as f:
+            sq_data = json.load(f)
+            assert 'lowering_tickets' in sq_data, "superopt queue missing lowering_tickets"
+            assert len(sq_data['lowering_tickets']) >= 1, "lowering ticket not included"
+            assert sq_data['lowering_tickets'][0]['ticket_id'] == 'TKT-001'
+    
+    # ---- End new hermetic tests ----
+    
     # Run intake twice to test deduplication
     with tempfile.TemporaryDirectory() as tmpdir:
         nas_dir = Path(tmpdir) / 'nas'
@@ -919,6 +1365,12 @@ def main():
                         help="Sleep duration between API calls (polite rate limiting)")
     parser.add_argument('--download-top-pdfs', type=int, default=5,
                         help="Download top N highest-priority PDFs (0 to disable)")
+    parser.add_argument('--backfill-days', type=int, default=0,
+                        help="Number of days to backfill HF Daily Papers (0 = no backfill)")
+    parser.add_argument('--hf-step-days', type=int, default=None,
+                        help="Step days between backfill dates (default: 2 if backfill_days>90, else 1)")
+    parser.add_argument('--tkg-db', type=Path, default=None,
+                        help="Path to custom research_tkg.sqlite (default: nas_dir/research_tkg.sqlite)")
     parser.add_argument('--json', action='store_true', help="Output results as JSON")
     
     args = parser.parse_args()
@@ -942,6 +1394,9 @@ def main():
             max_per_group=args.max_per_group,
             sleep_s=args.sleep_s,
             download_top_pdfs=args.download_top_pdfs,
+            backfill_days=args.backfill_days,
+            hf_step_days=args.hf_step_days,
+            tkg_db_path=args.tkg_db,
         )
         
         if args.json:
