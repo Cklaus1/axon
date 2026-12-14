@@ -48,6 +48,8 @@ GEN_DOMAINS: Tuple[str, ...] = (
     "bio_materials_gen",
     "vla_action_gen",
     "tabular_synth_gen",
+    "genomic_seq",
+    "human_tom",
 )
 
 # ---------------------------------------------------------------------------
@@ -634,6 +636,152 @@ class CandidateOperator(TokenMixerContract):
         bounded = torch.tanh(rot) + 0.25 * F.silu(self.ctx_proj(h.mean(dim=1, keepdim=True)))
         return x + 0.4 * self.out_proj(bounded)
 ''',
+
+    # --- 10. GENOMIC_SEQ (is_causal=False: reverse-strand symmetry) ---
+    "genomic_rc_hyena_conv": '''
+class CandidateOperator(TokenMixerContract):
+    """Reverse-complement-symmetric multi-scale dilated depthwise Conv1d with gated SwiGLU readout."""
+    operator_kind = "token_mixer"
+    domain_mode = "genomic_seq"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv3 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1, groups=d_model)
+        self.conv7 = nn.Conv1d(d_model, d_model, kernel_size=7, dilation=2, padding=6, groups=d_model)
+        self.swi_a = nn.Linear(d_model, d_model)
+        self.swi_b = nn.Linear(d_model, d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        ht = h.transpose(1, 2)
+        c3 = self.conv3(ht)
+        c7 = self.conv7(ht)
+        # Reverse-strand symmetry: average forward and flipped-back conv
+        c3_flip = torch.flip(self.conv3(torch.flip(ht, dims=[2])), dims=[2])
+        c7_flip = torch.flip(self.conv7(torch.flip(ht, dims=[2])), dims=[2])
+        conv_out = 0.5 * (c3 + c7 + 0.3 * (c3_flip + c7_flip)).transpose(1, 2)
+        out = F.silu(self.swi_a(conv_out)) * self.swi_b(conv_out)
+        return x + 0.4 * out
+''',
+
+    "genomic_householder_long_motif": '''
+class CandidateOperator(TokenMixerContract):
+    """Bidirectional SDPA + 2-reflection Householder orthogonal codon rotation + global-motif pooling."""
+    operator_kind = "token_mixer"
+    domain_mode = "genomic_seq"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.motif_proj = nn.Linear(d_model, d_model, bias=True)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(attn.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(attn.dtype)
+        rot = attn - 2.0 * (attn * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        motif = F.silu(self.motif_proj(h.mean(dim=1, keepdim=True)))
+        return x + 0.4 * rot + 0.15 * motif
+''',
+
+    # --- 11. HUMAN_TOM (is_causal=True: exact 0.0 causal leak) ---
+    "human_tom_belief_intent_gru": '''
+class CandidateOperator(TokenMixerContract):
+    """Dual belief-state GRU and intent-state GRU with strictly-causal prefix empathy/incentive summary."""
+    operator_kind = "token_mixer"
+    domain_mode = "human_tom"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.belief_gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.intent_gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.empathy_gate = nn.Linear(1, d_model, bias=True)
+        self.swi_a = nn.Linear(d_model, d_model)
+        self.swi_b = nn.Linear(d_model, d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        h_belief, _ = self.belief_gru(h)
+        h_intent, _ = self.intent_gru(h + 0.3 * h_belief)
+        # Strictly-causal prefix empathy summary via cumsum
+        steps = torch.arange(1, T + 1, device=x.device, dtype=h.dtype).view(1, T, 1)
+        empathy = torch.cumsum(h_intent, dim=1) / steps
+        gate = torch.sigmoid(self.empathy_gate((h - h_belief).norm(dim=-1, keepdim=True)))
+        out = F.silu(self.swi_a(h_intent)) * self.swi_b(h_intent) * gate
+        return x + 0.4 * out + 0.1 * empathy
+''',
+
+    "human_tom_householder_social_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly-causal multi-head SDPA + 2-reflection Householder mental-state rotation + causal surprise-shift gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "human_tom"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.surprise_proj = nn.Linear(1, d_model, bias=True)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=True,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(attn.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(attn.dtype)
+        rot = attn - 2.0 * (attn * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        # Causal surprise-shift: compare current vs previous hidden state
+        h_prev = F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        surprise = (h - h_prev).norm(dim=-1, keepdim=True)
+        shift_gate = torch.sigmoid(self.surprise_proj(surprise))
+        return x + 0.4 * rot * shift_gate
+''',
 }
 
 
@@ -923,8 +1071,88 @@ def _make_structured_gen_batch(
     return x_oh, y
 
 
+def _make_genomic_seq_batch(
+    batch_size: int, seq_len: int = 24, gen: torch.Generator = None, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One-hot ACGT [B, 24, 4] with long-range regulatory motifs.
+    Returns (x_oh, y_reg [B,2], y_rc_flag [B])."""
+    if seq_len < 24:
+        seq_len = 24
+    # Random 4-letter DNA sequences [B, 24] (0=A, 1=C, 2=G, 3=T)
+    seqs = torch.randint(0, 4, (batch_size, seq_len), generator=gen)
+    # Inject long-range promoter + enhancer motifs in 50% of sequences
+    promoter_motif = torch.tensor([0, 3, 0, 3])   # "ATAT"
+    enhancer_motif = torch.tensor([2, 1, 2, 1])    # "GCGC"
+    for b in range(batch_size):
+        if int(torch.randint(0, 2, (1,), generator=gen).item()) == 0:
+            # Inject promoter near start (pos 2..5)
+            seqs[b, 2:6] = promoter_motif
+            # Inject enhancer near end (pos 18..21)
+            seqs[b, 18:22] = enhancer_motif
+        else:
+            # Inject reverse complement: flip seq and swap 0<->3, 1<->2
+            rc = 3 - torch.flip(seqs[b], dims=[0])
+            seqs[b] = rc
+            seqs[b, 2:6] = promoter_motif
+            seqs[b, 18:22] = enhancer_motif
+    # One-hot encode [B, 24, 4]
+    x_oh = F.one_hot(seqs, num_classes=4).float().to(device)
+    # Target: [regulatory_active (0/1), gc_content_ratio]
+    gc_count = ((seqs == 1) | (seqs == 2)).float().sum(dim=1)
+    gc_ratio = gc_count / seq_len
+    reg_active = (gc_ratio > 0.4).float()
+    y = torch.stack([reg_active, gc_ratio], dim=-1).to(device)
+    return x_oh, y, seqs.to(device)
+
+
+def _make_human_tom_batch(
+    batch_size: int, seq_len: int = 16, gen: torch.Generator = None, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Theory-of-mind social interaction sequences.
+    Returns (x_obs [B, T, 10], a_next [B, T, 4] action logits, g_hidden [B, 4] latent goal)."""
+    # 4 preference archetypes (softmax over goal)
+    archetype = torch.randint(0, 4, (batch_size,), generator=gen)
+    g_onehot = F.one_hot(archetype, num_classes=4).float()
+    # Add continuous bias to break ties
+    g_cont = torch.randn(batch_size, 4, generator=gen) * 0.3
+    g = g_onehot + g_cont
+
+    # Hidden belief state updates causally from partial observations
+    b = torch.zeros(batch_size, 4)
+    actions = torch.zeros(batch_size, seq_len, 4)
+
+    # Observed features: 6 agent action/context + 4 noisy social cue = 10 dims
+    x_obs = torch.zeros(batch_size, seq_len, 10)
+
+    for t in range(seq_len):
+        # Bounded-rational softmax policy over g and b
+        logits = g + 0.5 * b + 0.3 * torch.randn(batch_size, 4, generator=gen)
+        # Mid-episode belief shift at t=8
+        if t == 8:
+            shift = torch.randn(batch_size, 4, generator=gen) * 0.8
+            b = 0.5 * b + shift
+        probs = torch.softmax(logits, dim=-1)
+        a = torch.multinomial(probs, 1, generator=gen).squeeze(-1)
+        actions[:, t, :] = F.one_hot(a, num_classes=4).float()
+
+        # Update belief from observed action
+        b = 0.7 * b + 0.3 * F.one_hot(a, num_classes=4).float()
+
+        # Build observed features: 6 agent action/context + 4 noisy social cues = 10 dims
+        # Agent features: 4 action probs + 2 summary stats = 6
+        agent_feat = torch.cat([
+            probs,  # [B, 4]
+            (g * probs).sum(dim=-1, keepdim=True),  # [B, 1] expected value under g
+            b.norm(dim=-1, keepdim=True),  # [B, 1] belief magnitude
+        ], dim=-1)  # [B, 6]
+        social_cue = torch.randn(batch_size, 4, generator=gen) * 0.2 + 0.1 * b  # [B, 4]
+        x_obs[:, t, :] = torch.cat([agent_feat, social_cue], dim=-1)  # [B, 10]
+
+    return x_obs.to(device), actions.to(device), g.to(device)
+
+
 # ---------------------------------------------------------------------------
-# Unified 9-Domain Generative Evaluator (with Weight-Graft Transfer Probe)
+# Unified 11-Domain Generative Evaluator (with Weight-Graft Transfer Probe)
 # ---------------------------------------------------------------------------
 
 def eval_operator_gen_domain(
@@ -959,6 +1187,8 @@ def eval_operator_gen_domain(
         "bio_materials_gen": (10, 3, 10, "mol/s"),
         "vla_action_gen": (13, 6, 12, "vla/s"),
         "tabular_synth_gen": (9, 4, 8, "tab/s"),
+        "genomic_seq": (4, 2, 24, "dna/s"),
+        "human_tom": (10, 8, 16, "tom/s"),
     }
     in_dim, out_dim, seq_tokens, speed_unit = dims[domain]
     model = MiniGenBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
@@ -988,6 +1218,32 @@ def eval_operator_gen_domain(
             else:
                 logits = model(x_oh)
             loss = F.cross_entropy(logits.reshape(-1, 32), y.reshape(-1))
+
+        elif domain == "genomic_seq":
+            x_oh, y, _ = _make_genomic_seq_batch(batch_size, seq_tokens, gen_tr, device)
+            if use_sr:
+                pred, h_sr = model(x_oh, return_hidden=True)
+            else:
+                pred = model(x_oh)
+            # BCE on regulatory activity + MSE on gc ratio
+            pred_reg = pred[:, :, 0].mean(dim=1)
+            pred_gc = pred[:, :, 1].mean(dim=1)
+            loss = F.binary_cross_entropy_with_logits(pred_reg, y[:, 0]) + F.mse_loss(pred_gc, y[:, 1])
+
+        elif domain == "human_tom":
+            x_obs, a_next, g = _make_human_tom_batch(batch_size, seq_tokens, gen_tr, device)
+            if use_sr:
+                pred, h_sr = model(x_obs, return_hidden=True)
+            else:
+                pred = model(x_obs)
+            # CrossEntropy on next-action logits (pred[:, :-1, :4] vs a[:, 1:])
+            act_logits = pred[:, :-1, :4]
+            act_targets = a_next[:, 1:].argmax(dim=-1)
+            loss_act = F.cross_entropy(act_logits.reshape(-1, 4), act_targets.reshape(-1))
+            # MSE on inferred goal (pred[:, :, 4:].mean vs g)
+            pred_goal = pred[:, :, 4:].mean(dim=1)
+            loss_goal = F.mse_loss(pred_goal, g)
+            loss = loss_act + loss_goal
 
         else:
             # Rectified-flow velocity matching for all continuous generative modalities
@@ -1048,6 +1304,39 @@ def eval_operator_gen_domain(
             capability = tok_acc
             primary_str = f"acc={tok_acc:.3f} syn={struct_acc:.3f} grft={graft['graft_gain']:.2f}"
             extra = {"tok_acc": round(tok_acc, 4), "struct_acc": round(struct_acc, 4)}
+
+        elif domain == "genomic_seq":
+            x_oh, y, seqs = _make_genomic_seq_batch(batch_size * 2, seq_tokens, gen_va, device)
+            pred = model(x_oh)
+            # Regulatory classification accuracy
+            pred_reg = pred[:, :, 0].mean(dim=1)
+            reg_prob = torch.sigmoid(pred_reg)
+            reg_acc = float(((reg_prob > 0.5).float() == y[:, 0]).float().mean().item())
+            # Reverse-complement invariance: flip sequence dim=1 and reverse channel order 0<->3, 1<->2
+            x_rc = torch.flip(x_oh, dims=[1, 2])  # Reverse sequence and swap A<->T, C<->G
+            pred_rc = model(x_rc)
+            pred_rc_reg = torch.sigmoid(pred_rc[:, :, 0].mean(dim=1))
+            rc_invar = max(0.0, 1.0 - (reg_prob - pred_rc_reg).abs().mean().item() * 2.0)
+            qual = reg_acc * 4.5 + rc_invar * 3.0 + 2.5 * graft["graft_gain"]
+            capability = reg_acc
+            primary_str = f"acc={reg_acc:.3f} rc={rc_invar:.3f} grft={graft['graft_gain']:.2f}"
+            extra = {"reg_acc": round(reg_acc, 4), "rc_invar": round(rc_invar, 4)}
+
+        elif domain == "human_tom":
+            x_obs, a_next, g = _make_human_tom_batch(batch_size * 2, seq_tokens, gen_va, device)
+            pred = model(x_obs)
+            # Next-action prediction accuracy
+            act_logits = pred[:, :-1, :4]
+            act_preds = act_logits.argmax(dim=-1)
+            act_targets = a_next[:, 1:].argmax(dim=-1)
+            act_acc = float((act_preds == act_targets).float().mean().item())
+            # Hidden-goal inference correlation
+            pred_goal = pred[:, :, 4:].mean(dim=1)
+            tom_corr = max(0.0, _corr(pred_goal, g))
+            qual = act_acc * 4.5 + tom_corr * 3.0 + 2.5 * graft["graft_gain"]
+            capability = act_acc
+            primary_str = f"act={act_acc:.3f} tom={tom_corr:.3f} grft={graft['graft_gain']:.2f}"
+            extra = {"act_acc": round(act_acc, 4), "tom_corr": round(tom_corr, 4)}
 
         else:
             # 2-step Euler rectified-flow sampling from pure noise
@@ -1142,6 +1431,8 @@ def run_self_test() -> Dict[str, Any]:
         "bio_materials_gen": "bio_se3_radial_mpnn",
         "vla_action_gen": "vla_action_chunk_gru_flow",
         "tabular_synth_gen": "tabular_copula_feature_attn",
+        "genomic_seq": "genomic_rc_hyena_conv",
+        "human_tom": "human_tom_belief_intent_gru",
     }
     domain_reps: Dict[str, Any] = {}
     for dom, sname in sample_by_domain.items():
