@@ -153,6 +153,9 @@ def _extract_loop_metrics(
             gain += (promoted_or_dapo + appended) * 4.0 + (
                 accepted * 0.5 if promoted_or_dapo == 0 and appended == 0 else 0.0
             )
+        elif loop_name == "axon_archevolve":
+            if int(r.get("wrong_acc") or 0) == 0:
+                gain += float(r.get("new_niche_wins") or 0) * 4.0
         elif loop_name == "axon_metal_rsi":
             if int(r.get("wrong_acc") or 0) == 0 and str(r.get("status") or "") == "PASS":
                 im = r.get("intake_merge") if isinstance(r.get("intake_merge"), dict) else {}
@@ -246,6 +249,7 @@ def compute_roi_schedule(
         ("axon_gpu_superopt_worker", _recent("gpu_superopt_worker_ledger.jsonl"), 1440, True),
         ("axon_metal_rsi", _recent_path(tdir.parent / "metal_rsi" / "compounding_history.jsonl"), 60, True),
         ("axon_superopt_pr_factory", _recent("superopt_pr_factory_ledger.jsonl"), 360, False),
+        ("axon_archevolve", _recent("archevolve_rsi_ledger.jsonl"), 360, False),
         ("cere_math_rsi", _recent("cere_math_rsi_ledger.jsonl"), 180, False),
         ("axon_looped_v5_rsi", _recent("looped_rsi_ledger.jsonl"), 180, True),
         ("on_policy_rlvr", _recent("on_policy_rlvr_ledger.jsonl"), 180, True),
@@ -371,6 +375,11 @@ class _SelfTest(unittest.TestCase):
                 }) + "\n",
                 encoding="utf-8",
             )
+            # Archevolve RSI: 2 niche wins, wrong_acc=0
+            (tmp / "archevolve_rsi_ledger.jsonl").write_text(
+                json.dumps({"ts_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "wall_ms": 1200, "wrong_acc": 0, "new_niche_wins": 2}) + "\n",
+                encoding="utf-8",
+            )
             mem = tmp / "meminfo"
             mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
             sched = compute_roi_schedule(telemetry_dir=tmp, now_utc=now, meminfo_path=mem)
@@ -381,6 +390,9 @@ class _SelfTest(unittest.TestCase):
             self.assertGreater(by_name["axon_gpu_superopt_worker"]["total_verified_gain"], 0.0)
             self.assertEqual(by_name["axon_gpu_superopt_worker"]["zero_gain_streak"], 0)
             self.assertIn("axon_metal_rsi", by_name)
+            self.assertIn("axon_archevolve", by_name)
+            self.assertGreater(by_name["axon_archevolve"]["total_verified_gain"], 0.0)
+            self.assertEqual(by_name["axon_archevolve"]["zero_gain_streak"], 0)
 
 
 def main(argv: list[str] | None = None) -> int:
