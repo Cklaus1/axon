@@ -2107,6 +2107,17 @@ def bench_character_8angle_closeup_gate(
                     except Exception:
                         pass
                 time.sleep(0.3)
+                # Hide UI overlays so turnaround frames photograph the hero cleanly,
+                # not the taste-arena voting box or the AAA systems panel.
+                try:
+                    cdp.eval_js(
+                        "(function(){ var p=document.getElementById('tasteArenaPanel');"
+                        "if(p) p.style.display='none';"
+                        "var a=document.getElementById('cereAaaSystemsRoot');"
+                        "if(a) a.style.display='none'; return true; })()"
+                    )
+                except Exception:
+                    pass
                 probe = cdp.eval_js("window.__cereGearProbe()")
                 probe = probe if isinstance(probe, dict) else {}
                 wr["gear_probe"] = probe

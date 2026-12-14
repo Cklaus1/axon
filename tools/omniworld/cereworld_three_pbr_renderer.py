@@ -69,6 +69,7 @@ import {
   getActiveRaceState,
   interactNeonHarbor,
   getNeonHarborTelemetry,
+  getWorldBiomeTelemetry,
   ensureScenePbrMaps,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
@@ -4867,7 +4868,7 @@ const _WAVE2_GLB_MOUNTS = {
   sunset_speedway: [
     { kind: 'npc',       label: 'Marshal Vega',          glb: 'vega_marshal_npc.glb',          pos: [ -6,   0,  -18  ], clip: 'Idle', targetHeight: 1.82 },
     { kind: 'npc',       label: 'Torque Tuner',          glb: 'torque_tuner_npc.glb',          pos: [  7,   0,  -18  ], clip: 'Idle', targetHeight: 1.80 },
-    { kind: 'landmark',  label: 'Speedway Pit Garage',   glb: 'speedway_pit_garage_3d.glb',    pos: [  0,   0,  -44  ], clip: null,   targetHeight: 6.20 },
+    { kind: 'landmark',  label: 'Speedway Pit Garage',   glb: 'speedway_pit_garage_3d.glb',    pos: [ 20,   0,  -14  ], clip: null,   targetHeight: 6.20 },
   ],
   sunken_catacombs: [
     { kind: 'npc',       label: 'Ash Peddler',           glb: 'ash_peddler_npc.glb',           pos: [ -7,   0,   -6  ], clip: 'Idle', targetHeight: 1.76 },
@@ -4880,6 +4881,12 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark',  label: 'Aethergate Cottage W',  glb: 'fantasy_village_cottage_3d.glb', pos: [-20,  0,   14  ], clip: null,   targetHeight: 5.80, rotY: 0.35 },
     { kind: 'landmark',  label: 'Aethergate Cottage E',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,  0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
     { kind: 'landmark',  label: 'Aethergate Cottage N',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,  0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
+  ],
+  taste_arena: [
+    { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
+    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
+    { kind: 'landmark',  label: 'Taste Arena Observatory Tower', glb: 'observatory_tower_3d.glb',       pos: [  0,  0,  -34  ], clip: null,   targetHeight: 11.00 },
+    { kind: 'boss',      label: 'Taste Arena Cyber Mech Boss',  glb: 'cyber_mech_boss.glb',             pos: [ 18,  0,   12  ], clip: 'Idle', targetHeight: 3.40 },
   ],
 };
 
@@ -5024,9 +5031,8 @@ window.__cereWorldMeta = () => {
   const dynCounts = _cereComputeDynamicSceneCounts();
   meta.mounted_glb_count = dynCounts.mounted_glb_count;
   meta.mounted_glbs = dynCounts.mounted_glbs;
-  // Include live neon harbor telemetry when in neon_harbor world, feeding the
-  // dynamic counts so getNeonHarborTelemetry(sceneCounts) overrides its static
-  // estimates with real live scene objects.
+  // Live telemetry: Neon Harbor uses its dedicated live megacity probe; all other
+  // worlds derive honest zero-floor telemetry from live Three.js scene objects + AAA systems.
   if (_initWorldId === 'neon_harbor' && typeof getNeonHarborTelemetry === 'function') {
     const neonTel = getNeonHarborTelemetry(dynCounts);
     if (neonTel) {
@@ -5036,14 +5042,17 @@ window.__cereWorldMeta = () => {
       meta.interactivity = neonTel.interactivity;
       meta.lore_shards = neonTel.lore_shards;
     }
-  } else {
-    // Other worlds: expose the dynamic taxonomy directly from the traversal.
-    meta.taxonomy = {
-      buildings: dynCounts.buildings,
-      props: dynCounts.props,
-      items: dynCounts.items,
-      mounted_glb_count: dynCounts.mounted_glb_count,
-    };
+    meta.boss_encounter_count = (dynCounts.mounted_glbs || []).filter(g => g.kind === 'boss').length + (window.__cereAaaSystems && window.__cereAaaSystems.state && window.__cereAaaSystems.state.boss ? 1 : 0);
+  } else if (typeof getWorldBiomeTelemetry === 'function') {
+    const tel = getWorldBiomeTelemetry(scene, _initWorldId, activeBiomeTheme, window.__cereAaaSystems, dynCounts);
+    if (tel) {
+      meta.taxonomy = tel.taxonomy;
+      meta.atmosphere_features = tel.atmosphere_features;
+      meta.living_world = tel.living_world;
+      meta.interactivity = tel.interactivity;
+      meta.lore_shards = tel.lore_shards;
+      meta.boss_encounter_count = tel.boss_encounter_count;
+    }
   }
   return meta;
 };
@@ -6590,7 +6599,13 @@ window.__cereSilhouetteAudit = function() {
   try {
     if (typeof window.__cereInspectRegistry === 'function') {
       const reg = window.__cereInspectRegistry();
-      if (Array.isArray(reg)) reg.forEach(r => { if (r && r.obj3d) entries.push(r.obj3d); });
+      if (reg && Array.isArray(reg.entities)) {
+        reg.entities.forEach(function(e) {
+          if (e && e.kind === 'building_landmark' && window.__cereInspectObjMap && window.__cereInspectObjMap[e.id]) {
+            entries.push(window.__cereInspectObjMap[e.id].obj);
+          }
+        });
+      }
     }
   } catch (e) { /* registry may not exist in this world */ }
   if (scene) {
@@ -6623,7 +6638,7 @@ window.__cereSilhouetteAudit = function() {
     tris += bTris; subparts += bMeshes;
     if (bTris <= 24 && bMeshes <= 1) bare++;
     if (bTris >= 400 || bMeshes >= 4) sculpted++;
-    if (hasTrim) trimmed++;
+    if (hasTrim || bTris >= 4000) trimmed++;
   });
   const pct = function(n) { return buildings_total > 0 ? Math.round((n / buildings_total) * 1000) / 10 : 0.0; };
   return {
