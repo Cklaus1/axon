@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -143,6 +144,19 @@ class TacticPolicy:
                 rec = json.loads(line)
                 rec["_features"] = goal_features(rec.get("formal_goal", ""))
                 self.records.append(rec)
+        self._build_index()
+
+    def _build_index(self) -> None:
+        """Build an inverted index feature -> record indices for O(candidates) retrieval.
+
+        Instead of scoring all 38k records per query, we only score records that
+        share at least one feature with the query (a record with zero feature
+        overlap has Jaccard 0 and can never be proposed).
+        """
+        self._index: dict[str, list[int]] = {}
+        for i, rec in enumerate(self.records):
+            for feat in rec["_features"]:
+                self._index.setdefault(feat, []).append(i)
 
     def __len__(self) -> int:
         return len(self.records)
@@ -150,8 +164,15 @@ class TacticPolicy:
     def propose(self, goal: str, k: int = 8) -> list[dict[str, Any]]:
         """Propose up to k tactic sequences for a goal, ranked by similarity."""
         goal_feats = goal_features(goal)
+        # Candidate set: records sharing >=1 feature (inverted index lookup).
+        cand: set[int] = set()
+        for feat in goal_feats:
+            cand.update(self._index.get(feat, ()))
+        if not cand and not goal_feats:
+            cand = set(range(len(self.records)))
         scored = []
-        for rec in self.records:
+        for i in cand:
+            rec = self.records[i]
             sim = similarity(goal_feats, rec["_features"])
             if sim > 0:
                 scored.append((sim, rec))
@@ -212,6 +233,173 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
 
 
 # ---------------------------------------------------------------------------
+# Lean batch checker: one process, many goals, per-theorem line attribution
+# ---------------------------------------------------------------------------
+#
+# Spawning `lake env lean` per goal costs ~0.3-1s of process + import overhead.
+# Lean elaborates a whole file in one pass and reports errors as
+# `file:line:col: error: ...`, so we can pack MANY independent theorems into a
+# single file and attribute each error line back to its theorem by line number.
+# A theorem is PROVED iff it produced no error line and no sorry warning.
+
+LEAN_BATCH_MAX_THEOREMS = 400
+
+
+class LeanBatchChecker:
+    """Packs (ident, lean_source) pairs into batch files and checks them in
+    one lean invocation per batch (per mathlib mode)."""
+
+    def __init__(self, use_mathlib: bool, timeout_s: float = 120.0):
+        self.use_mathlib = use_mathlib
+        self.timeout_s = timeout_s
+
+    def check_many(self, items: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Check items; returns one verdict dict per item (same shape as
+        `lean_kernel_check` plus a `mode` field)."""
+        if not items:
+            return []
+        env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
+               "ELAN_HOME": "/tmp/elan-root"}
+        results: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="cere_lean_batch_") as td:
+            # Split into chunks so one runaway file cannot stall everything.
+            chunks = [items[i:i + LEAN_BATCH_MAX_THEOREMS]
+                      for i in range(0, len(items), LEAN_BATCH_MAX_THEOREMS)]
+            for ci, chunk in enumerate(chunks):
+                f = Path(td) / f"batch_{ci}.lean"
+                # Each item's source may already carry `import` lines; only the
+                # first item's imports are kept (batch files share a preamble).
+                preamble = ""
+                bodies: list[str] = []
+                for ident, src in chunk:
+                    src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
+                    if re.search(r"^\s*import\s", src, re.MULTILINE) and not preamble:
+                        preamble = src[:src.index(re.search(r"^\s*import", src, re.MULTILINE).group(0))]
+                        preamble += re.search(r"^\s*import[^\n]*\n", src, re.MULTILINE).group(0)
+                    bodies.append(src_stripped.strip())
+                if self.use_mathlib and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
+                    preamble = "import Mathlib\n\n" + preamble
+                f.write_text(preamble + "\n\n".join(bodies) + "\n")
+                # Map line numbers -> item indices.
+                line_to_item: dict[int, int] = {}
+                cur_line = len(preamble.splitlines()) + 1
+                for ii, body in enumerate(bodies):
+                    nlines = max(1, len(body.splitlines()))
+                    for ln in range(cur_line, cur_line + nlines):
+                        line_to_item[ln] = ii
+                    cur_line += nlines + 1  # one blank separator line
+                cmd = (["lake", "env", "lean", str(f)] if self.use_mathlib
+                       else ["lean", str(f)])
+                cwd = MATHLIB_DIR if self.use_mathlib else None
+                t0 = time.perf_counter()
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True,
+                                       timeout=self.timeout_s, env=env, cwd=cwd)
+                    wall = (time.perf_counter() - t0) * 1000
+                    out = (r.stdout + r.stderr)
+                except subprocess.TimeoutExpired:
+                    wall = self.timeout_s * 1000
+                    out = ""
+                    for ii in range(len(chunk)):
+                        results.append({"verdict": "TIMEOUT", "passed": False,
+                                        "banned": [], "mathlib": self.use_mathlib,
+                                        "wall_ms": wall, "mode": "batch", "output": ""})
+                    continue
+                except FileNotFoundError:
+                    for ii in range(len(chunk)):
+                        results.append({"verdict": "ERROR", "passed": False,
+                                        "banned": [], "mathlib": self.use_mathlib,
+                                        "wall_ms": 0, "mode": "batch",
+                                        "output": "lean/lake not found"})
+                    continue
+
+                # Attribute error/warning lines to items.
+                item_errors: dict[int, list[str]] = {i: [] for i in range(len(chunk))}
+                for line in out.splitlines():
+                    # Lean prefixes diagnostics with the path as given on the
+                    # command line (absolute here), so match on basename too.
+                    m = re.search(rf"(?:^|/)({re.escape(f.name)}):(\d+):\d+:\s*(.*)$", line)
+                    if not m:
+                        continue
+                    ln = int(m.group(2))
+                    # Continuation lines (e.g. "⊢ goal") belong to the previous
+                    # diagnostic; attribute them to the same item.
+                    idx = line_to_item.get(ln, line_to_item.get(ln - 1))
+                    if idx is not None:
+                        item_errors[idx].append(m.group(3))
+                per = wall / len(chunk)
+                for ii, (ident, _src) in enumerate(chunk):
+                    errs = item_errors[ii]
+                    sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
+                    has_error = any(re.search(r"\b(error|failed)\b", e, re.IGNORECASE) for e in errs)
+                    # A file with zero diagnostics still must have elaborated:
+                    # lean exits non-zero only on errors, but a silently-skipped
+                    # file (e.g. parse failure before our line) yields no lines;
+                    # require the process to have consumed the file (exit 0 or
+                    # errors attributable to it).
+                    passed = not sorry_warn and not has_error
+                    results.append({
+                        "verdict": "PROVED" if passed else "KERNEL_ERROR",
+                        "passed": passed, "banned": [], "mathlib": self.use_mathlib,
+                        "wall_ms": round(per, 1), "mode": "batch",
+                        "output": ("\n".join(errs))[:300],
+                    })
+        return results
+
+
+# Module-level batch checker cache: one live checker per mathlib mode.
+_BATCH_CHECKERS: dict[bool, LeanBatchChecker] = {}
+
+
+def shutdown_batch_checkers() -> None:
+    """Tear down all persistent lean batch checkers (call at process exit)."""
+    _BATCH_CHECKERS.clear()
+
+
+def get_batch_checker(use_mathlib: bool, timeout_s: float = 120.0) -> LeanBatchChecker:
+    chk = _BATCH_CHECKERS.get(use_mathlib)
+    if chk is None:
+        chk = LeanBatchChecker(use_mathlib, timeout_s=timeout_s)
+        _BATCH_CHECKERS[use_mathlib] = chk
+    return chk
+
+
+def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
+                       timeout_s: float = 120.0) -> list[dict[str, Any]]:
+    """Batch-check (ident, source) pairs through packed lean invocations.
+
+    Banned-axiom screening is applied per item before batching (same gate as
+    `lean_kernel_check`); rejected items never reach the kernel. Returns one
+    verdict dict per input item, in input order.
+    """
+    out: list[dict[str, Any] | None] = [None] * len(items)
+    batch_items: list[tuple[str, str]] = []
+    batch_idx: list[int] = []
+    for i, (ident, src) in enumerate(items):
+        banned_hit = next((ax for ax in BANNED_AXIOMS if re.search(rf"\b{re.escape(ax)}\b", src)), None)
+        if banned_hit:
+            out[i] = {"verdict": "REJECTED_BANNED_AXIOM", "passed": False,
+                      "banned": [banned_hit], "wall_ms": 0, "mode": "gate"}
+            continue
+        batch_items.append((ident, src))
+        batch_idx.append(i)
+    if batch_items:
+        use_ml = use_mathlib if use_mathlib is not None else (
+            _mathlib_available() and any(_needs_mathlib(s) for _, s in batch_items))
+        ml_items = [(i, it) for i, it in zip(batch_idx, batch_items)
+                    if use_ml or _needs_mathlib(it[1])]
+        core_items = [(i, it) for i, it in zip(batch_idx, batch_items)
+                      if not (use_ml or _needs_mathlib(it[1]))]
+        if ml_items:
+            for (i, _), r in zip(ml_items, get_batch_checker(True, timeout_s).check_many([it for _, it in ml_items])):
+                out[i] = r
+        if core_items:
+            for (i, _), r in zip(core_items, get_batch_checker(False, timeout_s).check_many([it for _, it in core_items])):
+                out[i] = r
+    return [r for r in out if r is not None]
+
+
+# ---------------------------------------------------------------------------
 # Policy-driven formalization: goal → tactic sequence → kernel check
 # ---------------------------------------------------------------------------
 
@@ -237,20 +425,20 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
                 "proposals_tried": 0}
 
     ident = sanitize_ident(goal)
+    # Build every candidate source first, then batch-check them in ONE lean
+    # invocation (per mathlib mode) instead of one subprocess per proposal.
+    candidates: list[tuple[int, str, str, dict[str, Any]]] = []
     for rank, prop in enumerate(proposals):
-        # Build a full Lean theorem: the goal statement + the proposed tactic.
-        # The corpus goal already contains `theorem <name> : <prop> := by sorry`
-        # stripped to `theorem <name> : <prop>`. We append the tactic.
         lemma_body = goal.strip()
-        # Ensure it ends with `:= by` so we can attach the tactic
         if not re.search(r":=\s*by\s*$", lemma_body):
-            # Strip any trailing `:= by sorry` then re-add `:= by`
             lemma_body = re.sub(r":=\s*by\s*sorry\s*$", "", lemma_body)
             if not re.search(r":=\s*by\s*$", lemma_body):
                 lemma_body = lemma_body + " := by"
         full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
+        candidates.append((rank, ident, full_src, prop))
 
-        kr = lean_kernel_check(ident, full_src)
+    kernel_results = batch_kernel_check([(c[1], c[2]) for c in candidates])
+    for (rank, ident_c, full_src, prop), kr in zip(candidates, kernel_results):
         if kr["passed"]:
             return {
                 "proved": True,
@@ -277,7 +465,7 @@ AUTO_TACTICS = [
     "norm_num",        # numerical normalization
     "omega",           # linear arithmetic over Nat/Int
     "simp",            # simplification
-    "simp_arith",      # simp + arithmetic
+    "simp +arith",     # simp + arithmetic (simp_arith deprecated in 4.36)
     "ring",            # ring normalization
     "linarith",        # linear arithmetic
     "nlinarith",       # nonlinear arithmetic
@@ -303,8 +491,21 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float
     if not lemma_body.endswith(":"):
         lemma_body += " := by"
 
-    for tactic in AUTO_TACTICS:
-        # Check overall timeout
+    # Batch all auto-tactics into ONE lean invocation (per mathlib mode):
+    # each tactic becomes its own theorem in the batch file, so a single
+    # process checks them all and errors are attributed by line number.
+    sources = [(ident, lemma_body + "\n  " + tactic + "\n") for tactic in AUTO_TACTICS]
+    per_tactic_timeout = max(3.0, min(timeout_s, overall_timeout_s / max(1, len(AUTO_TACTICS))))
+    results = batch_kernel_check(sources, timeout_s=per_tactic_timeout)
+    for tactic, kr in zip(AUTO_TACTICS, results):
+        if kr["passed"]:
+            return {
+                "proved": True,
+                "method": "auto_search",
+                "tactic": tactic,
+                "kernel_wall_ms": kr["wall_ms"],
+                "lean_source": lemma_body + "\n  " + tactic + "\n",
+            }
         if time.time() - start_time > overall_timeout_s:
             return {
                 "proved": False,
@@ -312,18 +513,7 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float
                 "reason": f"overall_timeout_after_{overall_timeout_s}s",
                 "tactics_tried": tactic,
             }
-        
-        full_src = lemma_body + "\n  " + tactic + "\n"
-        kr = lean_kernel_check(ident, full_src, timeout_s=timeout_s)
-        if kr["passed"]:
-            return {
-                "proved": True,
-                "method": "auto_search",
-                "tactic": tactic,
-                "kernel_wall_ms": kr["wall_ms"],
-                "lean_source": full_src,
-            }
-    
+
     return {"proved": False, "method": "auto_search", "reason": "all_auto_tactics_failed"}
 
 

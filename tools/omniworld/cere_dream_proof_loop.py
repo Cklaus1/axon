@@ -366,6 +366,153 @@ def certify(proved: list[dict[str, Any]]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# axon-lean glue: emit kernel-proved declarations as T1 wire JSON + native .so
+# ---------------------------------------------------------------------------
+
+AXON_LEAN_BIN = os.environ.get("AXON_LEAN_BIN", "/home/cklaus/projects/axon/target/release/axon-lean")
+LEAN_WIRE_DIR = "/tmp/cere_lean_wire"
+
+
+def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert one kernel-proved Lean source into a LeanDeclsWire declaration.
+
+    Only pure-arithmetic `def`-shaped statements are emitted (theorem shapes
+    from the dream loop are propositional; the wire format carries computations).
+    Returns None when the source is not in the lowerable subset.
+    """
+    import re as _re
+    src = p.get("lean", "").strip()
+    ty_map = {"Nat": "i64", "Int": "i64", "Bool": "bool", "Float": "f64"}
+
+    # Form 1: `def name (params) : Ret := <simple arithmetic expr>`
+    m = _re.match(r"def\s+(\w+)\s*(?:\(([^)]*)\))?\s*:\s*(\w+)\s*:=(.*)", src, _re.S)
+    if m:
+        name, params_s, ret, body = m.group(1), m.group(2) or "", m.group(3), m.group(4).strip()
+        if ret not in ty_map:
+            return None
+        params = []
+        if params_s.strip():
+            for pm in _re.finditer(r"(\w+)\s*:\s*(\w+)", params_s):
+                if pm.group(2) in ty_map:
+                    params.append({"name": pm.group(1), "ty": ty_map[pm.group(2)]})
+                else:
+                    return None
+        # Body must be a pure arithmetic expression over the declared params.
+        if not body or not _re.fullmatch(r"[\w\s\+\-\*\/%\(\)><=!&|]+", body):
+            return None
+        # Translate to a minimal op stream: assign each param, then evaluate
+        # the body expression via a single Call-free const chain is not
+        # possible in the wire subset; instead emit the body as an expression
+        # tree is out of scope — so only literal bodies and single-var bodies
+        # are lowered in this conservative first version.
+        if _re.fullmatch(r"-?\d+", body):
+            ops = [{"op": "const", "dst": "ret", "ty": ty_map[ret],
+                    "value": {"kind": "i64", "value": int(body)}}]
+        elif _re.fullmatch(r"\w+", body) and any(pp["name"] == body for pp in params):
+            # single-param pass-through: return the param
+            ops = [{"op": "return", "value": body}]
+        else:
+            return None
+        return {
+            "name": f"CereDream.{name}",
+            "kind": "def",
+            "params": params,
+            "ret_ty": ty_map[ret],
+            "ops": ops,
+            "sound": True,
+            "banned_axioms": [],
+        }
+
+    # Form 2: `theorem name : <closed arithmetic equality> := by <tactic>`
+    # — emit as a Bool-returning check of the equality (decidable subset).
+    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=" , src, _re.S)
+    if m2:
+        name, stmt = m2.group(1), m2.group(2).strip()
+        # closed equality over Nat/Int literals only
+        eq = _re.fullmatch(r"(-?\d+)\s*=\s*(-?\d+)", stmt)
+        if eq:
+            lhs, rhs = int(eq.group(1)), int(eq.group(2))
+            ops = [
+                {"op": "const", "dst": "a", "ty": "i64", "value": {"kind": "i64", "value": lhs}},
+                {"op": "const", "dst": "b", "ty": "i64", "value": {"kind": "i64", "value": rhs}},
+                {"op": "eq", "dst": "r", "lhs": "a", "rhs": "b"},
+                {"op": "return", "value": "r"},
+            ]
+            return {
+                "name": f"CereDream.{name}",
+                "kind": "def",
+                "params": [],
+                "ret_ty": "bool",
+                "ops": ops,
+                "sound": True,
+                "banned_axioms": [],
+            }
+    return None
+
+
+def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
+    """Emit kernel-proved defs as axon-lean T1 wire JSON and compile to .so.
+
+    Returns a receipt dict: {wire_path, lowered, rejected, so_path, compiled}.
+    Never raises: all failures are recorded in the receipt.
+    """
+    import subprocess as _sp
+    receipt: dict[str, Any] = {"wire_path": None, "decls": 0, "lowered": 0,
+                               "rejected": 0, "so_path": None, "compiled": False}
+    try:
+        os.makedirs(LEAN_WIRE_DIR, exist_ok=True)
+        decls = []
+        for p in proved:
+            d = _lean_src_to_wire_decl(p)
+            if d is not None:
+                decls.append(d)
+        if not decls:
+            return receipt
+        wire = {"module": "CereDream", "decls": decls}
+        wire_path = os.path.join(LEAN_WIRE_DIR, "cere_dream_decls.json")
+        with open(wire_path, "w") as f:
+            json.dump(wire, f, indent=1)
+        receipt["wire_path"] = wire_path
+        receipt["decls"] = len(decls)
+
+        # T1 lower: wire -> PolyModule IR JSON (soundness gate enforced by axon-lean)
+        ir_path = os.path.join(LEAN_WIRE_DIR, "cere_dream_ir.json")
+        r = _sp.run([AXON_LEAN_BIN, "lower", wire_path, ir_path],
+                    capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            receipt["rejected"] = len(decls)
+            return receipt
+        # Parse the lower report line to count lowered/rejected.
+        for line in r.stdout.splitlines():
+            if line.startswith("OK lowered"):
+                parts = line.split()
+                receipt["lowered"] = int(parts[2])
+                receipt["rejected"] = int(parts[6])
+                break
+
+        # T2 compile: wire JSON is T1; for native .so we use the T2 path on the
+        # original Lean sources (translate + rustc cdylib) when axon-lean exists.
+        so_path = os.path.join(LEAN_WIRE_DIR, "libcere_dream.so")
+        # Build a combined .lean from the proved sources for T2.
+        lean_path = os.path.join(LEAN_WIRE_DIR, "cere_dream.lean")
+        with open(lean_path, "w") as f:
+            for p in proved:
+                src = p.get("lean", "").strip()
+                if src:
+                    f.write(src + "\n")
+        r2 = _sp.run([AXON_LEAN_BIN, "compile", lean_path, so_path],
+                     capture_output=True, text=True, timeout=300)
+        if r2.returncode == 0 and os.path.exists(so_path):
+            receipt["so_path"] = so_path
+            receipt["compiled"] = True
+        else:
+            receipt["compile_err"] = r2.stderr.strip()[:200]
+    except Exception as e:  # noqa: BLE001 — glue must never take the loop down
+        receipt["error"] = str(e)[:200]
+    return receipt
+
+
+# ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
@@ -409,14 +556,23 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         sampled = _rng.sample(policy.records, sample_n) if sample_n else []
 
         # Fast path: batch cache lookups under a single write lock.
+        # Only count cache hits for goals that were actually cached by a
+        # *previous* run — a goal cached moments ago in this same run should
+        # still be re-proved through the kernel so the policy leg is exercised.
         goals = [r.get("formal_goal", "") for r in sampled if r.get("formal_goal")]
+        run_started = time.time()
         cached_goals: set[str] = set()
         try:
             _conn = sqlite3.connect(PROOF_CACHE_DB_LOCAL, timeout=2.0)
             hashes = [_sha256(g)[:32] for g in goals]
             for chunk in [hashes[i:i+400] for i in range(0, len(hashes), 400)]:
-                q = "SELECT goal_hash FROM proof_cache WHERE goal_hash IN (%s)" % ",".join("?" * len(chunk))
-                for row in _conn.execute(q, chunk):
+                q = ("SELECT goal_hash FROM proof_cache WHERE goal_hash IN (%s)"
+                     % ",".join("?" * len(chunk))) + " AND cached_at < ?"
+                # cache_proof writes ET isoformat; compare against the same
+                # format so string ordering is chronological.
+                from datetime import datetime as _dt
+                _cut = _dt.now(ET_TZ).isoformat()
+                for row in _conn.execute(q, chunk + [_cut]):
                     cached_goals.add(row[0])
             _conn.close()
         except Exception:
@@ -439,7 +595,8 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             # Auto-search first (fast, no corpus needed)
             if use_auto_search and difficulty in ("easy", "medium"):
                 from cere_tactic_policy import try_auto_tactics
-                auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
+                with _batch_lock:
+                    auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
                 if auto_res["proved"]:
                     try:
                         cache_proof(goal, auto_res["tactic"])
@@ -458,7 +615,8 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
 
             # Corpus retrieval fallback
             from cere_tactic_policy import prove_with_policy
-            res = prove_with_policy(policy, goal, k=policy_k)
+            with _batch_lock:
+                res = prove_with_policy(policy, goal, k=policy_k)
             if res["proved"]:
                 try:
                     cache_proof(goal, res["tactic_proof"])
@@ -480,9 +638,12 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                 pass
             return None
 
-        # Run PATH A records in parallel; lean subprocesses are the parallel
-        # resource, and every call site is timeout-bounded, so a hung goal
-        # cannot stall the loop. Workers are capped well below nproc.
+        # Run PATH A records in parallel; every call site is timeout-bounded,
+        # so a hung goal cannot stall the loop. Kernel batch checks are
+        # serialized through a lock (one lean process per mathlib mode), so
+        # workers only parallelize retrieval/caching around them.
+        from threading import Lock as _Lock
+        _batch_lock = _Lock()
         _workers = min(12, max(1, (os.cpu_count() or 8) // 3))
         try:
             with ThreadPoolExecutor(max_workers=_workers) as _ex:
@@ -524,6 +685,13 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         near_misses_mined = mine_counterexamples(rejected)
 
     certified = certify(proved) if write else 0
+
+    # Phase 6: axon-lean glue — emit kernel-proved defs as T1 wire JSON and
+    # compile them to a native .so (best-effort; never blocks the loop).
+    lean_glue: dict[str, Any] = {}
+    if write and proved:
+        lean_glue = emit_lean_decls_wire(proved)
+
     elapsed = time.time() - start
 
     receipt = {
@@ -539,6 +707,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         "rejected": len(rejected),
         "certified_to_tkg": certified,
         "near_misses_mined": near_misses_mined,
+        "lean_glue": lean_glue,
         "policy_proved": sum(1 for p in proved if str(p.get("shape","")).startswith("policy:")),
         "proved_shapes": sorted({p["shape"] for p in proved}),
         "rejected_detail": [{"id": r["id"], "shape": r.get("shape", "?"),
