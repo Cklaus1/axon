@@ -2774,7 +2774,10 @@ def run_micode_first(
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
     # Uncertainty-guided parallel compute escalation from Coding/Metal Dreamer
-    if _cd_meta and _cd_meta.get("decision") == "PARALLEL_K4" and _cd_meta.get("model_status") == "ACTIVE" and not disable_auto_parallel_search and k_eff < 4:
+    # (gated: only K=4 on attempt 1 for greenfield_large/hard domains, or on attempt 2+)
+    if should_allow_dreamer_parallel_k4(
+        domain, task_class, _cd_meta, attempt=1, disable_parallel_search=disable_auto_parallel_search
+    ) and k_eff < 4:
         k_eff = 4
     use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
     if use_parallel:
@@ -2847,6 +2850,70 @@ def run_micode_first(
             if elapsed >= effective_timeout_s and attempt > 1:
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
                 break
+
+            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss
+            if attempt >= 2 and not use_parallel and should_allow_dreamer_parallel_k4(
+                domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+            ):
+                ps_res = run_parallel_test_time_search(
+                    prompt=attempt_prompt,
+                    repo=repo,
+                    verify_cmd=verify_cmd,
+                    target_files=(list(files) if files is not None else None),
+                    task_class=task_class,
+                    k_candidates=4,
+                    top_m=top_m_sandbox,
+                    max_traceback_repairs=max_traceback_repairs,
+                    graft_url=active_graft_url,
+                    timeout_s=compute_parallel_worker_timeout_s(remaining, 4),
+                    candidate_gen_fn=None,
+                    invoker_fn=invoker,
+                    diff_fn=differ,
+                    verify_fn=verifier,
+                    repair_fn=repair_fn,
+                    apply_winner_to_repo=True,
+                )
+                parallel_search_telemetry = {
+                    "k_candidates": 4,
+                    "candidates_generated": ps_res.get("candidates_generated", 0),
+                    "pruned_by_prm": ps_res.get("pruned_by_prm", 0),
+                    "sandbox_executed": ps_res.get("sandbox_executed", 0),
+                    "winner_rank": ps_res.get("winner_rank"),
+                    "timeout_s": compute_parallel_worker_timeout_s(remaining, 4),
+                    "escalated_on_attempt": attempt,
+                }
+                if ps_res.get("prescreen") is not None:
+                    cereworld_prescreen = ps_res["prescreen"]
+                if ps_res["ok"] and ps_res["winning_diff"].strip():
+                    last_diff = ps_res["winning_diff"]
+                    verify_ok = True
+                    if dual_review:
+                        review_ok, last_review_verdict, rev_data = reviewer(last_diff, verify_cmd)
+                        if review_ok:
+                            break
+                        last_review_feedback = str(
+                            rev_data.get("neon_response")
+                            or rev_data.get("local_response")
+                            or rev_data.get("error")
+                            or last_review_verdict
+                        )[:MAX_ERROR_CHARS]
+                        last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                        attempt_prompt = (
+                            f"{prompt}\n\nParallel K4 escalation passed tests but failed Dual Code Review "
+                            f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
+                        )
+                    else:
+                        review_ok = True
+                        last_review_verdict = "BYPASSED"
+                        break
+                else:
+                    last_diff = ps_res.get("winning_diff", "")
+                    last_error = ps_res.get("last_error", "parallel K4 escalation failed")[:MAX_ERROR_CHARS]
+                    attempt_prompt = (
+                        f"{prompt}\n\nAttempt {attempt-1} with parallel K4 escalation failed.\n"
+                        f"Error: {last_error}\nFix cleanly and verify."
+                    )
+                continue
 
             rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
             if files is not None:
@@ -3352,6 +3419,39 @@ def should_auto_enable_parallel_search(
     if domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS or task_class == "greenfield_large":
         return 2
     return cli_k_candidates
+
+
+def should_allow_dreamer_parallel_k4(
+    domain: str,
+    task_class: str,
+    dreamer_meta: dict[str, Any] | None,
+    *,
+    attempt: int = 1,
+    disable_parallel_search: bool = False,
+) -> bool:
+    """Gate Coding/Metal Dreamer PARALLEL_K4 escalation.
+
+    Returns True when the Dreamer guardrail recommends PARALLEL_K4 and the
+    current attempt/task context justifies a K=4 parallel search:
+
+    * Attempt 1: only for ``greenfield_large`` tasks or hard domains.
+    * Attempt >= 2: always (after a fast K=1 miss on easy tasks).
+
+    Returns False when disabled, Dreamer meta is missing/inactive, or
+    decision is not PARALLEL_K4.
+    """
+    if disable_parallel_search:
+        return False
+    if not isinstance(dreamer_meta, dict):
+        return False
+    if dreamer_meta.get("decision") != "PARALLEL_K4":
+        return False
+    if dreamer_meta.get("model_status") != "ACTIVE":
+        return False
+    if int(attempt) >= 2:
+        return True
+    # Attempt 1: only escalate for greenfield_large or hard domains
+    return bool(task_class == "greenfield_large" or domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS)
 
 
 def compute_parallel_worker_timeout_s(effective_timeout_s: int, k_candidates: int = 2) -> int:
@@ -5343,6 +5443,63 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertIn("causal_ab", receipts[0])
             self.assertEqual(receipts[0]["causal_ab"]["holdout_rate"], 0.5)
             self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
+
+    def test_dreamer_parallel_k4_gated_on_easy_surgical_edit(self) -> None:
+        """Dreamer PARALLEL_K4 is gated: no K=4 on easy surgical_edit Attempt 1."""
+        active_k4 = {"decision": "PARALLEL_K4", "model_status": "ACTIVE"}
+        # Easy domain + surgical_edit + attempt 1 -> False (keep K=1)
+        self.assertFalse(
+            should_allow_dreamer_parallel_k4(
+                "rsi_tooling", "surgical_edit", active_k4, attempt=1,
+            ),
+        )
+        # Same but attempt 2 -> True (escalate after K=1 miss)
+        self.assertTrue(
+            should_allow_dreamer_parallel_k4(
+                "rsi_tooling", "surgical_edit", active_k4, attempt=2,
+            ),
+        )
+        # Hard domain + surgical_edit + attempt 1 -> True
+        self.assertTrue(
+            should_allow_dreamer_parallel_k4(
+                "rust_compiler", "surgical_edit", active_k4, attempt=1,
+            ),
+        )
+        # Easy domain + greenfield_large + attempt 1 -> True
+        self.assertTrue(
+            should_allow_dreamer_parallel_k4(
+                "rsi_tooling", "greenfield_large", active_k4, attempt=1,
+            ),
+        )
+        # disable_parallel_search=True -> False
+        self.assertFalse(
+            should_allow_dreamer_parallel_k4(
+                "rust_compiler", "greenfield_large", active_k4,
+                attempt=2, disable_parallel_search=True,
+            ),
+        )
+        # model_status not ACTIVE -> False
+        self.assertFalse(
+            should_allow_dreamer_parallel_k4(
+                "rust_compiler", "surgical_edit",
+                {"decision": "PARALLEL_K4", "model_status": "INACTIVE"},
+                attempt=2,
+            ),
+        )
+        # decision not PARALLEL_K4 -> False
+        self.assertFalse(
+            should_allow_dreamer_parallel_k4(
+                "rust_compiler", "surgical_edit",
+                {"decision": "HARD_BLOCK", "model_status": "ACTIVE"},
+                attempt=2,
+            ),
+        )
+        # dreamer_meta is None -> False
+        self.assertFalse(
+            should_allow_dreamer_parallel_k4(
+                "rust_compiler", "greenfield_large", None, attempt=2,
+            ),
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
