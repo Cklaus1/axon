@@ -65,8 +65,14 @@ def _needs_mathlib(src: str) -> bool:
     import re as _re
     if _re.search(r"^\s*import\s", src, _re.MULTILINE):
         return False  # explicit import already present
-    # Mathlib-only markers that core Lean cannot resolve.
-    return bool(_re.search(r"ℝ|ℤ|ℚ|Real\.|Finset|Set\.|nlinarith|∑|∏|√|Real\.sqrt", src))
+    # Mathlib-only markers that core Lean cannot resolve: type/class names AND
+    # Mathlib-only tactics. Missing the tactics routed norm_num/ring/omega/etc.
+    # goals to the core server, where they are "unknown tactic" -> false fail.
+    return bool(_re.search(
+        r"ℝ|ℤ|ℚ|Real\.|Finset|Set\.|nlinarith|∑|∏|√|Real\.sqrt"
+        r"|\bnorm_num\b|\bring\b|\bomega\b|\blinarith\b|\baesop\b"
+        r"|\bsimp_arith\b|\bpolyrith\b|\btauto\b",
+        src))
 
 
 def _sha256(s: str) -> str:
@@ -304,7 +310,7 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
     # Ensure Mathlib is imported when in Mathlib mode.
     work = src
     if use_mathlib and not re.search(r"^\s*import\s", work, re.MULTILINE):
-        work = "import Mathlib\n\n" + work
+        work = "import Mathlib.Tactic\n\n" + work
     with tempfile.TemporaryDirectory() as td:
         f = Path(td) / "candidate.lean"
         f.write_text(work)
@@ -368,7 +374,7 @@ class LeanBatchChecker:
         # it for every batch, and we write batch files to a STABLE directory
         # (not a fresh TemporaryDirectory) so lean's olean cache and the
         # filesystem cache stay warm across invocations.
-        self._mathlib_preamble = "import Mathlib\n\n" if use_mathlib else ""
+        self._mathlib_preamble = "import Mathlib.Tactic\n\n" if use_mathlib else ""
         self._batch_dir = Path(os.environ.get("CERE_LEAN_BATCH_DIR", "/tmp/cere_lean_batches"))
         self._batch_dir.mkdir(parents=True, exist_ok=True)
 
@@ -403,7 +409,7 @@ class LeanBatchChecker:
                     any_import = True
                 bodies.append(src_stripped.strip())
             if (self.use_mathlib or any_import) and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
-                preamble = "import Mathlib\n\n" + preamble
+                preamble = "import Mathlib.Tactic\n\n" + preamble
             f.write_text(preamble + "\n\n".join(bodies) + "\n")
             # Map line numbers -> item indices.
             line_to_item: dict[int, int] = {}
@@ -900,7 +906,7 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
                                is_shard: bool = False) -> list[dict[str, Any]]:
     """Body of server_batch_check, run while holding the mode's server lock."""
     # Build the combined file: shared preamble + unique-named bodies.
-    preamble = "import Mathlib\n\n" if use_mathlib else ""
+    preamble = "import Mathlib.Tactic\n\n" if use_mathlib else ""
     bodies: list[str] = []
     idents: list[str] = []
     for ident, src in items:
@@ -918,8 +924,12 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
         idents.append(uname)
     content = preamble + "\n\n".join(bodies) + "\n"
     # Line map: theorem line -> item index.
+    # Line map is 0-BASED to match LSP diagnostics (range.start.line is 0-based).
+    # A previous 1-based map plus an ln+1/ln+2 lookup was off by one+ on
+    # multi-line files, misattributing diagnostics (a false goal could be
+    # charged to a neighboring proved item -> whole batch read PROVED).
     line_to_item: dict[int, int] = {}
-    cur = len(preamble.splitlines()) + 1
+    cur = len(preamble.splitlines())  # 0-based: first body line index
     for ii, body in enumerate(bodies):
         nlines = max(1, len(body.splitlines()))
         for ln in range(cur, cur + nlines):
@@ -969,8 +979,16 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
         ln = (rng.get("start", {}) or {}).get("line")
         if ln is None:
             continue
-        # LSP lines are 0-based; our map is 1-based.
-        idx = line_to_item.get(ln + 1, line_to_item.get(ln + 2))
+        # LSP lines are 0-based and the map is now 0-based: look up ln
+        # directly. A diagnostic's reported line can be the START of a
+        # multi-line error range, so also scan a small forward window to find
+        # the item that owns the range (never charge it to a later item).
+        idx = line_to_item.get(ln)
+        if idx is None:
+            for probe in range(ln + 1, min(ln + 6, max(line_to_item) + 1)):
+                if probe in line_to_item:
+                    idx = line_to_item[probe]
+                    break
         if idx is not None:
             item_errors[idx].append(d.get("message", ""))
     per = wall / len(items)
@@ -985,7 +1003,15 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
     for ii in range(len(items)):
         errs = item_errors[ii]
         sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
-        has_error = any(re.search(r"\b(error|failed)\b", e, re.IGNORECASE) for e in errs)
+        # Lean signals a FAILED proof via diagnostics like "unknown tactic",
+        # "unsolved goals", "tactic failed", "type mismatch" — none of which
+        # contain the word "error"/"failed" as a standalone token in all cases
+        # ("unknown tactic" and "unsolved goals" do not). The old regex
+        # \b(error|failed)\b missed them and marked unproved goals PROVED.
+        # Treat ANY diagnostic attributed to an item as a failure signal,
+        # since the server only publishes diagnostics for problems; a fully
+        # proved file yields zero diagnostics for that item.
+        has_error = bool(errs)
         passed = not sorry_warn and not has_error
         results.append({
             "verdict": "PROVED" if passed else "KERNEL_ERROR",
