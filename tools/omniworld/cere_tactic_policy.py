@@ -292,18 +292,25 @@ class LeanBatchChecker:
                        else ["lean", str(f)])
                 cwd = MATHLIB_DIR if self.use_mathlib else None
                 t0 = time.perf_counter()
+                exit_code = 0
                 try:
                     r = subprocess.run(cmd, capture_output=True, text=True,
                                        timeout=self.timeout_s, env=env, cwd=cwd)
                     wall = (time.perf_counter() - t0) * 1000
                     out = (r.stdout + r.stderr)
+                    exit_code = r.returncode
                 except subprocess.TimeoutExpired:
                     wall = self.timeout_s * 1000
                     out = ""
+                    exit_code = -1
                     for ii in range(len(chunk)):
                         results.append({"verdict": "TIMEOUT", "passed": False,
                                         "banned": [], "mathlib": self.use_mathlib,
                                         "wall_ms": wall, "mode": "batch", "output": ""})
+                    record_telemetry({"kind": "invocation", "mode": "batch",
+                                      "items": len(chunk), "wall_ms": round(wall, 1),
+                                      "verdict": "TIMEOUT", "exit_code": exit_code,
+                                      "mathlib": self.use_mathlib, "method": "batch_kernel"})
                     continue
                 except FileNotFoundError:
                     for ii in range(len(chunk)):
@@ -313,7 +320,9 @@ class LeanBatchChecker:
                                         "output": "lean/lake not found"})
                     continue
 
-                # Attribute error/warning lines to items.
+                # Attribute error/warning lines to items. Lean writes
+                # diagnostics to *stdout* (not stderr), so `out` must include
+                # both streams (it does: stdout + stderr concatenated).
                 item_errors: dict[int, list[str]] = {i: [] for i in range(len(chunk))}
                 for line in out.splitlines():
                     # Lean prefixes diagnostics with the path as given on the
@@ -328,6 +337,26 @@ class LeanBatchChecker:
                     if idx is not None:
                         item_errors[idx].append(m.group(3))
                 per = wall / len(chunk)
+                # Telemetry: one invocation event per batch file. A batch whose
+                # process exited 0 with zero diagnostics is a clean run; error
+                # lines are expected (unproved goals), so only exit-code/duration
+                # signal a problem here.
+                n_err_items = sum(1 for errs in item_errors.values() if errs)
+                record_telemetry({"kind": "invocation", "mode": "batch",
+                                  "items": len(chunk), "wall_ms": round(wall, 1),
+                                  "per_item_ms": round(per, 1),
+                                  # Lean exits 1 when ANY item in the batch has
+                                  # an error, so per-batch "ERRORS" is normal for
+                                  # mixed batches; the useful signal is the error
+                                  # ratio + duration. Only a batch that exits
+                                  # nonzero with NO attributable error lines is
+                                  # truly DIRTY (silent failure / parse loss).
+                                  "verdict": "CLEAN" if exit_code == 0 and not n_err_items
+                                             else ("DIRTY" if exit_code != 0 and not n_err_items
+                                                   else "ERRORS"),
+                                  "exit_code": exit_code,
+                                  "error_items": n_err_items,
+                                  "mathlib": self.use_mathlib, "method": "batch_kernel"})
                 for ii, (ident, _src) in enumerate(chunk):
                     errs = item_errors[ii]
                     sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
@@ -362,6 +391,68 @@ def get_batch_checker(use_mathlib: bool, timeout_s: float = 120.0) -> LeanBatchC
         chk = LeanBatchChecker(use_mathlib, timeout_s=timeout_s)
         _BATCH_CHECKERS[use_mathlib] = chk
     return chk
+
+
+# ---------------------------------------------------------------------------
+# Lean telemetry: per-invocation and aggregate kernel-check performance.
+# Backed by /tmp/cere_lean_telemetry.jsonl (append-only, never blocks).
+# ---------------------------------------------------------------------------
+
+LEAN_TELEMETRY_PATH = os.environ.get("CERE_LEAN_TELEMETRY", "/tmp/cere_lean_telemetry.jsonl")
+
+
+def record_telemetry(event: dict[str, Any]) -> None:
+    """Append one telemetry event; silent on failure (telemetry never blocks)."""
+    try:
+        event = {"ts": datetime.now(ET_TZ).isoformat(), **event}
+        with open(LEAN_TELEMETRY_PATH, "a") as f:
+            f.write(json.dumps(event) + "\n")
+    except Exception:
+        pass
+
+
+def get_telemetry_summary() -> dict[str, Any]:
+    """Aggregate the telemetry log: invocation counts, wall-time percentiles,
+    verdict mix, and throughput. Returns {} when no data exists yet."""
+    path = Path(LEAN_TELEMETRY_PATH)
+    if not path.exists():
+        return {}
+    invocations: list[dict[str, Any]] = []
+    verdicts: dict[str, int] = {}
+    methods: dict[str, int] = {}
+    try:
+        for line in path.read_text().splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("kind") == "invocation":
+                invocations.append(ev)
+                v = ev.get("verdict", "?")
+                verdicts[v] = verdicts.get(v, 0) + 1
+                m = ev.get("method", "?")
+                methods[m] = methods.get(m, 0) + 1
+    except Exception:
+        return {}
+    if not invocations:
+        return {"invocations": 0}
+    walls = sorted(ev.get("wall_ms", 0) for ev in invocations)
+    items = sum(ev.get("items", 0) for ev in invocations)
+    n = len(walls)
+    def pct(p: float) -> float:
+        return round(walls[min(n - 1, int(p * n))], 1)
+    total_wall = sum(walls)
+    return {
+        "invocations": n,
+        "items_checked": items,
+        "wall_ms": {"p50": pct(0.5), "p90": pct(0.9), "p99": pct(0.99), "max": round(walls[-1], 1)},
+        "total_wall_s": round(total_wall / 1000, 2),
+        "items_per_s": round(items / (total_wall / 1000), 1) if total_wall > 0 else 0,
+        "verdicts": verdicts,
+        "methods": methods,
+        "mathlib_invocations": sum(1 for ev in invocations if ev.get("mathlib")),
+        "telemetry_path": str(path),
+    }
 
 
 def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
@@ -429,13 +520,16 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
     # invocation (per mathlib mode) instead of one subprocess per proposal.
     candidates: list[tuple[int, str, str, dict[str, Any]]] = []
     for rank, prop in enumerate(proposals):
+        # Unique ident per proposal: duplicate theorem names in one batch file
+        # are a hard Lean error and would poison the whole batch.
+        prop_ident = f"{ident}__p{rank}_{_sha256(prop['tactic_proof'])[:6]}"
         lemma_body = goal.strip()
         if not re.search(r":=\s*by\s*$", lemma_body):
             lemma_body = re.sub(r":=\s*by\s*sorry\s*$", "", lemma_body)
             if not re.search(r":=\s*by\s*$", lemma_body):
                 lemma_body = lemma_body + " := by"
         full_src = lemma_body + "\n  " + prop["tactic_proof"] + "\n"
-        candidates.append((rank, ident, full_src, prop))
+        candidates.append((rank, prop_ident, full_src, prop))
 
     kernel_results = batch_kernel_check([(c[1], c[2]) for c in candidates])
     for (rank, ident_c, full_src, prop), kr in zip(candidates, kernel_results):
@@ -494,7 +588,13 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float
     # Batch all auto-tactics into ONE lean invocation (per mathlib mode):
     # each tactic becomes its own theorem in the batch file, so a single
     # process checks them all and errors are attributed by line number.
-    sources = [(ident, lemma_body + "\n  " + tactic + "\n") for tactic in AUTO_TACTICS]
+    # Each tactic gets a UNIQUE ident (`<ident>__<n>_<tactic>`): reusing the
+    # same theorem name in one batch file is a duplicate-declaration error in
+    # Lean and poisons every item in the batch.
+    sources = [
+        (f"{ident}__{ti}_{re.sub(r'[^A-Za-z0-9_]', '_', tactic)}", lemma_body + "\n  " + tactic + "\n")
+        for ti, tactic in enumerate(AUTO_TACTICS)
+    ]
     per_tactic_timeout = max(3.0, min(timeout_s, overall_timeout_s / max(1, len(AUTO_TACTICS))))
     results = batch_kernel_check(sources, timeout_s=per_tactic_timeout)
     for tactic, kr in zip(AUTO_TACTICS, results):

@@ -8,7 +8,34 @@
 
 use std::path::PathBuf;
 
+use std::io::Write;
+use std::time::Instant;
+
 use axon_lean::{lower_lean_decls_json, translate_lean_to_rust};
+
+/// Append-only telemetry log for axon-lean operations (JSONL).
+const TELEMETRY_PATH: &str = "/tmp/axon_lean_telemetry.jsonl";
+
+fn telemetry(event: serde_json::Value) {
+    if let Ok(line) = serde_json::to_string(&event) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(TELEMETRY_PATH)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+fn now_iso() -> String {
+    // Cheap UTC timestamp without extra deps.
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|x| x.as_secs())
+        .unwrap_or(0);
+    format!("epoch_{d}")
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,12 +60,23 @@ fn main() {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "lean_mod".into())
             });
+            let t0 = Instant::now();
             match translate_lean_to_rust(&src, &module) {
                 Ok(rust) => {
                     std::fs::write(&rest[1], rust).expect("write rust file");
+                    telemetry(serde_json::json!({
+                        "ts": now_iso(), "op": "translate", "status": "ok",
+                        "wall_ms": t0.elapsed().as_secs_f64() * 1000.0,
+                        "src": rest[0], "out": rest[1],
+                    }));
                     println!("OK translated {} -> {}", rest[0], rest[1]);
                 }
                 Err(e) => {
+                    telemetry(serde_json::json!({
+                        "ts": now_iso(), "op": "translate", "status": "err",
+                        "wall_ms": t0.elapsed().as_secs_f64() * 1000.0,
+                        "src": rest[0], "error": e.to_string(),
+                    }));
                     eprintln!("T2 translation failed: {e}");
                     std::process::exit(1);
                 }
@@ -50,9 +88,17 @@ fn main() {
                 eprintln!("usage: axon-lean lower <decls.json> <out_ir.json>");
                 std::process::exit(2);
             }
+            let t0 = Instant::now();
             let json = std::fs::read_to_string(&rest[0]).expect("read wire json");
             let (module, report) = lower_lean_decls_json(&json).expect("lower");
             std::fs::write(&rest[1], module.to_json_pretty().expect("to_json")).expect("write ir");
+            telemetry(serde_json::json!({
+                "ts": now_iso(), "op": "lower", "status": "ok",
+                "wall_ms": t0.elapsed().as_secs_f64() * 1000.0,
+                "decls": report.lowered.len(),
+                "rejected_unsound": report.rejected_unsound.len(),
+                "skipped": report.skipped.len(),
+            }));
             println!(
                 "OK lowered {} decls, rejected {} unsound, skipped {}",
                 report.lowered.len(),
@@ -111,6 +157,7 @@ fn main() {
                 cache_dir: work.join("cache"),
                 ..Default::default()
             };
+            let t0 = Instant::now();
             let so_path = std::path::Path::new(&rest[1]);
             // Fast path: rustc cdylib directly (no cargo metadata pass).
             let status = std::process::Command::new("rustc")
@@ -119,6 +166,12 @@ fn main() {
                 .arg(&rs_path)
                 .status()
                 .expect("run rustc cdylib");
+            let wall = t0.elapsed().as_secs_f64() * 1000.0;
+            telemetry(serde_json::json!({
+                "ts": now_iso(), "op": "compile",
+                "status": if status.success() { "ok" } else { "err" },
+                "wall_ms": wall, "src": rest[0], "out": rest[1],
+            }));
             if !status.success() {
                 eprintln!("rustc cdylib failed");
                 std::process::exit(1);
@@ -133,6 +186,29 @@ fn main() {
                 println!("receipt: {}", receipt.output_path.display());
             }
             println!("OK compiled Lean -> native: {} (shared lib: {})", rest[1], so_path.display());
+        }
+        "telemetry" => {
+            // telemetry [path] — aggregate /tmp/axon_lean_telemetry.jsonl
+            let path = rest.first().cloned().unwrap_or_else(|| TELEMETRY_PATH.to_string());
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut ops: std::collections::BTreeMap<String, (u64, f64)> = Default::default();
+            for line in content.lines() {
+                if let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) {
+                    let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+                    let wall = ev.get("wall_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let e = ops.entry(op).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += wall;
+                }
+            }
+            if ops.is_empty() {
+                println!("no telemetry yet at {path}");
+            } else {
+                println!("axon-lean telemetry ({path}):");
+                for (op, (n, total)) in ops {
+                    println!("  {op}: {n} ops, total {:.1} ms, avg {:.1} ms", total, total / n as f64);
+                }
+            }
         }
         other => {
             eprintln!("unknown subcommand: {other}");
