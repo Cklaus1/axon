@@ -35,6 +35,26 @@ SCHEMA = "axon.cere.tactic_policy/1"
 LEAN_BIN_DIR = "/tmp/elan-root/bin"
 BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
 DEFAULT_CORPUS = "/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactics_sft.jsonl"
+# Mathlib-aware verification: 75.3% of the Lean-Workbook SFT corpus uses Mathlib
+# (ℝ, Set, Finset, nlinarith, Real.sqrt). We run `lake env lean` inside the built
+# Mathlib4 project so those goals resolve; falls back to core Lean if absent.
+MATHLIB_DIR = "/tmp/mathlib4"
+
+
+def _mathlib_available() -> bool:
+    """True iff the Mathlib4 build directory + its olean cache exist."""
+    from pathlib import Path as _P
+    return (_P(MATHLIB_DIR) / "lake-manifest.json").exists() and (
+        _P(MATHLIB_DIR) / ".lake" / "build" / "lib" / "lean").exists()
+
+
+def _needs_mathlib(src: str) -> bool:
+    """Heuristic: does this source reference Mathlib-only definitions?"""
+    import re as _re
+    if _re.search(r"^\s*import\s", src, _re.MULTILINE):
+        return False  # explicit import already present
+    # Mathlib-only markers that core Lean cannot resolve.
+    return bool(_re.search(r"ℝ|ℤ|ℚ|Real\.|Finset|Set\.|nlinarith|∑|∏|√|Real\.sqrt", src))
 
 
 def _sha256(s: str) -> str:
@@ -141,32 +161,47 @@ class TacticPolicy:
 # Lean kernel verification
 # ---------------------------------------------------------------------------
 
-def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0) -> dict[str, Any]:
+def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
+                      use_mathlib: bool | None = None) -> dict[str, Any]:
     import os
     for ax in BANNED_AXIOMS:
         if re.search(rf"\b{re.escape(ax)}\b", src):
             return {"verdict": "REJECTED_BANNED_AXIOM", "passed": False, "banned": [ax], "wall_ms": 0}
+    if use_mathlib is None:
+        use_mathlib = _mathlib_available() and _needs_mathlib(src)
+    # Ensure Mathlib is imported when in Mathlib mode.
+    work = src
+    if use_mathlib and not re.search(r"^\s*import\s", work, re.MULTILINE):
+        work = "import Mathlib\n\n" + work
     with tempfile.TemporaryDirectory() as td:
         f = Path(td) / "candidate.lean"
-        f.write_text(src)
+        f.write_text(work)
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
                "ELAN_HOME": "/tmp/elan-root"}
         t0 = time.perf_counter()
         try:
-            r = subprocess.run(["lean", str(f)], capture_output=True, text=True,
-                               timeout=timeout_s, env=env)
+            if use_mathlib:
+                cmd = ["lake", "env", "lean", str(f)]
+                cwd = MATHLIB_DIR
+            else:
+                cmd = ["lean", str(f)]
+                cwd = None
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=timeout_s, env=env, cwd=cwd)
             wall = (time.perf_counter() - t0) * 1000
             out = (r.stdout + r.stderr).strip()
             sorry_warn = "uses 'sorry'" in out or "contains sorry" in out
             passed = r.returncode == 0 and not sorry_warn
             return {"verdict": "PROVED" if passed else "KERNEL_ERROR",
-                    "passed": passed, "banned": [], "wall_ms": round(wall, 1),
-                    "output": out[:300]}
+                    "passed": passed, "banned": [], "mathlib": use_mathlib,
+                    "wall_ms": round(wall, 1), "output": out[:300]}
         except subprocess.TimeoutExpired:
-            return {"verdict": "TIMEOUT", "passed": False, "banned": [], "wall_ms": timeout_s * 1000}
+            return {"verdict": "TIMEOUT", "passed": False, "banned": [],
+                    "mathlib": use_mathlib, "wall_ms": timeout_s * 1000}
         except FileNotFoundError:
-            return {"verdict": "ERROR", "passed": False, "banned": [], "wall_ms": 0,
-                    "output": f"lean not found at {LEAN_BIN_DIR}"}
+            return {"verdict": "ERROR", "passed": False, "banned": [],
+                    "mathlib": use_mathlib, "wall_ms": 0,
+                    "output": f"lean/lake not found (mathlib={use_mathlib})"}
 
 
 # ---------------------------------------------------------------------------

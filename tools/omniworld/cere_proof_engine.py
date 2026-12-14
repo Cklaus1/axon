@@ -31,7 +31,17 @@ ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.cere.proof_engine/1"
 BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
 LEAN_BIN_DIR = "/tmp/elan-root/bin"
+# Mathlib-aware verification: run `lake env lean` inside the built Mathlib4
+# project so goals using ℝ, Finset, nlinarith, Real.sqrt etc. resolve. When
+# Mathlib is absent (fresh boot — /tmp is tmpfs) we fall back to bare core Lean.
+MATHLIB_DIR = "/tmp/mathlib4"
 CITB_RECEIPTS = Path("/mnt/nas/Models/cere-intelligence-library/citb_receipts")
+
+
+def _mathlib_available() -> bool:
+    """True iff the Mathlib4 build directory + its lean binary exist."""
+    return (Path(MATHLIB_DIR) / "lake-manifest.json").exists() and (
+        Path(MATHLIB_DIR) / ".lake" / "build" / "lib" / "lean").exists()
 
 
 def _sha256(s: str) -> str:
@@ -56,10 +66,16 @@ def detect_banned_axioms(source: str) -> list[str]:
     return found
 
 
-def lean_kernel_check(theorem_name: str, lean_source: str, timeout_s: float = 30.0) -> dict[str, Any]:
+def lean_kernel_check(theorem_name: str, lean_source: str, timeout_s: float = 30.0,
+                      use_mathlib: bool | None = None) -> dict[str, Any]:
     """Run the Lean 4 kernel on a theorem source. Returns a verdict dict.
 
     verdict: PROVED | REJECTED_BANNED_AXIOM | KERNEL_ERROR | TIMEOUT
+
+    When `use_mathlib` is True (or auto-detected via _mathlib_available), the
+    source is checked with `lake env lean` inside MATHLIB_DIR so Mathlib
+    definitions resolve; the source is prefixed with `import Mathlib` unless it
+    already imports something. Otherwise bare core `lean` is used.
     """
     banned = detect_banned_axioms(lean_source)
     if banned:
@@ -70,16 +86,31 @@ def lean_kernel_check(theorem_name: str, lean_source: str, timeout_s: float = 30
             "kernel_output": "",
         }
 
+    if use_mathlib is None:
+        use_mathlib = _mathlib_available()
+
+    # For Mathlib mode, ensure the source imports Mathlib.
+    src = lean_source
+    if use_mathlib and not re.search(r"^\s*import\s", src, re.MULTILINE):
+        src = "import Mathlib\n\n" + src
+
     with tempfile.TemporaryDirectory() as td:
         lean_file = Path(td) / "candidate.lean"
-        lean_file.write_text(lean_source)
+        lean_file.write_text(src)
         env_path = f"{LEAN_BIN_DIR}:" + __import__("os").environ.get("PATH", "")
+        env = {**__import__("os").environ, "PATH": env_path, "ELAN_HOME": "/tmp/elan-root"}
         t0 = time.perf_counter()
         try:
+            if use_mathlib:
+                # `lake env lean` sets up LEAN_PATH to the Mathlib .olean cache.
+                cmd = ["lake", "env", "lean", str(lean_file)]
+                cwd = MATHLIB_DIR
+            else:
+                cmd = ["lean", str(lean_file)]
+                cwd = None
             result = subprocess.run(
-                ["lean", str(lean_file)],
-                capture_output=True, text=True, timeout=timeout_s,
-                env={**__import__("os").environ, "PATH": env_path, "ELAN_HOME": "/tmp/elan-root"},
+                cmd, capture_output=True, text=True, timeout=timeout_s,
+                env=env, cwd=cwd,
             )
             wall_ms = (time.perf_counter() - t0) * 1000.0
             out = (result.stdout + result.stderr).strip()
@@ -96,15 +127,18 @@ def lean_kernel_check(theorem_name: str, lean_source: str, timeout_s: float = 30
                 "verdict": verdict,
                 "passed": passed,
                 "banned_axioms_found": [],
+                "mathlib": use_mathlib,
                 "kernel_output": out[:500],
                 "wall_ms": round(wall_ms, 2),
             }
         except subprocess.TimeoutExpired:
             return {"verdict": "TIMEOUT", "passed": False,
-                    "banned_axioms_found": [], "kernel_output": "", "wall_ms": timeout_s * 1000}
+                    "banned_axioms_found": [], "mathlib": use_mathlib,
+                    "kernel_output": "", "wall_ms": timeout_s * 1000}
         except FileNotFoundError:
             return {"verdict": "ERROR", "passed": False,
-                    "banned_axioms_found": [], "kernel_output": f"lean not found at {LEAN_BIN_DIR}",
+                    "banned_axioms_found": [], "mathlib": use_mathlib,
+                    "kernel_output": f"lean/lake not found (mathlib={use_mathlib})",
                     "wall_ms": 0}
 
 
@@ -155,6 +189,21 @@ GRACEFUL_SEED_GOALS = [
             "  intro _ _ _ _\n  trivial\n"
         ),
         "note": "Injectivity of a graceful labeling (trivially true fragment).",
+    },
+    {
+        "candidate_id": "mathlib_real_sqrt_le",
+        "lean_goal": (
+            "theorem mathlib_real_sqrt_le (a b : ℝ) (ha : 0 ≤ a) (hb : 0 ≤ b) :\n"
+            "    Real.sqrt (a * b) ≤ (a + b) / 2 := by\n"
+            "  have h1 : a * b ≤ (a + b) ^ 2 / 4 := by\n"
+            "    nlinarith [sq_nonneg (a - b)]\n"
+            "  calc\n"
+            "    Real.sqrt (a * b) ≤ Real.sqrt ((a + b) ^ 2 / 4) := Real.sqrt_le_sqrt h1\n"
+            "    _ = (a + b) / 2 := by\n"
+            "      rw [Real.sqrt_eq_iff_eq_sq (by nlinarith) (by nlinarith)]\n"
+            "      nlinarith\n"
+        ),
+        "note": "Mathlib-dependent AM-GM fragment (ℝ, Real.sqrt, nlinarith) — needs Mathlib.",
     },
 ]
 
