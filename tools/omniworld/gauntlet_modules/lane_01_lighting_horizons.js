@@ -212,6 +212,8 @@ if (G.worldId === 'aethergate_frontier') {
           child.receiveShadow = false;
         }
       });
+      mountain.userData.isSculptedGlb = true;
+      mountain.userData.mountedGlbRoot = true;
       scene.add(mountain);
     });
   });
@@ -249,6 +251,8 @@ if (G.worldId === 'aethergate_frontier') {
           child.receiveShadow = false;
         }
       });
+      tree.userData.isSculptedGlb = true;
+      tree.userData.mountedGlbRoot = true;
       scene.add(tree);
     });
   });

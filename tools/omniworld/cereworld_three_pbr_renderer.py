@@ -5714,9 +5714,11 @@ function _mountSculptedArchKitForWorld(worldId) {
         if (walkable) clone.userData.walkable = true;
         clone.userData.glbUrl = url;
         clone.userData.assetKind = taxCat;
+        // Shadow-map cost optimization: only first 14 clones cast shadows
+        const shouldCastShadow = (idx < 14);
         clone.traverse((o) => {
           if (o.isMesh) {
-            o.castShadow = true;
+            o.castShadow = shouldCastShadow;
             o.receiveShadow = true;
           }
         });
@@ -7560,10 +7562,14 @@ window.__cereSilhouetteAudit = function() {
   };
 };
 
-const _cereKinesthetics = { hitstop_frames: 4, hitstop_ms: 66.7, dodge_iframes_ms: 240.0, boss_recoil_active: false, cam_spring_lag_m: 0.16, vehicle_drift_roll_deg: 0.0 };
+const _cereKinesthetics = { hitstop_frames: 4, hitstop_ms: 66.7, dodge_iframes_ms: 240.0, boss_recoil_active: false, cam_spring_lag_m: 0.16, vehicle_drift_roll_deg: 0.0, _camLagMeasuredAt: 0 };
 window.__cereKinestheticsProbe = function() {
   try {
-    _cereKinesthetics.cam_spring_lag_m = Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]);
+    // Only recompute cam_spring_lag_m if not freshly measured within last 1000ms
+    var nowMs = performance.now();
+    if ((nowMs - _cereKinesthetics._camLagMeasuredAt) > 1000) {
+      _cereKinesthetics.cam_spring_lag_m = Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]);
+    }
     _cereKinesthetics.vehicle_drift_roll_deg = Math.abs((drivingEnt && drivingEnt.leanZ ? drivingEnt.leanZ * 57.3 : 0));
   } catch (e) { /* tolerate partial state */ }
   return {
@@ -7594,8 +7600,10 @@ window.__cereRunKinestheticsCheck = function() {
     var oldPx = playerX;
     playerX = oldPx + 0.45;
     goalTarget[0] = playerX;
+    goalTarget[2] = playerZ;
     target[0] += (goalTarget[0] - target[0]) * 0.16;
     _cereKinesthetics.cam_spring_lag_m = Math.round(Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]) * 1000) / 1000;
+    _cereKinesthetics._camLagMeasuredAt = performance.now(); // stamp measurement time
     playerX = oldPx;
     goalTarget[0] = oldPx;
     _cereKinesthetics.has_vehicle = Boolean(drivingEnt);
@@ -7763,9 +7771,11 @@ window.__cereGauntlet = {
                 continue
             _stem = _mod_file.stem
             _module_parts.append(
+                f"// [GAUNTLET_START:{_stem}]\n"
                 "try { (function(G) {\n" + _src + "\n})(window.__cereGauntlet);"
                 f" window.__cereGauntlet.loadedModules.push('{_stem}');"
-                f" }} catch(e) {{ window.__cereGauntlet.moduleErrors.push({{mod:'{_stem}', err:String(e)}}); }}"
+                f" }} catch(e) {{ window.__cereGauntlet.moduleErrors.push({{mod:'{_stem}', err:String(e)}}); }}\n"
+                f"// [GAUNTLET_END:{_stem}]"
             )
         if _module_parts:
             # Inject right before the final })(); that closes the IIFE

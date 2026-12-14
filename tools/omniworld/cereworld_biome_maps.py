@@ -1867,6 +1867,53 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
   puddle.position.set(24, pgy + 0.05, 22);
   puddle.userData.isUtilitySurface = true;
   root.add(puddle);
+
+  // Wave 4E: Instanced micro-clutter ground pebbles/petals/sparks (600 instances, 1 draw call)
+  const clutterGeo = new THREE.CircleGeometry(0.14, 5);
+  const clutterMat = new THREE.MeshStandardMaterial({ color: pal.clutter, roughness: 0.85, metalness: 0.05 });
+  const clutterInst = new THREE.InstancedMesh(clutterGeo, clutterMat, 600);
+  clutterInst.name = 'BiomeGroundClutterInstanced';
+  clutterInst.castShadow = false;
+  clutterInst.receiveShadow = false;
+  clutterInst.userData.isUtilitySurface = true;
+  clutterInst.userData.taxCategory = 'street_clutter';
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < 600; i++) {
+    const a = (i / 600) * Math.PI * 2 + (i % 7) * 0.09;
+    const r = 8 + ((i * 41) % 100) / 100 * 52;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(x, z) : 0;
+    dummy.position.set(x, gy + 0.02, z);
+    dummy.rotation.x = -Math.PI / 2;
+    dummy.rotation.z = (i * 0.37) % (Math.PI * 2);
+    const sc = 0.7 + ((i * 23) % 100) / 100 * 0.6;
+    dummy.scale.set(sc, sc, sc);
+    dummy.updateMatrix();
+    clutterInst.setMatrixAt(i, dummy.matrix);
+  }
+  clutterInst.instanceMatrix.needsUpdate = true;
+  root.add(clutterInst);
+
+  // Wave 4E: Ambient drifting pollen/dust/mist particles for clear-weather outdoor worlds
+  if (theme === 'high_fantasy' || theme === 'modern_racing' || theme === 'zen_historical') {
+    const driftCount = 400;
+    const driftGeo = new THREE.BufferGeometry();
+    const driftPos = new Float32Array(driftCount * 3);
+    for (let i = 0; i < driftCount; i++) {
+      driftPos[i * 3] = (Math.random() - 0.5) * 120;
+      driftPos[i * 3 + 1] = 1 + Math.random() * 25;
+      driftPos[i * 3 + 2] = (Math.random() - 0.5) * 120;
+    }
+    driftGeo.setAttribute('position', new THREE.BufferAttribute(driftPos, 3));
+    const driftMat = new THREE.PointsMaterial({ size: 0.08, color: pal.accent, transparent: true, opacity: 0.15, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true });
+    const driftPoints = new THREE.Points(driftGeo, driftMat);
+    driftPoints.name = 'BiomeAmbientDrift';
+    driftPoints.userData.isUtilitySurface = true;
+    root.add(driftPoints);
+    // Store reference for telemetry detection
+    if (typeof window !== 'undefined') window._cereAmbientDrift = driftPoints;
+  }
 }
 
 export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeId, fantasyRefs){
