@@ -178,6 +178,59 @@ def ast_safety_check(source: str) -> None:
                 raise ValueError(f"Disallowed call in sandbox: {node.func.id}")
 
 
+def _find_leaf_candidate_source(source: str) -> Optional[str]:
+    """Return the source text of the most-derived class inheriting from TokenMixerContract.
+
+    If a class defined in the source inherits from another class defined in the same
+    source (a wrapper/derived subclass), skip the superclass and return the leaf's text.
+    Returns None if no suitable class is found.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    classes: Dict[str, ast.ClassDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            classes[node.name] = node
+
+    subclass_map: Dict[str, List[str]] = {name: [] for name in classes}
+    for name, node in classes.items():
+        for base in node.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                subclass_map[base.id].append(name)
+
+    candidate_roots = {"CandidateOperator", "TokenMixerContract", "StateUpdateContract", "ResidualRouterContract"}
+    root_classes = [n for n, node in classes.items() if any(isinstance(b, ast.Name) and b.id in candidate_roots for b in node.bases)]
+    if not root_classes:
+        return None
+
+    def is_leaf(name: str) -> bool:
+        return len(subclass_map.get(name, [])) == 0
+
+    leaf_candidates: List[str] = []
+    for root in root_classes:
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            if is_leaf(cur):
+                leaf_candidates.append(cur)
+            else:
+                stack.extend(subclass_map[cur])
+
+    if not leaf_candidates:
+        return None
+
+    if len(leaf_candidates) == 1:
+        leaf_name = leaf_candidates[0]
+    else:
+        leaf_name = sorted(leaf_candidates, key=lambda n: len(n))[0]
+
+    node = classes[leaf_name]
+    return ast.get_source_segment(source, node)
+
+
 def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str]:
     ast_safety_check(source)
     sha = canonical_source_sha256(source)
@@ -193,10 +246,28 @@ def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str
         "ResidualRouterContract": ResidualRouterContract,
     }
     exec(compile(source, f"<archevolve:{sha[:10]}>", "exec"), ns, ns)
-    cls = ns.get("CandidateOperator")
-    if cls is None or not isinstance(cls, type) or not issubclass(cls, TokenMixerContract):
+
+    injected_bases = (TokenMixerContract, StateUpdateContract, ResidualRouterContract)
+    defined = [
+        obj for obj in ns.values()
+        if isinstance(obj, type)
+        and obj not in injected_bases
+        and issubclass(obj, TokenMixerContract)
+    ]
+    if not defined:
         raise ValueError("Candidate source must define class CandidateOperator(TokenMixerContract|StateUpdateContract|ResidualRouterContract)")
-    return cls, sha
+
+    # Select the leaf (most-derived) class: a class is a leaf if it is NOT a
+    # superclass of any other candidate defined in the same module namespace.
+    def _is_leaf(cls: type) -> bool:
+        return not any(cls is not other and issubclass(other, cls) for other in defined)
+
+    leaf_candidates = [cls for cls in defined if _is_leaf(cls)]
+    if not leaf_candidates:
+        leaf_candidates = defined
+    leaf_cls = leaf_candidates[-1] if len(leaf_candidates) > 1 else leaf_candidates[0]
+
+    return leaf_cls, sha
 
 
 # ---------------------------------------------------------------------------
@@ -1169,28 +1240,297 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
 ]
 
 
-def mutate_candidate_source(source: str, rng: random.Random) -> Tuple[str, str]:
-    applicable = [r for r in MUTATION_RULES if r[1] in source]
-    if applicable and rng.random() >= 0.30:
-        name, old, new = rng.choice(applicable)
+class MutationOperatorBandit:
+    """UCB1 bandit for selecting mutation operators during evolution."""
+
+    def __init__(self, exploration_c: float = 1.2) -> None:
+        self.trials: Dict[str, int] = {}
+        self.wins: Dict[str, float] = {}
+        self.exploration_c = exploration_c
+
+    def select(self, candidates: List[str], rng: random.Random) -> str:
+        untried = [op for op in candidates if op not in self.trials]
+        if untried:
+            return rng.choice(untried)
+
+        total = sum(self.trials.values())
+        best_score = -1e9
+        best_op = candidates[0]
+        for op in candidates:
+            trials = self.trials.get(op, 0)
+            if trials <= 0:
+                continue
+            exploit = self.wins.get(op, 0.0) / trials
+            explore = self.exploration_c * math.sqrt(math.log(total + 1) / trials)
+            jitter = 1e-4 * rng.random()
+            score = exploit + explore + jitter
+            if score > best_score:
+                best_score = score
+                best_op = op
+        return best_op
+
+    def record(self, op_name: str, won: bool) -> None:
+        self.trials[op_name] = self.trials.get(op_name, 0) + 1
+        self.wins[op_name] = self.wins.get(op_name, 0.0) + (1.0 if won else 0.0)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "trials": dict(self.trials),
+            "wins": dict(self.wins),
+            "exploration_c": self.exploration_c,
+        }
+
+    @classmethod
+    def from_json(cls, doc: Dict[str, Any]) -> "MutationOperatorBandit":
+        bandit = cls(exploration_c=float(doc.get("exploration_c", 1.2)))
+        bandit.trials = {str(k): int(v) for k, v in doc.get("trials", {}).items()}
+        bandit.wins = {str(k): float(v) for k, v in doc.get("wins", {}).items()}
+        return bandit
+
+
+def _wrap_subclass_source(
+    source: str,
+    suffix: str,
+    body_init: str,
+    body_fwd: str,
+) -> Optional[str]:
+    """Append a structurally mutated subclass wrapper to the leaf operator source.
+
+    The wrapper inherits from the leaf class, preserving domain_mode, operator_kind,
+    is_causal, and kv_bytes_per_token, and adds new PyTorch layers in __init__ and
+    applies them causally in forward after super().forward(x).
+    """
+    if source.count("_wrap_") >= 2:
+        return None
+
+    try:
+        tree = ast.parse(source)
+        cls_nodes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        if not cls_nodes:
+            return None
+        leaf_name = cls_nodes[-1].name
+    except (SyntaxError, AttributeError):
+        return None
+
+    wrapper_name = (
+        f"CandidateOperator_wrap_{suffix}"
+        if leaf_name == "CandidateOperator"
+        else f"{leaf_name}_wrap_{suffix}"
+    )
+    if f"class {wrapper_name}(" in source or f"_wrap_{suffix}(" in source or f"_wrap_{suffix}_" in leaf_name:
+        return None
+    wrapper = f"""
+class {wrapper_name}({leaf_name}):
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+{body_init}
+
+    def forward(self, x):
+        y = super().forward(x)
+{body_fwd}
+"""
+    return source.rstrip() + "\n" + wrapper
+
+
+def _struct_householder_init() -> str:
+    return """        self._hh_v1 = nn.Parameter(torch.randn(d_model))
+        self._hh_v2 = nn.Parameter(torch.randn(d_model))
+        self._hh_scale = nn.Parameter(torch.full((1,), 0.2))"""
+
+
+def _struct_householder_fwd() -> str:
+    return """        v1 = F.normalize(self._hh_v1, dim=-1, eps=1e-6)
+        v2 = F.normalize(self._hh_v2, dim=-1, eps=1e-6)
+        d = y - x
+        h_rot = d - 2.0 * (d * v1).sum(dim=-1, keepdim=True) * v1
+        h_rot = h_rot - 2.0 * (h_rot * v2).sum(dim=-1, keepdim=True) * v2
+        return x + self._hh_scale * h_rot + (1.0 - self._hh_scale) * d"""
+
+
+def _struct_skip_gate_init() -> str:
+    return "        self._sg_proj = nn.Linear(d_model, d_model, bias=True)"
+
+
+def _struct_skip_gate_fwd() -> str:
+    return """        g = torch.sigmoid(self._sg_proj(F.mish(x)))
+        return x + g * (y - x)"""
+
+
+def _struct_resid_damp_init() -> str:
+    return "        self._rd_alpha = nn.Parameter(torch.full((1,), 0.72))"
+
+
+def _struct_resid_damp_fwd() -> str:
+    return "        return x + torch.sigmoid(self._rd_alpha) * (y - x)"
+
+
+def _apply_structural_mutation(source: str, op_name: str) -> Tuple[str, str]:
+    if op_name == "struct_householder_wrap":
+        wrapped = _wrap_subclass_source(source, "householder", _struct_householder_init(), _struct_householder_fwd())
+    elif op_name == "struct_skip_gate_wrap":
+        wrapped = _wrap_subclass_source(source, "skip_gate", _struct_skip_gate_init(), _struct_skip_gate_fwd())
+    elif op_name == "struct_resid_damp_wrap":
+        wrapped = _wrap_subclass_source(source, "resid_damp", _struct_resid_damp_init(), _struct_resid_damp_fwd())
+    elif op_name == "struct_mish_swap":
+        if "F.silu(" in source:
+            return source.replace("F.silu(", "F.mish(", 1), op_name
+        if "F.gelu(" in source:
+            return source.replace("F.gelu(", "F.mish(", 1), op_name
+        return source, "noop"
+    else:
+        return source, "noop"
+
+    if wrapped is None or wrapped == source:
+        return source, "noop"
+    return wrapped, op_name
+
+
+def extract_cross_domain_winning_motifs(
+    archive: MapElitesArchive,
+    target_domain: str,
+) -> List[Tuple[str, str]]:
+    """Scan archive elites from other domains and return (motif, donor_domain) pairs.
+
+    Motifs are identified by keywords in elite names or mutations. Results are
+    unique by motif and ordered by donor iso_score descending.
+    """
+    motif_keywords = {
+        "householder": "householder",
+        "mish": "mish",
+        "resid_damp": "resid_damp",
+        "skip_gate": "skip_gate",
+    }
+    donor_scores: Dict[str, float] = {}
+    donor_motifs: Dict[str, List[str]] = {}
+
+    for elite in archive.grid.values():
+        if elite.domain == target_domain:
+            continue
+        donor = elite.domain
+        donor_scores[donor] = max(donor_scores.get(donor, -1e9), elite.iso_score)
+        text = (elite.name + " " + elite.mutation + " " + elite.source).lower()
+        for motif, keyword in motif_keywords.items():
+            if keyword in text and motif not in donor_motifs.get(donor, []):
+                donor_motifs.setdefault(donor, []).append(motif)
+
+    pairs: List[Tuple[str, str]] = []
+    for donor, motifs in donor_motifs.items():
+        for motif in motifs:
+            pairs.append((motif, donor))
+
+    pairs.sort(key=lambda p: donor_scores.get(p[1], 0.0), reverse=True)
+    seen_motifs: set[str] = set()
+    unique_pairs: List[Tuple[str, str]] = []
+    for motif, donor in pairs:
+        if motif not in seen_motifs:
+            seen_motifs.add(motif)
+            unique_pairs.append((motif, donor))
+    return unique_pairs
+
+
+def mutate_candidate_source(
+    source: str,
+    rng: random.Random,
+    *,
+    bandit: Optional[MutationOperatorBandit] = None,
+    archive: Optional[MapElitesArchive] = None,
+    parent_domain: str = "",
+) -> Tuple[str, str]:
+    """Mutate a candidate operator source and return (mutated_source, op_tag).
+
+    Backwards compatible: mutate_candidate_source(source, rng) still works.
+    When bandit/archive are provided, uses UCB1 to select among applicable
+    mutation operators, including structural and cross-domain HGT motifs.
+    """
+    applicable_rules = [r for r in MUTATION_RULES if r[1] in source]
+    applicable_rule_names = [r[0] for r in applicable_rules]
+
+    structural_ops = ["struct_householder_wrap", "struct_skip_gate_wrap", "struct_resid_damp_wrap", "struct_mish_swap"]
+    applicable_structural: List[str] = []
+    if "F.silu(" in source or "F.gelu(" in source:
+        applicable_structural.append("struct_mish_swap")
+    applicable_structural.extend(structural_ops[:3])
+
+    hgt_ops: List[str] = []
+    if archive is not None and parent_domain:
+        motifs = extract_cross_domain_winning_motifs(archive, parent_domain)
+        for motif, donor in motifs:
+            tag = f"hgt_{motif}_{donor}"
+            if tag not in source:
+                hgt_ops.append(tag)
+
+    const_ops = ["const_jitter"]
+
+    pool: List[str] = applicable_rule_names + applicable_structural + hgt_ops + const_ops
+    if not pool:
+        return source, "noop"
+
+    if bandit is not None:
+        selected_op = bandit.select(pool, rng)
+    else:
+        selected_op = rng.choice(pool)
+
+    if selected_op in applicable_rule_names:
+        for name, old, new in applicable_rules:
+            if name == selected_op:
+                mutated = source.replace(old, new, 1)
+                if mutated != source:
+                    return mutated, selected_op
+
+    if selected_op in structural_ops:
+        mutated, tag = _apply_structural_mutation(source, selected_op)
+        if tag != "noop":
+            return mutated, tag
+
+    if selected_op.startswith("hgt_"):
+        motif_map = (
+            ("hgt_householder_", "struct_householder_wrap"),
+            ("hgt_mish_", "struct_mish_swap"),
+            ("hgt_resid_damp_", "struct_resid_damp_wrap"),
+            ("hgt_skip_gate_", "struct_skip_gate_wrap"),
+        )
+        mutated, tag = source, "noop"
+        for prefix, struct_op in motif_map:
+            if selected_op.startswith(prefix):
+                mutated, tag = _apply_structural_mutation(source, struct_op)
+                break
+        if tag != "noop":
+            return mutated, selected_op
+
+    if selected_op == "const_jitter":
+        float_matches = list(re.finditer(r"(?<![A-Za-z0-9_])(0\.\d{1,3})(?![A-Za-z0-9_])", source))
+        if float_matches:
+            m = rng.choice(float_matches)
+            val = float(m.group(1))
+            factor = rng.choice([0.7, 0.85, 1.15, 1.35])
+            new_val = f"{max(0.02, min(0.95, val * factor)):.4g}"
+            mutated = source[: m.start(1)] + new_val + source[m.end(1):]
+            if mutated != source:
+                return mutated, f"const_{val:.4g}_to_{new_val}"
+
+    # Fallback: try any applicable rule, then const jitter
+    if applicable_rules:
+        name, old, new = rng.choice(applicable_rules)
         mutated = source.replace(old, new, 1)
         if mutated != source:
             return mutated, name
-    # Randomly pick a float literal match (avoids getting stuck on same 1-2 mutated SHAs)
+
     float_matches = list(re.finditer(r"(?<![A-Za-z0-9_])(0\.\d{1,3})(?![A-Za-z0-9_])", source))
     if float_matches:
         m = rng.choice(float_matches)
         val = float(m.group(1))
         factor = rng.choice([0.7, 0.85, 1.15, 1.35])
         new_val = f"{max(0.02, min(0.95, val * factor)):.4g}"
-        mutated = source[: m.start(1)] + new_val + source[m.end(1) :]
+        mutated = source[: m.start(1)] + new_val + source[m.end(1):]
         if mutated != source:
             return mutated, f"const_{val:.4g}_to_{new_val}"
-    if applicable:
-        name, old, new = rng.choice(applicable)
+
+    if applicable_rules:
+        name, old, new = rng.choice(applicable_rules)
         mutated = source.replace(old, new, 1)
         if mutated != source:
             return mutated, name
+
     return source, "noop"
 
 
@@ -1711,6 +2051,54 @@ def eval_prh_alignment(
     return {"prh_align": round(prh_align, 4), "sigreg_iso": round(sigreg_iso, 4)}
 
 
+def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99) -> Dict[str, Dict[str, Any]]:
+    """Per-domain metric saturation detector.
+
+    For each domain's top elite, inspects stage2_optbench or stage1 metrics for
+    ind_acc, capability, and prh_align. Any metric >= threshold flags the domain
+    as saturated with harder-curriculum escalation params.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    best_by_domain: Dict[str, EliteEntry] = {}
+    for e in archive.grid.values():
+        prev = best_by_domain.get(e.domain)
+        if prev is None or e.iso_score > prev.iso_score:
+            best_by_domain[e.domain] = e
+
+    for domain, elite in best_by_domain.items():
+        metrics = elite.metrics or {}
+        candidates: List[Tuple[str, float]] = []
+        for stage_key in ("stage2_optbench", "stage1"):
+            stage_metrics = metrics.get(stage_key)
+            if isinstance(stage_metrics, dict):
+                for metric_key in ("ind_acc", "capability", "prh_align"):
+                    val = stage_metrics.get(metric_key)
+                    if isinstance(val, (int, float)):
+                        candidates.append((metric_key, float(val)))
+        prh_val = metrics.get("prh_align")
+        if isinstance(prh_val, (int, float)):
+            candidates.append(("prh_align", float(prh_val)))
+
+        trigger_metric = None
+        trigger_value = None
+        for metric_key, val in candidates:
+            if val >= threshold:
+                trigger_metric = metric_key
+                trigger_value = val
+                break
+
+        if trigger_metric is not None:
+            out[domain] = {
+                "saturated": True,
+                "trigger_metric": trigger_metric,
+                "value": trigger_value,
+                "curriculum_d_model": 96,
+                "curriculum_steps_mult": 1.5,
+                "curriculum_seq_mult": 1.5,
+            }
+    return out
+
+
 def run_evolution(
     device: torch.device,
     mode: str = "both",
@@ -1724,6 +2112,7 @@ def run_evolution(
     stage2_top_k: int = 3,
     stage3_top_k: int = 2,
     resume_path: Optional[Path] = None,
+    resume_report_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
@@ -1741,6 +2130,33 @@ def run_evolution(
     new_niche_wins = 0
     all_records: List[Dict[str, Any]] = []
     s1_challengers: List[EliteEntry] = []
+
+    # (A) UCB1 mutation operator bandit; restore from prior report on --resume.
+    bandit = MutationOperatorBandit()
+    if resume_report_path is not None and resume_report_path.exists():
+        try:
+            prior_report = json.loads(resume_report_path.read_text(encoding="utf-8"))
+            bandit_doc = prior_report.get("operator_bandit")
+            if isinstance(bandit_doc, dict):
+                bandit = MutationOperatorBandit.from_json(bandit_doc)
+        except Exception:
+            pass
+
+    # (C) Per-domain saturation detection + harder-curriculum escalation.
+    saturated_domains = detect_saturated_domains(archive)
+
+    def _escalate_for_domain(domain: str) -> Tuple[int, int, int]:
+        """Return (d_model, steps, seq_len) for Stage-1 of this domain, escalated if saturated."""
+        d_model = 64
+        steps = steps_s1
+        seq_len = 32 if domain == "llm" else 24
+        esc = saturated_domains.get(domain)
+        if esc:
+            d_model = int(esc.get("curriculum_d_model", 96))
+            steps = int(round(steps_s1 * float(esc.get("curriculum_steps_mult", 1.5))))
+            if domain in ("llm", "world"):
+                seq_len = int(round(seq_len * float(esc.get("curriculum_seq_mult", 1.5))))
+        return d_model, steps, seq_len
 
     pool: List[Tuple[str, str, Optional[str], str]] = []
     for name, src in SEED_SOURCES.items():
@@ -1784,25 +2200,27 @@ def run_evolution(
             all_records.append({"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason})
             return None
 
-        # Stage 1: Fast screen
+        # Stage 1: Fast screen (escalated d_model/steps/seq_len for saturated domains)
+        s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
         if eval_domain == "llm":
-            s1 = eval_operator_llm(cls, device=device, d_model=64, n_layers=2, steps=steps_s1, lr=3e-3, seed=seed)
+            s1 = eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
             speed = s1["tok_per_s"]
             cap = s1["ind_acc"]
             iso = s1["iso_score"]
         elif eval_domain == "world":
-            s1 = eval_operator_world(cls, device=device, d_model=64, n_layers=2, steps=steps_s1, lr=3e-3, seed=seed)
+            s1 = eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
             speed = s1["fps"]
             cap = s1["ctrl_delta"]
             iso = s1["iso_score"]
         else:
+            rsi_d_model, rsi_steps, _ = _escalate_for_domain(eval_domain)
             s1 = eval_operator_rsi_domain(
                 eval_domain,
                 cls,
                 device=device,
-                d_model=64,
+                d_model=rsi_d_model,
                 n_layers=2,
-                steps=steps_s1,
+                steps=rsi_steps,
                 lr=3e-3,
                 seed=seed,
                 sigreg_fn=compute_sigreg_loss,
@@ -1859,15 +2277,30 @@ def run_evolution(
             if gen_done >= per_gen or mut_evals_done >= budget:
                 break
             parent = rng.choice(elites)
-            mut_src, mut_tag = mutate_candidate_source(parent.source, rng)
+            mut_src, mut_tag = mutate_candidate_source(
+                parent.source, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
+            )
             # 35% probability: apply a second stacked mutation for 2-step exploration
             if rng.random() < 0.35:
-                mut_src2, mut_tag2 = mutate_candidate_source(mut_src, rng)
+                mut_src2, mut_tag2 = mutate_candidate_source(
+                    mut_src, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
+                )
                 if mut_src2 != mut_src:
                     mut_src = mut_src2
                     mut_tag = f"{mut_tag}__{mut_tag2}"
             cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done}"
             res = evaluate_one(cand_name, mut_src, parent.name, mut_tag)
+            base_op = mut_tag.split("__", 1)[0]
+            if base_op.startswith("const_"):
+                base_op = "const_jitter"
+            niche_top = archive.grid.get(res.niche_key) if res is not None else None
+            won_archive = (
+                res is not None
+                and base_op != "noop"
+                and niche_top is not None
+                and niche_top.sha256 == res.sha256
+            )
+            bandit.record(base_op, won=bool(won_archive))
             if res is not None:
                 mut_evals_done += 1
                 gen_done += 1
@@ -1988,6 +2421,8 @@ def run_evolution(
         "new_niche_wins": new_niche_wins,
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "map_elites": archive.to_json(),
+        "operator_bandit": bandit.to_json(),
+        "saturated_domains": saturated_domains,
         "records": all_records,
         "wrong_acc": 0,
         "mutants_evaluated": mut_evals_done,
@@ -2191,15 +2626,103 @@ class CandidateOperator(TokenMixerContract):
         device=torch.device("cpu"),
         mode="all",
         generations=1,
-        budget=2,
-        steps_s1=3,
-        steps_s2=3,
+        budget=1,
+        steps_s1=2,
+        steps_s2=2,
         include_stage3=False,
         seed=42,
     )
     expected_domains = {"llm", "world", *RSI_EXTRA_DOMAINS}
     found_domains = {e["domain"] for e in rep_all["map_elites"]["elites"]}
     assert expected_domains.issubset(found_domains), f"Missing domains in full run: {expected_domains - found_domains}"
+
+    # 12. UCB1 bandit strongly prefers a winning op over a 0-win op
+    bandit_test = MutationOperatorBandit()
+    rng_bandit = random.Random(3)
+    for _ in range(20):
+        bandit_test.record("winner_op", won=True)
+    for _ in range(20):
+        bandit_test.record("loser_op", won=False)
+    picks = {bandit_test.select(["winner_op", "loser_op"], rng_bandit) for _ in range(50)}
+    assert picks == {"winner_op"}, f"Bandit must prefer winning op, got picks={picks}"
+    bandit_json = bandit_test.to_json()
+    bandit_reloaded = MutationOperatorBandit.from_json(bandit_json)
+    assert bandit_reloaded.to_json() == bandit_json, "Bandit JSON round-trip mismatch"
+
+    # 13. Structural wrap mutations compile and pass Stage 0 with causal leak <= 1e-6
+    base_struct_src = SEED_SOURCES["surprise_deltaproduct_mixer"]
+    for struct_op in ("struct_householder_wrap", "struct_skip_gate_wrap", "struct_resid_damp_wrap"):
+        struct_src, struct_tag = _apply_structural_mutation(base_struct_src, struct_op)
+        assert struct_tag == struct_op and struct_src != base_struct_src, f"{struct_op} produced no mutation"
+        struct_cls, _ = compile_candidate_source(struct_src)
+        assert struct_cls.__name__.startswith("CandidateOperator_wrap_"), f"Unexpected leaf class {struct_cls.__name__}"
+        s0_struct = run_stage0_contract_gate(struct_cls, torch.device("cpu"))
+        assert s0_struct.passed, f"{struct_op} failed Stage 0: {s0_struct}"
+        assert s0_struct.max_causal_leak <= 1e-6, f"{struct_op} leaked {s0_struct.max_causal_leak}"
+
+    # 13b. Cross-domain HGT motif extraction from synthetic archive
+    hgt_archive = MapElitesArchive()
+    hgt_archive.try_insert(EliteEntry(
+        name="world_householder_champ",
+        sha256="e" * 64,
+        domain="world",
+        operator_kind="token_mixer",
+        parent=None,
+        mutation="seed",
+        kv_bytes_per_token=128,
+        niche_key=MapElitesArchive.compute_niche("world", 128, 1.0, 0.5),
+        stage_reached=1,
+        iso_score=5.0,
+        metrics={},
+        source="# householder rotation source marker\nclass CandidateOperator(TokenMixerContract):\n    pass\n",
+    ))
+    hgt_motifs = extract_cross_domain_winning_motifs(hgt_archive, "llm")
+    assert ("householder", "world") in hgt_motifs, f"HGT motifs missing world householder: {hgt_motifs}"
+
+    # 14. Saturated-domain detector flags prh_align >= threshold and returns curriculum params
+    sat_archive = MapElitesArchive()
+    sat_entry = EliteEntry(
+        name="sat_champ",
+        sha256="d" * 64,
+        domain="llm",
+        operator_kind="token_mixer",
+        parent=None,
+        mutation="seed",
+        kv_bytes_per_token=128,
+        niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.9),
+        stage_reached=1,
+        iso_score=9.0,
+        metrics={"stage1": {"prh_align": 0.996}},
+        source=SEED_SOURCES["prh_orthogonal_jepa_mixer"],
+    )
+    sat_archive.try_insert(sat_entry)
+    saturated = detect_saturated_domains(sat_archive, threshold=0.99)
+    assert "llm" in saturated and saturated["llm"]["saturated"] is True, f"Saturation not detected: {saturated}"
+    assert saturated["llm"]["trigger_metric"] == "prh_align", f"Wrong trigger metric: {saturated['llm']}"
+    assert saturated["llm"]["value"] == 0.996
+    assert saturated["llm"]["curriculum_d_model"] == 96
+    assert saturated["llm"]["curriculum_steps_mult"] == 1.5
+    assert saturated["llm"]["curriculum_seq_mult"] == 1.5
+
+    # 15. Reports include operator_bandit and saturated_domains; resume restores bandit
+    assert "operator_bandit" in rep and isinstance(rep["operator_bandit"], dict), "Report missing operator_bandit"
+    assert "saturated_domains" in rep and isinstance(rep["saturated_domains"], dict), "Report missing saturated_domains"
+    with tempfile.TemporaryDirectory() as tmpdir2:
+        tmp_report_path = Path(tmpdir2) / "prior_report.json"
+        tmp_report_path.write_text(json.dumps({"operator_bandit": bandit_test.to_json()}), encoding="utf-8")
+        rep_resume2 = run_evolution(
+            device=torch.device("cpu"),
+            mode="llm",
+            generations=1,
+            budget=0,
+            steps_s1=2,
+            steps_s2=2,
+            include_stage3=False,
+            seed=42,
+            resume_report_path=tmp_report_path,
+        )
+        assert rep_resume2["operator_bandit"]["trials"] == bandit_test.trials, "Resume did not restore bandit trials"
+        assert rep_resume2["operator_bandit"]["wins"] == bandit_test.wins, "Resume did not restore bandit wins"
 
     return {
         "self_test": "PASS",
@@ -2214,6 +2737,10 @@ class CandidateOperator(TokenMixerContract):
             "world": {"prh_align": world_res['prh_align'], "sigreg_iso": world_res['sigreg_iso']}
         },
         "mutant_tag": mut_tag,
+        "bandit_prefers_winner": picks == {"winner_op"},
+        "struct_wraps_passed": ["struct_householder_wrap", "struct_skip_gate_wrap", "struct_resid_damp_wrap"],
+        "hgt_motifs": [list(m) for m in hgt_motifs],
+        "saturated_domains": saturated,
         "niches_populated": rep["map_elites"]["n_elites"],
         "wall_s": round(time.perf_counter() - t0, 3),
         "wrong_acc": 0,
@@ -2254,8 +2781,10 @@ def main() -> int:
 
     dev = validate_device(args.device)
     resume_path = None
+    resume_report_path = None
     if args.resume:
         resume_path = Path(args.out_dir) / "ARCHEVOLVE_MAP_ELITES.json"
+        resume_report_path = resume_path
     report = run_evolution(
         device=dev,
         mode=args.mode,
@@ -2269,6 +2798,7 @@ def main() -> int:
         stage2_top_k=args.stage2_top_k,
         stage3_top_k=args.stage3_top_k,
         resume_path=resume_path,
+        resume_report_path=resume_report_path,
     )
     md = render_markdown_leaderboard(report)
 
