@@ -2336,10 +2336,10 @@ if (_initWorldId === 'taste_arena') {
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.set(0, baseY + 0.40, -1.6);
   const backdropWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(11.4, 11.4, 5.2, 32, 1, true, -0.75, 1.5),
+    new THREE.CylinderGeometry(16.5, 16.5, 6.2, 32, 1, true, -0.75, 1.5),
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.25, side: THREE.DoubleSide })
   );
-  backdropWall.position.set(0, baseY + 2.6, -1.6);
+  backdropWall.position.set(0, baseY + 3.1, -1.6);
   backdropWall.rotation.y = 0;
   const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);
   studioKey.position.set(4.5, baseY + 7.5, 4.5);
