@@ -969,6 +969,7 @@ export function initAaaGameplaySystems(ctx){
     #cereAaaSystemsRoot input, #cereAaaSystemsRoot select { pointer-events:auto; font-family:inherit; }
     .cere-aaa-panel { pointer-events:auto; color:${theme.text}; background:${theme.bg}; border:1px solid ${theme.border}; border-radius:10px; box-shadow:0 12px 34px rgba(0,0,0,0.58); backdrop-filter:blur(10px); }
     .cere-aaa-btn { background:rgba(15,23,42,0.88); color:#f8fafc; border:1px solid ${theme.border}; border-radius:6px; padding:5px 9px; font-size:12px; font-weight:600; }
+    #cereAaaDock .cere-aaa-btn { padding:4px 7px; font-size:11px; white-space:nowrap; }
     .cere-aaa-btn:hover { background:${theme.accent}; color:#06101a; }
     .cere-aaa-hc .cere-aaa-panel { background:#000000 !important; border:2px solid #ffffff !important; color:#ffffff !important; }
     .cere-aaa-hc .cere-aaa-btn { background:#000000 !important; color:#ffffff !important; border:2px solid #facc15 !important; }
@@ -996,7 +997,7 @@ export function initAaaGameplaySystems(ctx){
   // Bottom-Right Compact AAA Quick-Bar (zero overlap with center action bar or bottom-left chat)
   const dockEl = document.createElement('div');
   dockEl.id = 'cereAaaDock';
-  dockEl.style.cssText = 'position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;flex-wrap:nowrap;gap:5px;justify-content:center;pointer-events:auto;';
+  dockEl.style.cssText = 'position:fixed;bottom:14px;left:58%;transform:translateX(-50%);display:flex;flex-wrap:nowrap;gap:4px;justify-content:center;pointer-events:auto;';
   const dockButtons = [
     ['quest',  'L Quests'],
     ['skills', 'K Skills'],
