@@ -1073,19 +1073,22 @@ def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
                 ml_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(ml_idx)]
                 core_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(core_idx)]
                 covered = True
-                # SERIAL server path: every batch (any size) elaborates on a
-                # single pooled server, one file at a time. No fan-out across
-                # the pool — keeps JSON-RPC ordering simple and avoids
-                # shard-scheduling overhead on small batches.
+                # Routing: batches of >=2 items fan out across the whole server
+                # pool in parallel (one shard per server, ~8x on a 32-core box);
+                # single-item checks (PATH B's per-candidate calls) use one
+                # server to avoid shard-scheduling overhead. Each shard runs on
+                # its own server's lock, so shards elaborate concurrently.
+                _ml_fn = server_batch_check_parallel if len(ml_sub) >= 2 else server_batch_check
+                _core_fn = server_batch_check_parallel if len(core_sub) >= 2 else server_batch_check
                 if ml_sub:
-                    r = server_batch_check(ml_sub, use_mathlib=True, timeout_s=timeout_s)
+                    r = _ml_fn(ml_sub, use_mathlib=True, timeout_s=timeout_s)
                     if r is None:
                         covered = False
                     else:
                         for i, rr in zip(ml_idx, r):
                             out[i] = rr
                 if covered and core_sub:
-                    r = server_batch_check(core_sub, use_mathlib=False, timeout_s=timeout_s)
+                    r = _core_fn(core_sub, use_mathlib=False, timeout_s=timeout_s)
                     if r is not None:
                         for i, rr in zip(core_idx, r):
                             out[i] = rr
