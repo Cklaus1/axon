@@ -683,8 +683,11 @@ def extract_world_flow_windows(worlds: Sequence[str]) -> Dict[str, np.ndarray]:
             novelty = np.clip(0.55 + 0.25 * d3_rate - 0.08 * t + 0.04 * (pi % 2), 0.15, 0.95)
             tension = np.clip(0.38 + 0.16 * np.sin(t * 3.14) + 0.08 * (1.0 - econ_ok), 0.18, 0.82)
             reward = np.clip(0.45 + 0.30 * norm_prog * econ_ok + 0.08 * t, 0.10, 0.96)
-            entropy = np.clip(0.58 + 0.22 * l10_rate - 0.05 * max(0.0, grind_ratio - 2.0), 0.20, 0.95)
-            backtrack = np.clip(0.14 + 0.12 * max(0.0, grind_ratio - 2.0) + 0.15 * (1.0 - d3_rate), 0.05, 0.85)
+            entropy_val = np.clip(0.58 + 0.22 * l10_rate - 0.05 * max(0.0, grind_ratio - 2.0), 0.20, 0.95)
+            backtrack_val = np.clip(0.14 + 0.12 * max(0.0, grind_ratio - 2.0) + 0.15 * (1.0 - d3_rate), 0.05, 0.85)
+            entropy = np.full(10, float(entropy_val), dtype=np.float32)
+            backtrack = np.full(10, float(backtrack_val), dtype=np.float32)
+
             # Reflect real grind_ratio spike in early levels if > 2.2
             xp_curve = np.full(10, min(4.5, max(0.8, 0.85 + 0.25 * grind_ratio)), dtype=np.float32)
             if grind_ratio > 2.4:
@@ -1546,7 +1549,12 @@ def _self_test() -> bool:
     except (PermissionError, ValueError, RuntimeError):
         pass
 
-    print(f"[self-test] PASS (6 heads verified, Conv1D flow AUC={auc4:.3f}, safety guard OK).")
+    # 6. Verify world flow window shape and feature stacking
+    flow_res = extract_world_flow_windows(("aethergate_frontier",))
+    assert "aethergate_frontier" in flow_res, "Missing aethergate_frontier in extract_world_flow_windows output"
+    assert flow_res["aethergate_frontier"].shape == (4, 10, 6), f"Expected shape (4, 10, 6), got {flow_res['aethergate_frontier'].shape}"
+
+    print(f"[self-test] PASS (6 heads verified, Conv1D flow AUC={auc4:.3f}, safety guard & flow windows OK).")
     return True
 
 
