@@ -819,6 +819,7 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   pondRimTorus.rotation.x = -Math.PI / 2;
   pondRimTorus.position.set(-14, pondY + 0.10, -4);
   pondRimTorus.scale.set(1, 1, 0.4);
+  pondRimTorus.userData.isUtilitySurface = true;
   root.add(pondRimTorus);
 
   // Lily pads floating on pond
@@ -1230,6 +1231,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   // Glowing Neon Plaza Deck & Street Lane Grids
   const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), deckMat);
   plaza.position.y = 0.04; plaza.receiveShadow = true; root.add(plaza);
+  plaza.userData.isUtilitySurface = true;
   [9, 17, 23].forEach((rad, i) => {
     const r = new THREE.Mesh(new THREE.RingGeometry(rad, rad + 0.26, 48), i % 2 === 0 ? cyanNeon : amberNeon);
     r.rotation.x = -Math.PI / 2; r.position.y = 0.15; r.userData.isUtilitySurface = true; root.add(r);
@@ -1458,7 +1460,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   const maglevCarMat = _makeSolidPbrMat(THREE, 0x1e293b, { roughness: 0.25, metalness: 0.82, emissive: 0x22d3ee, emissiveIntensity: 0.72 });
   for (let car = 0; car < 4; car++) {
     const carMesh = new THREE.Mesh(new THREE.BoxGeometry(6.2, 2.5, 2.3), maglevCarMat);
-    root.add(carMesh);
+    neonKit.add(carMesh);
     _neonMaglev.cars.push(carMesh);
   }
 

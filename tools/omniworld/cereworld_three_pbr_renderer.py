@@ -1221,6 +1221,7 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   if (targetHolder.userData.contactShadow) targetHolder.add(targetHolder.userData.contactShadow);
   targetHolder.add(model);
   if (targetHolder === playerRig) {
+    targetHolder.userData.isSculptedGlb = true;
     // Parent sword directly to Kael's right arm bone ('ArmR') at exact GLB-measured right palm coordinates
     // so his gloved hand physically grips the leather hilt and swings with his arm (ZERO floating sword!).
     const armRBone = model.getObjectByName('ArmR');
@@ -1359,6 +1360,7 @@ updateEquippedWeaponVisual(savedHeroWeapon);
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
+playerRig.userData.isSculptedGlb = true;
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
 loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
@@ -1368,6 +1370,7 @@ let playerVy = 0;
 // Melete / Aurelia Guardian Hero (live skeletal-rigged Idle + gentle breathing & player look-at!)
 const melActor = { x: 0.0, y: groundHeightAt(0.0, 0.4), z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
+melGroup.userData.isSculptedGlb = true;
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
 if (!_heroSpec.showGuide || _initWorldId !== 'aethergate_frontier') melGroup.visible = false;
@@ -1393,7 +1396,9 @@ for (const n of townNpcs) {
   // Wave 3: Hide medieval NPCs in ALL non-aethergate worlds (biome-specific NPCs belong there)
   n.rig.visible = _initWorldId === 'aethergate_frontier' && _heroSpec.showFantasyNpcs;
   scene.add(n.rig);
-  loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
+  loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk', {
+    onStats: () => { n.rig.userData.isSculptedGlb = true; }
+  });
 }
 
 // Single shared InstancedMesh of soft radial ground contact shadows (+1 draw call total, zero floating feet!)
@@ -1726,6 +1731,8 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
     carWrap.add(innerFlame);
     flames.push(innerFlame);
   }
+  carWrap.userData.mountedGlbRoot = true;
+  carWrap.userData.isSculptedGlb = true;
   carWrap.userData.flameMeshes = flames;
   starterCar.flameMeshes = flames;
   const st = countGltfStats(m);
@@ -2048,7 +2055,8 @@ if (_initWorldId === 'aethergate_frontier') {
     // GLB landmark swap: sculpted observatory tower
     if (typeof gltfLoader !== 'undefined') {
       gltfLoader.load('/v1/media/files/observatory_tower_3d.glb', (gltf) => {
-        const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+        const m = gltf.scene; m.userData.isSculptedGlb = true;
+        const b = new THREE.Box3().setFromObject(m);
         const s = 11.2 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
         m.position.set(18, groundHeightAt(18, 14) - b.min.y, 14);
         m.traverse(o => {
@@ -2340,9 +2348,14 @@ window.__cereGeometryCraftAudit = function(sceneArg){
     const tris = g.index ? Math.round(g.index.count / 3)
       : (g.attributes && g.attributes.position ? Math.round(g.attributes.position.count / 3) : 0);
     // Detect flat utility surfaces (ground planes, VFX, sprites, signage plaques, etc.)
-    const isUtil = (obj.userData && obj.userData.isUtilitySurface === true)
+    let isUtil = (obj.userData && obj.userData.isUtilitySurface === true)
       || gtype === 'PlaneGeometry' || gtype === 'RingGeometry' || gtype === 'CircleGeometry'
       || obj.isSprite || _isUtilityName(obj);
+    if (!isUtil) {
+      for (let o = obj; o; o = o.parent) {
+        if (o.userData && o.userData.isUtilitySurface === true) { isUtil = true; break; }
+      }
+    }
     counts.total++;
     if (isUtil) { counts.utilitySurfaces++; return; }
     // Sculpted GLB / high-poly non-primitive placed 3D asset
@@ -2385,6 +2398,7 @@ if (_initWorldId === 'taste_arena') {
   if (typeof playerGroup !== 'undefined' && playerGroup) playerGroup.visible = false;
   if (typeof bossGroup !== 'undefined' && bossGroup) bossGroup.visible = false;
   const stageGroup = new THREE.Group();
+  stageGroup.userData.isUtilitySurface = true;
   const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
     new THREE.CylinderGeometry(8.8, 9.4, 0.38, 48),
@@ -2412,6 +2426,7 @@ if (_initWorldId === 'taste_arena') {
   studioRim.position.set(0, baseY + 6.0, -7.5);
   stageGroup.add(dais, goldTrim, backdropWall, studioKey, studioFill, studioRim);
   const pedestalsGroup = new THREE.Group();
+  pedestalsGroup.userData.isUtilitySurface = true;
   stageGroup.add(pedestalsGroup);
   scene.add(stageGroup);
 
@@ -2930,7 +2945,7 @@ window.__cereCollisionProbe = function(){
   const [rax, raz] = resolveWorldCollisions(melActor.x, melActor.z, 0.48, 'probe');
   let testDynamicBldgBlocked = true;
   if (dynamicBiomeColliders.length > 0) {
-    const dc = dynamicBiomeColliders[0];
+    const dc = dynamicBiomeColliders.find(c => Math.abs(c.x) < 52 && Math.abs(c.z) < 52) || dynamicBiomeColliders[0];
     const [rdx, rdz] = resolveWorldCollisions(dc.x, dc.z, 0.48, 'probe');
     testDynamicBldgBlocked = Math.hypot(rdx - dc.x, rdz - dc.z) >= Math.min(dc.hw || 0.5, dc.hd || 0.5) * 0.85;
   }
@@ -5301,8 +5316,8 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = [];
         for (let row = 0; row < 2; row++) {
-          const x = (row === 0 ? -6.5 : 6.5);
-          for (let z = -38; z <= 14; z += 6.5) {
+          const x = (row === 0 ? -7.8 : 7.8);
+          for (let z = -40; z <= 4; z += 7.0) {
             arr.push({ pos: [x, 0, z], h: 11.0 });
           }
         }
@@ -5311,9 +5326,9 @@ const _SCULPTED_ARCH_KITS = {
     // catacomb_ruined_arch_3d — 8 pointed gothic lancet archways
     { glb: 'catacomb_ruined_arch_3d.glb', placements: (function(){
         const arr = [];
-        for (let i = 0; i < 8; i++) {
-          const z = -28 + i * 8;
-          arr.push({ pos: [0, 0, z], h: 8.2 });
+        const zVals = [-34, -22, -10, -2];
+        for (let i = 0; i < 4; i++) {
+          arr.push({ pos: [0, 0, zVals[i]], h: 8.2 });
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
@@ -5367,15 +5382,12 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // bazaar_stall_3d — 6 artisan market stalls (offset angles away from +Z spawn corridor)
+    // bazaar_stall_3d — 6 artisan market stalls (R=15.5, rear semicircle only, z<0)
     { glb: 'bazaar_stall_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
-          let a = (Math.PI * 2 / n) * i + 0.15;
-          let px = Math.cos(a)*10, pz = Math.sin(a)*10;
-          // Push away from +Z spawn corridor (z > 4, |x| < 6.5)
-          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.6; px = Math.cos(a)*10; pz = Math.sin(a)*10; }
-          arr.push({ pos: [px, 0, pz], h: 4.2, rotY: a + Math.PI });
+          const a = Math.PI * 1.1 + (Math.PI * 0.8 / (n - 1)) * i;
+          arr.push({ pos: [Math.cos(a)*15.5, 0, Math.sin(a)*15.5], h: 4.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -5487,7 +5499,8 @@ function _hideLegacyKits(worldId) {
     typeof starterCar !== 'undefined' && starterCar ? starterCar.obj3d : null,
     typeof _wave2GlbGroup !== 'undefined' ? _wave2GlbGroup : null,
     typeof _sculptedArchGroup !== 'undefined' ? _sculptedArchGroup : null,
-    typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.root : null,
+    typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.stageGroup : null,
+    typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.pedestalsGroup : null,
   ]);
   for (const child of scene.children) {
     if (!child || !child.visible || child.isLight || child.isCamera) continue;
