@@ -111,31 +111,28 @@ fn main() {
                 cache_dir: work.join("cache"),
                 ..Default::default()
             };
-            // The rust frontend links an executable; for the Lean path we want a
-            // dlopen-able `.so`, so compile the bin and then rebuild a shared
-            // object from the same translated source with clang -shared.
-            let exe_out = work.join(format!("{module}_t2_bin"));
-            let receipt = axon_polyglot::compile_rust_workspace(&pkg, Some(&exe_out), &opts)
-                .expect("compile rust workspace");
             let so_path = std::path::Path::new(&rest[1]);
-            // Compile the translated Rust to a cdylib with rustc directly
-            // (clang cannot parse .rs); this yields the dlopen-able `.so`.
+            // Fast path: rustc cdylib directly (no cargo metadata pass).
             let status = std::process::Command::new("rustc")
-                .args(["--edition", "2021", "-C", "opt-level=3", "--crate-type", "cdylib", "-o"])
+                .args(["--edition", "2021", "-C", "opt-level=3", "-C", "lto", "--crate-type", "cdylib", "-o"])
                 .arg(so_path)
                 .arg(&rs_path)
                 .status()
                 .expect("run rustc cdylib");
             if !status.success() {
-                eprintln!("clang -shared failed");
+                eprintln!("rustc cdylib failed");
                 std::process::exit(1);
             }
-            println!(
-                "OK compiled Lean -> native: {} (bin receipt: {}, shared lib: {})",
-                rest[1],
-                receipt.output_path.display(),
-                so_path.display()
-            );
+            // Optional receipt via the full meta-compiler pipeline (off by default:
+            // `--receipt` re-runs the cargo/LTO path for provenance artifacts).
+            if rest.get(2).map(|s| s.as_str()) == Some("--receipt") {
+                let exe_out = work.join(format!("{module}_t2_bin"));
+                let receipt =
+                    axon_polyglot::compile_rust_workspace(&pkg, Some(&exe_out), &opts)
+                        .expect("compile rust workspace");
+                println!("receipt: {}", receipt.output_path.display());
+            }
+            println!("OK compiled Lean -> native: {} (shared lib: {})", rest[1], so_path.display());
         }
         other => {
             eprintln!("unknown subcommand: {other}");

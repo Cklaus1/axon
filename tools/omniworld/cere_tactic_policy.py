@@ -271,15 +271,17 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
 # ---------------------------------------------------------------------------
 
 AUTO_TACTICS = [
-    "omega",           # linear arithmetic
+    # Ordered cheap-and-high-yield first; expensive search tactics last.
+    "rfl",             # definitional equality (instant)
+    "decide",          # decidable propositions (fast, kernel-evaluated)
+    "norm_num",        # numerical normalization
+    "omega",           # linear arithmetic over Nat/Int
     "simp",            # simplification
     "simp_arith",      # simp + arithmetic
     "ring",            # ring normalization
-    "nlinarith",       # nonlinear arithmetic
     "linarith",        # linear arithmetic
-    "aesop",           # automated proof search
-    "decide",          # decidable propositions
-    "norm_num",        # numerical normalization
+    "nlinarith",       # nonlinear arithmetic
+    "aesop",           # automated proof search (slowest; last resort)
 ]
 
 
