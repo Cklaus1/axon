@@ -33,6 +33,7 @@ members = [
   "crates/axon-forge-intel",
   "crates/axon-forge-fabric",
   "crates/axon-loopgate-tee",
+  "crates/axon-lean",
   "crates/axon-meta-exec",
   "crates/axon-polyglot",
   "crates/axon-metal",

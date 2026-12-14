@@ -1,0 +1,20 @@
+[package]
+name = "axon-lean"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Lean 4 frontend for the Axon meta compiler: T1 (kernel-declaration JSON -> PolyModule -> LLVM) and T2 (Lean -> Rust translation, compiled via rustc)"
+
+[lib]
+name = "axon_lean"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axon-lean"
+path = "src/main.rs"
+
+[dependencies]
+axon-polyglot = { path = "../axon-polyglot" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
