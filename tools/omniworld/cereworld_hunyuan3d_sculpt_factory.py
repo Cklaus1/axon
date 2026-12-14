@@ -408,7 +408,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "target_tris": 24000,
     "seed": 6105,
     "back_rgb": (22, 24, 30),
-    "hair_rgb": (196, 26, 34),
+    "hair_rgb": (38, 34, 40),
     "roughness": 0.28,
     "metallic": 0.72,
     "prompt": (
@@ -1278,6 +1278,53 @@ def _keep_largest_mesh_component(verts: np.ndarray, faces: np.ndarray) -> tuple[
     return new_verts, new_faces
 
 
+def _strip_detached_floor_shadow_plate(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Strip a flat studio floor-shadow disc sitting below an empty/hairline vertical gap under a hovering vehicle."""
+    v = np.asarray(verts, dtype=np.float32)
+    f = np.asarray(faces, dtype=np.uint32)
+    if len(v) < 64 or len(f) == 0:
+        return v, f
+    y = v[:, 1]
+    ymin, ymax = float(y.min()), float(y.max())
+    yr = ymax - ymin
+    if yr < 1e-5:
+        return v, f
+    yn = (y - ymin) / yr
+    # 20 horizontal slices; detect a wide empty/hairline air gap (<= 0.3% verts per slice for >= 3 slices)
+    bins = [int(np.sum((yn >= b * 0.05) & (yn < (b + 1) * 0.05))) for b in range(20)]
+    thresh = max(1, int(len(v) * 0.003))
+    best_start, best_len = -1, 0
+    cur_start, cur_len = -1, 0
+    for b in range(1, 14):  # search strictly between floor plate and upper hull
+        if bins[b] <= thresh:
+            if cur_len == 0:
+                cur_start = b
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    if best_len < 3:
+        return v, f
+    below_cnt = sum(bins[:best_start])
+    above_cnt = sum(bins[best_start + best_len:])
+    # Only strip if a substantial hull sits above the gap and a smaller shadow disc sits below
+    if below_cnt <= 0 or above_cnt <= below_cnt:
+        return v, f
+    cut_y = ymin + (best_start + best_len * 0.5) * 0.05 * yr
+    keep_mask = y >= cut_y
+    if int(keep_mask.sum()) < 64:
+        return v, f
+    old_to_new = np.full(len(v), -1, dtype=np.int64)
+    old_to_new[keep_mask] = np.arange(int(keep_mask.sum()), dtype=np.int64)
+    f_ok = keep_mask[f[:, 0]] & keep_mask[f[:, 1]] & keep_mask[f[:, 2]]
+    if not np.any(f_ok):
+        return v, f
+    new_v = v[keep_mask]
+    new_f = old_to_new[f[f_ok]].astype(np.uint32)
+    return _keep_largest_mesh_component(new_v, new_f)
+
+
 def project_uvs_and_autoskin(
     verts: np.ndarray,
     faces: np.ndarray,
@@ -1290,8 +1337,11 @@ def project_uvs_and_autoskin(
     v = np.asarray(verts, dtype=np.float32).copy()
     f = np.asarray(faces, dtype=np.uint32).copy()
 
-    # Remove stray floater components for humanoid meshes
+    # Remove stray floater components & detached studio shadow discs for humanoids and vehicles
     if is_humanoid:
+        v, f = _keep_largest_mesh_component(v, f)
+    elif not is_landmark:
+        v, f = _strip_detached_floor_shadow_plate(v, f)
         v, f = _keep_largest_mesh_component(v, f)
 
     # Center X/Z and place bottom flush at y=0.0

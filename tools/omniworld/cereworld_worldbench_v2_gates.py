@@ -1437,6 +1437,10 @@ def compute_aaa_16dim_world_scorecard(
 
         # Dim 12: pbr_shader_aaa_parity from Gate 7 (0 when the audit has no live parity data)
         w7 = (g7.get("per_world") or {}).get(wid) or {}
+        gca = w7.get("geometry_craft_audit") if isinstance(w7.get("geometry_craft_audit"), dict) else {}
+        if gca and int(gca.get("total_meshes") or 0) > 0:
+            craft_q = float(gca.get("craft_quality_100") or 0.0)
+            d11 = int(round(0.55 * d11 + 0.45 * craft_q))
         parity_obj = w7.get("shader_pbr_parity") if isinstance(w7.get("shader_pbr_parity"), dict) else {}
         d12 = int(round(min(100.0, float(parity_obj.get("aaa_pbr_parity_100") or 0))))
 
@@ -2385,6 +2389,42 @@ def bench_world_asset_inspection_gate(
                 if not parity["gate_pass"]:
                     wr["issues"].append(f"shader_pbr_gate_fail: {parity.get('gaps_vs_aaa')}")
 
+                # Live Per-Mesh Geometry Craft & Anti-Blocky Audit
+                geo_raw = cdp.eval_js("""(() => {
+                    if (typeof window.__cereGeometryCraftAudit === 'function') return window.__cereGeometryCraftAudit();
+                    const counts = { total: 0, box12: 0, instancedBox: 0, lowPolyPrim: 0, glbOrSculpted: 0 };
+                    const map = window.__cereInspectObjMap || {};
+                    let sceneRef = null;
+                    for (const k of Object.keys(map)) {
+                        let p = map[k] && map[k].obj;
+                        while (p && p.parent) p = p.parent;
+                        if (p && p.isScene) { sceneRef = p; break; }
+                    }
+                    if (!sceneRef) return counts;
+                    sceneRef.traverse((o) => {
+                        if (!o || !o.visible || !o.isMesh || !o.geometry) return;
+                        const g = o.geometry;
+                        const gtype = g.type || 'BufferGeometry';
+                        const tris = g.index ? Math.round(g.index.count / 3) : (g.attributes && g.attributes.position ? Math.round(g.attributes.position.count / 3) : 0);
+                        counts.total += 1;
+                        if (gtype === 'BoxGeometry' || tris <= 12) {
+                            if (o.isInstancedMesh) counts.instancedBox += 1;
+                            else counts.box12 += 1;
+                        } else if (tris < 120 && /Cylinder|Cone|Sphere|Plane|Torus/.test(gtype)) {
+                            counts.lowPolyPrim += 1;
+                        } else {
+                            counts.glbOrSculpted += 1;
+                        }
+                    });
+                    counts.blocky_pct = +(100 * (counts.box12 + counts.instancedBox) / Math.max(1, counts.total)).toFixed(1);
+                    counts.sculpted_pct = +(100 * counts.glbOrSculpted / Math.max(1, counts.total)).toFixed(1);
+                    return counts;
+                })()""")
+                geo_audit = evaluate_blocky_asset_quality_audit(wid, geo_raw if isinstance(geo_raw, dict) else {})
+                wr["geometry_craft_audit"] = geo_audit
+                if not geo_audit["gate_pass"]:
+                    wr["issues"].append(f"blocky_asset_gate_fail: {geo_audit.get('defects')}")
+
                 # Pick up to 1 representative entity from each non-hero class for 4-angle visual capture
                 selected: list[dict[str, Any]] = []
                 for want_kind in ("npc", "monster_boss", "item_prop", "building_landmark"):
@@ -2451,6 +2491,291 @@ def bench_world_asset_inspection_gate(
     }
 
 
+def evaluate_asset_craft_anti_placeholder_audit(
+    biome_js: str | None = None,
+    asset_specs: list[dict[str, Any]] | None = None,
+    media_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Anti-placeholder audit: detects primitive cylinder+sphere pawns, low-poly sphere steam,
+    mismatched rear hair_rgb, and hovering vehicle fused shadow plates."""
+    defects: list[str] = []
+    checks: dict[str, Any] = {}
+    hover_vehicle_checks: list[dict[str, Any]] = []
+
+    # Lazily load inputs
+    if biome_js is None:
+        from cereworld_biome_maps import generate_biome_maps_js
+        biome_js = generate_biome_maps_js()
+    if asset_specs is None:
+        from cereworld_hunyuan3d_sculpt_factory import ASSET_SPECS
+        asset_specs = list(ASSET_SPECS)
+    if media_dir is None:
+        media_dir = DEFAULT_MEDIA_DIR
+
+    # ── Check 1: No primitive cylinder+sphere pawn crowd NPCs ──
+    # Extract the _neonCrowd build block (between _neonCrowd and crowdMeshes)
+    crowd_block = ""
+    crowd_start = biome_js.find("_neonCrowd")
+    if crowd_start >= 0:
+        # Find the closing of the crowd mesh push / build loop
+        crowd_end = biome_js.find("crowdMeshes", crowd_start)
+        if crowd_end < 0:
+            crowd_end = biome_js.find("_neonCrowd.meshes.push", crowd_start + 200)
+            if crowd_end < 0:
+                crowd_end = crowd_start + 3000  # fallback window
+        crowd_block = biome_js[crowd_start:crowd_end + 200]
+
+    has_cyl = "CylinderGeometry" in crowd_block
+    has_sphere = "SphereGeometry" in crowd_block
+    has_rig = "NeonCitizenRig" in crowd_block
+    # Flag if BOTH cylinder+sphere without skeletal rig
+    if has_cyl and has_sphere and not has_rig:
+        defects.append(
+            "Check 1: _neonCrowd constructs humanoids with CylinderGeometry + SphereGeometry "
+            "without NeonCitizenRig — primitive placeholder pawn NPCs detected. "
+            "Replace with skeletal GLB rig mount via NeonCitizenRig group holder."
+        )
+    checks["crowd_no_primitive_pawns"] = not (has_cyl and has_sphere and not has_rig)
+
+    # ── Check 2: No low-poly faceted sphere steam bubbles ──
+    steam_block = ""
+    steam_start = biome_js.find("_neonSteam")
+    if steam_start >= 0:
+        steam_end = biome_js.find("_neonCrowd", steam_start)
+        if steam_end < 0:
+            steam_end = steam_start + 3000
+        steam_block = biome_js[steam_start:steam_end]
+
+    # Flag if uses SphereGeometry instead of THREE.Sprite / soft particles
+    steam_uses_sphere = "SphereGeometry" in steam_block
+    steam_uses_sprite = "THREE.Sprite" in steam_block or "SpriteMaterial" in steam_block
+    if steam_uses_sphere and not steam_uses_sprite:
+        defects.append(
+            "Check 2: _neonSteam uses SphereGeometry instead of THREE.Sprite soft particles. "
+            "Replace with THREE.Sprite + SpriteMaterial + radial-gradient CanvasTexture for steam plumes."
+        )
+    checks["steam_not_lowpoly_sphere"] = not steam_uses_sphere
+
+    # ── Check 3: Humanoid NPC & Boss rear hair_rgb coherence ──
+    hair_defects: list[str] = []
+    for spec in asset_specs:
+        if spec.get("kind") != "humanoid":
+            continue
+        hair_rgb = spec.get("hair_rgb")
+        if not (isinstance(hair_rgb, (tuple, list)) and len(hair_rgb) == 3):
+            continue
+        r, g, b = (int(v) for v in hair_rgb)
+        # Bare pale skin causing bald-from-behind artifact on 180-deg back views
+        if r > 185 and g > 135 and b > 105 and r > g > b:
+            hair_defects.append(
+                f"Check 3: '{spec.get('id', '?')}' hair_rgb=({r},{g},{b}) is bare pale skin "
+                f"— causes bald-from-behind artifact on 180-deg back views. "
+                f"Darken or add explicit hair geometry/color."
+            )
+        # Bright mismatched rear-head cap when prompt says hood/obsidian/corroded bronze/dark
+        prompt_text = str(spec.get("prompt", "")).lower()
+        if ("hood" in prompt_text or "obsidian" in prompt_text or "corroded bronze" in prompt_text
+                or "dark hair" in prompt_text or "dark helm" in prompt_text):
+            if max(r, g, b) > 150:
+                hair_defects.append(
+                    f"Check 3: '{spec.get('id', '?')}' prompt mentions hood/obsidian/corroded bronze/dark "
+                    f"but hair_rgb=({r},{g},{b}) has max={max(r,g,b)} > 150 — bright mismatched rear-head cap!"
+                )
+    defects.extend(hair_defects)
+    checks["hair_rgb_coherence"] = len(hair_defects) == 0
+
+    # ── Check 4: Hovering vehicle bottom-plate shadow-blob detector ──
+    for spec in asset_specs:
+        if spec.get("kind") != "vehicle":
+            continue
+        vid = str(spec.get("id", "")).lower()
+        if not any(kw in vid for kw in ("spinner", "flying", "hover")):
+            continue
+        glb_path = media_dir / f"{spec['id']}.glb"
+        telemetry: dict[str, Any] = {"id": spec["id"], "glb_path": str(glb_path), "parsed": False}
+        if glb_path.exists():
+            try:
+                import struct as _struct
+                # Parse GLB binary to extract POSITION accessor vertices
+                raw = glb_path.read_bytes()
+                # GLB header: magic(4) + version(4) + length(4) = 12 bytes
+                if len(raw) < 12 or raw[:4] != b"glTF":
+                    raise ValueError("Not a valid GLB file")
+                total_len = _struct.unpack_from("<I", raw, 8)[0]
+                # First chunk: JSON
+                chunk_len = _struct.unpack_from("<I", raw, 12)[0]
+                chunk_type = _struct.unpack_from("<I", raw, 16)[0]
+                if chunk_type != 0x4E4F534A:  # JSON
+                    raise ValueError("First chunk not JSON")
+                gltf_json = json.loads(raw[20:20 + chunk_len].decode("utf-8"))
+                # Find POSITION accessor in mesh primitives
+                bottom5_frac = 0.0
+                bottom_area_ratio = 0.0
+                empty_y_gap_frac = 0.0
+                y_vals: list[float] = []
+                for mesh in gltf_json.get("meshes", []):
+                    for prim in mesh.get("primitives", []):
+                        pos_idx = prim.get("attributes", {}).get("POSITION")
+                        if pos_idx is None:
+                            continue
+                        acc = gltf_json["accessors"][pos_idx]
+                        acc_offset = int(acc.get("byteOffset", 0) or 0)
+                        count = acc["count"]
+                        # Read buffer view
+                        bv_idx = acc.get("bufferView", 0)
+                        bv = gltf_json["bufferViews"][bv_idx]
+                        bv_offset = int(bv.get("byteOffset", 0) or 0)
+                        bv_stride = int(bv.get("byteStride", 12) or 12)
+                        # Find binary chunk
+                        bin_offset = 20 + chunk_len
+                        # Skip to binary chunk (chunk type 0x004E4942 = BIN)
+                        while bin_offset + 8 <= total_len:
+                            ct = _struct.unpack_from("<I", raw, bin_offset + 4)[0]
+                            cl = _struct.unpack_from("<I", raw, bin_offset)[0]
+                            if ct == 0x004E4942:
+                                bin_offset += 8
+                                break
+                            bin_offset += 8 + cl
+                        base_off = bin_offset + bv_offset + acc_offset
+                        # Extract Y values (float32, stride 12: x,y,z)
+                        y_vals = []
+                        for i in range(count):
+                            off = base_off + i * bv_stride + 4  # y offset
+                            if off + 4 > len(raw):
+                                break
+                            y_vals.append(_struct.unpack_from("<f", raw, off)[0])
+                        if y_vals:
+                            y_arr = np.array(y_vals)
+                            y_min, y_max = float(y_arr.min()), float(y_arr.max())
+                            y_range = max(1e-6, y_max - y_min)
+                            bottom_thresh = y_min + 0.05 * y_range
+                            bottom5_frac = float(np.sum(y_arr <= bottom_thresh)) / max(1, len(y_vals))
+                            # Detect empty vertical air gap separating detached floor shadow disc from hovering hull
+                            yn = (y_arr - y_min) / y_range
+                            bins = [int(np.sum((yn >= b * 0.05) & (yn < (b + 1) * 0.05))) for b in range(20)]
+                            max_empty_run = 0
+                            cur_empty = 0
+                            seen_low = False
+                            for bc in bins:
+                                if bc > 0:
+                                    seen_low = True
+                                    if cur_empty > max_empty_run:
+                                        max_empty_run = cur_empty
+                                    cur_empty = 0
+                                elif seen_low:
+                                    cur_empty += 1
+                            empty_y_gap_frac = round(max_empty_run * 0.05, 4)
+                            # Estimate footprint
+                            x_vals = []
+                            z_vals = []
+                            for i in range(min(count, len(y_vals))):
+                                off = base_off + i * bv_stride
+                                if off + 12 > len(raw):
+                                    break
+                                x_val = _struct.unpack_from("<f", raw, off)[0]
+                                z_val = _struct.unpack_from("<f", raw, off + 8)[0]
+                                x_vals.append(x_val)
+                                z_vals.append(z_val)
+                            if x_vals:
+                                fw = max(x_vals) - min(x_vals)
+                                fd = max(z_vals) - min(z_vals)
+                                # Bottom footprint area estimate (vertices in bottom 5%)
+                                bottom_verts = [(x_vals[i], z_vals[i]) for i in range(len(y_vals))
+                                               if y_vals[i] <= bottom_thresh]
+                                if bottom_verts:
+                                    bw = max(v[0] for v in bottom_verts) - min(v[0] for v in bottom_verts)
+                                    bd = max(v[1] for v in bottom_verts) - min(v[1] for v in bottom_verts)
+                                    bottom_area_ratio = (bw * bd) / max(1e-6, fw * fd)
+                telemetry["parsed"] = True
+                telemetry["bottom5_frac"] = round(bottom5_frac, 4)
+                telemetry["bottom_area_ratio"] = round(bottom_area_ratio, 4)
+                telemetry["empty_y_gap_frac"] = empty_y_gap_frac
+                telemetry["vertex_count"] = len(y_vals)
+            except Exception as exc:
+                telemetry["error"] = str(exc)
+        else:
+            telemetry["skipped"] = "glb_not_found"
+        hover_vehicle_checks.append(telemetry)
+        # Flag giant flat fused studio floor plate OR detached floating shadow disc below empty air gap
+        has_fused_plate = (
+            (telemetry.get("bottom5_frac", 0) > 0.15 and telemetry.get("bottom_area_ratio", 0) > 0.65)
+            or telemetry.get("empty_y_gap_frac", 0) >= 0.15
+        )
+        if has_fused_plate:
+            defects.append(
+                f"Check 4: '{spec['id']}' hovering vehicle has bottom5_frac={telemetry.get('bottom5_frac', 0):.3f}, "
+                f"bottom_area_ratio={telemetry.get('bottom_area_ratio', 0):.3f}, empty_y_gap_frac={telemetry.get('empty_y_gap_frac', 0):.2f} — "
+                f"fused or detached studio floor-shadow plate detected under hovering hull. "
+                f"Strip disconnected components with _keep_largest_mesh_component()."
+            )
+    checks["hover_vehicle_no_fused_plate"] = all(
+        not (
+            (t.get("bottom5_frac", 0) > 0.15 and t.get("bottom_area_ratio", 0) > 0.65)
+            or t.get("empty_y_gap_frac", 0) >= 0.15
+        )
+        for t in hover_vehicle_checks
+    )
+
+    return {
+        "gate_pass": len(defects) == 0,
+        "defects": defects,
+        "checks": checks,
+        "hover_vehicle_checks": hover_vehicle_checks,
+    }
+
+
+def evaluate_blocky_asset_quality_audit(
+    world_id: str,
+    geo_audit: dict[str, Any] | None,
+    *,
+    max_blocky_pct: float = 25.0,
+    min_sculpted_pct: float = 15.0,
+) -> dict[str, Any]:
+    """Per-mesh anti-blocky geometry craft quality gate for WorldBench & 16-Dim AAA Scorecard."""
+    g = geo_audit if isinstance(geo_audit, dict) else {}
+    total = int(g.get("total") or 0)
+    box12 = int(g.get("box12") or 0)
+    inst_box = int(g.get("instancedBox") or 0)
+    low_prim = int(g.get("lowPolyPrim") or 0)
+    sculpted = int(g.get("glbOrSculpted") or 0)
+    blocky_pct = float(g.get("blocky_pct")) if g.get("blocky_pct") is not None else (
+        round(100.0 * (box12 + inst_box) / max(1, total), 1) if total > 0 else 0.0
+    )
+    sculpted_pct = float(g.get("sculpted_pct")) if g.get("sculpted_pct") is not None else (
+        round(100.0 * sculpted / max(1, total), 1) if total > 0 else 0.0
+    )
+    # Score 0-100: 100 when blocky_pct <= 15% and sculpted_pct >= 25%; steep penalty for bare 12-tri boxes
+    blocky_score = max(0.0, min(100.0, 100.0 - max(0.0, blocky_pct - 12.0) * 1.65))
+    sculpt_score = max(0.0, min(100.0, (sculpted_pct / 25.0) * 100.0))
+    craft_quality_100 = round(0.65 * blocky_score + 0.35 * sculpt_score, 1) if total > 0 else 0.0
+
+    defects: list[str] = []
+    if total > 0:
+        if blocky_pct > max_blocky_pct:
+            defects.append(
+                f"{world_id}: blocky_primitive_mesh_pct={blocky_pct:.1f}% > {max_blocky_pct:.0f}% "
+                f"({box12} bare 12-tri BoxGeometry + {inst_box} instanced boxes out of {total} meshes)"
+            )
+        if sculpted_pct < min_sculpted_pct:
+            defects.append(
+                f"{world_id}: sculpted_mesh_pct={sculpted_pct:.1f}% < {min_sculpted_pct:.0f}% "
+                f"({sculpted}/{total} sculpted GLB/compound meshes)"
+            )
+    return {
+        "gate_pass": len(defects) == 0 if total > 0 else False,
+        "world_id": world_id,
+        "total_meshes": total,
+        "box12_meshes": box12,
+        "instanced_box_meshes": inst_box,
+        "low_poly_primitive_meshes": low_prim,
+        "sculpted_or_glb_meshes": sculpted,
+        "blocky_primitive_mesh_pct": round(blocky_pct, 1),
+        "sculpted_mesh_pct": round(sculpted_pct, 1),
+        "craft_quality_100": craft_quality_100,
+        "defects": defects,
+    }
+
+
 def evaluate_micode_visual_qa_thresholds(
     world_id: str,
     shader_audit: dict[str, Any],
@@ -2511,6 +2836,18 @@ def evaluate_micode_visual_qa_thresholds(
         if not (isinstance(tax.get("buildings"), dict) and isinstance(tax.get("props"), dict) and isinstance(tax.get("items"), dict)):
             defects.append("neon_harbor taxonomy must expose structured dicts {buildings:{...}, props:{...}, items:{...}} matching HIGH_RANGE_SUBCATEGORY_QUOTAS")
             repair.append("Update getNeonHarborTelemetry() so taxonomy.buildings, taxonomy.props, and taxonomy.items are subcategory count dicts (landmarks, commercial_shops, modular_towers, transit_infra, enterable_interiors, etc.) and lore_shards >= 6.")
+
+    # Anti-placeholder craft audit (neon_harbor or all worlds)
+    if world_id == "neon_harbor" or world_id == "all":
+        ap_result = evaluate_asset_craft_anti_placeholder_audit()
+        for d in ap_result["defects"]:
+            defects.append(f"anti_placeholder: {d}")
+        if ap_result["defects"]:
+            repair.append(
+                "Fix anti-placeholder craft defects: replace primitive cylinder+sphere pawn NPCs with skeletal GLB "
+                "NeonCitizenRig mounts, replace SphereGeometry steam with THREE.Sprite soft particles, "
+                "darken pale-skin hair_rgb values, and remove fused studio floor plates on hover vehicles."
+            )
 
     return {
         "gate_pass": len(defects) == 0,
@@ -2913,6 +3250,63 @@ def run_self_test() -> dict[str, Any]:
     from cereworld_aaa_6gap_benches import run_self_test as _run_6gap_selftest  # noqa: E402
     st6 = _run_6gap_selftest()
     checks["aaa_6gap_benches_ok"] = bool(st6.get("self_test_pass") and int(st6.get("WrongAcc", 1)) == 0)
+
+    # 14. Anti-placeholder craft audit: good inputs pass, synthetic bad inputs fail
+    # Good inputs: live biome JS + live ASSET_SPECS should pass
+    ap_good = evaluate_asset_craft_anti_placeholder_audit()
+    # Synthetic bad inputs:
+    bad_biome_js = """
+    function _buildNeonHarbor() {
+        _neonCrowd = { data: [], meshes: [] };
+        for (let ci = 0; ci < 4; ci++) {
+            const citizen = new THREE.Group();
+            const body = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.2, 8), new THREE.MeshStandardMaterial({color: 0x333333}));
+            citizen.add(body);
+            const head = new THREE.Mesh(new THREE.SphereGeometry(0.25, 8, 6), new THREE.MeshStandardMaterial({color: 0xffcc99}));
+            head.position.y = 0.85;
+            citizen.add(head);
+            _neonCrowd.meshes.push(citizen);
+        }
+        _neonSteam = [];
+        for (let si = 0; si < 3; si++) {
+            const bubble = new THREE.Mesh(new THREE.SphereGeometry(0.5, 6, 4), new THREE.MeshStandardMaterial({color: 0xffffff, transparent: true, opacity: 0.3}));
+            _neonSteam.push({ mesh: bubble });
+        }
+    }
+    """
+    bad_asset_specs = [
+        {"id": "pale_hair_boss", "kind": "humanoid", "hair_rgb": (210, 170, 130), "prompt": "dark hooded obsidian armor"},
+        {"id": "hood_bright", "kind": "humanoid", "hair_rgb": (180, 160, 140), "prompt": "hooded figure with dark helm"},
+        {"id": "good_dark_hair", "kind": "humanoid", "hair_rgb": (30, 25, 20), "prompt": "standard villager"},
+    ]
+    ap_bad = evaluate_asset_craft_anti_placeholder_audit(
+        biome_js=bad_biome_js,
+        asset_specs=bad_asset_specs,
+        media_dir=Path("/nonexistent"),  # skip GLB checks
+    )
+    checks["anti_placeholder_craft_audit_ok"] = (
+        ap_good["gate_pass"] is True
+        and ap_bad["gate_pass"] is False
+        and len(ap_bad["defects"]) >= 3
+        # Verify specific defects detected
+        and any("CylinderGeometry" in d or "primitive" in d.lower() for d in ap_bad["defects"])
+        and any("SphereGeometry" in d or "steam" in d.lower() for d in ap_bad["defects"])
+        and any("pale skin" in d or "bald-from-behind" in d for d in ap_bad["defects"])
+    )
+
+    # 15. Per-mesh blocky-asset craft quality gate: 65.5% boxy scene fails, AAA sculpted scene passes
+    blk_bad = evaluate_blocky_asset_quality_audit(
+        "neon_harbor",
+        {"total": 281, "box12": 177, "instancedBox": 7, "lowPolyPrim": 77, "glbOrSculpted": 20},
+    )
+    blk_good = evaluate_blocky_asset_quality_audit(
+        "neon_harbor",
+        {"total": 120, "box12": 10, "instancedBox": 4, "lowPolyPrim": 18, "glbOrSculpted": 88},
+    )
+    checks["blocky_asset_quality_gate_ok"] = (
+        (not blk_bad["gate_pass"]) and blk_bad["craft_quality_100"] < 45.0 and len(blk_bad["defects"]) >= 2
+        and blk_good["gate_pass"] and blk_good["craft_quality_100"] >= 90.0
+    )
 
     wrong = sum(1 for v in checks.values() if not v)
     return {
