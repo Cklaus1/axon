@@ -450,6 +450,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const apron = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 30), paddockMat);
   apron.position.set(0, trackY - 0.04, -15);
   apron.receiveShadow = true;
+  apron.userData.isUtilitySurface = true;
   root.add(apron);
 
   const infieldPaddock = new THREE.Mesh(new THREE.CylinderGeometry(24.2, 24.2, 0.12, 64), new THREE.MeshStandardMaterial({ map: trackTex, color: 0x94a3b8, roughness: 0.88, metalness: 0.05 }));

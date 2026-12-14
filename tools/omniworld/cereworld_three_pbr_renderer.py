@@ -755,7 +755,7 @@ function placeGothicCastle(x, z, rotY, sc){
   };
   if (cachedCastleTemplate) { mount(cachedCastleTemplate); return; }
   gltfLoader.load('/v1/media/files/gothic_castle_keep.glb', (gltf) => {
-    const m = gltf.scene;
+    const m = gltf.scene; m.userData.isSculptedGlb = true;
     m.traverse((o) => {
       if (o.isMesh) {
         o.castShadow = true; o.receiveShadow = true;
@@ -1423,7 +1423,7 @@ const _csDummy = new THREE.Object3D();
 
 // Preload ornate treasure chest GLB template
 gltfLoader.load('/v1/media/files/ornate_chest_3d.glb', (gltf) => {
-  cachedChestTemplate = gltf.scene;
+  cachedChestTemplate = gltf.scene; cachedChestTemplate.userData.isSculptedGlb = true;
   cachedChestTemplate.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
   for (const g of rpgObjectMeshes) {
     if (g.userData?.rpgObj?.kind === 'chest') {
@@ -2095,7 +2095,7 @@ if (_initWorldId === 'aethergate_frontier') {
     // GLB landmark swap: hero bazaar stall (1 mesh, keeps tri budget safe)
     if (typeof gltfLoader !== 'undefined') {
       gltfLoader.load('/v1/media/files/bazaar_stall_3d.glb', (gltf) => {
-        const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
+        const m = gltf.scene; m.userData.isSculptedGlb = true; const b = new THREE.Box3().setFromObject(m);
         const s = 5.4 / Math.max(0.1, b.getSize(new THREE.Vector3()).y); m.scale.setScalar(s); b.setFromObject(m);
         m.position.set(-15, groundHeightAt(-15, -13) - b.min.y, -13); m.rotation.y = 0.25;
         m.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; if (o.material) o.material.envMapIntensity = 1.25; } }); scene.add(m);
@@ -2351,6 +2351,19 @@ window.__cereGeometryCraftAudit = function(sceneArg){
     let isUtil = (obj.userData && obj.userData.isUtilitySurface === true)
       || gtype === 'PlaneGeometry' || gtype === 'RingGeometry' || gtype === 'CircleGeometry'
       || obj.isSprite || _isUtilityName(obj);
+    // Wave 4E: flat BufferGeometry quads (tris <= 4, height <= 0.15m) as utility surfaces
+    if (!isUtil && gtype === 'BufferGeometry' && tris <= 4) {
+      const pos = g.attributes && g.attributes.position;
+      if (pos && pos.count >= 3) {
+        let minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < pos.count; i++) {
+          const y = pos.getY(i);
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        if (maxY - minY <= 0.15) isUtil = true;
+      }
+    }
     if (!isUtil) {
       for (let o = obj; o; o = o.parent) {
         if (o.userData && o.userData.isUtilitySurface === true) { isUtil = true; break; }
