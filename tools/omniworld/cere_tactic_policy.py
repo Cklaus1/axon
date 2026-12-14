@@ -26,6 +26,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -507,22 +508,32 @@ class LeanServer:
         prev_diags: list[dict[str, Any]] | None = None
         deadline = time.time() + timeout
         diag_count = 0
-        while time.time() < deadline:
-            m = self._read_msg(timeout=0.2)
-            if m is None:
-                continue
-            method = m.get("method", "")
-            if method == "textDocument/publishDiagnostics":
-                diags = m.get("params", {}).get("diagnostics", [])
-                diag_count += 1
-                # Stable if we've seen the same diagnostics twice in a row.
-                if prev_diags is not None and len(prev_diags) == len(diags):
-                    # Compare message content (ignoring ranges which may shift).
-                    prev_msgs = [d.get("message", "") for d in prev_diags]
-                    curr_msgs = [d.get("message", "") for d in diags]
-                    if prev_msgs == curr_msgs and diag_count >= 2:
-                        break
-                prev_diags = list(diags)
+        try:
+            while time.time() < deadline:
+                m = self._read_msg(timeout=0.2)
+                if m is None:
+                    continue
+                method = m.get("method", "")
+                if method == "textDocument/publishDiagnostics":
+                    params = m.get("params", {})
+                    if params.get("uri") != uri:
+                        continue  # ignore diagnostics for other files
+                    diags = params.get("diagnostics", [])
+                    diag_count += 1
+                    # Stable if we've seen the same diagnostics twice in a row.
+                    if prev_diags is not None and len(prev_diags) == len(diags):
+                        prev_msgs = [d.get("message", "") for d in prev_diags]
+                        curr_msgs = [d.get("message", "") for d in diags]
+                        if prev_msgs == curr_msgs and diag_count >= 2:
+                            break
+                    prev_diags = list(diags)
+        finally:
+            # Close the document so the server does not accumulate open files.
+            try:
+                self._send({"jsonrpc": "2.0", "method": "textDocument/didClose",
+                            "params": {"textDocument": {"uri": uri}}})
+            except Exception:
+                pass
         return diags
 
     def close(self) -> None:
@@ -556,8 +567,15 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
 def shutdown_lean_servers() -> None:
     """Tear down all persistent lean servers."""
     for srv in _LEAN_SERVERS.values():
-        srv.close()
+        try:
+            srv.close()
+        except Exception:
+            pass
     _LEAN_SERVERS.clear()
+
+
+import atexit as _atexit
+_atexit.register(shutdown_lean_servers)
 
 
 def warm_lean_servers() -> dict[str, bool]:
@@ -594,9 +612,15 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     idents: list[str] = []
     for ident, src in items:
         src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
-        # Guarantee unique declaration names: prefix with a hash of the source.
+        # Guarantee unique declaration names: prefix with a hash of the source
+        # AND actually rewrite the declaration name in the body (a bare
+        # `theorem foo` collides with earlier items -> "has already been
+        # declared" poisons the whole batch).
         h = hashlib.sha256(src.encode()).hexdigest()[:8]
         uname = f"{ident}__s{h}"
+        src_stripped = re.sub(
+            rf"\b(def|theorem|lemma)\s+{re.escape(ident)}\b",
+            rf"\1 {uname}", src_stripped, count=1)
         bodies.append(src_stripped.strip())
         idents.append(uname)
     content = preamble + "\n\n".join(bodies) + "\n"
@@ -750,19 +774,9 @@ _PERSISTENT_PREAMBLE: dict[bool, str] = {}
 
 def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
                        timeout_s: float = 120.0) -> list[dict[str, Any]]:
-    # Fast path: persistent lean server (warm mathlib import) when available.
-    try:
-        srv_res = server_batch_check(items, use_mathlib=use_mathlib, timeout_s=timeout_s)
-        if srv_res is not None:
-            return srv_res
-    except Exception:
-        pass
-    """Batch-check (ident, source) pairs through packed lean invocations.
-
-    Banned-axiom screening is applied per item before batching (same gate as
-    `lean_kernel_check`); rejected items never reach the kernel. Returns one
-    verdict dict per input item, in input order.
-    """
+    # Banned-axiom screening FIRST: it is a hard soundness gate and must run
+    # before ANY kernel path (server fast path included), so a `sorry`-bearing
+    # or `native_decide` source is rejected without ever reaching the kernel.
     out: list[dict[str, Any] | None] = [None] * len(items)
     batch_items: list[tuple[str, str]] = []
     batch_idx: list[int] = []
@@ -774,6 +788,34 @@ def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
             continue
         batch_items.append((ident, src))
         batch_idx.append(i)
+    if batch_items:
+        # Fast path: persistent lean server (warm mathlib import). Route items
+        # per-item by mathlib need: a mixed batch must NOT be flattened to
+        # bool(use_mathlib) or core-only items lose Mathlib (and vice versa).
+        try:
+            if use_mathlib is None:
+                ml_idx = [i for i, (_, src) in zip(batch_idx, batch_items)
+                          if _mathlib_available() and _needs_mathlib(src)]
+                core_idx = [i for i in batch_idx if i not in set(ml_idx)]
+                ml_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(ml_idx)]
+                core_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(core_idx)]
+                covered = True
+                if ml_sub:
+                    r = server_batch_check(ml_sub, use_mathlib=True, timeout_s=timeout_s)
+                    if r is None:
+                        covered = False
+                    else:
+                        for i, rr in zip(ml_idx, r):
+                            out[i] = rr
+                if covered and core_sub:
+                    r = server_batch_check(core_sub, use_mathlib=False, timeout_s=timeout_s)
+                    if r is not None:
+                        for i, rr in zip(core_idx, r):
+                            out[i] = rr
+                if all(v is not None for v in out):
+                    return [v for v in out if v is not None]
+        except Exception:
+            pass
     if batch_items:
         # Route per-item: mathlib-needed items go to the mathlib batch, the
         # rest to the core batch. Two invocations max, regardless of mix.
@@ -2258,9 +2300,11 @@ def _warm_up() -> None:
     """Pre-elaborate lean servers + preload corpus cache at process start."""
     try:
         result = warm_lean_servers()
-        print(f"[warm-up] lean servers: {result}", flush=True)
+        # stderr, NOT stdout: --self-test output must stay valid JSON on
+        # stdout (json.load(sys.stdin) in callers would choke on log lines).
+        print(f"[warm-up] lean servers: {result}", file=sys.stderr, flush=True)
     except Exception as e:
-        print(f"[warm-up] failed: {e}", flush=True)
+        print(f"[warm-up] failed: {e}", file=sys.stderr, flush=True)
 
 
 def main():

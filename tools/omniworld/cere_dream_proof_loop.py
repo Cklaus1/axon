@@ -676,6 +676,11 @@ def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             if not src2.startswith(("def ", "theorem ")):
                 continue
+            # T2's decidable subset is ASCII arithmetic only: skip statements
+            # carrying unicode math symbols (ℂ, ℝ, ℕ, ℤ, ⊢, …) so one exotic
+            # theorem cannot abort the whole T2 compile.
+            if any(ord(c) > 127 for c in src2):
+                continue
             t2_sources.append(src2)
         with open(lean_path, "w") as f:
             for src2 in t2_sources:
@@ -715,6 +720,15 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         use_policy: bool = True, policy_k: int = 6, use_auto_search: bool = True,
         use_llm: bool = False) -> dict[str, Any]:
     start = time.time()
+
+    # Warm persistent lean servers before the harvest so the ~5-7s mathlib
+    # import warm-up overlaps with (doesn't stall) the first kernel checks.
+    try:
+        from cere_tactic_policy import warm_lean_servers
+        warm_lean_servers()
+    except Exception:
+        pass
+
     candidates = dream(harvest_limit, seed)
 
     # Optionally load the retrieval tactic policy.

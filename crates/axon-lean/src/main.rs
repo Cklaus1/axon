@@ -132,7 +132,15 @@ fn main() {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "lean_mod".into());
-            let rust = translate_lean_to_rust(&src, &module).expect("T2 translate");
+            // Graceful error exit, NOT a panic: one exotic theorem in the
+            // input would otherwise crash the whole compile with a backtrace.
+            let rust = match translate_lean_to_rust(&src, &module) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("T2 translate failed: {e}");
+                    std::process::exit(1);
+                }
+            };
             // Build a throwaway cargo workspace so the existing Rust frontend
             // (manifest-based) can compile the translated source.
             let work = std::env::temp_dir().join(format!("axon_lean_compile_{}", std::process::id()));
