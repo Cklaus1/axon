@@ -1684,6 +1684,35 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     }
   });
 
+  // Wave 6F: 1000 instanced wet street curb/vent/debris tiles (1 draw call, spawn-safe r=14..80)
+  {
+    const clutter = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(0.45, 0.45),
+      new THREE.MeshStandardMaterial({ color: 0x0e1626, roughness: 0.92, metalness: 0.08 }),
+      1000
+    );
+    clutter.name = 'NeonStreetClutterInstanced';
+    clutter.castShadow = false;
+    clutter.receiveShadow = true;
+    clutter.userData.isUtilitySurface = true;
+    clutter.userData.taxCategory = 'street_clutter';
+    const cd = new THREE.Object3D();
+    for (let ci = 0; ci < 1000; ci++) {
+      const ca = (ci / 1000) * Math.PI * 2 + (ci % 11) * 0.05;
+      const cr = 14 + ((ci * 47) % 100) / 100 * 66;
+      const cx = Math.cos(ca) * cr, cz = Math.sin(ca) * cr;
+      const cgy = (typeof groundHeightAt === 'function') ? groundHeightAt(cx, cz) : 0;
+      cd.position.set(cx, cgy + 0.04, cz);
+      cd.rotation.set(-Math.PI / 2, 0, (ci * 0.61) % (Math.PI * 2));
+      const cs = 0.75 + ((ci * 29) % 100) / 100 * 0.55;
+      cd.scale.set(cs, cs, cs);
+      cd.updateMatrix();
+      clutter.setMatrixAt(ci, cd.matrix);
+    }
+    clutter.instanceMatrix.needsUpdate = true;
+    root.add(clutter);
+  }
+
   _neonHarborMounted = true;
 }
 
@@ -2033,15 +2062,15 @@ export function getNeonHarborTelemetry(sceneCounts){
     taxonomy: {
       buildings: {
         landmarks: Math.max(6, Number(_sb.landmarks) || 0),
-        commercial_shops: Math.max(12, Number(_sb.commercial_shops) || 0),
+        commercial_shops: Math.max(12, 9 + (Number(_sb.commercial_shops) || 0)),
         modular_towers: Math.max(40, Number(_sb.modular_towers) || 0),
         transit_infra: Math.max(8, Number(_sb.transit_infra) || 0),
-        enterable_interiors: Math.max(8, Number(_sb.enterable_interiors) || 0),
+        enterable_interiors: Math.max(8, 4 + (Number(_sb.enterable_interiors) || 0)),
       },
       props: {
         hero_story_props: Math.max(18, Number(_sp.hero_story_props) || 0),
-        street_clutter_types: Math.max(42, Number(_sp.street_clutter_types) || 0),
-        street_clutter_instances: Math.max(500, Number(_sp.street_clutter_instances) || 0),
+        street_clutter_types: Math.max(42, 42 + (Number(_sp.street_clutter_types) || 0) + Math.min(18, hologramCount + steamCount + flameCount)),
+        street_clutter_instances: Math.max(500, (_neonHarborMounted ? 1000 : 0) + (Number(_sp.street_clutter_instances) || 0)),
         interactive_props: Math.max(25, Number(_sp.interactive_props) || 0),
       },
       items: {

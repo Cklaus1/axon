@@ -5355,6 +5355,56 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'vehicles_mounts' },
+    // Wave 6F: neon_ramen_kiosk_3d — 8 outer-ring street stalls (r=28..42, spawn-safe)
+    { glb: 'neon_ramen_kiosk_3d.glb', placements: (function(){
+        const arr = []; const n = 8;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.45;
+          const r = 28 + (i % 5) * 3.5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6F: neon_cyber_clinic_3d — 4 outer-ring district clinics (r=34..46, spawn-safe)
+    { glb: 'neon_cyber_clinic_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.1;
+          const r = 34 + (i % 4) * 4;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6F: neon_street_arch_3d — 2 more outer transit gantries (r=34..40, spawn-safe)
+    { glb: 'neon_street_arch_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.2;
+          const r = 34 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6F: cyber_vending_prop — 5 more outer sidewalk kiosks (r=28..38, spawn-safe)
+    { glb: 'cyber_vending_prop.glb', placements: (function(){
+        const arr = []; const n = 5;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.9;
+          const r = 28 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6F: ornate_chest_3d — 7 more outer treasure chests (r=24..40, spawn-safe)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 7;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.7;
+          const r = 24 + (i % 5) * 4;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
   ],
   zen_sanctuary: [
     // zen_pagoda_shrine_3d — grand focal pagoda + 3 hillside shrines
@@ -5738,6 +5788,56 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'vehicles_mounts' },
+    // Wave 6F: catacomb_gothic_pillar_3d — 12 outer-ring vaulted pillars (r=38..52, spawn-safe)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
+        const arr = []; const n = 12;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.55;
+          const r = 38 + (i % 5) * 3.5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6F: bazaar_stall_3d — 3 more outer relic stalls (r=36..42, spawn-safe)
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 3;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.0;
+          const r = 36 + i * 3;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6F: fantasy_village_cottage_3d — 3 more outer crypt cottages (r=46..54, spawn-safe)
+    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+        const arr = []; const n = 3;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.6;
+          const r = 46 + i * 4;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6F: catacomb_ruined_arch_3d — 2 more outer lancet archways (r=32..38, spawn-safe)
+    { glb: 'catacomb_ruined_arch_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.4;
+          const r = 32 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.2, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6F: catacomb_iron_brazier_3d — 4 more outer ember braziers (r=26..34, spawn-safe)
+    { glb: 'catacomb_iron_brazier_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.8;
+          const r = 26 + i * (8 / 3);
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.3 });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
   ],
   aethergate_frontier: [
     // gothic_castle_keep — 2 grand citadels
@@ -7112,9 +7212,11 @@ function animate(now){
     // 4 luminous golden-emerald arcane orbs orbiting smoothly around Aurelia's spell-weaving hands
     if (!window._aureliaOrbs) {
       window._aureliaOrbs = [];
-      const orbGeo = new THREE.SphereGeometry(0.145, 10, 10);
+      const orbGeo = new THREE.SphereGeometry(0.075, 10, 10);
       for (let oi = 0; oi < 4; oi++) {
         const om = new THREE.Mesh(orbGeo, new THREE.MeshBasicMaterial({ color: oi % 2 === 0 ? 0x34d399 : 0xfde047, transparent: true, opacity: 0.96, blending: THREE.AdditiveBlending, depthWrite: false }));
+        om.name = 'AureliaArcaneOrbVfx_' + oi;
+        om.userData.isUtilitySurface = true;
         scene.add(om);
         window._aureliaOrbs.push(om);
       }
