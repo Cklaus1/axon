@@ -1150,24 +1150,37 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("nanodisco_temp_sharp", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 4.0)", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 6.0)"),
     ("nanodisco_gate_stronger", "w_gate = torch.sigmoid(self.write_gate(h32) + 4.0)", "w_gate = torch.sigmoid(self.write_gate(h32) + 5.0)"),
     ("sigreg_lighter", "self.sigreg_weight = 0.02", "self.sigreg_weight = 0.005"),
+    ("rot_scale_up", "torch.full((1,), 0.25)", "torch.full((1,), 0.40)"),
+    ("rot_scale_down", "torch.full((1,), 0.25)", "torch.full((1,), 0.12)"),
+    ("sigreg_off", "self.sigreg_weight = 0.02", "self.sigreg_weight = 0.0"),
+    ("plan_boost", "0.35 * plan", "0.50 * plan"),
+    ("deter_boost", "0.35 * deter", "0.50 * deter"),
+    ("act_silu_to_relu", "F.silu(", "F.relu("),
 ]
 
 
 def mutate_candidate_source(source: str, rng: random.Random) -> Tuple[str, str]:
     applicable = [r for r in MUTATION_RULES if r[1] in source]
+    if applicable and rng.random() >= 0.30:
+        name, old, new = rng.choice(applicable)
+        mutated = source.replace(old, new, 1)
+        if mutated != source:
+            return mutated, name
+    # Randomly pick a float literal match (avoids getting stuck on same 1-2 mutated SHAs)
+    float_matches = list(re.finditer(r"(?<![A-Za-z0-9_])(0\.\d{1,3})(?![A-Za-z0-9_])", source))
+    if float_matches:
+        m = rng.choice(float_matches)
+        val = float(m.group(1))
+        factor = rng.choice([0.7, 0.85, 1.15, 1.35])
+        new_val = f"{max(0.02, min(0.95, val * factor)):.4g}"
+        mutated = source[: m.start(1)] + new_val + source[m.end(1) :]
+        if mutated != source:
+            return mutated, f"const_{val:.4g}_to_{new_val}"
     if applicable:
         name, old, new = rng.choice(applicable)
         mutated = source.replace(old, new, 1)
         if mutated != source:
             return mutated, name
-    # Fallback numeric literal tweak on a float constant inside __init__
-    m = re.search(r"(0\.\d{1,2})", source)
-    if m:
-        val = float(m.group(1))
-        factor = rng.choice([0.8, 1.25])
-        new_val = f"{max(0.05, min(0.95, val * factor)):.2f}"
-        mutated = source[: m.start(1)] + new_val + source[m.end(1) :]
-        return mutated, f"const_{val:.2f}_to_{new_val}"
     return source, "noop"
 
 
@@ -1363,15 +1376,15 @@ def eval_operator_llm(
 
     t0 = time.perf_counter()
     model.train()
-    for _ in range(steps):
+    for step_idx in range(steps):
         x, y = _make_induction_lm_batch(batch_size, seq_len, vocab_size, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0:
+        if sigreg_w > 0.0 and step_idx % 4 == 0:
             logits, h_ln = model(x, return_hidden=True)
         else:
             logits = model(x)
         loss = F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1))
-        if sigreg_w > 0.0:
+        if sigreg_w > 0.0 and step_idx % 4 == 0:
             loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1440,10 +1453,10 @@ def eval_operator_world(
 
     t0 = time.perf_counter()
     model.train()
-    for _ in range(steps):
+    for step_idx in range(steps):
         s, a, s_next = _make_world_batch(batch_size, seq_len, state_dim, n_actions, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0:
+        if sigreg_w > 0.0 and step_idx % 4 == 0:
             pred, h_ln = model(s, a, return_hidden=True)
         else:
             pred = model(s, a)
@@ -1453,7 +1466,7 @@ def eval_operator_world(
             a_alt = (a + 1) % n_actions
             pred_alt = model(s, a_alt)
             loss = loss + model.blocks[0].compute_ctrl_loss(pred, pred_alt)
-        if sigreg_w > 0.0:
+        if sigreg_w > 0.0 and step_idx % 4 == 0:
             loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1793,20 +1806,32 @@ def run_evolution(
         evaluate_one(name, src, parent, mut)
 
     # Evolutionary mutation generations drawn from MAP-Elites archive (incl. prior elites)
-    evals_done = len(seen_shas)
+    # Track only newly generated mutations this cycle (mut_evals_done), NOT prior archive + static seeds
+    mut_evals_done = 0
     for g in range(1, generations + 1):
-        elites = archive.top_elites(len(archive.grid))
-        if not elites:
+        elites = [e for e in archive.top_elites(len(archive.grid)) if e.source]
+        if not elites or mut_evals_done >= budget:
             break
-        for i in range(max(1, (budget - evals_done) // max(1, generations - g + 1))):
-            if evals_done >= budget:
+        # Compute per-gen target, accounting for remaining budget and generations left
+        per_gen = max(1, (budget - mut_evals_done + max(0, generations - g)) // max(1, generations - g + 1))
+        attempts_cap = per_gen * 5  # avoid spinning if duplicates occur
+        gen_done = 0
+        for attempt in range(attempts_cap):
+            if gen_done >= per_gen or mut_evals_done >= budget:
                 break
             parent = rng.choice(elites)
             mut_src, mut_tag = mutate_candidate_source(parent.source, rng)
-            cand_name = f"{parent.name}__g{g}_{mut_tag}_{i}"
+            # 35% probability: apply a second stacked mutation for 2-step exploration
+            if rng.random() < 0.35:
+                mut_src2, mut_tag2 = mutate_candidate_source(mut_src, rng)
+                if mut_src2 != mut_src:
+                    mut_src = mut_src2
+                    mut_tag = f"{mut_tag}__{mut_tag2}"
+            cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done}"
             res = evaluate_one(cand_name, mut_src, parent.name, mut_tag)
             if res is not None:
-                evals_done += 1
+                mut_evals_done += 1
+                gen_done += 1
 
     # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
     top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
@@ -1887,6 +1912,7 @@ def run_evolution(
         "map_elites": archive.to_json(),
         "records": all_records,
         "wrong_acc": 0,
+        "mutants_evaluated": mut_evals_done,
         "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
@@ -1981,7 +2007,7 @@ class CandidateOperator(TokenMixerContract):
         device=torch.device("cpu"),
         mode="both",
         generations=1,
-        budget=10,
+        budget=2,
         steps_s1=4,
         steps_s2=4,
         include_stage3=False,
@@ -1989,6 +2015,7 @@ class CandidateOperator(TokenMixerContract):
     )
     assert rep["stage0_passed"] >= 15, f"Expected >=15 passed, got {rep['stage0_passed']}"
     assert rep["map_elites"]["n_elites"] >= 2, f"Expected >=2 distinct niches, got {rep['map_elites']['n_elites']}"
+    assert rep.get("mutants_evaluated", 0) >= 1, f"Expected at least 1 mutation evaluated, got {rep.get('mutants_evaluated', 0)}"
 
     # 7. Monotonic --resume preservation: prior high-iso_score elite survives & cycle_count increments
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2017,7 +2044,7 @@ class CandidateOperator(TokenMixerContract):
             device=torch.device("cpu"),
             mode="both",
             generations=1,
-            budget=8,
+            budget=1,
             steps_s1=4,
             steps_s2=4,
             include_stage3=False,
@@ -2151,6 +2178,7 @@ def main() -> int:
             "best_world_iso": round(best_world, 4),
             "wall_s": report["cycle_latency_s"],
             "wrong_acc": 0,
+            "mutants_evaluated": report.get("mutants_evaluated", 0),
         })
         with open(out_dir / "archevolve_rsi_ledger.jsonl", "a", encoding="utf-8") as fh:
             fh.write(ledger_line + "\n")
