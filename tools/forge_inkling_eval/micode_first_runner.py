@@ -539,6 +539,45 @@ def _sha256(*parts: str) -> str:
     return h.hexdigest()
 
 
+def assign_causal_ab_arms(
+    prompt: str,
+    domain: str,
+    repo: str | Path,
+    *,
+    holdout_rate: float = 0.0,
+    enable_tkg: bool = True,
+    enable_prescreen: bool = True,
+) -> dict[str, Any]:
+    """Deterministically assign causal A/B arms for randomized holdout gating."""
+    rate = max(0.0, min(0.5, float(holdout_rate)))
+    repo_s = str(repo)
+
+    def draw(kind: str) -> float:
+        s = f"causal_ab:{kind}:{domain}:{repo_s}:{prompt}"
+        return int.from_bytes(hashlib.sha256(s.encode("utf-8")).digest()[:8], "big") / float(1 << 64)
+
+    def arm(enabled: bool, u: float) -> str:
+        if not enabled:
+            return "disabled"
+        if rate > 0.0 and u < rate:
+            return "control_holdout"
+        if rate > 0.0:
+            return "treatment"
+        return "unrandomized"
+
+    u_tkg = draw("tkg")
+    u_ps = draw("prescreen")
+    tkg_arm = arm(bool(enable_tkg), u_tkg)
+    prescreen_arm = arm(bool(enable_prescreen), u_ps)
+    return {
+        "holdout_rate": round(rate, 4),
+        "tkg_arm": tkg_arm,
+        "prescreen_arm": prescreen_arm,
+        "effective_enable_tkg": bool(enable_tkg and tkg_arm != "control_holdout"),
+        "effective_enable_prescreen": bool(enable_prescreen and prescreen_arm != "control_holdout"),
+    }
+
+
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -2594,6 +2633,7 @@ def run_micode_first(
     coding_tkg_db: Path | None = None,
     enable_coding_super_tkg: bool = True,
     enable_cereworld_prescreen: bool = True,
+    causal_ab_holdout_rate: float | None = None,
     cereworld_graft_url: str | None = None,
     k_candidates: int = 1,
     top_m_sandbox: int = 2,
@@ -2614,6 +2654,31 @@ def run_micode_first(
     if timeout_s < 1:
         raise ValueError("timeout_s must be >= 1")
     review_grace_s = max(0, int(review_grace_s))
+
+    if causal_ab_holdout_rate is not None:
+        ab_rate = float(causal_ab_holdout_rate)
+    elif forge_dir == DEFAULT_FORGE_DIR:
+        try:
+            ab_rate = float(os.environ.get("AXON_CAUSAL_AB_HOLDOUT_RATE", "0.10"))
+        except ValueError:
+            ab_rate = 0.10
+    else:
+        ab_rate = 0.0
+    causal_ab = assign_causal_ab_arms(
+        prompt,
+        domain,
+        repo,
+        holdout_rate=ab_rate,
+        enable_tkg=enable_coding_super_tkg,
+        enable_prescreen=enable_cereworld_prescreen,
+    )
+    causal_ab_receipt = {
+        "holdout_rate": causal_ab["holdout_rate"],
+        "tkg_arm": causal_ab["tkg_arm"],
+        "prescreen_arm": causal_ab["prescreen_arm"],
+    }
+    eff_enable_tkg = causal_ab["effective_enable_tkg"]
+    eff_enable_prescreen = causal_ab["effective_enable_prescreen"]
 
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
@@ -2663,18 +2728,18 @@ def run_micode_first(
     super_tkg_hits = 0
     super_tkg_ms = 0.0
     super_tkg_block = ""
-    if enable_coding_super_tkg and (coding_tkg_db is not None or forge_dir == DEFAULT_FORGE_DIR):
+    if eff_enable_tkg and (coding_tkg_db is not None or forge_dir == DEFAULT_FORGE_DIR):
         super_tkg_block, super_tkg_hits, super_tkg_ms = _query_coding_super_tkg_v2(
             prompt, files, hot_db=coding_tkg_db
         )
     # Federated Repo-TKG boost (active-repo priority) — only for host forge_dir
     repo_tkg_boost_hits = 0
-    if enable_coding_super_tkg and forge_dir == DEFAULT_FORGE_DIR and repo:
+    if eff_enable_tkg and forge_dir == DEFAULT_FORGE_DIR and repo:
         _boost_block, repo_tkg_boost_hits, _boost_ms = _query_federated_repo_tkg_boost(repo, prompt)
         if _boost_block:
             super_tkg_block = super_tkg_block + "\n" + _boost_block if super_tkg_block else _boost_block
-    greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if enable_cereworld_prescreen else ''
-    impact_hint = _build_ast_impact_cone_hint(repo, files) if enable_cereworld_prescreen else ''
+    greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if eff_enable_prescreen else ''
+    impact_hint = _build_ast_impact_cone_hint(repo, files) if eff_enable_prescreen else ''
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
     coding_dreamer_warn = ""
@@ -2831,7 +2896,7 @@ def run_micode_first(
                     continue
 
                 # Stage-B CereWorld AST pre-screen: fast-reject broken syntax before expensive verify
-                if enable_cereworld_prescreen and last_diff.strip():
+                if eff_enable_prescreen and last_diff.strip():
                     cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
                     if cereworld_prescreen['fast_rejected']:
                         last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
@@ -3005,6 +3070,7 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+            "causal_ab": causal_ab_receipt,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -3030,6 +3096,7 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+            "causal_ab": causal_ab_receipt,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -3086,6 +3153,7 @@ def run_micode_first(
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
+        "causal_ab": causal_ab_receipt,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
     }
@@ -3112,6 +3180,7 @@ def run_micode_first(
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
         "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+        "causal_ab": causal_ab_receipt,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
     }
@@ -5186,6 +5255,94 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertGreater(len(captured_timeouts), 0)
             for t in captured_timeouts:
                 self.assertLessEqual(t, 120)
+
+    def test_causal_ab_holdout_gating(self) -> None:
+        """Randomized A/B holdout arms are deterministic and gate Stage-B grounding."""
+        unrandomized = assign_causal_ab_arms(
+            "Fix parser bug", "compiler", "/tmp/repo", holdout_rate=0.0
+        )
+        self.assertEqual(unrandomized["tkg_arm"], "unrandomized")
+        self.assertEqual(unrandomized["prescreen_arm"], "unrandomized")
+        self.assertTrue(unrandomized["effective_enable_tkg"])
+        self.assertTrue(unrandomized["effective_enable_prescreen"])
+
+        tkg_holdouts = 0
+        prescreen_holdouts = 0
+        for i in range(200):
+            prompt = f"prompt-{i}"
+            first = assign_causal_ab_arms(prompt, "compiler", "/tmp/repo", holdout_rate=0.20)
+            second = assign_causal_ab_arms(prompt, "compiler", "/tmp/repo", holdout_rate=0.20)
+            self.assertEqual(first, second)
+            if first["tkg_arm"] == "control_holdout":
+                tkg_holdouts += 1
+            if first["prescreen_arm"] == "control_holdout":
+                prescreen_holdouts += 1
+        self.assertGreaterEqual(tkg_holdouts, 20)
+        self.assertLessEqual(tkg_holdouts, 65)
+        self.assertGreaterEqual(prescreen_holdouts, 20)
+        self.assertLessEqual(prescreen_holdouts, 65)
+
+        with tempfile.TemporaryDirectory(prefix="causal_ab_") as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            forge = root / "forge"
+            db_path = root / "tkg_hot.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "CREATE TABLE facts ("
+                    "id INTEGER PRIMARY KEY, fact_sha TEXT UNIQUE, domain TEXT, "
+                    "source_kind TEXT, source_name TEXT, title TEXT, body TEXT, "
+                    "metadata_json TEXT, authority REAL, citation_count INTEGER, score REAL)"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE facts_fts USING fts5("
+                    "title, body, domain, source_name, content='facts', content_rowid='id', "
+                    "tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO facts (id, title, body, domain, source_name) VALUES "
+                    "(1, 'vfmadd231ps FMA encoding recipe', 'vfmadd231ps uses VEX 0F38 0xB9 opcode with r/m register ordering', 'coding', 'tkg')"
+                )
+                conn.execute("INSERT INTO facts_fts (facts_fts) VALUES ('rebuild')")
+                conn.commit()
+            finally:
+                conn.close()
+
+            control_prompt = "prompt-0"
+            fixed_repo = "/tmp/causal-ab-repo"
+            arms = assign_causal_ab_arms(control_prompt, "compiler", fixed_repo, holdout_rate=0.5)
+            self.assertEqual(arms["tkg_arm"], "control_holdout")
+            self.assertEqual(arms["prescreen_arm"], "control_holdout")
+            seen_prompts: list[str] = []
+
+            def capture_invoke(pr: str, rp: Path, to: int) -> tuple[int, str, str]:
+                seen_prompts.append(pr)
+                return 0, "ok", ""
+
+            res = run_micode_first(
+                prompt=control_prompt,
+                repo=Path(fixed_repo),
+                verify_cmd="pytest -q",
+                domain="compiler",
+                forge_dir=forge,
+                coding_tkg_db=db_path,
+                causal_ab_holdout_rate=0.5,
+                invoke_fn=capture_invoke,
+                diff_fn=lambda rp, fl: "diff --git a/emit.rs b/emit.rs\n+// fixed\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertEqual(res["coding_super_tkg_hits"], 0)
+            self.assertEqual(res["causal_ab"]["tkg_arm"], "control_holdout")
+            self.assertNotIn("[Coding Super-TKG v2 Grounding]", seen_prompts[0])
+            receipts = _load_jsonl(forge / "telemetry" / "micode_first_receipts.jsonl")
+            self.assertEqual(len(receipts), 1)
+            self.assertIn("causal_ab", receipts[0])
+            self.assertEqual(receipts[0]["causal_ab"]["holdout_rate"], 0.5)
+            self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
 
 
 def main(argv: list[str] | None = None) -> int:
