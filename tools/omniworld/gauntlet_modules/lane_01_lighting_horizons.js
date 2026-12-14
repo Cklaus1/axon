@@ -2,18 +2,18 @@
 // G = window.__cereGauntlet ({ THREE, scene, camera, renderer, sunLight, hemiLight, TerrainMesh, starterCar, gltfLoader, worldId, groundHeightAt, registerTick })
 if (!G) return;
 
-// Aethergate Frontier: AAA golden-hour atmosphere — Zelda/BotW/Ghost of Tsushima bar
-// Round 3: Aggressive PBR upgrade + saturation boost + shadow enablement + sky dome
+// Aethergate Frontier: AAA golden-hour atmosphere — Zelda BotW luminous daylight readability
+// Round 4: Luminous BotW daylight + idempotent PBR + CanvasTexture horizon ridges
 
 if (G.worldId === 'aethergate_frontier') {
-  const { THREE, scene, camera, renderer, sunLight, hemiLight, gltfLoader, registerTick } = G;
+  const { THREE, scene, camera, renderer, sunLight, hemiLight, registerTick } = G;
   if (!THREE || !scene || !camera || !registerTick) return;
 
   // ─────────────────────────────────────────────────────────────────
-  // 1. ATMOSPHERIC FOG: Warm golden haze
+  // 1. ATMOSPHERIC FOG: Luminous BotW daylight readability
   // ─────────────────────────────────────────────────────────────────
-  scene.fog = new THREE.FogExp2(0xc8956a, 0.0068);
-  scene.background = new THREE.Color(0x5a8fb0);
+  scene.fog = new THREE.FogExp2(0x88b4d8, 0.0038);
+  scene.background = new THREE.Color(0x6ea8d8);
 
   // ─────────────────────────────────────────────────────────────────
   // 2. RENDERER: Cinematic tone mapping + shadow config
@@ -21,15 +21,15 @@ if (G.worldId === 'aethergate_frontier') {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.72;  // Darker to match ref luminance ~70
+  renderer.toneMappingExposure = 1.04;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   // ─────────────────────────────────────────────────────────────────
   // 3. SUN: Golden-hour directional with crisp shadow map
   // ─────────────────────────────────────────────────────────────────
   if (sunLight) {
-    sunLight.color.setHex(0xffb840);
-    sunLight.intensity = 2.6;
+    sunLight.color.setHex(0xffe2a8);
+    sunLight.intensity = 2.95;
     sunLight.position.set(140, 90, -70);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.width = 2048;
@@ -46,15 +46,13 @@ if (G.worldId === 'aethergate_frontier') {
   }
 
   if (hemiLight) {
-    hemiLight.color.setHex(0x6090b0);    // Cool blue sky fill
-    hemiLight.groundColor.setHex(0x5a4020); // Warm earth bounce
-    hemiLight.intensity = 0.35;          // Low fill so shadows read clearly
+    hemiLight.color.setHex(0x9ad0f5);
+    hemiLight.groundColor.setHex(0x6b5a3e);
+    hemiLight.intensity = 0.72;
   }
 
   // ─────────────────────────────────────────────────────────────────
-  // 4. SCENE-WIDE SHADOW + PBR UPGRADE — fires on every tick until done
-  //    Upgrades flat materials to MeshStandardMaterial PBR,
-  //    boosts saturation, enables shadow casting/receiving
+  // 4. SCENE-WIDE PBR UPGRADE — idempotent, preserves engine shadow budget
   // ─────────────────────────────────────────────────────────────────
   let pbrUpgradeDone = false;
   let upgradeAttempts = 0;
@@ -63,7 +61,8 @@ if (G.worldId === 'aethergate_frontier') {
     let upgraded = 0;
     scene.traverse((obj) => {
       if (!obj.isMesh) return;
-      obj.castShadow = true;
+      // Preserve engine shadow-budget optimization: do NOT overwrite castShadow
+      // obj.castShadow = true;  // REMOVED — preserve engine optimization
       obj.receiveShadow = true;
 
       if (obj.material) {
@@ -90,18 +89,22 @@ if (G.worldId === 'aethergate_frontier') {
             else obj.material = std;
             upgraded++;
           } else if (mat.isMeshStandardMaterial) {
-            // Boost saturation on existing PBR materials (ref saturation 0.561 vs our 0.389)
-            if (mat.color) {
-              const hsl = {};
-              mat.color.getHSL(hsl);
-              // Boost saturation by 60% toward ref target
-              mat.color.setHSL(hsl.h, Math.min(hsl.s * 1.6, 0.95), hsl.l);
+            // Idempotent saturation boost: check _pbrUpgraded flag, gentle 1.15x capped at 0.85
+            if (!mat.userData) mat.userData = {};
+            if (!mat.userData._pbrUpgraded) {
+              if (mat.color) {
+                const hsl = {};
+                mat.color.getHSL(hsl);
+                // Gentle 1.15x saturation boost, capped at 0.85
+                mat.color.setHSL(hsl.h, Math.min(hsl.s * 1.15, 0.85), hsl.l);
+              }
+              mat.userData._pbrUpgraded = true;
+              upgraded++;
             }
             mat.roughness = Math.max(0.28, Math.min(mat.roughness || 0.7, 0.90));
             mat.metalness = Math.min(mat.metalness || 0.0, 0.20);
             mat.envMapIntensity = 1.4;
             mat.needsUpdate = true;
-            upgraded++;
           }
         });
       }
@@ -175,90 +178,60 @@ if (G.worldId === 'aethergate_frontier') {
   scene.add(skyDome);
 
   // ─────────────────────────────────────────────────────────────────
-  // 6. DISTANT MOUNTAIN SILHOUETTES — strong value separation from sky
+  // 6. DISTANT MOUNTAIN HORIZON — 3 lightweight CanvasTexture ridge planes
+  //    (replaces 22 uncached gltfLoader.load calls)
   // ─────────────────────────────────────────────────────────────────
-  const mountainConfigs = [
-    { file: 'gothic_castle_keep.glb',      x: -350, z: -400, scale: 3.8, rot: 0.3,  color: 0x1a2535 },
-    { file: 'fantasy_watchtower_3d.glb',   x:  280, z: -380, scale: 3.0, rot: 1.2,  color: 0x253040 },
-    { file: 'zen_pagoda_shrine_3d.glb',    x: -180, z: -420, scale: 2.4, rot: 2.1,  color: 0x152030 },
-    { file: 'observatory_tower_3d.glb',    x:  350, z: -350, scale: 2.7, rot: 0.8,  color: 0x1e2d3d },
-    { file: 'fantasy_stone_arch_3d.glb',   x: -400, z: -300, scale: 2.2, rot: 1.5,  color: 0x2a3545 },
-    { file: 'gothic_castle_keep.glb',      x:  150, z: -450, scale: 3.2, rot: 2.8,  color: 0x152030 },
-    { file: 'fantasy_watchtower_3d.glb',   x: -280, z: -380, scale: 2.8, rot: 0.5,  color: 0x1e2d3d },
-    { file: 'zen_pagoda_shrine_3d.glb',    x:  400, z: -320, scale: 2.5, rot: 1.9,  color: 0x203040 },
-    { file: 'gothic_castle_keep.glb',      x:   50, z: -480, scale: 4.0, rot: 1.1,  color: 0x101828 },
-    { file: 'observatory_tower_3d.glb',    x: -100, z: -460, scale: 3.5, rot: 2.4,  color: 0x182535 },
-  ];
+  function makeRidgeTexture(baseCol, topCol, peakiness) {
+    const cv = document.createElement('canvas');
+    cv.width = 1024; cv.height = 256;
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, 1024, 256);
+    const grad = ctx.createLinearGradient(0, 60, 0, 256);
+    grad.addColorStop(0, topCol);
+    grad.addColorStop(1, baseCol);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, 256);
+    for (let x = 0; x <= 1024; x += 8) {
+      const n = Math.sin(x * 0.011) * 0.5 + Math.sin(x * 0.0032 + 1.7) * 0.9 + Math.sin(x * 0.027 + 0.6) * 0.28;
+      const y = 150 - n * peakiness;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(1024, 256);
+    ctx.closePath();
+    ctx.fill();
+    // Feather the ridge top into mist (fixed: use opacity gradient, not color)
+    ctx.globalCompositeOperation = 'destination-out';
+    const fade = ctx.createLinearGradient(0, 40, 0, 130);
+    fade.addColorStop(0, 'rgba(255,255,255,1.0)');  // fully opaque at top
+    fade.addColorStop(1, 'rgba(255,255,255,0.0)');  // fully transparent at bottom
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, 1024, 130);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
 
-  mountainConfigs.forEach((cfg, idx) => {
-    gltfLoader.load(`/v1/media/files/${cfg.file}`, (gltf) => {
-      const mountain = gltf.scene;
-      mountain.position.set(cfg.x, 0, cfg.z);
-      mountain.scale.setScalar(cfg.scale);
-      mountain.rotation.y = cfg.rot;
-      mountain.name = `gauntlet_horizon_peak_${idx}`;
-      mountain.traverse((child) => {
-        if (child.isMesh && child.material) {
-          const mat = child.material.clone();
-          if (mat.color) {
-            // Dark silhouette colors for strong value separation from sky
-            mat.color.lerp(new THREE.Color(cfg.color), 0.90);
-            mat.roughness = 0.98;
-            mat.metalness = 0.0;
-          }
-          if (mat.emissive) mat.emissive.setHex(0x000000);
-          child.material = mat;
-          child.castShadow = false;
-          child.receiveShadow = false;
-        }
-      });
-      mountain.userData.isSculptedGlb = true;
-      mountain.userData.mountedGlbRoot = true;
-      scene.add(mountain);
+  const ridgeLayers = [
+    { dist: 280, w: 1400, h: 190, y: 26, col: '#7fa8cc', top: '#a8cbe4', peak: 62, op: 0.28 },
+    { dist: 220, w: 1200, h: 150, y: 18, col: '#6992b8', top: '#94bcd8', peak: 78, op: 0.32 },
+    { dist: 165, w: 1000, h: 110, y: 11, col: '#5a7ea0', top: '#8fb4d4', peak: 55, op: 0.36 },
+  ];
+  ridgeLayers.forEach((L, i) => {
+    const tex = makeRidgeTexture(L.col, L.top, L.peak);
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, opacity: L.op, depthWrite: false, fog: false,
     });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(L.w, L.h), mat);
+    mesh.name = 'gauntlet_fog_mountain_horizon_' + i;
+    mesh.position.set(0, L.y + L.h / 2, -L.dist);
+    mesh.renderOrder = -10 + i;
+    mesh.userData.isUtilitySurface = true;
+    scene.add(mesh);
   });
 
   // ─────────────────────────────────────────────────────────────────
-  // 7. DISTANT TREE LINE — dark forest silhouette edge
-  // ─────────────────────────────────────────────────────────────────
-  const treeConfigs = [
-    { x: -220, z: -260, scale: 2.8 }, { x: -160, z: -290, scale: 2.4 },
-    { x:  -90, z: -270, scale: 3.0 }, { x:  -30, z: -300, scale: 2.2 },
-    { x:   60, z: -280, scale: 2.8 }, { x:  120, z: -265, scale: 2.5 },
-    { x:  170, z: -295, scale: 2.9 }, { x:  230, z: -275, scale: 2.6 },
-    { x: -280, z: -250, scale: 2.3 }, { x:  290, z: -255, scale: 2.7 },
-    { x:    0, z: -310, scale: 3.2 }, { x: -130, z: -305, scale: 2.6 },
-  ];
-
-  treeConfigs.forEach((cfg, idx) => {
-    gltfLoader.load('/v1/media/files/fantasy_oak_tree_3d.glb', (gltf) => {
-      const tree = gltf.scene;
-      tree.position.set(cfg.x, 0, cfg.z);
-      tree.scale.setScalar(cfg.scale);
-      tree.rotation.y = (idx * 1.37) % (Math.PI * 2);
-      tree.name = `gauntlet_horizon_tree_${idx}`;
-      tree.traverse((child) => {
-        if (child.isMesh && child.material) {
-          const mat = child.material.clone();
-          if (mat.color) {
-            // Very dark forest silhouette
-            mat.color.lerp(new THREE.Color(0x0a1a10), 0.85);
-            mat.roughness = 0.99;
-            mat.metalness = 0.0;
-          }
-          child.material = mat;
-          child.castShadow = false;
-          child.receiveShadow = false;
-        }
-      });
-      tree.userData.isSculptedGlb = true;
-      tree.userData.mountedGlbRoot = true;
-      scene.add(tree);
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────
-  // 8. ATMOSPHERIC GOLDEN DUST PARTICLES
+  // 7. ATMOSPHERIC GOLDEN DUST PARTICLES
   // ─────────────────────────────────────────────────────────────────
   const PARTICLE_COUNT = 1000;
   const pGeo = new THREE.BufferGeometry();
@@ -285,7 +258,7 @@ if (G.worldId === 'aethergate_frontier') {
   scene.add(particles);
 
   // ─────────────────────────────────────────────────────────────────
-  // 9. CONTACT SHADOW DISCS — grounded AO under scene objects
+  // 8. CONTACT SHADOW DISCS — grounded AO under scene objects
   // ─────────────────────────────────────────────────────────────────
   const csGeo = new THREE.CircleGeometry(1, 32);
   const csMat = new THREE.MeshBasicMaterial({
@@ -310,7 +283,7 @@ if (G.worldId === 'aethergate_frontier') {
   });
 
   // ─────────────────────────────────────────────────────────────────
-  // 10. LIGHT SHAFTS — soft volumetric god-ray planes
+  // 9. LIGHT SHAFTS — soft volumetric god-ray planes
   // ─────────────────────────────────────────────────────────────────
   const shaftMat = new THREE.MeshBasicMaterial({
     color: 0xffe080, transparent: true, opacity: 0.06,
@@ -337,7 +310,7 @@ if (G.worldId === 'aethergate_frontier') {
   });
 
   // ─────────────────────────────────────────────────────────────────
-  // 11. ANIMATION TICK
+  // 10. ANIMATION TICK
   // ─────────────────────────────────────────────────────────────────
   let t = 0;
   registerTick((delta) => {
@@ -362,18 +335,6 @@ if (G.worldId === 'aethergate_frontier') {
     }
   });
 
-  console.log('[gauntlet] lane_01 r03: aethergate_frontier — aggressive PBR + saturation boost + dark silhouettes');
+  console.log('[gauntlet] lane_01 r04: aethergate_frontier — luminous BotW daylight + idempotent PBR + CanvasTexture horizons');
 
-} else if (G.worldId === 'zen_sanctuary') {
-  const { THREE, scene, hemiLight, renderer } = G;
-  scene.fog = new THREE.FogExp2(0xd8cfc0, 0.007);
-  scene.background = new THREE.Color(0xc8bfae);
-  if (hemiLight) {
-    hemiLight.color.setHex(0xfff5e0);
-    hemiLight.groundColor.setHex(0xc4a878);
-    hemiLight.intensity = 0.75;
-  }
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.9;
-  console.log('[gauntlet] lane_01: zen_sanctuary warm mist applied');
 }

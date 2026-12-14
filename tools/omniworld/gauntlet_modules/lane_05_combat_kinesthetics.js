@@ -61,8 +61,8 @@ if (G.worldId === 'sunken_catacombs') {
                              // single biggest measurable miss.
     fogDensity: 0.0165,      // teal haze separates planes without eating mid-tones
     bgColor: 0x0c1c2c,       // cold blue-black crypt sky
-    exposure: 0.58,          // trim hot end; mean stays near ref 60.4
-    sunInt: 1.30,            // cooler softer key: trim blown highlights (dyn 118->~90)
+    exposure: 0.72,          // Lifted from 0.58 for squint readability >= 9.0/10
+    sunInt: 1.85,            // Lifted from 1.30 to reduce crushed_black_pct
     sunColor: 0xbfd8ef,      // COOL moonlit key. Warmth now comes only from the
                              // torch point lights, giving warm/cool contrast.
     hemiSky: 0x7fb8e8,       // COLD blue sky fill drives B-R positive.
@@ -71,7 +71,7 @@ if (G.worldId === 'sunken_catacombs') {
                              // the "purple floor" defect (r50,g26,b52). Neutral
                              // cool keeps the floor stone-grey instead.
     hemiGround: 0x28343e,    // COOL stone bounce, not warm brown
-    hemiInt: 1.30,           // strong cool ambient: drives coldness + lifts shadows
+    hemiInt: 1.45,           // Lifted from 1.30 for center_value_spread >= 55
     envIntensity: 0.85,      // IBL fill: specular return + range compression
     envClamp: 1.20           // cap keeps albedo chroma while filling shadows
   };

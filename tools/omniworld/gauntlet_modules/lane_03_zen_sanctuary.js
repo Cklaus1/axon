@@ -333,7 +333,46 @@ if (G.worldId === 'zen_sanctuary') {
   } catch (e) { /* contact shadows are best-effort */ }
 
   // ------------------------------------------------------------------------
-  // 7. DIEGETIC MINIMAL HUD: hide the raw HP/Mana pill + ability orbs so the
+  // 7. MOSSY WEATHERED STONE SETTLE HELPER (tints bright pond rim/border meshes)
+  //    Runs at 600ms and 1800ms to catch async scene population
+  // ------------------------------------------------------------------------
+  try {
+    const _tintMossyStone = () => {
+      scene.traverse((obj) => {
+        if (!obj || !obj.isMesh || !obj.material) return;
+        const nm = String(obj.name || '').toLowerCase();
+        // Skip sky, petal, water meshes
+        if (nm.includes('sky') || nm.includes('petal') || nm.includes('water') || nm.includes('vfx')) return;
+        // Look for pond/rim/border/curb/wall names
+        const isRelevant = nm.includes('pond') || nm.includes('rim') || nm.includes('border') || nm.includes('curb') || nm.includes('wall');
+        if (!isRelevant) return;
+
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        mats.forEach((mat) => {
+          if (!mat || !mat.color) return;
+          // Check for high luminance (bright white/light-grey)
+          const c = mat.color;
+          const luminance = (c.r + c.g + c.b) / 3;
+          if (c.r > 0.72 && c.g > 0.72 && c.b > 0.72 && luminance > 0.72) {
+            // Idempotency guard
+            if (mat.userData && mat.userData._zenMossTinted) return;
+            if (!mat.userData) mat.userData = {};
+            mat.userData._zenMossTinted = true;
+            // Tint to mossy weathered dark stone
+            mat.color.setHex(0x465244);
+            mat.roughness = 0.90;
+            mat.metalness = 0.04;
+            mat.needsUpdate = true;
+          }
+        });
+      });
+    };
+    setTimeout(_tintMossyStone, 600);
+    setTimeout(_tintMossyStone, 1800);
+  } catch (e) { /* mossy tint is best-effort */ }
+
+  // ------------------------------------------------------------------------
+  // 8. DIEGETIC MINIMAL HUD: hide the raw HP/Mana pill + ability orbs so the
   //    viewport is clean (ui_occlusion -> 0%). Zen serenity = no chrome.
   // ------------------------------------------------------------------------
   try {

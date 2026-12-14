@@ -1,9 +1,10 @@
 // CereWorld 1000x Gauntlet Module: lane_02_neon_harbor (target: neon_harbor)
 // BLADE RUNNER cyan/teal night canyon + bright atmospheric horizon to close luminance gap.
+// R4: Removed 50 redundant GLB clones, added skyline ring, batched InstancedMesh
 if (!G) return;
 
 if (G.worldId === 'neon_harbor') {
-  const { THREE, scene, camera, renderer, gltfLoader, registerTick } = G;
+  const { THREE, scene, camera, renderer, registerTick } = G;
 
   const TEAL_MIST = 0x061926;
   const CYAN_KEY = 0x38bdf8;
@@ -58,14 +59,12 @@ if (G.worldId === 'neon_harbor') {
   scene.add(rimLight);
 
   // ---- 3. FOG-GRADIENT SKY DOME: bright luminous horizon -> deep zenith ----
-  // This is the single biggest mean-luminance lever: the upper half of the frame
-  // goes from near-black to a bright cyan atmospheric glow.
   const skyGeo = new THREE.SphereGeometry(900, 48, 32);
   const skyPos = skyGeo.attributes.position;
   const skyCol = new Float32Array(skyPos.count * 3);
-  const zenith = new THREE.Color(0x0a1a2e);     // deep teal-blue (much brighter than before)
-  const horizon = new THREE.Color(0x3d7ea6);    // bright cyan atmospheric horizon
-  const glow = new THREE.Color(0x66b8d8);       // hot cyan glow band
+  const zenith = new THREE.Color(0x0a1a2e);
+  const horizon = new THREE.Color(0x3d7ea6);
+  const glow = new THREE.Color(0x66b8d8);
   const under = new THREE.Color(TEAL_MIST);
   const tmp = new THREE.Color();
   for (let i = 0; i < skyPos.count; i++) {
@@ -92,7 +91,7 @@ if (G.worldId === 'neon_harbor') {
   skyDome.renderOrder = -10;
   scene.add(skyDome);
 
-  // Sun disk with glow (bloom candidate, boosts dyn_range)
+  // Sun disk with glow
   const sunDiskGeo = new THREE.CircleGeometry(45, 48);
   const sunDisk = new THREE.Mesh(sunDiskGeo, new THREE.MeshBasicMaterial({
     color: 0xaaddee,
@@ -157,7 +156,7 @@ if (G.worldId === 'neon_harbor') {
 
   const groundGeo = new THREE.PlaneGeometry(1800, 1800, 128, 128);
   const groundMat = new THREE.MeshStandardMaterial({
-    color: 0x14222e, // lifted charcoal-blue (brighter for luminance)
+    color: 0x14222e,
     metalness: 0.88,
     roughness: 0.24,
     roughnessMap: detailTex,
@@ -172,161 +171,199 @@ if (G.worldId === 'neon_harbor') {
   groundPlane.name = 'gauntlet_water_ripple';
   scene.add(groundPlane);
 
-  // Cyan rim neon striping
+  // ---- 6. BATCHED NEON STRIPES (20 stripes -> 1 InstancedMesh) ----
   const stripeGeo = new THREE.PlaneGeometry(1600, 0.7, 1, 1);
+  const stripeMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.6,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const stripeInst = new THREE.InstancedMesh(stripeGeo, stripeMat, 20);
+  stripeInst.name = 'gauntlet_neon_stripes_inst';
+  stripeInst.userData.isUtilitySurface = true;
+  const stripeDummy = new THREE.Object3D();
   for (let i = 0; i < 20; i++) {
-    const stripeMat = new THREE.MeshBasicMaterial({
-      color: i % 2 === 0 ? 0x22d3ee : 0x0ea5e9,
-      transparent: true,
-      opacity: 0.6,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
+    stripeDummy.position.set(0, -0.28, -480 + i * 50);
+    stripeDummy.rotation.set(-Math.PI / 2, 0, 0);
+    stripeDummy.updateMatrix();
+    stripeInst.setMatrixAt(i, stripeDummy.matrix);
+    // Alternate colors: cyan / blue
+    stripeInst.setColorAt(i, new THREE.Color(i % 2 === 0 ? 0x22d3ee : 0x0ea5e9));
+  }
+  stripeInst.instanceMatrix.needsUpdate = true;
+  if (stripeInst.instanceColor) stripeInst.instanceColor.needsUpdate = true;
+  scene.add(stripeInst);
+
+  // ---- 7. SKYLINE SILHOUETTE RING ----
+  function makeSkylineTexture() {
+    const cv = document.createElement('canvas');
+    cv.width = 2048; cv.height = 512;
+    const ctx = cv.getContext('2d');
+    // Transparent sky upper half so atmospheric horizon glows behind skyscraper silhouettes
+    ctx.clearRect(0, 0, 2048, 512);
+    // Skyscraper silhouettes
+    const buildings = [];
+    for (let i = 0; i < 80; i++) {
+      const x = Math.random() * 2048;
+      const w = 20 + Math.random() * 60;
+      const h = 80 + Math.random() * 300;
+      buildings.push({ x, w, h });
+    }
+    ctx.fillStyle = '#050f1d';
+    buildings.forEach(b => {
+      ctx.fillRect(b.x, 512 - b.h, b.w, b.h);
     });
-    const stripe = new THREE.Mesh(stripeGeo, stripeMat);
-    stripe.rotation.x = -Math.PI / 2;
-    stripe.position.set(0, -0.28, -480 + i * 50);
-    stripe.name = 'gauntlet_neon_strip_' + i;
-    scene.add(stripe);
+    // Glowing window grids
+    const neonColors = ['#0ea5e9', '#d946ef', '#f59e0b', '#22d3ee'];
+    buildings.forEach(b => {
+      const cols = neonColors[Math.floor(Math.random() * neonColors.length)];
+      for (let wy = 0; wy < b.h - 20; wy += 12) {
+        for (let wx = 4; wx < b.w - 4; wx += 8) {
+          if (Math.random() > 0.6) {
+            ctx.fillStyle = cols;
+            ctx.globalAlpha = 0.4 + Math.random() * 0.4;
+            ctx.fillRect(b.x + wx, 512 - b.h + wy + 4, 4, 6);
+          }
+        }
+      }
+      ctx.globalAlpha = 1.0;
+      // Kanji neon signs (simplified as bright rectangles)
+      if (Math.random() > 0.7) {
+        ctx.fillStyle = Math.random() > 0.5 ? '#d946ef' : '#0ea5e9';
+        ctx.globalAlpha = 0.8;
+        const signH = 20 + Math.random() * 30;
+        ctx.fillRect(b.x + b.w * 0.2, 512 - b.h + signH, b.w * 0.6, 8);
+        ctx.globalAlpha = 1.0;
+      }
+    });
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
   }
 
-  // ---- 6. SKYLINE ----
-  gltfLoader.load('/v1/media/files/neon_megatower_3d.glb', (gltf) => {
-    const towerProto = gltf.scene;
-
-    // Distant silhouettes: brighter than before so they read against the sky
-    const silhouetteMat = new THREE.MeshBasicMaterial({
-      color: 0x1a4258, // lifted from 0x0b2233
-      transparent: true,
-      opacity: 0.55,
-      fog: true,
-      depthWrite: false
-    });
-    for (let i = 0; i < 26; i++) {
-      const a = (i / 26) * Math.PI * 2 + (Math.random() - 0.5) * 0.12;
-      const r = 140 + Math.random() * 120;
-      const clone = towerProto.clone(true);
-      clone.position.set(Math.cos(a) * r, -1, Math.sin(a) * r);
-      const s = 2.2 + Math.random() * 2.6;
-      clone.scale.set(s, s * (1.1 + Math.random() * 0.8), s);
-      clone.rotation.y = Math.random() * Math.PI;
-      clone.name = 'gauntlet_megatower_far_' + i;
-      clone.traverse((child) => {
-        if (child.isMesh) {
-          child.material = silhouetteMat.clone();
-          child.castShadow = false;
-          child.receiveShadow = false;
-        }
-      });
-      scene.add(clone);
-    }
-
-    const makeTowers = (count, rMin, rMax, band) => {
-      for (let i = 0; i < count; i++) {
-        const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
-        const r = rMin + Math.random() * (rMax - rMin);
-        const clone = towerProto.clone(true);
-        clone.position.set(Math.cos(a) * r, -0.4, Math.sin(a) * r);
-        const s = band === 'fg' ? 1.7 + Math.random() * 0.6 : 1.3 + Math.random() * 0.5;
-        clone.scale.set(s, s * (1.0 + Math.random() * 0.7), s);
-        clone.rotation.y = Math.random() * Math.PI;
-        clone.name = 'gauntlet_megatower_' + band + '_' + i;
-        clone.traverse((child) => {
-          if (child.isMesh && child.material) {
-            const mat = child.material.clone();
-            if (mat.emissive) {
-              const pick = i % 3;
-              mat.emissive.setHex(pick === 0 ? 0x0ea5e9 : (pick === 1 ? 0x6d28d9 : 0xbe185d));
-              mat.emissiveIntensity = band === 'fg' ? 0.28 + Math.random() * 0.18 : 0.18 + Math.random() * 0.12;
-            }
-            if (mat.color) {
-              const fogBlend = Math.min(r / 130, 0.5);
-              mat.color.lerp(new THREE.Color(TEAL_MIST), fogBlend);
-              mat.color.offsetHSL(0, 0, band === 'fg' ? 0.06 : 0.1); // lighten for luminance
-            }
-            mat.metalness = band === 'fg' ? 0.8 : 0.5;
-            mat.roughness = band === 'fg' ? 0.3 : 0.5;
-            mat.envMapIntensity = band === 'fg' ? 2.8 : 1.4;
-            child.material = mat;
-            child.castShadow = band === 'fg';
-            child.receiveShadow = false;
-          }
-        });
-
-        // Holo billboard signs
-        const bbCount = band === 'fg' ? 2 : 1;
-        for (let b = 0; b < bbCount; b++) {
-          const bbGeo = new THREE.PlaneGeometry(4.5, 14, 1, 1);
-          const bbMat = new THREE.MeshBasicMaterial({
-            color: b === 0 ? 0x0ea5e9 : 0x7c3aed,
-            transparent: true,
-            opacity: 0.26,
-            side: THREE.DoubleSide,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false
-          });
-          const bb = new THREE.Mesh(bbGeo, bbMat);
-          bb.position.set(0, 16 + b * 9 + Math.random() * 5, 0);
-          bb.rotation.y = Math.random() * Math.PI;
-          bb.name = 'gauntlet_holo_billboard_' + band + '_' + i + '_' + b;
-          clone.add(bb);
-        }
-
-        scene.add(clone);
-      }
-    };
-    makeTowers(14, 34, 48, 'fg');
-    makeTowers(10, 56, 78, 'mid');
-
-    // ---- 7. GOD-RAY SHAFTS: stronger, taller ----
-    const shaftGeo = new THREE.PlaneGeometry(4, 110, 1, 1);
-    for (let i = 0; i < 16; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 36 + Math.random() * 44;
-      const shaftMat = new THREE.MeshBasicMaterial({
-        color: i % 2 === 0 ? 0x164e63 : 0x3b0764,
-        transparent: true,
-        opacity: 0.045,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-        depthWrite: false
-      });
-      const shaft = new THREE.Mesh(shaftGeo, shaftMat);
-      shaft.position.set(Math.cos(a) * r, 52, Math.sin(a) * r);
-      shaft.rotation.y = a + Math.PI / 2;
-      shaft.name = 'gauntlet_fog_shaft_' + i;
-      scene.add(shaft);
-    }
+  const skylineGeo = new THREE.CylinderGeometry(160, 160, 75, 64, 1, true);
+  const skylineTex = makeSkylineTexture();
+  const skylineMat = new THREE.MeshBasicMaterial({
+    map: skylineTex,
+    side: THREE.BackSide,
+    transparent: true,
+    opacity: 0.85,
+    fog: false,
+    depthWrite: false
   });
+  const skylineRing = new THREE.Mesh(skylineGeo, skylineMat);
+  skylineRing.position.set(0, 37, 0);
+  skylineRing.name = 'gauntlet_sky_cyber_ring';
+  skylineRing.userData.isUtilitySurface = true;
+  scene.add(skylineRing);
 
-  // ---- 8. PUDDLES ----
+  // ---- 8. BATCHED PUDDLES (22 puddles -> 1 InstancedMesh) ----
   const puddleGeo = new THREE.CircleGeometry(4.5, 32);
+  const puddleMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    metalness: 0.98,
+    roughness: 0.05,
+    envMapIntensity: 6.0,
+    emissive: 0x0a1a26,
+    emissiveIntensity: 0.9,
+    transparent: true,
+    opacity: 0.96
+  });
+  const puddleInst = new THREE.InstancedMesh(puddleGeo, puddleMat, 22);
+  puddleInst.name = 'gauntlet_water_puddles_inst';
+  puddleInst.userData.isUtilitySurface = true;
+  puddleInst.receiveShadow = true;
+  const puddleDummy = new THREE.Object3D();
   for (let i = 0; i < 22; i++) {
-    const puddleMat = new THREE.MeshStandardMaterial({
-      color: 0x0e1e2c, // lifted charcoal-blue
-      metalness: 0.98,
-      roughness: 0.05,
-      envMapIntensity: 6.0,
-      emissive: i % 2 === 0 ? 0x0a1a26 : 0x160a26,
-      emissiveIntensity: 0.9,
-      transparent: true,
-      opacity: 0.96
-    });
-    const puddle = new THREE.Mesh(puddleGeo, puddleMat);
-    puddle.name = 'gauntlet_contact_shadow_' + i;
     const a = (i / 22) * Math.PI * 2 + Math.random() * 0.4;
     const r = 10 + Math.random() * 26;
-    puddle.position.set(
-      Math.cos(a) * r,
-      (G.groundHeightAt ? G.groundHeightAt(Math.cos(a) * r, Math.sin(a) * r) : 0) + 0.01,
-      Math.sin(a) * r
-    );
-    puddle.rotation.x = -Math.PI / 2;
-    puddle.scale.set(0.6 + Math.random() * 0.9, 0.6 + Math.random() * 0.9, 1);
-    puddle.receiveShadow = true;
-    scene.add(puddle);
+    const px = Math.cos(a) * r;
+    const pz = Math.sin(a) * r;
+    const py = (G.groundHeightAt ? G.groundHeightAt(px, pz) : 0) + 0.01;
+    puddleDummy.position.set(px, py, pz);
+    puddleDummy.rotation.set(-Math.PI / 2, 0, 0);
+    puddleDummy.scale.set(0.6 + Math.random() * 0.9, 0.6 + Math.random() * 0.9, 1);
+    puddleDummy.updateMatrix();
+    puddleInst.setMatrixAt(i, puddleDummy.matrix);
+    // Alternate emissive colors
+    puddleInst.setColorAt(i, new THREE.Color(i % 2 === 0 ? 0x0a1a26 : 0x160a26));
   }
+  puddleInst.instanceMatrix.needsUpdate = true;
+  if (puddleInst.instanceColor) puddleInst.instanceColor.needsUpdate = true;
+  scene.add(puddleInst);
 
-  // ---- 9. MIST PARTICLES: brighter ----
+  // ---- 9. BATCHED VOLUMETRIC LIGHT SHAFTS (16 shafts -> 1 InstancedMesh) ----
+  const shaftGeo = new THREE.PlaneGeometry(4, 110, 1, 1);
+  const shaftMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.045,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  });
+  const shaftInst = new THREE.InstancedMesh(shaftGeo, shaftMat, 16);
+  shaftInst.name = 'gauntlet_fog_shafts_inst';
+  shaftInst.userData.isUtilitySurface = true;
+  const shaftDummy = new THREE.Object3D();
+  for (let i = 0; i < 16; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r = 36 + Math.random() * 44;
+    shaftDummy.position.set(Math.cos(a) * r, 52, Math.sin(a) * r);
+    shaftDummy.rotation.set(0, a + Math.PI / 2, 0);
+    shaftDummy.updateMatrix();
+    shaftInst.setMatrixAt(i, shaftDummy.matrix);
+    // Alternate colors
+    shaftInst.setColorAt(i, new THREE.Color(i % 2 === 0 ? 0x164e63 : 0x3b0764));
+  }
+  shaftInst.instanceMatrix.needsUpdate = true;
+  if (shaftInst.instanceColor) shaftInst.instanceColor.needsUpdate = true;
+  scene.add(shaftInst);
+
+  // ---- 10. STYLE EXISTING MEGATOWERS (no GLB clones, idempotent) ----
+  const _styleMegatowers = () => {
+    scene.traverse((obj) => {
+      if (!obj || !obj.isMesh) return;
+      const nm = String(obj.name || '').toLowerCase();
+      // Check if this mesh or an ancestor is a megatower
+      let ancestor = obj;
+      let isMegatower = false;
+      while (ancestor) {
+        const anm = String(ancestor.name || '').toLowerCase();
+        if (anm.includes('neon_megatower') || anm.includes('sculptedbldg_')) {
+          isMegatower = true;
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      if (!isMegatower) return;
+      // Idempotency guard: skip if already styled
+      if (obj.userData._megatowerStyled) return;
+      obj.userData._megatowerStyled = true;
+
+      if (obj.material) {
+        const mat = obj.material.clone();
+        // Dark Night City glass-and-steel architecture
+        if (mat.color) {
+          mat.color.setHex(0x1a2535); // dark cool slate albedo
+        }
+        mat.metalness = 0.75;
+        mat.roughness = 0.28;
+        // Subtle emissive, NOT bright cyan/pink wash
+        if (mat.emissive) {
+          mat.emissive.setHex(0x0a1a2e);
+          mat.emissiveIntensity = 0.12; // <= 0.14
+        }
+        obj.material = mat;
+      }
+    });
+  };
+  setTimeout(_styleMegatowers, 500);
+  setTimeout(_styleMegatowers, 1800);
+
+  // ---- 11. MIST PARTICLES ----
   const particleCount = 1600;
   const pGeo = new THREE.BufferGeometry();
   const pPos = new Float32Array(particleCount * 3);
@@ -374,7 +411,7 @@ if (G.worldId === 'neon_harbor') {
   particles.name = 'gauntlet_vfx_particles';
   scene.add(particles);
 
-  // ---- 10. SPINNER TRAFFIC ----
+  // ---- 12. SPINNER TRAFFIC ----
   const spinnerTrails = [];
   for (let i = 0; i < 22; i++) {
     const pts = [];
@@ -401,7 +438,7 @@ if (G.worldId === 'neon_harbor') {
     spinnerTrails.push(trail);
   }
 
-  // ---- 11. TICK ----
+  // ---- 13. TICK ----
   registerTick((delta) => {
     const time = Date.now() * 0.001;
     for (let i = 0; i < spinnerTrails.length; i++) {
@@ -417,4 +454,6 @@ if (G.worldId === 'neon_harbor') {
     }
     particles.geometry.attributes.position.needsUpdate = true;
   });
+
+  console.log('[gauntlet] lane_02 r04: neon_harbor — removed 50 GLB clones, added skyline ring, batched InstancedMesh');
 }

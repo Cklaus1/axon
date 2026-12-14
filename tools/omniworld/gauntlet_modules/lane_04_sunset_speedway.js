@@ -11,7 +11,7 @@
   // ═══════════════════════════════════════════════════════════════
   if (renderer) {
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.50;  // NOT 0.25 (murky) — sweet spot
+    renderer.toneMappingExposure = 0.68;  // Lifted from 0.50 for crisp sunset gleam
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -193,40 +193,59 @@
     road.name = 'gauntlet_tarmac_road';
     scene.add(road);
 
+    // Batched lane dashes: 28 individual meshes -> 1 InstancedMesh
+    const dashGeo = new THREE.PlaneGeometry(0.25, 3.5);
+    const dashMat = new THREE.MeshStandardMaterial({
+      color: 0xdddddd, roughness: 0.7, metalness: 0.0,
+      transparent: true, opacity: 0.8, name: 'gauntlet_lane_marking'
+    });
+    const dashInst = new THREE.InstancedMesh(dashGeo, dashMat, 28);
+    dashInst.name = 'gauntlet_lane_dash_inst';
+    dashInst.userData.isUtilitySurface = true;
+    const dashDummy = new THREE.Object3D();
+    let dashIdx = 0;
     for (let z = -220; z < 60; z += 10) {
-      const markGeo = new THREE.PlaneGeometry(0.25, 3.5);
-      const markMat = new THREE.MeshStandardMaterial({
-        color: 0xdddddd, roughness: 0.7, metalness: 0.0,
-        transparent: true, opacity: 0.8, name: 'gauntlet_lane_marking'
-      });
-      const mark = new THREE.Mesh(markGeo, markMat);
-      mark.rotation.x = -Math.PI / 2;
-      mark.position.set(0, 0.03, z);
-      mark.name = 'gauntlet_lane_dash';
-      scene.add(mark);
+      dashDummy.position.set(0, 0.03, z);
+      dashDummy.rotation.set(-Math.PI / 2, 0, 0);
+      dashDummy.updateMatrix();
+      dashInst.setMatrixAt(dashIdx++, dashDummy.matrix);
     }
+    dashInst.instanceMatrix.needsUpdate = true;
+    scene.add(dashInst);
 
+    // Batched curbs: 224 individual meshes -> 1 InstancedMesh with setColorAt
+    const curbGeo = new THREE.BoxGeometry(0.5, 0.08, 2.5);
+    const curbMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.35, metalness: 0.08,
+      name: 'gauntlet_curb_strip'
+    });
+    const curbInst = new THREE.InstancedMesh(curbGeo, curbMat, 224);
+    curbInst.name = 'gauntlet_curb_strip_inst';
+    curbInst.userData.isUtilitySurface = true;
+    curbInst.castShadow = false;
+    curbInst.receiveShadow = true;
+    const curbDummy = new THREE.Object3D();
+    let curbIdx = 0;
     for (let z = -220; z < 60; z += 2.5) {
       const isAlternate = Math.floor((z + 220) / 2.5) % 2 === 0;
       const curbColor = isAlternate ? 0xcc2200 : 0xeeeeee;
-      const curbGeo = new THREE.BoxGeometry(0.5, 0.08, 2.5);
-      const curbMat = new THREE.MeshStandardMaterial({
-        color: curbColor, roughness: 0.35, metalness: 0.08,
-        name: 'gauntlet_curb_strip'
-      });
-      const curbL = new THREE.Mesh(curbGeo, curbMat);
-      curbL.position.set(-7.2, 0.04, z);
-      curbL.castShadow = true;
-      curbL.receiveShadow = true;
-      curbL.name = 'gauntlet_curb_strip_L';
-      scene.add(curbL);
-      const curbR = new THREE.Mesh(curbGeo, curbMat.clone());
-      curbR.position.set(7.2, 0.04, z);
-      curbR.castShadow = true;
-      curbR.receiveShadow = true;
-      curbR.name = 'gauntlet_curb_strip_R';
-      scene.add(curbR);
+      // Left curb
+      curbDummy.position.set(-7.2, 0.04, z);
+      curbDummy.rotation.set(0, 0, 0);
+      curbDummy.updateMatrix();
+      curbInst.setMatrixAt(curbIdx, curbDummy.matrix);
+      curbInst.setColorAt(curbIdx, new THREE.Color(curbColor));
+      curbIdx++;
+      // Right curb
+      curbDummy.position.set(7.2, 0.04, z);
+      curbDummy.updateMatrix();
+      curbInst.setMatrixAt(curbIdx, curbDummy.matrix);
+      curbInst.setColorAt(curbIdx, new THREE.Color(curbColor));
+      curbIdx++;
     }
+    curbInst.instanceMatrix.needsUpdate = true;
+    if (curbInst.instanceColor) curbInst.instanceColor.needsUpdate = true;
+    scene.add(curbInst);
 
     const grassGeo = new THREE.PlaneGeometry(4, 300, 1, 30);
     const grassMat = new THREE.MeshStandardMaterial({
@@ -348,38 +367,13 @@
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 7. HERO CAR — PBR + clearcoat
+  // 7. HERO CAR — Use starterCar only (no duplicate GLB load)
   // ═══════════════════════════════════════════════════════════════
   function enhanceHeroCar() {
-    if (gltfLoader) {
-      gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
-        const car = gltf.scene;
-        car.position.set(0, 0.3, 3.2);
-        car.scale.setScalar(1.0);
-        car.traverse((child) => {
-          if (child.isMesh) {
-            child.castShadow = true;
-            child.receiveShadow = true;
-            if (child.material) {
-              child.material.roughness = 0.15;
-              child.material.metalness = 0.92;
-              child.material.envMapIntensity = 1.5;
-              if (child.material.clearcoat !== undefined) {
-                child.material.clearcoat = 1.0;
-                child.material.clearcoatRoughness = 0.03;
-              }
-              if (child.material.color) {
-                child.material.color.setHex(0x881122);
-              }
-            }
-          }
-        });
-        car.name = 'gauntlet_hero_car';
-        scene.add(car);
-      }, undefined, () => { enhanceStarterCar(); });
-    } else {
-      enhanceStarterCar();
-    }
+    // Call enhanceStarterCar immediately
+    enhanceStarterCar();
+    // Retry after 1200ms in case starterCar finishes mounting async
+    setTimeout(enhanceStarterCar, 1200);
   }
 
   function enhanceStarterCar() {
