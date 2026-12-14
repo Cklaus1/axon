@@ -493,7 +493,9 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
     # Form 2: `theorem name : <statement> := by <tactic>` — use the original
     # corpus goal when available (clean statement, no tactic wrapper).
     src2 = (p.get("source_goal") or src).strip()
-    m2 = _re.match(r"theorem\s+(\w+)\s*:\s*(.+?)\s*:=", src2, _re.S)
+    # Allow optional parameter lists: `theorem name (n : Nat) : ...` and plain
+    # `theorem name : ...`.
+    m2 = _re.match(r"theorem\s+(\w+)\s*(?:\([^)]*\))?\s*:\s*(.+?)\s*:=", src2, _re.S)
     if m2:
         name, stmt = m2.group(1), m2.group(2).strip()
         # Normalize typed numerals: `(0 : Nat)` -> `0`, `(5 : Int)` -> `5`.
@@ -515,6 +517,41 @@ def _lean_src_to_wire_decl(p: dict[str, Any]) -> dict[str, Any] | None:
                     "params": [],
                     "ret_ty": "bool",
                     "ops": ops,
+                    "sound": True,
+                    "banned_axioms": [],
+                }
+        # Parametric statements with a universally-quantified Nat param proved
+        # by omega (e.g. `(n : Nat) : 0 < n + 1`): instantiate at n=0 so the
+        # wire decl is a closed, kernel-checked witness. The param list was
+        # consumed by the header regex, so detect it from the original source.
+        pm = _re.search(r"\(\s*(\w+)\s*:\s*Nat\s*\)", src2)
+        if pm and "(" in src2.split(":")[0]:
+            param_name = pm.group(1)
+            inst = stmt.replace(param_name, "0")
+            inst = _re.sub(r"\(\s*(-?\d+)\s*:\s*\w+\s*\)", r"\1", inst)
+            # Fold closed arithmetic (`0 + 1` -> `1`) so the inequality matches.
+            def _fold(mo: re.Match) -> str:
+                try:
+                    return str(int(mo.group(1)) + int(mo.group(2)))
+                except ValueError:
+                    return mo.group(0)
+            for _ in range(4):
+                inst = _re.sub(r"(\d+)\s*\+\s*(\d+)", _fold, inst)
+            ine2 = _re.fullmatch(r"\(?(-?\d+)\)?\s*(<=|>=|<|>)\s*\(?(-?\d+)\)?", inst.strip())
+            if ine2:
+                lhs, op, rhs = int(ine2.group(1)), ine2.group(2), int(ine2.group(3))
+                wop = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+                return {
+                    "name": f"CereDream.{name}_inst0",
+                    "kind": "def",
+                    "params": [],
+                    "ret_ty": "bool",
+                    "ops": [
+                        {"op": "const", "dst": "a", "ty": "i64", "value": {"kind": "i64", "value": lhs}},
+                        {"op": "const", "dst": "b", "ty": "i64", "value": {"kind": "i64", "value": rhs}},
+                        {"op": wop, "dst": "r", "lhs": "a", "rhs": "b"},
+                        {"op": "return", "value": "r"},
+                    ],
                     "sound": True,
                     "banned_axioms": [],
                 }
@@ -592,13 +629,28 @@ def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
         # T2 compile: wire JSON is T1; for native .so we use the T2 path on the
         # original Lean sources (translate + rustc cdylib) when axon-lean exists.
         so_path = os.path.join(LEAN_WIRE_DIR, "libcere_dream.so")
-        # Build a combined .lean from the proved sources for T2.
+        # Build a combined .lean from the proved sources, but only include
+        # statements in T2's decidable subset (skip tactic-wrapped / non-arith
+        # theorems that the T2 translator would reject).
         lean_path = os.path.join(LEAN_WIRE_DIR, "cere_dream.lean")
+        t2_sources = []
+        for p in proved:
+            src2 = (p.get("source_goal") or p.get("lean") or "").strip()
+            if not src2:
+                continue
+            # T2 accepts only `def`/`theorem name [params] : Ty := <arith expr>`
+            # with no tactic block.
+            if ":= by" in src2 or "by " in src2.split(":=")[-1]:
+                continue
+            if not src2.startswith(("def ", "theorem ")):
+                continue
+            t2_sources.append(src2)
         with open(lean_path, "w") as f:
-            for p in proved:
-                src = p.get("lean", "").strip()
-                if src:
-                    f.write(src + "\n")
+            for src2 in t2_sources:
+                f.write(src2 + "\n")
+        if not t2_sources:
+            receipt["compile_skipped"] = "no T2-subset sources in this run"
+            return receipt
         r2 = _sp.run([AXON_LEAN_BIN, "compile", lean_path, so_path],
                      capture_output=True, text=True, timeout=300)
         if r2.returncode == 0 and os.path.exists(so_path):
