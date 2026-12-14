@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""ArchEvolve-Code RSI Domains: 5 additional model-family domains for operator evolution.
+"""ArchEvolve-Code RSI Domains: 10 additional model-family domains for operator evolution.
 
-Provides 10 specialized vectorized seed architectures (2 per domain) and fast,
-un-gameable PyTorch benchmarks across 5 RSI domains:
-  - verifier  (Discriminative Critics & Process Reward Models; strictly causal)
-  - surrogate (Neural Arch / Hardware Cost Models; bidirectional feature graph)
-  - router    (Contextual Bandits & Early-Exit Stopping Policies)
-  - encoder   (Contrastive / JEPA Representation & Episodic Retrievers)
-  - diffusion (Non-Autoregressive Parallel Flow-Matching Sequence Editors)
+Provides 20 specialized vectorized seed architectures (2 per domain) and fast,
+un-gameable PyTorch benchmarks across 10 RSI domains:
+  - verifier   (Discriminative Critics & Process Reward Models; strictly causal)
+  - surrogate  (Neural Arch / Hardware Cost Models; bidirectional feature graph)
+  - router     (Contextual Bandits & Early-Exit Stopping Policies)
+  - encoder    (Contrastive / JEPA Representation & Episodic Retrievers)
+  - diffusion  (Non-Autoregressive Parallel Flow-Matching Sequence Editors)
+  - control    (Latent MPC / Dreamer-Style Policy; strictly causal)
+  - codec      (FSQ / RVQ Discrete Token Bottleneck)
+  - timeseries (Strictly-Causal Probabilistic Forecasting; strictly causal)
+  - graph      (Message-Passing Node/Graph Property Prediction)
+  - hypernet   (Fast-Weight / In-Context Adaptation)
 
 Strictly CPU / GPU-0 only. Zero top-level circular imports with archevolve_code.
 """
@@ -30,10 +35,13 @@ import torch.nn.functional as F
 # Module Exports
 # ---------------------------------------------------------------------------
 
-RSI_EXTRA_DOMAINS: Tuple[str, ...] = ("verifier", "surrogate", "router", "encoder", "diffusion")
+RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
+    "verifier", "surrogate", "router", "encoder", "diffusion",
+    "control", "codec", "timeseries", "graph", "hypernet",
+)
 
 # ---------------------------------------------------------------------------
-# 10 Specialized Seed Architectures (2 per domain)
+# 20 Specialized Seed Architectures (2 per domain)
 # ---------------------------------------------------------------------------
 
 RSI_SEED_SOURCES: Dict[str, str] = {
@@ -398,6 +406,367 @@ class CandidateOperator(TokenMixerContract):
         gate = torch.sigmoid(self.gate_proj(h))
         return x + 0.4 * self.out_proj(rot * gate)
 ''',
+    # --- CONTROL domain (is_causal=True: closed-loop latent MPC with exact 0.0 causal leak) ---
+    "control_latent_mpc_actor": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + GRU + 2-step causal latent dynamics lookahead residual + bounded tanh action-belief gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "control"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.step_fc = nn.Linear(d_model, d_model)
+        self.action_gate = nn.Linear(d_model, d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        z1 = F.silu(self.step_fc(gru_out))
+        z2 = F.silu(self.step_fc(z1))
+        lookahead = 0.5 * (z1 + z2)
+        action_belief = torch.tanh(self.action_gate(gru_out + lookahead))
+        return x + 0.4 * action_belief
+''',
+
+    "control_householder_energy_policy": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + GRU + 2-reflection Householder orthogonal state rotation + causal damping gate + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "control"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.damping_proj = nn.Linear(1, 1, bias=True)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(gru_out.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(gru_out.dtype)
+        rot = gru_out - 2.0 * (gru_out * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        h_prev = F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        delta_norm = (h - h_prev).norm(dim=-1, keepdim=True)
+        damping = torch.sigmoid(self.damping_proj(delta_norm))
+        return x + 0.35 * rot * damping
+''',
+
+    # --- CODEC domain (is_causal=False: FSQ / RVQ discrete token bottleneck) ---
+    "codec_fsq_perceiver_bridge": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + bidirectional SDPA + compact bottleneck with straight-through Finite Scalar Quantization."""
+    operator_kind = "token_mixer"
+    domain_mode = "codec"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(8, d_model // 4)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.enc = nn.Linear(d_model, self.d_lat)
+        self.dec = nn.Linear(self.d_lat, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_lat * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn_merged = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        z = torch.tanh(self.enc(attn_merged)) * 2.0
+        z_q = z + (torch.round(z) - z).detach()
+        dec_out = self.dec(z_q)
+        return x + 0.4 * self.out_proj(dec_out)
+''',
+
+    "codec_householder_rvq_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + 2-reflection Householder channel decorrelation + 2-stage residual straight-through quantization + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "codec"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(8, d_model // 4)
+        self.norm = nn.LayerNorm(d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.enc = nn.Linear(d_model, self.d_lat)
+        self.dec = nn.Linear(self.d_lat, d_model)
+        self.sigreg_weight = 0.02
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_lat * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(h.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(h.dtype)
+        rot = h - 2.0 * (h * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        z = torch.tanh(self.enc(rot)) * 2.0
+        # 2-stage residual straight-through quantization
+        z_q1 = z + (torch.round(z) - z).detach()
+        residual = z - z_q1
+        z_q2 = z_q1 + (torch.round(residual * 2.0) / 2.0 - residual).detach()
+        dec_out = self.dec(z_q2)
+        return x + 0.4 * dec_out
+''',
+
+    # --- TIMESERIES domain (is_causal=True: strictly causal probabilistic forecasting) ---
+    "timeseries_revin_multiscale_conv": '''
+class CandidateOperator(TokenMixerContract):
+    """Strictly causal prefix RevIN normalization + two left-padded causal depthwise Conv1d branches + gated residual."""
+    operator_kind = "token_mixer"
+    domain_mode = "timeseries"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv3 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=0, groups=d_model)
+        self.conv5 = nn.Conv1d(d_model, d_model, kernel_size=5, padding=0, groups=d_model)
+        self.gate_proj = nn.Linear(d_model, d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        # Strictly causal prefix RevIN
+        steps = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        cum_x = torch.cumsum(h, dim=1)
+        run_mean = cum_x / steps
+        cum_x2 = torch.cumsum(h * h, dim=1)
+        run_var = (cum_x2 / steps - run_mean * run_mean).clamp(min=1e-4)
+        run_std = run_var.sqrt()
+        h_norm = (h - run_mean) / run_std
+        # Left-padded causal depthwise convolutions
+        h_pad3 = F.pad(h_norm.transpose(1, 2), (2, 0))
+        conv3_out = self.conv3(h_pad3).transpose(1, 2)
+        h_pad5 = F.pad(h_norm.transpose(1, 2), (4, 0))
+        conv5_out = self.conv5(h_pad5).transpose(1, 2)
+        fused = 0.5 * (conv3_out + conv5_out)
+        gate = torch.sigmoid(self.gate_proj(h_norm))
+        return x + 0.4 * fused * gate
+''',
+
+    "timeseries_householder_regime_gru": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + GRU + strictly causal volatility-regime AdaLN + 2-reflection Householder rotation + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "timeseries"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.regime_proj = nn.Linear(1, d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        # Strictly causal volatility regime from abs-diff
+        h_prev = F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        abs_diff = (h - h_prev).abs().mean(dim=-1, keepdim=True)
+        steps = torch.arange(1, x.shape[1] + 1, device=x.device, dtype=x.dtype).view(1, -1, 1)
+        run_vol = torch.cumsum(abs_diff, dim=1) / steps
+        regime = self.regime_proj(run_vol)
+        modulated = gru_out * (1.0 + 0.3 * torch.tanh(regime))
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(modulated.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(modulated.dtype)
+        rot = modulated - 2.0 * (modulated * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        return x + 0.35 * rot
+''',
+
+    # --- GRAPH domain (is_causal=False: message-passing node/graph property prediction) ---
+    "graph_edge_gated_mpnn": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + learned pairwise edge-affinity attention with learned edge gate + SwiGLU node update."""
+    operator_kind = "token_mixer"
+    domain_mode = "graph"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.edge_fc = nn.Linear(d_model, d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.gate_fc = nn.Linear(d_model, d_model)
+        self.out_fc = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        edge_gate = torch.sigmoid(self.edge_fc(h))
+        q, k, v = self.qkv(h * edge_gate).chunk(3, dim=-1)
+        H = self.n_heads
+        hd = D // H
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn_merged = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        # SwiGLU node update
+        swiglu = F.silu(self.gate_fc(attn_merged)) * attn_merged
+        return x + 0.4 * self.out_fc(swiglu)
+''',
+
+    "graph_equivariant_householder_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + bidirectional multi-head SDPA + 2-reflection Householder orthogonal message rotation + global-node mean fusion + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "graph"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.global_fuse = nn.Linear(2 * d_model, d_model)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn_merged = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(attn_merged.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(attn_merged.dtype)
+        rot = attn_merged - 2.0 * (attn_merged * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        # Global-node mean fusion
+        global_mean = rot.mean(dim=1, keepdim=True).expand_as(rot)
+        fused = self.global_fuse(torch.cat([rot, global_mean], dim=-1))
+        return x + 0.4 * fused
+''',
+
+    # --- HYPERNET domain (is_causal=False: fast-weight / in-context adaptation) ---
+    "hypernet_lora_cross_context_gen": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + bidirectional SDPA over support context + SwiGLU low-rank basis projector + out_proj."""
+    operator_kind = "token_mixer"
+    domain_mode = "hypernet"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.basis_gate = nn.Linear(d_model, d_model)
+        self.basis_val = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn_merged = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        # SwiGLU low-rank basis projector
+        swiglu_basis = F.silu(self.basis_gate(attn_merged)) * self.basis_val(attn_merged)
+        return x + 0.4 * self.out_proj(swiglu_basis)
+''',
+
+    "hypernet_householder_fastweight": '''
+class CandidateOperator(TokenMixerContract):
+    """LayerNorm + global mean/std support-set pooling + 2-reflection Householder orthogonal basis transform + residual MLP + SIGReg."""
+    operator_kind = "token_mixer"
+    domain_mode = "hypernet"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        # Global mean/std support-set pooling
+        mu = h.mean(dim=1, keepdim=True)
+        sigma = h.std(dim=1, keepdim=True).clamp(min=1e-4)
+        pooled = (h - mu) / sigma
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(pooled.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(pooled.dtype)
+        rot = pooled - 2.0 * (pooled * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        return x + 0.35 * self.mlp(rot)
+''',
+
 }
 
 
@@ -541,14 +910,20 @@ def _make_router_batch(
     return x.to(device), util.to(device)
 
 
+_ENCODER_Q_CACHE: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def _make_encoder_batch(
     batch_size: int, seq_len: int, feat_dim: int, gen: torch.Generator, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Paired orthogonal-rotated noisy views of shared latent trajectories for InfoNCE retrieval."""
     z = torch.randn(batch_size, seq_len, feat_dim, generator=gen)
-    g_q = torch.Generator().manual_seed(31415)
-    Qa = torch.linalg.qr(torch.randn(feat_dim, feat_dim, generator=g_q)).Q
-    Qb = torch.linalg.qr(torch.randn(feat_dim, feat_dim, generator=g_q)).Q
+    if feat_dim not in _ENCODER_Q_CACHE:
+        g_q = torch.Generator().manual_seed(31415)
+        Qa = torch.linalg.qr(torch.randn(feat_dim, feat_dim, generator=g_q)).Q
+        Qb = torch.linalg.qr(torch.randn(feat_dim, feat_dim, generator=g_q)).Q
+        _ENCODER_Q_CACHE[feat_dim] = (Qa, Qb)
+    Qa, Qb = _ENCODER_Q_CACHE[feat_dim]
     view_a = z @ Qa + 0.15 * torch.randn(batch_size, seq_len, feat_dim, generator=gen)
     view_b = z @ Qb + 0.15 * torch.randn(batch_size, seq_len, feat_dim, generator=gen)
     return view_a.to(device), view_b.to(device)
@@ -566,8 +941,96 @@ def _make_diffusion_batch(
     return x0.to(device)
 
 
+
+def _make_control_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """State + goal sequences (12-dim: 6 state + 6 goal) for closed-loop control."""
+    state = torch.randn(batch_size, seq_len, 6, generator=gen) * 0.3
+    goal = torch.randn(batch_size, 6, generator=gen) * 0.5
+    goal_exp = goal.unsqueeze(1).expand_as(state)
+    return torch.cat([state, goal_exp], dim=-1).to(device), goal.to(device)
+
+
+def _make_codec_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> torch.Tensor:
+    """Structured multi-frequency signal [B, T, 16] for codec reconstruction."""
+    t = torch.linspace(0.0, 4.0 * math.pi, seq_len).unsqueeze(0).unsqueeze(-1)
+    freqs = torch.randn(batch_size, 1, 16, generator=gen) * 0.5
+    phases = torch.randn(batch_size, 1, 16, generator=gen) * math.pi
+    signal = torch.sin(t * freqs + phases) + 0.3 * torch.cos(t * freqs * 2.0 + phases)
+    return signal.to(device)
+
+
+def _make_timeseries_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Non-stationary drifting oscillatory series with regime volatility spikes (8-dim in, 3-dim out).
+    Returns (x_seq [B,T,8], targets [B,3]) where targets are P10/P50/P90 quantiles for channel 0 at t+4.
+    """
+    x = torch.randn(batch_size, seq_len, 8, generator=gen)
+    # Add trend drift
+    drift = torch.cumsum(torch.randn(batch_size, 1, 1, generator=gen) * 0.02, dim=1).expand_as(x[:, :, :1])
+    x[:, :, 0] = x[:, :, 0] + drift.squeeze(-1) + torch.sin(torch.arange(seq_len, dtype=torch.float32).unsqueeze(0) * 0.3).expand(batch_size, seq_len)
+    # Regime volatility spikes
+    spike_mask = (torch.rand(batch_size, seq_len, generator=gen) > 0.85).float()
+    x[:, :, 0] = x[:, :, 0] * (1.0 + 2.0 * spike_mask)
+    # Target: quantiles of channel 0 at t+4 (or last if too short)
+    tgt_idx = min(4, seq_len - 1)
+    ch0 = x[:, tgt_idx, 0]  # [B]
+    # Targets based on local statistics
+    window = x[:, :tgt_idx+1, 0] if tgt_idx > 0 else ch0.unsqueeze(-1)
+    mu = window.mean(dim=-1)
+    sigma = window.std(dim=-1).clamp(min=0.1)
+    targets = torch.stack([mu - 1.28 * sigma, mu, mu + 1.28 * sigma], dim=-1)  # P10, P50, P90
+    return x.to(device), targets.to(device)
+
+
+def _make_graph_batch(
+    batch_size: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """8-node sparse graphs: in [B, 8, 12] (4 node features + 8 adj row), out [B, 8, 2] + [B, 1].
+    Returns (x [B,T=8,D=12], node_targets [B,8,2], graph_label [B]).
+    """
+    n_nodes = 8
+    node_feat = torch.randn(batch_size, n_nodes, 4, generator=gen)
+    # Sparse adjacency via random threshold (degree ~3 via p=0.375)
+    adj = (torch.rand(batch_size, n_nodes, n_nodes, generator=gen) < 0.375).float()
+    adj = torch.tril(adj) + torch.tril(adj, -1).transpose(-1, -2)  # symmetrize
+    adj = adj.clamp(max=1.0)
+    x = torch.cat([node_feat, adj], dim=-1)  # [B, 8, 12]
+    # Node centrality = degree / n_nodes (normalized)
+    node_centrality = adj.sum(dim=-1, keepdim=True) / n_nodes  # [B, 8, 1]
+    # Graph feasibility: connected if avg degree > 2.5
+    avg_deg = adj.sum(dim=(1, 2)) / n_nodes
+    graph_label = (avg_deg > 2.5).float().unsqueeze(-1)  # [B, 1]
+    # node_targets: [B, 8, 2] = (centrality, derived second channel)
+    node_targets = torch.cat([node_centrality, node_centrality * 0.5 + 0.2 * torch.randn(batch_size, n_nodes, 1, generator=gen)], dim=-1)
+    return x.to(device), node_targets.to(device), graph_label.to(device)
+
+
+def _make_hypernet_batch(
+    batch_size: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """In-context learning: 10 support examples of hidden W_task [8,4].
+    in_dim=12 (8 input x + 4 target y), out_dim=32 (reshaped to dW [B,8,4]).
+    Returns (support [B,10,12], dW_target [B,8,4], query_x [B,6,8]).
+    """
+    # Per-task hidden weight matrix
+    W = torch.randn(batch_size, 8, 4, generator=gen) * 0.3
+    # Support examples: x [B, 10, 8] -> y = x @ W
+    x_s = torch.randn(batch_size, 10, 8, generator=gen)
+    y_s = torch.bmm(x_s, W)  # [B, 10, 4]
+    support = torch.cat([x_s, y_s], dim=-1)  # [B, 10, 12]
+    # Query batch
+    x_q = torch.randn(batch_size, 6, 8, generator=gen)
+    y_q = torch.bmm(x_q, W)  # [B, 6, 4]
+    return support.to(device), W.to(device), (x_q.to(device), y_q.to(device))
+
+
 # ---------------------------------------------------------------------------
-# Unified 5-Domain Evaluator
+# Unified 10-Domain Evaluator
 # ---------------------------------------------------------------------------
 
 def eval_operator_rsi_domain(
@@ -584,7 +1047,7 @@ def eval_operator_rsi_domain(
     sigreg_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
-    """Train and evaluate a CandidateOperator on one of the 5 RSI model-family benchmarks."""
+    """Train and evaluate a CandidateOperator on one of the 10 RSI model-family benchmarks."""
     if domain not in RSI_EXTRA_DOMAINS:
         raise ValueError(f"Unsupported RSI extra domain: {domain!r}; expected one of {RSI_EXTRA_DOMAINS}")
 
@@ -598,6 +1061,11 @@ def eval_operator_rsi_domain(
         "router": (8, 4),
         "encoder": (16, d_model),
         "diffusion": (13, 12),  # 12 signal channels + 1 flow-time channel
+        "control": (12, 6),     # 6 state + 6 goal -> 6 action
+        "codec": (16, 16),      # 16-dim signal -> 16-dim reconstruction
+        "timeseries": (8, 3),   # 8-dim series -> 3 quantiles (P10, P50, P90)
+        "graph": (12, 2),       # 4 node feat + 8 adj -> 2 node props
+        "hypernet": (12, 32),   # 8 x + 4 y -> 32 (dW [8,4] flattened)
     }
     in_dim, out_dim = dims[domain]
     model = MiniRSIBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
@@ -653,6 +1121,76 @@ def eval_operator_rsi_domain(
             targets = torch.arange(batch_size, device=device)
             loss = 0.5 * (F.cross_entropy(logits_ab, targets) + F.cross_entropy(logits_ab.T, targets))
 
+        elif domain == "control":
+            x, goal = _make_control_batch(batch_size, seq_len, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x, return_hidden=True)
+            else:
+                pred_seq = model(x)
+            # pred_seq: [B, T, 6] -> action beliefs; do closed-loop rollout
+            s = x[:, 0, :6]  # initial state [B, 6]
+            for t in range(seq_len):
+                a_t = torch.tanh(pred_seq[:, t, :])
+                roll_val = 0.12 * torch.sin(0.88 * s + 0.35 * a_t)
+                s = 0.88 * s + roll_val + 0.35 * a_t
+            loss = F.mse_loss(s, goal) + 0.02 * F.mse_loss(pred_seq, torch.zeros_like(pred_seq))
+
+        elif domain == "codec":
+            x_sig = _make_codec_batch(batch_size, 16, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_sig, return_hidden=True)
+            else:
+                pred_seq = model(x_sig)
+            # FSQ bottleneck: quantize to 5 levels
+            q = torch.round(torch.tanh(pred_seq) * 2.0) / 2.0
+            pred_q = pred_seq + (q - pred_seq).detach()
+            loss = F.mse_loss(pred_q, x_sig) + 0.05 * F.mse_loss(pred_seq, q.detach())
+
+        elif domain == "timeseries":
+            x_ts, targets = _make_timeseries_batch(batch_size, seq_len, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_ts, return_hidden=True)
+            else:
+                pred_seq = model(x_ts)
+            pred_q = pred_seq[:, -1, :]  # [B, 3] = P10, P50, P90
+            # Pinball loss
+            tau = torch.tensor([0.1, 0.5, 0.9], device=device).unsqueeze(0)
+            errors = targets.unsqueeze(1) - pred_q.unsqueeze(-1)  # [B, 3, 3] not right
+            # Simpler: per-quantile pinball
+            p10, p50, p90 = pred_q[:, 0], pred_q[:, 1], pred_q[:, 2]
+            y = targets[:, 1]  # P50 target (median)
+            pinball = (
+                torch.mean(torch.maximum(0.1 * (y - p10), -0.1 * (y - p10)))
+                + torch.mean(torch.maximum(0.5 * (y - p50), -0.5 * (y - p50)))
+                + torch.mean(torch.maximum(0.9 * (y - p90), -0.9 * (y - p90)))
+            )
+            # Non-crossing penalty
+            non_cross = F.relu(p10 - p50).mean() + F.relu(p50 - p90).mean()
+            loss = pinball + 0.1 * non_cross
+
+        elif domain == "graph":
+            x_g, node_tgt, graph_lbl = _make_graph_batch(batch_size, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(x_g, return_hidden=True)
+            else:
+                pred_seq = model(x_g)
+            # pred_seq: [B, 8, 2] -> node centrality + feasibility logit
+            node_pred = pred_seq[:, :, 0]  # [B, 8] centrality
+            feas_logit = pred_seq.mean(dim=1)[:, 1]  # [B] pooled feasibility
+            loss = F.smooth_l1_loss(node_pred, node_tgt[:, :, 0]) + F.binary_cross_entropy_with_logits(feas_logit, graph_lbl.squeeze(-1))
+
+        elif domain == "hypernet":
+            support, W_task, (x_q, y_q) = _make_hypernet_batch(batch_size, gen_tr, device)
+            if use_sr:
+                pred_seq, h_sr = model(support, return_hidden=True)
+            else:
+                pred_seq = model(support)
+            # pred_seq: [B, 10, 32] -> take mean over support dim -> dW [B, 8, 4]
+            dW = pred_seq.mean(dim=1).view(batch_size, 8, 4)
+            # Apply dW to query: y_pred = x_q @ dW (no backprop at test, but train through it)
+            y_pred = torch.bmm(x_q, dW)
+            loss = F.mse_loss(y_pred, y_q)
+
         else:  # diffusion (rectified flow velocity matching)
             x0 = _make_diffusion_batch(batch_size, seq_len, 12, gen_tr, device)
             eps = torch.randn(batch_size, seq_len, 12, generator=gen_tr).to(device)
@@ -676,7 +1214,8 @@ def eval_operator_rsi_domain(
     if device.type == "cuda":
         torch.cuda.synchronize()
     wall_s = max(1e-4, time.perf_counter() - t0)
-    speed = (steps * batch_size * (seq_len if domain in ("verifier", "diffusion") else 12)) / wall_s
+    seq_tokens = seq_len if domain in ("verifier", "diffusion", "control", "timeseries", "graph") else (16 if domain == "codec" else 12)
+    speed = (steps * batch_size * seq_tokens) / wall_s
 
     # Evaluation
     model.eval()
@@ -761,6 +1300,87 @@ def eval_operator_rsi_domain(
             primary_str = f"R@1={recall_at_1:.3f} mrr={mrr:.3f} iso={embed_iso:.3f}"
             extra = {"recall_at_1": round(recall_at_1, 4), "mrr": round(mrr, 4), "embed_iso": round(embed_iso, 4)}
 
+        elif domain == "control":
+            # H=12 closed-loop rollout evaluation
+            x_ev, goal_ev = _make_control_batch(batch_size, 12, gen_va, device)
+            pred_ev = model(x_ev)
+            s = x_ev[:, 0, :6]
+            init_mse = float(F.mse_loss(s, goal_ev).item())
+            for t in range(12):
+                a_t = torch.tanh(pred_ev[:, t, :])
+                roll_val = 0.12 * torch.sin(0.88 * s + 0.35 * a_t)
+                s = 0.88 * s + roll_val + 0.35 * a_t
+            err_12 = float(F.mse_loss(s, goal_ev).item())
+            ret_12 = max(0.0, min(1.0, 1.0 - err_12 / max(1e-4, init_mse)))
+            iso_score = (ret_12 * 5.0 + min(6.0, 1.0 / (0.2 + err_12))) * math.log1p(speed / 1000.0)
+            capability = ret_12
+            speed_unit = "act/s"
+            primary_str = f"ret={ret_12:.3f} err={err_12:.3f}"
+            extra = {"ret_12": round(ret_12, 4), "err_12": round(err_12, 4)}
+
+        elif domain == "codec":
+            x_ev = _make_codec_batch(batch_size, 16, gen_va, device)
+            pred_ev = model(x_ev)
+            q = torch.round(torch.tanh(pred_ev) * 2.0) / 2.0
+            mse = float(F.mse_loss(q, x_ev).item())
+            # Code utilization: unique bins / 5.0
+            unique_bins = len(set(q.flatten().tolist()))
+            code_util = min(1.0, unique_bins / 5.0)
+            iso_score = (min(6.0, 1.0 / (0.1 + mse)) + code_util * 3.0) * math.log1p(speed / 1000.0)
+            capability = max(0.0, min(1.0, 1.0 / (1.0 + mse)))
+            speed_unit = "tok/s"
+            primary_str = f"mse={mse:.4f} util={code_util:.3f}"
+            extra = {"mse": round(mse, 5), "code_util": round(code_util, 4)}
+
+        elif domain == "timeseries":
+            x_ev, targets_ev = _make_timeseries_batch(batch_size, seq_len, gen_va, device)
+            pred_ev = model(x_ev)
+            p10, p50, p90 = pred_ev[:, -1, 0], pred_ev[:, -1, 1], pred_ev[:, -1, 2]
+            y = targets_ev[:, 1]
+            pinball = (
+                float(torch.mean(torch.maximum(0.1 * (y - p10), -0.1 * (y - p10))).item())
+                + float(torch.mean(torch.maximum(0.5 * (y - p50), -0.5 * (y - p50))).item())
+                + float(torch.mean(torch.maximum(0.9 * (y - p90), -0.9 * (y - p90))).item())
+            )
+            cov80 = float(((p10 <= y) & (y <= p90)).float().mean().item())
+            cov_score = max(0.0, 1.0 - abs(cov80 - 0.80) * 2.5)
+            iso_score = (min(6.0, 1.0 / (0.15 + pinball)) + cov_score * 3.0) * math.log1p(speed / 1000.0)
+            capability = cov_score
+            speed_unit = "ser/s"
+            primary_str = f"pin={pinball:.4f} cov80={cov80:.2f}"
+            extra = {"pinball": round(pinball, 5), "cov80": round(cov80, 4)}
+
+        elif domain == "graph":
+            x_ev, node_tgt_ev, graph_lbl_ev = _make_graph_batch(batch_size, gen_va, device)
+            pred_ev = model(x_ev)
+            node_pred = pred_ev[:, :, 0]
+            feas_logit = pred_ev.mean(dim=1)[:, 1]
+            # sat_acc: graph constraint accuracy
+            sat_pred = (torch.sigmoid(feas_logit) > 0.5).float()
+            sat_acc = float((sat_pred == graph_lbl_ev.squeeze(-1)).float().mean().item())
+            node_corr = _pearson_corr(node_pred.flatten(), node_tgt_ev[:, :, 0].flatten())
+            iso_score = (sat_acc * 4.0 + max(0.05, node_corr) * 3.0) * math.log1p(speed / 1000.0)
+            capability = sat_acc
+            speed_unit = "gph/s"
+            primary_str = f"sat={sat_acc:.3f} corr={node_corr:.3f}"
+            extra = {"sat_acc": round(sat_acc, 4), "node_corr": round(node_corr, 4)}
+
+        elif domain == "hypernet":
+            support_ev, W_ev, (x_q_ev, y_q_ev) = _make_hypernet_batch(batch_size, gen_va, device)
+            pred_ev = model(support_ev)
+            dW = pred_ev.mean(dim=1).view(batch_size, 8, 4)
+            # Zero backprop at test: apply dW directly
+            with torch.no_grad():
+                y_pred = torch.bmm(x_q_ev, dW)
+            q_mse = float(F.mse_loss(y_pred, y_q_ev).item())
+            var_yq = float(y_q_ev.var().item())
+            adapt_r2 = max(0.0, min(1.0, 1.0 - q_mse / max(1e-6, var_yq)))
+            iso_score = (max(0.05, adapt_r2) * 5.0 + min(5.0, 1.0 / (0.15 + q_mse))) * math.log1p(speed / 1000.0)
+            capability = adapt_r2
+            speed_unit = "adp/s"
+            primary_str = f"R2={adapt_r2:.3f} qmse={q_mse:.4f}"
+            extra = {"adapt_r2": round(adapt_r2, 4), "q_mse": round(q_mse, 5)}
+
         else:  # diffusion: compare 1-step vs 2-step parallel Euler flow denoising
             x0 = _make_diffusion_batch(batch_size * 2, seq_len, 12, gen_va, device)
             eps = torch.randn(x0.shape, generator=gen_va).to(device)
@@ -838,6 +1458,11 @@ def run_self_test() -> Dict[str, Any]:
         "router": "router_early_exit_cascade_gate",
         "encoder": "encoder_prh_sigreg_jepa",
         "diffusion": "diffusion_bidirectional_adaln_flow",
+        "control": "control_latent_mpc_actor",
+        "codec": "codec_fsq_perceiver_bridge",
+        "timeseries": "timeseries_revin_multiscale_conv",
+        "graph": "graph_edge_gated_mpnn",
+        "hypernet": "hypernet_lora_cross_context_gen",
     }
     for dom, sname in sample_by_domain.items():
         cls, _ = compile_candidate_source(RSI_SEED_SOURCES[sname])
@@ -870,7 +1495,7 @@ def run_self_test() -> Dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ArchEvolve-Code 5 Extra RSI Model-Family Domains")
+    ap = argparse.ArgumentParser(description="ArchEvolve-Code 10 Extra RSI Model-Family Domains")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
