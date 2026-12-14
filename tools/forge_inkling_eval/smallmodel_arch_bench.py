@@ -92,6 +92,9 @@ class ArchSpec:
     concept_patch: int = 1                # 1 | 4
     optimizer: str = "muon_adamw"         # adamw | muon_adamw
     use_engram: bool = False              # Engram bigram+trigram hash-memory residual after token embedding
+    ortho_rot: str = "none"               # none | householder2
+    sigreg_weight: float = 0.0            # 0.0 | 0.005 | 0.02
+    episodic_qrefine: bool = False        # NanoDisco 2-pass causal episodic query refinement residual
 
     def toggle_signature(self) -> tuple[Any, ...]:
         """Canonical hashable tuple of all architectural toggles (excluding name/category)."""
@@ -99,7 +102,8 @@ class ArchSpec:
             self.attn_type, self.pos_emb, self.norm_type, self.qk_norm,
             self.mlp_type, self.residual_type, self.value_embed, self.logit_softcap,
             self.zero_init_out, self.mtp_heads, self.loop_passes, self.concept_patch,
-            self.optimizer, self.use_engram,
+            self.optimizer, self.use_engram, self.ortho_rot, self.sigreg_weight,
+            self.episodic_qrefine,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -130,6 +134,9 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "concept_patch": (1, 4),
     "optimizer": ("adamw", "muon_adamw"),
     "use_engram": (False, True),
+    "ortho_rot": ("none", "householder2"),
+    "sigreg_weight": (0.0, 0.005, 0.02),
+    "episodic_qrefine": (False, True),
 }
 
 # Baseline value each toggle reverts to during 1-factor ablation (`--ablate`).
@@ -148,6 +155,9 @@ ABLATION_BASELINE_VALUES: dict[str, Any] = {
     "concept_patch": 1,
     "optimizer": "adamw",
     "use_engram": False,
+    "ortho_rot": "none",
+    "sigreg_weight": 0.0,
+    "episodic_qrefine": False,
 }
 
 ARCH_PRESETS: dict[str, ArchSpec] = {
@@ -619,6 +629,13 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         mlp_type="swiglu", residual_type="hc4", value_embed=True, logit_softcap=30.0,
         zero_init_out=False, mtp_heads=2, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         use_engram=True,
+    ),
+    "prh_sigreg_qrefine_hybrid": ArchSpec(
+        name="prh_sigreg_qrefine_hybrid", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="swiglu", residual_type="hc4", value_embed=False, logit_softcap=None,
+        zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
+        ortho_rot="householder2", sigreg_weight=0.005, episodic_qrefine=True,
     ),
 }
 
@@ -1894,6 +1911,82 @@ class SM120Tile128BlockSparseAttn(_MODULE_BASE):
         return self.out_proj(y) * torch.tanh(self.residual_scale).to(x.dtype)
 
 
+def _compute_sigreg_loss(h: Any) -> Any:
+    """SIGReg covariance isotropy penalty (float32)."""
+    import torch
+    import torch.nn.functional as F
+    h32 = h.float().reshape(-1, h.shape[-1])
+    n = h32.shape[0]
+    d = h32.shape[1]
+    h0 = h32 - h32.mean(dim=0, keepdim=True)
+    hn = F.normalize(h0, dim=-1, eps=1e-6)
+    cov = (hn.T @ hn) / max(1, n)
+    eye = torch.eye(d, device=h.device, dtype=torch.float32)
+    return (cov - (1.0 / d) * eye).pow(2).sum()
+
+
+def _compute_sigreg_iso(h: Any) -> float:
+    """SIGReg covariance isotropy score in (0, 1]."""
+    import torch
+    import torch.nn.functional as F
+    h32 = h.float().reshape(-1, h.shape[-1])
+    n = h32.shape[0]
+    d = h32.shape[1]
+    with torch.no_grad():
+        h0 = h32 - h32.mean(dim=0, keepdim=True)
+        hn = F.normalize(h0, dim=-1, eps=1e-6)
+        cov = (hn.T @ hn) / max(1, n)
+        eye = torch.eye(d, device=h.device, dtype=torch.float32)
+        diff = cov - (1.0 / d) * eye
+        norm = float(torch.linalg.norm(diff).item())
+    return float(1.0 / (1.0 + norm))
+
+
+class EpisodicQRefineResidual(_MODULE_BASE):
+    """Compact strictly-causal 2-pass NanoDisco episodic query refinement residual."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        import torch
+        import torch.nn as nn
+        d_k = max(16, d_model // 4)
+        self.d_k = d_k
+        self.norm = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_k, bias=False)
+        self.k_proj = nn.Linear(d_model, d_k, bias=False)
+        self.v_proj = nn.Linear(d_model, d_k, bias=False)
+        self.write_gate = nn.Linear(d_model, d_k)
+        self.assoc_temp = nn.Parameter(torch.full((1,), 4.0))
+        self.qrefine = nn.Linear(2 * d_k + 1, d_k)
+        nn.init.zeros_(self.qrefine.weight)
+        nn.init.zeros_(self.qrefine.bias)
+        self.out_proj = nn.Linear(d_k, d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, x: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+        h = self.norm(x)
+        w_gate = torch.sigmoid(self.write_gate(h) + 4.0)
+        q = F.normalize(self.q_proj(h), dim=-1, eps=1e-6)
+        k = F.normalize(self.k_proj(h) * w_gate, dim=-1, eps=1e-6)
+        v = self.v_proj(h) * w_gate
+        _, t, _ = h.shape
+        causal_mask = torch.tril(torch.ones(t, t, device=h.device, dtype=torch.bool))
+        temp = self.assoc_temp.to(h.dtype)
+        scores = (q @ k.transpose(-1, -2)) * temp
+        scores = scores.masked_fill(~causal_mask.unsqueeze(0), float("-inf"))
+        attn = F.softmax(scores.float(), dim=-1).to(h.dtype)
+        r1 = attn @ v
+        conf1 = attn.max(dim=-1).values.unsqueeze(-1)
+        q2 = F.normalize(q + self.qrefine(torch.cat([q, r1.detach(), conf1.detach()], dim=-1)), dim=-1, eps=1e-6)
+        scores2 = (q2 @ k.transpose(-1, -2)) * temp
+        scores2 = scores2.masked_fill(~causal_mask.unsqueeze(0), float("-inf"))
+        attn2 = F.softmax(scores2.float(), dim=-1).to(h.dtype)
+        r2 = attn2 @ v
+        return x + self.out_proj(r2.to(x.dtype))
+
+
 class EngramNgramMemory(_MODULE_BASE):
     """Deterministic bigram+trigram hash-memory residual injected right after token embedding.
 
@@ -2057,6 +2150,18 @@ class SmallArchModel(_MODULE_BASE):
         if self.use_engram:
             self.engram = EngramNgramMemory(cfg.vocab_size, cfg.n_embd, table_size=4096)
 
+        # PRH 2-reflection Householder proper orthogonal rotation.
+        self.use_ortho_rot = (spec.ortho_rot == "householder2")
+        if self.use_ortho_rot:
+            self.prh_house_v1 = nn.Parameter(torch.randn(cfg.n_embd))
+            self.prh_house_v2 = nn.Parameter(torch.randn(cfg.n_embd))
+            self.prh_rot_scale = nn.Parameter(torch.zeros(1))
+
+        # NanoDisco 2-pass episodic query refinement residual.
+        self.use_episodic_qrefine = bool(spec.episodic_qrefine)
+        if self.use_episodic_qrefine:
+            self.episodic_qrefine_mod = EpisodicQRefineResidual(cfg.n_embd)
+
         if self.use_loop:
             self.loop_norms = nn.ModuleList([
                 _make_norm(spec.norm_type, cfg.n_embd) for _ in range(spec.loop_passes)
@@ -2079,6 +2184,12 @@ class SmallArchModel(_MODULE_BASE):
                 self.mhc_logits.copy_(torch.eye(self.n_streams) * 3.0)
                 self.mhc_read.fill_(1.0 / self.n_streams)
                 self.mhc_write.fill_(1.0 / self.n_streams)
+        if self.use_ortho_rot:
+            nn.init.zeros_(self.prh_rot_scale)
+        if self.use_episodic_qrefine:
+            nn.init.zeros_(self.episodic_qrefine_mod.qrefine.weight)
+            nn.init.zeros_(self.episodic_qrefine_mod.qrefine.bias)
+            nn.init.zeros_(self.episodic_qrefine_mod.out_proj.weight)
 
     def _build_blocks(self) -> None:
         cfg = self.cfg
@@ -2174,7 +2285,7 @@ class SmallArchModel(_MODULE_BASE):
             M = M / M.sum(dim=-2, keepdim=True).clamp_min(1e-8)
         return M
 
-    def forward(self, ids: Any, targets: Any = None) -> dict[str, Any]:
+    def forward(self, ids: Any, targets: Any = None, return_hidden: bool = False) -> dict[str, Any]:
         import torch
         import torch.nn.functional as F
         B, T = ids.shape
@@ -2235,9 +2346,21 @@ class SmallArchModel(_MODULE_BASE):
         if self.use_hc:
             x = self._hyper_connect(x)
 
+        if self.use_episodic_qrefine:
+            x = self.episodic_qrefine_mod(x)
+
+        if self.use_ortho_rot:
+            v1 = F.normalize(self.prh_house_v1, dim=-1, eps=1e-6).to(x.dtype)
+            v2 = F.normalize(self.prh_house_v2, dim=-1, eps=1e-6).to(x.dtype)
+            xr = x - 2.0 * (x * v1).sum(dim=-1, keepdim=True) * v1
+            xr = xr - 2.0 * (xr * v2).sum(dim=-1, keepdim=True) * v2
+            x = x + self.prh_rot_scale.to(x.dtype) * (xr - x)
+
         x_norm = self.ln_final(x)
         logits = self._apply_softcap(self.lm_head(x_norm))
         out: dict[str, Any] = {"logits": logits}
+        if return_hidden or (targets is not None and self.spec.sigreg_weight > 0.0):
+            out["hidden"] = x_norm
         if targets is not None:
             out["loss"] = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
         if self.use_mtp and targets is not None:
@@ -2626,6 +2749,8 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
             loss = out["loss"]
             if model.use_mtp and "mtp_loss" in out:
                 loss = loss + 0.3 * out["mtp_loss"]
+            if spec.sigreg_weight > 0.0 and (step % 4 == 0) and "hidden" in out:
+                loss = loss + float(spec.sigreg_weight) * _compute_sigreg_loss(out["hidden"])
             model.zero_grad(set_to_none=True)
             loss.backward()
             gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0))
@@ -2671,6 +2796,17 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
         ind_gain = float("nan")
     if not (0.0 <= ind_top1 <= 1.0):
         ind_top1 = 0.0
+    sigreg_iso = 1.0
+    if val_batches:
+        with torch.no_grad():
+            model.eval()
+            vb = val_batches[0]
+            inp_probe = vb[:, :-1].to(device)
+            with torch.autocast(device_type="cuda" if device.startswith("cuda") else "cpu",
+                                dtype=torch.bfloat16, enabled=device.startswith("cuda")):
+                out_probe = model(inp_probe, return_hidden=True)
+            sigreg_iso = _compute_sigreg_iso(out_probe["hidden"])
+            model.train()
     long_ctx_retention = (val_bpb / long_ctx_bpb) if (math.isfinite(long_ctx_bpb) and long_ctx_bpb > 0) else None
     dense_kv_ref = float(max(1, 4 * cfg.n_layer * cfg.n_embd))
     kv_factor = dense_kv_ref / float(max(kv_bytes_tok, 4 * cfg.n_embd))
@@ -2715,6 +2851,7 @@ def run_arch(arch_or_spec: str | ArchSpec, cfg: Profile, device: str, split: Spl
         "decode_ms_per_tok": decode_ms,
         "mtp2_val_acc": best_mtp,
         "wrong_acc": 0.0 if (math.isfinite(best_val) and math.isfinite(final_val)) else 1.0,
+        "sigreg_iso": round(sigreg_iso, 4),
         "corpus_sha256": split.corpus_sha256,
         "corpus_mode": split.mode_used,
         "seed": seed,
@@ -3649,7 +3786,7 @@ def _run_self_test() -> int:
             pass
 
     # 3) all presets, CPU smoke, synthetic bytes, steps=2 seq_len=64 batch=2
-    assert len(ARCH_NAMES) == 67, f"expected 67 composable presets, got {len(ARCH_NAMES)}"
+    assert len(ARCH_NAMES) >= 70, f"expected >=70 composable presets, got {len(ARCH_NAMES)}"
     cfg = Profile("selftest", n_layer=4, n_head=4, n_embd=64, seq_len=64, vocab_size=64,
                   batch_size=2, steps=2, target_val_loss=4.5)
     raw = bytes(range(256)) * 40  # 10240 synthetic bytes
@@ -3689,6 +3826,16 @@ def _run_self_test() -> int:
     )
     r_cust = run_arch(custom, cfg, device, split, seed=7, use_muon=True)
     assert math.isfinite(r_cust["best_val_loss"]) and r_cust["wrong_acc"] == 0.0
+
+    custom2 = apply_toggle_overrides(
+        ARCH_PRESETS["qwen4_gdn_hc"],
+        {"ortho_rot": "householder2", "sigreg_weight": 0.005, "episodic_qrefine": True},
+        name="custom_ortho_sigreg_qrefine",
+    )
+    r_cust2 = run_arch(custom2, cfg, device, split, seed=7, use_muon=True)
+    assert math.isfinite(r_cust2["best_val_loss"])
+    assert r_cust2["wrong_acc"] == 0.0
+    assert 0.0 < r_cust2["sigreg_iso"] <= 1.0
 
     # 6) 1-factor ablation + evolutionary sweep (tuple dedup check)
     abl = run_ablation(ARCH_PRESETS["qwen4_gdn_hc"], cfg, device, split, seed=7,
