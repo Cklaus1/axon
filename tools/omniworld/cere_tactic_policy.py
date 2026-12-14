@@ -280,11 +280,18 @@ AUTO_TACTICS = [
 ]
 
 
-def try_auto_tactics(goal: str, timeout_s: float = 5.0) -> dict[str, Any]:
+def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float = 15.0) -> dict[str, Any]:
     """Try Lean's built-in auto-tactics before falling back to corpus retrieval.
 
     Returns the first tactic that proves the goal, or {"proved": False}.
+    
+    Args:
+        timeout_s: Per-tactic timeout
+        overall_timeout_s: Overall timeout for all tactics combined
     """
+    import time
+    start_time = time.time()
+    
     ident = sanitize_ident(goal)
     # Build the goal statement (strip any `:= by ...` suffix)
     lemma_body = re.sub(r":=\s*by.*$", "", goal.strip())
@@ -292,6 +299,15 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0) -> dict[str, Any]:
         lemma_body += " := by"
 
     for tactic in AUTO_TACTICS:
+        # Check overall timeout
+        if time.time() - start_time > overall_timeout_s:
+            return {
+                "proved": False,
+                "method": "auto_search",
+                "reason": f"overall_timeout_after_{overall_timeout_s}s",
+                "tactics_tried": tactic,
+            }
+        
         full_src = lemma_body + "\n  " + tactic + "\n"
         kr = lean_kernel_check(ident, full_src, timeout_s=timeout_s)
         if kr["passed"]:
@@ -302,6 +318,7 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0) -> dict[str, Any]:
                 "kernel_wall_ms": kr["wall_ms"],
                 "lean_source": full_src,
             }
+    
     return {"proved": False, "method": "auto_search", "reason": "all_auto_tactics_failed"}
 
 

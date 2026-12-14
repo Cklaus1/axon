@@ -437,7 +437,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             # Phase A.2: Try auto-search first (fast, no corpus needed)
             if use_auto_search and difficulty in ["easy", "medium"]:
                 from cere_tactic_policy import try_auto_tactics
-                auto_res = try_auto_tactics(goal)
+                auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
                 if auto_res["proved"]:
                     proved.append({
                         "id": _sha256(goal)[:16],
