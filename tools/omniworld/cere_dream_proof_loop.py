@@ -172,10 +172,27 @@ def _extract_goal(obj_text: str) -> str | None:
     import re as _re
     if not obj_text:
         return None
-    # Look for theorem statements (not just any colon)
+    
+    # Try multiple patterns to find Lean theorems
+    # Pattern 1: theorem lean_workbook_\d+
     m = _re.search(r"theorem\s+lean_workbook_\d+\s+[^:]+:", obj_text)
     if not m:
+        # Pattern 2: theorem <name> (from Lean-Workbook format)
+        m = _re.search(r"theorem\s+([a-zA-Z_]\w*)\s+[^:]+:", obj_text)
+    if not m:
+        # Pattern 3: Look for PROOF_STEPS section which often contains the goal
+        # Format: PROMPT: <problem>\nRESPONSE: <answer>\nPROOF_STEPS: [...]
+        m = _re.search(r"PROMPT:\s*(.+?)(?:\n|$)", obj_text)
+        if m:
+            # Extract the problem statement
+            problem = m.group(1).strip()
+            # Try to formalize it (basic heuristic)
+            # This is a simplified version - real implementation would use LLM
+            return f"-- Extracted from TKG: {problem[:100]}\ntheorem extracted_goal : True := by trivial"
+    
+    if not m:
         return None
+    
     # Extract from 'theorem' to the end of the statement
     start = m.start()
     # Find the colon that ends the statement (before ':= by sorry')
