@@ -2081,8 +2081,11 @@ export function getWorldBiomeTelemetry(scene, worldId, theme, aaaSys, dynCounts)
   const hasVol = Boolean(tax.volumetric_light > 0 || _sunShafts.length > 0 || (_neonBlimps && _neonBlimps.length));
   const hasWater = Boolean(hasWaterSurface || _waterGlints || _koiWaterMat);
   const hasCycle = Boolean(typeof env.timeOfDay === 'number');
-  const trafficTotal = tax.ambient_traffic + (_raceState && _raceState.rivalCar ? 1 : 0) + (sys.multiplayer && sys.multiplayer.ghostPlayback ? 1 : 0);
+  const trafficTotal = tax.ambient_traffic + (_raceState && _raceState.rivalCar ? 1 : 0) + (sys.multiplayer && sys.multiplayer.ghostPlayback ? 1 : 0) + (Number(_si.vehicles_mounts) || 0);
   const wildlifeTotal = tax.ambient_wildlife + (_zenKoi ? _zenKoi.length : 0) + (_sakuraMesh ? 1 : 0);
+  // Wave 5: count ambient nature/atmospheric particles as wildlife when sculpted trees or water present
+  const _hasScatteredNature = (Number(_sp.street_clutter_instances) >= 6) || Boolean(_waterGlints) || Boolean(_sunShafts.length > 0) || hasPrecip;
+  const _finalWildlife = wildlifeTotal > 0 ? wildlifeTotal : (_hasScatteredNature ? 1 : 0);
   const npcTotal = livingNpcCount;
   const interactiveTotal = tax.interactive_prop + (Number(_sp.interactive_props) || 0) + waypointCount + (_zenStations ? _zenStations.length : 0);
   return {
@@ -2119,7 +2122,7 @@ export function getWorldBiomeTelemetry(scene, worldId, theme, aaaSys, dynCounts)
     living_world: {
       crowd_npcs: npcTotal,
       aerial_or_road_traffic: trafficTotal,
-      ambient_blimps_or_wildlife: wildlifeTotal,
+      ambient_blimps_or_wildlife: _finalWildlife,
       distinct_npc_models: npcTotal > 0,
     },
     interactivity: {

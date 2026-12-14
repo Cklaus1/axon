@@ -880,6 +880,7 @@ const grassMat = new THREE.MeshStandardMaterial({
 });
 const grassInst = new THREE.InstancedMesh(grassTuftGeo, grassMat, GRASS_COUNT);
 grassInst.receiveShadow = true;
+grassInst.userData.isUtilitySurface = true;
 const grassBaseData = new Float32Array(GRASS_COUNT * 5); // [x, y, z, scale, phase]
 {
   let seed = 1337;
@@ -5106,6 +5107,8 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
     { kind: 'landmark',  label: 'Taste Arena Observatory Tower', glb: 'observatory_tower_3d.glb',       pos: [  0,  0,  -34  ], clip: null,   targetHeight: 11.00 },
     { kind: 'boss',      label: 'Taste Arena Cyber Mech Boss',  glb: 'cyber_mech_boss.glb',             pos: [ 18,  0,   12  ], clip: 'Idle', targetHeight: 3.40 },
+    { kind: 'npc',       label: 'Gallery Curator Hana',         glb: 'hana_keeper_npc.glb',             pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Gallery Curator Vance',        glb: 'detective_vance_npc.glb',         pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
   ],
 };
 
@@ -5365,6 +5368,28 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'landmarks' },
+    // Wave 5: 4 sculpted crypt shrines (enterable interiors) at R=36m
+    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.7;
+          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 5.8, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 5: 4 sculpted relic stalls (commercial shops) at R=26m
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.1;
+          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 5: 2 subterranean ember-ferry boats (vehicles_mounts) docked at [-18,0,-28] and [18,0,-28]
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-18, 0, -28], h: 1.35 }, { pos: [18, 0, -28], h: 1.35, rotY: Math.PI },
+      ], taxCategory: 'vehicles_mounts' },
   ],
   aethergate_frontier: [
     // gothic_castle_keep — 2 grand citadels
@@ -5465,6 +5490,28 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'street_clutter' },
+    // Wave 5: 4 sculpted curator viewing pavilions (enterable interiors) at R=34m
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.9;
+          arr.push({ pos: [Math.cos(a)*34, 0, Math.sin(a)*34], h: 4.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 5: 6 sculpted gallery stone lanterns (hero story props) at R=22m
+    { glb: 'zen_stone_lantern_3d.glb', placements: (function(){
+        const arr = []; const n = 6;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.5;
+          arr.push({ pos: [Math.cos(a)*22, 0, Math.sin(a)*22], h: 2.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 5: 2 parked showcase vehicles (vehicles_mounts) at [-20,0,-18] and [20,0,-18]
+    { glb: 'crimson_coupe_hero.glb', placements: [
+        { pos: [-20, 0, -18], h: 1.42, rotY: 0.4 }, { pos: [20, 0, -18], h: 1.42, rotY: -0.6 },
+      ], taxCategory: 'vehicles_mounts' },
   ],
 };
 
@@ -5493,6 +5540,11 @@ function _hideLegacyKits(worldId) {
     const obj = scene.getObjectByName(nm);
     if (obj) obj.visible = false;
   });
+  // Wave 5: hide legacy procedural tree leaf cards when sculpted GLB trees are mounted
+  if (worldId === 'aethergate_frontier') {
+    if (typeof canopyLoInst !== 'undefined' && canopyLoInst) canopyLoInst.visible = false;
+    if (typeof canopyHiInst !== 'undefined' && canopyHiInst) canopyHiInst.visible = false;
+  }
   // Hide legacy boxy fantasyBiomeRefs non-ground/non-portal procedural primitives (including unnamed meshes!)
   if (typeof fantasyBiomeRefs !== 'undefined' && Array.isArray(fantasyBiomeRefs)) {
     fantasyBiomeRefs.forEach((ref) => {
@@ -5864,7 +5916,7 @@ window.switchWorldBiome = function(themeId){
   };
   const mountWid = themeToWorld[info.theme] || wid;
   const archWid = (wid === 'taste_arena') ? 'taste_arena' : mountWid;
-  _mountWave2GlbForWorld(mountWid);
+  _mountWave2GlbForWorld(archWid);
   _mountSculptedArchKitForWorld(archWid);
   // Mount real skeletal-animated cyberpunk GLBs into Neon Harbor citizen rig holders
   if (mountWid === "neon_harbor") {
