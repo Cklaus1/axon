@@ -728,9 +728,18 @@ def _run_path_b(candidates: list[dict[str, Any]]) -> tuple[list, list]:
     rejected: list[dict[str, Any]] = []
     formalized = [formalize_one(c) for c in candidates]
     from concurrent.futures import ThreadPoolExecutor as _TPE_B, as_completed as _ac_b
+    # Use the policy module's kernel check: it is backed by the warm server
+    # pool AND a source-hash verdict cache, so repeated/identical goals skip
+    # elaboration entirely and single checks hit a warm server (~0.5s) instead
+    # of a cold subprocess (~1.9s mathlib import each).
+    try:
+        from cere_tactic_policy import lean_kernel_check as _policy_kernel_check
+        _kcheck = _policy_kernel_check
+    except Exception:
+        _kcheck = lean_kernel_check
     _b_workers = min(12, max(1, (os.cpu_count() or 8) // 3))
     with _TPE_B(max_workers=_b_workers) as _ex_b:
-        _futs_b = {_ex_b.submit(lean_kernel_check, f["id"], f["lean"]): f
+        _futs_b = {_ex_b.submit(_kcheck, f["id"], f["lean"]): f
                    for f in formalized}
         for _fut_b in _ac_b(_futs_b):
             f = _futs_b[_fut_b]
