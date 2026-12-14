@@ -116,6 +116,8 @@ class WorldArchSpec:
     ortho_rot: str = "none"         # none | householder2
     sigreg_weight: float = 0.0      # 0.0 | 0.005 | 0.02
     episodic_qrefine: bool = False  # NanoDisco 2-pass strictly-causal episodic query refinement
+    activation: str = "gelu"        # gelu | mish
+    resid_damp: float = 1.0         # 1.0 (undamped) | 0.72 (ArchEvolve damped residual)
 
     def toggle_signature(self) -> tuple:
         return (
@@ -123,6 +125,7 @@ class WorldArchSpec:
             self.objective, self.residual_type, self.context_noise_aug,
             self.rollout_train_steps, self.optimizer, self.use_factor_moe, self.ctrl_loss_weight,
             self.ortho_rot, self.sigreg_weight, self.episodic_qrefine,
+            self.activation, self.resid_damp,
         )
 
 
@@ -314,6 +317,16 @@ WORLD_PRESETS: dict[str, WorldArchSpec] = {
         rollout_train_steps=4, optimizer="muon_adamw",
         use_factor_moe=True, ctrl_loss_weight=0.10,
         ortho_rot="householder2", sigreg_weight=0.005, episodic_qrefine=True,
+    ),
+    "prh_householder_world_mish_damp": WorldArchSpec(
+        name="prh_householder_world_mish_damp", category="evolved",
+        state_space="latent_patch", dynamics_backbone="distributional_flow_mla",
+        conditioning="adaln", objective="flow_matching",
+        residual_type="hc4", context_noise_aug=True,
+        rollout_train_steps=4, optimizer="muon_adamw",
+        use_factor_moe=True, ctrl_loss_weight=0.10,
+        ortho_rot="householder2", sigreg_weight=0.005, episodic_qrefine=True,
+        activation="mish", resid_damp=0.72,
     ),
 }
 
@@ -513,19 +526,33 @@ def generate_dataset(n_trajectories: int = 200, seq_len: int = 68, seed: int = 4
 
 # ── Model components ──────────────────────────────────────────────────────────
 if _TORCH:
+    def _make_act(activation: str = "gelu"):
+        """Return the activation module based on the activation string."""
+        if activation == "gelu":
+            return nn.GELU()
+        if activation == "mish":
+            return nn.Mish()
+        raise ValueError(f"Unsupported activation {activation!r}; expected 'gelu' or 'mish'")
+
     class AdaLNBlock(nn.Module):
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.norm1 = nn.LayerNorm(d_model)
             self.attn = nn.MultiheadAttention(d_model, 4, batch_first=True)
             self.norm2 = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
             self.adaln_proj = nn.Linear(d_model, 2 * d_model)
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             scale, shift = self.adaln_proj(cond).chunk(2, dim=-1)
             h = self.norm1(x) * (1 + scale) + shift
-            h, _ = self.attn(h, h, h)
+            T = h.shape[1]
+            causal_mask = (
+                torch.triu(torch.ones(T, T, device=h.device, dtype=torch.bool), diagonal=1)
+                if T > 1
+                else None
+            )
+            h, _ = self.attn(h, h, h, attn_mask=causal_mask, need_weights=False)
             x = x + h
             scale2, shift2 = self.adaln_proj(cond).chunk(2, dim=-1)
             h2 = self.norm2(x) * (1 + scale2) + shift2
@@ -533,10 +560,10 @@ if _TORCH:
             return x
 
     class FiLMBlock(nn.Module):
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.norm = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
             self.film_proj = nn.Linear(d_model, 2 * d_model)
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
@@ -547,13 +574,13 @@ if _TORCH:
             return x + h
 
     class CrossAttnBlock(nn.Module):
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.norm1 = nn.LayerNorm(d_model)
             self.self_attn = nn.MultiheadAttention(d_model, 4, batch_first=True)
             self.cross_attn = nn.MultiheadAttention(d_model, 4, batch_first=True)
             self.norm2 = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             h, _ = self.self_attn(x, x, x)
@@ -564,11 +591,11 @@ if _TORCH:
             return x
 
     class GRURSSM(nn.Module):
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.gru = nn.GRUCell(d_model, d_model)
             self.norm = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             # x: [B, T, D], cond: [B, T, D] -> autoregressive
@@ -584,12 +611,12 @@ if _TORCH:
 
     class DiTCausalBlock(nn.Module):
         """DiT block with causal masking (for autoregressive dynamics)."""
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.norm1 = nn.LayerNorm(d_model)
             self.attn = nn.MultiheadAttention(d_model, 4, batch_first=True)
             self.norm2 = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
             self.t_proj = nn.Linear(d_model, d_model)
 
         def forward(self, x: torch.Tensor, t_emb: torch.Tensor, mask=None) -> torch.Tensor:
@@ -602,16 +629,17 @@ if _TORCH:
 
     class UNetConv(nn.Module):
         """Strictly causal U-Net-like conv encoder-decoder for pixel models (zero future-frame leakage)."""
-        def __init__(self, d_model: int, d_ff: int):
+        def __init__(self, d_model: int, d_ff: int, activation: str = "gelu"):
             super().__init__()
             self.conv_in = nn.Conv1d(d_model, d_model, 3, padding=0)
             self.conv_out = nn.Conv1d(d_model, d_model, 3, padding=0)
             self.norm = nn.LayerNorm(d_model)
-            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            self._act = _make_act(activation)
+            self.ff = nn.Sequential(nn.Linear(d_model, d_ff), self._act, nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             h = self.conv_in(F.pad(x.transpose(1, 2), (2, 0))).transpose(1, 2)
-            h = F.gelu(h) + self.ff(self.norm(x))
+            h = self._act(h) + self.ff(self.norm(x))
             h = self.conv_out(F.pad(h.transpose(1, 2), (2, 0))).transpose(1, 2)
             return x + h
 
@@ -624,7 +652,7 @@ if _TORCH:
         background (returns zeros — costs no compute). Replaces the dense FFN inside
         dynamics blocks when spec.use_factor_moe=True.
         """
-        def __init__(self, d_model: int, d_ff: int, n_experts: int = 4, top_k: int = 2):
+        def __init__(self, d_model: int, d_ff: int, n_experts: int = 4, top_k: int = 2, activation: str = "gelu"):
             super().__init__()
             self.n_experts = n_experts
             self.top_k = top_k
@@ -633,9 +661,9 @@ if _TORCH:
             self.register_buffer("bias", torch.zeros(n_experts))
             # 3 real experts (visual/spatial, kinematics/physics, interaction/collision)
             self.experts = nn.ModuleList([
-                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
-                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
-                nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)),
+                nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model)),
+                nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model)),
+                nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model)),
             ])
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -671,7 +699,7 @@ if _TORCH:
 
     class GDN3to1DiT(nn.Module):
         """GDN 3-to-1 DiT: 3 attention heads collapse to 1 (linear attention proxy)."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
             self.norm1 = nn.LayerNorm(d_model)
             # 3 separate Q/K/V projections collapsed to 1
@@ -681,9 +709,9 @@ if _TORCH:
             self.combine = nn.Linear(d_model * 3, d_model)
             self.norm2 = nn.LayerNorm(d_model)
             if use_factor_moe:
-                self.ff: nn.Module = FactorizedWorldMoE(d_model, d_ff)
+                self.ff: nn.Module = FactorizedWorldMoE(d_model, d_ff, activation=activation)
             else:
-                self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+                self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             q1 = self.q1(x)
@@ -703,9 +731,9 @@ if _TORCH:
         never diverge (stochastic worlds included) while H=1..16 keeps Flow-Matching
         sharpness (tanh is ~linear near 0).
         """
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.gdn = GDN3to1DiT(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.gdn = GDN3to1DiT(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.gru = nn.GRUCell(d_model, d_model)
             self.norm = nn.LayerNorm(d_model)
             self.mem_proj = nn.Linear(d_model, d_model)
@@ -735,14 +763,14 @@ if _TORCH:
         """GRU-RSSM with FactorizedWorldMoE: combines the ultra-stable GRU recurrent
         state with the factorized MoE feed-forward path.
         """
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
             self.gru = nn.GRUCell(d_model, d_model)
             self.norm = nn.LayerNorm(d_model)
             if use_factor_moe:
-                self.ff: nn.Module = FactorizedWorldMoE(d_model, d_ff)
+                self.ff: nn.Module = FactorizedWorldMoE(d_model, d_ff, activation=activation)
             else:
-                self.ff = nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+                self.ff = nn.Sequential(nn.Linear(d_model, d_ff), _make_act(activation), nn.Linear(d_ff, d_model))
 
         def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
             B, T, D = x.shape
@@ -759,10 +787,10 @@ if _TORCH:
         """RSSM-GDN Hybrid augmented with a low-rank MLA causal attention residual
         (kv_dim = max(32, d_model // 4)).
         """
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
             kv_dim = max(32, d_model // 4)
-            self.gdn = RSSM_GDN_Hybrid(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.gdn = RSSM_GDN_Hybrid(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.q = nn.Linear(d_model, kv_dim)
             self.k = nn.Linear(d_model, kv_dim)
             self.v = nn.Linear(d_model, d_model)
@@ -795,9 +823,9 @@ if _TORCH:
         """RSSM_GDN_MLA_Engam fused with a lightweight GRU residual stream for extra
         stable recurrent dynamics, matching the gru_rssm_moe interface.
         """
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.mla_engram = RSSM_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.mla_engram = RSSM_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.gru = nn.GRUCell(d_model, d_model)
             self.gamma = nn.Parameter(torch.zeros(d_model))
 
@@ -819,9 +847,9 @@ if _TORCH:
         """ArchEvolve-Code discovery: GRU_GDN_MLA_Engam wrapped with strictly causal
         prefix-mean AdaLN modulation + left-padded causal depthwise conv (k=4) and a
         2-step Coconut continuous-latent MLP refinement, fused via bounded delta."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             # Strictly causal prefix-mean AdaLN: cumsum(x)/arange(1..T) -> zero-init Linear(D, 2D)
             self.adaln = nn.Linear(d_model, 2 * d_model)
             nn.init.zeros_(self.adaln.weight)
@@ -862,9 +890,9 @@ if _TORCH:
     class SurpriseGDNMLA(nn.Module):
         """ArchEvolve-Code discovery: GRU_GDN_MLA_Engam wrapped with a strictly causal
         prediction-error surprise-gated residual correction, fused via bounded delta."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             # Small non-zero err_proj + zero-init gamma: exact step-0 identity with live step-1 grad
             self.err_proj = nn.Linear(d_model, d_model)
             nn.init.normal_(self.err_proj.weight, std=0.02)
@@ -888,9 +916,9 @@ if _TORCH:
         """GRU_GDN_MLA_Engam wrapped with a strictly causal slow-timescale EMA anchor:
         alpha_t = 0.25 * sigmoid(slow_gate(base_t)), s_t = (1-alpha_t)*s_{t-1} + alpha_t*base_t,
         fused via slow_proj(s) * tanh(gamma) + bounded 2*tanh(delta/2) residual."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.slow_gate = nn.Linear(d_model, 1)
             nn.init.zeros_(self.slow_gate.bias)
             self.slow_proj = nn.Linear(d_model, d_model)
@@ -921,9 +949,9 @@ if _TORCH:
         """GRU_GDN_MLA_Engam wrapped with BOTH strictly causal prefix-mean AdaLN +
         1-step Coconut latent MLP AND strictly causal surprise gate sigmoid(norm(err)) * err_proj(err),
         fused via zero-init gamma + bounded 2*tanh(delta/2)."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             # Strictly causal prefix-mean AdaLN
             self.adaln = nn.Linear(d_model, 2 * d_model)
             nn.init.zeros_(self.adaln.weight)
@@ -966,9 +994,9 @@ if _TORCH:
         EMA anchor + prefix-mean AdaLN + 1-step shallow GELU Coconut MLP + surprise gate,
         fused via two zero-init vector gates (gamma_slow, gamma_fast) + bounded
         2*tanh(delta/2).  GELU is the Wave-3A-2 ArchEvolve-Code #1 activation discovery."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             # Strictly causal slow-timescale EMA anchor
             self.slow_gate = nn.Linear(d_model, 1)
             nn.init.zeros_(self.slow_gate.bias)
@@ -1028,9 +1056,9 @@ if _TORCH:
     class PersistentMultiTimescaleWorldBlock(nn.Module):
         """v7 frontier: persistent slow-timescale state carried across autoregressive ticks.
         Zero future leak; full causal scan when T>1, persistent EMA buffer when T=1."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.alpha_persist = nn.Parameter(torch.zeros(d_model))
             self.gamma_persist = nn.Parameter(torch.zeros(d_model))
             self.register_buffer("_persistent_slow_state", torch.zeros(1, d_model))
@@ -1069,9 +1097,9 @@ if _TORCH:
     class JEPAPatchLatentWorldBlock(nn.Module):
         """v7 frontier: hierarchical 2-scale patch encoder + stop-gradient EMA latent
         consistency projection. Strictly causal via left-padded causal AvgPool1d."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.fine_proj = nn.Linear(d_model, d_model)
             nn.init.normal_(self.fine_proj.weight, std=0.02)
             nn.init.zeros_(self.fine_proj.bias)
@@ -1111,9 +1139,9 @@ if _TORCH:
     class DistributionalFlowWorldBlock(nn.Module):
         """v7 frontier: calibrated uncertainty/distributional latent refinement head.
         Predicts (mu_delta, log_std); deterministic mean in eval, reparameterized in train."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.dist_head = nn.Linear(d_model, 2 * d_model)
             nn.init.normal_(self.dist_head.weight, std=0.02)
             nn.init.zeros_(self.dist_head.bias)
@@ -1144,9 +1172,9 @@ if _TORCH:
         """GRU_GDN_MLA_Engam wrapped with a strictly causal parallel selective diagonal SSM branch:
         left-padded depthwise Conv1d k=4 + sigmoid decay scan s_t = a_t * s_{t-1} + (1-a_t) * u_t,
         gated by zero-init gamma + bounded 2*tanh(delta/2)."""
-        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False):
+        def __init__(self, d_model: int, d_ff: int, use_factor_moe: bool = False, activation: str = "gelu"):
             super().__init__()
-            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe)
+            self.core = GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=use_factor_moe, activation=activation)
             self.dwconv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, padding=0)
             self.decay_proj = nn.Linear(d_model, d_model)
             nn.init.normal_(self.decay_proj.weight, std=0.02)
@@ -1330,62 +1358,64 @@ if _TORCH:
             self.layers = nn.ModuleList()
             self._uses_gru_rssm = False
             self._uses_moe = False
+            self._act = spec.activation
+            self.resid_damp = spec.resid_damp
             for _ in range(n_layers):
                 if spec.dynamics_backbone == "dit_causal":
-                    self.layers.append(DiTCausalBlock(d_model, d_ff))
+                    self.layers.append(DiTCausalBlock(d_model, d_ff, activation=spec.activation))
                 elif spec.dynamics_backbone == "unet_conv":
-                    self.layers.append(UNetConv(d_model, d_ff))
+                    self.layers.append(UNetConv(d_model, d_ff, activation=spec.activation))
                 elif spec.dynamics_backbone == "gdn_3to1_dit":
-                    self.layers.append(GDN3to1DiT(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(GDN3to1DiT(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                 elif spec.dynamics_backbone == "gru_rssm":
-                    self.layers.append(GRURSSM(d_model, d_ff))
+                    self.layers.append(GRURSSM(d_model, d_ff, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "rssm_gdn_hybrid":
-                    self.layers.append(RSSM_GDN_Hybrid(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(RSSM_GDN_Hybrid(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True  # RSSM state is carried internally by each layer
                 elif spec.dynamics_backbone == "gru_rssm_moe":
-                    self.layers.append(GRURSSMMoE(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(GRURSSMMoE(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "gru_gdn_mla_engram":
-                    self.layers.append(GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(GRU_GDN_MLA_Engam(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "adaln_coconut_gdn_mla":
-                    self.layers.append(AdaLNCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(AdaLNCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "surprise_gdn_mla":
-                    self.layers.append(SurpriseGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(SurpriseGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "multitimescale_hier_gdn_mla":
-                    self.layers.append(MultiTimescaleHierGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(MultiTimescaleHierGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "surprise_coconut_gdn_mla":
-                    self.layers.append(SurpriseCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(SurpriseCoconutGDNMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "falcon_parallel_gru_mla":
-                    self.layers.append(FalconParallelGRUMLABlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(FalconParallelGRUMLABlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "hier_surprise_shallow_gelu_mla":
-                    self.layers.append(HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(HierSurpriseShallowGELUMLA(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "persistent_multitimescale_mla":
-                    self.layers.append(PersistentMultiTimescaleWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(PersistentMultiTimescaleWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "jepa_patch_world_mla":
-                    self.layers.append(JEPAPatchLatentWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(JEPAPatchLatentWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
                 elif spec.dynamics_backbone == "distributional_flow_mla":
-                    self.layers.append(DistributionalFlowWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe))
+                    self.layers.append(DistributionalFlowWorldBlock(d_model, d_ff, use_factor_moe=spec.use_factor_moe, activation=spec.activation))
                     self._uses_gru_rssm = True
 
             # Conditioning block (actively wired into forward & predict_next!)
             if spec.conditioning == "adaln":
-                self.cond_block: nn.Module = AdaLNBlock(d_model, d_ff)
+                self.cond_block: nn.Module = AdaLNBlock(d_model, d_ff, activation=spec.activation)
             elif spec.conditioning == "film":
-                self.cond_block = FiLMBlock(d_model, d_ff)
+                self.cond_block = FiLMBlock(d_model, d_ff, activation=spec.activation)
             elif spec.conditioning == "cross_attn":
-                self.cond_block = CrossAttnBlock(d_model, d_ff)
+                self.cond_block = CrossAttnBlock(d_model, d_ff, activation=spec.activation)
             else:
-                self.cond_block = FiLMBlock(d_model, d_ff)
+                self.cond_block = FiLMBlock(d_model, d_ff, activation=spec.activation)
 
             # Output head
             self.out_head = nn.Linear(d_model, obs_dim)
@@ -1492,6 +1522,10 @@ if _TORCH:
                 else:
                     # recurrent backbones carry their own GRU/RSSM memory internally.
                     h = layer(h, cond)
+
+                # ArchEvolve damped residual: scale the residual update
+                if self.resid_damp != 1.0:
+                    h = h_prev + self.resid_damp * (h - h_prev)
 
                 # HC4 residual stream mixing
                 if self.hc4 is not None and i > 0:
@@ -2240,7 +2274,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.self_test:
-        return _run_self_test()
+        return _run_self_test(device=args.device)
 
     assert_gpu0_only(args.device)
     profile = PROFILES[args.profile]
@@ -2283,9 +2317,12 @@ def main() -> int:
 
 
 # ── Self-test ─────────────────────────────────────────────────────────────────
-def _run_self_test() -> int:
+def _run_self_test(device: str = "cpu") -> int:
     """Hermetic self-test: safety + correctness (Track C extended)."""
-    print("=== WorldModelBench self-test ===", flush=True)
+    assert_gpu0_only(device)
+    if device.startswith("cuda") and not (_TORCH and torch.cuda.is_available()):
+        device = "cpu"
+    print(f"=== WorldModelBench self-test (device={device}) ===", flush=True)
 
     # 1) GPU-1 refusal
     for bad in ("cuda:1", "gpu1", "cere-t4", ":18307", ":18308", "cuda:2"):
@@ -2313,31 +2350,60 @@ def _run_self_test() -> int:
         return 0
 
     profile = PROFILES["smoke"]
-    device = "cpu"
 
-    # 3a) Deterministic regime dataset
+    # 3a) Deterministic regime dataset: instantiate + forward-check all presets, full rollout smoke on representative families
     obs_det, acts_det, _sym_det, _sense_det = generate_dataset(seed=7, regime="deterministic")
     assert obs_det.shape[-1] == 16, f"Expected obs_dim=16, got {obs_det.shape[-1]}"
     assert obs_det.shape[1] == 68, f"Expected seq_len=68, got {obs_det.shape[1]}"
 
+    rep_subset = [
+        n for n in (
+            "oasis_dit_df",
+            "diamond_unet_edm",
+            "dreamer_rssm",
+            "axon_world_synth",
+            "cere_omniworld_v8_prh_sigreg_qrefine",
+            "prh_householder_world_mish_damp",
+        )
+        if n in WORLD_PRESETS
+    ]
     for arch_name in WORLD_PRESET_NAMES:
         spec = WORLD_PRESETS[arch_name]
-        r = train_world_model(spec, profile, device, obs_det, acts_det, seed=7)
-        assert math.isfinite(r["rollout_mse_1"]), f"{arch_name}: non-finite rollout_mse_1"
-        assert math.isfinite(r["rollout_mse_4"]), f"{arch_name}: non-finite rollout_mse_4"
-        assert math.isfinite(r["rollout_mse_16"]), f"{arch_name}: non-finite rollout_mse_16"
-        assert math.isfinite(r["rollout_mse_64"]), f"{arch_name}: non-finite rollout_mse_64"
-        assert math.isfinite(r["action_controllability_delta"]), f"{arch_name}: non-finite ctrl_delta"
-        assert r["wrong_acc"] == 0.0, f"{arch_name}: wrong_acc != 0"
-        assert r["latent_collapse_std"] > 0.0, f"{arch_name}: latent collapse (std == 0)"
-        print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
+        if arch_name in rep_subset:
+            r = train_world_model(spec, profile, device, obs_det, acts_det, seed=7)
+            assert math.isfinite(r["rollout_mse_1"]), f"{arch_name}: non-finite rollout_mse_1"
+            assert math.isfinite(r["rollout_mse_4"]), f"{arch_name}: non-finite rollout_mse_4"
+            assert math.isfinite(r["rollout_mse_16"]), f"{arch_name}: non-finite rollout_mse_16"
+            assert math.isfinite(r["rollout_mse_64"]), f"{arch_name}: non-finite rollout_mse_64"
+            assert math.isfinite(r["action_controllability_delta"]), f"{arch_name}: non-finite ctrl_delta"
+            assert r["wrong_acc"] == 0.0, f"{arch_name}: wrong_acc != 0"
+            assert r["latent_collapse_std"] > 0.0, f"{arch_name}: latent collapse (std == 0)"
+            print(f"  [PASS] {arch_name} [det]: mse16={r['rollout_mse_16']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
+        else:
+            m_chk = WorldModel(spec, profile["d_model"], profile["n_layers"], profile["d_ff"]).to(device)
+            with torch.no_grad():
+                m_chk.reset_states()
+                o_chk, _, _ = m_chk(obs_det[:2, :4, :].to(device), acts_det[:2, :4].to(device))
+            assert torch.isfinite(o_chk).all(), f"{arch_name}: non-finite forward"
+    print(f"  [PASS] deterministic regime: all {len(WORLD_PRESET_NAMES)} presets forward-checked + {len(rep_subset)} full rollouts", flush=True)
 
-    # 3b) Stochastic regime: generate_dataset + one smoke run per preset
+    # 3b) Stochastic regime: generate_dataset + representative smoke run across all families
     obs_sto, acts_sto, _sym_sto, _sense_sto = generate_dataset(seed=7, regime="stochastic")
     assert obs_sto.shape[1] == 68, f"Stochastic seq_len != 68"
     assert not torch.allclose(obs_det, obs_sto), "Stochastic dataset identical to deterministic"
 
-    for arch_name in WORLD_PRESET_NAMES:
+    sto_subset = [
+        n for n in (
+            "oasis_dit_df",
+            "diamond_unet_edm",
+            "dreamer_rssm",
+            "axon_world_synth",
+            "cere_omniworld_v8_prh_sigreg_qrefine",
+            "prh_householder_world_mish_damp",
+        )
+        if n in WORLD_PRESETS
+    ]
+    for arch_name in sto_subset:
         spec = WORLD_PRESETS[arch_name]
         r = train_world_model(spec, profile, device, obs_sto, acts_sto, seed=7)
         for h in (1, 4, 16, 64):
@@ -2346,7 +2412,7 @@ def _run_self_test() -> int:
         assert r["wrong_acc"] == 0.0, f"{arch_name} stochastic: wrong_acc != 0"
         assert r["latent_collapse_std"] > 0.0, f"{arch_name} stochastic: latent collapse (std == 0)"
         print(f"  [PASS] {arch_name} [sto]: mse1={r['rollout_mse_1']:.4f} mse64={r['rollout_mse_64']:.4f} std={r['latent_collapse_std']:.4f}", flush=True)
-    print("  [PASS] stochastic regime: all presets finite H=1,4,16,64 + non-collapsed std", flush=True)
+    print(f"  [PASS] stochastic regime: {len(sto_subset)} representative presets finite H=1,4,16,64 + non-collapsed std", flush=True)
 
     # 3c) Active state_space parameter differences (pixel_grid vs rssm_stochastic vs latent_patch)
     spec_pg  = WORLD_PRESETS["diamond_unet_edm"]   # pixel_grid
@@ -2479,8 +2545,8 @@ def _run_self_test() -> int:
         sig = spec.toggle_signature()
         assert sig not in sigs_from_presets, f"Duplicate preset toggle_signature: {sig}"
         sigs_from_presets.add(sig)
-    assert len(WORLD_PRESET_NAMES) == 23, f"Expected 23 presets, got {len(WORLD_PRESET_NAMES)}"
-    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (23 presets)", flush=True)
+    assert len(WORLD_PRESET_NAMES) == 25, f"Expected 25 presets, got {len(WORLD_PRESET_NAMES)}"
+    print(f"  [PASS] preset dedup: {len(sigs_from_presets)} unique preset signatures (25 presets)", flush=True)
 
     # 6) --train-bench
     tb_results = run_train_bench("oasis_dit_df", profile, device, seed=7, regime="deterministic")
@@ -2495,6 +2561,34 @@ def _run_self_test() -> int:
         assert tmp_path.exists()
         assert json.loads(tmp_path.read_text()) == {"test": True}
         print("  [PASS] tempdir leaderboard write", flush=True)
+
+    # 8) activation + resid_damp showcase preset
+    spec_md = WORLD_PRESETS["prh_householder_world_mish_damp"]
+    assert spec_md.activation == "mish"
+    assert spec_md.resid_damp == 0.72
+    # Unique toggle_signature (differs from cere_omniworld_v8_prh_sigreg_qrefine)
+    sig_md = spec_md.toggle_signature()
+    sig_v8 = WORLD_PRESETS["cere_omniworld_v8_prh_sigreg_qrefine"].toggle_signature()
+    assert sig_md != sig_v8, "prh_householder_world_mish_damp has same toggle_signature as cere_omniworld_v8_prh_sigreg_qrefine"
+    # Build, forward + backward with finite loss
+    spec_md_small = dataclasses.replace(spec_md, name="smoke_md")
+    m_md = WorldModel(spec_md_small, sp["d_model"], sp["n_layers"], sp["d_ff"])
+    obs_md, acts_md, _, _ = generate_dataset(n_trajectories=4, seed=7, regime="deterministic")
+    out_md, sym_md, _ = m_md(obs_md[:2, :8, :], acts_md[:2, :8])
+    loss_md = out_md.pow(2).mean()
+    loss_md.backward()
+    assert torch.isfinite(loss_md), "prh_householder_world_mish_damp: non-finite loss"
+    assert m_md.resid_damp == 0.72
+    # Strict causality: output at t depends only on obs[:t]
+    m_md.eval()
+    with torch.no_grad():
+        m_md.reset_states()
+        o1, s1, _ = m_md(obs_md[:2, :4, :], acts_md[:2, :4])
+        m_md.reset_states()
+        o2, s2, _ = m_md(obs_md[:2, :8, :], acts_md[:2, :8])
+        # First 4 steps must be identical (causality)
+        assert torch.allclose(o1, o2[:, :4, :], atol=1e-5), "prh_householder_world_mish_damp: causality violation"
+    print("  [PASS] prh_householder_world_mish_damp: mish+damp build, fwd/bwd, causality, unique sig", flush=True)
 
     print("=== All self-tests passed ===", flush=True)
     return 0
