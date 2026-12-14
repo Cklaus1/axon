@@ -28,8 +28,12 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+ET_TZ = ZoneInfo("America/New_York")
 
 SCHEMA = "axon.cere.tactic_policy/1"
 LEAN_BIN_DIR = "/tmp/elan-root/bin"
@@ -921,6 +925,448 @@ def self_test() -> dict[str, Any]:
     })
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Feature 1: Proof Caching System
+# ---------------------------------------------------------------------------
+
+PROOF_CACHE_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/proof_cache.sqlite"
+
+
+def init_proof_cache():
+    """Initialize proof cache database."""
+    import sqlite3
+    db_path = Path(PROOF_CACHE_DB)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        db = sqlite3.connect(db_path, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS proof_cache (
+                goal_hash TEXT PRIMARY KEY,
+                goal_text TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                kernel_output TEXT,
+                cached_at TEXT NOT NULL,
+                hit_count INTEGER DEFAULT 0
+            )
+        """)
+        db.commit()
+        db.close()
+    except sqlite3.OperationalError:
+        pass  # DB locked or corrupted
+
+
+def check_proof_cache(goal: str) -> dict[str, Any] | None:
+    """Check if proof is cached. Returns cached result or None."""
+    import sqlite3
+    goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:32]
+    
+    try:
+        db = sqlite3.connect(PROOF_CACHE_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("SELECT tactic, kernel_output FROM proof_cache WHERE goal_hash = ?", (goal_hash,))
+        row = cur.fetchone()
+        
+        if row:
+            # Increment hit count
+            cur.execute("UPDATE proof_cache SET hit_count = hit_count + 1 WHERE goal_hash = ?", (goal_hash,))
+            db.commit()
+            db.close()
+            
+            return {
+                "cached": True,
+                "tactic": row[0],
+                "kernel_output": row[1],
+                "goal_hash": goal_hash,
+            }
+        db.close()
+    except sqlite3.OperationalError:
+        pass
+    
+    return None
+
+
+def cache_proof(goal: str, tactic: str, kernel_output: str):
+    """Cache a verified proof."""
+    import sqlite3
+    goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:32]
+    now = datetime.now(ET_TZ).isoformat()
+    
+    try:
+        db = sqlite3.connect(PROOF_CACHE_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            INSERT OR REPLACE INTO proof_cache (goal_hash, goal_text, tactic, kernel_output, cached_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (goal_hash, goal[:500], tactic, kernel_output[:200], now))
+        db.commit()
+        db.close()
+    except sqlite3.OperationalError:
+        pass
+
+
+def get_cache_stats() -> dict[str, Any]:
+    """Get proof cache statistics."""
+    import sqlite3
+    
+    try:
+        db = sqlite3.connect(PROOF_CACHE_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("SELECT COUNT(*), SUM(hit_count) FROM proof_cache")
+        count, hits = cur.fetchone()
+        db.close()
+        
+        return {
+            "cached_proofs": count or 0,
+            "total_hits": hits or 0,
+            "cache_hit_rate": (hits / count) if count else 0,
+        }
+    except sqlite3.OperationalError:
+        return {"cached_proofs": 0, "total_hits": 0, "cache_hit_rate": 0}
+
+
+# ---------------------------------------------------------------------------
+# Feature 2: Tactic Failure Analytics
+# ---------------------------------------------------------------------------
+
+FAILURE_ANALYTICS_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/tactic_failures.sqlite"
+
+
+def init_failure_analytics():
+    """Initialize failure analytics database."""
+    import sqlite3
+    db_path = Path(FAILURE_ANALYTICS_DB)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        db = sqlite3.connect(db_path, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS tactic_failures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_hash TEXT NOT NULL,
+                tactic TEXT NOT NULL,
+                goal_features TEXT,
+                failure_reason TEXT,
+                failed_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tactic ON tactic_failures(tactic)
+        """)
+        db.commit()
+        db.close()
+    except sqlite3.OperationalError:
+        pass  # DB locked or corrupted
+
+
+def log_tactic_failure(goal: str, tactic: str, failure_reason: str):
+    """Log a tactic failure for analysis."""
+    import sqlite3
+    goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:32]
+    goal_feats = json.dumps(sorted(goal_features(goal)))
+    now = datetime.now(ET_TZ).isoformat()
+    
+    try:
+        db = sqlite3.connect(FAILURE_ANALYTICS_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            INSERT INTO tactic_failures (goal_hash, tactic, goal_features, failure_reason, failed_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (goal_hash, tactic, goal_feats, failure_reason[:200], now))
+        db.commit()
+        db.close()
+    except sqlite3.OperationalError:
+        pass
+
+
+def get_failure_stats() -> dict[str, Any]:
+    """Get tactic failure statistics."""
+    import sqlite3
+    
+    try:
+        db = sqlite3.connect(FAILURE_ANALYTICS_DB, timeout=1.0)
+        cur = db.cursor()
+        
+        # Most failed tactics
+        cur.execute("""
+            SELECT tactic, COUNT(*) as fail_count
+            FROM tactic_failures
+            GROUP BY tactic
+            ORDER BY fail_count DESC
+            LIMIT 10
+        """)
+        top_failures = cur.fetchall()
+        
+        # Total failures
+        cur.execute("SELECT COUNT(*) FROM tactic_failures")
+        total = cur.fetchone()[0]
+        
+        db.close()
+        
+        return {
+            "total_failures": total,
+            "top_failed_tactics": [
+                {"tactic": t, "failures": c} for t, c in top_failures
+            ],
+        }
+    except sqlite3.OperationalError:
+        return {"total_failures": 0, "top_failed_tactics": []}
+
+
+# ---------------------------------------------------------------------------
+# Feature 3: Goal Difficulty Estimation
+# ---------------------------------------------------------------------------
+
+def estimate_goal_difficulty(goal: str) -> dict[str, Any]:
+    """Estimate if goal is easy (auto-search) or hard (needs corpus/LLM).
+    
+    Heuristics:
+    - Easy: simple arithmetic, decidable propositions, short goals
+    - Hard: complex analysis, induction, long goals, many hypotheses
+    """
+    feats = goal_features(goal)
+    goal_len = len(goal)
+    
+    # Count hypotheses (rough estimate)
+    hyp_count = len(re.findall(r'\(\w+\s*:', goal))
+    
+    # Easy indicators
+    easy_indicators = 0
+    if "decide" in goal or "Nat" in str(feats) or "Int" in str(feats):
+        easy_indicators += 2
+    if goal_len < 100:
+        easy_indicators += 1
+    if hyp_count <= 2:
+        easy_indicators += 1
+    if "omega" in goal or "linarith" in goal:
+        easy_indicators += 2
+    
+    # Hard indicators
+    hard_indicators = 0
+    if "Real" in str(feats) or "sqrt" in str(feats) or "log" in str(feats):
+        hard_indicators += 2
+    if "induction" in goal or "Finset" in str(feats):
+        hard_indicators += 2
+    if goal_len > 300:
+        hard_indicators += 1
+    if hyp_count > 4:
+        hard_indicators += 1
+    if "nlinarith" in goal or "aesop" in goal:
+        hard_indicators += 1
+    
+    # Classify
+    total_score = easy_indicators - hard_indicators
+    
+    if total_score >= 3:
+        difficulty = "easy"
+        suggested_approach = "auto_search"
+    elif total_score >= 0:
+        difficulty = "medium"
+        suggested_approach = "auto_search_then_corpus"
+    else:
+        difficulty = "hard"
+        suggested_approach = "corpus_then_llm"
+    
+    return {
+        "difficulty": difficulty,
+        "suggested_approach": suggested_approach,
+        "easy_indicators": easy_indicators,
+        "hard_indicators": hard_indicators,
+        "score": total_score,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Feature 4: Proof Tree Visualization
+# ---------------------------------------------------------------------------
+
+def generate_proof_tree_html(proved_proofs: list[dict[str, Any]]) -> str:
+    """Generate interactive HTML showing proof structure."""
+    html = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Cere Proof Tree Visualization</title>
+    <style>
+        body { font-family: monospace; padding: 20px; }
+        .proof { margin: 10px; padding: 10px; border: 1px solid #ccc; }
+        .goal { font-weight: bold; color: #0066cc; }
+        .tactic { color: #00aa00; }
+        .hash { color: #999; font-size: 0.8em; }
+    </style>
+</head>
+<body>
+    <h1>Cere Proof Tree</h1>
+"""
+    
+    for proof in proved_proofs[:20]:  # Cap at 20
+        goal = proof.get("goal", "")[:200]
+        tactic = proof.get("tactic", "")
+        goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:16]
+        
+        html += f"""
+    <div class="proof">
+        <div class="goal">{goal}</div>
+        <div class="tactic">Tactic: {tactic}</div>
+        <div class="hash">Hash: {goal_hash}</div>
+    </div>
+"""
+    
+    html += """
+</body>
+</html>
+"""
+    
+    return html
+
+
+# ---------------------------------------------------------------------------
+# Feature 5: Incremental Proof Checking
+# ---------------------------------------------------------------------------
+
+def check_incremental_proof(old_goal: str, new_goal: str, cached_tactic: str) -> dict[str, Any]:
+    """When goal changes slightly, check if cached tactic still works.
+    
+    Returns cached result if goal is similar enough, otherwise None.
+    """
+    # Simple heuristic: if goals are >90% similar, try cached tactic
+    old_feats = goal_features(old_goal)
+    new_feats = goal_features(new_goal)
+    
+    if not old_feats and not new_feats:
+        similarity = 1.0
+    else:
+        similarity = len(old_feats & new_feats) / len(old_feats | new_feats)
+    
+    if similarity < 0.9:
+        return {"incremental": False, "reason": "goals_too_different", "similarity": similarity}
+    
+    # Try the cached tactic on the new goal
+    result = lean_kernel_check("incremental", new_goal + "\n  " + cached_tactic)
+    
+    return {
+        "incremental": True,
+        "similarity": similarity,
+        "cached_tactic_still_works": result["passed"],
+        "result": result,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Feature 6: Counterexample Generator
+# ---------------------------------------------------------------------------
+
+def generate_counterexample(goal: str) -> dict[str, Any]:
+    """When kernel rejects, try to generate a concrete counterexample.
+    
+    This is a placeholder — full implementation would require model finding.
+    """
+    # For now, just indicate that this goal might be false
+    # In a full implementation, this would:
+    # 1. Extract variables from the goal
+    # 2. Try random values
+    # 3. Check if the goal is false for those values
+    
+    return {
+        "counterexample_found": False,
+        "reason": "model_finding_not_implemented",
+        "note": "Full implementation requires SMT solver integration",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Feature 7: Proof Style Transfer
+# ---------------------------------------------------------------------------
+
+def transfer_proof_style(goal: str, tactic: str, target_style: str) -> dict[str, Any]:
+    """Convert proof between styles (tactic mode → term mode, verbose → concise).
+    
+    Placeholder — full implementation would use Lean's pretty-printer.
+    """
+    # For now, just return the original
+    # In a full implementation, this would:
+    # 1. Parse the tactic proof
+    # 2. Convert to term mode (if requested)
+    # 3. Simplify (if concise style requested)
+    
+    return {
+        "transferred": False,
+        "original_tactic": tactic,
+        "target_style": target_style,
+        "reason": "style_transfer_not_implemented",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Feature 8: Auto-formalization from Natural Language
+# ---------------------------------------------------------------------------
+
+def auto_formalize_from_natural_language(nl_statement: str, llm_backend: str = "auto") -> dict[str, Any]:
+    """Convert natural language math statement to Lean theorem.
+    
+    Placeholder — requires fine-tuned LLM.
+    """
+    try:
+        from cere_llm_formalizer import detect_llm_backend
+    except ImportError:
+        return {"formalized": False, "reason": "llm_formalizer_not_available"}
+    
+    if llm_backend == "auto":
+        llm_backend = detect_llm_backend()
+    
+    if llm_backend == "none":
+        return {"formalized": False, "reason": "no_llm_backend_available"}
+    
+    # For now, just indicate this is not implemented
+    # In a full implementation, this would:
+    # 1. Use LLM to parse the natural language
+    # 2. Extract variables and types
+    # 3. Generate Lean theorem statement
+    # 4. Verify with kernel
+    
+    return {
+        "formalized": False,
+        "reason": "auto_formalization_not_implemented",
+        "note": "Requires fine-tuned LLM for reliable results",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Feature 9: Proof Dependency Graph
+# ---------------------------------------------------------------------------
+
+def build_proof_dependency_graph(proved_proofs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Track which lemmas depend on which.
+    
+    Placeholder — full implementation would parse Lean proof terms.
+    """
+    # For now, just build a simple graph based on goal features
+    graph = {
+        "nodes": [],
+        "edges": [],
+        "circular_dependencies": [],
+        "orphaned_lemmas": [],
+    }
+    
+    # Extract nodes (lemmas)
+    for proof in proved_proofs:
+        goal = proof.get("goal", "")
+        goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:16]
+        graph["nodes"].append({
+            "id": goal_hash,
+            "goal": goal[:100],
+        })
+    
+    # For now, no edges (would require parsing proof dependencies)
+    # In a full implementation, this would:
+    # 1. Parse Lean proof terms
+    # 2. Extract lemma dependencies
+    # 3. Build dependency graph
+    # 4. Detect circular dependencies
+    
+    return graph
 
 
 def main():
