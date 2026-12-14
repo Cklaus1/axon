@@ -27,7 +27,7 @@ if (G.worldId === 'zen_sanctuary') {
   //    Ghost of Tsushima sunlit blue-gold sky — luminous and serene
   // ------------------------------------------------------------------------
   const DUSK = {
-    exposure: 0.95,
+    exposure: 0.80,
     fogColor: 0xb8cfe0,        // luminous misty blue-grey
     fogDensity: 0.0036,
     sunColor: 0xffe4b5,         // warm golden sun
@@ -334,15 +334,32 @@ if (G.worldId === 'zen_sanctuary') {
 
   // ------------------------------------------------------------------------
   // 7. MOSSY WEATHERED STONE SETTLE HELPER (tints bright pond rim/border meshes)
-  //    Runs at 600ms and 1800ms to catch async scene population
+  //    Runs at 500ms and 1800ms to catch async scene population
   // ------------------------------------------------------------------------
   try {
     const _tintMossyStone = () => {
       scene.traverse((obj) => {
         if (!obj || !obj.isMesh || !obj.material) return;
+        if (!obj.isMesh || !obj.geometry) return;
         const nm = String(obj.name || '').toLowerCase();
         // Skip sky, petal, water meshes
         if (nm.includes('sky') || nm.includes('petal') || nm.includes('water') || nm.includes('vfx')) return;
+
+        // CRITICAL: unnamed RingGeometry koi-pond rim around (-14, y, -4) reads as a
+        // bright white disc. Swap it for dark weathered Kyoto basalt.
+        if (obj.geometry.type === 'RingGeometry' && obj.position &&
+            Math.hypot(obj.position.x + 14, obj.position.z + 4) < 4.5) {
+          if (!obj.userData._zenPondRimFixed) {
+            obj.userData._zenPondRimFixed = true;
+            obj.material = new THREE.MeshStandardMaterial({
+              color: 0x3a4338,
+              roughness: 0.92,
+              metalness: 0.04,
+            });
+          }
+          return;
+        }
+
         // Look for pond/rim/border/curb/wall names
         const isRelevant = nm.includes('pond') || nm.includes('rim') || nm.includes('border') || nm.includes('curb') || nm.includes('wall');
         if (!isRelevant) return;
@@ -367,7 +384,7 @@ if (G.worldId === 'zen_sanctuary') {
         });
       });
     };
-    setTimeout(_tintMossyStone, 600);
+    setTimeout(_tintMossyStone, 500);
     setTimeout(_tintMossyStone, 1800);
   } catch (e) { /* mossy tint is best-effort */ }
 

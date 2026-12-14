@@ -40,6 +40,59 @@ if (G.worldId === 'neon_harbor') {
       }
     });
   };
+    // ---- CRITICAL: kill blood-red floor reflection (boot / 450ms / 1600ms) ----
+    scene.traverse((obj) => {
+      if (!obj) return;
+      // (a) HemisphereLight (incl. base biome noirHemi): cool sky, deep-navy ground.
+      //     Rust-orange 0x8a3b18 bounce must NEVER tint the wet floor red.
+      if (obj.isHemisphereLight) {
+        obj.color.setHex(0x38bdf8);
+        obj.groundColor.setHex(0x0c1c2e);
+        return;
+      }
+      // (b) Crimson point fixtures (e.g. base biome cLight2 0xf43f5e) -> neon-indigo,
+      //     clamped so they cannot wash the asphalt arterial red.
+      if (obj.isPointLight && obj.color) {
+        const c = obj.color;
+        if (c.r > 0.72 && c.g < 0.45) {
+          c.setHex(0x6366f1);
+          obj.intensity = Math.min(obj.intensity, 1.8);
+        }
+        return;
+      }
+      // (c) WetMirrorAsphalt: dark reflective Night City street, not red-lit tar.
+      if (obj.name === 'WetMirrorAsphalt' && obj.material) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        mats.forEach((mat) => {
+          if (!mat || !mat.color || obj.userData._wetAsphaltTuned) return;
+          obj.userData._wetAsphaltTuned = true;
+          mat.color.setHex(0x101926);
+          mat.roughness = 0.36;
+          mat.metalness = 0.48;
+          mat.envMapIntensity = 1.6;
+          if ('clearcoat' in mat) {
+            mat.clearcoat = 0.62;
+            mat.clearcoatRoughness = 0.16;
+          }
+          mat.needsUpdate = true;
+        });
+      }
+    });
+    // Foreground street/storefront visibility lift (mean luminance 26 -> ~55-65)
+    if (!scene.getObjectByName('gauntlet_street_cyan_fill')) {
+      const cyanFill = new THREE.PointLight(0x38bdf8, 2.4, 55);
+      cyanFill.position.set(6, 9, 4);
+      cyanFill.name = 'gauntlet_street_cyan_fill';
+      cyanFill.userData.isUtilitySurface = true;
+      scene.add(cyanFill);
+    }
+    if (!scene.getObjectByName('gauntlet_ramen_amber_fill')) {
+      const amberFill = new THREE.PointLight(0xffb454, 1.8, 35);
+      amberFill.position.set(-10, 6, -8);
+      amberFill.name = 'gauntlet_ramen_amber_fill';
+      amberFill.userData.isUtilitySurface = true;
+      scene.add(amberFill);
+    }
   _applyNeonAtmosphere();
   setTimeout(_applyNeonAtmosphere, 450);
   setTimeout(_applyNeonAtmosphere, 1600);
@@ -57,6 +110,7 @@ if (G.worldId === 'neon_harbor') {
   rimLight.position.set(-120, 60, 100);
   rimLight.name = 'gauntlet_rim_light';
   scene.add(rimLight);
+
 
   // ---- 3. FOG-GRADIENT SKY DOME: bright luminous horizon -> deep zenith ----
   const skyGeo = new THREE.SphereGeometry(900, 48, 32);
@@ -201,43 +255,73 @@ if (G.worldId === 'neon_harbor') {
     const cv = document.createElement('canvas');
     cv.width = 2048; cv.height = 512;
     const ctx = cv.getContext('2d');
-    // Transparent sky upper half so atmospheric horizon glows behind skyscraper silhouettes
+    // Transparent upper canvas so the atmospheric horizon glows behind the silhouettes
     ctx.clearRect(0, 0, 2048, 512);
-    // Skyscraper silhouettes
-    const buildings = [];
-    for (let i = 0; i < 80; i++) {
-      const x = Math.random() * 2048;
-      const w = 20 + Math.random() * 60;
-      const h = 80 + Math.random() * 300;
-      buildings.push({ x, w, h });
-    }
-    ctx.fillStyle = '#050f1d';
-    buildings.forEach(b => {
-      ctx.fillRect(b.x, 512 - b.h, b.w, b.h);
-    });
-    // Glowing window grids
-    const neonColors = ['#0ea5e9', '#d946ef', '#f59e0b', '#22d3ee'];
-    buildings.forEach(b => {
-      const cols = neonColors[Math.floor(Math.random() * neonColors.length)];
-      for (let wy = 0; wy < b.h - 20; wy += 12) {
-        for (let wx = 4; wx < b.w - 4; wx += 8) {
-          if (Math.random() > 0.6) {
-            ctx.fillStyle = cols;
-            ctx.globalAlpha = 0.4 + Math.random() * 0.4;
-            ctx.fillRect(b.x + wx, 512 - b.h + wy + 4, 4, 6);
+    const BASE = 512;
+    const rand = (a, b) => a + Math.random() * (b - a);
+
+    // Three parallax depth bands -> real atmospheric perspective, not a flat wall.
+    const bands = [
+      { n: 92, hMin: 60,  hMax: 205, fill: '#0b1a2c', win: false },
+      { n: 72, hMin: 90,  hMax: 300, fill: '#071322', win: true  },
+      { n: 48, hMin: 140, hMax: 400, fill: '#040b16', win: true  },
+    ];
+    const windowTints = ['#9fd8ef', '#22d3ee', '#f0b267', '#c58cf0'];
+    bands.forEach((band, bi) => {
+      const towers = [];
+      for (let i = 0; i < band.n; i++) {
+        const w = 14 + Math.random() * (bi === 2 ? 60 : 38);
+        towers.push({ x: Math.random() * 2048, w: w, h: rand(band.hMin, band.hMax) });
+      }
+      towers.sort((a, b) => a.h - b.h);   // short first so tall towers overlap convincingly
+      towers.forEach((b) => {
+        const top = BASE - b.h;
+        ctx.fillStyle = band.fill;
+        ctx.fillRect(b.x, top, b.w, b.h);
+        // Stepped setback crown: real towers taper instead of boxing out
+        if (b.h > 170 && b.w > 22) {
+          const stepH = b.h * 0.20;
+          ctx.fillRect(b.x + b.w * 0.18, top - stepH * 0.5, b.w * 0.64, stepH * 0.5);
+        }
+        if (b.h > 300) ctx.fillRect(b.x + b.w * 0.5 - 1, top - 34, 2, 34);  // mast
+        if (!band.win) return;
+        // Crisp 2x3px micro-window grids on a 5px/7px pitch, alpha 0.25-0.55
+        const cellW = 2, cellH = 3, pitchX = 5, pitchY = 7;
+        const cols = Math.max(1, Math.floor((b.w - 6) / pitchX));
+        const rows = Math.max(1, Math.floor((b.h - 14) / pitchY));
+        const tint = windowTints[Math.floor(Math.random() * windowTints.length)];
+        const litRate = bi === 2 ? 0.40 : 0.28;   // mostly dark glass
+        ctx.fillStyle = tint;
+        for (let ry = 0; ry < rows; ry++) {
+          const litFloor = Math.random() < 0.10;   // occasional fully-lit office floor
+          for (let cx = 0; cx < cols; cx++) {
+            if (!litFloor && Math.random() > litRate) continue;
+            ctx.globalAlpha = 0.25 + Math.random() * 0.30;
+            ctx.fillRect(b.x + 3 + cx * pitchX, top + 8 + ry * pitchY, cellW, cellH);
           }
         }
-      }
-      ctx.globalAlpha = 1.0;
-      // Kanji neon signs (simplified as bright rectangles)
-      if (Math.random() > 0.7) {
-        ctx.fillStyle = Math.random() > 0.5 ? '#d946ef' : '#0ea5e9';
-        ctx.globalAlpha = 0.8;
-        const signH = 20 + Math.random() * 30;
-        ctx.fillRect(b.x + b.w * 0.2, 512 - b.h + signH, b.w * 0.6, 8);
         ctx.globalAlpha = 1.0;
-      }
+        // Slim vertical neon blade sign (kanji column), never a coarse block
+        if (bi === 2 && Math.random() > 0.55) {
+          ctx.fillStyle = Math.random() > 0.5 ? '#e05fd8' : '#22d3ee';
+          ctx.globalAlpha = 0.55;
+          ctx.fillRect(b.x + b.w - 5, top + 16, 3, Math.min(46, b.h * 0.26));
+          ctx.globalAlpha = 1.0;
+        }
+      });
     });
+
+    // Soft cyan-teal mist up the bottom 120px so the skyline dissolves into the
+    // scene fog instead of ending on a hard cut-off line.
+    const mist = ctx.createLinearGradient(0, BASE - 120, 0, BASE);
+    mist.addColorStop(0.00, 'rgba(34, 211, 238, 0.00)');
+    mist.addColorStop(0.45, 'rgba(28, 168, 196, 0.16)');
+    mist.addColorStop(1.00, 'rgba(12, 92, 112, 0.42)');
+    ctx.globalCompositeOperation = 'source-atop';   // mist only on the silhouettes
+    ctx.fillStyle = mist;
+    ctx.fillRect(0, BASE - 120, 2048, 120);
+    ctx.globalCompositeOperation = 'source-over';
+
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
@@ -455,5 +539,5 @@ if (G.worldId === 'neon_harbor') {
     particles.geometry.attributes.position.needsUpdate = true;
   });
 
-  console.log('[gauntlet] lane_02 r04: neon_harbor — removed 50 GLB clones, added skyline ring, batched InstancedMesh');
+  console.log('[gauntlet] lane_02 r05: neon_harbor - crimson floor reflection killed, street fill lift, photoreal micro-window skyline');
 }

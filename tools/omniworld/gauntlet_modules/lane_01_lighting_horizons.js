@@ -21,7 +21,7 @@ if (G.worldId === 'aethergate_frontier') {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.04;
+  renderer.toneMappingExposure = 1.02;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   // ─────────────────────────────────────────────────────────────────
@@ -134,14 +134,29 @@ if (G.worldId === 'aethergate_frontier') {
     side: THREE.BackSide,
     depthWrite: false,
     uniforms: {
-      uTopColor:    { value: new THREE.Color(0x0d2a4a) },
-      uHorizonColor:{ value: new THREE.Color(0xe89040) },
-      uBottomColor: { value: new THREE.Color(0xb06030) },
+      uTopColor:    { value: new THREE.Color(0x246ec0) },
+      uHorizonColor:{ value: new THREE.Color(0xecd9b2) },
+      uBottomColor: { value: new THREE.Color(0xa68c64) },
       uSunDir:      { value: new THREE.Vector3(0.7, 0.35, -0.3).normalize() },
       uSunColor:    { value: new THREE.Color(0xffd080) },
+      uTime:        { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vWorldPos;
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      float vnoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
       void main() {
         vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -153,6 +168,7 @@ if (G.worldId === 'aethergate_frontier') {
       uniform vec3 uBottomColor;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
+      uniform float uTime;
       varying vec3 vWorldPos;
       void main() {
         vec3 dir = normalize(vWorldPos);
@@ -162,6 +178,18 @@ if (G.worldId === 'aethergate_frontier') {
           sky = mix(uBottomColor, uHorizonColor, smoothstep(-0.15, 0.0, h));
         } else {
           sky = mix(uHorizonColor, uTopColor, smoothstep(0.0, 0.55, h));
+        }
+        // Soft sinusoidal cumulus wisps in the upper sky (painterly BotW depth)
+        if (h > 0.08) {
+          vec2 sp = dir.xz / max(h, 0.08);
+          float w = sin(sp.x * 0.9 + uTime * 0.02) * 0.5
+                  + sin(sp.y * 1.3 - uTime * 0.015 + 1.7) * 0.35
+                  + sin((sp.x + sp.y) * 0.55 + 0.6) * 0.30;
+          w = w * 0.5 + 0.5;
+          w *= vnoise(sp * 0.55 + uTime * 0.01);
+          float band = smoothstep(0.08, 0.42, h) * (1.0 - smoothstep(0.55, 0.95, h));
+          float wispMask = smoothstep(0.52, 0.92, w) * band * 0.30;
+          sky = mix(sky, vec3(0.97, 0.96, 0.93), clamp(wispMask, 0.0, 1.0));
         }
         float sunDot = max(dot(dir, uSunDir), 0.0);
         float sunGlow = pow(sunDot, 64.0) * 2.0 + pow(sunDot, 8.0) * 0.4;
@@ -315,6 +343,7 @@ if (G.worldId === 'aethergate_frontier') {
   let t = 0;
   registerTick((delta) => {
     t += delta;
+    skyDomeMat.uniforms.uTime.value = t;   // slow-drift cumulus wisps
     const arr = particles.geometry.attributes.position.array;
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       arr[i * 3 + 1] += 0.012 * delta;
@@ -335,6 +364,6 @@ if (G.worldId === 'aethergate_frontier') {
     }
   });
 
-  console.log('[gauntlet] lane_01 r04: aethergate_frontier — luminous BotW daylight + idempotent PBR + CanvasTexture horizons');
+  console.log('[gauntlet] lane_01 r05: aethergate_frontier — BotW cerulean zenith + pale-gold horizon + cumulus wisps');
 
 }
