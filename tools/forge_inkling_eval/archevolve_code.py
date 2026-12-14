@@ -958,7 +958,8 @@ class CandidateOperator(TokenMixerContract):
         self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
         self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
         self.pred_head = nn.Linear(d_model, self.d_lat, bias=True)
-        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+        self.house_v1 = nn.Parameter(torch.randn(self.d_lat))
+        self.house_v2 = nn.Parameter(torch.randn(self.d_lat))
 
     def kv_bytes_per_token(self) -> int:
         return self.d_model * 2
@@ -967,11 +968,11 @@ class CandidateOperator(TokenMixerContract):
         h = self.norm(x)
         deter, _ = self.gru(h)
         d_lat = self.d_lat
-        A = 0.5 * (self.skew_raw - self.skew_raw.t())
-        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
-        R = torch.linalg.solve(I + A, I - A)
         z = self.proj_in(deter)
-        z_rot = (z.float() @ R).to(x.dtype)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6)
+        z_rot = z - 2.0 * (z * v1).sum(dim=-1, keepdim=True) * v1
+        z_rot = z_rot - 2.0 * (z_rot * v2).sum(dim=-1, keepdim=True) * v2
         z_prev = F.pad(deter[:, :-1, :], (0, 0, 1, 0), value=0.0)
         z_pred = self.pred_head(z_prev)
         delta = F.normalize(z_rot + 0.5 * z_pred, dim=-1) * math.sqrt(self.d_lat)
@@ -998,7 +999,8 @@ class CandidateOperator(TokenMixerContract):
         ])
         self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
         self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
-        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+        self.house_v1 = nn.Parameter(torch.randn(self.d_lat))
+        self.house_v2 = nn.Parameter(torch.randn(self.d_lat))
         self.ctrl_weight = 0.10
 
     def kv_bytes_per_token(self) -> int:
@@ -1017,11 +1019,11 @@ class CandidateOperator(TokenMixerContract):
         for i, exp in enumerate(self.experts):
             out = out + probs[:, :, i + 1 : i + 2] * exp(mod)
         d_lat = self.d_lat
-        A = 0.5 * (self.skew_raw - self.skew_raw.t())
-        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
-        R = torch.linalg.solve(I + A, I - A)
         z = self.proj_in(out)
-        z_rot = (z.float() @ R).to(x.dtype)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6)
+        z_rot = z - 2.0 * (z * v1).sum(dim=-1, keepdim=True) * v1
+        z_rot = z_rot - 2.0 * (z_rot * v2).sum(dim=-1, keepdim=True) * v2
         rot_signal = self.proj_out(F.normalize(z_rot, dim=-1) * math.sqrt(d_lat))
         return x + 0.5 * (out + gru_out) + 0.3 * rot_signal
 ''',
@@ -1040,7 +1042,8 @@ class CandidateOperator(TokenMixerContract):
         self.post_head = nn.Linear(2 * d_model, 2 * self.d_latent)
         self.plan_proj = nn.Linear(self.d_latent, d_model, bias=False)
         self.norm = nn.LayerNorm(d_model)
-        self.skew_raw = nn.Parameter(torch.randn(self.d_latent, self.d_latent) * 0.05)
+        self.house_v1 = nn.Parameter(torch.randn(self.d_latent))
+        self.house_v2 = nn.Parameter(torch.randn(self.d_latent))
         self.sigreg_weight = 0.02
         self.kl_beta = 0.05
 
@@ -1059,11 +1062,10 @@ class CandidateOperator(TokenMixerContract):
         else:
             z = q_mu
 
-        d_latent = self.d_latent
-        A = 0.5 * (self.skew_raw - self.skew_raw.t())
-        I = torch.eye(d_latent, device=x.device, dtype=torch.float32)
-        R = torch.linalg.solve(I + A, I - A)
-        z_rot = (z.float() @ R).to(x.dtype)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6)
+        z_rot = z - 2.0 * (z * v1).sum(dim=-1, keepdim=True) * v1
+        z_rot = z_rot - 2.0 * (z_rot * v2).sum(dim=-1, keepdim=True) * v2
         plan = self.plan_proj(F.silu(z_rot))
         return x + 0.35 * plan + 0.35 * deter
 ''',
@@ -1076,7 +1078,6 @@ class CandidateOperator(TokenMixerContract):
 
     def __init__(self, d_model: int, n_heads: int = 4):
         super().__init__(d_model, n_heads)
-        self.d_lat = max(12, d_model // 4)
         self.n_experts = 4
         self.norm = nn.LayerNorm(d_model)
         self.gru = nn.GRU(d_model, d_model, batch_first=True)
@@ -1086,9 +1087,8 @@ class CandidateOperator(TokenMixerContract):
             nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
             for _ in range(self.n_experts)
         ])
-        self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
-        self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
-        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
         self.rot_scale = nn.Parameter(torch.full((1,), 0.25))
         self.sigreg_weight = 0.02
         self.ctrl_weight = 0.10
@@ -1109,14 +1109,12 @@ class CandidateOperator(TokenMixerContract):
         for i, exp in enumerate(self.experts):
             out = out + probs[:, :, i + 1 : i + 2] * exp(mod)
 
-        d_lat = self.d_lat
-        A = 0.5 * (self.skew_raw - self.skew_raw.t())
-        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
-        R = torch.linalg.solve(I + A, I - A)
-        z_rot = (self.proj_in(out).float() @ R).to(x.dtype)
-        rot_signal = self.proj_out(F.silu(z_rot))
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6)
+        rot_out = out - 2.0 * (out * v1).sum(dim=-1, keepdim=True) * v1
+        rot_out = rot_out - 2.0 * (rot_out * v2).sum(dim=-1, keepdim=True) * v2
 
-        return x + 0.5 * (out + gru_out) + self.rot_scale * rot_signal
+        return x + 0.5 * (out + gru_out) + self.rot_scale * (rot_out - out)
 ''',
 }
 
@@ -1151,6 +1149,7 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("mla_temp_sharp", "self.mla_temp = 1.0", "self.mla_temp = 1.6"),
     ("nanodisco_temp_sharp", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 4.0)", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 6.0)"),
     ("nanodisco_gate_stronger", "w_gate = torch.sigmoid(self.write_gate(h32) + 4.0)", "w_gate = torch.sigmoid(self.write_gate(h32) + 5.0)"),
+    ("sigreg_lighter", "self.sigreg_weight = 0.02", "self.sigreg_weight = 0.005"),
 ]
 
 
