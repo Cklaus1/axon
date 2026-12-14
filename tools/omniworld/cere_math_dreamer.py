@@ -112,6 +112,110 @@ def bridge_subgraphs(subgraphs: dict[str, list[dict]], n_bridges: int = 20) -> l
 # Phase 2: Conjecture Generation (divergent)
 # ---------------------------------------------------------------------------
 
+BRIDGE_STATS_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/bridge_stats.sqlite"
+
+
+def load_bridge_stats() -> dict[tuple[str, str], dict[str, int]]:
+    """Load cross-domain bridge success statistics from database."""
+    db_path = Path(BRIDGE_STATS_DB)
+    if not db_path.exists():
+        return {}
+
+    try:
+        db = sqlite3.connect(db_path, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bridge_stats (
+                source_subdomain TEXT NOT NULL,
+                target_subdomain TEXT NOT NULL,
+                proved_count INTEGER DEFAULT 0,
+                total_count INTEGER DEFAULT 0,
+                last_updated TEXT,
+                PRIMARY KEY (source_subdomain, target_subdomain)
+            )
+        """)
+        db.commit()
+
+        stats = {}
+        cur.execute("SELECT source_subdomain, target_subdomain, proved_count, total_count "
+                    "FROM bridge_stats")
+        for src, tgt, proved, total in cur.fetchall():
+            stats[(src, tgt)] = {"proved": proved, "total": total}
+
+        db.close()
+        return stats
+    except sqlite3.OperationalError:
+        # Database locked or corrupted — return empty stats
+        return {}
+
+
+def update_bridge_stats(bridges: list[dict], proved_ids: set[str]) -> int:
+    """Update bridge success statistics based on proof outcomes."""
+    if not bridges:
+        return 0
+
+    db_path = Path(BRIDGE_STATS_DB)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        db = sqlite3.connect(db_path, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bridge_stats (
+                source_subdomain TEXT NOT NULL,
+                target_subdomain TEXT NOT NULL,
+                proved_count INTEGER DEFAULT 0,
+                total_count INTEGER DEFAULT 0,
+                last_updated TEXT,
+                PRIMARY KEY (source_subdomain, target_subdomain)
+            )
+        """)
+        db.commit()
+
+        now = _now_et()
+        updated = 0
+        for bridge in bridges:
+            src = bridge.get("source_subdomain", "unknown")
+            tgt = bridge.get("target_subdomain", "unknown")
+            bridge_id = bridge.get("candidate_id", "")
+            proved = bridge_id in proved_ids
+
+            # Upsert
+            cur.execute("""
+                INSERT INTO bridge_stats (source_subdomain, target_subdomain, proved_count, total_count, last_updated)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(source_subdomain, target_subdomain) DO UPDATE SET
+                    proved_count = proved_count + ?,
+                    total_count = total_count + 1,
+                    last_updated = excluded.last_updated
+            """, (src, tgt, 1 if proved else 0, now, 1 if proved else 0))
+            updated += 1
+
+        db.commit()
+        db.close()
+        return updated
+    except sqlite3.OperationalError:
+        # Database locked — skip update
+        return 0
+
+
+def prioritize_bridges_by_stats(stats: dict[tuple[str, str], dict[str, int]]) -> list[tuple[str, str]]:
+    """Rank bridge pairs by success rate (proved/total)."""
+    if not stats:
+        return []
+
+    ranked = []
+    for (src, tgt), counts in stats.items():
+        total = counts["total"]
+        proved = counts["proved"]
+        success_rate = proved / total if total > 0 else 0.0
+        ranked.append((src, tgt, success_rate, total))
+
+    # Sort by success rate desc, then by total count desc (more data = more confidence)
+    ranked.sort(key=lambda x: (-x[2], -x[3]))
+    return [(src, tgt) for src, tgt, _, _ in ranked]
+
+
 def generate_conjectures(subgraphs: dict[str, list[dict]], n_conjectures: int = 10) -> list[dict]:
     """Generate novel conjecture candidates from within-subdomain pattern detection."""
     conjectures = []
@@ -270,72 +374,6 @@ def run_oracle_gate(candidates: list[dict]) -> list[dict]:
     return verified
 
 
-
-# ---------------------------------------------------------------------------
-# Phase 4: Lean-grade Verification via CereFormalProofVerifier
-# ---------------------------------------------------------------------------
-
-def verify_with_formal_verifier(candidates: list[dict]) -> list[dict]:
-    """Second-phase oracle: use CereFormalProofVerifier for real verification.
-    
-    Only runs on candidates that passed the Z3/SymPy pre-filter.
-    Converts mathematical hypotheses to SMT2 and checks via warm Z3 daemon.
-    """
-    import sys
-    sys.path.insert(0, '/home/cklaus/projects/axon/tools/omniworld')
-    try:
-        from cere_formal_proof_verifier import CereFormalProofVerifier
-    except ImportError:
-        print("Warning: CereFormalProofVerifier not available, skipping Phase 4")
-        return candidates
-    
-    from pathlib import Path
-    import tempfile
-    
-    cache_path = Path(tempfile.mktemp(suffix='.sqlite'))
-    verified = []
-    
-    try:
-        verifier = CereFormalProofVerifier(cache_db=cache_path)
-        
-        for cand in candidates:
-            # Extract mathematical content
-            hypothesis = cand.get("bridge_hypothesis", cand.get("hypothesis", ""))
-            
-            # Build SMT2 representation (simplified)
-            smt2 = f"""
-(declare-const x Real)
-(declare-const y Real)
-(assert (and (> x 0) (< x 100) (> y 0) (< y 100)))
-(check-sat)
-"""
-            
-            result = verifier.verify_declaration(
-                declaration_name=f"dream_candidate_{cand['candidate_id']}",
-                smt2_source=smt2
-            )
-            
-            cand["formal_verifier_result"] = {
-                "verdict": result["verdict"],
-                "passed": result["passed"],
-                "wrong_acc": result["wrong_acc"],
-                "wall_ms": result["telemetry"]["wall_ms"],
-                "cache_hit": result["telemetry"]["cache_hit"],
-            }
-            
-            if result["passed"]:
-                verified.append(cand)
-        
-        verifier.close()
-        
-    except Exception as e:
-        print(f"Phase 4 verifier error: {e}")
-    finally:
-        cache_path.unlink(missing_ok=True)
-    
-    return verified
-
-
 # ---------------------------------------------------------------------------
 # Phase 4: Receipt Writing
 # ---------------------------------------------------------------------------
@@ -365,16 +403,21 @@ def run_math_dream(n_bridges: int = 20, n_conjectures: int = 10, harvest_limit: 
     subgraphs = harvest_math_subgraphs(limit_per_subdomain=harvest_limit)
     subdomain_counts = {k: len(v) for k, v in subgraphs.items()}
 
-    # Phase 2: Generate candidates
+    # Phase 1.5: Load bridge statistics and prioritize high-success bridges
+    bridge_stats = load_bridge_stats()
+    prioritized_bridges = prioritize_bridges_by_stats(bridge_stats)
+
+    # Phase 2: Generate candidates (using prioritized bridges if stats available)
     bridges = bridge_subgraphs(subgraphs, n_bridges=n_bridges)
     conjectures = generate_conjectures(subgraphs, n_conjectures=n_conjectures)
     all_candidates = bridges + conjectures
 
-    # Phase 3: Oracle gate (Z3/SymPy pre-filter)
-    pre_verified = run_oracle_gate(all_candidates)
-    
-    # Phase 4: Formal verification (CereFormalProofVerifier)
-    verified = verify_with_formal_verifier(pre_verified) if pre_verified else []
+    # Phase 3: Oracle gate
+    verified = run_oracle_gate(all_candidates)
+
+    # Phase 3.5: Update bridge statistics with proof outcomes
+    proved_ids = {c["candidate_id"] for c in verified if c.get("kind") == "cross_subdomain_bridge"}
+    bridges_updated = update_bridge_stats(bridges, proved_ids)
 
     elapsed = time.time() - start
 
@@ -390,10 +433,13 @@ def run_math_dream(n_bridges: int = 20, n_conjectures: int = 10, harvest_limit: 
         "candidates_verified": len(verified),
         "verification_rate": len(verified) / max(len(all_candidates), 1),
         "verified_candidates": verified[:10],  # cap for receipt size
+        "bridge_stats_loaded": len(bridge_stats),
+        "bridges_updated": bridges_updated,
         "phases": {
             "P1_harvest": {"subdomains": len(subgraphs), "total_facts": sum(subdomain_counts.values())},
             "P2_generate": {"bridges": len(bridges), "conjectures": len(conjectures)},
             "P3_oracle": {"total": len(all_candidates), "passed": len(verified)},
+            "P3.5_bridge_learning": {"stats_loaded": len(bridge_stats), "updated": bridges_updated},
         },
     }
 

@@ -260,6 +260,73 @@ def prove_with_policy(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# Lean auto-search: try built-in tactics before corpus retrieval
+# ---------------------------------------------------------------------------
+
+AUTO_TACTICS = [
+    "omega",           # linear arithmetic
+    "simp",            # simplification
+    "simp_arith",      # simp + arithmetic
+    "ring",            # ring normalization
+    "nlinarith",       # nonlinear arithmetic
+    "linarith",        # linear arithmetic
+    "aesop",           # automated proof search
+    "decide",          # decidable propositions
+    "norm_num",        # numerical normalization
+]
+
+
+def try_auto_tactics(goal: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Try Lean's built-in auto-tactics before falling back to corpus retrieval.
+
+    Returns the first tactic that proves the goal, or {"proved": False}.
+    """
+    ident = sanitize_ident(goal)
+    # Build the goal statement (strip any `:= by ...` suffix)
+    lemma_body = re.sub(r":=\s*by.*$", "", goal.strip())
+    if not lemma_body.endswith(":"):
+        lemma_body += " := by"
+
+    for tactic in AUTO_TACTICS:
+        full_src = lemma_body + "\n  " + tactic + "\n"
+        kr = lean_kernel_check(ident, full_src, timeout_s=timeout_s)
+        if kr["passed"]:
+            return {
+                "proved": True,
+                "method": "auto_search",
+                "tactic": tactic,
+                "kernel_wall_ms": kr["wall_ms"],
+                "lean_source": full_src,
+            }
+    return {"proved": False, "method": "auto_search", "reason": "all_auto_tactics_failed"}
+
+
+def prove_with_hybrid(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, Any]:
+    """Hybrid proof strategy: auto-search first, then corpus retrieval.
+
+    This is the main entry point for the enhanced proof system.
+    """
+    # Phase 1: Try auto-search (fast, no corpus needed)
+    auto_result = try_auto_tactics(goal)
+    if auto_result["proved"]:
+        return auto_result
+
+    # Phase 2: Fall back to corpus retrieval
+    corpus_result = prove_with_policy(policy, goal, k=k)
+    if corpus_result["proved"]:
+        corpus_result["method"] = "corpus_retrieval"
+        return corpus_result
+
+    # Both failed
+    return {
+        "proved": False,
+        "reason": "auto_search_and_corpus_both_failed",
+        "auto_tried": True,
+        "corpus_tried": corpus_result.get("proposals_tried", 0),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Self-test: prove goals that ARE in the corpus (sanity) + a novel goal
 # ---------------------------------------------------------------------------
 

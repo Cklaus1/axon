@@ -237,6 +237,61 @@ def formalize(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # Phase 4: CERTIFY — write kernel-verified theorems to TKG v2
 # ---------------------------------------------------------------------------
 
+NEAR_MISS_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/near_misses.sqlite"
+
+
+def mine_counterexamples(rejected: list[dict[str, Any]]) -> int:
+    """Extract near-misses from kernel-rejected proofs for future training.
+
+    When a proof fails, we save the goal, the failed tactic, and the kernel error.
+    This builds a corpus of "hard problems" that can train future models.
+    """
+    if not rejected:
+        return 0
+
+    db_path = Path(NEAR_MISS_DB)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    db = sqlite3.connect(db_path)
+    cur = db.cursor()
+
+    # Create table if it doesn't exist
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS near_misses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal TEXT NOT NULL,
+            failed_tactic TEXT,
+            kernel_error TEXT,
+            shape TEXT,
+            mined_at TEXT NOT NULL,
+            UNIQUE(goal, failed_tactic)
+        )
+    """)
+    db.commit()
+
+    mined = 0
+    now = _now_et()
+    for r in rejected:
+        goal = r.get("lean", "")[:500]
+        tactic = r.get("shape", "")
+        kernel_err = r.get("kernel", {}).get("output", "")[:200]
+
+        try:
+            cur.execute(
+                "INSERT OR IGNORE INTO near_misses (goal, failed_tactic, kernel_error, shape, mined_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (goal, tactic, kernel_err, r.get("shape", "unknown"), now)
+            )
+            if cur.rowcount > 0:
+                mined += 1
+        except sqlite3.Error:
+            pass  # Skip duplicates or errors
+
+    db.commit()
+    db.close()
+    return mined
+
+
 def certify(proved: list[dict[str, Any]]) -> int:
     if not proved:
         return 0
@@ -280,7 +335,8 @@ def certify(proved: list[dict[str, Any]]) -> int:
 # ---------------------------------------------------------------------------
 
 def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
-        use_policy: bool = True, policy_k: int = 6) -> dict[str, Any]:
+        use_policy: bool = True, policy_k: int = 6, use_auto_search: bool = True,
+        use_llm: bool = False) -> dict[str, Any]:
     start = time.time()
     candidates = dream(harvest_limit, seed)
 
@@ -308,6 +364,24 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             goal = rec.get("formal_goal", "")
             if not goal:
                 continue
+
+            # Phase A.1: Try auto-search first (fast, no corpus needed)
+            if use_auto_search:
+                from cere_tactic_policy import try_auto_tactics
+                auto_res = try_auto_tactics(goal)
+                if auto_res["proved"]:
+                    proved.append({
+                        "id": _sha256(goal)[:16],
+                        "shape": f"auto:{auto_res['tactic']}",
+                        "hypothesis": f"Auto-search proof ({auto_res['tactic']})",
+                        "lean": auto_res["lean_source"],
+                        "kernel": {"passed": True, "verdict": "PROVED",
+                                   "wall_ms": auto_res["kernel_wall_ms"], "banned": []},
+                        "method": "auto_search",
+                    })
+                    continue
+
+            # Phase A.2: Fall back to corpus retrieval
             from cere_tactic_policy import prove_with_policy
             res = prove_with_policy(policy, goal, k=policy_k)
             if res["proved"]:
@@ -318,6 +392,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                     "kernel": {"passed": True, "verdict": "PROVED",
                                "wall_ms": res["kernel_wall_ms"], "banned": []},
                     "policy_rank": res["rank"], "policy_similarity": res["similarity"],
+                    "method": "corpus_retrieval",
                 })
 
     # PATH B: dream candidates → round-robin provable shapes (fallback).
@@ -326,6 +401,12 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         kr = lean_kernel_check(f["id"], f["lean"])
         f["kernel"] = kr
         (proved if kr["passed"] else rejected).append(f)
+
+    # Phase 5: COUNTEREXAMPLE MINING — extract near-misses for future training.
+    # When kernel rejects a goal, save it as a "near-miss" to learn from.
+    near_misses_mined = 0
+    if rejected and write:
+        near_misses_mined = mine_counterexamples(rejected)
 
     certified = certify(proved) if write else 0
     elapsed = time.time() - start
@@ -342,6 +423,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         "proved": len(proved),
         "rejected": len(rejected),
         "certified_to_tkg": certified,
+        "near_misses_mined": near_misses_mined,
         "policy_proved": sum(1 for p in proved if str(p.get("shape","")).startswith("policy:")),
         "proved_shapes": sorted({p["shape"] for p in proved}),
         "rejected_detail": [{"id": r["id"], "shape": r.get("shape", "?"),
