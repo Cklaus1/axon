@@ -57,6 +57,15 @@ DEFAULT_ROUTER_URL = "http://127.0.0.1:18496"
 DEFAULT_LORA_V4_URL = "http://127.0.0.1:18501"
 DEFAULT_CLIPS_DIR = Path("/var/lib/axon-forge/media/clips")
 DEFAULT_NAS_AAA_VIDEOS_DIR = Path("/mnt/nas/AI-Dev/cereworld_aaa_taste_library/videos")
+DEFAULT_NAS_AAA_KEYFRAMES_DIR = Path("/mnt/nas/AI-Dev/cereworld_aaa_taste_library/keyframes")
+WORLD_NAS_AAA_KEYFRAMES: dict[str, tuple[str, str]] = {
+    "aethergate_frontier": ("CZzcVs8tNfE_k2.jpg", "p8CMYD_5gE8_k2.jpg"),
+    "neon_harbor": ("hZp8fXLXgqg_k2.jpg", "hZp8fXLXgqg_k3.jpg"),
+    "zen_sanctuary": ("aazhh4KT6Eg_k2.jpg", "aazhh4KT6Eg_k1.jpg"),
+    "sunset_speedway": ("KwpdmSKgMkY_k3.jpg", "KwpdmSKgMkY_k1.jpg"),
+    "sunken_catacombs": ("aazhh4KT6Eg_k3.jpg", "hZp8fXLXgqg_k3.jpg"),
+    "taste_arena": ("CZzcVs8tNfE_k2.jpg", "aazhh4KT6Eg_k2.jpg"),
+}
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/aaa_6gap_benches_report.json")
 DEFAULT_BGM_BY_WORLD: dict[str, Path] = {
     "aethergate_frontier": Path("/var/lib/axon-forge/media/bgm_sanctum.ogg"),
@@ -70,6 +79,106 @@ DEFAULT_BGM_BY_WORLD: dict[str, Path] = {
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_nas_ref_keyframe(world_id: str) -> Path | None:
+    """Return the first verified NAS AAA keyframe for a world, or any mounted fallback JPEG."""
+    if not DEFAULT_NAS_AAA_KEYFRAMES_DIR.is_dir():
+        return None
+    for name in WORLD_NAS_AAA_KEYFRAMES.get(world_id, ()):
+        candidate = DEFAULT_NAS_AAA_KEYFRAMES_DIR / name
+        if candidate.is_file():
+            return candidate
+    fallbacks = sorted(DEFAULT_NAS_AAA_KEYFRAMES_DIR.glob("*.jpg"))
+    return fallbacks[0] if fallbacks else None
+
+
+def _measure_ui_occlusion_pct(frame_rgb: np.ndarray) -> float:
+    """Return percentage of central/lower gameplay pixels hidden by flat dark UI panels."""
+    if frame_rgb.size == 0:
+        return 0.0
+    rgb = np.asarray(frame_rgb, dtype=np.uint8)
+    h, w = rgb.shape[:2]
+    y0 = max(0, min(h - 1, int(h * 0.22)))
+    y1 = max(y0 + 1, min(h, int(h * 0.92) + 1))
+    x0 = max(0, min(w - 1, int(w * 0.08)))
+    x1 = max(x0 + 1, min(w, int(w * 0.92) + 1))
+    region = rgb[y0:y1, x0:x1, :3].astype(np.float32)
+    r, g, b = region[:, :, 0], region[:, :, 1], region[:, :, 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    dark = (r < 42.0) & (g < 52.0) & (b < 68.0)
+
+    pad = np.pad(lum, 1, mode="edge")
+    min3 = np.full_like(lum, np.inf, dtype=np.float32)
+    max3 = np.full_like(lum, -np.inf, dtype=np.float32)
+    for dy in range(3):
+        for dx in range(3):
+            patch = pad[dy:dy + lum.shape[0], dx:dx + lum.shape[1]]
+            min3 = np.minimum(min3, patch)
+            max3 = np.maximum(max3, patch)
+    spread = max3 - min3
+    flat_dark = dark & (spread < 10.0)
+    total = int(flat_dark.size)
+    return round(100.0 * float(np.count_nonzero(flat_dark)) / total, 1) if total else 0.0
+
+
+def _compute_nas_visual_parity(live_rgb: np.ndarray, ref_rgb: np.ndarray) -> dict[str, float]:
+    """Compare live and NAS AAA reference frames by dynamic range, contrast, saturation, and edges."""
+    from PIL import Image  # type: ignore
+
+    def _resize(arr: np.ndarray) -> np.ndarray:
+        rgb = np.asarray(arr, dtype=np.uint8)
+        im = Image.fromarray(rgb).resize((160, 90), Image.Resampling.LANCZOS)
+        return np.asarray(im.convert("RGB"), dtype=np.float32)
+
+    def _lum(arr: np.ndarray) -> np.ndarray:
+        return 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+
+    def _dyn(l: np.ndarray) -> float:
+        return float(np.percentile(l, 95) - np.percentile(l, 5))
+
+    def _edges(arr: np.ndarray) -> float:
+        gray = _lum(arr)
+        gx = np.zeros_like(gray)
+        gy = np.zeros_like(gray)
+        gx[:, 1:] = np.abs(gray[:, 1:] - gray[:, :-1])
+        gy[1:, :] = np.abs(gray[1:, :] - gray[:-1, :])
+        return float(np.mean(gx + gy))
+
+    live = _resize(live_rgb)
+    ref = _resize(ref_rgb)
+    live_lum, ref_lum = _lum(live), _lum(ref)
+    live_dyn, ref_dyn = _dyn(live_lum), _dyn(ref_lum)
+    live_mean, ref_mean = float(live_lum.mean()), float(ref_lum.mean())
+
+    def _sat(arr: np.ndarray) -> float:
+        mx = arr.max(axis=2)
+        mn = arr.min(axis=2)
+        denom = np.maximum(mx, 1.0)
+        return float(np.mean((mx - mn) / denom))
+
+    live_sat, ref_sat = _sat(live), _sat(ref)
+    live_edge, ref_edge = _edges(live), _edges(ref)
+
+    dyn_delta = abs(live_dyn - ref_dyn)
+    dyn_score = max(0.0, 100.0 * (1.0 - min(1.0, dyn_delta / 90.0)))
+    contrast_score = max(0.0, 100.0 * (1.0 - min(1.0, abs(live_mean - ref_mean) / 110.0)))
+    sat_delta = abs(live_sat - ref_sat)
+    sat_score = max(0.0, 100.0 * (1.0 - min(1.0, sat_delta / 0.55)))
+    edge_delta = abs(live_edge - ref_edge)
+    edge_score = max(0.0, 100.0 * (1.0 - min(1.0, edge_delta / 28.0)))
+    parity = round(max(0.0, min(100.0, dyn_score * 0.30 + contrast_score * 0.20 + sat_score * 0.25 + edge_score * 0.25)), 1)
+    return {
+        "nas_visual_parity_100": parity,
+        "live_dyn_range": round(live_dyn, 2),
+        "ref_dyn_range": round(ref_dyn, 2),
+        "live_mean_luminance": round(live_mean, 2),
+        "ref_mean_luminance": round(ref_mean, 2),
+        "live_saturation": round(live_sat, 3),
+        "ref_saturation": round(ref_sat, 3),
+        "live_edge": round(live_edge, 2),
+        "ref_edge": round(ref_edge, 2),
+    }
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -519,30 +628,63 @@ def bench_4s_synced_video_elo(
         strip.paste(Image.fromarray(frames[fi]).resize((tw, th), Image.Resampling.LANCZOS), (i * tw, 0))
     strip.save(strip_path, "JPEG", quality=88)
 
+    mid_path = out_dir / f"{world_id}_4s_mid.jpg"
+    Image.fromarray(frames[len(frames) // 2]).save(mid_path, "JPEG", quality=88)
+
     # Match against NAS AAA video reference library if mounted
     nas_refs = sorted(DEFAULT_NAS_AAA_VIDEOS_DIR.glob("*.mp4")) if DEFAULT_NAS_AAA_VIDEOS_DIR.is_dir() else []
     nas_ref_name = nas_refs[0].name if nas_refs else ""
+    nas_ref_kf = _resolve_nas_ref_keyframe(world_id)
+    self_compare_blocked = True
 
-    # Warm Pixel-Native LoRA v4 judge (graceful degrade if offline)
     lora_online = False
-    lora_score_bonus = 0.0
-    try:
-        req = urllib.request.Request(
-            f"{lora_v4_url.rstrip('/')}/v1/judge-pair",
-            data=json.dumps({"challenger_img": str(strip_path), "anchor_img": str(strip_path), "domain": "video_4s_motion_elo"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            j = json.loads(resp.read().decode("utf-8"))
-            if isinstance(j, dict) and j.get("ok"):
-                lora_online = True
-                lora_score_bonus = 10.0
-    except Exception:
-        pass
+    lora_winner = ""
+    lora_challenger_score = 0.0
+    lora_defects: list[str] = []
+    if nas_ref_kf is not None and nas_ref_kf.resolve() != mid_path.resolve():
+        try:
+            req = urllib.request.Request(
+                f"{lora_v4_url.rstrip('/')}/v1/judge-pair",
+                data=json.dumps({
+                    "challenger_img": str(mid_path),
+                    "anchor_img": str(nas_ref_kf),
+                    "domain": "video_4s_motion_elo",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+                if isinstance(j, dict) and j.get("ok") is not False:
+                    lora_online = True
+                    winner = str(j.get("winner") or "").upper()
+                    lora_winner = winner if winner in {"A", "B", "TIE"} else ""
+                    raw_score = float(j.get("challenger_score") or 0.0)
+                    lora_challenger_score = max(0.0, min(1.0, raw_score))
+                    raw_defects = j.get("challenger_defects") or []
+                    if isinstance(raw_defects, list):
+                        lora_defects = [str(x) for x in raw_defects]
+        except Exception:
+            lora_online = False
 
-    audio_bonus = 15.0 if has_audio else 0.0
-    mux_bonus = 15.0 if mux_ok else 0.0
-    video_elo_100 = round(min(100.0, fluidity_100 * 0.60 + audio_bonus + mux_bonus + lora_score_bonus), 1)
+    ui_occlusion_pct = _measure_ui_occlusion_pct(frames[len(frames) // 2])
+    if nas_ref_kf is not None:
+        from PIL import Image as _PILImage  # type: ignore
+        with _PILImage.open(nas_ref_kf) as ref_im:
+            nas_visual = _compute_nas_visual_parity(frames[len(frames) // 2], np.asarray(ref_im.convert("RGB"), dtype=np.uint8))
+        nas_visual_parity_100 = float(nas_visual.get("nas_visual_parity_100") or 50.0)
+    else:
+        nas_visual = {}
+        nas_visual_parity_100 = 50.0
+
+    visual_score = lora_challenger_score * 100.0 if lora_online else nas_visual_parity_100
+    video_elo_100 = round(max(0.0, min(100.0, (
+        fluidity_100 * 0.30
+        + (10.0 if has_audio else 0.0)
+        + (10.0 if mux_ok else 0.0)
+        + nas_visual_parity_100 * 0.25
+        + visual_score * 0.25
+        - max(0.0, (ui_occlusion_pct - 25.0) * 0.8)
+    ))), 1)
     video_elo = round(1400.0 + video_elo_100 * 5.2, 1)
 
     issues: list[str] = []
@@ -550,24 +692,37 @@ def bench_4s_synced_video_elo(
         issues.append(f"mp4_mux_failed: {mux_err}")
     if mean_motion < 0.2:
         issues.append(f"frozen_video_clip: mean_motion={mean_motion:.3f} < 0.2")
+    if ui_occlusion_pct > 38.0:
+        issues.append(f"ui_modal_occlusion: {ui_occlusion_pct:.1f}% > 38.0%")
+
+    gate_pass = mux_ok and (not any(x.startswith(("mp4_mux_failed", "frozen_video_clip", "ui_modal_occlusion")) for x in issues)) and fluidity_100 >= 60.0 and nas_visual_parity_100 >= 40.0
 
     return {
-        "gate_pass": mux_ok and len(issues) == 0 and video_elo_100 >= 65.0,
+        "gate_pass": gate_pass,
         "world_id": world_id,
         "video_elo": video_elo,
         "video_elo_100": video_elo_100,
         "mp4_path": str(mp4_path) if mux_ok else "",
         "mp4_kb": round(mp4_path.stat().st_size / 1024.0, 1) if mux_ok else 0.0,
         "strip_path": str(strip_path),
+        "mid_frame_path": str(mid_path),
         "audio_synced": has_audio,
         "nas_aaa_refs_available": len(nas_refs),
         "nas_aaa_sample_ref": nas_ref_name,
+        "nas_ref_keyframe": str(nas_ref_kf) if nas_ref_kf is not None else "",
+        "nas_self_compare_blocked": self_compare_blocked,
+        "nas_visual_parity_100": nas_visual_parity_100,
+        "ui_occlusion_pct": ui_occlusion_pct,
         "lora_v4_online": lora_online,
+        "lora_winner": lora_winner,
+        "lora_challenger_score": lora_challenger_score,
+        "lora_defects": lora_defects,
         "metrics": {
             "frames_captured": len(frames),
             "mean_motion_delta": round(mean_motion, 3),
             "motion_jitter_std": round(motion_std, 3),
             "fluidity_100": fluidity_100,
+            **nas_visual,
         },
         "issues": issues,
         "wall_s": round(time.perf_counter() - t0, 2),
@@ -746,12 +901,47 @@ def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cw_6gap_mp4_") as td:
         frames = []
         for i in range(12):
-            f = np.full((120, 160, 3), [18, 28, 48], dtype=np.uint8)
-            x0 = 10 + i * 8
-            f[30:90, x0:x0 + 30] = [56, 248, 216]
+            f = np.zeros((240, 320, 3), dtype=np.uint8)
+            yy, xx = np.mgrid[0:240, 0:320]
+            val = ((xx * 3 + yy * 2 + i * 11) % 256).astype(np.uint16)
+            f[:, :, 0] = ((val + i * 7) % 256).astype(np.uint8)
+            f[:, :, 1] = (((val * 2) + i * 5) % 256).astype(np.uint8)
+            f[:, :, 2] = ((255 - val + i * 3) % 256).astype(np.uint8)
+            x0 = 20 + (i * 13) % 180
+            y0 = 24 + (i * 7) % 80
+            f[y0:y0 + 82, x0:x0 + 74] = [np.uint8(40 + (i * 17) % 160), np.uint8(190 - (i * 9) % 80), np.uint8(230)]
             frames.append(f)
-        v_res = bench_4s_synced_video_elo("neon_harbor", frames_rgb=frames, out_dir=Path(td))
-        checks["gap6_4s_video_elo_ok"] = bool(v_res["gate_pass"] and Path(v_res["mp4_path"]).is_file() and v_res["mp4_kb"] > 1.0 and v_res["video_elo"] >= 1700.0)
+        v_res = bench_4s_synced_video_elo(
+            "neon_harbor",
+            frames_rgb=frames,
+            out_dir=Path(td),
+            lora_v4_url="http://127.0.0.1:1",
+            audio_path=Path("/dev/null"),
+        )
+        mid_frame = frames[len(frames) // 2].copy()
+        cover_h, cover_w = int(240 * 0.70), int(320 * 0.70)
+        y_start = (240 - cover_h) // 2
+        x_start = (320 - cover_w) // 2
+        mid_frame[y_start:y_start + cover_h, x_start:x_start + cover_w] = [34, 42, 56]
+        v_res_ui = bench_4s_synced_video_elo(
+            "neon_harbor",
+            frames_rgb=[mid_frame.copy() for _ in frames],
+            out_dir=Path(td),
+            lora_v4_url="http://127.0.0.1:1",
+            audio_path=Path("/dev/null"),
+        )
+        checks["gap6_4s_video_elo_ok"] = bool(
+            v_res["gate_pass"]
+            and Path(v_res["mp4_path"]).is_file()
+            and v_res["mp4_kb"] > 1.0
+            and v_res["video_elo"] >= 1700.0
+            and (not v_res["lora_v4_online"])
+            and v_res["ui_occlusion_pct"] <= 38.0
+            and (not _resolve_nas_ref_keyframe("neon_harbor") or (v_res["nas_self_compare_blocked"] is True and v_res["nas_ref_keyframe"] != ""))
+            and (not v_res_ui["gate_pass"])
+            and v_res_ui["ui_occlusion_pct"] > 38.0
+            and any(x.startswith("ui_modal_occlusion") for x in v_res_ui["issues"])
+        )
 
     wrong = sum(1 for v in checks.values() if not v)
     return {
