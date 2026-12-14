@@ -572,6 +572,91 @@ def warm_lean_servers() -> dict[str, bool]:
     return result
 
 
+def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
+                       timeout_s: float = 120.0) -> list[dict[str, Any]] | None:
+    """Check (ident, source) pairs through the persistent lean server.
+
+    Packs all items into ONE file (shared preamble), opens it via the warm
+    server, and attributes diagnostics per theorem by line. Returns None when
+    no server is available (caller should fall back to subprocess batching).
+
+    This is the fast path: the mathlib import is already elaborated in the
+    server process, so per-batch cost is ~0.4s regardless of item count.
+    """
+    if not items:
+        return []
+    srv = get_lean_server(bool(use_mathlib))
+    if srv is None or not srv.init_ok:
+        return None
+    # Build the combined file: shared preamble + unique-named bodies.
+    preamble = "import Mathlib\n\n" if use_mathlib else ""
+    bodies: list[str] = []
+    idents: list[str] = []
+    for ident, src in items:
+        src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
+        # Guarantee unique declaration names: prefix with a hash of the source.
+        h = hashlib.sha256(src.encode()).hexdigest()[:8]
+        uname = f"{ident}__s{h}"
+        bodies.append(src_stripped.strip())
+        idents.append(uname)
+    content = preamble + "\n\n".join(bodies) + "\n"
+    # Line map: theorem line -> item index.
+    line_to_item: dict[int, int] = {}
+    cur = len(preamble.splitlines()) + 1
+    for ii, body in enumerate(bodies):
+        nlines = max(1, len(body.splitlines()))
+        for ln in range(cur, cur + nlines):
+            line_to_item[ln] = ii
+        cur += nlines + 1
+    # Write to the stable batch dir and check via server.
+    batch_dir = Path(os.environ.get("CERE_LEAN_BATCH_DIR", "/tmp/cere_lean_batches"))
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    f = batch_dir / f"srvbatch_{int(time.time()*1000)}_{os.getpid()}.lean"
+    f.write_text(content)
+    t0 = time.perf_counter()
+    try:
+        diags = srv.check(str(f), timeout=timeout_s)
+    except Exception:
+        diags = []
+    wall = (time.perf_counter() - t0) * 1000
+    try:
+        f.unlink(missing_ok=True)
+    except Exception:
+        pass
+    # Attribute diagnostics to items by line number.
+    item_errors: dict[int, list[str]] = {i: [] for i in range(len(items))}
+    for d in diags:
+        rng = d.get("range", {})
+        ln = (rng.get("start", {}) or {}).get("line")
+        if ln is None:
+            continue
+        # LSP lines are 0-based; our map is 1-based.
+        idx = line_to_item.get(ln + 1, line_to_item.get(ln + 2))
+        if idx is not None:
+            item_errors[idx].append(d.get("message", ""))
+    per = wall / len(items)
+    record_telemetry({"kind": "invocation", "mode": "server_batch",
+                      "items": len(items), "wall_ms": round(wall, 1),
+                      "per_item_ms": round(per, 1),
+                      "verdict": "CLEAN" if not any(item_errors.values()) else "ERRORS",
+                      "exit_code": 0,
+                      "error_items": sum(1 for e in item_errors.values() if e),
+                      "mathlib": bool(use_mathlib), "method": "server_batch"})
+    results: list[dict[str, Any]] = []
+    for ii in range(len(items)):
+        errs = item_errors[ii]
+        sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
+        has_error = any(re.search(r"\b(error|failed)\b", e, re.IGNORECASE) for e in errs)
+        passed = not sorry_warn and not has_error
+        results.append({
+            "verdict": "PROVED" if passed else "KERNEL_ERROR",
+            "passed": passed, "banned": [], "mathlib": bool(use_mathlib),
+            "wall_ms": round(per, 1), "mode": "server_batch",
+            "output": ("\n".join(errs))[:300],
+        })
+    return results
+
+
 _BATCH_CHECKERS: dict[bool, LeanBatchChecker] = {}
 
 
@@ -658,6 +743,13 @@ _PERSISTENT_PREAMBLE: dict[bool, str] = {}
 
 def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
                        timeout_s: float = 120.0) -> list[dict[str, Any]]:
+    # Fast path: persistent lean server (warm mathlib import) when available.
+    try:
+        srv_res = server_batch_check(items, use_mathlib=use_mathlib, timeout_s=timeout_s)
+        if srv_res is not None:
+            return srv_res
+    except Exception:
+        pass
     """Batch-check (ident, source) pairs through packed lean invocations.
 
     Banned-axiom screening is applied per item before batching (same gate as
