@@ -235,8 +235,8 @@ if (G.worldId === 'neon_harbor') {
             const mat = child.material.clone();
             if (mat.emissive) {
               const pick = i % 3;
-              mat.emissive.setHex(pick === 0 ? 0x22d3ee : (pick === 1 ? VIOLET : 0xf472b6));
-              mat.emissiveIntensity = band === 'fg' ? 4.0 + Math.random() * 2.5 : 2.0 + Math.random() * 1.2;
+              mat.emissive.setHex(pick === 0 ? 0x0ea5e9 : (pick === 1 ? 0x6d28d9 : 0xbe185d));
+              mat.emissiveIntensity = band === 'fg' ? 0.28 + Math.random() * 0.18 : 0.18 + Math.random() * 0.12;
             }
             if (mat.color) {
               const fogBlend = Math.min(r / 130, 0.5);
