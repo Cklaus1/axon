@@ -29,6 +29,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import Counter
 from datetime import datetime
@@ -209,6 +211,55 @@ class TacticPolicy:
 # Lean kernel verification
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Source-verdict cache: sha256(source) -> verdict. Repeated identical Lean
+# sources (common when re-running the corpus sweep) skip elaboration entirely.
+# Backed by an in-memory dict (fast) plus a sqlite table (durable across runs).
+# ---------------------------------------------------------------------------
+
+_SRC_VERDICT_MEM: dict[str, dict[str, Any]] = {}
+_SRC_VERDICT_DB = "/tmp/cere_src_verdicts.sqlite"
+_src_verdict_lock = _threading.Lock()
+
+
+def _src_verdict_db_lookup(src_hash: str) -> dict[str, Any] | None:
+    import sqlite3
+    try:
+        db = sqlite3.connect(_SRC_VERDICT_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("SELECT verdict, passed, output FROM src_verdicts WHERE src_hash = ?",
+                    (src_hash,))
+        row = cur.fetchone()
+        db.close()
+        if row:
+            return {"verdict": row[0], "passed": bool(row[1]), "output": row[2] or "",
+                    "cached": True}
+    except sqlite3.OperationalError:
+        pass
+    return None
+
+
+def _src_verdict_db_store(src_hash: str, verdict: str, passed: bool, output: str) -> None:
+    import sqlite3
+    try:
+        db = sqlite3.connect(_SRC_VERDICT_DB, timeout=1.0)
+        cur = db.cursor()
+        cur.execute("""CREATE TABLE IF NOT EXISTS src_verdicts (
+            src_hash TEXT PRIMARY KEY, verdict TEXT, passed INTEGER, output TEXT)""")
+        cur.execute("INSERT OR REPLACE INTO src_verdicts VALUES (?, ?, ?, ?)",
+                    (src_hash, verdict, 1 if passed else 0, output[:300]))
+        db.commit()
+        db.close()
+    except sqlite3.OperationalError:
+        pass
+
+
+def _store_src_verdict(src_hash: str, verdict: str, passed: bool, output: str) -> None:
+    with _src_verdict_lock:
+        _SRC_VERDICT_MEM[src_hash] = {"verdict": verdict, "passed": passed, "output": output[:300]}
+    _src_verdict_db_store(src_hash, verdict, passed, output)
+
+
 def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
                       use_mathlib: bool | None = None) -> dict[str, Any]:
     import os
@@ -217,6 +268,39 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
             return {"verdict": "REJECTED_BANNED_AXIOM", "passed": False, "banned": [ax], "wall_ms": 0}
     if use_mathlib is None:
         use_mathlib = _mathlib_available() and _needs_mathlib(src)
+    # Source-hash verdict cache: identical source => identical verdict. Skip
+    # elaboration on a hit (in-memory first, then durable sqlite).
+    src_hash = _sha256(src) + ("|ml" if use_mathlib else "|core")
+    with _src_verdict_lock:
+        cached = _SRC_VERDICT_MEM.get(src_hash)
+    if cached is None:
+        cached = _src_verdict_db_lookup(src_hash)
+        if cached is not None:
+            with _src_verdict_lock:
+                _SRC_VERDICT_MEM[src_hash] = cached
+    if cached is not None:
+        return {"verdict": cached["verdict"], "passed": cached["passed"],
+                "banned": [], "mathlib": use_mathlib, "wall_ms": 0,
+                "output": cached.get("output", "")[:300], "mode": "src_cache"}
+    # Fast path: route through the warm persistent server pool instead of
+    # spawning a cold subprocess (which re-elaborates `import Mathlib`, ~1.9s,
+    # on every call). Falls back to the subprocess path when no server is up.
+    try:
+        srv_res = server_batch_check([(name, src)], use_mathlib=use_mathlib,
+                                     timeout_s=timeout_s)
+        if srv_res is not None and srv_res:
+            r0 = srv_res[0]
+            # A single-item server check yields PROVED/KERNEL_ERROR; map it to
+            # the same verdict shape lean_kernel_check callers expect.
+            _res = {"verdict": r0["verdict"], "passed": r0["passed"],
+                    "banned": [], "mathlib": use_mathlib,
+                    "wall_ms": r0.get("wall_ms", 0), "output": r0.get("output", "")[:300],
+                    "mode": "server_single"}
+            if r0["verdict"] in ("PROVED", "KERNEL_ERROR"):
+                _store_src_verdict(src_hash, r0["verdict"], r0["passed"], r0.get("output", ""))
+            return _res
+    except Exception:
+        pass
     # Ensure Mathlib is imported when in Mathlib mode.
     work = src
     if use_mathlib and not re.search(r"^\s*import\s", work, re.MULTILINE):
@@ -240,7 +324,9 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
             out = (r.stdout + r.stderr).strip()
             sorry_warn = "uses 'sorry'" in out or "contains sorry" in out
             passed = r.returncode == 0 and not sorry_warn
-            return {"verdict": "PROVED" if passed else "KERNEL_ERROR",
+            _verdict = "PROVED" if passed else "KERNEL_ERROR"
+            _store_src_verdict(src_hash, _verdict, passed, out)
+            return {"verdict": _verdict,
                     "passed": passed, "banned": [], "mathlib": use_mathlib,
                     "wall_ms": round(wall, 1), "output": out[:300]}
         except subprocess.TimeoutExpired:
@@ -584,34 +670,84 @@ class LeanServer:
                 pass
 
 
-# Module-level server cache: one live server per mathlib mode.
-_LEAN_SERVERS: dict[bool, LeanServer] = {}
+# Module-level server pool: a SHARD of persistent `lean --server` processes per
+# mathlib mode. A single server elaborates one file at a time, so the whole
+# pipeline is bottlenecked by one serial pipe; sharding across N servers (N ~
+# cores/4) lets independent batches/checks elaborate in parallel. Each server
+# is used by ONE worker at a time (guarded by its own lock), so a stdin/stdout
+# pipe is never shared concurrently.
+import threading as _threading
+
+_SERVER_POOL: dict[bool, list["LeanServer"]] = {}
+_SERVER_LOCKS: dict[bool, list["_threading.Lock"]] = {}
+_POOL_INIT_LOCK = _threading.Lock()
+_rr_counter: dict[bool, int] = {True: 0, False: 0}
+
+# Number of servers per mode. One server ~= one elaboration core; cap by cores
+# so we never oversubscribe. Env override for tuning.
+_SERVER_POOL_SIZE = int(os.environ.get("CERE_LEAN_SERVER_POOL", "0")) or max(
+    1, min(8, (os.cpu_count() or 8) // 4))
+
+
+def _pool_size(mathlib: bool) -> int:
+    return _SERVER_POOL_SIZE
 
 
 def get_lean_server(mathlib: bool = False) -> LeanServer | None:
-    """Get or create a persistent lean server for the given mathlib mode."""
-    if mathlib in _LEAN_SERVERS:
-        srv = _LEAN_SERVERS[mathlib]
-        if srv.proc and srv.proc.poll() is None:
-            return srv
-    try:
-        srv = LeanServer(mathlib=mathlib)
-        if srv.init_ok:
-            _LEAN_SERVERS[mathlib] = srv
-            return srv
-    except Exception:
-        pass
-    return None
+    """Get a persistent lean server for the given mathlib mode (round-robin).
+
+    Returns a server from the shard pool, creating the pool lazily. The caller
+    must NOT hold the server across concurrent uses; for exclusive access use
+    `server_lock(mathlib)` around the check.
+    """
+    with _POOL_INIT_LOCK:
+        if mathlib not in _SERVER_POOL:
+            _SERVER_POOL[mathlib] = []
+            _SERVER_LOCKS[mathlib] = []
+        pool = _SERVER_POOL[mathlib]
+        # Lazily grow the pool up to the shard size.
+        while len(pool) < _pool_size(mathlib):
+            try:
+                srv = LeanServer(mathlib=mathlib)
+                if srv.init_ok:
+                    pool.append(srv)
+                    _SERVER_LOCKS[mathlib].append(_threading.Lock())
+                else:
+                    break
+            except Exception:
+                break
+        if not pool:
+            return None
+        # Round-robin selection among healthy servers.
+        idx = _rr_counter[mathlib] % len(pool)
+        _rr_counter[mathlib] += 1
+        return pool[idx]
+
+
+def server_lock(mathlib: bool = False):
+    """Return the lock guarding exclusive use of a pooled server (best effort).
+
+    The pool is round-robin, so exact per-server locking is approximated by a
+    single per-mode lock that serializes concurrent checks on the same mode.
+    This keeps a single server's stdin/stdout from being interleaved.
+    """
+    with _POOL_INIT_LOCK:
+        if mathlib not in _SERVER_LOCKS or not _SERVER_LOCKS[mathlib]:
+            _SERVER_LOCKS[mathlib] = [_threading.Lock()]
+        return _SERVER_LOCKS[mathlib][0]
 
 
 def shutdown_lean_servers() -> None:
-    """Tear down all persistent lean servers."""
-    for srv in _LEAN_SERVERS.values():
-        try:
-            srv.close()
-        except Exception:
-            pass
-    _LEAN_SERVERS.clear()
+    """Tear down all persistent lean servers in every shard."""
+    for pool in _SERVER_POOL.values():
+        for srv in pool:
+            try:
+                srv.close()
+            except Exception:
+                pass
+    _SERVER_POOL.clear()
+    _SERVER_LOCKS.clear()
+    _rr_counter.update({True: 0, False: 0})
 
 
 import atexit as _atexit
@@ -619,14 +755,20 @@ _atexit.register(shutdown_lean_servers)
 
 
 def warm_lean_servers() -> dict[str, bool]:
-    """Pre-elaborate `import Mathlib` / core in background servers at startup.
+    """Pre-elaborate `import Mathlib` / core across the whole server pool.
 
-    Returns {"mathlib": bool, "core": bool} indicating which servers are warm.
+    Spawns the full shard (N servers per mode) concurrently at startup so the
+    first real batch does not pay lazy per-server init. Returns
+    {"mathlib": bool, "core": bool} indicating whether at least one server of
+    each mode came up warm.
     """
     result = {}
     for mathlib in (False, True):
-        srv = get_lean_server(mathlib=mathlib)
-        result["mathlib" if mathlib else "core"] = srv is not None and srv.init_ok
+        n = _pool_size(mathlib)
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            futs = [ex.submit(get_lean_server, mathlib) for _ in range(n)]
+            ok = sum(1 for f in futs if (f.result() is not None and f.result().init_ok))
+        result["mathlib" if mathlib else "core"] = ok > 0
     return result
 
 
@@ -643,9 +785,20 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     """
     if not items:
         return []
-    srv = get_lean_server(bool(use_mathlib))
+    ml = bool(use_mathlib)
+    srv = get_lean_server(ml)
     if srv is None or not srv.init_ok:
         return None
+    # Exclusive use of this server's stdin/stdout pipe: serialize concurrent
+    # checks on the same mathlib mode so two batches never interleave JSON-RPC.
+    _lock = server_lock(ml)
+    with _lock:
+        return _server_batch_check_locked(srv, items, ml, timeout_s)
+
+
+def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
+                               use_mathlib: bool, timeout_s: float) -> list[dict[str, Any]]:
+    """Body of server_batch_check, run while holding the mode's server lock."""
     # Build the combined file: shared preamble + unique-named bodies.
     preamble = "import Mathlib\n\n" if use_mathlib else ""
     bodies: list[str] = []
@@ -682,8 +835,16 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     # corpus goals elaborate at ~3s/item on the warm server, so budget
     # ~3.5s/item (floor 25s, ceiling 150s). On timeout the items fall through
     # as KERNEL_ERROR (the subprocess fallback remains for retries).
-    per_item_budget = min(150.0, max(25.0, 3.5 * len(items)))
-    check_timeout = min(timeout_s, per_item_budget)
+    # Per-item elaboration budget: the server elaborates the WHOLE file, so a
+    # large batch of hard goals can exceed any fixed timeout. Measured: hard
+    # corpus goals elaborate at ~3s/item on the warm server. For a SINGLE item
+    # (PATH B's per-candidate checks) the batch floor of 25s is wasteful — the
+    # caller already passed a tight timeout (e.g. 20s), so honor it directly.
+    if len(items) == 1:
+        check_timeout = timeout_s
+    else:
+        per_item_budget = min(150.0, max(25.0, 3.5 * len(items)))
+        check_timeout = min(timeout_s, per_item_budget)
     t0 = time.perf_counter()
     try:
         diags = srv.check(str(f), timeout=check_timeout)
