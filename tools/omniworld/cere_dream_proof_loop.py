@@ -351,6 +351,18 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
 
     proved, rejected = [], []
 
+    # Initialize new features
+    try:
+        from cere_tactic_policy import (
+            init_proof_cache, check_proof_cache, cache_proof,
+            init_failure_analytics, log_tactic_failure,
+            estimate_goal_difficulty
+        )
+        init_proof_cache()
+        init_failure_analytics()
+    except Exception:
+        pass
+
     # PATH A: policy-driven proofs drawn from the SFT corpus goals themselves.
     # The corpus carries clean `formal_goal` statements; we re-verify a sample
     # of them through the kernel via the retrieval policy (proves the policy
@@ -365,8 +377,33 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             if not goal:
                 continue
 
-            # Phase A.1: Try auto-search first (fast, no corpus needed)
-            if use_auto_search:
+            # Phase A.0: Check proof cache first (fastest path)
+            try:
+                cached = check_proof_cache(goal)
+                if cached and cached.get("cached"):
+                    # Cache hit — skip kernel check
+                    proved.append({
+                        "id": _sha256(goal)[:16],
+                        "shape": f"cache:{cached['tactic'][:20]}",
+                        "hypothesis": f"Cached proof ({cached['tactic']})",
+                        "lean": goal + "\n  " + cached['tactic'],
+                        "kernel": {"passed": True, "verdict": "CACHED",
+                                   "wall_ms": 0, "banned": []},
+                        "method": "cache_hit",
+                    })
+                    continue
+            except Exception:
+                pass
+
+            # Phase A.1: Estimate difficulty and route accordingly
+            try:
+                difficulty_info = estimate_goal_difficulty(goal)
+                difficulty = difficulty_info.get("difficulty", "medium")
+            except Exception:
+                difficulty = "medium"
+
+            # Phase A.2: Try auto-search first (fast, no corpus needed)
+            if use_auto_search and difficulty in ["easy", "medium"]:
                 from cere_tactic_policy import try_auto_tactics
                 auto_res = try_auto_tactics(goal)
                 if auto_res["proved"]:
@@ -378,10 +415,16 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                         "kernel": {"passed": True, "verdict": "PROVED",
                                    "wall_ms": auto_res["kernel_wall_ms"], "banned": []},
                         "method": "auto_search",
+                        "difficulty": difficulty,
                     })
+                    # Cache this proof
+                    try:
+                        cache_proof(goal, auto_res['tactic'], 'auto_search')
+                    except Exception:
+                        pass
                     continue
 
-            # Phase A.2: Fall back to corpus retrieval
+            # Phase A.3: Fall back to corpus retrieval
             from cere_tactic_policy import prove_with_policy
             res = prove_with_policy(policy, goal, k=policy_k)
             if res["proved"]:
@@ -393,7 +436,19 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                                "wall_ms": res["kernel_wall_ms"], "banned": []},
                     "policy_rank": res["rank"], "policy_similarity": res["similarity"],
                     "method": "corpus_retrieval",
+                    "difficulty": difficulty,
                 })
+                # Cache this proof
+                try:
+                    cache_proof(goal, res['tactic_proof'], 'corpus_retrieval')
+                except Exception:
+                    pass
+            else:
+                # Log failure for analytics
+                try:
+                    log_tactic_failure(goal, res.get('reason', 'unknown'), 'corpus_retrieval_failed')
+                except Exception:
+                    pass
 
     # PATH B: dream candidates → round-robin provable shapes (fallback).
     for cand in candidates:
