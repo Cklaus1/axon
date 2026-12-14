@@ -21,7 +21,7 @@ if (G.worldId === 'aethergate_frontier') {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.02;
+  renderer.toneMappingExposure = 1.04;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   // ─────────────────────────────────────────────────────────────────
@@ -29,7 +29,7 @@ if (G.worldId === 'aethergate_frontier') {
   // ─────────────────────────────────────────────────────────────────
   if (sunLight) {
     sunLight.color.setHex(0xffe2a8);
-    sunLight.intensity = 2.95;
+    sunLight.intensity = 3.35;
     sunLight.position.set(140, 90, -70);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.width = 2048;
@@ -48,7 +48,7 @@ if (G.worldId === 'aethergate_frontier') {
   if (hemiLight) {
     hemiLight.color.setHex(0x9ad0f5);
     hemiLight.groundColor.setHex(0x6b5a3e);
-    hemiLight.intensity = 0.72;
+    hemiLight.intensity = 0.56;
   }
 
   // ─────────────────────────────────────────────────────────────────
@@ -338,6 +338,148 @@ if (G.worldId === 'aethergate_frontier') {
   });
 
   // ─────────────────────────────────────────────────────────────────
+  // 9b. AAA SANCTUM PLAZA COMPASS MEDALLION — carved flush inlay under Aurelia
+  //     1 draw call (CircleGeometry), 0% blocky, zero extra GLB fetches
+  // ─────────────────────────────────────────────────────────────────
+  {
+    const S = 512;
+    const cv = document.createElement('canvas');
+    cv.width = S; cv.height = S;
+    const ctx = cv.getContext('2d');
+    if (ctx) {
+      const C = S / 2;
+      ctx.clearRect(0, 0, S, S);
+
+      // Deterministic mottle RNG (weathered stone, identical every run)
+      let seed = 0x2f6f1d;
+      const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+
+      // Deep weathered dark-obsidian stone field
+      const stone = ctx.createRadialGradient(C, C, S * 0.06, C, C, C);
+      stone.addColorStop(0, '#313b49');
+      stone.addColorStop(0.55, '#242d39');
+      stone.addColorStop(1, '#161d26');
+      ctx.fillStyle = stone;
+      ctx.beginPath(); ctx.arc(C, C, C * 0.97, 0, Math.PI * 2); ctx.fill();
+
+      // Weathering speckle
+      for (let i = 0; i < 900; i++) {
+        const a = rnd() * Math.PI * 2, r = Math.sqrt(rnd()) * C * 0.96;
+        const x = C + Math.cos(a) * r, y = C + Math.sin(a) * r;
+        ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,244,210,0.045)' : 'rgba(0,0,0,0.10)';
+        ctx.beginPath(); ctx.arc(x, y, 0.6 + rnd() * 1.6, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Carved stone radial masonry spokes (16) with carved highlight/shadow lips
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * Math.PI * 2;
+        const x0 = C + Math.cos(a) * S * 0.115, y0 = C + Math.sin(a) * S * 0.115;
+        const x1 = C + Math.cos(a) * S * 0.430, y1 = C + Math.sin(a) * S * 0.430;
+        ctx.strokeStyle = 'rgba(8,10,14,0.78)';
+        ctx.lineWidth = 6.5;
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+        ctx.strokeStyle = 'rgba(176,196,216,0.16)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x0 + Math.cos(a + Math.PI / 2) * 4, y0 + Math.sin(a + Math.PI / 2) * 4);
+        ctx.lineTo(x1 + Math.cos(a + Math.PI / 2) * 4, y1 + Math.sin(a + Math.PI / 2) * 4);
+        ctx.stroke();
+      }
+
+      // Carved ring grooves
+      ctx.strokeStyle = 'rgba(10,13,18,0.85)'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.442, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(170,190,210,0.14)'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.442 + 4, 0, Math.PI * 2); ctx.stroke();
+
+      // Deep weathered dark-obsidian outer border ring
+      ctx.strokeStyle = '#1a222c'; ctx.lineWidth = S * 0.062;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.468, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(245,213,138,0.55)'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.434, 0, Math.PI * 2); ctx.stroke();   // gold inlay line
+      ctx.strokeStyle = 'rgba(255,244,210,0.28)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.496, 0, Math.PI * 2); ctx.stroke();   // rim highlight
+
+      // Obsidian inner disc under the rose
+      ctx.fillStyle = '#12181f';
+      ctx.beginPath(); ctx.arc(C, C, S * 0.395, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(245,213,138,0.40)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.395, 0, Math.PI * 2); ctx.stroke();
+
+      // Luminous antique-gold & pale-ivory compass rose (8-point star)
+      const R1 = S * 0.385, R2 = S * 0.155;
+      const gold = ctx.createRadialGradient(C, C, 0, C, C, R1);
+      gold.addColorStop(0, '#fff4d2');
+      gold.addColorStop(0.45, '#f5d58a');
+      gold.addColorStop(1, '#a97c2f');
+      ctx.shadowColor = 'rgba(245,213,138,0.85)'; ctx.shadowBlur = 20;
+      ctx.fillStyle = gold;
+      ctx.beginPath();
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * Math.PI * 2 - Math.PI / 2;   // first point north-up
+        const r = (i % 2 === 0) ? R1 : R2;
+        const x = C + Math.cos(a) * r, y = C + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(58,42,12,0.80)'; ctx.lineWidth = 2;   // carved separation
+      ctx.stroke();
+
+      // Alternating half-tone facets: dark facet per star arm (crisp light/shadow)
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 - Math.PI / 2;
+        const aB = a - Math.PI / 8;
+        ctx.fillStyle = 'rgba(122,88,30,0.55)';
+        ctx.beginPath();
+        ctx.moveTo(C, C);
+        ctx.lineTo(C + Math.cos(aB) * R2, C + Math.sin(aB) * R2);
+        ctx.lineTo(C + Math.cos(a) * R1, C + Math.sin(a) * R1);
+        ctx.closePath(); ctx.fill();
+      }
+
+      // Ivory cardinal glints + hub medallion
+      ctx.strokeStyle = 'rgba(255,244,210,0.92)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2 - Math.PI / 2;
+        ctx.beginPath();
+        ctx.moveTo(C + Math.cos(a) * S * 0.20, C + Math.sin(a) * S * 0.20);
+        ctx.lineTo(C + Math.cos(a) * S * 0.36, C + Math.sin(a) * S * 0.36);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#f5d58a';
+      ctx.beginPath(); ctx.arc(C, C, S * 0.052, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff4d2';
+      ctx.beginPath(); ctx.arc(C, C, S * 0.028, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(58,42,12,0.85)'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(C, C, S * 0.052, 0, Math.PI * 2); ctx.stroke();
+
+      // CircleGeometry UVs span the full unit square — clip to the disc so corners stay clear
+      ctx.globalCompositeOperation = 'destination-in';
+      ctx.beginPath(); ctx.arc(C, C, C, 0, Math.PI * 2); ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
+
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = renderer.capabilities ? renderer.capabilities.getMaxAnisotropy() : 1;
+
+    const medGeo = new THREE.CircleGeometry(3.6, 48);
+    const medMat = new THREE.MeshStandardMaterial({
+      map: tex, roughness: 0.48, metalness: 0.25,
+      transparent: true, opacity: 0.94, depthWrite: false,
+    });
+    const medallion = new THREE.Mesh(medGeo, medMat);
+    medallion.name = 'gauntlet_sanctum_plaza_medallion';
+    medallion.rotation.x = -Math.PI / 2;
+    medallion.position.set(0, G.groundHeightAt ? G.groundHeightAt(0, 0.4) + 0.04 : 0.04, 0.4);
+    medallion.receiveShadow = true;
+    medallion.userData.isUtilitySurface = true;   // engine surface budget: utility, not a hero prop
+    scene.add(medallion);
+  }
+
+  // ─────────────────────────────────────────────────────────────────
   // 10. ANIMATION TICK
   // ─────────────────────────────────────────────────────────────────
   let t = 0;
@@ -364,6 +506,6 @@ if (G.worldId === 'aethergate_frontier') {
     }
   });
 
-  console.log('[gauntlet] lane_01 r05: aethergate_frontier — BotW cerulean zenith + pale-gold horizon + cumulus wisps');
+  console.log('[gauntlet] lane_01 r06: aethergate_frontier — BotW sun 3.35/hemi 0.56 contrast + carved Sanctum plaza compass medallion');
 
 }
