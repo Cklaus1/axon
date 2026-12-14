@@ -340,6 +340,13 @@ function _ensureBiomePbrMaps(THREE, target, theme){
 
 export function ensureScenePbrMaps(THREE, target, theme){ _ensureBiomePbrMaps(THREE, target, theme); }
 
+function _makeLatheProfile(THREE, pts, segs){
+  const vecs = pts.map(p => new THREE.Vector2(p[0], p[1]));
+  const geo = new THREE.LatheGeometry(vecs, segs || 12);
+  geo.center();
+  return geo;
+}
+
 function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const _sharedPbr = _makeSharedPbrMaps(THREE);
   // Coastal Asphalt Racing Circuit (flat sweeping oval around R=32m, width 12m)
@@ -573,6 +580,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     g.fillStyle = '#f8fafc'; g.fillRect(0, bandY + 12, w, 6);
   });
   const standMat = new THREE.MeshStandardMaterial({ map: standTex, color: 0xffffff, roughness: 0.82 });
+  const pitGroup = new THREE.Group(); pitGroup.name = "SpeedwayProceduralPits"; root.add(pitGroup);
   for (let i = 0; i < 4; i++) {
     const gx = -15 + i * 10;
     const gz = -14;
@@ -585,7 +593,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.42, 5.0), bannerMat); stripe.position.y = 3.52;
     const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), bayDoorMat); bay.position.set(0, 1.25, 2.38);
     garage.add(body, eave, stripe, bay);
-    root.add(garage);
+    pitGroup.add(garage);
 
     // Wave 3: Beveled rooftop parapet trim on each pit garage
     const parapetMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.6, metalness: 0.3, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough });
@@ -1311,11 +1319,20 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     const grate = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.06, 1.5), grateMat);
     grate.position.set(-20 + gi * 6, 0.03, 2 + (gi % 3) * 4); root.add(grate);
   }
-  const barrierMat = _makeSolidPbrMat(THREE, 0x243046, { roughness: 0.46, metalness: 0.52 });
+  const barrierMat = _makeSolidPbrMat(THREE, 0x243046, { roughness: 0.46, metalness: 0.52, emissive: 0x0ea5e9, emissiveIntensity: 0.18 });
+  const bollardGeo = _makeLatheProfile(THREE, [
+    [0.0, 0.0], [0.34, 0.0], [0.36, 0.14], [0.24, 0.24], [0.22, 0.76], [0.28, 0.84], [0.18, 0.96], [0.0, 0.98]
+  ], 10);
+  const barrierInst = new THREE.InstancedMesh(bollardGeo, barrierMat, 10);
+  barrierInst.name = 'NeonCyberBollards';
+  const _bObj = new THREE.Object3D();
   for (let bi = 0; bi < 10; bi++) {
-    const barrier = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.95, 0.55), barrierMat);
-    barrier.position.set(-25 + bi * 5.5, 0.48, 8 + (bi % 2) * 3); root.add(barrier);
+    _bObj.position.set(-25 + bi * 5.5, 0.49, 8 + (bi % 2) * 3);
+    _bObj.updateMatrix();
+    barrierInst.setMatrixAt(bi, _bObj.matrix);
   }
+  barrierInst.instanceMatrix.needsUpdate = true;
+  root.add(barrierInst);
 
   // ── 44-TOWER ILLUMINATED CYBER-NOIR SKYSCRAPER CANYON (Restores rich Blade-Runner city density!) ──
   const towerMat = new THREE.MeshStandardMaterial({
@@ -1323,9 +1340,18 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     normalMap: facadeTex.normal, roughnessMap: facadeTex.rough, roughness: 0.34, metalness: 0.62,
   });
   const nTowers = 44;
-  const towerInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), towerMat, nTowers);
+  // Normalized unit height [0, 1] -> centered [-0.5, +0.5] by _makeLatheProfile so s3.y = th aligns 1:1 with caps!
+  const towerProfilePts = [
+    [0.0, 0.0], [0.50, 0.0], [0.50, 0.22], [0.44, 0.24],
+    [0.44, 0.46], [0.38, 0.48], [0.38, 0.68], [0.32, 0.70],
+    [0.32, 0.86], [0.24, 0.88], [0.24, 0.96], [0.14, 1.0], [0.0, 1.0]
+  ];
+  const towerLatheGeo = _makeLatheProfile(THREE, towerProfilePts, 8);
+  const towerInst = new THREE.InstancedMesh(towerLatheGeo, towerMat, nTowers);
   towerInst.name = 'NoirSkyscraperCanyon';
-  const capInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1.04, 0.7, 1.04), cyanNeon, nTowers);
+  const crownGeo = new THREE.TorusGeometry(0.26, 0.045, 6, 8);
+  crownGeo.rotateX(Math.PI / 2);
+  const capInst = new THREE.InstancedMesh(crownGeo, cyanNeon, nTowers);
   const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion(), s3 = new THREE.Vector3(), p3 = new THREE.Vector3();
   for (let i = 0; i < nTowers; i++) {
     const ring = i < 20 ? 0 : 1;
@@ -1734,7 +1760,7 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
     high_fantasy:    { shop: 0x8d6e4c, tower: 0x7c766c, transit: 0x9c8f7a, interior: 0x6b4f35, prop: 0xb45309, clutter: 0x78716c, accent: 0xfbbf24, beam: 0xffe4a0 },
     zen_historical:  { shop: 0xb91c1c, tower: 0x334155, transit: 0x92400e, interior: 0x7c2d12, prop: 0xd97706, clutter: 0x5c6358, accent: 0xf9a8d4, beam: 0xfef3c7 },
     modern_racing:   { shop: 0x334155, tower: 0x475569, transit: 0x64748b, interior: 0x1e293b, prop: 0xf97316, clutter: 0xef4444, accent: 0x38bdf8, beam: 0xfdba74 },
-    gothic_catacombs:{ shop: 0x261f33, tower: 0x1e1828, transit: 0x312840, interior: 0x1a1423, prop: 0x7c3aed, clutter: 0x3f354d, accent: 0xf97316, beam: 0xa855f7 },
+    gothic_catacombs:{ shop: 0x261f33, tower: 0x1e1828, transit: 0x312840, interior: 0x1a1423, prop: 0x574c66, clutter: 0x3f354d, accent: 0xd97706, beam: 0xf59e0b },
   };
   const pal = palettes[theme] || palettes.high_fantasy;
   const makeMat = (hex, rough, metal, emHex, emInt) => new THREE.MeshStandardMaterial({
@@ -1771,26 +1797,55 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
     return inst;
   };
 
-  addRingInst('BiomeCommercialShops', 'commercial_shop', new THREE.BoxGeometry(4.2, 3.0, 3.2), makeMat(pal.shop, 0.72, 0.12), 16, 46, 78, 1.5, 0.85, 1.15);
-  addRingInst('BiomeModularTowers', 'modular_tower', new THREE.CylinderGeometry(1.8, 2.3, 12.5, 8), makeMat(pal.tower, 0.76, 0.18), 30, 56, 98, 6.2, 0.85, 1.35);
+  const shopProfilePts = [
+    [0.0, 0.0], [1.6, 0.0], [1.8, 0.3], [1.7, 0.6], [1.4, 0.65],
+    [1.5, 1.0], [1.3, 1.05], [1.35, 1.4], [1.1, 1.45], [1.15, 1.8],
+    [0.9, 1.85], [0.95, 2.2], [0.7, 2.25], [0.75, 2.6], [0.5, 2.65],
+    [0.3, 2.85], [0.0, 3.0]
+  ];
+  const shopLatheGeo = _makeLatheProfile(THREE, shopProfilePts, 10);
+  addRingInst('BiomeCommercialShops', 'commercial_shop', shopLatheGeo, makeMat(pal.shop, 0.72, 0.12), 16, 46, 78, 1.5, 0.85, 1.15);
+  const towerSpireProfilePts = [
+    [0.0, 0.0], [1.8, 0.0], [2.2, 1.5], [2.0, 3.0], [1.7, 4.0],
+    [1.5, 5.5], [1.3, 7.0], [1.1, 8.5], [0.9, 9.5], [0.7, 10.5],
+    [0.5, 11.2], [0.3, 11.8], [0.15, 12.2], [0.0, 12.5]
+  ];
+  const towerSpireLatheGeo = _makeLatheProfile(THREE, towerSpireProfilePts, 10);
+  addRingInst('BiomeModularTowers', 'modular_tower', towerSpireLatheGeo, makeMat(pal.tower, 0.76, 0.18), 30, 56, 98, 6.2, 0.85, 1.35);
   addRingInst('BiomeTransitInfra', 'transit_infra', new THREE.TorusGeometry(3.8, 0.45, 6, 16, Math.PI), makeMat(pal.transit, 0.74, 0.22), 12, 48, 86, 0.4, 0.9, 1.2);
-  addRingInst('BiomeEnterableInteriors', 'enterable_interior', new THREE.BoxGeometry(5.2, 3.6, 4.4), makeMat(pal.interior, 0.68, 0.15), 12, 44, 72, 1.8, 0.9, 1.1);
-  addRingInst('BiomeHeroStoryProps', 'hero_story_prop', new THREE.CylinderGeometry(0.55, 0.75, 2.2, 8), makeMat(pal.prop, 0.45, 0.45, pal.accent, 0.35), 24, 34, 68, 1.1, 0.85, 1.2);
+  const interiorProfilePts = [
+    [0.0, 0.0], [2.2, 0.0], [2.4, 0.4], [2.3, 0.8], [2.0, 1.2],
+    [1.8, 1.8], [1.5, 2.4], [1.2, 2.8], [0.8, 3.2], [0.4, 3.5], [0.0, 3.6]
+  ];
+  const interiorLatheGeo = _makeLatheProfile(THREE, interiorProfilePts, 10);
+  addRingInst('BiomeEnterableInteriors', 'enterable_interior', interiorLatheGeo, makeMat(pal.interior, 0.68, 0.15), 12, 44, 72, 1.8, 0.9, 1.1);
+  const brazierProfilePts = [
+    [0.0, 0.0], [0.65, 0.0], [0.70, 0.15], [0.55, 0.3], [0.50, 0.5],
+    [0.45, 0.8], [0.50, 1.0], [0.55, 1.2], [0.60, 1.4], [0.65, 1.6],
+    [0.60, 1.8], [0.50, 1.95], [0.35, 2.1], [0.15, 2.15], [0.0, 2.2]
+  ];
+  const brazierLatheGeo = _makeLatheProfile(THREE, brazierProfilePts, 10);
+  addRingInst('BiomeHeroStoryProps', 'hero_story_prop', brazierLatheGeo, makeMat(pal.prop, 0.45, 0.45, pal.accent, 0.35), 24, 34, 68, 1.1, 0.85, 1.2);
   addRingInst('BiomeInteractiveStations', 'interactive_prop', new THREE.OctahedronGeometry(0.42, 1), makeMat(pal.accent, 0.28, 0.55, pal.accent, 0.75), 36, 26, 74, 1.3, 0.9, 1.1);
   // 6 distinct instanced street-clutter types (660 real rendered clutter instances in 6 draw calls)
   const clutterGeos = [
-    new THREE.BoxGeometry(0.85, 0.75, 0.85),
-    new THREE.CylinderGeometry(0.24, 0.32, 1.6, 7),
-    new THREE.ConeGeometry(0.45, 1.1, 6),
-    new THREE.DodecahedronGeometry(0.48, 0),
-    new THREE.CylinderGeometry(0.38, 0.38, 0.95, 8),
-    new THREE.BoxGeometry(1.3, 0.48, 0.45),
+    new THREE.IcosahedronGeometry(0.48, 1),
+    new THREE.DodecahedronGeometry(0.42, 1),
+    new THREE.OctahedronGeometry(0.5, 1),
+    new THREE.TetrahedronGeometry(0.52, 1),
+    new THREE.IcosahedronGeometry(0.38, 1),
+    new THREE.DodecahedronGeometry(0.55, 1),
   ];
   clutterGeos.forEach((cg, gi) => {
     addRingInst('BiomeStreetClutter_' + gi, 'street_clutter', cg, makeMat(pal.clutter, 0.82, 0.14), 115, 32, 92, 0.42, 0.75, 1.25);
   });
   addRingInst('BiomeAmbientWildlife', 'ambient_wildlife', new THREE.ConeGeometry(0.26, 0.85, 5), makeMat(pal.accent, 0.35, 0.3, pal.accent, 0.55), 18, 22, 66, 16.0, 0.8, 1.2);
-  addRingInst('BiomeAmbientTraffic', 'ambient_traffic', new THREE.BoxGeometry(1.9, 0.75, 3.6), makeMat(pal.tower, 0.35, 0.55, pal.accent, 0.4), 12, 42, 82, 1.1, 0.9, 1.15);
+  const trafficProfilePts = [
+    [0.0, 0.0], [0.8, 0.0], [0.9, 0.15], [0.85, 0.3], [0.7, 0.5],
+    [0.5, 0.65], [0.3, 0.72], [0.1, 0.75], [0.0, 0.75]
+  ];
+  const trafficLatheGeo = _makeLatheProfile(THREE, trafficProfilePts, 8);
+  addRingInst('BiomeAmbientTraffic', 'ambient_traffic', trafficLatheGeo, makeMat(pal.tower, 0.35, 0.55, pal.accent, 0.4), 12, 42, 82, 1.1, 0.9, 1.15);
   // Volumetric light shafts + reflective rainwater/spring puddle basin
   const beamMat = new THREE.MeshBasicMaterial({ color: pal.beam, transparent: true, opacity: 0.045, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
   addRingInst('BiomeVolumetricLights', 'volumetric_light', new THREE.CylinderGeometry(1.1, 5.2, 26, 10, 1, true), beamMat, 4, 24, 58, 13.0, 1.0, 1.0);

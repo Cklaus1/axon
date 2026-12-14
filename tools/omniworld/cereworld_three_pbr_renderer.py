@@ -2095,9 +2095,9 @@ if (_initWorldId === 'aethergate_frontier') {
 }
 if (_initWorldId === 'zen_sanctuary') {
   window.__cereZenGlbMounted = { pagoda: false, torii: false };
-  addBoxCollider(0, -22, 4.4, 4.4, 0, 'zen_pagoda', 'zen_sanctuary');
-  addCircleCollider(-2.85, -11.5, 0.65, 'zen_torii_l', 'zen_sanctuary');
-  addCircleCollider(2.85, -11.5, 0.65, 'zen_torii_r', 'zen_sanctuary');
+  addBoxCollider(0, -22, 4.4, 4.4, 0, 'zen_pagoda', 'zen_historical');
+  addCircleCollider(-2.85, -11.5, 0.65, 'zen_torii_l', 'zen_historical');
+  addCircleCollider(2.85, -11.5, 0.65, 'zen_torii_r', 'zen_historical');
   if (typeof gltfLoader !== 'undefined') {
     gltfLoader.load('/v1/media/files/zen_pagoda_shrine_3d.glb', (gltf) => {
       const m = gltf.scene; const b = new THREE.Box3().setFromObject(m);
@@ -2312,6 +2312,33 @@ window.closeProximityPortrait = function(){
 let yaw = 0.08, pitch = 0.24, dist = 12.8;
 let target = [0, 1.45, 0.6], goalTarget = [0, 1.45, 0.6];
 let autoOrbit = false;
+let _lastManualOrbitMs = 0;
+// Per-mesh Geometry Craft & Anti-Blocky Audit helper (defaults to live scene)
+window.__cereGeometryCraftAudit = function(sceneArg){
+  const sc = sceneArg || (typeof scene !== 'undefined' ? scene : null);
+  const counts = { total: 0, box12: 0, instancedBox: 0, lowPolyPrim: 0, glbOrSculpted: 0, blocky_pct: 0, sculpted_pct: 0 };
+  if (!sc || typeof sc.traverse !== 'function') return counts;
+  sc.traverse((obj) => {
+    if (!obj || !obj.isMesh || !obj.visible || !obj.geometry) return;
+    const g = obj.geometry;
+    const gtype = g.type || 'BufferGeometry';
+    const tris = g.index ? Math.round(g.index.count / 3)
+      : (g.attributes && g.attributes.position ? Math.round(g.attributes.position.count / 3) : 0);
+    counts.total++;
+    if (gtype === 'BoxGeometry' || tris <= 12) {
+      if (obj.isInstancedMesh) counts.instancedBox++;
+      else counts.box12++;
+    } else if (tris < 120 && /Cylinder|Cone|Sphere|Plane|Torus/.test(gtype)) {
+      counts.lowPolyPrim++;
+    } else {
+      counts.glbOrSculpted++;
+    }
+  });
+  counts.blocky_pct = counts.total > 0 ? +(100 * (counts.box12 + counts.instancedBox) / counts.total).toFixed(1) : 0;
+  counts.sculpted_pct = counts.total > 0 ? +(100 * counts.glbOrSculpted / counts.total).toFixed(1) : 0;
+  return counts;
+};
+
 const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
@@ -2689,10 +2716,96 @@ function _collectSolidAvatars(skipId){
       list.push({ id, x: g.position.x, z: g.position.z, r: 0.56 });
     }
   }
+  if (typeof _wave2GlbGroup !== 'undefined' && _wave2GlbGroup) {
+    for (let i = 0; i < _wave2GlbGroup.children.length; i++) {
+      const wg = _wave2GlbGroup.children[i];
+      if (!wg || !wg.visible || !wg.userData) continue;
+      const ak = wg.userData.assetKind;
+      if (ak !== 'npc' && ak !== 'boss') continue;
+      const id = 'wave2_av_' + i;
+      if (id === skipId) continue;
+      list.push({ id, x: wg.position.x, z: wg.position.z, r: ak === 'boss' ? 0.82 : 0.54 });
+    }
+  }
   if (skipId && skipId !== 'player' && typeof drivingEnt !== 'undefined' && !drivingEnt && typeof playerX === 'number') {
     list.push({ id: 'player', x: playerX, z: playerZ, r: 0.50 });
   }
   return list;
+}
+
+let dynamicBiomeColliders = [];
+const _SKIP_COLLIDER_RE = /road|floor|ground|asphalt|track|lane|line|ring|pond|water|river|sky|rain|steam|cloud|petal|bridge|arch|torii|gate|canopy|light|glow|beacon|puddle|beam|shaft|holo|crowd|spinner|traffic|wildlife|fog|star|curb|dash|grass|sand|snow|carpet|dais|stage|plaza|shadow|smoke|flame|spark|vfx|particle/i;
+
+function _rebuildDynamicBiomeColliders(){
+  dynamicBiomeColliders = [];
+  if (typeof scene === 'undefined' || !scene) return 0;
+  scene.updateMatrixWorld(true);
+  const roots = [];
+  const bRoot = scene.getObjectByName('CereWorldBiome_' + activeBiomeTheme);
+  if (bRoot) roots.push(bRoot);
+  if (typeof _wave2GlbGroup !== 'undefined' && _wave2GlbGroup) roots.push(_wave2GlbGroup);
+
+  const tmpBox = new THREE.Box3();
+  const tmpSz = new THREE.Vector3();
+  const tmpCtr = new THREE.Vector3();
+  const tmpMat = new THREE.Matrix4();
+  const spawnX = 0, spawnZ = 8;
+
+  const tryAddBox = (cx, cz, hw, hd, tag) => {
+    if (!isFinite(cx) || !isFinite(cz) || !isFinite(hw) || !isFinite(hd)) return;
+    if (hw < 0.25 || hd < 0.25 || hw > 22 || hd > 22) return;
+    if (Math.abs(cx) > 74 || Math.abs(cz) > 74) return;
+    // Never trap the player spawn point or initial plaza center
+    if (Math.abs(spawnX - cx) < hw + 1.15 && Math.abs(spawnZ - cz) < hd + 1.15) return;
+    if (Math.abs(playerX - cx) < hw + 0.55 && Math.abs(playerZ - cz) < hd + 0.55) return;
+    dynamicBiomeColliders.push({ kind: 'obb', x: cx, z: cz, hw, hd, rotY: 0, r: Math.hypot(hw, hd), tag: tag || 'biome_bldg' });
+  };
+
+  for (const rt of roots) {
+    // 1. Named solid top-level building/landmark/vehicle groups (not walkable arches/floors/NPCs)
+    for (const ch of (rt.children || [])) {
+      if (!ch || !ch.visible) continue;
+      const nm = String(ch.name || '');
+      const kind = String((ch.userData && ch.userData.assetKind) || '');
+      if (kind === 'npc' || kind === 'boss') continue; // handled as avatars
+      if (ch.userData && ch.userData.walkable) continue;
+      if (_SKIP_COLLIDER_RE.test(nm)) continue;
+
+      if (ch.isInstancedMesh && ch.geometry) {
+        // Extract world-space bounds for each solid instanced building/tower/shop/pillar
+        if (!ch.geometry.boundingBox) ch.geometry.computeBoundingBox();
+        const gb = ch.geometry.boundingBox;
+        if (!gb) continue;
+        const gSz = gb.getSize(new THREE.Vector3());
+        if (gSz.y < 0.5) continue;
+        const cnt = Math.min(ch.count || 0, 120);
+        for (let i = 0; i < cnt; i++) {
+          ch.getMatrixAt(i, tmpMat);
+          tmpMat.premultiply(ch.matrixWorld);
+          tmpBox.copy(gb).applyMatrix4(tmpMat);
+          tmpBox.getSize(tmpSz);
+          tmpBox.getCenter(tmpCtr);
+          const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(tmpCtr.x, tmpCtr.z) : 0;
+          if (tmpBox.min.y > gy + 2.2 || tmpBox.max.y < gy + 0.45) continue;
+          if (tmpSz.y < 0.65 || tmpSz.x < 0.5 || tmpSz.z < 0.5) continue;
+          tryAddBox(tmpCtr.x, tmpCtr.z, tmpSz.x * 0.46, tmpSz.z * 0.46, nm || 'inst_bldg');
+        }
+        continue;
+      }
+
+      tmpBox.setFromObject(ch);
+      if (tmpBox.isEmpty()) continue;
+      tmpBox.getSize(tmpSz);
+      tmpBox.getCenter(tmpCtr);
+      const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(tmpCtr.x, tmpCtr.z) : 0;
+      // Skip overhead bridges/signs, flat ground planes, or massive biome-wide containers
+      if (tmpBox.min.y > gy + 2.2 || tmpBox.max.y < gy + 0.45) continue;
+      if (tmpSz.y < 0.65 || tmpSz.x > 42 || tmpSz.z > 42) continue;
+      // If it's a compound group (like a shop with walls or building cluster), register solid footprint
+      tryAddBox(tmpCtr.x, tmpCtr.z, tmpSz.x * 0.46, tmpSz.z * 0.46, nm || kind || 'biome_bldg');
+    }
+  }
+  return dynamicBiomeColliders.length;
 }
 
 function resolveWorldCollisions(nx, nz, entityRadius, skipId){
@@ -2710,6 +2823,13 @@ function resolveWorldCollisions(nx, nz, entityRadius, skipId){
         [rx, rz] = _pushOutObb(rx, rz, col.x, col.z, col.hw, col.hd, col.rotY, er);
       } else {
         [rx, rz] = _pushOutCircle(rx, rz, col.x, col.z, col.r || 0.72, er);
+      }
+    }
+    for (const dcol of dynamicBiomeColliders) {
+      if (dcol.kind === 'obb') {
+        [rx, rz] = _pushOutObb(rx, rz, dcol.x, dcol.z, dcol.hw, dcol.hd, dcol.rotY || 0, er);
+      } else {
+        [rx, rz] = _pushOutCircle(rx, rz, dcol.x, dcol.z, dcol.r || 0.72, er);
       }
     }
     if (typeof spawned !== 'undefined') {
@@ -2773,14 +2893,22 @@ window.__cereCollisionProbe = function(){
   const [rcx, rcz] = resolveWorldCollisions(colX, colZ, 0.48, 'probe');
   const [rbx, rbz] = resolveWorldCollisions(-20.5, -14.5, 0.48, 'probe');
   const [rax, raz] = resolveWorldCollisions(melActor.x, melActor.z, 0.48, 'probe');
+  let testDynamicBldgBlocked = true;
+  if (dynamicBiomeColliders.length > 0) {
+    const dc = dynamicBiomeColliders[0];
+    const [rdx, rdz] = resolveWorldCollisions(dc.x, dc.z, 0.48, 'probe');
+    testDynamicBldgBlocked = Math.hypot(rdx - dc.x, rdz - dc.z) >= Math.min(dc.hw || 0.5, dc.hd || 0.5) * 0.85;
+  }
   return {
     staticCount: staticColliders.length,
     activeBiomeCount: activeCount,
+    dynamicBiomeCount: dynamicBiomeColliders.length,
     spawnedCount: typeof spawned !== 'undefined' ? spawned.length : 0,
     avatarCount: avs.length,
     stackedAvatarPairs: stacked,
     testColumnBlocked: Math.hypot(rcx - colX, rcz - colZ) >= 1.1,
     testBuildingBlocked: Math.hypot(rbx + 20.5, rbz + 14.5) >= 2.8,
+    testDynamicBuildingBlocked: testDynamicBldgBlocked,
     testAvatarBlocked: Math.hypot(rax - melActor.x, raz - melActor.z) >= 0.95,
   };
 };
@@ -2795,6 +2923,16 @@ function avoidCameraOcclusion(camPos, lookAt){
       const push = (col.r + 1.25) / Math.max(0.05, d);
       out.x = col.x + dx * push;
       out.z = col.z + dz * push;
+    }
+  }
+  for (const dcol of dynamicBiomeColliders) {
+    const dx = out.x - dcol.x, dz = out.z - dcol.z;
+    const d = Math.hypot(dx, dz);
+    const rad = Math.max(dcol.hw || 0.8, dcol.hd || 0.8);
+    if (d < rad + 0.85 && out.y < 5.8) {
+      const push = (rad + 0.95) / Math.max(0.05, d);
+      out.x = dcol.x + dx * push;
+      out.z = dcol.z + dz * push;
     }
   }
   const gh = groundHeightAt(out.x, out.z) + 0.85;
@@ -3264,6 +3402,7 @@ window.addEventListener('pointermove', (e) => {
   yaw -= (e.clientX - lx) * 0.0065;
   pitch = Math.max(0.06, Math.min(1.15, pitch + (e.clientY - ly) * 0.0055));
   lx = e.clientX; ly = e.clientY;
+  _lastManualOrbitMs = performance.now();
 });
 C.addEventListener('wheel', (e) => { dist = Math.max(3.2, Math.min(44, dist + e.deltaY * 0.01)); }, { passive: true });
 window.addEventListener('keydown', (e) => {
@@ -3289,6 +3428,7 @@ window.addEventListener('keydown', (e) => {
   if (k === '1') { window.rpgFight('sanctum_wraith', 'basic_strike'); return; }
   if (k === '2') { window.rpgFight('sanctum_wraith', 'aether_slash'); return; }
   if (k === '3') { window.rpgFight('sanctum_wraith', 'emerald_mend'); return; }
+  if (k === 'r' && !editMode) { _lastManualOrbitMs = 0; yaw = (drivingEnt ? drivingEnt.rotY : playerRotY) + Math.PI; pitch = 0.24; return; }
   if (k === ' ' && !drivingEnt) { if (window.__cereAaaSystems) window.__cereAaaSystems.triggerTraversalJump(); window.triggerDodgeRoll(); return; }
   if ((k === 'f' || k === 'escape') && drivingEnt) { window.exitVehicle(); return; }
   if (k === 'tab') { e.preventDefault(); window.toggleEditMode(); return; }
@@ -4975,14 +5115,21 @@ function _mountWave2GlbForWorld(worldId){
           }
         });
         holder.add(root);
-        // Wave 4: hide procedural altar when sculpted catacomb_altar_3d.glb loads
+        // Hide overlapping procedural placeholders when sculpted Wave 2 GLBs load
         if (spec.glb === "catacomb_altar_3d.glb") {
           const procedural = scene.getObjectByName("CatacombProceduralAltar");
           if (procedural) procedural.visible = false;
+        } else if (spec.glb === "kuro_ramen_kiosk_3d.glb") {
+          const pr = scene.getObjectByName("KuroMidnightRamen");
+          if (pr) pr.visible = false;
+        } else if (spec.glb === "speedway_pit_garage_3d.glb") {
+          const sp = scene.getObjectByName("SpeedwayProceduralPits");
+          if (sp) sp.visible = false;
         }
         // Wave 4: apply procedural PBR maps to all loaded static Wave 2 GLBs
         ensureScenePbrMaps(THREE, root, activeBiomeTheme);
         markLoaded();
+        _rebuildDynamicBiomeColliders();
       }, undefined, () => { /* GLB still building; procedural biome mesh stays visible */ });
     }
   });
@@ -5207,7 +5354,8 @@ window.switchWorldBiome = function(themeId){
     }
   }
   // Wave 4: post-mount settle timer to catch async-loaded static buildings/props/pedestals
-  setTimeout(() => ensureScenePbrMaps(THREE, scene, activeBiomeTheme), 1200);
+  _rebuildDynamicBiomeColliders();
+  setTimeout(() => { ensureScenePbrMaps(THREE, scene, activeBiomeTheme); _rebuildDynamicBiomeColliders(); }, 1200);
   return info;
 };
 window.switchWorldBiome(activeBiomeTheme);
@@ -5696,6 +5844,7 @@ function _pollGamepad(dt){
   if (rx || ry) {
     yaw -= rx * 2.1 * dt;
     pitch = Math.max(0.06, Math.min(1.15, pitch + ry * 1.4 * dt));
+    _lastManualOrbitMs = performance.now();
   }
   touchMoveX = lx; touchMoveY = ly;
   const pressed = i => !!(gp.buttons[i] && gp.buttons[i].pressed);
@@ -6040,11 +6189,27 @@ function animate(now){
       const spd = 6.2;
       const [nx, nz] = resolveWorldCollisions(playerX + (mvX / mvLen) * spd * dt, playerZ + (mvZ / mvLen) * spd * dt);
       playerX = nx; playerZ = nz;
-      playerRotY = Math.atan2(mvX, mvZ);
+      const tgtRotY = Math.atan2(mvX, mvZ);
+      let rd = tgtRotY - playerRotY;
+      while (rd > Math.PI) rd -= Math.PI * 2;
+      while (rd < -Math.PI) rd += Math.PI * 2;
+      playerRotY += rd * Math.min(1, dt * 12.0);
+      // Auto-follow camera behind moving character (Zelda/Elden Ring style: pauses during manual orbit, never whips on S)
+      if (!autoOrbit && !editMode && (performance.now() - _lastManualOrbitMs > 1100)) {
+        const dotFwd = (mvX / mvLen) * fwdX + (mvZ / mvLen) * fwdZ;
+        if (dotFwd > -0.65) {
+          const wantYaw = playerRotY + Math.PI;
+          let dYaw = wantYaw - yaw;
+          while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+          while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+          yaw += dYaw * Math.min(1, dt * 2.8);
+        }
+      }
       playerStridePhase += dt * 10.5;
       const half = Math.floor(playerStridePhase / Math.PI);
       if (half !== lastStepHalf) { lastStepHalf = half; playFootstep(); }
-      goalTarget = [playerX, groundHeightAt(playerX, playerZ) + 1.4, playerZ];
+      const la = 0.65;
+      goalTarget = [playerX + (mvX / mvLen) * la, groundHeightAt(playerX, playerZ) + 1.4, playerZ + (mvZ / mvLen) * la];
     }
     const targetPy = groundHeightAt(playerX, playerZ);
     if (playerVy !== 0 || playerY > targetPy + 0.04) {
