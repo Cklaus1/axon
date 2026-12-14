@@ -739,6 +739,309 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "centered, "
         "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
     ),
+},
+{
+    "id": "neon_megatower_3d",
+    "kind": "landmark",
+    "target_height": 26.0,
+    "target_tris": 12000,
+    "seed": 7101,
+    "back_rgb": (28, 30, 44),
+    "hair_rgb": (255, 64, 196),
+    "roughness": 0.34,
+    "metallic": 0.72,
+    "prompt": (
+        "Cyberpunk AAA neon megatower skyscraper structure, front elevation, "
+        "Blade Runner 2049 and Cyberpunk 2077 art direction, "
+        "towering dark chrome-alloy arcology spire with stacked setback tiers, "
+        "giant glowing magenta holographic advertisement panels and cyan neon strip lighting, "
+        "cantilevered sky-lobby rings with glass observation decks, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "neon_cyber_clinic_3d",
+    "kind": "landmark",
+    "target_height": 7.2,
+    "target_tris": 12000,
+    "seed": 7102,
+    "back_rgb": (232, 236, 240),
+    "hair_rgb": (0, 229, 255),
+    "roughness": 0.42,
+    "metallic": 0.55,
+    "prompt": (
+        "Futuristic AAA cyberpunk street clinic storefront building, front elevation, "
+        "massive white panelled modular facade with brushed titanium trim, "
+        "huge glowing cyan cross medical hologram sign, "
+        "sliding glass entrance with internal scan-room light spill, "
+        "rooftop HVAC cluster with neon piping, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "neon_street_arch_3d",
+    "kind": "landmark",
+    "target_height": 8.5,
+    "target_tris": 10000,
+    "seed": 7103,
+    "back_rgb": (36, 38, 52),
+    "hair_rgb": (157, 78, 255),
+    "roughness": 0.38,
+    "metallic": 0.80,
+    "prompt": (
+        "Cyberpunk AAA neon street arch gateway structure, front elevation, "
+        "wide roadway-spanning gantry arch of dark gunmetal plating, "
+        "dual vertical violet neon light columns with animated glyph strips, "
+        "overhead cable trusses and hanging holographic marker beacons, "
+        "graffiti-etched maintenance panels at the base, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "zen_machiya_teahouse_3d",
+    "kind": "landmark",
+    "target_height": 5.8,
+    "target_tris": 12000,
+    "seed": 7201,
+    "back_rgb": (112, 78, 56),
+    "hair_rgb": (255, 179, 203),
+    "roughness": 0.74,
+    "metallic": 0.04,
+    "prompt": (
+        "Traditional AAA Japanese wooden machiya teahouse building, front elevation, "
+        "Ghost of Tsushima and Sekiro art direction, "
+        "weathered dark cedar timber frame with plaster infill walls, "
+        "sweeping kawara tile hip roof with carved bargeboards, "
+        "sliding shoji paper screens and lattice wooden engawa porch, "
+        "hanging paper lanterns at the entry, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "zen_stone_lantern_3d",
+    "kind": "landmark",
+    "target_height": 2.4,
+    "target_tris": 8000,
+    "seed": 7202,
+    "back_rgb": (148, 146, 140),
+    "hair_rgb": (255, 196, 110),
+    "roughness": 0.86,
+    "metallic": 0.02,
+    "prompt": (
+        "Traditional AAA Japanese stone garden lantern toro structure, front elevation, "
+        "carved weathered granite with moss-lichen weathering in the crevices, "
+        "hexagonal chunuro fire chamber with warm glowing amber candle light inside, "
+        "curved lotus-roof cap with carved dragon finial, "
+        "octagonal stepped base plinth, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "zen_sakura_tree_3d",
+    "kind": "landmark",
+    "target_height": 8.2,
+    "target_tris": 10000,
+    "seed": 7203,
+    "back_rgb": (94, 70, 58),
+    "hair_rgb": (255, 183, 213),
+    "roughness": 0.80,
+    "metallic": 0.00,
+    "prompt": (
+        "Stylized AAA sacred sakura cherry blossom tree, front elevation, "
+        "Genshin Impact and Zelda BotW art direction, "
+        "gnarled twisting dark branches with carved bark detail, "
+        "full voluminous canopy of layered pink blossom clusters with drifting petal accents, "
+        "flared root buttresses at the base, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "speedway_start_gantry_3d",
+    "kind": "landmark",
+    "target_height": 9.0,
+    "target_tris": 10000,
+    "seed": 7301,
+    "back_rgb": (48, 50, 58),
+    "hair_rgb": (255, 210, 60),
+    "roughness": 0.40,
+    "metallic": 0.68,
+    "prompt": (
+        "Racing AAA motorsport start-line gantry structure, front elevation, "
+        "Forza Horizon and Need for Speed art direction, "
+        "wide steel truss span painted matte charcoal with hazard-yellow chevrons, "
+        "illuminated starting-lights pod with red amber green matrix lamps, "
+        "side-mounted timing tower cabinets and sponsor sign plates, "
+        "bolted track-rail footing plates, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "speedway_grandstand_3d",
+    "kind": "landmark",
+    "target_height": 9.5,
+    "target_tris": 12000,
+    "seed": 7302,
+    "back_rgb": (222, 224, 228),
+    "hair_rgb": (255, 94, 58),
+    "roughness": 0.52,
+    "metallic": 0.35,
+    "prompt": (
+        "Racing AAA motorsport grandstand spectator structure, three-quarter elevation, "
+        "white precast concrete tiered seating ramps with steel railings, "
+        "cantilevered roof canopy on tubular steel columns, "
+        "orange-and-white barrier skirting and stair towers, "
+        "broadcast camera platforms and dugout bays at ground level, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "speedway_palm_tree_3d",
+    "kind": "landmark",
+    "target_height": 10.5,
+    "target_tris": 8000,
+    "seed": 7303,
+    "back_rgb": (128, 102, 76),
+    "hair_rgb": (96, 176, 82),
+    "roughness": 0.76,
+    "metallic": 0.00,
+    "prompt": (
+        "Stylized AAA coastal palm tree, front elevation, "
+        "Forza Horizon sunset-coast art direction, "
+        "tall segmented ringed trunk with carved fibrous bark, "
+        "crown of eight arching fronds with layered leaflet blades, "
+        "cluster of coconut husks at the crown, flared basal swell, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "catacomb_gothic_pillar_3d",
+    "kind": "landmark",
+    "target_height": 10.0,
+    "target_tris": 8000,
+    "seed": 7401,
+    "back_rgb": (88, 84, 92),
+    "hair_rgb": (120, 90, 160),
+    "roughness": 0.84,
+    "metallic": 0.08,
+    "prompt": (
+        "Dark fantasy AAA gothic catacomb stone pillar column, front elevation, "
+        "Dark Souls and Elden Ring art direction, "
+        "soaring clustered shaft of weathered grey limestone with carved rib mouldings, "
+        "crypt-keeper rune bands glowing faint violet in the chisel grooves, "
+        "cracked capital with skeletal gargoyle corbels, mossy plinth base, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "catacomb_ruined_arch_3d",
+    "kind": "landmark",
+    "target_height": 8.0,
+    "target_tris": 10000,
+    "seed": 7402,
+    "back_rgb": (96, 90, 86),
+    "hair_rgb": (180, 140, 90),
+    "roughness": 0.88,
+    "metallic": 0.05,
+    "prompt": (
+        "Dark fantasy AAA ruined gothic catacomb archway, front elevation, "
+        "lancemen-pointed stone arch of broken crypt masonry, "
+        "one collapsed jamb with rubble spill and exposed rebar-like root tendrils, "
+        "iron grave-gate hinge stubs and carved mourner relief frieze, "
+        "damp stone staining and lichen patches, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "catacomb_iron_brazier_3d",
+    "kind": "landmark",
+    "target_height": 2.3,
+    "target_tris": 8000,
+    "seed": 7403,
+    "back_rgb": (52, 48, 50),
+    "hair_rgb": (255, 148, 52),
+    "roughness": 0.56,
+    "metallic": 0.85,
+    "prompt": (
+        "Dark fantasy AAA wrought-iron catacomb brazier stand, front elevation, "
+        "triple-clawed tripod legs of blackened iron with riveted band joints, "
+        "soot-stained bowl cage holding glowing orange coals and rising ember shards, "
+        "skull-relief medallion on the central column knot, "
+        "weighted stone foot pads, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "fantasy_watchtower_3d",
+    "kind": "landmark",
+    "target_height": 14.0,
+    "target_tris": 12000,
+    "seed": 7501,
+    "back_rgb": (120, 116, 110),
+    "hair_rgb": (70, 110, 160),
+    "roughness": 0.70,
+    "metallic": 0.12,
+    "prompt": (
+        "Stylized AAA medieval fantasy frontier watchtower, front elevation, "
+        "Zelda Breath of the Wild and Dragon Age art direction, "
+        "tapered stone-and-timber tower with corbelled observation balcony, "
+        "steep blue-slate conical roof with weathervane spike, "
+        "external plank stair and rope railings, "
+        "hanging iron banner brackets and arrow-slit shutters, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "fantasy_oak_tree_3d",
+    "kind": "landmark",
+    "target_height": 9.0,
+    "target_tris": 10000,
+    "seed": 7502,
+    "back_rgb": (98, 76, 54),
+    "hair_rgb": (82, 140, 70),
+    "roughness": 0.82,
+    "metallic": 0.00,
+    "prompt": (
+        "Stylized AAA ancient fantasy oak tree, front elevation, "
+        "Genshin Impact and World of Warcraft art direction, "
+        "massive gnarled trunk with deep carved bark furrows and hollow knothole, "
+        "broad rounded canopy of layered lush green leaf clusters with golden light dappling, "
+        "exposed buttress roots and a mossy climbing vine, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "fantasy_stone_arch_3d",
+    "kind": "landmark",
+    "target_height": 7.5,
+    "target_tris": 10000,
+    "seed": 7503,
+    "back_rgb": (134, 128, 118),
+    "hair_rgb": (96, 150, 96),
+    "roughness": 0.78,
+    "metallic": 0.04,
+    "prompt": (
+        "Stylized AAA fantasy frontier stone arch monument, front elevation, "
+        "two weathered sandstone pillars with chiselled band courses, "
+        "semicircular keystone arch with carved hero-relief frieze, "
+        "vines trailing over the crown and lichen in the joints, "
+        "stepped rubble footings, "
+        "centered, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
 },]
 
 

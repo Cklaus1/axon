@@ -2728,47 +2728,82 @@ def evaluate_blocky_asset_quality_audit(
     world_id: str,
     geo_audit: dict[str, Any] | None,
     *,
-    max_blocky_pct: float = 25.0,
-    min_sculpted_pct: float = 15.0,
+    max_blocky_pct: float = 0.0,
+    min_sculpted_pct: float = 95.0,
 ) -> dict[str, Any]:
-    """Per-mesh anti-blocky geometry craft quality gate for WorldBench & 16-Dim AAA Scorecard."""
+    """Strict 0% Blocky Visible Assets AAA gate for WorldBench & 16-Dim AAA Scorecard.
+
+    Flat utility surfaces (ground/water/asphalt/sky/signage plaques/particle sprites) are
+    exempt from the blocky-asset gate: when ``asset_total`` / ``utilitySurfaces`` are provided
+    in the audit dict, the gate denominators are computed over placed 3D assets only
+    (``asset_total = total - utilitySurfaces``). Bare ``BoxGeometry`` (``box12 + instancedBox``)
+    AND procedural untextured primitive/lathe placeholders (``proceduralPlaceholders`` /
+    ``lowPolyPrim``) both count as blocky assets. Target: 0.0% blocky, >= 95.0% sculpted GLB.
+    """
     g = geo_audit if isinstance(geo_audit, dict) else {}
     total = int(g.get("total") or 0)
     box12 = int(g.get("box12") or 0)
     inst_box = int(g.get("instancedBox") or 0)
     low_prim = int(g.get("lowPolyPrim") or 0)
+    proc_prim = int(g.get("proceduralPlaceholders") or 0)
     sculpted = int(g.get("glbOrSculpted") or 0)
+    utility_surfaces = int(g.get("utilitySurfaces") or 0)
+
+    # Asset denominator: exclude flat utility surfaces when explicitly provided (backward compat: total)
+    declared_asset_total = int(g.get("asset_total") or 0)
+    asset_total = declared_asset_total if declared_asset_total > 0 else (
+        total - utility_surfaces if utility_surfaces > 0 and total - utility_surfaces > 0 else total
+    )
+
+    blocky_assets = box12 + inst_box + (proc_prim if proc_prim > 0 else low_prim)
+    blocky_asset_pct = float(g.get("blocky_asset_pct")) if g.get("blocky_asset_pct") is not None else (
+        round(100.0 * blocky_assets / max(1, asset_total), 1) if asset_total > 0 else 0.0
+    )
+    sculpted_glb_asset_pct = float(g.get("sculpted_glb_asset_pct")) if g.get("sculpted_glb_asset_pct") is not None else (
+        round(100.0 * sculpted / max(1, asset_total), 1) if asset_total > 0 else 0.0
+    )
+
+    # Backward-compatible fields (denominator = all meshes including utility surfaces)
     blocky_pct = float(g.get("blocky_pct")) if g.get("blocky_pct") is not None else (
         round(100.0 * (box12 + inst_box) / max(1, total), 1) if total > 0 else 0.0
     )
     sculpted_pct = float(g.get("sculpted_pct")) if g.get("sculpted_pct") is not None else (
         round(100.0 * sculpted / max(1, total), 1) if total > 0 else 0.0
     )
-    # Score 0-100: 100 when blocky_pct <= 15% and sculpted_pct >= 25%; steep penalty for bare 12-tri boxes
-    blocky_score = max(0.0, min(100.0, 100.0 - max(0.0, blocky_pct - 12.0) * 1.65))
-    sculpt_score = max(0.0, min(100.0, (sculpted_pct / 25.0) * 100.0))
-    craft_quality_100 = round(0.65 * blocky_score + 0.35 * sculpt_score, 1) if total > 0 else 0.0
+
+    # Strict AAA score: 100 ONLY when blocky_asset_pct == 0.0 and sculpted_glb_asset_pct >= 95.0
+    blocky_score = max(0.0, 100.0 - blocky_asset_pct * 3.0)
+    sculpt_score = min(100.0, (sculpted_glb_asset_pct / 95.0) * 100.0)
+    craft_quality_100 = round(0.65 * blocky_score + 0.35 * sculpt_score, 1) if asset_total > 0 else 0.0
 
     defects: list[str] = []
-    if total > 0:
-        if blocky_pct > max_blocky_pct:
+    if asset_total > 0:
+        if blocky_asset_pct > max_blocky_pct:
             defects.append(
-                f"{world_id}: blocky_primitive_mesh_pct={blocky_pct:.1f}% > {max_blocky_pct:.0f}% "
-                f"({box12} bare 12-tri BoxGeometry + {inst_box} instanced boxes out of {total} meshes)"
+                f"{world_id}: blocky_asset_pct={blocky_asset_pct:.1f}% > {max_blocky_pct:.0f}% strict AAA 0%-blocky standard "
+                f"({box12} bare 12-tri BoxGeometry + {inst_box} instanced boxes + "
+                f"{proc_prim if proc_prim > 0 else low_prim} procedural primitive/lathe placeholders out of {asset_total} placed 3D assets"
+                + (f" ({utility_surfaces} flat utility surfaces excluded)" if utility_surfaces > 0 else "")
+                + ")"
             )
-        if sculpted_pct < min_sculpted_pct:
+        if sculpted_glb_asset_pct < min_sculpted_pct:
             defects.append(
-                f"{world_id}: sculpted_mesh_pct={sculpted_pct:.1f}% < {min_sculpted_pct:.0f}% "
-                f"({sculpted}/{total} sculpted GLB/compound meshes)"
+                f"{world_id}: sculpted_glb_asset_pct={sculpted_glb_asset_pct:.1f}% < {min_sculpted_pct:.0f}% "
+                f"({sculpted}/{asset_total} placed 3D assets are sculpted GLB/compound meshes)"
             )
     return {
-        "gate_pass": len(defects) == 0 if total > 0 else False,
+        "gate_pass": len(defects) == 0 if asset_total > 0 else False,
         "world_id": world_id,
         "total_meshes": total,
+        "asset_total": asset_total,
+        "utility_surface_meshes": utility_surfaces,
         "box12_meshes": box12,
         "instanced_box_meshes": inst_box,
         "low_poly_primitive_meshes": low_prim,
+        "procedural_placeholder_meshes": proc_prim if proc_prim > 0 else low_prim,
         "sculpted_or_glb_meshes": sculpted,
+        "blocky_asset_pct": round(blocky_asset_pct, 1),
+        "sculpted_glb_asset_pct": round(sculpted_glb_asset_pct, 1),
         "blocky_primitive_mesh_pct": round(blocky_pct, 1),
         "sculpted_mesh_pct": round(sculpted_pct, 1),
         "craft_quality_100": craft_quality_100,
@@ -3294,18 +3329,22 @@ def run_self_test() -> dict[str, Any]:
         and any("pale skin" in d or "bald-from-behind" in d for d in ap_bad["defects"])
     )
 
-    # 15. Per-mesh blocky-asset craft quality gate: 65.5% boxy scene fails, AAA sculpted scene passes
+    # 15. Strict 0% Blocky Visible Assets AAA gate: any blocky % fails, 0% blocky + 96% sculpted GLB passes
     blk_bad = evaluate_blocky_asset_quality_audit(
         "neon_harbor",
-        {"total": 281, "box12": 177, "instancedBox": 7, "lowPolyPrim": 77, "glbOrSculpted": 20},
+        {"total": 100, "box12": 6, "instancedBox": 4, "lowPolyPrim": 0, "glbOrSculpted": 80},
     )
     blk_good = evaluate_blocky_asset_quality_audit(
         "neon_harbor",
-        {"total": 120, "box12": 10, "instancedBox": 4, "lowPolyPrim": 18, "glbOrSculpted": 88},
+        {"total": 115, "utilitySurfaces": 15, "asset_total": 100,
+         "box12": 0, "instancedBox": 0, "lowPolyPrim": 0, "glbOrSculpted": 96},
     )
     checks["blocky_asset_quality_gate_ok"] = (
-        (not blk_bad["gate_pass"]) and blk_bad["craft_quality_100"] < 45.0 and len(blk_bad["defects"]) >= 2
-        and blk_good["gate_pass"] and blk_good["craft_quality_100"] >= 90.0
+        blk_bad["gate_pass"] is False
+        and blk_bad["blocky_asset_pct"] == 10.0
+        and blk_good["gate_pass"] is True
+        and blk_good["blocky_asset_pct"] == 0.0
+        and blk_good["craft_quality_100"] >= 99.0
     )
 
     wrong = sum(1 for v in checks.values() if not v)
