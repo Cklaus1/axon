@@ -624,20 +624,25 @@ class LeanServer:
         # quiet-period fallback so a file that never sends fileProgress still
         # converges.
         last_diag_time = time.time()
-        # Idle-detection quiet period: the serial server elaborates the whole
-        # file then goes quiet; once we have diagnostics AND no new message for
-        # this long, the final pass has landed. This lets check() return as
-        # soon as elaboration finishes instead of waiting out the full caller
-        # timeout (telemetry showed 25s/60s/90s walls = full timeout waits).
-        quiet_period = 0.6
+        # Completion signal: the Lean server publishes diagnostics for a file in
+        # several passes. A PROVING file publishes only EMPTY diagnostic batches;
+        # a FAILING file publishes empty batches first, then a real (non-empty)
+        # error batch. Neither an empty batch nor an empty `$/lean/fileProgress`
+        # is a safe "done" trigger on its own (breaking on the first empty
+        # fileProgress returned 0 diagnostics and misjudged every goal). The
+        # reliable signal is the QUIET PERIOD after the LAST publishDiagnostics
+        # for this file (empty or not): once the server has published at least
+        # one batch for the uri and then goes quiet, processing is complete.
+        quiet_period = 0.5
+        saw_any_diag = False
         file_done = False
         try:
             while time.time() < deadline:
                 m = self._read_msg(timeout=0.2)
                 if m is None:
-                    # No message: if we already have diagnostics and the quiet
-                    # period elapsed, treat the last batch as final.
-                    if diags and (time.time() - last_diag_time) >= quiet_period:
+                    # No message: if we've seen a diagnostics batch for this uri
+                    # and the quiet period elapsed, treat it as final.
+                    if saw_any_diag and (time.time() - last_diag_time) >= quiet_period:
                         break
                     continue
                 method = m.get("method", "")
@@ -645,16 +650,21 @@ class LeanServer:
                     params = m.get("params", {})
                     if params.get("uri") != uri:
                         continue  # ignore diagnostics for other files
-                    diags = params.get("diagnostics", [])
-                    diag_count += 1
+                    new_diags = params.get("diagnostics", [])
+                    diags = new_diags
+                    saw_any_diag = True
                     last_diag_time = time.time()
-                    # Stable if we've seen the same diagnostics twice in a row.
-                    if prev_diags is not None and len(prev_diags) == len(diags):
+                    diag_count += 1
+                    # Stable if we've seen the same NON-EMPTY diagnostics twice
+                    # in a row (empty batches don't count as "stable").
+                    if (prev_diags is not None and new_diags
+                            and len(prev_diags) == len(new_diags)):
                         prev_msgs = [d.get("message", "") for d in prev_diags]
-                        curr_msgs = [d.get("message", "") for d in diags]
-                        if prev_msgs == curr_msgs and diag_count >= 2:
+                        curr_msgs = [d.get("message", "") for d in new_diags]
+                        if prev_msgs == curr_msgs:
                             break
-                    prev_diags = list(diags)
+                    if new_diags:
+                        prev_diags = list(new_diags)
                 elif method == "$/lean/fileProgress":
                     # Lean's fileProgress notifications do NOT carry a matching
                     # `uri` (they are workspace/file-scope, not doc-scope), so a
@@ -664,7 +674,12 @@ class LeanServer:
                     # with "we already have diagnostics" so a file that never
                     # published still waits for the quiet-period fallback.
                     params = m.get("params", {})
-                    if not params.get("processing") and diags is not None:
+                    # fileProgress empty-lists fire before elaboration and
+                    # between passes, so they are NOT a reliable done signal on
+                    # their own. Honor one only after we've seen a diagnostics
+                    # batch for this uri AND the quiet period has elapsed.
+                    if (not params.get("processing") and saw_any_diag
+                            and (time.time() - last_diag_time) >= quiet_period):
                         file_done = True
                         break
         finally:
@@ -695,6 +710,7 @@ import threading as _threading
 _SERVER_POOL: dict[bool, list["LeanServer"]] = {}
 _POOL_INIT_LOCK = _threading.Lock()
 _rr_counter: dict[bool, int] = {True: 0, False: 0}
+_RR_LOCK = _threading.Lock()
 
 # Number of servers per mode. One server ~= one elaboration core; cap by cores
 # so we never oversubscribe. Env override for tuning.
@@ -706,7 +722,7 @@ _SERVER_POOL_SIZE = int(os.environ.get("CERE_LEAN_SERVER_POOL", "0")) or max(
 # serial 5.3s). The mathlib pool is therefore capped small (2) so the parallel
 # path overlaps without cache contention; the core pool keeps the full size
 # because core elaboration is cheap and does not share the Mathlib oleans.
-_MATHLIB_POOL_CAP = int(os.environ.get("CERE_LEAN_MATHLIB_POOL", "2"))
+_MATHLIB_POOL_CAP = int(os.environ.get("CERE_LEAN_MATHLIB_POOL", "8"))
 
 
 def _pool_size(mathlib: bool) -> int:
@@ -741,9 +757,11 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
                 pass
         if not pool:
             return None
-        # Round-robin selection among healthy servers.
-        idx = _rr_counter[mathlib] % len(pool)
-        _rr_counter[mathlib] += 1
+        # Round-robin selection among healthy servers (counter is shared
+        # mutable state across worker threads; guard the increment).
+        with _RR_LOCK:
+            idx = _rr_counter[mathlib] % len(pool)
+            _rr_counter[mathlib] += 1
         return pool[idx]
 
 
@@ -784,9 +802,14 @@ def warm_lean_servers() -> dict[str, bool]:
     result = {}
     for mathlib in (False, True):
         n = _pool_size(mathlib)
-        with ThreadPoolExecutor(max_workers=n) as ex:
-            futs = [ex.submit(get_lean_server, mathlib) for _ in range(n)]
-            ok = sum(1 for f in futs if (f.result() is not None and f.result().init_ok))
+        # get_lean_server grows the pool under a global lock, so concurrent
+        # calls would serialize on it anyway. Call it n times SEQUENTIALLY to
+        # fill the pool to n servers (each call appends one healthy server).
+        ok = 0
+        for _ in range(n):
+            srv = get_lean_server(mathlib)
+            if srv is not None and srv.init_ok:
+                ok += 1
         result["mathlib" if mathlib else "core"] = ok > 0
     return result
 
