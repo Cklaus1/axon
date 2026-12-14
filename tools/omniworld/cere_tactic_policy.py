@@ -530,6 +530,8 @@ class LeanServer:
     def __init__(self, mathlib: bool = False, timeout: float = 10.0):
         self.mathlib = mathlib
         self.timeout = timeout
+        # Per-server lock: guards exclusive use of this server's stdin/stdout.
+        self.lock = _threading.Lock()
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
                "ELAN_HOME": "/tmp/elan-root"}
         cmd = ["lake", "env", "lean", "--server"] if mathlib else ["lean", "--server"]
@@ -679,7 +681,6 @@ class LeanServer:
 import threading as _threading
 
 _SERVER_POOL: dict[bool, list["LeanServer"]] = {}
-_SERVER_LOCKS: dict[bool, list["_threading.Lock"]] = {}
 _POOL_INIT_LOCK = _threading.Lock()
 _rr_counter: dict[bool, int] = {True: 0, False: 0}
 
@@ -703,7 +704,6 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
     with _POOL_INIT_LOCK:
         if mathlib not in _SERVER_POOL:
             _SERVER_POOL[mathlib] = []
-            _SERVER_LOCKS[mathlib] = []
         pool = _SERVER_POOL[mathlib]
         # Lazily grow the pool up to the shard size.
         while len(pool) < _pool_size(mathlib):
@@ -711,7 +711,6 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
                 srv = LeanServer(mathlib=mathlib)
                 if srv.init_ok:
                     pool.append(srv)
-                    _SERVER_LOCKS[mathlib].append(_threading.Lock())
                 else:
                     break
             except Exception:
@@ -724,17 +723,13 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
         return pool[idx]
 
 
-def server_lock(mathlib: bool = False):
-    """Return the lock guarding exclusive use of a pooled server (best effort).
+def server_lock(srv: "LeanServer") -> "_threading.Lock":
+    """Return the lock guarding exclusive use of a specific pooled server.
 
-    The pool is round-robin, so exact per-server locking is approximated by a
-    single per-mode lock that serializes concurrent checks on the same mode.
-    This keeps a single server's stdin/stdout from being interleaved.
+    Each pool server owns one lock, so N servers elaborate N files in parallel
+    while a single server's stdin/stdout pipe is never interleaved.
     """
-    with _POOL_INIT_LOCK:
-        if mathlib not in _SERVER_LOCKS or not _SERVER_LOCKS[mathlib]:
-            _SERVER_LOCKS[mathlib] = [_threading.Lock()]
-        return _SERVER_LOCKS[mathlib][0]
+    return srv.lock
 
 
 def shutdown_lean_servers() -> None:
@@ -746,8 +741,8 @@ def shutdown_lean_servers() -> None:
             except Exception:
                 pass
     _SERVER_POOL.clear()
-    _SERVER_LOCKS.clear()
-    _rr_counter.update({True: 0, False: 0})
+    with _RR_LOCK:
+        _rr_counter.update({True: 0, False: 0})
 
 
 import atexit as _atexit
@@ -772,6 +767,58 @@ def warm_lean_servers() -> dict[str, bool]:
     return result
 
 
+def server_batch_check_parallel(items: list[tuple[str, str]], use_mathlib: bool | None = None,
+                                timeout_s: float = 120.0) -> list[dict[str, Any]] | None:
+    """Check items across the WHOLE server pool in parallel.
+
+    Splits `items` into one shard per pooled server (round-robin) and runs the
+    shards concurrently, each on its own server. This is the throughput path
+    for large batches: N servers elaborate N shards at once instead of one
+    server elaborating everything serially. Returns None when no server is
+    available (caller falls back to subprocess batching). Results are returned
+    in the ORIGINAL item order.
+    """
+    if not items:
+        return []
+    ml = bool(use_mathlib)
+    with _POOL_INIT_LOCK:
+        pool = list(_SERVER_POOL.get(ml, []))
+    pool = [srv for srv in pool if srv.proc and srv.proc.poll() is None and srv.init_ok]
+    if not pool:
+        return None
+    n = len(pool)
+    # Shard items round-robin so each server gets a balanced slice.
+    shards: list[list[tuple[int, str, str]]] = [[] for _ in range(n)]
+    for idx, (ident, src) in enumerate(items):
+        shards[idx % n].append((idx, ident, src))
+    out: list[dict[str, Any] | None] = [None] * len(items)
+
+    def _run_shard(shard: list[tuple[int, str, str]], srv: "LeanServer") -> None:
+        if not shard:
+            return
+        orig_idx = [t[0] for t in shard]
+        sub_items = [(t[1], t[2]) for t in shard]
+        with srv.lock:
+            res = _server_batch_check_locked(srv, sub_items, ml, timeout_s)
+        if res is None:
+            return
+        for oi, r in zip(orig_idx, res):
+            r = dict(r)
+            r["mode"] = "server_batch_parallel"
+            out[oi] = r
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        futs = [ex.submit(_run_shard, shard, srv) for shard, srv in zip(shards, pool)]
+        for f in futs:
+            try:
+                f.result()
+            except Exception:
+                pass
+    if any(v is None for v in out):
+        return None
+    return [v for v in out if v is not None]
+
+
 def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
                        timeout_s: float = 120.0) -> list[dict[str, Any]] | None:
     """Check (ident, source) pairs through the persistent lean server.
@@ -789,10 +836,10 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     srv = get_lean_server(ml)
     if srv is None or not srv.init_ok:
         return None
-    # Exclusive use of this server's stdin/stdout pipe: serialize concurrent
-    # checks on the same mathlib mode so two batches never interleave JSON-RPC.
-    _lock = server_lock(ml)
-    with _lock:
+    # Exclusive use of THIS server's stdin/stdout pipe: serialize concurrent
+    # checks that landed on the same server, while other servers in the pool
+    # elaborate their own files in parallel.
+    with srv.lock:
         return _server_batch_check_locked(srv, items, ml, timeout_s)
 
 
@@ -840,10 +887,15 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
     # corpus goals elaborate at ~3s/item on the warm server. For a SINGLE item
     # (PATH B's per-candidate checks) the batch floor of 25s is wasteful — the
     # caller already passed a tight timeout (e.g. 20s), so honor it directly.
+    # SERIAL single-server elaboration: one server processes the whole batch,
+    # so the budget must cover every item (~3.5s/item measured). The old
+    # 150s ceiling was too low for 18+ item batches and caused the 90s+ hangs.
+    # Scale linearly with a generous ceiling; the caller's timeout_s still
+    # bounds the wait from above.
     if len(items) == 1:
         check_timeout = timeout_s
     else:
-        per_item_budget = min(150.0, max(25.0, 3.5 * len(items)))
+        per_item_budget = min(600.0, max(25.0, 3.5 * len(items)))
         check_timeout = min(timeout_s, per_item_budget)
     t0 = time.perf_counter()
     try:
@@ -1001,6 +1053,10 @@ def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
                 ml_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(ml_idx)]
                 core_sub = [it for i, it in zip(batch_idx, batch_items) if i in set(core_idx)]
                 covered = True
+                # SERIAL server path: every batch (any size) elaborates on a
+                # single pooled server, one file at a time. No fan-out across
+                # the pool — keeps JSON-RPC ordering simple and avoids
+                # shard-scheduling overhead on small batches.
                 if ml_sub:
                     r = server_batch_check(ml_sub, use_mathlib=True, timeout_s=timeout_s)
                     if r is None:
