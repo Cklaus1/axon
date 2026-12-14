@@ -1024,7 +1024,101 @@ class CandidateOperator(TokenMixerContract):
         z_rot = (z.float() @ R).to(x.dtype)
         rot_signal = self.proj_out(F.normalize(z_rot, dim=-1) * math.sqrt(d_lat))
         return x + 0.5 * (out + gru_out) + 0.3 * rot_signal
-''',}
+''',
+    'prh_cayley_rssm_mixer': '''
+class CandidateOperator(TokenMixerContract):
+    """PRH-inspired (Balestriero & LeCun) causal RSSM latent planning bottleneck injected with Cayley rotation."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_latent = max(12, d_model // 4)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.prior_head = nn.Linear(d_model, 2 * self.d_latent)
+        self.post_head = nn.Linear(2 * d_model, 2 * self.d_latent)
+        self.plan_proj = nn.Linear(self.d_latent, d_model, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.skew_raw = nn.Parameter(torch.randn(self.d_latent, self.d_latent) * 0.05)
+        self.sigreg_weight = 0.02
+        self.kl_beta = 0.05
+
+    def kv_bytes_per_token(self) -> int:
+        return (self.d_model + self.d_latent) * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        deter, _ = self.gru(h)
+        deter_prev = F.pad(deter[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        p_mu, p_logstd = self.prior_head(deter_prev).chunk(2, dim=-1)
+        q_mu, q_logstd = self.post_head(torch.cat([deter_prev, h], dim=-1)).chunk(2, dim=-1)
+        q_std = F.softplus(q_logstd).clamp(min=0.05, max=1.5)
+        if self.training:
+            z = q_mu + 0.1 * q_std * torch.randn_like(q_mu)
+        else:
+            z = q_mu
+
+        d_latent = self.d_latent
+        A = 0.5 * (self.skew_raw - self.skew_raw.t())
+        I = torch.eye(d_latent, device=x.device, dtype=torch.float32)
+        R = torch.linalg.solve(I + A, I - A)
+        z_rot = (z.float() @ R).to(x.dtype)
+        plan = self.plan_proj(F.silu(z_rot))
+        return x + 0.35 * plan + 0.35 * deter
+''',
+    'prh_cayley_ctrl_world_block': '''
+class CandidateOperator(TokenMixerContract):
+    """PRH world-model block: GRU + AdaLN + 4-expert MoE + Identity-zero router fused with a learnable Cayley rotation bottleneck."""
+    operator_kind = "token_mixer"
+    domain_mode = "world"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(12, d_model // 4)
+        self.n_experts = 4
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.adaln = nn.Linear(d_model, 2 * d_model, bias=True)
+        self.router = nn.Linear(d_model, self.n_experts + 1, bias=True)
+        self.experts = nn.ModuleList([
+            nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+            for _ in range(self.n_experts)
+        ])
+        self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
+        self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
+        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+        self.rot_scale = nn.Parameter(torch.full((1,), 0.25))
+        self.sigreg_weight = 0.02
+        self.ctrl_weight = 0.10
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def compute_ctrl_loss(self, pred_next, pred_alt):
+        return self.ctrl_weight * (1.0 - torch.tanh((pred_next - pred_alt).pow(2).mean()))
+
+    def forward(self, x):
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        shift, scale = self.adaln(gru_out).chunk(2, dim=-1)
+        mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        probs = torch.softmax(self.router(mod), dim=-1)
+        out = probs[:, :, 0:1] * mod
+        for i, exp in enumerate(self.experts):
+            out = out + probs[:, :, i + 1 : i + 2] * exp(mod)
+
+        d_lat = self.d_lat
+        A = 0.5 * (self.skew_raw - self.skew_raw.t())
+        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
+        R = torch.linalg.solve(I + A, I - A)
+        z_rot = (self.proj_in(out).float() @ R).to(x.dtype)
+        rot_signal = self.proj_out(F.silu(z_rot))
+
+        return x + 0.5 * (out + gru_out) + self.rot_scale * rot_signal
+''',
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1181,12 +1275,15 @@ class MiniLMWithOperator(nn.Module):
         self.ln_f = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size, bias=False)
 
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+    def forward(self, idx: torch.Tensor, return_hidden: bool = False) -> torch.Tensor:
         x = self.emb(idx)
         for mixer, ln, mlp in self.blocks:
             x = mixer(x)
             x = x + 0.5 * mlp(ln(x))
-        return self.head(self.ln_f(x))
+        h_ln = self.ln_f(x)
+        if return_hidden:
+            return self.head(h_ln), h_ln
+        return self.head(h_ln)
 
 
 class MiniWorldWithOperator(nn.Module):
@@ -1198,11 +1295,15 @@ class MiniWorldWithOperator(nn.Module):
         self.ln_f = nn.LayerNorm(d_model)
         self.delta_head = nn.Linear(d_model, state_dim)
 
-    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    def forward(self, states: torch.Tensor, actions: torch.Tensor, return_hidden: bool = False) -> torch.Tensor:
         x = self.state_in(states) + self.act_emb(actions)
         for blk in self.blocks:
             x = blk(x)
-        return states + 0.25 * self.delta_head(self.ln_f(x))
+        h_ln = self.ln_f(x)
+        out = states + 0.25 * self.delta_head(h_ln)
+        if return_hidden:
+            return out, h_ln
+        return out
 
 
 def _make_induction_lm_batch(batch_size: int, seq_len: int, vocab_size: int, gen: torch.Generator, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1258,13 +1359,21 @@ def eval_operator_llm(
     model = MiniLMWithOperator(op_cls, vocab_size=vocab_size, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
+    first_op = model.blocks[0][0]
+    sigreg_w = float(getattr(first_op, 'sigreg_weight', 0.0))
+
     t0 = time.perf_counter()
     model.train()
     for _ in range(steps):
         x, y = _make_induction_lm_batch(batch_size, seq_len, vocab_size, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        logits = model(x)
+        if sigreg_w > 0.0:
+            logits, h_ln = model(x, return_hidden=True)
+        else:
+            logits = model(x)
         loss = F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1))
+        if sigreg_w > 0.0:
+            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1292,6 +1401,9 @@ def eval_operator_llm(
     ind_acc = sum(ind_accs) / len(ind_accs)
     # Iso-wallclock score: higher is better (quality * log speed)
     iso_score = (max(0.1, 8.0 - val_bpb) + 1.5 * ind_acc) * math.log1p(tok_per_s / 1000.0)
+
+    prh = eval_prh_alignment(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=model.blocks[0][0])
+
     return {
         "val_loss": round(val_loss, 5),
         "val_bpb": round(val_bpb, 5),
@@ -1300,6 +1412,8 @@ def eval_operator_llm(
         "wall_s": round(wall_s, 3),
         "iso_score": round(iso_score, 4),
         "params": int(sum(p.numel() for p in model.parameters())),
+        "prh_align": prh['prh_align'],
+        "sigreg_iso": prh['sigreg_iso'],
     }
 
 
@@ -1322,18 +1436,26 @@ def eval_operator_world(
     model = MiniWorldWithOperator(op_cls, state_dim=state_dim, n_actions=n_actions, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
+    first_op = model.blocks[0]
+    sigreg_w = float(getattr(first_op, 'sigreg_weight', 0.0))
+
     t0 = time.perf_counter()
     model.train()
     for _ in range(steps):
         s, a, s_next = _make_world_batch(batch_size, seq_len, state_dim, n_actions, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        pred = model(s, a)
+        if sigreg_w > 0.0:
+            pred, h_ln = model(s, a, return_hidden=True)
+        else:
+            pred = model(s, a)
         loss = F.mse_loss(pred, s_next)
         # Apply counterfactual controllability term if operator defines compute_ctrl_loss
         if hasattr(model.blocks[0], "compute_ctrl_loss"):
             a_alt = (a + 1) % n_actions
             pred_alt = model(s, a_alt)
             loss = loss + model.blocks[0].compute_ctrl_loss(pred, pred_alt)
+        if sigreg_w > 0.0:
+            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1362,6 +1484,9 @@ def eval_operator_world(
                 cur = win_s
         mse_16 = errs[-1]
     iso_score = (max(0.05, 1.0 / (0.1 + mse_16)) + 1.5 * ctrl_delta) * math.log1p(fps / 1000.0)
+
+    prh = eval_prh_alignment(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=model.blocks[0])
+
     return {
         "mse_1": round(mse_1, 5),
         "mse_16": round(mse_16, 5),
@@ -1370,6 +1495,8 @@ def eval_operator_world(
         "wall_s": round(wall_s, 3),
         "iso_score": round(iso_score, 4),
         "params": int(sum(p.numel() for p in model.parameters())),
+        "prh_align": prh['prh_align'],
+        "sigreg_iso": prh['sigreg_iso'],
     }
 
 
@@ -1480,6 +1607,17 @@ def check_gpu0_vram_ok(min_free_mib: int = 8192) -> Tuple[bool, str]:
     return False, "no GPU index 0 row in nvidia-smi output"
 
 
+def compute_sigreg_loss(h: torch.Tensor) -> torch.Tensor:
+    """Compute the SIGReg isotropy loss for a representation tensor h."""
+    h = h.reshape(-1, h.shape[-1]).float()
+    N, D = h.shape
+    h0 = h - h.mean(dim=0, keepdim=True)
+    hn = F.normalize(h0, dim=-1, eps=1e-6)
+    cov = (hn.T @ hn) / max(1, N)
+    loss = (cov - (1.0 / D) * torch.eye(D, device=h.device, dtype=torch.float32)).pow(2).sum()
+    return loss
+
+
 def eval_prh_alignment(
     op_cls: Type[TokenMixerContract],
     device: torch.device,
@@ -1488,6 +1626,7 @@ def eval_prh_alignment(
     seq_len: int = 24,
     batch: int = 6,
     seed: int = 42,
+    trained_op: Optional[nn.Module] = None,
 ) -> Dict[str, float]:
     """Fast read-only Procrustes Good-View Alignment + SIGReg isotropy metric.
 
@@ -1508,7 +1647,14 @@ def eval_prh_alignment(
     view_a = z @ Qa + 0.08 * noise_a
     view_b = z @ Qb + 0.08 * noise_b
 
-    op = op_cls(d_model, n_heads).to(device).eval()
+    if trained_op is not None:
+        # Evaluate the trained operator directly in eval mode
+        training_mode = trained_op.training
+        trained_op.eval()
+        op = trained_op.to(device)
+    else:
+        op = op_cls(d_model, n_heads).to(device).eval()
+
     with torch.no_grad():
         try:
             a = op(view_a.to(device))
@@ -1516,6 +1662,9 @@ def eval_prh_alignment(
         except TypeError:
             # ResidualRouterContract-style forward signatures take >1 tensor: skip gracefully.
             return {"prh_align": 0.0, "sigreg_iso": 0.0}
+
+    if trained_op is not None:
+        trained_op.train(training_mode)
 
     a0 = a.reshape(-1, d_model).float().cpu()
     b0 = b.reshape(-1, d_model).float().cpu()
@@ -1569,6 +1718,7 @@ def run_evolution(
     prior_niche_best: Dict[str, float] = {k: e.iso_score for k, e in archive.grid.items()}
     new_niche_wins = 0
     all_records: List[Dict[str, Any]] = []
+    s1_challengers: List[EliteEntry] = []
 
     pool: List[Tuple[str, str, Optional[str], str]] = []
     for name, src in SEED_SOURCES.items():
@@ -1612,9 +1762,8 @@ def run_evolution(
             iso = s1["iso_score"]
 
         metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
-        prh = eval_prh_alignment(cls, device=device, seed=seed)
-        metrics["prh_align"] = prh["prh_align"]
-        metrics["sigreg_iso"] = prh["sigreg_iso"]
+        metrics["prh_align"] = s1.get('prh_align', 0.0)
+        metrics["sigreg_iso"] = s1.get('sigreg_iso', 0.0)
         niche = archive.compute_niche(eval_domain, s0.kv_bytes_per_token, speed, cap)
         entry = EliteEntry(
             name=name,
@@ -1630,7 +1779,13 @@ def run_evolution(
             metrics=metrics,
             source=src,
         )
-        archive.try_insert(entry)
+        inserted = archive.try_insert(entry)
+        if not inserted:
+            prev = archive.grid.get(entry.niche_key)
+            if prev is not None and prev.stage_reached >= 2:
+                prev_s1 = float(prev.metrics.get('stage1', {}).get('iso_score', prev.iso_score))
+                if entry.iso_score > prev_s1:
+                    s1_challengers.append(entry)
         all_records.append({"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "iso_score": iso, "niche": niche})
         return entry
 
@@ -1656,7 +1811,21 @@ def run_evolution(
 
     # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
     top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
-    for elite in top3:
+
+    # Gather S1 challengers sorted by iso_score descending, unique by sha256
+    seen_shas_stage2: set[str] = {e.sha256 for e in top3}
+    sorted_challengers = sorted(s1_challengers, key=lambda e: e.iso_score, reverse=True)
+    unique_challengers = []
+    for c in sorted_challengers:
+        if c.sha256 not in seen_shas_stage2:
+            seen_shas_stage2.add(c.sha256)
+            unique_challengers.append(c)
+            if len(unique_challengers) >= stage2_top_k:
+                break
+
+    stage2_pool = top3 + unique_challengers
+
+    for elite in stage2_pool:
         cls, _ = compile_candidate_source(elite.source)
         lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
         best_s2: Optional[Dict[str, float]] = None
@@ -1673,6 +1842,9 @@ def run_evolution(
             elite.metrics["stage2_optbench"] = {"best_lr": best_lr, **best_s2}
             elite.stage_reached = 2
             elite.iso_score = best_s2["iso_score"]
+            elite.metrics["prh_align"] = best_s2.get("prh_align", 0.0)
+            elite.metrics["sigreg_iso"] = best_s2.get("sigreg_iso", 0.0)
+            archive.try_insert(elite)
 
     # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
     if include_stage3:
@@ -1858,14 +2030,29 @@ class CandidateOperator(TokenMixerContract):
         assert rep_resume["cycle_count"] == 6, f"Expected cycle_count 6, got {rep_resume['cycle_count']}"
         assert rep_resume["new_niche_wins"] >= 0
 
-    # 8. PRH alignment metric on both PRH seeds: valid ranges on CPU
+    # 8. PRH alignment metric on all PRH seeds: valid ranges on CPU
     prh_results = {}
-    for prh_name in ("prh_orthogonal_jepa_mixer", "prh_rotational_world_block"):
+    for prh_name in ("prh_orthogonal_jepa_mixer", "prh_rotational_world_block", "prh_cayley_rssm_mixer", "prh_cayley_ctrl_world_block"):
         prh_cls, _ = compile_candidate_source(SEED_SOURCES[prh_name])
         m = eval_prh_alignment(prh_cls, torch.device("cpu"))
         assert -1.0 <= m["prh_align"] <= 1.0, f"{prh_name}: prh_align out of range {m}"
         assert 0.0 < m["sigreg_iso"] <= 1.0, f"{prh_name}: sigreg_iso out of range {m}"
         prh_results[prh_name] = m
+
+    # 9. compute_sigreg_loss returns a finite non-negative scalar
+    sample_h = torch.randn(8, 64, device=torch.device('cpu'))
+    sigreg_loss = compute_sigreg_loss(sample_h)
+    assert torch.isfinite(sigreg_loss).item(), "compute_sigreg_loss returned non-finite"
+    assert sigreg_loss.item() >= 0.0, "compute_sigreg_loss returned negative loss"
+
+    # 10. Post-training PRH metrics on Cayley hybrid seeds (3 training steps on CPU)
+    cayley_rssm_cls, _ = compile_candidate_source(SEED_SOURCES['prh_cayley_rssm_mixer'])
+    rssm_res = eval_operator_llm(cayley_rssm_cls, torch.device('cpu'), d_model=64, n_layers=1, steps=3, lr=1e-3)
+    assert "prh_align" in rssm_res and "sigreg_iso" in rssm_res
+
+    cayley_world_cls, _ = compile_candidate_source(SEED_SOURCES['prh_cayley_ctrl_world_block'])
+    world_res = eval_operator_world(cayley_world_cls, torch.device('cpu'), d_model=64, n_layers=1, steps=3, lr=1e-3)
+    assert "prh_align" in world_res and "sigreg_iso" in world_res
 
     return {
         "self_test": "PASS",
@@ -1874,6 +2061,11 @@ class CandidateOperator(TokenMixerContract):
         "leaky_caught": True,
         "seeds_passed": len(s0_passes),
         "prh_alignment": prh_results,
+        "sigreg_loss": sigreg_loss.item(),
+        "post_training_prh": {
+            "rssm": {"prh_align": rssm_res['prh_align'], "sigreg_iso": rssm_res['sigreg_iso']},
+            "world": {"prh_align": world_res['prh_align'], "sigreg_iso": world_res['sigreg_iso']}
+        },
         "mutant_tag": mut_tag,
         "niches_populated": rep["map_elites"]["n_elites"],
         "wall_s": round(time.perf_counter() - t0, 3),
