@@ -71,12 +71,12 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18601,
         "aaa_bar": "Zelda: Breath of the Wild / Ghost of Tsushima / Cyberpunk 2077",
         "mission": (
-            "Upgrade global lighting, atmospheric depth fog, directional shadow crispness, "
-            "grounded contact AO, and rich distant mountain/skyline silhouettes across outdoor worlds "
-            "using smooth procedural shaders/terrain/sky dome accents (ZERO blocky BoxGeometry/primitive buildings!). "
-            "Match Zelda BotW luminous blue-gold sky and soft blue aerial mountain mist (FogExp2 0x88b4d8, 0.0042), "
-            "tag upgraded PBR materials idempotently (mat.userData._pbrUpgraded = true), "
-            "and polish cobblestone normal/roughness contrast."
+            "Wave 3 visual craft targets for aethergate_frontier. "
+            "Keep 0% blocky, 0 console errors, exposure ~1.00-1.06 (for >=9.0 360 squint readability), and NO uncached GLB fetches. "
+            "Upgrade the sky dome to a vivid Zelda BotW cerulean-blue zenith (0x246ec0) fading to luminous pale-gold horizon (0xecd9b2) "
+            "with soft drifting cumulus cloud wisps on the sky shader. "
+            "Add subtle atmospheric aerial perspective over the castle keep, "
+            "and rich stone cobblestone normal/specular contrast."
         ),
     },
     "lane_02_neon_harbor": {
@@ -84,12 +84,15 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18602,
         "aaa_bar": "Cyberpunk 2077 (Night City)",
         "mission": (
-            "Transform neon_harbor into a dense Cyberpunk 2077 neon canyon: replace the magenta-red sun (0xff0066) "
-            "with Blade Runner cyan/teal volumetric mist (0x061926) and cool cyan key/rim lighting (0x38bdf8). "
-            "Hide the stark white circular floor ring. Tint wet asphalt dark charcoal-blue with cyan/violet puddle reflections. "
-            "Pack 24+ cloned neon_megatower_3d.glb towers + glowing vertical gauntlet_holo_billboard signs around r=34..78m "
-            "for zero empty horizon gap. Animated distant aerial spinner traffic light trails. "
-            "ZERO blocky primitives, 0% blocky_asset_pct!"
+            "Wave 3 visual craft targets for neon_harbor. "
+            "Keep 0% blocky, 0 console errors, and InstancedMesh batching (DO NOT clone 50 extra megatower GLBs!). "
+            "CRITICAL VISUAL FIX: eliminate the bright dark-red/crimson floor cast by overriding reddish ground materials "
+            "and reddish/orange ground point lights to deep Night City rain-slicked charcoal-slate asphalt (0x0c141d) "
+            "with cool cyan (0x38bdf8) and violet (0x818cf8) wet puddle reflections. "
+            "Upgrade gauntlet_sky_cyber_ring texture from blocky colored rectangles to high-density crisp Night City "
+            "skyscraper silhouettes with fine micro-window grids and base horizon mist fade. "
+            "Lift street/building illumination (Kuro Ramen warm amber, Cyber Clinic cool cyan) "
+            "so mean luminance reaches ~55-68 (matching Cyberpunk 2077 ref ~70)."
         ),
     },
     "lane_03_zen_sanctuary": {
@@ -97,13 +100,14 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18603,
         "aaa_bar": "Ghost of Tsushima / Studio Ghibli",
         "mission": (
-            "Transform zen_sanctuary into Ghost of Tsushima golden-hour serenity: restore luminous "
-            "Ghost of Tsushima sunlit blue-gold sky (NOT black dusk sky!) matching sunlit temple courtyard reference. "
-            "Tint the harsh white concrete koi-pond rim to mossy weathered dark stone. "
-            "Add clustered sculpted sakura/oak trees climbing the golden mountain slopes. "
-            "Soft blue-gold aerial haze. Drifting cherry blossom petals & atmospheric golden mist particles. "
-            "Shimmering reflective koi pond ripples. Layered misty mountain horizon tinting. "
-            "Tranquil sculpted sakura grove depth (ZERO blocky primitives, ZERO oversized orange flare orbs!)."
+            "Wave 3 visual craft targets for zen_sanctuary. "
+            "Keep 0% blocky, 0 console errors, and Ghost of Tsushima sunlit atmosphere. "
+            "CRITICAL VISUAL FIX: find and tint the bright white circular koi-pond concrete rim "
+            "(any light-colored ring/torus/cylinder border around the koi pond near x=-14, z=-4, y<1.5) "
+            "to mossy weathered dark Kyoto basalt stone (0x3a4239, roughness 0.92). "
+            "Tune exposure from 0.95 to ~0.78-0.84 for richer golden-hour shadow contrast "
+            "and deeper emerald-gold hill tones closer to the Ghost of Tsushima ref luminance (~60-85), "
+            "while preserving luminous blue-gold sky and drifting sakura petals."
         ),
     },
     "lane_04_sunset_speedway": {
@@ -111,15 +115,15 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18604,
         "aaa_bar": "Gran Turismo 7 / Forza Horizon 5",
         "mission": (
-            "Transform sunset_speedway into Gran Turismo 7 / Forza Horizon 5 motorsport craft: "
-            "Hide fantasy RPG HUD (#gameHudPill HP/Gold and #desktopSkillOrbs sword/lightning) on sunset_speedway "
-            "and replace with a sleek minimal Gran Turismo 7 digital racing telemetry badge (KM/H, GEAR, LAP). "
-            "Soften the abrupt grey pit-apron seam into dark textured asphalt. "
-            "Frame the clearcoat Crimson GT Coupe prominently at z=3.2 facing the Start/Finish gantry. "
-            "Crisp golden sunset rim-lighting on the hero Crimson GT Coupe (clearcoat Fresnel gleam, "
-            "subtle ground shadow beneath chassis, realistic warm tarmac specular sheen). "
-            "Animated subtle heat-haze/dust motes along trackside, clean racing-circuit trackside atmosphere, "
-            "and smooth chase-camera readiness (ZERO blocky primitives, ZERO fantasy flare orbs!)."
+            "Wave 3 visual craft targets for sunset_speedway. "
+            "Keep 0% blocky, 0 console errors, and InstancedMesh curbs/dashes "
+            "(with material color 0xffffff so red/white FIA kerbs stay crisp!). "
+            "CRITICAL VISUAL FIXES: (1) recolor/blend the abrupt flat light-grey rectangular pit-apron strip "
+            "in front of the hero car into matching dark textured racing tarmac (0x16181e, roughness 0.58) "
+            "so there is no hard grey cutout seam; (2) dim/hide the harsh bright vertical yellow beacon beam "
+            "in the center background; (3) upgrade the sunset sky dome from pitch-black zenith (0x060218) "
+            "to a realistic Gran Turismo 7 golden-amber to twilight-indigo California sunset gradient "
+            "(0x1c2848 zenith -> 0x9a4a38 mid -> 0xf2a65a horizon)."
         ),
     },
     "lane_05_combat_kinesthetics": {
@@ -127,12 +131,15 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18605,
         "aaa_bar": "Dark Souls / Elden Ring / Super Smash Bros. Ultimate",
         "mission": (
-            "Preserve the Dark Souls torchlit gothic atmosphere and elevate combat kinesthetics: "
-            "add deeper gothic fog depth, drifting ember/ash particles, volumetric torch shafts, "
-            "and responsive hitstop + HDR additive slash sparks. "
-            "Rich gothic volumetric torchlight shafts & floating ember motes, moody dark atmospheric fog "
-            "eliminating flat empty void sky/floor grid harshness, crisp hitstop & camera micro-shake hooks, "
-            "and HDR additive slash spark bursts (ZERO blocky primitives!)."
+            "Wave 3 visual craft targets for sunken_catacombs. "
+            "Keep 0% blocky, 0 console errors, and exposure >= 0.70 "
+            "(so back_180 crushed_black_pct < 16% and 360 squint >= 9.0/10!). "
+            "CRITICAL VISUAL FIX: replace the bright cyan swimming-pool-like tiled floor look "
+            "by tinting/desaturating the floor/terrain material to dark weathered gothic crypt flagstones "
+            "(charcoal-slate 0x2a3036, roughness 0.78, bump/cracked stone procedural detail) "
+            "illuminated by warm amber torchlight pools from the iron braziers "
+            "against cold moonlit blue-teal cathedral shadows (Elden Ring / Dark Souls bar). "
+            "Preserve hitstop, camera micro-shake, and HDR spark hooks."
         ),
     },
     "lane_06_hud_taste_arena": {
@@ -140,12 +147,14 @@ LANES: dict[str, dict[str, Any]] = {
         "port": 18606,
         "aaa_bar": "Ghost of Tsushima / Zelda BotW / Gran Turismo 7 Minimal Diegetic HUD",
         "mission": (
-            "Keep 0% modal occlusion, zero RPG HUD clutter on taste_arena, single clean bottom studio pill, "
-            "and gallery-grade warm rim spotlighting on the obsidian showcase pedestal. "
-            "Ensure taste_arena opens with 0% viewport modal occlusion (sleek compact bottom toggle pill), "
-            "give sunset_speedway a clean motorsport telemetry styling (hiding fantasy HP/Gold/sword clutter "
-            "in racing mode), and give zen_sanctuary & neon_harbor refined minimal translucent HUD styling "
-            "with razor-sharp contrast!"
+            "Wave 3 visual craft targets for taste_arena. "
+            "Keep 0% blocky, 0 console errors, and <= 4.5% DOM UI occlusion. "
+            "CRITICAL VISUAL FIXES: (1) eliminate the overlapping duplicate bottom pill "
+            "(do NOT create a second .gauntlet-taste-toggle-pill if #taToggleBtn exists "
+            "— cleanly restyle #taToggleBtn as the single sleek obsidian-gold pill and remove any duplicate); "
+            "(2) upgrade the flat grey circular showcase platform on taste_arena with a rich procedural "
+            "dark obsidian-marble & brushed-gold radial architectural inlay CanvasTexture + bump/roughness map, "
+            "dramatic museum rim spotlights, and warm twilight studio backdrop."
         ),
     },
 }
