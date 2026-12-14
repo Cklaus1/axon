@@ -14,7 +14,7 @@ if (G.worldId === 'neon_harbor') {
   const _applyNeonAtmosphere = () => {
     if (renderer) {
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.65;
+      renderer.toneMappingExposure = 1.15;
     }
     scene.fog = new THREE.FogExp2(TEAL_MIST, 0.0085);
     scene.background = new THREE.Color(0x050f1d);
@@ -257,9 +257,9 @@ if (G.worldId === 'neon_harbor') {
         for (let b = 0; b < bbCount; b++) {
           const bbGeo = new THREE.PlaneGeometry(4.5, 14, 1, 1);
           const bbMat = new THREE.MeshBasicMaterial({
-            color: b === 0 ? 0x22d3ee : VIOLET,
+            color: b === 0 ? 0x0ea5e9 : 0x7c3aed,
             transparent: true,
-            opacity: 0.9,
+            opacity: 0.26,
             side: THREE.DoubleSide,
             blending: THREE.AdditiveBlending,
             depthWrite: false
@@ -283,9 +283,9 @@ if (G.worldId === 'neon_harbor') {
       const a = Math.random() * Math.PI * 2;
       const r = 36 + Math.random() * 44;
       const shaftMat = new THREE.MeshBasicMaterial({
-        color: i % 2 === 0 ? 0x66d9ee : 0xcc88ff,
+        color: i % 2 === 0 ? 0x164e63 : 0x3b0764,
         transparent: true,
-        opacity: 0.22,
+        opacity: 0.045,
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
         depthWrite: false
