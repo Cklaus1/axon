@@ -624,7 +624,12 @@ class LeanServer:
         # quiet-period fallback so a file that never sends fileProgress still
         # converges.
         last_diag_time = time.time()
-        quiet_period = 0.35
+        # Idle-detection quiet period: the serial server elaborates the whole
+        # file then goes quiet; once we have diagnostics AND no new message for
+        # this long, the final pass has landed. This lets check() return as
+        # soon as elaboration finishes instead of waiting out the full caller
+        # timeout (telemetry showed 25s/60s/90s walls = full timeout waits).
+        quiet_period = 0.6
         file_done = False
         try:
             while time.time() < deadline:
@@ -651,8 +656,15 @@ class LeanServer:
                             break
                     prev_diags = list(diags)
                 elif method == "$/lean/fileProgress":
+                    # Lean's fileProgress notifications do NOT carry a matching
+                    # `uri` (they are workspace/file-scope, not doc-scope), so a
+                    # uri-equality test never fires and we fall through to the
+                    # timeout. An EMPTY `processing` list means the server has
+                    # no in-flight work anywhere -> this file is done. Combine
+                    # with "we already have diagnostics" so a file that never
+                    # published still waits for the quiet-period fallback.
                     params = m.get("params", {})
-                    if params.get("uri") == uri and not params.get("processing"):
+                    if not params.get("processing") and diags is not None:
                         file_done = True
                         break
         finally:
@@ -798,8 +810,13 @@ def server_batch_check_parallel(items: list[tuple[str, str]], use_mathlib: bool 
             return
         orig_idx = [t[0] for t in shard]
         sub_items = [(t[1], t[2]) for t in shard]
+        # A shard is small (items/N), so give it the caller's full timeout
+        # rather than the whole-batch linear budget — the shard elaborates on
+        # its OWN server in parallel, so it should not inherit the serial
+        # 3.5s/item scaling meant for one server doing everything.
         with srv.lock:
-            res = _server_batch_check_locked(srv, sub_items, ml, timeout_s)
+            res = _server_batch_check_locked(srv, sub_items, ml, timeout_s,
+                                             is_shard=True)
         if res is None:
             return
         for oi, r in zip(orig_idx, res):
@@ -844,7 +861,8 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
 
 
 def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
-                               use_mathlib: bool, timeout_s: float) -> list[dict[str, Any]]:
+                               use_mathlib: bool, timeout_s: float,
+                               is_shard: bool = False) -> list[dict[str, Any]]:
     """Body of server_batch_check, run while holding the mode's server lock."""
     # Build the combined file: shared preamble + unique-named bodies.
     preamble = "import Mathlib\n\n" if use_mathlib else ""
@@ -892,7 +910,9 @@ def _server_batch_check_locked(srv: "LeanServer", items: list[tuple[str, str]],
     # 150s ceiling was too low for 18+ item batches and caused the 90s+ hangs.
     # Scale linearly with a generous ceiling; the caller's timeout_s still
     # bounds the wait from above.
-    if len(items) == 1:
+    if len(items) == 1 or is_shard:
+        # Single item, or a parallel shard elaborating on its own server:
+        # honor the caller's timeout directly (no serial per-item scaling).
         check_timeout = timeout_s
     else:
         per_item_budget = min(600.0, max(25.0, 3.5 * len(items)))
