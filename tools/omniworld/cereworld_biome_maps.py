@@ -328,7 +328,7 @@ function _ensureBiomePbrMaps(THREE, target, theme){
   const visitObj = (obj) => {
     if (!obj || typeof obj.traverse !== 'function') return;
     obj.traverse((o) => {
-      if (!o || (!o.isMesh && !o.isInstancedMesh)) return;
+      if (!o || o.isSkinnedMesh || (!o.isMesh && !o.isInstancedMesh)) return;
       if (Array.isArray(o.material)) o.material.forEach(applyMat);
       else applyMat(o.material);
     });
@@ -377,7 +377,7 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const asphaltMat = new THREE.MeshStandardMaterial({ map: trackTex, normalMap: _sharedPbr.asphaltNorm, roughnessMap: _sharedPbr.asphaltRough, color: 0xffffff, roughness: 0.78, metalness: 0.08 });
   const kerbRed = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.55 });
   const kerbWhite = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
-  const lineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+  const lineMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 0.45, normalMap: _sharedPbr.asphaltNorm, roughnessMap: _sharedPbr.asphaltRough, roughness: 0.55 });
   const concreteMat = new THREE.MeshStandardMaterial({ color: 0x475569, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.82 });
   const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.35, metalness: 0.85 });
   const bannerMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0xef4444, emissiveIntensity: 0.55, roughness: 0.4 });
@@ -584,6 +584,40 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     const bay = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.5, 0.2), bayDoorMat); bay.position.set(0, 1.25, 2.38);
     garage.add(body, eave, stripe, bay);
     root.add(garage);
+
+    // Wave 3: Beveled rooftop parapet trim on each pit garage
+    const parapetMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.6, metalness: 0.3, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough });
+    for (const pxOff of [-3.4, 3.4]) {
+      const parapet = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.55, 5.0), parapetMat);
+      parapet.position.set(pxOff, 4.15, 0);
+      garage.add(parapet);
+    }
+    const parapetFront = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.55, 0.22), parapetMat);
+    parapetFront.position.set(0, 4.15, 2.4);
+    garage.add(parapetFront);
+
+    // Wave 3: Racing number fascia board above bay door
+    const fasciaNumTex = _makeCanvasTex(THREE, 128, 64, 1, 1, (g, w, h) => {
+      g.fillStyle = '#0f172a'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#facc15'; g.font = 'bold 42px monospace'; g.textAlign = 'center';
+      g.fillText('P' + (i + 1), w / 2, h * 0.72);
+      g.strokeStyle = '#dc2626'; g.lineWidth = 3; g.strokeRect(2, 2, w - 4, h - 4);
+    }, true);
+    const fasciaNumMat = new THREE.MeshStandardMaterial({ map: fasciaNumTex, roughness: 0.5 });
+    const fasciaNum = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.9, 0.08), fasciaNumMat);
+    fasciaNum.position.set(0, 3.0, 2.44);
+    garage.add(fasciaNum);
+
+    // Wave 3: Tire-stack barriers flanking the pit garage
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x1e1e1e, roughness: 0.92, metalness: 0.02, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough });
+    for (const txOff of [-3.8, 3.8]) {
+      for (let ty = 0; ty < 3; ty++) {
+        const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.28, 10), tireMat);
+        tire.position.set(txOff, 0.14 + ty * 0.30, 2.6);
+        tire.rotation.x = Math.PI / 2;
+        garage.add(tire);
+      }
+    }
   }
   // Coastal Grandstand overlooking the front straightaway
   const stand = new THREE.Group();
@@ -1560,8 +1594,33 @@ function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
   const stoneMat = new THREE.MeshStandardMaterial({ color: 0x16121d, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.80, metalness: 0.10 });
   const vaultMat = new THREE.MeshStandardMaterial({ color: 0x0b0811, roughness: 0.92, metalness: 0.05, side: THREE.BackSide });
   const colMat = new THREE.MeshStandardMaterial({ color: 0x1f1928, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.74, metalness: 0.14 });
-  const lavaMat = new THREE.MeshBasicMaterial({ color: 0xd9460f });
-  const brazMat = new THREE.MeshBasicMaterial({ color: 0xff6a1f });
+  // Procedural molten-ember canvas texture for lava & brazier glow
+  const _emberTex = _makeCanvasTex(THREE, 128, 128, 1, 1, (g, w, h) => {
+    g.fillStyle = '#1a0800';
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 600; i++) {
+      const ex = Math.random() * w, ey = Math.random() * h;
+      const bright = 0.3 + Math.random() * 0.7;
+      g.fillStyle = `rgba(${Math.floor(220 * bright)},${Math.floor(80 * bright)},${Math.floor(20 * bright)},${0.6 + bright * 0.4})`;
+      g.fillRect(ex, ey, 1 + Math.random() * 3, 1 + Math.random() * 3);
+    }
+    for (let i = 0; i < 40; i++) {
+      g.fillStyle = `rgba(255,${Math.floor(140 + Math.random() * 80)},0,${0.15 + Math.random() * 0.25})`;
+      g.beginPath();
+      g.ellipse(Math.random() * w, Math.random() * h, 3 + Math.random() * 10, 2 + Math.random() * 6, Math.random() * Math.PI, 0, Math.PI * 2);
+      g.fill();
+    }
+  }, true);
+  const lavaMat = new THREE.MeshStandardMaterial({
+    map: _emberTex, emissiveMap: _emberTex, emissive: 0xff5511, emissiveIntensity: 1.35,
+    normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough,
+    roughness: 0.45, metalness: 0.15, color: 0xd9460f,
+  });
+  const brazMat = new THREE.MeshStandardMaterial({
+    map: _emberTex, emissiveMap: _emberTex, emissive: 0xff5511, emissiveIntensity: 1.35,
+    normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough,
+    roughness: 0.50, metalness: 0.20, color: 0xff6a1f,
+  });
 
   // Full 560x560m dark obsidian cavern floor + vaulted underground dome (zero daylight sky!)
   const cavernFloor = new THREE.Mesh(new THREE.PlaneGeometry(560, 560), stoneMat);
@@ -1691,6 +1750,7 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   _ensureBiomePbrMaps(THREE, root, theme);
 
   scene.add(root);
+  _ensureBiomePbrMaps(THREE, scene, theme);
   _activeBiomeGroup = root;
   return { theme, hasRaceCheckpoints: !!_raceState };
 }

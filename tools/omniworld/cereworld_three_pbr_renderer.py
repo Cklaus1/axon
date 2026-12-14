@@ -1358,7 +1358,7 @@ const melActor = { x: 0.0, y: groundHeightAt(0.0, 0.4), z: 0.4, rotY: 0.0 };
 const melGroup = new THREE.Group();
 melGroup.position.set(melActor.x, melActor.y, melActor.z);
 scene.add(melGroup);
-if (!_heroSpec.showGuide) melGroup.visible = false;
+if (!_heroSpec.showGuide || _initWorldId !== 'aethergate_frontier') melGroup.visible = false;
 if (!_heroSpec.showSword) playerHandWeapon.visible = false;
 
 loadSkinnedCharacterGlb('/v1/media/files/melete_guardian_hero.glb?v=' + _GLB_VER, melGroup, 'Idle', {
@@ -1378,8 +1378,8 @@ const townNpcs = [
 for (const n of townNpcs) {
   n.y = groundHeightAt(n.x, n.z);
   n.rig.position.set(n.x, n.y, n.z);
-  // Keep Zen Sanctuary & Taste Arena peaceful & uncluttered (hide medieval roaming knights there)
-  n.rig.visible = (_initWorldId !== 'zen_sanctuary' && _initWorldId !== 'taste_arena') && _heroSpec.showFantasyNpcs;
+  // Wave 3: Hide medieval NPCs in ALL non-aethergate worlds (biome-specific NPCs belong there)
+  n.rig.visible = _initWorldId === 'aethergate_frontier' && _heroSpec.showFantasyNpcs;
   scene.add(n.rig);
   loadSkinnedCharacterGlb(n.glb, n.rig, 'Walk');
 }

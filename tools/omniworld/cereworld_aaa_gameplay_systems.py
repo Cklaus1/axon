@@ -863,16 +863,14 @@ export function initAaaGameplaySystems(ctx){
   parryFlash.visible = false;
   aaa3dGroup.add(parryFlash);
 
-  // #3 3D Diegetic Wayfinding Motes (16 flowing biome-colored motes)
-  const wayMotes = [];
+  // #3 3D Diegetic Wayfinding Motes (16 flowing biome-colored motes — single InstancedMesh, 1 draw call)
   const wayGeo = new THREE.OctahedronGeometry(0.14, 0);
-  const wayMat = new THREE.MeshBasicMaterial({ color: theme.wayColor, transparent: true, opacity: 0.85 });
-  for (let i = 0; i < 16; i++) {
-    const m = new THREE.Mesh(wayGeo, wayMat);
-    m.visible = true;
-    aaa3dGroup.add(m);
-    wayMotes.push(m);
-  }
+  const wayMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4, transparent: true, opacity: 0.88 });
+  const wayMotesMesh = new THREE.InstancedMesh(wayGeo, wayMat, 16);
+  wayMotesMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  aaa3dGroup.add(wayMotesMesh);
+  const _wayDummy = new THREE.Object3D();
+  const wayMotes = { length: 16, mesh: wayMotesMesh, dummy: _wayDummy };
 
   // #4 3D Boss Telegraph Ground Ring
   const bossTelegraphRing = new THREE.Mesh(
@@ -885,7 +883,7 @@ export function initAaaGameplaySystems(ctx){
 
   // #7 3D Biome Glider / Cyber-Hover Wings + Double-Jump Ring
   const gliderWings = new THREE.Group();
-  const wingMat = new THREE.MeshBasicMaterial({ color: theme.wayColor, transparent: true, opacity: 0.72, side: THREE.DoubleSide });
+  const wingMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.55, roughness: 0.3, metalness: 0.35, transparent: true, opacity: 0.72, side: THREE.DoubleSide });
   const wL = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.05, 0.55), wingMat); wL.position.set(-0.85, 1.45, -0.2); wL.rotation.z = 0.14;
   const wR = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.05, 0.55), wingMat); wR.position.set(0.85, 1.45, -0.2); wR.rotation.z = -0.14;
   gliderWings.add(wL, wR);
@@ -910,7 +908,7 @@ export function initAaaGameplaySystems(ctx){
 
   // #11 3D Holographic Speedway Ghost Replay Car
   const ghostCar = new THREE.Group();
-  const ghostMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.48, wireframe: false });
+  const ghostMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.5, transparent: true, opacity: 0.48, wireframe: false });
   const ghostBody = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.62, 4.1), ghostMat);
   ghostBody.position.y = 0.52;
   const ghostCabin = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.48, 1.9), ghostMat);
@@ -969,7 +967,7 @@ export function initAaaGameplaySystems(ctx){
     #cereAaaSystemsRoot input, #cereAaaSystemsRoot select { pointer-events:auto; font-family:inherit; }
     .cere-aaa-panel { pointer-events:auto; color:${theme.text}; background:${theme.bg}; border:1px solid ${theme.border}; border-radius:10px; box-shadow:0 12px 34px rgba(0,0,0,0.58); backdrop-filter:blur(10px); }
     .cere-aaa-btn { background:rgba(15,23,42,0.88); color:#f8fafc; border:1px solid ${theme.border}; border-radius:6px; padding:5px 9px; font-size:12px; font-weight:600; }
-    #cereAaaDock .cere-aaa-btn { padding:4px 7px; font-size:11px; white-space:nowrap; }
+    #cereAaaDock .cere-aaa-btn { padding:3px 6px; font-size:11px; white-space:nowrap; }
     .cere-aaa-btn:hover { background:${theme.accent}; color:#06101a; }
     .cere-aaa-hc .cere-aaa-panel { background:#000000 !important; border:2px solid #ffffff !important; color:#ffffff !important; }
     .cere-aaa-hc .cere-aaa-btn { background:#000000 !important; color:#ffffff !important; border:2px solid #facc15 !important; }
@@ -997,10 +995,11 @@ export function initAaaGameplaySystems(ctx){
   // Bottom-Right Compact AAA Quick-Bar (zero overlap with center action bar or bottom-left chat)
   const dockEl = document.createElement('div');
   dockEl.id = 'cereAaaDock';
-  dockEl.style.cssText = 'position:fixed;bottom:14px;left:58%;transform:translateX(-50%);display:flex;flex-wrap:nowrap;gap:4px;justify-content:center;pointer-events:auto;';
+  dockEl.style.cssText = 'position:fixed;bottom:14px;left:61%;transform:translateX(-50%);display:flex;flex-wrap:nowrap;gap:4px;justify-content:center;pointer-events:auto;';
+  if (worldId === 'taste_arena') { dockEl.style.cssText = 'position:fixed;top:56px;left:50%;transform:translateX(-50%);bottom:auto;display:flex;flex-wrap:nowrap;gap:4px;justify-content:center;pointer-events:auto;'; }
   const dockButtons = [
-    ['quest',  'L Quests'],
-    ['skills', 'K Skills'],
+    ['quest',  'L Quest'],
+    ['skills', 'K Skill'],
     ['map',    'M Map'],
     ['codex',  'C Codex'],
     ['party',  'Y Party'],
@@ -1912,9 +1911,14 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
     const mx = px + (tx - px) * frac;
     const mz = pz + (tz - pz) * frac;
     const my = gh(mx, mz) + 0.85 + Math.sin(frac * Math.PI) * 1.15 + Math.sin(elapsed * 3.0 + i) * 0.12;
-    inn.wayMotes[i].position.set(mx, my, mz);
-    inn.wayMotes[i].rotation.y = elapsed * 2.0 + i;
+    const d = inn.wayMotes.dummy;
+    d.position.set(mx, my, mz);
+    d.rotation.y = elapsed * 2.0 + i;
+    d.scale.setScalar(1.0);
+    d.updateMatrix();
+    inn.wayMotes.mesh.setMatrixAt(i, d.matrix);
   }
+  inn.wayMotes.mesh.instanceMatrix.needsUpdate = true;
 
   // #4 Multi-Phase Boss Attack & Telegraph State Machine
   const b = s.boss;
