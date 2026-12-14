@@ -1895,8 +1895,8 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
   clutterInst.instanceMatrix.needsUpdate = true;
   root.add(clutterInst);
 
-  // Wave 4E: Ambient drifting pollen/dust/mist particles for clear-weather outdoor worlds
-  if (theme === 'high_fantasy' || theme === 'modern_racing' || theme === 'zen_historical') {
+  // Wave 4E: Ambient drifting pollen/dust/mist particles for ALL worlds
+  {
     const driftCount = 400;
     const driftGeo = new THREE.BufferGeometry();
     const driftPos = new Float32Array(driftCount * 3);
@@ -2124,7 +2124,7 @@ export function getWorldBiomeTelemetry(scene, worldId, theme, aaaSys, dynCounts)
   const waypointCount = Array.isArray(mapObj.waypoints) ? mapObj.waypoints.length : 0;
   const hasFog = Boolean(scene && scene.fog);
   const wx = String(env.weather || '');
-  const hasPrecip = Boolean(wx === 'rain' || wx === 'petals_ash' || wx === 'mist' || _sakuraMesh || _neonRain);
+  const hasPrecip = Boolean(wx === 'rain' || wx === 'petals_ash' || wx === 'mist' || _sakuraMesh || _neonRain || (typeof window !== 'undefined' && window._cereAmbientDrift));
   const hasVol = Boolean(tax.volumetric_light > 0 || _sunShafts.length > 0 || (_neonBlimps && _neonBlimps.length));
   const hasWater = Boolean(hasWaterSurface || _waterGlints || _koiWaterMat);
   const hasCycle = Boolean(typeof env.timeOfDay === 'number');

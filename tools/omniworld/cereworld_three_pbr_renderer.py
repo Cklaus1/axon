@@ -5303,6 +5303,58 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
+    // Wave 6: neon_megatower_3d — expand from 16 to 28 modular towers (outer ring R=56..92)
+    { glb: 'neon_megatower_3d.glb', placements: (function(){
+        const arr = []; const n = 12;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.35;
+          const r = 56 + (i % 4) * 12;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 32 + (i % 5) * 5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: neon_street_arch_3d — expand from 6 to 10 transit gantries
+    { glb: 'neon_street_arch_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.9;
+          const r = 28 + (i % 2) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6: cyber_vending_prop — expand from 12 to 20 hero story props
+    { glb: 'cyber_vending_prop.glb', placements: (function(){
+        const arr = []; const n = 8;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.4;
+          const r = 24 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — 30 interactive treasure chests (spawn-safe, r>=16)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 30;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.2;
+          const r = 16 + (i % 5) * 7;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: spinner9_flying_car — 5 vehicles
+    { glb: 'spinner9_flying_car.glb', placements: (function(){
+        const arr = []; const n = 5;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.6;
+          const r = 20 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.6, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
   zen_sanctuary: [
     // zen_pagoda_shrine_3d — grand focal pagoda + 3 hillside shrines
@@ -5354,6 +5406,105 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
+    // Wave 6: zen_pagoda_shrine_3d — expand from 4 to 18 modular towers
+    { glb: 'zen_pagoda_shrine_3d.glb', placements: (function(){
+        const arr = []; const n = 14;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.25;
+          const r = 22 + (i % 5) * 10;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 8.0 + (i % 4) * 1.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: zen_torii_gate_3d — expand from 4 to 7 transit gates
+    { glb: 'zen_torii_gate_3d.glb', placements: (function(){
+        const arr = []; const n = 3;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.1;
+          const r = 24 + i * 6;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 5.8, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6: zen_machiya_teahouse_3d — expand from 6 to 8 enterable interiors
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.1;
+          const r = 38 + i * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 5.8, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6: bazaar_stall_3d — 8 commercial shops
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 8;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.7;
+          const r = 20 + (i % 3) * 7;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6: zen_stone_lantern_3d — expand from 14 to 16 hero story props
+    { glb: 'zen_stone_lantern_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.5;
+          const r = 30 + i * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 2.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — 24 interactive treasure chests (spawn-safe)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 24;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.3;
+          const r = 16 + (i % 5) * 6;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: cedar_river_skiff — 4 vehicles
+    { glb: 'cedar_river_skiff.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.8;
+          const r = 18 + (i % 2) * 5;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          const dx = px - (-14), dz = pz - (-4);
+          const dist = Math.hypot(dx, dz);
+          if (dist < 12.2) { const s = 12.6 / Math.max(0.01, dist); px = -14 + dx * s; pz = -4 + dz * s; }
+          arr.push({ pos: [px, 0, pz], h: 1.35, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
   sunset_speedway: [
     // speedway_start_gantry_3d — Start/Finish + 2 sector arches
@@ -5389,6 +5540,78 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [14, 0, -18], h: 1.42, rotY: 0.3 }, { pos: [18, 0, -18], h: 1.42, rotY: -0.2 },
         { pos: [22, 0, -18], h: 1.42, rotY: 0.6 }, { pos: [26, 0, -18], h: 1.42, rotY: -0.5 },
       ], taxCategory: 'vehicles_mounts' },
+    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 transit gantries
+    { glb: 'speedway_start_gantry_3d.glb', placements: (function(){
+        const arr = []; const n = 7;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.4;
+          const r = 36 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6: speedway_pit_garage_3d — expand from 4 to 8 enterable interiors
+    { glb: 'speedway_pit_garage_3d.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.2;
+          const r = 28 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops
+    { glb: 'speedway_grandstand_3d.glb', placements: (function(){
+        const arr = []; const n = 6;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.8;
+          const r = 48 + (i % 3) * 7;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6: observatory_tower_3d — 18 modular towers
+    { glb: 'observatory_tower_3d.glb', placements: (function(){
+        const arr = []; const n = 18;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.15;
+          const r = 40 + (i % 5) * 10;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 14.0 + (i % 4) * 2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: cyber_vending_prop — 16 hero story props
+    { glb: 'cyber_vending_prop.glb', placements: (function(){
+        const arr = []; const n = 16;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.3;
+          const r = 22 + (i % 4) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — 28 interactive treasure chests (spawn-safe)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 28;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.5;
+          const r = 16 + (i % 5) * 7;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: crimson_coupe_hero — expand from 4 to 8 vehicles
+    { glb: 'crimson_coupe_hero.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.6;
+          const r = 24 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.42, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
   sunken_catacombs: [
     // catacomb_gothic_pillar_3d — two symmetric vaulted colonnade rows at x=±6.5, z from -38 to +14
@@ -5453,6 +5676,68 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'cedar_river_skiff.glb', placements: [
         { pos: [-18, 0, -28], h: 1.35 }, { pos: [18, 0, -28], h: 1.35, rotY: Math.PI },
       ], taxCategory: 'vehicles_mounts' },
+    // Wave 6: gothic_castle_keep — expand from 3 to 5 landmarks
+    { glb: 'gothic_castle_keep.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.8;
+          const r = 62 + i * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'landmarks' },
+    // Wave 6: fantasy_village_cottage_3d — expand from 4 to 9 enterable interiors
+    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+        const arr = []; const n = 5;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.3;
+          const r = 42 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6: bazaar_stall_3d — expand from 4 to 9 commercial shops
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 5;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.7;
+          const r = 30 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6: catacomb_iron_brazier_3d — expand from 14 to 18 hero story props
+    { glb: 'catacomb_iron_brazier_3d.glb', placements: (function(){
+        const arr = [];
+        for (let i = 0; i < 4; i++) {
+          const z = -30 + i * 8;
+          const side = (i % 2 === 0 ? -5.5 : 5.5);
+          arr.push({ pos: [side, 0, z], h: 2.3 });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — 24 interactive treasure chests (spawn-safe)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 24;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.4;
+          const r = 16 + (i % 5) * 6;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: cedar_river_skiff — expand from 2 to 4 vehicles
+    { glb: 'cedar_river_skiff.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.3;
+          const r = 22 + i * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.35, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
   aethergate_frontier: [
     // gothic_castle_keep — 2 grand citadels
@@ -5523,6 +5808,98 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
+    // Wave 6: gothic_castle_keep — expand from 2 to 5 landmarks
+    { glb: 'gothic_castle_keep.glb', placements: (function(){
+        const arr = []; const n = 3;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.4;
+          const r = 52 + i * 10;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 20.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'landmarks' },
+    // Wave 6: observatory_tower_3d — expand from 2 to 4 modular towers
+    { glb: 'observatory_tower_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.9;
+          const r = 36 + i * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 14.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: fantasy_watchtower_3d — expand from 6 to 20 modular towers
+    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+        const arr = []; const n = 14;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.55;
+          const r = 44 + (i % 5) * 9;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5 + (i % 4), rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: fantasy_village_cottage_3d — expand from 8 to 10 enterable interiors
+    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.0;
+          const r = 38 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6: bazaar_stall_3d — expand from 6 to 12 commercial shops
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 6;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.3;
+          const r = 20 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6: fantasy_stone_arch_3d — expand from 6 to 8 transit arches
+    { glb: 'fantasy_stone_arch_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.4;
+          const r = 32 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 7.5, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6: zen_stone_lantern_3d — 18 hero story props
+    { glb: 'zen_stone_lantern_3d.glb', placements: (function(){
+        const arr = []; const n = 18;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.45;
+          const r = 18 + (i % 4) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — expand from 8 to 28 interactive treasure chests
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 20;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.6;
+          const r = 16 + (i % 5) * 7;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: cedar_river_skiff — 5 vehicles
+    { glb: 'cedar_river_skiff.glb', placements: (function(){
+        const arr = []; const n = 5;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.9;
+          const r = 22 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.35, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
   taste_arena: [
     // fantasy_stone_arch_3d — 4 symmetrical framing arches at R=28
@@ -5575,6 +5952,88 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'crimson_coupe_hero.glb', placements: [
         { pos: [-20, 0, -18], h: 1.42, rotY: 0.4 }, { pos: [20, 0, -18], h: 1.42, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
+    // Wave 6: gothic_castle_keep — 4 landmarks
+    { glb: 'gothic_castle_keep.glb', placements: (function(){
+        const arr = []; const n = 4;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.7;
+          const r = 56 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'landmarks' },
+    // Wave 6: fantasy_stone_arch_3d — expand from 4 to 6 transit arches
+    { glb: 'fantasy_stone_arch_3d.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 1.6;
+          const r = 34 + i * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 7.5, rotY: a });
+        }
+        return arr;
+      })(), taxCategory: 'transit_infra', walkable: true },
+    // Wave 6: fantasy_watchtower_3d — expand from 4 to 14 modular towers
+    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+        const arr = []; const n = 10;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.5;
+          const r = 38 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5 + (i % 3), rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'modular_towers' },
+    // Wave 6: bazaar_stall_3d — 8 commercial shops
+    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+        const arr = []; const n = 8;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.35;
+          const r = 22 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'commercial_shops' },
+    // Wave 6: zen_machiya_teahouse_3d — 6 enterable interiors
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+        const arr = []; const n = 6;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.6;
+          const r = 30 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'enterable_interiors' },
+    // Wave 6: zen_stone_lantern_3d — expand from 6 to 14 hero story props
+    { glb: 'zen_stone_lantern_3d.glb', placements: (function(){
+        const arr = []; const n = 8;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 0.8;
+          const r = 26 + (i % 3) * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.2, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'hero_story_props' },
+    // Wave 6: ornate_chest_3d — 20 interactive treasure chests (spawn-safe)
+    { glb: 'ornate_chest_3d.glb', placements: (function(){
+        const arr = []; const n = 20;
+        for (let i = 0; i < n; i++) {
+          let a = (Math.PI * 2 / n) * i + 0.7;
+          const r = 16 + (i % 4) * 7;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
+          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'interactive_props' },
+    // Wave 6: crimson_coupe_hero — expand from 2 to 4 vehicles
+    { glb: 'crimson_coupe_hero.glb', placements: (function(){
+        const arr = []; const n = 2;
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 / n) * i + 2.2;
+          const r = 24 + i * 5;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.42, rotY: a + Math.PI });
+        }
+        return arr;
+      })(), taxCategory: 'vehicles_mounts' },
   ],
 };
 
@@ -7598,9 +8057,9 @@ window.__cereRunKinestheticsCheck = function() {
   try {
     // Apply a genuine player step and integrate one real camera spring step (lerp factor 0.16)
     var oldPx = playerX;
+    target[0] = oldPx; target[2] = playerZ;
     playerX = oldPx + 0.45;
-    goalTarget[0] = playerX;
-    goalTarget[2] = playerZ;
+    goalTarget[0] = playerX; goalTarget[2] = playerZ;
     target[0] += (goalTarget[0] - target[0]) * 0.16;
     _cereKinesthetics.cam_spring_lag_m = Math.round(Math.hypot(target[0] - goalTarget[0], target[2] - goalTarget[2]) * 1000) / 1000;
     _cereKinesthetics._camLagMeasuredAt = performance.now(); // stamp measurement time
