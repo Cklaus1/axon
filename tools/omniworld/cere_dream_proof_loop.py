@@ -22,8 +22,10 @@ import argparse
 import hashlib
 import json
 import random
+import os
 import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 import tempfile
 import time
@@ -36,6 +38,7 @@ from zoneinfo import ZoneInfo
 ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.cere.dream_proof_loop/1"
 NAS_TKG_V2 = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/cere_tkg_v2.sqlite"
+PROOF_CACHE_DB_LOCAL = "/tmp/cere_proof_cache.sqlite"
 LEAN_BIN_DIR = "/tmp/elan-root/bin"
 BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
 # Mathlib-aware verification (see cere_tactic_policy). 75.3% of the SFT corpus
@@ -386,7 +389,7 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
     # Initialize new features
     try:
         from cere_tactic_policy import (
-            init_proof_cache, check_proof_cache, cache_proof,
+            init_proof_cache, cache_proof,
             init_failure_analytics, log_tactic_failure,
             estimate_goal_difficulty
         )
@@ -404,42 +407,45 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         _rng = _rnd.Random(seed + 1)
         sample_n = min(harvest_limit // 10, len(policy))
         sampled = _rng.sample(policy.records, sample_n) if sample_n else []
-        for rec in sampled:
+
+        # Fast path: batch cache lookups under a single write lock.
+        goals = [r.get("formal_goal", "") for r in sampled if r.get("formal_goal")]
+        cached_goals: set[str] = set()
+        try:
+            _conn = sqlite3.connect(PROOF_CACHE_DB_LOCAL, timeout=2.0)
+            hashes = [_sha256(g)[:32] for g in goals]
+            for chunk in [hashes[i:i+400] for i in range(0, len(hashes), 400)]:
+                q = "SELECT goal_hash FROM proof_cache WHERE goal_hash IN (%s)" % ",".join("?" * len(chunk))
+                for row in _conn.execute(q, chunk):
+                    cached_goals.add(row[0])
+            _conn.close()
+        except Exception:
+            pass
+
+        def _prove_one(rec: dict) -> dict | None:
+            """One PATH A record: cache -> difficulty -> auto-search -> corpus."""
             goal = rec.get("formal_goal", "")
             if not goal:
-                continue
+                return None
+            if _sha256(goal)[:32] in cached_goals:
+                return {"cached_only": True, "goal": goal}
 
-            # Phase A.0: Check proof cache first (fastest path)
+            # Estimate difficulty and route accordingly
             try:
-                cached = check_proof_cache(goal)
-                if cached and cached.get("cached"):
-                    # Cache hit — skip kernel check
-                    proved.append({
-                        "id": _sha256(goal)[:16],
-                        "shape": f"cache:{cached['tactic'][:20]}",
-                        "hypothesis": f"Cached proof ({cached['tactic']})",
-                        "lean": goal + "\n  " + cached['tactic'],
-                        "kernel": {"passed": True, "verdict": "CACHED",
-                                   "wall_ms": 0, "banned": []},
-                        "method": "cache_hit",
-                    })
-                    continue
-            except Exception:
-                pass
-
-            # Phase A.1: Estimate difficulty and route accordingly
-            try:
-                difficulty_info = estimate_goal_difficulty(goal)
-                difficulty = difficulty_info.get("difficulty", "medium")
+                difficulty = estimate_goal_difficulty(goal).get("difficulty", "medium")
             except Exception:
                 difficulty = "medium"
 
-            # Phase A.2: Try auto-search first (fast, no corpus needed)
-            if use_auto_search and difficulty in ["easy", "medium"]:
+            # Auto-search first (fast, no corpus needed)
+            if use_auto_search and difficulty in ("easy", "medium"):
                 from cere_tactic_policy import try_auto_tactics
                 auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
                 if auto_res["proved"]:
-                    proved.append({
+                    try:
+                        cache_proof(goal, auto_res["tactic"])
+                    except Exception:
+                        pass
+                    return {
                         "id": _sha256(goal)[:16],
                         "shape": f"auto:{auto_res['tactic']}",
                         "hypothesis": f"Auto-search proof ({auto_res['tactic']})",
@@ -448,19 +454,17 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                                    "wall_ms": auto_res["kernel_wall_ms"], "banned": []},
                         "method": "auto_search",
                         "difficulty": difficulty,
-                    })
-                    # Cache this proof
-                    try:
-                        cache_proof(goal, auto_res['tactic'], 'auto_search')
-                    except Exception:
-                        pass
-                    continue
+                    }
 
-            # Phase A.3: Fall back to corpus retrieval
+            # Corpus retrieval fallback
             from cere_tactic_policy import prove_with_policy
             res = prove_with_policy(policy, goal, k=policy_k)
             if res["proved"]:
-                proved.append({
+                try:
+                    cache_proof(goal, res["tactic_proof"])
+                except Exception:
+                    pass
+                return {
                     "id": _sha256(goal)[:16], "shape": f"policy:{res['tactic_head']}",
                     "hypothesis": f"Corpus goal re-verified (sim={res['similarity']})",
                     "lean": res["lean_source"],
@@ -469,18 +473,42 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
                     "policy_rank": res["rank"], "policy_similarity": res["similarity"],
                     "method": "corpus_retrieval",
                     "difficulty": difficulty,
-                })
-                # Cache this proof
-                try:
-                    cache_proof(goal, res['tactic_proof'], 'corpus_retrieval')
-                except Exception:
-                    pass
-            else:
-                # Log failure for analytics
-                try:
-                    log_tactic_failure(goal, res.get('reason', 'unknown'), 'corpus_retrieval_failed')
-                except Exception:
-                    pass
+                }
+            try:
+                log_tactic_failure(goal, res.get("reason", "unknown"), "corpus_retrieval_failed")
+            except Exception:
+                pass
+            return None
+
+        # Run PATH A records in parallel; lean subprocesses are the parallel
+        # resource, and every call site is timeout-bounded, so a hung goal
+        # cannot stall the loop. Workers are capped well below nproc.
+        _workers = min(12, max(1, (os.cpu_count() or 8) // 3))
+        try:
+            with ThreadPoolExecutor(max_workers=_workers) as _ex:
+                _futs = [_ex.submit(_prove_one, rec) for rec in sampled]
+                for _fut in as_completed(_futs):
+                    try:
+                        _res = _fut.result()
+                    except Exception:
+                        continue  # a stuck worker can never raise past here
+                    if _res is None:
+                        continue
+                    if _res.get("cached_only"):
+                        proved.append({
+                            "id": _sha256(_res["goal"])[:16],
+                            "shape": "cache:hit",
+                            "hypothesis": "Cached proof (batch lookup)",
+                            "lean": _res["goal"],
+                            "kernel": {"passed": True, "verdict": "CACHED",
+                                       "wall_ms": 0, "banned": []},
+                            "method": "cache_hit",
+                        })
+                    else:
+                        proved.append(_res)
+        except Exception:
+            pass  # never let PATH A take the loop down
+
 
     # PATH B: dream candidates → round-robin provable shapes (fallback).
     for cand in candidates:

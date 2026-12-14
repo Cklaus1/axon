@@ -43,6 +43,9 @@ DEFAULT_CORPUS = "/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactic
 # (ℝ, Set, Finset, nlinarith, Real.sqrt). We run `lake env lean` inside the built
 # Mathlib4 project so those goals resolve; falls back to core Lean if absent.
 MATHLIB_DIR = "/tmp/mathlib4"
+# Cache databases — use /tmp to avoid NAS locking issues
+PROOF_CACHE_DB = "/tmp/cere_proof_cache.sqlite"
+FAILURE_ANALYTICS_DB = "/tmp/cere_tactic_failures.sqlite"
 
 
 def _mathlib_available() -> bool:
@@ -886,31 +889,6 @@ def suggest_lemmas_for_goal(goal: str, available_lemmas: list[dict[str, Any]]) -
     return suggestions[:3]
 
 
-def prove_with_hybrid(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, Any]:
-    """Hybrid proof strategy: auto-search first, then corpus retrieval.
-
-    This is the main entry point for the enhanced proof system.
-    """
-    # Phase 1: Try auto-search (fast, no corpus needed)
-    auto_result = try_auto_tactics(goal)
-    if auto_result["proved"]:
-        return auto_result
-
-    # Phase 2: Fall back to corpus retrieval
-    corpus_result = prove_with_policy(policy, goal, k=k)
-    if corpus_result["proved"]:
-        corpus_result["method"] = "corpus_retrieval"
-        return corpus_result
-
-    # Both failed
-    return {
-        "proved": False,
-        "reason": "auto_search_and_corpus_both_failed",
-        "auto_tried": True,
-        "corpus_tried": corpus_result.get("proposals_tried", 0),
-    }
-
-
 # ---------------------------------------------------------------------------
 # Self-test: prove goals that ARE in the corpus (sanity) + a novel goal
 # ---------------------------------------------------------------------------
@@ -948,7 +926,7 @@ def self_test() -> dict[str, Any]:
 # Feature 1: Proof Caching System
 # ---------------------------------------------------------------------------
 
-PROOF_CACHE_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/proof_cache.sqlite"
+# Cache DB moved to /tmp (see top of file) to avoid NAS locking + disk pressure.
 
 
 def init_proof_cache():
@@ -1005,7 +983,7 @@ def check_proof_cache(goal: str) -> dict[str, Any] | None:
     return None
 
 
-def cache_proof(goal: str, tactic: str, kernel_output: str):
+def cache_proof(goal: str, tactic: str, kernel_output: str = ""):
     """Cache a verified proof."""
     import sqlite3
     goal_hash = hashlib.sha256(goal.encode()).hexdigest()[:32]
@@ -1048,7 +1026,7 @@ def get_cache_stats() -> dict[str, Any]:
 # Feature 2: Tactic Failure Analytics
 # ---------------------------------------------------------------------------
 
-FAILURE_ANALYTICS_DB = "/mnt/nas/Models/cere-intelligence-library/knowledge_graph/tactic_failures.sqlite"
+# Analytics DB moved to /tmp (see top of file).
 
 
 def init_failure_analytics():
