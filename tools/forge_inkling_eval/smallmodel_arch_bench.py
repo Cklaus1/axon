@@ -87,6 +87,7 @@ class ArchSpec:
     value_embed: bool = False
     logit_softcap: float | None = None
     zero_init_out: bool = False
+    resid_damp: float = 1.0               # 1.0 (undamped) | 0.72 (ArchEvolve damped residual)
     mtp_heads: int = 1                    # 1 | 2
     loop_passes: int = 1                  # 1 | 2
     concept_patch: int = 1                # 1 | 4
@@ -103,7 +104,7 @@ class ArchSpec:
             self.mlp_type, self.residual_type, self.value_embed, self.logit_softcap,
             self.zero_init_out, self.mtp_heads, self.loop_passes, self.concept_patch,
             self.optimizer, self.use_engram, self.ortho_rot, self.sigreg_weight,
-            self.episodic_qrefine,
+            self.episodic_qrefine, self.resid_damp,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -123,7 +124,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "pos_emb": ("learned", "rope", "rope_nope"),
     "norm_type": ("layernorm", "rmsnorm"),
     "qk_norm": (False, True),
-    "mlp_type": ("gelu", "relu2", "swiglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2",
+    "mlp_type": ("gelu", "relu2", "swiglu", "mishglu", "moe_8e2", "moe_8e2_shared", "moe_8e2_shared_relu2",
                  "moe_8e2_shared_clamped", "moe_8e2_zero_id", "moe_8e2_zero_id_tied_loop"),
     "residual_type": ("standard", "unet_skip", "hc4", "mhc4"),
     "value_embed": (False, True),
@@ -137,6 +138,7 @@ TOGGLE_SPACE: dict[str, tuple[Any, ...]] = {
     "ortho_rot": ("none", "householder2"),
     "sigreg_weight": (0.0, 0.005, 0.02),
     "episodic_qrefine": (False, True),
+    "resid_damp": (1.0, 0.72),
 }
 
 # Baseline value each toggle reverts to during 1-factor ablation (`--ablate`).
@@ -158,6 +160,7 @@ ABLATION_BASELINE_VALUES: dict[str, Any] = {
     "ortho_rot": "none",
     "sigreg_weight": 0.0,
     "episodic_qrefine": False,
+    "resid_damp": 1.0,
 }
 
 ARCH_PRESETS: dict[str, ArchSpec] = {
@@ -637,6 +640,14 @@ ARCH_PRESETS: dict[str, ArchSpec] = {
         zero_init_out=False, mtp_heads=1, loop_passes=1, concept_patch=1, optimizer="muon_adamw",
         ortho_rot="householder2", sigreg_weight=0.005, episodic_qrefine=True,
     ),
+    "prh_householder_mish_damp": ArchSpec(
+        name="prh_householder_mish_damp", category="inspired_iteration",
+        attn_type="gdn_3to1", pos_emb="rope", norm_type="rmsnorm", qk_norm=True,
+        mlp_type="mishglu", residual_type="hc4", value_embed=False, logit_softcap=None,
+        zero_init_out=False, resid_damp=0.72, mtp_heads=1, loop_passes=1, concept_patch=1,
+        optimizer="muon_adamw", ortho_rot="householder2", sigreg_weight=0.005,
+        episodic_qrefine=True,
+    ),
 }
 
 ARCH_NAMES = tuple(ARCH_PRESETS.keys())
@@ -859,6 +870,12 @@ def _apply_rope(x: Any, cos: Any, sin: Any) -> Any:
 def _swiglu_inner(x: Any, w1: Any, w3: Any, w2: Any) -> Any:
     import torch.nn.functional as F
     return F.linear(F.silu(F.linear(x, w3)) * F.linear(x, w1), w2)
+
+
+def _mishglu_inner(x: Any, w1: Any, w3: Any, w2: Any) -> Any:
+    """ArchEvolve winning motif: Mish-gated linear unit (F.mish on gate, multiply, project)."""
+    import torch.nn.functional as F
+    return F.linear(F.mish(F.linear(x, w1)) * F.linear(x, w3), w2)
 
 
 def _relu2_inner(x: Any, w1: Any, w2: Any) -> Any:
@@ -1474,6 +1491,7 @@ class ComposableBlock(_MODULE_BASE):
 
         # Composable MLP / MoE
         self.mlp_type = spec.mlp_type
+        self.resid_damp = float(getattr(spec, "resid_damp", 1.0))
         self.moe: FineGrainedMoE | None = None
         if spec.mlp_type == "moe_8e2_shared":
             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True)
@@ -1497,6 +1515,13 @@ class ComposableBlock(_MODULE_BASE):
             self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)
             self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)
             self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)
+        elif spec.mlp_type == "mishglu":
+            # ArchEvolve winning motif: Mish-gated linear unit (same w1/w3/w2 shape as swiglu)
+            inter = int((cfg.n_embd * 8) // 3)
+            inter = max(64, (inter + 63) // 64 * 64)
+            self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)
+            self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)
+            self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)
         else:  # gelu or relu2
             self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
             self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
@@ -1510,14 +1535,15 @@ class ComposableBlock(_MODULE_BASE):
                 base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
             if self.tkg_router is not None:
                 base_delta = base_delta + self.tkg_router(h1)
-            x = x + base_delta
+            x = x + (base_delta if self.resid_damp == 1.0 else self.resid_damp * base_delta)
         elif self.mixer_kind == "parallel_gdn_mla" and self.gdn is not None and self.mla is not None:
-            x = x + self.alpha_ssm * self.gdn(h1) + self.alpha_attn * self.mla(h1)
+            delta = self.alpha_ssm * self.gdn(h1) + self.alpha_attn * self.mla(h1)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.mixer_kind == "parallel_mamba2_mla" and self.mamba2 is not None and self.mla is not None:
             base_delta = self.alpha_ssm * self.mamba2(h1) + self.alpha_attn * self.mla(h1)
             if self.coco_refine is not None:
                 base_delta = base_delta + torch.tanh(self.coco_gamma) * self.coco_refine(h1, base_delta)
-            x = x + base_delta
+            x = x + (base_delta if self.resid_damp == 1.0 else self.resid_damp * base_delta)
         elif self.mixer_kind in ("parallel_ttt_muon_mla", "parallel_coconut_router_mla",
                                  "parallel_tkg_router_mla", "parallel_tile128_mla") \
                 and self.mamba2 is not None:
@@ -1540,24 +1566,35 @@ class ComposableBlock(_MODULE_BASE):
                 base_delta = base_delta + self.alpha_attn * self.mla(h1)
             if local_out is not None:
                 base_delta = base_delta + local_out
-            x = x + base_delta
+            x = x + (base_delta if self.resid_damp == 1.0 else self.resid_damp * base_delta)
         elif self._adaln_coconut and self.adaln_coconut is not None:
-            x = x + self.adaln_coconut(h1)
+            delta = self.adaln_coconut(h1)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.gdn is not None:
-            x = x + self.gdn(h1)
+            delta = self.gdn(h1)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.mla is not None:
-            x = x + self.mla(h1)
+            delta = self.mla(h1)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.mixer_kind == "mamba2" and self.mamba2 is not None:
-            x = x + self.mamba2(h1)
+            delta = self.mamba2(h1)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.attn is not None:
-            x = x + self.attn(h1, window=self.window, ve_embed=ve_embed)
+            delta = self.attn(h1, window=self.window, ve_embed=ve_embed)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         h2 = self.ln2(x)
         if self.moe is not None:
-            x = x + self.moe(h2)
+            delta = self.moe(h2)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         elif self.mlp_type == "swiglu":
-            x = x + _swiglu_inner(h2, self.w1.weight, self.w3.weight, self.w2.weight)
+            delta = _swiglu_inner(h2, self.w1.weight, self.w3.weight, self.w2.weight)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
+        elif self.mlp_type == "mishglu":
+            delta = _mishglu_inner(h2, self.w1.weight, self.w3.weight, self.w2.weight)
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         else:
-            x = x + _gelu_mlp(h2, self.fc.weight, self.proj.weight, relu2=(self.mlp_type == "relu2"))
+            delta = _gelu_mlp(h2, self.fc.weight, self.proj.weight, relu2=(self.mlp_type == "relu2"))
+            x = x + (delta if self.resid_damp == 1.0 else self.resid_damp * delta)
         return x
 
     def kv_bytes_per_tok(self, n_embd: int) -> int:
@@ -3848,6 +3885,17 @@ def _run_self_test() -> int:
     assert len(sigs) == len(set(sigs)), "evolution produced duplicate toggle_signature!"
     all_sigs = [spec.toggle_signature() for spec in ARCH_PRESETS.values()]
     assert len(all_sigs) == len(set(all_sigs)), "ARCH_PRESETS contains duplicate toggle signatures!"
+
+    # 6b) prh_householder_mish_damp: builds, runs forward+backward cleanly, finite loss,
+    #     exact causality, and has a unique toggle_signature distinct from prh_sigreg_qrefine_hybrid.
+    _mish_damp_spec = ARCH_PRESETS["prh_householder_mish_damp"]
+    _hybrid_spec = ARCH_PRESETS["prh_sigreg_qrefine_hybrid"]
+    assert _mish_damp_spec.toggle_signature() != _hybrid_spec.toggle_signature(), \
+        "prh_householder_mish_damp and prh_sigreg_qrefine_hybrid have identical toggle_signature!"
+    _r_md = run_arch("prh_householder_mish_damp", cfg, device, split, seed=7, use_muon=True)
+    assert math.isfinite(_r_md["best_val_loss"]), f"prh_householder_mish_damp: non-finite best_val_loss"
+    assert math.isfinite(_r_md["final_val_loss"]), f"prh_householder_mish_damp: non-finite final_val_loss"
+    assert _r_md["wrong_acc"] == 0.0, f"prh_householder_mish_damp: wrong_acc != 0"
 
     # 7) leaderboard generation inside a tempdir (no /var/lib/axon-forge writes)
     with tempfile.TemporaryDirectory() as td:
