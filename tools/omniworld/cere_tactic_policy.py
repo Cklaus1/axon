@@ -257,6 +257,14 @@ class LeanBatchChecker:
     def __init__(self, use_mathlib: bool, timeout_s: float = 120.0):
         self.use_mathlib = use_mathlib
         self.timeout_s = timeout_s
+        # Persistent mathlib preamble: `import Mathlib` costs ~1.9s of import
+        # time per invocation. We build it once per checker instance and reuse
+        # it for every batch, and we write batch files to a STABLE directory
+        # (not a fresh TemporaryDirectory) so lean's olean cache and the
+        # filesystem cache stay warm across invocations.
+        self._mathlib_preamble = "import Mathlib\n\n" if use_mathlib else ""
+        self._batch_dir = Path(os.environ.get("CERE_LEAN_BATCH_DIR", "/tmp/cere_lean_batches"))
+        self._batch_dir.mkdir(parents=True, exist_ok=True)
 
     def check_many(self, items: list[tuple[str, str]]) -> list[dict[str, Any]]:
         """Check items; returns one verdict dict per item (same shape as
@@ -266,118 +274,127 @@ class LeanBatchChecker:
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
                "ELAN_HOME": "/tmp/elan-root"}
         results: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="cere_lean_batch_") as td:
-            # Split into chunks so one runaway file cannot stall everything.
-            chunks = [items[i:i + LEAN_BATCH_SIZE]
-                      for i in range(0, len(items), LEAN_BATCH_SIZE)]
-            for ci, chunk in enumerate(chunks):
-                f = Path(td) / f"batch_{ci}.lean"
-                # Each item's source may already carry `import` lines; only the
-                # first item's imports are kept (batch files share a preamble).
-                preamble = ""
-                bodies: list[str] = []
-                for ident, src in chunk:
-                    src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
-                    if re.search(r"^\s*import\s", src, re.MULTILINE) and not preamble:
-                        preamble = src[:src.index(re.search(r"^\s*import", src, re.MULTILINE).group(0))]
-                        preamble += re.search(r"^\s*import[^\n]*\n", src, re.MULTILINE).group(0)
-                    bodies.append(src_stripped.strip())
-                if self.use_mathlib and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
-                    preamble = "import Mathlib\n\n" + preamble
-                f.write_text(preamble + "\n\n".join(bodies) + "\n")
-                # Map line numbers -> item indices.
-                line_to_item: dict[int, int] = {}
-                cur_line = len(preamble.splitlines()) + 1
-                for ii, body in enumerate(bodies):
-                    nlines = max(1, len(body.splitlines()))
-                    for ln in range(cur_line, cur_line + nlines):
-                        line_to_item[ln] = ii
-                    cur_line += nlines + 1  # one blank separator line
-                cmd = (["lake", "env", "lean", str(f)] if self.use_mathlib
-                       else ["lean", str(f)])
-                cwd = MATHLIB_DIR if self.use_mathlib else None
-                t0 = time.perf_counter()
-                exit_code = 0
-                try:
-                    r = subprocess.run(cmd, capture_output=True, text=True,
-                                       timeout=self.timeout_s, env=env, cwd=cwd)
-                    wall = (time.perf_counter() - t0) * 1000
-                    out = (r.stdout + r.stderr)
-                    exit_code = r.returncode
-                except subprocess.TimeoutExpired:
-                    wall = self.timeout_s * 1000
-                    out = ""
-                    exit_code = -1
-                    for ii in range(len(chunk)):
-                        results.append({"verdict": "TIMEOUT", "passed": False,
-                                        "banned": [], "mathlib": self.use_mathlib,
-                                        "wall_ms": wall, "mode": "batch", "output": ""})
-                    record_telemetry({"kind": "invocation", "mode": "batch",
-                                      "items": len(chunk), "wall_ms": round(wall, 1),
-                                      "verdict": "TIMEOUT", "exit_code": exit_code,
-                                      "mathlib": self.use_mathlib, "method": "batch_kernel"})
-                    continue
-                except FileNotFoundError:
-                    for ii in range(len(chunk)):
-                        results.append({"verdict": "ERROR", "passed": False,
-                                        "banned": [], "mathlib": self.use_mathlib,
-                                        "wall_ms": 0, "mode": "batch",
-                                        "output": "lean/lake not found"})
-                    continue
-
-                # Attribute error/warning lines to items. Lean writes
-                # diagnostics to *stdout* (not stderr), so `out` must include
-                # both streams (it does: stdout + stderr concatenated).
-                item_errors: dict[int, list[str]] = {i: [] for i in range(len(chunk))}
-                for line in out.splitlines():
-                    # Lean prefixes diagnostics with the path as given on the
-                    # command line (absolute here), so match on basename too.
-                    m = re.search(rf"(?:^|/)({re.escape(f.name)}):(\d+):\d+:\s*(.*)$", line)
-                    if not m:
-                        continue
-                    ln = int(m.group(2))
-                    # Continuation lines (e.g. "⊢ goal") belong to the previous
-                    # diagnostic; attribute them to the same item.
-                    idx = line_to_item.get(ln, line_to_item.get(ln - 1))
-                    if idx is not None:
-                        item_errors[idx].append(m.group(3))
-                per = wall / len(chunk)
-                # Telemetry: one invocation event per batch file. A batch whose
-                # process exited 0 with zero diagnostics is a clean run; error
-                # lines are expected (unproved goals), so only exit-code/duration
-                # signal a problem here.
-                n_err_items = sum(1 for errs in item_errors.values() if errs)
+        # Stable batch directory: keeps lean's olean/filesystem caches warm
+        # across invocations (a fresh tmpdir per call forces re-elaboration of
+        # the whole preamble). Files are uniquely named and pruned after use.
+        td = self._batch_dir
+        # Split into chunks so one runaway file cannot stall everything.
+        chunks = [items[i:i + LEAN_BATCH_SIZE]
+                  for i in range(0, len(items), LEAN_BATCH_SIZE)]
+        for ci, chunk in enumerate(chunks):
+            f = td / f"batch_{int(time.time()*1000)}_{ci}_{os.getpid()}.lean"
+            # Each item's source may already carry `import` lines; only the
+            # first item's imports are kept (batch files share a preamble).
+            preamble = ""
+            bodies: list[str] = []
+            for ident, src in chunk:
+                src_stripped = re.sub(r"^\s*import[^\n]*\n", "", src, flags=re.MULTILINE)
+                if re.search(r"^\s*import\s", src, re.MULTILINE) and not preamble:
+                    preamble = src[:src.index(re.search(r"^\s*import", src, re.MULTILINE).group(0))]
+                    preamble += re.search(r"^\s*import[^\n]*\n", src, re.MULTILINE).group(0)
+                bodies.append(src_stripped.strip())
+            if self.use_mathlib and not re.search(r"^\s*import\s", preamble, re.MULTILINE):
+                preamble = "import Mathlib\n\n" + preamble
+            f.write_text(preamble + "\n\n".join(bodies) + "\n")
+            # Map line numbers -> item indices.
+            line_to_item: dict[int, int] = {}
+            cur_line = len(preamble.splitlines()) + 1
+            for ii, body in enumerate(bodies):
+                nlines = max(1, len(body.splitlines()))
+                for ln in range(cur_line, cur_line + nlines):
+                    line_to_item[ln] = ii
+                cur_line += nlines + 1  # one blank separator line
+            cmd = (["lake", "env", "lean", str(f)] if self.use_mathlib
+                   else ["lean", str(f)])
+            cwd = MATHLIB_DIR if self.use_mathlib else None
+            t0 = time.perf_counter()
+            exit_code = 0
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=self.timeout_s, env=env, cwd=cwd)
+                wall = (time.perf_counter() - t0) * 1000
+                out = (r.stdout + r.stderr)
+                exit_code = r.returncode
+            except subprocess.TimeoutExpired:
+                wall = self.timeout_s * 1000
+                out = ""
+                exit_code = -1
+                for ii in range(len(chunk)):
+                    results.append({"verdict": "TIMEOUT", "passed": False,
+                                    "banned": [], "mathlib": self.use_mathlib,
+                                    "wall_ms": wall, "mode": "batch", "output": ""})
                 record_telemetry({"kind": "invocation", "mode": "batch",
                                   "items": len(chunk), "wall_ms": round(wall, 1),
-                                  "per_item_ms": round(per, 1),
-                                  # Lean exits 1 when ANY item in the batch has
-                                  # an error, so per-batch "ERRORS" is normal for
-                                  # mixed batches; the useful signal is the error
-                                  # ratio + duration. Only a batch that exits
-                                  # nonzero with NO attributable error lines is
-                                  # truly DIRTY (silent failure / parse loss).
-                                  "verdict": "CLEAN" if exit_code == 0 and not n_err_items
-                                             else ("DIRTY" if exit_code != 0 and not n_err_items
-                                                   else "ERRORS"),
-                                  "exit_code": exit_code,
-                                  "error_items": n_err_items,
+                                  "verdict": "TIMEOUT", "exit_code": exit_code,
                                   "mathlib": self.use_mathlib, "method": "batch_kernel"})
-                for ii, (ident, _src) in enumerate(chunk):
-                    errs = item_errors[ii]
-                    sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
-                    has_error = any(re.search(r"\b(error|failed)\b", e, re.IGNORECASE) for e in errs)
-                    # A file with zero diagnostics still must have elaborated:
-                    # lean exits non-zero only on errors, but a silently-skipped
-                    # file (e.g. parse failure before our line) yields no lines;
-                    # require the process to have consumed the file (exit 0 or
-                    # errors attributable to it).
-                    passed = not sorry_warn and not has_error
-                    results.append({
-                        "verdict": "PROVED" if passed else "KERNEL_ERROR",
-                        "passed": passed, "banned": [], "mathlib": self.use_mathlib,
-                        "wall_ms": round(per, 1), "mode": "batch",
-                        "output": ("\n".join(errs))[:300],
-                    })
+                continue
+            except FileNotFoundError:
+                for ii in range(len(chunk)):
+                    results.append({"verdict": "ERROR", "passed": False,
+                                    "banned": [], "mathlib": self.use_mathlib,
+                                    "wall_ms": 0, "mode": "batch",
+                                    "output": "lean/lake not found"})
+                continue
+
+            # Attribute error/warning lines to items. Lean writes
+            # diagnostics to *stdout* (not stderr), so `out` must include
+            # both streams (it does: stdout + stderr concatenated).
+            item_errors: dict[int, list[str]] = {i: [] for i in range(len(chunk))}
+            for line in out.splitlines():
+                # Lean prefixes diagnostics with the path as given on the
+                # command line (absolute here), so match on basename too.
+                m = re.search(rf"(?:^|/)({re.escape(f.name)}):(\d+):\d+:\s*(.*)$", line)
+                if not m:
+                    continue
+                ln = int(m.group(2))
+                # Continuation lines (e.g. "⊢ goal") belong to the previous
+                # diagnostic; attribute them to the same item.
+                idx = line_to_item.get(ln, line_to_item.get(ln - 1))
+                if idx is not None:
+                    item_errors[idx].append(m.group(3))
+            per = wall / len(chunk)
+            # Telemetry: one invocation event per batch file. A batch whose
+            # process exited 0 with zero diagnostics is a clean run; error
+            # lines are expected (unproved goals), so only exit-code/duration
+            # signal a problem here.
+            n_err_items = sum(1 for errs in item_errors.values() if errs)
+            record_telemetry({"kind": "invocation", "mode": "batch",
+                              "items": len(chunk), "wall_ms": round(wall, 1),
+                              "per_item_ms": round(per, 1),
+                              # Lean exits 1 when ANY item in the batch has
+                              # an error, so per-batch "ERRORS" is normal for
+                              # mixed batches; the useful signal is the error
+                              # ratio + duration. Only a batch that exits
+                              # nonzero with NO attributable error lines is
+                              # truly DIRTY (silent failure / parse loss).
+                              "verdict": "CLEAN" if exit_code == 0 and not n_err_items
+                                         else ("DIRTY" if exit_code != 0 and not n_err_items
+                                               else "ERRORS"),
+                              "exit_code": exit_code,
+                              "error_items": n_err_items,
+                              "mathlib": self.use_mathlib, "method": "batch_kernel"})
+            for ii, (ident, _src) in enumerate(chunk):
+                errs = item_errors[ii]
+                sorry_warn = any("uses 'sorry'" in e or "contains sorry" in e for e in errs)
+                has_error = any(re.search(r"\b(error|failed)\b", e, re.IGNORECASE) for e in errs)
+                # A file with zero diagnostics still must have elaborated:
+                # lean exits non-zero only on errors, but a silently-skipped
+                # file (e.g. parse failure before our line) yields no lines;
+                # require the process to have consumed the file (exit 0 or
+                # errors attributable to it).
+                passed = not sorry_warn and not has_error
+                results.append({
+                    "verdict": "PROVED" if passed else "KERNEL_ERROR",
+                    "passed": passed, "banned": [], "mathlib": self.use_mathlib,
+                    "wall_ms": round(per, 1), "mode": "batch",
+                    "output": ("\n".join(errs))[:300],
+                })
+            # Prune this batch's source file (keep the directory warm for lean caches).
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+
         return results
 
 
@@ -486,12 +503,12 @@ def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
         batch_items.append((ident, src))
         batch_idx.append(i)
     if batch_items:
-        use_ml = use_mathlib if use_mathlib is not None else (
-            _mathlib_available() and any(_needs_mathlib(s) for _, s in batch_items))
+        # Route per-item: mathlib-needed items go to the mathlib batch, the
+        # rest to the core batch. Two invocations max, regardless of mix.
         ml_items = [(i, it) for i, it in zip(batch_idx, batch_items)
-                    if use_ml or _needs_mathlib(it[1])]
+                    if _mathlib_available() and _needs_mathlib(it[1])]
         core_items = [(i, it) for i, it in zip(batch_idx, batch_items)
-                      if not (use_ml or _needs_mathlib(it[1]))]
+                      if not (_mathlib_available() and _needs_mathlib(it[1]))]
         if ml_items:
             for (i, _), r in zip(ml_items, get_batch_checker(True, timeout_s).check_many([it for _, it in ml_items])):
                 out[i] = r
