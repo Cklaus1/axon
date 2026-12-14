@@ -942,7 +942,89 @@ class CandidateOperator(TokenMixerContract):
         mlp_out = self.mlp_fc2(F.silu(self.mlp_fc1(gate * h_mod)))
         return x + 0.4 * gru_out + 0.4 * retrieval + 0.3 * self.out_proj(mlp_out)
 ''',
-}
+
+    "prh_orthogonal_jepa_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """PRH-inspired (Balestriero & LeCun) strictly-causal JEPA latent with a learnable Cayley orthogonal rotation bottleneck."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(16, d_model // 2)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
+        self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
+        self.pred_head = nn.Linear(d_model, self.d_lat, bias=True)
+        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        deter, _ = self.gru(h)
+        d_lat = self.d_lat
+        A = 0.5 * (self.skew_raw - self.skew_raw.t())
+        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
+        R = torch.linalg.solve(I + A, I - A)
+        z = self.proj_in(deter)
+        z_rot = (z.float() @ R).to(x.dtype)
+        z_prev = F.pad(deter[:, :-1, :], (0, 0, 1, 0), value=0.0)
+        z_pred = self.pred_head(z_prev)
+        delta = F.normalize(z_rot + 0.5 * z_pred, dim=-1) * math.sqrt(self.d_lat)
+        return x + 0.4 * deter + 0.35 * self.proj_out(delta)
+''',
+    "prh_rotational_world_block": '''
+class CandidateOperator(TokenMixerContract):
+    """PRH world-model block: GRU + AdaLN + 4-expert MoE + identity-zero router fused with a learnable Cayley orthogonal rotation bottleneck."""
+    operator_kind = "token_mixer"
+    domain_mode = "world"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(16, d_model // 2)
+        self.n_experts = 4
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        self.adaln = nn.Linear(d_model, 2 * d_model, bias=True)
+        self.router = nn.Linear(d_model, self.n_experts + 1, bias=True)  # +1 Identity Zero-Expert
+        self.experts = nn.ModuleList([
+            nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+            for _ in range(self.n_experts)
+        ])
+        self.proj_in = nn.Linear(d_model, self.d_lat, bias=False)
+        self.proj_out = nn.Linear(self.d_lat, d_model, bias=False)
+        self.skew_raw = nn.Parameter(torch.randn(self.d_lat, self.d_lat) * 0.05)
+        self.ctrl_weight = 0.10
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def compute_ctrl_loss(self, pred_next, pred_alt):
+        return self.ctrl_weight * (1.0 - torch.tanh((pred_next - pred_alt).pow(2).mean()))
+
+    def forward(self, x):
+        h = self.norm(x)
+        gru_out, _ = self.gru(h)
+        shift, scale = self.adaln(gru_out).chunk(2, dim=-1)
+        mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        probs = torch.softmax(self.router(mod), dim=-1)
+        out = probs[:, :, 0:1] * mod  # Identity Zero-Expert slot 0
+        for i, exp in enumerate(self.experts):
+            out = out + probs[:, :, i + 1 : i + 2] * exp(mod)
+        d_lat = self.d_lat
+        A = 0.5 * (self.skew_raw - self.skew_raw.t())
+        I = torch.eye(d_lat, device=x.device, dtype=torch.float32)
+        R = torch.linalg.solve(I + A, I - A)
+        z = self.proj_in(out)
+        z_rot = (z.float() @ R).to(x.dtype)
+        rot_signal = self.proj_out(F.normalize(z_rot, dim=-1) * math.sqrt(d_lat))
+        return x + 0.5 * (out + gru_out) + 0.3 * rot_signal
+''',}
 
 
 # ---------------------------------------------------------------------------
@@ -1398,6 +1480,66 @@ def check_gpu0_vram_ok(min_free_mib: int = 8192) -> Tuple[bool, str]:
     return False, "no GPU index 0 row in nvidia-smi output"
 
 
+def eval_prh_alignment(
+    op_cls: Type[TokenMixerContract],
+    device: torch.device,
+    d_model: int = 64,
+    n_heads: int = 4,
+    seq_len: int = 24,
+    batch: int = 6,
+    seed: int = 42,
+) -> Dict[str, float]:
+    """Fast read-only Procrustes Good-View Alignment + SIGReg isotropy metric.
+
+    Builds two independent linearly-mixed good views of a shared latent trajectory,
+    runs the operator on each (strictly causal, no_grad), then measures (a) the
+    exact Procrustes-rotation mean cosine alignment between views and (b) SIGReg-style
+    isotropy of the view covariance vs the identity.
+    """
+    torch.manual_seed(seed)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    z = torch.randn(batch, seq_len, d_model, generator=gen)
+
+    qr_a = torch.linalg.qr(torch.randn(d_model, d_model, generator=gen))
+    qr_b = torch.linalg.qr(torch.randn(d_model, d_model, generator=gen))
+    Qa, Qb = qr_a.Q, qr_b.Q
+    noise_a = torch.randn(batch, seq_len, d_model, generator=gen)
+    noise_b = torch.randn(batch, seq_len, d_model, generator=gen)
+    view_a = z @ Qa + 0.08 * noise_a
+    view_b = z @ Qb + 0.08 * noise_b
+
+    op = op_cls(d_model, n_heads).to(device).eval()
+    with torch.no_grad():
+        try:
+            a = op(view_a.to(device))
+            b = op(view_b.to(device))
+        except TypeError:
+            # ResidualRouterContract-style forward signatures take >1 tensor: skip gracefully.
+            return {"prh_align": 0.0, "sigreg_iso": 0.0}
+
+    a0 = a.reshape(-1, d_model).float().cpu()
+    b0 = b.reshape(-1, d_model).float().cpu()
+    a0 = a0 - a0.mean(dim=0, keepdim=True)
+    b0 = b0 - b0.mean(dim=0, keepdim=True)
+
+    # Exact Procrustes rotation between the two centered good views
+    u, _s, vt = torch.linalg.svd(a0.T @ b0, full_matrices=False)
+    R = u @ vt
+    cos = (F.normalize(a0 @ R, dim=-1) * F.normalize(b0, dim=-1)).sum(dim=-1)
+    prh_align = float(cos.mean())
+
+    # SIGReg isotropy: covariance of normalized view vs scaled identity
+    n = a0.shape[0]
+    D = a0.shape[1]
+    an = F.normalize(a0, dim=-1)
+    cov = (an.T @ an) / max(1, n) - (an.mean(dim=0, keepdim=True).T @ an.mean(dim=0, keepdim=True))
+    eye = torch.eye(D, dtype=torch.float32)
+    resid = cov - (1.0 / D) * eye
+    sigreg_iso = float(1.0 / (1.0 + torch.linalg.norm(resid)))
+
+    return {"prh_align": round(prh_align, 4), "sigreg_iso": round(sigreg_iso, 4)}
+
+
 def run_evolution(
     device: torch.device,
     mode: str = "both",
@@ -1470,6 +1612,9 @@ def run_evolution(
             iso = s1["iso_score"]
 
         metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
+        prh = eval_prh_alignment(cls, device=device, seed=seed)
+        metrics["prh_align"] = prh["prh_align"]
+        metrics["sigreg_iso"] = prh["sigreg_iso"]
         niche = archive.compute_niche(eval_domain, s0.kv_bytes_per_token, speed, cap)
         entry = EliteEntry(
             name=name,
@@ -1587,12 +1732,16 @@ def render_markdown_leaderboard(report: Dict[str, Any]) -> str:
     ]
     for idx, e in enumerate(elites, 1):
         s2 = e["metrics"].get("stage2_optbench") or e["metrics"].get("stage1", {})
+        prh_tag = ""
+        if "prh_align" in e["metrics"]:
+            prh_tag = f" prh={e['metrics']['prh_align']:.3f}"
         if e["domain"] == "llm":
             prim = f"bpb={s2.get('val_bpb', '-')} ind={s2.get('ind_acc', '-')}"
             spd = f"{s2.get('tok_per_s', '-')} tok/s"
         else:
             prim = f"mse16={s2.get('mse_16', '-')} ctrl={s2.get('ctrl_delta', '-')}"
             spd = f"{s2.get('fps', '-')} FPS"
+        prim = prim + prh_tag
         lines.append(
             f"| {idx} | {e['name']} | {e['domain']} | {e['operator_kind']} | {e['mutation']} | S{e['stage_reached']} | "
             f"{e['kv_bytes_per_token']} | {e['iso_score']:.4f} | {prim} | {spd} | `{e['niche_key']}` |"
@@ -1639,7 +1788,7 @@ class CandidateOperator(TokenMixerContract):
     s0_leaky = run_stage0_contract_gate(leaky_cls, torch.device("cpu"))
     assert not s0_leaky.passed and "causal_leak" in s0_leaky.reason, f"Expected causal_leak, got {s0_leaky}"
 
-    # 4. All 15 seed operators pass Stage 0
+    # 4. All seed operators pass Stage 0
     s0_passes = {}
     for name, src in SEED_SOURCES.items():
         cls, _ = compile_candidate_source(src)
@@ -1709,12 +1858,22 @@ class CandidateOperator(TokenMixerContract):
         assert rep_resume["cycle_count"] == 6, f"Expected cycle_count 6, got {rep_resume['cycle_count']}"
         assert rep_resume["new_niche_wins"] >= 0
 
+    # 8. PRH alignment metric on both PRH seeds: valid ranges on CPU
+    prh_results = {}
+    for prh_name in ("prh_orthogonal_jepa_mixer", "prh_rotational_world_block"):
+        prh_cls, _ = compile_candidate_source(SEED_SOURCES[prh_name])
+        m = eval_prh_alignment(prh_cls, torch.device("cpu"))
+        assert -1.0 <= m["prh_align"] <= 1.0, f"{prh_name}: prh_align out of range {m}"
+        assert 0.0 < m["sigreg_iso"] <= 1.0, f"{prh_name}: sigreg_iso out of range {m}"
+        prh_results[prh_name] = m
+
     return {
         "self_test": "PASS",
         "gpu1_refused": refused_gpu1,
         "sandbox_blocked_import": blocked_import,
         "leaky_caught": True,
         "seeds_passed": len(s0_passes),
+        "prh_alignment": prh_results,
         "mutant_tag": mut_tag,
         "niches_populated": rep["map_elites"]["n_elites"],
         "wall_s": round(time.perf_counter() - t0, 3),
