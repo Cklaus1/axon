@@ -546,9 +546,11 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
 def build_research_tkg(papers: List[Dict[str, Any]], db_path: Path) -> Dict[str, Any]:
     """Build a SQLite FTS5 research knowledge graph at *db_path*.
 
-    Uses a temp file + atomic replace. Refuses symlinks and *_baseline.json.
+    Uses a local temp directory (for CIFS/NAS compatibility) + atomic replace.
+    Refuses symlinks and *_baseline.json.
     """
     import sqlite3
+    import shutil
 
     # Guard
     if db_path.name.endswith('_baseline.json'):
@@ -557,14 +559,12 @@ def build_research_tkg(papers: List[Dict[str, Any]], db_path: Path) -> Dict[str,
         raise ValueError(f"Refusing to write to symlink: {db_path}")
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_path_str = tempfile.mkstemp(
-        suffix='.sqlite.tmp', dir=str(db_path.parent)
-    )
-    tmp_path = Path(tmp_path_str)
-    os.close(tmp_fd)
 
-    try:
-        conn = sqlite3.connect(str(tmp_path))
+    # Use a local temporary directory to build the database, avoiding CIFS/SMB flock issues.
+    # Then copy and atomically replace onto the target path.
+    with tempfile.TemporaryDirectory(prefix="research_tkg_build_") as local_tmpdir:
+        local_db_path = Path(local_tmpdir) / "research_tkg_build.sqlite"
+        conn = sqlite3.connect(str(local_db_path))
         cur = conn.cursor()
 
         # -- papers table --
@@ -697,18 +697,25 @@ def build_research_tkg(papers: List[Dict[str, Any]], db_path: Path) -> Dict[str,
         conn.commit()
         conn.close()
 
-        # Atomic replace
-        os.replace(str(tmp_path), str(db_path))
+        # Copy the completed database to a temporary sibling file in the target directory,
+        # then atomically replace onto db_path.
+        target_tmp_fd, target_tmp_path_str = tempfile.mkstemp(
+            suffix='.sqlite.tmp', dir=str(db_path.parent)
+        )
+        os.close(target_tmp_fd)
+        target_tmp_path = Path(target_tmp_path_str)
+        try:
+            shutil.copyfile(str(local_db_path), str(target_tmp_path))
+            os.replace(str(target_tmp_path), str(db_path))
+        finally:
+            if target_tmp_path.exists():
+                target_tmp_path.unlink()
 
         return {
             'status': 'success',
             'db_path': str(db_path),
             'papers': len(papers),
         }
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1371,6 +1378,8 @@ def main():
                         help="Step days between backfill dates (default: 2 if backfill_days>90, else 1)")
     parser.add_argument('--tkg-db', type=Path, default=None,
                         help="Path to custom research_tkg.sqlite (default: nas_dir/research_tkg.sqlite)")
+    parser.add_argument('--rebuild-from-catalog', action='store_true',
+                        help="Rebuild queues and TKG from existing catalog.jsonl (no network fetching)")
     parser.add_argument('--json', action='store_true', help="Output results as JSON")
     
     args = parser.parse_args()
@@ -1388,9 +1397,13 @@ def main():
     
     # Run actual intake
     try:
+        # If --rebuild-from-catalog is passed, skip fetching and rebuild from existing catalog
+        papers_to_fetch = [] if args.rebuild_from_catalog else None
+        
         result = run_intake(
             nas_dir=args.nas_dir,
             queue_path=args.queue_path,
+            papers=papers_to_fetch,
             max_per_group=args.max_per_group,
             sleep_s=args.sleep_s,
             download_top_pdfs=args.download_top_pdfs,
