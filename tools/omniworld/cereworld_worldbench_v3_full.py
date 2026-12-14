@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v3.4 — 33-Gate / 49-Dimension Unified Executive Runner.
+"""CereWorld WorldBench v3.5 — 34-Gate / 50-Dimension Unified Executive Runner.
 
 Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
-critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), and the
-economy/liveops/seasonal suite (Gates 32-33) into a single 49-Dimension,
-9-Pillar, 6-World executive scorecard with an honest top-25 gap backlog,
-9 trained neural critic model metrics, and a clean Markdown dashboard.
+critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
+economy/liveops/seasonal suite (Gates 32-33), and the multilingual voice
+accent/codeswitch critic (Gate 34) into a single 50-Dimension, 9-Pillar,
+6-World executive scorecard with an honest top-25 gap backlog, 10 trained
+neural critic model metrics, and a clean Markdown dashboard.
 
 Outputs (atomic, guarded by assert_safe_target) into --out-dir
 (default /var/lib/axon-forge/benchmarks/gameworldbench):
   - worldbench_v3_full_report.json
-  - aaa_49dim_full_scorecard.json
+  - aaa_50dim_full_scorecard.json
   - WORLDBENCH_V3_EXECUTIVE_REPORT.md
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ if str(THIS_DIR) not in sys.path:
 
 from cereworld_aaa_youtube_study_library import assert_safe_target  # noqa: E402
 
-SCHEMA = "cereworld.worldbench_v3_full.v34"
+SCHEMA = "cereworld.worldbench_v3_full.v35"
 BENCH_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
 V2_REPORT_PATH = BENCH_DIR / "worldbench_v2_gates_report.json"
 V2_SCORECARD_PATH = BENCH_DIR / "aaa_16dim_world_scorecard.json"
@@ -100,11 +101,13 @@ DIM_LABELS: dict[int, str] = {
     # Dims 48-49: Gates 32-33 — economy / liveops / seasonal
     48: "real_money_economy_liveops_cadence",
     49: "seasonal_holiday_coherence_localization",
+    # Dim 50: Gate 34 — multilingual voice accent codeswitch
+    50: "multilingual_voice_accent_codeswitch",
 }
 
 PILLARS: dict[str, list[int]] = {
     "graphics_visual_craft": [1, 2, 3, 11, 12, 13],
-    "audio_music_foley_voice": [9, 17, 18, 30],
+    "audio_music_foley_voice": [9, 17, 18, 30, 50],
     "gameplay_l1_10_economy_ux": [4, 7, 8, 10, 19, 20, 25, 26, 27],
     "narrative_dialogue_consequence": [5, 6, 16, 21, 33],
     "beyond_aaa_ai_rsi": [14, 15, 22, 23, 24],
@@ -148,6 +151,7 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 31, "name": "marketplace_collusion_provenance_v3", "suite": "v3.3", "dims": [47]},
     {"gate": 32, "name": "real_money_economy_liveops_cadence_v3", "suite": "v3.4", "dims": [48]},
     {"gate": 33, "name": "seasonal_holiday_coherence_localization_v3", "suite": "v3.4", "dims": [49]},
+    {"gate": 34, "name": "multilingual_voice_accent_codeswitch_v3", "suite": "v3.5", "dims": [50]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -186,6 +190,7 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_31": {47: "dim47_marketplace_collusion_provenance"},
     "gate_32": {48: "dim48_real_money_economy_liveops_cadence"},
     "gate_33": {49: "dim49_seasonal_holiday_coherence_localization"},
+    "gate_34": {50: "dim50_multilingual_voice_accent_codeswitch"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -194,6 +199,7 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_19": 35, "gate_20": 36, "gate_21": 37, "gate_22": 38, "gate_23": 39,
     "gate_24": 40, "gate_25": 41, "gate_26": 42, "gate_27": 43, "gate_28": 44,
     "gate_29": 45, "gate_30": 46, "gate_31": 47, "gate_32": 48, "gate_33": 49,
+    "gate_34": 50,
 }
 
 # Gate pass fields per suite shape.
@@ -297,6 +303,12 @@ def _run_v3_gates(
     results["gates"]["gate_33"] = econ_res["gate_33"]
     results["models"] = econ_res.get("models") or {}
 
+    # Gate 34: multilingual voice accent codeswitch critic
+    import cereworld_accent_codeswitch_critic_v3 as acs
+    results["gates"]["gate_34"] = acs.run_accent_codeswitch_gate34(
+        worlds, auto_train_if_missing=not skip_ml
+    )
+
     results["wall_s"] = round(time.perf_counter() - t0, 2)
     return results
 
@@ -331,18 +343,18 @@ def _gate_passed(gate_data: dict[str, Any]) -> bool | None:
     return None
 
 
-def _extract_49dim_scorecard(
+def _extract_50dim_scorecard(
     v2_report: dict[str, Any],
     v3_results: dict[str, Any],
 ) -> dict[str, Any]:
-    """Aggregate v2 (dims 1-16) + v3 (dims 17-49) into a unified 49-Dim scorecard."""
+    """Aggregate v2 (dims 1-16) + v3 (dims 17-50) into a unified 50-Dim scorecard."""
     v2_card = v2_report.get("aaa_16dim_scorecard") or v2_report.get("aaa_10dim_scorecard") or {}
     v2_gates = v2_report.get("gates") or {}
     v3_gates = v3_results.get("gates") or {}
     per_world: dict[str, Any] = {}
 
     for wid in ALL_WORLDS:
-        dims: dict[int, float] = {i: 0.0 for i in range(1, 50)}
+        dims: dict[int, float] = {i: 0.0 for i in range(1, 51)}
         gaps: list[str] = []
         world_gate_data: dict[int, Any] = {}
 
@@ -394,23 +406,24 @@ def _extract_49dim_scorecard(
                 if isinstance(item, str):
                     gaps.append(f"[Gate {gate_num}] missing_creator_superpower: {item}")
 
-        composite = round(sum(dims.values()) / 49.0, 1)
+        composite = round(sum(dims.values()) / 50.0, 1)
         per_world[wid] = {
-            "dimensions": {DIM_LABELS[i]: dims[i] for i in range(1, 50)},
-            "composite_49dim": composite,
+            "dimensions": {DIM_LABELS[i]: dims[i] for i in range(1, 51)},
+            "composite_50dim": composite,
             "honest_gaps": gaps,
             "gate_data": world_gate_data,
         }
 
     overall = round(
-        sum(w["composite_49dim"] for w in per_world.values()) / max(len(per_world), 1), 1
+        sum(w["composite_50dim"] for w in per_world.values()) / max(len(per_world), 1), 1
     ) if per_world else 0.0
 
     return {
-        "schema": "cereworld.aaa_49dim_full_scorecard.v34",
+        "schema": "cereworld.aaa_50dim_full_scorecard.v35",
         "ts_utc": _utc_now(),
-        "overall_composite_49dim": overall,
-        "dimensions_count": 49,
+        "overall_composite_50dim": overall,
+        "overall_composite_49dim": overall,  # backward-compat alias
+        "dimensions_count": 50,
         "per_world": per_world,
     }
 
@@ -420,8 +433,8 @@ def _collect_neural_critic_models(
     *,
     model_dir: Path,
 ) -> dict[str, Any]:
-    """Collect all 9 trained neural critic model metrics (Gate 18: Models 1-6,
-    Gate 28: Model 7, Gate 31: Model 8, Gate 32: Model 9)."""
+    """Collect all 10 trained neural critic model metrics (Gate 18: Models 1-6,
+    Gate 28: Model 7, Gate 31: Model 8, Gate 32: Model 9, Gate 34: Model 10)."""
     v3_gates = v3_results.get("gates") or {}
     models: dict[str, Any] = {}
 
@@ -483,12 +496,27 @@ def _collect_neural_critic_models(
             "checkpoint": meta.get("path") or str(model_dir / fname),
         }
 
+    # Model 10 from Gate 34 (accent_codeswitch_head.pt)
+    g34 = v3_gates.get("gate_34") or {}
+    acs_meta = g34.get("model_10") or {}
+    if acs_meta:
+        models["accent_codeswitch_head.pt"] = {
+            "gate": 34,
+            "model_number": 10,
+            "dim": 50,
+            "backbone": acs_meta.get("backbone", "accent_codeswitch_mlp"),
+            "val_roc_auc": acs_meta.get("val_roc_auc", 0.0),
+            "accent_macro_roc_auc": acs_meta.get("accent_macro_roc_auc", 0.0),
+            "codeswitch_roc_auc": acs_meta.get("codeswitch_roc_auc", 0.0),
+            "checkpoint": acs_meta.get("checkpoint") or str(model_dir / "accent_codeswitch_head.pt"),
+        }
+
     # Stable ordering: model number ascending
     return {k: v for k, v in sorted(models.items(), key=lambda kv: kv[1].get("model_number", 99))}
 
 
 def _compute_pillar_rollups(scorecard: dict[str, Any]) -> dict[str, Any]:
-    """Aggregate 49 dimensions into 9 executive pillar rollups per world and overall."""
+    """Aggregate 50 dimensions into 9 executive pillar rollups per world and overall."""
     per_world: dict[str, Any] = {}
 
     for wid, world_data in (scorecard.get("per_world") or {}).items():
@@ -588,12 +616,12 @@ def _render_markdown_report(
 ) -> str:
     """Render the WORLDBENCH_V3_EXECUTIVE_REPORT.md dashboard."""
     lines: list[str] = []
-    lines.append("# CereWorld WorldBench v3.4 — Executive Report")
+    lines.append("# CereWorld WorldBench v3.5 — Executive Report")
     lines.append("")
     lines.append(f"- **Generated:** {report.get('ts_utc')}")
     lines.append(f"- **Schema:** {SCHEMA}")
-    lines.append(f"- **Gates:** 33 | **Dimensions:** 49 | **Pillars:** 9 | **Neural Critic Models:** {len(models)}")
-    lines.append(f"- **Overall 49-Dim Composite:** {scorecard.get('overall_composite_49dim', 0.0)} / 100")
+    lines.append(f"- **Gates:** 34 | **Dimensions:** 50 | **Pillars:** 9 | **Neural Critic Models:** {len(models)}")
+    lines.append(f"- **Overall 50-Dim Composite:** {scorecard.get('overall_composite_50dim', scorecard.get('overall_composite_49dim', 0.0))} / 100")
     lines.append("")
 
     # 9-Pillar summary
@@ -605,33 +633,33 @@ def _render_markdown_report(
         lines.append(f"| {pname} | {pdata['score_100']} | {pdata['dim_count'] if 'dim_count' in pdata else len(pdata.get('dims', []))} |")
     lines.append("")
 
-    # 6-World 49-Dim composite table
-    lines.append("## 6-World 49-Dimension Composite Scorecard")
+    # 6-World 50-Dim composite table
+    lines.append("## 6-World 50-Dimension Composite Scorecard")
     lines.append("")
-    header = "| World | Composite 49 | " + " | ".join(p for p in PILLARS) + " |"
+    header = "| World | Composite 50 | " + " | ".join(p for p in PILLARS) + " |"
     sep = "|---|---|" + "|".join(["---"] * len(PILLARS)) + "|"
     lines.append(header)
     lines.append(sep)
     for wid, wdata in (scorecard.get("per_world") or {}).items():
         pw_pillars = (pillars.get("per_world") or {}).get(wid) or {}
         cells = [str((pw_pillars.get(p) or {}).get("score_100", 0.0)) for p in PILLARS]
-        lines.append(f"| {wid} | {wdata.get('composite_49dim', 0.0)} | " + " | ".join(cells) + " |")
+        lines.append(f"| {wid} | {wdata.get('composite_50dim', wdata.get('composite_49dim', 0.0))} | " + " | ".join(cells) + " |")
     lines.append("")
 
     # Full dimension grid
-    lines.append("## 49-Dimension Detail Grid")
+    lines.append("## 50-Dimension Detail Grid")
     lines.append("")
-    dim_header = "| World | " + " | ".join(f"{i}:{DIM_LABELS[i][:22]}" for i in range(1, 50)) + " |"
+    dim_header = "| World | " + " | ".join(f"{i}:{DIM_LABELS[i][:22]}" for i in range(1, 51)) + " |"
     lines.append(dim_header)
-    lines.append("|" + "---|" * 50)
+    lines.append("|" + "---|" * 51)
     for wid, wdata in (scorecard.get("per_world") or {}).items():
         dims = wdata.get("dimensions") or {}
-        cells = [str(dims.get(DIM_LABELS[i], 0.0)) for i in range(1, 50)]
+        cells = [str(dims.get(DIM_LABELS[i], 0.0)) for i in range(1, 51)]
         lines.append(f"| {wid} | " + " | ".join(cells) + " |")
     lines.append("")
 
-    # 33-Gate PASS/FAIL table
-    lines.append("## 33-Gate PASS / FAIL Table")
+    # 34-Gate PASS/FAIL table
+    lines.append("## 34-Gate PASS / FAIL Table")
     lines.append("")
     lines.append("| Gate | Name | Suite | Status |")
     lines.append("|---|---|---|---|")
@@ -642,7 +670,7 @@ def _render_markdown_report(
     lines.append("")
 
     # Neural critic models ROC-AUC table
-    lines.append("## 9 Neural Critic Models — ROC-AUC")
+    lines.append("## 10 Neural Critic Models — ROC-AUC")
     lines.append("")
     lines.append("| # | Model | Gate | Dim | Backbone | Val ROC-AUC | Checkpoint |")
     lines.append("|---|---|---|---|---|---|---|")
@@ -693,7 +721,7 @@ def _gate_status(report: dict[str, Any], gate_num: int) -> str:
 
 
 def _run_self_test(out_dir: Path) -> int:
-    """Fast (<5s) self-test: 49-dim aggregation, 9-pillar rollup, markdown render,
+    """Fast (<5s) self-test: 50-dim aggregation, 9-pillar rollup, markdown render,
     atomic writes in a tempdir. No heavy ML/browser suites."""
     t0 = time.perf_counter()
     assert_safe_target(out_dir)
@@ -740,29 +768,42 @@ def _run_self_test(out_dir: Path) -> int:
     fake_gates["gate_31"]["market_collusion_model"] = {
         "val_roc_auc": 0.91, "val_acc_pct": 89.0, "checkpoint": "/models/market_collusion_head.pt",
     }
+    fake_gates["gate_34"] = {
+        "gate": 34,
+        "passed": True,
+        "per_world": {wid: {"dim50_multilingual_voice_accent_codeswitch": 60.0 + (hash(wid) % 7)} for wid in ALL_WORLDS},
+        "honest_gaps": ["gate_34_global_gap"],
+        "model_10": {
+            "backbone": "accent_codeswitch_mlp",
+            "val_roc_auc": 0.94,
+            "accent_macro_roc_auc": 0.88,
+            "codeswitch_roc_auc": 0.91,
+            "checkpoint": "/models/accent_codeswitch_head.pt",
+        },
+    }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
         },
     }}
 
-    scorecard = _extract_49dim_scorecard(fake_v2, fake_v3)
-    assert scorecard["dimensions_count"] == 49
+    scorecard = _extract_50dim_scorecard(fake_v2, fake_v3)
+    assert scorecard["dimensions_count"] == 50
     assert len(scorecard["per_world"]) == 6
     for wid, wdata in scorecard["per_world"].items():
-        assert len(wdata["dimensions"]) == 49, f"{wid} missing dims"
-        assert 0.0 <= wdata["composite_49dim"] <= 100.0
+        assert len(wdata["dimensions"]) == 50, f"{wid} missing dims"
+        assert 0.0 <= wdata["composite_50dim"] <= 100.0
 
     pillars = _compute_pillar_rollups(scorecard)
     assert len(pillars["overall"]) == 9, "expected 9 pillars"
     covered_dims = sorted({d for plist in PILLARS.values() for d in plist})
-    assert covered_dims == list(range(1, 50)), f"pillars must cover dims 1-49, got {covered_dims}"
+    assert covered_dims == list(range(1, 51)), f"pillars must cover dims 1-50, got {covered_dims}"
     for pname, pdata in pillars["overall"].items():
         assert 0.0 <= pdata["score_100"] <= 100.0, f"{pname} out of range"
 
     models = _collect_neural_critic_models(fake_v3, model_dir=Path("/models"))
-    assert len(models) == 9, f"expected 9 models, got {len(models)}"
-    assert [m["model_number"] for m in models.values()] == list(range(1, 10))
+    assert len(models) == 10, f"expected 10 models, got {len(models)}"
+    assert [m["model_number"] for m in models.values()] == list(range(1, 11))
     for meta in models.values():
         assert 0.0 <= float(meta["val_roc_auc"]) <= 1.0
 
@@ -775,34 +816,34 @@ def _run_self_test(out_dir: Path) -> int:
         "gate_results": {"v2": fake_v2["gates"], "v3": fake_gates},
     }
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
-    assert "# CereWorld WorldBench v3.4" in md
+    assert "# CereWorld WorldBench v3.5" in md
     assert "## 9-Pillar Summary" in md
-    assert "## 33-Gate PASS / FAIL Table" in md
-    assert "## 9 Neural Critic Models" in md
+    assert "## 34-Gate PASS / FAIL Table" in md
+    assert "## 10 Neural Critic Models" in md
     assert "## Top-25 Prioritized Honest Gap Backlog" in md
 
-    with tempfile.TemporaryDirectory(prefix="wb34_selftest_") as td:
+    with tempfile.TemporaryDirectory(prefix="wb35_selftest_") as td:
         tmp_out = Path(td)
         p1 = tmp_out / "worldbench_v3_full_report.json"
-        p2 = tmp_out / "aaa_49dim_full_scorecard.json"
+        p2 = tmp_out / "aaa_50dim_full_scorecard.json"
         p3 = tmp_out / "WORLDBENCH_V3_EXECUTIVE_REPORT.md"
         _atomic_write_json(p1, report)
         _atomic_write_json(p2, scorecard)
         _atomic_write_text(p3, md)
         assert p1.is_file() and p2.is_file() and p3.is_file()
         assert json.loads(p1.read_text(encoding="utf-8"))["schema"] == SCHEMA
-        assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == 49
-        assert p3.read_text(encoding="utf-8").startswith("# CereWorld WorldBench v3.4")
+        assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == 50
+        assert p3.read_text(encoding="utf-8").startswith("# CereWorld WorldBench v3.5")
         # No leftover .tmp files
         assert not list(tmp_out.glob("*.tmp")), "atomic writes left temp files behind"
 
     wall = round(time.perf_counter() - t0, 2)
-    print(f"[self-test] PASS (49-dim aggregation, 9-pillar rollup, markdown render, atomic writes; {wall}s)")
+    print(f"[self-test] PASS (50-dim aggregation, 9-pillar rollup, markdown render, atomic writes; {wall}s)")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld WorldBench v3.4 Executive Runner (33 Gates / 49 Dims)")
+    ap = argparse.ArgumentParser(description="CereWorld WorldBench v3.5 Executive Runner (34 Gates / 50 Dims)")
     ap.add_argument("--reuse-v2", action="store_true", default=True,
                     help="Reuse saved WorldBench v2 report (default)")
     ap.add_argument("--run-v2-live", action="store_true",
@@ -845,7 +886,7 @@ def main() -> int:
         with_browser=args.with_browser,
     )
 
-    scorecard = _extract_49dim_scorecard(v2_report, v3_results)
+    scorecard = _extract_50dim_scorecard(v2_report, v3_results)
     pillars = _compute_pillar_rollups(scorecard)
     models = _collect_neural_critic_models(
         v3_results, model_dir=Path("/var/lib/axon-forge/models/cereworld_6head_critics")
@@ -870,14 +911,14 @@ def main() -> int:
     }
 
     _atomic_write_json(out_dir / "worldbench_v3_full_report.json", report)
-    _atomic_write_json(out_dir / "aaa_49dim_full_scorecard.json", scorecard)
+    _atomic_write_json(out_dir / "aaa_50dim_full_scorecard.json", scorecard)
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
     _atomic_write_text(out_dir / "WORLDBENCH_V3_EXECUTIVE_REPORT.md", md)
 
     print(json.dumps({
         "ok": True,
         "schema": SCHEMA,
-        "overall_composite_49dim": scorecard["overall_composite_49dim"],
+        "overall_composite_50dim": scorecard["overall_composite_50dim"],
         "models": len(models),
         "backlog": len(backlog),
         "wall_s": report["wall_s"],
