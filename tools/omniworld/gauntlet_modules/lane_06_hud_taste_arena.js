@@ -144,6 +144,23 @@ if (!THREE) return;
       text-shadow: 0 1px 2px rgba(0,0,0,0.72);
     }
 
+    /* taste_arena: the host's own bottom toggle button is the ONLY pill —
+       style it in place instead of creating a duplicate .gauntlet-taste-toggle-pill. */
+    #taToggleBtn {
+      background: rgba(8,10,16,0.62) !important;
+      border: 1px solid rgba(255,211,106,0.28) !important;
+      color: #f6f9ff !important;
+      bottom: 10px !important;
+      left: 50% !important;
+      transform: translateX(-50%) !important;
+      border-radius: 999px !important;
+      font-size: 11px !important;
+      letter-spacing: 0.12em !important;
+      padding: 7px 18px !important;
+      box-shadow: 0 8px 28px rgba(0,0,0,0.42) !important;
+      backdrop-filter: blur(12px) !important;
+    }
+
     /* sunset_speedway: clean GT-style telemetry cluster, not fantasy HUD. */
     .gauntlet-race-telemetry-hud {
       position: fixed;
@@ -371,29 +388,22 @@ if (!THREE) return;
       el.style.pointerEvents = 'none';
     });
 
-    // Avoid duplicate toggle pill: restyle existing #taToggleBtn if present,
-    // otherwise create the pill once.
-    const existingToggle = document.getElementById('taToggleBtn');
-    if (existingToggle) {
-      existingToggle.classList.add('gauntlet-taste-toggle-pill');
-      existingToggle.innerHTML = `
-        <div class="pill-indicator"></div>
-        <div class="pill-text">Taste Arena</div>
-        <div class="pill-status">Minimal HUD</div>
-      `;
-    } else {
-      const tastePill = addHud(
-        'gauntlet-taste-toggle-pill',
-        `
-          <div class="pill-indicator"></div>
-          <div class="pill-text">Taste Arena</div>
-          <div class="pill-status">Minimal HUD</div>
-        `,
-        'Taste Arena minimal HUD toggle'
-      );
-      tastePill.setAttribute('role', 'status');
-      tastePill.setAttribute('tabindex', '0');
-    }
+    // Avoid duplicate toggle pill: NEVER create a duplicate
+    // .gauntlet-taste-toggle-pill when the host already provides
+    // #taToggleBtn — style it in place via the #taToggleBtn CSS rule above,
+    // and strip any duplicate pills that appear (polling as the host DOM
+    // settles).
+    const dedupeTogglePill = () => {
+      const toggleBtn = document.getElementById('taToggleBtn');
+      if (!toggleBtn) return;   // #taToggleBtn exists -> strip duplicates
+      document.querySelectorAll('.gauntlet-taste-toggle-pill').forEach((el) => {
+        if (el !== toggleBtn) el.remove();
+      });
+    };
+    dedupeTogglePill();
+    window.setTimeout(dedupeTogglePill, 300);
+    window.setTimeout(dedupeTogglePill, 1000);
+    window.setTimeout(dedupeTogglePill, 2000);
     // Hide the CereWorld AAA dock so the top bar stays clean on taste_arena.
     const aaDock = document.getElementById('cereAaaDock');
     if (aaDock) {
@@ -553,6 +563,98 @@ if (!THREE) return;
     window.setTimeout(tryGallery, 600);
     window.setTimeout(tryGallery, 1800);
     window.setTimeout(tryGallery, 3200);
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // 4b. OBSIDIAN SHOWCASE PLINTH — taste_arena only.
+  //     The flat grey circular showcase platform gets a procedural
+  //     dark obsidian-marble + concentric brushed-gold inlay texture
+  //     so the centerpiece reads as architecture, not grey clay.
+  // ─────────────────────────────────────────────────────────────────
+  if (world === 'taste_arena') {
+    const makeObsidianMarbleTexture = () => {
+      const cv = document.createElement('canvas');
+      cv.width = 512; cv.height = 512;
+      const ctx = cv.getContext('2d');
+      // Dark obsidian base with a subtle radial vignette
+      const grad = ctx.createRadialGradient(256, 256, 40, 256, 256, 360);
+      grad.addColorStop(0, '#101318');
+      grad.addColorStop(0.75, '#0a0c10');
+      grad.addColorStop(1, '#06070a');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 512, 512);
+      // Veining: faint cool-grey marble streaks
+      ctx.strokeStyle = 'rgba(120, 132, 150, 0.10)';
+      for (let i = 0; i < 26; i++) {
+        ctx.beginPath();
+        let x = Math.random() * 512;
+        let y = Math.random() * 512;
+        ctx.moveTo(x, y);
+        for (let j = 0; j < 5; j++) {
+          x += (Math.random() - 0.5) * 140;
+          y += (Math.random() - 0.5) * 140;
+          ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 0.6 + Math.random() * 1.4;
+        ctx.stroke();
+      }
+      // Concentric brushed-gold architectural inlay rings
+      for (let r = 60; r <= 240; r += 45) {
+        ctx.beginPath();
+        ctx.arc(256, 256, r, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(214, 178, 94, 0.34)';
+        ctx.lineWidth = r % 90 === 60 % 90 ? 2.2 : 1.1;
+        ctx.stroke();
+        // brushed micro-streaks along each ring
+        ctx.strokeStyle = 'rgba(255, 211, 106, 0.10)';
+        ctx.lineWidth = 0.5;
+        for (let k = 0; k < 60; k++) {
+          const a = (k / 60) * Math.PI * 2;
+          const a2 = a + 0.02;
+          ctx.beginPath();
+          ctx.arc(256, 256, r, a, a2);
+          ctx.stroke();
+        }
+      }
+      const tex = new THREE.CanvasTexture(cv);
+      tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.anisotropy = 4;
+      return tex;
+    };
+
+    const applyObsidianPlinth = () => {
+      const pos = new THREE.Vector3();
+      G.scene.traverse((obj) => {
+        if (!obj || !obj.isMesh || !obj.geometry || !obj.material) return;
+        const nm = obj.name || '';
+        if (nm.indexOf('gauntlet_sky') === 0) return;
+        const geo = obj.geometry;
+        const params = geo.parameters || {};
+        const radius = params.radius !== undefined ? params.radius
+          : (params.radiusTop !== undefined ? params.radiusTop : 0);
+        if (radius < 5) return;
+        if (geo.type !== 'CylinderGeometry' && geo.type !== 'CircleGeometry') return;
+        obj.getWorldPosition(pos);
+        if (pos.y >= 1.5) return;
+        if (obj.userData._obsidianPlinth) return;   // idempotent
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        const polished = mats.map((m) => {
+          if (!m || !m.isMeshStandardMaterial) return m;
+          const m2 = m.clone();
+          m2.map = makeObsidianMarbleTexture();
+          m2.roughness = 0.28;
+          m2.metalness = 0.42;
+          m2.envMapIntensity = 1.8;
+          m2.needsUpdate = true;
+          return m2;
+        });
+        obj.material = Array.isArray(obj.material) ? polished : polished[0];
+        obj.userData._obsidianPlinth = true;
+      });
+    };
+    applyObsidianPlinth();
+    window.setTimeout(applyObsidianPlinth, 500);
+    window.setTimeout(applyObsidianPlinth, 1800);
   }
 
   // ─────────────────────────────────────────────────────────────────

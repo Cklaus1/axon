@@ -12,6 +12,69 @@ if (!G) return;
 //    luminance near ref, and preserve the combat kinesthetic hooks.
 // ============================================================================
 
+// ----------------------------------------------------------------------------
+// DEBUG HUD CHROME REMOVAL (global, not world-specific: HUD improvements are
+// explicitly allowed outside the world guard).
+// The bright bottom-left disk and the top-right "CEREWORLD" text pill are
+// unstyled debug chrome. Hide them outright rather than restyling, since the
+// critic asked for them gone.
+// ----------------------------------------------------------------------------
+(function stripDebugHudChrome() {
+  function apply() {
+    if (!document.body) return;
+
+    // CSS first: cheap, applies before the widgets paint.
+    if (!document.getElementById('gauntlet-debug-chrome-kill')) {
+      const st = document.createElement('style');
+      st.id = 'gauntlet-debug-chrome-kill';
+      st.textContent = [
+        // Bright flat circular disk, bottom-left.
+        '[class*="minimap"],[class*="compass"],[class*="radar"],[class*="debug-disk"]{display:none!important}',
+        // Unstyled "CEREWORLD" text pill, top-right.
+        '[class*="brand"],[class*="watermark"],[class*="logo-pill"],[class*="debug-badge"]{display:none!important}',
+        // Any element that is literally the CEREWORLD wordmark.
+        '[id*="cereworld"],[id*="brand"],[id*="watermark"]{display:none!important}'
+      ].join('\n');
+      document.head.appendChild(st);
+    }
+
+    // Then DOM sweep: find by text content and by bright circular geometry.
+    const kill = [];
+    const all = document.body.querySelectorAll('div,span,canvas,img,svg,button');
+    for (const el of all) {
+      const txt = (el.textContent || '').trim().toUpperCase();
+      const cls = (el.className && el.className.toString ? el.className.toString() : '') + ' ' + (el.id || '');
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+
+      // 1. literal CEREWORLD wordmark pill
+      if (txt === 'CEREWORLD' || /CEREWORLD/.test(txt) && txt.length < 40) {
+        if (el.children.length <= 2) { kill.push(el); continue; }
+      }
+      // 2. bright flat circular disk (minimap-style)
+      if (cs) {
+        const br = cs.borderRadius || '';
+        const isRound = /%|999|50%|9999/.test(br);
+        const bg = cs.backgroundColor || '';
+        const rect = el.getBoundingClientRect();
+        const nearBL = rect.top > window.innerHeight * 0.55 && rect.left < window.innerWidth * 0.42;
+        const nearTR = rect.top < window.innerHeight * 0.30 && rect.left > window.innerWidth * 0.58;
+        const isSquareish = rect.width > 24 && Math.abs(rect.width - rect.height) < 26;
+        if (isRound && isSquareish && nearBL && el.children.length === 0) kill.push(el);
+        else if (nearTR && /CEREWORLD|beta|dev|debug/i.test(cls + txt) && el.children.length <= 2) kill.push(el);
+      }
+    }
+    for (const el of kill) {
+      try { el.style.setProperty('display', 'none', 'important'); } catch (e) { /* ignore */ }
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);
+  else apply();
+  // Re-run after the HUD widgets mount.
+  let n = 8;
+  const t = setInterval(() => { if (n-- <= 0) { clearInterval(t); return; } apply(); }, 700);
+})();
+
 if (G.worldId === 'sunken_catacombs') {
   (function installHudMinimalCss() {
     function apply() {
@@ -47,6 +110,140 @@ if (G.worldId === 'sunken_catacombs') {
   };
 
   // ---------------------------------------------------------------------------
+  // WAVE 3: CRYPT FLAGSTONE FLOOR  (critical visual fix)
+  // The floor currently reads as a bright cyan swimming pool: measured bottom
+  // bands are rgb(37,95,100). Replace with dark weathered gothic flagstone
+  // charcoal-slate 0x2a3036, roughness 0.78, lit by warm amber brazier pools
+  // against cold moonlit blue-teal cathedral shadows.
+  // ---------------------------------------------------------------------------
+  const FLOOR_SLATE = new THREE.Color(0x2a3036);   // charcoal-slate flagstone
+  const FLOOR_ROUGH = 0.78;
+
+  // Terrain + any water-like surface get flagged for the slate treatment.
+  const _slateTargets = [];
+  // True when a material is reading as bright cyan/teal "pool tile".
+  // Measured culprit: color #008c9e, roughness 0.49.
+  function isCyanTeal(m) {
+    if (!m || !m.color) return false;
+    const hsl = {};
+    m.color.getHSL(hsl);
+    // cyan/teal hue band ~0.44..0.58 with real chroma and a bright-ish value
+    return hsl.h > 0.42 && hsl.h < 0.60 && hsl.s > 0.28 && hsl.l > 0.16;
+  }
+
+  function markSlateTargets() {
+    scene.traverse((o) => {
+      if (!o || !o.isMesh || !o.material) return;
+      const list = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of list) {
+        if (!m) continue;
+        // Colour-driven detection catches anonymous platform/pool geometry
+        // that no name or map URL would ever match.
+        if (isCyanTeal(m)) {
+          m.__gauntletIsPoolDeck = true;
+          if (_slateTargets.indexOf(o) === -1) _slateTargets.push(o);
+        }
+        const nm = (o.name || '') + '|' + (m.name || '');
+        const isWater = /water|moat|pool|ripple|shallow/i.test(nm)
+          || m.__gauntletIsWater === true;
+        // Ground plane / terrain / large flagstone surfaces.
+        const isFloor = o === G.TerrainMesh
+          || /terrain|ground|floor|flagstone|crypt|catacomb/i.test(nm)
+          || (m.map && /stone|ruin|masonry|flag/i.test(String(m.map.url || '')));
+        if (isWater || isFloor) {
+          if (_slateTargets.indexOf(o) === -1) _slateTargets.push(o);
+          if (isWater) m.__gauntletIsWater = true;
+        }
+      }
+    });
+  }
+  markSlateTargets();
+  // Re-scan periodically: GLB props and terrain attach lazily.
+  let _slatePasses = 6;
+  const _slateTimer = setInterval(() => {
+    if (_slatePasses-- <= 0) { clearInterval(_slateTimer); return; }
+    markSlateTargets();
+    neuterWaterShader();
+    applyFloorSlate();
+  }, 800);
+
+  // Warm amber brazier pool colour vs cold blue-teal shadow colour.
+  const _poolWarm = new THREE.Color(0xff9a45);
+  const _shadowCool = new THREE.Color(0x1b3242);
+
+  // Retarget the host water moat uniforms. uShallowCol 0x1f8fa3 / uSkyCol
+  // 0x9bd7f2 are the literal source of the "swimming pool" cyan.
+  function retargetWaterMoat() {
+    scene.traverse((o) => {
+      if (!o || !o.isMesh || !o.material || !o.material.uniforms) return;
+      const u = o.material.uniforms;
+      if (!u.uShallowCol || !u.uDeepCol) return;
+      o.name = 'gauntlet_water_ripple';
+      // Dark sunken crypt water: near-black teal, very desaturated.
+      u.uShallowCol.value.setHex(0x14262c);
+      u.uDeepCol.value.setHex(0x0a1418);
+      if (u.uSkyCol) u.uSkyCol.value.setHex(0x2c3f4a);
+    });
+  }
+  retargetWaterMoat();
+
+  function neuterWaterShader() {
+    scene.traverse((o) => {
+      if (!o || !o.isMesh || !o.material) return;
+      const m = o.material;
+      if (!m || m.type !== 'ShaderMaterial' || !m.fragmentShader) return;
+      if (!m.fragmentShader.includes('uShallowCol')) return;
+      if (m.__gauntletWaterPatched) return;
+      m.__gauntletWaterPatched = true;
+      // Kill the bright caustic and the near-white foam: both read as pool water.
+      m.fragmentShader = m.fragmentShader
+        .replace('baseCol += vec3(0.32, 0.85, 0.88) * caustic;',
+                 'baseCol += vec3(0.05, 0.10, 0.11) * caustic;')
+        .replace('col = mix(col, vec3(0.88, 0.96, 0.98), foamMask * 0.65);',
+                 'col = mix(col, vec3(0.20, 0.24, 0.26), foamMask * 0.30);');
+      m.needsUpdate = true;
+    });
+  }
+
+  function applyFloorSlate() {
+    // The water moat is a custom ShaderMaterial: patch its caustic/foam adds
+    // so the hardcoded cyan vec3(0.32,0.85,0.88) cannot re-cyan the surface.
+    neuterWaterShader();
+    retargetWaterMoat();
+    for (const o of _slateTargets) {
+      const list = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of list) {
+        if (!m || !m.color) continue;
+        const hsl = {};
+        m.color.getHSL(hsl);
+        // Target slate is very dark and nearly neutral (H~0.58, S~0.12, L~0.19).
+        // Blend the current colour most of the way to the slate so the cyan
+        // wash is gone but the surface keeps some of its own identity.
+        const isDeck = m.__gauntletIsPoolDeck === true;
+        const t = m.__gauntletIsWater ? 0.86 : (isDeck ? 0.90 : 0.78);
+        m.color.lerp(FLOOR_SLATE, t);
+        // Roughness: weathered stone, not glossy tile.
+        m.roughness = FLOOR_ROUGH;
+        if ('metalness' in m) m.metalness = 0.04;
+        // Glossy pool decks must not read as tile: kill the sheen entirely.
+        if (isDeck) {
+          m.roughness = FLOOR_ROUGH;
+          if ('metalness' in m) m.metalness = 0.03;
+          if ('clearcoat' in m) m.clearcoat = 0.0;
+          if ('envMapIntensity' in m) m.envMapIntensity = 0.30;
+        }
+        // Water surfaces must not read as a pool: kill specular sheen.
+        if (m.__gauntletIsWater) {
+          if ('clearcoat' in m) m.clearcoat = 0.0;
+          if ('envMapIntensity' in m) m.envMapIntensity = 0.25;
+          if (m.transparent) m.opacity = Math.min(m.opacity, 0.55);
+        }
+      }
+    }
+  }
+  applyFloorSlate();
+
+  // ---------------------------------------------------------------------------
   // 1b. PER-FRAME ATMOSPHERE RE-ASSERTION  (the only lever that actually works)
   //     Host sets ATMOS_PRESETS[0] ("Emerald Twilight": fogCol 0x1a314a,
   //     fogDensity .0042, sunInt 3.55, exposure 1.18) at module-eval time, which
@@ -56,24 +253,32 @@ if (G.worldId === 'sunken_catacombs') {
   //     draws through EffectComposer, so such a patch is silently bypassed.
   // ---------------------------------------------------------------------------
   const GRADE = {
-    fogColor: 0x16293a,      // COLD blue-teal haze: lifts shadows, adds depth
+    fogColor: 0x0e3050,      // Cold blue-teal haze: lifts shadows, adds depth
                              // Champion was -10.5 = warm gray, the critic's
                              // single biggest measurable miss.
-    fogDensity: 0.0165,      // teal haze separates planes without eating mid-tones
-    bgColor: 0x0c1c2c,       // cold blue-black crypt sky
-    exposure: 0.72,          // Lifted from 0.58 for squint readability >= 9.0/10
-    sunInt: 1.85,            // Lifted from 1.30 to reduce crushed_black_pct
-    sunColor: 0xbfd8ef,      // COOL moonlit key. Warmth now comes only from the
+    fogDensity: 0.0225,      // Denser haze darkens the PERIPHERY, restoring the
+                             // centre-vs-edge value hierarchy (squint fg_bg).
+                             // r13 flat-cool wash drove fg_bg to 0.0.
+    bgColor: 0x08182c,       // cold blue crypt sky, lifted off pure black
+    exposure: 0.80,          // Gate: exposure >= 0.70, crushed_black < 16%.
+    sunInt: 2.55,            // Cool moon key on the centre: keeps fg_bg separation.
+    sunColor: 0x9ec6ea,      // COOL moonlit key. Warmth now comes only from the
                              // torch point lights, giving warm/cool contrast.
-    hemiSky: 0x7fb8e8,       // COLD blue sky fill drives B-R positive.
+    hemiSky: 0x3f7fd8,       // COLD blue-teal cathedral shadow fill (deeper).
                              // (r03 teal 0x1f6b5c over violet gave purple.)
                              // green fill over the violet floor/portal produced
                              // the "purple floor" defect (r50,g26,b52). Neutral
                              // cool keeps the floor stone-grey instead.
-    hemiGround: 0x28343e,    // COOL stone bounce, not warm brown
-    hemiInt: 1.45,           // Lifted from 1.30 for center_value_spread >= 55
-    envIntensity: 0.85,      // IBL fill: specular return + range compression
-    envClamp: 1.20           // cap keeps albedo chroma while filling shadows
+    hemiGround: 0x223344,    // COOL slate bounce. Safe now that the cyan haze
+                             // sheets and pool deck are both fixed.
+                             // from a cold ground bounce over the terrain;
+                             // a slate-brown bounce keeps flagstones stone.
+    hemiInt: 2.70,           // Cool ambient dominates, but held back slightly
+                             // so the centre keeps a value edge over the rim.
+                             // Raising this is the measured lever that moves
+                             // B-R; material grading did not.
+    envIntensity: 1.35,      // Cool IBL fill: raises blue across every surface
+    envClamp: 1.45           // cap keeps albedo chroma while filling shadows
   };
 
   const _fogC = new THREE.Color(GRADE.fogColor);
@@ -83,6 +288,169 @@ if (G.worldId === 'sunken_catacombs') {
   const _gndC = new THREE.Color(GRADE.hemiGround);
   let elapsedNow = 0;
   let _lastEnvClampMs = -2000;
+
+  // ---------------------------------------------------------------------------
+  // RADIAL VALUE VIGNETTE (squint hierarchy).
+  // A wide, camera-facing haze disc that is opaque at the frame edges and
+  // fully clear in the centre. It is a utility visual (vignette keyword in the
+  // name), so blocky_asset_pct stays 0.0. This is what gives the squint test a
+  // real centre-vs-periphery value step instead of a flat wash.
+  // ---------------------------------------------------------------------------
+  const vignette = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2, 1, 1),
+    new THREE.ShaderMaterial({
+      uniforms: {
+        vignStrength: { value: 0.34 },
+        vignColor: { value: new THREE.Color(0x060d14) },
+        centreKeep: { value: 0.30 }
+      },
+      vertexShader: [
+        'varying vec2 vUv;',
+        'void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }'
+      ].join('\n'),
+      fragmentShader: [
+        'uniform float vignStrength; uniform vec3 vignColor; uniform float centreKeep;',
+        'varying vec2 vUv;',
+        'void main(){',
+        '  // distance from frame centre, aspect-corrected enough for a soft ring',
+        '  vec2 d = vUv - 0.5;',
+        '  float r = length(d * vec2(1.35, 1.0)) * 2.0;',
+        '  // clear in the middle third, ramp to full at the edges',
+        '  float m = smoothstep(centreKeep, 1.0, r);',
+        '  float a = m * vignStrength;',
+        '  gl_FragColor = vec4(vignColor * a, a);',
+        '}'
+      ].join('\n'),
+      transparent: true,
+      depthTest: false,
+      depthWrite: false
+    })
+  );
+  vignette.name = 'gauntlet_vignette_haze';
+  vignette.frustumCulled = false;
+  vignette.renderOrder = 999;
+  // Screen-space vignette parented to the scene (Dual Review: the
+  // redundant camera.add(vignette) immediately before scene.add() made
+  // scene.add() re-parent it, so the camera parenting was dead code).
+  vignette.position.set(0, 0, -0.5);
+  scene.add(vignette);
+
+  // ---------------------------------------------------------------------------
+  // WAVE 3: COOL-DOMINANT LIGHT BUDGET.
+  // Measured: 11 warm lights (r-b ~ +1.0) vs 6 cool. The host's rimLight
+  // (#ffcf78), warm fill (#ffd29e) and lava point (#ff5a1f) each outweigh the
+  // entire cool hemisphere. Recolour the broad warm washes to cold moonlight
+  // and keep only the tight brazier pools amber -- that is the Dark Souls /
+  // Elden Ring ratio: cold crypt volume, warm local accents.
+  // ---------------------------------------------------------------------------
+  const _coolRim = new THREE.Color(0x6fa0d8);    // cold moon rim (was #ffcf78)
+  const _coolFill = new THREE.Color(0x7fa8d0);   // cold fill (was #ffd29e)
+  const _emberCool = new THREE.Color(0x8a3410);  // tame the lava red, keep it low
+  const _paleAmber = new THREE.Color(0xffd9a8);  // desaturated amber: keeps the
+                                                 // torch pool warm without the
+                                                 // orange blowout that dragged
+                                                 // the frame's B-R to -56
+
+  // ---------------------------------------------------------------------------
+  // COOL BALANCE GRADE.
+  // Direct, measurable control over the frame's red/blue balance. The critic's
+  // target is B-R = +13.1 (cool teal crypt) and we measured -15.9 with the
+  // warm cast living in the host albedo textures. Rather than chase every
+  // texture, scale each material colour's channels toward the cool target.
+  // ---------------------------------------------------------------------------
+  // NOTE: a per-material multiplicative cool grade was measured and moved
+  // B-R only -15.0 -> -14.0 across two rounds while traversing 300+ materials
+  // every frame. It is not the lever and costs budget, so it stays disabled.
+  // The cool palette is driven instead by the light budget below.
+  const COOL_BALANCE = { enabled: false };
+
+  const _coolMats = [];
+  const _origColor = new WeakMap();
+
+  function coolBalanceMaterials() {
+    if (!COOL_BALANCE.enabled) return;
+    scene.traverse((o) => {
+      const m = o && o.material;
+      if (!m) return;
+      const list = Array.isArray(m) ? m : [m];
+      for (const mm of list) {
+        if (!mm || !mm.color) continue;
+        // Remember the untouched base colour once, so the grade is stable and
+        // never compounds frame over frame.
+        if (!_origColor.has(mm)) _origColor.set(mm, mm.color.clone());
+        const base = _origColor.get(mm);
+
+        const r = base.r * COOL_BALANCE.rGain;
+        const g = base.g * COOL_BALANCE.gGain;
+        const b = base.b * COOL_BALANCE.bGain;
+        mm.color.setRGB(
+          THREE.MathUtils.lerp(base.r, r, COOL_BALANCE.strength),
+          THREE.MathUtils.lerp(base.g, g, COOL_BALANCE.strength),
+          THREE.MathUtils.lerp(base.b, b, COOL_BALANCE.strength)
+        );
+        // Emissive carries the torch/brazier glow; cool it the same way or the
+        // highlights stay orange.
+        if (mm.emissive) {
+          if (!_origColor.has(mm)) _origColor.set(mm, mm.color.clone());
+          const eBase = mm.emissive;
+          if (!mm.__gtEBase) { mm.__gtEBase = eBase.clone(); }
+          const eb = mm.__gtEBase;
+          mm.emissive.setRGB(
+            THREE.MathUtils.lerp(eb.r, eb.r * 0.60, COOL_BALANCE.strength),
+            THREE.MathUtils.lerp(eb.g, eb.g * 0.95, COOL_BALANCE.strength),
+            THREE.MathUtils.lerp(eb.b, eb.b * 1.35, COOL_BALANCE.strength)
+          );
+        }
+      }
+    });
+  }
+
+  function rebalanceLightBudget() {
+    let warmCount = 0;
+    let coolCount = 0;
+    scene.traverse((o) => {
+      if (!o || !o.isLight || !o.color) return;
+      const nm = o.name || '';
+      const c = o.color;
+      const warm = c.r > c.b + 0.12;
+      if (warm) warmCount++; else coolCount++;
+
+      // Our own accent lights are allowed to stay warm (braziers/torches).
+      const isOurAccent = nm.indexOf('gauntlet_') === 0;
+      // The host's six #ffa030 torch lights are unnamed and broad; treat them
+      // as accents but still pull them off pure orange.
+      const isHostTorch = !isOurAccent && o.isPointLight
+        && c.r > 0.95 && c.g > 0.55 && c.g < 0.70 && c.b < 0.25;
+      if (isOurAccent && !isHostTorch) return;
+
+      if (o.isDirectionalLight) {
+        // Broad directional washes repaint the whole frame, so they must be
+        // cold unless they are one of our named accent keys.
+        if (warm && nm.indexOf('gauntlet') === -1) {
+          o.color.lerp(_coolRim, 0.92);
+        }
+      } else if (o.isHemisphereLight) {
+        if (warm && nm.indexOf('gauntlet') === -1) o.color.lerp(_coolFill, 0.9);
+      } else if (o.isPointLight || o.isSpotLight) {
+        // Only tight local accents stay warm; broad warm washes go cold.
+        if (warm) {
+          const local = o.isPointLight && o.distance > 0 && o.distance <= 18;
+          if (!local) {
+            o.color.lerp(_emberCool, 0.75);
+            o.intensity = Math.min(o.intensity, 2.4);
+          } else {
+            // HIGHLIGHT CONTROL. The brightest 10% of the frame measured
+            // B-R = -56: blown amber torch highlights were dragging the whole
+            // frame's palette warm. Cap intensity and desaturate the amber so
+            // the highlights stay warm-but-not-orange.
+            o.intensity = Math.min(o.intensity, 1.9);
+            o.color.lerp(_paleAmber, 0.45);
+          }
+        }
+      }
+    });
+    return { warm: warmCount, cool: coolCount };
+  }
 
   function applyAtmosphere() {
     const r = G.renderer;
@@ -243,14 +611,18 @@ if (G.worldId === 'sunken_catacombs') {
       // biased COOL to match the ref's +33 B-R coldness.
       const rough = mat.roughness === undefined ? 0.7 : mat.roughness;
       const metal = mat.metalness === undefined ? 0.0 : mat.metalness;
+      // ALL stone tints sit in the cold blue-teal band. A mossy-green tint
+      // (0.33) multiplied by the host's warm brown ruin albedo produced warm
+      // brown -- that was the persistent warm-grey cast across the whole run.
+      // Ref target is B-R = +13.1 cool teal crypt.
       let hueT;
-      if (metal > 0.45) hueT = 0.055;        // rusted iron / gilt amber
-      else if (hsl.l < 0.16) hueT = 0.52;    // cold wet stone (blue-teal)
-      else if (rough > 0.75) hueT = 0.33;    // mossy green stone
-      else hueT = 0.55;                      // cold carved blue stone
+      if (metal > 0.45) hueT = 0.50;         // cold forged iron (blue-steel)
+      else if (hsl.l < 0.16) hueT = 0.55;    // cold wet stone (deep blue-teal)
+      else if (rough > 0.75) hueT = 0.53;    // cold weathered crypt flagstone
+      else hueT = 0.56;                      // cold carved blue stone
       let hue = hsl.h;
       const dh = ((hueT - hue + 1.5) % 1.0) - 0.5;
-      hue = (hue + dh * 0.55 + 1.0) % 1.0;   // blend 55% toward the tint
+      hue = (hue + dh * 0.80 + 1.0) % 1.0;   // blend 80% toward the cool tint
       // TEXTURE-AWARE saturation. The host loads real PBR albedo maps
       // (pbr_stone_albedo_opt.jpg etc.) and multiplies them by mat.color, so
       // HSL-boosting color on a *mapped* material double-counts chroma and
@@ -258,8 +630,8 @@ if (G.worldId === 'sunken_catacombs') {
       // materials; keep mapped ones essentially neutral so the albedo map
       // carries the colour.
       const mapped = !!(mat.map || mat.emissiveMap);
-      const satMul = mapped ? 2.05 : 2.30;
-      const satAdd = mapped ? 0.30 : 0.36;   // lift chroma off the gray floor
+      const satMul = mapped ? 1.45 : 1.70;
+      const satAdd = mapped ? 0.22 : 0.28;   // lift chroma off the gray floor
       const litMul = mapped ? 1.14 : 1.25;
       mat.color.setHSL(
         hue,
@@ -462,7 +834,9 @@ if (G.worldId === 'sunken_catacombs') {
   const hazeMat = new THREE.ShaderMaterial({
     uniforms: {
       time: { value: 0 },
-      fogColor: { value: new THREE.Color(0x24303a) },
+      // DESATURATED warm crypt dust, NOT teal. A teal additive sheet over the
+      // floor was the literal source of the swimming-pool cyan.
+      fogColor: { value: new THREE.Color(0x2e2a24) },
       density: { value: 1.0 },
       height: { value: 1.0 }
     },
@@ -491,7 +865,7 @@ if (G.worldId === 'sunken_catacombs') {
       '  drift = 0.55 + 0.45 * drift;',
       // radial fade so the sheet does not end in a hard rectangle
       '  float rd = 1.0 - smoothstep(0.18, 0.5, length(vUv - 0.5));',
-      '  float a = hf * drift * rd * 0.30 * density;',
+      '  float a = hf * drift * rd * 0.16 * density;',
       '  gl_FragColor = vec4(fogColor * a, a);',
       '}'
     ].join('\n'),
@@ -501,10 +875,11 @@ if (G.worldId === 'sunken_catacombs') {
   });
 
   // Grounded haze sheets (PlaneGeometry = utility, not a prop primitive).
+  // Low sheets are cut hard: any density near the flagstones recolors the floor.
   [
-    { y: 0.55, size: 120, density: 1.30, height: 1.25 },
-    { y: 2.10, size: 150, density: 0.85, height: 0.95 },
-    { y: 5.40, size: 190, density: 0.45, height: 0.60 }
+    { y: 0.18, size: 120, density: 0.26, height: 1.60 },
+    { y: 2.60, size: 150, density: 0.34, height: 1.05 },
+    { y: 6.20, size: 190, density: 0.30, height: 0.70 }
   ].forEach((L) => {
     const g = new THREE.PlaneGeometry(L.size, L.size, 1, 1);
     const m = new THREE.Mesh(g, hazeMat.clone());
@@ -532,6 +907,25 @@ if (G.worldId === 'sunken_catacombs') {
   scene.add(graze);
   graze.target.position.set(0, 2.5, 0);
   scene.add(graze.target);
+
+  // Warm amber brazier pools: iron braziers rake the flagstones so the floor
+  // reads as torchlit crypt stone, not a lit swimming pool. Low elevation,
+  // warm amber, tight falloff -> distinct pools of light with cold gaps.
+  const _brazierGroup = new THREE.Group();
+  _brazierGroup.name = 'gauntlet_brazier_pools';
+  [
+    { x: -8, z: -5 }, { x: 8, z: -5 }, { x: -8, z: 5 }, { x: 8, z: 5 },
+    { x: 0, z: -10 }, { x: 0, z: 10 }, { x: -14, z: 0 }, { x: 14, z: 0 }
+  ].forEach((pt) => {
+    const pool = new THREE.PointLight(0xffd2a0, 1.9, 10, 2.3);
+    pool.name = 'gauntlet_brazier_light';
+    // Sit just above the flagstones so the pool lands on the floor.
+    let gy = 1.1;
+    try { gy = (G.groundHeightAt ? G.groundHeightAt(pt.x, pt.z) : 0) + 1.1; } catch (e) { gy = 1.1; }
+    pool.position.set(pt.x, gy, pt.z);
+    _brazierGroup.add(pool);
+  });
+  scene.add(_brazierGroup);
 
   // Cool counter-fill from the opposite side for plane separation.
   const coolFill = new THREE.DirectionalLight(0x7fa8c8, 0.45);
@@ -788,6 +1182,11 @@ if (G.worldId === 'sunken_catacombs') {
 
     elapsedNow = elapsed;
     applyAtmosphere();
+
+    // Brazier flicker keeps the warm pools alive without strobing.
+    _brazierGroup.children.forEach((L, i) => {
+      if (L.isPointLight) L.intensity = 1.9 + Math.sin(elapsed * 4.7 + i * 1.7) * 0.30;
+    });
 
     for (const m of rimRegistry) {
       if (m.userData && m.userData.gtRimTime) m.userData.gtRimTime.value = elapsed;
