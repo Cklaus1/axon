@@ -755,12 +755,17 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             except Exception:
                 difficulty = "medium"
 
-            # Auto-search first (fast, no corpus needed)
-            if use_auto_search and difficulty in ("easy", "medium"):
-                from cere_tactic_policy import try_auto_tactics
-                with _batch_lock:
-                    auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
-                if auto_res["proved"]:
+            # Auto-search: prefer the precomputed cross-goal batch result;
+            # fall back to the per-goal path for goals the batch missed.
+            auto_res = None
+            if use_auto_search:
+                if goal in auto_batch_results:
+                    auto_res = auto_batch_results[goal]
+                elif difficulty in ("easy", "medium"):
+                    from cere_tactic_policy import try_auto_tactics
+                    with _batch_lock:
+                        auto_res = try_auto_tactics(goal, timeout_s=5.0, overall_timeout_s=15.0)
+            if auto_res is not None and auto_res["proved"]:
                     try:
                         cache_proof(goal, auto_res["tactic"])
                     except Exception:
@@ -800,6 +805,21 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
             except Exception:
                 pass
             return None
+
+        # Cross-goal auto-search batching: pack the full (goal x tactic)
+        # matrix into ONE lean invocation per mathlib mode instead of one
+        # process per goal (~2s each, mathlib goals pay import overhead).
+        auto_batch_results: dict[str, dict[str, Any]] = {}
+        if use_auto_search:
+            try:
+                from cere_tactic_policy import try_auto_tactics_batched
+                _auto_goals = [r.get("formal_goal", "") for r in sampled if r.get("formal_goal")]
+                # Only batch goals that are not cache hits.
+                _auto_goals = [g for g in _auto_goals if _sha256(g)[:32] not in cached_goals]
+                if _auto_goals:
+                    auto_batch_results = try_auto_tactics_batched(_auto_goals, per_tactic_timeout=5.0)
+            except Exception:
+                auto_batch_results = {}
 
         # Run PATH A records in parallel; every call site is timeout-bounded,
         # so a hung goal cannot stall the loop. Kernel batch checks are

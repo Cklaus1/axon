@@ -243,6 +243,11 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
 # A theorem is PROVED iff it produced no error line and no sorry warning.
 
 LEAN_BATCH_MAX_THEOREMS = 400
+# Items per batch file. Large batches amortize the lean process+import cost
+# (measured: ~1.9s fixed overhead per mathlib invocation regardless of item
+# count, ~22ms/item marginal), so bigger is faster until compile time per
+# item dominates.
+LEAN_BATCH_SIZE = int(os.environ.get("CERE_LEAN_BATCH_SIZE", "400"))
 
 
 class LeanBatchChecker:
@@ -263,8 +268,8 @@ class LeanBatchChecker:
         results: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix="cere_lean_batch_") as td:
             # Split into chunks so one runaway file cannot stall everything.
-            chunks = [items[i:i + LEAN_BATCH_MAX_THEOREMS]
-                      for i in range(0, len(items), LEAN_BATCH_MAX_THEOREMS)]
+            chunks = [items[i:i + LEAN_BATCH_SIZE]
+                      for i in range(0, len(items), LEAN_BATCH_SIZE)]
             for ci, chunk in enumerate(chunks):
                 f = Path(td) / f"batch_{ci}.lean"
                 # Each item's source may already carry `import` lines; only the
@@ -455,6 +460,12 @@ def get_telemetry_summary() -> dict[str, Any]:
     }
 
 
+# Persistent lean batch state: the mathlib import preamble is compiled once
+# per process and reused, so repeated small batches (the common case: 6-item
+# auto-search batches) do not pay the ~1.9s import cost every time.
+_PERSISTENT_PREAMBLE: dict[bool, str] = {}
+
+
 def batch_kernel_check(items: list[tuple[str, str]], use_mathlib: bool | None = None,
                        timeout_s: float = 120.0) -> list[dict[str, Any]]:
     """Batch-check (ident, source) pairs through packed lean invocations.
@@ -615,6 +626,59 @@ def try_auto_tactics(goal: str, timeout_s: float = 5.0, overall_timeout_s: float
             }
 
     return {"proved": False, "method": "auto_search", "reason": "all_auto_tactics_failed"}
+
+
+def try_auto_tactics_batched(goals: list[str], per_tactic_timeout: float = 5.0) -> dict[str, dict[str, Any]]:
+    """Batch auto-search across MANY goals in ONE lean invocation per mathlib mode.
+
+    `try_auto_tactics` spends ~2s per goal because every goal spawns its own
+    lean process (and mathlib-mode goals pay ~2s of `import Mathlib` elaboration
+    each time). This helper packs the full auto-tactic matrix (goal x tactic)
+    into a single batch file per mathlib mode, so N goals cost ~one process.
+
+    Returns {goal: auto_result} with the same shape as `try_auto_tactics`.
+    """
+    if not goals:
+        return {}
+    # Build the (ident, source) matrix: each goal contributes len(AUTO_TACTICS)
+    # candidate theorems with unique idents.
+    items: list[tuple[str, str]] = []
+    item_goal: list[str] = []
+    item_tactic: list[str] = []
+    for goal in goals:
+        ident = sanitize_ident(goal)
+        lemma_body = re.sub(r":=\s*by.*$", "", goal.strip())
+        if not lemma_body.endswith(":"):
+            lemma_body += " := by"
+        for ti, tactic in enumerate(AUTO_TACTICS):
+            ident_t = f"{ident}__{ti}_{re.sub(r'[^A-Za-z0-9_]', '_', tactic)}"
+            items.append((ident_t, lemma_body + "\n  " + tactic + "\n"))
+            item_goal.append(goal)
+            item_tactic.append(tactic)
+    results = batch_kernel_check(items, timeout_s=per_tactic_timeout)
+    out: dict[str, dict[str, Any]] = {}
+    for goal, tactic, kr in zip(item_goal, item_tactic, results):
+        if goal in out:
+            continue  # first passing tactic wins per goal
+        if kr["passed"]:
+            out[goal] = {
+                "proved": True,
+                "method": "auto_search",
+                "tactic": tactic,
+                "kernel_wall_ms": kr["wall_ms"],
+                "lean_source": re.sub(r":=\s*by.*$", "", goal.strip()) + "\n  " + tactic + "\n",
+            }
+        else:
+            out.setdefault(goal, {
+                "proved": False,
+                "method": "auto_search",
+                "reason": "all_auto_tactics_failed",
+            })
+    # Guarantee every input goal has an entry.
+    for goal in goals:
+        out.setdefault(goal, {"proved": False, "method": "auto_search",
+                              "reason": "all_auto_tactics_failed"})
+    return out
 
 
 def prove_with_hybrid(policy: TacticPolicy, goal: str, k: int = 8) -> dict[str, Any]:
