@@ -27,7 +27,16 @@ from typing import Any, Dict, List, Optional, Tuple
 # Constants & Taxonomies
 # ---------------------------------------------------------------------------
 
-ARCHEVOLVE_DOMAINS = ("llm", "world", "verifier", "surrogate", "router", "encoder", "diffusion")
+ARCHEVOLVE_DOMAINS = (
+    "llm", "world", "verifier", "surrogate", "router", "encoder", "diffusion",
+    "control", "codec", "timeseries", "graph", "hypernet",
+    "pde_field", "causal_uplift", "formal_prover",
+    "speech_duplex", "image_2d_dit", "video_av_dit", "music_sfx",
+    "geom_3d_motion", "structured_gen", "bio_materials_gen",
+    "vla_action_gen", "tabular_synth_gen",
+    "genomic_seq", "human_tom",
+    "physio_ode", "neuro_spiking", "virtual_cell",
+)
 
 CORE_TRACKS = ("ai", "coding", "math", "science", "industry")
 
@@ -299,6 +308,50 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         archevolve_domains.add('encoder')
     if any(_word_in_text(word, combined) for word in ['diffusion', 'generative', 'flow matching', 'denoising']):
         archevolve_domains.add('diffusion')
+    if any(_word_in_text(word, combined) for word in ['reinforcement learning', 'mpc', 'policy optimization', 'actor-critic', 'trajectory control', 'optimal control']):
+        archevolve_domains.add('control')
+    if any(_word_in_text(word, combined) for word in ['tokenizer', 'codec', 'rvq', 'fsq', 'quantization', 'compression', 'bitrate', 'perceiver resampler']):
+        archevolve_domains.add('codec')
+    if any(_word_in_text(word, combined) for word in ['time series', 'forecasting', 'quantile', 'conformal', 'anomaly detection', 'volatility', 'financial time']):
+        archevolve_domains.add('timeseries')
+    if any(_word_in_text(word, combined) for word in ['graph neural', 'gnn', 'message passing', 'knowledge graph', 'relational', 'network topology', 'compiler ir']):
+        archevolve_domains.add('graph')
+    if any(_word_in_text(word, combined) for word in ['hypernetwork', 'lora', 'test-time adaptation', 'fast weight', 'meta-learning', 'adapter generation']):
+        archevolve_domains.add('hypernet')
+    if any(_word_in_text(word, combined) for word in ['pde', 'fourier neural operator', 'fno', 'pinn', 'navier-stokes', 'fluid', 'advection', 'neural field', 'sdf']):
+        archevolve_domains.add('pde_field')
+    if any(_word_in_text(word, combined) for word in ['causal inference', 'counterfactual', 'uplift', 'treatment effect', 'cate', 'propensity', 'do-calculus', 'confounding']):
+        archevolve_domains.add('causal_uplift')
+    if any(_word_in_text(word, combined) for word in ['theorem proving', 'lean 4', 'lean4', 'formal verification', 'smt', 'sat solver', 'proof assistant', 'program synthesis']):
+        archevolve_domains.add('formal_prover')
+    if any(_word_in_text(word, combined) for word in ['speech', 'voice', 'full-duplex', 'tts', 'asr', 'audio language model', 'spoken dialogue', 'prosody']):
+        archevolve_domains.add('speech_duplex')
+    if any(_word_in_text(word, combined) for word in ['image generation', 'text-to-image', 'dit', 'mmdit', 'layout', 'typography', 'controlnet', 'super-resolution']):
+        archevolve_domains.add('image_2d_dit')
+    if any(_word_in_text(word, combined) for word in ['video generation', 'video model', 'lip-sync', 'audio-video', 'spatiotemporal', 'text-to-video']):
+        archevolve_domains.add('video_av_dit')
+    if any(_word_in_text(word, combined) for word in ['music generation', 'audio synthesis', 'foley', 'sound effect', 'vocoder', 'stem separation', 'acoustics']):
+        archevolve_domains.add('music_sfx')
+    if any(_word_in_text(word, combined) for word in ['3d generation', 'gaussian splatting', '3dgs', 'mesh', 'pbr', 'skeletal motion', 'human motion', 'avatar']):
+        archevolve_domains.add('geom_3d_motion')
+    if any(_word_in_text(word, combined) for word in ['code generation', 'svg', 'html', 'react', 'ui generation', 'cad', 'grammar-constrained', 'structured output']):
+        archevolve_domains.add('structured_gen')
+    if any(_word_in_text(word, combined) for word in ['molecule', 'molecular', 'protein design', 'crystal', 'drug discovery', 'docking', 'alphafold', 'binding affinity', 'catalyst']):
+        archevolve_domains.add('bio_materials_gen')
+    if any(_word_in_text(word, combined) for word in ['vision-language-action', 'vla', 'robot', 'manipulation', 'locomotion', 'embodied', 'autonomous driving', 'grasping']):
+        archevolve_domains.add('vla_action_gen')
+    if any(_word_in_text(word, combined) for word in ['tabular', 'synthetic data', 'differential privacy', 'copula', 'structured table', 'imbalanced table']):
+        archevolve_domains.add('tabular_synth_gen')
+    if any(_word_in_text(word, combined) for word in ['dna', 'rna', 'genome', 'genomic', 'nucleotide', 'crispr', 'gene regulation', 'enhancer', 'sequence biology']):
+        archevolve_domains.add('genomic_seq')
+    if any(_word_in_text(word, combined) for word in ['theory of mind', 'social simulation', 'multi-agent', 'belief', 'negotiation', 'human behavior', 'persona', 'empathy']):
+        archevolve_domains.add('human_tom')
+    if any(_word_in_text(word, combined) for word in ['metabolic', 'metabolism', 'pharmacokinetics', 'pk/pd', 'physiology', 'hemodynamics', 'glucose', 'insulin', 'endocrine', 'organ', 'neural ode']):
+        archevolve_domains.add('physio_ode')
+    if any(_word_in_text(word, combined) for word in ['spiking neural', 'snn', 'leaky integrate', 'eeg', 'bci', 'brain-computer', 'cortex', 'connectome', 'neuroscience', 'neuron']):
+        archevolve_domains.add('neuro_spiking')
+    if any(_word_in_text(word, combined) for word in ['single-cell', 'scrna', 'virtual cell', 'perturbation', 'tissue', 'microbiome', 'bacteria', 'gut', 'cellular', 'omics']):
+        archevolve_domains.add('virtual_cell')
     
     # Industries classification (all 20)
     industries = set()
@@ -503,8 +556,8 @@ def run_intake(
                     f.write(f"  - Code: {paper['code_urls'][0]}\n")
             f.write("\n")
         
-        # ArchEvolve 7-Domain Highlights
-        f.write("## ArchEvolve 7-Domain Highlights\n\n")
+        # ArchEvolve 29-Domain Highlights
+        f.write("## ArchEvolve 29-Domain Highlights\n\n")
         for domain in ARCHEVOLVE_DOMAINS:
             domain_papers = [p for p in today_papers if domain in p.get('archevolve_domains', [])]
             if domain_papers:
@@ -716,7 +769,7 @@ def run_self_test() -> Dict[str, Any]:
 </feed>
 """
     
-    # Synthetic HF Daily Papers JSON
+    # Synthetic HF Daily Papers JSON — covering all 29 ArchEvolve domains
     synthetic_hf_json = json.dumps([
         {
             "paper": {
@@ -743,6 +796,30 @@ def run_self_test() -> Dict[str, Any]:
                 "updatedAt": "2023-01-07T00:00:00Z",
             }
         },
+        # -- 22 new-domain synthetic papers --
+        {"paper": {"id": "2301.00008", "title": "Optimal Control via Policy Optimization", "summary": "Reinforcement learning with actor-critic policy optimization for trajectory control.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T8"], "publishedAt": "2023-01-08T00:00:00Z", "updatedAt": "2023-01-08T00:00:00Z"}},
+        {"paper": {"id": "2301.00009", "title": "Neural Audio Codec with RVQ Tokenizer", "summary": "A codec using RVQ and FSQ quantization for high-fidelity audio compression at low bitrate.", "upvotes": 10, "categories": ["cs.SD"], "authors": ["T9"], "publishedAt": "2023-01-09T00:00:00Z", "updatedAt": "2023-01-09T00:00:00Z"}},
+        {"paper": {"id": "2301.00010", "title": "Conformal Forecasting for Time Series", "summary": "Quantile-based conformal forecasting with anomaly detection on financial time series.", "upvotes": 10, "categories": ["stat.ML"], "authors": ["T10"], "publishedAt": "2023-01-10T00:00:00Z", "updatedAt": "2023-01-10T00:00:00Z"}},
+        {"paper": {"id": "2301.00011", "title": "Graph Neural Message Passing for Compiler IR", "summary": "GNN with message passing on knowledge graph relational network topology for compiler IR optimization.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T11"], "publishedAt": "2023-01-11T00:00:00Z", "updatedAt": "2023-01-11T00:00:00Z"}},
+        {"paper": {"id": "2301.00012", "title": "Hypernetwork LoRA for Fast Weight Meta-Learning", "summary": "Hypernetwork with LoRA adapter generation for test-time adaptation and meta-learning.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T12"], "publishedAt": "2023-01-12T00:00:00Z", "updatedAt": "2023-01-12T00:00:00Z"}},
+        {"paper": {"id": "2301.00013", "title": "Fourier Neural Operator for Navier-Stokes PDE", "summary": "FNO-based PDE solver for Navier-Stokes fluid advection with neural field PINN surrogate.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T13"], "publishedAt": "2023-01-13T00:00:00Z", "updatedAt": "2023-01-13T00:00:00Z"}},
+        {"paper": {"id": "2301.00014", "title": "Causal Inference with Counterfactual Uplift Estimation", "summary": "Treatment effect CATE estimation via do-calculus with propensity confounding adjustment.", "upvotes": 10, "categories": ["stat.ML"], "authors": ["T14"], "publishedAt": "2023-01-14T00:00:00Z", "updatedAt": "2023-01-14T00:00:00Z"}},
+        {"paper": {"id": "2301.00015", "title": "Lean 4 Theorem Proving with Formal Verification", "summary": "Automated theorem proving in Lean 4 with SMT and SAT solver proof assistant for program synthesis.", "upvotes": 10, "categories": ["cs.LO"], "authors": ["T15"], "publishedAt": "2023-01-15T00:00:00Z", "updatedAt": "2023-01-15T00:00:00Z"}},
+        {"paper": {"id": "2301.00016", "title": "Full-Duplex Speech Voice TTS System", "summary": "ASR and TTS audio language model for spoken dialogue with prosody-aware full-duplex voice synthesis.", "upvotes": 10, "categories": ["cs.SD"], "authors": ["T16"], "publishedAt": "2023-01-16T00:00:00Z", "updatedAt": "2023-01-16T00:00:00Z"}},
+        {"paper": {"id": "2301.00017", "title": "DiT for Text-to-Image Generation", "summary": "MMDiT architecture for image generation with layout control and typography via ControlNet.", "upvotes": 10, "categories": ["cs.CV"], "authors": ["T17"], "publishedAt": "2023-01-17T00:00:00Z", "updatedAt": "2023-01-17T00:00:00Z"}},
+        {"paper": {"id": "2301.00018", "title": "Spatiotemporal Video Generation Model", "summary": "Text-to-video DiT with lip-sync and audio-video spatiotemporal generation.", "upvotes": 10, "categories": ["cs.CV"], "authors": ["T18"], "publishedAt": "2023-01-18T00:00:00Z", "updatedAt": "2023-01-18T00:00:00Z"}},
+        {"paper": {"id": "2301.00019", "title": "Music Generation with Neural Vocoder", "summary": "Audio synthesis for music generation with foley sound effect and stem separation using acoustics-aware vocoder.", "upvotes": 10, "categories": ["cs.SD"], "authors": ["T19"], "publishedAt": "2023-01-19T00:00:00Z", "updatedAt": "2023-01-19T00:00:00Z"}},
+        {"paper": {"id": "2301.00020", "title": "3D Gaussian Splatting for Mesh Generation", "summary": "3DGS-based 3D generation with PBR mesh and skeletal motion avatar human motion synthesis.", "upvotes": 10, "categories": ["cs.CV"], "authors": ["T20"], "publishedAt": "2023-01-20T00:00:00Z", "updatedAt": "2023-01-20T00:00:00Z"}},
+        {"paper": {"id": "2301.00021", "title": "Grammar-Constrained Code Generation with SVG and HTML", "summary": "Structured output code generation for SVG, HTML, React UI generation and CAD with grammar-constrained decoding.", "upvotes": 10, "categories": ["cs.SE"], "authors": ["T21"], "publishedAt": "2023-01-21T00:00:00Z", "updatedAt": "2023-01-21T00:00:00Z"}},
+        {"paper": {"id": "2301.00022", "title": "Molecular Design with AlphaFold for Drug Discovery", "summary": "Protein design and molecular crystal prediction for drug discovery docking with AlphaFold binding affinity and catalyst optimization.", "upvotes": 10, "categories": ["q-bio.BM"], "authors": ["T22"], "publishedAt": "2023-01-22T00:00:00Z", "updatedAt": "2023-01-22T00:00:00Z"}},
+        {"paper": {"id": "2301.00023", "title": "Vision-Language-Action Robot Manipulation", "summary": "VLA embodied robot for locomotion manipulation and grasping in autonomous driving scenarios.", "upvotes": 10, "categories": ["cs.RO"], "authors": ["T23"], "publishedAt": "2023-01-23T00:00:00Z", "updatedAt": "2023-01-23T00:00:00Z"}},
+        {"paper": {"id": "2301.00024", "title": "Differential Privacy for Tabular Synthetic Data", "summary": "Copula-based synthetic data generation for structured tables with differential privacy on imbalanced tabular data.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T24"], "publishedAt": "2023-01-24T00:00:00Z", "updatedAt": "2023-01-24T00:00:00Z"}},
+        {"paper": {"id": "2301.00025", "title": "CRISPR Gene Regulation with Genomic Sequence Models", "summary": "DNA and RNA nucleotide genome analysis with CRISPR gene regulation enhancer prediction via sequence biology models.", "upvotes": 10, "categories": ["q-bio.GN"], "authors": ["T25"], "publishedAt": "2023-01-25T00:00:00Z", "updatedAt": "2023-01-25T00:00:00Z"}},
+        {"paper": {"id": "2301.00026", "title": "Theory of Mind in Multi-Agent Social Simulation", "summary": "Multi-agent belief negotiation and human behavior simulation with persona empathy in social simulation.", "upvotes": 10, "categories": ["cs.AI"], "authors": ["T26"], "publishedAt": "2023-01-26T00:00:00Z", "updatedAt": "2023-01-26T00:00:00Z"}},
+        {"paper": {"id": "2301.00027", "title": "Pharmacokinetics Modeling with Neural ODE", "summary": "Metabolic physiology hemodynamics modeling with PK/PD glucose insulin endocrine organ simulation via neural ODE.", "upvotes": 10, "categories": ["q-bio.QM"], "authors": ["T27"], "publishedAt": "2023-01-27T00:00:00Z", "updatedAt": "2023-01-27T00:00:00Z"}},
+        {"paper": {"id": "2301.00028", "title": "Spiking Neural Network for EEG Brain-Computer Interface", "summary": "SNN with leaky integrate-and-fire neurons for EEG BCI brain-computer cortex connectome neuroscience applications.", "upvotes": 10, "categories": ["cs.NE"], "authors": ["T28"], "publishedAt": "2023-01-28T00:00:00Z", "updatedAt": "2023-01-28T00:00:00Z"}},
+        {"paper": {"id": "2301.00029", "title": "Single-Cell Virtual Cell Perturbation Analysis", "summary": "scRNA virtual cell model for tissue perturbation with microbiome bacteria gut cellular omics profiling.", "upvotes": 10, "categories": ["q-bio.CB"], "authors": ["T29"], "publishedAt": "2023-01-29T00:00:00Z", "updatedAt": "2023-01-29T00:00:00Z"}},
+        {"paper": {"id": "2301.00030", "title": "Contrastive Representation Learning with Embedding Encoder", "summary": "Contrastive learning for representation embedding with a learned encoder for downstream tasks.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T30"], "publishedAt": "2023-01-30T00:00:00Z", "updatedAt": "2023-01-30T00:00:00Z"}},
     ])
     
     # Parse synthetic data
@@ -792,6 +869,16 @@ def run_self_test() -> Dict[str, Any]:
         
         # Verify deduplication
         assert result2['total_catalog'] == result1['total_catalog'], "deduplication failed"
+        
+        # Verify ARCHEVOLVE_DOMAINS has exactly 29 domains
+        assert len(ARCHEVOLVE_DOMAINS) == 29, f"ARCHEVOLVE_DOMAINS has {len(ARCHEVOLVE_DOMAINS)} entries, expected 29"
+        
+        # Verify all 29 domain keys appear in queue["by_archevolve_domain"]
+        with open(queue_path, 'r') as f:
+            queue_data = json.load(f)
+        by_domain = queue_data.get('by_archevolve_domain', {})
+        missing = [d for d in ARCHEVOLVE_DOMAINS if d not in by_domain]
+        assert not missing, f"domains missing from queue by_archevolve_domain: {missing}"
         
         # Test _baseline.json guard
         try:
