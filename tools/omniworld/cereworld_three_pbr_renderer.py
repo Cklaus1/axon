@@ -69,6 +69,7 @@ import {
   getActiveRaceState,
   interactNeonHarbor,
   getNeonHarborTelemetry,
+  ensureScenePbrMaps,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 
@@ -3875,6 +3876,8 @@ async function loadRpgWorldInto3D(){
       for (const en of rpgEnemiesCache) buildEnemy3D(en);
       if (dch.character) updateRpgHudBadges(dch.character);
     }
+    // Wave 4: apply procedural PBR maps to all async-loaded RPG props/chests/enemies
+    ensureScenePbrMaps(THREE, scene, activeBiomeTheme);
   } catch(_){}
 }
 function updateRpgHudBadges(ch){
@@ -4948,6 +4951,13 @@ function _mountWave2GlbForWorld(worldId){
           }
         });
         holder.add(root);
+        // Wave 4: hide procedural altar when sculpted catacomb_altar_3d.glb loads
+        if (spec.glb === "catacomb_altar_3d.glb") {
+          const procedural = scene.getObjectByName("CatacombProceduralAltar");
+          if (procedural) procedural.visible = false;
+        }
+        // Wave 4: apply procedural PBR maps to all loaded static Wave 2 GLBs
+        ensureScenePbrMaps(THREE, root, activeBiomeTheme);
         markLoaded();
       }, undefined, () => { /* GLB still building; procedural biome mesh stays visible */ });
     }
@@ -5123,6 +5133,8 @@ window.switchWorldBiome = function(themeId){
   };
   const mountWid = themeToWorld[info.theme] || wid;
   _mountWave2GlbForWorld(mountWid);
+  // Wave 4: post-mount settle timer to catch async-loaded static buildings/props/pedestals
+  setTimeout(() => ensureScenePbrMaps(THREE, scene, activeBiomeTheme), 1200);
   return info;
 };
 window.switchWorldBiome(activeBiomeTheme);
@@ -5249,7 +5261,7 @@ window.spawnLivingNpc3D = function(npc, optPos){
 (async function hydrateWorldLivingNpcs(){
   try {
     const wid = new URLSearchParams(window.location.search).get('world') || 'aethergate_frontier';
-    if (wid === 'zen_sanctuary' || wid === 'taste_arena' || wid === 'neon_harbor') return;
+    if (wid === 'zen_sanctuary' || wid === 'taste_arena' || wid === 'neon_harbor' || wid === 'sunset_speedway' || wid === 'sunken_catacombs') return;
     const r = await fetch('/v1/worlds/' + encodeURIComponent(wid) + '/npcs');
     if (!r.ok) return;
     const d = await r.json();
@@ -6518,6 +6530,10 @@ window.__cereInspectEntity = function(entityId, mode, deg) {
 };
 
 window.__cereShaderMaterialAudit = function() {
+  // Wave 4: apply procedural PBR maps before auditing to ensure full coverage
+  if (typeof ensureScenePbrMaps === 'function') {
+    ensureScenePbrMaps(THREE, scene, activeBiomeTheme);
+  }
   var totalMeshes = 0, totalTris = 0;
   var withAlbedo = 0, withNormal = 0, withPbrMr = 0, withSpecial = 0;
   var untexturedFlat = 0, shadowMapped = 0;

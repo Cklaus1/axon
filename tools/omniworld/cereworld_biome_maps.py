@@ -338,6 +338,8 @@ function _ensureBiomePbrMaps(THREE, target, theme){
   else Object.values(target).forEach(visitObj);
 }
 
+export function ensureScenePbrMaps(THREE, target, theme){ _ensureBiomePbrMaps(THREE, target, theme); }
+
 function _buildModernRacingBiome(THREE, root, groundHeightAt){
   const _sharedPbr = _makeSharedPbrMaps(THREE);
   // Coastal Asphalt Racing Circuit (flat sweeping oval around R=32m, width 12m)
@@ -1692,6 +1694,7 @@ function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
 
   // Central Sunken Rift Amethyst Cathedral Altar at (0, y, -12.5)
   const obelisk = new THREE.Group();
+  obelisk.name = "CatacombProceduralAltar";
   obelisk.position.set(0, 0.2, -12.5);
   const plinth = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.4, 3.2), colMat);
   plinth.position.y = 0.7;
