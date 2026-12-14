@@ -193,7 +193,7 @@ def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str
 
 
 # ---------------------------------------------------------------------------
-# 8 Genuinely Novel Code-Level Seed Operators (LLM, World, Cross-Pollination)
+# 15 Genuinely Novel Code-Level Seed Operators (LLM, World, Cross-Pollination)
 # ---------------------------------------------------------------------------
 
 SEED_SOURCES: Dict[str, str] = {
@@ -819,6 +819,129 @@ class CandidateOperator(TokenMixerContract):
         fused = w[:, :, 0:1] * h_fast + w[:, :, 1:2] * h_slow + w[:, :, 2:3] * h_mla
         return x + 0.5 * self.out_proj(F.silu(fused))
 ''',
+
+    "nanodisco_qrefine_episodic_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """NanoDisco-inspired vectorized strictly-causal episodic retrieval with 2-pass zero-init query refinement."""
+    operator_kind = "token_mixer"
+    domain_mode = "both"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_k = max(16, d_model // 2)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        with torch.no_grad():
+            steps = torch.arange(d_model, dtype=torch.float32) / max(1, d_model - 1)
+            timescale = -2.0 + 6.0 * steps
+            self.gru.bias_ih_l0[d_model : 2 * d_model] += timescale
+        self.q_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.k_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.v_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.write_gate = nn.Linear(d_model, self.d_k, bias=True)
+        self.assoc_temp = nn.Parameter(torch.zeros(1) + 4.0)
+        self.qrefine = nn.Linear(2 * self.d_k + 1, self.d_k, bias=True)
+        nn.init.zeros_(self.qrefine.weight)
+        nn.init.zeros_(self.qrefine.bias)
+        self.out_proj = nn.Linear(self.d_k, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, D = h.shape
+        gru_out, _ = self.gru(h)
+        h32 = h.float()
+        q = F.normalize(self.q_proj(h32), dim=-1)
+        k_raw = self.k_proj(h32)
+        v_raw = self.v_proj(h32)
+        w_gate = torch.sigmoid(self.write_gate(h32) + 4.0)
+        k = F.normalize(k_raw * w_gate, dim=-1)
+        v = v_raw * w_gate
+        causal_mask = torch.tril(torch.ones(T, T, device=x.device, dtype=torch.bool))
+        # Pass 1: vectorized causal cosine retrieval
+        scores = torch.matmul(q, k.transpose(1, 2)) * self.assoc_temp
+        scores = scores.masked_fill(~causal_mask, -1e9)
+        r1 = torch.bmm(torch.softmax(scores, dim=-1), v)
+        conf1 = scores.max(dim=-1, keepdim=True).values.clamp(-1.0, 1.0)
+        # Pass 2: zero-init iterative query refinement -> second retrieval
+        q2_input = torch.cat([q, r1.detach(), conf1.detach()], dim=-1)
+        q2 = F.normalize(q + self.qrefine(q2_input), dim=-1)
+        scores2 = torch.matmul(q2, k.transpose(1, 2)) * self.assoc_temp
+        scores2 = scores2.masked_fill(~causal_mask, -1e9)
+        r2 = torch.bmm(torch.softmax(scores2, dim=-1), v)
+        r2 = r2.to(x.dtype)
+        return x + 0.4 * gru_out + 0.4 * self.out_proj(r2)
+''',
+
+    "nanodisco_evidential_world_block": '''
+class CandidateOperator(TokenMixerContract):
+    """NanoDisco world-model block: multi-timescale GRU + AdaLN + zero-init qrefine episodic retrieval + gated MLP."""
+    operator_kind = "token_mixer"
+    domain_mode = "world"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_k = max(16, d_model // 2)
+        self.norm = nn.LayerNorm(d_model)
+        self.gru = nn.GRU(d_model, d_model, batch_first=True)
+        with torch.no_grad():
+            steps = torch.arange(d_model, dtype=torch.float32) / max(1, d_model - 1)
+            timescale = -2.0 + 6.0 * steps
+            self.gru.bias_ih_l0[d_model : 2 * d_model] += timescale
+        self.adaln = nn.Linear(d_model, 2 * d_model, bias=True)
+        self.q_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.k_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.v_proj = nn.Linear(d_model, self.d_k, bias=False)
+        self.write_gate = nn.Linear(d_model, self.d_k, bias=True)
+        self.assoc_temp = nn.Parameter(torch.zeros(1) + 4.0)
+        self.qrefine = nn.Linear(2 * self.d_k + 1, self.d_k, bias=True)
+        nn.init.zeros_(self.qrefine.weight)
+        nn.init.zeros_(self.qrefine.bias)
+        self.retrieval_proj = nn.Linear(self.d_k, d_model, bias=False)
+        self.mlp_gate = nn.Linear(d_model, d_model, bias=True)
+        self.mlp_fc1 = nn.Linear(d_model, d_model, bias=True)
+        self.mlp_fc2 = nn.Linear(d_model, d_model, bias=True)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.ctrl_weight = 0.10
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def compute_ctrl_loss(self, pred_next, pred_alt):
+        return self.ctrl_weight * (1.0 - torch.tanh((pred_next - pred_alt).pow(2).mean()))
+
+    def forward(self, x):
+        h = self.norm(x)
+        B, T, D = h.shape
+        gru_out, _ = self.gru(h)
+        shift, scale = self.adaln(gru_out).chunk(2, dim=-1)
+        h_mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        h32 = h_mod.float()
+        q = F.normalize(self.q_proj(h32), dim=-1)
+        k_raw = self.k_proj(h32)
+        v_raw = self.v_proj(h32)
+        w_gate = torch.sigmoid(self.write_gate(h32) + 4.0)
+        k = F.normalize(k_raw * w_gate, dim=-1)
+        v = v_raw * w_gate
+        causal_mask = torch.tril(torch.ones(T, T, device=x.device, dtype=torch.bool))
+        scores = torch.matmul(q, k.transpose(1, 2)) * self.assoc_temp
+        scores = scores.masked_fill(~causal_mask, -1e9)
+        r1 = torch.bmm(torch.softmax(scores, dim=-1), v)
+        conf1 = scores.max(dim=-1, keepdim=True).values.clamp(-1.0, 1.0)
+        q2_input = torch.cat([q, r1.detach(), conf1.detach()], dim=-1)
+        q2 = F.normalize(q + self.qrefine(q2_input), dim=-1)
+        scores2 = torch.matmul(q2, k.transpose(1, 2)) * self.assoc_temp
+        scores2 = scores2.masked_fill(~causal_mask, -1e9)
+        r2 = torch.bmm(torch.softmax(scores2, dim=-1), v)
+        retrieval = self.retrieval_proj(r2.to(x.dtype))
+        gate = torch.sigmoid(self.mlp_gate(gru_out))
+        mlp_out = self.mlp_fc2(F.silu(self.mlp_fc1(gate * h_mod)))
+        return x + 0.4 * gru_out + 0.4 * retrieval + 0.3 * self.out_proj(mlp_out)
+''',
 }
 
 
@@ -850,6 +973,8 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("hier_slow_longer", "self.decay_slow = 0.9375", "self.decay_slow = 0.96875"),
     ("hier_fast_sharper", "self.decay_fast = 0.55", "self.decay_fast = 0.35"),
     ("mla_temp_sharp", "self.mla_temp = 1.0", "self.mla_temp = 1.6"),
+    ("nanodisco_temp_sharp", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 4.0)", "self.assoc_temp = nn.Parameter(torch.zeros(1) + 6.0)"),
+    ("nanodisco_gate_stronger", "w_gate = torch.sigmoid(self.write_gate(h32) + 4.0)", "w_gate = torch.sigmoid(self.write_gate(h32) + 5.0)"),
 ]
 
 
@@ -1514,7 +1639,7 @@ class CandidateOperator(TokenMixerContract):
     s0_leaky = run_stage0_contract_gate(leaky_cls, torch.device("cpu"))
     assert not s0_leaky.passed and "causal_leak" in s0_leaky.reason, f"Expected causal_leak, got {s0_leaky}"
 
-    # 4. All 8 seed operators pass Stage 0
+    # 4. All 15 seed operators pass Stage 0
     s0_passes = {}
     for name, src in SEED_SOURCES.items():
         cls, _ = compile_candidate_source(src)
@@ -1542,7 +1667,7 @@ class CandidateOperator(TokenMixerContract):
         include_stage3=False,
         seed=42,
     )
-    assert rep["stage0_passed"] >= 8, f"Expected >=8 passed, got {rep['stage0_passed']}"
+    assert rep["stage0_passed"] >= 15, f"Expected >=15 passed, got {rep['stage0_passed']}"
     assert rep["map_elites"]["n_elites"] >= 2, f"Expected >=2 distinct niches, got {rep['map_elites']['n_elites']}"
 
     # 7. Monotonic --resume preservation: prior high-iso_score elite survives & cycle_count increments
