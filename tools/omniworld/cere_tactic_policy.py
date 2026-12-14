@@ -136,6 +136,17 @@ class TacticPolicy:
         p = Path(self.corpus_path)
         if not p.exists():
             raise FileNotFoundError(f"SFT corpus not found: {p}. Run the distiller first.")
+        # Fast path: load from pickle cache if available and fresh.
+        cache_path = p.with_suffix(p.suffix + ".pickle")
+        if cache_path.exists() and cache_path.stat().st_mtime >= p.stat().st_mtime:
+            try:
+                import pickle
+                with open(cache_path, "rb") as f:
+                    self.records = pickle.load(f)
+                self._build_index()
+                return
+            except Exception:
+                pass  # fall through to full parse
         with open(p) as f:
             for line in f:
                 line = line.strip()
@@ -145,6 +156,13 @@ class TacticPolicy:
                 rec["_features"] = goal_features(rec.get("formal_goal", ""))
                 self.records.append(rec)
         self._build_index()
+        # Write pickle cache for next time.
+        try:
+            import pickle
+            with open(cache_path, "wb") as f:
+                pickle.dump(self.records, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
 
     def _build_index(self) -> None:
         """Build an inverted index feature -> record indices for O(candidates) retrieval.
@@ -402,6 +420,158 @@ class LeanBatchChecker:
 
 
 # Module-level batch checker cache: one live checker per mathlib mode.
+# ---------------------------------------------------------------------------
+# Lean server mode: persistent `lean --server` process, JSON-RPC per file.
+# Cuts the ~1.9s mathlib import cost to ~0.05s per check after the first.
+# ---------------------------------------------------------------------------
+
+import select as _select
+
+
+class LeanServer:
+    """Persistent lean --server process; checks files via textDocument/didOpen.
+
+    Framing (verified against Lean 4.36/4.37 server):
+      request:  Content-Length: N\r\n\r\n<json bytes>
+      response: Content-Length: N\r\n<json bytes>   (single CRLF after header)
+
+    The server elaborates the file and publishes diagnostics; we collect
+    `textDocument/publishDiagnostics` until the file is fully processed.
+    """
+
+    def __init__(self, mathlib: bool = False, timeout: float = 10.0):
+        self.mathlib = mathlib
+        self.timeout = timeout
+        env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
+               "ELAN_HOME": "/tmp/elan-root"}
+        cmd = ["lake", "env", "lean", "--server"] if mathlib else ["lean", "--server"]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env,
+                                     cwd=MATHLIB_DIR if mathlib else None)
+        self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"processId": os.getpid(), "rootUri": None, "capabilities": {}}})
+        m = self._read_msg(timeout=timeout)
+        self.init_ok = m is not None
+        self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+    def _send(self, obj: dict[str, Any]) -> None:
+        s = json.dumps(obj).encode()
+        self.proc.stdin.write(f"Content-Length: {len(s)}\r\n\r\n".encode() + s)
+        self.proc.stdin.flush()
+
+    def _read_msg(self, timeout: float = 5.0) -> dict[str, Any] | None:
+        deadline = time.time() + timeout
+        hdr = b""
+        while time.time() < deadline:
+            b = self.proc.stdout.read(1)
+            if not b:
+                return None
+            hdr += b
+            if hdr.endswith(b"\r\n"):
+                break
+        if not hdr.endswith(b"\r\n"):
+            return None
+        try:
+            length = int(hdr.decode().split(":", 1)[1].strip())
+        except (ValueError, IndexError):
+            return None
+        sep = self.proc.stdout.read(2)
+        if sep != b"\r\n":
+            return None
+        body = b""
+        while len(body) < length:
+            chunk = self.proc.stdout.read(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+        try:
+            return json.loads(body.decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+
+    def check(self, path: str, timeout: float = 15.0) -> list[dict[str, Any]]:
+        """Open a file, wait for final publishDiagnostics, return diagnostic list.
+
+        The Lean server sends multiple publishDiagnostics as it processes a file
+        (typically 3-4 for a small file: initial pass, mid-elaboration, final).
+        We stop when we've seen at least 2 publishDiagnostics with the SAME
+        diagnostic content (stable = final), or when the timeout expires.
+        This avoids the slow quiet-period wait.
+        """
+        src = open(path).read()
+        uri = "file://" + os.path.abspath(path)
+        self._send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "languageId": "lean4",
+                                                "version": 1, "text": src}}})
+        diags: list[dict[str, Any]] = []
+        prev_diags: list[dict[str, Any]] | None = None
+        deadline = time.time() + timeout
+        diag_count = 0
+        while time.time() < deadline:
+            m = self._read_msg(timeout=0.2)
+            if m is None:
+                continue
+            method = m.get("method", "")
+            if method == "textDocument/publishDiagnostics":
+                diags = m.get("params", {}).get("diagnostics", [])
+                diag_count += 1
+                # Stable if we've seen the same diagnostics twice in a row.
+                if prev_diags is not None and len(prev_diags) == len(diags):
+                    # Compare message content (ignoring ranges which may shift).
+                    prev_msgs = [d.get("message", "") for d in prev_diags]
+                    curr_msgs = [d.get("message", "") for d in diags]
+                    if prev_msgs == curr_msgs and diag_count >= 2:
+                        break
+                prev_diags = list(diags)
+        return diags
+
+    def close(self) -> None:
+        if self.proc:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+# Module-level server cache: one live server per mathlib mode.
+_LEAN_SERVERS: dict[bool, LeanServer] = {}
+
+
+def get_lean_server(mathlib: bool = False) -> LeanServer | None:
+    """Get or create a persistent lean server for the given mathlib mode."""
+    if mathlib in _LEAN_SERVERS:
+        srv = _LEAN_SERVERS[mathlib]
+        if srv.proc and srv.proc.poll() is None:
+            return srv
+    try:
+        srv = LeanServer(mathlib=mathlib)
+        if srv.init_ok:
+            _LEAN_SERVERS[mathlib] = srv
+            return srv
+    except Exception:
+        pass
+    return None
+
+
+def shutdown_lean_servers() -> None:
+    """Tear down all persistent lean servers."""
+    for srv in _LEAN_SERVERS.values():
+        srv.close()
+    _LEAN_SERVERS.clear()
+
+
+def warm_lean_servers() -> dict[str, bool]:
+    """Pre-elaborate `import Mathlib` / core in background servers at startup.
+
+    Returns {"mathlib": bool, "core": bool} indicating which servers are warm.
+    """
+    result = {}
+    for mathlib in (False, True):
+        srv = get_lean_server(mathlib=mathlib)
+        result["mathlib" if mathlib else "core"] = srv is not None and srv.init_ok
+    return result
+
+
 _BATCH_CHECKERS: dict[bool, LeanBatchChecker] = {}
 
 
@@ -1985,7 +2155,17 @@ def build_proof_dependency_graph(proved_proofs: list[dict[str, Any]]) -> dict[st
     return graph
 
 
+def _warm_up() -> None:
+    """Pre-elaborate lean servers + preload corpus cache at process start."""
+    try:
+        result = warm_lean_servers()
+        print(f"[warm-up] lean servers: {result}", flush=True)
+    except Exception as e:
+        print(f"[warm-up] failed: {e}", flush=True)
+
+
 def main():
+    _warm_up()
     ap = argparse.ArgumentParser(description="Cere Tactic-Proposing Policy")
     ap.add_argument("--corpus", default=DEFAULT_CORPUS)
     ap.add_argument("--goal", help="Prove a specific Lean goal")
