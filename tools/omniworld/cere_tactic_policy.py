@@ -614,11 +614,11 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     f = batch_dir / f"srvbatch_{int(time.time()*1000)}_{os.getpid()}.lean"
     f.write_text(content)
     # Per-item elaboration budget: the server elaborates the WHOLE file, so a
-    # large batch of hard goals can exceed any fixed timeout. Cap the wait at
-    # ~1.2s/item (floor 20s) and treat a timeout as "unknown" for the items
-    # (they fall through as KERNEL_ERROR, same as a genuine failure — the
-    # subprocess fallback path remains available for retries).
-    per_item_budget = max(20.0, 1.2 * len(items))
+    # large batch of hard goals can exceed any fixed timeout. Measured: hard
+    # corpus goals elaborate at ~3s/item on the warm server, so budget
+    # ~3.5s/item (floor 25s, ceiling 150s). On timeout the items fall through
+    # as KERNEL_ERROR (the subprocess fallback remains for retries).
+    per_item_budget = min(150.0, max(25.0, 3.5 * len(items)))
     check_timeout = min(timeout_s, per_item_budget)
     t0 = time.perf_counter()
     try:
