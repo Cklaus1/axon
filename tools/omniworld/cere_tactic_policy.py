@@ -613,9 +613,16 @@ def server_batch_check(items: list[tuple[str, str]], use_mathlib: bool | None = 
     batch_dir.mkdir(parents=True, exist_ok=True)
     f = batch_dir / f"srvbatch_{int(time.time()*1000)}_{os.getpid()}.lean"
     f.write_text(content)
+    # Per-item elaboration budget: the server elaborates the WHOLE file, so a
+    # large batch of hard goals can exceed any fixed timeout. Cap the wait at
+    # ~1.2s/item (floor 20s) and treat a timeout as "unknown" for the items
+    # (they fall through as KERNEL_ERROR, same as a genuine failure — the
+    # subprocess fallback path remains available for retries).
+    per_item_budget = max(20.0, 1.2 * len(items))
+    check_timeout = min(timeout_s, per_item_budget)
     t0 = time.perf_counter()
     try:
-        diags = srv.check(str(f), timeout=timeout_s)
+        diags = srv.check(str(f), timeout=check_timeout)
     except Exception:
         diags = []
     wall = (time.perf_counter() - t0) * 1000
