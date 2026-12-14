@@ -41,6 +41,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
+from pathlib import Path
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from archevolve_rsi_domains import RSI_EXTRA_DOMAINS, RSI_SEED_SOURCES, eval_operator_rsi_domain
+
 
 # ---------------------------------------------------------------------------
 # Hard GPU-1 Isolation Guard
@@ -1118,6 +1125,9 @@ class CandidateOperator(TokenMixerContract):
 ''',
 }
 
+# Merge in the 10 specialized RSI domain seeds (verifier, surrogate, router, encoder, diffusion).
+SEED_SOURCES.update(RSI_SEED_SOURCES)
+
 
 # ---------------------------------------------------------------------------
 # Code-Level AST / Algebraic Mutator & Crossover Engine
@@ -1738,6 +1748,13 @@ def run_evolution(
     for name, src in load_external_candidates(candidate_dir).items():
         pool.append((name, src, None, "external"))
 
+    if mode == "both":
+        active_domains = {"llm", "world"}
+    elif mode == "all":
+        active_domains = {"llm", "world", *RSI_EXTRA_DOMAINS}
+    else:
+        active_domains = {mode}
+
     def evaluate_one(name: str, src: str, parent: Optional[str], mutation: str) -> Optional[EliteEntry]:
         try:
             cls, sha = compile_candidate_source(src)
@@ -1749,10 +1766,17 @@ def run_evolution(
         seen_shas.add(sha)
 
         dom = getattr(cls, "domain_mode", "llm")
-        if mode == "llm" and dom == "world":
-            return None
-        if mode == "world" and dom == "llm":
-            return None
+        if dom == "both":
+            if "world" in active_domains and "llm" not in active_domains:
+                eval_domain = "world"
+            elif "llm" in active_domains:
+                eval_domain = "llm"
+            else:
+                return None
+        else:
+            if dom not in active_domains:
+                return None
+            eval_domain = dom
 
         # Stage 0: Fast Contract & Causality Gate
         s0 = run_stage0_contract_gate(cls, device=device)
@@ -1760,17 +1784,32 @@ def run_evolution(
             all_records.append({"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason})
             return None
 
-        eval_domain = "world" if (mode == "world" or dom == "world") else "llm"
         # Stage 1: Fast screen
         if eval_domain == "llm":
             s1 = eval_operator_llm(cls, device=device, d_model=64, n_layers=2, steps=steps_s1, lr=3e-3, seed=seed)
             speed = s1["tok_per_s"]
             cap = s1["ind_acc"]
             iso = s1["iso_score"]
-        else:
+        elif eval_domain == "world":
             s1 = eval_operator_world(cls, device=device, d_model=64, n_layers=2, steps=steps_s1, lr=3e-3, seed=seed)
             speed = s1["fps"]
             cap = s1["ctrl_delta"]
+            iso = s1["iso_score"]
+        else:
+            s1 = eval_operator_rsi_domain(
+                eval_domain,
+                cls,
+                device=device,
+                d_model=64,
+                n_layers=2,
+                steps=steps_s1,
+                lr=3e-3,
+                seed=seed,
+                sigreg_fn=compute_sigreg_loss,
+                prh_fn=eval_prh_alignment,
+            )
+            speed = s1["speed"]
+            cap = s1["capability"]
             iso = s1["iso_score"]
 
         metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
@@ -1836,18 +1875,30 @@ def run_evolution(
     # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
     top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
 
+    # Add #1 elite from every active domain to Stage-2 pool
+    stage2_seen_shas: set[str] = {e.sha256 for e in top3}
+    stage2_pool = list(top3)
+    by_domain: Dict[str, EliteEntry] = {}
+    for e in archive.top_elites(len(archive.grid)):
+        if e.source and e.domain in active_domains and e.domain not in by_domain:
+            by_domain[e.domain] = e
+    for dom in sorted(active_domains):
+        e = by_domain.get(dom)
+        if e is not None and e.sha256 not in stage2_seen_shas:
+            stage2_seen_shas.add(e.sha256)
+            stage2_pool.append(e)
+
     # Gather S1 challengers sorted by iso_score descending, unique by sha256
-    seen_shas_stage2: set[str] = {e.sha256 for e in top3}
     sorted_challengers = sorted(s1_challengers, key=lambda e: e.iso_score, reverse=True)
     unique_challengers = []
     for c in sorted_challengers:
-        if c.sha256 not in seen_shas_stage2:
-            seen_shas_stage2.add(c.sha256)
+        if c.sha256 not in stage2_seen_shas:
+            stage2_seen_shas.add(c.sha256)
             unique_challengers.append(c)
             if len(unique_challengers) >= stage2_top_k:
                 break
 
-    stage2_pool = top3 + unique_challengers
+    stage2_pool += unique_challengers
 
     for elite in stage2_pool:
         cls, _ = compile_candidate_source(elite.source)
@@ -1857,8 +1908,21 @@ def run_evolution(
         for lr in lr_grid:
             if elite.domain == "llm":
                 r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-            else:
+            elif elite.domain == "world":
                 r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed)
+            else:
+                r = eval_operator_rsi_domain(
+                    elite.domain,
+                    cls,
+                    device=device,
+                    d_model=128,
+                    n_layers=3,
+                    steps=steps_s2,
+                    lr=lr,
+                    seed=seed,
+                    sigreg_fn=compute_sigreg_loss,
+                    prh_fn=eval_prh_alignment,
+                )
             if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
                 best_s2 = r
                 best_lr = lr
@@ -1889,9 +1953,23 @@ def run_evolution(
                     "tok_per_s_big": r_big["tok_per_s"],
                     "alpha": round(alpha, 5),
                 }
-            else:
+            elif elite.domain == "world":
                 r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
                 elite.metrics["stage3_world_scale"] = r_big
+            else:
+                r_big = eval_operator_rsi_domain(
+                    elite.domain,
+                    cls,
+                    device=device,
+                    d_model=192,
+                    n_layers=4,
+                    steps=steps_s2,
+                    lr=lr,
+                    seed=seed,
+                    sigreg_fn=compute_sigreg_loss,
+                    prh_fn=eval_prh_alignment,
+                )
+                elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
             elite.stage_reached = 3
 
     # Count new niches improved or newly discovered vs prior run
@@ -1935,14 +2013,41 @@ def render_markdown_leaderboard(report: Dict[str, Any]) -> str:
         if e["domain"] == "llm":
             prim = f"bpb={s2.get('val_bpb', '-')} ind={s2.get('ind_acc', '-')}"
             spd = f"{s2.get('tok_per_s', '-')} tok/s"
-        else:
+        elif e["domain"] == "world":
             prim = f"mse16={s2.get('mse_16', '-')} ctrl={s2.get('ctrl_delta', '-')}"
             spd = f"{s2.get('fps', '-')} FPS"
+        else:
+            prim = s2.get("primary_str", "-")
+            spd = f"{s2.get('speed', '-')} {s2.get('speed_unit', 'op/s')}"
         prim = prim + prh_tag
         lines.append(
             f"| {idx} | {e['name']} | {e['domain']} | {e['operator_kind']} | {e['mutation']} | S{e['stage_reached']} | "
             f"{e['kv_bytes_per_token']} | {e['iso_score']:.4f} | {prim} | {spd} | `{e['niche_key']}` |"
         )
+
+    # Domain champions table: #1 elite per domain present in elites
+    dom_champs: Dict[str, Dict[str, Any]] = {}
+    for e in elites:
+        dom = e["domain"]
+        if dom not in dom_champs or e["iso_score"] > dom_champs[dom]["iso_score"]:
+            dom_champs[dom] = e
+    if dom_champs:
+        lines.append("")
+        lines.append("## Domain Champions")
+        lines.append("")
+        lines.append("| Domain | Name | IsoScore | Primary Metric |")
+        lines.append("|--------|------|----------|----------------|")
+        for dom in sorted(dom_champs.keys()):
+            e = dom_champs[dom]
+            s2 = e["metrics"].get("stage2_optbench") or e["metrics"].get("stage1", {})
+            if dom == "llm":
+                prim = f"bpb={s2.get('val_bpb', '-')} ind={s2.get('ind_acc', '-')}"
+            elif dom == "world":
+                prim = f"mse16={s2.get('mse_16', '-')} ctrl={s2.get('ctrl_delta', '-')}"
+            else:
+                prim = s2.get("primary_str", "-")
+            lines.append(f"| {dom} | {e['name']} | {e['iso_score']:.4f} | {prim} |")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -1991,7 +2096,8 @@ class CandidateOperator(TokenMixerContract):
         cls, _ = compile_candidate_source(src)
         res = run_stage0_contract_gate(cls, torch.device("cpu"))
         assert res.passed, f"Seed {name} failed Stage 0: {res}"
-        assert res.max_causal_leak <= 1e-6, f"Seed {name} leaked {res.max_causal_leak}"
+        if getattr(cls, "is_causal", True):
+            assert res.max_causal_leak <= 1e-6, f"Causal seed {name} leaked {res.max_causal_leak}"
         s0_passes[name] = {"kv": res.kv_bytes_per_token, "rank": round(res.effective_rank_ratio, 3)}
 
     # 5. AST/code mutator generates runnable Stage-0 passing mutant
@@ -2080,6 +2186,21 @@ class CandidateOperator(TokenMixerContract):
     world_res = eval_operator_world(cayley_world_cls, torch.device('cpu'), d_model=64, n_layers=1, steps=3, lr=1e-3)
     assert "prh_align" in world_res and "sigreg_iso" in world_res
 
+    # 11. All 7 domains populated in a full --mode all mini evolution
+    rep_all = run_evolution(
+        device=torch.device("cpu"),
+        mode="all",
+        generations=1,
+        budget=2,
+        steps_s1=3,
+        steps_s2=3,
+        include_stage3=False,
+        seed=42,
+    )
+    expected_domains = {"llm", "world", *RSI_EXTRA_DOMAINS}
+    found_domains = {e["domain"] for e in rep_all["map_elites"]["elites"]}
+    assert expected_domains.issubset(found_domains), f"Missing domains in full run: {expected_domains - found_domains}"
+
     return {
         "self_test": "PASS",
         "gpu1_refused": refused_gpu1,
@@ -2103,7 +2224,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="ArchEvolve-Code Open-Ended Architecture Synthesizer")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--device", default="cpu", help="cpu or cuda:0 (cuda:1 strictly refused)")
-    ap.add_argument("--mode", choices=("llm", "world", "both"), default="both")
+    ap.add_argument("--mode", choices=("llm", "world", "both", "all", *RSI_EXTRA_DOMAINS), default="both")
     ap.add_argument("--generations", type=int, default=2)
     ap.add_argument("--budget", type=int, default=14)
     ap.add_argument("--steps-s1", type=int, default=35)
@@ -2176,6 +2297,10 @@ def main() -> int:
             "new_niche_wins": report["new_niche_wins"],
             "best_llm_iso": round(best_llm, 4),
             "best_world_iso": round(best_world, 4),
+            "best_by_domain": {
+                dom: round(max((e["iso_score"] for e in elites if e["domain"] == dom), default=0.0), 4)
+                for dom in sorted({e["domain"] for e in elites})
+            },
             "wall_s": report["cycle_latency_s"],
             "wrong_acc": 0,
             "mutants_evaluated": report.get("mutants_evaluated", 0),
