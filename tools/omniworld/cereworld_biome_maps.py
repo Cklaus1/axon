@@ -804,14 +804,23 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     pad.position.set(-14 + Math.cos(a) * (4.5 + (i % 3) * 1.4), pondY + 0.05, -4 + Math.sin(a) * (4.2 + (i % 2) * 1.5));
     root.add(pad);
   }
-  // Animated Golden Swimming Koi Fish + Stepping Stones leading Torii -> Bridge
+  // Animated Articulated Golden Koi Fish (2-part: stretched body + swishing tail fin)
   _zenKoi = [];
-  const koiMat = new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 0.35, roughness: 0.3 });
+  const koiBodyMat = new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 0.35, roughness: 0.3 });
+  const koiTailMat = new THREE.MeshStandardMaterial({ color: 0xfb923c, emissive: 0xf97316, emissiveIntensity: 0.25, roughness: 0.4 });
   for (let k = 0; k < 4; k++) {
-    const fish = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.65, 6), koiMat);
-    fish.rotation.x = Math.PI / 2;
-    root.add(fish);
-    _zenKoi.push({ mesh: fish, ang: k * 1.57, rad: 3.2 + (k % 2) * 2.1, spd: 0.45 + k * 0.08, y: pondY + 0.08 });
+    const koiGroup = new THREE.Group();
+    // Body: tapered sphere stretched along Z
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), koiBodyMat);
+    body.scale.set(0.65, 0.55, 2.2);
+    koiGroup.add(body);
+    // Tail fin: cone at rear
+    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 4), koiTailMat);
+    tail.rotation.x = Math.PI / 2;
+    tail.position.set(0, 0, -0.34);
+    koiGroup.add(tail);
+    root.add(koiGroup);
+    _zenKoi.push({ mesh: koiGroup, tail: tail, ang: k * 1.57, rad: 3.2 + (k % 2) * 2.1, spd: 0.45 + k * 0.08, y: pondY + 0.08 });
   }
   for (let st = 0; st < 5; st++) {
     const sp = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.62, 0.12, 10), stone);
@@ -1529,12 +1538,22 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   _neonRain.userData.rainData = rainData;
   root.add(_neonRain);
 
-  // Rising steam plumes (PBR soft material)
+  // Rising steam plumes (soft radial-gradient sprites)
   _neonSteam = [];
-  const steamMat = _makeSolidPbrMat(THREE, 0x94a3b8, { roughness: 0.9, metalness: 0.0, emissive: 0x334155, emissiveIntensity: 0.25, transparent: true, opacity: 0.18 });
+  const steamCanvas = document.createElement('canvas');
+  steamCanvas.width = 64; steamCanvas.height = 64;
+  const sCtx = steamCanvas.getContext('2d');
+  const grad = sCtx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(190,220,245,0.28)');
+  grad.addColorStop(1, 'rgba(190,220,245,0)');
+  sCtx.fillStyle = grad;
+  sCtx.fillRect(0, 0, 64, 64);
+  const steamTex = new THREE.CanvasTexture(steamCanvas);
   for (let sti = 0; sti < 12; sti++) {
     const sx = -30 + sti * 5.5;
-    const steam = new THREE.Mesh(new THREE.SphereGeometry(1.4, 6, 6), steamMat);
+    const spriteMat = new THREE.SpriteMaterial({ map: steamTex, transparent: true, opacity: 0.35, depthWrite: false });
+    const steam = new THREE.Sprite(spriteMat);
+    steam.scale.set(3.2, 4.2, 1);
     steam.position.set(sx, 1 + Math.random() * 3, -3 + (sti % 4) * 3);
     root.add(steam);
     _neonSteam.push({ mesh: steam, baseY: steam.position.y, phase: Math.random() * Math.PI * 2 });
@@ -1878,6 +1897,7 @@ export function interactNeonHarbor(px, pz){
 }
 
 export function getNeonCrowdCitizens(){ return (_neonCrowd && Array.isArray(_neonCrowd.meshes)) ? _neonCrowd.meshes : []; }
+export function getSpeedwayRivalCar(){ return (_raceState && _raceState.rivalCar) ? _raceState.rivalCar : null; }
 
 export function getNeonHarborTelemetry(sceneCounts){
   if (!_neonHarborMounted) return null;
@@ -2121,11 +2141,11 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
       }
       _neonRain.geometry.attributes.position.needsUpdate = true;
     }
-    // Steam plumes
+    // Steam plumes (sprite opacity breathing)
     if (_neonSteam) {
       for (const st of _neonSteam) {
         st.mesh.position.y = st.baseY + Math.sin(elapsed * 0.8 + st.phase) * 1.5 + 1;
-        st.mesh.material.opacity = 0.1 + Math.sin(elapsed * 0.5 + st.phase) * 0.06;
+        st.mesh.material.opacity = 0.2 + Math.sin(elapsed * 0.5 + st.phase) * 0.12;
       }
     }
     // Crowd citizens walking loops
@@ -2146,13 +2166,14 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
       }
     }
   }
-  // Animate Swimming Koi Fish in Zen Pond
+  // Animate Swimming Koi Fish in Zen Pond (articulated tail swish)
   if (_zenKoi && _zenKoi.length) {
     for (let k = 0; k < _zenKoi.length; k++) {
       const f = _zenKoi[k];
       f.ang += f.spd * safeDt;
       f.mesh.position.set(-14 + Math.cos(f.ang) * f.rad, f.y, -4 + Math.sin(f.ang) * f.rad);
       f.mesh.rotation.y = -f.ang;
+      if (f.tail) f.tail.rotation.y = Math.sin(elapsed * 8.0 + k) * 0.45;
     }
   }
   // Animate Falling Sakura Petals in Zen Sanctuary

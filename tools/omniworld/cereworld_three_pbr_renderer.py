@@ -72,6 +72,7 @@ import {
   getWorldBiomeTelemetry,
   ensureScenePbrMaps,
   getNeonCrowdCitizens,
+  getSpeedwayRivalCar,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 
@@ -4878,7 +4879,7 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'npc',       label: 'Hana Shrine Keeper',    glb: 'hana_keeper_npc.glb',           pos: [ -5,   0,   -6  ], clip: 'Idle', targetHeight: 1.74 },
     { kind: 'npc',       label: 'Kenji Artisan',         glb: 'kenji_artisan_npc.glb',         pos: [6.5,   0,   -7  ], clip: 'Idle', targetHeight: 1.80 },
     { kind: 'vehicle',   label: 'Cedar River Skiff',     glb: 'cedar_river_skiff.glb',         pos: [-13, 0.08,  -5  ], clip: null,   targetHeight: 1.35 },
-    { kind: 'prop',      label: 'Koto Zither',           glb: 'koto_instrument_prop.glb',      pos: [ -3,   0,   -9  ], clip: null,   targetHeight: 0.95 },
+    { kind: 'prop',      label: 'Koto Zither',           glb: 'koto_instrument_prop.glb',      pos: [ -3,   0.22,  -9  ], clip: null,   targetHeight: 0.95, rotX: Math.PI / 2 },
   ],
   sunset_speedway: [
     { kind: 'npc',       label: 'Marshal Vega',          glb: 'vega_marshal_npc.glb',          pos: [ -6,   0,  -18  ], clip: 'Idle', targetHeight: 1.82 },
@@ -4934,6 +4935,7 @@ function _mountWave2GlbForWorld(worldId){
     holder.name = 'Wave2_' + spec.kind + '_' + idx + '_' + spec.glb.replace(/\.glb$/, '');
     holder.position.set(x, gy + (Number(y) || 0), z);
     if (spec.rotY) holder.rotation.y = spec.rotY;
+    if (spec.rotX) holder.rotation.x = spec.rotX;
     holder.userData.label = spec.label || spec.glb;
     holder.userData.wave2 = true;
     holder.userData.assetKind = spec.kind;
@@ -5167,6 +5169,41 @@ window.switchWorldBiome = function(themeId){
         const glb = glbPool[i % glbPool.length];
         loadSkinnedCharacterGlb("/v1/media/files/" + glb + "?v=" + _GLB_VER, rigHolder, "Walk", { targetHeight: 1.76, envMapIntensity: 1.2 });
       }
+    }
+  }
+  // Swap Sunset Speedway primitive 2-box rival car for a cloned metallic-cobalt sculpted supercar GLB
+  if (mountWid === "sunset_speedway") {
+    const rival = getSpeedwayRivalCar();
+    if (rival && !rival.userData.glbSwapped) {
+      rival.userData.glbSwapped = true;
+      const gen = _wave2MountGen;
+      gltfLoader.load("/v1/media/files/crimson_coupe_hero.glb?v=" + _GLB_VER, (gltf) => {
+        if (gen !== _wave2MountGen) return;
+        const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+        if (!root) return;
+        const preBox = new THREE.Box3().setFromObject(root);
+        const sz = preBox.getSize(new THREE.Vector3());
+        if (sz.y > 0.01) root.scale.setScalar(1.38 / sz.y);
+        const postBox = new THREE.Box3().setFromObject(root);
+        if (isFinite(postBox.min.y)) root.position.y -= postBox.min.y;
+        root.traverse((o) => {
+          if (o.isMesh && o.material) {
+            o.castShadow = true;
+            o.receiveShadow = true;
+            o.material = o.material.clone();
+            if (o.material.color) o.material.color.lerp(new THREE.Color(0x2563eb), 0.72);
+            if ("metalness" in o.material) o.material.metalness = Math.max(0.55, o.material.metalness || 0.55);
+            if ("roughness" in o.material) o.material.roughness = Math.min(0.28, o.material.roughness || 0.25);
+            if ("envMapIntensity" in o.material) o.material.envMapIntensity = 1.45;
+          }
+        });
+        while (rival.children.length) rival.remove(rival.children[0]);
+        rival.add(root);
+        rival.userData.isPrimitivePlaceholder = false;
+        rival.userData.mountedGlbRoot = true;
+        rival.userData.mountedGlb = "/v1/media/files/crimson_coupe_hero.glb";
+        rival.userData.assetKind = "vehicle";
+      });
     }
   }
   // Wave 4: post-mount settle timer to catch async-loaded static buildings/props/pedestals

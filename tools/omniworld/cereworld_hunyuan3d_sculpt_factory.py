@@ -465,7 +465,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "target_tris": 18000,
     "seed": 6301,
     "back_rgb": (26, 26, 30),
-    "hair_rgb": (212, 172, 48),
+    "hair_rgb": (54, 40, 32),
     "roughness": 0.34,
     "metallic": 0.40,
     "prompt": (
@@ -503,7 +503,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "target_tris": 18000,
     "seed": 6401,
     "back_rgb": (48, 44, 42),
-    "hair_rgb": (168, 122, 54),
+    "hair_rgb": (46, 42, 40),
     "roughness": 0.72,
     "metallic": 0.20,
     "prompt": (
@@ -522,7 +522,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "target_tris": 24000,
     "seed": 6402,
     "back_rgb": (56, 42, 34),
-    "hair_rgb": (158, 92, 208),
+    "hair_rgb": (52, 44, 38),
     "roughness": 0.46,
     "metallic": 0.68,
     "prompt": (
@@ -541,7 +541,7 @@ ASSET_SPECS: list[dict[str, Any]] = [
     "target_tris": 24000,
     "seed": 6501,
     "back_rgb": (30, 26, 30),
-    "hair_rgb": (236, 148, 42),
+    "hair_rgb": (36, 30, 32),
     "roughness": 0.40,
     "metallic": 0.55,
     "prompt": (

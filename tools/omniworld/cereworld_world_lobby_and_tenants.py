@@ -154,7 +154,7 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             "version": "v2.4",
             "visibility": "public",
             "owner_id": "cklaus",
-            "thumbnail_url": "/v1/media/files/world_aethergate_cover.png",
+            "thumbnail_url": "/v1/media/files/thumb_aethergate_frontier.jpg",
             "trailer_url": "/v1/media/files/melete_zimage_wan2_2_cinema.mp4",
             "trailer_duration_label": "1:18 Cinematic Trailer",
             "photos": [
@@ -267,7 +267,7 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             "version": "v1.0",
             "visibility": "public",
             "owner_id": "cklaus",
-            "thumbnail_url": "/v1/media/files/world_sunset_speedway_cover.png",
+            "thumbnail_url": "/v1/media/files/thumb_sunset_speedway.jpg",
             "trailer_url": "/v1/media/files/cereworld_cinema_neon_horizon_musicgen_20261211T153445Z.mp4",
             "trailer_duration_label": "1:05 Golden-Hour Showcase",
             "photos": [
@@ -329,7 +329,7 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             "version": "v1.0",
             "visibility": "public",
             "owner_id": "cklaus",
-            "thumbnail_url": "/v1/media/files/cereworld_v2_layerB_zimage_arena.png",
+            "thumbnail_url": "/v1/media/files/thumb_zen_sanctuary.jpg",
             "trailer_url": "/v1/media/files/cereworld_cinema_cyberpunk_crisp_v2_20261211T154223Z.mp4",
             "trailer_duration_label": "1:12 Calm Architecture Tour",
             "photos": [
@@ -486,7 +486,11 @@ class WorldTenantStore:
             "version": "v1.0",
             "visibility": "public",
             "owner_id": "cklaus",
-            "thumbnail_url": "/v1/media/files/world_aethergate_cover.png",
+            "thumbnail_url": (
+                f"/v1/media/files/thumb_{wid}.jpg"
+                if (Path("/var/lib/axon-forge/media") / f"thumb_{wid}.jpg").exists()
+                else "/v1/media/files/world_aethergate_cover.png"
+            ),
             "trailer_url": "/v1/media/files/melete_zimage_wan2_2_cinema.mp4",
             "trailer_duration_label": "1:18 World Preview",
             "photos": [{"url": "/v1/media/files/world_aethergate_cover.png", "caption": wp.get("title", wid)}],
