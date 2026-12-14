@@ -2322,7 +2322,7 @@ if (_initWorldId === 'taste_arena') {
   if (typeof playerGroup !== 'undefined' && playerGroup) playerGroup.visible = false;
   if (typeof bossGroup !== 'undefined' && bossGroup) bossGroup.visible = false;
   const stageGroup = new THREE.Group();
-  const baseY = groundHeightAt(0, -1.6);
+  const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
     new THREE.CylinderGeometry(8.8, 9.4, 0.38, 48),
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.28, metalness: 0.65 })
@@ -2335,13 +2335,19 @@ if (_initWorldId === 'taste_arena') {
   );
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.set(0, baseY + 0.40, -1.6);
+  const backdropWall = new THREE.Mesh(
+    new THREE.CylinderGeometry(11.4, 11.4, 5.2, 32, 1, true, -0.75, 1.5),
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.25, side: THREE.DoubleSide })
+  );
+  backdropWall.position.set(0, baseY + 2.6, -1.6);
+  backdropWall.rotation.y = 0;
   const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);
   studioKey.position.set(4.5, baseY + 7.5, 4.5);
   const studioFill = new THREE.PointLight(0x38bdf8, 2.2, 26);
   studioFill.position.set(-5.5, baseY + 5.5, 3.5);
   const studioRim = new THREE.PointLight(0xfbbf24, 2.4, 26);
   studioRim.position.set(0, baseY + 6.0, -7.5);
-  stageGroup.add(dais, goldTrim, studioKey, studioFill, studioRim);
+  stageGroup.add(dais, goldTrim, backdropWall, studioKey, studioFill, studioRim);
   const pedestalsGroup = new THREE.Group();
   stageGroup.add(pedestalsGroup);
   scene.add(stageGroup);
