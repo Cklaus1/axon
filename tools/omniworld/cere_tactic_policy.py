@@ -701,8 +701,17 @@ _rr_counter: dict[bool, int] = {True: 0, False: 0}
 _SERVER_POOL_SIZE = int(os.environ.get("CERE_LEAN_SERVER_POOL", "0")) or max(
     1, min(8, (os.cpu_count() or 8) // 4))
 
+# Measured: 8 concurrent mathlib servers each elaborating `import Mathlib`
+# contend for the shared olean cache and thrash (parallel 16-item = 60s vs
+# serial 5.3s). The mathlib pool is therefore capped small (2) so the parallel
+# path overlaps without cache contention; the core pool keeps the full size
+# because core elaboration is cheap and does not share the Mathlib oleans.
+_MATHLIB_POOL_CAP = int(os.environ.get("CERE_LEAN_MATHLIB_POOL", "2"))
+
 
 def _pool_size(mathlib: bool) -> int:
+    if mathlib:
+        return min(_SERVER_POOL_SIZE, _MATHLIB_POOL_CAP)
     return _SERVER_POOL_SIZE
 
 
@@ -717,16 +726,19 @@ def get_lean_server(mathlib: bool = False) -> LeanServer | None:
         if mathlib not in _SERVER_POOL:
             _SERVER_POOL[mathlib] = []
         pool = _SERVER_POOL[mathlib]
-        # Lazily grow the pool up to the shard size.
-        while len(pool) < _pool_size(mathlib):
+        # Grow the pool up to the shard size, but retry failed shards on later
+        # calls instead of giving up after one failure (a transient elaboration
+        # hiccup should not permanently cap the pool).
+        attempts = 0
+        while len(pool) < _pool_size(mathlib) and attempts < _pool_size(mathlib):
+            attempts += 1
             try:
                 srv = LeanServer(mathlib=mathlib)
                 if srv.init_ok:
                     pool.append(srv)
-                else:
-                    break
+                # init failed: retry on a later call (do not break the loop).
             except Exception:
-                break
+                pass
         if not pool:
             return None
         # Round-robin selection among healthy servers.
