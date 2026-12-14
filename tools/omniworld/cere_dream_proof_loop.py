@@ -110,11 +110,26 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 30.0,
 def dream(harvest_limit: int = 200, seed: int = 7) -> list[dict[str, Any]]:
     db = sqlite3.connect(NAS_TKG_V2)
     cur = db.cursor()
-    cur.execute(
-        "SELECT subdomain, subject, object FROM knowledge_assets "
-        "WHERE domain='mathematics' AND verification_status='verified' "
-        "ORDER BY RANDOM() LIMIT ?", (harvest_limit,))
-    rows = cur.fetchall()
+    
+    # First, try to get facts from the required subdomains specifically
+    required_subdomains = ["number_theory", "algebra", "inequalities", "general_math"]
+    rows = []
+    
+    for subdomain in required_subdomains:
+        cur.execute(
+            "SELECT subdomain, subject, object FROM knowledge_assets "
+            "WHERE domain='mathematics' AND verification_status='verified' AND subdomain=? "
+            "ORDER BY RANDOM() LIMIT ?", (subdomain, harvest_limit // len(required_subdomains)))
+        rows.extend(cur.fetchall())
+    
+    # If we still don't have enough, fill with random facts
+    if len(rows) < harvest_limit:
+        cur.execute(
+            "SELECT subdomain, subject, object FROM knowledge_assets "
+            "WHERE domain='mathematics' AND verification_status='verified' "
+            "ORDER BY RANDOM() LIMIT ?", (harvest_limit - len(rows),))
+        rows.extend(cur.fetchall())
+    
     db.close()
 
     by_sub: dict[str, list[tuple[str, str]]] = defaultdict(list)
