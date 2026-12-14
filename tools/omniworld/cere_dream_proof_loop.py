@@ -716,6 +716,33 @@ def emit_lean_decls_wire(proved: list[dict[str, Any]]) -> dict[str, Any]:
 # Main loop
 # ---------------------------------------------------------------------------
 
+def _run_path_b(candidates: list[dict[str, Any]]) -> tuple[list, list]:
+    """PATH B: formalize dream candidates and kernel-check them in parallel.
+
+    Formalization is pure-Python and instant; the kernel check is the only slow
+    part and each candidate is independent, so we formalize the whole list then
+    run the (timeout-bounded) kernel checks in a thread pool. Returns
+    (proved, rejected) so the caller can join the background future.
+    """
+    proved: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    formalized = [formalize_one(c) for c in candidates]
+    from concurrent.futures import ThreadPoolExecutor as _TPE_B, as_completed as _ac_b
+    _b_workers = min(12, max(1, (os.cpu_count() or 8) // 3))
+    with _TPE_B(max_workers=_b_workers) as _ex_b:
+        _futs_b = {_ex_b.submit(lean_kernel_check, f["id"], f["lean"]): f
+                   for f in formalized}
+        for _fut_b in _ac_b(_futs_b):
+            f = _futs_b[_fut_b]
+            try:
+                kr = _fut_b.result()
+            except Exception:
+                kr = {"verdict": "KERNEL_ERROR", "passed": False, "banned": [], "wall_ms": 0}
+            f["kernel"] = kr
+            (proved if kr["passed"] else rejected).append(f)
+    return proved, rejected
+
+
 def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         use_policy: bool = True, policy_k: int = 6, use_auto_search: bool = True,
         use_llm: bool = False) -> dict[str, Any]:
@@ -753,6 +780,16 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         init_failure_analytics()
     except Exception:
         pass
+
+    # Launch PATH B (dream-candidate kernel checks) in a background thread so
+    # its lean invocations overlap with PATH A's cross-goal batch precompute.
+    # The two paths write to disjoint result lists, joined before Phase 5.
+    from concurrent.futures import ThreadPoolExecutor as _TPE_BG
+    _pathb_future = None
+    _pathb_ex = None
+    if candidates:
+        _pathb_ex = _TPE_BG(max_workers=min(8, max(1, (os.cpu_count() or 8) // 4)))
+        _pathb_future = _pathb_ex.submit(_run_path_b, candidates)
 
     # PATH A: policy-driven proofs drawn from the SFT corpus goals themselves.
     # The corpus carries clean `formal_goal` statements; we re-verify a sample
@@ -913,13 +950,16 @@ def run(harvest_limit: int = 200, seed: int = 7, write: bool = True,
         except Exception:
             pass  # never let PATH A take the loop down
 
-
-    # PATH B: dream candidates → round-robin provable shapes (fallback).
-    for cand in candidates:
-        f = formalize_one(cand)
-        kr = lean_kernel_check(f["id"], f["lean"])
-        f["kernel"] = kr
-        (proved if kr["passed"] else rejected).append(f)
+    # Join PATH B (launched in background above) before Phase 5.
+    if _pathb_future is not None:
+        try:
+            _pb_proved, _pb_rejected = _pathb_future.result()
+            proved.extend(_pb_proved)
+            rejected.extend(_pb_rejected)
+        except Exception:
+            pass
+        if _pathb_ex is not None:
+            _pathb_ex.shutdown(wait=False)
 
     # Phase 5: COUNTEREXAMPLE MINING — extract near-misses for future training.
     # When kernel rejects a goal, save it as a "near-miss" to learn from.
