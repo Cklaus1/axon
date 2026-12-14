@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v3 — 17-Gate Unified Executive Runner.
+"""CereWorld WorldBench v3.4 — 33-Gate / 49-Dimension Unified Executive Runner.
 
-Unifies WorldBench v2 (Gates 1-8) and WorldBench v3 (Gates 9-17) into a single
-28-Dimension, 6-World scorecard with 6-Pillar rollups, an honest top-ROI gap
-backlog, and a clean Markdown executive dashboard.
+Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
+critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), and the
+economy/liveops/seasonal suite (Gates 32-33) into a single 49-Dimension,
+9-Pillar, 6-World executive scorecard with an honest top-25 gap backlog,
+9 trained neural critic model metrics, and a clean Markdown dashboard.
+
+Outputs (atomic, guarded by assert_safe_target) into --out-dir
+(default /var/lib/axon-forge/benchmarks/gameworldbench):
+  - worldbench_v3_full_report.json
+  - aaa_49dim_full_scorecard.json
+  - WORLDBENCH_V3_EXECUTIVE_REPORT.md
 """
 from __future__ import annotations
 
@@ -12,6 +20,7 @@ import json
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,11 +31,12 @@ if str(THIS_DIR) not in sys.path:
 
 from cereworld_aaa_youtube_study_library import assert_safe_target  # noqa: E402
 
-SCHEMA = "cereworld.worldbench_v3_full"
+SCHEMA = "cereworld.worldbench_v3_full.v34"
 BENCH_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
 V2_REPORT_PATH = BENCH_DIR / "worldbench_v2_gates_report.json"
 V2_SCORECARD_PATH = BENCH_DIR / "aaa_16dim_world_scorecard.json"
 DEFAULT_OUT_DIR = BENCH_DIR
+GATE18_MANIFEST_PATH = Path("/var/lib/axon-forge/models/cereworld_6head_critics/manifest.json")
 
 ALL_WORLDS: tuple[str, ...] = (
     "aethergate_frontier",
@@ -66,15 +76,42 @@ DIM_LABELS: dict[int, str] = {
     26: "social_multiplayer_liveops",
     27: "replayability_fun_emergence",
     28: "world_creator_studio_flexibility",
+    # Dims 29-34: Gate 18 — 6-head neural critics
+    29: "neural_motion_game_feel",
+    30: "neural_av_sync_acoustics",
+    31: "neural_3d_spatial_defect_free",
+    32: "neural_player_flow_retention",
+    33: "neural_lore_nli_voice_id",
+    34: "neural_ux_legibility_affordance",
+    # Dims 35-47: Gates 19-31 — craft / soak / security / device / marketplace
+    35: "level_design_reachability_sightlines",
+    36: "ai_skill_expression_ceiling",
+    37: "cross_asset_cohesion_scale_unity",
+    38: "long_session_memory_soak_stability",
+    39: "netcode_anticheat_jitter_resilience",
+    40: "full_accessibility_ergonomics",
+    41: "tactile_physics_world_toybox",
+    42: "streaming_bandwidth_compression",
+    43: "multilingual_i18n_layout_resilience",
+    44: "npc_prompt_security_human_calibration",
+    45: "cross_device_hardware_input_matrix",
+    46: "production_observability_slos",
+    47: "marketplace_collusion_provenance",
+    # Dims 48-49: Gates 32-33 — economy / liveops / seasonal
+    48: "real_money_economy_liveops_cadence",
+    49: "seasonal_holiday_coherence_localization",
 }
 
 PILLARS: dict[str, list[int]] = {
     "graphics_visual_craft": [1, 2, 3, 11, 12, 13],
-    "audio_music_foley_voice": [9, 17, 18],
+    "audio_music_foley_voice": [9, 17, 18, 30],
     "gameplay_l1_10_economy_ux": [4, 7, 8, 10, 19, 20, 25, 26, 27],
-    "narrative_dialogue_consequence": [5, 6, 16, 21],
+    "narrative_dialogue_consequence": [5, 6, 16, 21, 33],
     "beyond_aaa_ai_rsi": [14, 15, 22, 23, 24],
     "world_creator_flexibility": [28],
+    "neural_6head_critics": [29, 31, 32, 34],
+    "craft_soak_security_scale": [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
+    "liveops_monetization_seasonal": [48, 49],
 }
 
 GATE_META: list[dict[str, Any]] = [
@@ -95,7 +132,76 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 15, "name": "ux_controls_persistence_v3", "suite": "v3", "dims": [25]},
     {"gate": 16, "name": "social_multiplayer_liveops_v3", "suite": "v3", "dims": [26, 27]},
     {"gate": 17, "name": "world_creator_studio_flexibility_v3", "suite": "v3", "dims": [28]},
+    {"gate": 18, "name": "neural_6head_specialized_critics_v3", "suite": "v3.2", "dims": [29, 30, 31, 32, 33, 34]},
+    {"gate": 19, "name": "level_design_reachability_sightlines_v3", "suite": "v3.3", "dims": [35]},
+    {"gate": 20, "name": "ai_skill_expression_ceiling_v3", "suite": "v3.3", "dims": [36]},
+    {"gate": 21, "name": "cross_asset_cohesion_scale_unity_v3", "suite": "v3.3", "dims": [37]},
+    {"gate": 22, "name": "long_session_memory_soak_stability_v3", "suite": "v3.3", "dims": [38]},
+    {"gate": 23, "name": "netcode_anticheat_jitter_resilience_v3", "suite": "v3.3", "dims": [39]},
+    {"gate": 24, "name": "full_accessibility_ergonomics_v3", "suite": "v3.3", "dims": [40]},
+    {"gate": 25, "name": "tactile_physics_world_toybox_v3", "suite": "v3.3", "dims": [41]},
+    {"gate": 26, "name": "streaming_bandwidth_compression_v3", "suite": "v3.3", "dims": [42]},
+    {"gate": 27, "name": "multilingual_i18n_layout_resilience_v3", "suite": "v3.3", "dims": [43]},
+    {"gate": 28, "name": "npc_prompt_security_human_calibration_v3", "suite": "v3.3", "dims": [44]},
+    {"gate": 29, "name": "cross_device_hardware_input_matrix_v3", "suite": "v3.3", "dims": [45]},
+    {"gate": 30, "name": "production_observability_slos_v3", "suite": "v3.3", "dims": [46]},
+    {"gate": 31, "name": "marketplace_collusion_provenance_v3", "suite": "v3.3", "dims": [47]},
+    {"gate": 32, "name": "real_money_economy_liveops_cadence_v3", "suite": "v3.4", "dims": [48]},
+    {"gate": 33, "name": "seasonal_holiday_coherence_localization_v3", "suite": "v3.4", "dims": [49]},
 ]
+
+# Per-gate result key -> per-world dim key in each sub-suite's payload.
+# v3 gates (9-17) use "dimNN_<name>"; craft gates (19-31) use "dimNN_<name>";
+# economy gates (32-33) use "dimNN_<name>"; gate 18 uses "dimNN_neural_<name>".
+V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
+    "gate_9": {17: "dim17_waveform_audio_music_craft", 18: "dim18_foley_spatial_avsync_voice"},
+    "gate_10": {19: "dim19_active_gameplay_combat_handling"},
+    "gate_11": {20: "dim20_level_1_to_10_days_1_3_retention"},
+    "gate_12": {21: "dim21_blind_narrative_choice_consequence"},
+    "gate_13": {22: "dim22_beyond_aaa_epistemic_npc_society"},
+    "gate_14": {23: "dim23_beyond_aaa_director_dynamic_world", 24: "dim24_beyond_aaa_cocreation_rsi_velocity"},
+    "gate_15": {25: "dim25_ux_controls_persistence_integrity"},
+    "gate_16": {26: "dim26_social_multiplayer_liveops", 27: "dim27_replayability_fun_emergence"},
+    "gate_17": {28: "dim28_world_creator_studio_flexibility"},
+    "gate_18": {
+        29: "dim29_neural_motion_game_feel",
+        30: "dim30_neural_av_sync_acoustics",
+        31: "dim31_neural_3d_spatial_defect_free",
+        32: "dim32_neural_player_flow_retention",
+        33: "dim33_neural_lore_nli_voice_id",
+        34: "dim34_neural_ux_legibility_affordance",
+    },
+    "gate_19": {35: "dim35_level_design_reachability_sightlines"},
+    "gate_20": {36: "dim36_ai_skill_expression_ceiling"},
+    "gate_21": {37: "dim37_cross_asset_cohesion_scale_unity"},
+    "gate_22": {38: "dim38_long_session_memory_soak_stability"},
+    "gate_23": {39: "dim39_netcode_anticheat_jitter_resilience"},
+    "gate_24": {40: "dim40_full_accessibility_ergonomics"},
+    "gate_25": {41: "dim41_tactile_physics_world_toybox"},
+    "gate_26": {42: "dim42_streaming_bandwidth_compression"},
+    "gate_27": {43: "dim43_multilingual_i18n_layout_resilience"},
+    "gate_28": {44: "dim44_npc_prompt_security_human_calibration"},
+    "gate_29": {45: "dim45_cross_device_hardware_input_matrix"},
+    "gate_30": {46: "dim46_production_observability_slos"},
+    "gate_31": {47: "dim47_marketplace_collusion_provenance"},
+    "gate_32": {48: "dim48_real_money_economy_liveops_cadence"},
+    "gate_33": {49: "dim49_seasonal_holiday_coherence_localization"},
+}
+
+# Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
+# uniform per-world scores (craft/soak/security/economy gates share one score).
+GATE_MEAN_KEYS: dict[str, int] = {
+    "gate_19": 35, "gate_20": 36, "gate_21": 37, "gate_22": 38, "gate_23": 39,
+    "gate_24": 40, "gate_25": 41, "gate_26": 42, "gate_27": 43, "gate_28": 44,
+    "gate_29": 45, "gate_30": 46, "gate_31": 47, "gate_32": 48, "gate_33": 49,
+}
+
+# Gate pass fields per suite shape.
+GATE_PASS_KEYS: dict[str, list[str]] = {
+    "passed": ["passed"],
+    "gate_pass": ["gate_pass"],
+    "worldbench": ["ok"],
+}
 
 
 def _utc_now() -> str:
@@ -110,6 +216,14 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    assert_safe_target(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
 def _run_v3_gates(
     worlds: tuple[str, ...],
     *,
@@ -117,36 +231,71 @@ def _run_v3_gates(
     skip_llm: bool,
     with_browser: bool,
 ) -> dict[str, Any]:
-    """Execute all v3 suite gates (9-17)."""
+    """Execute all v3 suite gates (9-18, 19-31, 32-33)."""
     t0 = time.perf_counter()
     results: dict[str, Any] = {"ok": True, "gates": {}}
 
-    # Gate 9: Audio
+    # Gates 9-17: existing v3 suite modules
     import cereworld_audio_worldbench_v3 as wav3
     results["gates"]["gate_9"] = wav3.run_audio_worldbench_v3(
         worlds, run_ml=not skip_ml, run_browser=with_browser
     )
 
-    # Gates 10-11: Gameplay & L1->10
     import cereworld_gameplay_l1_10_bench_v3 as g10v3
-    g10 = g10v3.bench_active_gameplay_core_loop(worlds, run_browser=with_browser)
-    g11 = g10v3.bench_level_1_to_10_days_1_3(worlds)
-    results["gates"]["gate_10"] = g10
-    results["gates"]["gate_11"] = g11
+    results["gates"]["gate_10"] = g10v3.bench_active_gameplay_core_loop(worlds, run_browser=with_browser)
+    results["gates"]["gate_11"] = g10v3.bench_level_1_to_10_days_1_3(worlds)
 
-    # Gates 12-14: Narrative & Beyond-AAA
     import cereworld_narrative_beyond_aaa_v3 as nav3
     narr = nav3.run_narrative_beyond_aaa_v3(worlds, run_llm=not skip_llm)
     results["gates"]["gate_12"] = narr["gate_12"]
     results["gates"]["gate_13"] = narr["gate_13"]
     results["gates"]["gate_14"] = narr["gate_14"]
 
-    # Gates 15-17: UX, Social, Creator
     import cereworld_ux_social_creator_v3 as ux3
     ux = ux3.run_ux_social_creator_v3(worlds, run_browser=with_browser)
     results["gates"]["gate_15"] = ux["gate_15"]
     results["gates"]["gate_16"] = ux["gate_16"]
     results["gates"]["gate_17"] = ux["gate_17"]
+
+    # Gate 18: 6-head neural critics (skip_ml -> read manifest.json if present)
+    if skip_ml:
+        g18: dict[str, Any] = {"ok": False, "gate": 18, "skipped": True}
+        if GATE18_MANIFEST_PATH.is_file():
+            try:
+                manifest = json.loads(GATE18_MANIFEST_PATH.read_text(encoding="utf-8"))
+                g18 = {
+                    "ok": True,
+                    "gate": 18,
+                    "gate_name": "neural_6head_specialized_critics_v3",
+                    "skipped": True,
+                    "loaded_from_manifest": str(GATE18_MANIFEST_PATH),
+                    "models": manifest.get("models") or {},
+                    "per_world": manifest.get("per_world") or {},
+                    "overall_gate18_mean_100": manifest.get("overall_gate18_mean_100") or 0.0,
+                    "passed": bool(manifest.get("passed", False)),
+                }
+            except (OSError, ValueError) as exc:
+                g18["error"] = f"manifest unreadable: {exc}"
+        results["gates"]["gate_18"] = g18
+    else:
+        import cereworld_6head_neural_critics_v3 as nc6
+        results["gates"]["gate_18"] = nc6.eval_all_6_critics(worlds)
+
+    # Gates 19-31: craft / soak / security / device / marketplace suite
+    import cereworld_craft_soak_security_v3 as css
+    css_res = css.run_craft_soak_security_v3(
+        worlds, run_browser=with_browser, run_live_http=with_browser
+    )
+    for gkey in css_res:
+        if gkey.startswith("gate_"):
+            results["gates"][gkey] = css_res[gkey]
+
+    # Gates 32-33: economy / liveops / seasonal suite
+    import cereworld_economy_liveops_seasonal_v3 as econ
+    econ_res = econ.run_economy_liveops_seasonal_v3(worlds)
+    results["gates"]["gate_32"] = econ_res["gate_32"]
+    results["gates"]["gate_33"] = econ_res["gate_33"]
+    results["models"] = econ_res.get("models") or {}
 
     results["wall_s"] = round(time.perf_counter() - t0, 2)
     return results
@@ -163,11 +312,9 @@ def _load_v2_data(
         import cereworld_worldbench_v2_gates as wb2
         return wb2.run_worldbench_v2_gates(worlds=worlds)
 
-    # Default: reuse saved report from disk
     if V2_REPORT_PATH.is_file():
         return json.loads(V2_REPORT_PATH.read_text(encoding="utf-8"))
 
-    # Fallback: return empty structure if not found
     return {
         "ok": False,
         "gates": {},
@@ -176,165 +323,186 @@ def _load_v2_data(
     }
 
 
-def _extract_28dim_scorecard(
+def _gate_passed(gate_data: dict[str, Any]) -> bool | None:
+    """Best-effort PASS/FAIL extraction across sub-suite return shapes."""
+    for key in ("passed", "gate_pass", "ok"):
+        if key in gate_data:
+            return bool(gate_data[key])
+    return None
+
+
+def _extract_49dim_scorecard(
     v2_report: dict[str, Any],
     v3_results: dict[str, Any],
 ) -> dict[str, Any]:
-    """Aggregate v2 (16 dims) and v3 (12 dims) into unified 28-Dim scorecard."""
-    # Start with v2 per_world data
+    """Aggregate v2 (dims 1-16) + v3 (dims 17-49) into a unified 49-Dim scorecard."""
     v2_card = v2_report.get("aaa_16dim_scorecard") or v2_report.get("aaa_10dim_scorecard") or {}
+    v2_gates = v2_report.get("gates") or {}
+    v3_gates = v3_results.get("gates") or {}
     per_world: dict[str, Any] = {}
 
     for wid in ALL_WORLDS:
-        # Initialize dims dict (0 means missing)
-        dims: dict[int, float] = {i: 0.0 for i in range(1, 29)}
+        dims: dict[int, float] = {i: 0.0 for i in range(1, 50)}
         gaps: list[str] = []
         world_gate_data: dict[int, Any] = {}
 
-        # Fill in v2 dims (1-16)
+        # v2 dims 1-16
         v2_pw = (v2_card.get("per_world") or {}).get(wid) or {}
         v2_dims = v2_pw.get("dimensions") or {}
         for i in range(1, 17):
             dims[i] = float(v2_dims.get(DIM_LABELS.get(i, ""), 0.0) or 0.0)
 
-        # Collect v2 gate data
-        v2_gates = v2_report.get("gates") or {}
-        for gate_num, gate_name, dims_affected in [
-            (1, "client_perf_frame_pacing", [10]),
-            (2, "multiplayer_sync_concurrency", [26]),
-            (3, "colorblind_accessibility", [10]),
-            (4, "multiangle_360_biomes", [2, 13]),
-            (5, "world_distinctness_anticlone", [1, 2, 3]),
-            (6, "character_8angle_closeup", [3]),
-            (7, "world_assets_and_pbr_shader_audit", [11, 12]),
-            (8, "aaa_6gap_frontier_benches", [4, 5, 6, 7, 8, 16]),
+        # v2 gate data + gaps
+        for gate_num, gate_name in [
+            (1, "client_perf_frame_pacing"),
+            (2, "multiplayer_sync_concurrency"),
+            (3, "colorblind_accessibility"),
+            (4, "multiangle_360_biomes"),
+            (5, "world_distinctness_anticlone"),
+            (6, "character_8angle_closeup"),
+            (7, "world_assets_and_pbr_shader_audit"),
+            (8, "aaa_6gap_frontier_benches"),
         ]:
             gate_data = v2_gates.get(gate_name) or {}
             if gate_data:
                 world_gate_data[gate_num] = gate_data
-                # Collect gaps
                 gate_gaps = gate_data.get("honest_gaps") or []
                 if isinstance(gate_gaps, list):
                     gaps.extend([f"[Gate {gate_num}] {g}" for g in gate_gaps if isinstance(g, str)])
 
-        # Fill in v3 dims (17-28)
-        v3_gates = v3_results.get("gates") or {}
+        # v3 gates 9-33: per-gate dim key maps
+        for gkey, dim_map in V3_GATE_DIM_KEYS.items():
+            gate_data = v3_gates.get(gkey) or {}
+            if not gate_data:
+                continue
+            gate_num = int(gkey.split("_")[1])
+            world_gate_data[gate_num] = gate_data
+            pw_data = (gate_data.get("per_world") or {}).get(wid) or {}
+            for dim_num, pw_key in dim_map.items():
+                val = pw_data.get(pw_key)
+                if val is None:
+                    mean_key = f"mean_dim{dim_num}"
+                    val = gate_data.get(mean_key)
+                dims[dim_num] = float(val or 0.0)
+            for gap in pw_data.get("honest_gaps") or []:
+                if isinstance(gap, str):
+                    gaps.append(f"[Gate {gate_num}] {gap}")
+            for gap in gate_data.get("honest_gaps") or []:
+                if isinstance(gap, str):
+                    gaps.append(f"[Gate {gate_num}] {gap}")
+            for item in pw_data.get("missing_creator_superpowers") or []:
+                if isinstance(item, str):
+                    gaps.append(f"[Gate {gate_num}] missing_creator_superpower: {item}")
 
-        # Gate 9 (Dims 17, 18)
-        g9 = v3_gates.get("gate_9") or {}
-        if g9:
-            world_gate_data[9] = g9
-            g9_pw = (g9.get("per_world") or {}).get(wid) or {}
-            dims[17] = float(g9_pw.get("dim17_waveform_audio_music_craft") or 0.0)
-            dims[18] = float(g9_pw.get("dim18_foley_spatial_avsync_voice") or 0.0)
-            gaps.extend([f"[Gate 9] {g}" for g in (g9_pw.get("honest_gaps") or [])])
-
-        # Gate 10 (Dim 19)
-        g10 = v3_gates.get("gate_10") or {}
-        if g10:
-            world_gate_data[10] = g10
-            g10_pw = (g10.get("per_world") or {}).get(wid) or {}
-            dims[19] = float(g10_pw.get("dim19_active_gameplay_combat_handling") or 0.0)
-            gaps.extend([f"[Gate 10] {g}" for g in (g10_pw.get("honest_gaps") or [])])
-
-        # Gate 11 (Dim 20)
-        g11 = v3_gates.get("gate_11") or {}
-        if g11:
-            world_gate_data[11] = g11
-            g11_pw = (g11.get("per_world") or {}).get(wid) or {}
-            dims[20] = float(g11_pw.get("dim20_level_1_to_10_days_1_3_retention") or 0.0)
-            gaps.extend([f"[Gate 11] {g}" for g in (g11_pw.get("honest_gaps") or [])])
-
-        # Gate 12 (Dim 21)
-        g12 = v3_gates.get("gate_12") or {}
-        if g12:
-            world_gate_data[12] = g12
-            g12_pw = (g12.get("per_world") or {}).get(wid) or {}
-            dims[21] = float(g12_pw.get("dim21_blind_narrative_choice_consequence") or 0.0)
-            gaps.extend([f"[Gate 12] {g}" for g in (g12_pw.get("honest_gaps") or [])])
-
-        # Gate 13 (Dim 22)
-        g13 = v3_gates.get("gate_13") or {}
-        if g13:
-            world_gate_data[13] = g13
-            g13_pw = (g13.get("per_world") or {}).get(wid) or {}
-            dims[22] = float(g13_pw.get("dim22_beyond_aaa_epistemic_npc_society") or 0.0)
-            gaps.extend([f"[Gate 13] {g}" for g in (g13_pw.get("honest_gaps") or [])])
-
-        # Gate 14 (Dims 23, 24)
-        g14 = v3_gates.get("gate_14") or {}
-        if g14:
-            world_gate_data[14] = g14
-            g14_pw = (g14.get("per_world") or {}).get(wid) or {}
-            dims[23] = float(g14_pw.get("dim23_beyond_aaa_director_dynamic_world") or 0.0)
-            dims[24] = float(g14_pw.get("dim24_beyond_aaa_cocreation_rsi_velocity") or 0.0)
-
-        # Gate 15 (Dim 25)
-        g15 = v3_gates.get("gate_15") or {}
-        if g15:
-            world_gate_data[15] = g15
-            g15_pw = (g15.get("per_world") or {}).get(wid) or {}
-            dims[25] = float(g15_pw.get("dim25_ux_controls_persistence_integrity") or 0.0)
-            gaps.extend([f"[Gate 15] {g}" for g in (g15_pw.get("honest_gaps") or [])])
-
-        # Gate 16 (Dims 26, 27)
-        g16 = v3_gates.get("gate_16") or {}
-        if g16:
-            world_gate_data[16] = g16
-            g16_pw = (g16.get("per_world") or {}).get(wid) or {}
-            dims[26] = float(g16_pw.get("dim26_social_multiplayer_liveops") or 0.0)
-            dims[27] = float(g16_pw.get("dim27_replayability_fun_emergence") or 0.0)
-
-        # Gate 17 (Dim 28)
-        g17 = v3_gates.get("gate_17") or {}
-        if g17:
-            world_gate_data[17] = g17
-            g17_pw = (g17.get("per_world") or {}).get(wid) or {}
-            dims[28] = float(g17_pw.get("dim28_world_creator_studio_flexibility") or 0.0)
-            gaps.extend([f"[Gate 17] {g}" for g in (g17_pw.get("honest_gaps") or [])])
-            gaps.extend([f"[Gate 17] {g}" for g in (g17_pw.get("missing_creator_superpowers") or [])])
-
-        # Compute composite (mean of all 28 dims)
-        composite = round(sum(dims.values()) / 28.0, 1)
-
+        composite = round(sum(dims.values()) / 49.0, 1)
         per_world[wid] = {
-            "dimensions": {DIM_LABELS[i]: dims[i] for i in range(1, 29)},
-            "composite_28dim": composite,
+            "dimensions": {DIM_LABELS[i]: dims[i] for i in range(1, 50)},
+            "composite_49dim": composite,
             "honest_gaps": gaps,
             "gate_data": world_gate_data,
         }
 
-    overall = round(sum(w["composite_28dim"] for w in per_world.values()) / max(len(per_world), 1), 1) if per_world else 0.0
+    overall = round(
+        sum(w["composite_49dim"] for w in per_world.values()) / max(len(per_world), 1), 1
+    ) if per_world else 0.0
 
     return {
-        "schema": "cereworld.aaa_28dim_beyond_scorecard.v1",
+        "schema": "cereworld.aaa_49dim_full_scorecard.v34",
         "ts_utc": _utc_now(),
-        "overall_composite_28dim": overall,
-        "dimensions_count": 28,
+        "overall_composite_49dim": overall,
+        "dimensions_count": 49,
         "per_world": per_world,
     }
 
 
+def _collect_neural_critic_models(
+    v3_results: dict[str, Any],
+    *,
+    model_dir: Path,
+) -> dict[str, Any]:
+    """Collect all 9 trained neural critic model metrics (Gate 18: Models 1-6,
+    Gate 28: Model 7, Gate 31: Model 8, Gate 32: Model 9)."""
+    v3_gates = v3_results.get("gates") or {}
+    models: dict[str, Any] = {}
+
+    # Models 1-6 from Gate 18
+    g18 = v3_gates.get("gate_18") or {}
+    for fname, meta in (g18.get("models") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        models[fname] = {
+            "gate": 18,
+            "model_number": len(models) + 1,
+            "dim": meta.get("dim"),
+            "backbone": meta.get("backbone", ""),
+            "val_roc_auc": meta.get("val_roc_auc", 0.0),
+            "val_acc": meta.get("val_acc"),
+            "checkpoint": meta.get("checkpoint") or str(model_dir / fname),
+        }
+
+    # Model 7 from Gate 28 (npc_prompt_guard_head.pt)
+    g28 = v3_gates.get("gate_28") or {}
+    guard = g28.get("npc_prompt_guard_model") or {}
+    if guard:
+        models["npc_prompt_guard_head.pt"] = {
+            "gate": 28,
+            "model_number": 7,
+            "dim": 44,
+            "backbone": "hash_text_features_mlp",
+            "val_roc_auc": guard.get("val_roc_auc", 0.0),
+            "val_acc": guard.get("val_acc_pct"),
+            "redteam_block_pct": guard.get("redteam_block_pct"),
+            "checkpoint": guard.get("checkpoint") or str(model_dir / "npc_prompt_guard_head.pt"),
+        }
+
+    # Model 8 from Gate 31 (market_collusion_head.pt)
+    g31 = v3_gates.get("gate_31") or {}
+    mkt = g31.get("market_collusion_model") or {}
+    if mkt:
+        models["market_collusion_head.pt"] = {
+            "gate": 31,
+            "model_number": 8,
+            "dim": 47,
+            "backbone": "trade_graph_features_mlp",
+            "val_roc_auc": mkt.get("val_roc_auc", 0.0),
+            "val_acc": mkt.get("val_acc_pct"),
+            "checkpoint": mkt.get("checkpoint") or str(model_dir / "market_collusion_head.pt"),
+        }
+
+    # Model 9 from Gate 32 (liveops_offer_fatigue_head.pt)
+    for fname, meta in (v3_results.get("models") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        models[fname] = {
+            "gate": 32,
+            "model_number": 9,
+            "dim": 48,
+            "backbone": "offer_fatigue_features_mlp",
+            "val_roc_auc": meta.get("val_roc_auc", 0.0),
+            "val_acc": meta.get("val_acc"),
+            "checkpoint": meta.get("path") or str(model_dir / fname),
+        }
+
+    # Stable ordering: model number ascending
+    return {k: v for k, v in sorted(models.items(), key=lambda kv: kv[1].get("model_number", 99))}
+
+
 def _compute_pillar_rollups(scorecard: dict[str, Any]) -> dict[str, Any]:
-    """Aggregate 28 dimensions into 6 clear pillar rollups per world and overall."""
+    """Aggregate 49 dimensions into 9 executive pillar rollups per world and overall."""
     per_world: dict[str, Any] = {}
 
     for wid, world_data in (scorecard.get("per_world") or {}).items():
         dims = world_data.get("dimensions") or {}
         pillars: dict[str, Any] = {}
-
         for pillar_name, dim_nums in PILLARS.items():
             pillar_scores = [float(dims.get(DIM_LABELS[d], 0.0) or 0.0) for d in dim_nums]
-            pillar_avg = round(sum(pillar_scores) / max(len(pillar_scores), 1), 1)
             pillars[pillar_name] = {
-                "score_100": pillar_avg,
+                "score_100": round(sum(pillar_scores) / max(len(pillar_scores), 1), 1),
                 "dims": [DIM_LABELS[d] for d in dim_nums],
                 "dim_count": len(dim_nums),
             }
-
         per_world[wid] = pillars
 
-    # Compute overall pillar averages
     overall: dict[str, Any] = {}
     for pillar_name in PILLARS:
         all_scores = [p[pillar_name]["score_100"] for p in per_world.values()]
@@ -343,21 +511,17 @@ def _compute_pillar_rollups(scorecard: dict[str, Any]) -> dict[str, Any]:
             "dims": PILLARS[pillar_name],
         }
 
-    return {
-        "per_world": per_world,
-        "overall": overall,
-    }
+    return {"per_world": per_world, "overall": overall}
 
 
 def _collect_top_roi_backlog(
     v2_report: dict[str, Any],
     v3_results: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Collect all honest_gaps and missing_creator_superpowers across all 17 gates
-    and produce a prioritized top-ROI action backlog."""
+    """Collect all honest_gaps and missing_creator_superpowers across all 33 gates
+    and produce a prioritized top-25 ROI action backlog."""
     backlog: list[dict[str, Any]] = []
 
-    # Collect from v2 gates
     v2_gates = v2_report.get("gates") or {}
     for gate_num, gate_name in [
         (1, "client_perf_frame_pacing"),
@@ -370,62 +534,357 @@ def _collect_top_roi_backlog(
         (8, "aaa_6gap_frontier_benches"),
     ]:
         gate_data = v2_gates.get(gate_name) or {}
-        gaps = gate_data.get("honest_gaps") or []
-        for gap in gaps:
+        for gap in gate_data.get("honest_gaps") or []:
             if isinstance(gap, str):
                 backlog.append({
-                    "gate": gate_num,
-                    "gate_name": gate_name,
-                    "gap": gap,
-                    "priority": 1,  # baseline priority
+                    "gate": gate_num, "gate_name": gate_name, "gap": gap, "priority": 1,
                 })
 
-    # Collect from v3 gates
     v3_gates = v3_results.get("gates") or {}
-    for gate_key, gate_num, gate_name in [
-        ("gate_9", 9, "audio_music_foley_voice_v3"),
-        ("gate_10", 10, "active_gameplay_core_loop_v3"),
-        ("gate_11", 11, "level_1_to_10_days_1_3_v3"),
-        ("gate_12", 12, "blind_narrative_consequence_v3"),
-        ("gate_13", 13, "beyond_aaa_epistemic_society_v3"),
-        ("gate_14", 14, "beyond_aaa_director_cocreation_v3"),
-        ("gate_15", 15, "ux_controls_persistence_v3"),
-        ("gate_16", 16, "social_multiplayer_liveops_v3"),
-        ("gate_17", 17, "world_creator_studio_flexibility_v3"),
-    ]:
-        gate_data = v3_gates.get(gate_key) or {}
-        per_world = gate_data.get("per_world") or {}
-        for wid, world_data in per_world.items():
-            gaps = world_data.get("honest_gaps") or []
-            missing = world_data.get("missing_creator_superpowers") or []
-            for gap in gaps:
+    for gkey, dim_map in V3_GATE_DIM_KEYS.items():
+        gate_num = int(gkey.split("_")[1])
+        gate_name = GATE_META[gate_num - 1]["name"]
+        gate_data = v3_gates.get(gkey) or {}
+        if not gate_data:
+            continue
+        for wid, world_data in (gate_data.get("per_world") or {}).items():
+            if not isinstance(world_data, dict):
+                continue
+            for gap in world_data.get("honest_gaps") or []:
                 if isinstance(gap, str):
                     backlog.append({
-                        "gate": gate_num,
-                        "gate_name": gate_name,
-                        "world": wid,
-                        "gap": gap,
-                        "priority": 1,
+                        "gate": gate_num, "gate_name": gate_name, "world": wid,
+                        "gap": gap, "priority": 1,
                     })
-            for item in missing:
+            for item in world_data.get("missing_creator_superpowers") or []:
                 if isinstance(item, str):
                     backlog.append({
-                        "gate": gate_num,
-                        "gate_name": gate_name,
-                        "world": wid,
-                        "gap": f"missing_creator_superpower: {item}",
-                        "priority": 2,  # creator superpowers are higher priority
+                        "gate": gate_num, "gate_name": gate_name, "world": wid,
+                        "gap": f"missing_creator_superpower: {item}", "priority": 2,
                     })
+        # Suite-level gaps not tied to one world
+        for gap in gate_data.get("honest_gaps") or []:
+            if isinstance(gap, str):
+                backlog.append({
+                    "gate": gate_num, "gate_name": gate_name,
+                    "gap": gap, "priority": 1,
+                })
 
-    # De-duplicate and prioritize (simple heuristic: fewer occurrences = higher impact)
-    from collections import Counter
     gap_counts = Counter(item["gap"] for item in backlog)
     for item in backlog:
-        # Higher priority (lower number) if the gap appears less often
         item["frequency"] = gap_counts[item["gap"]]
         item["priority_score"] = 100 - (item["priority"] * 10) - (item["frequency"] * 2)
 
-    # Sort by priority_score descending (highest ROI first)
     backlog.sort(key=lambda x: x.get("priority_score", 0), reverse=True)
+    return backlog[:25]
 
-    return backlog[:50]  # Return top 50 highest-ROI actions
+
+def _render_markdown_report(
+    report: dict[str, Any],
+    scorecard: dict[str, Any],
+    pillars: dict[str, Any],
+    models: dict[str, Any],
+    backlog: list[dict[str, Any]],
+) -> str:
+    """Render the WORLDBENCH_V3_EXECUTIVE_REPORT.md dashboard."""
+    lines: list[str] = []
+    lines.append("# CereWorld WorldBench v3.4 — Executive Report")
+    lines.append("")
+    lines.append(f"- **Generated:** {report.get('ts_utc')}")
+    lines.append(f"- **Schema:** {SCHEMA}")
+    lines.append(f"- **Gates:** 33 | **Dimensions:** 49 | **Pillars:** 9 | **Neural Critic Models:** {len(models)}")
+    lines.append(f"- **Overall 49-Dim Composite:** {scorecard.get('overall_composite_49dim', 0.0)} / 100")
+    lines.append("")
+
+    # 9-Pillar summary
+    lines.append("## 9-Pillar Summary (overall)")
+    lines.append("")
+    lines.append("| Pillar | Score | Dims |")
+    lines.append("|---|---|---|")
+    for pname, pdata in (pillars.get("overall") or {}).items():
+        lines.append(f"| {pname} | {pdata['score_100']} | {pdata['dim_count'] if 'dim_count' in pdata else len(pdata.get('dims', []))} |")
+    lines.append("")
+
+    # 6-World 49-Dim composite table
+    lines.append("## 6-World 49-Dimension Composite Scorecard")
+    lines.append("")
+    header = "| World | Composite 49 | " + " | ".join(p for p in PILLARS) + " |"
+    sep = "|---|---|" + "|".join(["---"] * len(PILLARS)) + "|"
+    lines.append(header)
+    lines.append(sep)
+    for wid, wdata in (scorecard.get("per_world") or {}).items():
+        pw_pillars = (pillars.get("per_world") or {}).get(wid) or {}
+        cells = [str((pw_pillars.get(p) or {}).get("score_100", 0.0)) for p in PILLARS]
+        lines.append(f"| {wid} | {wdata.get('composite_49dim', 0.0)} | " + " | ".join(cells) + " |")
+    lines.append("")
+
+    # Full dimension grid
+    lines.append("## 49-Dimension Detail Grid")
+    lines.append("")
+    dim_header = "| World | " + " | ".join(f"{i}:{DIM_LABELS[i][:22]}" for i in range(1, 50)) + " |"
+    lines.append(dim_header)
+    lines.append("|" + "---|" * 50)
+    for wid, wdata in (scorecard.get("per_world") or {}).items():
+        dims = wdata.get("dimensions") or {}
+        cells = [str(dims.get(DIM_LABELS[i], 0.0)) for i in range(1, 50)]
+        lines.append(f"| {wid} | " + " | ".join(cells) + " |")
+    lines.append("")
+
+    # 33-Gate PASS/FAIL table
+    lines.append("## 33-Gate PASS / FAIL Table")
+    lines.append("")
+    lines.append("| Gate | Name | Suite | Status |")
+    lines.append("|---|---|---|---|")
+    for meta in GATE_META:
+        gnum = meta["gate"]
+        status = _gate_status(report, gnum)
+        lines.append(f"| {gnum} | {meta['name']} | {meta['suite']} | {status} |")
+    lines.append("")
+
+    # Neural critic models ROC-AUC table
+    lines.append("## 9 Neural Critic Models — ROC-AUC")
+    lines.append("")
+    lines.append("| # | Model | Gate | Dim | Backbone | Val ROC-AUC | Checkpoint |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for fname, meta in models.items():
+        lines.append(
+            f"| {meta.get('model_number', '?')} | {fname} | {meta.get('gate', '?')} | "
+            f"{meta.get('dim', '?')} | {meta.get('backbone', '')} | {meta.get('val_roc_auc', 0.0)} | "
+            f"{meta.get('checkpoint', '')} |"
+        )
+    lines.append("")
+
+    # Top-25 prioritized honest gap backlog
+    lines.append("## Top-25 Prioritized Honest Gap Backlog")
+    lines.append("")
+    lines.append("| # | Gate | World | Gap | Priority Score |")
+    lines.append("|---|---|---|---|---|")
+    for idx, item in enumerate(backlog, start=1):
+        lines.append(
+            f"| {idx} | {item.get('gate', '?')} | {item.get('world', 'global')} | "
+            f"{item.get('gap', '')} | {item.get('priority_score', 0)} |"
+        )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _gate_status(report: dict[str, Any], gate_num: int) -> str:
+    """PASS/FAIL/SKIP/NONE status for a gate from the full report."""
+    gates = (report.get("gate_results") or {})
+    # v2 gates keyed by name
+    v2_names = {1: "client_perf_frame_pacing", 2: "multiplayer_sync_concurrency",
+                3: "colorblind_accessibility", 4: "multiangle_360_biomes",
+                5: "world_distinctness_anticlone", 6: "character_8angle_closeup",
+                7: "world_assets_and_pbr_shader_audit", 8: "aaa_6gap_frontier_benches"}
+    if gate_num in v2_names:
+        gd = (gates.get("v2") or {}).get(v2_names[gate_num])
+        if not gd:
+            return "NO DATA"
+        return "PASS" if gd.get("ok") or gd.get("passed") or gd.get("gate_pass") else "FAIL"
+    gd = (gates.get("v3") or {}).get(f"gate_{gate_num}")
+    if not gd:
+        return "NO DATA"
+    if gd.get("skipped"):
+        return "SKIP"
+    st = _gate_passed(gd)
+    if st is None:
+        return "NO DATA"
+    return "PASS" if st else "FAIL"
+
+
+def _run_self_test(out_dir: Path) -> int:
+    """Fast (<5s) self-test: 49-dim aggregation, 9-pillar rollup, markdown render,
+    atomic writes in a tempdir. No heavy ML/browser suites."""
+    t0 = time.perf_counter()
+    assert_safe_target(out_dir)
+
+    fake_v2 = {
+        "ok": True,
+        "gates": {
+            "client_perf_frame_pacing": {"ok": True, "honest_gaps": ["frame_pacing_jitter_12hz"]},
+            "aaa_6gap_frontier_benches": {"ok": False, "honest_gaps": ["boss_silhouette_unclear"]},
+        },
+        "aaa_16dim_scorecard": {
+            "per_world": {
+                wid: {"dimensions": {DIM_LABELS[i]: 55.0 + i for i in range(1, 17)}}
+                for wid in ALL_WORLDS
+            },
+        },
+    }
+
+    fake_gates: dict[str, Any] = {}
+    for gkey, dim_map in V3_GATE_DIM_KEYS.items():
+        gnum = int(gkey.split("_")[1])
+        pw = {}
+        for wid in ALL_WORLDS:
+            pw[wid] = {k: 60.0 + (dim % 7) for dim, k in dim_map.items()}
+            pw[wid]["honest_gaps"] = [f"{gkey}_gap_for_{wid}"]
+        fake_gates[gkey] = {
+            "gate": gnum,
+            "passed": gnum % 2 == 1,
+            "per_world": pw,
+            "honest_gaps": [f"{gkey}_global_gap"],
+        }
+
+    fake_gates["gate_18"]["models"] = {
+        f"head_{i}_neural_critic_head.pt": {
+            "dim": 28 + i, "backbone": f"test_backbone_{i}",
+            "val_roc_auc": 0.80 + i * 0.01, "val_acc": 0.85,
+            "checkpoint": f"/models/head_{i}_neural_critic_head.pt",
+        }
+        for i in range(1, 7)
+    }
+    fake_gates["gate_28"]["npc_prompt_guard_model"] = {
+        "val_roc_auc": 0.93, "val_acc_pct": 91.0, "checkpoint": "/models/npc_prompt_guard_head.pt",
+    }
+    fake_gates["gate_31"]["market_collusion_model"] = {
+        "val_roc_auc": 0.91, "val_acc_pct": 89.0, "checkpoint": "/models/market_collusion_head.pt",
+    }
+    fake_v3 = {"ok": True, "gates": fake_gates, "models": {
+        "liveops_offer_fatigue_head.pt": {
+            "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
+        },
+    }}
+
+    scorecard = _extract_49dim_scorecard(fake_v2, fake_v3)
+    assert scorecard["dimensions_count"] == 49
+    assert len(scorecard["per_world"]) == 6
+    for wid, wdata in scorecard["per_world"].items():
+        assert len(wdata["dimensions"]) == 49, f"{wid} missing dims"
+        assert 0.0 <= wdata["composite_49dim"] <= 100.0
+
+    pillars = _compute_pillar_rollups(scorecard)
+    assert len(pillars["overall"]) == 9, "expected 9 pillars"
+    covered_dims = sorted({d for plist in PILLARS.values() for d in plist})
+    assert covered_dims == list(range(1, 50)), f"pillars must cover dims 1-49, got {covered_dims}"
+    for pname, pdata in pillars["overall"].items():
+        assert 0.0 <= pdata["score_100"] <= 100.0, f"{pname} out of range"
+
+    models = _collect_neural_critic_models(fake_v3, model_dir=Path("/models"))
+    assert len(models) == 9, f"expected 9 models, got {len(models)}"
+    assert [m["model_number"] for m in models.values()] == list(range(1, 10))
+    for meta in models.values():
+        assert 0.0 <= float(meta["val_roc_auc"]) <= 1.0
+
+    backlog = _collect_top_roi_backlog(fake_v2, fake_v3)
+    assert len(backlog) <= 25 and backlog, "backlog must be non-empty and <= 25"
+
+    report = {
+        "schema": SCHEMA,
+        "ts_utc": _utc_now(),
+        "gate_results": {"v2": fake_v2["gates"], "v3": fake_gates},
+    }
+    md = _render_markdown_report(report, scorecard, pillars, models, backlog)
+    assert "# CereWorld WorldBench v3.4" in md
+    assert "## 9-Pillar Summary" in md
+    assert "## 33-Gate PASS / FAIL Table" in md
+    assert "## 9 Neural Critic Models" in md
+    assert "## Top-25 Prioritized Honest Gap Backlog" in md
+
+    with tempfile.TemporaryDirectory(prefix="wb34_selftest_") as td:
+        tmp_out = Path(td)
+        p1 = tmp_out / "worldbench_v3_full_report.json"
+        p2 = tmp_out / "aaa_49dim_full_scorecard.json"
+        p3 = tmp_out / "WORLDBENCH_V3_EXECUTIVE_REPORT.md"
+        _atomic_write_json(p1, report)
+        _atomic_write_json(p2, scorecard)
+        _atomic_write_text(p3, md)
+        assert p1.is_file() and p2.is_file() and p3.is_file()
+        assert json.loads(p1.read_text(encoding="utf-8"))["schema"] == SCHEMA
+        assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == 49
+        assert p3.read_text(encoding="utf-8").startswith("# CereWorld WorldBench v3.4")
+        # No leftover .tmp files
+        assert not list(tmp_out.glob("*.tmp")), "atomic writes left temp files behind"
+
+    wall = round(time.perf_counter() - t0, 2)
+    print(f"[self-test] PASS (49-dim aggregation, 9-pillar rollup, markdown render, atomic writes; {wall}s)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CereWorld WorldBench v3.4 Executive Runner (33 Gates / 49 Dims)")
+    ap.add_argument("--reuse-v2", action="store_true", default=True,
+                    help="Reuse saved WorldBench v2 report (default)")
+    ap.add_argument("--run-v2-live", action="store_true",
+                    help="Execute WorldBench v2 gates live instead of reusing")
+    ap.add_argument("--with-browser", action="store_true",
+                    help="Enable browser/live-HTTP dependent gates (soak, netcode, SLO)")
+    ap.add_argument("--skip-ml", action="store_true",
+                    help="Skip heavy ML suites (Gate 18 reads manifest.json if present)")
+    ap.add_argument("--skip-llm", action="store_true",
+                    help="Skip LLM-dependent narrative gates")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR,
+                    help=f"Output directory (default {DEFAULT_OUT_DIR})")
+    ap.add_argument("--worlds", default=",".join(ALL_WORLDS),
+                    help="Comma-separated world IDs")
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run fast (<5s) aggregation/render/write self-test and exit")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return _run_self_test(args.out_dir)
+
+    worlds = tuple(w.strip() for w in args.worlds.split(",") if w.strip())
+    if not worlds:
+        print("error: --worlds resolved to empty list", file=sys.stderr)
+        return 2
+
+    t0 = time.perf_counter()
+    out_dir = args.out_dir
+    assert_safe_target(out_dir)
+
+    v2_report = _load_v2_data(
+        reuse_v2=not args.run_v2_live,
+        run_v2_live=args.run_v2_live,
+        worlds=worlds,
+    )
+    v3_results = _run_v3_gates(
+        worlds,
+        skip_ml=args.skip_ml,
+        skip_llm=args.skip_llm,
+        with_browser=args.with_browser,
+    )
+
+    scorecard = _extract_49dim_scorecard(v2_report, v3_results)
+    pillars = _compute_pillar_rollups(scorecard)
+    models = _collect_neural_critic_models(
+        v3_results, model_dir=Path("/var/lib/axon-forge/models/cereworld_6head_critics")
+    )
+    backlog = _collect_top_roi_backlog(v2_report, v3_results)
+
+    report: dict[str, Any] = {
+        "schema": SCHEMA,
+        "ts_utc": _utc_now(),
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "worlds": list(worlds),
+        "flags": {
+            "run_v2_live": args.run_v2_live,
+            "with_browser": args.with_browser,
+            "skip_ml": args.skip_ml,
+            "skip_llm": args.skip_llm,
+        },
+        "gate_results": {"v2": v2_report.get("gates") or {}, "v3": v3_results.get("gates") or {}},
+        "neural_critic_models": models,
+        "pillar_rollups": pillars,
+        "top_roi_backlog": backlog,
+    }
+
+    _atomic_write_json(out_dir / "worldbench_v3_full_report.json", report)
+    _atomic_write_json(out_dir / "aaa_49dim_full_scorecard.json", scorecard)
+    md = _render_markdown_report(report, scorecard, pillars, models, backlog)
+    _atomic_write_text(out_dir / "WORLDBENCH_V3_EXECUTIVE_REPORT.md", md)
+
+    print(json.dumps({
+        "ok": True,
+        "schema": SCHEMA,
+        "overall_composite_49dim": scorecard["overall_composite_49dim"],
+        "models": len(models),
+        "backlog": len(backlog),
+        "wall_s": report["wall_s"],
+        "out_dir": str(out_dir),
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
