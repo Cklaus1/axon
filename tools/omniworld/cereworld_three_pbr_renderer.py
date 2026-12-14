@@ -2824,6 +2824,15 @@ function _rebuildDynamicBiomeColliders(){
     if (Math.abs(playerX - cx) < hw + 0.55 && Math.abs(playerZ - cz) < hd + 0.55) return;
     dynamicBiomeColliders.push({ kind: 'obb', x: cx, z: cz, hw, hd, rotY: 0, r: Math.hypot(hw, hd), tag: tag || 'biome_bldg' });
   };
+  const tryAddCircle = (cx, cz, r, tag) => {
+    if (!isFinite(cx) || !isFinite(cz) || !isFinite(r)) return;
+    if (r < 0.22 || r > 12) return;
+    if (Math.abs(cx) > 74 || Math.abs(cz) > 74) return;
+    if (Math.hypot(spawnX - cx, spawnZ - cz) < r + 1.15) return;
+    if (Math.hypot(playerX - cx, playerZ - cz) < r + 0.55) return;
+    dynamicBiomeColliders.push({ kind: 'circle', x: cx, z: cz, r, tag: tag || 'tree_trunk' });
+  };
+  const _tmpVert = new THREE.Vector3();
 
   for (const rt of roots) {
     // 1. Named solid top-level building/landmark/vehicle groups (not walkable arches/floors/NPCs)
@@ -2865,6 +2874,34 @@ function _rebuildDynamicBiomeColliders(){
       // Skip overhead bridges/signs, flat ground planes, or massive biome-wide containers
       if (tmpBox.min.y > gy + 2.2 || tmpBox.max.y < gy + 0.45) continue;
       if (tmpSz.y < 0.65 || tmpSz.x > 42 || tmpSz.z > 42) continue;
+      // For trees, bind a tight cylindrical collider strictly to the lower wooden trunk (not wide leaf canopies!)
+      const glbUrl = String((ch.userData && (ch.userData.glbUrl || ch.userData.mountedGlb)) || '');
+      const isTree = /tree|oak|sakura|palm|pine|bamboo/i.test(nm) || /tree|oak|sakura|palm|pine|bamboo/i.test(glbUrl);
+      if (isTree) {
+        const trunkTopY = tmpBox.min.y + tmpSz.y * 0.25;
+        let tMinX = Infinity, tMaxX = -Infinity, tMinZ = Infinity, tMaxZ = -Infinity, tHits = 0;
+        ch.traverse((o) => {
+          if (!o || !o.isMesh || !o.geometry || !o.geometry.attributes || !o.geometry.attributes.position) return;
+          const pos = o.geometry.attributes.position;
+          const step = Math.max(1, Math.floor(pos.count / 400));
+          for (let vi = 0; vi < pos.count; vi += step) {
+            _tmpVert.fromBufferAttribute(pos, vi).applyMatrix4(o.matrixWorld);
+            if (_tmpVert.y <= trunkTopY) {
+              if (_tmpVert.x < tMinX) tMinX = _tmpVert.x;
+              if (_tmpVert.x > tMaxX) tMaxX = _tmpVert.x;
+              if (_tmpVert.z < tMinZ) tMinZ = _tmpVert.z;
+              if (_tmpVert.z > tMaxZ) tMaxZ = _tmpVert.z;
+              tHits++;
+            }
+          }
+        });
+        const trunkCx = tHits >= 3 ? (tMinX + tMaxX) * 0.5 : ch.position.x;
+        const trunkCz = tHits >= 3 ? (tMinZ + tMaxZ) * 0.5 : ch.position.z;
+        const rawHalf = tHits >= 3 ? Math.max(tMaxX - tMinX, tMaxZ - tMinZ) * 0.42 : Math.min(tmpSz.x, tmpSz.z) * 0.10;
+        const trunkR = Math.max(0.38, Math.min(0.82, rawHalf));
+        tryAddCircle(trunkCx, trunkCz, trunkR, nm || 'tree_trunk');
+        continue;
+      }
       // If it's a compound group (like a shop with walls or building cluster), register solid footprint
       tryAddBox(tmpCtr.x, tmpCtr.z, tmpSz.x * 0.46, tmpSz.z * 0.46, nm || kind || 'biome_bldg');
     }
@@ -2959,14 +2996,20 @@ window.__cereCollisionProbe = function(){
   const [rax, raz] = resolveWorldCollisions(melActor.x, melActor.z, 0.48, 'probe');
   let testDynamicBldgBlocked = true;
   if (dynamicBiomeColliders.length > 0) {
-    const dc = dynamicBiomeColliders.find(c => Math.abs(c.x) < 52 && Math.abs(c.z) < 52) || dynamicBiomeColliders[0];
+    const dc = dynamicBiomeColliders.find(c => c.kind === 'obb' && Math.abs(c.x) < 52 && Math.abs(c.z) < 52)
+      || dynamicBiomeColliders.find(c => Math.abs(c.x) < 52 && Math.abs(c.z) < 52)
+      || dynamicBiomeColliders[0];
     const [rdx, rdz] = resolveWorldCollisions(dc.x, dc.z, 0.48, 'probe');
-    testDynamicBldgBlocked = Math.hypot(rdx - dc.x, rdz - dc.z) >= Math.min(dc.hw || 0.5, dc.hd || 0.5) * 0.85;
+    const minExtent = dc.kind === 'circle' ? (dc.r || 0.45) : Math.min(dc.hw || 0.5, dc.hd || 0.5);
+    testDynamicBldgBlocked = Math.hypot(rdx - dc.x, rdz - dc.z) >= minExtent * 0.85;
   }
+  const treeTrunks = dynamicBiomeColliders.filter(c => c.kind === 'circle');
   return {
     staticCount: staticColliders.length,
     activeBiomeCount: activeCount,
     dynamicBiomeCount: dynamicBiomeColliders.length,
+    treeTrunkCount: treeTrunks.length,
+    maxTreeTrunkRadius: treeTrunks.length ? +Math.max(...treeTrunks.map(c => c.r || 0)).toFixed(2) : 0,
     spawnedCount: typeof spawned !== 'undefined' ? spawned.length : 0,
     avatarCount: avs.length,
     stackedAvatarPairs: stacked,
@@ -2992,7 +3035,7 @@ function avoidCameraOcclusion(camPos, lookAt){
   for (const dcol of dynamicBiomeColliders) {
     const dx = out.x - dcol.x, dz = out.z - dcol.z;
     const d = Math.hypot(dx, dz);
-    const rad = Math.max(dcol.hw || 0.8, dcol.hd || 0.8);
+    const rad = dcol.kind === 'circle' ? (dcol.r || 0.6) : Math.max(dcol.hw || 0.8, dcol.hd || 0.8);
     if (d < rad + 0.85 && out.y < 5.8) {
       const push = (rad + 0.95) / Math.max(0.05, d);
       out.x = dcol.x + dx * push;
