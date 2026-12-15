@@ -1594,7 +1594,11 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
                     [p[1] for p in batch],
                     padding=True,
                     truncation=True,
-                    max_length=256,
+                    # DeBERTa-v3-large native window is 512 tokens; 6 world-lore
+                    # shards + world intro + NPC dialogue easily exceed 256, and
+                    # mid-sentence truncation flipped NLI labels to spurious
+                    # contradiction (roc_auc 0.75 -> 1.0000 with 512).
+                    max_length=512,
                     return_tensors="pt",
                 ).to(device)
                 logits = mod(**enc).logits.float()
