@@ -2,9 +2,11 @@
 """Continuous 1x-Real-Time 20-Mel Multi-World Playtest flywheel.
 
 - 20 distinct human-type Mel personas balanced across all 8 CereWorlds.
-- Strict 1x real-time progression (NO time-skips or sped-up XP): Lv.1->Lv.3 in
-  10-15 real minutes, Lv.0->Lv.10 in 45-60 real minutes (~20-25 XP/min).
-- Lv.10 -> Lv.0 rebirth flywheel: exit survey, run_number++, clean reset,
+- Strict 1x real-time progression (NO time-skips or sped-up XP):
+  Lv.3 onboarding in 10-15 real minutes, Lv.10 mid-game in 45-60 real
+  minutes, Lv.15 mastery around 90 minutes, Lv.20 endgame cap around
+  130-150 minutes at ~20-25 XP/min.
+- Lv.20 -> Lv.0 rebirth flywheel: exit survey, run_number++, clean reset,
   world rotation across ALL_8_WORLDS.
 - Every-10-minute Flight Recorder -> Multimodal Council Digest.
 - SQLite state store validated with assert_safe_target; ':memory:' for tests.
@@ -140,8 +142,8 @@ ALL_8_WORLDS: Tuple[str, ...] = (
 
 # XP table calibrated for strict 1x real-time play (~20-25 XP/min earned from
 # genuine actions). Cumulative XP to *reach* each level:
-#   Lv.1 ~ 35 XP (~2 min), Lv.3 ~ 260 XP (~10-15 min),
-#   Lv.10 ~ 1120 XP (~45-60 min).
+#   Lv.3 ~ 260 XP (~10-15 min), Lv.10 ~ 1120 XP (~45-60 min),
+#   Lv.15 ~ 2020 XP (~90 min), Lv.20 ~ 3160 XP (~130-150 min).
 LV_XP_THRESHOLDS: Tuple[int, ...] = (
     0,     # Lv.0
     35,    # Lv.1  ~2 min
@@ -154,6 +156,16 @@ LV_XP_THRESHOLDS: Tuple[int, ...] = (
     990,   # Lv.8  ~43-48 min
     1060,  # Lv.9  ~45-50 min
     1120,  # Lv.10 ~45-60 min
+    1280,  # Lv.11 ~58 min
+    1450,  # Lv.12 ~66 min
+    1630,  # Lv.13 ~74 min
+    1820,  # Lv.14 ~83 min
+    2020,  # Lv.15 ~92 min
+    2230,  # Lv.16 ~101 min
+    2450,  # Lv.17 ~111 min
+    2680,  # Lv.18 ~122 min
+    2920,  # Lv.19 ~133 min
+    3160,  # Lv.20 ~143.6 min
 )
 MAX_LEVEL = len(LV_XP_THRESHOLDS) - 1
 
@@ -611,8 +623,9 @@ class FlywheelEngine:
     """Advances all 20 Mels concurrently at 1x real wall-clock dt.
 
     XP is earned only from genuine action telemetry with per-second rates that
-    sum to ~20-25 XP/min, so Lv.1->Lv.3 lands in 10-15 real minutes and
-    Lv.0->Lv.10 in 45-60 real minutes. No time-skip or XP multiplier exists.
+    sum to ~20-25 XP/min.  This keeps Lv.3 onboarding in 10-15 real minutes,
+    Lv.10 mid-game in 45-60 real minutes, and Lv.20 endgame around 130-150
+    minutes before a clean Lv.0 rebirth.  No time-skip or XP multiplier exists.
     """
 
     def __init__(
@@ -883,11 +896,14 @@ class FlywheelEngine:
         last_ts = self._last_vlm_ts.get(mel_id, 0.0)
         tom_surprise = float((tom_gut or {}).get("tom_surprise_shift", 0.0))
 
-        # Require a meaningful state change: level shift, emotion shift, ToM surprise, or 5-min cooldown
+        # Require a meaningful state change: milestone level shift, level shift,
+        # emotion shift, ToM surprise, or 5-min cooldown
+        milestone = level in (3, 10, 15, 20)
         if (
             level == last_level
             and emotion == last_emotion
             and tom_surprise < 0.55
+            and not milestone
             and (now_mono - last_ts) < 300.0
         ):
             return None
@@ -1009,7 +1025,7 @@ class FlywheelEngine:
                 "text": vlm_thought, "missing_content_flag": 0, "created_at": ts,
             })
             # Best-effort: log standout milestone moments to autobiographical memory
-            if (level in (0, 3, 10) or emotion in ("frustrated", "bored")) and AUTOBIO_OK and MelAutobiographicalMemory is not None:
+            if (level in (0, 3, 10, 15, 20) or emotion in ("frustrated", "bored")) and AUTOBIO_OK and MelAutobiographicalMemory is not None:
                 try:
                     sent_map = {"awe": 0.85, "flow": 0.80, "curious": 0.65, "neutral": 0.0, "bored": -0.45, "frustrated": -0.70}
                     MelAutobiographicalMemory().record_episode(
@@ -2234,7 +2250,8 @@ class FlywheelEngine:
             assert {spec.home_world_idx for spec in MEL_20_PERSONAS} == set(range(len(ALL_8_WORLDS)))
 
             # Validate the documented ~22 XP/min progression against exact thresholds.
-            # A stable 22 XP/min reaches Lv.3 in 12 min and Lv.10 in about 51 min.
+            # A stable 22 XP/min reaches Lv.3 in ~12 min, Lv.10 in ~51 min, and
+            # Lv.20 in ~143.6 min.
             sample_delta = {
                 "movement_speed": 0.7, "stuck_duration_s": 0.0, "hud_quest_sync_delta": 0.8,
                 "visual_frame_novelty": 0.08, "new_landmark": True, "dwell_without_discovery_s": 0.5,
@@ -2244,8 +2261,10 @@ class FlywheelEngine:
             first_persona = to_playtester_persona(MEL_20_PERSONAS[0])
             xp_per_minute = engine._earned_xp(first_persona, sample_delta, 60.0)
             assert 18 <= xp_per_minute <= 28
+            assert MAX_LEVEL == 20
             assert 10 <= LV_XP_THRESHOLDS[3] / 22.0 <= 15
-            assert 45 <= LV_XP_THRESHOLDS[MAX_LEVEL] / 22.0 <= 60
+            assert 45 <= LV_XP_THRESHOLDS[10] / 22.0 <= 60
+            assert 110 <= LV_XP_THRESHOLDS[20] / 22.0 <= 160
 
             pre_tick = {row["mel_id"]: row for row in store.get_sessions()}
             tick_result = engine.tick(15.0)
@@ -2272,6 +2291,7 @@ class FlywheelEngine:
             assert str(reset["world_id"]) != before_world
             surveys = store.all_rebirth_surveys()
             assert surveys and surveys[-1]["mel_id"] == target_id
+            assert int(surveys[-1]["final_level"]) == MAX_LEVEL == 20
 
             digest = engine.generate_10min_council_digest(
                 cycle_num=1, call_live_council=False, out_dir=out_dir
@@ -2296,8 +2316,10 @@ class FlywheelEngine:
                     "persona_count": len(MEL_20_PERSONAS),
                     "worlds_covered": len(ALL_8_WORLDS),
                     "xp_per_minute": xp_per_minute,
+                    "max_level": MAX_LEVEL,
                     "lv3_minutes_at_22xpm": round(LV_XP_THRESHOLDS[3] / 22.0, 2),
-                    "lv10_minutes_at_22xpm": round(LV_XP_THRESHOLDS[MAX_LEVEL] / 22.0, 2),
+                    "lv10_minutes_at_22xpm": round(LV_XP_THRESHOLDS[10] / 22.0, 2),
+                    "lv20_minutes_at_22xpm": round(LV_XP_THRESHOLDS[20] / 22.0, 2),
                     "rebirth_reset": True,
                     "digest_files": [path.name for path in required],
                 },
