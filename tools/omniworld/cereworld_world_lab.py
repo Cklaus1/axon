@@ -275,6 +275,19 @@ class WorldLabStore:
                 input_mode TEXT NOT NULL DEFAULT 'text',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS lab_intake_sessions (
+                session_id TEXT PRIMARY KEY,
+                world_id TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                raw_utterances_json TEXT NOT NULL,
+                inferred_title TEXT NOT NULL,
+                inferred_category TEXT NOT NULL,
+                clarified_details TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'clarifying',
+                proposal_id TEXT,
+                created_at TEXT NOT NULL
+            );
         """)
         c.commit()
 
@@ -914,6 +927,178 @@ class WorldLabStore:
     def _get_proposal_with_score(self, proposal_id: str) -> dict[str, Any]:
         return self._get_proposal(proposal_id)
 
+    # ------------------------------------------------------------------
+    # Nova — Conversational World Lab Intake NPC
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _infer_title_and_category(utterance: str) -> tuple[str, str]:
+        """Auto-infer a crisp 4-8 word title and category from natural speech."""
+        # Strip common filler prefixes
+        text = utterance.strip()
+        for filler in [
+            "i wish there was", "i wish there were", "can we add", "maybe add",
+            "could we add", "we need", "i want", "it would be cool to have",
+            "i think we should add", "please add", "let's add", "can you add",
+            "i'd like to see", "how about we add", "i suggest",
+        ]:
+            if text.lower().startswith(filler):
+                text = text[len(filler):].strip()
+                break
+        # Remove trailing punctuation
+        text = text.rstrip(".!?!")
+        # Collapse whitespace
+        words = text.split()
+        # Ensure 4-8 words: if too few, keep as-is; if too many, truncate
+        if len(words) > 8:
+            words = words[:8]
+        title = " ".join(words)
+        # Title-case it
+        title = title.title()
+
+        # Infer category from keywords
+        lower = utterance.lower()
+        if any(kw in lower for kw in ["song", "bgm", "radio", "sound", "voice", "music", "melody", "audio"]):
+            category = "music"
+        elif any(kw in lower for kw in ["quest", "mission", "story", "boss", "npc", "dialogue", "dialog"]):
+            category = "quest"
+        elif any(kw in lower for kw in ["car", "robot", "building", "cafe", "bar", "outfit", "prop", "lantern", "screen", "vehicle"]):
+            category = "asset"
+        elif any(kw in lower for kw in ["party", "chat", "huddle", "meetup", "demo", "pod", "multiplayer", "social", "gathering"]):
+            category = "social"
+        else:
+            category = "feature"
+
+        return title, category
+
+    @staticmethod
+    def _generate_followup_questions(world_id: str, category: str, utterance: str) -> list[str]:
+        """Generate 1-2 targeted, natural clarifying questions from Nova."""
+        questions: list[str] = []
+        lower = utterance.lower()
+
+        if category == "music":
+            questions.append("Where in the world should this music play — a specific spot or ambient everywhere?")
+            questions.append("Should it be dynamic (react to events/time) or a fixed track?")
+        elif category == "quest":
+            questions.append("What's the trigger — does the player find an NPC, or does it start from an event?")
+            questions.append("What's the reward on completion?")
+        elif category == "asset":
+            questions.append("Where should it be placed in the world?")
+            questions.append("Should it be interactive — can players use or modify it?")
+        elif category == "social":
+            questions.append("What vibe should it have — chill hangout or energetic event?")
+            questions.append("Any max capacity or special mechanics for groups?")
+        else:
+            questions.append("Where in the world should this live, and should it be interactive?")
+            questions.append("What kind of reward or payoff should players get from it?")
+
+        # Always return 1-2 questions
+        return questions[:2]
+
+    def conversational_intake(
+        self,
+        world_id: str,
+        author_id: str,
+        utterance: str,
+        session_id: str | None = None,
+        finalize: bool = False,
+    ) -> dict[str, Any]:
+        """Conversational intake via Nova the Lab Architect NPC.
+
+        Turn 1 (session_id is None): creates session, infers title/category, returns follow-ups.
+        Turn 2+ (session_id provided OR finalize=True or confirmation words): merges answers,
+        auto-publishes proposal to Community Board.
+        """
+        now = _now_iso()
+        confirmation_words = {"ship it", "post it", "yes", "sounds good", "go ahead", "do it", "publish", "confirm"}
+
+        # Determine if this is a finalization turn
+        utterance_lower = utterance.strip().lower()
+        is_confirming = utterance_lower in confirmation_words or finalize
+
+        if session_id is None:
+            # Turn 1: New intake session
+            sid = str(uuid.uuid4())
+            inferred_title, inferred_category = self._infer_title_and_category(utterance)
+            follow_ups = self._generate_followup_questions(world_id, inferred_category, utterance)
+
+            raw_utterances = json.dumps([utterance])
+            self.conn.execute(
+                """INSERT INTO lab_intake_sessions
+                   (session_id, world_id, author_id, raw_utterances_json,
+                    inferred_title, inferred_category, clarified_details, status, proposal_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '', 'clarifying', NULL, ?)""",
+                (sid, world_id, author_id, raw_utterances, inferred_title, inferred_category, now),
+            )
+            self.conn.commit()
+
+            npc_reply = (
+                f"Got it! I'm thinking **{inferred_title}** ({inferred_category}). "
+                + " ".join(follow_ups)
+            )
+
+            return {
+                "ok": True,
+                "session_id": sid,
+                "npc_name": "Nova (Lab Architect)",
+                "status": "clarifying",
+                "inferred_title": inferred_title,
+                "inferred_category": inferred_category,
+                "npc_reply": npc_reply,
+                "follow_up_questions": follow_ups,
+                "ready_to_publish": False,
+            }
+        else:
+            # Turn 2+: finalize
+            cur = self.conn.execute(
+                "SELECT * FROM lab_intake_sessions WHERE session_id = ?", (session_id,)
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"ok": False, "error": f"Session {session_id} not found"}
+
+            session = dict(row)
+            raw_utterances = json.loads(session["raw_utterances_json"])
+            raw_utterances.append(utterance)
+            inferred_title = session["inferred_title"]
+            inferred_category = session["inferred_category"]
+            clarified_details = session["clarified_details"]
+
+            # Merge new utterance into clarified details
+            if clarified_details:
+                clarified_details += " " + utterance
+            else:
+                clarified_details = utterance
+
+            # Build enriched description
+            enriched_description = (
+                f"{inferred_title} — {clarified_details}"
+            )
+
+            # Auto-publish proposal
+            proposal = self.submit_proposal(world_id, author_id, inferred_title, enriched_description, inferred_category)
+
+            # Update session status
+            self.conn.execute(
+                """UPDATE lab_intake_sessions
+                   SET raw_utterances_json=?, clarified_details=?, status='published', proposal_id=?
+                   WHERE session_id=?""",
+                (json.dumps(raw_utterances), clarified_details, proposal.get("proposal_id"), session_id),
+            )
+            self.conn.commit()
+
+            npc_reply = f"Published to the Community Board! '{inferred_title}' is now live for voting."
+
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "npc_name": "Nova (Lab Architect)",
+                "status": "published",
+                "proposal": proposal,
+                "npc_reply": npc_reply,
+            }
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1129,6 +1314,50 @@ def run_self_test() -> int:
         wrong_acc += 1
     except StudyLibraryPolicyError:
         pass  # Expected
+
+    # 9. Nova conversational intake — 2-turn auto-publish (zero manual title/category)
+    turn1 = store.conversational_intake(
+        world_id="founders_campus",
+        author_id="nova_player",
+        utterance="I wish there was a synthwave radio station in the neon district",
+    )
+    if not turn1.get("ok"):
+        errors.append(f"Nova turn1 should succeed, got {turn1}")
+        wrong_acc += 1
+    else:
+        if turn1.get("npc_name") != "Nova (Lab Architect)":
+            errors.append(f"Nova turn1 npc_name wrong: {turn1.get('npc_name')}")
+            wrong_acc += 1
+        if turn1.get("status") != "clarifying":
+            errors.append(f"Nova turn1 status should be 'clarifying', got {turn1.get('status')}")
+            wrong_acc += 1
+        if not turn1.get("inferred_title"):
+            errors.append("Nova turn1 should infer a title")
+            wrong_acc += 1
+        if turn1.get("inferred_category") != "music":
+            errors.append(f"Nova turn1 should infer 'music' category, got {turn1.get('inferred_category')}")
+            wrong_acc += 1
+        if len(turn1.get("follow_up_questions", [])) < 1:
+            errors.append("Nova turn1 should ask at least 1 follow-up question")
+            wrong_acc += 1
+
+        # Turn 2: player answers clarification → auto-publish
+        turn2 = store.conversational_intake(
+            world_id="founders_campus",
+            author_id="nova_player",
+            utterance="Ambient everywhere in the neon district, should react to time of day",
+            session_id=turn1["session_id"],
+        )
+        if not turn2.get("ok"):
+            errors.append(f"Nova turn2 should succeed, got {turn2}")
+            wrong_acc += 1
+        else:
+            if turn2.get("status") != "published":
+                errors.append(f"Nova turn2 status should be 'published', got {turn2.get('status')}")
+                wrong_acc += 1
+            if not turn2.get("proposal", {}).get("proposal_id"):
+                errors.append("Nova turn2 should return a published proposal_id")
+                wrong_acc += 1
 
     # Print results
     result = {

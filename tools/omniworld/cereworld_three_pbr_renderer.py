@@ -10164,8 +10164,11 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       drawer: null,
       portalSpawned: false,
       snapshot: null,
-      playerId: 'player_local'
+      playerId: 'player_local',
+      novaSessionId: null,
+      novaReply: null
     };
+    try { if (typeof activePlayerId !== 'undefined' && activePlayerId) _lab.playerId = String(activePlayerId); } catch(e){}
 
     function _spawnLabPortal(){
       try {
@@ -10216,7 +10219,31 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       var props = s.proposals || [];
       var board = s.leaderboard || [];
       var plaques = s.credit_plaques || [];
-      var html = '<div style="margin-bottom:10px;"><strong style="color:#fbbf24;">Upcoming Prototypes (+25 pts)</strong>';
+      var ads = s.ad_creatives || [];
+      var html = '<div style="margin-bottom:12px;padding:10px;border-radius:10px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.3);"><strong style="color:#38bdf8;">💬 Chat with Nova (Lab Architect)</strong>'
+        + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">Describe what you want to build — no forms needed. Nova will ask just what she needs.</div>'
+        + '<div style="display:flex;gap:6px;margin-top:6px;">'
+        + '<input id="cereNovaInput" placeholder="Tell Nova your idea..." style="flex:1;padding:5px 7px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;" onkeydown="if(event.key===\'Enter\')window.__cereWorldLab.sendNovaChat(false);">'
+        + '<button onclick="window.__cereWorldLab.speakNovaChat()" style="padding:5px 9px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">🎤 Speak</button>'
+        + '<button onclick="window.__cereWorldLab.sendNovaChat(false)" style="padding:5px 9px;border-radius:6px;border:1px solid #fbbf24;background:rgba(251,191,36,0.14);color:#fef3c7;cursor:pointer;">Send</button>'
+        + '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="padding:5px 9px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.14);color:#d1fae5;cursor:pointer;">Post It</button></div>'
+        + '<div id="cereNovaReply" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11.5px;color:#cbd5e1;">' + '<span>' + (_lab.novaReply ? _esc(_lab.novaReply) : 'Nova is listening — speak or type your idea.') + '</span>' + (_lab.novaSessionId ? '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="padding:4px 8px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.18);color:#10e070;cursor:pointer;font-weight:600;">Post It</button>' : '') + '</div></div>';
+      if (ads.length) {
+        html += '<div style="margin-bottom:12px;padding:10px;border-radius:10px;background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.3);"><strong style="color:#c4b5fd;">Ad &amp; Trailer Cinema Screening</strong>';
+        for (var a = 0; a < Math.min(2, ads.length); a++) {
+          var ad = ads[a];
+          var label = a === 0 ? 'Ad A' : 'Ad B';
+          var cid = ad.creative_id || ad.id || '';
+          html += '<div style="margin-top:7px;padding:7px;border-radius:8px;background:rgba(255,255,255,0.04);">'
+            + '<div style="display:flex;justify-content:space-between;gap:8px;"><strong>' + _esc(label) + ':</strong> <span>' + _esc(ad.title || ad.id || '') + '</span></div>'
+            + '<div style="display:flex;gap:6px;margin:5px 0;"><button onclick="var i=document.getElementById(\'cereLabAdFeedback' + a + '\');window.__cereWorldLab.submitAdFeedback(\'' + _esc(cid) + '\',\'up\',i?i.value:\'\',\'text\')" style="flex:1;padding:4px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.14);color:#d1fae5;cursor:pointer;">👍</button>'
+            + '<button onclick="var i=document.getElementById(\'cereLabAdFeedback' + a + '\');window.__cereWorldLab.submitAdFeedback(\'' + _esc(cid) + '\',\'down\',i?i.value:\'\',\'text\')" style="flex:1;padding:4px;border-radius:6px;border:1px solid #fb7185;background:rgba(251,113,133,0.14);color:#ffe4e6;cursor:pointer;">👎</button></div>'
+            + '<input id="cereLabAdFeedback' + a + '" placeholder="Speak/type feedback for ' + label + '" style="width:100%;box-sizing:border-box;padding:5px 7px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;">'
+            + '<button onclick="window.__cereWorldLab.speakAdFeedback(\'' + _esc(cid) + '\',' + a + ')" style="width:100%;margin-top:5px;padding:4px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">Speak feedback</button></div>';
+        }
+        html += '<button onclick="window.__cereWorldLab.runMelFocusGroup()" style="width:100%;margin-top:8px;padding:7px;border-radius:8px;border:1px solid #a78bfa;background:rgba(167,139,250,0.16);color:#ede9fe;cursor:pointer;">Run 4-Mel Ad Focus Group</button></div>';
+      }
+      html += '<div style="margin-bottom:10px;"><strong style="color:#fbbf24;">Upcoming Prototypes (+25 pts)</strong>';
       for (var i = 0; i < duels.length; i++) {
         var d = duels[i];
         html += '<div style="margin-top:6px;padding:6px 8px;background:rgba(255,255,255,0.04);border-radius:8px;">'
@@ -10261,6 +10288,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         if (r.ok) {
           var d = await r.json();
           if (d && d.lab) { _lab.snapshot = d.lab; _renderLab(); }
+          if (d && d.nova_reply != null) { _lab.novaReply = String(d.nova_reply); _renderLab(); }
           return d;
         }
       } catch(e){}
@@ -10290,6 +10318,92 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       },
       voteProposal: function(proposalId, direction, voterId){
         return _postLab({ action: 'vote_proposal', proposal_id: String(proposalId), direction: String(direction || 'up'), voter_id: String(voterId || _lab.playerId) });
+      },
+      submitAdFeedback: function(creativeId, thumb, feedbackText, inputMode){
+        return _postLab({ action: 'ad_feedback', creative_id: String(creativeId || ''), thumb: String(thumb || 'up'), feedback_text: String(feedbackText || ''), input_mode: String(inputMode || 'text') });
+      },
+      submitDualAdFeedback: function(adAId, adBId, thumbA, feedbackA, thumbB, feedbackB, preferredWinner, inputMode){
+        return _postLab({ action: 'dual_ad_feedback', ad_a_id: String(adAId || ''), ad_b_id: String(adBId || ''), thumb_a: String(thumbA || ''), feedback_a: String(feedbackA || ''), thumb_b: String(thumbB || ''), feedback_b: String(feedbackB || ''), preferred_winner: String(preferredWinner || ''), input_mode: String(inputMode || 'text') });
+      },
+      runMelFocusGroup: function(){
+        return _postLab({ action: 'run_mel_focus_group' });
+      },
+      talkToNova: function(utterance, sessionId, finalize){
+        var text = String(utterance == null ? '' : utterance);
+        return _postLab({
+          action: 'conversational_intake',
+          utterance: text,
+          session_id: sessionId || _lab.novaSessionId || null,
+          finalize: !!finalize,
+          author_id: _lab.playerId
+        }).then(function(d){
+          try {
+            if (d && d.session_id) _lab.novaSessionId = String(d.session_id);
+            var reply = d && (d.nova_reply != null ? d.nova_reply : (d.reply != null ? d.reply : (d.question != null ? d.question : (d.message != null ? d.message : null))));
+            if (reply != null) _lab.novaReply = String(reply);
+            else if (finalize && d && d.ok !== false) _lab.novaReply = 'Published!';
+            if (finalize && d && (d.published === true || d.published === 'true')) _lab.novaSessionId = null; // cleared once published
+          } catch(e){}
+          _renderLab();
+          return d;
+        });
+      },
+      startVoiceDictation: function(targetInputId){
+        try {
+          var Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (!Ctor) return { ok: false, error: 'speech_unsupported' };
+          var rec = new Ctor();
+          rec.lang = 'en-US';
+          rec.interimResults = false;
+          rec.maxAlternatives = 1;
+          rec.onresult = function(ev){
+            try {
+              var text = ev.results[0][0].transcript;
+              var el = document.getElementById(String(targetInputId || ''));
+              if (el) el.value = text;
+            } catch(e){}
+          };
+          rec.start();
+          return { ok: true, listening: true };
+        } catch(e) {
+          return { ok: false, error: String(e && e.message || e) };
+        }
+      },
+      sendNovaChat: function(finalize){
+        var el = document.getElementById('cereNovaInput');
+        var text = el && el.value || '';
+        if (!text.trim()) {
+          if (finalize && _lab.novaSessionId) {
+            text = 'Post it!';
+          } else {
+            _lab.novaReply = 'Tell Nova what you want to build — type or press Speak.'; _renderLab(); return Promise.resolve({ ok: false, error: 'empty' });
+          }
+        }
+        var r = window.__cereWorldLab.talkToNova(text, null, !!finalize);
+        if (el) el.value = '';
+        return r;
+      },
+      speakNovaChat: function(){
+        var r = window.__cereWorldLab.startVoiceDictation('cereNovaInput');
+        if (!r || !r.ok) { _lab.novaReply = 'Speech not supported here — type your idea instead.'; _renderLab(); return r; }
+        setTimeout(function(){
+          var el = document.getElementById('cereNovaInput');
+          var text = el && el.value || '';
+          if (text.trim()) window.__cereWorldLab.sendNovaChat(false);
+        }, 3500);
+        return r;
+      },
+      speakAdFeedback: function(creativeId, slot){
+        var inputId = 'cereLabAdFeedback' + String(Number(slot) || 0);
+        var el = document.getElementById(inputId);
+        var before = el && el.value || '';
+        var r = window.__cereWorldLab.startVoiceDictation(inputId);
+        if (!r || !r.ok) return r;
+        setTimeout(function(){
+          var text = el && el.value || '';
+          if (text && text !== before) window.__cereWorldLab.submitAdFeedback(creativeId, 'up', text, 'voice');
+        }, 3500);
+        return r;
       },
       markShipped: function(proposalId, shipNotes, creatorActorId){
         return _postLab({ action: 'mark_shipped', proposal_id: String(proposalId), ship_notes: String(shipNotes || ''), creator_actor_id: String(creatorActorId || 'creator_owner') });

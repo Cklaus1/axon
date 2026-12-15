@@ -8927,6 +8927,29 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "verification": verification, "manifest": manifest}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"growth-kit: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/mel/memory":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_mel_autobiographical_memory import MelAutobiographicalMemory  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    world = _qs.get("world", ["founders_campus"])[0]
+                    persona = _qs.get("persona", ["mel_total_first_timer"])[0]
+                    q = _qs.get("q", [""])[0]
+                    mem = MelAutobiographicalMemory()
+                    try:
+                        mem.sync_from_world_stores()
+                        recalled = mem.recall_context_for_world(persona, world, query_text=q, limit=6)
+                        prompt = mem.build_session_memory_prompt(persona, world, query_text=q)
+                        summary = mem.get_timeline_summary()
+                    finally:
+                        if hasattr(mem, "close"):
+                            mem.close()
+                        elif getattr(mem, "conn", None) is not None:
+                            mem.conn.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "world_id": world, "persona": persona, "recalled": recalled, "session_prompt": prompt, "timeline": summary}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mel/memory: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -10027,6 +10050,41 @@ def make_handler(engine: FusenRouterEngine):
                                 str(data.get("creator_actor_id", "creator_owner")),
                                 str(data.get("ship_notes", "")),
                             )
+                        elif action == "conversational_intake":
+                            res = store.conversational_intake(
+                                world_id,
+                                str(data.get("author_id", "player_1")),
+                                str(data.get("utterance", "")),
+                                data.get("session_id"),
+                                bool(data.get("finalize", False)),
+                            )
+                        elif action == "ad_feedback":
+                            res = store.submit_ad_feedback(
+                                world_id,
+                                str(data.get("creative_id", "")),
+                                str(data.get("reviewer_id", "player_1")),
+                                str(data.get("thumb", "up")),
+                                str(data.get("feedback_text", "")),
+                                str(data.get("input_mode", "text")),
+                                data.get("paired_creative_id"),
+                                bool(data.get("is_synthetic_mel", False)),
+                            )
+                        elif action == "dual_ad_feedback":
+                            res = store.submit_dual_ad_feedback(
+                                world_id,
+                                str(data.get("reviewer_id", "player_1")),
+                                str(data.get("ad_a_id", "")),
+                                str(data.get("ad_b_id", "")),
+                                thumb_a=data.get("thumb_a"),
+                                feedback_a=str(data.get("feedback_a", "")),
+                                thumb_b=data.get("thumb_b"),
+                                feedback_b=str(data.get("feedback_b", "")),
+                                preferred_winner=data.get("preferred_winner"),
+                                input_mode=str(data.get("input_mode", "text")),
+                                is_synthetic_mel=bool(data.get("is_synthetic_mel", False)),
+                            )
+                        elif action == "run_mel_focus_group":
+                            res = store.run_mel_ad_focus_group(world_id)
                         elif action == "snapshot":
                             res = store.get_lab_snapshot(world_id)
                         else:
