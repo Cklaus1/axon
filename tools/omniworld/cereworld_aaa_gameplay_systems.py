@@ -1105,6 +1105,9 @@ export function initAaaGameplaySystems(ctx){
     const DISTRICT_LABELS = {
       'sunset_speedway_sanctum': 'SUNSET SPEEDWAY · PIT LANE',
       'sunset_speedway_bazaar': 'SUNSET SPEEDWAY · PIT GARAGE',
+      'sunset_speedway_harbor': 'SUNSET SPEEDWAY · COASTAL STRAIGHT',
+      'sunset_speedway_arena': 'SUNSET SPEEDWAY · GRAND PRIX RING',
+      'sunset_speedway_observatory': 'SUNSET SPEEDWAY · CANYON OVERLOOK',
       'zen_sanctuary_sanctum': 'ZEN SANCTUARY · PAGODA GARDEN',
       'taste_arena_sanctum': 'TASTE ARENA · MAIN STAGE',
       'founders_campus_sanctum': 'VENTURE CITY · WATERFRONT PLAZA',

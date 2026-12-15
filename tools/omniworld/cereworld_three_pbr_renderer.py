@@ -1333,7 +1333,7 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
         if (maxDev >= 0.08) { allArmFlat = false; break; }
       }
       const holderHint = String((targetHolder && targetHolder.name) || '') + ' ' + String((targetHolder && targetHolder.userData && targetHolder.userData.label) || '');
-      if (foundArmTrack && (allArmFlat || /torque_tuner/i.test(holderHint))) {
+      if (foundArmTrack && /torque_tuner/i.test(holderHint)) {
         const filteredTracks = rawIdle.tracks.filter((trk) => !/ArmL|ArmR/i.test(String(trk.name || '')));
         idleClip = new THREE.AnimationClip(rawIdle.name, rawIdle.duration, filteredTracks);
         strippedFlatIdle = true;
