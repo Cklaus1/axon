@@ -11903,7 +11903,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     { id: 'achievements', label: 'Achievements' },
     { id: 'dungeons', label: 'Dungeons & Pantheon' },
     { id: 'workshop', label: '3D Workshop' },
-    { id: 'mutations', label: 'World Mutations' }
+    { id: 'mutations', label: 'World Mutations' },
+    { id: 'netcode', label: 'Netcode & Voice' },
+    { id: 'payouts', label: 'Creator Payouts' },
+    { id: 'safety', label: 'Safety & Appeals' }
   ];
   const _TXT = (el, s) => { el.textContent = String(s); return el; };
 
@@ -12376,6 +12379,392 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     }
   };
 
+  // [11] Layer-5 Embodied 3D Gameplay Depth (Combat Combos, Walk-In Interiors, Shatter Debris, Playable 60s Cold Open, Live 3D Mutations)
+  const _disposeObj3D = (obj) => {
+    if (!obj) return;
+    if (obj.parent) obj.parent.remove(obj);
+    if (obj.traverse) {
+      obj.traverse((n) => {
+        if (n.geometry && n.geometry.dispose) n.geometry.dispose();
+        if (n.material) {
+          if (Array.isArray(n.material)) n.material.forEach((m) => m && m.dispose && m.dispose());
+          else if (n.material.dispose) n.material.dispose();
+        }
+      });
+    }
+  };
+
+  window.__cereEmbodiedCombat = (() => {
+    const phases = ['windup', 'active', 'hitstop', 'follow_through'];
+    let comboStep = 0, lastSwingMs = 0, hitstopUntil = 0;
+    const activeVfx = [];
+    const _spawnFloatingDmg = (dmg, parry) => {
+      if (typeof document === 'undefined') return;
+      const tag = document.createElement('div');
+      tag.textContent = parry ? ('PARRY! +' + dmg) : String(dmg);
+      tag.style.cssText = 'position:fixed;left:50%;top:42%;transform:translate(-50%,-50%);color:' + (parry ? '#38bdf8' : '#fbbf24') + ';font:900 20px system-ui;pointer-events:none;z-index:9990;text-shadow:0 2px 8px #000;transition:all .45s ease-out';
+      document.body.appendChild(tag);
+      requestAnimationFrame(() => { tag.style.transform = 'translate(-50%,-150%) scale(1.18)'; tag.style.opacity = '0'; });
+      setTimeout(() => tag.remove(), 480);
+    };
+    const swing = (opts) => {
+      const now = performance.now();
+      comboStep = (now - lastSwingMs < 1100) ? ((comboStep % 3) + 1) : 1;
+      lastSwingMs = now;
+      const isParry = Boolean(opts && opts.parry);
+      const dmg = isParry ? 180 : (45 + comboStep * 25);
+      hitstopUntil = now + (isParry ? 95 : 55);
+      window.__cereHaptics?.pulse(isParry ? 'parry_hitstop' : 'combo_strike');
+      _spawnFloatingDmg(dmg, isParry);
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        const g = new THREE.Group();
+        const arc = new THREE.Mesh(
+          new THREE.RingGeometry(0.9, 1.45, 24, 1, -0.9, 1.8),
+          new THREE.MeshBasicMaterial({ color: isParry ? 0x38bdf8 : (comboStep === 3 ? 0xf97316 : 0xfbbf24), transparent: true, opacity: 0.88, side: THREE.DoubleSide })
+        );
+        arc.rotation.x = -Math.PI / 2;
+        g.add(arc);
+        for (let i = 0; i < 6; i++) {
+          const sp = new THREE.Mesh(new THREE.OctahedronGeometry(0.08, 0), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+          sp.position.set((Math.random() - 0.5) * 1.6, 0.2 + Math.random() * 0.8, (Math.random() - 0.5) * 1.6);
+          g.add(sp);
+        }
+        const origin = (typeof camera !== 'undefined' && camera && camera.position) ? camera.position : new THREE.Vector3(0, 1.6, 0);
+        g.position.set(origin.x, Math.max(1.0, origin.y - 0.3), origin.z - 1.8);
+        scene.add(g);
+        activeVfx.push(g);
+        setTimeout(() => { _disposeObj3D(g); const idx = activeVfx.indexOf(g); if (idx >= 0) activeVfx.splice(idx, 1); }, 360);
+      }
+      return { ok: true, combo_step: comboStep, phases, dmg, hitstop_ms: Math.max(0, Math.round(hitstopUntil - now)), parry: isParry };
+    };
+    return { swing, parry: () => swing({ parry: true }), isInHitstop: () => performance.now() < hitstopUntil, getCombo: () => comboStep };
+  })();
+
+  window.__cereWalkableInteriors = (() => {
+    const rooms = new Map();
+    const spawnRoom = (roomId, origin) => {
+      const id = String(roomId || 'interior_main');
+      if (rooms.has(id)) return { ok: true, room_id: id, reused: true };
+      const ox = Number((origin && origin[0]) || 14), oy = Number((origin && origin[1]) || 0), oz = Number((origin && origin[2]) || -12);
+      const aabb = { min: [ox - 4, oy, oz - 4], max: [ox + 4, oy + 4, oz + 4] };
+      let grp = null;
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        grp = new THREE.Group();
+        grp.name = 'walkable_interior_' + id;
+        grp.position.set(ox, oy, oz);
+        const wallMat = new THREE.MeshStandardMaterial({ color: 0x2a2433, roughness: 0.78 });
+        const woodMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.65 });
+        const floor = new THREE.Mesh(new THREE.BoxGeometry(8, 0.2, 8), new THREE.MeshStandardMaterial({ color: 0x3b2f2f, roughness: 0.85 }));
+        floor.position.y = 0.05; grp.add(floor);
+        const backWall = new THREE.Mesh(new THREE.BoxGeometry(8, 3.6, 0.25), wallMat); backWall.position.set(0, 1.8, -3.9); grp.add(backWall);
+        const leftWall = new THREE.Mesh(new THREE.BoxGeometry(0.25, 3.6, 8), wallMat); leftWall.position.set(-3.9, 1.8, 0); grp.add(leftWall);
+        const rightWall = new THREE.Mesh(new THREE.BoxGeometry(0.25, 3.6, 8), wallMat); rightWall.position.set(3.9, 1.8, 0); grp.add(rightWall);
+        const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.45, 0.35), woodMat); lintel.position.set(0, 2.75, 3.9); grp.add(lintel);
+        const table = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.75, 1.0), woodMat); table.position.set(-1.4, 0.45, -1.2); grp.add(table);
+        const counter = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.05, 0.8), woodMat); counter.position.set(1.5, 0.55, -2.5); grp.add(counter);
+        const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), new THREE.MeshBasicMaterial({ color: 0xffd27d })); lamp.position.set(0, 3.1, 0); grp.add(lamp);
+        const pt = new THREE.PointLight(0xffc978, 1.6, 12); pt.position.set(0, 2.9, 0); grp.add(pt);
+        scene.add(grp);
+      }
+      rooms.set(id, { id, aabb, group: grp, furnished: ['floor', 'walls', 'doorway_arch', 'table', 'counter', 'lamp', 'point_light'] });
+      return { ok: true, room_id: id, aabb };
+    };
+    const checkWalkIn = (x, y, z) => {
+      for (const r of rooms.values()) {
+        const a = r.aabb;
+        if (x >= a.min[0] && x <= a.max[0] && y >= a.min[1] && y <= a.max[1] && z >= a.min[2] && z <= a.max[2]) {
+          window.__cereAudioOcclusion?.setOccluded(true);
+          return { inside: true, room_id: r.id, reverb: 'indoor_warm' };
+        }
+      }
+      return { inside: false, room_id: null, reverb: 'outdoor' };
+    };
+    return { spawnRoom, checkWalkIn, count: () => rooms.size };
+  })();
+
+  window.__cereShatterDebris = (() => {
+    const breakables = [];
+    const spawnProp = (kind, pos) => {
+      const p = pos || [4, 0.5, -5];
+      let mesh = null;
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        const geo = kind === 'urn' ? new THREE.CylinderGeometry(0.28, 0.36, 0.85, 10) : new THREE.BoxGeometry(0.85, 0.85, 0.85);
+        const col = kind === 'neon_barrel' ? 0x06b6d4 : (kind === 'urn' ? 0xd97706 : 0x8b5a2b);
+        mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: col, roughness: 0.7 }));
+        mesh.position.set(p[0], p[1], p[2]);
+        scene.add(mesh);
+      }
+      const item = { id: 'prop_' + (breakables.length + 1), kind: kind || 'crate', pos: p, mesh, intact: true };
+      breakables.push(item);
+      return item;
+    };
+    const shatter = (propId) => {
+      const item = breakables.find((b) => b.id === propId && b.intact) || breakables.find((b) => b.intact) || spawnProp('crate', [4, 0.5, -5]);
+      item.intact = false;
+      if (item.mesh) { _disposeObj3D(item.mesh); item.mesh = null; }
+      const shards = [];
+      let orb = null;
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        for (let i = 0; i < 8; i++) {
+          const sh = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.18, 0.22), new THREE.MeshStandardMaterial({ color: 0x9a6b3e, roughness: 0.8 }));
+          sh.position.set(item.pos[0], item.pos[1] + 0.2, item.pos[2]);
+          scene.add(sh);
+          shards.push({ m: sh, vx: (Math.random() - 0.5) * 5.2, vy: 2.5 + Math.random() * 2.8, vz: (Math.random() - 0.5) * 5.2 });
+        }
+        orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 1), new THREE.MeshBasicMaterial({ color: 0x34d399 }));
+        orb.position.set(item.pos[0], item.pos[1] + 0.45, item.pos[2]);
+        scene.add(orb);
+        const tStart = performance.now();
+        const step = () => {
+          const elapsed = (performance.now() - tStart) / 1000;
+          shards.forEach((s) => {
+            s.vy -= 9.8 * 0.016;
+            s.m.position.x += s.vx * 0.016;
+            s.m.position.y = Math.max(0.1, s.m.position.y + s.vy * 0.016);
+            if (s.m.position.y <= 0.11 && s.vy < 0) s.vy = -s.vy * 0.35;
+            s.m.position.z += s.vz * 0.016;
+            s.m.rotation.x += 0.12; s.m.rotation.y += 0.15;
+          });
+          if (orb) { orb.rotation.y += 0.08; orb.position.y = item.pos[1] + 0.45 + Math.sin(elapsed * 5) * 0.12; }
+          if (elapsed < 1.35) requestAnimationFrame(step);
+          else { shards.forEach((s) => _disposeObj3D(s.m)); if (orb) _disposeObj3D(orb); }
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(step);
+      }
+      return { ok: true, prop_id: item.id, shard_count: 8, loot_orb_spawned: true };
+    };
+    return { spawnProp, shatter, countIntact: () => breakables.filter((b) => b.intact).length };
+  })();
+
+  window.__cerePlayableColdOpen = (() => {
+    let active = false, timer = null, hud = null, rampMesh = null, remaining = 60;
+    const stop = () => {
+      active = false;
+      if (timer) { clearInterval(timer); timer = null; }
+      if (hud) { hud.remove(); hud = null; }
+      if (rampMesh) { _disposeObj3D(rampMesh); rampMesh = null; }
+      return { ok: true, active: false };
+    };
+    const launch = (mode) => {
+      stop();
+      active = true;
+      remaining = 60;
+      const kind = String(mode || (_CERE_WID === 'sunset_speedway' ? 'cargo_airdrop_drive' : 'rooftop_grapple_drop'));
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        rampMesh = new THREE.Mesh(
+          new THREE.BoxGeometry(6, 0.35, 14),
+          new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.4, roughness: 0.45 })
+        );
+        rampMesh.position.set(0, 1.4, -10);
+        rampMesh.rotation.x = -0.22;
+        scene.add(rampMesh);
+      }
+      if (typeof document !== 'undefined') {
+        hud = document.createElement('div');
+        hud.id = 'cere-playable-coldopen-hud';
+        hud.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:rgba(8,14,26,0.88);border:1.5px solid #fbbf24;border-radius:10px;padding:8px 16px;color:#fef3c7;font:700 13px system-ui;z-index:9995;display:flex;gap:12px;align-items:center';
+        const lbl = document.createElement('span');
+        lbl.textContent = 'COLD OPEN [' + kind + '] 60s';
+        const skip = document.createElement('button');
+        skip.textContent = 'Skip';
+        skip.style.cssText = 'background:#fbbf24;color:#0b1220;border:none;border-radius:6px;padding:3px 10px;font-weight:800;cursor:pointer';
+        skip.addEventListener('click', stop);
+        hud.append(lbl, skip);
+        document.body.appendChild(hud);
+        timer = setInterval(() => {
+          remaining = Math.max(0, remaining - 1);
+          lbl.textContent = 'COLD OPEN [' + kind + '] ' + remaining + 's';
+          if (remaining <= 0) stop();
+        }, 1000);
+      }
+      return { ok: true, active: true, mode: kind, duration_s: 60 };
+    };
+    return { launch, stop, isActive: () => active };
+  })();
+
+  window.__cereVisibleMutations = (() => {
+    let waterPlane = null, boostLight = null, currentProgress = 0;
+    const applyProgress = (pct) => {
+      currentProgress = Math.max(0, Math.min(1, Number(pct || 0)));
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        if (!waterPlane) {
+          waterPlane = new THREE.Mesh(
+            new THREE.PlaneGeometry(24, 5, 16, 4),
+            new THREE.MeshStandardMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.62, roughness: 0.15, metalness: 0.25, side: THREE.DoubleSide })
+          );
+          waterPlane.rotation.x = -Math.PI / 2;
+          waterPlane.position.set(0, 0.15, -18);
+          scene.add(waterPlane);
+        }
+        waterPlane.position.y = 0.15 + currentProgress * 1.85;
+        waterPlane.material.opacity = 0.25 + currentProgress * 0.55;
+        if (!boostLight) {
+          boostLight = new THREE.PointLight(0x38bdf8, 0.0, 36);
+          boostLight.position.set(0, 8, -14);
+          scene.add(boostLight);
+        }
+        boostLight.intensity = currentProgress * 2.2;
+      }
+      return { ok: true, progress: currentProgress, aqueduct_water_y: Number((0.15 + currentProgress * 1.85).toFixed(2)) };
+    };
+    return { applyProgress, getProgress: () => currentProgress };
+  })();
+
+  // [12] Layer-5 Native Mobile Touch Ergonomics (Virtual Twin-Stick, Context Buttons, Auto-Aim/Drift Assist, Thermal/Battery LOD)
+  window.__cereMobileTouch = (() => {
+    const state = {
+      enabled: Boolean(typeof window !== 'undefined' && (('ontouchstart' in window) || (navigator && navigator.maxTouchPoints > 0))),
+      virtualTwinStick: { moveX: 0, moveY: 0, lookDx: 0, lookDy: 0 },
+      autoAimAssist: true,
+      driftAssist: true,
+      pixelRatio: 1.0,
+      batteryLevel: 1.0,
+      thermalTier: 'high'
+    };
+    let overlayEl = null;
+    const dtSamples = [];
+    const thermalLodScaler = (dtMs) => {
+      dtSamples.push(Number(dtMs || 16.7));
+      if (dtSamples.length >= 60) {
+        const avg = dtSamples.reduce((a, b) => a + b, 0) / dtSamples.length;
+        dtSamples.length = 0;
+        const lowBatt = state.batteryLevel < 0.25;
+        if (avg > 32 || lowBatt) {
+          state.pixelRatio = state.pixelRatio > 0.75 ? 0.75 : 0.5;
+          state.thermalTier = state.pixelRatio <= 0.5 ? 'low_thermal' : 'balanced';
+        } else if (avg < 18 && !lowBatt && state.pixelRatio < 1.0) {
+          state.pixelRatio = 1.0;
+          state.thermalTier = 'high';
+        }
+        if (typeof renderer !== 'undefined' && renderer && renderer.setPixelRatio) renderer.setPixelRatio(state.pixelRatio);
+      }
+      return { pixelRatio: state.pixelRatio, thermalTier: state.thermalTier };
+    };
+    if (typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function') {
+      navigator.getBattery().then((b) => { state.batteryLevel = Number(b.level || 1.0); }).catch(() => {});
+    }
+    const setEnabled = (flag) => {
+      state.enabled = Boolean(flag);
+      if (typeof document === 'undefined') return state;
+      if (overlayEl) { overlayEl.remove(); overlayEl = null; }
+      if (state.enabled) {
+        overlayEl = document.createElement('div');
+        overlayEl.id = 'cere-mobile-touch-hud';
+        overlayEl.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9980';
+        const stick = document.createElement('div');
+        stick.style.cssText = 'position:fixed;left:22px;bottom:24px;width:96px;height:96px;border-radius:50%;border:2px solid rgba(251,191,36,0.65);background:rgba(15,23,42,0.45);pointer-events:auto;touch-action:none';
+        stick.addEventListener('touchmove', (e) => {
+          const t = e.touches && e.touches[0]; if (!t) return;
+          const r = stick.getBoundingClientRect();
+          state.virtualTwinStick.moveX = Math.max(-1, Math.min(1, (t.clientX - (r.left + r.width / 2)) / 42));
+          state.virtualTwinStick.moveY = Math.max(-1, Math.min(1, (t.clientY - (r.top + r.height / 2)) / 42));
+        }, { passive: true });
+        stick.addEventListener('touchend', () => { state.virtualTwinStick.moveX = 0; state.virtualTwinStick.moveY = 0; }, { passive: true });
+        const ring = document.createElement('div');
+        ring.style.cssText = 'position:fixed;right:20px;bottom:24px;display:flex;gap:8px;pointer-events:auto';
+        [['ATK', () => window.__cereEmbodiedCombat?.swing()], ['DODGE', () => window.__cereTraversal?.trigger()], ['USE', () => window.__cereShatterDebris?.shatter()]].forEach(([lbl, fn]) => {
+          const b = document.createElement('button');
+          b.textContent = lbl;
+          b.style.cssText = 'width:54px;height:54px;border-radius:50%;border:1.5px solid #fbbf24;background:rgba(11,18,32,0.78);color:#fef3c7;font:800 11px system-ui';
+          b.addEventListener('click', fn);
+          ring.appendChild(b);
+        });
+        overlayEl.append(stick, ring);
+        document.body.appendChild(overlayEl);
+      }
+      return state;
+    };
+    return {
+      setEnabled,
+      thermalLodScaler,
+      setAutoAimAssist: (v) => { state.autoAimAssist = Boolean(v); return state.autoAimAssist; },
+      setDriftAssist: (v) => { state.driftAssist = Boolean(v); return state.driftAssist; },
+      getState: () => ({ ...state, virtualTwinStick: { ...state.virtualTwinStick } })
+    };
+  })();
+
+  // [13] Layer-5 Real-Time 20-60Hz WebSocket/WebRTC Netcode & 3D Spatial Voice Client
+  window.__cereRealtimeNetcode = (() => {
+    let seq = 0, lastAckSeq = 0, ws = null;
+    const remotePlayers = new Map();
+    const sendInput = async (dx, dy, dz, yaw, clientPos) => {
+      seq += 1;
+      const body = { player_id: 'guest', seq, dx: Number(dx || 0), dy: Number(dy || 0), dz: Number(dz || 0), yaw: Number(yaw || 0), dt_s: 1 / 30, client_pos: clientPos || [0, 0, 0] };
+      if (ws && ws.readyState === 1) {
+        try { ws.send(JSON.stringify(body)); return { ok: true, transport: 'websocket', seq }; } catch (e) {}
+      }
+      try {
+        const r = await fetch(`/v1/netcode/${encodeURIComponent(_CERE_WID)}/input`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+        const d = await r.json();
+        if (d && typeof d.ack_seq === 'number') lastAckSeq = Math.max(lastAckSeq, d.ack_seq);
+        return d;
+      } catch (e) { return { ok: false, seq }; }
+    };
+    const connectWs = (wsUrl) => {
+      if (typeof WebSocket === 'undefined') return { ok: false, reason: 'no_websocket' };
+      try {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(wsUrl || (proto + '//' + location.host + '/ws/world/' + encodeURIComponent(_CERE_WID)));
+        ws.onmessage = (ev) => {
+          try {
+            const m = JSON.parse(ev.data);
+            if (typeof m.ack_seq === 'number') lastAckSeq = Math.max(lastAckSeq, m.ack_seq);
+            if (m.player_id && m.pos) remotePlayers.set(m.player_id, m.pos);
+          } catch (e) {}
+        };
+        return { ok: true, connected: true };
+      } catch (e) { return { ok: false }; }
+    };
+    return { sendInput, connectWs, getAckSeq: () => lastAckSeq, getSeq: () => seq, remoteCount: () => remotePlayers.size };
+  })();
+
+  window.__cereSpatialVoice = (() => {
+    let pc = null, audioCtx = null, panner = null, localStream = null;
+    const startVoice = async (peerId) => {
+      const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+      if (!AC || typeof RTCPeerConnection === 'undefined') return { ok: false, reason: 'unsupported_env' };
+      const stream = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+        ? await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null)
+        : null;
+      if (!stream) return { ok: false, reason: 'mic_unavailable' };
+      localStream = stream;
+      audioCtx = new AC();
+      panner = typeof PannerNode !== 'undefined' ? new PannerNode(audioCtx, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 4, maxDistance: 32 }) : audioCtx.createPanner();
+      panner.connect(audioCtx.destination);
+      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+      pc.ontrack = (ev) => {
+        if (ev.streams && ev.streams[0] && audioCtx && panner) {
+          audioCtx.createMediaStreamSource(ev.streams[0]).connect(panner);
+        }
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await fetch(`/v1/netcode/${encodeURIComponent(_CERE_WID)}/voice-signals`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from_player: 'guest', to_player: peerId || 'room_peer', signal_type: 'offer', payload: { sdp: offer.sdp } })
+      }).catch(() => {});
+      return { ok: true, panningModel: 'HRTF' };
+    };
+    const updatePeerPosition = (x, y, z) => {
+      if (panner && panner.positionX) {
+        panner.positionX.value = Number(x || 0);
+        panner.positionY.value = Number(y || 0);
+        panner.positionZ.value = Number(z || 0);
+      }
+      return { ok: Boolean(panner) };
+    };
+    const stopVoice = () => {
+      if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
+      if (pc) { pc.close(); pc = null; }
+      if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; panner = null; }
+      return { ok: true };
+    };
+    return { startVoice, updatePeerPosition, stopVoice };
+  })();
+
   // [5] Unified AAA Blockbuster Hub ([H] hotkey) — all dynamic text via textContent (zero innerHTML XSS)
   window.__cereOpenBlockbusterHub = (tab) => {
     const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
@@ -12425,7 +12814,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         achievements: `/v1/profile/guest/card`,
         dungeons: `/v1/dungeons`,
         workshop: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/workshop?player=guest`,
-        mutations: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/mutations`
+        mutations: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/mutations`,
+        netcode: `/v1/netcode/status`,
+        payouts: `/v1/compliance/dashboard?creator=guest`,
+        safety: `/v1/compliance/audit-chain`
       };
       fetch(apiMap[activeTab]).then(r=>r.json()).then(d => {
         const el = m.querySelector('#hub-content'); if (!el) return;

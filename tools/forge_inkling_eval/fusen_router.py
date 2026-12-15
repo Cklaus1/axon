@@ -250,6 +250,18 @@ def _get_layer4_store():
     return get_layer4_store()
 
 
+def _get_layer5_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer5_netcode_compliance import get_layer5_store
+    return get_layer5_store()
+
+
+def _get_layer5_netcode():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer5_netcode_compliance import get_layer5_netcode
+    return get_layer5_netcode()
+
+
 def _get_art_compression_module():
     _ensure_omniworld_path()
     import cereworld_art_compression_archevolve as caca
@@ -8315,9 +8327,15 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
             elif (
-                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status", "/v1/guilds", "/v1/auction-house", "/v1/tournaments", "/v1/dungeons")
+                urllib.parse.urlsplit(self.path).path in (
+                    "/v1/season/track", "/v1/art-compression/status", "/v1/guilds",
+                    "/v1/auction-house", "/v1/tournaments", "/v1/dungeons",
+                    "/v1/netcode/status", "/v1/compliance/dashboard", "/v1/compliance/audit-chain",
+                )
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/housing/")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/mail/")
+                or urllib.parse.urlsplit(self.path).path.startswith("/v1/netcode/")
+                or urllib.parse.urlsplit(self.path).path.startswith("/v1/compliance/gdpr/")
                 or (
                     urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/")
                     and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements", "card")
@@ -8540,6 +8558,55 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(200, out)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Dungeons GET: {exc}"})
+                    return
+
+                # --- Layer-5 Netcode/Voice & Real-Money Compliance GET endpoints ---
+                if _path == "/v1/netcode/status":
+                    try:
+                        self._send_json(200, _get_layer5_netcode().summary())
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Netcode status GET: {exc}"})
+                    return
+
+                m_vsig = re.match(r"^/v1/netcode/([^/]+)/voice-signals$", _path)
+                if m_vsig:
+                    try:
+                        wid = m_vsig.group(1)
+                        pid = str((_qs.get("player") or ["guest"])[0])
+                        shard = _get_layer5_netcode().get_shard(wid)
+                        self._send_json(200, {
+                            "ok": True,
+                            "world_id": wid,
+                            "player_id": pid,
+                            "signals": shard.poll_webrtc_signals(pid),
+                            "voice_peers": shard.compute_voice_proximity(pid),
+                        })
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Voice signals GET: {exc}"})
+                    return
+
+                if _path == "/v1/compliance/dashboard":
+                    try:
+                        cid = (_qs.get("creator") or [None])[0]
+                        self._send_json(200, _get_layer5_store().get_dashboard_snapshot(cid))
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Compliance dashboard GET: {exc}"})
+                    return
+
+                if _path == "/v1/compliance/audit-chain":
+                    try:
+                        self._send_json(200, _get_layer5_store().verify_audit_chain())
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Compliance audit-chain GET: {exc}"})
+                    return
+
+                m_gdpr_exp = re.match(r"^/v1/compliance/gdpr/([^/]+)/export$", _path)
+                if m_gdpr_exp:
+                    try:
+                        pid = urllib.parse.unquote(m_gdpr_exp.group(1))
+                        self._send_json(200, _get_layer5_store().export_player_data_gdpr(pid))
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"GDPR export GET: {exc}"})
                     return
 
                 self._send_json(404, {"error": "not found"})
@@ -10057,9 +10124,18 @@ def make_handler(engine: FusenRouterEngine):
 
             _post_path = urllib.parse.urlsplit(self.path).path
             if (
-                _post_path in ("/v1/season/track", "/v1/guilds", "/v1/auction-house", "/v1/gifts", "/v1/tournaments", "/v1/dungeons")
+                _post_path in (
+                    "/v1/season/track", "/v1/guilds", "/v1/auction-house", "/v1/gifts",
+                    "/v1/tournaments", "/v1/dungeons",
+                    "/v1/compliance/creators/onboard", "/v1/compliance/creators/kyc",
+                    "/v1/compliance/sales", "/v1/compliance/payouts", "/v1/compliance/stripe-webhook",
+                    "/v1/compliance/coppa/register", "/v1/compliance/coppa/approve",
+                    "/v1/compliance/anticheat/evaluate", "/v1/compliance/anticheat/appeal",
+                )
                 or _post_path.startswith("/v1/housing/")
                 or _post_path.startswith("/v1/mail/")
+                or _post_path.startswith("/v1/netcode/")
+                or _post_path.startswith("/v1/compliance/gdpr/")
                 or (
                     _post_path.startswith("/v1/profile/")
                     and _post_path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements")
@@ -10450,6 +10526,175 @@ def make_handler(engine: FusenRouterEngine):
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Dungeons POST: {exc}"})
                     return
+
+                # --- Layer-5 Netcode/Voice & Real-Money Compliance POST endpoints ---
+                m_net_in = re.match(r"^/v1/netcode/([^/]+)/input$", _path)
+                if m_net_in:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        wid = m_net_in.group(1)
+                        shard = _get_layer5_netcode().get_shard(wid)
+                        act = str(body.get("action") or "input").strip().lower()
+                        if act == "join":
+                            out = {"ok": True, "player": shard.join_player(
+                                str(body.get("player_id") or "guest"),
+                                float(body.get("x", 0.0)), float(body.get("y", 0.0)), float(body.get("z", 0.0)),
+                                float(body.get("yaw", 0.0)), bool(body.get("vehicle_mode", False)),
+                                bool(body.get("coppa_voice_blocked", False)),
+                            )}
+                        elif act == "lag_comp_hit":
+                            out = shard.lag_comp_hit_check(
+                                str(body.get("shooter_id") or "guest"),
+                                str(body.get("target_id") or ""),
+                                body.get("impact_pos") or [0.0, 0.0, 0.0],
+                                float(body.get("shot_ts_ms", time.time() * 1000.0)),
+                                float(body.get("hit_radius_m", 1.8)),
+                            )
+                        else:
+                            out = shard.submit_input(
+                                str(body.get("player_id") or "guest"),
+                                int(body.get("seq", 1)),
+                                float(body.get("dx", 0.0)), float(body.get("dy", 0.0)), float(body.get("dz", 0.0)),
+                                float(body.get("yaw", 0.0)),
+                                float(body["dt_s"]) if body.get("dt_s") is not None else None,
+                                body.get("client_pos") if isinstance(body.get("client_pos"), list) else None,
+                            )
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid netcode input: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Netcode input POST: {exc}"})
+                    return
+
+                m_net_vsig = re.match(r"^/v1/netcode/([^/]+)/voice-signals$", _path)
+                if m_net_vsig:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        shard = _get_layer5_netcode().get_shard(m_net_vsig.group(1))
+                        out = shard.post_webrtc_signal(
+                            str(body.get("from_player") or "guest"),
+                            str(body.get("to_player") or ""),
+                            str(body.get("signal_type") or "offer"),
+                            body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                        )
+                        self._send_json(200, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid voice signal: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Voice signal POST: {exc}"})
+                    return
+
+                if _path == "/v1/compliance/stripe-webhook":
+                    if length > 1_048_576:
+                        self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                        return
+                    raw_wh = self.rfile.read(length) if length > 0 else b""
+                    sig = self.headers.get("Stripe-Signature") or self.headers.get("stripe-signature") or ""
+                    try:
+                        res = _get_layer5_store().verify_stripe_webhook(raw_wh, sig)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Stripe webhook POST: {exc}"})
+                    return
+
+                m_gdpr_del = re.match(r"^/v1/compliance/gdpr/([^/]+)/delete$", _path)
+                if m_gdpr_del:
+                    try:
+                        pid = urllib.parse.unquote(m_gdpr_del.group(1))
+                        self._send_json(200, _get_layer5_store().delete_player_data_gdpr(pid))
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"GDPR delete POST: {exc}"})
+                    return
+
+                if _path.startswith("/v1/compliance/"):
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        st5 = _get_layer5_store()
+                        if _path == "/v1/compliance/creators/onboard":
+                            out = st5.onboard_creator_stripe(
+                                str(body.get("creator_id") or ""),
+                                str(body.get("email") or ""),
+                                str(body.get("country") or "US"),
+                                str(body.get("tax_form") or "W-9"),
+                            )
+                        elif _path == "/v1/compliance/creators/kyc":
+                            out = st5.update_creator_kyc(
+                                str(body.get("creator_id") or ""),
+                                str(body.get("kyc_status") or "verified_payout_ready"),
+                                bool(body.get("tax_form_verified", True)),
+                            )
+                        elif _path == "/v1/compliance/sales":
+                            out = st5.record_gross_sale(
+                                str(body.get("world_id") or "neon_harbor"),
+                                str(body.get("creator_id") or ""),
+                                str(body.get("buyer_id") or "guest"),
+                                int(body.get("gross_cents", 0)),
+                                str(body.get("currency") or "usd"),
+                                body.get("idempotency_key"),
+                            )
+                        elif _path == "/v1/compliance/payouts":
+                            out = st5.execute_creator_payout(
+                                str(body.get("creator_id") or ""),
+                                body.get("idempotency_key"),
+                            )
+                        elif _path == "/v1/compliance/coppa/register":
+                            out = st5.register_player_age(
+                                str(body.get("player_id") or "guest"),
+                                int(body.get("birth_year", 2000)),
+                                body.get("email"),
+                                body.get("parent_email"),
+                            )
+                        elif _path == "/v1/compliance/coppa/approve":
+                            out = st5.approve_parental_consent(
+                                str(body.get("player_id") or ""),
+                                str(body.get("consent_token") or ""),
+                                bool(body.get("allow_friends_voice", True)),
+                            )
+                        elif _path == "/v1/compliance/anticheat/evaluate":
+                            out = st5.evaluate_anticheat_telemetry(
+                                str(body.get("player_id") or "guest"),
+                                str(body.get("world_id") or "neon_harbor"),
+                                float(body.get("max_speed_mps", 0.0)),
+                                float(body.get("teleport_delta_m", 0.0)),
+                                float(body.get("dps_ratio", 1.0)),
+                                float(body.get("currency_delta_per_min", 0.0)),
+                            )
+                        elif _path == "/v1/compliance/anticheat/appeal":
+                            act = str(body.get("action") or "submit").strip().lower()
+                            if act == "review":
+                                out = st5.review_sanction_appeal(
+                                    str(body.get("appeal_id") or ""),
+                                    str(body.get("reviewer_id") or "mod_owner"),
+                                    str(body.get("decision") or "uphold"),
+                                    str(body.get("notes") or ""),
+                                )
+                            else:
+                                out = st5.submit_sanction_appeal(
+                                    str(body.get("sanction_id") or ""),
+                                    str(body.get("player_id") or "guest"),
+                                    str(body.get("statement") or ""),
+                                )
+                        else:
+                            self._send_json(404, {"ok": False, "error": "unknown_compliance_route"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid compliance payload: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Compliance POST: {exc}"})
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
 
             if self.path.startswith("/v1/audio/transcriptions"):
                 raw_in = self.rfile.read(length)
