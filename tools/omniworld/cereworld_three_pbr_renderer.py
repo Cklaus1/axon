@@ -9853,6 +9853,306 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx_cf = _base_js.rfind(_marker_gm)
     if _idx_cf != -1:
         _base_js = _base_js[:_idx_cf] + _cyber_and_founders_hook + _base_js[_idx_cf:]
+
+    _onboarding_funnel_hook = r"""
+// ─── CereWorld Onboarding Funnel (window.__cereOnboardingFunnel) ───
+// Clean, headless-safe opt-in runtime hook. Zero startup HUD clutter:
+// no visible DOM until showWelcomeToast() or openSurvey() is explicitly called.
+(function(){
+  var WORLD_IDS = [
+    'aethergate_frontier',
+    'neon_harbor',
+    'zen_sanctuary',
+    'sunset_speedway',
+    'sunken_catacombs',
+    'taste_arena',
+    'founders_campus'
+  ];
+
+  var COPY = {
+    aethergate_frontier: {
+      greeter: 'Elara, Aethergate Sentinel',
+      welcome: 'Welcome to Aethergate Frontier! Move with W A S D, click the world to look around, and press E near glowing runes to interact.',
+      pitch: 'Why This World? Explore a classic fantasy frontier where every ridge hides a quest and ancient magic still hums beneath the stones.',
+      unlock: 'Reach Lv.3 to unlock rare mounts and the northern sky-islands!' },
+    neon_harbor: {
+      greeter: 'Kaz, Harbor Fixer',
+      welcome: 'Welcome to Neon Harbor! Move with W A S D, drag to look, and press E at neon kiosks to upgrade your rig.',
+      pitch: 'Why This World? Trade, race, and upgrade under cyberpunk rain in a living port city that never sleeps.',
+      unlock: 'Reach Lv.3 to unlock hoverboards and the underground data-trade circuit!' },
+    zen_sanctuary: {
+      greeter: 'Sora, Sanctuary Keeper',
+      welcome: 'Welcome to Zen Sanctuary. Move with W A S D, move the mouse to look, and press E at meditation shrines to calm your spirit.',
+      pitch: 'Why This World? Breathe, garden, and flow through floating islands where every step restores balance.',
+      unlock: 'Reach Lv.3 to unlock gravity gardens and celestial koi!' },
+    sunset_speedway: {
+      greeter: 'Rex, Race Marshal',
+      welcome: 'Welcome to Sunset Speedway! Steer with W A S D, look with the mouse, and press E at checkpoints to refuel and boost.',
+      pitch: 'Why This World? Chase golden-hour lap records across a synthwave coast with buttery car physics.',
+      unlock: 'Reach Lv.3 to unlock nitro trails and the legendary ghost-rival!' },
+    sunken_catacombs: {
+      greeter: 'Nyx, Catacomb Guide',
+      welcome: 'Welcome to Sunken Catacombs. Move with W A S D, look with the mouse, and press E at relic pedestals to uncover secrets.',
+      pitch: 'Why This World? Descend into drowned ruins where light and shadow tell older stories than any map.',
+      unlock: 'Reach Lv.3 to unlock abyssal diving gear and deeper tomb wings!' },
+    taste_arena: {
+      greeter: 'Chef Miro',
+      welcome: 'Welcome to Taste Arena! Move with W A S D, look with the mouse, and press E at cooking stations to combine ingredients.',
+      pitch: 'Why This World? Compete in flavor duels, master bizarre combos, and climb the global taste ladder.',
+      unlock: 'Reach Lv.3 to unlock molecular gastronomy and mystery ingredient crates!' },
+    founders_campus: {
+      greeter: 'Dr. Vex, Campus Archivist',
+      welcome: 'Welcome to Founders Campus! Move with W A S D, look with the mouse, and press E at holo-boards to join councils.',
+      pitch: 'Why This World? Shape CereWorld together in a research campus built by its first citizens.',
+      unlock: 'Reach Lv.3 to found your own district and vote on world updates!' }
+  };
+
+  var STAGE_IDS = [
+    'stage0_homepage_discovery',
+    'stage1_first_load',
+    'stage2_first_movement',
+    'stage3_first_interaction',
+    'stage4_first_customization',
+    'stage5_first_progression',
+    'stage6_first_social',
+    'stage7_survey_and_council'
+  ];
+
+  var _state = {
+    worldId: (typeof window !== 'undefined' && window.__CERE_WORLD_ID) || 'aethergate_frontier',
+    profile: {
+      level: 1,
+      xp: 0,
+      firstLaunchAt: Date.now(),
+      totalMovementMs: 0,
+      lastToastShownAt: 0
+    },
+    stagesCompleted: {},
+    surveyOpen: false,
+    surveySubmitted: false,
+    toastEl: null,
+    toastHideTimer: null,
+    surveyEl: null,
+    toastHiddenByMovement: false
+  };
+
+  function _ensureDom(){
+    if (typeof document === 'undefined' || !document.body) return false;
+    return true;
+  }
+
+  function _resolveWorldId(){
+    var wid = _state.worldId;
+    if (WORLD_IDS.indexOf(wid) === -1) wid = 'aethergate_frontier';
+    return wid;
+  }
+
+  function _getCopy(){
+    var wid = _resolveWorldId();
+    return COPY[wid] || COPY.aethergate_frontier;
+  }
+
+  function emitStage(stageId){
+    if (STAGE_IDS.indexOf(stageId) === -1) return false;
+    _state.stagesCompleted[stageId] = Date.now();
+    if (stageId === 'stage2_first_movement' && _state.toastEl) {
+      hideWelcomeToast(true);
+    }
+    return true;
+  }
+
+  function _createToast(){
+    if (!_ensureDom() || _state.toastEl) return;
+    var c = _getCopy();
+    var el = document.createElement('div');
+    el.id = 'cere-onboarding-welcome-toast';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = [
+      'position:fixed',
+      'left:50%',
+      'bottom:24px',
+      'transform:translateX(-50%) translateY(0)',
+      'max-width:420px',
+      'padding:14px 18px',
+      'background:rgba(12,14,22,0.92)',
+      'border:1px solid rgba(255,255,255,0.18)',
+      'border-radius:12px',
+      'color:#f4f6fb',
+      'font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif',
+      'font-size:14px',
+      'line-height:1.45',
+      'box-shadow:0 8px 32px rgba(0,0,0,0.45)',
+      'z-index:9999',
+      'opacity:0',
+      'transition:opacity 220ms ease, transform 220ms ease',
+      'pointer-events:none'
+    ].join(';') + ';';
+    var inner = document.createElement('div');
+    inner.innerHTML = '<div style="font-weight:700;margin-bottom:4px;color:#ffd166">' + c.greeter + '</div>'
+      + '<div style="margin-bottom:6px">' + c.welcome + '</div>'
+      + '<div style="opacity:0.85;font-size:13px">' + c.pitch + '</div>'
+      + '<div style="margin-top:6px;font-size:12px;color:#8be9fd">' + c.unlock + '</div>';
+    el.appendChild(inner);
+    document.body.appendChild(el);
+    _state.toastEl = el;
+    // Force layout then fade in
+    el.offsetHeight;
+    el.style.opacity = '1';
+    el.style.transform = 'translateX(-50%) translateY(0)';
+    _state.profile.lastToastShownAt = Date.now();
+    if (_state.toastHideTimer) clearTimeout(_state.toastHideTimer);
+    _state.toastHideTimer = setTimeout(function(){ hideWelcomeToast(false); }, 5000);
+  }
+
+  function showWelcomeToast(){
+    if (_state.toastEl) return;
+    _createToast();
+  }
+
+  function hideWelcomeToast(auto){
+    if (!_state.toastEl) return;
+    var el = _state.toastEl;
+    _state.toastEl = null;
+    if (_state.toastHideTimer) { clearTimeout(_state.toastHideTimer); _state.toastHideTimer = null; }
+    el.style.opacity = '0';
+    el.style.transform = 'translateX(-50%) translateY(12px)';
+    setTimeout(function(){ if (el && el.parentNode) el.parentNode.removeChild(el); }, 240);
+    if (auto) _state.toastHiddenByMovement = true;
+  }
+
+  function _createSurvey(){
+    if (!_ensureDom() || _state.surveyEl) return;
+    var c = _getCopy();
+    var questions = [
+      'How intuitive were the basic controls?',
+      'How enjoyable was your time exploring this world?',
+      'How clear was the "Why This World?" pitch?',
+      'How likely are you to return to this world?',
+      'How confident are you completing basic interactions?'
+    ];
+    var overlay = document.createElement('div');
+    overlay.id = 'cere-onboarding-survey-overlay';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+    var modal = document.createElement('div');
+    modal.id = 'cere-onboarding-survey-modal';
+    modal.style.cssText = 'background:#12141f;color:#f4f6fb;border-radius:16px;max-width:480px;width:100%;max-height:90vh;overflow-y:auto;padding:20px;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;box-shadow:0 12px 48px rgba(0,0,0,0.6);';
+    var html = '<div style="font-size:18px;font-weight:700;margin-bottom:4px">Quick Onboarding Survey</div>'
+      + '<div style="font-size:13px;color:#9aa4b8;margin-bottom:16px">Thanks for playing ' + c.greeter.split(',')[0] + ' in ' + _resolveWorldId() + '.</div>';
+    questions.forEach(function(q, i){
+      html += '<div style="margin-bottom:14px">';
+      html += '<label style="display:block;font-size:13px;margin-bottom:6px">' + (i+1) + '. ' + q + '</label>';
+      html += '<div style="display:flex;gap:6px;justify-content:space-between">';
+      for (var s=1; s<=5; s++) {
+        html += '<label style="flex:1;text-align:center;font-size:12px;color:#cbd3e1"><input type="radio" name="cere-q' + (i+1) + '" value="' + s + '" style="display:block;margin:0 auto 4px">' + s + '</label>';
+      }
+      html += '</div></div>';
+    });
+    html += '<div style="margin-bottom:14px"><label style="display:block;font-size:13px;margin-bottom:6px">6. How likely are you to recommend CereWorld? (0-10 NPS)</label>'
+      + '<input type="range" id="cere-nps" min="0" max="10" value="8" style="width:100%" oninput="document.getElementById(\'cere-nps-val\').textContent=this.value">'
+      + '<div style="font-size:12px;color:#8be9fd;margin-top:4px">Score: <span id="cere-nps-val">8</span></div></div>';
+    html += '<div style="margin-bottom:14px"><label style="display:block;font-size:13px;margin-bottom:6px">7. What was your biggest confusion?</label>'
+      + '<textarea id="cere-confusion" rows="2" style="width:100%;background:#1b1e2d;border:1px solid #333;border-radius:8px;color:#fff;padding:8px;font-size:13px" placeholder="Optional"></textarea></div>';
+    html += '<div style="margin-bottom:18px"><label style="display:block;font-size:13px;margin-bottom:6px">8. What was your favorite moment?</label>'
+      + '<textarea id="cere-favorite" rows="2" style="width:100%;background:#1b1e2d;border:1px solid #333;border-radius:8px;color:#fff;padding:8px;font-size:13px" placeholder="Optional"></textarea></div>';
+    html += '<div style="display:flex;gap:10px;justify-content:flex-end">'
+      + '<button id="cere-survey-close" style="background:#333;border:none;color:#fff;padding:8px 16px;border-radius:8px;cursor:pointer">Close</button>'
+      + '<button id="cere-survey-submit" style="background:#ffd166;border:none;color:#111;padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:700">Submit</button>'
+      + '</div>';
+    modal.innerHTML = html;
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+    _state.surveyEl = overlay;
+    _state.surveyOpen = true;
+
+    document.getElementById('cere-survey-close').onclick = function(){ closeSurvey(); };
+    document.getElementById('cere-survey-submit').onclick = function(){
+      var payload = {
+        worldId: _resolveWorldId(),
+        level: _state.profile.level,
+        questions: [],
+        nps: parseInt(document.getElementById('cere-nps').value, 10),
+        biggestConfusion: document.getElementById('cere-confusion').value.trim(),
+        favoriteMoment: document.getElementById('cere-favorite').value.trim()
+      };
+      for (var i=1; i<=5; i++) {
+        var sel = modal.querySelector('input[name="cere-q' + i + '"]:checked');
+        payload.questions.push(sel ? parseInt(sel.value, 10) : null);
+      }
+      submitSurvey(payload);
+    };
+    overlay.onclick = function(e){ if (e.target === overlay) closeSurvey(); };
+  }
+
+  function openSurvey(){
+    if (_state.surveyOpen) return;
+    _createSurvey();
+  }
+
+  function closeSurvey(){
+    if (!_state.surveyEl) return;
+    var el = _state.surveyEl;
+    _state.surveyEl = null;
+    _state.surveyOpen = false;
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+
+  function submitSurvey(payload){
+    if (!_state.surveyOpen && !_state.surveySubmitted) return { ok: false, error: 'survey_not_open' };
+    _state.surveySubmitted = true;
+    closeSurvey();
+    emitStage('stage7_survey_and_council');
+    if (typeof fetch === 'function') {
+      fetch('/v1/cereworld/onboarding/survey', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).catch(function(e){ console.warn('[CereWorld] Survey submission failed', e); });
+    }
+    return { ok: true };
+  }
+
+  function getStatus(){
+    var completed = [];
+    for (var i=0; i<STAGE_IDS.length; i++) {
+      if (_state.stagesCompleted[STAGE_IDS[i]]) completed.push(STAGE_IDS[i]);
+    }
+    return {
+      worldId: _resolveWorldId(),
+      profile: Object.assign({}, _state.profile),
+      stagesCompleted: completed,
+      surveyOpen: _state.surveyOpen,
+      surveySubmitted: _state.surveySubmitted
+    };
+  }
+
+  // Optional minimal movement listener so welcome toast auto-hides on first WASD/click.
+  // This does NOT open any UI; it only cleans up the toast when the player starts moving.
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', function(e){
+      if (_state.toastEl && (e.code === 'KeyW' || e.code === 'KeyA' || e.code === 'KeyS' || e.code === 'KeyD')) {
+        hideWelcomeToast(true);
+      }
+    }, { passive: true });
+  }
+
+  window.__cereOnboardingFunnel = {
+    emitStage: emitStage,
+    showWelcomeToast: showWelcomeToast,
+    hideWelcomeToast: hideWelcomeToast,
+    openSurvey: openSurvey,
+    closeSurvey: closeSurvey,
+    submitSurvey: submitSurvey,
+    getStatus: getStatus,
+    worldIds: WORLD_IDS.slice(),
+    stageIds: STAGE_IDS.slice()
+  };
+})();
+"""
+    _idx_onb = _base_js.rfind(_marker_gm)
+    if _idx_onb != -1:
+        _base_js = _base_js[:_idx_onb] + _onboarding_funnel_hook + _base_js[_idx_onb:]
+
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
@@ -9956,6 +10256,7 @@ def run_self_test() -> dict[str, Any]:
         "__cereLivingAvatar",
         "__cereCyberMedia",
         "__cereFoundersConf",
+        "__cereOnboardingFunnel",
         "__omniReady",
         "/v1/rpg/world/objects",
     )

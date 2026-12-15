@@ -898,6 +898,35 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 12. onboarding_funnel_l1_to_l3 (homepage audit, MEL personas, council synthesis)
+    try:
+        from cereworld_onboarding_funnel_gauntlet import bench_onboarding_funnel
+        onboarding_res = bench_onboarding_funnel()
+        onboarding_passed = bool(onboarding_res.get("passed"))
+        metrics = onboarding_res.get("metrics") or {}
+        targets["onboarding_funnel_l1_to_l3"] = {
+            "worlds_passed": metrics.get("core_worlds", 0) if onboarding_passed else 0,
+            "score_100": float(onboarding_res.get("score_100", 0.0)),
+            "status": "PASS" if onboarding_passed else "FAIL",
+            "core_worlds": metrics.get("core_worlds"),
+            "mel_personas": metrics.get("mel_personas"),
+            "overall_nps": metrics.get("overall_nps"),
+            "venture_city_score_100": metrics.get("venture_city_score_100"),
+            "checks": onboarding_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["onboarding_funnel_l1_to_l3"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "core_worlds": None,
+            "mel_personas": None,
+            "overall_nps": None,
+            "venture_city_score_100": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -1088,6 +1117,8 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, robots: {t_data.get('robot_count')}, screens: {t_data.get('screen_count')}, stations: {t_data.get('station_count')}"
             elif t_name == "founders_campus_3d_conf":
                 detail = f"score: {t_data.get('score_100')}, districts: {t_data.get('districts')}, portals: {t_data.get('matrix_portals')}"
+            elif t_name == "onboarding_funnel_l1_to_l3":
+                detail = f"score: {t_data.get('score_100')}, core_worlds: {t_data.get('core_worlds')}, mel_personas: {t_data.get('mel_personas')}, nps: {t_data.get('overall_nps')}, venture_city: {t_data.get('venture_city_score_100')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1274,6 +1305,7 @@ def _run_self_test(out_dir: Path) -> int:
         "human_presence_pillars",
         "cyber_living_media",
         "founders_campus_3d_conf",
+        "onboarding_funnel_l1_to_l3",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1286,6 +1318,8 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["cyber_living_media"]["status"] == "PASS"
     assert remediation["founders_campus_3d_conf"]["score_100"] == 100.0
     assert remediation["founders_campus_3d_conf"]["status"] == "PASS"
+    assert remediation["onboarding_funnel_l1_to_l3"]["score_100"] == 100.0
+    assert remediation["onboarding_funnel_l1_to_l3"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,

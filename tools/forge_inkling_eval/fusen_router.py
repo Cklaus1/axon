@@ -8876,6 +8876,31 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "campus": snap}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"founders/campus: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/funnel":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_onboarding_funnel_gauntlet import DEFAULT_SURVEY_DB, WORLD_ONBOARDING_PROFILES, OnboardingSurveyStore, audit_worlds_homepage  # type: ignore[import-not-found]
+                    from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    homepage_audit = audit_worlds_homepage(WorldTenantStore().list_lobby_worlds())
+                    store = OnboardingSurveyStore(DEFAULT_SURVEY_DB)
+                    try:
+                        recent = store.recent_summary(limit=28)
+                        total = store.count()
+                    finally:
+                        store.close()
+                    self._send(
+                        200,
+                        "application/json",
+                        json.dumps({
+                            "ok": True,
+                            "homepage_audit": homepage_audit,
+                            "profiles": WORLD_ONBOARDING_PROFILES,
+                            "surveys_total": total,
+                            "recent_surveys": recent,
+                        }).encode("utf-8"),
+                    )
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"onboarding/funnel: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -9871,6 +9896,62 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "result": res, "snapshot": snap}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"founders/conference: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/survey":
+                if length > 1_048_576:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_onboarding_funnel_gauntlet import DEFAULT_SURVEY_DB, DEFAULT_SURVEY_JSONL, OnboardingSurveyStore  # type: ignore[import-not-found]
+
+                    def _num(name: str, default: float, *, min_v: float = 0.0, max_v: float = 5.0) -> float:
+                        if name not in data or data.get(name) in (None, ""):
+                            return default
+                        try:
+                            val = float(data.get(name))
+                        except (TypeError, ValueError):
+                            raise ValueError(f"{name} must be numeric")
+                        return max(min_v, min(max_v, val))
+
+                    survey = {
+                        "world_id": str(data.get("world_id") or "aethergate_frontier"),
+                        "respondent_id": str(data.get("respondent_id") or "human_player"),
+                        "is_synthetic_mel": bool(data.get("is_synthetic_mel", False)),
+                        "level_reached": int(_num("level_reached", 3.0, min_v=1.0, max_v=3.0)),
+                        "q1_welcome_5s": _num("q1_welcome_5s", 0.0),
+                        "q2_controls_clarity": _num("q2_controls_clarity", 0.0),
+                        "q3_next_step_clarity": _num("q3_next_step_clarity", 0.0),
+                        "q4_why_this_world": _num("q4_why_this_world", 0.0),
+                        "q5_upsell_discovery": _num("q5_upsell_discovery", 0.0),
+                        "q6_npc_aliveness": _num("q6_npc_aliveness", 0.0),
+                        "q7_overall_fun": _num("q7_overall_fun", 0.0),
+                        "nps_0_to_10": int(_num("nps_0_to_10", 0.0, min_v=0.0, max_v=10.0)),
+                        "biggest_confusion": str(data.get("biggest_confusion", "")),
+                        "favorite_moment": str(data.get("favorite_moment", "")),
+                        "funnel_stages": data.get("funnel_stages") if isinstance(data.get("funnel_stages"), dict) else {},
+                    }
+                    store = OnboardingSurveyStore(DEFAULT_SURVEY_DB, jsonl_path=DEFAULT_SURVEY_JSONL)
+                    try:
+                        res = store.save_survey(survey)
+                        total = store.count()
+                    finally:
+                        store.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "saved": res, "surveys_total": total}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"onboarding/survey: {exc}"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"onboarding/survey: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):
