@@ -612,10 +612,38 @@ def _call_omp_vision_judge(
         except Exception:
             continue
         if event.get("type") == "message_end":
-            # Concatenate all content blocks with type == 'text'
-            text_blocks = [b.get("text", "") for b in (event.get("content") or []) if b.get("type") == "text"]
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            blocks = msg.get("content") or event.get("content") or []
+            text_blocks = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
             final_text = "\n".join(text_blocks)
-            break
+            if final_text:
+                break
+
+    if not final_text:
+        # Fallback: scan assistantMessageEvent / text_end events for assistantMessageEvent.content
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except Exception:
+                continue
+            if event.get("type") in ("assistantMessageEvent", "text_end"):
+                ame = event.get("assistantMessageEvent") if isinstance(event.get("assistantMessageEvent"), dict) else {}
+                ame_blocks = ame.get("content") or []
+                ame_text = [b.get("text", "") for b in ame_blocks if isinstance(b, dict) and b.get("type") == "text"]
+                ame_final = "\n".join(ame_text)
+                if ame_final:
+                    final_text = ame_final
+                    break
+            if not final_text and event.get("content"):
+                ame_blocks = event.get("content") or []
+                ame_text = [b.get("text", "") for b in ame_blocks if isinstance(b, dict) and b.get("type") == "text"]
+                ame_final = "\n".join(ame_text)
+                if ame_final:
+                    final_text = ame_final
+                    break
 
     if not final_text:
         return {"ok": False, "model": model_id, "error": "no_message_end_in_jsonl", "latency_ms": latency_ms}
@@ -645,6 +673,32 @@ def _call_omp_vision_judge(
         "top_3_improvements": [str(x) for x in (parsed.get("top_3_improvements") or [])[:3]],
         "verdict": str(parsed.get("verdict") or "")[:240],
     }
+
+
+def _run_fable_astra_judges(brief: str, cs_path: Path, router_url: str) -> Dict[str, Any]:
+    """Invoke Fable 5.2 & Astra 6.2 judges via HTTP router or omp CLI fallback."""
+    judges: Dict[str, Any] = {}
+    _, models_resp = _http_get_json(f"{router_url.rstrip('/')}/v1/models", timeout_s=5.0)
+    avail_models = {str(m.get("id", "")).lower() for m in (models_resp.get("data") or []) if isinstance(m, dict)}
+    fable_default_model = os.environ.get("COUNCIL_FABLE_MODEL", "claude-fable-5-2")
+    astra_default_model = os.environ.get("COUNCIL_ASTRA_MODEL", "gpt-6.2-astra")
+    chat_url = f"{router_url.rstrip('/')}/v1/chat/completions"
+
+    for slot_key, env_prefix, aliases, omp_model in (
+        ("fable_5_2", "CEREWORLD_FABLE52", ("fable-5.2", "fable-5-2", "gpt-5.2"), fable_default_model),
+        ("astra_6_2", "CEREWORLD_ASTRA62", ("astra-6.2", "astra-6-2", "gpt-6.2"), astra_default_model),
+    ):
+        custom_url = os.environ.get(f"{env_prefix}_URL", "").strip()
+        custom_model = os.environ.get(f"{env_prefix}_MODEL", "").strip()
+        matched_router_model = next((a for a in aliases if a in avail_models), "")
+
+        if custom_url and custom_model:
+            judges[slot_key] = _call_chat_vision_reviewer(custom_url, custom_model, brief, cs_path, include_image=True)
+        elif matched_router_model:
+            judges[slot_key] = _call_chat_vision_reviewer(chat_url, matched_router_model, brief, cs_path, include_image=True)
+        else:
+            judges[slot_key] = _call_omp_vision_judge(omp_model, cs_path, brief, timeout_s=90.0)
+    return judges
 
 
 def run_flight_review_council(
@@ -764,30 +818,7 @@ def run_flight_review_council(
     )
 
     # Pluggable Frontier Slots: Fable 5.2 & Astra 6.2
-    _, models_resp = _http_get_json(f"{router_url.rstrip('/')}/v1/models", timeout_s=5.0)
-    avail_models = {str(m.get("id", "")).lower() for m in (models_resp.get("data") or []) if isinstance(m, dict)}
-    
-    # Default model names for Fable 5.2 and Astra 6.2 (used for omp CLI invocation)
-    fable_default_model = os.environ.get("COUNCIL_FABLE_MODEL", "claude-fable-5-2")
-    astra_default_model = os.environ.get("COUNCIL_ASTRA_MODEL", "gpt-6.2-astra")
-    
-    for slot_key, env_prefix, aliases, omp_model in (
-        ("fable_5_2", "CEREWORLD_FABLE52", ("fable-5.2", "fable-5-2", "gpt-5.2"), fable_default_model),
-        ("astra_6_2", "CEREWORLD_ASTRA62", ("astra-6.2", "astra-6-2", "gpt-6.2"), astra_default_model),
-    ):
-        custom_url = os.environ.get(f"{env_prefix}_URL", "").strip()
-        custom_model = os.environ.get(f"{env_prefix}_MODEL", "").strip()
-        matched_router_model = next((a for a in aliases if a in avail_models), "")
-        
-        if custom_url and custom_model:
-            # Use _call_vision_chat_judge (HTTP endpoint)
-            judges[slot_key] = _call_chat_vision_reviewer(custom_url, custom_model, brief, cs_path, include_image=True)
-        elif matched_router_model:
-            # Use router chat completions endpoint
-            judges[slot_key] = _call_chat_vision_reviewer(chat_url, matched_router_model, brief, cs_path, include_image=True)
-        else:
-            # Fall back to omp CLI with real pixel vision
-            judges[slot_key] = _call_omp_vision_judge(omp_model, cs_path, brief, timeout_s=90.0)
+    judges.update(_run_fable_astra_judges(brief, cs_path, router_url))
 
     scores = [float(j["overall_100"]) for j in judges.values() if j.get("ok") and j.get("overall_100") is not None]
     council_mean = round(sum(scores) / len(scores), 1) if scores else 0.0
@@ -889,6 +920,112 @@ def run_all_worlds_flight_council(
     md_p = out_dir / "FLIGHT_COUNCIL_REVIEW.md"
     json_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md_p.write_text(render_council_markdown(report), encoding="utf-8")
+
+    # Auto-harvest to trainloop-intake (non-fatal)
+    try:
+        from cereworld_council_trainloop_harvester import harvest_all as _harvest_all, DEFAULT_INTAKE_DIR
+        _harv = _harvest_all(council_report_path=json_p, intake_dir=DEFAULT_INTAKE_DIR)
+        print(f"[council] Auto-harvest ok={_harv.get('ok')} streams={list(_harv.get('streams', {}).keys())}")
+    except Exception as _exc:
+        print(f"[council] Auto-harvest warning (non-fatal): {_exc}")
+
+    return report
+
+
+def rejudge_existing_council(
+    report_path: Path,
+    *,
+    router_url: str = DEFAULT_ROUTER_URL,
+    pixel_taste_url: str = DEFAULT_PIXEL_TASTE_URL,
+) -> Dict[str, Any]:
+    """Re-run only Fable 5.2 & Astra 6.2 omp judges for failed/missing slots in an existing report."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    per_world = report.get("per_world") or {}
+    fable_default_model = os.environ.get("COUNCIL_FABLE_MODEL", "claude-fable-5-2")
+    astra_default_model = os.environ.get("COUNCIL_ASTRA_MODEL", "gpt-6.2-astra")
+
+    # Check router availability
+    _, models_resp = _http_get_json(f"{router_url.rstrip('/')}/v1/models", timeout_s=5.0)
+    avail_models = {str(m.get("id", "")).lower() for m in (models_resp.get("data") or []) if isinstance(m, dict)}
+    chat_url = f"{router_url.rstrip('/')}/v1/chat/completions"
+
+    for wid, entry in per_world.items():
+        pt = entry.get("playthrough") or {}
+        co = entry.get("council") or {}
+        judges = co.get("judges") or {}
+        cs_path = Path(pt.get("contact_sheet") or "")
+
+        # Build a minimal brief for the omp judges
+        brief = (
+            f"World: {wid}\n"
+            f"Autonomous L1->10 Run: reached_level={pt.get('reached_level', '?')}, "
+            f"console_errors={pt.get('console_errors', '?')}\n"
+            f"Inspect the 3x2 POV contact sheet and give honest, actionable improvements."
+        )
+
+        for slot_key, omp_model in (
+            ("fable_5_2", fable_default_model),
+            ("astra_6_2", astra_default_model),
+        ):
+            existing = judges.get(slot_key) or {}
+            # Re-run if the slot failed, is missing, or uses a non-transport method
+            if existing.get("ok") and existing.get("transport") == "omp_multimodal_vision":
+                continue
+
+            # Try router first, then omp fallback
+            fable_aliases = ("fable-5.2", "fable-5-2", "gpt-5.2")
+            astra_aliases = ("astra-6.2", "astra-6-2", "gpt-6.2")
+            aliases = fable_aliases if slot_key == "fable_5_2" else astra_aliases
+            matched = next((a for a in aliases if a in avail_models), "")
+
+            if matched:
+                judges[slot_key] = _call_chat_vision_reviewer(chat_url, matched, brief, cs_path, include_image=True)
+            elif cs_path.is_file():
+                judges[slot_key] = _call_omp_vision_judge(omp_model, cs_path, brief, timeout_s=90.0)
+            else:
+                judges[slot_key] = {"ok": False, "status": "no_contact_sheet", "model": omp_model}
+
+        # Recompute council mean
+        scores = [float(j["overall_100"]) for j in judges.values() if j.get("ok") and j.get("overall_100") is not None]
+        co["council_mean_100"] = round(sum(scores) / len(scores), 1) if scores else 0.0
+        co["active_judges_ok"] = sum(1 for j in judges.values() if j.get("ok"))
+        co["judges"] = judges
+
+        # Rebuild prioritized improvements
+        improvements: List[str] = []
+        seen: set[str] = set()
+        for jname, jdata in judges.items():
+            if not jdata.get("ok"):
+                continue
+            for imp in (jdata.get("top_3_improvements") or []):
+                clean = imp.strip()
+                if clean and clean.lower() not in seen:
+                    seen.add(clean.lower())
+                    improvements.append(f"[{jname}] {clean}")
+        co["prioritized_improvements"] = improvements[:12]
+        entry["council"] = co
+
+    # Recompute overall mean
+    means = [
+        float(e.get("council", {}).get("council_mean_100") or 0.0)
+        for e in per_world.values()
+        if e.get("council", {}).get("council_mean_100", 0) > 0
+    ]
+    report["overall_council_mean_100"] = round(sum(means) / len(means), 1) if means else 0.0
+
+    # Write back
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    md_path = report_path.parent / "FLIGHT_COUNCIL_REVIEW.md"
+    md_path.write_text(render_council_markdown(report), encoding="utf-8")
+
+    # Auto-harvest
+    try:
+        from cereworld_council_trainloop_harvester import harvest_all as _harvest_all, DEFAULT_INTAKE_DIR
+        _harv = _harvest_all(council_report_path=report_path, intake_dir=DEFAULT_INTAKE_DIR)
+        print(f"[rejudge] Auto-harvest ok={_harv.get('ok')} streams={list(_harv.get('streams', {}).keys())}")
+    except Exception as _exc:
+        print(f"[rejudge] Auto-harvest warning (non-fatal): {_exc}")
+
     return report
 
 
@@ -957,6 +1094,27 @@ def _self_test() -> bool:
                 os.environ.pop("COUNCIL_OMP_BIN", None)
             if old_path:
                 os.environ["PATH"] = old_path
+
+        # Verify omp JSONL nested message.content parsing via a fake omp script
+        fake_omp = td_p / "fake_omp.sh"
+        jsonl_payload = json.dumps({
+            "type": "message_end",
+            "message": {"content": [
+                {"type": "text", "text": '{"visual_craft_100":80,"gameplay_pacing_100":70,"ux_clarity_100":60,"top_3_improvements":["Improve lighting"],"verdict":"Good"}'}
+            ]}
+        })
+        fake_omp.write_text(f'#!/bin/sh\necho {jsonl_payload!r}\n', encoding="utf-8")
+        fake_omp.chmod(0o755)
+        os.environ["COUNCIL_OMP_BIN"] = str(fake_omp)
+        try:
+            parse_result = _call_omp_vision_judge("parse-test", cs, "test", timeout_s=5.0)
+            checks["omp_nested_message_content_parse"] = (
+                parse_result.get("ok") is True
+                and parse_result.get("overall_100") is not None
+                and parse_result.get("visual_craft_100") == 80.0
+            )
+        finally:
+            os.environ.pop("COUNCIL_OMP_BIN", None)
         
         # Verify time-lapse annotation is present in the telemetry brief
         test_playthrough = {
@@ -990,10 +1148,15 @@ def main() -> int:
     ap.add_argument("--analytics-dir", type=Path, default=DEFAULT_ANALYTICS_DIR)
     ap.add_argument("--base-url", default=DEFAULT_ROUTER_URL)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--rejudge-existing", type=Path, default=None, help="Re-run Fable/Astra omp judges on an existing flight_council_report.json")
     args = ap.parse_args()
 
     if args.self_test:
         return 0 if _self_test() else 1
+    if args.rejudge_existing:
+        rep = rejudge_existing_council(args.rejudge_existing, router_url=args.base_url)
+        print(json.dumps({"ok": True, "overall_council_mean_100": rep["overall_council_mean_100"], "report_json": str(args.rejudge_existing)}, indent=2))
+        return 0
     wlist = tuple(w.strip() for w in args.worlds.split(",") if w.strip())
     rep = run_all_worlds_flight_council(worlds=wlist, analytics_dir=args.analytics_dir, out_dir=args.out_dir, base_url=args.base_url)
     print(json.dumps({
