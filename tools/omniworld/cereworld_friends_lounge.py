@@ -20,8 +20,10 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -190,6 +192,18 @@ class FriendsLoungeStore:
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS invite_links (
+                token TEXT PRIMARY KEY,
+                host_player_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'make_friends',
+                target_language TEXT NOT NULL DEFAULT 'en',
+                note TEXT NOT NULL DEFAULT '',
+                uses_count INTEGER NOT NULL DEFAULT 0,
+                max_uses INTEGER NOT NULL DEFAULT 10,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS blocked_partners (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 player_id TEXT NOT NULL,
@@ -331,6 +345,13 @@ class FriendsLoungeStore:
         if mode not in VALID_MODES:
             return {"ok": False, "error": f"Invalid mode '{mode}'. Valid: {sorted(VALID_MODES)}"}
 
+        # Clicking "Find New People" is an explicit random-match opt-in. Keep
+        # the player in the queue while we look for a human; if no compatible
+        # human is waiting, they remain registered for the next real human.
+        enqueue_res = self.enqueue_for_human_match(player_id, mode, target_language)
+        if not enqueue_res.get("ok"):
+            return enqueue_res
+
         excl = set(exclude_partner_ids or [])
         blocked = self._get_blocked_ids(player_id)
 
@@ -339,14 +360,28 @@ class FriendsLoungeStore:
         if human_match is not None:
             return human_match
 
-        # 2. Fallback to AI friend/mentor
+        # 2. Fallback to AI friend/mentor, while retaining the random-pool
+        # registration so a future human can still connect with this player.
         ai_match = self._try_ai_match(player_id, mode, target_language, excl, blocked)
         if ai_match is not None:
+            ai_match["in_pool"] = True
+            ai_match["queue_position"] = enqueue_res.get("queue_position")
+            ai_match["message"] = (
+                "Your warm AI friend is here, and you'll stay in the random "
+                "pool until another human matches with you."
+            )
             return ai_match
 
         return {
-            "ok": False,
-            "error": "No compatible partner available. Try a different mode or language.",
+            "ok": True,
+            "in_pool": True,
+            "queue_position": enqueue_res.get("queue_position"),
+            "partner_kind": "waiting",
+            "partner_id": None,
+            "partner_name": None,
+            "session": None,
+            "opener": "You're in the matching pool. Aria will keep you company until another human arrives.",
+            "can_skip_next": True,
         }
 
     def _try_human_match(
@@ -396,6 +431,7 @@ class FriendsLoungeStore:
                 "partner_kind": "human",
                 "partner_id": q_player,
                 "partner_name": q_player,
+                "in_pool": False,
                 "opener": f"You've been matched with {q_player}! Say hi and break the ice.",
                 "can_skip_next": True,
             }
@@ -465,6 +501,7 @@ class FriendsLoungeStore:
         partner_info: dict[str, Any],
         mode: str,
         seat: int,
+        partner_kind: str | None = None,
     ) -> None:
         self.conn.execute(
             """INSERT INTO random_match_sessions
@@ -473,7 +510,7 @@ class FriendsLoungeStore:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
             (
                 session_id, player_a, partner_id, partner_info["name"],
-                partner_info["kind"], partner_info.get("city", ""),
+                partner_kind or partner_info["kind"], partner_info.get("city", ""),
                 partner_info.get("bio", ""), partner_info.get("language", "en"),
                 mode, seat, _now_iso(),
             ),
@@ -570,18 +607,161 @@ class FriendsLoungeStore:
 
         return self.connect_random_match(player_id, exclude_partner_ids=exclude)
 
+    def leave_random_pool(self, player_id: str) -> dict[str, Any]:
+        """Explicitly opt out of random matching and return to Aria."""
+        self.conn.execute(
+            "DELETE FROM random_match_queue WHERE player_id = ?", (player_id,)
+        )
+        self.conn.execute(
+            """UPDATE random_match_sessions
+               SET status = 'ended'
+               WHERE player_a = ? AND status = 'active'""",
+            (player_id,),
+        )
+        # Invite-link guests can be the matching party even though their host
+        # row is stored in partner_id. End those sessions too.
+        self.conn.execute(
+            """UPDATE random_match_sessions
+               SET status = 'ended'
+               WHERE partner_id = ? AND partner_kind = 'human' AND status = 'active'""",
+            (player_id,),
+        )
+        self.conn.commit()
+        return {
+            "ok": True,
+            "player_id": player_id,
+            "in_pool": False,
+            "active_session": None,
+            "default_companion": "Aria",
+            "aria_greeting": (
+                f"Welcome back, {player_id}. You're out of the random pool; "
+                "I'm right here whenever you want to talk."
+            ),
+        }
+
+    def create_invite_link(
+        self,
+        host_player_id: str,
+        mode: str = "make_friends",
+        target_language: str = "en",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Create a reusable, URL-safe direct-friends invitation link."""
+        if mode not in VALID_MODES or mode == "any":
+            return {"ok": False, "error": f"Invalid mode '{mode}'"}
+        if target_language not in VALID_LANGUAGES:
+            return {"ok": False, "error": f"Invalid language '{target_language}'"}
+
+        token = base64.urlsafe_b64encode(secrets.token_bytes(18)).decode("ascii").rstrip("=")
+        created_at = _now_iso()
+        self.conn.execute(
+            """INSERT INTO invite_links
+               (token, host_player_id, mode, target_language, note, uses_count, max_uses, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, 10, ?)""",
+            (token, host_player_id, mode, target_language, note, created_at),
+        )
+        self.conn.commit()
+        invite_url = (
+            f"/v1/media/omni-viewer?world={WORLD_ID}"
+            f"&invite={token}&host={host_player_id}"
+        )
+        return {
+            "ok": True,
+            "token": token,
+            "host_player_id": host_player_id,
+            "invite_url": invite_url,
+            "mode": mode,
+            "target_language": target_language,
+            "note": note,
+            "created_at": created_at,
+        }
+
+    def redeem_invite_link(self, token: str, guest_player_id: str) -> dict[str, Any]:
+        """Redeem an invite directly into a private fireside session."""
+        row = self.conn.execute(
+            "SELECT * FROM invite_links WHERE token = ?", (token,)
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "Invite link not found"}
+        invite = dict(row)
+        host_player_id = str(invite["host_player_id"])
+        if host_player_id == guest_player_id:
+            return {"ok": False, "error": "Host and guest must be different players"}
+        if int(invite["uses_count"]) >= int(invite["max_uses"]):
+            return {"ok": False, "error": "Invite link has reached its maximum uses"}
+        if host_player_id in self._get_blocked_ids(guest_player_id) or guest_player_id in self._get_blocked_ids(host_player_id):
+            return {"ok": False, "error": "Invite blocked by partner block settings"}
+
+        mode = str(invite["mode"])
+        target_language = str(invite["target_language"])
+        session_id = _new_id()
+        partner_info = {
+            "name": host_player_id,
+            "city": "",
+            "kind": "human",
+            "bio": str(invite.get("note") or ""),
+            "language": target_language,
+        }
+        self._create_session(
+            session_id,
+            guest_player_id,
+            host_player_id,
+            partner_info,
+            mode,
+            seat=1,
+            partner_kind="invited_friend",
+        )
+        self.conn.execute(
+            "UPDATE invite_links SET uses_count = uses_count + 1 WHERE token = ?",
+            (token,),
+        )
+        self.conn.commit()
+        invite_url = (
+            f"/v1/media/omni-viewer?world={WORLD_ID}"
+            f"&invite={token}&host={host_player_id}"
+        )
+        return {
+            "ok": True,
+            "session": {
+                "session_id": session_id,
+                "player_a": guest_player_id,
+                "host_player_id": host_player_id,
+                "guest_player_id": guest_player_id,
+                "partner_kind": "invited_friend",
+                "mode": mode,
+                "target_language": target_language,
+                "status": "active",
+            },
+            "host_player_id": host_player_id,
+            "guest_player_id": guest_player_id,
+            "invite_url": invite_url,
+            "uses_count": int(invite["uses_count"]) + 1,
+            "max_uses": int(invite["max_uses"]),
+        }
+
     def get_lounge_state(self, player_id: str) -> dict[str, Any]:
-        """Return Aria greeting + private memory count + active match session + modes + queue count."""
+        """Return Aria state, opt-in pool status, and the host's invites."""
         memory = self._get_private_memory(player_id)
         active = self.get_active_session(player_id)
         queue_count = self.conn.execute("SELECT COUNT(*) as cnt FROM random_match_queue").fetchone()["cnt"]
+        in_queue = self.conn.execute(
+            "SELECT 1 FROM random_match_queue WHERE player_id = ?", (player_id,)
+        ).fetchone() is not None
+        active_random_match = bool(active)
+        invite_rows = self.conn.execute(
+            "SELECT * FROM invite_links WHERE host_player_id = ? ORDER BY created_at",
+            (player_id,),
+        ).fetchall()
 
         return {
             "ok": True,
             "player_id": player_id,
+            "default_companion": "Aria",
             "aria_greeting": f"Welcome to the lounge, {player_id}! I'm Aria, your personal companion.",
             "private_memory_count": len(memory),
             "active_session": active,
+            "in_pool": bool(in_queue or active_random_match),
+            "active_invite_links": [dict(row) for row in invite_rows],
             "available_modes": sorted(VALID_MODES - {"any"}),
             "active_queue_count": queue_count,
         }
@@ -702,6 +882,85 @@ def run_self_test() -> int:
     }
     print(json.dumps(result, indent=2))
     return 0 if result["self_test_pass"] else 1
+
+
+def bench_friends_lounge() -> dict[str, Any]:
+    """Verify the six friends-lounge social guarantees in an isolated database."""
+    store = FriendsLoungeStore(":memory:")
+    checks: dict[str, bool] = {}
+    try:
+        store.chat_with_aria("lounge_alice", "I'm learning Japanese", "learn_language", "ja")
+        store.chat_with_aria("lounge_bob", "I like board games", "make_friends", "en")
+        alice_rows = store.get_aria_private_memory("lounge_alice")
+        bob_rows = store.get_aria_private_memory("lounge_bob")
+        checks["aria_private_memory_isolation_ok"] = (
+            bool(alice_rows)
+            and bool(bob_rows)
+            and all(r["player_id"] == "lounge_alice" for r in alice_rows)
+            and all(r["player_id"] == "lounge_bob" for r in bob_rows)
+        )
+
+        alice_state = store.get_lounge_state("lounge_alice")
+        checks["default_aria_not_in_pool_ok"] = (
+            alice_state.get("default_companion") == "Aria"
+            and alice_state.get("in_pool") is False
+        )
+
+        alice_connect = store.connect_random_match("lounge_alice", "learn_language", "ja")
+        bob_connect = store.connect_random_match("lounge_bob", "make_friends", "en")
+        alice_queued = store.conn.execute(
+            "SELECT 1 FROM random_match_queue WHERE player_id = ?", ("lounge_alice",)
+        ).fetchone() is not None
+        bob_queued = store.conn.execute(
+            "SELECT 1 FROM random_match_queue WHERE player_id = ?", ("lounge_bob",)
+        ).fetchone() is not None
+        checks["opt_in_random_pool_human_and_ai_ok"] = (
+            alice_connect.get("ok") is True
+            and bob_connect.get("ok") is True
+            and (
+                (alice_connect.get("partner_kind") == "human" and bob_connect.get("partner_kind") == "human")
+                or (alice_queued and bob_queued)
+            )
+        )
+
+        alice_leave = store.leave_random_pool("lounge_alice")
+        alice_after_leave = store.get_lounge_state("lounge_alice")
+        checks["leave_pool_returns_to_aria_ok"] = (
+            alice_leave.get("in_pool") is False
+            and alice_after_leave.get("default_companion") == "Aria"
+            and alice_after_leave.get("in_pool") is False
+        )
+
+        invite = store.create_invite_link("lounge_alice", "make_friends", "en", "Board-game night")
+        guest = "lounge_carol"
+        redeemed = store.redeem_invite_link(str(invite.get("token", "")), guest)
+        redeemed_session = redeemed.get("session") or {}
+        checks["invite_link_roundtrip_ok"] = (
+            invite.get("ok") is True
+            and redeemed.get("ok") is True
+            and redeemed_session.get("partner_kind") == "invited_friend"
+            and redeemed_session.get("host_player_id") == "lounge_alice"
+            and redeemed_session.get("guest_player_id") == guest
+        )
+
+        store.block_partner("lounge_carol", "lounge_alice")
+        blocked_after_host_block = store.redeem_invite_link(str(invite.get("token", "")), "lounge_carol")
+        store.block_partner("lounge_carol", guest)
+        checks["block_safety_ok"] = (
+            blocked_after_host_block.get("ok") is False
+            and blocked_after_host_block.get("error") == "Invite blocked by partner block settings"
+        )
+
+        passed = all(checks.values()) and len(checks) == 6
+        return {
+            "schema": SCHEMA,
+            "score_100": 100.0 if passed else 0.0,
+            "passed": passed,
+            "WrongAcc": 0 if passed else 1,
+            "checks": checks,
+        }
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------

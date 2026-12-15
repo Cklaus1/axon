@@ -962,6 +962,57 @@ def _compute_remediation_targets(
             snapshot = lab.get_lab_snapshot("founders_campus")
             checks["credit_plaque_awarded"] = len(snapshot.get("credit_plaques") or []) == 1
 
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="wb_v3_packaging_") as tmpdir:
+                pkg_lab = WorldLabStore(":memory:", bandit_db_path=str(Path(tmpdir) / "bandit.sqlite3"))
+                try:
+                    pkg_duel = pkg_lab.get_packaging_card_duel("founders_campus", "wb_v3_card_voter")
+                    card_duel_ok = bool(
+                        pkg_duel.get("card_a", {}).get("thumbnail_url")
+                        and pkg_duel.get("card_b", {}).get("title")
+                    )
+                    suggestion = pkg_lab.suggest_packaging_variant(
+                        "founders_campus",
+                        "wb_v3_packaging_designer",
+                        "thumbnail",
+                        "PITCH LIVE IN 3D",
+                        "apple_editorial",
+                        "text",
+                        out_dir=Path(tmpdir),
+                    )
+                    challenge_ok = bool(
+                        suggestion.get("ok")
+                        and suggestion.get("points_awarded") == 75
+                        and suggestion.get("prize_tier") == "challenger_spawned"
+                    )
+                    variant_id = str((suggestion.get("arm") or {}).get("variant_id", ""))
+                    bstore = pkg_lab._open_bandit()
+                    try:
+                        bstore._conn.execute(
+                            """UPDATE packaging_arms
+                               SET status='finalist', impressions=500, clicks=495,
+                                   spawns=480, lv3_starts=460
+                               WHERE world_id='founders_campus'
+                                 AND arm_type='thumbnail' AND variant_id=?""",
+                            (variant_id,),
+                        )
+                        bstore._conn.commit()
+                    finally:
+                        bstore.close()
+                    prizes = pkg_lab.evaluate_packaging_co_creator_prizes("founders_campus")
+                    awarded_tiers = {
+                        str(item.get("prize_tier"))
+                        for item in (prizes.get("newly_awarded") or [])
+                        if item.get("suggested_by") == "wb_v3_packaging_designer"
+                    }
+                    checks["packaging_card_duel_and_prizes_ok"] = bool(
+                        card_duel_ok
+                        and challenge_ok
+                        and {"top5_finalist", "bandit_winner"}.issubset(awarded_tiers)
+                    )
+                finally:
+                    pkg_lab.conn.close()
+
             passed = bool(
                 checks.get("all_core_worlds_seeded")
                 and checks.get("prototype_vote_awards_25")
@@ -970,6 +1021,7 @@ def _compute_remediation_targets(
                 and checks.get("co_creator_points_575")
                 and checks.get("shipped_proposal_count")
                 and checks.get("credit_plaque_awarded")
+                and checks.get("packaging_card_duel_and_prizes_ok")
             )
         finally:
             lab.conn.close()
@@ -1021,7 +1073,8 @@ def _compute_remediation_targets(
         thumb_res = bench_thumbnail_ab_bandit()
         passed = bool(thumb_res.get("passed") or thumb_res.get("pass") or thumb_res.get("WrongAcc", 1) == 0)
         targets["thumbnail_ab_bandit_70"] = {
-            "worlds_passed": 6 if passed else 0,
+            "worlds_passed": 8 if passed else 0,
+            "worlds_passed_max": 8,
             "score_100": float(thumb_res.get("score_100") or (100.0 if passed else 0.0)),
             "status": "PASS" if passed else "FAIL",
             "metrics": thumb_res.get("metrics") or {},
@@ -1033,6 +1086,30 @@ def _compute_remediation_targets(
             "score_100": 0.0,
             "status": "FAIL",
             "metrics": {},
+            "checks": {},
+            "error": str(exc),
+        }
+
+    # 16. friends_lounge_social (Aria privacy, opt-in matching, and invite links)
+    try:
+        from cereworld_friends_lounge import bench_friends_lounge
+        lounge_res = bench_friends_lounge()
+        passed = bool(
+            lounge_res.get("passed")
+            or lounge_res.get("pass")
+            or lounge_res.get("WrongAcc", 1) == 0
+        )
+        targets["friends_lounge_social"] = {
+            "worlds_passed": 1 if passed else 0,
+            "score_100": float(lounge_res.get("score_100") or (100.0 if passed else 0.0)),
+            "status": "PASS" if passed else "FAIL",
+            "checks": lounge_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["friends_lounge_social"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
             "checks": {},
             "error": str(exc),
         }
@@ -1235,9 +1312,13 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, ads: {t_data.get('counts', {}).get('ads', '?')}, trailers: {t_data.get('counts', {}).get('trailers', '?')}"
             elif t_name == "thumbnail_ab_bandit_70":
                 detail = f"score: {t_data.get('score_100')}, thumbnails: {t_data.get('metrics', {}).get('total_thumbnails', '?')}, dhash_unique_ok: {(t_data.get('metrics', {}) or {}).get('all_unique_dhashes_ok', '?')}"
+            elif t_name == "friends_lounge_social":
+                check_count = len(t_data.get("checks") or {})
+                detail = f"score: {t_data.get('score_100')}, checks: {check_count}"
             else:
                 detail = str(t_data)
-            lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
+            denominator = t_data.get("worlds_passed_max", 6)
+            lines.append(f"| {t_name} | {status} | {wp}/{denominator} | {detail} |")
         lines.append("")
 
     # Top-25 prioritized honest gap backlog
@@ -1425,6 +1506,7 @@ def _run_self_test(out_dir: Path) -> int:
         "world_lab_cocreation",
         "cinematic_trailer_growth_kit",
         "thumbnail_ab_bandit_70",
+        "friends_lounge_social",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1445,6 +1527,8 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["cinematic_trailer_growth_kit"]["status"] == "PASS"
     assert remediation["thumbnail_ab_bandit_70"]["score_100"] == 100.0
     assert remediation["thumbnail_ab_bandit_70"]["status"] == "PASS"
+    assert remediation["friends_lounge_social"]["score_100"] == 100.0
+    assert remediation["friends_lounge_social"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,
