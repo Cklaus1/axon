@@ -542,6 +542,142 @@ def _compute_pillar_rollups(scorecard: dict[str, Any]) -> dict[str, Any]:
     return {"per_world": per_world, "overall": overall}
 
 
+def _compute_remediation_targets(
+    v3_results: dict[str, Any],
+    scorecard: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute explicit Wave Remediation Targets tracking across all 6 worlds."""
+    v3_gates = v3_results.get("gates") or {}
+    per_world = scorecard.get("per_world") or {}
+
+    targets: dict[str, Any] = {}
+
+    # 1. audio_bgm_30s_and_foley_cohesion
+    target_1_failed_worlds = []
+    dim17_vals, dim18_vals, dim30_vals = [], [], []
+    gap_hits = {"short_bgm_loops": 0, "low_zone_track_count": 0, "limited_sfx_catalog": 0}
+
+    g9 = v3_gates.get("gate_9") or {}
+    g18 = v3_gates.get("gate_18") or {}
+
+    for wid in ALL_WORLDS:
+        passed = True
+
+        # Gate 9 checks
+        g9_pw = (g9.get("per_world") or {}).get(wid) or {}
+        d17 = float(g9_pw.get("dim17_waveform_audio_music_craft") or g9.get("mean_dim17") or 0.0)
+        d18 = float(g9_pw.get("dim18_foley_spatial_avsync_voice") or g9.get("mean_dim18") or 0.0)
+        dim17_vals.append(d17)
+        dim18_vals.append(d18)
+
+        world_gaps = [g for g in (g9_pw.get("honest_gaps") or []) if isinstance(g, str)]
+        world_has_audio_gap = False
+        for gap in world_gaps:
+            if "short_bgm_loops" in gap:
+                gap_hits["short_bgm_loops"] += 1
+                world_has_audio_gap = True
+            if "low_zone_track_count" in gap:
+                gap_hits["low_zone_track_count"] += 1
+                world_has_audio_gap = True
+            if "limited_sfx_catalog" in gap:
+                gap_hits["limited_sfx_catalog"] += 1
+                world_has_audio_gap = True
+
+        # Gate 18 Dim 30 check
+        g18_pw = (g18.get("per_world") or {}).get(wid) or {}
+        d30 = float(g18_pw.get("dim30_neural_av_sync_acoustics") or g18.get("mean_dim30") or 0.0)
+        dim30_vals.append(d30)
+
+        if d30 < 75.0 or world_has_audio_gap:
+            target_1_failed_worlds.append(wid)
+
+    worlds_passed_1 = 6 - len(target_1_failed_worlds)
+    targets["audio_bgm_30s_and_foley_cohesion"] = {
+        "worlds_passed": worlds_passed_1,
+        "mean_dim17": round(sum(dim17_vals) / 6.0, 2),
+        "mean_dim18": round(sum(dim18_vals) / 6.0, 2),
+        "mean_dim30": round(sum(dim30_vals) / 6.0, 2),
+        "status": "PASS" if worlds_passed_1 == 6 else "FAIL",
+        "failed_worlds": target_1_failed_worlds,
+        "gap_counts": gap_hits,
+    }
+
+    # 2. narrative_subtext_and_zero_lore_contradictions
+    target_2_failed_worlds = []
+    blind_critics = []
+    total_lore_contradictions = 0
+
+    g12 = v3_gates.get("gate_12") or {}
+    for wid in ALL_WORLDS:
+        g12_pw = (g12.get("per_world") or {}).get(wid) or {}
+        blind_dict = g12_pw.get("blind_llm_critic") if isinstance(g12_pw.get("blind_llm_critic"), dict) else {}
+        critic_val = float(
+            blind_dict.get("mean_100")
+            if blind_dict.get("mean_100") is not None
+            else (g12_pw.get("blind_llm_critic_mean_100") or g12.get("mean_blind_llm_critic") or 0.0)
+        )
+        blind_critics.append(critic_val)
+
+        # Gate 18 Dim 33 check
+        g18_pw = (g18.get("per_world") or {}).get(wid) or {}
+        lore_contradictions = int(g18_pw.get("lore_contradiction_count") or 0)
+        total_lore_contradictions += lore_contradictions
+
+        if critic_val < 70.0 or lore_contradictions > 0:
+            target_2_failed_worlds.append(wid)
+
+    worlds_passed_2 = 6 - len(target_2_failed_worlds)
+    min_blind_critic = round(min(blind_critics), 2) if blind_critics else 0.0
+    targets["narrative_subtext_and_zero_lore_contradictions"] = {
+        "worlds_passed": worlds_passed_2,
+        "min_blind_critic": min_blind_critic,
+        "total_lore_contradictions": total_lore_contradictions,
+        "status": "PASS" if worlds_passed_2 == 6 else "FAIL",
+        "failed_worlds": target_2_failed_worlds,
+    }
+
+    # 3. motion_feel_hud_contrast_and_reload_persistence
+    target_3_failed_worlds = []
+    dim29_vals, dim34_vals = [], []
+    reload_mismatches = 0
+
+    g15 = v3_gates.get("gate_15") or {}
+    for wid in ALL_WORLDS:
+        passed = True
+
+        # Dim 29 and Dim 34 from Gate 18
+        g18_pw = (g18.get("per_world") or {}).get(wid) or {}
+        d29 = float(g18_pw.get("dim29_neural_motion_game_feel") or g18.get("mean_dim29") or 0.0)
+        d34 = float(g18_pw.get("dim34_neural_ux_legibility_affordance") or g18.get("mean_dim34") or 0.0)
+        dim29_vals.append(d29)
+        dim34_vals.append(d34)
+
+        # Progression roundtrip from Gate 15
+        g15_pw = (g15.get("per_world") or {}).get(wid) or {}
+        roundtrip_ok = bool(g15_pw.get("progression_roundtrip_ok") if "progression_roundtrip_ok" in g15_pw else g15.get("progression_roundtrip_ok", False))
+        if not roundtrip_ok:
+            reload_mismatches += 1
+
+        if d29 < 75.0 or d34 < 80.0 or not roundtrip_ok:
+            passed = False
+            target_3_failed_worlds.append(wid)
+
+    worlds_passed_3 = 6 - len(target_3_failed_worlds)
+    min_dim29 = round(min(dim29_vals), 2) if dim29_vals else 0.0
+    min_dim34 = round(min(dim34_vals), 2) if dim34_vals else 0.0
+
+    targets["motion_feel_hud_contrast_and_reload_persistence"] = {
+        "worlds_passed": worlds_passed_3,
+        "min_dim29": min_dim29,
+        "min_dim34": min_dim34,
+        "reload_mismatches": reload_mismatches,
+        "status": "PASS" if worlds_passed_3 == 6 else "FAIL",
+        "failed_worlds": target_3_failed_worlds,
+    }
+
+    return targets
+
+
 def _collect_top_roi_backlog(
     v2_report: dict[str, Any],
     v3_results: dict[str, Any],
@@ -682,6 +818,26 @@ def _render_markdown_report(
         )
     lines.append("")
 
+    remediation = report.get("remediation_targets") or {}
+    if remediation:
+        lines.append("## Wave Remediation Targets (Hard Regression Checks)")
+        lines.append("")
+        lines.append("| Target | Status | Worlds Passed | Details |")
+        lines.append("|---|---|---|---|")
+        for t_name, t_data in remediation.items():
+            status = t_data.get("status", "FAIL")
+            wp = t_data.get("worlds_passed", 0)
+            if t_name == "audio_bgm_30s_and_foley_cohesion":
+                detail = f"mean D17: {t_data.get('mean_dim17')}, mean D18: {t_data.get('mean_dim18')}, mean D30: {t_data.get('mean_dim30')}"
+            elif t_name == "narrative_subtext_and_zero_lore_contradictions":
+                detail = f"min blind critic: {t_data.get('min_blind_critic')}, total contradictions: {t_data.get('total_lore_contradictions')}"
+            elif t_name == "motion_feel_hud_contrast_and_reload_persistence":
+                detail = f"min D29: {t_data.get('min_dim29')}, min D34: {t_data.get('min_dim34')}, reload mismatches: {t_data.get('reload_mismatches')}"
+            else:
+                detail = str(t_data)
+            lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
+        lines.append("")
+
     # Top-25 prioritized honest gap backlog
     lines.append("## Top-25 Prioritized Honest Gap Backlog")
     lines.append("")
@@ -810,10 +966,19 @@ def _run_self_test(out_dir: Path) -> int:
     backlog = _collect_top_roi_backlog(fake_v2, fake_v3)
     assert len(backlog) <= 25 and backlog, "backlog must be non-empty and <= 25"
 
+    remediation = _compute_remediation_targets(fake_v3, scorecard)
+    expected_targets = {
+        "audio_bgm_30s_and_foley_cohesion",
+        "narrative_subtext_and_zero_lore_contradictions",
+        "motion_feel_hud_contrast_and_reload_persistence",
+    }
+    assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
+
     report = {
         "schema": SCHEMA,
         "ts_utc": _utc_now(),
         "gate_results": {"v2": fake_v2["gates"], "v3": fake_gates},
+        "remediation_targets": remediation,
     }
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
     assert "# CereWorld WorldBench v3.5" in md
@@ -821,6 +986,10 @@ def _run_self_test(out_dir: Path) -> int:
     assert "## 34-Gate PASS / FAIL Table" in md
     assert "## 10 Neural Critic Models" in md
     assert "## Top-25 Prioritized Honest Gap Backlog" in md
+    assert "## Wave Remediation Targets (Hard Regression Checks)" in md
+    for t in expected_targets:
+        assert t in json.dumps(report), f"missing {t} in JSON report"
+        assert t in md, f"missing {t} in rendered Markdown"
 
     with tempfile.TemporaryDirectory(prefix="wb35_selftest_") as td:
         tmp_out = Path(td)
@@ -892,6 +1061,7 @@ def main() -> int:
         v3_results, model_dir=Path("/var/lib/axon-forge/models/cereworld_6head_critics")
     )
     backlog = _collect_top_roi_backlog(v2_report, v3_results)
+    remediation = _compute_remediation_targets(v3_results, scorecard)
 
     report: dict[str, Any] = {
         "schema": SCHEMA,
@@ -908,6 +1078,7 @@ def main() -> int:
         "neural_critic_models": models,
         "pillar_rollups": pillars,
         "top_roi_backlog": backlog,
+        "remediation_targets": remediation,
     }
 
     _atomic_write_json(out_dir / "worldbench_v3_full_report.json", report)
