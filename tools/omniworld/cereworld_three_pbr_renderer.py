@@ -9133,13 +9133,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       var gl = snap.growth_lab || {};
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Creator Growth & World Lab</div>';
       var fn = gl.onboarding_funnel || {};
-      html += '<div style="padding:6px 8px;margin-bottom:8px;border-radius:6px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);font-size:11px;color:#a7f3d0;">Onboarding & Surveys · Runs: ' + (fn.runs || 0) + ' · NPS: ' + (fn.avg_nps != null ? fn.avg_nps : '-') + '/10 · Fun: ' + (fn.avg_fun != null ? fn.avg_fun : '-') + '/10</div>';
-      var bWin = gl.bandit_winner || {};
+      var runsCount = (fn.runs != null ? fn.runs : (fn.surveys_count || 0));
+      html += '<div style="padding:6px 8px;margin-bottom:8px;border-radius:6px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);font-size:11px;color:#a7f3d0;">Onboarding & Surveys · Runs: ' + runsCount + ' · NPS: ' + (fn.avg_nps != null ? fn.avg_nps : '-') + '/10 · Fun: ' + (fn.avg_fun != null ? fn.avg_fun : '-') + '/10</div>';
+      var bWin = gl.bandit_winner || gl.top_bandit_arm || {};
       if (bWin.creative_id) {
         html += '<div style="padding:5px 8px;margin-bottom:8px;border-radius:6px;background:rgba(99,179,237,0.08);font-size:10px;color:#bfdbfe;">\ud83c\udfc6 Bandit Leader: ' + _gmEsc(bWin.creative_id) + ' (' + (bWin.composite_10 || '-') + '/10)</div>';
       }
       html += '<div style="font-size:11px;color:#cbd5e1;margin-bottom:4px;">Top World Lab Requests</div>';
-      var props = (gl.top_proposals || []).slice(0, 5);
+      var props = (gl.top_proposals || gl.world_lab_proposals || []).slice(0, 5);
       if (props.length === 0) html += '<div style="font-size:10px;color:#64748b;margin-bottom:8px;">No community proposals yet</div>';
       for (var pri = 0; pri < props.length; pri++){
         var pr = props[pri];
@@ -9149,7 +9150,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         html += '<button onclick="window.__cereGodMode._approveProposal(\'' + _gmEsc(prId) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\u2705 Approve</button></div>';
       }
       html += '<div style="font-size:11px;color:#cbd5e1;margin:8px 0 4px;">Mel Latest VLM Reflections</div>';
-      var crits = (gl.mel_vlm_critiques || []).slice(0, 3);
+      var crits = (gl.mel_vlm_critiques || gl.vlm_inner_voice_reflections || []).slice(0, 3);
       if (crits.length === 0) html += '<div style="font-size:10px;color:#64748b;">Awaiting next VLM reflection</div>';
       for (var vci = 0; vci < crits.length; vci++){
         html += '<div style="padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(167,139,250,0.08);font-size:10px;color:#ddd6fe;">' + _gmEsc(crits[vci].text || crits[vci]) + '</div>';
