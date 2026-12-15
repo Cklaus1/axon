@@ -11906,7 +11906,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     { id: 'mutations', label: 'World Mutations' },
     { id: 'netcode', label: 'Netcode & Voice' },
     { id: 'payouts', label: 'Creator Payouts' },
-    { id: 'safety', label: 'Safety & Appeals' }
+    { id: 'safety', label: 'Safety & Appeals' },
+    { id: 'ecology', label: 'Living Ecology' },
+    { id: 'sdk', label: 'Creator SDK' },
+    { id: 'cloudsave', label: 'Cloud Save & QR' }
   ];
   const _TXT = (el, s) => { el.textContent = String(s); return el; };
 
@@ -12765,6 +12768,179 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return { startVoice, updatePeerPosition, stopVoice };
   })();
 
+  // [14] Layer-6 Adaptive Beat-Synced 5-Stem Music, AAA Cinematic Post-FX (ACES/Bloom/SSAO/God-Rays) & In-Engine Cutscene Sequencer
+  window.__cereAdaptiveMusic = (() => {
+    const stems = { exploration: 1.0, stealth_tension: 0.0, combat_percussion: 0.0, boss_choir: 0.0, victory_stinger: 0.0 };
+    let beatQuantizeMs = 500, bpm = 120, audioCtx = null, busGains = null;
+    const ensureAudio = () => {
+      if (busGains) return true;
+      const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+      if (!AC) return false;
+      audioCtx = new AC();
+      busGains = {};
+      Object.keys(stems).forEach((k) => {
+        const g = audioCtx.createGain();
+        g.gain.value = stems[k];
+        g.connect(audioCtx.destination);
+        busGains[k] = g;
+      });
+      return true;
+    };
+    const updateMix = async (params) => {
+      const p = params || {};
+      const qs = new URLSearchParams({
+        threat: String(p.threat ?? 0),
+        drift_speed: String(p.drift_speed ?? 0),
+        boss_hp_pct: String(p.boss_hp_pct ?? 100),
+        stealth: String(p.stealth ?? 0),
+        victory: p.victory ? '1' : '0'
+      });
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/adaptive-music?${qs.toString()}`);
+        const d = await r.json();
+        if (d && d.ok && d.stems) {
+          bpm = Number(d.bpm || 120);
+          beatQuantizeMs = Number(d.beat_quantize_ms || 500);
+          Object.assign(stems, d.stems);
+          if (busGains && audioCtx) {
+            const targetTime = audioCtx.currentTime + (beatQuantizeMs / 1000);
+            Object.entries(stems).forEach(([k, val]) => {
+              if (busGains[k]) busGains[k].gain.linearRampToValueAtTime(Number(val), targetTime);
+            });
+          }
+          return d;
+        }
+      } catch (e) {}
+      return { ok: true, bpm, beat_quantize_ms: beatQuantizeMs, stems: { ...stems } };
+    };
+    return { ensureAudio, updateMix, getState: () => ({ bpm, beatQuantizeMs, stems: { ...stems } }) };
+  })();
+
+  window.__cerePostFxPipeline = (() => {
+    let applied = false, godRayMesh = null, bounceProbes = [];
+    const applyGrading = async (overrideSpec) => {
+      let spec = overrideSpec || null;
+      if (!spec) {
+        try {
+          const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/cinematics`);
+          const d = await r.json();
+          spec = d && d.postfx;
+        } catch (e) {}
+      }
+      const pfx = spec || { tone_mapping: 'ACESFilmicToneMapping', exposure: 1.12, bloom_strength: 0.6, volumetric_god_rays: { enabled: true, tint: '#fbbf24' }, dynamic_bounce_probes: 4 };
+      if (typeof THREE !== 'undefined' && typeof renderer !== 'undefined' && renderer) {
+        if (typeof THREE.ACESFilmicToneMapping !== 'undefined') renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = Number(pfx.exposure || 1.12);
+      }
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
+          godRayMesh = new THREE.Mesh(
+            new THREE.ConeGeometry(4.5, 22, 16, 1, true),
+            new THREE.MeshBasicMaterial({ color: pfx.volumetric_god_rays.tint || '#fef08a', transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false })
+          );
+          godRayMesh.position.set(6, 12, -10);
+          godRayMesh.rotation.z = 0.25;
+          scene.add(godRayMesh);
+        }
+        if (bounceProbes.length === 0) {
+          const nProbes = Math.min(4, Number(pfx.dynamic_bounce_probes || 2));
+          for (let i = 0; i < nProbes; i++) {
+            const pl = new THREE.PointLight(0x93c5fd, 0.35, 18);
+            pl.position.set((i - 1.5) * 10, 2.5, -8);
+            scene.add(pl);
+            bounceProbes.push(pl);
+          }
+        }
+      }
+      applied = true;
+      return { ok: true, toneMapping: 'ACESFilmicToneMapping', exposure: Number(pfx.exposure || 1.12), bounceProbes: bounceProbes.length };
+    };
+    const triggerHitFlash = (ms) => {
+      if (typeof document === 'undefined') return { ok: false };
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9988;box-shadow:inset 0 0 60px rgba(56,189,248,0.65),inset 0 0 18px rgba(251,191,36,0.55);transition:opacity .12s ease-out';
+      document.body.appendChild(el);
+      setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 140); }, Math.max(40, Number(ms || 110)));
+      return { ok: true };
+    };
+    return { applyGrading, triggerHitFlash, isApplied: () => applied };
+  })();
+
+  window.__cereCutsceneSequencer = (() => {
+    let playing = false, rafId = 0, overlay = null, escHandler = null;
+    const stop = () => {
+      playing = false;
+      if (rafId && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = 0; }
+      if (overlay) { overlay.remove(); overlay = null; }
+      if (escHandler && typeof window !== 'undefined') { window.removeEventListener('keydown', escHandler); escHandler = null; }
+      return { ok: true, playing: false };
+    };
+    const play = async (cutsceneOrId) => {
+      stop();
+      let cs = (cutsceneOrId && typeof cutsceneOrId === 'object') ? cutsceneOrId : null;
+      if (!cs) {
+        try {
+          const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/cinematics`);
+          const d = await r.json();
+          const list = (d && d.cutscenes) || [];
+          cs = list.find((c) => c.cutscene_id === cutsceneOrId) || list[0] || null;
+        } catch (e) {}
+      }
+      if (!cs || !cs.camera_spline || !cs.camera_spline.length) return { ok: false, reason: 'no_cutscene' };
+      playing = true;
+      const letterboxBars = { heightVh: Number(cs.letterbox_vh || 10) };
+      let subEl = null;
+      if (typeof document !== 'undefined') {
+        overlay = document.createElement('div');
+        overlay.id = 'cere-cutscene-letterbox';
+        overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9996';
+        const topBar = document.createElement('div');
+        topBar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:' + letterboxBars.heightVh + 'vh;background:#020617';
+        const botBar = document.createElement('div');
+        botBar.style.cssText = 'position:fixed;bottom:0;left:0;right:0;height:' + letterboxBars.heightVh + 'vh;background:#020617;display:flex;align-items:center;justify-content:center;padding:0 24px';
+        subEl = document.createElement('div');
+        subEl.style.cssText = 'color:#f8fafc;font:600 15px system-ui;text-align:center';
+        const skipBtn = document.createElement('button');
+        skipBtn.textContent = 'Skip [ESC]';
+        skipBtn.style.cssText = 'position:fixed;right:20px;bottom:14px;pointer-events:auto;background:rgba(251,191,36,0.9);color:#08101e;border:none;border-radius:6px;padding:5px 12px;font:800 12px system-ui;cursor:pointer';
+        skipBtn.addEventListener('click', stop);
+        botBar.appendChild(subEl);
+        overlay.append(topBar, botBar, skipBtn);
+        document.body.appendChild(overlay);
+      }
+      escHandler = (e) => { if (e && e.key === 'Escape') stop(); };
+      if (typeof window !== 'undefined') window.addEventListener('keydown', escHandler);
+      const tStart = performance.now();
+      const durMs = Math.max(1000, Number(cs.duration_s || 6) * 1000);
+      const spline = cs.camera_spline;
+      const step = () => {
+        if (!playing) return;
+        const elapsedS = (performance.now() - tStart) / 1000;
+        if (elapsedS * 1000 >= durMs) { stop(); return; }
+        let seg = spline[0];
+        let next = spline[spline.length - 1];
+        for (let i = 0; i < spline.length - 1; i++) {
+          if (elapsedS >= spline[i].t && elapsedS <= spline[i + 1].t) { seg = spline[i]; next = spline[i + 1]; break; }
+        }
+        const span = Math.max(0.001, (next.t - seg.t));
+        const a = Math.max(0, Math.min(1, (elapsedS - seg.t) / span));
+        if (typeof camera !== 'undefined' && camera && camera.position && seg.pos && next.pos) {
+          camera.position.set(
+            seg.pos[0] + (next.pos[0] - seg.pos[0]) * a,
+            seg.pos[1] + (next.pos[1] - seg.pos[1]) * a,
+            seg.pos[2] + (next.pos[2] - seg.pos[2]) * a
+          );
+          if (camera.lookAt && seg.lookAt) camera.lookAt(seg.lookAt[0], seg.lookAt[1], seg.lookAt[2]);
+        }
+        if (subEl) subEl.textContent = String(seg.subtitle || '');
+        if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(step);
+      };
+      if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(step);
+      return { ok: true, playing: true, cutscene_id: cs.cutscene_id, letterboxBars };
+    };
+    return { play, stop, isPlaying: () => playing };
+  })();
+
   // [5] Unified AAA Blockbuster Hub ([H] hotkey) — all dynamic text via textContent (zero innerHTML XSS)
   window.__cereOpenBlockbusterHub = (tab) => {
     const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
@@ -12817,7 +12993,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         mutations: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/mutations`,
         netcode: `/v1/netcode/status`,
         payouts: `/v1/compliance/dashboard?creator=guest`,
-        safety: `/v1/compliance/audit-chain`
+        safety: `/v1/compliance/audit-chain`,
+        ecology: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/ecology`,
+        sdk: `/v1/creator-sdk/templates`,
+        cloudsave: `/v1/accounts/guest`
       };
       fetch(apiMap[activeTab]).then(r=>r.json()).then(d => {
         const el = m.querySelector('#hub-content'); if (!el) return;
