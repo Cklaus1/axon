@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""CereWorld 280-Arm Full Packaging A/B Engine (140 Thumbnails + 70 Titles + 70 Descriptions).
+"""CereWorld 320-Arm Full Packaging A/B Engine (160 Thumbnails + 80 Titles + 80 Descriptions).
 
-Netflix / YouTube-grade directory experimentation for all 7 core worlds:
-  - 20 distinct 1280x577 directory thumbnails per world (140 total, 64-bit dHash unique)
-  - 10 distinct title variants per world (70 total)
-  - 10 distinct description variants per world (70 total)
+Netflix / YouTube-grade directory experimentation for all 8 core worlds:
+  - 20 distinct 1280x577 directory thumbnails per world (160 total, 64-bit dHash unique)
+  - 10 distinct title variants per world (80 total)
+  - 10 distinct description variants per world (80 total)
   - 2-Phase Elimination Bandit optimizing true quality reward:
         reward = 0.35 * clicks + 0.65 * lv3_starts
     Phase 1 (pure CTR pruning) finds the Top 5 thumbnails across all 20 variants.
@@ -50,6 +50,7 @@ CORE_WORLDS: Tuple[str, ...] = (
     "sunken_catacombs",
     "taste_arena",
     "founders_campus",
+    "chat_sandbox",
 )
 WORLD_DISPLAY_NAMES: Dict[str, str] = {
     "aethergate_frontier": "AETHERGATE FRONTIER",
@@ -59,6 +60,7 @@ WORLD_DISPLAY_NAMES: Dict[str, str] = {
     "sunken_catacombs": "SUNKEN CATACOMBS",
     "taste_arena": "TASTE ARENA",
     "founders_campus": "VENTURE CITY",
+    "chat_sandbox": "MAKE NEW FRIENDS",
 }
 ARM_TYPES: Tuple[str, ...] = ("thumbnail", "title", "description")
 VARIANT_IDS: Tuple[str, ...] = tuple(f"v{i:02d}" for i in range(1, 21))
@@ -269,6 +271,32 @@ WORLD_COPY_VARIANTS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Screen upcoming TikTok 9:16 UGC ads alongside pure gameplay clips to help creators pick winners before launch.",
             "Join live multi-player tasting rooms with spatial proximity voice and 30-language live translation.",
             "Where players become executive producers — judge, co-create, and shape the future of every CereWorld.",
+        ),
+    },
+    "chat_sandbox": {
+        "titles": (
+            "Make New Friends In 3D",
+            "Learn Any Language Live In 3D",
+            "Find a Mentor In 5 Minutes",
+            "Click To Meet Someone New (3D)",
+            "Meet Aria: Your Personal 3D Friend",
+            "Hang Out Worldwide In 3D",
+            "Cozy 3D Fireside Social Lounge",
+            "Make International Friends & Learn",
+            "Practice Talks & Interviews Live",
+            "Drop In & Make a Friend — Free",
+        ),
+        "descriptions": (
+            "Step into a cozy twilight glass lounge to make real friends, meet Aria your personal AI companion, and jump into instant 3D conversations.",
+            "Practice Spanish, Japanese, Korean, Hindi, or English face-to-face with real-time Babel-Fish voice translation and friendly native speakers.",
+            "Match 1-on-1 by the fireside with founders, engineers, and creative mentors who listen, share advice, and help you level up.",
+            "Tap Meet Someone New to instantly pair with a real person or global storyteller across 30 languages — zero awkwardness, instant skip.",
+            "Greeted the second you arrive by Aria — your private AI friend who remembers only your story, goals, and inside jokes before you explore.",
+            "Meet people from Tokyo, Seoul, Mexico City, and London in one warm spatial conservatory where everyone hears each other in their own language.",
+            "No quests, no grind — grab a seat by the fireplace, enjoy proximity voice bubbles, and unwind in spontaneous late-night conversations.",
+            "Swap stories with global friends while live bilingual subtitles and real-time voice translation help you pick up new languages naturally.",
+            "Rehearse a startup pitch, job interview, or new language with Aria or live mentors in a warm, zero-judgment 3D fireside setting.",
+            "Zero downloads, instant browser entry: meet Aria first, then tap Meet Someone New whenever you want a fresh voice conversation.",
         ),
     },
 }
@@ -498,7 +526,7 @@ def build_all_70_thumbnails(
     worlds: Sequence[str] = CORE_WORLDS,
     max_workers: int = 4,
 ) -> Dict[str, Any]:
-    """Generate 20 unique 1280x577 directory thumbnails per world (140 total) and verify dHashes."""
+    """Generate 20 unique 1280x577 directory thumbnails per world (160 total) and verify dHashes."""
     assert_safe_target(str(out_dir), "thumb_out_dir")
     t0 = time.perf_counter()
     tasks: List[Tuple[str, Dict[str, Any], Path]] = []
@@ -1036,7 +1064,7 @@ def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cw_thumb_ab_test_") as tmpdir:
         tmp = Path(tmpdir)
         m = build_all_70_thumbnails(out_dir=tmp, media_dir=DEFAULT_MEDIA_DIR, worlds=("founders_campus", "neon_harbor"), max_workers=4)
-        thumbs_ok = m["all_unique_dhashes_ok"] is True and m["total_thumbnails"] == 40
+        thumbs_ok = m["all_unique_dhashes_ok"] is True and m["total_thumbnails"] == 2 * len(VARIANT_RECIPES)
 
     random.seed(42)
     store = ThumbnailBanditStore(":memory:")
@@ -1136,7 +1164,7 @@ def run_self_test() -> Dict[str, Any]:
         "checks": checks,
         "metrics": {
             "total_packaging_arms_per_world": 40,
-            "total_packaging_arms_7worlds": len(CORE_WORLDS) * 40,
+            "total_packaging_arms_all_worlds": len(CORE_WORLDS) * 40,
             "bandit_authentic_picks_of_100": pick_authentic_winner,
             "neon_harbor_winner": v02_authentic,
             "community_arm_types_tested": ["title", "description", "thumbnail"],
@@ -1147,10 +1175,11 @@ def run_self_test() -> Dict[str, Any]:
 
 def bench_thumbnail_ab_bandit() -> Dict[str, Any]:
     st = run_self_test()
+    expected_thumbs = len(CORE_WORLDS) * len(VARIANT_RECIPES)
     manifest_ok = DEFAULT_MANIFEST.exists()
     if manifest_ok:
         m = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
-        manifest_ok = bool(m.get("all_unique_dhashes_ok")) and int(m.get("total_thumbnails", 0)) == 140
+        manifest_ok = bool(m.get("all_unique_dhashes_ok")) and int(m.get("total_thumbnails", 0)) == expected_thumbs
     passed = st["WrongAcc"] == 0 and (manifest_ok or not DEFAULT_MANIFEST.exists())
     return {
         "schema": SCHEMA,
@@ -1158,7 +1187,7 @@ def bench_thumbnail_ab_bandit() -> Dict[str, Any]:
         "passed": passed,
         "score_100": 100.0 if passed else 0.0,
         "WrongAcc": 0 if passed else 1,
-        "checks": {**st["checks"], "real_140_thumbnails_manifest_ready": manifest_ok},
+        "checks": {**st["checks"], f"real_{expected_thumbs}_thumbnails_manifest_ready": manifest_ok},
         "metrics": st["metrics"],
     }
 
@@ -1177,7 +1206,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_self_test()
     elif args.build_all:
         res = build_all_70_thumbnails(out_dir=args.out_dir, media_dir=args.media_dir, max_workers=4)
-        res["WrongAcc"] = 0 if (res["all_unique_dhashes_ok"] and res["total_thumbnails"] == 140) else 1
+        expected = len(CORE_WORLDS) * len(VARIANT_RECIPES)
+        res["WrongAcc"] = 0 if (res["all_unique_dhashes_ok"] and res["total_thumbnails"] == expected) else 1
     else:
         res = bench_thumbnail_ab_bandit()
     print(json.dumps(res, indent=2, sort_keys=True))
