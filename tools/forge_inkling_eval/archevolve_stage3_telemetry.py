@@ -467,10 +467,10 @@ def _pick_domain_for_paper(rec: Dict[str, Any]) -> str:
 
 
 def _render_rem_operator_source(rec: Dict[str, Any], domain: str) -> str:
-    pid = str(rec.get("paper_id") or "unknown")
-    exp_id = str(rec.get("experiment_id") or "rem")
+    pid = str(rec.get("paper_id") or "unknown").replace('"""', "'''")
+    exp_id = str(rec.get("experiment_id") or "rem").replace('"""', "'''")
     title = str(rec.get("title") or "").replace('"""', "'''")[:160]
-    code_url = str(rec.get("code_url") or "")
+    code_url = str(rec.get("code_url") or "").replace('"""', "'''")
     h = int.from_bytes(hashlib.sha256(f"{exp_id}:{pid}".encode("utf-8")).digest()[:4], "big")
     resid_alpha = round(0.45 + (h % 35) / 100.0, 2)
     hh_scale = round(0.18 + ((h >> 8) % 25) / 100.0, 2)

@@ -178,59 +178,6 @@ def ast_safety_check(source: str) -> None:
                 raise ValueError(f"Disallowed call in sandbox: {node.func.id}")
 
 
-def _find_leaf_candidate_source(source: str) -> Optional[str]:
-    """Return the source text of the most-derived class inheriting from TokenMixerContract.
-
-    If a class defined in the source inherits from another class defined in the same
-    source (a wrapper/derived subclass), skip the superclass and return the leaf's text.
-    Returns None if no suitable class is found.
-    """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return None
-
-    classes: Dict[str, ast.ClassDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            classes[node.name] = node
-
-    subclass_map: Dict[str, List[str]] = {name: [] for name in classes}
-    for name, node in classes.items():
-        for base in node.bases:
-            if isinstance(base, ast.Name) and base.id in classes:
-                subclass_map[base.id].append(name)
-
-    candidate_roots = {"CandidateOperator", "TokenMixerContract", "StateUpdateContract", "ResidualRouterContract"}
-    root_classes = [n for n, node in classes.items() if any(isinstance(b, ast.Name) and b.id in candidate_roots for b in node.bases)]
-    if not root_classes:
-        return None
-
-    def is_leaf(name: str) -> bool:
-        return len(subclass_map.get(name, [])) == 0
-
-    leaf_candidates: List[str] = []
-    for root in root_classes:
-        stack = [root]
-        while stack:
-            cur = stack.pop()
-            if is_leaf(cur):
-                leaf_candidates.append(cur)
-            else:
-                stack.extend(subclass_map[cur])
-
-    if not leaf_candidates:
-        return None
-
-    if len(leaf_candidates) == 1:
-        leaf_name = leaf_candidates[0]
-    else:
-        leaf_name = sorted(leaf_candidates, key=lambda n: len(n))[0]
-
-    node = classes[leaf_name]
-    return ast.get_source_segment(source, node)
-
-
 def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str]:
     ast_safety_check(source)
     sha = canonical_source_sha256(source)
@@ -2222,14 +2169,13 @@ def run_evolution(
             cap = s1["ctrl_delta"]
             iso = s1["iso_score"]
         else:
-            rsi_d_model, rsi_steps, _ = _escalate_for_domain(eval_domain)
             s1 = eval_operator_rsi_domain(
                 eval_domain,
                 cls,
                 device=device,
-                d_model=rsi_d_model,
+                d_model=s1_d_model,
                 n_layers=2,
-                steps=rsi_steps,
+                steps=s1_steps,
                 lr=3e-3,
                 seed=seed,
                 sigreg_fn=compute_sigreg_loss,
