@@ -547,6 +547,69 @@ def load_superopt_research_hints(
     return res[:500]
 
 
+CONTENT_OPT_AVX512_TICKETS: tuple[dict[str, Any], ...] = (
+    {
+        "ticket_id": "householder_rot_avx512",
+        "target": "householder_rot_avx512",
+        "kernel": "householder_rot_int4",
+        "status": "pending",
+        "source": "content_opt_bench",
+        "hint": "Fused AVX-512 orthogonal Householder reflection (d - 2*(d.v)*v) before group-32 INT4 quant",
+    },
+    {
+        "ticket_id": "mxfp4_block32_pack_avx512",
+        "target": "mxfp4_block32_pack_avx512",
+        "kernel": "mxfp4_e2m1_block32",
+        "status": "pending",
+        "source": "content_opt_bench",
+        "hint": "AVX-512 block-32 E8M0 shared-exponent scale + nibble packing for FP4 E2M1",
+    },
+    {
+        "ticket_id": "gorilla_xor_transpose_avx512",
+        "target": "gorilla_xor_transpose_avx512",
+        "kernel": "gorilla_xor_delta_zstd",
+        "status": "pending",
+        "source": "content_opt_bench",
+        "hint": "AVX-512 float32 XOR delta + 4-lane byte-plane transpose for telemetry compression",
+    },
+    {
+        "ticket_id": "dsv41_sqrtsoftplus_mish_avx512",
+        "target": "dsv41_sqrtsoftplus_mish_avx512",
+        "kernel": "dsv41_sqrtsoftplus_gate",
+        "status": "pending",
+        "source": "archevolve_dsv41",
+        "hint": "Vectorized AVX-512 sqrt(softplus(x)) and Mish activation fused residual gate",
+    },
+)
+
+
+def ensure_content_opt_avx512_lowering_tickets(
+    queue_path: Path = Path("/var/lib/axon-forge/telemetry/native_kernel_lowering_queue.jsonl"),
+) -> int:
+    """Idempotently seed frontier ContentOptBench/DeepSeek-V4.1 AVX-512 lowering tickets."""
+    existing_ids: set[str] = set()
+    if queue_path.is_file():
+        for ln in queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    tid = str(obj.get("ticket_id") or obj.get("target") or "")
+                    if tid:
+                        existing_ids.add(tid)
+            except json.JSONDecodeError:
+                continue
+    to_add = [t for t in CONTENT_OPT_AVX512_TICKETS if t["ticket_id"] not in existing_ids]
+    if not to_add:
+        return 0
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    with queue_path.open("a", encoding="utf-8") as fh:
+        for row in to_add:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    return len(to_add)
+
+
 def build_micode_prompt(
     ticket: dict[str, Any], rel_path: str, research_hints: str | None = None
 ) -> str:
@@ -1230,8 +1293,9 @@ def process_single_ticket(
             record["error"] = str(wt_res.get("stderr") or "")[-300:]
             return record
 
-        # Invoke $0 local micode exec with tight single-file prompt and hard timeout.
+        # Invoke $0 local micode exec with tight single-file prompt, multi-turn Rust check repair, and hard timeout.
         prompt = build_micode_prompt(ticket, rel_path, research_hints=load_superopt_research_hints())
+        verify_cmd_str = f"cargo check -p {crate}" if crate else "cargo check"
         micode_argv = [
             "micode",
             "exec",
@@ -1243,6 +1307,10 @@ def process_single_ticket(
             "low",
             "--model",
             "cereworld",
+            "--verify-cmd",
+            verify_cmd_str,
+            "--max-verify-retries",
+            "4",
             "--",
             prompt,
         ]
@@ -2044,6 +2112,61 @@ class _SuperoptPRFactorySelfTest(unittest.TestCase):
             self.assertEqual(len(rlvr_rows), 2)
             self.assertTrue(any(r.get("accepted") is False for r in rlvr_rows))
 
+    def test_micode_verify_retries_and_avx512_seeding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr_factory_avx512_") as td_s:
+            td = Path(td_s)
+            q_path = td / "native_kernel_lowering_queue.jsonl"
+            added1 = ensure_content_opt_avx512_lowering_tickets(q_path)
+            added2 = ensure_content_opt_avx512_lowering_tickets(q_path)
+            self.assertEqual(added1, 4)
+            self.assertEqual(added2, 0)
+            hints = load_superopt_research_hints(
+                research_path=td / "missing.json",
+                lowering_path=q_path,
+            )
+            self.assertIn("lower:householder_rot_avx512", hints)
+
+            repo, baseline, tickets_file = self._make_fake_axon_repo(td)
+            seen_micode_argv: list[list[str]] = []
+
+            def capture_runner(
+                argv: list[str],
+                *,
+                cwd: str | Path | None = None,
+                timeout: int = 240,
+                env: dict[str, str] | None = None,
+            ) -> CmdResult:
+                if argv[:2] == ["systemctl", "is-active"]:
+                    return {"ok": True, "rc": 0, "stdout": "active\n", "stderr": "", "wall_s": 0.01}
+                if argv[0] == "git" and "fetch" in argv:
+                    return {"ok": True, "rc": 0, "stdout": "", "stderr": "", "wall_s": 0.01}
+                if argv[0] == "git":
+                    return default_runner(argv, cwd=cwd, timeout=timeout, env=env)
+                if argv[0] == "micode":
+                    seen_micode_argv.append(list(argv))
+                    return {"ok": True, "rc": 0, "stdout": "no-op", "stderr": "", "wall_s": 0.1}
+                return {"ok": True, "rc": 0, "stdout": "", "stderr": "", "wall_s": 0.01}
+
+            run_factory(
+                apply=True,
+                max_tickets=1,
+                tickets_path=tickets_file,
+                state_path=td / "state.json",
+                ledger_path=td / "ledger.jsonl",
+                baseline_path=baseline,
+                axon_repo=repo,
+                dev_events_path=td / "events.jsonl",
+                runner=capture_runner,
+                cere_math_pregate=False,
+                oracle_teacher_enabled=False,
+            )
+            self.assertEqual(len(seen_micode_argv), 1)
+            argv = seen_micode_argv[0]
+            self.assertIn("--verify-cmd", argv)
+            self.assertIn("--max-verify-retries", argv)
+            idx = argv.index("--max-verify-retries")
+            self.assertEqual(argv[idx + 1], "4")
+
 
 def run_self_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SuperoptPRFactorySelfTest)
@@ -2087,6 +2210,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_tests()
 
+    ensure_content_opt_avx512_lowering_tickets()
     apply_mode = bool(args.apply) and not bool(args.dry_run)
     result = run_factory(
         apply=apply_mode,
