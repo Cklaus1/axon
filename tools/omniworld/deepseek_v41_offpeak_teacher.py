@@ -17,6 +17,22 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+# Support both direct script execution (this file's directory on sys.path) and package
+# import (tools.omniworld.deepseek_v41_offpeak_teacher). If the sibling tiered-runtime
+# module or its numpy dependency is unavailable, fall back to None so the harness
+# degrades gracefully rather than failing at import time.
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+try:
+    try:
+        from .deepseek_v41_tiered_runtime import plan_3tier_placement  # type: ignore[attr-defined]
+    except ImportError:
+        from deepseek_v41_tiered_runtime import plan_3tier_placement  # noqa: F401
+except Exception:  # numpy / import failure -> safe fallback
+    plan_3tier_placement = None  # type: ignore[assignment]
+
 
 def inspect_host_headroom(model_dir: Path) -> dict[str, Any]:
     """Read system headroom and recommend safe backend for model execution."""
@@ -69,7 +85,27 @@ def inspect_host_headroom(model_dir: Path) -> dict[str, Any]:
     else:
         result["safe_to_execute"] = False
         result["recommended_backend"] = "queue_only_insufficient_ram"
-    
+
+    # Attach a concise 3-tier placement summary when the planner is available and a
+    # config.json exists. Non-fatal: preserve all existing keys/guards on any failure.
+    if plan_3tier_placement is not None and config_path.exists():
+        try:
+            _plan = plan_3tier_placement(model_dir)
+            _pl = _plan.get("placement", {})
+            _fp = _plan.get("footprints_gb", {})
+            _hr = _plan.get("host_headroom_gb", {})
+            _b32 = _plan.get("batch_throughput_curve", {}).get("B=32", {})
+            result["tiered_placement"] = {
+                "tier0_nvme_engram_gb": _fp.get("tier0_nvme_engram_gb"),
+                "tier1_vram_hot_experts_per_layer": _pl.get("tier1_vram_hot_experts_per_layer"),
+                "tier2_ram_cold_experts_per_layer": _pl.get("tier2_ram_cold_experts_per_layer"),
+                "est_zipf_vram_hit_rate": _pl.get("est_zipf_vram_hit_rate"),
+                "safe_to_stage_engram": _hr.get("safe_to_stage_engram"),
+                "b32_agg_tok_s": _b32.get("agg_tok_s"),
+            }
+        except Exception:
+            pass
+
     return result
 
 
@@ -357,11 +393,41 @@ def self_test() -> dict:
         assert reject_result["written"] == False
         assert not sft_out2.exists()
         assert not dpo_out2.exists()
-        
+
+        # Test 6: tiered_placement summary attached when config.json exists
+        (model_dir / "config.json").write_text(
+            json.dumps({
+                "model_type": "deepseek_v41",
+                "text_config": {
+                    "num_hidden_layers": 40,
+                    "n_routed_experts": 384,
+                    "num_experts_per_tok": 6,
+                    "hidden_size": 5120,
+                    "moe_intermediate_size": 2304,
+                },
+            }),
+            encoding="utf-8",
+        )
+        headroom_with_cfg = inspect_host_headroom(model_dir)
+        assert headroom_with_cfg["config_json_exists"] is True
+        if plan_3tier_placement is not None:
+            tp = headroom_with_cfg.get("tiered_placement")
+            assert isinstance(tp, dict), "Expected tiered_placement summary dict"
+            for req_key in (
+                "tier0_nvme_engram_gb",
+                "tier1_vram_hot_experts_per_layer",
+                "tier2_ram_cold_experts_per_layer",
+                "est_zipf_vram_hit_rate",
+                "safe_to_stage_engram",
+                "b32_agg_tok_s",
+            ):
+                assert req_key in tp, f"Missing tiered_placement key: {req_key}"
+
         return {
             "status": "pass",
-            "tests_run": 5,
+            "tests_run": 6,
             "headroom_check": headroom["recommended_backend"],
+            "tiered_placement_available": plan_3tier_placement is not None,
             "queue_tasks_harvested": len(queue_tasks),
         }
 
