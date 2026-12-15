@@ -8744,6 +8744,29 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(404, "application/json", b'{"error":"analytics_not_found"}')
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"analytics: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/archevolve/runtime-snapshot":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_archevolve_layer3_runtime import get_live_runtime_snapshot  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _wid = _qs.get("world", ["neon_harbor"])[0]
+                    _include_bench = _qs.get("include_bench", ["0"])[0] == "1"
+                    _out: dict[str, Any] = {"ok": True, "snapshot": get_live_runtime_snapshot(world_id=_wid)}
+                    if _include_bench:
+                        from cereworld_human_tom_mind_core import bench_human_tom_mind_core  # type: ignore[import-not-found]
+                        from cereworld_archevolve_layer2_critics import bench_layer2_critics  # type: ignore[import-not-found]
+                        from cereworld_archevolve_sensory_slots import bench_layer1_sensory_slots  # type: ignore[import-not-found]
+                        from cereworld_archevolve_layer3_runtime import bench_layer3_runtime  # type: ignore[import-not-found]
+                        _out["bench"] = {
+                            "human_tom_mind_core": bench_human_tom_mind_core(),
+                            "layer1_sensory_slots": bench_layer1_sensory_slots(),
+                            "layer2_critics": bench_layer2_critics(),
+                            "layer3_runtime": bench_layer3_runtime(),
+                        }
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"archevolve/runtime-snapshot: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cyber/status":
                 try:
                     _ensure_omniworld_path()
@@ -9420,6 +9443,34 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_receipt).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"analytics/ingest: {exc}"}).encode("utf-8"))
+                return
+
+            if self.path == "/v1/cereworld/archevolve/sensory-review":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_archevolve_sensory_slots import score_world_diff_with_sensory_slots  # type: ignore[import-not-found]
+                    _wid = str(data.get("world_id", "neon_harbor"))
+                    _frames = data.get("flight_frames") or []
+                    _diff = data.get("diff_features") or []
+                    _hist = data.get("obs_history") or None
+                    _review = score_world_diff_with_sensory_slots(
+                        _wid,
+                        _frames,
+                        _diff,
+                        _hist,
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "review": _review}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"archevolve/sensory-review: {exc}"}).encode("utf-8"))
                 return
 
             if self.path in (
