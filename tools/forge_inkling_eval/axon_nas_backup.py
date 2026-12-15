@@ -691,6 +691,35 @@ def run_incremental_backup(
             files_skipped += 1
             continue
 
+        # Crash-resumable fast path: previous backup manifest is absent (e.g. the
+        # cold backup was interrupted before writing backup_manifest.json) but the
+        # destination file already exists with matching size and an mtime no older
+        # than the source. Treat it as already uploaded on the NAS and skip re-copy
+        # over CIFS.
+        if not is_sq and prev is None and dst.is_file():
+            try:
+                dst_st = dst.stat()
+            except OSError as exc:
+                errors.append(f"stat failed {dst}: {exc}")
+                continue
+            if (
+                int(dst_st.st_size) == int(st.st_size)
+                and float(dst_st.st_mtime) >= float(st.st_mtime) - 2.0
+            ):
+                new_files[src_str] = {
+                    "src": src_str,
+                    "rel_dst": rel_dst,
+                    "size": int(st.st_size),
+                    "mtime_ns": int(st.st_mtime_ns),
+                    "wal_size": 0,
+                    "wal_mtime_ns": 0,
+                    "sha256": "",
+                    "kind": "file",
+                    "resumed": True,
+                }
+                files_skipped += 1
+                continue
+
         if dry_run:
             files_copied += 1
             new_files[src_str] = {
@@ -909,6 +938,42 @@ def run_self_test() -> Dict[str, Any]:
             raise AssertionError("assert_mount_ready failed to reject non-mountpoint")
         except RuntimeError:
             pass
+
+    # 3. Crash-resumable skip: backup_manifest.json absent, but non-SQLite dest already exists
+    with tempfile.TemporaryDirectory(prefix="axon_nas_resume_test_") as td2:
+        root2 = Path(td2)
+        src_dir2 = root2 / "host_data"
+        bkp_root2 = root2 / "nas_backup"
+        src_dir2.mkdir()
+
+        # Create source file
+        src_file = src_dir2 / "resume.dat"
+        src_file.write_bytes(b"resume-payload\n")
+
+        # Create destination file (simulating interrupted upload)
+        rel_dst = _rel_storage_path(src_file)
+        dst_file = bkp_root2 / rel_dst
+        dst_file.parent.mkdir(parents=True)
+        dst_file.write_bytes(b"resume-payload\n")
+
+        # Run backup: should skip the file (crash-resumable)
+        r_resume = run_incremental_backup(
+            backup_root=bkp_root2,
+            mount_root=root2,
+            allow_nonmount=True,
+            repos=[],
+            mirror_dirs=[src_dir2],
+            extra_files=[],
+        )
+        assert r_resume["ok"], f"resume test failed: {r_resume}"
+        assert r_resume["stats"]["files_copied"] == 0, f"expected 0 copied, got {r_resume['stats']}"
+        assert r_resume["stats"]["files_skipped_unchanged"] >= 1, f"expected >=1 skipped, got {r_resume['stats']}"
+        assert (bkp_root2 / "backup_manifest.json").is_file(), "backup_manifest.json should be written"
+
+        # Verify the manifest entry has resumed=True
+        manifest_doc = json.loads((bkp_root2 / "backup_manifest.json").read_text(encoding="utf-8"))
+        file_meta = manifest_doc.get("files", {}).get(str(src_file), {})
+        assert file_meta.get("resumed") is True, f"expected resumed=True, got {file_meta}"
 
     return {
         "self_test": "pass",
