@@ -374,13 +374,13 @@ def main() -> int:
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--query", type=str, default="")
     ap.add_argument("--domain", type=str, default="")
-    ap.add_argument("--dpo-path", type=Path, default=Path("micode_coding_dpo.jsonl"))
-    ap.add_argument("--sft-path", type=Path, default=Path("micode_coding_sft.jsonl"))
+    ap.add_argument("--dpo-path", type=Path, default=Path("/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.jsonl"))
+    ap.add_argument("--sft-path", type=Path, default=Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl"))
     ap.add_argument(
         "--index-path", type=Path,
         default=Path("/var/lib/axon-forge/kg/episodic_failure_fix_index.json"),
     )
-    ap.add_argument("--receipts-path", type=Path, default=Path("micode_run_receipts.jsonl"))
+    ap.add_argument("--receipts-path", type=Path, default=Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl"))
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 

@@ -31,6 +31,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_USER_AGENT = "AxonTheoremProofPipeline/1.0 (+https://github.com/axon-research)"
 THEOREM_KINDS = ("theorem", "lemma", "proposition", "corollary")
+THEOREM_SHORTHAND_KINDS = {
+    "thm": "theorem",
+    "lem": "lemma",
+    "prop": "proposition",
+    "cor": "corollary",
+}
 TECHNIQUE_TERMS: Tuple[Tuple[str, str], ...] = (
     ("induction", r"\binduction\b|\bmathbf\{induction}\b|\binductive\b"),
     ("cauchy-schwarz", r"\bcauchy[- ]schwarz\b|\bcauchy-bunyakovsky\b|\bcauchy bunya\b"),
@@ -125,10 +131,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _iter_balanced_env(tex_text: str, env: str) -> Iterable[Tuple[str, int, int]]:
     """Yield balanced `(body, body_start, env_end)` spans for `\\begin{env}...\\end{env}`."""
-    token_re = re.compile(
-        r"\\(begin|end)\{" + re.escape(env) + r"\}",
-        re.I,
-    )
+    if env == "proof":
+        token_re = re.compile(r"\\(begin|end)\{(?:proof|IEEEproof)\}", re.I)
+    else:
+        token_re = re.compile(
+            r"\\(begin|end)\{" + re.escape(env) + r"\}",
+            re.I,
+        )
     depth = 0
     body_start = -1
     for m in token_re.finditer(tex_text):
@@ -260,22 +269,25 @@ def parse_latex_theorems(
     out: List[Dict[str, Any]] = []
     if not tex_text:
         return out
-    spans: List[Tuple[str, int, int]] = []
+    spans: List[Tuple[str, int, int, str]] = []
     for kind in THEOREM_KINDS:
-        spans.extend(_iter_balanced_env(tex_text, kind))
+        spans.extend((body, body_start, body_end, kind) for body, body_start, body_end in _iter_balanced_env(tex_text, kind))
+    for shorthand, kind in THEOREM_SHORTHAND_KINDS.items():
+        spans.extend((body, body_start, body_end, kind) for body, body_start, body_end in _iter_balanced_env(tex_text, shorthand))
     spans.sort(key=lambda item: item[1])
     paper_slug = _slug(paper_id)
     counters: Dict[str, int] = {}
-    for body, body_start, body_end in spans:
+    for body, body_start, body_end, kind_norm in spans:
         title, label, statement = _extract_title_label(body)
         proof_body = ""
         tail_prefix = tex_text[body_end: body_end + 250]
-        pm = re.match(r"(?:\s|%[^\n]*\n)*\\begin\{proof\}", tail_prefix, re.I)
+        pm = re.match(r"(?:\s|%[^\n]*\n)*\\begin\{(?:proof|IEEEproof)\}", tail_prefix, re.I)
         if pm:
-            proof_span = next(iter(_iter_balanced_env(tex_text[body_end: body_end + 12000], "proof")), None)
+            proof_env = "proof" if re.fullmatch(r"proof", pm.group(0), re.I) else pm.group(0).split("{", 1)[1][:-1]
+            proof_span = next(iter(_iter_balanced_env(tex_text[body_end: body_end + 12000], proof_env)), None)
             if proof_span:
                 proof_body = proof_span[0]
-        kind_norm = next((k for k in THEOREM_KINDS if re.search(r"\\begin\{" + k + r"\}", tex_text[max(0, body_start - 40): body_start + 40], re.I)), "theorem")
+        kind_norm = kind_norm or "theorem"
         hypotheses, conclusion = _split_statement(statement)
         techniques = _extract_techniques(f"{statement} {proof_body}")
         uses_labels = _extract_uses_labels(proof_body)
@@ -652,6 +664,7 @@ def emit_lean4_library_and_queue(
         lean_file = lean_dir / filename
         text = _lean_formalization_skeleton(thm)
         thm["lean4_file"] = str(lean_file)
+        _atomic_write_text(lean_file, text)
         if _contains_cheat_tokens(text):
             thm["lean4_status"] = "formalization_queued"
         elif lean_bin is not None:
@@ -664,7 +677,6 @@ def emit_lean4_library_and_queue(
             thm["lean4_status"] = "formalization_queued"
         if thm["lean4_status"] == "verified_lean4":
             verified += 1
-        _atomic_write_text(lean_file, text)
         task = {
             "schema": "cere.math.theorem_formalization_task/1",
             "theorem_id": thm.get("theorem_id", ""),
@@ -706,8 +718,16 @@ def _select_math_papers(research_tkg_path: Path, max_papers: int) -> List[Dict[s
         rows = conn.execute(
             """SELECT paper_id, published, title, priority_score, tracks_json, domains_json
                FROM papers
-               WHERE tracks_json LIKE '%\"math\"%' OR domains_json LIKE '%\"formal_prover\"%'
-               ORDER BY hf_upvotes DESC, priority_score DESC
+               WHERE arxiv_id != ''
+                 AND (lower(summary) LIKE '%we prove%'
+                   OR lower(summary) LIKE '%we establish%'
+                   OR lower(summary) LIKE '%theorem%'
+                   OR lower(summary) LIKE '%lemma%'
+                   OR lower(summary) LIKE '%convergence rate%'
+                   OR lower(domains_json) LIKE '%formal_prover%')
+               ORDER BY (CASE WHEN lower(summary) LIKE '%we prove%' OR lower(summary) LIKE '%we establish%' THEN 1 ELSE 0 END) DESC,
+                        priority_score DESC,
+                        hf_upvotes DESC
                LIMIT ?""",
             (int(max_papers),),
         ).fetchall()
@@ -768,10 +788,6 @@ def run_theorem_pipeline(
             time.sleep(float(sleep_s))
     existing = _read_existing_theorems(theorem_tkg_local)
     all_thms = _merge_theorems(existing, new_theorems)
-    local_summary = build_theorem_tkg(all_thms, theorem_tkg_local)
-    nas_summary = None
-    if theorem_tkg_nas is not None:
-        nas_summary = build_theorem_tkg(all_thms, theorem_tkg_nas)
     layer2 = emit_lean4_library_and_queue(
         all_thms,
         lean_dir=lean_dir,
@@ -779,10 +795,8 @@ def run_theorem_pipeline(
         max_emit=max_lean_emit,
         verify_with_lean=True,
     )
-    # Rebuild local TKG after Layer 2 has stamped lean4_status/file fields.
     local_summary = build_theorem_tkg(all_thms, theorem_tkg_local)
-    if theorem_tkg_nas is not None:
-        nas_summary = build_theorem_tkg(all_thms, theorem_tkg_nas)
+    nas_summary = build_theorem_tkg(all_thms, theorem_tkg_nas) if theorem_tkg_nas is not None else None
     return {
         "ok": True,
         "selected_paper_count": len(papers),
@@ -899,11 +913,11 @@ This follows from Lemma~\ref{lem:aux} and \eqref{eq:last}.
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="2-Layer Math Proof Pipeline")
     ap.add_argument("--self-test", action="store_true", help="run hermetic CPU-only self-test")
-    ap.add_argument("--research-tkg", type=Path, default=Path("research_tkg.sqlite"))
-    ap.add_argument("--theorem-tkg", type=Path, default=Path("theorem_tkg.sqlite"))
-    ap.add_argument("--nas-theorem-tkg", type=Path, default=None)
-    ap.add_argument("--lean-dir", type=Path, default=Path("lean_artifacts"))
-    ap.add_argument("--queue-path", type=Path, default=Path("cere_math_rsi_queue.jsonl"))
+    ap.add_argument("--research-tkg", type=Path, default=Path("/var/lib/axon-forge/kg/research_tkg.sqlite"))
+    ap.add_argument("--theorem-tkg", type=Path, default=Path("/var/lib/axon-forge/kg/theorem_tkg.sqlite"))
+    ap.add_argument("--nas-theorem-tkg", type=Path, default=Path("/mnt/nas/AI-Dev/research/daily_papers/theorem_tkg.sqlite"))
+    ap.add_argument("--lean-dir", type=Path, default=Path("/var/lib/axon-forge/lean_theorems"))
+    ap.add_argument("--queue-path", type=Path, default=Path("/var/lib/axon-forge/telemetry/cere_math_theorem_queue.jsonl"))
     ap.add_argument("--max-papers", type=int, default=15)
     ap.add_argument("--sleep-s", type=float, default=1.5)
     ap.add_argument("--max-lean-emit", type=int, default=25)

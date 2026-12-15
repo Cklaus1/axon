@@ -2738,6 +2738,20 @@ def run_micode_first(
         _boost_block, repo_tkg_boost_hits, _boost_ms = _query_federated_repo_tkg_boost(repo, prompt)
         if _boost_block:
             super_tkg_block = super_tkg_block + "\n" + _boost_block if super_tkg_block else _boost_block
+    episodic_fix_hits = 0
+    episodic_fix_ms = 0.0
+    ep_block = ""
+    if eff_enable_tkg and forge_dir == DEFAULT_FORGE_DIR:
+        try:
+            from episodic_memory_retriever import query_episodic_fixes
+
+            ep_block, ep_hits, ep_ms, _ = query_episodic_fixes(prompt, domain=domain, top_k=2, min_sim=0.30)
+            episodic_fix_hits = int(ep_hits)
+            episodic_fix_ms = round(float(ep_ms), 3)
+        except Exception:
+            ep_block = ""
+            episodic_fix_hits = 0
+            episodic_fix_ms = 0.0
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if eff_enable_prescreen else ''
     impact_hint = _build_ast_impact_cone_hint(repo, files) if eff_enable_prescreen else ''
     dreamer_warn = ""
@@ -2757,7 +2771,7 @@ def run_micode_first(
             "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
             "coding_dreamer": _cd_meta,
         }
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
+    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -3137,6 +3151,8 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+            "episodic_fix_hits": int(episodic_fix_hits),
+            "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
@@ -3163,6 +3179,8 @@ def run_micode_first(
             "coding_super_tkg_hits": int(super_tkg_hits),
             "coding_super_tkg_ms": float(super_tkg_ms),
             "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+            "episodic_fix_hits": int(episodic_fix_hits),
+            "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
@@ -3220,6 +3238,8 @@ def run_micode_first(
         "dpo_sidecar_latency_ms": round(dpo_ms, 2),
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
+        "episodic_fix_hits": int(episodic_fix_hits),
+        "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
@@ -3247,6 +3267,8 @@ def run_micode_first(
         "coding_super_tkg_hits": int(super_tkg_hits),
         "coding_super_tkg_ms": float(super_tkg_ms),
         "repo_tkg_boost_hits": int(repo_tkg_boost_hits),
+        "episodic_fix_hits": int(episodic_fix_hits),
+        "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
