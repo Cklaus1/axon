@@ -993,6 +993,28 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 14. cinematic_trailer_growth_kit (10 image ads + real MP4 trailers)
+    try:
+        from cereworld_cinematic_trailer_creator import bench_cinematic_trailer_kit
+        kit_res = bench_cinematic_trailer_kit()
+        passed = bool(kit_res.get("passed") or kit_res.get("pass") or kit_res.get("WrongAcc", 1) == 0)
+        targets["cinematic_trailer_growth_kit"] = {
+            "worlds_passed": 6 if passed else 0,
+            "score_100": float(kit_res.get("score_100") or (100.0 if passed else 0.0)),
+            "status": "PASS" if passed else "FAIL",
+            "counts": kit_res.get("counts") or {},
+            "checks": kit_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["cinematic_trailer_growth_kit"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "counts": {},
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -1187,6 +1209,8 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, core_worlds: {t_data.get('core_worlds')}, mel_personas: {t_data.get('mel_personas')}, nps: {t_data.get('overall_nps')}, venture_city: {t_data.get('venture_city_score_100')}"
             elif t_name == "world_lab_cocreation":
                 detail = f"score: {t_data.get('score_100')}, worlds_seeded: {len(t_data.get('worlds_seeded') or [])}, co_creator_points: {t_data.get('cocreator_points_verified')}"
+            elif t_name == "cinematic_trailer_growth_kit":
+                detail = f"score: {t_data.get('score_100')}, ads: {t_data.get('counts', {}).get('ads', '?')}, trailers: {t_data.get('counts', {}).get('trailers', '?')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1375,6 +1399,7 @@ def _run_self_test(out_dir: Path) -> int:
         "founders_campus_3d_conf",
         "onboarding_funnel_l1_to_l3",
         "world_lab_cocreation",
+        "cinematic_trailer_growth_kit",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1391,6 +1416,8 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["onboarding_funnel_l1_to_l3"]["status"] == "PASS"
     assert remediation["world_lab_cocreation"]["score_100"] == 100.0
     assert remediation["world_lab_cocreation"]["status"] == "PASS"
+    assert remediation["cinematic_trailer_growth_kit"]["score_100"] == 100.0
+    assert remediation["cinematic_trailer_growth_kit"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,

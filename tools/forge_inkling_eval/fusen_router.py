@@ -8915,6 +8915,18 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "lab": snap}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"lab/snapshot: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/growth-kit":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_cinematic_trailer_creator import DEFAULT_MANIFEST, verify_growth_kit  # type: ignore[import-not-found]
+                    if DEFAULT_MANIFEST.exists():
+                        manifest = json.loads(DEFAULT_MANIFEST.read_text("utf-8"))
+                    else:
+                        manifest = {}
+                    verification = verify_growth_kit()
+                    self._send(200, "application/json", json.dumps({"ok": True, "verification": verification, "manifest": manifest}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"growth-kit: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
