@@ -67,7 +67,7 @@ VARIANT_IDS: Tuple[str, ...] = tuple(f"v{i:02d}" for i in range(1, 21))
 VARIANT_RECIPES: Tuple[Dict[str, Any], ...] = (
     {"id": "v01", "hook": "LIVE VISTA", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.04, "color": 1.05, "bright": 1.00, "accent": (56, 189, 248), "corner": "tl", "archetype": "framing_hook"},
     {"id": "v02", "hook": "LIVING NPCS", "crop": (0.08, 0.02, 0.96, 0.94), "contrast": 1.12, "color": 1.15, "bright": 1.04, "accent": (52, 211, 153), "corner": "tr", "archetype": "framing_hook"},
-    {"id": "v03", "hook": "60FPS ACTION", "crop": (0.02, 0.08, 0.90, 0.98), "contrast": 1.18, "color": 1.22, "bright": 0.96, "accent": (249, 115, 22), "corner": "bl", "archetype": "framing_hook"},
+    {"id": "v03", "hook": "REAL IN-ENGINE 3D", "crop": (0.02, 0.08, 0.90, 0.98), "contrast": 1.18, "color": 1.22, "bright": 0.96, "accent": (249, 115, 22), "corner": "bl", "archetype": "honest_in_engine"},
     {"id": "v04", "hook": "30-LANG VOICE", "crop": (0.12, 0.06, 0.98, 0.92), "contrast": 1.08, "color": 1.10, "bright": 1.06, "accent": (45, 212, 191), "corner": "br", "archetype": "framing_hook"},
     {"id": "v05", "hook": "WORLD LAB", "crop": (0.00, 0.10, 0.86, 0.96), "contrast": 1.15, "color": 0.92, "bright": 1.02, "accent": (244, 114, 182), "corner": "tl", "archetype": "framing_hook"},
     {"id": "v06", "hook": "GOD MODE", "crop": (0.14, 0.00, 1.00, 0.86), "contrast": 1.22, "color": 1.18, "bright": 0.94, "accent": (129, 140, 248), "corner": "tr", "archetype": "framing_hook"},
@@ -324,9 +324,18 @@ def render_thumbnail_variant(
     """Render one 1280x577 directory thumbnail variant with unique crop, grade, and archetype layout."""
     assert_safe_target(str(out_path), "thumb_variant")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    im = _load_source_thumb(world_id, media_dir)
-    w, h = im.size
     archetype = recipe.get("archetype", "framing_hook")
+    
+    if archetype == "honest_in_engine":
+        shot_path = media_dir / "in_engine_shots" / f"in_engine_{world_id}.jpg"
+        if shot_path.exists() and shot_path.is_file():
+            im = Image.open(shot_path).convert("RGB").resize((1280, 577), Image.Resampling.LANCZOS)
+        else:
+            im = _load_source_thumb(world_id, media_dir)
+    else:
+        im = _load_source_thumb(world_id, media_dir)
+        
+    w, h = im.size
     accent = tuple(recipe["accent"])
     hook = str(recipe["hook"])[:20]
     variant_id = recipe["id"]
@@ -417,6 +426,9 @@ def render_thumbnail_variant(
         title_font = _load_font(54)
         tw, _ = _text_size(odraw, display_title, title_font)
         odraw.text((max(0, (1280 - tw) // 2), 430), display_title, fill=(255, 244, 180), font=title_font, stroke_width=4, stroke_fill=(0, 0, 0))
+    elif archetype == "honest_in_engine":
+        odraw.rounded_rectangle([890, 492, 1254, 548], radius=16, fill=(8, 16, 32, 245), outline=accent + (255,), width=3)
+        odraw.text((914, 508), hook, fill=(255, 255, 255), font=_load_font(22))
     elif archetype == "tiktok_quote_card":
         odraw.rounded_rectangle([80, 418, 1200, 562], radius=36, fill=(255, 255, 255, 220))
         odraw.text((120, 438), '"Wait - he spoke Japanese', fill=(0, 0, 0), font=_load_font(34))
