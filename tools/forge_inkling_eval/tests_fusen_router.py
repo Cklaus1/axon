@@ -1363,6 +1363,34 @@ class TestOmniWorldEndpoints(unittest.TestCase):
         # The answer should be a fraction like 999/2000 or similar
         self.assertTrue("/" in stdout or "." in stdout or stdout.isdigit())
 
+        # Regression: _maybe_python_tir_gpu0 must read token_budget["tier"] even when plan["tier"] is hardware tier
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            raw_m = _json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "FINAL_ANSWER: -249/56"}}]
+            }).encode("utf-8")
+            cg_m = _json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "```python\nprint('3/56')\n```"}}]
+            }).encode("utf-8")
+            rec_m = _json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "FINAL_ANSWER: 3/56"}}]
+            }).encode("utf-8")
+            plan = {"tier": "tier_1_inkling_gpu0", "token_budget": {"tier": "competition_math_arch"}}
+            with unittest.mock.patch.object(
+                engine, "_forward_http", side_effect=[(200, "application/json", cg_m), (200, "application/json", rec_m)]
+            ) as mock_fwd:
+                st, out_b = engine._maybe_python_tir_gpu0(
+                    "openai", "/v1/chat/completions", prompt, plan,
+                    {"model": "cereworld", "messages": []}, {}, {}, 200, raw_m, False,
+                )
+                self.assertEqual(mock_fwd.call_count, 2)
+                self.assertIn(st, ("verified", "corrected"))
+                self.assertIn("3/56", out_b.decode("utf-8"))
+
     def test_tools_endpoints_live_http(self):
         """POST /v1/tools/format_guard, /v1/tools/python_verify, /v1/tools/adaptive_plan respond correctly."""
         import threading, urllib.request as _ur

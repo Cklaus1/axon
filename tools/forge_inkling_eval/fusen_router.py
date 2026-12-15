@@ -5660,7 +5660,9 @@ class FusenRouterEngine:
         ):
             return "skipped", raw
         # Only trigger on hard math / competition_math tier, or explicit header
-        tier = str(plan.get("tier") or "")
+        tb = plan.get("token_budget") if isinstance(plan.get("token_budget"), dict) else {}
+        a7 = plan.get("adaptive_7axis") if isinstance(plan.get("adaptive_7axis"), dict) else {}
+        tier = str(tb.get("tier") or a7.get("tier") or plan.get("tier") or "")
         if "competition_math" not in tier and "hard_math" not in tier:
             if _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") != "1":
                 return "skipped", raw
