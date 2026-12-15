@@ -209,6 +209,35 @@ def _get_browser_recorder() -> Any:
         return _BROWSER_RECORDER
 
 
+_DEFAULT_ART_COMPRESSION_GATE38_PATH = Path("/var/lib/axon-forge/benchmarks/gameworldbench/worldbench_gate38_art_compression.json")
+_DEFAULT_ART_COMPRESSION_PARETO_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_art_compression_pareto.json")
+
+# Route table for AAA Blockbuster endpoints registered by make_handler:
+#   GET  /v1/worlds/<wid>/cold-open?player=<pid>   and POST /v1/worlds/<wid>/cold-open
+#   GET  /v1/worlds/<wid>/async-presence           and POST /v1/worlds/<wid>/async-presence (action=signpost|appraise|ghost)
+#   GET  /v1/worlds/<wid>/builds?player=<pid>      and POST /v1/worlds/<wid>/builds (action=unlock|respec|loadout|transmog)
+#   GET  /v1/worlds/<wid>/guidance
+#   GET  /v1/worlds/<wid>/boss-choreography?hp_pct=100
+#   GET  /v1/worlds/<wid>/companions?player=<pid>  and POST /v1/worlds/<wid>/companions (action=recruit|banter)
+#   GET  /v1/worlds/<wid>/media-capture?player=<pid> and POST /v1/worlds/<wid>/media-capture
+#   GET  /v1/housing/<owner_id>                    and POST /v1/housing/<owner_id>
+#   GET  /v1/profile/<player_id>/wardrobe          and POST /v1/profile/<player_id>/wardrobe (action=unlock|equip)
+#   GET  /v1/season/track?player=<pid>             and POST /v1/season/track (claim tier)
+#   GET  /v1/art-compression/status
+
+
+def _get_aaa_blockbuster_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_blockbuster_systems import get_blockbuster_store
+    return get_blockbuster_store()
+
+
+def _get_art_compression_module():
+    _ensure_omniworld_path()
+    import cereworld_art_compression_archevolve as caca
+    return caca
+
+
 def _ensure_omniworld_path() -> None:
     _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
     if _omni_dir not in sys.path:
@@ -7861,6 +7890,26 @@ def make_handler(engine: FusenRouterEngine):
             self.end_headers()
             self.wfile.write(payload)
 
+        def _read_json_body(self, max_bytes: int = 1_048_576) -> tuple[dict[str, Any] | None, int]:
+            length_hdr = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_hdr)
+            except ValueError:
+                return None, 400
+            if length > max_bytes:
+                return None, 413
+            raw_in = self.rfile.read(length)
+            try:
+                data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                if not isinstance(data, dict):
+                    return None, 400
+                return data, 200
+            except Exception:
+                return None, 400
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            self._send(code, "application/json", json.dumps(payload).encode("utf-8"))
+
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[fusen-router] {self.address_string()} - {fmt % args}\n")
 
@@ -8190,6 +8239,104 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(200, "text/html; charset=utf-8", str(html).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
+            elif (
+                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status")
+                or urllib.parse.urlsplit(self.path).path.startswith("/v1/housing/")
+                or (urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/") and urllib.parse.urlsplit(self.path).path.endswith("/wardrobe"))
+                or (
+                    urllib.parse.urlsplit(self.path).path.startswith("/v1/worlds/")
+                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture")
+                )
+            ):
+                # AAA Blockbuster World, Social, Housing, Wardrobe, Season & Art Compression GET endpoints
+                _sp = urllib.parse.urlsplit(self.path)
+                _path = _sp.path
+                _qs = urllib.parse.parse_qs(_sp.query)
+
+                m1 = re.match(r"^/v1/worlds/([^/]+)/(cold-open|async-presence|builds|guidance|boss-choreography|companions|media-capture)$", _path)
+                if m1:
+                    try:
+                        wid = m1.group(1)
+                        route = m1.group(2)
+                        pid = _qs.get("player", ["guest"])[0]
+                        store = _get_aaa_blockbuster_store()
+
+                        if route == "cold-open":
+                            out = store.get_cold_open(wid, pid)
+                        elif route == "async-presence":
+                            out = store.list_async_presence(wid)
+                        elif route == "builds":
+                            out = store.get_player_build(wid, pid)
+                        elif route == "guidance":
+                            out = store.get_diegetic_guidance(wid)
+                        elif route == "boss-choreography":
+                            hp_pct = float(_qs.get("hp_pct", ["100"])[0])
+                            out = store.get_boss_choreography(wid, hp_pct)
+                        elif route == "companions":
+                            out = store.get_companion_squad(wid, pid)
+                        elif route == "media-capture":
+                            out = store.list_media_captures(wid, pid)
+                        else:
+                            self._send_json(404, {"error": "not found"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"AAA blockbuster GET {route}: {exc}"})
+                    return
+
+                m2 = re.match(r"^/v1/housing/([^/]+)$", _path)
+                if m2:
+                    try:
+                        owner_id = m2.group(1)
+                        store = _get_aaa_blockbuster_store()
+                        out = store.get_housing(owner_id)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Housing GET: {exc}"})
+                    return
+
+                m3 = re.match(r"^/v1/profile/([^/]+)/wardrobe$", _path)
+                if m3:
+                    try:
+                        player_id = m3.group(1)
+                        store = _get_aaa_blockbuster_store()
+                        out = store.get_cross_world_wardrobe(player_id)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Wardrobe GET: {exc}"})
+                    return
+
+                if _path == "/v1/season/track":
+                    try:
+                        store = _get_aaa_blockbuster_store()
+                        pid = _qs.get("player", ["guest"])[0]
+                        from cereworld_aaa_blockbuster_systems import build_ethical_season_track
+                        ward = store.get_cross_world_wardrobe(pid)
+                        out = {"ok": True, "player_id": pid, "season_xp": ward["season_xp"], "claimed_tiers": ward["claimed_tiers"], "track": build_ethical_season_track()}
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Season track GET: {exc}"})
+                    return
+
+                if _path == "/v1/art-compression/status":
+                    try:
+                        gate38_path = _DEFAULT_ART_COMPRESSION_GATE38_PATH
+                        pareto_path = _DEFAULT_ART_COMPRESSION_PARETO_PATH
+                        caca = _get_art_compression_module()
+                        if not gate38_path.is_file():
+                            caca.run_gate38_audit()
+                        res = {"ok": True, "gate38": {}, "pareto": {}}
+                        if gate38_path.is_file():
+                            with open(gate38_path, "r", encoding="utf-8") as f:
+                                res["gate38"] = json.load(f)
+                        if pareto_path.is_file():
+                            with open(pareto_path, "r", encoding="utf-8") as f:
+                                res["pareto"] = json.load(f)
+                        self._send_json(200, res)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Art compression status: {exc}"})
+                    return
+                self._send_json(404, {"error": "not found"})
             elif self.path.split("?", 1)[0] == "/v1/rpg/campaign":
                 try:
                     import urllib.parse as _up
@@ -9701,6 +9848,145 @@ def make_handler(engine: FusenRouterEngine):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             in_hdrs = {k.lower(): v for k, v in self.headers.items()}
+
+            _post_path = urllib.parse.urlsplit(self.path).path
+            if (
+                _post_path == "/v1/season/track"
+                or _post_path.startswith("/v1/housing/")
+                or (_post_path.startswith("/v1/profile/") and _post_path.endswith("/wardrobe"))
+                or (
+                    _post_path.startswith("/v1/worlds/")
+                    and _post_path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "companions", "media-capture")
+                )
+            ):
+                _path = _post_path
+                m1 = re.match(r"^/v1/worlds/([^/]+)/(cold-open|async-presence|builds|companions|media-capture)$", _path)
+                if m1:
+                    wid = m1.group(1)
+                    route = m1.group(2)
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    
+                    try:
+                        store = _get_aaa_blockbuster_store()
+                        pid = str(body.get("player_id") or body.get("player") or "guest")
+                        action = str(body.get("action") or "").strip().lower()
+                        
+                        if route == "cold-open":
+                            out = store.complete_cold_open(wid, pid)
+                        elif route == "async-presence":
+                            if action == "signpost":
+                                out = store.post_signpost(
+                                    wid, 
+                                    str(body.get("author_id") or pid), 
+                                    str(body.get("message", "")),
+                                    float(body.get("x", 0.0)), 
+                                    float(body.get("y", 0.0)), 
+                                    float(body.get("z", 0.0))
+                                )
+                            elif action == "appraise":
+                                out = store.appraise_signpost(str(body.get("signpost_id", "")), int(body.get("delta", 1)))
+                            elif action == "ghost":
+                                out = store.record_ghost(
+                                    wid, 
+                                    pid, 
+                                    str(body.get("kind", "ghost_lap")), 
+                                    body.get("spline") if isinstance(body.get("spline"), list) else [],
+                                    float(body["lap_time_s"]) if body.get("lap_time_s") is not None else None
+                                )
+                            else:
+                                self._send_json(400, {"ok": False, "error": f"Unknown async-presence action: {action}"})
+                                return
+                        elif route == "builds":
+                            if action == "unlock":
+                                out = store.unlock_skill_node(wid, pid, str(body.get("node_id", "")))
+                            elif action == "respec":
+                                out = store.respec_build(wid, pid)
+                            elif action == "loadout":
+                                sg = body.get("stat_gear") if isinstance(body.get("stat_gear"), dict) else {}
+                                out = store.save_loadout(wid, pid, str(body.get("name", "Preset")), sg)
+                            elif action == "transmog":
+                                out = store.set_transmog(wid, pid, str(body.get("slot", "outfit")), str(body.get("cosmetic_item_id", "")))
+                            else:
+                                self._send_json(400, {"ok": False, "error": f"Unknown builds action: {action}"})
+                                return
+                        elif route == "companions":
+                            if action == "recruit":
+                                comp_ids = body.get("companion_ids") if isinstance(body.get("companion_ids"), list) else []
+                                out = store.recruit_companions(wid, pid, comp_ids)
+                            elif action == "banter":
+                                out = store.trigger_companion_banter(wid, pid, str(body.get("choice_flag", "default")))
+                            else:
+                                self._send_json(400, {"ok": False, "error": f"Unknown companions action: {action}"})
+                                return
+                        elif route == "media-capture":
+                            meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+                            out = store.save_media_capture(wid, pid, str(body.get("kind", "photo_mode")), meta)
+                        else:
+                            self._send_json(404, {"ok": False, "error": "Not found"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"AAA blockbuster POST {route}: {exc}"})
+                    return
+
+                m2 = re.match(r"^/v1/housing/([^/]+)$", _path)
+                if m2:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        owner_id = m2.group(1)
+                        store = _get_aaa_blockbuster_store()
+                        action = str(body.get("action", "")).strip().lower()
+                        payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                        out = store.update_housing(owner_id, action=action, payload=payload)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Housing POST: {exc}"})
+                    return
+
+                m3 = re.match(r"^/v1/profile/([^/]+)/wardrobe$", _path)
+                if m3:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        player_id = m3.group(1)
+                        store = _get_aaa_blockbuster_store()
+                        action = str(body.get("action", "")).strip().lower()
+                        item_id = str(body.get("item_id", ""))
+                        if action == "unlock":
+                            out = store.unlock_wardrobe_item(player_id, item_id)
+                        elif action == "equip":
+                            target_world = str(body.get("target_world", "founders_campus"))
+                            out = store.equip_wardrobe_item(player_id, item_id, target_world)
+                        else:
+                            self._send_json(400, {"ok": False, "error": f"Unknown wardrobe action: {action}"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Wardrobe POST: {exc}"})
+                    return
+
+                if _path == "/v1/season/track":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        store = _get_aaa_blockbuster_store()
+                        player_id = str(body.get("player_id") or body.get("player") or "guest")
+                        tier = int(body.get("tier", 0))
+                        out = store.claim_season_tier(player_id, tier)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Season track POST: {exc}"})
+                    return
 
             if self.path.startswith("/v1/audio/transcriptions"):
                 raw_in = self.rfile.read(length)

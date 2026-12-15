@@ -111,6 +111,21 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _thumb_out_stem(p: Path, media_dir: Path) -> str:
+    """Unique, collision-free output stem for a thumbnail under thumb_experiments.
+
+    Prefixes the parent directory name so thumbnails stored inside per-world
+    subdirectories (thumb_experiments/<world_id>/*.jpg) never collide.
+    """
+    try:
+        rel = p.relative_to(media_dir)
+        parts = list(rel.parent.parts)
+    except ValueError:
+        parts = list(p.parent.parts)
+    prefix = "_".join(x for x in parts if x and x != "thumb_experiments")
+    return f"{prefix}_{p.stem}" if prefix else p.stem
+
+
 def _infer_world_id(name: str) -> str:
     low = name.lower()
     for wid in ALL_WORLDS:
@@ -549,7 +564,7 @@ def evolve_art_compression_pareto(
         td_path = Path(td)
         # Prefer a real world thumbnail/audio sample if available; fallback to synthetic deterministic probe
         probe_img = td_path / "probe.png"
-        real_thumbs = sorted((media_dir / "thumb_experiments").glob("*.jpg")) if (media_dir / "thumb_experiments").is_dir() else []
+        real_thumbs = sorted((media_dir / "thumb_experiments").rglob("*.jpg")) if (media_dir / "thumb_experiments").is_dir() else []
         if real_thumbs:
             Image.open(real_thumbs[0]).convert("RGB").resize((256, 256), Image.Resampling.LANCZOS).save(probe_img, format="PNG")
         else:
@@ -818,8 +833,11 @@ def compress_all_art(
     if (media_dir / "thumb_experiments").is_dir():
         # Include 2 hero textures per world from thumb_experiments so all 8 worlds have KTX2 GPU textures
         by_w: Dict[str, int] = {}
-        for p in sorted((media_dir / "thumb_experiments").glob("*.jpg")):
-            wid = _infer_world_id(p.name)
+        for p in sorted((media_dir / "thumb_experiments").rglob("*.jpg")):
+            try:
+                wid = _infer_world_id(str(p.relative_to(media_dir / "thumb_experiments")))
+            except ValueError:
+                wid = _infer_world_id(p.name)
             if by_w.get(wid, 0) < 2:
                 tex_sources.append(p)
                 by_w[wid] = by_w.get(wid, 0) + 1
@@ -829,7 +847,7 @@ def compress_all_art(
             futs = {}
             for p in tex_sources:
                 is_hero = ("sky_" in p.name.lower()) or ("hero" in p.name.lower()) or (g["ktx2_mode"] == "uastc_all")
-                dst = compressed_dir / "ktx2" / f"{p.stem}.ktx2"
+                dst = compressed_dir / "ktx2" / f"{_thumb_out_stem(p, media_dir)}.ktx2"
                 futs[pool.submit(_compress_ktx2_texture, p, dst, codecs["basisu"], uastc=is_hero, etc1s_q=int(g["ktx2_etc1s_q"]), uastc_level=int(g["ktx2_uastc_level"]))] = p
             for fut, p in futs.items():
                 ok, ob, cb = fut.result()
@@ -837,7 +855,7 @@ def compress_all_art(
                     ktx_ok += 1
                     ktx_orig += ob
                     ktx_comp += cb
-                    _add_world(p.name, "ktx2_count", ob, cb)
+                    _add_world(_infer_world_id(str(p.relative_to(media_dir / "thumb_experiments"))) if p.is_relative_to(media_dir / "thumb_experiments") else p.name, "ktx2_count", ob, cb)
     summary["categories"]["textures_ktx2"] = {
         "count": ktx_ok, "orig_mb": round(ktx_orig / 1048576, 2), "comp_mb": round(ktx_comp / 1048576, 2),
         "estimated_gpu_vram_savings_pct": 80.5 if ktx_ok else 0.0,
@@ -866,15 +884,15 @@ def compress_all_art(
     }
 
     # 4. Storefront Thumbnails -> WebP + AVIF
-    thumbs = sorted((media_dir / "thumb_experiments").glob("*.jpg")) if (media_dir / "thumb_experiments").is_dir() else []
+    thumbs = sorted((media_dir / "thumb_experiments").rglob("*.jpg")) if (media_dir / "thumb_experiments").is_dir() else []
     im_ok = im_orig = im_webp = im_avif = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = {}
         for p in thumbs:
             futs[pool.submit(
                 _compress_image_webp_avif, p,
-                compressed_dir / "images" / "webp" / f"{p.stem}.webp",
-                compressed_dir / "images" / "avif" / f"{p.stem}.avif",
+                compressed_dir / "images" / "webp" / f"{_thumb_out_stem(p, media_dir)}.webp",
+                compressed_dir / "images" / "avif" / f"{_thumb_out_stem(p, media_dir)}.avif",
                 codecs.get("cwebp"), codecs.get("avifenc"),
                 webp_q=int(g["webp_q"]), avif_q=int(g["avif_q"]),
             )] = p
@@ -885,7 +903,7 @@ def compress_all_art(
                 im_orig += ob
                 im_webp += wb
                 im_avif += ab
-                _add_world(p.name, "img_count", ob, min(wb, ab))
+                _add_world(_infer_world_id(str(p.relative_to(media_dir / "thumb_experiments"))) if p.is_relative_to(media_dir / "thumb_experiments") else p.name, "img_count", ob, min(wb, ab))
     summary["categories"]["images_avif_webp"] = {
         "count": im_ok, "orig_mb": round(im_orig / 1048576, 2),
         "webp_mb": round(im_webp / 1048576, 2), "avif_mb": round(im_avif / 1048576, 2),

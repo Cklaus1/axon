@@ -11880,6 +11880,212 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
                 _injection = '\n' + '\n'.join(_module_parts) + '\n'
     if _injection:
         _base_js = _base_js[:_idx] + _injection + _base_js[_idx:] if (_idx := _base_js.rfind('\n})();\n')) != -1 else _base_js
+    
+    # --- AAA Blockbuster Runtime Controller (9 Systems, 0% screenshot block) ---
+    _aaa_blockbuster_hook = r"""
+// ─── AAA Blockbuster Runtime Controller (All 9 Systems, Non-Blocking) ─────────────
+(function(){
+  const _CERE_WID = (typeof _initWorldId === 'string' && _initWorldId) || new URLSearchParams(location.search).get('world') || window.__CERE_WORLD_ID || 'aethergate_frontier';
+  const _isTyping = (e) => !e || Boolean(e.ctrlKey || e.metaKey || e.altKey) || Boolean(e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable));
+  const _AAA_HUB = [
+    { id: 'builds', label: 'Builds & Transmog' },
+    { id: 'housing', label: '3D Housing & Garage' },
+    { id: 'wardrobe', label: 'Wardrobe & Season' },
+    { id: 'companion', label: '2-NPC Squad' },
+    { id: 'boss', label: '3-Phase Boss' },
+    { id: 'coldopen', label: '60s Cold Open' }
+  ];
+
+  // [1] Playable 60s Peak Fantasy Cold Open (opt-in overlay, never blocks arrival capture)
+  window.__cereColdOpen = async function(autoOpen) {
+    try {
+      const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open?player=guest`);
+      const data = await r.json();
+      const co = data && data.cold_open;
+      if (!co || !co.beats || !co.beats.length) return data;
+      if (!autoOpen) return data;
+      const prev = document.getElementById('cere-cold-open'); if (prev) prev.remove();
+      const b = document.createElement('div');
+      b.id = 'cere-cold-open';
+      b.style.cssText = 'position:fixed;bottom:76px;right:18px;background:rgba(6,10,20,0.92);border:1.5px solid rgba(251,191,36,0.72);border-radius:12px;padding:14px 18px;z-index:9999;color:#f8fafc;font:13px system-ui;max-width:380px;backdrop-filter:blur(10px);box-shadow:0 12px 30px rgba(0,0,0,0.65)';
+      let idx = 0;
+      const render = () => {
+        const beat = co.beats[idx] || {};
+        b.textContent = '';
+        const hdr = document.createElement('div');
+        hdr.style.cssText = 'font-size:11px;font-weight:800;color:#fbbf24;letter-spacing:.06em;margin-bottom:6px';
+        hdr.textContent = `COLD OPEN · ${String(co.title || 'Arrival')} (${Number(co.duration_s || 50)}s) [${idx + 1}/${co.beats.length}]`;
+        const body = document.createElement('div');
+        body.style.cssText = 'margin-bottom:10px;line-height:1.4';
+        body.textContent = String(beat.prompt || '');
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+        const btnNext = document.createElement('button');
+        btnNext.id = 'cbo-next';
+        btnNext.style.cssText = 'background:#38bdf8;border:none;border-radius:6px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer';
+        btnNext.textContent = idx < co.beats.length - 1 ? 'Next Beat →' : 'Finish Beat';
+        btnNext.addEventListener('click', () => { if (idx < co.beats.length - 1) { idx++; render(); } });
+        const btnDone = document.createElement('button');
+        btnDone.id = 'cbo-complete';
+        btnDone.style.cssText = 'background:#22c55e;border:none;border-radius:6px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer';
+        btnDone.textContent = `Complete (+${Number(co.reward_xp || 150)} XP)`;
+        btnDone.addEventListener('click', async () => {
+          await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ player_id: 'guest' }) }).catch(()=>{});
+          b.remove();
+        });
+        const btnSkip = document.createElement('button');
+        btnSkip.id = 'cbo-skip';
+        btnSkip.style.cssText = 'background:transparent;border:1px solid #64748b;border-radius:6px;padding:5px 10px;color:#cbd5e1;cursor:pointer';
+        btnSkip.textContent = 'Close';
+        btnSkip.addEventListener('click', () => b.remove());
+        row.append(btnNext, btnDone, btnSkip);
+        b.append(hdr, body, row);
+      };
+      render();
+      document.body.appendChild(b);
+      return data;
+    } catch (e) { return null; }
+  };
+
+  // [2] Diegetic World Guidance ([G] toggle 3D guiding ribbon)
+  window.__cereDiegeticGuidance = async function() {
+    try {
+      const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/guidance`);
+      const d = await r.json();
+      const g = (d && d.guidance) || {};
+      const parsedCol = g.color_hex ? parseInt(String(g.color_hex).replace('#', ''), 16) : NaN;
+      const colHex = Number.isFinite(parsedCol) ? parsedCol : 0xfbbf24;
+      const pts = [new THREE.Vector3(0, 0.8, 0), new THREE.Vector3(4, 1.4, -6), new THREE.Vector3(9, 1.8, -14), new THREE.Vector3(14, 1.2, -22)];
+      const curve = new THREE.CatmullRomCurve3(pts);
+      const ribbon = new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 48, 0.08, 8, false),
+        new THREE.MeshBasicMaterial({ color: colHex, transparent: true, opacity: 0.55 })
+      );
+      ribbon.visible = false;
+      ribbon.userData.isDiegeticGuidance = true;
+      if (typeof scene !== 'undefined' && scene) scene.add(ribbon);
+      window.addEventListener('keydown', (e) => { if (!_isTyping(e) && e.key.toLowerCase() === 'g') ribbon.visible = !ribbon.visible; });
+      return { mode: g.mode, toggle: () => { ribbon.visible = !ribbon.visible; } };
+    } catch (e) { return null; }
+  };
+
+  // [3] Async Multiplayer Ghosts & Player Signposts
+  window.__cereAsyncPresence = async function() {
+    try {
+      const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/async-presence`);
+      const d = await r.json();
+      if (typeof scene !== 'undefined' && scene) {
+        (d.signposts || []).slice(0, 4).forEach((s) => {
+          const beacon = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.08, 0.14, 0.35, 12),
+            new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.65 })
+          );
+          beacon.position.set(Number(s.x || 0), 0.18, Number(s.z || -6));
+          beacon.userData.signpost = s;
+          scene.add(beacon);
+        });
+        (d.ghosts || []).filter((g) => g.kind === 'ghost_lap').slice(0, 1).forEach((g) => {
+          const pts = (g.spline || []).map((p) => new THREE.Vector3(Number(p.x || 0), Number(p.y || 0.35) + 0.35, Number(p.z || 0)));
+          if (pts.length >= 2) {
+            const line = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints(pts),
+              new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45 })
+            );
+            scene.add(line);
+          }
+        });
+      }
+      return d;
+    } catch (e) { return null; }
+  };
+  window.postSignpost = (msg, x=0, y=0, z=-4) => fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/async-presence`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'signpost', author_id: 'guest', message: msg, x, y, z }) }).then(r=>r.json());
+  window.appraise = (signpostId, delta=1) => fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/async-presence`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'appraise', signpost_id: signpostId, delta }) }).then(r=>r.json());
+
+  // [4] Cinematic Photo Mode ([P] toggle) + 1-Click 15s Viral Clip Share
+  window.__cerePhotoMode = (() => {
+    let active = false;
+    const bar = document.createElement('div');
+    bar.id = 'cere-photo-mode';
+    bar.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(6,10,20,0.94);border:1.5px solid rgba(251,191,36,0.72);border-radius:999px;padding:8px 16px;z-index:9999;display:none;gap:10px;align-items:center;font:12px system-ui;color:#f8fafc;box-shadow:0 8px 24px rgba(0,0,0,0.65)';
+    bar.innerHTML = '<span style="color:#fbbf24;font-weight:800">PHOTO MODE</span><select id="pm-filter" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:3px 6px"><option value="cinematic_warm">Cinematic</option><option value="noir_cyan">Noir</option><option value="sakura_film">Sakura</option></select><button id="pm-snap" style="background:#38bdf8;border:none;border-radius:999px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer">Snapshot</button><button id="pm-clip" style="background:#22c55e;border:none;border-radius:999px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer">Save 15s Clip</button><span id="pm-status" style="font-size:11px;color:#93c5fd"></span><button id="pm-exit" style="background:transparent;border:1px solid #64748b;border-radius:999px;padding:4px 10px;color:#cbd5e1;cursor:pointer">Exit [P]</button>';
+    document.body.appendChild(bar);
+    const toggle = () => {
+      active = !active;
+      bar.style.display = active ? 'flex' : 'none';
+      if (window.__cereFreezeMovement) window.__cereFreezeMovement(active);
+    };
+    const capture = async (kind) => {
+      const filt = bar.querySelector('#pm-filter')?.value || 'cinematic_warm';
+      const stEl = bar.querySelector('#pm-status');
+      try {
+        const res = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/media-capture`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ player_id: 'guest', kind, meta: { filter: filt, pose: 'hero_stance', dof_aperture: 2.8 } }) });
+        const d = await res.json();
+        if (d.invite_url) {
+          navigator.clipboard?.writeText(location.origin + d.invite_url).catch(()=>{});
+          if (stEl) stEl.textContent = `Saved! Share: ${d.invite_url}`;
+        }
+      } catch (e) { if (stEl) stEl.textContent = 'Capture error'; }
+    };
+    window.addEventListener('keydown', (e) => { if (!_isTyping(e) && e.key.toLowerCase() === 'p') toggle(); });
+    bar.querySelector('#pm-exit')?.addEventListener('click', toggle);
+    bar.querySelector('#pm-snap')?.addEventListener('click', () => capture('photo_mode'));
+    bar.querySelector('#pm-clip')?.addEventListener('click', () => capture('viral_clip_15s'));
+    return { toggle, capture };
+  })();
+
+  // [5] Unified AAA Blockbuster Hub ([H] hotkey)
+  window.__cereOpenBlockbusterHub = (tab) => {
+    const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
+    const m = document.createElement('div');
+    m.id = 'cere-aaa-hub';
+    m.style.cssText = 'position:fixed;inset:0;background:rgba(4,8,18,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)';
+    let activeTab = tab || 'builds';
+    const render = () => {
+      const tabs = _AAA_HUB.map(t => `<button data-tab="${t.id}" style="background:${t.id===activeTab?'#fbbf24':'#1e293b'};border:none;border-radius:8px 8px 0 0;padding:8px 12px;color:${t.id===activeTab?'#08101e':'#cbd5e1'};font-weight:700;cursor:pointer;font-size:12px">${t.label}</button>`).join('');
+      m.innerHTML = `<div style="background:#0b1220;border:1.5px solid rgba(251,191,36,0.55);border-radius:14px;width:min(740px,92vw);max-height:82vh;overflow:auto"><div style="display:flex;gap:4px;padding:12px 12px 0;border-bottom:1px solid #1e293b;flex-wrap:wrap">${tabs}<button id="hub-close" style="margin-left:auto;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:18px;padding:0 8px">✕</button></div><div id="hub-content" style="padding:16px;color:#e2e8f0;font:13px system-ui;min-height:260px">Loading…</div></div>`;
+      m.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => { activeTab = b.dataset.tab; render(); }));
+      m.querySelector('#hub-close')?.addEventListener('click', () => m.remove());
+      const apiMap = {
+        builds: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/builds?player=guest`,
+        housing: `/v1/housing/guest`,
+        wardrobe: `/v1/profile/guest/wardrobe`,
+        companion: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/companions?player=guest`,
+        boss: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/boss-choreography?hp_pct=50`,
+        coldopen: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open?player=guest`
+      };
+      fetch(apiMap[activeTab]).then(r=>r.json()).then(d => {
+        const el = m.querySelector('#hub-content'); if (!el) return;
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space:pre-wrap;background:#060a14;border:1px solid #1e293b;padding:12px;border-radius:8px;font-size:11.5px;max-height:54vh;overflow:auto';
+        pre.textContent = JSON.stringify(d, null, 2);
+        el.innerHTML = '';
+        if (activeTab === 'coldopen') {
+          const btn = document.createElement('button');
+          btn.textContent = 'Launch 60s Peak Fantasy Cold Open';
+          btn.style.cssText = 'margin-bottom:10px;background:#fbbf24;color:#08101e;border:none;border-radius:8px;padding:8px 14px;font-weight:800;cursor:pointer';
+          btn.onclick = () => { m.remove(); window.__cereColdOpen(true); };
+          el.appendChild(btn);
+        }
+        el.appendChild(pre);
+      }).catch(() => { const el = m.querySelector('#hub-content'); if (el) el.textContent = 'API unavailable'; });
+    };
+    render();
+    document.body.appendChild(m);
+  };
+
+  window.addEventListener('keydown', (e) => { if (!_isTyping(e) && e.key.toLowerCase() === 'h') window.__cereOpenBlockbusterHub('builds'); });
+  window.__cereDiegeticGuidance();
+  window.__cereAsyncPresence();
+})();
+"""
+
+    # Inject AAA Blockbuster controller cleanly inside the main module IIFE right before final })();
+    _end_iife = _base_js.rfind("})();")
+    if _end_iife != -1:
+        _base_js = _base_js[:_end_iife] + "\n" + _aaa_blockbuster_hook + "\n" + _base_js[_end_iife:]
+    else:
+        _base_js = _base_js + "\n" + _aaa_blockbuster_hook
+
     return _base_js
 
 
