@@ -237,6 +237,8 @@ def _validate(model: HumanToMMindCore, device: str) -> Dict[str, float]:
     dev = torch.device(device)
     gen = torch.Generator(device="cpu"); gen.manual_seed(9999)
     x, a, g = _make_human_tom_batch(256, 16, gen, dev)
+    # Ensure all tensors are on device (defensive)
+    x, a, g = x.to(dev), a.to(dev), g.to(dev)
     y = _shift_labels(256, 16, dev)
     model.eval()
     with torch.no_grad():
@@ -269,6 +271,8 @@ def train_human_tom_mind_core(
         for pg in opt.param_groups:
             pg["lr"] = lr_t
         x, a, g = _make_human_tom_batch(batch_size, 16, gen, dev)
+        # Ensure all tensors are on device (defensive)
+        x, a, g = x.to(dev), a.to(dev), g.to(dev)
         y = _shift_labels(batch_size, 16, dev)
         out = model(x)
         g_targets = g.argmax(-1).unsqueeze(1).expand(-1, x.shape[1])
