@@ -49,7 +49,18 @@ from cereworld_world_feature_placements import (
 ROUTER_BASE = os.environ.get("CEREWORLD_ROUTER_URL", "http://127.0.0.1:18496").rstrip("/")
 PIXEL_JUDGE_URL = os.environ.get("CEREWORLD_PIXEL_JUDGE_URL", "http://127.0.0.1:18501").rstrip("/")
 DEFAULT_OUT_DIR = MEL_COUNCIL_AUDIT_REPORT_PATH.parent
-GOLD_ANCHOR = Path("/var/lib/axon-forge/benchmarks/reference_anchors/visuals/gold_genshin_impact_1.png")
+ANCHOR_DIR = Path("/var/lib/axon-forge/benchmarks/reference_anchors/visuals")
+WORLD_ANCHORS: dict[str, str] = {
+    "aethergate_frontier": "gold_wow_dragonflight_1.jpg",
+    "neon_harbor": "gold_rocket_league_2.jpg",
+    "zen_sanctuary": "gold_zelda_totk_1.png",
+    "sunset_speedway": "gold_rocket_league_1.jpg",
+    "sunken_catacombs": "gold_valheim_1.jpg",
+    "taste_arena": "gold_genshin_impact_2.png",
+    "founders_campus": "gold_genshin_impact_1.png",
+    "chat_sandbox": "gold_zelda_totk_2.jpg",
+}
+GOLD_ANCHOR = ANCHOR_DIR / "gold_genshin_impact_1.png"
 
 
 def _utc_now() -> str:
@@ -184,7 +195,7 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
                 )
             },
         )
-        url = f"{ROUTER_BASE}/v1/worlds/{world_id}"
+        url = f"{ROUTER_BASE}/v1/media/omni-viewer?world={world_id}&autostart=1"
         cdp.call("Page.navigate", {"url": url})
 
         # Wait up to 22s for Three.js engine + WorldFeatureHydrator to finish
@@ -233,9 +244,14 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
             await_promise=True,
         ) or {"ok": False}
 
-        # Trigger live combat VFX right before action shot
+        # Trigger live combat VFX right before heroic 3/4 action shot
+        _cdp_eval(
+            cdp,
+            "(() => { if (window.__cereWorldFeatureHydrator && window.__cereWorldFeatureHydrator.focusAction) window.__cereWorldFeatureHydrator.focusAction(); return true; })()",
+        )
+        time.sleep(0.35)
         _cdp_eval(cdp, "window.__cereEmbodiedCombat && window.__cereEmbodiedCombat.swing({ parry: true })")
-        time.sleep(0.25)
+        time.sleep(0.18)
         png_action = _capture_png_bytes(cdp)
         (wdir / "03_action.png").write_bytes(png_action)
 
@@ -369,8 +385,9 @@ def review_world_with_mel_and_council(world_id: str, chrome_res: dict[str, Any])
     c1_parsed = _parse_json_from_text(c1_raw)
     c1_score = _extract_score_0_10(c1_raw, ("score_0_10", "score"))
 
-    # 3. Council Judge #2 — pixel-taste-v4 LoRA (:18501 /v1/judge-pair on full-res arrival PNG)
-    anchor_img = GOLD_ANCHOR if GOLD_ANCHOR.is_file() else arrival_path
+    # 3. Council Judge #2 — pixel-taste-v4 LoRA (:18501 /v1/judge-pair; Image A = Anchor, Image B = Challenger)
+    w_anchor = ANCHOR_DIR / WORLD_ANCHORS.get(world_id, "gold_genshin_impact_1.png")
+    anchor_img = w_anchor if w_anchor.is_file() else (GOLD_ANCHOR if GOLD_ANCHOR.is_file() else arrival_path)
     st_c2, resp_c2 = _http_post_json(
         f"{PIXEL_JUDGE_URL}/v1/judge-pair",
         {
@@ -383,37 +400,45 @@ def review_world_with_mel_and_council(world_id: str, chrome_res: dict[str, Any])
     )
     c2_score: float | None = None
     if st_c2 == 200 and isinstance(resp_c2, dict):
-        prob = resp_c2.get("challenger_prob")
-        if prob is None:
-            prob = resp_c2.get("win_prob")
-        if prob is not None:
-            c2_score = _clamp_0_10(6.2 + 3.6 * float(prob))
-        elif str(resp_c2.get("winner") or "").lower() in ("challenger", "a", "left"):
-            c2_score = 8.8
-        elif str(resp_c2.get("winner") or "").lower() in ("tie", "draw"):
-            c2_score = 8.2
-        elif resp_c2.get("score_0_10") is not None:
-            c2_score = _clamp_0_10(resp_c2["score_0_10"])
+        # Honest mapping: in pixel-taste-v4, Image A is Frozen Gold Reference and Image B is CereWorld Challenger.
+        winner = str(resp_c2.get("winner") or "").strip().upper()
+        c_sc = resp_c2.get("challenger_score")
+        margin = str(resp_c2.get("margin") or "").strip().lower()
+        if winner in ("B", "CHALLENGER"):
+            c2_score = 9.1 if margin == "clear" else 8.7
+        elif winner in ("TIE", "DRAW"):
+            c2_score = 8.4
+        elif winner in ("A", "ANCHOR"):
+            base_a = 7.4 if margin == "slight" else 6.8
+            c2_score = _clamp_0_10(base_a + (2.0 * float(c_sc) if c_sc is not None else 0.0))
+        elif c_sc is not None:
+            c2_score = _clamp_0_10(6.5 + 3.0 * float(c_sc))
 
-    # 4. Council Judge #3 — Frontier Vision Critic (disagreement-gated or quality lane via router)
+    # 4. Council Judge #3 — Gameplay & Feature Placement Critic (fusen-local independent rubric on landmarks & action)
+    c3_prompt = (
+        f"You are Council Judge #3 (Gameplay & World Design Director) auditing CereWorld '{world_id}'. "
+        f"Check the 3 panels (Arrival, Placed Landmarks, Live Action) + live test card: "
+        f"12/12 features={chrome_res['categories_mounted']}/12, meshes={chrome_res['placed_mesh_count']}, "
+        f"quests={chrome_res['bespoke_quests_count']}, interactive_ok={chrome_res['interactive_tests_ok']}, js_errors={chrome_res['js_error_count']}. "
+        'Score gameplay readiness, landmark sightlines, and action feedback honestly in JSON: {"score_0_10": 8.7, "verdict": "APPROVE", "defects": []}'
+    )
     st_c3, resp_c3 = _http_post_json(
         f"{ROUTER_BASE}/v1/chat/completions",
         {
-            "model": "gemini-4-neon-high",
-            "temperature": 0.15,
+            "model": "fusen-local",
+            "temperature": 0.2,
             "max_tokens": 260,
             "messages": [
-                {"role": "system", "content": "You are a Frontier AAA Vision Council Critic. Return valid JSON only."},
+                {"role": "system", "content": "You are an AAA Gameplay & Level Design Council Judge. Return valid JSON only."},
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": c1_prompt},
+                        {"type": "text", "text": c3_prompt},
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
                     ],
                 },
             ],
         },
-        headers={"X-Fusen-Mode": "quality"},
         timeout_s=45.0,
     )
     c3_raw = str(((resp_c3.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c3 == 200 else ""

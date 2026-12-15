@@ -12432,8 +12432,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           sp.position.set((Math.random() - 0.5) * 1.6, 0.2 + Math.random() * 0.8, (Math.random() - 0.5) * 1.6);
           g.add(sp);
         }
-        const origin = (typeof camera !== 'undefined' && camera && camera.position) ? camera.position : new THREE.Vector3(0, 1.6, 0);
-        g.position.set(origin.x, Math.max(1.0, origin.y - 0.3), origin.z - 1.8);
+        const px = (typeof playerX === 'number') ? playerX : ((typeof camera !== 'undefined' && camera && camera.position) ? camera.position.x : 0);
+        const pz = (typeof playerZ === 'number') ? playerZ : ((typeof camera !== 'undefined' && camera && camera.position) ? camera.position.z - 2.0 : 0);
+        const py = (typeof groundHeightAt === 'function') ? groundHeightAt(px, pz) + 1.15 : 1.15;
+        g.position.set(px, py, pz - 0.9);
         scene.add(g);
         activeVfx.push(g);
         setTimeout(() => { _disposeObj3D(g); const idx = activeVfx.indexOf(g); if (idx >= 0) activeVfx.splice(idx, 1); }, 360);
@@ -12491,10 +12493,26 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const p = pos || [4, 0.5, -5];
       let mesh = null;
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
-        const geo = kind === 'urn' ? new THREE.CylinderGeometry(0.28, 0.36, 0.85, 10) : new THREE.BoxGeometry(0.85, 0.85, 0.85);
-        const col = kind === 'neon_barrel' ? 0x06b6d4 : (kind === 'urn' ? 0xd97706 : 0x8b5a2b);
-        mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: col, roughness: 0.7 }));
-        mesh.position.set(p[0], p[1], p[2]);
+        const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(p[0], p[2]) : 0;
+        const grp = new THREE.Group();
+        grp.position.set(p[0], gy, p[2]);
+        if (kind === 'urn') {
+          const body = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.34, 0.78, 12), new THREE.MeshStandardMaterial({ color: 0x9a4e2a, roughness: 0.78, metalness: 0.08 }));
+          body.position.y = 0.39; grp.add(body);
+          const rim = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.04, 8, 16), new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.5, metalness: 0.35 }));
+          rim.rotation.x = Math.PI / 2; rim.position.y = 0.76; grp.add(rim);
+        } else if (kind === 'neon_barrel') {
+          const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.92, 14), new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.55, metalness: 0.65 }));
+          drum.position.y = 0.46; grp.add(drum);
+          const band = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.032, 8, 18), new THREE.MeshStandardMaterial({ color: 0x06b6d4, emissive: 0x06b6d4, emissiveIntensity: 0.75, roughness: 0.25 }));
+          band.rotation.x = Math.PI / 2; band.position.y = 0.56; grp.add(band);
+        } else {
+          const box = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.76, 0.76), new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.82, metalness: 0.08 }));
+          box.position.y = 0.38; grp.add(box);
+          const strap = new THREE.Mesh(new THREE.BoxGeometry(0.80, 0.12, 0.80), new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.65 }));
+          strap.position.y = 0.38; grp.add(strap);
+        }
+        mesh = grp;
         scene.add(mesh);
       }
       const item = { id: 'prop_' + (breakables.length + 1), kind: kind || 'crate', pos: p, mesh, intact: true };
@@ -12835,11 +12853,11 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
         if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
           godRayMesh = new THREE.Mesh(
-            new THREE.ConeGeometry(4.5, 22, 16, 1, true),
-            new THREE.MeshBasicMaterial({ color: pfx.volumetric_god_rays.tint || '#fef08a', transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false })
+            new THREE.ConeGeometry(6.0, 34, 16, 1, true),
+            new THREE.MeshBasicMaterial({ color: pfx.volumetric_god_rays.tint || '#fef08a', transparent: true, opacity: 0.032, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending })
           );
-          godRayMesh.position.set(6, 12, -10);
-          godRayMesh.rotation.z = 0.25;
+          godRayMesh.position.set(32, 28, -48);
+          godRayMesh.rotation.z = 0.38;
           scene.add(godRayMesh);
         }
         if (bounceProbes.length === 0) {
@@ -12970,12 +12988,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       rootGroup.name = 'cere_world_feature_placements_' + m.world_id;
       let meshCount = 0;
       const addM = (parent, mesh) => { parent.add(mesh); meshCount += 1; return mesh; };
+      const _gy = (x, z, dy) => ((typeof groundHeightAt === 'function') ? groundHeightAt(x, z) : 0) + Number(dy || 0);
 
       // 1. Walkable Furnished 3D Interiors (2 per world) + pitched roof, glowing doorway sign & warm lantern
       (m.walkable_interiors || []).forEach((it) => {
-        window.__cereWalkableInteriors?.spawnRoom(it.id, it.pos);
+        const iy = _gy(it.pos[0], it.pos[2], 0);
+        window.__cereWalkableInteriors?.spawnRoom(it.id, [it.pos[0], iy, it.pos[2]]);
         const g = new THREE.Group();
-        g.position.set(it.pos[0], it.pos[1], it.pos[2]);
+        g.position.set(it.pos[0], iy, it.pos[2]);
         const roof = new THREE.Mesh(
           new THREE.ConeGeometry(5.8, 2.2, 4),
           new THREE.MeshStandardMaterial({ color: _hex(it.wall_hex, cPrimary), roughness: 0.72, metalness: 0.15 })
@@ -13006,7 +13026,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       if (mut) {
         window.__cereVisibleMutations?.applyProgress(Number(mut.progress_default || 0.7));
         const mg = new THREE.Group();
-        mg.position.set(mut.pos[0], mut.pos[1], mut.pos[2]);
+        mg.position.set(mut.pos[0], _gy(mut.pos[0], mut.pos[2], 0), mut.pos[2]);
         const base = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 4.2, 0.7, 16), new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.75 }));
         base.position.y = 0.35; addM(mg, base);
         const spire = new THREE.Mesh(
@@ -13208,10 +13228,29 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     };
 
     const focusShowcase = () => {
-      if (!manifest || typeof camera === 'undefined' || !camera || !camera.position) return false;
+      if (!manifest) return false;
       const o = manifest.arrival_origin || [0, 0, 0];
-      camera.position.set(o[0] + 0.5, o[1] + 7.5, o[2] + 6.5);
-      if (camera.lookAt) camera.lookAt(o[0], o[1] + 2.2, o[2] - 18.0);
+      const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(o[0], o[2] - 12) : 0;
+      if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+      if (typeof goalTarget !== 'undefined') goalTarget = [o[0] - 4.0, gy + 2.4, o[2] - 14.0];
+      if (typeof target !== 'undefined') target = [o[0] - 4.0, gy + 2.4, o[2] - 14.0];
+      if (typeof yaw !== 'undefined') yaw = -0.38;
+      if (typeof pitch !== 'undefined') pitch = 0.28;
+      if (typeof dist !== 'undefined') dist = 19.5;
+      return true;
+    };
+
+    const focusAction = () => {
+      if (!manifest) return false;
+      const px = (typeof playerX === 'number') ? playerX : 0;
+      const pz = (typeof playerZ === 'number') ? playerZ : 0;
+      const py = (typeof groundHeightAt === 'function') ? groundHeightAt(px, pz) : 0;
+      if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+      if (typeof goalTarget !== 'undefined') goalTarget = [px, py + 1.45, pz - 1.0];
+      if (typeof target !== 'undefined') target = [px, py + 1.45, pz - 1.0];
+      if (typeof yaw !== 'undefined') yaw = 0.35;
+      if (typeof pitch !== 'undefined') pitch = 0.20;
+      if (typeof dist !== 'undefined') dist = 6.8;
       return true;
     };
 
@@ -13253,6 +13292,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return {
       hydrate,
       focusShowcase,
+      focusAction,
       runInteractiveSmoke,
       get ready() { return ready; },
       getSummary: () => ({
