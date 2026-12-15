@@ -8407,6 +8407,189 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx = _base_js.rfind(_marker)
     if _idx != -1:
         _base_js = _base_js[:_idx] + _npc_los_hook + _base_js[_idx:]
+    # --- Analytics Flight Hook ---
+    _analytics_hook = r"""
+// [ANALYTICS_FLIGHT_HOOK] PostHog-for-3D-Worlds live 10Hz POV Flight Recorder, Playback & 3D Heatmap
+(function(){
+  var _fb = [], _fMax = 3600, _fRunning = false, _fTimer = null;
+  var _fAnchorPos = null, _fAnchorT = 0, _fStuckFired = false;
+  var _fSessionId = 'sess_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+  var _fPlayFrames = [], _fPlayState = { playing: false, speed: 1, frameIdx: 0, ghost: false, timer: null };
+  var _fHeatGroup = null;
+
+  function _readLivePose() {
+    var px = (typeof playerX === 'number') ? playerX : ((window.__cerePlayerPos && window.__cerePlayerPos.x) || 0);
+    var py = (typeof playerY === 'number') ? playerY : ((window.__cerePlayerPos && window.__cerePlayerPos.y) || 0);
+    var pz = (typeof playerZ === 'number') ? playerZ : ((window.__cerePlayerPos && window.__cerePlayerPos.z) || 0);
+    var pyaw = (typeof playerYaw === 'number') ? playerYaw : (window.__cerePlayerYaw || 0);
+    var camRef = (typeof camera !== 'undefined' && camera) ? camera : window.__cereCamera;
+    var cpos = camRef ? [camRef.position.x, camRef.position.y, camRef.position.z] : [px, py + 2.0, pz + 4.0];
+    var cyaw = (typeof yaw === 'number') ? yaw : (camRef && camRef.rotation ? camRef.rotation.y : 0);
+    var cpitch = (typeof pitch === 'number') ? pitch : (camRef && camRef.rotation ? camRef.rotation.x : 0);
+    var cfov = (camRef && camRef.fov) ? camRef.fov : 54;
+    return { pos: [px, py, pz], yaw: pyaw, cam_pos: cpos, cam_yaw: cyaw, cam_pitch: cpitch, fov: cfov };
+  }
+
+  function _recordFrame() {
+    if (window.__cereAnalyticsOptOut === true) return;
+    var pose = _readLivePose();
+    var now = Math.round(performance.now());
+    var input = window.__cereInputBits || 0;
+    var ev = '';
+    // Stuck detection: continuous movement input > 5s with < 0.4m displacement from anchor
+    if (input > 0) {
+      if (!_fAnchorPos) {
+        _fAnchorPos = pose.pos.slice(); _fAnchorT = now; _fStuckFired = false;
+      } else {
+        var disp = Math.hypot(pose.pos[0] - _fAnchorPos[0], pose.pos[2] - _fAnchorPos[2]);
+        if (disp >= 0.4) {
+          _fAnchorPos = pose.pos.slice(); _fAnchorT = now; _fStuckFired = false;
+        } else if ((now - _fAnchorT) > 5000 && !_fStuckFired) {
+          _fStuckFired = true;
+          ev = 'stuck_detected';
+        }
+      }
+    } else {
+      _fAnchorPos = null; _fAnchorT = 0; _fStuckFired = false;
+    }
+    var frame = {
+      t_ms: now, pos: pose.pos, yaw: pose.yaw,
+      cam_pos: pose.cam_pos, cam_yaw: pose.cam_yaw, cam_pitch: pose.cam_pitch,
+      fov: pose.fov, input_bits: input,
+      zone: window.__cereCurrentZone || 'spawn',
+      fps: window.__cereFPS || 60,
+      event: ev
+    };
+    if (_fb.length >= _fMax) _fb.shift();
+    _fb.push(frame);
+  }
+
+  window.__cereFlightRecorder = {
+    sessionId: _fSessionId,
+    start: function() {
+      if (_fRunning) return;
+      _fRunning = true; _fTimer = setInterval(_recordFrame, 100);
+    },
+    stop: function() {
+      _fRunning = false; if (_fTimer) { clearInterval(_fTimer); _fTimer = null; }
+    },
+    logEvent: function(ev, props) {
+      if (window.__cereAnalyticsOptOut === true) return;
+      var pose = _readLivePose();
+      if (_fb.length >= _fMax) _fb.shift();
+      _fb.push({
+        t_ms: Math.round(performance.now()), pos: pose.pos, yaw: pose.yaw,
+        cam_pos: pose.cam_pos, cam_yaw: pose.cam_yaw, cam_pitch: pose.cam_pitch,
+        fov: pose.fov, input_bits: window.__cereInputBits || 0,
+        zone: window.__cereCurrentZone || 'spawn', fps: window.__cereFPS || 60,
+        event: String(ev || ''), props: props || {}
+      });
+    },
+    getFrames: function() { return _fb.slice(); },
+    flush: function(endpoint) {
+      if (window.__cereAnalyticsOptOut === true || _fb.length === 0) return;
+      endpoint = endpoint || '/v1/cereworld/analytics/ingest';
+      var wid = (typeof _initWorldId === 'string') ? _initWorldId : 'aethergate_frontier';
+      var payload = JSON.stringify({
+        world_id: wid, session_id: _fSessionId, player_id: window.__cerePlayerId || _fSessionId,
+        frames: _fb.slice()
+      });
+      fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }).catch(function(){});
+    }
+  };
+
+  function _applyReplayFrame(f) {
+    if (!f) return;
+    var p = f.pos || f.p || [0, 0, 0];
+    var cp = f.cam_pos || f.cp || p;
+    var cy = (f.cam_yaw !== undefined) ? f.cam_yaw : (f.cy || 0);
+    var cpit = (f.cam_pitch !== undefined) ? f.cam_pitch : (f.cpit || 0);
+    var cfov = f.fov || 54;
+    if (typeof playerX === 'number') { playerX = p[0]; playerY = p[1]; playerZ = p[2]; }
+    if (!_fPlayState.ghost && typeof camera !== 'undefined' && camera) {
+      camera.position.set(cp[0], cp[1], cp[2]);
+      if (typeof yaw === 'number') yaw = cy;
+      if (typeof pitch === 'number') pitch = cpit;
+      camera.fov = cfov;
+      camera.updateProjectionMatrix();
+    }
+  }
+
+  window.__cereFlightPlayback = {
+    load: function(frames) {
+      window.__cereFlightPlayback.pause();
+      _fPlayFrames = Array.isArray(frames) ? frames.slice() : [];
+      _fPlayState.frameIdx = 0;
+      if (_fPlayFrames.length > 0) _applyReplayFrame(_fPlayFrames[0]);
+    },
+    play: function(speed) {
+      window.__cereFlightPlayback.pause();
+      if (_fPlayFrames.length === 0) return;
+      _fPlayState.playing = true;
+      _fPlayState.speed = Math.max(0.25, Math.min(8, Number(speed) || 1));
+      (function tick() {
+        if (!_fPlayState.playing || _fPlayFrames.length === 0) return;
+        _applyReplayFrame(_fPlayFrames[_fPlayState.frameIdx]);
+        _fPlayState.frameIdx = (_fPlayState.frameIdx + 1) % _fPlayFrames.length;
+        _fPlayState.timer = setTimeout(tick, Math.round(100 / _fPlayState.speed));
+      })();
+    },
+    pause: function() {
+      _fPlayState.playing = false;
+      if (_fPlayState.timer) { clearTimeout(_fPlayState.timer); _fPlayState.timer = null; }
+    },
+    seek: function(frameIdx) {
+      if (_fPlayFrames.length === 0) return;
+      _fPlayState.frameIdx = Math.max(0, Math.min(Number(frameIdx) || 0, _fPlayFrames.length - 1));
+      _applyReplayFrame(_fPlayFrames[_fPlayState.frameIdx]);
+    },
+    jumpToEvent: function(eventName) {
+      for (var i = 0; i < _fPlayFrames.length; i++) {
+        var ev = _fPlayFrames[i].event || _fPlayFrames[i].ev;
+        if (ev === eventName) { window.__cereFlightPlayback.seek(i); return i; }
+      }
+      return -1;
+    },
+    toggleGhostFreeCam: function() { _fPlayState.ghost = !_fPlayState.ghost; return _fPlayState.ghost; }
+  };
+
+  window.__cereSpatialHeatmap = {
+    render: function(cells) {
+      window.__cereSpatialHeatmap.clear();
+      if (!Array.isArray(cells) || cells.length === 0 || typeof scene === 'undefined' || !scene) return;
+      _fHeatGroup = new THREE.Group();
+      _fHeatGroup.name = 'cereSpatialHeatmap';
+      for (var i = 0; i < cells.length; i++) {
+        var c = cells[i];
+        var dwell = Number(c.dwell_s || c.dwell_time || 1);
+        var visits = Number(c.visits || c.traffic || 0);
+        var h = Math.max(0.8, Math.min(18.0, dwell * 0.25));
+        var geo = new THREE.CylinderGeometry(0.45, 0.45, h, 8);
+        var color = (c.stuck_count > 0 || c.death_count > 0) ? 0xdc143c : (visits > 40 ? 0xffa500 : 0x00e5ff);
+        var mat = new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.58 });
+        var mesh = new THREE.Mesh(geo, mat);
+        var gy = (typeof groundHeightAt === 'function') ? groundHeightAt(c.center_x, c.center_z) : 0;
+        mesh.position.set(c.center_x, gy + h * 0.5, c.center_z);
+        _fHeatGroup.add(mesh);
+      }
+      scene.add(_fHeatGroup);
+    },
+    clear: function() {
+      if (!_fHeatGroup) return;
+      _fHeatGroup.traverse(function(child) {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material && child.material.dispose) child.material.dispose();
+      });
+      if (typeof scene !== 'undefined' && scene) scene.remove(_fHeatGroup);
+      _fHeatGroup = null;
+    }
+  };
+})();
+"""
+    _marker2 = '\n})();\n'
+    _idx2 = _base_js.rfind(_marker2)
+    if _idx2 != -1:
+        _base_js = _base_js[:_idx2] + _analytics_hook + _base_js[_idx2:]
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
