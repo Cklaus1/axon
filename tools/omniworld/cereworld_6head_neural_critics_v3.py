@@ -111,12 +111,14 @@ NAS_VIDEO_BIOME_MOODS: Dict[str, str] = {
     "percussion": "epic orchestral showcase brass and percussion",
 }
 
-# Fallback biome mood when no NAS video keywords match
+# [DEPRECATED] Fallback biome mood when no NAS video keywords match.
+# No longer used in train/eval: Head 2 st[5] now scores Audio-to-AAA-OST
+# reference cosines against saved per-video audio centroids instead of
+# zero-shot CLAP audio-to-text cos. Kept for reference/provenance.
 _DEFAULT_BIOME_MOOD = "orchestral fantasy harp and strings"
 
-# Zero-shot CLAP mood candidates for NAS AAA videos (keyword matching fails on YouTube IDs).
-# Combines the 6 World BGM moods with 3 extra video-genre prompts to give a richer
-# acoustic space for argmax (own mood) and argmin (worst mismatched mood) selection.
+# [DEPRECATED] Zero-shot CLAP mood candidates for NAS AAA videos — superseded by
+# AAA audio-centroid st[5] (see train loop). Kept for reference/provenance.
 CANDIDATE_VIDEO_MOODS = list(BIOME_AUDIO_MOODS.values()) + [
     "cinematic action adventure video game orchestral soundtrack",
     "electronic sci-fi ambient game music",
@@ -1399,25 +1401,6 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         _clear_gpu()
         return np.asarray(feats, dtype=np.float32)
 
-    # Helper: embed text strings with frozen LAION-CLAP (512-d) for zero-shot audio-to-text cos
-    def embed_clap_text(texts: List[str]) -> np.ndarray:
-        if not texts:
-            return np.zeros((0, 512), dtype=np.float32)
-        proc = ClapProcessor.from_pretrained(str(CLAP_MODEL_DIR), local_files_only=True)
-        mod = ClapModel.from_pretrained(str(CLAP_MODEL_DIR), local_files_only=True).to(device).eval()
-        feats: List[np.ndarray] = []
-        with torch.no_grad():
-            for txt in texts:
-                inp = proc(text=[txt], return_tensors="pt").to(device)
-                emb = mod.get_text_features(**inp)
-                if not isinstance(emb, torch.Tensor):
-                    emb = getattr(emb, "pooler_output", None) if hasattr(emb, "pooler_output") else emb[0]
-                vec = emb.float().squeeze(0).cpu().numpy()
-                feats.append(l2_normalize(vec))
-        del mod, proc
-        _clear_gpu()
-        return np.asarray(feats, dtype=np.float32)
-
     # Helper: run zero-shot DeBERTa-v3-large-mnli contradiction probabilities
     def score_deberta_nli(pairs: List[Tuple[str, str]]) -> List[Dict[str, float]]:
         if not pairs:
@@ -1545,78 +1528,65 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         clap_beep = clap_all[2 * n_av:3 * n_av]
         clap_dead = clap_all[3 * n_av:]
 
-        # Zero-shot LAION-CLAP mood matching on each video (filename keyword matching
-        # always falls back to _DEFAULT_BIOME_MOOD for YouTube-ID videos like 7ITtPPE-pXE.mp4,
-        # causing negative mean clap_cos and inverted st[5] for real biome-matched MusicGen tracks).
-        # Embed all candidate moods once, then for each video find its genuine acoustic genre
-        # (argmax) and a genuine mismatched biome (argmin).
-        candidate_embs = embed_clap_text(CANDIDATE_VIDEO_MOODS)  # (n_candidates, 512), L2-normalized
-
-        # Compute per-video mean CLAP audio embedding, then argmax/argmin cosine over candidates.
         # Group clips by video to get per-video mean audio embedding.
         video_clip_indices: Dict[int, List[int]] = {}
         for ci, vid in enumerate(av_vids):
             video_clip_indices.setdefault(vid, []).append(ci)
 
-        own_mood_idx: List[int] = []  # index into CANDIDATE_VIDEO_MOODS for each video
-        worst_mood_idx: List[int] = []
-        for vi in range(len(videos)):
+        # Upgrade st[5] from noisy cross-modal CLAP text cos (-0.02..+0.08 modality gap)
+        # to real LAION-CLAP Audio-to-AAA-OST Reference Cosine: per-video L2-normalized
+        # audio centroids computed from the already-computed clap_av embeddings
+        # (single CLAP pass; no extra CLAP text reloads).
+        n_videos = len(videos)
+        aaa_audio_centroids = np.zeros((n_videos, 512), dtype=np.float32)
+        for vi in range(n_videos):
             clip_idxs = video_clip_indices.get(vi, [])
-            if not clip_idxs:
-                # No clips for this video: use default mood (index 0)
-                own_mood_idx.append(0)
-                worst_mood_idx.append(1 % len(CANDIDATE_VIDEO_MOODS))
-                continue
-            # Mean L2-normalized CLAP audio embedding for this video's clips
-            video_audio_mean = np.mean(clap_av[clip_idxs], axis=0)
-            video_audio_mean = l2_normalize(video_audio_mean)
-            # Cosine over all candidates: argmax = genuine biome, argmin = mismatched
-            cosines = candidate_embs @ video_audio_mean  # (n_candidates,)
-            own_mood_idx.append(int(np.argmax(cosines)))
-            worst_mood_idx.append(int(np.argmin(cosines)))
+            if clip_idxs:
+                aaa_audio_centroids[vi] = l2_normalize(np.mean(clap_av[clip_idxs], axis=0))
+
+        def _loo_max_cos(emb: np.ndarray, vi: int) -> float:
+            """Leave-one-out max cosine of `emb` against other videos' AAA centroids
+            (ZERO self-leakage; training matches eval OOD distribution)."""
+            mask = np.ones(n_videos, dtype=bool)
+            mask[vi] = False
+            if not mask.any():
+                return 0.0
+            return float(np.max(aaa_audio_centroids[mask] @ emb))
 
         x2_rows: List[np.ndarray] = []
         y2_rows: List[float] = []
         for i in range(n_av):
-            own_idx = own_mood_idx[av_vids[i]]
-            # Positive 1: original aligned pair — st[5] = cos(audio, own_mood_candidate)
+            # Positive 1: original aligned pair — st[5] = max LOO cos against other AAA centroids
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
-            cos_pos = float(np.dot(clap_av[i], candidate_embs[own_idx]))
-            st[5] = cos_pos  # replace v_edge with CLAP text cos against genuine own biome
+            st[5] = _loo_max_cos(clap_av[i], av_vids[i])
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
             # Positive 2: domain-stylization jitter + cross-domain embedding noise
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
-            cos_pos_j = float(np.dot(clap_av_j[i], candidate_embs[own_idx]))
-            st_j[5] = cos_pos_j
+            st_j[5] = _loo_max_cos(clap_av_j[i], av_vids[i])
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
             # Positive 3: original frames with jitter audio (cross-modal jitter positive)
             st_j2 = extract_audio_visual_stats(av_frames[i], jitter_wavs[i], 48000)
-            cos_pos_j2 = float(np.dot(clap_av_j[i], candidate_embs[own_idx]))
-            st_j2[5] = cos_pos_j2
+            st_j2[5] = _loo_max_cos(clap_av_j[i], av_vids[i])
             x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
-            # Hard negative 1: cross-game swapped-biome audio — use worst_mood_idx of j
-            # (the genuine mismatched/opposite biome mood for video j)
+            # Hard negative 1: cross-game swapped-biome audio — genuine acoustic-craft
+            # mismatch scored against OTHER videos' AAA centroids (audio is clip j's)
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
             j = int(rng.choice(other_candidates)) if other_candidates else (i + 1) % max(1, n_av)
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
-            worst_idx_j = worst_mood_idx[av_vids[j]]
-            cos_neg = float(np.dot(clap_av[j], candidate_embs[worst_idx_j]))  # true mismatched biome
-            st_neg[5] = cos_neg
+            st_neg[5] = _loo_max_cos(clap_av[j], av_vids[j])
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
-            # Hard negative 2: dead/attenuated audio (wav * 0.03) — against own mood
+            # Hard negative 2: dead audio (wav * 0.03) — scores ~0 vs all AAA centroids
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wavs_list[i], 48000)
-            cos_dead = float(np.dot(clap_dead[i], candidate_embs[own_idx]))
-            st_dead[5] = cos_dead
+            st_dead[5] = _loo_max_cos(clap_dead[i], av_vids[i])
             x2_rows.append(np.concatenate([dino_av[i], clap_dead[i], st_dead]))
             y2_rows.append(0.0)
-            # Hard negative 3: harsh beep — against own mood
+            # Hard negative 3: harsh beep — genuine acoustic-craft mismatch vs AAA refs
             st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
-            cos_beep = float(np.dot(clap_beep[i], candidate_embs[own_idx]))
-            st_beep[5] = cos_beep
+            st_beep[5] = _loo_max_cos(clap_beep[i], av_vids[i])
             x2_rows.append(np.concatenate([dino_av[i], clap_beep[i], st_beep]))
             y2_rows.append(0.0)
         x2 = np.asarray(x2_rows, dtype=np.float32)
@@ -1631,6 +1601,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             "backbone": "facebook--dinov2-large + laion--larger_clap_general",
             "norm_mean": m2, "norm_std": s2, "val_roc_auc": auc2, "val_acc": acc2,
             "n_train": ntr2, "n_val": nva2, "real_nas_data": True,
+            "aaa_audio_centroids": aaa_audio_centroids.astype(np.float32),
         }, p2)
         results["av_sync_head.pt"] = {
             "path": str(p2), "dim": 30, "description": "dim30_neural_av_sync_acoustics",
@@ -1890,16 +1861,18 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     clap_w = embed_clap(bgm_wavs, sr=48000)
     clap_by_world = {w: (clap_w[i], bgm_wavs[i]) for i, w in enumerate(bgm_wids)}
 
-    # Pre-embed biome mood texts for zero-shot CLAP audio-to-text cosine at eval time
-    biome_mood_texts = [BIOME_AUDIO_MOODS.get(w, _DEFAULT_BIOME_MOOD) for w in bgm_wids]
-    biome_mood_embs = embed_clap_text(biome_mood_texts) if biome_mood_texts else np.zeros((0, 512), dtype=np.float32)
-    biome_mood_by_world: Dict[str, np.ndarray] = {
-        bgm_wids[k]: biome_mood_embs[k] for k in range(len(bgm_wids))
-    }
-
     h2, m2, s2, ck2 = _load_ckpt("av_sync_head.pt")
     h3, m3, s3, ck3 = _load_ckpt("spatial_3d_defect_head.pt")
     h6, m6, s6, ck6 = _load_ckpt("ux_affordance_head.pt")
+
+    # Per-video L2-normalized AAA audio centroids (shape (n_videos, 512)) saved at
+    # Head 2 train time; used as st[5] reference for world BGM scoring.
+    _aaa_raw = ck2.get("aaa_audio_centroids")
+    aaa_centroids = (
+        np.asarray(_aaa_raw, dtype=np.float32)
+        if _aaa_raw is not None and len(_aaa_raw)
+        else None
+    )
 
     dim30_scores: Dict[str, float] = {}
     dim31_scores: Dict[str, float] = {}
@@ -1913,10 +1886,11 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if wid in clap_by_world:
             c_emb, wav = clap_by_world[wid]
             c_emb = l2_normalize(c_emb)
-            # Compute zero-shot CLAP audio-to-text cos for this world's BGM
-            mood_emb = biome_mood_by_world.get(wid)
-            if mood_emb is not None:
-                clap_text_cos = float(np.dot(c_emb, mood_emb))
+            # st[5] = real LAION-CLAP Audio-to-AAA-OST Reference Cosine:
+            # max cos of this world's BGM embedding against the AAA audio centroids
+            # saved in av_sync_head.pt at train time (falls back to 0.0 if missing).
+            if aaa_centroids is not None:
+                clap_text_cos = float(np.max(aaa_centroids @ c_emb))
             else:
                 clap_text_cos = 0.0
             p2s = []
