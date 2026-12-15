@@ -8941,7 +8941,7 @@ def make_handler(engine: FusenRouterEngine):
                         mem.sync_from_world_stores()
                         recalled = mem.recall_context_for_world(persona, world, query_text=q, limit=6)
                         prompt = mem.build_session_memory_prompt(persona, world, query_text=q)
-                        summary = mem.get_timeline_summary()
+                        summary = mem.get_timeline_summary(persona)
                     finally:
                         if hasattr(mem, "close"):
                             mem.close()
