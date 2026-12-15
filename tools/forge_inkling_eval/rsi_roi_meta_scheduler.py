@@ -156,6 +156,10 @@ def _extract_loop_metrics(
         elif loop_name == "axon_archevolve":
             if int(r.get("wrong_acc") or 0) == 0:
                 gain += float(r.get("new_niche_wins") or 0) * 4.0
+        elif loop_name == "axon_recipe_evolve":
+            if int(r.get("wrong_acc") or 0) == 0:
+                promoted_n = float(r.get("promoted_count") or (1 if r.get("promoted") else 0))
+                gain += promoted_n * 6.0
         elif loop_name == "axon_metal_rsi":
             if int(r.get("wrong_acc") or 0) == 0 and str(r.get("status") or "") == "PASS":
                 im = r.get("intake_merge") if isinstance(r.get("intake_merge"), dict) else {}
@@ -251,6 +255,7 @@ def compute_roi_schedule(
         ("axon_metal_rsi", _recent_path(tdir.parent / "metal_rsi" / "compounding_history.jsonl"), 60, True),
         ("axon_superopt_pr_factory", _recent("superopt_pr_factory_ledger.jsonl"), 360, False),
         ("axon_archevolve", _recent("archevolve_rsi_ledger.jsonl"), 120, False),
+        ("axon_recipe_evolve", _recent("recipe_evolve_ledger.jsonl"), 360, True),
         ("cere_math_rsi", _recent("cere_math_rsi_ledger.jsonl"), 180, False),
         ("axon_looped_v5_rsi", _recent("looped_rsi_ledger.jsonl"), 180, True),
         ("on_policy_rlvr", _recent("on_policy_rlvr_ledger.jsonl"), 180, True),
@@ -323,6 +328,7 @@ def compute_roi_schedule(
     # --- Attention Schema (AST) tracking layer ---
     _PAPER_QUEUE_BY_LOOP: dict[str, str] = {
         "axon_archevolve": "axon_archevolve",
+        "axon_recipe_evolve": "on_policy_rlvr",
         "cere_math_rsi": "cere_math_rsi",
         "axon_superopt_worker": "compilebench_metalbench",
         "axon_metal_rsi": "compilebench_metalbench",

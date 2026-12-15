@@ -486,6 +486,9 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     rtr = _read_json(telemetry_dir / "ROUTER_BENCH_REPORT.json")
     lora = _read_json(telemetry_dir / "LORA_RETENTION_BENCH_REPORT.json")
     mem = _read_json(telemetry_dir / "MEMORY_BENCH_REPORT.json")
+    vis = _read_json(telemetry_dir / "VISION_BENCH_REPORT.json")
+    sens = _read_json(telemetry_dir / "SENSORY_BENCH_REPORT.json")
+    rec = _read_json(telemetry_dir / "recipe_evolve_champions.json")
     sh = _read_json(telemetry_dir / "SELF_HEAL_BENCH_REPORT.json")
     roi = _read_json(telemetry_dir / "RSI_ROI_BENCH_REPORT.json")
     pln = _read_json(telemetry_dir / "PLAN_BENCH_REPORT.json")
@@ -532,6 +535,23 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "repeat_failure_avoidance_pct": ((mem or {}).get("repeat_failure_avoidance") or {}).get("repeat_failure_avoidance_pct"),
             "retrieval_mrr": ((mem or {}).get("symbol_retrieval") or {}).get("mrr"),
             "compaction_retention_pct": ((mem or {}).get("compaction_retention") or {}).get("retention_pct"),
+        },
+        "vision_bench": {
+            "present": isinstance(vis, dict),
+            "winner": (vis or {}).get("winner"),
+            "winner_composite": (((vis or {}).get("leaderboard") or [{}])[0] or {}).get("composite_score") if isinstance((vis or {}).get("leaderboard"), list) and (vis or {}).get("leaderboard") else None,
+            "algorithms": len((vis or {}).get("leaderboard") or []) if isinstance(vis, dict) else 0,
+            "wrong_acc": (vis or {}).get("wrong_acc"),
+        },
+        "sensory_bench": {
+            "present": isinstance(sens, dict),
+            "modalities_count": (sens or {}).get("modalities_count"),
+            "algorithms_count": (sens or {}).get("algorithms_count"),
+            "wrong_acc": (sens or {}).get("wrong_acc"),
+        },
+        "recipe_evolve": {
+            "present": isinstance(rec, dict),
+            "champion_tracks_count": len((rec or {}).get("champions") or {}) if isinstance(rec, dict) else 0,
         },
         "self_heal": {
             "present": isinstance(sh, dict),
