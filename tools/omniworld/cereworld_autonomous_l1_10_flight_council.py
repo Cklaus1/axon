@@ -262,7 +262,7 @@ def run_autonomous_l1_10_playthrough(
                     else:
                         st_obj = gres.get("state") or {}
                         cur_level = int(((st_obj.get("level_info") or {}).get("level")) or st["level"])
-                es.record_event(player_id, st["event"], value=1.0)
+                es.record_event(player_id, st["event"], world_id=world_id)
 
                 # Drive real live Chrome controls
                 for key, code, vk, hold_s in st.get("keys") or []:
