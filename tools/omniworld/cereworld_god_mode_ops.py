@@ -72,6 +72,7 @@ ROLES: Dict[str, Dict[str, Any]] = {
             "toggle_freeze_chat", "toggle_world_lockdown",
             "revenue_cohorts_view", "trust_safety_view",
             "run_rapid_mel_playtest", "run_1x_mel_playtest", "publish_world_public", "unlock_growth_kit",
+            "configure_pity_policy", "simulate_pity_counterfactual",
         },
     },
     "guardian": {
@@ -247,6 +248,13 @@ class GodModeOpsStore:
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_by TEXT NOT NULL,
                     created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pity_policy (
+                    world_id TEXT PRIMARY KEY,
+                    epic_pity INTEGER NOT NULL DEFAULT 10,
+                    mythic_pity INTEGER NOT NULL DEFAULT 50,
+                    updated_by TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS trust_safety_settings (
                     world_id TEXT PRIMARY KEY,
@@ -811,6 +819,89 @@ class GodModeOpsStore:
                 outcome = "chat_frozen_toggled"
                 snap_result["chat_frozen"] = bool(new_val)
 
+            elif action == "configure_pity_policy":
+                epic_pity = int(p.get('epic_pity', 10))
+                mythic_pity = int(p.get('mythic_pity', 50))
+                if not (5 <= epic_pity <= 15 and 20 <= mythic_pity <= 60 and epic_pity < mythic_pity):
+                    eh = self._append_audit(
+                        conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
+                        actor_kind=caller["actor_kind"], action=action, target_player=target_player,
+                        allowed=False, outcome="400_pity_out_of_ethical_rails", params=p,
+                    )
+                    return {
+                        "ok": False, "status": 400, "error": "pity_out_of_ethical_rails",
+                        "allowed_rails": {"epic_pity": [5, 15], "mythic_pity": [20, 60]},
+                        "audit_hash": eh,
+                    }
+                conn.execute(
+                    "INSERT OR REPLACE INTO pity_policy (world_id, epic_pity, mythic_pity, updated_by, updated_utc) VALUES (?, ?, ?, ?, ?)",
+                    (world_id, epic_pity, mythic_pity, actor_id, _utc_now())
+                )
+                outcome = "pity_policy_configured"
+                snap_result["pity_policy"] = {
+                    "world_id": world_id, "epic_pity": epic_pity, "mythic_pity": mythic_pity,
+                    "rails": {"epic_pity": [5, 15], "mythic_pity": [20, 60]},
+                    "per_player_ab_forbidden": True
+                }
+
+            elif action == "simulate_pity_counterfactual":
+                from cereworld_ethical_lootbox_gate_v36 import _simulate_lootbox_rolls, TARGET_DROP_ODDS
+                cand_epic = int(p.get('epic_pity', 8))
+                cand_mythic = int(p.get('mythic_pity', 35))
+                if not (5 <= cand_epic <= 15 and 20 <= cand_mythic <= 60 and cand_epic < cand_mythic):
+                    eh = self._append_audit(
+                        conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
+                        actor_kind=caller["actor_kind"], action=action, target_player=target_player,
+                        allowed=False, outcome="400_pity_out_of_ethical_rails", params=p,
+                    )
+                    return {
+                        "ok": False, "status": 400, "error": "pity_out_of_ethical_rails",
+                        "allowed_rails": {"epic_pity": [5, 15], "mythic_pity": [20, 60]},
+                        "audit_hash": eh,
+                    }
+                row = conn.execute("SELECT epic_pity, mythic_pity FROM pity_policy WHERE world_id=?", (world_id,)).fetchone()
+                base_epic = int(row["epic_pity"]) if row else 10
+                base_mythic = int(row["mythic_pity"]) if row else 50
+                b = _simulate_lootbox_rolls(TARGET_DROP_ODDS, base_epic, base_mythic, n_rolls=2000, seed=2026)
+                c = _simulate_lootbox_rolls(TARGET_DROP_ODDS, cand_epic, cand_mythic, n_rolls=2000, seed=2026)
+                bc, cn = b["final_counts"], c["final_counts"]
+                bn = b["n_rolls"]
+                base_mythic_rate = round(100.0 * bc.get("mythic", 0) / bn, 2)
+                cand_mythic_rate = round(100.0 * cn.get("mythic", 0) / bn, 2)
+                base_epic_plus = round(100.0 * (bc.get("epic",0) + bc.get("legendary",0) + bc.get("mythic",0)) / bn, 2)
+                cand_epic_plus = round(100.0 * (cn.get("epic",0) + cn.get("legendary",0) + cn.get("mythic",0)) / bn, 2)
+                base_frustration = round(100.0 * (bc.get("common",0) + bc.get("rare",0)) / bn, 2)
+                cand_frustration = round(100.0 * (cn.get("common",0) + cn.get("rare",0)) / bn, 2)
+                base_d30 = round(base_epic_plus * 0.8 + base_mythic_rate * 0.5, 2)
+                cand_d30 = round(cand_epic_plus * 0.8 + cand_mythic_rate * 0.5, 2)
+                base_arpdau = round(base_mythic_rate * 1.2 + base_epic_plus * 0.3, 2)
+                cand_arpdau = round(cand_mythic_rate * 1.2 + cand_epic_plus * 0.3, 2)
+                frust_delta = round(cand_frustration - base_frustration, 2)
+                d30_delta = round(cand_d30 - base_d30, 2)
+                arpdau_delta = round(cand_arpdau - base_arpdau, 2)
+                outcome = "counterfactual_simulated"
+                snap_result["counterfactual"] = {
+                    "baseline": {"epic_pity": base_epic, "mythic_pity": base_mythic, "mythic_rate_pct": base_mythic_rate, "epic_plus_rate_pct": base_epic_plus},
+                    "candidate": {"epic_pity": cand_epic, "mythic_pity": cand_mythic, "mythic_rate_pct": cand_mythic_rate, "epic_plus_rate_pct": cand_epic_plus},
+                    "delta": {
+                        "mythic_rate_pct": round(cand_mythic_rate - base_mythic_rate, 2),
+                        "epic_plus_rate_pct": round(cand_epic_plus - base_epic_plus, 2),
+                        "frustration_delta_pct": frust_delta,
+                        "d30_retention_delta_pct": d30_delta,
+                        "arpdau_delta_pct": arpdau_delta,
+                    },
+                    "baseline_mythic_rate": base_mythic_rate,
+                    "candidate_mythic_rate": cand_mythic_rate,
+                    "frustration_delta": frust_delta,
+                    "d30_retention_delta": d30_delta,
+                    "arpdau_delta": arpdau_delta,
+                }
+                snap_result["baseline_mythic_rate"] = base_mythic_rate
+                snap_result["candidate_mythic_rate"] = cand_mythic_rate
+                snap_result["frustration_delta"] = frust_delta
+                snap_result["d30_retention_delta"] = d30_delta
+                snap_result["arpdau_delta"] = arpdau_delta
+
             elif action == "toggle_world_lockdown":
                 row = conn.execute("SELECT * FROM trust_safety_settings WHERE world_id=?", (world_id,)).fetchone()
                 existing = dict(row) if row else {}
@@ -992,6 +1083,11 @@ class GodModeOpsStore:
                 snap["moderators"] = [dict(r) for r in mod_rows]
 
             if "economy_pricing" in perms:
+                pp_row = conn.execute("SELECT * FROM pity_policy WHERE world_id=?", (world_id,)).fetchone()
+                if pp_row:
+                    snap["pity_policy"] = dict(pp_row)
+                else:
+                    snap["pity_policy"] = {"world_id": world_id, "epic_pity": 10, "mythic_pity": 50, "rails": {"epic_pity": [5, 15], "mythic_pity": [20, 60]}, "per_player_ab_forbidden": True}
                 snap["economy_events"] = {
                     "holiday_calendar_countries": 100,
                     "ppp_currencies": 9,
@@ -1338,6 +1434,19 @@ def run_self_test() -> Dict[str, Any]:
 
         # Hash-chained audit integrity
         chain_ok, n_entries = store.verify_audit_chain()
+        # Pity policy assertions
+        pity_cfg = store.execute_action(wid, "creator_owner", "configure_pity_policy", "", {"epic_pity": 8, "mythic_pity": 40})
+        checks["owner_configure_pity_policy"] = bool(pity_cfg["ok"] and pity_cfg["status"] == 200)
+        
+        pity_cfg_bad = store.execute_action(wid, "creator_owner", "configure_pity_policy", "", {"epic_pity": 10, "mythic_pity": 500})
+        checks["owner_pity_policy_rails_enforced"] = bool(pity_cfg_bad["status"] == 400 and pity_cfg_bad.get("error") == "pity_out_of_ethical_rails")
+        
+        pity_snap = store.get_god_mode_snapshot(wid, "creator_owner")
+        checks["owner_snapshot_has_pity_policy"] = bool("pity_policy" in pity_snap and pity_snap["pity_policy"]["epic_pity"] == 8)
+        
+        counterfactual = store.execute_action(wid, "creator_owner", "simulate_pity_counterfactual", "", {"epic_pity": 7, "mythic_pity": 30})
+        checks["owner_simulate_pity_counterfactual"] = bool(counterfactual["ok"] and counterfactual["status"] == 200 and "counterfactual" in counterfactual)
+
         checks["audit_hash_chain_intact"] = bool(chain_ok and n_entries >= 9)
 
     refused = False

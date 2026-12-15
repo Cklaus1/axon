@@ -9144,6 +9144,21 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       for (var bi = 0; bi < Math.min(3, bcs.length); bi++){
         html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(251,146,60,0.08);font-size:10px;color:#fed7aa;">\ud83d\udce2 ' + _gmEsc(bcs[bi].message) + '</div>';
       }
+      var _pity = (snap.pity_policy && typeof snap.pity_policy === 'object') ? snap.pity_policy : { epic_pity: 10, mythic_pity: 50 };
+      html += '<div style="margin-top:12px;padding:8px;border-radius:8px;border:1px solid rgba(56,189,248,0.3);background:rgba(56,189,248,0.06);">';
+      html += '<div style="font-size:11px;color:#cbd5e1;font-weight:600;margin-bottom:4px;">\ud83c\udfaf Ethical Loot Box Pity Rails & Simulator</div>';
+      html += '<div style="display:inline-block;padding:2px 6px;border-radius:5px;background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.35);color:#6ee7b7;font-size:9px;margin-bottom:6px;">Uniform Disclosed Odds \u00b7 No Per-Player RNG A/B</div>';
+      html += '<form onsubmit="window.__cereGodMode._savePityPolicy(event)" style="margin-bottom:6px;">';
+      html += '<div style="display:flex;gap:6px;margin-bottom:6px;">';
+      html += '<label style="flex:1;font-size:10px;color:#94a3b8;">Epic pity (5\u201310)<input name="epic_pity" type="number" min="5" max="15" step="1" value="' + _gmEsc(_pity.epic_pity != null ? _pity.epic_pity : 10) + '" style="width:100%;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;box-sizing:border-box;"></label>';
+      html += '<label style="flex:1;font-size:10px;color:#94a3b8;">Mythic pity (20\u201360)<input name="mythic_pity" type="number" min="20" max="60" step="1" value="' + _gmEsc(_pity.mythic_pity != null ? _pity.mythic_pity : 50) + '" style="width:100%;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;box-sizing:border-box;"></label>';
+      html += '</div>';
+      html += '<div style="display:flex;gap:6px;">';
+      html += '<button type="submit" style="flex:1;padding:5px 8px;border-radius:6px;border:1px solid rgba(52,211,153,0.45);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\ud83d\udcbe Save Pity Rails</button>';
+      html += '<button type="button" onclick="window.__cereGodMode._simulatePity()" style="flex:1;padding:5px 8px;border-radius:6px;border:1px solid rgba(167,139,250,0.45);background:rgba(167,139,250,0.12);color:#c4b5fd;font-size:10px;cursor:pointer;">\ud83e\uddea Simulate Counterfactual</button>';
+      html += '</div></form>';
+      html += '<div id="gmPitySimOut" style="padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.35);border:1px solid rgba(120,140,200,0.2);font-size:10px;color:#94a3b8;line-height:1.5;">' + (window.__cereGodMode._gmLastPitySim ? _gmEsc(window.__cereGodMode._gmLastPitySim) : 'Run a counterfactual to compare baseline vs candidate pity rails.') + '</div>';
+      html += '</div>';
     } else if (_gmActiveTab === 'moderators'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Moderators & Audit Log</div>';
       html += '<form onsubmit="window.__cereGodMode._recruitMod(event)" style="margin-bottom:10px;">';
@@ -9478,6 +9493,58 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     },
     _rollbackCircuitBreaker: async function(){
       await window.__cereGodMode._execAction('rollback_circuit_breaker', '', { reason: 'owner_emergency_rollback' });
+    },
+    _gmLastPitySim: null,
+    _gmPityAction: async function(action, params){
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      var res = await fetch('/v1/cereworld/godmode/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, action: action, target_player: '', params: params || {} }) });
+      var data = null;
+      try { data = await res.json(); } catch(_){}
+      if (!res.ok || !data || data.ok === false) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      return data;
+    },
+    _savePityPolicy: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      var clamp = function(v, lo, hi, dflt){
+        var n = Math.round(Number(v));
+        if (!isFinite(n)) n = dflt;
+        return Math.min(hi, Math.max(lo, n));
+      };
+      var payload = { epic_pity: clamp(fd.get('epic_pity'), 5, 15, 10), mythic_pity: clamp(fd.get('mythic_pity'), 20, 60, 50) };
+      try {
+        await window.__cereGodMode._gmPityAction('configure_pity_policy', payload);
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){
+        var out = document.getElementById('gmPitySimOut');
+        if (out) out.innerHTML = _gmEsc('Failed to save pity rails: ' + e.message);
+      }
+    },
+    _simulatePity: async function(){
+      var eEl = document.querySelector('#cereGodModeDrawer input[name="epic_pity"]');
+      var mEl = document.querySelector('#cereGodModeDrawer input[name="mythic_pity"]');
+      var clamp = function(el, lo, hi, dflt){
+        var n = el ? Math.round(Number(el.value)) : NaN;
+        if (!isFinite(n)) n = dflt;
+        return Math.min(hi, Math.max(lo, n));
+      };
+      var payload = { epic_pity: clamp(eEl, 5, 15, 10), mythic_pity: clamp(mEl, 20, 60, 50) };
+      var out = document.getElementById('gmPitySimOut');
+      if (out) out.innerHTML = 'Simulating counterfactual\u2026';
+      try {
+        var data = await window.__cereGodMode._gmPityAction('simulate_pity_counterfactual', payload);
+        var r = (data && data.counterfactual && typeof data.counterfactual === 'object') ? data.counterfactual : ((data && data.result && typeof data.result === 'object') ? data.result : (data || {}));
+        var f = function(k, dflt){ return (r[k] != null && isFinite(Number(r[k]))) ? Number(r[k]) : dflt; };
+        window.__cereGodMode._gmLastPitySim = 'Baseline mythic rate: ' + f('baseline_mythic_rate', '?') + '%' +
+          ' \u2192 Candidate: ' + f('candidate_mythic_rate', '?') + '%' +
+          ' \u00b7 Frustration \u0394: ' + f('frustration_delta', '?') + '%' +
+          ' \u00b7 D30 retention \u0394: ' + f('d30_retention_delta', '?') + '%' +
+          ' \u00b7 ARPDAU \u0394: ' + f('arpdau_delta', '?') + '%';
+        if (out) out.innerHTML = _gmEsc(window.__cereGodMode._gmLastPitySim);
+      } catch(e){
+        window.__cereGodMode._gmLastPitySim = 'Counterfactual simulation failed: ' + e.message;
+        if (out) out.innerHTML = _gmEsc(window.__cereGodMode._gmLastPitySim);
+      }
     },
     _playerAction: async function(action, playerId){
       await window.__cereGodMode._execAction(String(action), String(playerId || ''), {});
