@@ -348,6 +348,103 @@ def build_seasonal_glbs(out_dir: Path) -> Dict[str, Path]:
     p.write_bytes(m.to_glb_bytes("carnival_feather_plume_3d", emissive=(0.14, 0.12, 0.18)))
     written["carnival_feather_plume_3d.glb"] = p
 
+    # 9. Valentine's Heart Arch (Ruby Heart)
+    m = MeshBuilder()
+    ruby = (0.85, 0.08, 0.20, 1.0)
+    gold = (0.96, 0.78, 0.20, 1.0)
+    m.add_cylinder((-1.0, 0.0, 0.0), 0.12, 0.12, 2.2, gold)
+    m.add_cylinder((1.0, 0.0, 0.0), 0.12, 0.12, 2.2, gold)
+    m.add_box((0.0, 2.1, 0.0), (2.35, 0.20, 0.25), gold)
+    m.add_sphere((0.0, 2.35, 0.0), 0.50, ruby, scale_xyz=(1.0, 1.15, 0.65))
+    m.add_sphere((-0.30, 2.50, 0.0), 0.40, ruby, scale_xyz=(1.0, 1.1, 0.6))
+    m.add_sphere((0.30, 2.50, 0.0), 0.40, ruby, scale_xyz=(1.0, 1.1, 0.6))
+    m.add_cone((0.0, 1.70, 0.0), 0.38, -0.45, ruby, axis="y") # inverted cone
+    p = out_dir / "valentine_heart_arch_3d.glb"
+    p.write_bytes(m.to_glb_bytes("valentine_heart_arch_3d", emissive=(0.35, 0.04, 0.10)))
+    written["valentine_heart_arch_3d.glb"] = p
+
+    # 10. Clover & Holi Color Rings
+    m = MeshBuilder()
+    clover_green = (0.14, 0.82, 0.22, 1.0)
+    holi_yellow = (0.98, 0.82, 0.18, 1.0)
+    holi_pink = (0.96, 0.22, 0.65, 1.0)
+    holi_blue = (0.20, 0.62, 0.96, 1.0)
+    m.add_cylinder((0.0, 0.0, 0.0), 0.32, 0.18, 1.8, (0.28, 0.18, 0.10, 1.0))
+    m.add_sphere((-0.24, 2.0, 0.0), 0.28, clover_green, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((0.24, 2.0, 0.0), 0.28, clover_green, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((-0.12, 2.28, 0.0), 0.28, clover_green, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((0.12, 2.28, 0.0), 0.28, clover_green, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((0.0, 1.7, 0.0), 0.26, holi_yellow, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((0.0, 1.2, 0.0), 0.26, holi_pink, scale_xyz=(1.0, 1.0, 0.5))
+    m.add_sphere((0.0, 0.7, 0.0), 0.26, holi_blue, scale_xyz=(1.0, 1.0, 0.5))
+    p = out_dir / "clover_holi_totem_3d.glb"
+    p.write_bytes(m.to_glb_bytes("clover_holi_totem_3d", emissive=(0.08, 0.22, 0.10)))
+    written["clover_holi_totem_3d.glb"] = p
+
+    # 11. Starlight Kite Banner
+    m = MeshBuilder()
+    m.add_cylinder((0.0, 0.0, 0.0), 0.08, 0.06, 3.2, (0.82, 0.76, 0.68, 1.0))
+    m.add_box((0.0, 2.4, 0.08), (1.2, 1.2, 0.04), (0.16, 0.86, 0.92, 1.0)) # diamond top
+    m.add_box((0.0, 1.8, 0.08), (0.85, 0.85, 0.04), (0.98, 0.76, 0.22, 1.0)) # diamond bottom
+    m.add_cone((0.0, 0.8, 0.0), 0.16, -0.6, (0.96, 0.22, 0.24, 1.0), axis="y") # tail knot
+    p = out_dir / "starlight_kite_banner_3d.glb"
+    p.write_bytes(m.to_glb_bytes("starlight_kite_banner_3d", emissive=(0.12, 0.24, 0.22)))
+    written["starlight_kite_banner_3d.glb"] = p
+
+    # 12. Fireworks Star Mortar
+    m = MeshBuilder()
+    iron = (0.24, 0.26, 0.28, 1.0)
+    gold = (0.95, 0.78, 0.20, 1.0)
+    m.add_cylinder((0.0, 0.0, 0.0), 0.35, 0.32, 1.8, iron)
+    m.add_cylinder((0.0, 1.8, 0.0), 0.34, 0.22, 0.20, gold)
+    m.add_sphere((0.0, 2.25, 0.0), 0.16, (0.98, 0.22, 0.22, 1.0), scale_xyz=(1.0, 1.0, 1.0), stacks=4, slices=6)
+    m.add_cone((0.0, 2.0, 0.0), 0.32, 0.24, gold, axis="y")
+    p = out_dir / "fireworks_star_mortar_3d.glb"
+    p.write_bytes(m.to_glb_bytes("fireworks_star_mortar_3d", emissive=(0.25, 0.15, 0.02)))
+    written["fireworks_star_mortar_3d.glb"] = p
+
+    # 13. Obon River Lantern
+    m = MeshBuilder()
+    wood = (0.32, 0.20, 0.12, 1.0)
+    glow = (1.0, 0.92, 0.55, 1.0)
+    m.add_box((0.0, 0.0, 0.0), (0.45, 0.12, 0.45), wood)
+    m.add_box((0.0, 0.12, 0.0), (0.40, 0.18, 0.40), glow)
+    for ox, oz in [(-0.20, -0.20), (0.20, -0.20), (-0.20, 0.20), (0.20, 0.20)]:
+        m.add_cylinder((ox, 0.30, oz), 0.02, 0.02, 0.45, wood)
+    m.add_box((0.0, 0.75, 0.0), (0.48, 0.06, 0.48), wood)
+    p = out_dir / "obon_river_lantern_3d.glb"
+    p.write_bytes(m.to_glb_bytes("obon_river_lantern_3d", emissive=(0.35, 0.25, 0.08)))
+    written["obon_river_lantern_3d.glb"] = p
+
+    # 14. Mooncake Jade Pavilion
+    m = MeshBuilder()
+    jade = (0.18, 0.72, 0.42, 1.0)
+    gold = (0.96, 0.80, 0.22, 1.0)
+    m.add_cylinder((0.0, 0.0, 0.0), 0.85, 0.85, 0.24, (0.45, 0.42, 0.40, 1.0))
+    for px, pz in [(-0.55, -0.55), (0.55, -0.55), (-0.55, 0.55), (0.55, 0.55)]:
+        m.add_cylinder((px, 0.24, pz), 0.08, 0.08, 1.6, jade)
+    m.add_cone((0.0, 1.84, 0.0), 1.15, 0.75, gold)
+    m.add_sphere((0.0, 2.70, 0.0), 0.12, (1.0, 1.0, 1.0, 1.0), scale_xyz=(1.0, 1.0, 1.0), stacks=4, slices=6)
+    p = out_dir / "mooncake_jade_pavilion_3d.glb"
+    p.write_bytes(m.to_glb_bytes("mooncake_jade_pavilion_3d", emissive=(0.08, 0.22, 0.12)))
+    written["mooncake_jade_pavilion_3d.glb"] = p
+
+    # 15. Marigold & Gratitude Altar
+    m = MeshBuilder()
+    marigold = (0.98, 0.65, 0.12, 1.0)
+    deep_purple = (0.52, 0.16, 0.72, 1.0)
+    wood = (0.36, 0.22, 0.14, 1.0)
+    m.add_box((0.0, 0.0, 0.0), (1.6, 0.6, 0.8), wood)
+    m.add_sphere((-0.45, 0.45, 0.0), 0.18, marigold)
+    m.add_sphere((-0.15, 0.45, 0.20), 0.18, deep_purple)
+    m.add_sphere((0.15, 0.45, -0.20), 0.18, marigold)
+    m.add_sphere((0.45, 0.45, 0.0), 0.18, deep_purple)
+    m.add_cylinder((0.0, 0.30, 0.0), 0.08, 0.06, 0.35, (0.92, 0.94, 0.96, 1.0)) # candles
+    m.add_cone((0.0, 0.65, 0.0), 0.04, 0.12, (1.0, 0.86, 0.22, 1.0))
+    p = out_dir / "marigold_gratitude_altar_3d.glb"
+    p.write_bytes(m.to_glb_bytes("marigold_gratitude_altar_3d", emissive=(0.22, 0.14, 0.02)))
+    written["marigold_gratitude_altar_3d.glb"] = p
+
     return written
 
 
@@ -360,6 +457,13 @@ TRACK_RECIPES: Tuple[Dict[str, Any], ...] = (
     {"file": "starlight_sitar_118bpm.ogg", "bpm": 118, "scale": [261.63, 277.18, 329.63, 369.99, 392.0, 493.88], "bass": 130.81, "timbre": "sitar"},
     {"file": "sakura_koto_110bpm.ogg", "bpm": 110, "scale": [293.66, 329.63, 349.23, 440.0, 466.16, 587.33], "bass": 146.83, "timbre": "koto"},
     {"file": "carnival_samba_128bpm.ogg", "bpm": 128, "scale": [392.0, 440.0, 493.88, 523.25, 587.33, 659.25], "bass": 196.0, "timbre": "samba"},
+    {"file": "heartlight_waltz_120bpm.ogg", "bpm": 120, "scale": [349.23, 392.0, 440.0, 523.25, 587.33, 659.25], "bass": 174.61, "timbre": "bells"},
+    {"file": "emerald_jig_126bpm.ogg", "bpm": 126, "scale": [261.63, 293.66, 329.63, 392.0, 440.0, 523.25], "bass": 130.81, "timbre": "sitar"},
+    {"file": "crescent_oud_116bpm.ogg", "bpm": 116, "scale": [220.0, 230.94, 277.18, 311.13, 329.63, 369.99], "bass": 110.0, "timbre": "organ"},
+    {"file": "fireworks_fanfare_130bpm.ogg", "bpm": 130, "scale": [293.66, 349.23, 392.0, 440.0, 523.25, 587.33], "bass": 146.83, "timbre": "marimba"},
+    {"file": "obon_flute_114bpm.ogg", "bpm": 114, "scale": [261.63, 293.66, 329.63, 349.23, 392.0, 440.0], "bass": 130.81, "timbre": "koto"},
+    {"file": "moonlight_guzheng_108bpm.ogg", "bpm": 108, "scale": [293.66, 329.63, 369.99, 440.0, 493.88, 587.33], "bass": 146.83, "timbre": "sitar"},
+    {"file": "autumn_hearth_112bpm.ogg", "bpm": 112, "scale": [261.63, 311.13, 349.23, 392.0, 415.30, 466.16], "bass": 130.81, "timbre": "marimba"},
 )
 
 
@@ -451,6 +555,7 @@ def build_manifests(
         {
             "id": "winter_frost",
             "name": "Winter Frost Festival",
+            "month": 12,
             "date_window": {"start_mmdd": "12-15", "end_mmdd": "12-31"},
             "weather_override": "snowfall_aurora",
             "props_3d": [
@@ -497,6 +602,7 @@ def build_manifests(
         {
             "id": "lunar_lantern",
             "name": "Lunar Lantern Festival",
+            "month": 1,
             "date_window": {"start_mmdd": "01-25", "end_mmdd": "02-10"},
             "weather_override": "golden_lantern_sky",
             "props_3d": [str(seasonal_media_dir / "lunar_festival_lantern_3d.glb")],
@@ -534,6 +640,7 @@ def build_manifests(
         {
             "id": "harvest_haunt",
             "name": "Harvest Moon Haunt",
+            "month": 10,
             "date_window": {"start_mmdd": "10-20", "end_mmdd": "10-31"},
             "weather_override": "amber_autumn_mist",
             "props_3d": [str(seasonal_media_dir / "harvest_jackolantern_3d.glb")],
@@ -570,6 +677,7 @@ def build_manifests(
         {
             "id": "summer_solstice",
             "name": "Summer Solstice Carnival",
+            "month": 6,
             "date_window": {"start_mmdd": "06-18", "end_mmdd": "06-30"},
             "weather_override": "golden_sunburst_clear",
             "props_3d": [str(seasonal_media_dir / "solstice_sun_banner_3d.glb")],
@@ -606,6 +714,7 @@ def build_manifests(
         {
             "id": "diwali_lights",
             "name": "Festival of Starlight (Diwali)",
+            "month": 10,
             "date_window": {"start_mmdd": "10-28", "end_mmdd": "11-06"},
             "weather_override": "warm_starlight_lamps",
             "props_3d": [str(seasonal_media_dir / "diwali_starlight_diya_3d.glb")],
@@ -642,6 +751,7 @@ def build_manifests(
         {
             "id": "sakura_golden_week",
             "name": "Sakura Blossom Week",
+            "month": 4,
             "date_window": {"start_mmdd": "04-29", "end_mmdd": "05-06"},
             "weather_override": "drifting_sakura_petals",
             "props_3d": [str(seasonal_media_dir / "sakura_blossom_arch_3d.glb")],
@@ -678,6 +788,7 @@ def build_manifests(
         {
             "id": "carnival_rio",
             "name": "Suncrest Carnival",
+            "month": 2,
             "date_window": {"start_mmdd": "02-20", "end_mmdd": "03-02"},
             "weather_override": "confetti_sunset_parade",
             "props_3d": [str(seasonal_media_dir / "carnival_feather_plume_3d.glb")],
@@ -711,6 +822,328 @@ def build_manifests(
                 "southern_hemisphere_variant": {"enabled": True, "regions": ["BR", "CL", "AR"], "title": "Carnaval de Verão / Verano"},
             },
         },
+        {
+            "id": "valentines_heartlight",
+            "name": "Valentine's Heartlight Festival",
+            "month": 2,
+            "date_window": {"start_mmdd": "02-10", "end_mmdd": "02-16"},
+            "weather_override": "rose_bloom_breeze",
+            "props_3d": [str(seasonal_media_dir / "valentine_heart_arch_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "heartlight_waltz_120bpm.ogg"),
+            "festival_currency": "ruby_heart_tokens",
+            "quest_chain": [
+                {"id": "vh_q1", "title": "Carve the Grand Ruby Heart Arch", "reward_tokens": 50},
+                {"id": "vh_q2", "title": "Deliver Heartlight Wishes across CereWorlds", "reward_tokens": 75},
+                {"id": "vh_q3", "title": "Host the Sanctuary Cupid's Banquet", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Warden Lyra": "Warmth is in the air! The Heartlight Arch is glowing crimson by the gate.",
+                "Merchant Orin": "A gift for your companion? We have ruby pendants and heart-woven cloaks!",
+                "Master Haru": "Kindness is the highest form of strength. Share your blessings today.",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_valentines_heartlight_cosmetic",
+                "label": "Cupid's Cloak & Heartlight Aura",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["US", "GB", "FR", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Valentine's Heartlight Festival",
+                    "es": "Festival de los Corazones Luminosos",
+                    "fr": "Festival des Lumières Coeurs",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ", "ZA"], "title": "Heartlight Summer Soirée"},
+            },
+        },
+        {
+            "id": "march_clover_holi",
+            "name": "Emerald Clover & Holi Festival",
+            "month": 3,
+            "date_window": {"start_mmdd": "03-12", "end_mmdd": "03-18"},
+            "weather_override": "vibrant_color_powder",
+            "props_3d": [str(seasonal_media_dir / "clover_holi_totem_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "emerald_jig_126bpm.ogg"),
+            "festival_currency": "shamrock_holi_coins",
+            "quest_chain": [
+                {"id": "ch_q1", "title": "Gather the Tri-Leaf Clover Totem Parts", "reward_tokens": 55},
+                {"id": "ch_q2", "title": "Mix the Sacred Pigments for Holi", "reward_tokens": 80},
+                {"id": "ch_q3", "title": "Lead the Vibrant Color Parade", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Gardener Kenji": "The shamrocks are blooming! A great day for new beginnings and colorful powders.",
+                "Fixer Kade": "Watch out for the splash zone—this parade is going to be a mess in the best way!",
+                "Announcer Cassius": "Step into the color mist for our Grand Emerald Jig!",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_march_clover_holi_cosmetic",
+                "label": "Color-Trail Cloak & Shamrock Pet",
+                "price_usd": 6.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["IE", "IN", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Emerald Clover & Holi Festival",
+                    "hi": "होली और शैमरॉक उत्सव",
+                    "ga": "Féile Seamróg agus Holi",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["CL", "AR"], "title": "Autumn Emerald Jig"},
+            },
+        },
+        {
+            "id": "may_kites_eid",
+            "name": "Crescent Kites & Eid Banner",
+            "month": 5,
+            "date_window": {"start_mmdd": "05-08", "end_mmdd": "05-14"},
+            "weather_override": "high_breezy_skies",
+            "props_3d": [str(seasonal_media_dir / "starlight_kite_banner_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "crescent_oud_116bpm.ogg"),
+            "festival_currency": "sky_kite_charms",
+            "quest_chain": [
+                {"id": "ke_q1", "title": "Stitch the Crescent Starlight Kite", "reward_tokens": 50},
+                {"id": "ke_q2", "title": "Raise the High-Breeze Banners", "reward_tokens": 75},
+                {"id": "ke_q3", "title": "Race the Kites over the Speedways", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Rival Elena": "The winds are perfect today—don't let my kites out-fly yours!",
+                "Archivist Sol": "The crescent banners sway in the wind. A beautiful sight for all realms.",
+                "Merchant Orin": "I've brought special silk for new kites. They fly much higher!",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_may_kites_eid_cosmetic",
+                "label": "Crescent Glider Trail & Kite Pet",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["GLOBAL", "MX", "TR", "PK"],
+                "localized_titles": {
+                    "en": "Crescent Kites & Eid Banner",
+                    "es": "Cometas y Pendones de Eid",
+                    "tr": "Hilal Uçurtma ve Eid Baneri",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ"], "title": "Spring Wind Festival"},
+            },
+        },
+        {
+            "id": "july_fireworks",
+            "name": "Independence Star Mortar Jubilee",
+            "month": 7,
+            "date_window": {"start_mmdd": "07-01", "end_mmdd": "07-06"},
+            "weather_override": "star_mortar_sky",
+            "props_3d": [str(seasonal_media_dir / "fireworks_star_mortar_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "fireworks_fanfare_130bpm.ogg"),
+            "festival_currency": "jubilee_sparks",
+            "quest_chain": [
+                {"id": "jf_q1", "title": "Load the Iron Star Mortar", "reward_tokens": 60},
+                {"id": "jf_q2", "title": "Align the Pyrotechnic Timing Fuses", "reward_tokens": 85},
+                {"id": "jf_q3", "title": "Ignite the Grand Independence Jubilee", "reward_tokens": 120},
+            ],
+            "npc_greetings": {
+                "Crew Chief Marco": "Safety first, but this mortar is going to paint the sky a brilliant red, white, and blue!",
+                "Announcer Cassius": "Look up, runners! The Starlight Jubilee is starting!",
+                "Warden Lyra": "The night sky is our canvas tonight. Enjoy the show.",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_july_fireworks_cosmetic",
+                "label": "Jubilee Sparkler Trail & Mortar Hat",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["US", "CA", "FR", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Independence Star Mortar Jubilee",
+                    "fr": "Fête Nationale des Étoiles",
+                    "es": "Jubileo de Morteros Estelares",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ"], "title": "Mid-Winter Sparks Jubilee"},
+            },
+        },
+        {
+            "id": "august_obon_lanterns",
+            "name": "Obon River Lantern Glow",
+            "month": 8,
+            "date_window": {"start_mmdd": "08-12", "end_mmdd": "08-18"},
+            "weather_override": "misty_river_glow",
+            "props_3d": [str(seasonal_media_dir / "obon_river_lantern_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "obon_flute_114bpm.ogg"),
+            "festival_currency": "river_glow_seals",
+            "quest_chain": [
+                {"id": "ol_q1", "title": "Carve the Wooden River Lantern", "reward_tokens": 50},
+                {"id": "ol_q2", "title": "Guide the Spirit Currents with Light", "reward_tokens": 75},
+                {"id": "ol_q3", "title": "Release the Lanterns into the Catacombs", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Scribe Aoi": "The river glows with the light of ancestors. Peace be upon your journey.",
+                "Master Haru": "Watch the water carry the light away. It teaches us to let go.",
+                "Delver Bram": "Even down here in the dark, the river lanterns guide the way.",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_august_obon_lanterns_cosmetic",
+                "label": "River Spirit Pet & Glow Cloak",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["JP", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Obon River Lantern Glow",
+                    "ja": "盆提灯の灯り",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["CL", "AR"], "title": "Winter Light Guide"},
+            },
+        },
+        {
+            "id": "september_midautumn_chuseok",
+            "name": "Jade Mooncake Pavilion",
+            "month": 9,
+            "date_window": {"start_mmdd": "09-15", "end_mmdd": "09-21"},
+            "weather_override": "crystal_full_moon",
+            "props_3d": [str(seasonal_media_dir / "mooncake_jade_pavilion_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "moonlight_guzheng_108bpm.ogg"),
+            "festival_currency": "jade_moon_stones",
+            "quest_chain": [
+                {"id": "sm_q1", "title": "Bake the Five-Kernel Jade Mooncakes", "reward_tokens": 55},
+                {"id": "sm_q2", "title": "Decorate the Pavilion for the Full Moon", "reward_tokens": 80},
+                {"id": "sm_q3", "title": "Host the Grand Moonlight Tea Gathering", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Gardener Kenji": "The jade pavilion is ready. The moon is at its brightest tonight.",
+                "Archivist Sol": "May the full moon bring clarity and prosperity to your house.",
+                "Merchant Orin": "Sweet bean paste and lotus seed pastes—fresh from the pavilion!",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_september_midautumn_cosmetic",
+                "label": "Mooncake Tray & Jade Rabbit Pet",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["CN", "KR", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Jade Mooncake Pavilion",
+                    "zh": "中秋玉亭月饼节",
+                    "ko": "추석 옥정자 축제",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["CL", "BR"], "title": "Spring Moon Pavilion"},
+            },
+        },
+        {
+            "id": "november_gratitude_krathong",
+            "name": "Marigold & Gratitude Altar",
+            "month": 11,
+            "date_window": {"start_mmdd": "11-08", "end_mmdd": "11-14"},
+            "weather_override": "warm_autumn_marigolds",
+            "props_3d": [str(seasonal_media_dir / "marigold_gratitude_altar_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "autumn_hearth_112bpm.ogg"),
+            "festival_currency": "hearth_gratitude_leaves",
+            "quest_chain": [
+                {"id": "gk_q1", "title": "Weave the Marigold Petal Altar", "reward_tokens": 50},
+                {"id": "gk_q2", "title": "Share Stories of Mentorship and Lore", "reward_tokens": 75},
+                {"id": "gk_q3", "title": "Ignite the Hearth of Gratitude", "reward_tokens": 110},
+            ],
+            "npc_greetings": {
+                "Archivist Sol": "What are you grateful for today? The marigolds glow warmly by the hearth.",
+                "Warden Lyra": "The autumn leaves fall, but our hearts are full. Thank you for your service.",
+                "Master Haru": "Honor those who walked before you. The altar is a bridge of light.",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_november_gratitude_cosmetic",
+                "label": "Marigold Cloak & Hearth Ember Pet",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["US", "MX", "TH", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Marigold & Gratitude Altar",
+                    "es": "Altar de Cempasúchil y Gratitud",
+                    "th": "เทศกาลลอยกระทงและวันขอบคุณ",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ", "ZA"], "title": "Spring Hearth Festival"},
+            },
+        },
+        {
+            "id": "sept_oktoberfest",
+            "name": "Oktoberfest Golden Wrench Jubilee",
+            "month": 9,
+            "date_window": {"start_mmdd": "09-22", "end_mmdd": "09-30"},
+            "weather_override": "golden_autumn_breezy",
+            "props_3d": [str(seasonal_media_dir / "mooncake_jade_pavilion_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "autumn_hearth_112bpm.ogg"),
+            "festival_currency": "golden_wrench_tokens",
+            "quest_chain": [
+                {"id": "ok_q1", "title": "Assemble the Grand Golden Wrench Banner", "reward_tokens": 60},
+                {"id": "ok_q2", "title": "Speedway Time Trial for the Copper Mug", "reward_tokens": 85},
+                {"id": "ok_q3", "title": "Lead the Golden Engine Grand Parade", "reward_tokens": 120},
+            ],
+            "npc_greetings": {
+                "Crew Chief Marco": "The engines are roaring! The Grand Golden Wrench Jubilee is here to stay!",
+                "Rival Elena": "Drift like the wind—this track is yours for the taking during Oktoberfest!",
+                "Merchant Orin": "Get your copper mugs and engine-themed liveries! Beautiful workmanship!",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_sept_oktoberfest_cosmetic",
+                "label": "Golden Wrench Glider & Engine Pet",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["DE", "GLOBAL"],
+                "localized_titles": {
+                    "en": "Oktoberfest Golden Wrench Jubilee",
+                    "de": "Oktoberfest Golden Wrench Jubilee",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ"], "title": "Autumn Speed Jubilee"},
+            },
+        },
+        {
+            "id": "dec_midwinter_lights",
+            "name": "Midwinter Hearthlight Gala",
+            "month": 12,
+            "date_window": {"start_mmdd": "12-20", "end_mmdd": "12-26"},
+            "weather_override": "gentle_snowfall_hearth",
+            "props_3d": [str(seasonal_media_dir / "obon_river_lantern_3d.glb")],
+            "audio_track": str(seasonal_media_dir / "midnight_organ_132bpm.ogg"),
+            "festival_currency": "hearthlight_coals",
+            "quest_chain": [
+                {"id": "mw_q1", "title": "Carve the Grand Hearthlight Centerpiece", "reward_tokens": 50},
+                {"id": "mw_q2", "title": "Distribute Warmth to the Outlying Bases", "reward_tokens": 75},
+                {"id": "mw_q3", "title": "Host the Silent Night Gala Masquerade", "reward_tokens": 120},
+            ],
+            "npc_greetings": {
+                "Warden Lyra": "The snow falls softly, but inside the gala, the hearth burns bright.",
+                "Master Haru": "Silence and warmth. These are the true gifts of the midwinter season.",
+                "Delver Bram": "I've brought some excellent wines from the deep catacombs. Enjoy!",
+            },
+            "storefront_bundle": {
+                "sku_id": "bundle_dec_midwinter_lights_cosmetic",
+                "label": "Hearthlight Cloak & Coal Ember Pet",
+                "price_usd": 7.99,
+                "cosmetic_only": True,
+                "combat_power_delta": 0.0,
+            },
+            "regional_localization": {
+                "regions": ["GLOBAL", "EU", "US", "CA"],
+                "localized_titles": {
+                    "en": "Midwinter Hearthlight Gala",
+                    "fr": "Gala des Lumières d'Hiver",
+                    "de": "Mitternacht-Feuerlicht-Gala",
+                },
+                "southern_hemisphere_variant": {"enabled": True, "regions": ["AU", "NZ", "ZA"], "title": "Summer Hearthlight Soirée"},
+            },
+        },
     ]
 
     seasonal_manifest = {
@@ -732,6 +1165,108 @@ def build_manifests(
                 "supports_holiday_bgm_swap": True,
             }
             for wid in ALL_WORLDS
+        },
+        "top_100_country_calendar": {
+            "US": {"hemisphere": "north", "flagship_events": ["valentines_heartlight", "harvest_haunt", "july_fireworks", "november_gratitude_krathong"]},
+            "CN": {"hemisphere": "north", "flagship_events": ["lunar_lantern", "september_midautumn_chuseok"]},
+            "IN": {"hemisphere": "north", "flagship_events": ["diwali_lights", "march_clover_holi"]},
+            "JP": {"hemisphere": "north", "flagship_events": ["sakura_golden_week", "august_obon_lanterns"]},
+            "KR": {"hemisphere": "north", "flagship_events": ["lunar_lantern", "september_midautumn_chuseok"]},
+            "DE": {"hemisphere": "north", "flagship_events": ["sept_oktoberfest", "winter_frost"]},
+            "GB": {"hemisphere": "north", "flagship_events": ["valentines_heartlight", "winter_frost"]},
+            "FR": {"hemisphere": "north", "flagship_events": ["july_fireworks", "winter_frost"]},
+            "BR": {"hemisphere": "south", "flagship_events": ["carnival_rio", "summer_solstice"]},
+            "CA": {"hemisphere": "north", "flagship_events": ["july_fireworks", "winter_frost"]},
+            "MX": {"hemisphere": "north", "flagship_events": ["may_kites_eid", "harvest_haunt"]},
+            "CL": {"hemisphere": "south", "flagship_events": ["summer_solstice", "winter_frost"]},
+            "AR": {"hemisphere": "south", "flagship_events": ["summer_solstice", "winter_frost"]},
+            "CO": {"hemisphere": "north", "flagship_events": ["carnival_rio", "may_kites_eid"]},
+            "PE": {"hemisphere": "south", "flagship_events": ["summer_solstice"]},
+            "ES": {"hemisphere": "north", "flagship_events": ["valentines_heartlight", "winter_frost"]},
+            "IT": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "RU": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "AU": {"hemisphere": "south", "flagship_events": ["summer_solstice", "winter_frost"]},
+            "NZ": {"hemisphere": "south", "flagship_events": ["summer_solstice", "winter_frost"]},
+            "TH": {"hemisphere": "north", "flagship_events": ["november_gratitude_krathong"]},
+            "VN": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "ID": {"hemisphere": "south", "flagship_events": ["lunar_lantern"]},
+            "PH": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "MY": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "SG": {"hemisphere": "north", "flagship_events": ["diwali_lights", "lunar_lantern"]},
+            "TW": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "HK": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "TR": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "PL": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "NL": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "SE": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "NO": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "FI": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "DK": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "IE": {"hemisphere": "north", "flagship_events": ["march_clover_holi"]},
+            "PT": {"hemisphere": "north", "flagship_events": ["valentines_heartlight"]},
+            "GR": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "BE": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "CH": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "AT": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "CZ": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "RO": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "HU": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "UA": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "SA": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "AE": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "EG": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "IL": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "ZA": {"hemisphere": "south", "flagship_events": ["summer_solstice", "winter_frost"]},
+            "NG": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "KE": {"hemisphere": "south", "flagship_events": ["diwali_lights"]},
+            "MA": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "PK": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "BD": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "NP": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "LK": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "KZ": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "UZ": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "IR": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "IQ": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "QA": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "KW": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "OM": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "JO": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "LB": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "VE": {"hemisphere": "north", "flagship_events": ["carnival_rio"]},
+            "EC": {"hemisphere": "south", "flagship_events": ["summer_solstice"]},
+            "UY": {"hemisphere": "south", "flagship_events": ["summer_solstice"]},
+            "PY": {"hemisphere": "south", "flagship_events": ["summer_solstice"]},
+            "BO": {"hemisphere": "south", "flagship_events": ["summer_solstice"]},
+            "CR": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "PA": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "GT": {"hemisphere": "north", "flagship_events": ["harvest_haunt"]},
+            "DO": {"hemisphere": "north", "flagship_events": ["valentines_heartlight"]},
+            "PR": {"hemisphere": "north", "flagship_events": ["valentines_heartlight"]},
+            "HR": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "RS": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "BG": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "SK": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "SI": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "LT": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "LV": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "EE": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "IS": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "LU": {"hemisphere": "north", "flagship_events": ["winter_frost"]},
+            "MT": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "CY": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "GH": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "ET": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "TZ": {"hemisphere": "south", "flagship_events": ["diwali_lights"]},
+            "UG": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "SN": {"hemisphere": "north", "flagship_events": ["summer_solstice"]},
+            "CM": {"hemisphere": "north", "flagship_events": ["diwali_lights"]},
+            "DZ": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "TN": {"hemisphere": "north", "flagship_events": ["may_kites_eid"]},
+            "KH": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "LA": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "MM": {"hemisphere": "north", "flagship_events": ["lunar_lantern"]},
+            "MN": {"hemisphere": "north", "flagship_events": ["winter_frost"]}
         },
     }
 
@@ -814,8 +1349,8 @@ def _self_test() -> bool:
     with tempfile.TemporaryDirectory(prefix="cw_hol_st_") as td:
         td_p = Path(td)
         res = build_all(seasonal_media_dir=td_p / "seasonal", liveops_dir=td_p / "liveops", audio_duration_s=2.0)
-        assert res["glbs_created"] == 8 and res["glb_min_bytes"] >= 2048
-        assert res["oggs_created"] == 7 and res["ogg_min_bytes"] >= 4096
+        assert res["glbs_created"] == 15 and res["glb_min_bytes"] >= 2048
+        assert res["oggs_created"] == 14 and res["ogg_min_bytes"] >= 4096
         for glb in (td_p / "seasonal").glob("*.glb"):
             raw = glb.read_bytes()
             assert raw[:4] == b"glTF", f"Invalid glTF magic in {glb}"
@@ -825,11 +1360,21 @@ def _self_test() -> bool:
             assert ogg.read_bytes()[:4] == b"OggS", f"Invalid OggS magic in {ogg}"
         sm = json.loads(Path(res["seasonal_manifest"]).read_text(encoding="utf-8"))
         ec = json.loads(Path(res["economy_config"]).read_text(encoding="utf-8"))
-        assert len(sm["events"]) == 7 and len(sm["world_seasonal_bindings"]) == 6
+        assert len(sm["events"]) == 16 and len(sm["world_seasonal_bindings"]) == 6
+        covered_months = set()
+        for ev in sm["events"]:
+            if "month" in ev:
+                covered_months.add(int(ev["month"]))
+        assert covered_months == set(range(1, 13)), f"Missing month coverage: {set(range(1, 13)) - covered_months}"
+        assert len(sm["top_100_country_calendar"]) == 100
+        valid_ev_ids = {ev["id"] for ev in sm["events"]}
+        for cc, cdata in sm["top_100_country_calendar"].items():
+            for fid in cdata.get("flagship_events", []):
+                assert fid in valid_ev_ids, f"Country {cc} references unknown event {fid}"
         assert len(ec["regional_ppp_currencies"]) == 9
         print(
-            f"[self-test] PASS (8 valid glTF2 GLBs min={res['glb_min_bytes']}B, "
-            f"7 valid OggS tracks min={res['ogg_min_bytes']}B, 7 holidays, 9 PPP currencies, {res['wall_s']}s)."
+            f"[self-test] PASS (15 valid glTF2 GLBs min={res['glb_min_bytes']}B, "
+            f"14 valid OggS tracks min={res['ogg_min_bytes']}B, 16 holiday events covering 12 months, 100 countries, 9 PPP currencies, {res['wall_s']}s)."
         )
     return True
 
