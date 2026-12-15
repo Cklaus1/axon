@@ -481,6 +481,42 @@ def _parse_metalbench(report_path: Path) -> dict[str, Any]:
     }
 
 
+def _parse_cereworld_model_eval(telemetry_dir: Path) -> dict[str, Any]:
+    """Parse CEREWORLD_MODEL_REPORT_CARD.json into a scorecard KPI summary."""
+    cmrc = _read_json(telemetry_dir / "CEREWORLD_MODEL_REPORT_CARD.json")
+    if not isinstance(cmrc, dict):
+        return {"present": False}
+
+    primary = cmrc.get("routed") or cmrc.get("direct") or cmrc
+    if not isinstance(primary, dict):
+        primary = cmrc
+    tracks = primary.get("tracks") if isinstance(primary.get("tracks"), dict) else {}
+
+    def _track_pct(name: str) -> Any:
+        track = tracks.get(name)
+        if isinstance(track, dict) and track.get("score_pct") is not None:
+            return track.get("score_pct")
+        return primary.get(name)
+
+    ab_delta = cmrc.get("ab_delta") if isinstance(cmrc.get("ab_delta"), dict) else {}
+    gate_pass = cmrc.get("gate_pass")
+    if gate_pass is None:
+        gate_pass = cmrc.get("ok")
+    return {
+        "present": True,
+        "model": primary.get("model"),
+        "overall_score_pct": primary.get("overall_score_pct"),
+        "math_pct": _track_pct("math"),
+        "coding_pct": _track_pct("coding"),
+        "reasoning_pct": _track_pct("reasoning_ifeval_calibration"),
+        "research_tkg_pct": _track_pct("frontier_research_tkg"),
+        "long_ctx_pct": _track_pct("long_context_memory"),
+        "ab_uplift_pct": ab_delta.get("overall_uplift_pct"),
+        "median_tps": primary.get("median_tps") if primary.get("median_tps") is not None else primary.get("median_tokens_per_sec"),
+        "gate_pass": bool(gate_pass) if gate_pass is not None else None,
+    }
+
+
 def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     rev = _read_json(telemetry_dir / "REVIEWER_BENCH_REPORT.json")
     rtr = _read_json(telemetry_dir / "ROUTER_BENCH_REPORT.json")
@@ -684,7 +720,10 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "model": (qlb or {}).get("model") if isinstance(qlb, dict) else None,
             "overall_intelligence_pct": (qlb or {}).get("overall_intelligence_pct") if isinstance(qlb, dict) else None,
             "gate_pass": (qlb or {}).get("gate_pass") if isinstance(qlb, dict) else None,
+            "pass_at_1": (qlb or {}).get("pass_at_1") if isinstance(qlb, dict) else None,
+            "geomean_speedup": (qlb or {}).get("geomean_speedup") if isinstance(qlb, dict) else None,
         },
+        "cereworld_model_eval": _parse_cereworld_model_eval(telemetry_dir),
         "worldbench_v2_gates": {
             "present": isinstance(wbv2, dict),
             "gates_summary": (wbv2 or {}).get("gates_summary") if isinstance(wbv2, dict) else None,
@@ -763,10 +802,8 @@ def collect_north_star_scorecard(
     # AAA 10-Dim World Scorecard, WorldBench v2 Gates, Qwen4 LLM Bench
     aaa_path = forge_dir / "benchmarks" / "gameworldbench" / "aaa_10dim_world_scorecard.json"
     wb_path = forge_dir / "benchmarks" / "gameworldbench" / "worldbench_v2_gates_report.json"
-    qw_path = forge_dir / "telemetry" / "QWEN4_LLM_BENCH_REPORT.json"
     _aaa_raw = _read_json(aaa_path)
     _wb_raw = _read_json(wb_path)
-    _qw_raw = _read_json(qw_path)
     kpis["aaa_10dim_world_scorecard"] = {
         "present": isinstance(_aaa_raw, dict),
         "overall_composite": (_aaa_raw or {}).get("overall_composite"),
@@ -777,11 +814,6 @@ def collect_north_star_scorecard(
         "present": isinstance(_wb_raw, dict),
         "gate_pass": (_wb_raw or {}).get("gate_pass"),
         "gates_summary": (_wb_raw or {}).get("gates_summary"),
-    }
-    kpis["qwen4_llm_bench"] = {
-        "present": isinstance(_qw_raw, dict),
-        "pass_at_1": (_qw_raw or {}).get("pass_at_1"),
-        "geomean_speedup": (_qw_raw or {}).get("geomean_speedup"),
     }
     trends = _compute_history_deltas(kpis, forge_dir / "telemetry" / "rsi_north_star_history.jsonl")
     return {
@@ -965,6 +997,14 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
             f"| Qwen4 6-Layer LLMBench | overall={qlb.get('overall_intelligence_pct')}% | `{ql_status}` | "
             f"`model={qlb.get('model')}` |"
         )
+    cme = k.get("cereworld_model_eval") or {}
+    if cme.get("present"):
+        lines.append(
+            f"| CereWorld Model Report Card | overall={cme.get('overall_score_pct')}% `tps={cme.get('median_tps')}` | `—` | "
+            f"`model={cme.get('model')}` `math={cme.get('math_pct')}%` `coding={cme.get('coding_pct')}%` "
+            f"`reasoning={cme.get('reasoning_pct')}%` `research_tkg={cme.get('research_tkg_pct')}%` "
+            f"`long_ctx={cme.get('long_ctx_pct')}%` `ab_uplift={cme.get('ab_uplift_pct')}%` |"
+        )
     wbv2 = k.get("worldbench_v2_gates") or {}
     if wbv2.get("present"):
         wb_status = "PASS" if wbv2.get("gate_pass") else "FAIL"
@@ -999,12 +1039,6 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| WorldBench v2 Gates | `gate_pass={wb.get('gate_pass')}` | `—` | "
             f"`{wb.get('gates_summary')}` |"
-        )
-    qw = k.get("qwen4_llm_bench") or {}
-    if qw.get("present"):
-        lines.append(
-            f"| Qwen4 LLM Bench KPI | `pass@1={qw.get('pass_at_1')}` `speedup={qw.get('geomean_speedup')}` | `—` | "
-            f"`geomean_speedup={qw.get('geomean_speedup')}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1577,6 +1611,91 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(cob["algorithms_count"], 12)
             self.assertEqual(cob["mean_winner_composite"], 89.4)
             self.assertEqual(cob["wrong_acc"], 0)
+
+    def test_qwen4_llm_bench_preserves_detail_fields_and_cereworld_renders(self) -> None:
+        """Qwen detail fields survive collection and CereWorld card KPI renders."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            (forge / "telemetry" / "QWEN4_LLM_BENCH_REPORT.json").write_text(
+                json.dumps({
+                    "model": "qwen4-6-layer",
+                    "overall_intelligence_pct": 91.25,
+                    "gate_pass": True,
+                    "pass_at_1": 0.875,
+                    "geomean_speedup": 3.25,
+                }),
+                encoding="utf-8",
+            )
+            (forge / "telemetry" / "CEREWORLD_MODEL_REPORT_CARD.json").write_text(
+                json.dumps({
+                    "ok": True,
+                    "gate_pass": True,
+                    "routed": {
+                        "model": "fused-qwen4",
+                        "overall_score_pct": 88.5,
+                        "median_tokens_per_sec": 42.75,
+                        "tracks": {
+                            "math": {"score_pct": 90.0},
+                            "coding": {"score_pct": 86.0},
+                            "reasoning_ifeval_calibration": {"score_pct": 88.0},
+                            "frontier_research_tkg": {"score_pct": 84.0},
+                            "long_context_memory": {"score_pct": 87.0},
+                        },
+                    },
+                    "ab_delta": {"overall_uplift_pct": 5.5},
+                }),
+                encoding="utf-8",
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            qlb = card["kpis"]["qwen4_llm_bench"]
+            self.assertTrue(qlb["present"])
+            self.assertEqual(qlb["model"], "qwen4-6-layer")
+            self.assertEqual(qlb["overall_intelligence_pct"], 91.25)
+            self.assertTrue(qlb["gate_pass"])
+            self.assertEqual(qlb["pass_at_1"], 0.875)
+            self.assertEqual(qlb["geomean_speedup"], 3.25)
+
+            cme = card["kpis"]["cereworld_model_eval"]
+            self.assertTrue(cme["present"])
+            self.assertEqual(cme["model"], "fused-qwen4")
+            self.assertEqual(cme["overall_score_pct"], 88.5)
+            self.assertEqual(cme["math_pct"], 90.0)
+            self.assertEqual(cme["coding_pct"], 86.0)
+            self.assertEqual(cme["reasoning_pct"], 88.0)
+            self.assertEqual(cme["research_tkg_pct"], 84.0)
+            self.assertEqual(cme["long_ctx_pct"], 87.0)
+            self.assertEqual(cme["ab_uplift_pct"], 5.5)
+            self.assertEqual(cme["median_tps"], 42.75)
+
+            md = render_scorecard_markdown(card)
+            self.assertEqual(md.count("Qwen4 6-Layer LLMBench"), 1)
+            self.assertNotIn("Qwen4 LLM Bench KPI", md)
+            self.assertIn("CereWorld Model Report Card", md)
+            self.assertIn("overall=88.5%", md)
+            self.assertIn("tps=42.75", md)
+            self.assertIn("research_tkg=84.0%", md)
+
+    def test_cereworld_model_eval_absent_is_hermetic(self) -> None:
+        """Missing CereWorld report card does not render a row."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            self.assertFalse(card["kpis"]["cereworld_model_eval"]["present"])
+            self.assertNotIn("CereWorld Model Report Card", render_scorecard_markdown(card))
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
