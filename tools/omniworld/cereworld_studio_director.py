@@ -92,7 +92,8 @@ def _default_critic(payload: dict, attempt: int, registry: CereWorldStudioRegist
 def run_critic_repair_loop(registry: CereWorldStudioRegistry, *, capability: str,
                            payload: dict, critics: List[Callable[..., Dict[str, Any]]] | None = None,
                            generate_fn: Callable[[str, dict], Dict[str, Any]] | None = None,
-                           max_repairs: int = 3, pass_threshold: float = 0.80) -> Dict[str, Any]:
+                           max_repairs: int = 3, pass_threshold: float = 0.80,
+                           sft_out: Path | None = None) -> Dict[str, Any]:
     """Generate -> critique -> route defects to repair specialists -> iterate."""
     if capability not in CAPABILITY_CATALOG:
         raise DirectorError(f"unknown capability: {capability}")
@@ -170,6 +171,26 @@ def run_critic_repair_loop(registry: CereWorldStudioRegistry, *, capability: str
             except SafetyError:
                 wrong_acc += 1
 
+    sft_harvested = False
+    if sft_out is not None and passed and len(repairs_applied) >= 1 and wrong_acc == 0:
+        try:
+            sft_row = {
+                "schema": "axon.multimodal_tool_repair_sft/1",
+                "capability": capability,
+                "initial_payload": payload,
+                "defects_repaired": sorted(set(r["defect"] for r in repairs_applied)),
+                "repair_trace": repairs_applied,
+                "final_score": round(final_score, 3),
+                "wrong_acc": 0,
+                "ts_utc": _now_iso(),
+            }
+            sft_out.parent.mkdir(parents=True, exist_ok=True)
+            with sft_out.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(sft_row) + "\n")
+            sft_harvested = True
+        except Exception:
+            sft_harvested = False
+
     return {
         "ok": passed and wrong_acc == 0,
         "passed": passed,
@@ -180,6 +201,7 @@ def run_critic_repair_loop(registry: CereWorldStudioRegistry, *, capability: str
         "repairs_applied": repairs_applied,
         "trace": trace,
         "timestamp": _now_iso(),
+        "sft_harvested": sft_harvested,
     }
 
 
@@ -597,15 +619,28 @@ def _self_test() -> Dict[str, Any]:
             defects = ["weak_hook"] if score < 0.80 else []
             return {"score": score, "defects": defects, "critic": "test"}
 
+        sft_path = tmp / "sft" / "repair_harvest.jsonl"
         loop = run_critic_repair_loop(
             registry, capability="ad_typography",
             payload={"headline": "Hello", "aspect": "16:9"},
-            critics=[converging_critic], max_repairs=3, pass_threshold=0.80)
+            critics=[converging_critic], max_repairs=3, pass_threshold=0.80,
+            sft_out=sft_path)
+        sft_ok = False
+        if loop["sft_harvested"] and sft_path.exists():
+            lines = sft_path.read_text(encoding="utf-8").strip().split("\n")
+            if len(lines) == 1:
+                try:
+                    row = json.loads(lines[0])
+                    sft_ok = (row.get("schema") == "axon.multimodal_tool_repair_sft/1"
+                              and row.get("wrong_acc") == 0)
+                except Exception:
+                    sft_ok = False
+
         if loop["passed"] and len(loop["repairs_applied"]) >= 1 \
-                and loop["trace"][-1]["attempt"] == 2 and loop["wrong_acc"] == 0:
+                and loop["trace"][-1]["attempt"] == 2 and loop["wrong_acc"] == 0 and sft_ok:
             ok("critic_repair_loop_converge_attempt2")
         else:
-            bad("critic_repair_loop", json.dumps(loop)[:300])
+            bad("critic_repair_loop", json.dumps(loop)[:300] + f" sft_ok={sft_ok}")
 
         # (b) camera/depth pass: real PNGs + camera JSON
         depth_dir = tmp / "depth_pass"
