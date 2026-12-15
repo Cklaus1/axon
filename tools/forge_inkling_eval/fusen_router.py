@@ -4084,35 +4084,48 @@ class FusenRouterEngine:
         # Fast-path deterministic exact rational arithmetic via `forge.intel.exact_calculator@1`
         low = prompt.lower()
         if any(k in low for k in ("exact", "rational", "calculate", "compute", "evaluate")):
-            m = re.search(r"([\(\d][\d\s\+\-\*/\(\)]{4,120}[\d\)])", prompt)
-            if m and any(op in m.group(1) for op in ("+", "-", "*", "/")):
-                expr = m.group(1).strip()
-                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as ef:
-                    json.dump({"expression": expr}, ef)
-                    ep = ef.name
-                try:
-                    pr2 = subprocess.run(
-                        [str(self.forge_bin), "primitive", "run", "forge.intel.exact_calculator@1", ep],
-                        capture_output=True,
-                        text=True,
-                        timeout=3.0,
-                        check=False,
-                    )
-                    if pr2.returncode == 0 and pr2.stdout.strip():
-                        res2 = json.loads(pr2.stdout)
-                        if res2.get("status") == "SUCCESS" and isinstance(res2.get("output"), dict):
-                            o2 = res2["output"]
-                            dec = o2.get("decimal") or o2.get("decimal_approx")
-                            rat = o2.get("rational")
-                            ans = f"{dec} (exact: {rat})" if dec else str(rat)
-                            return True, ans, "forge.intel.exact_calculator@1"
-                except Exception:
-                    pass
-                finally:
+            # Skip if prompt contains indicators of non-finite or non-arithmetic tasks
+            non_finite_indicators = (
+                "...", "…", "infinite", "series", "integral", "derivative",
+                "limit", "remainder", "modulo", " mod ", "divisor",
+                "equation", "solve ", "probability", "matrix", "determinant",
+                "triangle", "recurrence", "sequence"
+            )
+            if not any(ind in low for ind in non_finite_indicators):
+                # Use boundary-checked regex to ensure we don't match partial expressions
+                # - NOT preceded by [A-Za-z0-9_.^]
+                # - NOT followed by [A-Za-z0-9_.^%!]
+                # This prevents truncating "1.5" to "1" or partial matches like "3^100"
+                pattern = r"(?<![A-Za-z0-9_.^])([\(\d][\d\s\+\-\*/\(\)]{4,120}[\d\)])(?![A-Za-z0-9_.^%!])"
+                m = re.search(pattern, prompt)
+                if m and any(op in m.group(1) for op in ("+", "-", "*", "/")):
+                    expr = m.group(1).strip()
+                    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as ef:
+                        json.dump({"expression": expr}, ef)
+                        ep = ef.name
                     try:
-                        os.unlink(ep)
-                    except OSError:
+                        pr2 = subprocess.run(
+                            [str(self.forge_bin), "primitive", "run", "forge.intel.exact_calculator@1", ep],
+                            capture_output=True,
+                            text=True,
+                            timeout=3.0,
+                            check=False,
+                        )
+                        if pr2.returncode == 0 and pr2.stdout.strip():
+                            res2 = json.loads(pr2.stdout)
+                            if res2.get("status") == "SUCCESS" and isinstance(res2.get("output"), dict):
+                                o2 = res2["output"]
+                                dec = o2.get("decimal") or o2.get("decimal_approx")
+                                rat = o2.get("rational")
+                                ans = f"{dec} (exact: {rat})" if dec else str(rat)
+                                return True, ans, "forge.intel.exact_calculator@1"
+                    except Exception:
                         pass
+                    finally:
+                        try:
+                            os.unlink(ep)
+                        except OSError:
+                            pass
         return False, "", ""
 
     def _decision_gate_plan(
