@@ -221,6 +221,7 @@ def _train_binary_head(
     weight_decay: float = 1e-3,
     seed: int = 42,
     normalize_stats: bool = True,
+    clip_z: float = 3.5,
 ) -> Tuple[float, float, np.ndarray, np.ndarray, int, int]:
     """Stratified train/val split with leak-free train-only normalization."""
     rng = np.random.default_rng(seed)
@@ -254,8 +255,8 @@ def _train_binary_head(
         mean = np.zeros((1,) * (x_tr.ndim - 1) + (x_tr.shape[-1],), dtype=np.float32)
         std = np.ones_like(mean)
 
-    x_tr_n = (x_tr - mean) / std
-    x_va_n = (x_va - mean) / std
+    x_tr_n = np.clip((x_tr - mean) / std, -clip_z, clip_z)
+    x_va_n = np.clip((x_va - mean) / std, -clip_z, clip_z)
 
     torch.manual_seed(seed)
     t_x_tr = torch.from_numpy(x_tr_n)
@@ -263,7 +264,28 @@ def _train_binary_head(
     t_x_va = torch.from_numpy(x_va_n)
 
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=weight_decay)
-    loss_fn = nn.BCELoss()
+    loss_fn = nn.BCEWithLogitsLoss()
+    # forward hook: temporarily bypass the heads' built-in sigmoid so we can train
+    # on unclamped logits (logit clamping keeps gradients alive where plain
+    # sigmoid + BCELoss would saturate to exactly 0.000/1.000 on OOD spikes).
+    _final_linear = next(m for m in reversed(list(head.modules())) if isinstance(m, nn.Linear))
+    _captured: Dict[str, torch.Tensor] = {}
+
+    def _capture_logits(mod: nn.Module, inp: Any, out: Any) -> Any:  # noqa: ANN401
+        _captured["logit" if mod is _final_linear else "head"] = out
+        return out
+
+    _hooks = [
+        _final_linear.register_forward_hook(_capture_logits),
+        head.register_forward_hook(_capture_logits),
+    ]
+
+    def _final_logit() -> torch.Tensor:
+        return _captured["logit"].squeeze(-1)
+
+    def _logit_probs() -> torch.Tensor:
+        z = _final_logit()
+        return torch.sigmoid(torch.clamp(z, min=-15.0, max=15.0))
 
     best_auc = -1.0
     best_acc = 0.0
@@ -276,15 +298,17 @@ def _train_binary_head(
         for start in range(0, len(tr_idx), batch_size):
             b = perm[start:start + batch_size]
             opt.zero_grad()
-            pred = head(t_x_tr[b]).squeeze(-1).clamp(1e-6, 1.0 - 1e-6)
-            loss = loss_fn(pred, t_y_tr[b])
+            _captured.clear()  # stale activations must never outlive their step
+            head(t_x_tr[b])
+            loss = loss_fn(_final_logit(), t_y_tr[b])
             loss.backward()
             opt.step()
 
         if (ep + 1) % 10 == 0 or ep == epochs - 1:
             head.eval()
             with torch.no_grad():
-                va_pred = head(t_x_va).squeeze(-1).cpu().numpy()
+                head(t_x_va)
+                va_pred = _logit_probs().cpu().numpy()
             auc = compute_roc_auc(va_pred, y_va)
             acc = float(((va_pred >= 0.5).astype(np.float32) == y_va).mean())
             if auc > best_auc or (auc == best_auc and acc > best_acc):
@@ -294,6 +318,8 @@ def _train_binary_head(
             head.train()
 
     head.load_state_dict(best_state)
+    for h in _hooks:
+        h.remove()
     head.eval()
     return float(best_auc), float(best_acc), mean.squeeze().astype(np.float32), std.squeeze().astype(np.float32), len(tr_idx), len(va_idx)
 
@@ -419,6 +445,33 @@ def extract_hud_affordance_stats(rgb: np.ndarray) -> np.ndarray:
         center_clarity, top_contrast, bot_contrast, top_clutter,
         bot_clutter, dark_occluder, center_dark, hud_readability,
     ], dtype=np.float32)
+
+
+def l2_normalize(vec: np.ndarray) -> np.ndarray:
+    """L2-normalize an embedding vector (or row-wise over the last axis of a batch)
+    so domain shift (YouTube compression vs live WebGL frames) cannot explode norms."""
+    v = np.asarray(vec, dtype=np.float32)
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-6)
+
+
+def jitter_frame_domain(frame: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Subtle domain-stylization positive augmentation: brightness + saturation jitter."""
+    f = frame.astype(np.float32)
+    b = float(rng.uniform(0.92, 1.08))
+    s = float(rng.uniform(0.90, 1.10))
+    out = (f * b) * 0.5 + (f * b * s) * 0.5
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def harsh_beep_wav(duration_s: float = 4.0, sr: int = 48000, rng: Optional[np.random.Generator] = None) -> np.ndarray:
+    """Harsh flat beep / clipped narrowband noise — an unmistakably bad-audio hard negative."""
+    r = rng or np.random.default_rng(0)
+    t = np.linspace(0.0, duration_s, int(duration_s * sr), endpoint=False, dtype=np.float32)
+    f0 = float(rng.uniform(880.0, 1400.0)) if rng is not None else 1100.0
+    beep = np.sin(2.0 * np.pi * f0 * t).astype(np.float32)
+    noise = np.clip(0.35 * r.standard_normal(t.shape).astype(np.float32), -0.5, 0.5)
+    wav = np.clip(beep + noise, -0.9, 0.9).astype(np.float32)
+    return wav
 
 
 def extract_audio_visual_stats(rgb: np.ndarray, wav: np.ndarray, sr: int = 48000) -> np.ndarray:
@@ -1069,20 +1122,29 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
         # ── HEAD 2: AV-Sync & Room Acoustics (DINOv2 + LAION-CLAP + 6 AV) ─
         t0 = time.perf_counter()
+        AV_SYNC_TIMESTAMPS = (12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0)
         av_frames: List[np.ndarray] = []
         av_wavs: List[np.ndarray] = []
         av_vids: List[int] = []
         for vi, vp in enumerate(videos):
-            for start_s in (15.0, 42.0, 75.0, 110.0):
+            for start_s in AV_SYNC_TIMESTAMPS:
                 fr = _extract_video_clip_frames(vp, start_s=start_s + 1.5, n_frames=1, size=256)
                 wav = _extract_audio_pcm(vp, start_s=start_s, duration_s=4.0, sr=48000)
                 if fr and wav.size >= 48000:
                     av_frames.append(fr[0])
                     av_wavs.append(wav)
                     av_vids.append(vi)
-        # Positive + clean subtle gain-jittered positive, vs swapped-game & degraded-audio hard negatives
-        dino_av = embed_dinov2(av_frames)
-        clap_av = embed_clap(av_wavs, sr=48000)
+        # L2-normalized embeddings + cleanly scaled AV stats; positives get subtle
+        # domain-stylization jitter; hard negatives: cross-game swap, dead audio,
+        # harsh beep, and frame/audio desync.
+        dino_av = np.asarray([l2_normalize(e) for e in embed_dinov2(av_frames)], dtype=np.float32)
+        clap_av = np.asarray([l2_normalize(e) for e in embed_clap(av_wavs, sr=48000)], dtype=np.float32)
+        jitter_frames = [jitter_frame_domain(f, rng) for f in av_frames]
+        jitter_wavs = [(w * float(rng.uniform(0.82, 1.15))).astype(np.float32) for w in av_wavs]
+        dino_av_j = embed_dinov2(jitter_frames)
+        dino_av_j = np.asarray([l2_normalize(e) for e in dino_av_j], dtype=np.float32)
+        clap_av_j = np.asarray(
+            [l2_normalize(e) for e in embed_clap(jitter_wavs, sr=48000)], dtype=np.float32)
         x2_rows: List[np.ndarray] = []
         y2_rows: List[float] = []
         n_av = len(av_frames)
@@ -1090,9 +1152,9 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
-            # Second aligned pair with small natural loudness variation
-            st2 = extract_audio_visual_stats(av_frames[i], av_wavs[i] * 0.85, 48000)
-            x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st2]))
+            # Domain-stylization positive: subtle brightness/saturation + gain jitter
+            st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
+            x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
             # Hard negative 1: cross-game swapped-biome audio
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
@@ -1100,15 +1162,26 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
-            # Hard negative 2: heavily attenuated / dead-room desynced audio
+            # Hard negative 2: dead/attenuated audio
             dead_wav = av_wavs[i] * 0.03
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wav, 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j] * 0.25, st_dead]))
             y2_rows.append(0.0)
+            # Hard negative 3: harsh flat beep / clipped narrowband audio
+            beep_wav = harsh_beep_wav(4.0, 48000, rng)
+            st_beep = extract_audio_visual_stats(av_frames[i], beep_wav, 48000)
+            x2_rows.append(np.concatenate([dino_av[i], l2_normalize(embed_clap([beep_wav], sr=48000)[0]), st_beep]))
+            y2_rows.append(0.0)
+            # Hard negative 4: desynced pairing (frame from one pair, stats of a shifted one)
+            k = (i + 1) % max(1, n_av)
+            st_desync = extract_audio_visual_stats(av_frames[k], av_wavs[j], 48000)
+            x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_desync]))
+            y2_rows.append(0.0)
         x2 = np.asarray(x2_rows, dtype=np.float32)
         y2 = np.asarray(y2_rows, dtype=np.float32)
         h2 = build_head("av_sync_head.pt", x2.shape[1])
-        auc2, acc2, m2, s2, ntr2, nva2 = _train_binary_head(h2, x2, y2, epochs=100, lr=1.5e-3, seed=30)
+        auc2, acc2, m2, s2, ntr2, nva2 = _train_binary_head(
+            h2, x2, y2, epochs=80, lr=1e-3, weight_decay=5e-2, seed=30)
         p2 = model_dir / "av_sync_head.pt"
         torch.save({
             "state_dict": h2.state_dict(), "input_dim": int(x2.shape[1]), "hidden": 256,
@@ -1134,9 +1207,9 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         all_static = ref_imgs + defect_imgs + ux_bad_imgs
         n_ref = len(ref_imgs)
         dino_static = embed_dinov2(all_static)
-        dino_clean = dino_static[:n_ref]
-        dino_def = dino_static[n_ref:2 * n_ref]
-        dino_uxb = dino_static[2 * n_ref:]
+        dino_clean = np.asarray([l2_normalize(e) for e in dino_static[:n_ref]], dtype=np.float32)
+        dino_def = np.asarray([l2_normalize(e) for e in dino_static[n_ref:2 * n_ref]], dtype=np.float32)
+        dino_uxb = np.asarray([l2_normalize(e) for e in dino_static[2 * n_ref:]], dtype=np.float32)
 
         # Head 3: 3D Spatial & Craft Defect Detector
         st_clean_3d = np.asarray([extract_3d_craft_stats(im) for im in ref_imgs], dtype=np.float32)
@@ -1175,7 +1248,8 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         ], axis=0)
         y6 = np.array([1.0] * n_ref + [0.0] * n_ref, dtype=np.float32)
         h6 = build_head("ux_affordance_head.pt", x6.shape[1])
-        auc6, acc6, m6, s6, ntr6, nva6 = _train_binary_head(h6, x6, y6, epochs=100, lr=1.5e-3, seed=34)
+        auc6, acc6, m6, s6, ntr6, nva6 = _train_binary_head(
+            h6, x6, y6, epochs=80, lr=1e-3, weight_decay=2e-2, seed=34)
         p6 = model_dir / "ux_affordance_head.pt"
         torch.save({
             "state_dict": h6.state_dict(), "input_dim": int(x6.shape[1]), "hidden": 256,
@@ -1336,6 +1410,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         flat_imgs.extend(world_frames[wid])
         img_slices[wid] = (s_i, len(flat_imgs))
     dino_w = embed_dinov2(flat_imgs)
+    dino_w = np.asarray([l2_normalize(e) for e in dino_w], dtype=np.float32)
 
     # 2b) LAION-CLAP on each world's real BGM .ogg
     bgm_wavs: List[np.ndarray] = []
@@ -1363,11 +1438,12 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # Head 2: AV-Sync (arrival + play frames paired with world's BGM)
         if wid in clap_by_world:
             c_emb, wav = clap_by_world[wid]
+            c_emb = l2_normalize(c_emb)
             p2s = []
             for j in range(a, min(b, a + 2)):
                 st = extract_audio_visual_stats(flat_imgs[j], wav, 48000)
                 f2 = np.concatenate([dino_w[j], c_emb, st], axis=0)
-                x_in = torch.from_numpy(((f2 - m2) / (s2 + 1e-5)).astype(np.float32)).unsqueeze(0)
+                x_in = torch.from_numpy(np.clip((f2 - m2) / (s2 + 1e-5), -3.5, 3.5).astype(np.float32)).unsqueeze(0)
                 with torch.no_grad():
                     p2s.append(float(h2(x_in).item()))
             dim30_scores[wid] = round(float(np.mean(p2s)) * 100.0, 1)
@@ -1379,7 +1455,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         for j in range(a, b):
             st = extract_3d_craft_stats(flat_imgs[j])
             f3 = np.concatenate([dino_w[j], st], axis=0)
-            x_in = torch.from_numpy(((f3 - m3) / (s3 + 1e-5)).astype(np.float32)).unsqueeze(0)
+            x_in = torch.from_numpy(np.clip((f3 - m3) / (s3 + 1e-5), -3.5, 3.5).astype(np.float32)).unsqueeze(0)
             with torch.no_grad():
                 p3s.append(float(h3(x_in).item()))
         dim31_scores[wid] = round(float(np.mean(p3s)) * 100.0, 1)
@@ -1389,7 +1465,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         for j in range(a, min(b, a + 2)):
             st = extract_hud_affordance_stats(flat_imgs[j])
             f6 = np.concatenate([dino_w[j], st], axis=0)
-            x_in = torch.from_numpy(((f6 - m6) / (s6 + 1e-5)).astype(np.float32)).unsqueeze(0)
+            x_in = torch.from_numpy(np.clip((f6 - m6) / (s6 + 1e-5), -3.5, 3.5).astype(np.float32)).unsqueeze(0)
             with torch.no_grad():
                 p6s.append(float(h6(x_in).item()))
         dim34_scores[wid] = round(float(np.mean(p6s)) * 100.0, 1)
