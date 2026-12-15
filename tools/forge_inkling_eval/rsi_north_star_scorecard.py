@@ -510,6 +510,9 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     gwb_dir = telemetry_dir.parent / "benchmarks" / "gameworldbench"
     wbv2 = _read_json(gwb_dir / "worldbench_v2_gates_report.json")
     aaa10 = _read_json(gwb_dir / "aaa_10dim_world_scorecard.json")
+    csb = _read_json(telemetry_dir / 'CODING_STRATEGY_BENCH_REPORT.json')
+    dgf = _read_json(telemetry_dir / 'DUAL_GPU_FANOUT_BENCH_REPORT.json')
+    dpc = _read_json(telemetry_dir / 'DENSE_PAPER_COMPACTION_REPORT.json')
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -690,6 +693,27 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "present": isinstance(aaa10, dict),
             "overall_composite": (aaa10 or {}).get("overall_composite") if isinstance(aaa10, dict) else None,
             "worlds_scored": len((aaa10 or {}).get("per_world") or {}) if isinstance(aaa10, dict) else 0,
+        },
+        "coding_strategy_bench": {
+            "present": isinstance(csb, dict),
+            "winner": (csb or {}).get("winner"),
+            "winner_composite": (((csb or {}).get("leaderboard") or [{}])[0] or {}).get("composite_score") if isinstance((csb or {}).get("leaderboard"), list) and (csb or {}).get("leaderboard") else None,
+            "winner_solve_rate": (((csb or {}).get("leaderboard") or [{}])[0] or {}).get("solve_rate") if isinstance((csb or {}).get("leaderboard"), list) and (csb or {}).get("leaderboard") else None,
+            "wrong_acc": (csb or {}).get("wrong_acc"),
+        },
+        "dual_gpu_fanout_bench": {
+            "present": isinstance(dgf, dict),
+            "mode": (dgf or {}).get("mode"),
+            "winner": ((((dgf or {}).get("ranking") or {}).get("leaderboard") or [{}])[0] or {}).get("policy") if isinstance(((dgf or {}).get("ranking") or {}).get("leaderboard"), list) and ((dgf or {}).get("ranking") or {}).get("leaderboard") else None,
+            "winner_score": ((((dgf or {}).get("ranking") or {}).get("leaderboard") or [{}])[0] or {}).get("mean_composite_score") if isinstance(((dgf or {}).get("ranking") or {}).get("leaderboard"), list) and ((dgf or {}).get("ranking") or {}).get("leaderboard") else None,
+            "policies_count": len((dgf or {}).get("policies") or []) if isinstance(dgf, dict) else 0,
+            "max_concurrency": max((dgf or {}).get("concurrencies") or [0]) if isinstance(dgf, dict) and (dgf or {}).get("concurrencies") else None,
+        },
+        "dense_paper_compactor": {
+            "present": isinstance(dpc, dict),
+            "papers_compacted": (dpc or {}).get("papers_compacted"),
+            "compression_ratio_pct": (dpc or {}).get("compression_ratio_pct"),
+            "dense_avg_chars": (dpc or {}).get("dense_avg_chars"),
         },
     }
 
@@ -1448,6 +1472,73 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(result["current_median_tokens_per_s"], 605.4)
             self.assertEqual(result["training_speedup_kpi"], 8.81)
             self.assertEqual(result["track_a_carried_forward_ts"], "2026-12-08 15:11:17 EST")
+
+    def test_new_strategy_fanout_compactor_benches_parsed(self) -> None:
+        """Verify coding_strategy_bench, dual_gpu_fanout_bench, and dense_paper_compactor are parsed."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            # Write synthetic reports
+            csb_data = {
+                "winner": "greedy-decode",
+                "leaderboard": [
+                    {"composite_score": 92.5, "solve_rate": 0.88},
+                    {"composite_score": 85.0, "solve_rate": 0.72},
+                ],
+                "wrong_acc": 0,
+            }
+            dgf_data = {
+                "mode": "parallel",
+                "ranking": {
+                    "leaderboard": [
+                        {"policy": "round-robin", "mean_composite_score": 95.1},
+                        {"policy": "least-busy", "mean_composite_score": 88.3},
+                    ]
+                },
+                "policies": ["round-robin", "least-busy", "random"],
+                "concurrencies": [1, 2, 4, 8],
+            }
+            dpc_data = {
+                "papers_compacted": 150,
+                "compression_ratio_pct": 73.2,
+                "dense_avg_chars": 4200,
+            }
+            (forge / "telemetry" / "CODING_STRATEGY_BENCH_REPORT.json").write_text(
+                json.dumps(csb_data), encoding="utf-8"
+            )
+            (forge / "telemetry" / "DUAL_GPU_FANOUT_BENCH_REPORT.json").write_text(
+                json.dumps(dgf_data), encoding="utf-8"
+            )
+            (forge / "telemetry" / "DENSE_PAPER_COMPACTION_REPORT.json").write_text(
+                json.dumps(dpc_data), encoding="utf-8"
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            csb = card["kpis"]["coding_strategy_bench"]
+            self.assertTrue(csb["present"])
+            self.assertEqual(csb["winner"], "greedy-decode")
+            self.assertEqual(csb["winner_composite"], 92.5)
+            self.assertEqual(csb["winner_solve_rate"], 0.88)
+            self.assertEqual(csb["wrong_acc"], 0)
+
+            dgf = card["kpis"]["dual_gpu_fanout_bench"]
+            self.assertTrue(dgf["present"])
+            self.assertEqual(dgf["mode"], "parallel")
+            self.assertEqual(dgf["winner"], "round-robin")
+            self.assertEqual(dgf["winner_score"], 95.1)
+            self.assertEqual(dgf["policies_count"], 3)
+            self.assertEqual(dgf["max_concurrency"], 8)
+
+            dpc = card["kpis"]["dense_paper_compactor"]
+            self.assertTrue(dpc["present"])
+            self.assertEqual(dpc["papers_compacted"], 150)
+            self.assertEqual(dpc["compression_ratio_pct"], 73.2)
+            self.assertEqual(dpc["dense_avg_chars"], 4200)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
