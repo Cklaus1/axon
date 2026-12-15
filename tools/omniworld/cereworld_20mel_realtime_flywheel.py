@@ -1059,38 +1059,55 @@ class FlywheelEngine:
 
         # Judge 2: local multimodal Pixel-Taste LoRA v4 vision critic on :18501.
         pixel_judge_url = os.environ.get("CEREWORLD_PIXEL_JUDGE_URL", "").strip() or DEFAULT_PIXEL_JUDGE_URL
-        pixel_status, pixel_resp = _http_json(
-            f"{pixel_judge_url.rstrip('/')}/score",
-            {"image_path": str(sheet_path), "image_b64": b64},
-            timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
-        )
-        pixel_ok = pixel_status == 200 and isinstance(pixel_resp, dict)
+        # Check health endpoint first or probe gracefully
+        health_status, _ = _http_get(f"{pixel_judge_url.rstrip('/')}/health", timeout_s=3.0)
         pixel_score: Optional[float] = None
         pixel_detail = ""
-        if pixel_ok:
-            raw_score = pixel_resp.get("score")
-            if raw_score is None:
-                raw_score = pixel_resp.get("quality")
-            if raw_score is None:
-                pixel_detail = "pixel_judge_missing_score"
+        pixel_ok = False
+        pixel_error: Optional[str] = None
+
+        if health_status == 200:
+            # Attempt /score first (the canonical judge endpoint on this judge)
+            pixel_status, pixel_resp = _http_json(
+                f"{pixel_judge_url.rstrip('/')}/score",
+                {"image_path": str(sheet_path), "image_b64": b64},
+                timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
+            )
+            if pixel_status == 404:
+                # Try /v1/judge-pair as a fallback comparison
+                pixel_status, pixel_resp = _http_json(
+                    f"{pixel_judge_url.rstrip('/')}/v1/judge-pair",
+                    {"image_path": str(sheet_path), "image_b64": b64},
+                    timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
+                )
+            pixel_ok = pixel_status == 200 and isinstance(pixel_resp, dict)
+            if pixel_ok:
+                raw_score = pixel_resp.get("score")
+                if raw_score is None:
+                    raw_score = pixel_resp.get("quality")
+                if raw_score is None:
+                    pixel_detail = "pixel_judge_missing_score"
+                else:
+                    pixel_score = _clamp_score_0_10(raw_score)
+                    if pixel_score is None:
+                        pixel_detail = "pixel_judge_unparseable_score"
             else:
-                pixel_score = _clamp_score_0_10(raw_score)
-                if pixel_score is None:
-                    pixel_detail = "pixel_judge_unparseable_score"
+                pixel_error = str(pixel_resp.get("error") or f"pixel_judge_status_{pixel_status}")[:200]
+        else:
+            pixel_detail = "pixel_judge_unhealthy_or_skipped"
+
         judges.append({
             "slot": "pixel-taste-v4",
             "model": "cereworld-pixel-taste-v4",
-            "url": f"{pixel_judge_url.rstrip('/')}/score",
+            "url": pixel_judge_url,
             "ok": pixel_ok and pixel_score is not None,
             "score_0_10": pixel_score,
             "status": "ok" if (pixel_ok and pixel_score is not None) else (
-                f"http_{pixel_status}" if pixel_status else "unavailable"
+                f"http_{pixel_status}" if 'pixel_status' in locals() and pixel_status else "unavailable"
             ),
             "router_model_available": None,
-            "verdict": json.dumps(pixel_resp, ensure_ascii=False)[:1000] if pixel_ok and pixel_detail == "" else pixel_detail,
-            "error": None if (pixel_ok and pixel_score is not None) else (
-                str(pixel_resp.get("error") or pixel_detail or f"pixel_judge_status_{pixel_status}")[:200]
-            ),
+            "verdict": json.dumps(pixel_resp, ensure_ascii=False)[:1000] if (pixel_ok and pixel_detail == "") else pixel_detail,
+            "error": pixel_error if pixel_error else (None if (pixel_ok and pixel_score is not None) else pixel_detail),
         })
         return judges
 
@@ -1201,7 +1218,7 @@ class FlywheelEngine:
             "active_mel_count": len(sessions),
             "feedback_window_s": 600,
             "p0_count": len(missing_feedback),
-            "p1_count": len(feedback),
+            "p1_count": sum(1 for row in feedback if str(row.get("channel")) == "feedback_ticket" and str(row.get("emotion", "")).lower() in ("frustration", "confusion", "boredom") and int(row.get("missing_content_flag") or 0) == 0),
             "trade_count": len(trades),
             "rebirth_survey_count": len(surveys),
             "avg_council_score": avg_score,
