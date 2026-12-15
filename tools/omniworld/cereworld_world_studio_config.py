@@ -1060,10 +1060,10 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Ripperdoc",
                     "faction": "Free Medics",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Clinic ledger updated. Six unregistered synths received emergency optic repairs here this week. Your neural port carries a Sector Four corporate drone scan.",
+                    "greeting": "Chrome Clinic invoice logs confirm six unregistered synths received emergency optic repairs this week. Corporate drones patrol Sector Four outside.",
                     "branches": [
                         {"choice": "Trace the rogue ping signature.", "reply": "Corporate relay bounce originated at Netlink box four. Glass skybridge platform. Clean signal loop masks memory shard traffic within ninety seconds.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
-                        {"choice": "Install synthetic memory shield.", "reply": "Encrypted memory shield installed along the optic bus. Street scanners beneath the glowing skybridge docks now read standard diagnostic noise.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
+                        {"choice": "Install synthetic memory shield.", "reply": "Encrypted memory shard shielding sits ready for black-market deckers beneath the glowing skybridge docks. Corporate patrols sweep that sector hourly.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
                         {"choice": "Hand over Echo's cracked optic.", "reply": "Examine the hand-filed brass bevel screw inside Echo's optic housing. That exact batch matches the corporate Megapyramid workshop supplying Precinct Nine.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
                     ],
                 },
