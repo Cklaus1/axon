@@ -512,6 +512,7 @@ def _render_mel_journal_md(report: Dict[str, Any]) -> str:
         "",
         f"- **Persona:** `{report['persona_id']}` ({report['persona_intent']})",
         f"- **Play Mode:** Genuine 1× Real-Time (`fake_xp_granted=False`) | **Duration:** `{report['duration_s']}s`",
+        f"- **Layer 2 VLA Motor Brain:** `{'active' if report.get('vla_motor_active') else 'inactive'}` (drove `{report.get('vla_drove_count', 0)}` input beat(s))",
         f"- **Final Dominant Emotion:** `{report['dominant_emotion']}` | **10 Hz Flight Frames:** `{report['flight_frames']}`",
         f"- **Feedback Tickets Submitted:** `{len(report['feedback_submissions'])}` (Typed + Spoken Kokoro WAV + POV Snapshot)",
         f"- **Narrated POV Video:** `{report.get('narrated_mp4') or 'n/a'}`",
@@ -539,6 +540,76 @@ def _render_mel_journal_md(report: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# Layer 2 ArchEvolve Skilled VLA Motor Brain integration
+# ---------------------------------------------------------------------------
+def _load_mel_vla_predict():
+    """Lazy-import the Layer 2 VLA motor brain; returns None if unavailable."""
+    try:
+        from cereworld_archevolve_layer2_critics import predict_mel_action_chunk
+        return predict_mel_action_chunk
+    except Exception:
+        return None
+
+
+def _mel_vla_state_vector(mind: HumanMindState, prev_speed: float, prev_stuck: float,
+                          prev_combat: int, prev_novelty: float, prev_dwell: float,
+                          prev_new_lm: bool, beat: int, n_beats: int) -> List[float]:
+    """12-d state vector for the VLA motor brain from Mel's live telemetry + affect."""
+    return [
+        min(1.0, prev_speed / 3.0),
+        min(1.0, prev_stuck / 4.0),
+        mind.curiosity_awe,
+        mind.frustration_friction,
+        mind.boredom_fatigue,
+        mind.flow_tension,
+        mind.narrative_pull,
+        beat / max(1.0, float(n_beats - 1)),
+        min(1.0, prev_combat / 4.0),
+        1.0 if prev_new_lm else 0.0,
+        prev_novelty,
+        min(1.0, prev_dwell / 12.0),
+    ]
+
+
+def _dispatch_cdp_key(cdp: Any, key_entry: Optional[Tuple[str, str, int]], beat_s: float) -> bool:
+    """Dispatch a single genuine CDP keyDown/keyUp pair. Returns True on success."""
+    if not key_entry:
+        return False
+    k, code_k, vk = key_entry
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
+    time.sleep(min(0.35, beat_s * 0.18))
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
+    return True
+
+
+def _drive_vla_action_chunk(chunk_out: Dict[str, Any], cdp: Any,
+                            key_map: Dict[str, Tuple[str, str, int]], beat_s: float) -> bool:
+    """Dispatch the first step of a VLA action chunk as genuine CDP key events.
+
+    chunk step layout: [move_fwd (-1..1), strafe (-1..1), dodge_parry (0..1), attack_interact (0..1)].
+    Returns True if any input was driven.
+    """
+    chunk = chunk_out.get("action_chunk") if isinstance(chunk_out, dict) else None
+    if not isinstance(chunk, list) or not chunk or not isinstance(chunk[0], list) or len(chunk[0]) < 4:
+        return False
+    move_fwd, strafe, dodge, attack = (float(v) for v in chunk[0][:4])
+    driven = False
+    if move_fwd > 0.25:
+        driven = _dispatch_cdp_key(cdp, key_map.get("w"), beat_s)
+    elif move_fwd < -0.25:
+        driven = _dispatch_cdp_key(cdp, key_map.get("s"), beat_s)
+    if strafe > 0.25:
+        driven = _dispatch_cdp_key(cdp, key_map.get("d"), beat_s) or driven
+    elif strafe < -0.25:
+        driven = _dispatch_cdp_key(cdp, key_map.get("a"), beat_s) or driven
+    if dodge > 0.60:
+        driven = _dispatch_cdp_key(cdp, key_map.get("space"), beat_s) or driven
+    if attack > 0.60:
+        driven = _dispatch_cdp_key(cdp, key_map.get("f"), beat_s) or driven
+    return driven
+
+
 def run_mel_playtest(
     world_id: str = "neon_harbor",
     persona_id: str = "impatient_newcomer",
@@ -556,6 +627,10 @@ def run_mel_playtest(
     persona = MEL_PERSONAS.get(persona_id) or MEL_PERSONAS["impatient_newcomer"]
     wdir = out_root / f"{world_id}_{persona.id}"
     wdir.mkdir(parents=True, exist_ok=True)
+
+    # Layer 2 ArchEvolve Skilled VLA Motor Brain (lazy-imported; degrades cleanly if absent).
+    predict_vla = _load_mel_vla_predict()
+    vla_drove_count = 0
 
     session_id = f"mel_1x_{world_id}_{persona.id}_{int(time.time())}"
     store = SpatialAnalyticsStore(state_dir=Path(analytics_dir)) if analytics_dir is not None else SpatialAnalyticsStore()
@@ -581,10 +656,28 @@ def run_mel_playtest(
             im.save(jpg, format="JPEG", quality=85)
             upd = update_mind_state(mind, delta, persona)
             thought = generate_mel_inner_thought(world_id, persona, mind, {**delta, "reason": upd["reason"]}, router_url=router_url, dry_run=True)
+            # Query the Layer 2 VLA motor brain with a 12-d telemetry state vector.
+            vla_chunk = None
+            if predict_vla is not None:
+                sv = [
+                    min(1.0, float(delta.get("movement_speed", 0.0)) / 3.0),
+                    min(1.0, float(delta.get("stuck_duration_s", 0.0)) / 4.0),
+                    mind.curiosity_awe, mind.frustration_friction, mind.boredom_fatigue,
+                    mind.flow_tension, mind.narrative_pull,
+                    idx / max(1.0, float(len(synthetic_beats) - 1)),
+                    min(1.0, float(delta.get("combat_hits", 0)) / 4.0),
+                    1.0 if delta.get("new_landmark") else 0.0,
+                    float(delta.get("visual_frame_novelty", 0.0)),
+                    min(1.0, float(delta.get("dwell_without_discovery_s", 0.0)) / 12.0),
+                ]
+                try:
+                    vla_chunk = predict_vla(sv)
+                except Exception:
+                    vla_chunk = None
             wav = wdir / f"mel_voice_{idx:02d}.wav"
             v_info = synthesize_mel_voice_wav(thought["thought_text"], thought["emotion_tag"], wav, dry_run=True)
             t_s = round((idx + 1) * 5.0, 1)
-            timeline.append({"t_s": t_s, "zone": delta["zone"], "emotion": thought["emotion_tag"], "thought": thought["thought_text"], "mind_state": mind.as_dict(), "voice": v_info, "frame_jpg": str(jpg)})
+            timeline.append({"t_s": t_s, "zone": delta["zone"], "emotion": thought["emotion_tag"], "thought": thought["thought_text"], "mind_state": mind.as_dict(), "voice": v_info, "frame_jpg": str(jpg), "vla_motor": vla_chunk})
             segments.append({"frame_jpg": str(jpg), "wav_path": str(wav), "emotion": thought["emotion_tag"], "thought": thought["thought_text"], "header": f"MEL ({persona.id}) · {delta['zone'].upper()} · {thought['emotion_tag'].upper()}"})
             recorded_frames.append({"t": t_s, "x": float(idx * 4.5), "y": 0.0, "z": float(-idx * 2.5), "yaw": 0.3 * idx, "zone": delta["zone"], "speed": delta["movement_speed"]})
         fb = submit_live_feedback(
@@ -625,19 +718,42 @@ def run_mel_playtest(
             prev_pos: Optional[Tuple[float, float]] = None
             dwell_no_disc = 0.0
             stuck_acc = 0.0
+            # Previous-beat telemetry for the Layer 2 VLA motor brain state vector.
+            prev_speed = 0.0
+            prev_stuck = 0.0
+            prev_combat = 0
+            prev_novelty = 0.0
+            prev_dwell = 0.0
+            prev_new_lm = False
 
             for beat in range(n_beats):
                 t_beat0 = time.perf_counter()
-                # Execute genuine 1x-speed persona inputs (NO fake XP!)
-                act = persona.input_plan[beat % len(persona.input_plan)]
-                if act == "mouse_right":
-                    cdp.eval_js("window.__cereOrbitDelta && window.__cereOrbitDelta(0.45, 0.0)")
-                    time.sleep(min(1.2, beat_s * 0.4))
-                elif act in key_map:
-                    k, code_k, vk = key_map[act]
-                    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
-                    time.sleep(min(1.6, beat_s * 0.5))
-                    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
+                # Layer 2 ArchEvolve Skilled VLA Motor Brain: query a smooth K=4 action
+                # chunk from Mel's live telemetry. Use it to unstick herself (speed < 0.25)
+                # or to engage/dodge during combat; otherwise fall back to the persona plan.
+                vla_chunk = None
+                use_vla = (predict_vla is not None and beat > 0 and (prev_speed < 0.25 or prev_combat > 0))
+                if predict_vla is not None:
+                    sv = _mel_vla_state_vector(mind, prev_speed, prev_stuck, prev_combat,
+                                               prev_novelty, prev_dwell, prev_new_lm, beat, n_beats)
+                    try:
+                        vla_chunk = predict_vla(sv)
+                    except Exception:
+                        vla_chunk = None
+                if use_vla and vla_chunk is not None:
+                    if _drive_vla_action_chunk(vla_chunk, cdp, key_map, beat_s):
+                        vla_drove_count += 1
+                else:
+                    # Execute genuine 1x-speed persona inputs (NO fake XP!)
+                    act = persona.input_plan[beat % len(persona.input_plan)]
+                    if act == "mouse_right":
+                        cdp.eval_js("window.__cereOrbitDelta && window.__cereOrbitDelta(0.45, 0.0)")
+                        time.sleep(min(1.2, beat_s * 0.4))
+                    elif act in key_map:
+                        k, code_k, vk = key_map[act]
+                        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
+                        time.sleep(min(1.6, beat_s * 0.5))
+                        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code_k, "windowsVirtualKeyCode": vk})
                 if beat == n_beats // 2 and persona.id in ("combat_tryhard", "impatient_newcomer"):
                     cdp.eval_js("window.rpgFight && window.rpgFight('sanctum_wraith', 'aether_slash')")
                 rem = beat_s - (time.perf_counter() - t_beat0)
@@ -669,6 +785,13 @@ def run_mel_playtest(
                 dwell_no_disc = 0.0 if new_lm else (dwell_no_disc + beat_s)
                 novelty = _frame_novelty_score(prev_jpg, jpg)
                 prev_jpg = jpg
+                # Roll this beat's telemetry forward for the next VLA state vector.
+                prev_speed = speed
+                prev_stuck = stuck_acc
+                prev_combat = int(snap.get("hits", 0))
+                prev_novelty = novelty
+                prev_dwell = dwell_no_disc
+                prev_new_lm = new_lm
 
                 delta = {
                     "zone": zone,
@@ -695,6 +818,7 @@ def run_mel_playtest(
                     "t_s": t_now, "zone": zone, "emotion": thought["emotion_tag"],
                     "thought": thought["thought_text"], "mind_state": mind.as_dict(),
                     "voice": v_info, "frame_jpg": str(jpg), "telemetry": delta,
+                    "vla_motor": vla_chunk,
                 })
                 segments.append({
                     "frame_jpg": str(jpg), "wav_path": str(wav),
@@ -757,6 +881,8 @@ def run_mel_playtest(
         "persona_intent": persona.intent,
         "real_time_1x": True,
         "fake_xp_granted": False,
+        "vla_motor_active": bool(predict_vla is not None and vla_drove_count > 0),
+        "vla_drove_count": vla_drove_count,
         "duration_s": elapsed_s,
         "session_id": session_id,
         "replay_id": session_id,
@@ -823,6 +949,18 @@ def run_self_test() -> Dict[str, Any]:
         fb_keys = set(rep["feedback_submissions"][0]["payload_keys"])
         checks["feedback_schema_valid"] = {"session_id", "transcript", "audio_b64", "audio_mime", "include_snapshot", "snapshot", "mel_persona", "emotion_tag"}.issubset(fb_keys)
         checks["journal_written"] = Path(rep["journal_md"]).is_file()
+        # 5. Layer 2 VLA Motor Brain wiring: every timeline step carries a 'vla_motor'
+        #    slot and the report carries 'vla_motor_active' (degrades cleanly if the
+        #    critic module / torch is absent).
+        checks["vla_motor_wired"] = all("vla_motor" in t for t in rep["timeline"]) and "vla_motor_active" in rep
+        if _load_mel_vla_predict() is not None:
+            chunk = rep["timeline"][0].get("vla_motor")
+            checks["vla_chunk_shape"] = (
+                isinstance(chunk, dict) and isinstance(chunk.get("action_chunk"), list)
+                and len(chunk["action_chunk"]) == 4 and len(chunk["action_chunk"][0]) == 4
+            )
+        else:
+            checks["vla_chunk_shape"] = True  # module absent: graceful degradation is the contract
 
     # 4. Safety guard refuses frozen baseline
     refused = False
