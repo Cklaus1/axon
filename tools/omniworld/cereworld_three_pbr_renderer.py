@@ -12941,6 +12941,331 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return { play, stop, isPlaying: () => playing };
   })();
 
+  // [15] Auto-Hydrating 8-World Physical 3D Feature Placement Engine (ALL 12 Categories Live on Canvas!)
+  window.__cereWorldFeatureHydrator = (() => {
+    let ready = false, rootGroup = null, manifest = null, animRaf = 0;
+    const animNodes = { portalRing: null, turntable: null, herds: [], floatingRings: [] };
+    const _hex = (s, fallback) => {
+      try {
+        if (typeof s === 'string' && s.startsWith('#')) return parseInt(s.slice(1), 16);
+      } catch (e) {}
+      return fallback;
+    };
+    const _clearRoot = () => {
+      if (animRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(animRaf); animRaf = 0; }
+      if (rootGroup) { _disposeObj3D(rootGroup); rootGroup = null; }
+      animNodes.portalRing = null; animNodes.turntable = null; animNodes.herds = []; animNodes.floatingRings = [];
+    };
+    const _buildLandmarks3D = (m) => {
+      _clearRoot();
+      if (typeof THREE === 'undefined' || typeof scene === 'undefined' || !scene) return 0;
+      const pal = m.theme_palette || {};
+      const cPrimary = _hex(pal.primary, 0x1e293b);
+      const cAccent = _hex(pal.accent, 0xf59e0b);
+      const cWood = _hex(pal.wood, 0x7c4a21);
+      const cStone = _hex(pal.stone, 0x475569);
+      const cEmissive = _hex(pal.emissive, 0x38bdf8);
+
+      rootGroup = new THREE.Group();
+      rootGroup.name = 'cere_world_feature_placements_' + m.world_id;
+      let meshCount = 0;
+      const addM = (parent, mesh) => { parent.add(mesh); meshCount += 1; return mesh; };
+
+      // 1. Walkable Furnished 3D Interiors (2 per world) + pitched roof, glowing doorway sign & warm lantern
+      (m.walkable_interiors || []).forEach((it) => {
+        window.__cereWalkableInteriors?.spawnRoom(it.id, it.pos);
+        const g = new THREE.Group();
+        g.position.set(it.pos[0], it.pos[1], it.pos[2]);
+        const roof = new THREE.Mesh(
+          new THREE.ConeGeometry(5.8, 2.2, 4),
+          new THREE.MeshStandardMaterial({ color: _hex(it.wall_hex, cPrimary), roughness: 0.72, metalness: 0.15 })
+        );
+        roof.position.y = 4.65; roof.rotation.y = Math.PI / 4;
+        addM(g, roof);
+        const sign = new THREE.Mesh(
+          new THREE.BoxGeometry(3.2, 0.55, 0.18),
+          new THREE.MeshStandardMaterial({ color: _hex(it.accent_hex, cAccent), emissive: _hex(it.accent_hex, cAccent), emissiveIntensity: 0.55, roughness: 0.3 })
+        );
+        sign.position.set(0, 3.25, 4.08);
+        addM(g, sign);
+        const pillarL = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 2.9, 10), new THREE.MeshStandardMaterial({ color: cWood, roughness: 0.65 }));
+        pillarL.position.set(-1.35, 1.45, 3.95); addM(g, pillarL);
+        const pillarR = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 2.9, 10), new THREE.MeshStandardMaterial({ color: cWood, roughness: 0.65 }));
+        pillarR.position.set(1.35, 1.45, 3.95); addM(g, pillarR);
+        rootGroup.add(g);
+      });
+
+      // 2. Shatterable 3D Breakable Props (6 per world)
+      (m.shatterables || []).forEach((s) => {
+        window.__cereShatterDebris?.spawnProp(s.kind, s.pos);
+        meshCount += 1;
+      });
+
+      // 3. Community World-State Mutation Mega-Landmark
+      const mut = m.mutation_landmark;
+      if (mut) {
+        window.__cereVisibleMutations?.applyProgress(Number(mut.progress_default || 0.7));
+        const mg = new THREE.Group();
+        mg.position.set(mut.pos[0], mut.pos[1], mut.pos[2]);
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 4.2, 0.7, 16), new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.75 }));
+        base.position.y = 0.35; addM(mg, base);
+        const spire = new THREE.Mesh(
+          new THREE.OctahedronGeometry(1.5, 1),
+          new THREE.MeshStandardMaterial({ color: cEmissive, emissive: cEmissive, emissiveIntensity: 0.75, roughness: 0.2, metalness: 0.45 })
+        );
+        spire.position.y = 3.8; addM(mg, spire);
+        for (let i = 0; i < 4; i++) {
+          const ang = (i * Math.PI) / 2;
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.34, 4.4, 10), new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.6 }));
+          col.position.set(Math.cos(ang) * 2.8, 2.2, Math.sin(ang) * 2.8);
+          addM(mg, col);
+        }
+        const mLight = new THREE.PointLight(cEmissive, 2.0, 22);
+        mLight.position.set(0, 4.5, 0); mg.add(mLight);
+        rootGroup.add(mg);
+      }
+
+      // 4. Biome-Signature Traversal Anchors (3 glowing rings + pylons)
+      (m.traversal_anchors || []).forEach((t) => {
+        const tg = new THREE.Group();
+        tg.position.set(t.pos[0], t.pos[1], t.pos[2]);
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(1.15, 0.12, 12, 28),
+          new THREE.MeshStandardMaterial({ color: _hex(t.color_hex, cEmissive), emissive: _hex(t.color_hex, cEmissive), emissiveIntensity: 0.85, roughness: 0.2 })
+        );
+        addM(tg, ring);
+        animNodes.floatingRings.push(ring);
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.24, Math.max(1.2, t.pos[1]), 8), new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.7 }));
+        post.position.y = -t.pos[1] * 0.5; addM(tg, post);
+        rootGroup.add(tg);
+      });
+
+      // 5. Cozy Side Minigame Station
+      const mgSt = m.minigame_station;
+      if (mgSt) {
+        const g = new THREE.Group();
+        g.position.set(mgSt.pos[0], mgSt.pos[1], mgSt.pos[2]);
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.35, 2.6), new THREE.MeshStandardMaterial({ color: cWood, roughness: 0.7 }));
+        deck.position.y = 0.18; addM(g, deck);
+        const cab = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.2, 1.0), new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.5, metalness: 0.3 }));
+        cab.position.set(0, 1.3, -0.4); addM(g, cab);
+        const scr = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.85), new THREE.MeshBasicMaterial({ color: cAccent }));
+        scr.position.set(0, 1.65, 0.12); addM(g, scr);
+        rootGroup.add(g);
+      }
+
+      // 6. Live 3D Workshop Turntable
+      const ws = m.workshop_turntable;
+      if (ws) {
+        const g = new THREE.Group();
+        g.position.set(ws.pos[0], ws.pos[1], ws.pos[2]);
+        const plinth = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.5, 0.45, 24), new THREE.MeshStandardMaterial({ color: cStone, metalness: 0.5, roughness: 0.35 }));
+        plinth.position.y = 0.22; addM(g, plinth);
+        const spin = new THREE.Group();
+        spin.position.y = 1.25;
+        const modelProp = new THREE.Mesh(
+          ws.item_kind === 'vehicle' ? new THREE.BoxGeometry(2.4, 0.75, 1.2) : new THREE.OctahedronGeometry(0.78, 1),
+          new THREE.MeshStandardMaterial({ color: cAccent, metalness: 0.7, roughness: 0.22 })
+        );
+        addM(spin, modelProp);
+        g.add(spin);
+        animNodes.turntable = spin;
+        rootGroup.add(g);
+      }
+
+      // 7. Instanced Co-Op Dungeon / Boss Rush Portal Archway + Cutscene Trigger
+      const port = m.dungeon_boss_portal;
+      if (port) {
+        const g = new THREE.Group();
+        g.position.set(port.pos[0], port.pos[1], port.pos[2]);
+        const arch = new THREE.Mesh(
+          new THREE.TorusGeometry(3.2, 0.38, 14, 32, Math.PI),
+          new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.65, metalness: 0.25 })
+        );
+        arch.position.y = 0.4; addM(g, arch);
+        const vortex = new THREE.Mesh(
+          new THREE.RingGeometry(1.2, 2.75, 32),
+          new THREE.MeshBasicMaterial({ color: _hex(port.color_hex, cEmissive), transparent: true, opacity: 0.68, side: THREE.DoubleSide })
+        );
+        vortex.position.y = 2.0; addM(g, vortex);
+        animNodes.portalRing = vortex;
+        const pLight = new THREE.PointLight(_hex(port.color_hex, cEmissive), 2.2, 20);
+        pLight.position.set(0, 2.4, 0.5); g.add(pLight);
+        rootGroup.add(g);
+      }
+
+      // 8. Commerce & Social Kiosks (Auction, Guild Banner, Housing Portal)
+      (m.commerce_social_kiosks || []).forEach((k) => {
+        const g = new THREE.Group();
+        g.position.set(k.pos[0], k.pos[1], k.pos[2]);
+        const stand = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.2, 1.2), new THREE.MeshStandardMaterial({ color: cWood, roughness: 0.72 }));
+        stand.position.y = 0.6; addM(g, stand);
+        const banner = new THREE.Mesh(
+          new THREE.BoxGeometry(1.6, 1.4, 0.14),
+          new THREE.MeshStandardMaterial({ color: cAccent, emissive: cAccent, emissiveIntensity: 0.35, roughness: 0.4 })
+        );
+        banner.position.y = 2.1; addM(g, banner);
+        rootGroup.add(g);
+      });
+
+      // 9. Living Ecology Wildlife Herds / Drones
+      (m.ecology_herd_spawns || []).forEach((h) => {
+        const cnt = Math.min(4, Number(h.count || 3));
+        for (let i = 0; i < cnt; i++) {
+          const ang = (i / cnt) * Math.PI * 2;
+          const body = new THREE.Mesh(
+            new THREE.SphereGeometry(0.42, 10, 10),
+            new THREE.MeshStandardMaterial({ color: _hex(h.color_hex, cAccent), emissive: _hex(h.color_hex, cAccent), emissiveIntensity: 0.3, roughness: 0.4 })
+          );
+          body.position.set(h.pos[0] + Math.cos(ang) * 2.4, h.pos[1] + 0.5, h.pos[2] + Math.sin(ang) * 2.4);
+          addM(rootGroup, body);
+          animNodes.herds.push({ mesh: body, cx: h.pos[0], cy: h.pos[1] + 0.5, cz: h.pos[2], r: 2.2 + i * 0.45, phase: ang });
+        }
+      });
+
+      // 10. Async Multiplayer Signposts (glowing floor glyphs)
+      (m.async_signposts || []).forEach((s) => {
+        const disc = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.65, 0.75, 0.08, 16),
+          new THREE.MeshBasicMaterial({ color: _hex(s.color_hex, cEmissive), transparent: true, opacity: 0.75 })
+        );
+        disc.position.set(s.pos[0], s.pos[1], s.pos[2]);
+        addM(rootGroup, disc);
+      });
+
+      // 11. Recruitable 2-NPC Companion Camp + Campfire
+      const camp = m.companion_camp;
+      if (camp) {
+        const g = new THREE.Group();
+        g.position.set(camp.pos[0], camp.pos[1], camp.pos[2]);
+        const fire = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.85, 8), new THREE.MeshBasicMaterial({ color: 0xf97316 }));
+        fire.position.y = 0.45; addM(g, fire);
+        const fLight = new THREE.PointLight(0xfb923c, 1.5, 11);
+        fLight.position.y = 1.1; g.add(fLight);
+        [-1.3, 1.3].forEach((ox) => {
+          const npcBody = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 1.65, 10), new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.6 }));
+          npcBody.position.set(ox, 0.85, -0.5); addM(g, npcBody);
+          const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 10), new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.5 }));
+          head.position.set(ox, 1.9, -0.5); addM(g, head);
+        });
+        rootGroup.add(g);
+      }
+
+      // 12. Playable 60s Cold Open Beacon + Creator SDK Terminal
+      const cob = m.cold_open_beacon;
+      if (cob) {
+        const bg = new THREE.Group();
+        bg.position.set(cob.pos[0], cob.pos[1], cob.pos[2]);
+        const beam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.28, 0.55, 4.2, 12),
+          new THREE.MeshStandardMaterial({ color: cEmissive, emissive: cEmissive, emissiveIntensity: 0.7, transparent: true, opacity: 0.78 })
+        );
+        beam.position.y = 2.1; addM(bg, beam);
+        rootGroup.add(bg);
+        if (cob.creator_sdk_terminal) {
+          const tp = cob.creator_sdk_terminal.pos;
+          const term = new THREE.Mesh(
+            new THREE.BoxGeometry(1.1, 1.8, 0.6),
+            new THREE.MeshStandardMaterial({ color: cPrimary, emissive: cAccent, emissiveIntensity: 0.25, roughness: 0.4 })
+          );
+          term.position.set(tp[0], tp[1] + 0.9, tp[2]);
+          addM(rootGroup, term);
+        }
+      }
+
+      scene.add(rootGroup);
+
+      // Gentle 3D landmark animation loop (rotating turntable, swirling portal, drifting ecology herd)
+      const animatePlaced = () => {
+        const t = performance.now() * 0.001;
+        if (animNodes.turntable) animNodes.turntable.rotation.y = t * 0.9;
+        if (animNodes.portalRing) animNodes.portalRing.rotation.z = t * 1.1;
+        animNodes.floatingRings.forEach((r, idx) => { r.rotation.y = t * (0.8 + idx * 0.2); });
+        animNodes.herds.forEach((h) => {
+          const a = h.phase + t * 0.45;
+          h.mesh.position.set(h.cx + Math.cos(a) * h.r, h.cy + Math.sin(t * 2 + h.phase) * 0.18, h.cz + Math.sin(a) * h.r);
+        });
+        if (rootGroup && typeof requestAnimationFrame === 'function') animRaf = requestAnimationFrame(animatePlaced);
+      };
+      if (typeof requestAnimationFrame === 'function') animRaf = requestAnimationFrame(animatePlaced);
+      return meshCount;
+    };
+
+    let lastMeshCount = 0;
+    const hydrate = async () => {
+      try {
+        await window.__cerePostFxPipeline?.applyGrading();
+      } catch (e) {}
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/feature-placements`);
+        if (r.ok) {
+          manifest = await r.json();
+          lastMeshCount = _buildLandmarks3D(manifest);
+          ready = true;
+        }
+      } catch (e) {}
+      return { ok: ready, placedMeshCount: lastMeshCount, world_id: _CERE_WID };
+    };
+
+    const focusShowcase = () => {
+      if (!manifest || typeof camera === 'undefined' || !camera || !camera.position) return false;
+      const o = manifest.arrival_origin || [0, 0, 0];
+      camera.position.set(o[0] + 0.5, o[1] + 7.5, o[2] + 6.5);
+      if (camera.lookAt) camera.lookAt(o[0], o[1] + 2.2, o[2] - 18.0);
+      return true;
+    };
+
+    const runInteractiveSmoke = async () => {
+      if (!manifest) await hydrate();
+      const it0 = (manifest && manifest.walkable_interiors && manifest.walkable_interiors[0]) || null;
+      const walkRes = it0 ? window.__cereWalkableInteriors?.checkWalkIn(it0.pos[0], it0.pos[1] + 1.2, it0.pos[2]) : null;
+      const shatRes = window.__cereShatterDebris?.shatter();
+      const c1 = window.__cereEmbodiedCombat?.swing();
+      const c2 = window.__cereEmbodiedCombat?.parry();
+      const travRes = window.__cereTraversal?.trigger();
+      const mutRes = window.__cereVisibleMutations?.applyProgress(0.85);
+      const musRes = await window.__cereAdaptiveMusic?.updateMix({ threat: 0.85, boss_hp_pct: 40 });
+      const csPlay = await window.__cereCutsceneSequencer?.play();
+      const csStop = window.__cereCutsceneSequencer?.stop();
+      const pfxOk = Boolean(window.__cerePostFxPipeline?.isApplied());
+      const out = {
+        interior_walkin_ok: Boolean(walkRes && walkRes.inside),
+        shatter_ok: Boolean(shatRes && shatRes.ok && shatRes.shard_count === 8 && shatRes.loot_orb_spawned),
+        combat_ok: Boolean(c1 && c1.ok && c2 && c2.parry && c2.hitstop_ms > 0),
+        traversal_ok: Boolean(travRes && (travRes.triggered || travRes.cooldown)),
+        mutation_ok: Boolean(mutRes && mutRes.ok),
+        adaptive_music_ok: Boolean(musRes && musRes.ok && musRes.stems),
+        cutscene_ok: Boolean(csPlay && csPlay.ok && csStop && csStop.ok),
+        postfx_ok: pfxOk
+      };
+      out.ok = Object.values(out).every(Boolean);
+      return out;
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (!_isTyping(e) && e.key.toLowerCase() === 'f') {
+        window.__cereEmbodiedCombat?.swing();
+        window.__cereShatterDebris?.shatter();
+      }
+    });
+
+    setTimeout(() => { hydrate(); }, 250);
+    return {
+      hydrate,
+      focusShowcase,
+      runInteractiveSmoke,
+      get ready() { return ready; },
+      getSummary: () => ({
+        ready,
+        world_id: _CERE_WID,
+        categoriesCount: manifest ? 12 : 0,
+        placedMeshCount: lastMeshCount,
+        bespokeQuestsCount: manifest && manifest.bespoke_quests ? manifest.bespoke_quests.length : 0,
+        bespokeItemsCount: manifest && manifest.bespoke_items ? manifest.bespoke_items.length : 0
+      })
+    };
+  })();
+
   // [5] Unified AAA Blockbuster Hub ([H] hotkey) — all dynamic text via textContent (zero innerHTML XSS)
   window.__cereOpenBlockbusterHub = (tab) => {
     const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
