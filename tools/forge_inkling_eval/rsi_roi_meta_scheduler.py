@@ -158,7 +158,7 @@ def _extract_loop_metrics(
                 gain += float(r.get("new_niche_wins") or 0) * 4.0
         elif loop_name == "axon_recipe_evolve":
             if int(r.get("wrong_acc") or 0) == 0:
-                promoted_n = float(r.get("promoted_count") or (1 if r.get("promoted") else 0))
+                promoted_n = float(r.get("promotions") or r.get("promoted_count") or (1 if r.get("promoted") else 0))
                 gain += promoted_n * 6.0
         elif loop_name == "axon_metal_rsi":
             if int(r.get("wrong_acc") or 0) == 0 and str(r.get("status") or "") == "PASS":
@@ -582,6 +582,17 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("cere_math_rsi", trig_loops)
             cere_trig = next(t for t in sched["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi")
             self.assertEqual(cere_trig["recommended_papers"], ["paper_001", "paper_002", "paper_003"])
+
+    def test_recipe_evolve_promotions_gain(self) -> None:
+        # Ledger rows logging 'promotions' are credited properly
+        rows = [{"promotions": 3, "wrong_acc": 0, "wall_ms": 1000}]
+        res = _extract_loop_metrics(
+            "axon_recipe_evolve",
+            rows,
+            default_cadence_min=60,
+            gpu_loop=False,
+        )
+        self.assertEqual(res["total_verified_gain"], 18.0)
 
     def test_nested_paper_queue_and_catalog_titles(self) -> None:
         now = dt.datetime(2026, 12, 5, 6, 0, tzinfo=UTC_TZ)
