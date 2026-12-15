@@ -906,14 +906,55 @@ class FlywheelEngine:
         }
 
     # -- rebirth --
+    def _run_duration_min(self, session: Dict[str, Any]) -> float:
+        """True run duration in minutes from the persisted session['started_at'].
+
+        Restarting the daemon mid-run must not reset the clock: mel_rebirth_surveys
+        should report the real ~45-60 minute 1x real-time run, not minutes since
+        process restart. Falls back to self.run_started_at only if unparseable.
+        """
+        started_raw = str(session.get("started_at") or "").strip()
+        parsed: Optional[float] = None
+        if started_raw:
+            for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    dt = datetime.strptime(started_raw, fmt)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    parsed = dt.timestamp()
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                try:
+                    dt = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    parsed = dt.timestamp()
+                except ValueError:
+                    parsed = None
+        if parsed is None:
+            parsed = self.run_started_at.get(session["mel_id"], time.time())
+        return max(0.0, (time.time() - parsed) / 60.0)
+
     def _rebirth(self, session: Dict[str, Any], persona_id: str) -> Dict[str, Any]:
         world_id = str(session["world_id"])
-        duration_min = (time.time() - self.run_started_at.get(session["mel_id"], time.time())) / 60.0
+        duration_min = self._run_duration_min(session)
         missing_rows = self.store.received_feedback_for_missing(
             str(session["mel_id"]),
             since_ts=time.time() - max(3600.0, duration_min * 60.0),
             limit=8,
         )
+        # Only actionable missing items: live probe defects from the last 10
+        # minutes, or anything explicitly marked as a live_world_probe_defect.
+        # Resolved historical placeholders from earlier builds must not drag down
+        # rebirth survey scores after fixes have shipped.
+        fresh_cutoff_iso = now_iso_for_ts(time.time() - 600.0)
+        missing_rows = [
+            row for row in missing_rows
+            if str(row.get("created_at") or "") >= fresh_cutoff_iso
+            or str(row.get("text") or "").startswith("live_world_probe_defect")
+        ]
         missing = [str(row.get("text", "")) for row in missing_rows]
         scores = self._honest_rebirth_scores(session, missing)
         survey = {
