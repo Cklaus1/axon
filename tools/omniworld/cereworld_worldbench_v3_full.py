@@ -1114,6 +1114,32 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 17. crafting_and_blueprints (Item/Gear crafting + 3D blueprint fabrication)
+    try:
+        from cereworld_crafting_blueprints import bench_crafting_blueprints
+        craft_bp_res = bench_crafting_blueprints()
+        cb_passed = bool(
+            craft_bp_res.get("passed")
+            or craft_bp_res.get("pass")
+            or craft_bp_res.get("WrongAcc", 1) == 0
+        )
+        targets["crafting_and_blueprints"] = {
+            "worlds_passed": craft_bp_res.get("worlds_covered", 0) if cb_passed else 0,
+            "worlds_passed_max": 8,
+            "score_100": float(craft_bp_res.get("score_100") or (100.0 if cb_passed else 0.0)),
+            "status": "PASS" if cb_passed else "FAIL",
+            "checks": craft_bp_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["crafting_and_blueprints"] = {
+            "worlds_passed": 0,
+            "worlds_passed_max": 8,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -1315,6 +1341,9 @@ def _render_markdown_report(
             elif t_name == "friends_lounge_social":
                 check_count = len(t_data.get("checks") or {})
                 detail = f"score: {t_data.get('score_100')}, checks: {check_count}"
+            elif t_name == "crafting_and_blueprints":
+                check_count = len(t_data.get("checks") or {})
+                detail = f"score: {t_data.get('score_100')}, checks: {check_count}, worlds: {t_data.get('worlds_passed', '?')}/{t_data.get('worlds_passed_max', 8)}"
             else:
                 detail = str(t_data)
             denominator = t_data.get("worlds_passed_max", 6)
@@ -1507,6 +1536,7 @@ def _run_self_test(out_dir: Path) -> int:
         "cinematic_trailer_growth_kit",
         "thumbnail_ab_bandit_70",
         "friends_lounge_social",
+        "crafting_and_blueprints",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1529,6 +1559,9 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["thumbnail_ab_bandit_70"]["status"] == "PASS"
     assert remediation["friends_lounge_social"]["score_100"] == 100.0
     assert remediation["friends_lounge_social"]["status"] == "PASS"
+    assert remediation["crafting_and_blueprints"]["score_100"] == 100.0
+    assert remediation["crafting_and_blueprints"]["status"] == "PASS"
+    assert remediation["crafting_and_blueprints"]["worlds_passed"] == 8
 
     report = {
         "schema": SCHEMA,
