@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import binascii
 import collections
 from collections import OrderedDict
 import concurrent.futures
@@ -8779,6 +8780,69 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"archevolve/runtime-snapshot: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/avatar/lod-manifest":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_hero_autolod_pipeline import DEFAULT_MANIFEST, build_hero_lod_manifest, select_hero_lod_tier  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _gpu = _qs.get("gpu", ["NVIDIA GeForce RTX 4080"])[0]
+                    _vram_raw = _qs.get("vram", [None])[0]
+                    _mobile = _qs.get("mobile", ["0"])[0] == "1"
+                    _fps_raw = _qs.get("fps", [None])[0]
+                    _vram_gb = None
+                    if _vram_raw is not None:
+                        try:
+                            _vram_gb = float(_vram_raw)
+                        except (ValueError, TypeError):
+                            self._send(400, "application/json", json.dumps({"error": "invalid vram query param"}).encode("utf-8"))
+                            return
+                    _fps = None
+                    if _fps_raw is not None:
+                        try:
+                            _fps = float(_fps_raw)
+                        except (ValueError, TypeError):
+                            self._send(400, "application/json", json.dumps({"error": "invalid fps query param"}).encode("utf-8"))
+                            return
+                    if DEFAULT_MANIFEST.exists():
+                        _manifest = json.loads(DEFAULT_MANIFEST.read_text("utf-8"))
+                    else:
+                        _manifest = build_hero_lod_manifest(save=False)
+                    _out: dict[str, Any] = {"ok": True, "manifest": _manifest}
+                    if _gpu:
+                        _selection = select_hero_lod_tier(
+                            _gpu,
+                            vram_gb=_vram_gb,
+                            is_mobile=_mobile,
+                            rolling_fps=_fps,
+                        )
+                        _out["selection"] = _selection
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/lod-manifest: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/avatar/living-status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_hero_autolod_pipeline import DEFAULT_MANIFEST as _LM, TIER_ORDER as _TO  # type: ignore[import-not-found]
+                    from cereworld_neural_skeletal_sim import DEFAULT_CKPT as _SK_CKPT, DEFAULT_RECEIPT as _SK_RCP  # type: ignore[import-not-found]
+                    from cereworld_living_face_and_voice_vc import VoiceConverterEngine  # type: ignore[import-not-found]
+                    _receipt = None
+                    if _SK_RCP.exists():
+                        try:
+                            _receipt = json.loads(_SK_RCP.read_text("utf-8"))
+                        except Exception:
+                            _receipt = None
+                    _out = {
+                        "ok": True,
+                        "lod_manifest_present": _LM.exists(),
+                        "tier_order": list(_TO),
+                        "skeletal_prior_ckpt_present": _SK_CKPT.exists(),
+                        "skeletal_prior_receipt": _receipt,
+                        "living_face_voice": VoiceConverterEngine().status(),
+                    }
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/living-status: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -9582,6 +9646,43 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "review": _review}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"archevolve/sensory-review: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/avatar/voice-convert":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_living_face_and_voice_vc import VoiceConverterEngine, VoiceImpersonationDeniedError, _make_test_wav  # type: ignore[import-not-found]
+                    _voice_id = str(data.get("voice_id", "cw_voice_001"))
+                    _biome = data.get("biome") or None
+                    _wav_b64 = data.get("wav_b64")
+                    if _wav_b64:
+                        try:
+                            _wav_bytes = base64.b64decode(_wav_b64)
+                        except (ValueError, binascii.Error) as exc:
+                            self._send(400, "application/json", json.dumps({"error": f"invalid wav_b64: {exc}"}).encode("utf-8"))
+                            return
+                    else:
+                        _wav_bytes = _make_test_wav(duration_s=0.15)
+                    try:
+                        _out_wav, _meta = VoiceConverterEngine().convert_wav_bytes(_wav_bytes, voice_id=_voice_id, biome=_biome)
+                    except VoiceImpersonationDeniedError as exc:
+                        self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "guardrail": "anti_impersonation"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps({"ok": True, "meta": _meta, "wav_b64": base64.b64encode(_out_wav).decode("ascii")}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/voice-convert: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):
