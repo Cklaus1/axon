@@ -262,6 +262,18 @@ def _get_layer5_netcode():
     return get_layer5_netcode()
 
 
+def _get_layer6_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer6_ecology_sdk_cinematics import get_layer6_store
+    return get_layer6_store()
+
+
+def _get_layer6_ecology():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer6_ecology_sdk_cinematics import get_layer6_ecology
+    return get_layer6_ecology()
+
+
 def _get_art_compression_module():
     _ensure_omniworld_path()
     import cereworld_art_compression_archevolve as caca
@@ -8331,11 +8343,13 @@ def make_handler(engine: FusenRouterEngine):
                     "/v1/season/track", "/v1/art-compression/status", "/v1/guilds",
                     "/v1/auction-house", "/v1/tournaments", "/v1/dungeons",
                     "/v1/netcode/status", "/v1/compliance/dashboard", "/v1/compliance/audit-chain",
+                    "/v1/creator-sdk/templates",
                 )
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/housing/")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/mail/")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/netcode/")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/compliance/gdpr/")
+                or urllib.parse.urlsplit(self.path).path.startswith("/v1/accounts/")
                 or (
                     urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/")
                     and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements", "card")
@@ -8346,6 +8360,7 @@ def make_handler(engine: FusenRouterEngine):
                         "cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture",
                         "feel-acoustics", "tactility", "codex", "party-events",
                         "layer3-visuals", "minigames", "layer4-engine", "workshop", "mutations",
+                        "ecology", "adaptive-music", "cinematics",
                     )
                 )
             ):
@@ -8607,6 +8622,57 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(200, _get_layer5_store().export_player_data_gdpr(pid))
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"GDPR export GET: {exc}"})
+                    return
+
+                # --- Layer-6 Living Ecology, Creator SDK, Cloud Save & Cinematics GET endpoints ---
+                ml6 = re.match(r"^/v1/worlds/([^/]+)/(ecology|adaptive-music|cinematics)$", _path)
+                if ml6:
+                    wid, route = ml6.group(1), ml6.group(2)
+                    try:
+                        _ensure_omniworld_path()
+                        import cereworld_aaa_layer6_ecology_sdk_cinematics as l6
+                        if route == "ecology":
+                            out = _get_layer6_ecology().get_snapshot(wid)
+                        elif route == "adaptive-music":
+                            out = l6.compute_adaptive_stem_mix(
+                                wid,
+                                threat=float((_qs.get("threat") or ["0"])[0]),
+                                drift_speed=float((_qs.get("drift_speed") or ["0"])[0]),
+                                boss_hp_pct=float((_qs.get("boss_hp_pct") or ["100"])[0]),
+                                stealth=float((_qs.get("stealth") or ["0"])[0]),
+                                victory=str((_qs.get("victory") or ["0"])[0]).lower() in ("1", "true", "yes"),
+                            )
+                        else:
+                            out = l6.get_cinematic_postfx_and_cutscenes(wid)
+                        self._send_json(200, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid Layer6 {route} query: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer6 GET {route}: {exc}"})
+                    return
+
+                if _path == "/v1/creator-sdk/templates":
+                    try:
+                        _ensure_omniworld_path()
+                        import cereworld_aaa_layer6_ecology_sdk_cinematics as l6
+                        self._send_json(200, {
+                            "ok": True,
+                            "safe_primitives": list(l6.SAFE_PRIMITIVES),
+                            "max_instructions": l6.CreatorScriptSandbox.MAX_INSTRUCTIONS,
+                            "templates": l6.SCRIPT_TEMPLATES,
+                        })
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Creator SDK templates GET: {exc}"})
+                    return
+
+                m_acct = re.match(r"^/v1/accounts/([^/]+)$", _path)
+                if m_acct:
+                    try:
+                        aid = urllib.parse.unquote(m_acct.group(1))
+                        out = _get_layer6_store().get_account(aid)
+                        self._send_json(200 if out.get("ok") else 404, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Account GET: {exc}"})
                     return
 
                 self._send_json(404, {"error": "not found"})
@@ -10131,11 +10197,13 @@ def make_handler(engine: FusenRouterEngine):
                     "/v1/compliance/sales", "/v1/compliance/payouts", "/v1/compliance/stripe-webhook",
                     "/v1/compliance/coppa/register", "/v1/compliance/coppa/approve",
                     "/v1/compliance/anticheat/evaluate", "/v1/compliance/anticheat/appeal",
+                    "/v1/creator-sdk/run",
                 )
                 or _post_path.startswith("/v1/housing/")
                 or _post_path.startswith("/v1/mail/")
                 or _post_path.startswith("/v1/netcode/")
                 or _post_path.startswith("/v1/compliance/gdpr/")
+                or _post_path.startswith("/v1/accounts/")
                 or (
                     _post_path.startswith("/v1/profile/")
                     and _post_path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements")
@@ -10145,7 +10213,7 @@ def make_handler(engine: FusenRouterEngine):
                     and _post_path.rsplit("/", 1)[-1] in (
                         "cold-open", "async-presence", "builds", "companions", "media-capture",
                         "tactility", "codex", "party-events",
-                        "minigames", "workshop", "mutations",
+                        "minigames", "workshop", "mutations", "ecology",
                     )
                 )
             ):
@@ -10691,6 +10759,105 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(400, {"ok": False, "error": f"Invalid compliance payload: {exc}"})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Compliance POST: {exc}"})
+                    return
+
+                # --- Layer-6 Living Ecology, Creator SDK & Cloud Save POST endpoints ---
+                m_eco = re.match(r"^/v1/worlds/([^/]+)/ecology$", _path)
+                if m_eco:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        out = _get_layer6_ecology().step_ecology(m_eco.group(1), float(body.get("hours", 1.0)))
+                        self._send_json(200, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid ecology step: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Ecology POST: {exc}"})
+                    return
+
+                if _path == "/v1/creator-sdk/run":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        _ensure_omniworld_path()
+                        import cereworld_aaa_layer6_ecology_sdk_cinematics as l6
+                        if isinstance(body.get("nodes"), list):
+                            out = l6.CreatorScriptSandbox.compile_and_run_trigger_graph(
+                                body["nodes"],
+                                str(body.get("trigger") or "on_enter_zone"),
+                                body.get("ctx") if isinstance(body.get("ctx"), dict) else {},
+                            )
+                        else:
+                            out = l6.CreatorScriptSandbox.execute_script(
+                                str(body.get("source") or ""),
+                                str(body.get("hook") or "on_tick"),
+                                body.get("ctx") if isinstance(body.get("ctx"), dict) else {},
+                            )
+                        self._send_json(200, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Creator SDK rejected: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Creator SDK POST: {exc}"})
+                    return
+
+                m_acct_post = re.match(r"^/v1/accounts/([^/]+)/(link|wallet|cloud-save|qr-handoff)$", _path)
+                if m_acct_post:
+                    aid = urllib.parse.unquote(m_acct_post.group(1))
+                    sub = m_acct_post.group(2)
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        st6 = _get_layer6_store()
+                        if sub == "link":
+                            out = st6.link_identity(
+                                aid,
+                                str(body.get("handle") or aid),
+                                str(body.get("provider") or "passkey"),
+                                body.get("provider_subject"),
+                            )
+                        elif sub == "wallet":
+                            out = st6.credit_wallet(
+                                aid,
+                                earned_gold_delta=int(body.get("earned_gold_delta", 0)),
+                                platform=body.get("platform"),
+                                purchased_vc_delta=int(body.get("purchased_vc_delta", 0)),
+                            )
+                        elif sub == "cloud-save":
+                            out = st6.sync_cloud_save(
+                                aid,
+                                str(body.get("device_id") or "web_1"),
+                                int(body.get("device_clock", 1)),
+                                xp=int(body.get("xp", 0)),
+                                level=int(body.get("level", 1)),
+                                unlocked_items=body.get("unlocked_items") if isinstance(body.get("unlocked_items"), list) else [],
+                                consumable_deltas=body.get("consumable_deltas") if isinstance(body.get("consumable_deltas"), list) else [],
+                            )
+                        else:
+                            act = str(body.get("action") or "create").strip().lower()
+                            if act == "redeem":
+                                out = st6.redeem_qr_handoff(
+                                    str(body.get("token") or ""),
+                                    str(body.get("target_device") or "mobile_ios"),
+                                )
+                            else:
+                                out = st6.create_qr_handoff(
+                                    aid,
+                                    str(body.get("world_id") or "neon_harbor"),
+                                    body.get("pos") if isinstance(body.get("pos"), list) else None,
+                                    str(body.get("source_device") or "desktop_web"),
+                                    int(body.get("ttl_s", 120)),
+                                )
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid account {sub} payload: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Account POST {sub}: {exc}"})
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})
