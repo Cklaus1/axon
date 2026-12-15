@@ -11048,19 +11048,20 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     var _applyZoneLabel = function(){
       try {
         var sel = document.getElementById('zoneSel');
-        if (sel && sel.options && sel.options.length) {
+        // Only write when the text actually differs: rewriting textContent fires a
+        // mutation record, which would re-trigger an observer — unconditionally
+        // writing here would create an infinite MutationObserver feedback loop.
+        if (sel && sel.options && sel.options.length && sel.options[0].textContent !== _label) {
           sel.options[0].textContent = _label;
         }
       } catch(e){}
     };
     _applyZoneLabel();
-    if (typeof MutationObserver === 'function') {
-      try {
-        var _zo = new MutationObserver(_applyZoneLabel);
-        _zo.observe(document.body, { childList: true, subtree: true });
-        setTimeout(function(){ try { _zo.disconnect(); } catch(e){} }, 30000);
-      } catch(e){}
-    }
+    // One-shot deferred re-apply (zoneSel markup may still be settling at boot).
+    // Replaces the old subtree MutationObserver on document.body, which locked
+    // Chrome's main thread: the handler rewrote textContent unconditionally, so
+    // every mutation re-triggered the observer in a tight feedback loop.
+    try { setTimeout(_applyZoneLabel, 1200); } catch(e){}
 
     // (2b) Pretty-format raw snake_case weather labels ('petals_ash' -> 'Petals & Ash') in the HUD
     var _fmtWeather = function(s){
