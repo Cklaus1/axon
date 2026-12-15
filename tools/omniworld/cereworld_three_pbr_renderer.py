@@ -8375,7 +8375,38 @@ if (renderer && renderer.domElement) {
 
 })();
 """
-    # --- Dynamic Gauntlet Module Injection ---
+    # --- NPC Wall-Occluded Vision Cone Hook ---
+    _npc_los_hook = r"""
+// [NPC_LOS_HOOK] Anti-X-Ray NPC line-of-sight via raycaster wall occlusion
+window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
+  if (!window.__cereRaycasterNPC) {
+    window.__cereRaycasterNPC = new THREE.Raycaster();
+    window.__cereNpcBox3 = new THREE.Box3();
+    window.__cereNpcHit = new THREE.Vector3();
+  }
+  const ray = window.__cereRaycasterNPC;
+  const dist = npcPos.distanceTo(playerPos);
+  if (dist < 1e-6) return true;
+  const dir = new THREE.Vector3().subVectors(playerPos, npcPos).divideScalar(dist);
+  ray.set(npcPos, dir);
+  ray.far = dist;
+  if (wallAABBs && wallAABBs.length > 0) {
+    for (const box of wallAABBs) {
+      window.__cereNpcBox3.set(box.min, box.max);
+      const hit = ray.ray.intersectBox(window.__cereNpcBox3, window.__cereNpcHit);
+      if (hit && npcPos.distanceTo(hit) < dist - 1e-4) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+"""
+    # Inject before the final })(); that closes the IIFE
+    _marker = '\n})();\n'
+    _idx = _base_js.rfind(_marker)
+    if _idx != -1:
+        _base_js = _base_js[:_idx] + _npc_los_hook + _base_js[_idx:]
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
