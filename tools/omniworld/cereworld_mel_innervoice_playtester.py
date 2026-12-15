@@ -847,7 +847,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
-        res = run_self_test()
+        # Hard watchdog: --self-test is pure-CPU and must finish in seconds.
+        # If the environment ever stalls (I/O, PIL codec, fork), fail fast with
+        # a clear diagnostic instead of hanging an outer verify command.
+        import multiprocessing
+
+        def _bounded_self_test() -> Dict[str, Any]:
+            return run_self_test()
+
+        ctx = multiprocessing.get_context("fork")
+        q: Any = ctx.Queue()
+        p = ctx.Process(target=lambda: q.put(_bounded_self_test()), daemon=True)
+        p.start()
+        p.join(timeout=120)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+            print(json.dumps({
+                "schema": SCHEMA,
+                "self_test_pass": False,
+                "WrongAcc": 1,
+                "error": "self-test watchdog: exceeded 120s (environmental stall); no checks passed",
+                "checks": {},
+            }, indent=2))
+            return 1
+        try:
+            res = q.get_nowait()
+        except Exception:
+            res = {"schema": SCHEMA, "self_test_pass": False, "WrongAcc": 1, "error": "self-test subprocess returned no result", "checks": {}}
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
     rep = run_mel_playtest(
