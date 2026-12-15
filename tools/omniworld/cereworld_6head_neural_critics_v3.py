@@ -260,13 +260,13 @@ class DualTowerAVHead(nn.Module):
             nn.LayerNorm(self.VISUAL_DIM),
             nn.Linear(self.VISUAL_DIM, td),
             nn.GELU(),
-            nn.Dropout(0.35),
+            nn.Dropout(0.15),
         )
         self.a_proj = nn.Sequential(
             nn.LayerNorm(self.AUDIO_DIM),
             nn.Linear(self.AUDIO_DIM, td),
             nn.GELU(),
-            nn.Dropout(0.35),
+            nn.Dropout(0.15),
         )
         # Dedicated stats projection branch — the head relies on this branch
         # for the primary signal (CLAP text cos, rms, spectral centroid, etc.)
@@ -281,7 +281,7 @@ class DualTowerAVHead(nn.Module):
             nn.LayerNorm(fused_dim),
             nn.Linear(fused_dim, 32),
             nn.GELU(),
-            nn.Dropout(0.35),
+            nn.Dropout(0.15),
             nn.Linear(32, 1),
         )
 
@@ -1721,7 +1721,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         y2 = np.asarray(y2_rows, dtype=np.float32)
         h2 = build_head("av_sync_head.pt", x2.shape[1])
         auc2, acc2, m2, s2, ntr2, nva2 = _train_binary_head(
-            h2, x2, y2, epochs=100, lr=1.5e-3, weight_decay=1e-2, seed=30)
+            h2, x2, y2, epochs=120, lr=1.5e-3, weight_decay=5e-3, seed=30)
         p2 = model_dir / "av_sync_head.pt"
         torch.save({
             "state_dict": h2.state_dict(), "input_dim": int(x2.shape[1]), "hidden": 256,
