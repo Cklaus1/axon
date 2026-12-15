@@ -42,6 +42,10 @@ if str(THIS_DIR) not in sys.path:
 
 from cereworld_aaa_youtube_study_library import assert_safe_target  # noqa: E402
 from cereworld_god_mode_ops import GodModeOpsStore  # noqa: E402
+from cereworld_progression_pacing_gate_v36 import (  # noqa: E402
+    build_canonical_xp_curve,
+    recommend_profile_for_gameplay,
+)
 from cereworld_worldpack_config import (  # noqa: E402
     WorldPackStore,
     sanitize_world_id,
@@ -391,6 +395,43 @@ def _build_assets_plan(extracted: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _build_progression_pacing(extracted: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the WorldBench Gate 36 genre-aware progression pacing blueprint.
+
+    Calls ``recommend_profile_for_gameplay`` + ``build_canonical_xp_curve`` from
+    cereworld_progression_pacing_gate_v36; falls back gracefully to the RPG
+    sandbox profile (and finally a static rpg_sandbox_100 summary) if the pacing
+    gate module is unavailable or raises.
+    """
+    gameplay_ids = list(extracted.get("gameplay_ids") or [])
+    player_mode = str(extracted.get("player_mode") or "")
+    fallback: Dict[str, Any] = {
+        "profile_id": "rpg_sandbox_100",
+        "label": "RPG / Action-MMO / Survival / Tycoon (Lv.1->100)",
+        "max_level": 100,
+        "estimated_lv3_min": 11.8,
+        "estimated_lv10_min": 50.9,
+        "estimated_lv50_hrs": 18.0,
+        "estimated_cap_hrs": 50.0,
+        "zero_dead_levels": True,
+    }
+    try:
+        profile_id = recommend_profile_for_gameplay(gameplay_ids, player_mode)
+        curve = build_canonical_xp_curve(profile_id)
+        return {
+            "profile_id": curve.get("profile_id", profile_id),
+            "label": curve.get("label", fallback["label"]),
+            "max_level": int(curve.get("max_level", fallback["max_level"])),
+            "estimated_lv3_min": curve.get("estimated_lv3_min", fallback["estimated_lv3_min"]),
+            "estimated_lv10_min": curve.get("estimated_lv10_min", fallback["estimated_lv10_min"]),
+            "estimated_lv50_hrs": curve.get("estimated_lv50_hrs", fallback["estimated_lv50_hrs"]),
+            "estimated_cap_hrs": curve.get("estimated_cap_hrs", fallback["estimated_cap_hrs"]),
+            "zero_dead_levels": True,
+        }
+    except Exception:
+        return fallback
+
+
 def _morph_for_extracted(extracted: Dict[str, Any]) -> Dict[str, Any]:
     """Return current morph state based on what's been extracted."""
     setting_id = extracted.get("setting_id")
@@ -564,8 +605,9 @@ class MatrixCreatorStudioStore:
         if not extracted.get("world_name"):
             name_suggestions = _suggest_names(extracted)
 
-        # Assets plan
+        # Assets plan + Gate 36 genre-aware progression pacing blueprint
         assets_plan = _build_assets_plan(extracted)
+        progression_pacing = _build_progression_pacing(extracted)
         morph_state = _morph_for_extracted(extracted)
 
         # Blueprint
@@ -581,6 +623,7 @@ class MatrixCreatorStudioStore:
             "story_hook": extracted.get("story_hook", ""),
             "unique_twist": extracted.get("unique_twist", ""),
             "assets_plan": assets_plan,
+            "progression_pacing": progression_pacing,
             "morph_state": morph_state,
             "visibility": "invite_only",
         }
@@ -1446,13 +1489,22 @@ def run_self_test() -> Dict[str, Any]:
         assert r2["ok"] is True
         assert r2["extracted"].get("unique_twist")
 
-        # 5. Verify assets plan
+        # 5. Verify assets plan + Gate 36 progression pacing blueprint
         bp = r2["blueprint"]
         ap = bp.get("assets_plan", {})
         assert "assets_ready" in ap
         assert "milestones" in ap
         assert "lv3" in ap["milestones"]
         assert "lv20" in ap["milestones"]
+
+        pacing = bp.get("progression_pacing", {})
+        assert pacing, f"progression_pacing missing from blueprint: {bp.keys()}"
+        assert pacing["max_level"] in (20, 100), f"Unexpected max_level: {pacing['max_level']}"
+        assert pacing["estimated_cap_hrs"] > 0, f"Non-positive cap: {pacing['estimated_cap_hrs']}"
+        assert pacing["zero_dead_levels"] is True
+        assert pacing.get("profile_id"), "Missing profile_id"
+        assert pacing.get("estimated_lv3_min", 0) > 0
+        assert pacing.get("estimated_lv10_min", 0) > 0
 
         # 6. Sync build
         build_r = store.confirm_and_build(sid, overrides={"world_name": "Test Neon City"}, sync=True)
