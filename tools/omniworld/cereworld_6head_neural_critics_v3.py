@@ -77,6 +77,43 @@ WORLD_BGM_MAP: Dict[str, str] = {
     "taste_arena": "bgm_arena.ogg",
 }
 
+# Concise biome audio mood descriptions for zero-shot CLAP audio-to-text cosine similarity.
+# Each string is crafted to maximize discriminability against other biomes.
+BIOME_AUDIO_MOODS: Dict[str, str] = {
+    "aethergate_frontier": "orchestral fantasy harp and strings",
+    "neon_harbor": "dark cyberpunk noir synthwave and rain",
+    "zen_sanctuary": "serene japanese bamboo flute and koto",
+    "sunset_speedway": "energetic sunset racing synthwave rock",
+    "sunken_catacombs": "dark gothic cathedral organ bells and cello",
+    "taste_arena": "epic orchestral showcase brass and percussion",
+}
+
+# NAS AAA video biome mood descriptions inferred from filename keywords
+# (zelda/fantasy/orchestral, cyberpunk/synth/electronic, ghost/japanese/flute,
+#  forza/racing/rock, elden/dark/gothic, etc.)
+NAS_VIDEO_BIOME_MOODS: Dict[str, str] = {
+    "zelda": "orchestral fantasy harp and strings",
+    "fantasy": "orchestral fantasy harp and strings",
+    "cyberpunk": "dark cyberpunk noir synthwave and rain",
+    "synth": "dark cyberpunk noir synthwave and rain",
+    "electronic": "dark cyberpunk noir synthwave and rain",
+    "ghost": "serene japanese bamboo flute and koto",
+    "japanese": "serene japanese bamboo flute and koto",
+    "flute": "serene japanese bamboo flute and koto",
+    "forza": "energetic sunset racing synthwave rock",
+    "racing": "energetic sunset racing synthwave rock",
+    "rock": "energetic sunset racing synthwave rock",
+    "elden": "dark gothic cathedral organ bells and cello",
+    "dark": "dark gothic cathedral organ bells and cello",
+    "gothic": "dark gothic cathedral organ bells and cello",
+    "orchestral": "epic orchestral showcase brass and percussion",
+    "brass": "epic orchestral showcase brass and percussion",
+    "percussion": "epic orchestral showcase brass and percussion",
+}
+
+# Fallback biome mood when no NAS video keywords match
+_DEFAULT_BIOME_MOOD = "orchestral fantasy harp and strings"
+
 WORLD_LORE_CANON: Dict[str, List[str]] = {
     "aethergate_frontier": [
         "Aethergate Frontier is a sun-lit mountain citadel where the ancient sky-gate bridges stone bastions.",
@@ -190,12 +227,18 @@ class DualTowerAVHead(nn.Module):
     an explicit cross-modal cosine similarity + product interaction, then fuses
     stats in a compact 2-layer MLP. L2-normalization is applied inside the head so
     no external renormalization hooks are needed at eval time.
+
+    Generalization: the visual/audio projection towers are scaled by TOWER_SCALE
+    (0.08) so the head relies on true zero-shot CLAP biome fit + acoustic-visual
+    physics (rms, spectral centroid, dynamic envelope, visual luminance) via the
+    dedicated st_proj branch rather than memorizing individual YouTube video IDs.
     """
 
     VISUAL_DIM = 1024
     AUDIO_DIM = 512
     STATS_DIM = 6
     TOWER_DIM = 32
+    TOWER_SCALE = 0.08  # heavily regularize 10-video towers so zero-shot CLAP biome fit + AV physics generalize
 
     def __init__(self, input_dim: int, hidden: Optional[int] = None):
         super().__init__()
@@ -214,7 +257,15 @@ class DualTowerAVHead(nn.Module):
             nn.GELU(),
             nn.Dropout(0.35),
         )
-        fused_dim = 1 + td + self.STATS_DIM  # cos_va + zv*za + stats = 39
+        # Dedicated stats projection branch — the head relies on this branch
+        # for the primary signal (CLAP text cos, rms, spectral centroid, etc.)
+        self.st_proj = nn.Sequential(
+            nn.LayerNorm(self.STATS_DIM),
+            nn.Linear(self.STATS_DIM, td),
+            nn.GELU(),
+        )
+        # fused_dim = cos_va(1) + zv*za(td) + st_proj(td) = 1 + 32 + 32 = 65
+        fused_dim = 1 + td + td
         self.mlp = nn.Sequential(
             nn.LayerNorm(fused_dim),
             nn.Linear(fused_dim, 32),
@@ -232,7 +283,10 @@ class DualTowerAVHead(nn.Module):
         zv = zv / (zv.norm(dim=-1, keepdim=True) + 1e-6)
         za = za / (za.norm(dim=-1, keepdim=True) + 1e-6)
         cos_va = (zv * za).sum(dim=-1, keepdim=True)
-        fused = torch.cat([cos_va, zv * za, st], dim=-1)
+        # Scale down tower contributions so the model cannot memorize video IDs
+        scaled_prod = (zv * za) * self.TOWER_SCALE
+        zs = self.st_proj(st)  # dedicated stats branch — primary signal
+        fused = torch.cat([cos_va * self.TOWER_SCALE, scaled_prod, zs], dim=-1)
         return torch.sigmoid(self.mlp(fused))
 
 
@@ -576,12 +630,20 @@ def augment_frame_clean_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator
     pill, selector pill) that leave the ENTIRE center 70% viewport completely
     unobstructed and crisp, so the UX head learns AAA clean-HUD positives instead
     of penalizing every UI element.
+
+    Modes 0-3: standard clean AAA HUD (original).
+    Mode 4: dark nocturnal/cyberpunk biome — dimmed frame + neon accent HUD widgets.
+    Mode 5: racing/showcase HUD — top-left dropdown, top-center compass+lap, top-right
+             speedometer+quest card, slim bottom-center action pill.
     """
+    m = mode % 6
+    if m >= 4:
+        return _augment_frame_special_hud(rgb, m, rng)
+
     img = Image.fromarray(rgb.copy()).convert("RGBA")
     w, h = img.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    m = int(mode % 4)
 
     # 1) Top-right corner quest card: ~18% width x 14% height, dark translucent,
     #    crisp bright text lines (thin bright bars), crisp 1px accent border.
@@ -624,6 +686,123 @@ def augment_frame_clean_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator
                            fill=(14, 16, 24, 165), outline=(accent[0], accent[1], accent[2], 150), width=1)
     draw.rectangle([sx0 + int(sw * 0.10), sy0 + int(sh * 0.32),
                     sx0 + int(sw * 0.62), sy0 + int(sh * 0.32) + max(2, sh // 4)],
+                   fill=(225, 228, 236, 215))
+
+    comp = Image.alpha_composite(img, overlay).convert("RGB")
+    return np.asarray(comp, dtype=np.uint8)
+
+
+def _augment_frame_special_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator) -> np.ndarray:
+    """Special clean-HUD augmentation modes 4 (dark nocturnal) and 5 (racing/showcase)."""
+    if mode == 4:
+        # Mode 4: dark nocturnal/cyberpunk biome — dim frame, preserve bright neon accents,
+        # then draw clean dark corner quest card + top compass pill with neon accent borders.
+        arr = rgb.astype(np.float32)
+        # Dim the frame but preserve bright neon accents (pixels > 200 in any channel)
+        dimmed = arr * 0.42
+        bright_mask = (arr.max(axis=2) > 200).astype(np.float32)
+        bright_mask = np.expand_dims(bright_mask, axis=2)
+        out = dimmed * (1.0 - bright_mask) + arr * bright_mask
+        out = np.clip(out, 0, 255).astype(np.uint8)
+
+        img = Image.fromarray(out).convert("RGBA")
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        # Neon accent color (cyan-ish)
+        neon = (0, int(rng.uniform(200, 255)), int(rng.uniform(220, 255)), 255)
+        # Top-right quest card with neon border
+        qw, qh = int(w * 0.18), int(h * 0.14)
+        qx1 = w - int(w * 0.015) - 1
+        qy0 = int(h * 0.015)
+        draw.rounded_rectangle([qx1 - qw, qy0, qx1, qy0 + qh], radius=6,
+                               fill=(10, 12, 20, 180), outline=neon, width=1)
+        bar_h = max(2, qh // 9)
+        for j in range(4):
+            yy = qy0 + int(qh * 0.16) + j * (bar_h + max(2, qh // 12))
+            bw = int(qw * (0.72 if j == 0 else 0.58 - 0.06 * j))
+            col = neon if j == 0 else (200, 210, 230, 220)
+            draw.rectangle([qx1 - qw + int(qw * 0.08), yy,
+                            qx1 - qw + int(qw * 0.08) + bw, yy + bar_h], fill=col)
+        # Top-center compass pill with neon outline
+        cw_, ch_ = int(w * 0.24), int(h * 0.05)
+        cx0 = (w - cw_) // 2
+        cy0 = int(h * 0.012)
+        draw.rounded_rectangle([cx0, cy0, cx0 + cw_, cy0 + ch_], radius=ch_ // 2,
+                               fill=(10, 12, 20, 170), outline=neon, width=1)
+        for t in range(5):
+            tx = cx0 + int(cw_ * (0.12 + 0.19 * t))
+            th = ch_ // 2 if t == 2 else ch_ // 3
+            tcol = (240, 245, 255, 235) if t == 2 else (150, 170, 200, 200)
+            draw.rectangle([tx, cy0 + (ch_ - th) // 2,
+                            tx + 2, cy0 + (ch_ - th) // 2 + th], fill=tcol)
+        comp = Image.alpha_composite(img, overlay).convert("RGB")
+        return np.asarray(comp, dtype=np.uint8)
+
+    # Mode 5: racing/showcase HUD — top-left dropdown, top-center compass + lap bar,
+    # top-right speedometer + quest card, slim bottom-center action pill.
+    # Center 70% left completely clear.
+    img = Image.fromarray(rgb.copy()).convert("RGBA")
+    w, h = img.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    accent = (255, int(rng.uniform(140, 200)), int(rng.uniform(40, 90)))
+
+    # Top-left dropdown (small pill)
+    dw, dh = int(w * 0.10), int(h * 0.04)
+    dx0, dy0 = int(w * 0.015), int(h * 0.015)
+    draw.rounded_rectangle([dx0, dy0, dx0 + dw, dy0 + dh], radius=dh // 2,
+                           fill=(14, 16, 24, 165), outline=accent, width=1)
+    draw.rectangle([dx0 + int(dw * 0.12), dy0 + int(dh * 0.35),
+                    dx0 + int(dw * 0.60), dy0 + int(dh * 0.35) + max(2, dh // 4)],
+                   fill=(225, 228, 236, 215))
+
+    # Top-center compass + lap bar
+    cw_, ch_ = int(w * 0.28), int(h * 0.05)
+    cx0 = (w - cw_) // 2
+    cy0 = int(h * 0.012)
+    draw.rounded_rectangle([cx0, cy0, cx0 + cw_, cy0 + ch_], radius=ch_ // 2,
+                           fill=(14, 16, 24, 160), outline=(190, 196, 208, 130), width=1)
+    for t in range(5):
+        tx = cx0 + int(cw_ * (0.12 + 0.19 * t))
+        th = ch_ // 2 if t == 2 else ch_ // 3
+        tcol = (240, 240, 246, 235) if t == 2 else (170, 176, 188, 200)
+        draw.rectangle([tx, cy0 + (ch_ - th) // 2,
+                        tx + 2, cy0 + (ch_ - th) // 2 + th], fill=tcol)
+    # Lap bar underneath compass
+    lap_y = cy0 + ch_ + int(h * 0.005)
+    lap_h = max(4, int(h * 0.025))
+    draw.rounded_rectangle([cx0, lap_y, cx0 + cw_, lap_y + lap_h], radius=lap_h // 2,
+                           fill=(14, 16, 24, 150), outline=(160, 170, 190, 120), width=1)
+    lap_fill = int(cw_ * rng.uniform(0.4, 0.7))
+    draw.rectangle([cx0 + 2, lap_y + 2, cx0 + lap_fill, lap_y + lap_h - 2], fill=accent)
+
+    # Top-right speedometer + quest card
+    sw, sh = int(w * 0.14), int(h * 0.10)
+    sx1 = w - int(w * 0.015) - 1
+    sy0 = int(h * 0.015)
+    draw.rounded_rectangle([sx1 - sw, sy0, sx1, sy0 + sh], radius=6,
+                           fill=(14, 16, 24, 165), outline=accent, width=1)
+    # Speedometer arc approximation (bright bar)
+    draw.rectangle([sx1 - sw + int(sw * 0.1), sy0 + int(sh * 0.25),
+                    sx1 - sw + int(sw * 0.9), sy0 + int(sh * 0.25) + max(3, sh // 6)],
+                   fill=accent)
+    # Quest card text lines
+    for j in range(3):
+        yy = sy0 + int(sh * 0.45) + j * max(3, sh // 7)
+        bw = int(sw * (0.70 if j == 0 else 0.50 - 0.05 * j))
+        draw.rectangle([sx1 - sw + int(sw * 0.10), yy,
+                        sx1 - sw + int(sw * 0.10) + bw, yy + max(2, sh // 10)],
+                       fill=(225, 228, 236, 220))
+
+    # Slim bottom-center action pill
+    pw, ph = int(w * 0.22), int(h * 0.045)
+    px0 = (w - pw) // 2
+    py0 = h - int(h * 0.015) - ph
+    draw.rounded_rectangle([px0, py0, px0 + pw, py0 + ph], radius=ph // 2,
+                           fill=(14, 16, 24, 170), outline=accent, width=1)
+    draw.rectangle([px0 + int(pw * 0.10), py0 + int(ph * 0.35),
+                    px0 + int(pw * 0.55), py0 + int(ph * 0.35) + max(2, ph // 4)],
                    fill=(225, 228, 236, 215))
 
     comp = Image.alpha_composite(img, overlay).convert("RGB")
@@ -1211,6 +1390,25 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         _clear_gpu()
         return np.asarray(feats, dtype=np.float32)
 
+    # Helper: embed text strings with frozen LAION-CLAP (512-d) for zero-shot audio-to-text cos
+    def embed_clap_text(texts: List[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, 512), dtype=np.float32)
+        proc = ClapProcessor.from_pretrained(str(CLAP_MODEL_DIR), local_files_only=True)
+        mod = ClapModel.from_pretrained(str(CLAP_MODEL_DIR), local_files_only=True).to(device).eval()
+        feats: List[np.ndarray] = []
+        with torch.no_grad():
+            for txt in texts:
+                inp = proc(text=[txt], return_tensors="pt").to(device)
+                emb = mod.get_text_features(**inp)
+                if not isinstance(emb, torch.Tensor):
+                    emb = getattr(emb, "pooler_output", None) if hasattr(emb, "pooler_output") else emb[0]
+                vec = emb.float().squeeze(0).cpu().numpy()
+                feats.append(l2_normalize(vec))
+        del mod, proc
+        _clear_gpu()
+        return np.asarray(feats, dtype=np.float32)
+
     # Helper: run zero-shot DeBERTa-v3-large-mnli contradiction probabilities
     def score_deberta_nli(pairs: List[Tuple[str, str]]) -> List[Dict[str, float]]:
         if not pairs:
@@ -1310,7 +1508,6 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # LAION-CLAP from NAS on every iteration.
         n_av = len(av_frames)
         # 3 positives per sample: original, jitter-frames+jitter-wavs, and av_frames+jitter_wavs
-        # (we use the existing 2-sample pattern; the 3rd comes from the desync positive below)
         # Pre-generate all jitter/augmentation data BEFORE any embedding call.
         jitter_frames = [jitter_frame_domain(f, rng) for f in av_frames]
         jitter_wavs = [(w * float(rng.uniform(0.82, 1.15))).astype(np.float32) for w in av_wavs]
@@ -1328,43 +1525,86 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # visual embeddings used for the jitter positives, then renormalized.
         dino_av_j = l2_normalize(dino_av_j + (0.05 * rng.standard_normal(dino_av_j.shape)).astype(np.float32))
 
-        # Single batched CLAP pass: original wavs + jitter wavs + beep wavs
+        # Single batched CLAP pass: original wavs + jitter wavs + beep wavs + dead wavs
+        dead_wavs_list = [av_wavs[i] * 0.03 for i in range(n_av)]
         clap_all = np.asarray(
-            [l2_normalize(e) for e in embed_clap(av_wavs + jitter_wavs + beep_wavs, sr=48000)],
+            [l2_normalize(e) for e in embed_clap(av_wavs + jitter_wavs + beep_wavs + dead_wavs_list, sr=48000)],
             dtype=np.float32,
         )
         clap_av = clap_all[:n_av]
         clap_av_j = clap_all[n_av:2 * n_av]
-        clap_beep = clap_all[2 * n_av:]
+        clap_beep = clap_all[2 * n_av:3 * n_av]
+        clap_dead = clap_all[3 * n_av:]
+
+        # Pre-compute per-video biome mood text for CLAP text-cos computation.
+        # Map each video index to its inferred biome mood string.
+        video_biome_moods: List[str] = []
+        all_biome_moods_set = set()
+        for vi, vp in enumerate(videos):
+            vname = vp.stem.lower()
+            matched = _DEFAULT_BIOME_MOOD
+            for kw, mood in NAS_VIDEO_BIOME_MOODS.items():
+                if kw in vname:
+                    matched = mood
+                    break
+            video_biome_moods.append(matched)
+            all_biome_moods_set.add(matched)
+        # Pre-embed all unique biome mood texts (one CLAP text pass)
+        unique_moods = list(all_biome_moods_set)
+        mood_embs = embed_clap_text(unique_moods)  # (n_moods, 512)
+        mood_emb_map = {m: mood_embs[k] for k, m in enumerate(unique_moods)}
+
+        # Compute CLAP audio-to-text cos for each wav against its biome mood.
+        # For positives: cos(audio_emb, matching_biome_text_emb)
+        # For swapped negatives: cos(audio_emb, mismatched_biome_text_emb)
+        # For dead/beep negatives: cos(dead/beep_emb, matching_biome_text_emb)
+        def _audio_text_cos(audio_emb: np.ndarray, biome_mood: str) -> float:
+            """Cosine similarity between L2-normalized audio and text embeddings."""
+            t_emb = mood_emb_map.get(biome_mood)
+            if t_emb is None:
+                return 0.0
+            return float(np.dot(audio_emb, t_emb))
 
         x2_rows: List[np.ndarray] = []
         y2_rows: List[float] = []
         for i in range(n_av):
+            own_mood = video_biome_moods[av_vids[i]]
             # Positive 1: original aligned pair
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
+            cos_pos = _audio_text_cos(clap_av[i], own_mood)
+            st[5] = cos_pos  # replace v_edge with CLAP text cos
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
             # Positive 2: domain-stylization jitter + cross-domain embedding noise
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
+            cos_pos_j = _audio_text_cos(clap_av_j[i], own_mood)
+            st_j[5] = cos_pos_j
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
             # Positive 3: original frames with jitter audio (cross-modal jitter positive)
             st_j2 = extract_audio_visual_stats(av_frames[i], jitter_wavs[i], 48000)
+            cos_pos_j2 = _audio_text_cos(clap_av_j[i], own_mood)
+            st_j2[5] = cos_pos_j2
             x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
             # Hard negative 1: cross-game swapped-biome audio
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
             j = int(rng.choice(other_candidates)) if other_candidates else (i + 1) % max(1, n_av)
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
+            cos_neg = _audio_text_cos(clap_av[j], own_mood)  # mismatched: audio from j vs mood of i
+            st_neg[5] = cos_neg
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
             # Hard negative 2: dead/attenuated audio (wav * 0.03)
-            dead_wav = av_wavs[i] * 0.03
-            st_dead = extract_audio_visual_stats(av_frames[i], dead_wav, 48000)
-            x2_rows.append(np.concatenate([dino_av[i], l2_normalize(clap_av[j] * 0.25), st_dead]))
+            st_dead = extract_audio_visual_stats(av_frames[i], dead_wavs_list[i], 48000)
+            cos_dead = _audio_text_cos(clap_dead[i], own_mood)  # dead audio vs own biome
+            st_dead[5] = cos_dead
+            x2_rows.append(np.concatenate([dino_av[i], clap_dead[i], st_dead]))
             y2_rows.append(0.0)
-            # Hard negative 3: harsh beep using precomputed clap_beep (NO embed_clap in loop!)
+            # Hard negative 3: harsh beep
             st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
+            cos_beep = _audio_text_cos(clap_beep[i], own_mood)  # beep vs own biome
+            st_beep[5] = cos_beep
             x2_rows.append(np.concatenate([dino_av[i], clap_beep[i], st_beep]))
             y2_rows.append(0.0)
         x2 = np.asarray(x2_rows, dtype=np.float32)
@@ -1395,9 +1635,13 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         ux_bad_imgs = [degrade_frame_ux_hud(im, i % 4, rng) for i, im in enumerate(ref_imgs)]
         # Clean-HUD AAA positive augmentation: realistic corner quest card + compass
         # pill + selector pill composited onto real NAS AAA frames, center 70% viewport
-        # left completely unobstructed. Doubles the positive set so Head 6 learns
-        # "AAA clean HUD" instead of "absolutely no UI elements".
-        ux_hud_aug_imgs = [augment_frame_clean_hud(im, i % 4, rng) for i, im in enumerate(ref_imgs)]
+        # left completely unobstructed. Modes 0-3: standard clean HUD.
+        # Modes 4-5: dark nocturnal and racing/showcase HUDs for genre diversity.
+        # Doubles the positive set so Head 6 learns "AAA clean HUD" instead of
+        # "absolutely no UI elements".
+        ux_hud_aug_imgs = [
+            augment_frame_clean_hud(im, i % 6, rng) for i, im in enumerate(ref_imgs)
+        ]
 
         all_static = ref_imgs + defect_imgs + ux_bad_imgs + ux_hud_aug_imgs
         n_ref = len(ref_imgs)
@@ -1623,7 +1867,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     dino_w = embed_dinov2(flat_imgs)
     dino_w = np.asarray([l2_normalize(e) for e in dino_w], dtype=np.float32)
 
-    # 2b) LAION-CLAP on each world's real BGM .ogg
+    # 2b) LAION-CLAP on each world's real BGM .ogg + zero-shot CLAP text-cos
     bgm_wavs: List[np.ndarray] = []
     bgm_wids: List[str] = []
     for wid in worlds:
@@ -1633,6 +1877,13 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             bgm_wids.append(wid)
     clap_w = embed_clap(bgm_wavs, sr=48000)
     clap_by_world = {w: (clap_w[i], bgm_wavs[i]) for i, w in enumerate(bgm_wids)}
+
+    # Pre-embed biome mood texts for zero-shot CLAP audio-to-text cosine at eval time
+    biome_mood_texts = [BIOME_AUDIO_MOODS.get(w, _DEFAULT_BIOME_MOOD) for w in bgm_wids]
+    biome_mood_embs = embed_clap_text(biome_mood_texts) if biome_mood_texts else np.zeros((0, 512), dtype=np.float32)
+    biome_mood_by_world: Dict[str, np.ndarray] = {
+        bgm_wids[k]: biome_mood_embs[k] for k in range(len(bgm_wids))
+    }
 
     h2, m2, s2, ck2 = _load_ckpt("av_sync_head.pt")
     h3, m3, s3, ck3 = _load_ckpt("spatial_3d_defect_head.pt")
@@ -1650,9 +1901,16 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if wid in clap_by_world:
             c_emb, wav = clap_by_world[wid]
             c_emb = l2_normalize(c_emb)
+            # Compute zero-shot CLAP audio-to-text cos for this world's BGM
+            mood_emb = biome_mood_by_world.get(wid)
+            if mood_emb is not None:
+                clap_text_cos = float(np.dot(c_emb, mood_emb))
+            else:
+                clap_text_cos = 0.0
             p2s = []
             for j in range(a, min(b, a + 2)):
                 st = extract_audio_visual_stats(flat_imgs[j], wav, 48000)
+                st[5] = clap_text_cos  # replace v_edge with CLAP text cos
                 f2 = np.concatenate([dino_w[j], c_emb, st], axis=0)
                 x_in = torch.from_numpy(np.clip((f2 - m2) / (s2 + 1e-5), -3.5, 3.5).astype(np.float32)).unsqueeze(0)
                 with torch.no_grad():
@@ -1871,11 +2129,16 @@ def _self_test() -> bool:
             o = hd(xx)
         assert o.shape == (8, 1) and bool((o >= 0.0).all() and (o <= 1.0).all()), "New head output shape/range broken"
     # DualTowerAVHead internal consistency: explicit cross-modal cosine + product fusion
-    _v = x_av[:, :1024]; _a = x_av[:, 1024:1536]
+    # with TOWER_SCALE applied and dedicated st_proj branch
+    assert hasattr(h2, 'st_proj'), "DualTowerAVHead must have st_proj branch"
+    assert abs(h2.TOWER_SCALE - 0.08) < 1e-6, f"TOWER_SCALE should be 0.08, got {h2.TOWER_SCALE}"
+    _v = x_av[:, :1024]; _a = x_av[:, 1024:1536]; _st = x_av[:, 1536:]
     _zv = h2.v_proj(_v); _zv = _zv / (_zv.norm(dim=-1, keepdim=True) + 1e-6)
     _za = h2.a_proj(_a); _za = _za / (_za.norm(dim=-1, keepdim=True) + 1e-6)
     _cos = (_zv * _za).sum(dim=-1, keepdim=True)
     assert _cos.shape == (8, 1) and bool((_cos.abs() <= 1.0).all()), "cos_va out of range"
+    _zs = h2.st_proj(_st)
+    assert _zs.shape == (8, h2.TOWER_DIM), f"st_proj output shape {_zs.shape} != (8, {h2.TOWER_DIM})"
     # Trainability roundtrip: aligned pairs vs swapped/beep audio must separate (AUC >= 0.85)
     n_rt = 24
     ev = torch.nn.functional.normalize(torch.randn(n_rt, 1024), dim=-1)
@@ -1893,6 +2156,14 @@ def _self_test() -> bool:
     assert auc_rt >= 0.85, f"DualTowerAVHead AV-sync AUC {auc_rt:.3f} < 0.85"
 
     # augment_frame_clean_hud: renders HUD widgets but leaves center 70% crisp
+    # Test all 6 modes (0-5) produce valid output
+    for test_mode in range(6):
+        hud_aug_m = augment_frame_clean_hud(base, test_mode, rng)
+        assert hud_aug_m.shape == base.shape and hud_aug_m.dtype == np.uint8, \
+            f"augment_frame_clean_hud mode {test_mode} bad shape/dtype"
+        assert not np.array_equal(hud_aug_m, base), \
+            f"augment_frame_clean_hud mode {test_mode} produced no visible HUD change"
+    # Center viewport check only applies to modes 0-3 (modes 4-5 modify the frame)
     hud_aug = augment_frame_clean_hud(base, 0, rng)
     assert hud_aug.shape == base.shape and hud_aug.dtype == np.uint8
     assert not np.array_equal(hud_aug, base), "augment_frame_clean_hud produced no visible HUD change"
