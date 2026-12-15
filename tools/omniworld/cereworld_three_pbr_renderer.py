@@ -10382,7 +10382,8 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     'sunset_speedway',
     'sunken_catacombs',
     'taste_arena',
-    'founders_campus'
+    'founders_campus',
+    'chat_sandbox'
   ];
 
   var COPY = {
@@ -10390,37 +10391,90 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       greeter: 'Elara, Aethergate Sentinel',
       welcome: 'Welcome to Aethergate Frontier! Move with W A S D, click the world to look around, and press E near glowing runes to interact.',
       pitch: 'Why This World? Explore a classic fantasy frontier where every ridge hides a quest and ancient magic still hums beneath the stones.',
-      unlock: 'Reach Lv.3 to unlock rare mounts and the northern sky-islands!' },
+      unlock: 'Reach Lv.3 to unlock rare mounts and the northern sky-islands!',
+      milestones: {
+        lv3: 'Tame your first sky-reef drake and unlock the Aethergate fast-travel beacon.',
+        lv10: 'Unlock the Runespeaker title and dual-wield Sigil Blades in frontier raids.',
+        lv15: 'Open the Sky-Island Vault raid and craft Tier-3 Aetherglass gear.',
+        lv20: 'Claim the Aethergate Warden title, warden mount morph, and frontier blueprint authority.'
+      } },
     neon_harbor: {
       greeter: 'Kaz, Harbor Fixer',
       welcome: 'Welcome to Neon Harbor! Move with W A S D, drag to look, and press E at neon kiosks to upgrade your rig.',
       pitch: 'Why This World? Trade, race, and upgrade under cyberpunk rain in a living port city that never sleeps.',
-      unlock: 'Reach Lv.3 to unlock hoverboards and the underground data-trade circuit!' },
+      unlock: 'Reach Lv.3 to unlock hoverboards and the underground data-trade circuit!',
+      milestones: {
+        lv3: 'Mod your first hoverboard chassis and join the underground data-trade circuit.',
+        lv10: 'Unlock the Netrunner rig and execute high-tier neon heists.',
+        lv15: 'Command the Harbor Leviathan raid and forge Tier-3 chrome implants.',
+        lv20: 'Claim the Harbor Syndicate boss title, personal arcology, and neon blueprint rights.'
+      } },
     zen_sanctuary: {
       greeter: 'Sora, Sanctuary Keeper',
       welcome: 'Welcome to Zen Sanctuary. Move with W A S D, move the mouse to look, and press E at meditation shrines to calm your spirit.',
       pitch: 'Why This World? Breathe, garden, and flow through floating islands where every step restores balance.',
-      unlock: 'Reach Lv.3 to unlock gravity gardens and celestial koi!' },
+      unlock: 'Reach Lv.3 to unlock gravity gardens and celestial koi!',
+      milestones: {
+        lv3: 'Cultivate your first zero-G koi pond and unlock the floating garden shrine.',
+        lv10: 'Master the Wind-Flow glide and unlock celestial sanctuary raids.',
+        lv15: 'Command the Void-Lotus raid and forge Tier-3 spirit-blossom gear.',
+        lv20: 'Claim the Sanctuary Elder title, personal floating isle, and celestial blueprint mastery.'
+      } },
     sunset_speedway: {
       greeter: 'Rex, Race Marshal',
       welcome: 'Welcome to Sunset Speedway! Steer with W A S D, look with the mouse, and press E at checkpoints to refuel and boost.',
       pitch: 'Why This World? Chase golden-hour lap records across a synthwave coast with buttery car physics.',
-      unlock: 'Reach Lv.3 to unlock nitro trails and the legendary ghost-rival!' },
+      unlock: 'Reach Lv.3 to unlock nitro trails and the legendary ghost-rival!',
+      milestones: {
+        lv3: 'Drift your first canyon circuit and unlock the nitro-tuned street build.',
+        lv10: 'Unlock the Ghost-Rival chase and master sunset slipstream mechanics.',
+        lv15: 'Command the Speedway Titan raid and forge Tier-3 hyper-chassis parts.',
+        lv20: 'Claim the Sunset Champion title, personal podium, and legendary ghost-blueprint.'
+      } },
     sunken_catacombs: {
       greeter: 'Nyx, Catacomb Guide',
       welcome: 'Welcome to Sunken Catacombs. Move with W A S D, look with the mouse, and press E at relic pedestals to uncover secrets.',
       pitch: 'Why This World? Descend into drowned ruins where light and shadow tell older stories than any map.',
-      unlock: 'Reach Lv.3 to unlock abyssal diving gear and deeper tomb wings!' },
+      unlock: 'Reach Lv.3 to unlock abyssal diving gear and deeper tomb wings!',
+      milestones: {
+        lv3: 'Breathe underwater with abyssal gear and unlock the sunken tomb antechamber.',
+        lv10: 'Unlock the Relic Hunter title and dive into the pressure-glass catacombs.',
+        lv15: 'Command the Drowned King raid and forge Tier-3 sonar-armor plating.',
+        lv20: 'Claim the Catacomb Sovereign title, abyssal throne room, and relic blueprint authority.'
+      } },
     taste_arena: {
       greeter: 'Chef Miro',
       welcome: 'Welcome to Taste Arena! Move with W A S D, look with the mouse, and press E at cooking stations to combine ingredients.',
       pitch: 'Why This World? Compete in flavor duels, master bizarre combos, and climb the global taste ladder.',
-      unlock: 'Reach Lv.3 to unlock molecular gastronomy and mystery ingredient crates!' },
+      unlock: 'Reach Lv.3 to unlock molecular gastronomy and mystery ingredient crates!',
+      milestones: {
+        lv3: 'Whisk your first flavor anomaly and unlock the mystery ingredient vault.',
+        lv10: 'Unlock the Sous Chef title and master triple-element fusion combos.',
+        lv15: 'Command the Flavor Leviathan banquet raid and forge Tier-3 Umami-steel utensils.',
+        lv20: 'Claim the Taste Archmage title, personal star-kitchen, and molecular blueprint rights.'
+      } },
     founders_campus: {
       greeter: 'Dr. Vex, Campus Archivist',
       welcome: 'Welcome to Founders Campus! Move with W A S D, look with the mouse, and press E at holo-boards to join councils.',
       pitch: 'Why This World? Shape CereWorld together in a research campus built by its first citizens.',
-      unlock: 'Reach Lv.3 to found your own district and vote on world updates!' }
+      unlock: 'Reach Lv.3 to found your own district and vote on world updates!',
+      milestones: {
+        lv3: 'Propose your first campus district and cast a binding council vote.',
+        lv10: 'Unlock the Architect title and design your own campus wing layout.',
+        lv15: 'Command the Campus Paradigm raid and forge Tier-3 governance-blueprints.',
+        lv20: 'Claim the Founders Circle title, personal campus citadel, and world-law amendment rights.'
+      } },
+    chat_sandbox: {
+      greeter: 'Aria, Your Companion',
+      welcome: 'Welcome to Chat Sandbox! Move with W A S D, talk privately with Aria, or click Find New People to meet someone new in 3D.',
+      pitch: 'Why This World? Make real friends, practice new languages live with Polyglot Babel-Fish, or drop into 3D lounges anytime.',
+      unlock: 'Reach Lv.3 to unlock custom lounge themes, private invite rooms, and Lv.20 Polyglot Host badges!',
+      milestones: {
+        lv3: 'Customize your first lounge theme and host a private invite-only conversation.',
+        lv10: 'Unlock the Polyglot Speaker title and converse live with Babel-Fish NPCs.',
+        lv15: 'Command the Social Nexus raid and forge Tier-3 lounge-blueprint modules.',
+        lv20: 'Claim the Polyglot Host badge, personal lounge estate, and world-summit hosting rights.'
+      } }
   };
 
   var STAGE_IDS = [
