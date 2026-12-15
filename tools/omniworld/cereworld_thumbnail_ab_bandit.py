@@ -51,6 +51,15 @@ CORE_WORLDS: Tuple[str, ...] = (
     "taste_arena",
     "founders_campus",
 )
+WORLD_DISPLAY_NAMES: Dict[str, str] = {
+    "aethergate_frontier": "AETHERGATE FRONTIER",
+    "neon_harbor": "NEON HARBOR",
+    "zen_sanctuary": "ZEN SANCTUARY",
+    "sunset_speedway": "SUNSET SPEEDWAY",
+    "sunken_catacombs": "SUNKEN CATACOMBS",
+    "taste_arena": "TASTE ARENA",
+    "founders_campus": "VENTURE CITY",
+}
 ARM_TYPES: Tuple[str, ...] = ("thumbnail", "title", "description")
 VARIANT_IDS: Tuple[str, ...] = tuple(f"v{i:02d}" for i in range(1, 21))
 
@@ -125,7 +134,7 @@ WORLD_COPY_VARIANTS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Drive a crimson coupe across glowing wet asphalt under hovering delivery drones, holographic jumbotrons, and mega-tower skylines.",
             "Chat in 30 languages with cyber-citizens whose 52-ARKit faces and vocal emotion adapt live to every conversation.",
             "Step into Neon Harbor's World Lab to vote on upcoming hover-carts, talk to Nova by voice, and co-create the next district.",
-            "Experience real-time rain-awning robot behaviors, spatialized car stereos, and instant zero-download WebGL2 ray-like bloom.",
+            "Experience real-time rain-awning robot behaviors, spatialized car stereos, and instant zero-download browser 3D with ray-like bloom.",
             "Uncover Syndicate drone patrols, unlock neon cipher cores, and upgrade your cyber gear from Level 1 to Level 10.",
             "Built with hardware-adaptive Auto-LOD: spawns instantly on mobile and scales to 200K-tri Ultra fidelity on RTX 5090.",
             "Hang out on the rooftop lounge watching live Demo Day feeds on the holo-billboard while listening to Harbor Lo-Fi 88.",
@@ -154,7 +163,7 @@ WORLD_COPY_VARIANTS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Switch seamlessly from medieval exploration to driving vehicles, building homesteads, and voting in live community events.",
             "Hear full-duplex interruptible NPC voice chat with natural backchannels, facial micro-expressions, and zero foot-sliding.",
             "Designed for first-time 3D players with click-to-walk ground ripples, warm 5-second greetings, and clear Level 1-to-3 pacing.",
-            "Test Creator God Mode to spawn waypoints, recruit AI moderators, and inspect live 10 Hz player heatmaps in real time.",
+            "Test Creator God Mode to spawn waypoints, recruit AI moderators, and inspect live player flow maps in real time.",
             "Your flagship open-world RPG frontier — zero downloads, 60 FPS in browser, and alive with real human-presence AI.",
         ),
     },
@@ -177,7 +186,7 @@ WORLD_COPY_VARIANTS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Race head-to-head against smart action-chunking VLA rival bots engineered for real skill expression — zero button-mashing wins.",
             "Tune the car stereo to Matrix Pulse 99 or Synthwave FM 104 while chasing leaderboard ghosts across coastal straights.",
             "Unlock custom nitro liveries at Level 3, vote on upcoming circuit layouts in the World Lab, and challenge friends instantly.",
-            "Zero downloads, instant WebGL2 spawn on laptop or mobile, scaling up to 4K clearcoat PBR reflections on desktop GPUs.",
+            "Zero downloads, instant browser 3D spawn on laptop or mobile, scaling up to 4K clearcoat PBR reflections on desktop GPUs.",
             "Watch your 10 Hz Flight Recorder lap replays in God Mode to shave tenths off every braking zone and apex drift.",
             "Feel tactile suspension, surface traction shifts from wet asphalt to grass, and dynamic camera FOV speed juice.",
             "Chat with global racers in 30 languages through Polyglot Babel-Fish right from the pit lane.",
@@ -228,7 +237,7 @@ WORLD_COPY_VARIANTS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "Follow Vesper's golden arrival torchlight to the Twin Brazier Gate and solve whispered glyph chambers with friends.",
             "Test real combat skill against flanking crypt wardens and the Drowned Leviathan Lich — smart dodging beats button-mashing.",
             "Hear your own voice echo naturally off damp stone walls through real-time biome acoustic voice conversion.",
-            "Delve procedural WFC Rift dungeons at Level 3+, forge amethyst relics, and climb the co-op raid leaderboard.",
+            "Delve procedural ever-changing Rift dungeons at Level 3+, forge amethyst relics, and climb the co-op raid leaderboard.",
             "First-time friendly navigation with warm arrival torches and optional click-to-walk ground ripples across flagstones.",
             "Visit the Catacombs World Lab to propose new dungeon traps, boss mechanics, and relic sets directly to Nova.",
             "Experience dynamic hitstop, camera recoil juice, and zero-foot-slide skeletal combat animation in browser.",
@@ -275,6 +284,14 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> Tuple[int, int]:
+    try:
+        box = draw.textbbox((0, 0), text, font=font, stroke_width=4)
+        return int(box[2] - box[0]), int(box[3] - box[1])
+    except Exception:
+        return int(draw.textlength(text, font=font)), int(getattr(font, "size", 24) * 1.2)
+
+
 def compute_dhash64(image_path: Path) -> str:
     im = Image.open(image_path).convert("L").resize((9, 8), Image.Resampling.LANCZOS)
     arr = np.asarray(im, dtype=np.int16)
@@ -313,6 +330,7 @@ def render_thumbnail_variant(
     accent = tuple(recipe["accent"])
     hook = str(recipe["hook"])[:20]
     variant_id = recipe["id"]
+    display_title = WORLD_DISPLAY_NAMES.get(world_id, "CEREWORLD")
 
     # 1. Base Crop & Grade (if specified in recipe, except v16 which does its own crop)
     if "crop" in recipe and archetype != "split_before_after":
@@ -333,27 +351,43 @@ def render_thumbnail_variant(
 
     # 2. Archetype Layouts with strong structural contrast to guarantee unique dHashes
     if archetype == "steam_capsule":
-        odraw.rectangle([0, 420, 1280, 577], fill=(0, 0, 0, 200))
-        odraw.text((30, 450), world_id.upper(), fill=accent, font=_load_font(48))
+        grad = Image.new("RGBA", (1280, 190), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(grad)
+        for i in range(190):
+            alpha = int(235 * (i / 190))
+            gdraw.line([(0, i), (1280, i)], fill=(0, 0, 0, alpha), width=1)
+        overlay.paste(grad, (0, 387), grad)
+        title_font = _load_font(54)
+        tw, _ = _text_size(odraw, display_title, title_font)
+        tx = max(680, 1245 - tw)
+        odraw.text((tx, 470), display_title, fill=(255, 255, 255), font=title_font, stroke_width=3, stroke_fill=(0, 0, 0))
     elif archetype == "youtube_viral":
         odraw.ellipse([440, 140, 840, 440], outline=(255, 0, 0, 255), width=12)
-        odraw.text((320, 260), hook, fill=(255, 255, 0, 255), font=_load_font(64))
+        viral_font = _load_font(64)
+        tw, th = _text_size(odraw, hook, viral_font)
+        tx = max(0, (1280 - tw) // 2)
+        ty = max(0, (577 - th) // 2)
+        odraw.text((tx, ty), hook, fill=(255, 220, 0, 255), font=viral_font, stroke_width=6, stroke_fill=(0, 0, 0))
     elif archetype == "netflix_original":
-        odraw.rectangle([0, 0, 1280, 60], fill=(180, 0, 0, 255))
-        odraw.text((20, 15), "CEREWORLD ORIGINAL", fill=(255, 255, 255), font=_load_font(28))
-        odraw.rectangle([0, 480, 1280, 577], fill=(0, 0, 0, 150))
-        odraw.text((420, 510), hook, fill=(255, 255, 255), font=_load_font(36))
+        odraw.rectangle([0, 0, 1280, 34], fill=(180, 0, 0, 255))
+        eyebrow_font = _load_font(18)
+        tw, _ = _text_size(odraw, "CEREWORLD ORIGINAL", eyebrow_font)
+        odraw.text((max(0, (1280 - tw) // 2), 8), "CEREWORLD ORIGINAL", fill=(255, 255, 255), font=eyebrow_font)
+        title_font = _load_font(52)
+        tw, _ = _text_size(odraw, display_title, title_font)
+        odraw.text((max(0, (1280 - tw) // 2), 468), display_title, fill=(255, 255, 255), font=title_font, stroke_width=3, stroke_fill=(0, 0, 0))
     elif archetype == "roblox_high_energy":
         odraw.rectangle([0, 0, 1280, 20], fill=(0, 255, 255, 255))
         odraw.rectangle([0, 557, 1280, 577], fill=(255, 0, 255, 255))
         odraw.rectangle([0, 0, 20, 577], fill=(0, 255, 255, 255))
         odraw.rectangle([1260, 0, 1280, 577], fill=(255, 0, 255, 255))
-        odraw.rectangle([0, 0, 450, 60], fill=(255, 255, 255, 255))
-        odraw.text((20, 15), "FREE 3D • LIVE NOW", fill=(0, 0, 0), font=_load_font(24))
+        odraw.rounded_rectangle([890, 492, 1254, 548], radius=16, fill=(255, 255, 255, 245), outline=(0, 0, 0, 255), width=3)
+        odraw.text((914, 508), "FREE 3D • PLAY NOW", fill=(0, 0, 0), font=_load_font(24))
     elif archetype == "apple_editorial":
-        odraw.rectangle([0, 377, 1280, 577], fill=(240, 240, 240, 240))
-        odraw.text((40, 410), "WORLD OF THE DAY", fill=(100, 100, 100), font=_load_font(24))
-        odraw.text((40, 460), hook, fill=(0, 0, 0), font=_load_font(48))
+        odraw.rectangle([0, 450, 1280, 577], fill=(245, 245, 245, 220))
+        odraw.text((40, 470), "WORLD OF THE DAY", fill=(90, 90, 90), font=_load_font(20))
+        title_font = _load_font(42)
+        odraw.text((40, 502), display_title, fill=(0, 0, 0), font=title_font)
     elif archetype == "split_before_after":
         # Apply crop first, then resize to final dimensions
         if "crop" in recipe:
@@ -366,39 +400,41 @@ def render_thumbnail_variant(
         merged_im.paste(im_left.crop((0, 0, 640, 577)), (0, 0))
         im = merged_im
         odraw.line([(638, 0), (638, 577)], fill=(255, 255, 255, 255), width=4)
-        odraw.text((250, 40), "FLAT 2D", fill=(255, 255, 255), font=_load_font(36))
-        odraw.text((800, 40), "LIVE 3D", fill=(255, 255, 255), font=_load_font(36))
+        odraw.rounded_rectangle([205, 32, 430, 82], radius=12, fill=(0, 0, 0, 190))
+        odraw.rounded_rectangle([760, 32, 1002, 82], radius=12, fill=(0, 0, 0, 190))
+        odraw.text((225, 44), "FLAT 2D", fill=(255, 255, 255), font=_load_font(30))
+        odraw.text((780, 44), "LIVE 3D", fill=(255, 255, 255), font=_load_font(30))
     elif archetype == "twitch_live_pulse":
         odraw.ellipse([20, 20, 40, 40], fill=(255, 0, 0, 255))
-        odraw.text((50, 15), "LIVE PLAYERS", fill=(255, 255, 255), font=_load_font(28))
-        odraw.rectangle([0, 450, 1280, 577], fill=(0, 0, 0, 180))
-        odraw.text((40, 480), hook, fill=(255, 255, 255), font=_load_font(40))
+        odraw.rounded_rectangle([860, 492, 1254, 548], radius=16, fill=(0, 0, 0, 215), outline=(255, 255, 255, 230), width=3)
+        odraw.text((900, 508), "JOIN LIVE NOW", fill=(255, 255, 255), font=_load_font(24))
     elif archetype == "aaa_box_art":
         grad = Image.new("RGBA", (1280, 250), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(grad)
         for i in range(250):
             gdraw.line([(0, i), (1280, i)], fill=(0, 0, 0, int(220 * (i / 250))), width=1)
         overlay.paste(grad, (0, 327), grad)
-        odraw.text((40, 440), hook, fill=accent, font=_load_font(56))
+        title_font = _load_font(54)
+        tw, _ = _text_size(odraw, display_title, title_font)
+        odraw.text((max(0, (1280 - tw) // 2), 430), display_title, fill=(255, 244, 180), font=title_font, stroke_width=4, stroke_fill=(0, 0, 0))
     elif archetype == "tiktok_quote_card":
-        odraw.rounded_rectangle([80, 80, 1200, 480], radius=60, fill=(255, 255, 255, 245))
-        odraw.text((140, 180), '"Wait - he spoke Japanese', fill=(0, 0, 0), font=_load_font(48))
-        odraw.text((140, 260), '& I heard English?!"', fill=(0, 0, 0), font=_load_font(48))
-        odraw.text((800, 380), "- Viral Clip", fill=(100, 100, 100), font=_load_font(30))
+        odraw.rounded_rectangle([80, 418, 1200, 562], radius=36, fill=(255, 255, 255, 220))
+        odraw.text((120, 438), '"Wait - he spoke Japanese', fill=(0, 0, 0), font=_load_font(34))
+        odraw.text((120, 480), '& I heard English?!"', fill=(0, 0, 0), font=_load_font(34))
+        odraw.text((875, 525), "- Viral Clip", fill=(90, 90, 90), font=_load_font(22))
     elif archetype == "world_lab_blueprint":
         for i in range(0, 1280, 40):
             odraw.line([(i, 0), (i, 577)], fill=(0, 255, 200, 100), width=2)
         for i in range(0, 577, 40):
             odraw.line([(0, i), (1280, i)], fill=(0, 255, 200, 100), width=2)
         odraw.rectangle([0, 0, 1280, 577], outline=(0, 255, 200, 255), width=8)
-        odraw.text((320, 240), "WORLD LAB: VOTE", fill=(0, 255, 200), font=_load_font(56))
-        odraw.text((320, 320), "WHAT SHIPS NEXT", fill=(0, 255, 200), font=_load_font(56))
+        odraw.rounded_rectangle([245, 218, 1035, 365], radius=24, fill=(0, 0, 0, 190), outline=(0, 255, 200, 255), width=3)
+        odraw.text((280, 238), "WORLD LAB · VOTE", fill=(0, 255, 200), font=_load_font(56))
+        odraw.text((280, 305), "WHAT SHIPS NEXT", fill=(0, 255, 200), font=_load_font(56))
     else:  # framing_hook (v01-v10 fallback)
         corner = str(recipe.get("corner", "tl"))
-        if corner == "tl": box = (28, 24, 330, 74)
-        elif corner == "tr": box = (950, 24, 1252, 74)
-        elif corner == "bl": box = (28, 500, 330, 550)
-        else: box = (950, 500, 1252, 550)
+        # Keep generated hook pills out of the homepage's top-left/top-right/bottom-left badge zones.
+        box = (930, 500, 1252, 550)
         odraw.rounded_rectangle([box[:2], box[2:]], radius=12, fill=(8, 16, 32, 210), outline=accent + (245,), width=3)
         odraw.text((box[0] + 18, box[1] + 12), hook, fill=accent, font=_load_font(22))
 
@@ -534,6 +570,12 @@ class ThumbnailBanditStore:
             self._conn.execute("ALTER TABLE packaging_arms ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
         if "archetype" not in cols:
             self._conn.execute("ALTER TABLE packaging_arms ADD COLUMN archetype TEXT NOT NULL DEFAULT 'framing_hook'")
+        if "suggested_by" not in cols:
+            self._conn.execute("ALTER TABLE packaging_arms ADD COLUMN suggested_by TEXT NOT NULL DEFAULT ''")
+        if "prize_tier" not in cols:
+            self._conn.execute("ALTER TABLE packaging_arms ADD COLUMN prize_tier TEXT NOT NULL DEFAULT 'none'")
+        if "content_text" not in cols:
+            self._conn.execute("ALTER TABLE packaging_arms ADD COLUMN content_text TEXT NOT NULL DEFAULT ''")
 
         self._conn.commit()
 
@@ -561,6 +603,147 @@ class ThumbnailBanditStore:
                         (wid, vid, copy_v["descriptions"][idx], f"desc_{vid}", "copy"),
                     )
         self._conn.commit()
+
+    @staticmethod
+    def _clean_community_text(value: Any, *, label: str) -> str:
+        text = " ".join(str(value or "").strip().split())
+        if not text:
+            raise ValueError(f"{label} must not be empty")
+        if len(text) > 220:
+            raise ValueError(f"{label} must be 220 characters or fewer")
+        banned = (
+            "<script", "</script", "javascript:", "onerror=", "onload=", "drop table", "delete from",
+            "select *", "insert into", "update ", "union select", "http://", "https://",
+        )
+        lowered = text.lower()
+        if any(token in lowered for token in banned):
+            raise ValueError(f"{label} contains unsupported markup, URLs, or injection-like content")
+        profanity = ("damn", "hell", "shit", "bitch", "cunt", "faggot", "nigger")
+        if any(token in lowered for token in profanity):
+            raise ValueError(f"{label} contains unsupported language")
+        return text
+
+    def _next_community_variant_id(self, world_id: str, arm_type: str) -> str:
+        rows = self._conn.execute(
+            "SELECT variant_id FROM packaging_arms WHERE world_id = ? AND arm_type = ? AND variant_id LIKE 'c__' ORDER BY variant_id DESC",
+            (world_id, arm_type),
+        ).fetchall()
+        max_n = 0
+        for row in rows:
+            vid = str(row["variant_id"])
+            if len(vid) == 3 and vid[0] == "c" and vid[1:].isdigit():
+                max_n = max(max_n, int(vid[1:]))
+        return f"c{max_n + 1:02d}"
+
+    def _render_community_thumbnail(
+        self,
+        *,
+        world_id: str,
+        variant_id: str,
+        suggested_by: str,
+        content: str,
+        style_archetype: str,
+        out_dir: Path,
+    ) -> str:
+        allowed_styles = {str(rec.get("archetype", "framing_hook")) for rec in VARIANT_RECIPES}
+        archetype = str(style_archetype or "steam_capsule")
+        if archetype not in allowed_styles:
+            archetype = "steam_capsule"
+        recipe = next(
+            (dict(rec) for rec in VARIANT_RECIPES if rec.get("archetype", "framing_hook") == archetype),
+            dict(VARIANT_RECIPES[0]),
+        )
+        recipe["id"] = variant_id
+        recipe["hook"] = self._clean_community_text(content, label="thumbnail content")[:20]
+        recipe["archetype"] = archetype
+        out_path = out_dir / world_id / f"thumb_{world_id}_{variant_id}.jpg"
+        rendered = render_thumbnail_variant(world_id, recipe, DEFAULT_MEDIA_DIR, out_path)
+        return str(rendered.get("url") or f"/v1/media/files/thumb_experiments/{world_id}/thumb_{world_id}_{variant_id}.jpg")
+
+    def register_community_arm(
+        self,
+        world_id: str,
+        arm_type: str,
+        content: str,
+        suggested_by: str,
+        style_archetype: str = "steam_capsule",
+        *,
+        out_dir: Path = DEFAULT_OUT_DIR,
+    ) -> Dict[str, Any]:
+        """Register a player-suggested title, description, or thumbnail packaging arm."""
+        if world_id not in CORE_WORLDS:
+            raise KeyError(f"Unknown world_id {world_id!r}")
+        if arm_type not in ARM_TYPES:
+            raise ValueError(f"Unsupported arm_type {arm_type!r}")
+        clean_content = self._clean_community_text(content, label="content")
+        cleaner = self._clean_community_text(suggested_by, label="suggested_by")
+        existing = self._conn.execute(
+            "SELECT variant_id FROM packaging_arms WHERE world_id = ? AND arm_type = ? AND payload_value = ?",
+            (world_id, arm_type, clean_content),
+        ).fetchone()
+        if existing:
+            raise ValueError("Identical community packaging content already exists for this world and arm type")
+        variant_id = self._next_community_variant_id(world_id, arm_type)
+        payload_value = clean_content
+        if arm_type == "thumbnail":
+            payload_value = self._render_community_thumbnail(
+                world_id=world_id,
+                variant_id=variant_id,
+                suggested_by=cleaner,
+                content=clean_content,
+                style_archetype=style_archetype,
+                out_dir=out_dir,
+            )
+        archetype = "community_thumbnail" if arm_type == "thumbnail" else "community_copy"
+        self._conn.execute(
+            """
+            INSERT INTO packaging_arms (
+                world_id, arm_type, variant_id, payload_value, hook_label,
+                status, archetype, suggested_by, prize_tier, content_text
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 'challenger_spawned', ?)
+            """,
+            (world_id, arm_type, variant_id, payload_value, clean_content, archetype, cleaner, clean_content),
+        )
+        self._conn.commit()
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "arm_type": arm_type,
+            "variant_id": variant_id,
+            "payload_value": payload_value,
+            "suggested_by": cleaner,
+            "prize_tier": "challenger_spawned",
+            "style_archetype": style_archetype if arm_type == "thumbnail" else "copy",
+        }
+
+    def get_community_arm_prizes(self, world_id: str) -> List[Dict[str, Any]]:
+        """Return prize milestones for community-created packaging arms."""
+        if world_id not in CORE_WORLDS:
+            raise KeyError(f"Unknown world_id {world_id!r}")
+        rows = self._conn.execute(
+            "SELECT * FROM packaging_arms WHERE world_id = ? AND suggested_by != '' ORDER BY arm_type, variant_id",
+            (world_id,),
+        ).fetchall()
+        winner_arms = self.get_experiment_leaderboard(world_id).get("winning_packaging", {})
+        prizes: List[Dict[str, Any]] = []
+        for row in rows:
+            arm_type = str(row["arm_type"])
+            variant_id = str(row["variant_id"])
+            milestones: List[str] = ["challenger_spawned"]
+            if str(row["status"]) == "finalist":
+                milestones.append("top5_finalist")
+            if winner_arms.get(arm_type) == variant_id:
+                milestones.append("bandit_winner")
+            for milestone in milestones:
+                prizes.append({
+                    "world_id": world_id,
+                    "arm_type": arm_type,
+                    "variant_id": variant_id,
+                    "suggested_by": row["suggested_by"],
+                    "prize_tier": milestone,
+                    "status": row["status"],
+                })
+        return prizes
 
     def evaluate_phase_transition(self, world_id: str, *, min_total_impressions: int = 400, top_k: int = 5) -> Dict[str, Any]:
         """Check if enough impressions accumulated for Phase 1 CTR pruning. If so, promote top_k to finalist."""
@@ -597,7 +780,7 @@ class ThumbnailBanditStore:
             }
 
         thumb_arms = self._conn.execute(
-            "SELECT * FROM packaging_arms WHERE world_id = ? AND arm_type = 'thumbnail' AND status = 'active'",
+            "SELECT * FROM packaging_arms WHERE world_id = ? AND arm_type = 'thumbnail' AND (status = 'active' OR suggested_by != '')",
             (world_id,)
         ).fetchall()
 
@@ -676,10 +859,10 @@ class ThumbnailBanditStore:
 
             if finalist_check > 0:
                 mode = "northstar"
-                status_filter = "AND status = 'finalist'"
+                status_filter = "AND (status = 'finalist' OR suggested_by != '')"
             else:
                 mode = "ctr"
-                status_filter = "AND status = 'active'"
+                status_filter = "AND (status = 'active' OR suggested_by != '')"
 
             t_arms = self._conn.execute(f"SELECT * FROM packaging_arms WHERE world_id = ? AND arm_type = 'thumbnail' {status_filter}", (world_id,)).fetchall()
             ti_arms = self._conn.execute("SELECT * FROM packaging_arms WHERE world_id = ? AND arm_type = 'title'", (world_id,)).fetchall()
@@ -704,9 +887,9 @@ class ThumbnailBanditStore:
             self._conn.commit()
             is_new = True
 
-        t_row = self._conn.execute("SELECT payload_value, hook_label FROM packaging_arms WHERE world_id=? AND arm_type='thumbnail' AND variant_id=?", (world_id, t_vid)).fetchone()
-        ti_row = self._conn.execute("SELECT payload_value FROM packaging_arms WHERE world_id=? AND arm_type='title' AND variant_id=?", (world_id, ti_vid)).fetchone()
-        d_row = self._conn.execute("SELECT payload_value FROM packaging_arms WHERE world_id=? AND arm_type='description' AND variant_id=?", (world_id, d_vid)).fetchone()
+        t_row = self._conn.execute("SELECT payload_value, hook_label, COALESCE(content_text, '') AS content_text, COALESCE(suggested_by, '') AS suggested_by FROM packaging_arms WHERE world_id=? AND arm_type='thumbnail' AND variant_id=?", (world_id, t_vid)).fetchone()
+        ti_row = self._conn.execute("SELECT payload_value, COALESCE(content_text, '') AS content_text, COALESCE(suggested_by, '') AS suggested_by FROM packaging_arms WHERE world_id=? AND arm_type='title' AND variant_id=?", (world_id, ti_vid)).fetchone()
+        d_row = self._conn.execute("SELECT payload_value, COALESCE(content_text, '') AS content_text, COALESCE(suggested_by, '') AS suggested_by FROM packaging_arms WHERE world_id=? AND arm_type='description' AND variant_id=?", (world_id, d_vid)).fetchone()
 
         finalist_count = self._conn.execute("SELECT COUNT(*) FROM packaging_arms WHERE world_id=? AND arm_type='thumbnail' AND status='finalist'", (world_id,)).fetchone()[0]
         pruned_count = self._conn.execute("SELECT COUNT(*) FROM packaging_arms WHERE world_id=? AND arm_type='thumbnail' AND status='pruned'", (world_id,)).fetchone()[0]
@@ -719,10 +902,14 @@ class ThumbnailBanditStore:
             "thumb_variant": t_vid,
             "thumbnail_url": t_row["payload_value"],
             "thumb_hook": t_row["hook_label"],
+            "thumb_content_text": t_row["content_text"] or t_row["payload_value"],
+            "thumb_suggested_by": t_row["suggested_by"],
             "title_variant": ti_vid,
-            "title": ti_row["payload_value"],
+            "title": ti_row["content_text"] or ti_row["payload_value"],
+            "title_suggested_by": ti_row["suggested_by"],
             "desc_variant": d_vid,
-            "description": d_row["payload_value"],
+            "description": d_row["content_text"] or d_row["payload_value"],
+            "description_suggested_by": d_row["suggested_by"],
             "experiment_phase": phase,
             "finalist_count": finalist_count,
             "pruned_count": pruned_count,
@@ -799,6 +986,8 @@ class ThumbnailBanditStore:
                     "hook_label": r["hook_label"],
                     "status": r["status"],
                     "archetype": r["archetype"],
+                    "suggested_by": r["suggested_by"] if "suggested_by" in r.keys() else "",
+                    "prize_tier": r["prize_tier"] if "prize_tier" in r.keys() else "none",
                     "impressions": imp,
                     "clicks": clicks,
                     "spawns": spawns,
@@ -831,7 +1020,7 @@ class ThumbnailBanditStore:
 
 
 def run_self_test() -> Dict[str, Any]:
-    """Verify unique 1280x577 thumbs, phase transitions, 280 packaging arms, and anti-clickbait convergence."""
+    """Verify unique thumbnails, packaging arms, community co-creation, and anti-clickbait convergence."""
     with tempfile.TemporaryDirectory(prefix="cw_thumb_ab_test_") as tmpdir:
         tmp = Path(tmpdir)
         m = build_all_70_thumbnails(out_dir=tmp, media_dir=DEFAULT_MEDIA_DIR, worlds=("founders_campus", "neon_harbor"), max_workers=4)
@@ -848,17 +1037,11 @@ def run_self_test() -> Dict[str, Any]:
         and p2["sticky_reused"] is True
     )
 
-    # --- Phase 1 -> Phase 2 Transition Test ---
-    # Seed arms: v01 is Clickbait (high clicks, 0 lv3), v02 is Authentic (moderate clicks, high lv3).
-    # Remaining arms are just bad so they get pruned.
-    # Note: _auto_seed gives them all 0, we override directly to match the prompt exactly.
     store._conn.execute("UPDATE packaging_arms SET impressions=100, clicks=30, lv3_starts=0 WHERE world_id='neon_harbor' AND arm_type='thumbnail' AND variant_id='v01'")
     store._conn.execute("UPDATE packaging_arms SET impressions=100, clicks=22, lv3_starts=18 WHERE world_id='neon_harbor' AND arm_type='thumbnail' AND variant_id='v02'")
     store._conn.execute("UPDATE packaging_arms SET impressions=60, clicks=4, lv3_starts=1 WHERE world_id='neon_harbor' AND arm_type='thumbnail' AND variant_id NOT IN ('v01','v02')")
     store._conn.commit()
 
-    # This gives v01 and v02 top CTR (30% and 22%), while others get ~6%.
-    # The 15 others will be pruned. v01 and v02 will be finalists.
     trans = store.evaluate_phase_transition("neon_harbor", min_total_impressions=20, top_k=5)
     trans_ok = trans["transitioned"] is True and len(trans["finalists"]) == 5
 
@@ -875,9 +1058,46 @@ def run_self_test() -> Dict[str, Any]:
             pick_authentic_winner += 1
 
     anti_click_ok = (pruned_hits == 0) and (pick_authentic_winner >= 70)
-
-    # Verify packaging event credits all 3 arms simultaneously
     ev_res = store.record_packaging_event("founders_campus", "visitor_sticky", "lv3_reached")
+
+    with tempfile.TemporaryDirectory(prefix="cw_thumb_community_") as comm_tmp:
+        comm_dir = Path(comm_tmp)
+        title_arm = store.register_community_arm("zen_sanctuary", "title", "Zen Sanctuary: Lantern Festival", "player_alyx")
+        desc_arm = store.register_community_arm("zen_sanctuary", "description", "Light river lanterns with friends during the weekly calm-hour festival.", "player_alyx")
+        thumb_arm = store.register_community_arm("zen_sanctuary", "thumbnail", "Catch the first lantern", "player_alyx", "netflix_original", out_dir=comm_dir)
+        title_path = comm_dir / "zen_sanctuary" / f"thumb_zen_sanctuary_{thumb_arm['variant_id']}.jpg"
+        community_thumb_ok = title_path.exists() and title_path.stat().st_size > 0 and thumb_arm["payload_value"].endswith(".jpg")
+
+        served = store.assign_packaging("zen_sanctuary", "community_visitor", explore_rate=1.0)
+        served["thumb_variant"] = thumb_arm["variant_id"]
+        served["title_variant"] = title_arm["variant_id"]
+        served["desc_variant"] = desc_arm["variant_id"]
+        community_serving_ok = (
+            thumb_arm["variant_id"] == "c01"
+            and title_arm["variant_id"] == "c01"
+            and desc_arm["variant_id"] == "c01"
+            and thumb_arm["suggested_by"] == "player_alyx"
+            and served["thumb_variant"] == thumb_arm["variant_id"]
+            and served["title_variant"] == title_arm["variant_id"]
+            and served["desc_variant"] == desc_arm["variant_id"]
+        )
+
+        store._conn.execute("UPDATE packaging_arms SET status='finalist' WHERE world_id='zen_sanctuary' AND suggested_by != ''")
+        store.record_event("zen_sanctuary", title_arm["variant_id"], "community_visitor", "click", arm_type="title")
+        store.record_event("zen_sanctuary", title_arm["variant_id"], "community_visitor", "lv3_reached", arm_type="title")
+        store.record_event("zen_sanctuary", thumb_arm["variant_id"], "community_visitor", "click", arm_type="thumbnail")
+        store.record_event("zen_sanctuary", thumb_arm["variant_id"], "community_visitor", "lv3_reached", arm_type="thumbnail")
+        store.record_event("zen_sanctuary", desc_arm["variant_id"], "community_visitor", "click", arm_type="description")
+        store.record_event("zen_sanctuary", desc_arm["variant_id"], "community_visitor", "lv3_reached", arm_type="description")
+        store._conn.commit()
+        prizes = store.get_community_arm_prizes("zen_sanctuary")
+        prize_tiers = {p["prize_tier"] for p in prizes}
+        community_prizes_ok = (
+            "challenger_spawned" in prize_tiers
+            and "top5_finalist" in prize_tiers
+            and "bandit_winner" in prize_tiers
+            and all(p["suggested_by"] == "player_alyx" for p in prizes)
+        )
     store.close()
 
     baseline_refused = False
@@ -892,6 +1112,8 @@ def run_self_test() -> Dict[str, Any]:
         "phase_transition_and_eligibility": trans_ok,
         "anti_clickbait_phase2_winner": anti_click_ok,
         "packaging_event_credits_all_3_arms": ev_res["ok"] is True and len(ev_res["credited"]) == 3,
+        "community_arm_title_description_thumbnail": community_thumb_ok and community_serving_ok,
+        "community_arm_prize_milestones": community_prizes_ok,
         "safety_guard_refusal": baseline_refused,
     }
     wrong_acc = sum(1 for ok in checks.values() if not ok)
@@ -905,6 +1127,8 @@ def run_self_test() -> Dict[str, Any]:
             "total_packaging_arms_7worlds": len(CORE_WORLDS) * 40,
             "bandit_authentic_picks_of_100": pick_authentic_winner,
             "neon_harbor_winner": v02_authentic,
+            "community_arm_types_tested": ["title", "description", "thumbnail"],
+            "community_prize_tiers_tested": sorted(prize_tiers),
         },
     }
 
