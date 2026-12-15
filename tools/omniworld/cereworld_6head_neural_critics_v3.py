@@ -114,6 +114,15 @@ NAS_VIDEO_BIOME_MOODS: Dict[str, str] = {
 # Fallback biome mood when no NAS video keywords match
 _DEFAULT_BIOME_MOOD = "orchestral fantasy harp and strings"
 
+# Zero-shot CLAP mood candidates for NAS AAA videos (keyword matching fails on YouTube IDs).
+# Combines the 6 World BGM moods with 3 extra video-genre prompts to give a richer
+# acoustic space for argmax (own mood) and argmin (worst mismatched mood) selection.
+CANDIDATE_VIDEO_MOODS = list(BIOME_AUDIO_MOODS.values()) + [
+    "cinematic action adventure video game orchestral soundtrack",
+    "electronic sci-fi ambient game music",
+    "atmospheric exploration game soundtrack and natural ambience",
+]
+
 WORLD_LORE_CANON: Dict[str, List[str]] = {
     "aethergate_frontier": [
         "Aethergate Frontier is a sun-lit mountain citadel where the ancient sky-gate bridges stone bastions.",
@@ -229,7 +238,7 @@ class DualTowerAVHead(nn.Module):
     no external renormalization hooks are needed at eval time.
 
     Generalization: the visual/audio projection towers are scaled by TOWER_SCALE
-    (0.08) so the head relies on true zero-shot CLAP biome fit + acoustic-visual
+    (0.05) so the head relies on true zero-shot CLAP biome fit + acoustic-visual
     physics (rms, spectral centroid, dynamic envelope, visual luminance) via the
     dedicated st_proj branch rather than memorizing individual YouTube video IDs.
     """
@@ -238,7 +247,7 @@ class DualTowerAVHead(nn.Module):
     AUDIO_DIM = 512
     STATS_DIM = 6
     TOWER_DIM = 32
-    TOWER_SCALE = 0.08  # heavily regularize 10-video towers so zero-shot CLAP biome fit + AV physics generalize
+    TOWER_SCALE = 0.05  # heavily regularize 10-video towers so zero-shot CLAP biome fit + AV physics generalize
 
     def __init__(self, input_dim: int, hidden: Optional[int] = None):
         super().__init__()
@@ -1536,74 +1545,77 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         clap_beep = clap_all[2 * n_av:3 * n_av]
         clap_dead = clap_all[3 * n_av:]
 
-        # Pre-compute per-video biome mood text for CLAP text-cos computation.
-        # Map each video index to its inferred biome mood string.
-        video_biome_moods: List[str] = []
-        all_biome_moods_set = set()
-        for vi, vp in enumerate(videos):
-            vname = vp.stem.lower()
-            matched = _DEFAULT_BIOME_MOOD
-            for kw, mood in NAS_VIDEO_BIOME_MOODS.items():
-                if kw in vname:
-                    matched = mood
-                    break
-            video_biome_moods.append(matched)
-            all_biome_moods_set.add(matched)
-        # Pre-embed all unique biome mood texts (one CLAP text pass)
-        unique_moods = list(all_biome_moods_set)
-        mood_embs = embed_clap_text(unique_moods)  # (n_moods, 512)
-        mood_emb_map = {m: mood_embs[k] for k, m in enumerate(unique_moods)}
+        # Zero-shot LAION-CLAP mood matching on each video (filename keyword matching
+        # always falls back to _DEFAULT_BIOME_MOOD for YouTube-ID videos like 7ITtPPE-pXE.mp4,
+        # causing negative mean clap_cos and inverted st[5] for real biome-matched MusicGen tracks).
+        # Embed all candidate moods once, then for each video find its genuine acoustic genre
+        # (argmax) and a genuine mismatched biome (argmin).
+        candidate_embs = embed_clap_text(CANDIDATE_VIDEO_MOODS)  # (n_candidates, 512), L2-normalized
 
-        # Compute CLAP audio-to-text cos for each wav against its biome mood.
-        # For positives: cos(audio_emb, matching_biome_text_emb)
-        # For swapped negatives: cos(audio_emb, mismatched_biome_text_emb)
-        # For dead/beep negatives: cos(dead/beep_emb, matching_biome_text_emb)
-        def _audio_text_cos(audio_emb: np.ndarray, biome_mood: str) -> float:
-            """Cosine similarity between L2-normalized audio and text embeddings."""
-            t_emb = mood_emb_map.get(biome_mood)
-            if t_emb is None:
-                return 0.0
-            return float(np.dot(audio_emb, t_emb))
+        # Compute per-video mean CLAP audio embedding, then argmax/argmin cosine over candidates.
+        # Group clips by video to get per-video mean audio embedding.
+        video_clip_indices: Dict[int, List[int]] = {}
+        for ci, vid in enumerate(av_vids):
+            video_clip_indices.setdefault(vid, []).append(ci)
+
+        own_mood_idx: List[int] = []  # index into CANDIDATE_VIDEO_MOODS for each video
+        worst_mood_idx: List[int] = []
+        for vi in range(len(videos)):
+            clip_idxs = video_clip_indices.get(vi, [])
+            if not clip_idxs:
+                # No clips for this video: use default mood (index 0)
+                own_mood_idx.append(0)
+                worst_mood_idx.append(1 % len(CANDIDATE_VIDEO_MOODS))
+                continue
+            # Mean L2-normalized CLAP audio embedding for this video's clips
+            video_audio_mean = np.mean(clap_av[clip_idxs], axis=0)
+            video_audio_mean = l2_normalize(video_audio_mean)
+            # Cosine over all candidates: argmax = genuine biome, argmin = mismatched
+            cosines = candidate_embs @ video_audio_mean  # (n_candidates,)
+            own_mood_idx.append(int(np.argmax(cosines)))
+            worst_mood_idx.append(int(np.argmin(cosines)))
 
         x2_rows: List[np.ndarray] = []
         y2_rows: List[float] = []
         for i in range(n_av):
-            own_mood = video_biome_moods[av_vids[i]]
-            # Positive 1: original aligned pair
+            own_idx = own_mood_idx[av_vids[i]]
+            # Positive 1: original aligned pair — st[5] = cos(audio, own_mood_candidate)
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
-            cos_pos = _audio_text_cos(clap_av[i], own_mood)
-            st[5] = cos_pos  # replace v_edge with CLAP text cos
+            cos_pos = float(np.dot(clap_av[i], candidate_embs[own_idx]))
+            st[5] = cos_pos  # replace v_edge with CLAP text cos against genuine own biome
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
             # Positive 2: domain-stylization jitter + cross-domain embedding noise
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
-            cos_pos_j = _audio_text_cos(clap_av_j[i], own_mood)
+            cos_pos_j = float(np.dot(clap_av_j[i], candidate_embs[own_idx]))
             st_j[5] = cos_pos_j
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
             # Positive 3: original frames with jitter audio (cross-modal jitter positive)
             st_j2 = extract_audio_visual_stats(av_frames[i], jitter_wavs[i], 48000)
-            cos_pos_j2 = _audio_text_cos(clap_av_j[i], own_mood)
+            cos_pos_j2 = float(np.dot(clap_av_j[i], candidate_embs[own_idx]))
             st_j2[5] = cos_pos_j2
             x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
-            # Hard negative 1: cross-game swapped-biome audio
+            # Hard negative 1: cross-game swapped-biome audio — use worst_mood_idx of j
+            # (the genuine mismatched/opposite biome mood for video j)
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
             j = int(rng.choice(other_candidates)) if other_candidates else (i + 1) % max(1, n_av)
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
-            cos_neg = _audio_text_cos(clap_av[j], own_mood)  # mismatched: audio from j vs mood of i
+            worst_idx_j = worst_mood_idx[av_vids[j]]
+            cos_neg = float(np.dot(clap_av[j], candidate_embs[worst_idx_j]))  # true mismatched biome
             st_neg[5] = cos_neg
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
-            # Hard negative 2: dead/attenuated audio (wav * 0.03)
+            # Hard negative 2: dead/attenuated audio (wav * 0.03) — against own mood
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wavs_list[i], 48000)
-            cos_dead = _audio_text_cos(clap_dead[i], own_mood)  # dead audio vs own biome
+            cos_dead = float(np.dot(clap_dead[i], candidate_embs[own_idx]))
             st_dead[5] = cos_dead
             x2_rows.append(np.concatenate([dino_av[i], clap_dead[i], st_dead]))
             y2_rows.append(0.0)
-            # Hard negative 3: harsh beep
+            # Hard negative 3: harsh beep — against own mood
             st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
-            cos_beep = _audio_text_cos(clap_beep[i], own_mood)  # beep vs own biome
+            cos_beep = float(np.dot(clap_beep[i], candidate_embs[own_idx]))
             st_beep[5] = cos_beep
             x2_rows.append(np.concatenate([dino_av[i], clap_beep[i], st_beep]))
             y2_rows.append(0.0)
@@ -2131,7 +2143,7 @@ def _self_test() -> bool:
     # DualTowerAVHead internal consistency: explicit cross-modal cosine + product fusion
     # with TOWER_SCALE applied and dedicated st_proj branch
     assert hasattr(h2, 'st_proj'), "DualTowerAVHead must have st_proj branch"
-    assert abs(h2.TOWER_SCALE - 0.08) < 1e-6, f"TOWER_SCALE should be 0.08, got {h2.TOWER_SCALE}"
+    assert abs(h2.TOWER_SCALE - 0.05) < 1e-6, f"TOWER_SCALE should be 0.05, got {h2.TOWER_SCALE}"
     _v = x_av[:, :1024]; _a = x_av[:, 1024:1536]; _st = x_av[:, 1536:]
     _zv = h2.v_proj(_v); _zv = _zv / (_zv.norm(dim=-1, keepdim=True) + 1e-6)
     _za = h2.a_proj(_a); _za = _za / (_za.norm(dim=-1, keepdim=True) + 1e-6)
