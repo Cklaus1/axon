@@ -99,6 +99,9 @@ def _make_candidate(
     available: bool = True,
     notes: str = "",
     speed_scale_ms: float = 50.0,
+    tier: str = "balanced",
+    ssim: float | None = None,
+    human_transparent: bool | None = None,
 ) -> dict[str, Any]:
     ratio = round(raw_bytes / max(1, compressed_bytes), 3) if available else 0.0
     comp = (
@@ -112,7 +115,7 @@ def _make_candidate(
         if available
         else 0.0
     )
-    return {
+    result: dict[str, Any] = {
         "algo": algo,
         "available": available,
         "raw_bytes": int(raw_bytes),
@@ -126,7 +129,12 @@ def _make_candidate(
         "wrong_acc": int(wrong_acc),
         "composite_score": comp,
         "notes": notes,
+        "tier": tier,
+        "human_transparent": bool(human_transparent) if human_transparent is not None else False,
     }
+    if ssim is not None:
+        result["ssim"] = round(float(ssim), 5)
+    return result
 
 
 def _skipped_candidate(algo: str, raw_bytes: int, quality_metric: str, reason: str) -> dict[str, Any]:
@@ -152,6 +160,26 @@ def _finalize_track(track: str, asset_desc: str, raw_bytes: int, candidates: lis
     ordered = avail + unavail
     winner = avail[0]["algo"] if avail else None
     total_wrong = sum(int(c["wrong_acc"]) for c in avail)
+
+    # Tier winners
+    lossless_pool = [c for c in avail if c["wrong_acc"] == 0 and c.get("tier") == "lossless"]
+    lossless_pool.sort(key=lambda c: (-c["compression_ratio"], c["decode_ms"]))
+    ht_pool = [c for c in avail if c["wrong_acc"] == 0 and c.get("human_transparent") and c.get("tier") != "lossless"]
+    ht_pool.sort(key=lambda c: (-c["composite_score"], -c["compression_ratio"], c["decode_ms"]))
+    maxc_pool = [c for c in avail if c["wrong_acc"] == 0 and c.get("quality_norm", 0) >= 0.25]
+    maxc_pool.sort(key=lambda c: (-c["compression_ratio"], c["decode_ms"]))
+
+    def _best(pool: list[dict[str, Any]], fallback: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+        if pool:
+            return pool[0]
+        return fallback[0] if fallback else None
+
+    tier_winners = {
+        "lossless": _best(lossless_pool),
+        "human_transparent": _best(ht_pool, lossless_pool),
+        "max_compression": _best(maxc_pool),
+    }
+
     return {
         "track": track,
         "asset_desc": asset_desc,
@@ -161,6 +189,7 @@ def _finalize_track(track: str, asset_desc: str, raw_bytes: int, candidates: lis
         "winner_ratio": avail[0]["compression_ratio"] if avail else 0.0,
         "wrong_acc": total_wrong,
         "candidates": ordered,
+        "tier_winners": tier_winners,
     }
 
 
@@ -186,6 +215,38 @@ def _psnr_uint8(ref: np.ndarray, dec: np.ndarray) -> float:
     if mse <= 1e-12:
         return 60.0
     return float(min(60.0, 10.0 * math.log10((255.0 * 255.0) / mse)))
+
+
+def _ssim_uint8(ref: np.ndarray, dec: np.ndarray) -> float:
+    """8x8 block-windowed SSIM over uint8 images/frames. Returns float in [0.0, 1.0]."""
+    if np.array_equal(ref, dec):
+        return 1.0
+    C1 = (0.01 * 255.0) ** 2
+    C2 = (0.03 * 255.0) ** 2
+    r = ref.astype(np.float64)
+    d = dec.astype(np.float64)
+    bs = 8
+    h = (min(r.shape[0], d.shape[0]) // bs) * bs
+    w = (min(r.shape[1], d.shape[1]) // bs) * bs
+    if h == 0 or w == 0:
+        return 1.0
+    r_c = r[:h, :w]
+    d_c = d[:h, :w]
+    if r_c.ndim == 2:
+        r_c = r_c[:, :, None]
+        d_c = d_c[:, :, None]
+    ch = min(r_c.shape[2], d_c.shape[2])
+    rb = r_c[:, :, :ch].reshape(h // bs, bs, w // bs, bs, ch).transpose(0, 2, 4, 1, 3).reshape(-1, bs * bs)
+    db = d_c[:, :, :ch].reshape(h // bs, bs, w // bs, bs, ch).transpose(0, 2, 4, 1, 3).reshape(-1, bs * bs)
+    mu_r = rb.mean(axis=1)
+    mu_d = db.mean(axis=1)
+    var_r = rb.var(axis=1)
+    var_d = db.var(axis=1)
+    cov = ((rb - mu_r[:, None]) * (db - mu_d[:, None])).mean(axis=1)
+    num = (2.0 * mu_r * mu_d + C1) * (2.0 * cov + C2)
+    den = (mu_r ** 2 + mu_d ** 2 + C1) * (var_r + var_d + C2)
+    ssim = float(np.mean(num / den))
+    return max(0.0, min(1.0, ssim))
 
 
 def _psnr_to_qnorm(psnr_db: float, lo: float = 24.0, hi: float = 48.0) -> float:
@@ -601,7 +662,7 @@ def _make_procedural_texture(size: int) -> np.ndarray:
     r = 128.0 + 70.0 * np.sin(2.0 * math.pi * (3.0 * x + 1.5 * y)) + 30.0 * ((x * 8.0).astype(int) % 2)
     g = 120.0 + 80.0 * np.cos(2.0 * math.pi * (2.0 * y - x)) + 25.0 * (((x * 16.0).astype(int) ^ (y * 16.0).astype(int)) % 2)
     b = 90.0 + 110.0 * (x * 0.6 + y * 0.4) + 35.0 * np.sin(2.0 * math.pi * 12.0 * np.hypot(x - 0.5, y - 0.5))
-    noise = rng.normal(0.0, 4.0, size=(size, size, 3))
+    noise = rng.normal(0.0, 1.5, size=(size, size, 3))
     img = np.stack([r, g, b], axis=-1) + noise
     return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -628,6 +689,8 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
         dec = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGB"))
         dec_ms = (time.perf_counter() - t1) * 1000.0
         psnr = _psnr_uint8(ref, dec)
+        ssim_val = _ssim_uint8(ref, dec)
+        wa = 0 if np.array_equal(ref, dec) else 1
         candidates.append(
             _make_candidate(
                 algo="png_baseline",
@@ -638,8 +701,11 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                 quality_norm=_psnr_to_qnorm(psnr),
                 encode_ms=enc_ms,
                 decode_ms=dec_ms,
-                wrong_acc=0 if np.array_equal(ref, dec) else 1,
+                wrong_acc=wa,
                 notes="Lossless PNG",
+                tier="lossless",
+                ssim=ssim_val,
+                human_transparent=True if (wa == 0) else False,
             )
         )
 
@@ -653,6 +719,9 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
         dec = np.array(Image.open(io.BytesIO(jpg_bytes)).convert("RGB"))
         dec_ms = (time.perf_counter() - t1) * 1000.0
         psnr = _psnr_uint8(ref, dec)
+        ssim_val = _ssim_uint8(ref, dec)
+        wa = 0 if dec.shape == ref.shape else 1
+        ht = bool(ssim_val >= 0.99 and psnr >= 42.0)
         candidates.append(
             _make_candidate(
                 algo="jpeg_q85",
@@ -663,8 +732,11 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                 quality_norm=_psnr_to_qnorm(psnr),
                 encode_ms=enc_ms,
                 decode_ms=dec_ms,
-                wrong_acc=0 if dec.shape == ref.shape else 1,
+                wrong_acc=wa,
                 notes="PIL JPEG q=85",
+                tier="balanced",
+                ssim=ssim_val,
+                human_transparent=ht,
             )
         )
 
@@ -677,6 +749,9 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
             if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
                 dec = np.array(Image.open(dec_f).convert("RGB"))
                 psnr = _psnr_uint8(ref, dec)
+                ssim_val = _ssim_uint8(ref, dec)
+                wa = 0 if dec.shape == ref.shape else 1
+                ht = bool(ssim_val >= 0.99 and psnr >= 42.0)
                 candidates.append(
                     _make_candidate(
                         algo="webp_q85",
@@ -687,8 +762,11 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                         quality_norm=_psnr_to_qnorm(psnr),
                         encode_ms=enc_ms,
                         decode_ms=dec_ms,
-                        wrong_acc=0 if dec.shape == ref.shape else 1,
+                        wrong_acc=wa,
                         notes="libwebp cwebp -q 85",
+                        tier="max_compression",
+                        ssim=ssim_val,
+                        human_transparent=ht,
                     )
                 )
             else:
@@ -696,18 +774,21 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
         else:
             candidates.append(_skipped_candidate("webp_q85", raw_bytes, "psnr_db", "cwebp missing"))
 
-        # 4. AVIF (avifenc/avifdec)
-        if shutil.which("avifenc") and shutil.which("avifdec"):
-            out_f = tdir / "out.avif"
-            dec_f = tdir / "dec_avif.png"
-            rc1, _, _, enc_ms = _run_proc(["avifenc", "-q", "68", "-s", "8", str(ref_png), str(out_f)])
-            rc2, _, _, dec_ms = _run_proc(["avifdec", str(out_f), str(dec_f)]) if rc1 == 0 else (1, b"", b"", 0.0)
+        # 3b. WebP q92 (human-transparent)
+        if shutil.which("cwebp") and shutil.which("dwebp"):
+            out_f = tdir / "out_webp_q92.webp"
+            dec_f = tdir / "dec_webp_q92.png"
+            rc1, _, _, enc_ms = _run_proc(["cwebp", "-quiet", "-q", "92", str(ref_png), "-o", str(out_f)])
+            rc2, _, _, dec_ms = _run_proc(["dwebp", "-quiet", str(out_f), "-o", str(dec_f)]) if rc1 == 0 else (1, b"", b"", 0.0)
             if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
                 dec = np.array(Image.open(dec_f).convert("RGB"))
                 psnr = _psnr_uint8(ref, dec)
+                ssim_val = _ssim_uint8(ref, dec)
+                wa = 0 if dec.shape == ref.shape else 1
+                ht = bool(ssim_val >= 0.99 and psnr >= 42.0)
                 candidates.append(
                     _make_candidate(
-                        algo="avif_q68",
+                        algo="webp_q92",
                         raw_bytes=raw_bytes,
                         compressed_bytes=out_f.stat().st_size,
                         quality_metric="psnr_db",
@@ -715,48 +796,103 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                         quality_norm=_psnr_to_qnorm(psnr),
                         encode_ms=enc_ms,
                         decode_ms=dec_ms,
-                        wrong_acc=0 if dec.shape == ref.shape else 1,
-                        notes="libavif avifenc -q 68 -s 8",
+                        wrong_acc=wa,
+                        notes="libwebp cwebp -q 92",
+                        tier="human_transparent",
+                        ssim=ssim_val,
+                        human_transparent=ht,
                     )
                 )
             else:
-                candidates.append(_skipped_candidate("avif_q68", raw_bytes, "psnr_db", "avifenc/avifdec failed"))
+                candidates.append(_skipped_candidate("webp_q92", raw_bytes, "psnr_db", "cwebp/dwebp failed"))
+        else:
+            candidates.append(_skipped_candidate("webp_q92", raw_bytes, "psnr_db", "cwebp missing"))
+
+        # 4. AVIF q68 (aggressive) and q85 (human-transparent)
+        if shutil.which("avifenc") and shutil.which("avifdec"):
+            for avif_algo, avif_q, avif_tier, avif_note in [
+                ("avif_q68", "68", "max_compression", "libavif avifenc -q 68 -s 8"),
+                ("avif_q85", "85", "human_transparent", "libavif avifenc -q 85 -s 8"),
+            ]:
+                out_f = tdir / f"out_{avif_algo}.avif"
+                dec_f = tdir / f"dec_{avif_algo}.png"
+                rc1, _, _, enc_ms = _run_proc(["avifenc", "-q", avif_q, "-s", "8", str(ref_png), str(out_f)])
+                rc2, _, _, dec_ms = _run_proc(["avifdec", str(out_f), str(dec_f)]) if rc1 == 0 else (1, b"", b"", 0.0)
+                if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
+                    dec = np.array(Image.open(dec_f).convert("RGB"))
+                    psnr = _psnr_uint8(ref, dec)
+                    ssim_val = _ssim_uint8(ref, dec)
+                    wa = 0 if dec.shape == ref.shape else 1
+                    ht = bool(ssim_val >= 0.99 and psnr >= 42.0)
+                    candidates.append(
+                        _make_candidate(
+                            algo=avif_algo,
+                            raw_bytes=raw_bytes,
+                            compressed_bytes=out_f.stat().st_size,
+                            quality_metric="psnr_db",
+                            quality_value=psnr,
+                            quality_norm=_psnr_to_qnorm(psnr),
+                            encode_ms=enc_ms,
+                            decode_ms=dec_ms,
+                            wrong_acc=wa,
+                            notes=avif_note,
+                            tier=avif_tier,
+                            ssim=ssim_val,
+                            human_transparent=ht,
+                        )
+                    )
+                else:
+                    candidates.append(_skipped_candidate(avif_algo, raw_bytes, "psnr_db", "avifenc/avifdec failed"))
         else:
             candidates.append(_skipped_candidate("avif_q68", raw_bytes, "psnr_db", "avifenc missing"))
+            candidates.append(_skipped_candidate("avif_q85", raw_bytes, "psnr_db", "avifenc missing"))
 
-        # 5. JPEG XL (cjxl/djxl)
+        # 5. JPEG XL (cjxl/djxl) — lossless, near-lossless, and lossy
         if shutil.which("cjxl") and shutil.which("djxl"):
-            out_f = tdir / "out.jxl"
-            dec_f = tdir / "dec_jxl.png"
-            rc1, _, _, enc_ms = _run_proc(["cjxl", "-d", "1.0", "-e", "5", str(ref_png), str(out_f)])
-            rc2, _, _, dec_ms = _run_proc(["djxl", str(out_f), str(dec_f)]) if rc1 == 0 else (1, b"", b"", 0.0)
-            if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
-                dec = np.array(Image.open(dec_f).convert("RGB"))
-                psnr = _psnr_uint8(ref, dec)
-                candidates.append(
-                    _make_candidate(
-                        algo="jxl_d1",
-                        raw_bytes=raw_bytes,
-                        compressed_bytes=out_f.stat().st_size,
-                        quality_metric="psnr_db",
-                        quality_value=psnr,
-                        quality_norm=_psnr_to_qnorm(psnr),
-                        encode_ms=enc_ms,
-                        decode_ms=dec_ms,
-                        wrong_acc=0 if dec.shape == ref.shape else 1,
-                        notes="libjxl cjxl -d 1.0 -e 5",
+            for jxl_algo, jxl_d, jxl_tier, jxl_note in [
+                ("jxl_lossless", "0", "lossless", "libjxl cjxl -d 0 -e 5 (lossless)"),
+                ("jxl_jnd05", "0.5", "human_transparent", "libjxl cjxl -d 0.5 -e 5 (near-lossless)"),
+                ("jxl_d1", "1.0", "balanced", "libjxl cjxl -d 1.0 -e 5"),
+            ]:
+                out_f = tdir / f"out_{jxl_algo}.jxl"
+                dec_f = tdir / f"dec_{jxl_algo}.png"
+                rc1, _, _, enc_ms = _run_proc(["cjxl", "-d", jxl_d, "-e", "5", str(ref_png), str(out_f)])
+                rc2, _, _, dec_ms = _run_proc(["djxl", str(out_f), str(dec_f)]) if rc1 == 0 else (1, b"", b"", 0.0)
+                if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
+                    dec = np.array(Image.open(dec_f).convert("RGB"))
+                    psnr = _psnr_uint8(ref, dec)
+                    ssim_val = _ssim_uint8(ref, dec)
+                    wa = (0 if np.array_equal(ref, dec) else 1) if jxl_tier == "lossless" else (0 if dec.shape == ref.shape else 1)
+                    ht = True if (jxl_tier == "lossless" and wa == 0) else bool(ssim_val >= 0.99 and psnr >= 42.0)
+                    candidates.append(
+                        _make_candidate(
+                            algo=jxl_algo,
+                            raw_bytes=raw_bytes,
+                            compressed_bytes=out_f.stat().st_size,
+                            quality_metric="psnr_db",
+                            quality_value=psnr,
+                            quality_norm=_psnr_to_qnorm(psnr),
+                            encode_ms=enc_ms,
+                            decode_ms=dec_ms,
+                            wrong_acc=wa,
+                            notes=jxl_note,
+                            tier=jxl_tier,
+                            ssim=ssim_val,
+                            human_transparent=ht,
+                        )
                     )
-                )
-            else:
-                candidates.append(_skipped_candidate("jxl_d1", raw_bytes, "psnr_db", "cjxl/djxl failed"))
+                else:
+                    candidates.append(_skipped_candidate(jxl_algo, raw_bytes, "psnr_db", "cjxl/djxl failed"))
         else:
+            candidates.append(_skipped_candidate("jxl_lossless", raw_bytes, "psnr_db", "cjxl missing"))
+            candidates.append(_skipped_candidate("jxl_jnd05", raw_bytes, "psnr_db", "cjxl missing"))
             candidates.append(_skipped_candidate("jxl_d1", raw_bytes, "psnr_db", "cjxl missing"))
 
-        # 6 & 7. KTX2 / Basis Universal GPU-native compressed textures (ETC1S & UASTC)
+        # 7 & 8. KTX2 / Basis Universal GPU-native compressed textures (ETC1S & UASTC)
         if shutil.which("basisu"):
-            for algo, extra, note in [
-                ("basisu_ktx2_etc1s", ["-ktx2", "-q", "192"], "KTX2 ETC1S (stays 6x compressed in GPU VRAM)"),
-                ("basisu_ktx2_uastc", ["-ktx2", "-uastc", "-uastc_level", "1"], "KTX2 UASTC 4x4 + Zstd (stays 3x compressed in GPU VRAM)"),
+            for algo, extra, note, ktx2_tier in [
+                ("basisu_ktx2_etc1s", ["-ktx2", "-q", "192"], "KTX2 ETC1S (stays 6x compressed in GPU VRAM)", "max_compression"),
+                ("basisu_ktx2_uastc", ["-ktx2", "-uastc", "-uastc_level", "1"], "KTX2 UASTC 4x4 + Zstd (stays 3x compressed in GPU VRAM)", "balanced"),
             ]:
                 out_f = tdir / f"{algo}.ktx2"
                 unpack_dir = tdir / f"unpack_{algo}"
@@ -771,6 +907,9 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                 if rc1 == 0 and rc2 == 0 and out_f.is_file() and unpacked_pngs:
                     dec = np.array(Image.open(unpacked_pngs[0]).convert("RGB"))
                     psnr = _psnr_uint8(ref, dec)
+                    ssim_val = _ssim_uint8(ref, dec)
+                    wa = 0 if dec.shape == ref.shape else 1
+                    ht = bool(ssim_val >= 0.99 and psnr >= 42.0)
                     candidates.append(
                         _make_candidate(
                             algo=algo,
@@ -781,8 +920,11 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                             quality_norm=_psnr_to_qnorm(psnr),
                             encode_ms=enc_ms,
                             decode_ms=dec_ms,
-                            wrong_acc=0 if dec.shape == ref.shape else 1,
+                            wrong_acc=wa,
                             notes=note,
+                            tier=ktx2_tier,
+                            ssim=ssim_val,
+                            human_transparent=ht,
                         )
                     )
                 else:
@@ -829,15 +971,20 @@ def bench_video(device: torch.device, self_test: bool) -> dict[str, Any]:
 
         if shutil.which("ffmpeg"):
             vid_specs = [
-                ("h264_libx264", "mp4", ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"], "Software H.264 CRF 23"),
-                ("hevc_libx265", "mp4", ["-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", "yuv420p"], "Software HEVC CRF 26"),
-                ("av1_libsvtav1", "mkv", ["-c:v", "libsvtav1", "-preset", "8", "-crf", "30", "-pix_fmt", "yuv420p"], "SVT-AV1 CRF 30"),
+                ("h264_crf23", "mp4", ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"], "Software H.264 CRF 23", "max_compression"),
+                ("hevc_crf26", "mp4", ["-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", "yuv420p"], "Software HEVC CRF 26", "max_compression"),
+                ("av1_crf30", "mkv", ["-c:v", "libsvtav1", "-preset", "8", "-crf", "30", "-pix_fmt", "yuv420p"], "SVT-AV1 CRF 30", "max_compression"),
+                ("av1_svt_crf20", "mkv", ["-c:v", "libsvtav1", "-preset", "8", "-crf", "20", "-pix_fmt", "yuv420p"], "SVT-AV1 CRF 20 (human-transparent)", "human_transparent"),
+                ("hevc_crf18", "mp4", ["-c:v", "libx265", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"], "Software HEVC CRF 18 (human-transparent)", "human_transparent"),
             ]
             if device.type == "cuda" and not self_test:
                 vid_specs.append(
-                    ("av1_nvenc", "mkv", ["-c:v", "av1_nvenc", "-gpu", "0", "-cq", "30", "-pix_fmt", "yuv420p"], "Blackwell GPU-0 HW NVENC AV1")
+                    ("av1_nvenc_cq30", "mkv", ["-c:v", "av1_nvenc", "-gpu", "0", "-cq", "30", "-pix_fmt", "yuv420p"], "Blackwell GPU-0 HW NVENC AV1 CQ30", "max_compression")
                 )
-            for algo, ext, enc_args, note in vid_specs:
+                vid_specs.append(
+                    ("av1_nvenc_cq20", "mkv", ["-c:v", "av1_nvenc", "-gpu", "0", "-cq", "20", "-pix_fmt", "yuv420p"], "Blackwell GPU-0 HW NVENC AV1 CQ20 (human-transparent)", "human_transparent")
+                )
+            for algo, ext, enc_args, note, vid_tier in vid_specs:
                 out_f = tdir / f"{algo}.{ext}"
                 rc1, _, _, enc_ms = _run_proc(
                     [
@@ -859,6 +1006,10 @@ def bench_video(device: torch.device, self_test: bool) -> dict[str, Any]:
                 if rc2 == 0 and len(dec_raw) >= expected:
                     dec = np.frombuffer(dec_raw[:expected], dtype=np.uint8).reshape(n_frames, h, w, 3)
                     psnr = _psnr_uint8(frames, dec)
+                    # Mean frame SSIM across every 4th frame
+                    ssim_vals = [_ssim_uint8(frames[i], dec[i]) for i in range(0, n_frames, 4)]
+                    ssim_val = float(np.mean(ssim_vals)) if ssim_vals else 1.0
+                    ht = bool(vid_tier == "lossless" or (ssim_val >= 0.99 and psnr >= 42.0))
                     candidates.append(
                         _make_candidate(
                             algo=algo,
@@ -872,6 +1023,9 @@ def bench_video(device: torch.device, self_test: bool) -> dict[str, Any]:
                             wrong_acc=0,
                             notes=note,
                             speed_scale_ms=100.0,
+                            tier=vid_tier,
+                            ssim=ssim_val,
+                            human_transparent=ht,
                         )
                     )
                 else:
@@ -891,6 +1045,9 @@ def bench_video(device: torch.device, self_test: bool) -> dict[str, Any]:
         dec = np.cumsum(dec_deltas, axis=0, dtype=np.uint64).astype(np.uint8)
         dec_ms = (time.perf_counter() - t1) * 1000.0
         psnr = _psnr_uint8(frames, dec)
+        wa_vid = 0 if np.array_equal(frames, dec) else 1
+        ssim_vals_vid = [_ssim_uint8(frames[i], dec[i]) for i in range(0, n_frames, 4)]
+        ssim_val_vid = float(np.mean(ssim_vals_vid)) if ssim_vals_vid else 1.0
         candidates.append(
             _make_candidate(
                 algo="event_delta_zstd",
@@ -901,9 +1058,12 @@ def bench_video(device: torch.device, self_test: bool) -> dict[str, Any]:
                 quality_norm=_psnr_to_qnorm(psnr),
                 encode_ms=enc_ms,
                 decode_ms=dec_ms,
-                wrong_acc=0 if np.array_equal(frames, dec) else 1,
+                wrong_acc=wa_vid,
                 notes="Lossless temporal event-delta + Zstd-3",
                 speed_scale_ms=100.0,
+                tier="lossless",
+                ssim=ssim_val_vid,
+                human_transparent=True if wa_vid == 0 else False,
             )
         )
 
@@ -977,7 +1137,7 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
         _write_wav(wav_path, pcm, sr=sr)
         raw_bytes = wav_path.stat().st_size
 
-        # 1. WAV PCM16 baseline
+        # 1. WAV PCM16 baseline (lossless)
         candidates.append(
             _make_candidate(
                 algo="wav_pcm16_baseline",
@@ -990,6 +1150,8 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                 decode_ms=0.1,
                 wrong_acc=0,
                 notes="Uncompressed 48kHz stereo PCM16",
+                tier="lossless",
+                human_transparent=True,
             )
         )
 
@@ -1002,6 +1164,7 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
             if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
                 dec = _read_wav(dec_f)
                 fid = _audio_spectral_fidelity(pcm, dec)
+                wa = 0 if np.array_equal(pcm, dec) else 1
                 candidates.append(
                     _make_candidate(
                         algo="flac_lossless",
@@ -1012,14 +1175,16 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                         quality_norm=max(0.0, min(1.0, (fid - 0.85) / 0.15)),
                         encode_ms=enc_ms,
                         decode_ms=dec_ms,
-                        wrong_acc=0 if np.array_equal(pcm, dec) else 1,
+                        wrong_acc=wa,
                         notes="Bit-exact lossless FLAC -5",
+                        tier="lossless",
+                        human_transparent=True if wa == 0 else False,
                     )
                 )
 
-        # 3 & 4. Opus 96k & 48k (opusenc/opusdec)
+        # 3-6. Opus 160k, 128k, 96k, 48k (opusenc/opusdec)
         if shutil.which("opusenc") and shutil.which("opusdec"):
-            for br in (96, 48):
+            for br, opus_tier in [(160, "human_transparent"), (128, "human_transparent"), (96, "max_compression"), (48, "max_compression")]:
                 out_f = tdir / f"out_{br}.opus"
                 dec_f = tdir / f"dec_{br}.wav"
                 rc1, _, _, enc_ms = _run_proc(["opusenc", "--quiet", "--bitrate", str(br), str(wav_path), str(out_f)])
@@ -1027,6 +1192,7 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                 if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
                     dec = _read_wav(dec_f)
                     fid = _audio_spectral_fidelity(pcm, dec)
+                    ht = bool(opus_tier == "lossless" or fid >= 0.96)
                     candidates.append(
                         _make_candidate(
                             algo=f"opus_{br}k",
@@ -1039,15 +1205,21 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                             decode_ms=dec_ms,
                             wrong_acc=0 if len(dec) > 0 else 1,
                             notes=f"libopus {br} kbps stereo",
+                            tier=opus_tier,
+                            human_transparent=ht,
                         )
                     )
 
-        # 5 & 6. MP3 128k & AAC 128k via ffmpeg
+        # 7-9. MP3 128k, AAC 128k, AAC 192k via ffmpeg
         if shutil.which("ffmpeg"):
-            for algo, ext, codec in [("mp3_128k", "mp3", "libmp3lame"), ("aac_128k", "m4a", "aac")]:
+            for algo, ext, codec, bitrate, ff_tier in [
+                ("mp3_128k", "mp3", "libmp3lame", "128k", "max_compression"),
+                ("aac_128k", "m4a", "aac", "128k", "max_compression"),
+                ("aac_192k", "m4a", "aac", "192k", "human_transparent"),
+            ]:
                 out_f = tdir / f"{algo}.{ext}"
                 dec_f = tdir / f"dec_{algo}.wav"
-                rc1, _, _, enc_ms = _run_proc(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path), "-c:a", codec, "-b:a", "128k", str(out_f)])
+                rc1, _, _, enc_ms = _run_proc(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path), "-c:a", codec, "-b:a", bitrate, str(out_f)])
                 rc2, _, _, dec_ms = (
                     _run_proc(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(out_f), str(dec_f)])
                     if rc1 == 0
@@ -1056,6 +1228,7 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                 if rc1 == 0 and rc2 == 0 and out_f.is_file() and dec_f.is_file():
                     dec = _read_wav(dec_f)
                     fid = _audio_spectral_fidelity(pcm, dec)
+                    ht = bool(ff_tier == "lossless" or fid >= 0.96)
                     candidates.append(
                         _make_candidate(
                             algo=algo,
@@ -1067,7 +1240,9 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                             encode_ms=enc_ms,
                             decode_ms=dec_ms,
                             wrong_acc=0 if len(dec) > 0 else 1,
-                            notes=f"ffmpeg {codec} 128k",
+                            notes=f"ffmpeg {codec} {bitrate}",
+                            tier=ff_tier,
+                            human_transparent=ht,
                         )
                     )
 
@@ -1116,6 +1291,7 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
         dec_ms = (time.perf_counter() - t1) * 1000.0
         fid = _audio_spectral_fidelity(pcm, dec_pcm)
         # Note: in a pretrained neural codec (DAC/Mimi/EnCodec), codebooks are shared model weights, not per-file
+        ht_rvq = bool(fid >= 0.96)
         candidates.append(
             _make_candidate(
                 algo="neural_rvq_4cb",
@@ -1128,6 +1304,8 @@ def bench_audio_music(device: torch.device, self_test: bool) -> dict[str, Any]:
                 decode_ms=dec_ms,
                 wrong_acc=0 if len(dec_pcm) > 0 else 1,
                 notes="4-codebook RVQ token stream + Zstd (pretrained-codebook bitrate)",
+                tier="max_compression",
+                human_transparent=ht_rvq,
             )
         )
 
@@ -2038,6 +2216,31 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"`{top['quality_metric']}={top['quality_value']:.4f}` | `{top['decode_ms']:.2f}` | "
             f"**`{top['composite_score']:.2f}`** | `{tdata['wrong_acc']}` |"
         )
+    # 3-Tier Media Winners
+    tier_tracks = ["images_textures", "video", "audio_music"]
+    tier_rows = []
+    for tname in tier_tracks:
+        tdata = report["tracks"].get(tname)
+        if not tdata or "tier_winners" not in tdata:
+            continue
+        for tier_key in ("lossless", "human_transparent", "max_compression"):
+            w = tdata["tier_winners"].get(tier_key)
+            if w:
+                tier_rows.append(
+                    f"| `{tname}` | {tier_key} | **`{w['algo']}`** | `{w['compression_ratio']:.2f}×` | "
+                    f"`{w.get('quality_metric', '?')}={w['quality_value']:.4f}` | "
+                    f"`{w.get('ssim', 'n/a')}` | `{w['decode_ms']:.2f}` |"
+                )
+    if tier_rows:
+        lines.extend([
+            "",
+            "## 3-Tier Media Winners (Lossless vs. Human-Transparent vs. Max-Compression)",
+            "",
+            "| Track | Tier | Winner | Ratio | Quality | SSIM | Decode (ms) |",
+            "|---|---|---|---:|---|---:|---:|",
+        ])
+        lines.extend(tier_rows)
+
     lines.append("")
     for tname, tdata in report["tracks"].items():
         lines.extend([
@@ -2113,7 +2316,9 @@ def main(argv: list[str] | None = None) -> int:
         rep = run_benchmark(tracks=list(ALL_TRACK_NAMES), device_str="cpu", self_test=True)
         assert rep["tracks_count"] == 10, f"expected 10 tracks, got {rep['tracks_count']}"
         assert rep["wrong_acc"] == 0, f"expected wrong_acc == 0, got {rep['wrong_acc']}"
-        assert rep["algorithms_count"] >= 40, f"expected >=40 algos, got {rep['algorithms_count']}"
+        for _tname in ("images_textures", "video", "audio_music"):
+            assert "tier_winners" in rep["tracks"][_tname], f"expected tier_winners on {_tname}"
+        assert rep["algorithms_count"] >= 55, f"expected >=55 algos, got {rep['algorithms_count']}"
         md = render_markdown(rep)
         assert "ContentOptBench" in md and "models_quant" in md and "timeseries_telemetry" in md
         with tempfile.TemporaryDirectory(prefix="cob_st_") as td:
