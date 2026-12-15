@@ -1218,5 +1218,95 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                     self.assertIsNone(engine._decision_gate_plan("7*8", "edit_refactor", "general", {}))
                     mock_skipped.assert_not_called()
 
+    def test_adaptive_token_budget_classifier_and_application(self):
+        """Verify difficulty-aware 5-tier token budget classifier, lifting, probe safety, and native thinking_budget hook."""
+        b_math = fr.classify_problem_token_budget("Solve this AIME problem: find \\frac{a}{b}.", "general", "general", False)
+        self.assertEqual(b_math["tier"], "competition_math_arch")
+        self.assertEqual(b_math["hard_max_tokens"], 32768)
+
+        b_tool = fr.classify_problem_token_budget("List files", "edit_refactor", "general", True)
+        self.assertEqual(b_tool["tier"], "tool_agent")
+        self.assertEqual(b_tool["hard_max_tokens"], 16384)
+
+        b_stem = fr.classify_problem_token_budget("Multiple choice physics question (A) 1 (B) 2", "general", "general", False)
+        self.assertEqual(b_stem["tier"], "stem_code_edit")
+        self.assertEqual(b_stem["hard_max_tokens"], 8192)
+
+        b_ops = fr.classify_problem_token_budget("Write a short commit message", "ops_parse_commit", "general", False)
+        self.assertEqual(b_ops["tier"], "ops_short_qa")
+        self.assertEqual(b_ops["hard_max_tokens"], 2048)
+
+        b_fmt = fr.classify_problem_token_budget("Write a 400-word essay with 3 bullet points and no commas.", "general", "general", False)
+        self.assertEqual(b_fmt["tier"], "format_general")
+        self.assertEqual(b_fmt["hard_max_tokens"], 4096)
+
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            plan = {"upstream": "gpu0_inkling", "token_budget": b_math}
+            # Lifts 1024 cap on competition_math_arch to 32768
+            up, hdrs = engine._apply_adaptive_token_budget(plan, {"max_tokens": 1024}, {}, "openai")
+            self.assertEqual(up["max_tokens"], 32768)
+            self.assertEqual(hdrs["X-Fusen-Token-Budget-Tier"], "competition_math_arch")
+            self.assertNotIn("thinking_budget", up)
+
+            # Injects native thinking_budget ONLY when enable_thinking=True
+            up_th, hdrs_th = engine._apply_adaptive_token_budget(
+                plan,
+                {"max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": True}},
+                {},
+                "openai",
+            )
+            self.assertEqual(up_th["thinking_budget"], 16384)
+            self.assertEqual(hdrs_th["X-Fusen-Thinking-Budget"], "16384")
+
+            # Preserves tiny probe caps (<256) and respects X-Fusen-Strict-Max-Tokens: 1
+            up_probe, _ = engine._apply_adaptive_token_budget(plan, {"max_tokens": 16}, {}, "openai")
+            self.assertEqual(up_probe["max_tokens"], 16)
+            up_strict, _ = engine._apply_adaptive_token_budget(
+                plan, {"max_tokens": 1024}, {"X-Fusen-Strict-Max-Tokens": "1"}, "openai"
+            )
+            self.assertEqual(up_strict["max_tokens"], 1024)
+
+    def test_graceful_finalize_recovers_truncated_gpu0_response(self):
+        """Verify _maybe_graceful_finalize_gpu0 recovers a finish_reason='length' response with one bounded call."""
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            trunc_raw = _json.dumps({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "reasoning_content": "Step 1: x=42", "content": ""},
+                }]
+            }).encode("utf-8")
+            fin_raw = _json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "FINAL_ANSWER: 42"},
+                }]
+            }).encode("utf-8")
+            plan = {"token_budget": {"answer_reserve": 512}}
+            with unittest.mock.patch.object(
+                engine, "_forward_http", return_value=(200, "application/json", fin_raw)
+            ) as mock_fwd:
+                ok, out_raw = engine._maybe_graceful_finalize_gpu0(
+                    "openai", "/v1/chat/completions", plan,
+                    {"model": "cereworld", "max_tokens": 1024, "messages": [{"role": "user", "content": "solve"}]},
+                    {}, 200, trunc_raw, False,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(mock_fwd.call_count, 1)
+                parsed = _json.loads(out_raw.decode("utf-8"))
+                self.assertEqual(parsed["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(parsed["choices"][0]["message"]["content"], "FINAL_ANSWER: 42")
+                self.assertTrue(parsed["graceful_finalized"])
+                self.assertEqual(engine.stats["graceful_finalizations"], 1)
+
 if __name__ == "__main__":
     unittest.main()

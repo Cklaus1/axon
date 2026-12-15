@@ -1668,6 +1668,81 @@ def smallmodel_shadow_route(prompt: str, *, force: bool = False) -> dict[str, An
         return None
 
 
+_COMP_MATH_BUDGET_RE = re.compile(
+    r"\b(?:aime|olympiad|putnam|imo|lean\s*4|theorem|lemma|prove\s+that|induction|diophantine"
+    r"|combinatorics|polynomial|eigenvalue|integral|differential\s+equation)\b",
+    flags=re.IGNORECASE,
+)
+_STEM_CODE_BUDGET_RE = re.compile(
+    r"\b(?:multiple\s+choice|def\s+\w+\s*\(|class\s+\w+|traceback|exception|refactor|debug"
+    r"|algorithm|complexity|physics|chemistry|biology|circuit|quantum|thermodynamics)\b",
+    flags=re.IGNORECASE,
+)
+_MCQ_OPTIONS_RE = re.compile(r"\([a-j]\)\s+.+\([b-j]\)", flags=re.IGNORECASE | re.DOTALL)
+_LONG_FORMAT_RE = re.compile(
+    r"\b(?:write|essay|story|paragraph|bullet|section|json|format|constraint)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def classify_problem_token_budget(
+    prompt: str,
+    phase: str,
+    domain: str,
+    has_tools: bool = False,
+) -> dict[str, Any]:
+    """Classify problem type & difficulty -> (tier, soft_think_budget, hard_max_tokens, answer_reserve) in <0.1ms."""
+    raw = prompt or ""
+    low = raw.lower()
+    if (
+        _COMP_MATH_BUDGET_RE.search(low)
+        or "\\frac{" in low
+        or "\\dfrac{" in low
+        or "\\sum_" in low
+        or "\\int_" in low
+        or "\\boxed{" in low
+        or phase == "plan_arch"
+    ):
+        return {
+            "tier": "competition_math_arch",
+            "soft_think_budget": 16384,
+            "hard_max_tokens": 32768,
+            "answer_reserve": 1024,
+        }
+    if has_tools:
+        return {
+            "tier": "tool_agent",
+            "soft_think_budget": 4096,
+            "hard_max_tokens": 16384,
+            "answer_reserve": 1024,
+        }
+    if (
+        _STEM_CODE_BUDGET_RE.search(low)
+        or _MCQ_OPTIONS_RE.search(low)
+        or domain == "systems_security_compiler"
+        or phase == "edit_refactor"
+    ):
+        return {
+            "tier": "stem_code_edit",
+            "soft_think_budget": 3072,
+            "hard_max_tokens": 8192,
+            "answer_reserve": 512,
+        }
+    if phase == "ops_parse_commit" or (len(low) < 160 and not _LONG_FORMAT_RE.search(low)):
+        return {
+            "tier": "ops_short_qa",
+            "soft_think_budget": 512,
+            "hard_max_tokens": 2048,
+            "answer_reserve": 256,
+        }
+    return {
+        "tier": "format_general",
+        "soft_think_budget": 1536,
+        "hard_max_tokens": 4096,
+        "answer_reserve": 512,
+    }
+
+
 def _parse_fusen_mode_py(model_id: str) -> str:
     """Map `(claude-)?fusen(-fast|-max|-local)?`, `(claude-)?cereworld-*`, or `(claude-)?gemini-*` -> routing mode."""
     mg = _GEMINI_MODEL_RE.match((model_id or "").strip())
@@ -3974,6 +4049,8 @@ class FusenRouterEngine:
             "fanout_total_candidates": 0,
             "cereworld_graft_calls": 0,
             "decision_slow_circuit_trips": 0,
+            "adaptive_budget_applied": 0,
+            "graceful_finalizations": 0,
         }
         self._decision_slow_until: float = 0.0
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
@@ -4332,12 +4409,14 @@ class FusenRouterEngine:
             phase = "ops_parse_commit"
         cascade = mbh.route_cortex_wave_cascade(prompt=prompt)
         adaptive_cap = self._compute_adaptive_max_tokens(phase, body)
+        token_budget_plan = classify_problem_token_budget(prompt, phase, cascade["domain"], has_tools=has_tools)
 
         def _finalize(plan: dict[str, Any]) -> dict[str, Any]:
             if has_images:
                 plan["has_images"] = True
             if adaptive_cap is not None:
                 plan["adaptive_max_tokens"] = adaptive_cap
+            plan["token_budget"] = token_budget_plan
             # Fast-skip unhealthy/stopped GPU-0 Tier-1 target with zero wasted retries
             if plan.get("upstream") == "gpu0_inkling" and (
                 not self.load_balancer.is_healthy("gpu0_inkling")
@@ -5280,6 +5359,165 @@ class FusenRouterEngine:
             return True, e_code, e_ctype, e_raw
         return False, code, ctype, raw
 
+    def _apply_adaptive_token_budget(
+        self,
+        plan: dict[str, Any],
+        clean_body: dict[str, Any],
+        incoming_headers: dict[str, str],
+        api_shape: str,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Apply difficulty-aware max_tokens + native cered thinking_budget (only when thinking is already enabled)."""
+        if (
+            os.environ.get("FUSEN_ADAPTIVE_TOKEN_BUDGET", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-adaptive-budget") == "0"
+        ):
+            return clean_body, {}
+        tb = plan.get("token_budget")
+        if not isinstance(tb, dict):
+            return clean_body, {}
+        tier = str(tb.get("tier") or "format_general")
+        hard_max = min(CERED_MAX_TOKENS, int(tb.get("hard_max_tokens") or 4096))
+        soft_think = int(tb.get("soft_think_budget") or 1536)
+        reserve = int(tb.get("answer_reserve") or 512)
+
+        req_max = clean_body.get("max_tokens")
+        if isinstance(req_max, bool) or not isinstance(req_max, int):
+            req_max = None
+        # Never modify tiny canary/probe caps (<256)
+        if req_max is not None and req_max < 256:
+            return clean_body, {"X-Fusen-Token-Budget-Tier": tier}
+
+        updated = dict(clean_body)
+        strict_hdr = _hdr_ci(incoming_headers or {}, "x-fusen-strict-max-tokens") == "1"
+        effective_max = req_max
+        if not strict_hdr:
+            if req_max is None:
+                updated["max_tokens"] = hard_max
+                effective_max = hard_max
+            elif req_max < hard_max and tier in ("competition_math_arch", "tool_agent", "stem_code_edit"):
+                updated["max_tokens"] = hard_max
+                effective_max = hard_max
+        if effective_max is None:
+            effective_max = hard_max
+
+        hdrs_out = {
+            "X-Fusen-Token-Budget-Tier": tier,
+            "X-Fusen-Hard-Max-Tokens": str(effective_max),
+        }
+
+        # Wire native cered KV-cache thinking_budget ONLY when caller already enabled thinking
+        # and did not specify thinking_budget or logprobs (ApiFit AF-16 safe).
+        if (
+            api_shape == "openai"
+            and plan.get("upstream") == "gpu0_inkling"
+            and updated.get("thinking_budget") is None
+            and not updated.get("logprobs")
+        ):
+            ctk = updated.get("chat_template_kwargs")
+            if isinstance(ctk, dict) and ctk.get("enable_thinking") is True:
+                tb_val = min(soft_think, max(128, int(effective_max) - reserve))
+                if tb_val > 0:
+                    updated["thinking_budget"] = tb_val
+                    hdrs_out["X-Fusen-Thinking-Budget"] = str(tb_val)
+
+        with self._lock:
+            self.stats["adaptive_budget_applied"] = int(self.stats.get("adaptive_budget_applied", 0)) + 1
+        return updated, hdrs_out
+
+    def _maybe_graceful_finalize_gpu0(
+        self,
+        api_shape: str,
+        endpoint_suffix: str,
+        plan: dict[str, Any],
+        clean_body: dict[str, Any],
+        trace_hdrs: dict[str, str],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[bool, bytes]:
+        """If a non-streaming GPU-0 OpenAI response hit finish_reason=='length', run one bounded
+        finalization pass (enable_thinking=False) so callers never receive a truncated/empty answer."""
+        if (
+            os.environ.get("FUSEN_GRACEFUL_FINALIZE", "1") == "0"
+            or api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+        ):
+            return False, raw
+        req_max = clean_body.get("max_tokens")
+        if isinstance(req_max, int) and not isinstance(req_max, bool) and req_max < 256:
+            return False, raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return False, raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return False, raw
+        c0 = choices[0] if isinstance(choices[0], dict) else {}
+        if c0.get("finish_reason") != "length":
+            return False, raw
+        msg = c0.get("message") if isinstance(c0.get("message"), dict) else {}
+        partial_r = str(msg.get("reasoning_content") or "")
+        partial_c = str(msg.get("content") or "")
+        partial = (partial_r + "\n" + partial_c).strip() if partial_r else partial_c.strip()
+        if not partial:
+            return False, raw
+
+        tb = plan.get("token_budget") if isinstance(plan.get("token_budget"), dict) else {}
+        fin_max = min(512, max(256, int(tb.get("answer_reserve") or 512)))
+        base_msgs = list(clean_body.get("messages") or [])
+        fin_msgs = base_msgs + [
+            {"role": "assistant", "content": partial[-6000:]},
+            {
+                "role": "user",
+                "content": "You reached the reasoning token budget. Stop thinking and immediately output ONLY the concise final answer.",
+            },
+        ]
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        fin_body = sanitize_qwen4_payload(
+            {
+                **clean_body,
+                "messages": fin_msgs,
+                "max_tokens": fin_max,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            target_model=target_model,
+            api_shape="openai",
+        )
+        fin_body.pop("thinking_budget", None)
+        up_hdrs = {**trace_hdrs}
+        if self.gpu0_token:
+            up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        f_code, _f_ctype, f_raw = self._forward_http(
+            f"{self.gpu0_url}{endpoint_suffix}",
+            fin_body,
+            {},
+            up_hdrs,
+            timeout_s=60.0,
+        )
+        if f_code != 200 or not f_raw:
+            return False, raw
+        try:
+            f_obj = json.loads(f_raw.decode("utf-8"))
+            f_choices = f_obj.get("choices") or []
+            f_msg = (f_choices[0].get("message") or {}) if f_choices else {}
+            fin_text = str(f_msg.get("content") or "").strip()
+        except Exception:
+            return False, raw
+        if not fin_text:
+            return False, raw
+
+        msg["content"] = fin_text
+        c0["message"] = msg
+        c0["finish_reason"] = "stop"
+        obj["graceful_finalized"] = True
+        with self._lock:
+            self.stats["graceful_finalizations"] = int(self.stats.get("graceful_finalizations", 0)) + 1
+        return True, json.dumps(obj).encode("utf-8")
+
     def _dispatch_gpu0_inkling(
         self,
         api_shape: str,
@@ -5981,6 +6219,7 @@ class FusenRouterEngine:
             clean_body = {**clean_body, "max_tokens": int(plan["adaptive_max_tokens"])}
             with self._lock:
                 self.stats["max_tokens_clamped"] += 1
+        clean_body, budget_hdrs = self._apply_adaptive_token_budget(plan, clean_body, incoming_headers, api_shape)
         # Normalize local-upstream incompatible request fields before forwarding:
         # 1. Local Inkling/Cere servers reject output_config.effort="high"|"xhigh"|"max"
         #    with HTTP 400 (m212 D13), breaking claude-code default high-effort turns.
@@ -6245,6 +6484,15 @@ class FusenRouterEngine:
                             prefix_reuse_hit=_pref_hit,
                         )
                         return code, ctype, b"", {**stream_resp_hdrs, "X-Fusen-Streamed": "1"}
+
+                if not already_streamed and code == 200:
+                    g_fin, raw = self._maybe_graceful_finalize_gpu0(
+                        api_shape, endpoint_suffix, plan, clean_body, trace_hdrs, code, raw, is_stream
+                    )
+                    if g_fin:
+                        extra_out["X-Fusen-Graceful-Finalized"] = "1"
+                if budget_hdrs:
+                    extra_out.update(budget_hdrs)
 
                 # #52: Optional post-turn escalation critic (never for fusen-local!)
                 escalated, code, ctype, raw = self._maybe_post_critic_escalate(
