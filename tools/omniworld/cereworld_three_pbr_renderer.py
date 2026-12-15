@@ -8318,6 +8318,61 @@ window.__cereGauntlet = {
   runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
 };
 
+// === Seasonal Holiday Prop & Weather Hook ===
+const _SEASONAL_PROPS = {
+  winter_frost:     { glb: 'winter_snowman_3d.glb',     particle: 'snow',    color: [0.9, 0.95, 1.0] },
+  lunar_lantern:    { glb: 'lunar_festival_lantern_3d.glb', particle: 'lantern', color: [1.0, 0.6, 0.1] },
+  harvest_haunt:    { glb: 'harvest_jackolantern_3d.glb', particle: 'petal',  color: [1.0, 0.5, 0.0] },
+  summer_solstice:  { glb: 'solstice_sun_banner_3d.glb',  particle: 'confetti', color: [1.0, 0.9, 0.2] },
+  diwali_lights:    { glb: 'diwali_starlight_diya_3d.glb', particle: 'lantern', color: [1.0, 0.7, 0.1] },
+  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb', particle: 'petal',  color: [1.0, 0.7, 0.8] },
+  carnival_rio:     { glb: 'carnival_feather_plume_3d.glb', particle: 'confetti', color: [0.2, 0.8, 1.0] },
+};
+window.__cereSeasonalState = null;
+window.__cereWebGLContextLostCount = 0;
+window.__cereApplySeasonalHoliday = function(holidayId) {
+  if (!_SEASONAL_PROPS[holidayId] || !scene || !gltfLoader) return;
+  const cfg = _SEASONAL_PROPS[holidayId];
+  const gh = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
+  gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
+    const obj = gltf.scene || gltf.scenes[0];
+    if (!obj) return;
+    obj.position.set(4.5, gh, -6.0);
+    obj.scale.setScalar(0.5);
+    scene.add(obj);
+    // Lightweight particle group
+    const pCount = 200;
+    const pGeo = new THREE.BufferGeometry();
+    const pPos = new Float32Array(pCount * 3);
+    for (let i = 0; i < pCount; i++) {
+      pPos[i*3]   = 4.5 + (Math.random() - 0.5) * 30;
+      pPos[i*3+1] = gh + Math.random() * 15 + 2;
+      pPos[i*3+2] = -6.0 + (Math.random() - 0.5) * 30;
+    }
+    pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.15, transparent: true, opacity: 0.8 });
+    const points = new THREE.Points(pGeo, pMat);
+    scene.add(points);
+    window.__cereSeasonalState = { holidayId, obj, points };
+  }, undefined, function() {});
+};
+// Auto-apply from URL query
+(function() {
+  const p = new URLSearchParams(window.location.search).get('holiday');
+  if (p && _SEASONAL_PROPS[p]) window.__cereApplySeasonalHoliday(p);
+})();
+// WebGL context-loss recovery
+if (renderer && renderer.domElement) {
+  renderer.domElement.addEventListener('webglcontextlost', function(e) {
+    e.preventDefault();
+    window.__cereWebGLContextLostCount++;
+    console.warn('[CereWorld] WebGL context lost (#' + window.__cereWebGLContextLostCount + ')');
+  });
+  renderer.domElement.addEventListener('webglcontextrestored', function() {
+    console.info('[CereWorld] WebGL context restored');
+  });
+}
+
 })();
 """
     # --- Dynamic Gauntlet Module Injection ---
