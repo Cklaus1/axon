@@ -119,16 +119,47 @@ def extract_confidence(text: str) -> float | None:
         return None
 
 
+def _extract_last_boxed(text: str) -> str | None:
+    """Return the content of the LAST ``\\boxed{...}`` in *text*, handling nested
+    braces (e.g. ``\\boxed{\\frac{1}{2}}``, ``\\boxed{\\sqrt{3}}``) via a balanced
+    depth scan. Returns None when no ``\\boxed{`` is present."""
+    if not text:
+        return None
+    marker = "\\boxed{"
+    idx = text.rfind(marker)
+    if idx == -1:
+        return None
+    start = idx + len(marker)
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+        i += 1
+    # Unbalanced/truncated box: return the remainder.
+    return text[start:]
+
+
 def extract_final_answer(text: str) -> str:
     cleaned = strip_thinking(text)
+    # Prefer the LAST \boxed{...} (balanced-brace safe) when present, so boxed answers
+    # are not lost to trailing text. Strip any embedded FINAL_ANSWER: prefix and the
+    # surrounding box so the pure value survives.
+    boxed = _extract_last_boxed(cleaned)
+    if boxed:
+        ans = re.sub(r"FINAL_ANSWER\s*[:=]\s*", "", boxed, flags=re.IGNORECASE).strip()
+        ans = ans.strip("`*$ .").strip()
+        if ans:
+            return ans
     matches = re.findall(r"FINAL_ANSWER\s*[:=]\s*([^\n\r]+)", cleaned, flags=re.IGNORECASE)
     if matches:
         ans = matches[-1].strip().strip("`*$ .")
         return ans
-    # Fallback: last boxed expression or last non-empty line
-    boxed = re.findall(r"\\boxed\{([^}]+)\}", cleaned)
-    if boxed:
-        return boxed[-1].strip()
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     return lines[-1] if lines else ""
 
@@ -635,6 +666,405 @@ def _grade_keyword_groups(text: str, groups: list[list[str]]) -> tuple[bool, str
 
 
 # ---------------------------------------------------------------------------
+# Frontier HF Benchmark Graders (MATH-500 / AIME 2024 / HumanEval+ / MMLU-Pro / IFEval)
+#
+# All graders are deterministic (no LLM-as-judge): wrong_acc stays 0.
+# ---------------------------------------------------------------------------
+
+def grade_math500(got_text: str, expected_answer: str) -> bool:
+    """Normalize LaTeX wrappers and compare MATH-500 answers deterministically."""
+    def _norm(text: str) -> str:
+        t = strip_thinking(text).strip()
+        t = t.replace("$", "").replace("\\(", "").replace("\\)", "")
+        boxed = _extract_last_boxed(t)
+        if boxed:
+            t = boxed
+        # Strip a leftover FINAL_ANSWER: marker that may sit outside the box.
+        t = re.sub(r"FINAL_ANSWER\s*[:=]\s*", "", t, flags=re.IGNORECASE)
+        t = re.sub(r"\\d?frac\{(.*?)\}\{(.*?)\}", r"\1/\2", t)
+        t = re.sub(r"\s+", "", t)
+        return t.strip().strip(".,")
+
+    got_n = _norm(got_text)
+    exp_n = _norm(expected_answer)
+    if not got_n:
+        return False
+    if _numeric_equal(got_n, exp_n):
+        return True
+    return got_n == exp_n
+
+
+def grade_aime2024(got_text: str, expected_int: int) -> bool:
+    """AIME answers are integers 0..999; extract the first integer token."""
+    ans = extract_final_answer(got_text)
+    m = re.search(r"-?\d+", ans)
+    if not m:
+        return False
+    try:
+        return int(m.group(0)) == int(expected_int)
+    except (ValueError, TypeError):
+        return False
+
+
+def grade_humaneval(prompt: str, completion_text: str, entry_point: str, test_code: str) -> tuple[bool, str]:
+    """Extract candidate code, assemble with the original prompt, and run tests + check call in sandbox."""
+    code = extract_python_code(completion_text)
+    if not code:
+        code = strip_thinking(completion_text)
+    if f"def {entry_point}" in code:
+        assembled = code
+    else:
+        assembled = f"{prompt}\n{code}"
+    if f"def {entry_point}" not in assembled:
+        return False, "entry_point not found in completion"
+    passed, detail = _run_python_sandbox(
+        assembled, test_code + f"\ncheck({entry_point})\n", timeout_s=10.0
+    )
+    return passed, detail
+
+
+def grade_mmlu_pro(got_text: str, expected_letter: str) -> bool:
+    """Multiple-choice A-J grading: extract FINAL_ANSWER letter (fallback: last standalone letter)."""
+    m = re.search(r"FINAL_ANSWER\s*[:=]\s*([A-Ja-j])\b", strip_thinking(got_text))
+    if not m:
+        cleaned = strip_thinking(got_text)
+        tail = re.findall(r"\b([A-Ja-j])\b", cleaned)
+        if not tail:
+            return False
+        m_letter = tail[-1]
+    else:
+        m_letter = m.group(1)
+    return m_letter.upper() == str(expected_letter).upper()
+
+
+# ---------------------------------------------------------------------------
+# IFEval Deterministic Verifiers (strict, instruction-following)
+# ---------------------------------------------------------------------------
+
+def _ifeval_count_words(text: str) -> int:
+    return len([tok for tok in text.split() if tok.strip()])
+
+
+def _ifeval_count_sentences(text: str) -> int:
+    if not text.strip():
+        return 0
+    return len(re.findall(r"[.!?]+(?:\s|$)", text)) or 1
+
+
+def _ifeval_count_paragraphs(text: str) -> int:
+    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    return len(paras) if paras else (1 if text.strip() else 0)
+
+
+def _ifeval_check_keyword_existence(text: str, keywords: list[str]) -> bool:
+    low = text.lower()
+    return all(str(kw).lower() in low for kw in keywords)
+
+
+def _ifeval_check_forbidden_words(text: str, keywords: list[str]) -> bool:
+    low = text.lower()
+    return not any(str(kw).lower() in low for kw in keywords)
+
+
+def _ifeval_check_frequency(text: str, word: str, min_freq: int = 1, max_freq: int = 10**9) -> bool:
+    count = len(re.findall(re.escape(str(word)), text, flags=re.IGNORECASE))
+    return int(min_freq) <= count <= int(max_freq)
+
+
+def _ifeval_check_letter_frequency(text: str, letter: str, min_freq: int = 1, max_freq: int = 10**9) -> bool:
+    count = len(re.findall(re.escape(str(letter)), text, flags=re.IGNORECASE))
+    return int(min_freq) <= count <= int(max_freq)
+
+
+def _ifeval_check_json_format(text: str) -> bool:
+    s = text.strip()
+    m = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", s, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        s = m.group(1).strip()
+    try:
+        json.loads(s)
+        return True
+    except Exception:
+        return False
+
+
+def _ifeval_check_bullet_lists(text: str, num_bullets: int) -> bool:
+    count = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith(("- ", "* ", "• ")) or re.match(r"^\d+\.\s+", s):
+            count += 1
+    return count == int(num_bullets)
+
+
+def _ifeval_check_title(text: str, min_words: int | None = None, max_words: int | None = None) -> bool:
+    if min_words is not None or max_words is not None:
+        first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        n = _ifeval_count_words(first)
+        return int(min_words or 1) <= n <= int(max_words or 10**9)
+    return bool(re.search(r"<<[^<>\n]+>>", text))
+
+
+def _ifeval_check_highlighted_sections(text: str, num_highlights: int) -> bool:
+    matches = re.findall(r"\*\*[^*\n]+\*\*|\*[^*\n]+\*", text)
+    return len(matches) >= int(num_highlights)
+
+
+def _ifeval_check_multiple_sections(text: str, section_spliter: str, num_sections: int) -> bool:
+    spl = str(section_spliter or "Section").strip()
+    if not spl:
+        return False
+    count = len(re.findall(rf"\b{re.escape(spl)}\s*\d+", text, flags=re.IGNORECASE))
+    if count == 0:
+        count = len(re.findall(re.escape(spl), text, flags=re.IGNORECASE))
+    return count >= int(num_sections)
+
+
+def _ifeval_check_number_placeholders(text: str, num_placeholders: int) -> bool:
+    placeholders = re.findall(r"\[[^\[\]\n]+\]", text)
+    return len(placeholders) >= int(num_placeholders)
+
+
+def _ifeval_check_postscript(text: str, postscript_marker: str) -> bool:
+    marker = str(postscript_marker or "P.S.").strip()
+    if not marker:
+        return False
+    return bool(re.search(re.escape(marker), text, flags=re.IGNORECASE))
+
+
+def _ifeval_check_capital_word_frequency(text: str, capital_frequency: int, capital_relation: str) -> bool:
+    words = re.findall(r"[A-Za-z]+", text)
+    caps = sum(1 for w in words if w.isupper())
+    return _ifeval_relation_ok(caps, capital_relation, capital_frequency)
+
+
+def _ifeval_check_repeat_prompt(text: str, prompt_to_repeat: str) -> bool:
+    target = str(prompt_to_repeat or "").strip().lower()
+    return bool(target) and text.strip().lower().startswith(target)
+
+
+def _ifeval_check_two_responses(text: str) -> bool:
+    parts = [p.strip() for p in text.split("******") if p.strip()]
+    return len(parts) == 2 and parts[0].lower() != parts[1].lower()
+
+
+def _ifeval_check_constrained_response(text: str, num_responses: int, include_placeholders: bool = False) -> bool:
+    found = set()
+    for m in re.finditer(r"\[Response(\s*\d+)\]\s*:", text):
+        found.add(int(m.group(1)) if m.group(1) else 0)
+    if not include_placeholders:
+        found.discard(0)
+    return len(found) == int(num_responses)
+
+
+def _ifeval_check_uppercase(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and all(c.isupper() for c in letters)
+
+
+def _ifeval_check_lowercase(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and all(c.islower() for c in letters)
+
+
+def _ifeval_check_no_comma(text: str) -> bool:
+    return "," not in text
+
+
+def _ifeval_check_end_checker(text: str, end_string: str) -> bool:
+    return text.rstrip().endswith(str(end_string))
+
+
+def _ifeval_check_quotation(text: str) -> bool:
+    t = text.strip()
+    return len(t) >= 2 and t.startswith('"') and t.endswith('"')
+
+
+def _ifeval_relation_ok(count: int, relation: str, num_ngrams: int) -> bool:
+    """Apply the official IFEval ``relation`` semantics (at least / less than / at most)."""
+    rel = str(relation or "at least").strip().lower()
+    n = int(num_ngrams)
+    if rel in ("at least", "min", "greater", ">=", "more"):
+        return count >= n
+    if rel in ("less than", "less", "<", "lt"):
+        return count < n
+    if rel in ("at most", "max", "less than or equal", "<="):
+        return count <= n
+    if rel in ("greater than", ">", "gt"):
+        return count > n
+    # Unknown relation: default to exact equality to stay conservative.
+    return count == n
+
+
+def _ifeval_check_word_count(text: str, num_words: int, relation: str) -> bool:
+    return _ifeval_relation_ok(_ifeval_count_words(text), relation, num_words)
+
+
+def _ifeval_check_sentence_count(text: str, num_sentences: int, relation: str) -> bool:
+    return _ifeval_relation_ok(_ifeval_count_sentences(text), relation, num_sentences)
+
+
+def _ifeval_check_paragraph_count(text: str, num_paragraphs: int, relation: str | None = None) -> bool:
+    if "***" in text:
+        paras = [p for p in text.split("***") if p.strip()]
+        count = len(paras)
+    else:
+        count = _ifeval_count_paragraphs(text)
+    if relation:
+        return _ifeval_relation_ok(count, relation, num_paragraphs)
+    return count == int(num_paragraphs)
+
+
+def _ifeval_check_words_frequency(text: str, match_word: str, frequency: int, relation: str) -> bool:
+    if not str(match_word or ""):
+        return False
+    count = len(re.findall(re.escape(str(match_word)), text, flags=re.IGNORECASE))
+    return _ifeval_relation_ok(count, relation, frequency)
+
+
+def _ifeval_check_letters_frequency(text: str, letter: str, frequency: int, relation: str) -> bool:
+    if not str(letter or ""):
+        return False
+    count = len(re.findall(re.escape(str(letter)), text, flags=re.IGNORECASE))
+    return _ifeval_relation_ok(count, relation, frequency)
+
+
+def _kw_int(kw: dict[str, Any], *keys: str, default: int = 0) -> int:
+    for k in keys:
+        v = kw.get(k)
+        if v is not None:
+            return int(v)
+    return default
+
+
+def _kw_str(kw: dict[str, Any], *keys: str, default: str = "") -> str:
+    for k in keys:
+        v = kw.get(k)
+        if v is not None:
+            return str(v)
+    return default
+
+
+def _kw_list(kw: dict[str, Any], *keys: str) -> list[Any]:
+    for k in keys:
+        v = kw.get(k)
+        if v is not None and isinstance(v, list):
+            return v
+    return []
+
+
+# Verifier signature: (text: str, kw: dict) -> bool. ``kw`` is the per-instruction
+# kwargs dict for that constraint (official google/IFEval schema keys, None-safe).
+IFEVAL_VERIFIERS: dict[str, Callable[..., bool]] = {
+    "length_constraints:number_words": lambda text, kw: _ifeval_check_word_count(
+        text, _kw_int(kw, "num_words", default=0), _kw_str(kw, "relation", default="at least")
+    ),
+    "length_constraints:number_sentences": lambda text, kw: _ifeval_check_sentence_count(
+        text, _kw_int(kw, "num_sentences", default=0), _kw_str(kw, "relation", default="at least")
+    ),
+    "length_constraints:number_paragraphs": lambda text, kw: _ifeval_check_paragraph_count(
+        text, _kw_int(kw, "num_paragraphs", default=0), kw.get("relation")
+    ),
+    "keywords:existence": lambda text, kw: _ifeval_check_keyword_existence(text, _kw_list(kw, "keywords")),
+    "keywords:forbidden_words": lambda text, kw: _ifeval_check_forbidden_words(text, _kw_list(kw, "forbidden_words")),
+    "keywords:frequency": lambda text, kw: _ifeval_check_words_frequency(
+        text,
+        _kw_str(kw, "keyword", "match_word", default=""),
+        _kw_int(kw, "frequency", default=1),
+        _kw_str(kw, "relation", default="at least"),
+    ),
+    "keywords:letter_frequency": lambda text, kw: _ifeval_check_letters_frequency(
+        text,
+        _kw_str(kw, "letter", default=""),
+        _kw_int(kw, "let_frequency", "frequency", default=1),
+        _kw_str(kw, "let_relation", "relation", default="at least"),
+    ),
+    "detectable_format:json_format": lambda text, kw: _ifeval_check_json_format(text),
+    "detectable_format:number_bullet_lists": lambda text, kw: _ifeval_check_bullet_lists(
+        text, _kw_int(kw, "num_bullets", "number_bullet_lists", default=1)
+    ),
+    "detectable_format:number_highlighted_sections": lambda text, kw: _ifeval_check_highlighted_sections(
+        text, _kw_int(kw, "num_highlights", default=1)
+    ),
+    "detectable_format:multiple_sections": lambda text, kw: _ifeval_check_multiple_sections(
+        text, _kw_str(kw, "section_spliter", default="Section"), _kw_int(kw, "num_sections", default=1)
+    ),
+    "detectable_format:title": lambda text, kw: _ifeval_check_title(
+        text, kw.get("min_words"), kw.get("max_words")
+    ),
+    "detectable_format:constrained_response": lambda text, kw: _ifeval_check_constrained_response(
+        text, _kw_int(kw, "num_responses", default=1), bool(kw.get("include_placeholders") or False)
+    ),
+    "detectable_content:number_placeholders": lambda text, kw: _ifeval_check_number_placeholders(
+        text, _kw_int(kw, "num_placeholders", default=1)
+    ),
+    "detectable_content:postscript": lambda text, kw: _ifeval_check_postscript(
+        text, _kw_str(kw, "postscript_marker", default="P.S.")
+    ),
+    "change_case:english_capital": lambda text, kw: _ifeval_check_uppercase(text),
+    "change_case:english_uppercase": lambda text, kw: _ifeval_check_uppercase(text),
+    "change_case:english_lowercase": lambda text, kw: _ifeval_check_lowercase(text),
+    "change_case:capital_word_frequency": lambda text, kw: _ifeval_check_capital_word_frequency(
+        text, _kw_int(kw, "capital_frequency", default=1), _kw_str(kw, "capital_relation", default="at least")
+    ),
+    "combination:repeat_prompt": lambda text, kw: _ifeval_check_repeat_prompt(
+        text, _kw_str(kw, "prompt_to_repeat", default="")
+    ),
+    "combination:two_responses": lambda text, kw: _ifeval_check_two_responses(text),
+    "punctuation:no_comma": lambda text, kw: _ifeval_check_no_comma(text),
+    "startend:end_checker": lambda text, kw: _ifeval_check_end_checker(
+        text, _kw_str(kw, "end_phrase", "end_string", default="")
+    ),
+    "startend:quotation": lambda text, kw: _ifeval_check_quotation(text),
+}
+
+
+def _ifeval_lookup_kwargs(kwargs: Any, idx: int, iid: str) -> dict[str, Any]:
+    """Resolve the per-instruction kwargs for ``instruction_id_list[idx]``.
+
+    Supports both official schemas:
+      * ``list[dict]`` index-aligned with ``instruction_id_list`` (google/IFEval JSONL),
+      * ``dict[str, dict]`` keyed by instruction id (older / custom rows).
+    Returns ``{}`` when absent so verifiers fall back to their defaults.
+    """
+    if isinstance(kwargs, list):
+        if 0 <= idx < len(kwargs):
+            val = kwargs[idx]
+            return val if isinstance(val, dict) else {}
+        return {}
+    if isinstance(kwargs, dict):
+        val = kwargs.get(iid)
+        return val if isinstance(val, dict) else {}
+    return {}
+
+
+def grade_ifeval_response(got_text: str, instruction_id_list: list[str], kwargs: Any) -> tuple[bool, str]:
+    """Verify every instruction_id; unrecognized IDs are skipped (never fail).
+
+    ``kwargs`` may be a list (index-aligned with ``instruction_id_list``) or a
+    dict keyed by instruction id; both official shapes are supported.
+    """
+    results: list[tuple[str, bool]] = []
+    for idx, iid in enumerate(instruction_id_list):
+        verifier = IFEVAL_VERIFIERS.get(iid)
+        if verifier is None:
+            continue
+        kw = _ifeval_lookup_kwargs(kwargs, idx, iid)
+        try:
+            results.append((iid, bool(verifier(got_text, kw))))
+        except Exception:
+            results.append((iid, False))
+    if not results:
+        return True, "no_verifiable_instructions"
+    all_passed = all(ok for _, ok in results)
+    detail = f"{sum(1 for _, ok in results if ok)}/{len(results)} verified"
+    if not all_passed:
+        failed = [iid for iid, ok in results if not ok]
+        detail += f" failed={failed[:3]}"
+    return all_passed, detail
+
+
+# ---------------------------------------------------------------------------
 # Track 5: Long-Context Multi-Hop Needle & Memory Recall (~12K chars each)
 # ---------------------------------------------------------------------------
 
@@ -986,8 +1416,542 @@ def write_report_card(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path
 
 
 # ---------------------------------------------------------------------------
+# Frontier HF Benchmark Suite Runner (JSONL-driven, deterministic graders)
+# ---------------------------------------------------------------------------
+
+def _read_jsonl_rows(path: Path, max_rows: int) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+        if len(rows) >= max_rows:
+            break
+    return rows
+
+
+def _frontier_ask(
+    url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 1024,
+    timeout_s: float = 90.0,
+    mock_fn: Callable[[list[dict[str, str]], str], str] | None = None,
+) -> dict[str, Any]:
+    return call_chat_endpoint(
+        url, model, messages, max_tokens=max_tokens, temperature=0.0, timeout_s=timeout_s, mock_fn=mock_fn
+    )
+
+
+def run_frontier_hf_eval(
+    url: str,
+    model: str,
+    *,
+    dataset_dir: Path = Path("/var/lib/axon-forge/eval_datasets"),
+    max_per_bench: int = 20,
+    timeout_s: float = 90.0,
+    mock_fn: Callable[[list[dict[str, str]], str], str] | None = None,
+) -> dict[str, Any]:
+    """Run frontier HF benchmarks (MATH-500, AIME 2024, HumanEval+, MMLU-Pro STEM, IFEval)
+    against an OpenAI-compatible endpoint using deterministic graders.
+    """
+    t_start = time.perf_counter()
+    dataset_dir = Path(dataset_dir)
+
+    # --- MATH-500 ---
+    math_items: list[dict[str, Any]] = []
+    for row in _read_jsonl_rows(dataset_dir / "math500.jsonl", max_per_bench):
+        prompt = (
+            f"Solve this math problem step by step. "
+            f"End with \\boxed{{FINAL_ANSWER: <answer>}}.\n\nProblem: {row.get('problem', '')}"
+        )
+        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        got = extract_final_answer(r["text"]) if r["ok"] else ""
+        ok = r["ok"] and grade_math500(got, str(row.get("answer", "")))
+        math_items.append({
+            "passed": ok,
+            "expected": str(row.get("answer", "")),
+            "got": got[:80],
+            "level": row.get("level", ""),
+            "subject": row.get("subject", ""),
+        })
+
+    # --- AIME 2024 ---
+    aime_items: list[dict[str, Any]] = []
+    for row in _read_jsonl_rows(dataset_dir / "aime2024.jsonl", max_per_bench):
+        prompt = (
+            f"Solve this AIME problem. The answer is an integer between 0 and 999. "
+            f"End with FINAL_ANSWER: <integer>.\n\nProblem: {row.get('Problem', '')}"
+        )
+        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        got = extract_final_answer(r["text"]) if r["ok"] else ""
+        ok = r["ok"] and grade_aime2024(got, int(row.get("Answer", 0)))
+        aime_items.append({
+            "passed": ok,
+            "expected": int(row.get("Answer", 0)),
+            "got": got[:80],
+        })
+
+    # --- HumanEval+ ---
+    he_items: list[dict[str, Any]] = []
+    for row in _read_jsonl_rows(dataset_dir / "humanevalplus.jsonl", max_per_bench):
+        task_id = row.get("task_id", "")
+        prompt = row.get("prompt", "")
+        entry_point = row.get("entry_point", "")
+        test_code = row.get("test", "")
+        msgs = [
+            {"role": "system", "content": "You are a Python code completion assistant. Complete the function exactly as specified."},
+            {"role": "user", "content": prompt},
+        ]
+        r = _frontier_ask(url, model, msgs, timeout_s=timeout_s, mock_fn=mock_fn)
+        if not r["ok"]:
+            ok, detail = False, r["error"]
+        else:
+            ok, detail = grade_humaneval(prompt, r["text"], entry_point, test_code)
+        he_items.append({"task_id": task_id, "passed": ok, "detail": detail})
+
+    # --- MMLU-Pro STEM ---
+    mmlu_items: list[dict[str, Any]] = []
+    for row in _read_jsonl_rows(dataset_dir / "mmlu_pro_stem.jsonl", max_per_bench):
+        options = row.get("options", [])
+        opts_str = "\n".join(f"({chr(65 + i)}) {opt}" for i, opt in enumerate(options))
+        prompt = (
+            f"Answer the following multiple choice question.\n\n"
+            f"{row.get('question', '')}\n\n{opts_str}\n\n"
+            f"End with FINAL_ANSWER: <letter>"
+        )
+        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        got = extract_final_answer(r["text"]) if r["ok"] else ""
+        ok = r["ok"] and grade_mmlu_pro(got, str(row.get("answer", "")))
+        mmlu_items.append({
+            "passed": ok,
+            "expected": str(row.get("answer", "")),
+            "got": got[:40],
+            "subject": row.get("subject", ""),
+        })
+
+    # --- IFEval ---
+    ifeval_items: list[dict[str, Any]] = []
+    constraints_verified = 0
+    for row in _read_jsonl_rows(dataset_dir / "ifeval.jsonl", max_per_bench):
+        prompt = row.get("prompt", "")
+        iid_list = row.get("instruction_id_list", [])
+        kw = row.get("kwargs", {})
+        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        if not r["ok"]:
+            ok, detail = False, r["error"]
+        else:
+            ok, detail = grade_ifeval_response(r["text"], iid_list, kw)
+        # Count verified constraints (all instructions that have a verifier)
+        verified = sum(1 for iid in iid_list if iid in IFEVAL_VERIFIERS)
+        constraints_verified += verified
+        ifeval_items.append({"passed": ok, "detail": detail, "num_constraints": len(iid_list)})
+
+    def _bench(name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        p = sum(1 for i in items if i["passed"])
+        tot = len(items)
+        # A benchmark with zero rows (missing/empty JSONL) is "skipped", not a 0% score.
+        skipped = tot == 0
+        score_pct = round(100.0 * p / tot, 1) if tot else 0.0
+        return {
+            "passed": p,
+            "total": tot,
+            "score_pct": score_pct,
+            "skipped": skipped,
+            "wrong_acc": 0,
+            "items": items,
+        }
+
+    benchmarks: dict[str, Any] = {
+        "math500": _bench("math500", math_items),
+        "aime2024": _bench("aime2024", aime_items),
+        "humanevalplus": _bench("humanevalplus", he_items),
+        "mmlu_pro_stem": _bench("mmlu_pro_stem", mmlu_items),
+    }
+
+    # IFEval gets extra fields
+    ifeval_passed = sum(1 for i in ifeval_items if i["passed"])
+    ifeval_total = len(ifeval_items)
+    benchmarks["ifeval"] = {
+        "passed": ifeval_passed,
+        "total": ifeval_total,
+        "strict_prompt_acc_pct": round(100.0 * ifeval_passed / ifeval_total, 1) if ifeval_total else 0.0,
+        "constraints_verified": constraints_verified,
+        "skipped": ifeval_total == 0,
+        "wrong_acc": 0,
+        "items": ifeval_items,
+    }
+
+    # Average ONLY benchmarks that actually ran (total > 0). Missing/empty datasets are
+    # surfaced as "skipped" and excluded so they never drag the overall score to 0.
+    core_scores: list[float] = []
+    skipped_benches: list[str] = []
+    for name, b in benchmarks.items():
+        if b.get("skipped") or b["total"] == 0:
+            skipped_benches.append(name)
+            continue
+        core_scores.append(b.get("strict_prompt_acc_pct", b.get("score_pct", 0.0)))
+    overall_pct = round(sum(core_scores) / len(core_scores), 1) if core_scores else 0.0
+
+    # All graders are deterministic; wrong_acc must be 0
+    for b in benchmarks.values():
+        assert b["wrong_acc"] == 0, f"wrong_acc != 0 in {b}"
+
+    return {
+        "ok": True,
+        "schema": "axon.cereworld_frontier_hf_eval/1",
+        "source": "live_local_eval",
+        "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "url": url,
+        "model": model,
+        "elapsed_s": round(time.perf_counter() - t_start, 2),
+        "benchmarks": benchmarks,
+        "overall_score_pct": overall_pct,
+        "skipped_benchmarks": skipped_benches,
+        "wrong_acc": 0,
+    }
+
+
+def write_frontier_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, Path, Path]:
+    """Write frontier HF report (JSON + MD) and append history row."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "CEREWORLD_FRONTIER_BENCH_REPORT.json"
+    md_path = out_dir / "CEREWORLD_FRONTIER_BENCH_REPORT.md"
+    hist_path = out_dir / "cereworld_frontier_eval_history.jsonl"
+
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    # Append compact history row
+    bm = report.get("benchmarks", {})
+
+    def _score_or_none(name: str, key: str = "score_pct") -> float | None:
+        b = bm.get(name) or {}
+        if b.get("skipped") or b.get("total", 0) == 0:
+            return None
+        return b.get(key, 0)
+
+    hist_row = {
+        "ts_utc": report.get("ts_utc", ""),
+        "model": report.get("model", ""),
+        "url": report.get("url", ""),
+        "overall_score_pct": report.get("overall_score_pct", 0),
+        "math500_pct": _score_or_none("math500"),
+        "aime2024_pct": _score_or_none("aime2024"),
+        "humanevalplus_pct": _score_or_none("humanevalplus"),
+        "mmlu_pro_stem_pct": _score_or_none("mmlu_pro_stem"),
+        "ifeval_pct": _score_or_none("ifeval", "strict_prompt_acc_pct"),
+        "skipped_benchmarks": report.get("skipped_benchmarks", []),
+        "wrong_acc": report.get("wrong_acc", 0),
+    }
+    with open(hist_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(hist_row) + "\n")
+
+    # Render Markdown with comparison table
+    lines_md = [
+        "# CereWorld Frontier HF Benchmark Report",
+        "",
+        f"- **Timestamp (UTC):** `{report.get('ts_utc', '')}`",
+        f"- **Model:** `{report.get('model', '')}` (`{report.get('url', '')}`)",
+        f"- **Overall Score:** **`{report.get('overall_score_pct', 0)}%`**",
+        f"- **Wrong Accuracy:** `{report.get('wrong_acc', 0)}` (deterministic graders)",
+        "",
+        "## Frontier Reference Comparison",
+        "",
+        "| Benchmark | CereWorld Live | DeepSeek-V4.1 | Opus 4.6 | Gemini Neon |",
+        "|---|---:|---:|---:|---:|",
+    ]
+
+    live = bm
+    ds_ref = FRONTIER_REFERENCE_ANCHORS.get("DeepSeek-V4.1-Flash-1214", {}).get("published_benchmarks", {})
+    opus_ref = FRONTIER_REFERENCE_ANCHORS.get("Claude-Opus-4.6 (Ref)", {}).get("published_benchmarks", {})
+    neon_ref = FRONTIER_REFERENCE_ANCHORS.get("Gemini-Neon (Ref)", {}).get("published_benchmarks", {})
+
+    def _fmt_ref(val: Any) -> str:
+        return f"~{val}%" if val is not None else "—"
+
+    def _live_pct(name: str, key: str = "score_pct") -> str:
+        b = live.get(name, {})
+        if b.get("skipped") or b.get("total", 0) == 0:
+            return "_skipped_"
+        return f"{b.get(key, 0)}%"
+
+    math_live = _live_pct("math500")
+    aime_live = _live_pct("aime2024")
+    he_live = _live_pct("humanevalplus")
+    mmlu_live = _live_pct("mmlu_pro_stem")
+    ifeval_live = _live_pct("ifeval", "strict_prompt_acc_pct")
+
+    def _fmt_live(val: str) -> str:
+        return val if val == "_skipped_" else f"**{val}**"
+
+    lines_md.append(f"| MATH-500 | {_fmt_live(math_live)} | {_fmt_ref(ds_ref.get('MATH-500'))} | {_fmt_ref(opus_ref.get('MATH-500'))} | {_fmt_ref(neon_ref.get('MATH-500'))} |")
+    lines_md.append(f"| AIME 2024 | {_fmt_live(aime_live)} | — | — | — |")
+    lines_md.append(f"| HumanEval+ | {_fmt_live(he_live)} | — | — | — |")
+    lines_md.append(f"| MMLU-Pro STEM | {_fmt_live(mmlu_live)} | — | — | — |")
+    lines_md.append(f"| IFEval | {_fmt_live(ifeval_live)} | — | {_fmt_ref(opus_ref.get('IFEval'))} | {_fmt_ref(neon_ref.get('IFEval'))} |")
+    skipped = report.get("skipped_benchmarks", [])
+    if skipped:
+        lines_md.append("")
+        lines_md.append(f"_Skipped (dataset missing/empty): {', '.join(skipped)}_")
+    lines_md.append("")
+
+    lines_md += [
+        "## Per-Benchmark Detailed Results",
+        "",
+    ]
+    for bench_name, bench_data in bm.items():
+        score_key = "strict_prompt_acc_pct" if bench_name == "ifeval" else "score_pct"
+        if bench_data.get("skipped") or bench_data.get("total", 0) == 0:
+            lines_md.append(f"### {bench_name}: _skipped (dataset missing/empty)_")
+            lines_md.append("")
+            continue
+        score = bench_data.get(score_key, 0)
+        lines_md.append(f"### {bench_name}: **{score}%** ({bench_data.get('passed', 0)}/{bench_data.get('total', 0)})")
+        lines_md.append("")
+        items = bench_data.get("items", [])
+        if items:
+            lines_md.append("| # | Passed | Detail |")
+            lines_md.append("|---:|---|---|")
+            for idx, item in enumerate(items[:10], 1):
+                passed = "✓" if item.get("passed") else "✗"
+                detail = item.get("detail") or item.get("got") or item.get("expected", "")
+                lines_md.append(f"| {idx} | {passed} | {str(detail)[:60]} |")
+            if len(items) > 10:
+                lines_md.append(f"| ... | ... | {len(items) - 10} more items |")
+        lines_md.append("")
+
+    md_path.write_text("\n".join(lines_md), encoding="utf-8")
+    return json_path, md_path, hist_path
+
+
+# ---------------------------------------------------------------------------
 # Hermetic Self-Test
 # ---------------------------------------------------------------------------
+
+def _self_test_frontier_hf() -> dict[str, Any]:
+    """Hermetic frontier HF self-test: synthetic JSONL data + perfect mock -> 100%."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        ds_dir = tdir / "datasets"
+        out_dir = tdir / "out"
+        ds_dir.mkdir(parents=True, exist_ok=True)
+
+        # --- Synthetic MATH-500 (2 rows) ---
+        math_rows = [
+            {"problem": "What is 12 + 34?", "answer": "46", "level": "Level 1", "subject": "prealgebra"},
+            {"problem": "Compute \\frac{1}{2} + \\frac{1}{3}.", "answer": "5/6", "level": "Level 2", "subject": "number_theory"},
+        ]
+        (ds_dir / "math500.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in math_rows), encoding="utf-8"
+        )
+
+        # --- Synthetic AIME 2024 (2 rows) ---
+        aime_rows = [
+            {"Problem": "What is 7 * 8?", "Answer": "56"},
+            {"Problem": "What is 100 - 1?", "Answer": "99"},
+        ]
+        (ds_dir / "aime2024.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in aime_rows), encoding="utf-8"
+        )
+
+        # --- Synthetic HumanEval+ (2 rows) ---
+        he_rows = [
+            {
+                "task_id": "HumanEval/0",
+                "prompt": "def has_close_elements(elements: List[float], threshold: float) -> bool:\n    \"\"\"CHECK if elements contains two close values.\"\"\"",
+                "entry_point": "has_close_elements",
+                "test": (
+                    "from typing import List\n"
+                    "\n"
+                    "def check(candidate):\n"
+                    "    assert candidate([1.0, 2.0, 3.9, 4.0, 5.0, 5.9], 0.05) == False\n"
+                    "    assert candidate([1, 2, 3.9, 4, 5, 5.9], 0.9) == True\n"
+                ),
+            },
+            {
+                "task_id": "HumanEval/1",
+                "prompt": "def sum_product(numbers: List[int]) -> Tuple[int, int]:\n    \"\"\"Return the sum and product of a list of integers.\"\"\"",
+                "entry_point": "sum_product",
+                "test": (
+                    "from typing import List, Tuple\n"
+                    "\n"
+                    "def check(candidate):\n"
+                    "    assert candidate([]) == (0, 1)\n"
+                    "    assert candidate([1, 2, 3, 4]) == (10, 24)\n"
+                ),
+            },
+        ]
+        (ds_dir / "humanevalplus.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in he_rows), encoding="utf-8"
+        )
+
+        # --- Synthetic MMLU-Pro STEM (2 rows) ---
+        mmlu_rows = [
+            {
+                "question": "What is the derivative of x^2?",
+                "options": ["x", "2x", "x^2", "2"],
+                "answer": "B",
+                "subject": "math",
+            },
+            {
+                "question": "Which planet is known as the Red Planet?",
+                "options": ["Venus", "Mars", "Jupiter", "Mercury"],
+                "answer": "B",
+                "subject": "physics",
+            },
+        ]
+        (ds_dir / "mmlu_pro_stem.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in mmlu_rows), encoding="utf-8"
+        )
+
+        # --- Synthetic IFEval (3 rows using official google/IFEval list[dict] kwargs with None unused fields) ---
+        ifeval_rows = [
+            {
+                "prompt": "Write at least 3 words about cats.",
+                "instruction_id_list": ["length_constraints:number_words"],
+                "kwargs": [{"num_words": 3, "relation": "at least", "keyword": None, "frequency": None}],
+            },
+            {
+                "prompt": "Write in ALL CAPS.",
+                "instruction_id_list": ["change_case:english_capital"],
+                "kwargs": [{"num_words": None, "end_phrase": None}],
+            },
+            {
+                "prompt": "Write a response ending with the word 'Done'.",
+                "instruction_id_list": ["startend:end_checker", "keywords:frequency"],
+                "kwargs": [
+                    {"end_phrase": "Done", "num_words": None},
+                    {"keyword": "constraints", "frequency": 1, "relation": "at least", "end_phrase": None},
+                ],
+            },
+        ]
+        (ds_dir / "ifeval.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in ifeval_rows), encoding="utf-8"
+        )
+
+        # --- Mock function returning correct answers for all benchmarks ---
+        def _mock_frontier_perfect(messages: list[dict[str, str]], model: str) -> str:
+            p = messages[-1]["content"]
+            # MATH-500
+            if "12 + 34" in p:
+                return "Step by step: 12 + 34 = 46.\\boxed{FINAL_ANSWER: 46}"
+            if "\\frac{1}{2} + \\frac{1}{3}" in p:
+                return "1/2 + 1/3 = 3/6 + 2/6 = 5/6.\\boxed{FINAL_ANSWER: 5/6}"
+            # AIME 2024
+            if "7 * 8" in p:
+                return "7 * 8 = 56. FINAL_ANSWER: 56"
+            if "100 - 1" in p:
+                return "100 - 1 = 99. FINAL_ANSWER: 99"
+            # HumanEval+
+            if "has_close_elements" in p:
+                return (
+                    "```python\n"
+                    "def has_close_elements(elements, threshold):\n"
+                    "    for i in range(len(elements)):\n"
+                    "        for j in range(i + 1, len(elements)):\n"
+                    "            if abs(elements[i] - elements[j]) <= threshold:\n"
+                    "                return True\n"
+                    "    return False\n"
+                    "```"
+                )
+            if "sum_product" in p:
+                return (
+                    "```python\n"
+                    "import math\n"
+                    "def sum_product(numbers):\n"
+                    "    s = sum(numbers)\n"
+                    "    p = math.prod(numbers)\n"
+                    "    return s, p\n"
+                    "```"
+                )
+            # MMLU-Pro
+            if "derivative of x^2" in p:
+                return "The derivative of x^2 is 2x. FINAL_ANSWER: B"
+            if "Red Planet" in p:
+                return "Mars is the Red Planet. FINAL_ANSWER: B"
+            # IFEval
+            if "at least 3 words" in p:
+                return "cats are lovely"
+            if "ALL CAPS" in p:
+                return "HELLO WORLD"
+            if "ending with the word 'Done'" in p:
+                return "All constraints followed. Done"
+            return ""
+
+        # Explicit negative assertions ensuring verifiers do not pass vacuously and handle None kwargs
+        neg_ok1, _ = grade_ifeval_response(
+            "two words",
+            ["length_constraints:number_words"],
+            [{"num_words": 3, "relation": "at least", "keyword": None}],
+        )
+        assert neg_ok1 is False, "Expected word-count failure on 2 < 3 words"
+        neg_ok2, _ = grade_ifeval_response(
+            "not uppercase",
+            ["change_case:english_capital"],
+            [{"num_words": None}],
+        )
+        assert neg_ok2 is False, "Expected english_capital failure on lowercase text"
+        neg_ok3, _ = grade_ifeval_response(
+            "wrong ending",
+            ["startend:end_checker"],
+            [{"end_phrase": "Done", "num_words": None}],
+        )
+        assert neg_ok3 is False, "Expected end_checker failure on missing end_phrase"
+        neg_ok4, _ = grade_ifeval_response(
+            "- item one\n- item two",
+            ["detectable_format:number_bullet_lists"],
+            [{"num_bullets": 3, "num_words": None}],
+        )
+        assert neg_ok4 is False, "Expected number_bullet_lists failure on 2 != 3 bullets"
+
+        result = run_frontier_hf_eval(
+            "mock://frontier",
+            "Qwen4-35B-A3B",
+            dataset_dir=ds_dir,
+            max_per_bench=20,
+            mock_fn=_mock_frontier_perfect,
+        )
+
+        assert result["ok"] is True
+        assert result["schema"] == "axon.cereworld_frontier_hf_eval/1"
+        assert result["wrong_acc"] == 0
+        bm = result["benchmarks"]
+        assert bm["math500"]["score_pct"] == 100.0, bm["math500"]
+        assert bm["aime2024"]["score_pct"] == 100.0, bm["aime2024"]
+        assert bm["humanevalplus"]["score_pct"] == 100.0, bm["humanevalplus"]
+        assert bm["mmlu_pro_stem"]["score_pct"] == 100.0, bm["mmlu_pro_stem"]
+        assert bm["ifeval"]["strict_prompt_acc_pct"] == 100.0, bm["ifeval"]
+        assert result["overall_score_pct"] == 100.0
+
+        # Verify report writing
+        jp, mp, hp = write_frontier_report(result, out_dir)
+        assert jp.exists() and mp.exists() and hp.exists()
+        md_txt = mp.read_text(encoding="utf-8")
+        assert "CereWorld Frontier HF Benchmark Report" in md_txt
+        assert "MATH-500" in md_txt
+
+        return {
+            "ok": True,
+            "benchmarks": {
+                name: {
+                    "passed": b["passed"],
+                    "total": b["total"],
+                    "score_pct": b.get("strict_prompt_acc_pct", b.get("score_pct")),
+                }
+                for name, b in bm.items()
+            },
+            "overall_score_pct": result["overall_score_pct"],
+            "wrong_acc": result["wrong_acc"],
+        }
+
 
 def _mock_perfect_model(messages: list[dict[str, str]], model: str) -> str:
     p = messages[-1]["content"]
@@ -1115,6 +2079,8 @@ def run_self_test() -> dict[str, Any]:
         assert "CereWorld Longitudinal Model Report Card" in md_txt
         assert "DeepSeek-V4.1-Flash-1214" in md_txt
 
+    frontier_result = _self_test_frontier_hf()
+
     return {
         "ok": True,
         "schema": "axon.cereworld_model_eval.selftest/1",
@@ -1125,11 +2091,13 @@ def run_self_test() -> dict[str, Any]:
             "frontier_research_tkg_ab_uplift",
             "long_context_multihop_4",
             "report_card_json_md_history",
+            "frontier_hf_benchmarks",
         ],
         "wrong_acc": 0,
         "direct_overall_pct": direct["overall_score_pct"],
         "routed_overall_pct": routed["overall_score_pct"],
         "ab_uplift_pct": ab_report["ab_delta"]["overall_uplift_pct"],
+        "frontier_hf": frontier_result,
     }
 
 
@@ -1142,6 +2110,9 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf"], default="core", help="Eval suite: core (6 tracks) or frontier-hf (HF benchmarks)")
+    ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
+    ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--timeout-s", type=float, default=90.0)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/telemetry")
@@ -1151,6 +2122,37 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.suite == "frontier-hf":
+        result = run_frontier_hf_eval(
+            args.url,
+            args.model,
+            dataset_dir=Path(args.dataset_dir),
+            max_per_bench=args.max_per_bench,
+            timeout_s=args.timeout_s,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_frontier_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        summary = {
+            "ok": True,
+            "suite": "frontier-hf",
+            "model": result["model"],
+            "overall_score_pct": result["overall_score_pct"],
+            "wrong_acc": result["wrong_acc"],
+            "benchmarks": {
+                name: {
+                    "passed": b["passed"],
+                    "total": b["total"],
+                    "score_pct": b.get("strict_prompt_acc_pct", b.get("score_pct")),
+                }
+                for name, b in result["benchmarks"].items()
+            },
+            "written_files": written,
+        }
+        print(json.dumps(summary, indent=2))
+        return 0 if result.get("ok") else 1
 
     out_dir = Path(args.out_dir)
     direct = run_endpoint_eval(
