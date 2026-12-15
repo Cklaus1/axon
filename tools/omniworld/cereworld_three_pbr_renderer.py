@@ -1334,6 +1334,26 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     targetHolder.userData.dodgeAction = dodgeAction;
     if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
     else { idleAction.play(); targetHolder.userData.isWalking = false; }
+  } else {
+    // Fix Wave E1: T-pose elimination — GLB has zero baked clips (e.g. torque_tuner_npc.glb in
+    // sunset_speedway). Raw rigs mount frozen in T-pose; relax arm/shoulder bones to a natural
+    // resting pose and register a subtle idle breathing sway so ZERO NPCs ever stand in T-pose.
+    const dropL = 1.15;
+    const restBones = [];
+    model.traverse((o) => {
+      const nm = String((o && o.name) || '');
+      if (/arm|shoulder/i.test(nm) && /left|right|l_|r_| l| r/i.test(nm)) {
+        const side = /left|l_| l/i.test(nm) ? 1 : -1;
+        o.rotation.z = side * dropL;
+        o.rotation.x = 0.06;
+        restBones.push({ bone: o, baseX: o.rotation.x, baseZ: o.rotation.z, phase: restBones.length * 0.9 });
+      }
+    });
+    if (restBones.length) {
+      targetHolder.userData.idleSway = { t: Math.random() * 6.28, bones: restBones };
+      if (!window._cereIdleSwayHolders) window._cereIdleSwayHolders = [];
+      if (!window._cereIdleSwayHolders.includes(targetHolder)) window._cereIdleSwayHolders.push(targetHolder);
+    }
   }
 }
 
@@ -7281,6 +7301,19 @@ function animate(now){
   // Update all skeletal AnimationMixers (Hero, Aurelia, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);
 
+  // Fix Wave E1: subtle idle breathing sway for GLB mounts without baked animations (anti T-pose).
+  if (window._cereIdleSwayHolders) {
+    for (const holder of window._cereIdleSwayHolders) {
+      const sw = holder && holder.userData && holder.userData.idleSway;
+      if (!sw) continue;
+      sw.t += dt;
+      for (const rb of sw.bones) {
+        rb.bone.rotation.z = rb.baseZ + Math.sin(sw.t * 1.4 + rb.phase) * 0.028;
+        rb.bone.rotation.x = rb.baseX + Math.sin(sw.t * 1.9 + rb.phase) * 0.018;
+      }
+    }
+  }
+
   // Wave 25B: Expressive living Guardian spell-weaving idle for Aurelia + orbiting arcane orbs (never static!)
   {
     const mdx = playerX - melActor.x, mdz = playerZ - melActor.z;
@@ -10996,6 +11029,79 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         }
       };
     }
+  } catch(e){}
+
+  // ==================== Fix Wave E1 — Per-World Zone Label, Weather Formatting & HUD Contrast ====================
+  try {
+    // (2a) Localize the #zoneSel first option to the active world's authentic arrival landmark
+    var _arrivalLandmarks = {
+      aethergate_frontier: 'Sanctum',
+      neon_harbor: 'Harbor Pier',
+      zen_sanctuary: 'Pagoda Garden',
+      sunset_speedway: 'Pit Lane',
+      sunken_catacombs: 'Crypt Gate',
+      taste_arena: 'Main Stage',
+      founders_campus: 'Waterfront Plaza',
+      chat_sandbox: 'Fireside Lounge'
+    };
+    var _label = _arrivalLandmarks[wid] || _arrivalLandmarks.aethergate_frontier;
+    var _applyZoneLabel = function(){
+      try {
+        var sel = document.getElementById('zoneSel');
+        if (sel && sel.options && sel.options.length) {
+          sel.options[0].textContent = _label;
+        }
+      } catch(e){}
+    };
+    _applyZoneLabel();
+    if (typeof MutationObserver === 'function') {
+      try {
+        var _zo = new MutationObserver(_applyZoneLabel);
+        _zo.observe(document.body, { childList: true, subtree: true });
+        setTimeout(function(){ try { _zo.disconnect(); } catch(e){} }, 30000);
+      } catch(e){}
+    }
+
+    // (2b) Pretty-format raw snake_case weather labels ('petals_ash' -> 'Petals & Ash') in the HUD
+    var _fmtWeather = function(s){
+      var t = String(s == null ? '' : s).trim();
+      if (!t) return t;
+      t = t.replace(/_/g, ' ').replace(/\s+/g, ' ');
+      t = t.replace(/\bpetals ash\b/i, 'Petals & Ash');
+      t = t.replace(/\b([a-z])/g, function(m){ return m.toUpperCase(); });
+      t = t.replace(/\b(of|the|a|an|and)\b/g, function(m){ return m.toLowerCase(); });
+      return t;
+    };
+    var _applyWeatherFormat = function(){
+      try {
+        var nodes = document.querySelectorAll('#hudStatus, #hudWeather, #weatherLabel, .hudStatus, .weather-label, [data-weather]');
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          var raw = el.textContent || '';
+          var pretty = _fmtWeather(raw);
+          if (pretty && pretty !== raw) el.textContent = pretty;
+        }
+      } catch(e){}
+    };
+    _applyWeatherFormat();
+    setInterval(_applyWeatherFormat, 2500);
+
+    // (3) High-contrast frosted scrims for bottom-left HUD bars & top-right quest cards
+    //     (legibility over bright stone/water/sand in zen_sanctuary, sunset_speedway, taste_arena)
+    var _contrastCss = ''
+      + '#hudStatus, .hudStatus, .hud-status-bar, #hudBars, .hud-bars'
+      + ', #questCard, .quest-card, #questPanel, .quest-panel, #questHud, .quest-card-top'
+      + ', #cereQuestCard, .cere-quest-card'
+      + '{ background: rgba(8,14,26,0.88) !important; color: #f8fafc !important;'
+      + '  border: 1px solid rgba(255,255,255,0.18) !important;'
+      + '  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);'
+      + '  border-radius: 10px; text-shadow: 0 1px 2px rgba(0,0,0,0.6); }';
+    try {
+      var _st = document.createElement('style');
+      _st.id = 'cereE1HudContrast';
+      _st.textContent = _contrastCss;
+      document.head.appendChild(_st);
+    } catch(e){}
   } catch(e){}
 })();
 """
