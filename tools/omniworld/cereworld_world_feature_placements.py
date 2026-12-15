@@ -762,8 +762,193 @@ def run_gate50_audit(
         "wall_s": round(time.perf_counter() - t0, 3),
         "worlds_count": len(worlds),
         "overall_dim67_8world_placement_mel_council_100": mean_score,
-        "min_dim67_100": min(v["dim67_8world_placement_mel_council"] for v in per_world.values()),
-        "gate_pass": all(v["gate_pass"] for v in per_world.values()),
+        "min_dim67_100": min((v["dim67_8world_placement_mel_council"] for v in per_world.values()), default=0.0),
+        "gate_pass": bool(per_world) and all(v["gate_pass"] for v in per_world.values()),
+        "per_world": per_world,
+        "honest_gaps": global_gaps[:25],
+    }
+
+
+AAA_PLACED_FEATURE_DEPTH_TARGETS: dict[str, dict[str, Any]] = {
+    "walkable_interiors": {
+        "aaa_floor": 8,
+        "blockbuster_target": 16,
+        "aaa_reference": "BG3 Act / Witcher 3 town / Cyberpunk district furnished walk-in interiors",
+    },
+    "shatterables": {
+        "aaa_floor": 30,
+        "blockbuster_target": 50,
+        "aaa_reference": "Forza Horizon 5 XP boards (~18/biome) + Elden Ring/BG3 crate & urn clusters",
+    },
+    "mutation_landmarks": {
+        "aaa_floor": 3,
+        "blockbuster_target": 5,
+        "aaa_reference": "Fortnite/Helldivers 2/BG3: 1 central mega-landmark + 2 regional Act shifts",
+    },
+    "traversal_anchors": {
+        "aaa_floor": 12,
+        "blockbuster_target": 16,
+        "aaa_reference": "Ghost of Tsushima shrines (~16) / WoW Skyriding glyphs (~12/zone) / Forza PR stunts",
+    },
+    "minigame_stations": {
+        "aaa_floor": 3,
+        "blockbuster_target": 5,
+        "aaa_reference": "RDR2 Poker/Dominoes/Fillet/Fishing / Ghost of Tsushima Bamboo+Haiku+Springs / Witcher 3",
+    },
+    "workshop_turntables": {
+        "aaa_floor": 2,
+        "blockbuster_target": 4,
+        "aaa_reference": "RDR2 Gunsmith+Trapper / Forza Paint+Tune / MH Wilds Smithy+Layered",
+    },
+    "dungeon_boss_portals": {
+        "aaa_floor": 3,
+        "blockbuster_target": 6,
+        "aaa_reference": "Elden Ring Legacy+Mini-Dungeons / Genshin Domains+Weekly Boss / WoW zone dungeons",
+    },
+    "commerce_social_kiosks": {
+        "aaa_floor": 4,
+        "blockbuster_target": 6,
+        "aaa_reference": "WoW / GTA Online / Genshin hub: Auction + Guild Hall + Housing Portal + Mail/Trade Post",
+    },
+    "ecology_herd_spawns": {
+        "aaa_floor": 6,
+        "blockbuster_target": 10,
+        "aaa_reference": "MH Wilds / RDR2 multi-species prey, apex predators, endemic rare & turf squads",
+    },
+    "async_signposts": {
+        "aaa_floor": 12,
+        "blockbuster_target": 20,
+        "aaa_reference": "Elden Ring floor messages/bloodstains + Forza Ghost Laps/Drivatars",
+    },
+    "companion_roster": {
+        "aaa_floor": 4,
+        "blockbuster_target": 8,
+        "aaa_reference": "BG3 origin camp roster / MH Wilds support hunters with approval & banter arcs",
+    },
+    "cold_open_and_sdk_terminals": {
+        "aaa_floor": 3,
+        "blockbuster_target": 5,
+        "aaa_reference": "Forza EventLab + Fortnite UEFN: 1 Peak Cold Open + >=2 Creator SDK/World Lab terminals",
+    },
+    "bespoke_quests": {
+        "aaa_floor": 20,
+        "blockbuster_target": 40,
+        "aaa_reference": "Witcher 3 (~40/region) / Cyberpunk (~30/district) / Genshin (~25/nation)",
+    },
+    "bespoke_items": {
+        "aaa_floor": 25,
+        "blockbuster_target": 50,
+        "aaa_reference": "Elden Ring / MH Wilds / WoW regional loot, weapons, gear & transmog pool",
+    },
+}
+
+
+def _count_entry(val: Any) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, list):
+        return len(val)
+    if isinstance(val, dict):
+        return 1 if val else 0
+    return 0
+
+
+def count_world_feature_depth(world_id: str) -> dict[str, int]:
+    """Count actual placed feature & bespoke content depth across all 14 AAA dimensions."""
+    m = get_world_feature_placement(world_id)
+    mut_count = _count_entry(m.get("mutation_landmarks")) or _count_entry(m.get("mutation_landmark"))
+    mg_count = _count_entry(m.get("minigame_stations")) or _count_entry(m.get("minigame_station"))
+    ws_count = _count_entry(m.get("workshop_turntables")) or _count_entry(m.get("workshop_turntable"))
+    port_count = _count_entry(m.get("dungeon_boss_portals")) or _count_entry(m.get("dungeon_boss_portal"))
+
+    # Companions: support either single companion_camp or multiple companion_camps
+    comp_total = 0
+    if isinstance(m.get("companion_camps"), list):
+        for c in m["companion_camps"]:
+            comp_total += len((c or {}).get("companions") or [])
+    elif isinstance(m.get("companion_camp"), dict):
+        comp_total = len(m["companion_camp"].get("companions") or [])
+
+    # Cold open beacon(s) + creator SDK terminal(s)
+    cob_total = 0
+    cob = m.get("cold_open_beacon")
+    if isinstance(cob, dict) and cob:
+        cob_total += 1
+        if isinstance(cob.get("creator_sdk_terminals"), list):
+            cob_total += len(cob["creator_sdk_terminals"])
+        elif isinstance(cob.get("creator_sdk_terminal"), dict) and cob["creator_sdk_terminal"]:
+            cob_total += 1
+    if isinstance(m.get("creator_sdk_terminals"), list):
+        cob_total += len(m["creator_sdk_terminals"])
+
+    return {
+        "walkable_interiors": _count_entry(m.get("walkable_interiors")),
+        "shatterables": _count_entry(m.get("shatterables")),
+        "mutation_landmarks": mut_count,
+        "traversal_anchors": _count_entry(m.get("traversal_anchors")),
+        "minigame_stations": mg_count,
+        "workshop_turntables": ws_count,
+        "dungeon_boss_portals": port_count,
+        "commerce_social_kiosks": _count_entry(m.get("commerce_social_kiosks")),
+        "ecology_herd_spawns": _count_entry(m.get("ecology_herd_spawns")),
+        "async_signposts": _count_entry(m.get("async_signposts")),
+        "companion_roster": comp_total,
+        "cold_open_and_sdk_terminals": cob_total,
+        "bespoke_quests": _count_entry(m.get("bespoke_quests")),
+        "bespoke_items": _count_entry(m.get("bespoke_items")),
+    }
+
+
+def run_gate51_audit(worlds: tuple[str, ...] = ALL_8_WORLDS) -> dict[str, Any]:
+    """Gate 51 (Dim 68): Honest AAA Placed-Feature Content Depth Benchmark across all 14 categories."""
+    t0 = time.perf_counter()
+    per_world: dict[str, Any] = {}
+    global_gaps: list[str] = []
+
+    for wid in worlds:
+        counts = count_world_feature_depth(wid) if wid in WORLD_FEATURE_PLACEMENTS else {k: 0 for k in AAA_PLACED_FEATURE_DEPTH_TARGETS}
+        ratios: list[float] = []
+        deficits: dict[str, dict[str, int]] = {}
+        wgaps: list[str] = []
+        all_floor_met = True
+
+        for k, spec in AAA_PLACED_FEATURE_DEPTH_TARGETS.items():
+            actual = int(counts.get(k, 0))
+            floor = int(spec["aaa_floor"])
+            target = int(spec["blockbuster_target"])
+            ratios.append(min(1.0, actual / max(1, floor)))
+            if actual < floor:
+                all_floor_met = False
+                missing = floor - actual
+                deficits[k] = {"actual": actual, "aaa_floor": floor, "blockbuster_target": target, "missing": missing}
+                wgaps.append(f"depth_deficit:{wid}:{k}={actual}/{floor} (need +{missing})")
+
+        score = round(100.0 * sum(ratios) / max(1, len(ratios)), 1)
+        per_world[wid] = {
+            "dim68_aaa_placed_feature_content_depth": score,
+            "actual_counts": counts,
+            "deficits": deficits,
+            "categories_meeting_aaa_floor": len(AAA_PLACED_FEATURE_DEPTH_TARGETS) - len(deficits),
+            "categories_total": len(AAA_PLACED_FEATURE_DEPTH_TARGETS),
+            "gate_pass": bool(score >= 90.0 and all_floor_met),
+            "honest_gaps": wgaps,
+        }
+        global_gaps.extend(wgaps[:4])
+
+    mean_score = round(
+        sum(v["dim68_aaa_placed_feature_content_depth"] for v in per_world.values()) / max(1, len(per_world)), 1
+    )
+    return {
+        "schema": "cereworld.worldbench_gate51.v44",
+        "gate": 51,
+        "name": "aaa_placed_feature_content_depth_v44",
+        "ts_utc": _utc_now(),
+        "wall_s": round(time.perf_counter() - t0, 3),
+        "worlds_count": len(worlds),
+        "aaa_targets": AAA_PLACED_FEATURE_DEPTH_TARGETS,
+        "overall_dim68_placed_feature_depth_100": mean_score,
+        "min_dim68_100": min((v["dim68_aaa_placed_feature_content_depth"] for v in per_world.values()), default=0.0),
+        "gate_pass": bool(per_world) and all(v["gate_pass"] for v in per_world.values()),
         "per_world": per_world,
         "honest_gaps": global_gaps[:25],
     }
@@ -794,7 +979,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld 8-World Feature Placement & Content Manifests")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--audit", action="store_true")
+    ap.add_argument("--audit-gate51", action="store_true")
     args = ap.parse_args()
+    if args.audit_gate51:
+        print(json.dumps(run_gate51_audit(), indent=2))
+        return 0
     if args.audit:
         print(json.dumps(run_gate50_audit(), indent=2))
         return 0
