@@ -10167,7 +10167,9 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       playerId: 'player_local',
       novaSessionId: null,
       novaReply: null,
-      novaDraft: null
+      novaDraft: null,
+      packagingDuelMode: 'auto',
+      packagingArmType: 'title'
     };
     try { if (typeof activePlayerId !== 'undefined' && activePlayerId) _lab.playerId = String(activePlayerId); } catch(e){}
 
@@ -10242,6 +10244,46 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           + '</div>';
       }
       html += '</div>';
+      // ── 🃏 Homepage Card Combo A/B Duel ──
+      var duel = s.packaging_duel;
+      if (duel && duel.card_a && duel.card_b) {
+        var ca = duel.card_a, cb = duel.card_b;
+        html += '<div style="margin-bottom:12px;padding:10px;border-radius:10px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.35);">';
+        html += '<strong style="color:#fbbf24;">🃏 Homepage Card Combo A/B Duel (+25 to +750 Co-Creator Prize)</strong>';
+        html += '<div style="display:flex;gap:8px;margin-top:8px;">';
+        // Card A
+        html += '<div style="flex:1;padding:8px;border-radius:8px;background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.25);text-align:center;">';
+        if (ca.thumbnail_url) html += '<img src="' + _esc(ca.thumbnail_url) + '" style="width:100%;max-height:120px;object-fit:cover;border-radius:6px;margin-bottom:6px;">';
+        html += '<div style="font-weight:700;font-size:12px;color:#f8fafc;margin-bottom:3px;">' + _esc(ca.title || 'Card A') + '</div>';
+        html += '<div style="font-size:11px;color:#94a3b8;line-height:1.3;max-height:2.6em;overflow:hidden;">' + _esc(ca.description || '') + '</div>';
+        html += '</div>';
+        // Card B
+        html += '<div style="flex:1;padding:8px;border-radius:8px;background:rgba(244,114,182,0.06);border:1px solid rgba(244,114,182,0.25);text-align:center;">';
+        if (cb.thumbnail_url) html += '<img src="' + _esc(cb.thumbnail_url) + '" style="width:100%;max-height:120px;object-fit:cover;border-radius:6px;margin-bottom:6px;">';
+        html += '<div style="font-weight:700;font-size:12px;color:#f8fafc;margin-bottom:3px;">' + _esc(cb.title || 'Card B') + '</div>';
+        html += '<div style="font-size:11px;color:#94a3b8;line-height:1.3;max-height:2.6em;overflow:hidden;">' + _esc(cb.description || '') + '</div>';
+        html += '</div></div>';
+        // Vote buttons
+        html += '<div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap;">';
+        html += '<button onclick="window.__cereWorldLab.votePackagingDuel(\'a\')" style="flex:1;padding:5px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;font-size:11px;">👍 Card A</button>';
+        html += '<button onclick="window.__cereWorldLab.votePackagingDuel(\'b\')" style="flex:1;padding:5px;border-radius:6px;border:1px solid #f472b6;background:rgba(244,114,182,0.14);color:#fce7f3;cursor:pointer;font-size:11px;">👍 Card B</button>';
+        html += '<button onclick="window.__cereWorldLab.votePackagingDuel(\'both\')" style="flex:1;padding:5px;border-radius:6px;border:1px solid #a78bfa;background:rgba(167,139,250,0.14);color:#ede9fe;cursor:pointer;font-size:11px;">Both</button>';
+        html += '<button onclick="window.__cereWorldLab.votePackagingDuel(\'neither\')" style="flex:1;padding:5px;border-radius:6px;border:1px solid #64748b;background:rgba(100,116,139,0.14);color:#cbd5e1;cursor:pointer;font-size:11px;">Neither</button>';
+        html += '</div>';
+        // Suggestion input + arm-type select
+        html += '<div style="margin-top:8px;display:flex;gap:4px;align-items:center;">';
+        html += '<input id="cerePackagingFeedback" placeholder="Speak or type why — or pitch Title:/Description:/Cover: to win +75 to +750 pts!" style="flex:1;padding:5px 7px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:11px;">';
+        html += '<button onclick="window.__cereWorldLab.speakPackagingFeedback()" style="padding:5px 8px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">🎤 Speak</button>';
+        html += '</div>';
+        html += '<div style="margin-top:6px;display:flex;gap:4px;align-items:center;">';
+        html += '<select id="cerePackagingArm" style="padding:4px 6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:11px;">';
+        html += '<option value="title">Title</option><option value="description">Description</option><option value="thumbnail">Thumbnail</option>';
+        html += '</select>';
+        html += '<button onclick="window.__cereWorldLab.suggestPackagingVariant()" style="padding:5px 8px;border-radius:6px;border:1px solid #fbbf24;background:rgba(251,191,36,0.14);color:#fef3c7;cursor:pointer;">✨ Pitch Variant (+75 pts)</button>';
+        html += '</div>';
+        html += '<button onclick="window.__cereWorldLab.runMelPackagingDuels()" style="width:100%;margin-top:6px;padding:7px;border-radius:8px;border:1px solid #fbbf24;background:rgba(251,191,36,0.16);color:#fef3c7;cursor:pointer;font-weight:600;">🎬 Run 4-Mel Card Duels</button>';
+        html += '</div>';
+      }
       if (ads.length) {
         html += '<div style="margin-bottom:12px;padding:10px;border-radius:10px;background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.3);"><strong style="color:#c4b5fd;">Ad &amp; Trailer Cinema Screening</strong>';
         for (var a = 0; a < Math.min(2, ads.length); a++) {
@@ -10341,6 +10383,36 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       },
       runMelFocusGroup: function(){
         return _postLab({ action: 'run_mel_focus_group' });
+      },
+      votePackagingDuel: function(verdict){
+        var duel = (_lab.snapshot && _lab.snapshot.packaging_duel) || {};
+        var fbEl = document.getElementById('cerePackagingFeedback');
+        var fb = fbEl ? String(fbEl.value || '').trim() : '';
+        if (fbEl) fbEl.value = '';
+        return _postLab({
+          action: 'packaging_duel_vote',
+          player_id: _lab.playerId,
+          card_a: duel.card_a || {},
+          card_b: duel.card_b || {},
+          verdict: String(verdict || 'neither'),
+          feedback_text: fb,
+          input_mode: 'text'
+        });
+      },
+      suggestPackagingVariant: function(){
+        var input = document.getElementById('cerePackagingFeedback');
+        var armSelect = document.getElementById('cerePackagingArm');
+        var text = input ? String(input.value || '').trim() : '';
+        var arm = armSelect ? String(armSelect.value || 'title') : 'title';
+        if (!text) return Promise.resolve({ ok: false, error: 'empty' });
+        if (input) input.value = '';
+        return _postLab({ action: 'packaging_suggest_arm', player_id: _lab.playerId, arm_type: arm, content: text, input_mode: 'text' });
+      },
+      speakPackagingFeedback: function(){
+        return window.__cereWorldLab.startVoiceDictation('cerePackagingFeedback');
+      },
+      runMelPackagingDuels: function(){
+        return _postLab({ action: 'run_mel_packaging_duels' });
       },
       talkToNova: function(utterance, sessionId, finalize){
         var text = String(utterance == null ? '' : utterance);
@@ -10524,6 +10596,217 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       window.__cereOnboardingFunnel.triggerClickToWalk = triggerClickToWalk;
       window.__cereOnboardingFunnel.getAmbientBanter = getAmbientBanter;
     }
+  }
+
+  // ── 💬 Aria · Make New Friends Lounge ──
+  if (!window.__cereFriendsLounge && typeof wid !== 'undefined') {
+    var _lounge = {
+      open: false,
+      card: null,
+      playerId: 'player_local',
+      mode: 'make_friends',
+      matchCard: null,
+      inviteUrl: null,
+      ariaGreeting: 'Hey! I\'m Aria. I can chat, help you practice languages, or connect you with mentors. What\'s on your mind?',
+      chatHistory: []
+    };
+    try { if (typeof activePlayerId !== 'undefined' && activePlayerId) _lounge.playerId = String(activePlayerId); } catch(e){}
+
+    function _ensureLoungeCard(){
+      if (_lounge.card) return _lounge.card;
+      var el = document.createElement('div');
+      el.id = 'cereFriendsLoungeCard';
+      el.style.cssText = 'display:none;position:fixed;right:16px;bottom:16px;width:340px;max-height:65vh;overflow:auto;z-index:9560;background:rgba(15,23,42,0.96);border:1px solid rgba(56,189,248,0.4);border-radius:14px;padding:14px;color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,0.5);';
+      document.body.appendChild(el);
+      _lounge.card = el;
+      _renderLounge();
+      return el;
+    }
+
+    function _renderLounge(){
+      var el = _lounge.card;
+      if (!el) return;
+      var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">';
+      html += '<strong style="color:#38bdf8;font-size:14px;">💬 Aria · Make New Friends</strong>';
+      html += '<button onclick="window.__cereFriendsLounge.close()" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;">&times;</button>';
+      html += '</div>';
+      // Mode picker
+      html += '<div style="display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap;">';
+      var modes = ['make_friends','learn_language','find_mentor'];
+      var labels = {make_friends:'👥 Make Friends',learn_language:'🗣️ Learn Language',find_mentor:'🎓 Find Mentor'};
+      for (var m = 0; m < modes.length; m++) {
+        var active = _lounge.mode === modes[m];
+        html += '<button onclick="window.__cereFriendsLounge.setMode(\'' + modes[m] + '\')" style="padding:4px 8px;border-radius:6px;border:1px solid ' + (active ? '#38bdf8' : '#334155') + ';background:' + (active ? 'rgba(56,189,248,0.14)' : 'transparent') + ';color:' + (active ? '#e0f2fe' : '#94a3b8') + ';cursor:pointer;font-size:11px;">' + labels[modes[m]] + '</button>';
+      }
+      html += '</div>';
+      // Aria chat
+      html += '<div style="padding:10px;border-radius:10px;background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.2);margin-bottom:10px;">';
+      html += '<div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;font-style:italic;">' + _esc(_lounge.ariaGreeting) + '</div>';
+      html += '<div style="display:flex;gap:4px;">';
+      html += '<input id="cereLoungeInput" placeholder="Type or speak to Aria..." style="flex:1;padding:5px 7px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:11px;">';
+      html += '<button onclick="window.__cereFriendsLounge.speak()" style="padding:5px 8px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">🎤</button>';
+      html += '<button onclick="window.__cereFriendsLounge.send()" style="padding:5px 8px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.14);color:#d1fae5;cursor:pointer;">Send</button>';
+      html += '</div>';
+      html += '<div style="margin-top:6px;font-size:10px;color:#64748b;">🔒 Private Memory · Not in Random Pool</div>';
+      html += '</div>';
+      // Find new people
+      html += '<div style="display:flex;gap:4px;margin-bottom:8px;">';
+      html += '<button onclick="window.__cereFriendsLounge.findNewPeople()" style="flex:1;padding:7px;border-radius:8px;border:1px solid #fbbf24;background:rgba(251,191,36,0.14);color:#fef3c7;cursor:pointer;font-weight:600;">🎲 Find New People</button>';
+      html += '<button onclick="window.__cereFriendsLounge.copyInvite()" style="flex:1;padding:7px;border-radius:8px;border:1px solid #a78bfa;background:rgba(167,139,250,0.14);color:#ede9fe;cursor:pointer;">🔗 Copy Invite Link</button>';
+      html += '</div>';
+      // Active match card
+      if (_lounge.matchCard) {
+        html += '<div style="padding:8px;border-radius:8px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);margin-top:8px;">';
+        html += '<div style="font-size:12px;color:#d1fae5;font-weight:600;margin-bottom:6px;">🎲 Active Match</div>';
+        html += '<div style="font-size:11px;color:#cbd5e1;margin-bottom:8px;">' + _esc(_lounge.matchCard.name || 'Anonymous') + '</div>';
+        html += '<div style="display:flex;gap:4px;">';
+        html += '<button onclick="window.__cereFriendsLounge.nextPerson()" style="flex:1;padding:5px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">🎲 Next Person</button>';
+        html += '<button onclick="window.__cereFriendsLounge.backToAria()" style="flex:1;padding:5px;border-radius:6px;border:1px solid #64748b;background:rgba(100,116,139,0.14);color:#cbd5e1;cursor:pointer;">🔒 Back to Aria</button>';
+        html += '</div></div>';
+      }
+      // Invite URL display
+      if (_lounge.inviteUrl) {
+        html += '<div style="margin-top:8px;padding:8px;border-radius:8px;background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.2);">';
+        html += '<div style="font-size:11px;color:#c4b5fd;word-break:break-all;">' + _esc(_lounge.inviteUrl) + '</div>';
+        html += '</div>';
+      }
+      el.innerHTML = html;
+    }
+
+    async function _postLounge(action, extra){
+      try {
+        var r = await fetch('/v1/cereworld/friends-lounge/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ action: action, player_id: _lounge.playerId, world_id: wid }, extra || {}))
+        });
+        if (r.ok) return await r.json();
+      } catch(e){}
+      return { ok: false };
+    }
+
+    async function _loadLoungeState(){
+      try {
+        var r = await fetch('/v1/cereworld/friends-lounge/state?player_id=' + encodeURIComponent(_lounge.playerId));
+        if (r.ok) {
+          var raw = await r.json();
+          var d = (raw && raw.state) || raw || {};
+          if (d.aria_greeting) _lounge.ariaGreeting = String(d.aria_greeting);
+          if (d.active_session) _lounge.matchCard = d.active_session;
+          else if (d.match) _lounge.matchCard = d.match;
+          _renderLounge();
+          return d;
+        }
+      } catch(e){}
+      return null;
+    }
+
+    // Auto-open on chat_sandbox
+    if (wid === 'chat_sandbox') {
+      setTimeout(function(){ window.__cereFriendsLounge.open(); }, 1500);
+      // Auto-redeem invite from URL
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var inviteToken = params.get('invite');
+        if (inviteToken) {
+          _postLounge('redeem_invite', { token: inviteToken }).then(function(raw){
+            var d = (raw && raw.result) || raw || {};
+            if (raw && raw.ok) {
+              if (d.session) _lounge.matchCard = d.session;
+              _lounge.ariaGreeting = 'You joined your friend\'s private fireside table!';
+              _renderLounge();
+            }
+          });
+        }
+      } catch(e){}
+    }
+
+    window.__cereFriendsLounge = {
+      open: function(){
+        var el = _ensureLoungeCard();
+        el.style.display = 'block';
+        _lounge.open = true;
+        _loadLoungeState();
+        return { ok: true };
+      },
+      close: function(){
+        if (_lounge.card) _lounge.card.style.display = 'none';
+        _lounge.open = false;
+        return { ok: true };
+      },
+      setMode: function(mode){
+        _lounge.mode = String(mode || 'make_friends');
+        _renderLounge();
+        return { ok: true };
+      },
+      send: function(){
+        var input = document.getElementById('cereLoungeInput');
+        var text = input && input.value || '';
+        if (!text.trim()) return { ok: false };
+        _postLounge('aria_chat', { message: text, mode: _lounge.mode }).then(function(raw){
+          var d = (raw && raw.result) || raw || {};
+          var rep = d.aria_reply || d.reply || d.message;
+          if (rep) {
+            _lounge.ariaGreeting = String(rep);
+            _renderLounge();
+          }
+        });
+        if (input) input.value = '';
+        return { ok: true };
+      },
+      speak: function(){
+        try {
+          var Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (!Ctor) return { ok: false };
+          var rec = new Ctor();
+          rec.lang = 'en-US';
+          rec.interimResults = false;
+          rec.maxAlternatives = 1;
+          rec.onresult = function(ev){
+            var text = ev.results[0][0].transcript;
+            var el = document.getElementById('cereLoungeInput');
+            if (el) el.value = text;
+          };
+          rec.start();
+          return { ok: true };
+        } catch(e){ return { ok: false }; }
+      },
+      findNewPeople: function(){
+        return _postLounge('find_new_people', { mode: _lounge.mode }).then(function(raw){
+          var d = (raw && raw.result) || raw || {};
+          var m = d.session || d.match || null;
+          if (m) {
+            _lounge.matchCard = Object.assign({ name: m.partner_name, city: m.partner_city, bio: m.partner_bio, language: m.partner_language }, m);
+            _renderLounge();
+          }
+          return raw;
+        });
+      },
+      nextPerson: function(){
+        return window.__cereFriendsLounge.findNewPeople();
+      },
+      backToAria: function(){
+        _postLounge('leave_pool').then(function(){
+          _lounge.matchCard = null;
+          _renderLounge();
+        });
+        return { ok: true };
+      },
+      copyInvite: function(){
+        return _postLounge('create_invite', { mode: _lounge.mode }).then(function(raw){
+          var d = (raw && raw.result) || raw || {};
+          if (d.invite_url) {
+            _lounge.inviteUrl = String(d.invite_url);
+            try { navigator.clipboard.writeText(window.location.origin + _lounge.inviteUrl); } catch(e){}
+            _renderLounge();
+          }
+          return raw;
+        });
+      },
+      getStatus: function(){
+        return { open: _lounge.open, mode: _lounge.mode, hasMatch: !!_lounge.matchCard, hasInvite: !!_lounge.inviteUrl };
+      }
+    };
   }
 })();
 """
