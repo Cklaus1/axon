@@ -707,8 +707,8 @@ class FlywheelEngine:
         endpoint_results: List[Dict[str, Any]] = []
         for path in (
             "/v1/worlds/lobby",
-            "/v1/cereworld/world-lab/state",
-            "/v1/cereworld/crafting/state",
+            f"/v1/cereworld/lab/snapshot?world_id={wid}&world={wid}",
+            f"/v1/cereworld/friends-lounge/state?world_id={wid}&player_id=probe",
         ):
             status, _ = _http_get(f"{base}{path}", timeout_s=4.0)
             endpoint_results.append({"path": path, "status": status, "ok": status == 200})
@@ -1009,8 +1009,6 @@ class FlywheelEngine:
             available = {str(m.get("id", "")).lower() for m in (models_resp.get("data") or []) if isinstance(m, dict)}
 
         targets: List[Tuple[str, str, str]] = [
-            ("cereworld-max", "cereworld-max", ""),
-            ("fusen-max", "fusen-max", ""),
             ("fusen-local", "fusen-local", ""),
         ]
         fable_model = os.environ.get("CEREWORLD_FABLE52_MODEL", "").strip()
@@ -1058,6 +1056,42 @@ class FlywheelEngine:
                 "verdict": verdict,
                 "error": None if ok else str(response.get("error") or f"router_status_{status}")[:200],
             })
+
+        # Judge 2: local multimodal Pixel-Taste LoRA v4 vision critic on :18501.
+        pixel_judge_url = os.environ.get("CEREWORLD_PIXEL_JUDGE_URL", "").strip() or DEFAULT_PIXEL_JUDGE_URL
+        pixel_status, pixel_resp = _http_json(
+            f"{pixel_judge_url.rstrip('/')}/score",
+            {"image_path": str(sheet_path), "image_b64": b64},
+            timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
+        )
+        pixel_ok = pixel_status == 200 and isinstance(pixel_resp, dict)
+        pixel_score: Optional[float] = None
+        pixel_detail = ""
+        if pixel_ok:
+            raw_score = pixel_resp.get("score")
+            if raw_score is None:
+                raw_score = pixel_resp.get("quality")
+            if raw_score is None:
+                pixel_detail = "pixel_judge_missing_score"
+            else:
+                pixel_score = _clamp_score_0_10(raw_score)
+                if pixel_score is None:
+                    pixel_detail = "pixel_judge_unparseable_score"
+        judges.append({
+            "slot": "pixel-taste-v4",
+            "model": "cereworld-pixel-taste-v4",
+            "url": f"{pixel_judge_url.rstrip('/')}/score",
+            "ok": pixel_ok and pixel_score is not None,
+            "score_0_10": pixel_score,
+            "status": "ok" if (pixel_ok and pixel_score is not None) else (
+                f"http_{pixel_status}" if pixel_status else "unavailable"
+            ),
+            "router_model_available": None,
+            "verdict": json.dumps(pixel_resp, ensure_ascii=False)[:1000] if pixel_ok and pixel_detail == "" else pixel_detail,
+            "error": None if (pixel_ok and pixel_score is not None) else (
+                str(pixel_resp.get("error") or pixel_detail or f"pixel_judge_status_{pixel_status}")[:200]
+            ),
+        })
         return judges
 
     def _harvest_digest_training(self, digest_doc: Dict[str, Any], target_dir: Path) -> Dict[str, Any]:
