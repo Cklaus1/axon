@@ -452,8 +452,8 @@ class MatrixCreatorStudioStore:
         self.db_path = Path(db_path)
         assert_safe_target(self.db_path, "matrix_creator_db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.tenant_store = tenant_store
-        self.godmode_store = godmode_store
+        self.tenant_store = tenant_store if tenant_store is not None else WorldLobbyTenantStore()
+        self.godmode_store = godmode_store if godmode_store is not None else GodModeOpsStore()
         self._init_db()
 
     # ── DB helpers ───────────────────────────────────────────────────────────
@@ -1416,7 +1416,10 @@ def run_self_test() -> Dict[str, Any]:
     # 2. Create temp DB and store
     with _tf.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "test_studio.sqlite3"
-        store = MatrixCreatorStudioStore(db_path=db_path)
+        wp_store = WorldPackStore(storage_dir=Path(tmpdir) / "worldpacks")
+        t_store = WorldLobbyTenantStore(state_dir=Path(tmpdir) / "tenants", worldpack_store=wp_store)
+        g_store = GodModeOpsStore(db_path=Path(tmpdir) / "godmode.sqlite3")
+        store = MatrixCreatorStudioStore(db_path=db_path, tenant_store=t_store, godmode_store=g_store)
 
         # 3. Start session
         sess = store.start_session(owner_id="test_user")
@@ -1452,6 +1455,10 @@ def run_self_test() -> Dict[str, Any]:
         assert wid, "No created_world_id"
         assert "god_mode=1" in build_r.get("teleport_url", "")
         assert "/v1/media/omni-viewer?world=" in build_r.get("teleport_url", "")
+
+        # Verify godmode store has owner registered
+        owner_role = g_store.get_actor_role(wid, "test_user")
+        assert owner_role.get("role") == "owner", f"Owner not registered: {owner_role}"
 
         # 7. Tier-1 Rapid Gate: 403 before, 200 after
         pub_before = store.publish_world_public(wid)
