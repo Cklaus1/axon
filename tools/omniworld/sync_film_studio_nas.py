@@ -51,6 +51,13 @@ MAX_STUDIO_REPOS: List[Dict[str, str]] = [
     {"dept": "08_music", "subdir": "YuE-s1-7B-anneal-en-cot", "repo_id": "m-a-p/YuE-s1-7B-anneal-en-cot", "role": "suno_like_stage1_song_cot"},
     {"dept": "08_music", "subdir": "DiffRhythm-full", "repo_id": "ASLP-lab/DiffRhythm-full", "role": "suno_like_fast_full_song"},
     {"dept": "08_music", "subdir": "YuE-s2-1B-general", "repo_id": "m-a-p/YuE-s2-1B-general", "role": "suno_like_stage2_acoustic"},
+    {"dept": "13_ads_trailers", "subdir": "CatVTON", "repo_id": "zhengchong/CatVTON", "role": "virtual_tryon_fashion_ads"},
+    {"dept": "13_ads_trailers", "subdir": "UNO", "repo_id": "bytedance-research/UNO", "role": "multi_subject_product_placement"},
+    {"dept": "07_voice", "subdir": "F5-TTS", "repo_id": "SWivid/F5-TTS", "role": "zero_shot_spokesperson_voice_clone"},
+    {"dept": "12_editorial_qa", "subdir": "Qwen2.5-VL-7B-Instruct", "repo_id": "Qwen/Qwen2.5-VL-7B-Instruct", "role": "ad_trailer_hook_ctr_critic"},
+    {"dept": "13_ads_trailers", "subdir": "OmniGen2", "repo_id": "OmniGen2/OmniGen2", "role": "exact_product_placement_compositing"},
+    {"dept": "13_ads_trailers", "subdir": "Qwen-Image", "repo_id": "Qwen/Qwen-Image", "role": "ad_typography_posters_thumbnails"},
+    {"dept": "13_ads_trailers", "subdir": "Qwen-Image-Edit", "repo_id": "Qwen/Qwen-Image-Edit", "role": "ad_variant_edit_multiaspect_outpaint"},
 ]
 
 LOCAL_EXISTING_FILM_REPOS: Dict[str, str] = {
@@ -280,10 +287,10 @@ def run_self_test() -> None:
             passed.append("mount_guard_rejection")
             
         # 1b. Test MAX_STUDIO_REPOS integrity (size, duplicate repo_ids and duplicate subdirs)
-        if len(MAX_STUDIO_REPOS) == 30:
-            passed.append("repo_count_30")
+        if len(MAX_STUDIO_REPOS) == 37:
+            passed.append("repo_count_37")
         else:
-            failed.append(f"repo_count_30: expected 30, got {len(MAX_STUDIO_REPOS)}")
+            failed.append(f"repo_count_37: expected 37, got {len(MAX_STUDIO_REPOS)}")
             
         repo_ids = [r["repo_id"] for r in MAX_STUDIO_REPOS]
         if len(repo_ids) == len(set(repo_ids)):
