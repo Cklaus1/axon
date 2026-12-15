@@ -260,14 +260,37 @@ def _match_world_files(files: Sequence[Path], world_id: str) -> List[Path]:
 def _load_v3_gate7_gate8(
     world_id: str, v3_report_path: Optional[Path]
 ) -> Tuple[Dict[str, int], List[str], Optional[float]]:
-    """Extract Gate 7 entity_counts & collapsed bboxes + Gate 8 bare_12tri_box_pct."""
-    if not v3_report_path or not v3_report_path.is_file():
+    """Extract Gate 7 entity_counts & collapsed bboxes + Gate 8 bare_12tri_box_pct.
+
+    Prefers a fresher sibling ``worldbench_v2_gates_report.json`` when present so
+    live ``--run-v2-live`` sweeps feed brand-new Gate 7/8 measurements directly
+    into Gate 35 before ``worldbench_v3_full_report.json`` is written.
+    """
+    if not v3_report_path:
         return {}, [], None
-    try:
-        rep = json.loads(v3_report_path.read_text(encoding="utf-8"))
-    except Exception:
+    v2: Dict[str, Any] = {}
+    v2_sibling = v3_report_path.parent / "worldbench_v2_gates_report.json"
+    use_v2_sibling = (
+        v2_sibling.is_file()
+        and (
+            not v3_report_path.is_file()
+            or v2_sibling.stat().st_mtime >= v3_report_path.stat().st_mtime
+        )
+    )
+    if use_v2_sibling:
+        try:
+            v2_raw = json.loads(v2_sibling.read_text(encoding="utf-8"))
+            v2 = v2_raw.get("gates") if isinstance(v2_raw.get("gates"), dict) else v2_raw
+        except Exception:
+            v2 = {}
+    if not v2 and v3_report_path.is_file():
+        try:
+            rep = json.loads(v3_report_path.read_text(encoding="utf-8"))
+            v2 = (rep.get("gate_results") or {}).get("v2") or {}
+        except Exception:
+            return {}, [], None
+    if not isinstance(v2, dict) or not v2:
         return {}, [], None
-    v2 = (rep.get("gate_results") or {}).get("v2") or {}
     g7 = ((v2.get("world_assets_and_pbr_shader_audit") or {}).get("per_world") or {}).get(world_id) or {}
     entity_counts = dict(g7.get("entity_counts") or {})
     collapsed: List[str] = []

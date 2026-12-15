@@ -1295,7 +1295,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "branches": [
                         {"choice": "So the Choir's hymns are actually floodgate schematics?", "reply": "Set to four-four time so sleepy novices wouldn't pull the north chain before the spillway cleared. Unroll the copper cylinder gently—it's older than Vesper's vows.", "quest_hook": "m_sc_act2_epitaphs", "state_effect": "floodgate_order_known=true", "faction_delta": {"Sunken Choir": 10}},
                         {"choice": "Does ember salt really clear the altar frost?", "reply": "A thin pinch along the bronze lip, no different from salting chapel steps in January. Quiet chemistry cures more curses than dramatic speeches ever did.", "quest_hook": "m_sc_act3_bell", "state_effect": "altar_purified=true", "faction_delta": {"Sunken Choir": 12, "Bell Wardens": 6}},
-                        {"choice": "Why didn't you tell Vesper the oil pipe cracked?", "reply": "I told her twice! Vesper prefers blaming ghosts because ghosts don't require ordering replacement lead solder from the upper town.", "quest_hook": "m_sc_act1_braziers", "state_effect": "seepage_discovered=true", "faction_delta": {"Sunken Choir": 6}},
+                        {"choice": "Why didn't you tell Vesper the oil pipe cracked?", "reply": "I told her twice! Vesper prefers blaming ghosts because ghosts don't require ordering replacement brass pipe fittings from the upper town.", "quest_hook": "m_sc_act1_braziers", "state_effect": "seepage_discovered=true", "faction_delta": {"Sunken Choir": 6}},
                     ],
                 },
             ],
