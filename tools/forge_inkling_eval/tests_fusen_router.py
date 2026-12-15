@@ -1310,36 +1310,49 @@ class TestOmniWorldEndpoints(unittest.TestCase):
 
 
     def test_format_guard_deterministic_repair_no_llm_call(self):
-        """_maybe_format_guard_gpu0 repairs a no-comma + quotation violation with 0 extra LLM calls."""
-        import format_constraint_guard as _fgr
-        # Craft a prompt with an explicit JSON-only constraint and a draft that violates it
-        prompt = "Respond with exactly 3 bullet points starting with -."
-        draft = "Here is the answer:\n- first\n- second"  # violates: only 2 bullets, preamble
-        res = _fgr.guard_response(prompt, draft)
-        self.assertTrue(res["constraints_found"] >= 1)
-        self.assertTrue(len(res.get("remaining_violations", [])) >= 1)
-
+        """_maybe_format_guard_gpu0 deterministically repairs no-comma + quotation with 0 LLM calls and respects X-Fusen-Eval."""
+        prompt = "Write a greeting. Do not use any commas. Wrap your entire response with double quotation marks."
+        draft = "Hello, world, friend"
         with tempfile.TemporaryDirectory() as td:
-            engine = fr.FusenRouterEngine(
-                loopgate_url="http://127.0.0.1:1",
-                routing_log=Path(td) / "route.jsonl",
-                memo_db=Path(td) / "memo.sqlite",
-            )
-            raw = _json.dumps({
-                "choices": [{"message": {"role": "assistant", "content": draft}}]
-            }).encode("utf-8")
-            clean_body = {"model": "test", "messages": [{"role": "user", "content": prompt}]}
-            trace_hdrs = {"X-Trace-Id": "t1"}
-            status, out_raw = engine._maybe_format_guard_gpu0(
-                "openai", "/v1/chat/completions", prompt, clean_body, {}, trace_hdrs, 200, raw, False
-            )
-            # Either deterministic repair succeeded or a repair was needed
-            self.assertIn(status, ("deterministic", "repaired", "none"))
-            # If deterministic repair happened, no LLM call was made
-            if status == "deterministic":
-                parsed = _json.loads(out_raw.decode("utf-8"))
-                self.assertNotIn("extra", parsed["choices"][0]["message"]["content"])
-                self.assertEqual(engine.stats["format_guard_repairs"], 1)
+            dpo_file = Path(td) / "tool_dpo.jsonl"
+            with unittest.mock.patch.dict(os.environ, {"FUSEN_TOOL_DPO_PATH": str(dpo_file)}):
+                engine = fr.FusenRouterEngine(
+                    loopgate_url="http://127.0.0.1:1",
+                    routing_log=Path(td) / "route.jsonl",
+                    memo_db=Path(td) / "memo.sqlite",
+                )
+                raw = _json.dumps({
+                    "choices": [{"message": {"role": "assistant", "content": draft}}]
+                }).encode("utf-8")
+                clean_body = {"model": "cereworld", "messages": [{"role": "user", "content": prompt}]}
+                with unittest.mock.patch.object(engine, "_forward_http") as mock_fwd:
+                    # 1. Eval call (X-Fusen-Eval: 1) repairs output cleanly WITHOUT harvesting into DPO!
+                    status_ev, out_ev = engine._maybe_format_guard_gpu0(
+                        "openai", "/v1/chat/completions", prompt, clean_body,
+                        {"X-Fusen-Eval": "1"}, {"X-Trace-Id": "t1"}, 200, raw, False,
+                    )
+                    self.assertEqual(status_ev, "deterministic")
+                    mock_fwd.assert_not_called()
+                    fixed_ev = _json.loads(out_ev.decode("utf-8"))["choices"][0]["message"]["content"]
+                    self.assertNotIn(",", fixed_ev)
+                    self.assertTrue(fixed_ev.startswith('"') and fixed_ev.endswith('"'))
+                    self.assertEqual(engine.stats["format_guard_repairs"], 1)
+                    self.assertEqual(engine.stats["tool_dpo_harvested"], 0)
+                    self.assertFalse(dpo_file.exists())
+
+                    # 2. Live non-eval call repairs AND harvests verified DPO pair!
+                    status_live, _ = engine._maybe_format_guard_gpu0(
+                        "openai", "/v1/chat/completions", prompt, clean_body,
+                        {}, {"X-Trace-Id": "t2"}, 200, raw, False,
+                    )
+                    self.assertEqual(status_live, "deterministic")
+                    self.assertEqual(engine.stats["tool_dpo_harvested"], 1)
+                    self.assertTrue(dpo_file.exists())
+                    row = _json.loads(dpo_file.read_text(encoding="utf-8").splitlines()[0])
+                    self.assertEqual(row["source"], "format_guard_deterministic")
+                    self.assertEqual(row["rejected"], draft)
+                    self.assertNotIn(",", row["chosen"])
+                    self.assertEqual(row["wrong_acc"], 0)
 
     def test_python_tir_sympy_math500_12_verified(self):
         """_maybe_python_tir_gpu0 runs real SymPy sandbox on MATH-500 #12 (p(n)=n/(n^2-1))."""

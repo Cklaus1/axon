@@ -246,18 +246,18 @@ def build_tir_codegen_prompt(problem_prompt: str, initial_answer: str = "") -> s
 def build_tir_reconcile_prompt(
     problem_prompt: str, initial_answer: str, code: str, stdout: str
 ) -> str:
-    """Build a prompt to reconcile the initial derivation with Python output."""
+    """Build a concise 1-line reconcile prompt so bounded reconcile calls never truncate mid-derivation."""
     return (
         "You are a rigorous mathematical verification assistant. Below is a problem, "
         "your initial derivation, and the exact Python/SymPy execution output. Compare "
-        "them. If they disagree, trust the exact symbolic / brute-force computation. "
-        "Emit the concise final answer preserving the original requested format "
-        "(e.g. FINAL_ANSWER: or \\boxed{}).\n\n"
+        "them. If they disagree, trust the exact symbolic / brute-force computation.\n"
+        "CRITICAL: Do NOT repeat the derivation or write any explanation. Output ONLY ONE "
+        "single line containing the final answer in the exact format requested by the "
+        "problem (e.g. `FINAL_ANSWER: <value>` or `\\boxed{FINAL_ANSWER: <value>}`).\n\n"
         f"Problem:\n{problem_prompt}\n\n"
         f"Initial answer:\n{initial_answer}\n\n"
         f"Python verification script:\n```python\n{code}\n```\n\n"
-        f"Python output:\n```\n{stdout.strip()}\n```\n\n"
-        "FINAL_ANSWER: "
+        f"Python output:\n```\n{stdout.strip()}\n```\n"
     )
 
 

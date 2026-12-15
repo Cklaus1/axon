@@ -4054,7 +4054,14 @@ class FusenRouterEngine:
             "format_guard_repairs": 0,
             "python_tir_verifications": 0,
             "python_tir_corrections": 0,
+            "tool_dpo_harvested": 0,
         }
+        self.tool_dpo_path = Path(
+            os.environ.get(
+                "FUSEN_TOOL_DPO_PATH",
+                "/var/lib/axon-forge/trainloop-intake/cereworld_tir_format_dpo.jsonl",
+            )
+        )
         self._decision_slow_until: float = 0.0
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
@@ -5528,6 +5535,47 @@ class FusenRouterEngine:
             self.stats["graceful_finalizations"] = int(self.stats.get("graceful_finalizations", 0)) + 1
         return True, json.dumps(obj).encode("utf-8")
 
+    def _harvest_verified_tool_dpo(
+        self,
+        *,
+        source: str,
+        prompt: str,
+        rejected: str,
+        chosen: str,
+        incoming_headers: dict[str, str] | None,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Eval-safe self-distillation harvester: logs verified (chosen, rejected) DPO pairs from live
+        FormatGuard / SymPy TIR repairs into trainloop-intake while strictly excluding X-Fusen-Eval: 1."""
+        if (
+            os.environ.get("FUSEN_TOOL_DPO_HARVEST", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-eval") == "1"
+            or not prompt
+            or not rejected
+            or not chosen
+            or rejected.strip() == chosen.strip()
+        ):
+            return False
+        try:
+            rec = {
+                "schema": "axon.tool_self_distill_dpo/1",
+                "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "source": source,
+                "prompt": prompt[:6000],
+                "chosen": chosen[:8000],
+                "rejected": rejected[:8000],
+                "metadata": metadata or {},
+                "wrong_acc": 0,
+            }
+            self.tool_dpo_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                with open(self.tool_dpo_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self.stats["tool_dpo_harvested"] = int(self.stats.get("tool_dpo_harvested", 0)) + 1
+            return True
+        except Exception:
+            return False
+
     def _maybe_format_guard_gpu0(
         self,
         api_shape: str,
@@ -5576,15 +5624,26 @@ class FusenRouterEngine:
         if not isinstance(res, dict) or int(res.get("constraints_found") or 0) == 0:
             return "none", raw
         # Deterministic lossless repair first
-        if res.get("deterministic_repaired") and not res.get("remaining_violations"):
-            fixed = str(res.get("repaired_text") or content)
-            choices[0]["message"]["content"] = fixed
+        det_repairs = res.get("deterministic_repairs") or []
+        rem_viols = res.get("remaining_violations") or []
+        det_text = str(res.get("text") or content)
+        if det_repairs and not rem_viols:
+            choices[0]["message"]["content"] = det_text
+            obj["format_guard"] = {"status": "deterministic", "repairs": det_repairs}
             with self._lock:
                 self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
+            self._harvest_verified_tool_dpo(
+                source="format_guard_deterministic",
+                prompt=prompt,
+                rejected=content,
+                chosen=det_text,
+                incoming_headers=incoming_headers,
+                metadata={"repairs": det_repairs},
+            )
             return "deterministic", json.dumps(obj).encode("utf-8")
         # Bounded LLM repair call if violations remain and a repair prompt is provided
         repair_prompt = str(res.get("repair_prompt") or "")
-        if not repair_prompt or int(res.get("remaining_violations_count") or 0) == 0:
+        if not repair_prompt or len(rem_viols) == 0:
             return "none", raw
         target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
         repair_body = sanitize_qwen4_payload(
@@ -5604,34 +5663,53 @@ class FusenRouterEngine:
         up_hdrs = dict(trace_hdrs)
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        repaired_text = ""
         try:
             r_code, _r_ct, r_raw = self._forward_http(
                 f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=60.0
             )
+            if r_code == 200 and r_raw:
+                r_obj = json.loads(r_raw.decode("utf-8"))
+                r_choices = r_obj.get("choices") or []
+                r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
+                repaired_text = str(r_msg.get("content") or "").strip()
         except Exception:
-            return "none", raw
-        if r_code != 200 or not r_raw:
-            return "none", raw
-        try:
-            r_obj = json.loads(r_raw.decode("utf-8"))
-            r_choices = r_obj.get("choices") or []
-            r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
-            repaired_text = str(r_msg.get("content") or "").strip()
-        except Exception:
-            return "none", raw
-        if not repaired_text:
-            return "none", raw
-        # Apply final deterministic polish on the repaired text
-        try:
-            final_guard = _guard(prompt, repaired_text)
-            if final_guard.get("deterministic_repaired"):
-                repaired_text = str(final_guard.get("repaired_text") or repaired_text)
-        except Exception:
-            pass
-        choices[0]["message"]["content"] = repaired_text
-        with self._lock:
-            self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
-        return "repaired", json.dumps(obj).encode("utf-8")
+            repaired_text = ""
+
+        if repaired_text:
+            final_viols = len(rem_viols)
+            final_ok = False
+            try:
+                final_guard = _guard(prompt, repaired_text)
+                if final_guard.get("deterministic_repairs"):
+                    repaired_text = str(final_guard.get("text") or repaired_text)
+                final_ok = bool(final_guard.get("ok"))
+                final_viols = len(final_guard.get("remaining_violations") or [])
+            except Exception:
+                pass
+            if final_ok or final_viols < len(rem_viols):
+                choices[0]["message"]["content"] = repaired_text
+                obj["format_guard"] = {"status": "repaired", "ok": final_ok, "remaining_violations": final_viols}
+                with self._lock:
+                    self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
+                if final_ok:
+                    self._harvest_verified_tool_dpo(
+                        source="format_guard_repaired",
+                        prompt=prompt,
+                        rejected=content,
+                        chosen=repaired_text,
+                        incoming_headers=incoming_headers,
+                        metadata={"initial_violations": len(rem_viols)},
+                    )
+                return "repaired", json.dumps(obj).encode("utf-8")
+
+        if det_repairs and det_text != content:
+            choices[0]["message"]["content"] = det_text
+            obj["format_guard"] = {"status": "deterministic", "repairs": det_repairs, "remaining_violations": len(rem_viols)}
+            with self._lock:
+                self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
+            return "deterministic", json.dumps(obj).encode("utf-8")
+        return "none", raw
 
     def _maybe_python_tir_gpu0(
         self,
@@ -5767,6 +5845,14 @@ class FusenRouterEngine:
         if old_canon != new_canon:
             with self._lock:
                 self.stats["python_tir_corrections"] = int(self.stats.get("python_tir_corrections", 0)) + 1
+            self._harvest_verified_tool_dpo(
+                source="python_sympy_tir",
+                prompt=prompt,
+                rejected=initial_content,
+                chosen=reconciled,
+                incoming_headers=incoming_headers,
+                metadata={"stdout": stdout[:256]},
+            )
         choices[0]["message"]["content"] = reconciled
         obj["python_tir"] = {"verified": True, "stdout": stdout[:512]}
         return "verified", json.dumps(obj).encode("utf-8")

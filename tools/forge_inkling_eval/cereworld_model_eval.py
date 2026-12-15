@@ -229,7 +229,7 @@ def call_chat_endpoint(
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "X-Fusen-Eval": "1"},
         method="POST",
     )
     try:
