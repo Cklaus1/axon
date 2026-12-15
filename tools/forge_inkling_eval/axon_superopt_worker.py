@@ -57,6 +57,7 @@ DEFAULT_LOOPED_DAPO_MIRROR = Path("/var/lib/axon-forge/looped_coder_data/superop
 DEFAULT_COUNTEREXAMPLES_OUT = DEFAULT_TELEMETRY_DIR / "superopt_counterexamples.jsonl"
 DEFAULT_LEDGER_OUT = DEFAULT_TELEMETRY_DIR / "superopt_worker_ledger.jsonl"
 DEFAULT_REPORT_OUT = DEFAULT_TELEMETRY_DIR / "SUPEROPT_WORKER_REPORT.md"
+DEFAULT_RESEARCH_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "superopt_research_challenger_queue.json"
 DEFAULT_AXON_SUPEROPT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-superopt")
 DEFAULT_AXON_POLYGLOT_BIN = Path("/home/cklaus/projects/axon/target/release/axon-polyglot")
 
@@ -1846,6 +1847,130 @@ def export_verified_dapo_wins(
     }
 
 
+
+
+def reopen_research_challenger_tickets(
+    tickets: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    research_queue_path: Path,
+    counterexamples_path: Path,
+    max_reopen: int = 5,
+) -> dict[str, Any]:
+    """Reopen counterexample/non-promoted tickets with rotating frontier research strategies.
+
+    Fail-soft: returns empty result if research_queue_path doesn't exist or has no papers.
+    """
+    cur_round = int(state.get("research_challenger_round", 0))
+    result = {
+        "reopened_ids": [],
+        "paper_hints": [],
+        "round": cur_round,
+    }
+
+    if not research_queue_path.is_file():
+        return result
+
+    # Load papers from research queue
+    try:
+        raw = json.loads(research_queue_path.read_text(encoding="utf-8"))
+    except Exception:
+        return result
+
+    papers = []
+    if isinstance(raw, dict):
+        papers = raw.get("papers") or raw.get("items") or []
+    elif isinstance(raw, list):
+        papers = raw
+    if not papers:
+        return result
+
+    # Pick up to 3 rotating paper titles
+    n_papers = len(papers)
+    start_idx = (cur_round * 3) % n_papers
+    paper_hints = []
+    for i in range(min(3, n_papers)):
+        idx = (start_idx + i) % n_papers
+        p = papers[idx]
+        if isinstance(p, dict):
+            title = str(p.get("title") or p.get("name") or f"paper-{idx}")
+        else:
+            title = str(p)
+        paper_hints.append(title)
+
+    if not paper_hints:
+        return result
+
+    # Build ticket lookup by id
+    ticket_by_id: dict[str, dict[str, Any]] = {}
+    for t in tickets:
+        tid = str(t.get("ticket_id") or "")
+        if tid:
+            ticket_by_id[tid] = t
+
+    processed_map: dict[str, Any] = state.setdefault("processed", {})
+    cooldowns_map: dict[str, Any] = state.setdefault("error_cooldowns", {})
+    reopened_by_round: dict[str, list[str]] = state.setdefault("research_reopened_by_round", {})
+    already_reopened_this_round = set(reopened_by_round.get(str(cur_round), []))
+
+    # Collect candidate ticket_ids to reopen:
+    # Priority 1: counterexample tickets from counterexamples_path (skip already-promoted!)
+    eligible_statuses = frozenset({"no_promotion", "error", "wrong_acc_quarantined"})
+    cx_ticket_ids: list[str] = []
+    if counterexamples_path.is_file():
+        cx_rows = read_jsonl(counterexamples_path)
+        seen_cx: set[str] = set()
+        for cx in cx_rows:
+            tid = str(cx.get("ticket_id") or "")
+            if not tid or tid not in ticket_by_id or tid in seen_cx:
+                continue
+            prev_rec = processed_map.get(tid)
+            if isinstance(prev_rec, dict) and str(prev_rec.get("status") or "") not in eligible_statuses:
+                continue
+            seen_cx.add(tid)
+            cx_ticket_ids.append(tid)
+
+    # Priority 2: non-promoted processed tickets with eligible statuses
+    other_ticket_ids: list[str] = []
+    for tid, rec in processed_map.items():
+        if not isinstance(rec, dict):
+            continue
+        status = str(rec.get("status") or "")
+        if status in eligible_statuses and tid in ticket_by_id and tid not in already_reopened_this_round:
+            other_ticket_ids.append(tid)
+
+    # Merge candidates: counterexamples first, then others, dedup, skip already-reopened
+    candidate_ids: list[str] = []
+    seen: set[str] = set()
+    for tid in cx_ticket_ids + other_ticket_ids:
+        if tid not in seen and tid not in already_reopened_this_round:
+            seen.add(tid)
+            candidate_ids.append(tid)
+
+    selected_ids = candidate_ids[:max_reopen]
+    if not selected_ids:
+        result["paper_hints"] = paper_hints
+        return result
+
+    # Remove from processed and error_cooldowns, attach hints
+    for tid in selected_ids:
+        processed_map.pop(tid, None)
+        cooldowns_map.pop(tid, None)
+        if tid in ticket_by_id:
+            ticket_by_id[tid]["_research_hints"] = paper_hints[:]
+
+    # Track reopening for this round
+    reopened_by_round.setdefault(str(cur_round), []).extend(selected_ids)
+    result["reopened_ids"] = selected_ids
+    result["paper_hints"] = paper_hints
+
+    # Increment round if any tickets were reopened
+    state["research_challenger_round"] = cur_round + 1
+    result["round"] = state["research_challenger_round"]
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # RSI Knowledge Ledger Integration (fail-soft)
 # ---------------------------------------------------------------------------
@@ -2119,6 +2244,7 @@ def run_worker_cycle(
     knowledge_ledger_dir: Path | None = None,
     looped_mirror_path: Path | None = None,
     runner_fn: Any = None,
+    research_queue_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded, idempotent, pure-CPU `axon-superopt` worker cycle."""
     t0 = time.monotonic()
@@ -2138,6 +2264,9 @@ def run_worker_cycle(
     # Auto-configure RSI Knowledge Ledger ONLY for production default telemetry dir unless explicitly provided
     if knowledge_ledger_dir is None and state_path.resolve().parent == DEFAULT_TELEMETRY_DIR.resolve():
         knowledge_ledger_dir = DEFAULT_TELEMETRY_DIR
+
+    if research_queue_path is None and state_path.resolve().parent == DEFAULT_TELEMETRY_DIR.resolve():
+        research_queue_path = DEFAULT_RESEARCH_QUEUE_PATH
 
     state = load_worker_state(state_path)
     # Auto-clear stale error cooldowns whenever the installed axon-polyglot binary changes
@@ -2163,6 +2292,37 @@ def run_worker_cycle(
     )
     selected: list[tuple[dict[str, Any], dict[str, Any]]] = sel_info["selected"]
     remaining: list[tuple[dict[str, Any], dict[str, Any]]] = sel_info["remaining"]
+
+    # Research challenger: reopen counterexample/non-promoted tickets when queue is idle
+    research_challenger_reopened = 0
+    research_challenger_round = int(state.get("research_challenger_round", 0))
+    if (
+        not sel_info["selected"]
+        and not force
+        and ticket_ids is None
+        and research_queue_path is not None
+        and research_queue_path.is_file()
+    ):
+        cx_path_for_reopen = counterexamples_out if counterexamples_out is not None else (dapo_out.parent / "superopt_counterexamples.jsonl")
+        reopen_info = reopen_research_challenger_tickets(
+            tickets,
+            state,
+            research_queue_path=research_queue_path,
+            counterexamples_path=cx_path_for_reopen,
+        )
+        research_challenger_reopened = len(reopen_info["reopened_ids"])
+        research_challenger_round = int(reopen_info["round"])
+        if research_challenger_reopened > 0:
+            sel_info = select_pending_tickets(
+                tickets,
+                state,
+                max_tickets=max_tickets,
+                min_speedup=min_speedup,
+                force=force,
+                ticket_ids=ticket_ids,
+            )
+            selected = sel_info["selected"]
+            remaining = sel_info["remaining"]
 
     execute_fn = runner_fn or invoke_axon_superopt_run
 
@@ -2505,6 +2665,8 @@ def run_worker_cycle(
         "dapo_exported_total": int(dapo_res["total_dapo_rows"]),
         "used_cli_export": bool(dapo_res["used_cli_export"]),
         "lockfile_entries": lockfile_entries_count,
+        "research_challenger_reopened": research_challenger_reopened,
+        "research_challenger_round": research_challenger_round,
         "processed_ticket_ids": [o["ticket_id"] for o in run_outcomes],
         "outcomes": run_outcomes,
         "duration_sec": duration_sec,
@@ -2691,5 +2853,90 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def self_test() -> dict[str, Any]:
+    """Verify research challenger ticket reopening logic."""
+    with tempfile.TemporaryDirectory(prefix="axon_superopt_selftest_") as td:
+        tmp = Path(td)
+
+        # Create a minimal tickets list
+        tickets = [
+            {"ticket_id": "cx-ticket-1", "fn_name": "f1", "source_lang": "c", "status": "ready"},
+            {"ticket_id": "np-ticket-2", "fn_name": "f2", "source_lang": "c", "status": "ready"},
+            {"ticket_id": "fresh-ticket-3", "fn_name": "f3", "source_lang": "c", "status": "ready"},
+        ]
+
+        # Create research queue with papers
+        rq_path = tmp / "superopt_research_challenger_queue.json"
+        rq_path.write_text(json.dumps({
+            "papers": [
+                {"title": "Vectorization Strategies for SIMD Kernels"},
+                {"title": "Loop Unrolling and Register Allocation"},
+                {"title": "Branchless Code Generation Techniques"},
+                {"title": "Cache-Oblivious Algorithm Design"},
+            ]
+        }), encoding="utf-8")
+
+        # Create counterexamples file (including a previously-failed but now promoted ticket!)
+        cx_path = tmp / "superopt_counterexamples.jsonl"
+        cx_path.write_text(
+            json.dumps({"ticket_id": "cx-ticket-1", "wrong_acc": 3}) + "\n"
+            + json.dumps({"ticket_id": "fresh-ticket-3", "wrong_acc": 1}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Build state with all tickets processed
+        state: dict[str, Any] = {
+            "processed": {
+                "cx-ticket-1": {"status": "wrong_acc_quarantined", "source_sha256": "abc123"},
+                "np-ticket-2": {"status": "no_promotion", "source_sha256": "def456"},
+                "fresh-ticket-3": {"status": "promoted", "source_sha256": "ghi789"},
+            },
+            "error_cooldowns": {},
+            "research_challenger_round": 0,
+        }
+
+        # Call reopen
+        result = reopen_research_challenger_tickets(
+            tickets,
+            state,
+            research_queue_path=rq_path,
+            counterexamples_path=cx_path,
+            max_reopen=5,
+        )
+
+        # Verify counterexample ticket was reopened
+        assert "cx-ticket-1" in result["reopened_ids"], f"Expected cx-ticket-1 in reopened_ids, got {result['reopened_ids']}"
+        assert result["round"] == 1, f"Expected round=1, got {result['round']}"
+        assert len(result["paper_hints"]) == 3, f"Expected 3 paper hints, got {len(result['paper_hints'])}"
+
+        # Verify ticket was removed from processed
+        assert "cx-ticket-1" not in state["processed"], "cx-ticket-1 should be removed from processed"
+        # Verify np-ticket-2 was also reopened (it had eligible status)
+        assert "np-ticket-2" in result["reopened_ids"], f"Expected np-ticket-2 in reopened_ids"
+        assert "fresh-ticket-3" not in result["reopened_ids"], "fresh-ticket-3 (promoted) should NOT be reopened"
+
+        # Verify research hints were attached
+        t1 = next(t for t in tickets if t["ticket_id"] == "cx-ticket-1")
+        assert "_research_hints" in t1, "Expected _research_hints on reopened ticket"
+        assert len(t1["_research_hints"]) == 3
+
+        # Test fail-soft: missing research queue
+        state2: dict[str, Any] = {"processed": {}, "error_cooldowns": {}, "research_challenger_round": 0}
+        result2 = reopen_research_challenger_tickets(
+            tickets,
+            state2,
+            research_queue_path=tmp / "nonexistent.json",
+            counterexamples_path=cx_path,
+        )
+        assert result2["reopened_ids"] == [], "Should return empty when queue missing"
+        assert result2["round"] == 0
+
+    return {"ok": True, "message": "self_test passed"}
+
+
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        result = self_test()
+        print(json.dumps(result, indent=2))
+        raise SystemExit(0 if result.get("ok") else 1)
     raise SystemExit(main())
