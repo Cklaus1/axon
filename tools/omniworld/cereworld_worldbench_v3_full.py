@@ -690,6 +690,32 @@ def _compute_remediation_targets(
             "status": "FAIL",
         }
 
+    # 5. spatial_analytics_flight_recorder (hard PostHog-for-3D-Worlds + 10Hz POV flight recorder check)
+    try:
+        import cereworld_spatial_analytics_engine as spatial_eng
+        sp_res = spatial_eng.bench_spatial_analytics_and_flight_recorder()
+        sp_pass = bool(sp_res.get("passed"))
+        targets["spatial_analytics_flight_recorder"] = {
+            "worlds_passed": len(ALL_WORLDS) if sp_pass else 0,
+            "score_100": float(sp_res.get("score_100", 0.0)),
+            "status": "PASS" if sp_pass else "FAIL",
+            "extrapolated_mb_per_hr": sp_res.get("extrapolated_mb_per_hr"),
+            "renderer_wired": bool(sp_res.get("renderer_wired", False)),
+            "router_wired": bool(sp_res.get("router_wired", False)),
+            "checks": sp_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["spatial_analytics_flight_recorder"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "extrapolated_mb_per_hr": None,
+            "renderer_wired": False,
+            "router_wired": False,
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -850,6 +876,8 @@ def _render_markdown_report(
                 detail = f"min D29: {t_data.get('min_dim29')}, min D34: {t_data.get('min_dim34')}, reload mismatches: {t_data.get('reload_mismatches')}"
             elif t_name == "npc_wall_occlusion_anti_xray":
                 detail = f"score: {t_data.get('score_100')}, live_renderer_los: {t_data.get('renderer_live_los_wired')}"
+            elif t_name == "spatial_analytics_flight_recorder":
+                detail = f"score: {t_data.get('score_100')}, mb/hr: {t_data.get('extrapolated_mb_per_hr')}, renderer_wired: {t_data.get('renderer_wired')}, router_wired: {t_data.get('router_wired')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -989,6 +1017,7 @@ def _run_self_test(out_dir: Path) -> int:
         "narrative_subtext_and_zero_lore_contradictions",
         "motion_feel_hud_contrast_and_reload_persistence",
         "npc_wall_occlusion_anti_xray",
+        "spatial_analytics_flight_recorder",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
 
