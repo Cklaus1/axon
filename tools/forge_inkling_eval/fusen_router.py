@@ -10354,6 +10354,7 @@ def make_handler(engine: FusenRouterEngine):
                 if length > 4_194_304:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')
                     return
+                raw = self.rfile.read(length)
                 try:
                     _ensure_omniworld_path()
                     try:
