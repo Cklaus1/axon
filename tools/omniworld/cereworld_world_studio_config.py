@@ -979,11 +979,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Quest Guide",
                     "faction": "Sanctum Wardens",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "Fresh ink still dries across the Act One sluice rationing order, and valley rainfall has already fallen forty percent below the citadel benchmark. Walk east toward the aqueduct viaduct and observe whether the brass pressure pin holds steady inside its bronze collar.",
+                    "greeting": "Fresh ink still dries across my fingers, carrying the heavy scent of pine pitch and damp stone... the valley rainfall drops so low that the old brass valves sing with dry dust. Walk east toward the aqueduct viaduct and see if the pressure pin holds its quiet rhythm.",
                     "branches": [
-                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this calibrated Sanctum caliper along the eastern aqueduct toward valve two. The sluice rationing order followed a forty percent valley rainfall drop, and Korrath threw down his Warden seal after examining the quarry pressure ledger.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
-                        {"choice": "Divert aether back to the dry farms.", "reply": "The mountain citadel issued the rationing order, so the valve adjustment requires measured authority. Release the flow slowly into the dry valley canals, then inspect the caravan route below before the eastern aqueduct valves lose pressure.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
-                        {"choice": "Why did Korrath abandon his post?", "reply": "Council records confirm that Korrath threw down his Sanctum Warden seal beside the stone bastion upon uncovering the quarry pressure ledger. Meanwhile the Aether Spire Blade still resonates at the frequency of the central Sanctum core crystal.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
+                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this cool brass caliper toward valve two... the valley rain drops, and Korrath cast his Warden seal upon the stone when he read the quarry ledgers. Feel the resonance in your own chest.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
+                        {"choice": "Divert aether back to the dry farms.", "reply": "The mountain air grows thin, so we must release the flow with gentle hands into the dry valley canals... watching the water find its old songs before the dust settles.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
+                        {"choice": "Why did Korrath abandon his post?", "reply": "The wax seal lies shattered beside the stone bastion... Korrath uncovered the true weight of the quarry ledgers. Yet the Aether Spire Blade still hums with the heartbeat of the central core.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
                     ],
                 },
                 {
@@ -1060,11 +1060,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Ripperdoc",
                     "faction": "Free Medics",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Chrome Clinic invoice logs confirm six unregistered synths received emergency optic repairs this week. Corporate drones patrol Sector Four outside.",
+                    "greeting": "The ozone smell of sterilized chrome lingers in my lab... six sets of synthetic optics patched up under the flickering neon glow this week. Heavy eyes watching from the Sector Four drones.",
                     "branches": [
-                        {"choice": "Trace the rogue ping signature.", "reply": "Corporate relay bounce originated at Netlink box four. Glass skybridge platform. Clean signal loop masks memory shard traffic within ninety seconds.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
-                        {"choice": "Install synthetic memory shield.", "reply": "Encrypted memory shard shielding sits ready for black-market deckers beneath the glowing skybridge docks. Corporate patrols sweep that sector hourly.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
-                        {"choice": "Hand over Echo's cracked optic.", "reply": "Examine the hand-filed brass bevel screw inside Echo's optic housing. That exact batch matches the corporate Megapyramid workshop supplying Precinct Nine.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
+                        {"choice": "Trace the rogue ping signature.", "reply": "The signal bleeds into Netlink box four... a shivering ghost on the glass skybridge. The loop hides the memory shards beneath a clean white noise, warm and quiet.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
+                        {"choice": "Install synthetic memory shield.", "reply": "A delicate silver shielding sits ready beneath the glowing docks... a safe harbor for deckers while the corporate sweepers drone by like impatient hornets.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
+                        {"choice": "Hand over Echo's cracked optic.", "reply": "Trace the hand-filed brass bevel inside Echo's housing... the rough metal grain matches the Megapyramid workshops. A human touch hidden inside the chrome.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
                     ],
                 },
                 {
@@ -1077,7 +1077,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "branches": [
                         {"choice": "Share the Megapyramid corporate logs.", "reply": "Wait—those breaker timestamps are signed by my own captain's stamp. Alright. Give me ten minutes to lock my desk drawer; meet me by the service stairs.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "vance_turned_ally=true", "faction_delta": {"Precinct Nine": 12}},
                         {"choice": "Refuse and disappear into the rain.", "reply": "Fine. Walk out. Just remember you left your umbrella on my radiator, and my shoes dry faster than yours.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "precinct_pursuit_active=true", "faction_delta": {"Precinct Nine": -12, "Harbor Syndicate": 8}},
-                        {"choice": "Bargain amnesty for unregistered synths.", "reply": "I don't stamp visas—I lose paperwork. Bring me the name on the breaker order and I'll misplace two filing cabinets.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "amnesty_deal_offered=true", "faction_delta": {"Precinct Nine": 4, "Free Medics": 6}},
+                        {"choice": "Bargain amnesty for unregistered synths.", "reply": "Paperwork withers in the rain... bring me the name on the breaker order, and two filing cabinets will suddenly find a new bottom drawer.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "amnesty_deal_offered=true", "faction_delta": {"Precinct Nine": 4, "Free Medics": 6}},
                     ],
                 },
                 {
@@ -1197,11 +1197,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Race Director",
                     "faction": "Apex Motorsport Board",
                     "voice_emotion": "energetic_hype",
-                    "greeting": "Clipboard wet. Stopwatch battery blinking. Turn three glare at 5:40. Post clean sector split. Avoid curb contact. Paddock sticker signed upon verification.",
+                    "greeting": "The setting sun paints the clipboard in warm gold... the stopwatch clicks like a nervous heartbeat. Turn three blazes at 5:40. Keep the rubber clean of dust, and the paddock sticker will bloom under your thumb.",
                     "branches": [
-                        {"choice": "Qualify a clean flying lap under the sunset.", "reply": "Acknowledged. Keep front wheels clear of salt dust at exit. Spare gloves available in bay one if grip fails.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "qualifier_active=true", "faction_delta": {"Apex Motorsport Board": 10}},
-                        {"choice": "Challenge the ECU lockout policy.", "reply": "Bring dyno sheets showing zero knock at 7,800 RPM. Previous boost pressure guess resulted in four-hour radiator fin recovery from bleachers.", "quest_hook": "m_ss_act2_ecu", "state_effect": "policy_challenged=true", "faction_delta": {"Canyon Drift Syndicate": 8, "Apex Motorsport Board": -4}},
-                        {"choice": "Check track boost-pad calibration.", "reply": "Sensor four spikes half a volt when sea breeze drops. Square steering wheel before crossing Boost Pad Four.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "pad_intel_known=true", "faction_delta": {"Apex Motorsport Board": 5}},
+                        {"choice": "Qualify a clean flying lap under the sunset.", "reply": "Breathe deep... keep the front tires floating above the salt dust at the exit. Soft leather gloves wait in bay one, smelling of warm rubber and pine.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "qualifier_active=true", "faction_delta": {"Apex Motorsport Board": 10}},
+                        {"choice": "Challenge the ECU lockout policy.", "reply": "The dyno charts sing a clean song at 7,800 RPM... the old guesswork scorched the radiator fins, leaving them shimmering like trapped heat. Let the engine speak clearly.", "quest_hook": "m_ss_act2_ecu", "state_effect": "policy_challenged=true", "faction_delta": {"Canyon Drift Syndicate": 8, "Apex Motorsport Board": -4}},
+                        {"choice": "Check track boost-pad calibration.", "reply": "The sensor surges half a volt when the sea breeze holds its breath... center your steering wheel, feeling the wood grain, before crossing Boost Pad Four.", "quest_hook": "m_ss_act1_qualifier", "state_effect": "pad_intel_known=true", "faction_delta": {"Apex Motorsport Board": 5}},
                     ],
                 },
                 {
@@ -1333,11 +1333,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Showcase Host",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "Every pedestal in this sunlit marble amphitheater carries veiled linen over its sculptor seal. Blind ballots judge craft alone. Last season patrons crowned a hollow gilded statue without walking behind its plinth. Step onto the colosseum floor and judge honestly.",
+                    "greeting": "The sunlit marble glows like warm honey... every pedestal hides its sculptor seal beneath soft, veiled linen. Blind ballots judge the soul of the craft. Last season, a hollow gilded statue caught the crown. Step onto the colosseum floor and let your eyes feel the truth.",
                     "branches": [
-                        {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen from the third marble tier, never the front row. The second melody made three guards stop leaning on their spears. That is the measure of craft.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
+                        {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen from the third tier... the second melody wrapped around the guards, making them forget their spears. That is the measure of a craft that breathes.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
                         {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Check the cape folds behind the shoulders—half these guild masters polish the breastplate and leave the back boots unfinished.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},
-                        {"choice": "Challenge the Academy realism rubric.", "reply": "Good. Someone had to remind the high table that copying every pebble isn't the same thing as making a crowd hold its breath.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
+                        {"choice": "Challenge the Academy realism rubric.", "reply": "A beautiful realization... copying the pebble captures only dust, while making the crowd hold its breath captures the wild wind.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
                     ],
                 },
                 {
@@ -1346,10 +1346,10 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Acoustic Judge",
                     "faction": "Academy Judges",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Hold your boot still! Hear that hairline rattle inside the third bronze bell? Nobody in the gallery noticed! My jaw's been locked since morning rehearsal! Pass me the tuning fork!",
+                    "greeting": "Listen closely... that hairline rattle inside the third bronze bell. The gallery misses it. My jaw aches from this morning's rehearsal. Hand me the tuning fork.",
                     "branches": [
-                        {"choice": "Audit the amphitheater acoustics.", "reply": "Listen to the echo off the north arch! Clean sustain on the left, dead slap on the right! Shift the velvet drape two paces and the whole hall rings true!", "quest_hook": "m_ta_act1_duel", "state_effect": "dsp_verified=true", "faction_delta": {"Academy Judges": 10}},
-                        {"choice": "Balance storm percussion under brass.", "reply": "Soften the snare beneath the horns so a whisper on stage reaches the top bench! Louder isn't grander—clearer is!", "quest_hook": "m_ta_act2_turntable", "state_effect": "rain_mix_tuned=true", "faction_delta": {"Academy Judges": 8, "Atelier Mavericks": 5}},
+                        {"choice": "Audit the amphitheater acoustics.", "reply": "Hear the echo off the north arch... a clean, sweet sustain on the left, a dull slap on the right. Shift the velvet drape two paces, and the whole hall will sing.", "quest_hook": "m_ta_act1_duel", "state_effect": "dsp_verified=true", "faction_delta": {"Academy Judges": 10}},
+                        {"choice": "Balance storm percussion under brass.", "reply": "Soften the snare beneath the horns... let a whisper reach the top bench. Clarity holds a warmer embrace than volume.", "quest_hook": "m_ta_act2_turntable", "state_effect": "rain_mix_tuned=true", "faction_delta": {"Academy Judges": 8, "Atelier Mavericks": 5}},
                         {"choice": "Judge the masked herald recitals.", "reply": "Pick herald three! His voice cracked half a note on the final vow, and suddenly every seat leaned forward!", "quest_hook": "m_ta_act3_gala", "state_effect": "acting_calibrated=true", "faction_delta": {"Academy Judges": 7}},
                     ],
                 },
@@ -1359,9 +1359,9 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Stylist",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "energetic_hype",
-                    "greeting": "Thank heavens—someone who isn't wearing academy grey! If Dante taps his tuning fork against my silk bolts one more time, I'm stitching his sleeves shut. Quick: burnished gold or indigo wool? First instinct!",
+                    "greeting": "Ah, a breath of fresh color! If Dante taps his tuning fork against my silk bolts one more time, I might just stitch his sleeves shut! Burnished gold or indigo wool? Trust your first spark.",
                     "branches": [
-                        {"choice": "Pair storm-dyed cloaks with brass trim.", "reply": "Yes! Finally a challenger who refuses to walk into sunlight dressed like wet mortar. Wait till the stewards see the silhouettes.", "quest_hook": "m_ta_act2_turntable", "state_effect": "world_fit_logged=true", "faction_delta": {"Atelier Mavericks": 9}},
+                        {"choice": "Pair storm-dyed cloaks with brass trim.", "reply": "Yes! A challenger stepping into the sunlight with a vibrant soul. Wait till the stewards see those silhouettes.", "quest_hook": "m_ta_act2_turntable", "state_effect": "world_fit_logged=true", "faction_delta": {"Atelier Mavericks": 9}},
                         {"choice": "Sponsor a rival guild fusion showcase.", "reply": "Haha, I love a little scandal! Put the mountain lutist beside the harbor drummers and watch the elder council spill their wine.", "quest_hook": "m_ta_act3_gala", "state_effect": "mashup_booth_live=true", "faction_delta": {"Atelier Mavericks": 11, "Academy Judges": -4}},
                         {"choice": "Claim a Golden Laurel Pin.", "reply": "Wear it slightly tilted—drives the stewards crazy. You've earned the front balcony!", "quest_hook": "", "state_effect": "curator_badge_equipped=true", "faction_delta": {"Atelier Mavericks": 6}},
                     ],
