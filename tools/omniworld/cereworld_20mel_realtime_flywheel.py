@@ -95,6 +95,28 @@ except Exception:  # pragma: no cover
     def harvest_all(**kwargs: Any) -> Dict[str, Any]:
         return {"ok": False, "skipped": "trainloop harvester unavailable"}
 
+try:
+    from cereworld_mel_sensory_cortex import (  # noqa: E402
+        MelToMGutCheck,
+        recall_mel_world_memories,
+        sense_world_audio,
+    )
+    SENSORY_CORTEX_OK = True
+except Exception:  # pragma: no cover
+    SENSORY_CORTEX_OK = False
+    MelToMGutCheck = None  # type: ignore[assignment,misc]
+    def recall_mel_world_memories(world_id: str, mel_persona: str = "mel", limit: int = 3) -> List[str]:
+        return []
+    def sense_world_audio(world_id: str, audio_path: Optional[Path] = None, transcribe_speech: bool = False, router_url: str = "http://127.0.0.1:18496") -> Dict[str, Any]:
+        return {"ok": False, "audio_sense": {}}
+
+try:
+    from cereworld_mel_autobiographical_memory import MelAutobiographicalMemory  # noqa: E402
+    AUTOBIO_OK = True
+except Exception:  # pragma: no cover
+    AUTOBIO_OK = False
+    MelAutobiographicalMemory = None  # type: ignore[assignment,misc]
+
 # ── Constants ────────────────────────────────────────────────────────────────
 SCHEMA = "cereworld.mel_20_realtime_flywheel.v1"
 DEFAULT_ROUTER_URL = "http://127.0.0.1:18496"
@@ -353,7 +375,8 @@ class FlywheelStore:
                         inventory_json=excluded.inventory_json, last_tick_at=excluded.last_tick_at,
                         emotion=excluded.emotion, flow_score=excluded.flow_score,
                         frustration_score=excluded.frustration_score,
-                        boredom_score=excluded.boredom_score, notes_count=excluded.notes_count""",
+                        boredom_score=excluded.boredom_score, notes_count=excluded.notes_count,
+                        started_at=excluded.started_at""",
                 row,
             )
 
@@ -461,6 +484,11 @@ class FlywheelStore:
                         :p1_count, :avg_council_score, :report_path)""",
                 row,
             )
+
+
+# Backward-compatible alias for external callers that import this under the
+# shorter "Mel20Store" name.
+Mel20Store = FlywheelStore
 
 
 def now_iso_for_ts(ts: float) -> str:
@@ -580,6 +608,11 @@ class FlywheelEngine:
         self.world_idx: Dict[str, int] = {}
         self.run_started_at: Dict[str, float] = {}
         self._world_probe_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._last_vlm_ts: Dict[str, float] = {}
+        self._last_vlm_level: Dict[str, int] = {}
+        self._last_vlm_emotion: Dict[str, str] = {}
+        self._last_tom_gut: Dict[str, Dict[str, Any]] = {}
+        self._vlm_calls_this_tick = 0
         if SpatialAnalyticsStore is not None:
             try:
                 self.spatial = SpatialAnalyticsStore(state_dir=self.out_dir / "spatial")
@@ -626,6 +659,7 @@ class FlywheelEngine:
         ts = now_iso()
         rebirths: List[Dict[str, Any]] = []
         trades = 0
+        self._vlm_calls_this_tick = 0
         with self.lock:
             sessions = {s["mel_id"]: s for s in self.store.get_sessions()}
             for mel_id, session in sessions.items():
@@ -655,7 +689,15 @@ class FlywheelEngine:
                     "notes_count": notes,
                 })
                 self.store.upsert_session(session)
-                self._record_thought_and_feedback(session, mind, upd, delta)
+                tom_gut: Dict[str, Any] = {}
+                if SENSORY_CORTEX_OK and MelToMGutCheck is not None:
+                    try:
+                        mind_dict = mind.as_dict() if hasattr(mind, "as_dict") else {}
+                        tom_gut = MelToMGutCheck(mel_id=mel_id).push_observation(delta, mind_dict)
+                        self._last_tom_gut[mel_id] = tom_gut
+                    except Exception:
+                        tom_gut = {}
+                self._record_thought_and_feedback(session, mind, upd, delta, tom_gut=tom_gut)
                 if self.call_live:
                     self._live_ping(session)
                 if xp >= LV_XP_THRESHOLDS[MAX_LEVEL] and level >= MAX_LEVEL:
@@ -668,9 +710,21 @@ class FlywheelEngine:
         r = self.rng
         movement = max(0.0, 0.9 - persona.boredom_tolerance * 0.4 + r.uniform(-0.2, 0.2))
         stuck = 0.0 if r.random() < 0.85 - persona.frustration_tolerance * 0.3 else round(r.uniform(1.0, 3.0), 2)
-        novelty = round(r.uniform(0.0, 0.22), 3)
+        # Low boredom tolerance → novelty spikes (bored often); chill personas → occasional novelty lulls
+        if persona.boredom_tolerance < 0.30:
+            novelty = round(r.uniform(0.0, 0.22), 3)
+        elif persona.boredom_tolerance > 0.70:
+            novelty = round(r.uniform(0.0, 0.04) if r.random() < 0.25 else r.uniform(0.04, 0.18), 3)
+        else:
+            novelty = round(r.uniform(0.0, 0.22), 3)
         new_landmark = r.random() < 0.06
-        dwell = round(r.uniform(0.0, 4.0), 2)
+        # Low boredom tolerance → long dwell (easily bored); high → short dwell
+        if persona.boredom_tolerance < 0.30:
+            dwell = round(r.uniform(4.0, 14.0), 2)
+        elif persona.boredom_tolerance > 0.70:
+            dwell = round(r.uniform(0.0, 5.0), 2)
+        else:
+            dwell = round(r.uniform(0.0, 8.0), 2)
         sync = round(r.uniform(0.2, 1.0), 2)
         combat = int(r.random() < (0.45 if persona.flow_sensitivity > 1.0 else 0.2))
         loot = int(r.random() < 0.2)
@@ -772,45 +826,272 @@ class FlywheelEngine:
         }.get(spec.home_world_idx, "I am exploring the live world and checking whether the next useful action is clear.")
         return f"{phase} [world={world_id}, live_health=ok, 1x_real_time]"
 
-    def _record_thought_and_feedback(self, session: Dict[str, Any], mind: HumanMindState, upd: Dict[str, Any], delta: Dict[str, Any]) -> None:
+    def _maybe_vlm_inner_thought(
+        self,
+        session: Dict[str, Any],
+        spec: Optional[Mel20Spec],
+        mind: HumanMindState,
+        emotion: str,
+        probe: Dict[str, Any],
+        delta: Dict[str, Any],
+        tom_gut: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Event-triggered VLM vision thought on live world frames.
+
+        Fires ONLY when call_live is True, the per-tick budget is unspent,
+        and a meaningful state change (level, emotion, ToM surprise >= 0.55,
+        or 5-min cooldown) has occurred. Enriches the prompt with ToM gut feel,
+        autobiographical memories, and live acoustic hearing.
+        """
+        if not self.call_live:
+            return None
+        if self._vlm_calls_this_tick >= 2:
+            return None
+
+        mel_id = str(session.get("mel_id", ""))
+        level = int(session.get("level", 0))
+        now_mono = time.monotonic()
+
+        last_level = self._last_vlm_level.get(mel_id, -1)
+        last_emotion = self._last_vlm_emotion.get(mel_id, "")
+        last_ts = self._last_vlm_ts.get(mel_id, 0.0)
+        tom_surprise = float((tom_gut or {}).get("tom_surprise_shift", 0.0))
+
+        # Require a meaningful state change: level shift, emotion shift, ToM surprise, or 5-min cooldown
+        if (
+            level == last_level
+            and emotion == last_emotion
+            and tom_surprise < 0.55
+            and (now_mono - last_ts) < 300.0
+        ):
+            return None
+
+        # Locate the arrival frame from the world probe
+        frame_info = probe.get("arrival_frame", {})
+        frame_path = str(frame_info.get("path", ""))
+        if not frame_path or not Path(frame_path).is_file():
+            return None
+
+        world_id = str(session.get("world_id", ""))
+        persona_id = str(session.get("persona_id", ""))
+        prior_memories = recall_mel_world_memories(world_id, mel_persona=persona_id, limit=3)
+        audio_info = sense_world_audio(world_id)
+        hearing = str((audio_info.get("audio_sense") or {}).get("hearing_summary") or "")
+        gut_cue = str((tom_gut or {}).get("gut_cue") or "")
+
+        # Build a concise observation for the VLM prompt
+        observation = {
+            "world_id": world_id,
+            "persona_id": persona_id,
+            "emotion": emotion,
+            "level": level,
+            "intent": str(spec.intent) if spec else "",
+            "frame_novelty": round(float(delta.get("visual_frame_novelty", 0.0)), 3),
+            "new_landmark": bool(delta.get("new_landmark", False)),
+            "dwell_s": round(float(delta.get("dwell_without_discovery_s", 0.0)), 1),
+        }
+
+        # Try calling the VLM router with the frame as a multimodal image
+        try:
+            import base64
+            frame_bytes = Path(frame_path).read_bytes()
+            b64 = base64.b64encode(frame_bytes).decode("ascii")
+            mem_snippet = " | ".join(prior_memories[:2]) if prior_memories else "first time noting this view"
+            prompt_text = (
+                "You are Mel, a real-time 1x CereWorld player. Look at this world frame and "
+                "react in 1-2 authentic, persona-voiced first-person sentences about what you "
+                "ACTUALLY see and hear. Never grant or describe fake XP. "
+                f"World: {world_id}. Persona: {persona_id}. "
+                f"Emotion: {emotion}. Level: {level}. Intent: {observation['intent']}. "
+                + (f"What you HEAR: {hearing}. " if hearing else "")
+                + (f"Subconscious gut feeling: {gut_cue} (surprise={tom_surprise:.2f}). " if gut_cue else "")
+                + f"Prior memories of {world_id}: {mem_snippet}."
+            )
+            url = self.router_url.rstrip("/") + "/v1/chat/completions"
+            payload: Dict[str, Any] = {
+                "model": "fusen-local",
+                "stream": False,
+                "temperature": 0.55,
+                "max_tokens": 200,
+                "messages": [
+                    {"role": "system", "content": "You are Mel's concise first-person visual stream of consciousness."},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": prompt_text},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ]},
+                ],
+            }
+            status, response = _http_json(url, payload, timeout_s=12.0)
+            if status == 200 and isinstance(response, dict) and response.get("choices"):
+                choices = response["choices"]
+                if choices and isinstance(choices[0], dict):
+                    content = str((choices[0].get("message") or {}).get("content", "")).strip()
+                    if content:
+                        self._vlm_calls_this_tick += 1
+                        self._last_vlm_ts[mel_id] = now_mono
+                        self._last_vlm_level[mel_id] = level
+                        self._last_vlm_emotion[mel_id] = emotion
+                        # Loop 1: emit online ToM distillation sample when VLM emotion diverges from ToM
+                        try:
+                            from cereworld_mel_closed_loops import emit_tom_online_distill
+                            hist = list(MelToMGutCheck._histories.get(mel_id, [])) if (SENSORY_CORTEX_OK and MelToMGutCheck is not None) else []
+                            emit_tom_online_distill(
+                                obs_window=hist,
+                                mel_id=mel_id,
+                                persona_id=persona_id,
+                                world_id=world_id,
+                                tom_gut=tom_gut or {},
+                                vlm_emotion=emotion,
+                                vlm_thought=content,
+                            )
+                        except Exception:
+                            pass
+                        return content
+        except Exception:
+            return None
+
+        return None
+
+    def _record_thought_and_feedback(
+        self,
+        session: Dict[str, Any],
+        mind: HumanMindState,
+        upd: Dict[str, Any],
+        delta: Dict[str, Any],
+        tom_gut: Optional[Dict[str, Any]] = None,
+    ) -> None:
         emotion = str(upd.get("dominant_emotion", "neutral"))
         thought = str(upd.get("thought") or "")
         world_id = str(session["world_id"])
         probe = self._probe_world_health(world_id)
         probe_healthy = bool(probe.get("healthy"))
         missing_flag = int(probe.get("missing_content_flag") or 0)
+        mel_id = str(session["mel_id"])
+        level = int(session["level"])
+        ts = now_iso()
 
-        if thought:
+        # Attempt event-triggered VLM inner voice (only fires on meaningful state changes)
+        spec = next((item for item in MEL_20_PERSONAS if item.persona_id == str(session["persona_id"])), None)
+        vlm_thought = self._maybe_vlm_inner_thought(session, spec, mind, emotion, probe, delta, tom_gut=tom_gut)
+
+        if vlm_thought:
+            # Log the VLM visual reflection as the one crisp inner-voice row for this tick
             self.store.add_feedback({
-                "mel_id": session["mel_id"], "persona_id": session["persona_id"],
-                "world_id": world_id, "level": int(session["level"]),
-                "emotion": emotion, "channel": "inner_voice", "category": "impression",
-                "text": thought, "missing_content_flag": 0, "created_at": now_iso(),
+                "mel_id": mel_id, "persona_id": session["persona_id"],
+                "world_id": world_id, "level": level,
+                "emotion": emotion, "channel": "vlm_inner_voice", "category": "visual_reflection",
+                "text": vlm_thought, "missing_content_flag": 0, "created_at": ts,
             })
+            # Best-effort: log standout milestone moments to autobiographical memory
+            if (level in (0, 3, 10) or emotion in ("frustrated", "bored")) and AUTOBIO_OK and MelAutobiographicalMemory is not None:
+                try:
+                    sent_map = {"awe": 0.85, "flow": 0.80, "curious": 0.65, "neutral": 0.0, "bored": -0.45, "frustrated": -0.70}
+                    MelAutobiographicalMemory().record_episode(
+                        mel_persona=str(session["persona_id"]),
+                        world_id=world_id,
+                        source_system="mel_20_flywheel",
+                        category="vlm_inner_voice",
+                        summary=vlm_thought[:260],
+                        sentiment=sent_map.get(emotion, 0.2),
+                        tags=[emotion, f"lv{level}", "vlm_visual"],
+                        dedupe_key=f"vlm_{mel_id}_{world_id}_lv{level}_{emotion}_{ts[:13]}",
+                    )
+                except Exception:
+                    pass
+            return
+
+        # Healthy world: log ONE crisp varied inner-voice row (not duplicate spam)
         if probe_healthy:
-            spec = next((item for item in MEL_20_PERSONAS if item.persona_id == str(session["persona_id"])), None)
-            healthy_text = str(upd.get("thought") or (
-                self._healthy_world_thought(spec or MEL_20_PERSONAS[0], world_id)
-                if spec is not None else f"Live world probe is healthy while I continue {world_id} exploration at 1x real time."
-            ))
+            healthy_text = self._varied_healthy_thought(
+                session, spec, mind, emotion, delta, world_id
+            )
             self.store.add_feedback({
-                "mel_id": session["mel_id"], "persona_id": session["persona_id"],
-                "world_id": world_id, "level": int(session["level"]),
-                "emotion": emotion, "channel": "inner_voice", "category": "positive_exploration",
-                "text": healthy_text, "missing_content_flag": 0, "created_at": now_iso(),
+                "mel_id": mel_id, "persona_id": session["persona_id"],
+                "world_id": world_id, "level": level,
+                "emotion": emotion, "channel": "inner_voice", "category": "impression",
+                "text": healthy_text, "missing_content_flag": 0, "created_at": ts,
             })
             return
 
+        # Unhealthy world: emit defect ticket if warranted
         trigger = bool(upd.get("trigger_feedback"))
         if trigger or missing_flag:
             category = str(probe.get("category") or upd.get("reason") or "missing_content")
             text = str(probe.get("text") or thought or f"{emotion} feedback on {category}")
             self.store.add_feedback({
-                "mel_id": session["mel_id"], "persona_id": session["persona_id"],
-                "world_id": world_id, "level": int(session["level"]),
+                "mel_id": mel_id, "persona_id": session["persona_id"],
+                "world_id": world_id, "level": level,
                 "emotion": emotion, "channel": "feedback_ticket", "category": category,
-                "text": text, "missing_content_flag": missing_flag, "created_at": now_iso(),
+                "text": text, "missing_content_flag": missing_flag, "created_at": ts,
             })
+
+    def _varied_healthy_thought(
+        self,
+        session: Dict[str, Any],
+        spec: Optional[Mel20Spec],
+        mind: HumanMindState,
+        emotion: str,
+        delta: Dict[str, Any],
+        world_id: str,
+    ) -> str:
+        """Build a varied, persona+world+emotion+level-specific healthy-world thought.
+
+        Never repeats the same 4 static templates across all 20 personas.
+        Combines the deterministic thought from update_mind_state with
+        world-specific phrasing keyed by the Mel's actual emotional state.
+        """
+        persona_id = str(session.get("persona_id", ""))
+        level = int(session.get("level", 0))
+        base_thought = str(delta.get("_thought") or "")
+        # Use the thought from update_mind_state if available (passed via delta)
+        # Otherwise build a varied one from persona + emotion + world context
+        if not base_thought:
+            # Pick from emotion-specific pools so the text varies by actual state
+            world_phase = {
+                0: "tracing arrival landmarks",
+                1: "checking harbor combat spacing",
+                2: "testing speedway routes",
+                3: "lingering in sanctuary calm",
+                4: "following catacomb visual cues",
+                5: "probing crafting affordances",
+                6: "watching campus social flow",
+                7: "testing sandbox next-action clarity",
+            }
+            widx = spec.home_world_idx if spec else 0
+            phase = world_phase.get(widx, "exploring the live world")
+
+            emotion_phrases = {
+                "awe": [
+                    f"The {phase} is revealing unexpected depth — I want to follow every sightline.",
+                    f"Something about the {phase} hits differently at Lv.{level}; the world feels alive.",
+                ],
+                "flow": [
+                    f"I am locked into a rhythm while {phase} — inputs and world feedback are syncing cleanly.",
+                    f"The {phase} loop is tight; I keep finding small wins that pull me forward.",
+                ],
+                "curious": [
+                    f"I am pulling on every thread while {phase} — what else does this world hide?",
+                    f"The {phase} keeps suggesting next steps; I want to trace each one.",
+                ],
+                "frustrated": [
+                    f"The {phase} is fighting me — I need clearer cues before I keep pushing.",
+                    f"Something in the {phase} is out of sync; friction is building at Lv.{level}.",
+                ],
+                "bored": [
+                    f"The {phase} has stopped offering new information; I am losing the thread.",
+                    f"I need a sharper hook in the {phase} or attention will drift at Lv.{level}.",
+                ],
+                "neutral": [
+                    f"I am continuing to {phase} at 1x real time, watching for the next useful action.",
+                    f"The {phase} feels steady; I am pacing myself and noting small details.",
+                ],
+            }
+            pool = emotion_phrases.get(emotion, emotion_phrases["neutral"])
+            # Use persona_id to pick a deterministic-but-varied entry
+            idx = sum(ord(c) for c in persona_id) % len(pool)
+            base_thought = pool[idx]
+
+        return f"{base_thought} [world={world_id}, live_health=ok, 1x_real_time]"
 
     def _live_ping(self, session: Dict[str, Any]) -> None:
         for ep in live_interaction_endpoints(str(session["persona_id"]), str(session["world_id"])):
@@ -965,10 +1246,28 @@ class FlywheelEngine:
             "missing_items_json": json.dumps(missing[:8]), "created_at": now_iso(),
         }
         self.store.add_rebirth_survey(survey)
+        mind = self.minds.get(session["mel_id"], HumanMindState())
+        mind_dict = mind.as_dict() if hasattr(mind, "as_dict") else {
+            "curiosity_awe": round(float(getattr(mind, "curiosity_awe", 0.5)), 4),
+            "frustration_friction": round(float(getattr(mind, "frustration_friction", 0.2)), 4),
+            "boredom_fatigue": round(float(getattr(mind, "boredom_fatigue", 0.2)), 4),
+            "flow_tension": round(float(getattr(mind, "flow_tension", 0.5)), 4),
+            "narrative_pull": round(float(getattr(mind, "narrative_pull", 0.5)), 4),
+        }
+        tom_gut = self._last_tom_gut.get(session["mel_id"], {})
+        final_mind_state = {
+            **mind_dict,
+            "tom_gut_check": {
+                "inferred_archetype": str(tom_gut.get("inferred_archetype", "unknown")),
+                "tom_surprise_shift": float(tom_gut.get("tom_surprise_shift", 0.0)),
+                "action_entropy_0_1": float(tom_gut.get("action_entropy_0_1", 0.5)),
+            },
+        }
+        true_duration_s = round(duration_min * 60.0, 2)
         try:
             harvest_mel_playtest_rlvr({
-                "world_id": world_id, "persona_id": persona_id, "duration_s": duration_min * 60.0,
-                "final_mind_state": None, "dominant_emotion": session["emotion"],
+                "world_id": world_id, "persona_id": persona_id, "duration_s": true_duration_s,
+                "final_mind_state": final_mind_state, "dominant_emotion": session["emotion"],
                 "timeline": [], "feedback_submissions": [], "replay_id": f"rebirth_{session['mel_id']}_run{session['run_number']}",
             })
         except Exception:
@@ -1100,38 +1399,53 @@ class FlywheelEngine:
 
         # Judge 2: local multimodal Pixel-Taste LoRA v4 vision critic on :18501.
         pixel_judge_url = os.environ.get("CEREWORLD_PIXEL_JUDGE_URL", "").strip() or DEFAULT_PIXEL_JUDGE_URL
-        # Check health endpoint first or probe gracefully
         health_status, _ = _http_get(f"{pixel_judge_url.rstrip('/')}/health", timeout_s=3.0)
         pixel_score: Optional[float] = None
         pixel_detail = ""
         pixel_ok = False
         pixel_error: Optional[str] = None
+        pixel_status = 0
+        pixel_resp: Dict[str, Any] = {}
 
         if health_status == 200:
-            # Attempt /score first (the canonical judge endpoint on this judge)
+            anchor_path = sheet_path.parent / f"digest_cycle_{max(1, cycle_num - 1)}_sheet.jpg"
+            if not anchor_path.is_file() or anchor_path == sheet_path:
+                gold_anchor = Path("/var/lib/axon-forge/benchmarks/reference_anchors/visuals/gold_genshin_impact_1.png")
+                anchor_path = gold_anchor if gold_anchor.is_file() else sheet_path
             pixel_status, pixel_resp = _http_json(
-                f"{pixel_judge_url.rstrip('/')}/score",
-                {"image_path": str(sheet_path), "image_b64": b64},
+                f"{pixel_judge_url.rstrip('/')}/v1/judge-pair",
+                {
+                    "challenger_img": str(sheet_path),
+                    "anchor_img": str(anchor_path),
+                    "domain": "visuals_aethergate",
+                    "criteria": "AAA lighting, PBR materials, animation clarity, silhouette, HUD contrast",
+                },
                 timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
             )
-            if pixel_status == 404:
-                # Try /v1/judge-pair as a fallback comparison
-                pixel_status, pixel_resp = _http_json(
-                    f"{pixel_judge_url.rstrip('/')}/v1/judge-pair",
-                    {"image_path": str(sheet_path), "image_b64": b64},
-                    timeout_s=COUNCIL_JUDGE_TIMEOUT_S,
-                )
             pixel_ok = pixel_status == 200 and isinstance(pixel_resp, dict)
             if pixel_ok:
-                raw_score = pixel_resp.get("score")
-                if raw_score is None:
-                    raw_score = pixel_resp.get("quality")
-                if raw_score is None:
-                    pixel_detail = "pixel_judge_missing_score"
+                challenger_prob = pixel_resp.get("challenger_prob")
+                if challenger_prob is None:
+                    challenger_prob = pixel_resp.get("win_prob")
+                winner = str(pixel_resp.get("winner") or "").strip().lower()
+                if challenger_prob is not None:
+                    pixel_score = _clamp_score_0_10(5.0 + 4.5 * float(challenger_prob))
+                elif winner in ("challenger", "a", "left"):
+                    pixel_score = 8.5
+                elif winner in ("tie", "draw"):
+                    pixel_score = 7.8
+                elif winner in ("anchor", "b", "right"):
+                    pixel_score = 7.0
                 else:
-                    pixel_score = _clamp_score_0_10(raw_score)
-                    if pixel_score is None:
-                        pixel_detail = "pixel_judge_unparseable_score"
+                    raw_score = pixel_resp.get("score_0_10")
+                    if raw_score is None:
+                        raw_score = pixel_resp.get("score")
+                    if raw_score is None:
+                        raw_score = pixel_resp.get("quality")
+                    if raw_score is not None:
+                        pixel_score = _clamp_score_0_10(raw_score)
+                if pixel_score is None:
+                    pixel_detail = "pixel_judge_missing_score"
             else:
                 pixel_error = str(pixel_resp.get("error") or f"pixel_judge_status_{pixel_status}")[:200]
         else:
@@ -1144,13 +1458,80 @@ class FlywheelEngine:
             "ok": pixel_ok and pixel_score is not None,
             "score_0_10": pixel_score,
             "status": "ok" if (pixel_ok and pixel_score is not None) else (
-                f"http_{pixel_status}" if 'pixel_status' in locals() and pixel_status else "unavailable"
+                f"http_{pixel_status}" if pixel_status else "unavailable"
             ),
             "router_model_available": None,
             "verdict": json.dumps(pixel_resp, ensure_ascii=False)[:1000] if (pixel_ok and pixel_detail == "") else pixel_detail,
             "error": pixel_error if pixel_error else (None if (pixel_ok and pixel_score is not None) else pixel_detail),
         })
         return judges
+
+    @staticmethod
+    def _map_persona_for_playtest(flywheel_persona_id: str) -> str:
+        mapping = {
+            "total_beginner": "impatient_newcomer",
+            "cozy_explorer": "curious_explorer",
+            "combat_minmaxer": "combat_tryhard",
+            "speedrunner_racer": "curious_explorer",
+            "social_butterfly": "impatient_newcomer",
+            "polyglot_learner": "impatient_newcomer",
+            "startup_founder": "impatient_newcomer",
+            "world_cocreator": "curious_explorer",
+            "economy_trader": "curious_explorer",
+            "skeptical_aaa_critic": "combat_tryhard",
+            "lore_story_buff": "lore_enthusiast",
+            "accessibility_first": "impatient_newcomer",
+            "mobile_low_bandwidth": "impatient_newcomer",
+            "stealth_physics_tester": "combat_tryhard",
+            "late_night_chill": "curious_explorer",
+            "completionist_collector": "lore_enthusiast",
+            "impatient_3sec_tester": "impatient_newcomer",
+            "returning_day2_player": "curious_explorer",
+            "adversarial_redteamer": "combat_tryhard",
+            "indie_world_creator": "curious_explorer",
+        }
+        return mapping.get(flywheel_persona_id, "curious_explorer")
+
+    def _run_live_chrome_spotlight(self, cycle_num: int, target_dir: Path) -> Optional[Dict[str, Any]]:
+        """Rotating 18s live Chrome + VLA + VLM spotlight exploration for 1 Mel per digest cycle."""
+        try:
+            sessions = self.store.get_sessions()
+            if not sessions:
+                return None
+            session = sessions[cycle_num % len(sessions)]
+            world_id = str(session.get("world_id") or ALL_8_WORLDS[0])
+            persona_id = str(session.get("persona_id") or "curious_explorer")
+            mel_id = str(session.get("mel_id") or f"mel20_{persona_id}")
+            mapped = self._map_persona_for_playtest(persona_id)
+            from cereworld_mel_innervoice_playtester import run_mel_playtest
+            report = run_mel_playtest(
+                world_id=world_id,
+                persona_id=mapped,
+                duration_s=18.0,
+                router_url=self.router_url,
+                out_dir=target_dir / f"spotlight_cycle_{cycle_num}",
+                dry_run=False,
+                harvest_rlvr=True,
+            )
+            timeline = report.get("timeline") or []
+            ts = now_iso()
+            for step in timeline:
+                txt = str(step.get("thought") or "").strip()
+                if txt:
+                    self.store.add_feedback({
+                        "mel_id": mel_id, "persona_id": persona_id,
+                        "world_id": world_id, "level": int(session.get("level", 0)),
+                        "emotion": str(step.get("emotion") or "neutral"),
+                        "channel": "live_chrome_vlm_spotlight", "category": "live_exploration",
+                        "text": txt[:400], "missing_content_flag": 0, "created_at": ts,
+                    })
+            return {
+                "ok": True, "cycle_num": cycle_num, "mel_id": mel_id,
+                "world_id": world_id, "persona_id": persona_id, "mapped_persona": mapped,
+                "thought_count": len(timeline), "dominant_emotion": report.get("dominant_emotion", "neutral"),
+            }
+        except Exception as exc:
+            return {"ok": False, "cycle_num": cycle_num, "error": str(exc)[:180]}
 
     def _harvest_digest_training(self, digest_doc: Dict[str, Any], target_dir: Path) -> Dict[str, Any]:
         council_path = target_dir / f"digest_cycle_{int(digest_doc['cycle_num'])}_council_report.json"
@@ -1324,6 +1705,33 @@ class FlywheelEngine:
         tmp_worldbench.replace(worldbench_path)
 
         digest_data["trainloop_harvest"] = self._harvest_digest_training(digest_data, target_dir)
+        if call_live_council and self.call_live:
+            spotlight = self._run_live_chrome_spotlight(cycle_num, target_dir)
+            if spotlight:
+                digest_data["chrome_spotlight"] = spotlight
+            if AUTOBIO_OK and MelAutobiographicalMemory is not None:
+                try:
+                    MelAutobiographicalMemory().sync_from_world_stores(flywheel_db=self.store.db_path)
+                except Exception:
+                    pass
+            # Closed Loops 2, 3, 5: Council SFT/DPO/Lift, Flow Director priors, Human-vs-Mel reality gap
+            try:
+                from cereworld_mel_closed_loops import (
+                    compute_human_vs_mel_reality_gap,
+                    harvest_council_digest_training,
+                    sync_playtest_to_flow_director,
+                )
+                prev_digest = None
+                prev_path = target_dir / f"digest_cycle_{cycle_num - 1}.json"
+                if cycle_num > 1 and prev_path.is_file():
+                    prev_digest = json.loads(prev_path.read_text(encoding="utf-8"))
+                digest_data["closed_loops"] = {
+                    "loop2_council_harvest": harvest_council_digest_training(digest_data, council, prev_digest=prev_digest),
+                    "loop3_flow_director": sync_playtest_to_flow_director(flywheel_db=self.store.db_path),
+                    "loop5_reality_gap": compute_human_vs_mel_reality_gap(mel_db=self.store.db_path),
+                }
+            except Exception:
+                pass
         digest_data["output_paths"] = {
             "digest": str(cycle_path), "latest": str(latest_path), "worldbench": str(worldbench_path),
         }

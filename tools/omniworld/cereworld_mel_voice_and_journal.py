@@ -473,6 +473,32 @@ def clean_text_for_tts(text: str) -> str:
     return s or "Hello."
 
 
+def _is_meaningless_silence(text: str) -> bool:
+    """True when the transcript carries no speakable tokens (punctuation/whitespace only).
+
+    Catches background-mic noise transcriptions like ``""``, ``"."``, ``"..."``,
+    ``". . ."`` so they never reach the LLM or the journal.
+    """
+    return re.sub(r"[^a-zA-Z0-9\u00C0-\u024F\u3040-\u9FFF]+", "", str(text or "")) == ""
+
+
+def _warm_human_fallback(heard: str) -> str:
+    """Warm, natural conversational fallback when the brain hiccups — not stiff corporate filler."""
+    h = str(heard or "").strip()
+    first = h.lower().strip(" !.?").split()[:1]
+    if first and first[0] in ("hi", "hey", "hello", "yo"):
+        spoken = "Hey! Good to hear your voice — what are we jumping into?"
+        thought = "Heard a friendly hello — meeting them with equal warmth."
+    elif h.endswith("?"):
+        spoken = ("Good question — my brain hit a quick hiccup pulling that up, "
+                  "ask me again in a second and I'll dive right in.")
+        thought = f"They asked '{h[:80]}' and I want the answer, not a brush-off."
+    else:
+        spoken = "Got you — give me a second to catch my breath, what part do you want to tackle first?"
+        thought = f"Heard '{h[:80]}' — keeping it real and grounded instead of going blank."
+    return f"<inner_thought>{thought}</inner_thought>{spoken}"
+
+
 def _is_safe_voice_id(voice_id: str) -> bool:
     return voice_id in VOICE_CATALOG and re.fullmatch(r"[a-z]{2}_[a-z0-9_]{2,16}", voice_id) is not None
 
@@ -977,10 +1003,7 @@ class MelVoiceConversationEngine:
             if not raw_out:
                 raise RuntimeError("empty llm reply")
         except Exception:
-            raw_out = (
-                f"<inner_thought>Heard '{spoken[:80]}' and keeping the conversation warm and grounded.</inner_thought>"
-                f"I hear you clearly. Let us shape this together in CereWorld."
-            )
+            raw_out = _warm_human_fallback(spoken)
         inner_thought, reply = parse_inner_and_spoken(raw_out)
         if "<delegate" in reply.lower():
             reply = re.sub(r"<delegate[\s\S]*?>[\s\S]*?</delegate>", "", reply, flags=re.IGNORECASE).strip()
@@ -1128,8 +1151,26 @@ class MelVoiceConversationEngine:
                 heard = (stt_fn(audio_bytes, audio_mime) if stt_fn else self._http_stt(audio_bytes, audio_mime)).strip()
             except Exception:
                 heard = ""
-        if not heard:
+        if not heard and not stt_used:
             raise MelVoiceSafetyError("No speech or text input provided to Mel.")
+        # STT ran but only caught background noise ("...", ". . .", punctuation, empty):
+        # ignore cleanly — no error, no LLM call, no journal spam.
+        if stt_used and _is_meaningless_silence(heard):
+            return {
+                "ok": True,
+                "ignored_silence": True,
+                "entry_id": "",
+                "user_said": "",
+                "reply": "",
+                "inner_thought": "",
+                "facial_state": "listening_attentive",
+                "closeup_clip": "/v1/media/files/melete_closeup_listening.mp4",
+                "audio_b64": "",
+                "audio_mime": "audio/wav",
+                "tts_ok": False,
+                "stt_used": True,
+                "llm_backend": "vad_silence_gate",
+            }
 
         messages = self._build_messages(heard)
         llm_backend = "gpu0_cered_18309"
@@ -1158,10 +1199,7 @@ class MelVoiceConversationEngine:
                 raise RuntimeError("empty llm reply")
         except Exception:
             llm_backend = "mel_local_fallback"
-            raw_out = (
-                f"<inner_thought>I heard '{heard[:80]}' and want to keep our creative momentum warm and grounded.</inner_thought>"
-                f"I hear you clearly. Tell me more about what you want to shape next."
-            )
+            raw_out = _warm_human_fallback(heard)
 
         inner_thought, spoken_reply = parse_inner_and_spoken(raw_out)
         facial_state, closeup_clip = classify_facial_state(spoken_reply, inner_thought)
@@ -1266,6 +1304,11 @@ class MelVoiceConversationEngine:
             "facial_state": facial_state,
             "closeup_clip": closeup_clip,
         }
+
+
+# Public aliases (short names used by external callers / verifiers).
+MelJournalStore = MelThoughtJournal
+MelVoiceEngine = MelVoiceConversationEngine
 
 
 # ---------------------------------------------------------------------------

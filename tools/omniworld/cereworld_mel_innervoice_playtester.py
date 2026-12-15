@@ -48,6 +48,7 @@ VOICE_PROSODY = {
     "frustrated": 1.12,
     "bored": 0.90,
     "awe": 0.96,
+    "curious": 1.02,
     "neutral": 1.0,
 }
 
@@ -82,6 +83,17 @@ MEL_PERSONAS: Dict[str, Persona] = {
         "Seek NPCs, quests, dialogue, and environmental storytelling.", ("w", "e", "f", "mouse_right"),
     ),
 }
+PERSONAS = MEL_PERSONAS
+
+# Sensory cortex (graceful fallback if unavailable).
+try:
+    from cereworld_mel_sensory_cortex import MelToMGutCheck, recall_mel_world_memories, sense_world_audio
+    _SENSORY_CORTEX_AVAILABLE = True
+except ImportError:
+    MelToMGutCheck = None
+    recall_mel_world_memories = None
+    sense_world_audio = None
+    _SENSORY_CORTEX_AVAILABLE = False
 
 
 @dataclass
@@ -111,11 +123,18 @@ def _clamp01(value: float) -> float:
 
 
 def dominant_emotion(mind: HumanMindState) -> str:
+    # Frustrated/bored thresholds: hard rules that take precedence
+    if mind.frustration_friction >= 0.45 and mind.frustration_friction >= mind.boredom_fatigue:
+        return "frustrated"
+    if mind.boredom_fatigue >= 0.48:
+        return "bored"
+    # Otherwise compute weighted emotional values
     values = {
-        "awe": mind.curiosity_awe * 1.05 + mind.narrative_pull * 0.15,
-        "flow": mind.flow_tension,
-        "frustrated": mind.frustration_friction,
-        "bored": mind.boredom_fatigue,
+        "awe": mind.curiosity_awe * 0.92 + mind.narrative_pull * 0.08,
+        "flow": mind.flow_tension * 1.04,
+        "curious": mind.narrative_pull * 0.96,
+        "frustrated": mind.frustration_friction * 1.15,
+        "bored": mind.boredom_fatigue * 1.12,
     }
     emotion = max(values, key=lambda key: values[key])
     return "neutral" if values[emotion] < 0.42 and emotion not in ("frustrated", "bored") else emotion
@@ -152,6 +171,10 @@ def update_mind_state(mind: HumanMindState, telemetry_delta: Dict[str, Any], per
 
     stuck_pressure = min(1.0, stuck_s / 4.0)
     aimless = max(0.0, 0.35 - movement_speed) / 0.35
+    # Gentle decay when there's no new stimulus: allows spawn awe to transition into
+    # flow, curious, bored, or frustrated instead of staying permanently high.
+    if not new_landmark and frame_novelty < 0.05:
+        mind.curiosity_awe = _clamp01(mind.curiosity_awe * 0.94)
     mind.curiosity_awe = _clamp01(
         mind.curiosity_awe + persona.curiosity_sensitivity * (0.14 if new_landmark else 0.0)
         + 0.10 * min(1.0, frame_novelty * 18.0) - 0.045 * aimless
@@ -177,6 +200,20 @@ def update_mind_state(mind: HumanMindState, telemetry_delta: Dict[str, Any], per
             0.055 * min(1.0, frame_novelty * 10.0) + 0.04 * loot + 0.035 * hud_sync
         ) - 0.025 * aimless
     )
+    # ToM gut check: CPU <1ms neural expectation-violation signal.
+    tom_gut = None
+    if _SENSORY_CORTEX_AVAILABLE and MelToMGutCheck is not None:
+        try:
+            gut = MelToMGutCheck(mel_id=f"playtester_{persona.id}").push_observation(telemetry_delta, mind.as_dict())
+            if isinstance(gut, dict):
+                tom_gut = gut
+                surprise = float(gut.get("tom_surprise_shift", 0.0) or 0.0)
+                if surprise >= 0.55:
+                    mind.curiosity_awe = _clamp01(mind.curiosity_awe + 0.06)
+                    mind.frustration_friction = _clamp01(mind.frustration_friction + 0.04)
+        except Exception:
+            tom_gut = None
+
     thought = _deterministic_thought(persona, dominant_emotion(mind), telemetry_delta)
     mind.recent_thoughts.append(thought)
     del mind.recent_thoughts[:-20]
@@ -188,6 +225,7 @@ def update_mind_state(mind: HumanMindState, telemetry_delta: Dict[str, Any], per
         "severity": severity,
         "thought": thought,
         "state": mind.as_dict(),
+        "tom_gut_check": tom_gut,
     }
     if trigger:
         event = {"reason": reason, "severity": severity, "emotion": dominant_emotion(mind), "ts": time.time()}
@@ -244,21 +282,93 @@ def generate_mel_inner_thought(
     observation: Dict[str, Any],
     router_url: str = DEFAULT_ROUTER_URL,
     dry_run: bool = False,
+    image_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     emotion = dominant_emotion(mind)
     fallback = _fallback_inner_thought(persona, emotion, observation)
+
+    # Sensory cortex: autobiographical memory + acoustic hearing + ToM gut.
+    prior_memories: List[str] = []
+    audio_info: Dict[str, Any] = {}
+    if _SENSORY_CORTEX_AVAILABLE:
+        if recall_mel_world_memories is not None:
+            try:
+                prior_memories = list(recall_mel_world_memories(world_id, mel_persona=persona.id, limit=3) or [])
+            except Exception:
+                prior_memories = []
+        if sense_world_audio is not None:
+            try:
+                audio_info = dict(sense_world_audio(world_id) or {})
+            except Exception:
+                audio_info = {}
+
+    memories_recalled = len(prior_memories)
+    audio_mood = str((audio_info.get("audio_sense") or {}).get("acoustic_mood") or "")
+
     if dry_run:
         return {"thought_text": fallback, "emotion_tag": emotion, "feedback_worthy": bool(mind.feedback_events),
-                "feedback_summary": f"{persona.id}: {emotion}; {observation.get('reason') or 'live observation'}"}
-    prompt = (
-        "You are Mel, a real-time 1x CereWorld player. Speak in first person, naturally, in at most two sentences. "
-        "Ground every claim only in the observation. Never suggest or describe granting fake or accelerated XP. "
-        f"World: {world_id}. Persona: {persona.id}. Emotion: {emotion}. Observation: {json.dumps(observation, sort_keys=True)[:2400]}"
+                "feedback_summary": f"{persona.id}: {emotion}; {observation.get('reason') or 'live observation'}", "vlm_used": False,
+                "memories_recalled": memories_recalled, "audio_mood": audio_mood}
+
+    # --- Resolve image for VLM (multimodal) ---
+    img_used = False
+    data_uri: Optional[str] = None
+    if image_path is not None:
+        img_path = Path(image_path)
+        if img_path.is_file() and img_path.stat().st_size < 2_000_000:
+            suffix = img_path.suffix.lower()
+            mime = "image/png" if suffix in (".png",) else "image/jpeg"
+            data_uri = f"data:{mime};base64," + base64.b64encode(img_path.read_bytes()).decode("ascii")
+            img_used = True
+    if data_uri is None:
+        # Try observation metadata for a screenshot path
+        obs_img = observation.get("pov_frame") or observation.get("screenshot_path")
+        if obs_img:
+            obs_path = Path(str(obs_img))
+            if obs_path.is_file() and obs_path.stat().st_size < 2_000_000:
+                suffix = obs_path.suffix.lower()
+                mime = "image/png" if suffix in (".png",) else "image/jpeg"
+                data_uri = f"data:{mime};base64," + base64.b64encode(obs_path.read_bytes()).decode("ascii")
+                img_used = True
+
+    # --- Build prompt ---
+    sensory_lines = []
+    if prior_memories:
+        sensory_lines.append("Your prior memories of this world: " + "; ".join(str(m) for m in prior_memories[:3]))
+    hearing_summary = str((audio_info.get("audio_sense") or {}).get("hearing_summary") or "")
+    if hearing_summary:
+        sensory_lines.append("What you currently HEAR: " + hearing_summary)
+    gut = observation.get("tom_gut_check") if isinstance(observation, dict) else None
+    if isinstance(gut, dict):
+        cue = str(gut.get("gut_cue") or "")
+        if cue:
+            sensory_lines.append("Subconscious gut feeling: " + cue)
+    sensory_context = "\n".join(sensory_lines)
+    if sensory_context:
+        sensory_context = "Sensory context (react naturally; do not recite verbatim):\n" + sensory_context + "\n"
+
+    text_prompt = (
+        "You are Mel, a real-time 1x CereWorld player. Speak in first person, naturally, in at most two candid sentences. "
+        "React to what you ACTUALLY SEE in the frame — lighting, landmarks, characters, HUD clarity, pacing — matching your emotion and persona. "
+        "Never recite raw JSON keys, telemetry numbers, or zone names verbatim. "
+        f"World: {world_id}. Persona: {persona.id}. Emotion: {emotion}. "
+        + sensory_context +
+        f"Context (do not recite): {json.dumps(observation, sort_keys=True)[:1200]}"
     )
+
+    # --- Build messages payload ---
+    if img_used and data_uri:
+        user_content: Any = [
+            {"type": "text", "text": text_prompt},
+            {"type": "image_url", "image_url": {"url": data_uri}},
+        ]
+    else:
+        user_content = text_prompt
+
     code, data = _http_json(f"{router_url.rstrip('/')}/v1/chat/completions", {
         "model": "fusen-local", "stream": False, "temperature": 0.55,
         "messages": [{"role": "system", "content": "You are Mel's concise first-person player stream of consciousness."},
-                     {"role": "user", "content": prompt}],
+                     {"role": "user", "content": user_content}],
     }, timeout_s=20.0)
     choices = data.get("choices") if isinstance(data.get("choices"), list) else []
     message = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
@@ -266,7 +376,8 @@ def generate_mel_inner_thought(
     thought = text or fallback
     summary = thought if len(thought) <= 180 else thought[:177] + "..."
     return {"thought_text": thought, "emotion_tag": emotion,
-            "feedback_worthy": bool(mind.feedback_events), "feedback_summary": summary}
+            "feedback_worthy": bool(mind.feedback_events), "feedback_summary": summary, "vlm_used": img_used,
+            "memories_recalled": memories_recalled, "audio_mood": audio_mood}
 
 
 def _emotion_speed(emotion_tag: str) -> float:
@@ -408,6 +519,7 @@ def _overlay_thought_caption(src_jpg: Path, dst_jpg: Path, header: str, thought:
         "frustrated": (244, 63, 94, 230),
         "bored": (245, 158, 11, 230),
         "awe": (34, 211, 238, 230),
+        "curious": (168, 85, 247, 230),
         "flow": (52, 211, 153, 230),
     }
     accent = accent_map.get(emotion_tag, (148, 163, 184, 230))
@@ -655,7 +767,7 @@ def run_mel_playtest(
             ImageDraw.Draw(im).text((24, 24), f"{world_id} {persona.id} beat {idx} ({delta['zone']})", fill=(220, 245, 255))
             im.save(jpg, format="JPEG", quality=85)
             upd = update_mind_state(mind, delta, persona)
-            thought = generate_mel_inner_thought(world_id, persona, mind, {**delta, "reason": upd["reason"]}, router_url=router_url, dry_run=True)
+            thought = generate_mel_inner_thought(world_id, persona, mind, {**delta, "reason": upd["reason"], "tom_gut_check": upd.get("tom_gut_check")}, router_url=router_url, dry_run=True)
             # Query the Layer 2 VLA motor brain with a 12-d telemetry state vector.
             vla_chunk = None
             if predict_vla is not None:
@@ -808,8 +920,9 @@ def run_mel_playtest(
                 upd = update_mind_state(mind, delta, persona)
                 thought = generate_mel_inner_thought(
                     world_id, persona, mind,
-                    {**delta, "level": snap.get("level", 1), "reason": upd["reason"]},
+                    {**delta, "level": snap.get("level", 1), "reason": upd["reason"], "tom_gut_check": upd.get("tom_gut_check")},
                     router_url=router_url, dry_run=False,
+                    image_path=jpg,
                 )
                 wav = wdir / f"mel_voice_{beat:02d}.wav"
                 v_info = synthesize_mel_voice_wav(thought["thought_text"], thought["emotion_tag"], wav, dry_run=False)

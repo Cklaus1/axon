@@ -119,16 +119,18 @@ class MelAutobiographicalMemory:
         self,
         survey_db: str | Path = SURVEY_DB,
         lab_db: str | Path = LAB_DB,
-        campus_db: str | Path = CAMPUS_DB
+        campus_db: str | Path = CAMPUS_DB,
+        flywheel_db: str | Path = "/var/lib/axon-forge/telemetry/cereworld_20mel_flywheel.sqlite3"
     ) -> dict[str, int]:
         """
         Read existing CereWorld DBs (read-only) and ingest Mel's real
-        onboarding surveys, World Lab feedback, and Venture City events.
+        onboarding surveys, World Lab feedback, Venture City events,
+        and 20M Flywheel VLM thoughts + rebirth surveys.
         Handles both the real production schemas and the mock self-test
         schemas by inspecting sqlite_master / PRAGMA table_info per table.
         Returns a dict of synced counts per source.
         """
-        counts = {"surveys": 0, "lab": 0, "campus": 0}
+        counts = {"surveys": 0, "lab": 0, "campus": 0, "flywheel_vlm_synced": 0, "flywheel_rebirth_synced": 0}
 
         # 1. Onboarding Surveys (real: onboarding_surveys; mock fallback: surveys)
         try:
@@ -303,6 +305,78 @@ class MelAutobiographicalMemory:
                             counts["campus"] += 1
         except sqlite3.OperationalError:
             pass
+
+        # 4. 20M Flywheel (VLM inner-voice thoughts + Lv.10 rebirth surveys)
+        if Path(flywheel_db).exists():
+            try:
+                with sqlite3.connect(f"file:{flywheel_db}?mode=ro", uri=True) as fw_conn:
+                    fw_conn.row_factory = sqlite3.Row
+
+                    # 4a. VLM thoughts & feedback tickets
+                    if self._table_columns(fw_conn, "mel_thoughts_feedback"):
+                        rows = fw_conn.execute(
+                            "SELECT id, channel, world_id, persona_id, text, emotion "
+                            "FROM mel_thoughts_feedback "
+                            "WHERE channel IN ('vlm_inner_voice', 'feedback_ticket') "
+                            "ORDER BY id DESC LIMIT 100"
+                        ).fetchall()
+                        for r in rows:
+                            # Sentiment mapping
+                            emo = r["emotion"] or "neutral"
+                            if emo in ("awe", "flow", "curious"):
+                                sent = 0.75
+                            elif emo == "bored":
+                                sent = -0.45
+                            elif emo == "frustrated":
+                                sent = -0.70
+                            else:
+                                sent = 0.0
+
+                            if self.record_episode(
+                                mel_persona=r["persona_id"] or "mel",
+                                world_id=r["world_id"] or "20mel_flywheel",
+                                source_system="mel_20_flywheel",
+                                category=r["channel"],
+                                summary=(r["text"] or "")[:260],
+                                sentiment=sent,
+                                tags=("flywheel", r["channel"]),
+                                dedupe_key=f"fw_fb_{r['id']}"
+                            ):
+                                counts["flywheel_vlm_synced"] += 1
+
+                    # 4b. Lv.10 Rebirth Surveys
+                    if self._table_columns(fw_conn, "mel_rebirth_surveys"):
+                        rows = fw_conn.execute(
+                            "SELECT id, run_number, final_level, world_id, persona_id, "
+                            "duration_min, nps_score, fun_score, dialogue_score, assets_score "
+                            "FROM mel_rebirth_surveys "
+                            "ORDER BY id DESC LIMIT 60"
+                        ).fetchall()
+                        for r in rows:
+                            # NPS from 0-10 to -1.0 to +1.0 scale
+                            nps = float(r["nps_score"] or 0.0)
+                            sent = round((nps - 5.0) / 5.0, 2)
+
+                            summary = (
+                                f"Completed Run #{r['run_number']} to Lv.{r['final_level']} "
+                                f"in {r['world_id']} ({r['duration_min']:.1f}m): "
+                                f"NPS={r['nps_score']}/10, Fun={r['fun_score']}/10, "
+                                f"Dialogue={r['dialogue_score']}/10, Assets={r['assets_score']}/10"
+                            )
+
+                            if self.record_episode(
+                                mel_persona=r["persona_id"] or "mel",
+                                world_id=r["world_id"] or "20mel_flywheel",
+                                source_system="mel_20_flywheel",
+                                category="lv10_rebirth_survey",
+                                summary=summary,
+                                sentiment=sent,
+                                tags=("flywheel", "rebirth", "survey"),
+                                dedupe_key=f"fw_rebirth_{r['id']}"
+                            ):
+                                counts["flywheel_rebirth_synced"] += 1
+            except sqlite3.OperationalError:
+                pass
 
         return counts
 
