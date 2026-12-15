@@ -1122,7 +1122,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
         # ── HEAD 2: AV-Sync & Room Acoustics (DINOv2 + LAION-CLAP + 6 AV) ─
         t0 = time.perf_counter()
-        AV_SYNC_TIMESTAMPS = (12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0)
+        AV_SYNC_TIMESTAMPS = (15.0, 36.0, 57.0, 78.0, 99.0, 120.0)
         av_frames: List[np.ndarray] = []
         av_wavs: List[np.ndarray] = []
         av_vids: List[int] = []
@@ -1136,25 +1136,47 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
                     av_vids.append(vi)
         # L2-normalized embeddings + cleanly scaled AV stats; positives get subtle
         # domain-stylization jitter; hard negatives: cross-game swap, dead audio,
-        # harsh beep, and frame/audio desync.
-        dino_av = np.asarray([l2_normalize(e) for e in embed_dinov2(av_frames)], dtype=np.float32)
-        clap_av = np.asarray([l2_normalize(e) for e in embed_clap(av_wavs, sr=48000)], dtype=np.float32)
+        # harsh beep. Pre-compute ALL embeddings outside the loop to avoid
+        # reloading LAION-CLAP from NAS on every iteration.
+        n_av = len(av_frames)
+        # 3 positives per sample: original, jitter-frames+jitter-wavs, and av_frames+jitter_wavs
+        # (we use the existing 2-sample pattern; the 3rd comes from the desync positive below)
+        # Pre-generate all jitter/augmentation data BEFORE any embedding call.
         jitter_frames = [jitter_frame_domain(f, rng) for f in av_frames]
         jitter_wavs = [(w * float(rng.uniform(0.82, 1.15))).astype(np.float32) for w in av_wavs]
-        dino_av_j = embed_dinov2(jitter_frames)
-        dino_av_j = np.asarray([l2_normalize(e) for e in dino_av_j], dtype=np.float32)
-        clap_av_j = np.asarray(
-            [l2_normalize(e) for e in embed_clap(jitter_wavs, sr=48000)], dtype=np.float32)
+        beep_wavs = [harsh_beep_wav(4.0, 48000, rng) for _ in range(n_av)]
+
+        # Single batched DINOv2 pass: original frames + jitter frames
+        dino_all = np.asarray(
+            [l2_normalize(e) for e in embed_dinov2(av_frames + jitter_frames)],
+            dtype=np.float32,
+        )
+        dino_av = dino_all[:n_av]
+        dino_av_j = dino_all[n_av:]
+
+        # Single batched CLAP pass: original wavs + jitter wavs + beep wavs
+        clap_all = np.asarray(
+            [l2_normalize(e) for e in embed_clap(av_wavs + jitter_wavs + beep_wavs, sr=48000)],
+            dtype=np.float32,
+        )
+        clap_av = clap_all[:n_av]
+        clap_av_j = clap_all[n_av:2 * n_av]
+        clap_beep = clap_all[2 * n_av:]
+
         x2_rows: List[np.ndarray] = []
         y2_rows: List[float] = []
-        n_av = len(av_frames)
         for i in range(n_av):
+            # Positive 1: original aligned pair
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
-            # Domain-stylization positive: subtle brightness/saturation + gain jitter
+            # Positive 2: domain-stylization jitter (brightness/saturation + gain)
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
+            y2_rows.append(1.0)
+            # Positive 3: original frames with jitter audio (cross-modal jitter positive)
+            st_j2 = extract_audio_visual_stats(av_frames[i], jitter_wavs[i], 48000)
+            x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
             # Hard negative 1: cross-game swapped-biome audio
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
@@ -1167,15 +1189,9 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wav, 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j] * 0.25, st_dead]))
             y2_rows.append(0.0)
-            # Hard negative 3: harsh flat beep / clipped narrowband audio
-            beep_wav = harsh_beep_wav(4.0, 48000, rng)
-            st_beep = extract_audio_visual_stats(av_frames[i], beep_wav, 48000)
-            x2_rows.append(np.concatenate([dino_av[i], l2_normalize(embed_clap([beep_wav], sr=48000)[0]), st_beep]))
-            y2_rows.append(0.0)
-            # Hard negative 4: desynced pairing (frame from one pair, stats of a shifted one)
-            k = (i + 1) % max(1, n_av)
-            st_desync = extract_audio_visual_stats(av_frames[k], av_wavs[j], 48000)
-            x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_desync]))
+            # Hard negative 3: harsh beep using precomputed clap_beep (NO embed_clap in loop!)
+            st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
+            x2_rows.append(np.concatenate([dino_av[i], clap_beep[i], st_beep]))
             y2_rows.append(0.0)
         x2 = np.asarray(x2_rows, dtype=np.float32)
         y2 = np.asarray(y2_rows, dtype=np.float32)
@@ -1588,7 +1604,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _invoke_gpu0_subprocess(mode: str, payload: Dict[str, Any], timeout_s: int = 420) -> Dict[str, Any]:
+def _invoke_gpu0_subprocess(mode: str, payload: Dict[str, Any], timeout_s: int = 600) -> Dict[str, Any]:
     """Spawn isolated GPU-0 worker in /opt/cere-layerb-venv/bin/python."""
     py = str(LAYERB_PY) if LAYERB_PY.is_file() else sys.executable
     env = os.environ.copy()
