@@ -4051,6 +4051,9 @@ class FusenRouterEngine:
             "decision_slow_circuit_trips": 0,
             "adaptive_budget_applied": 0,
             "graceful_finalizations": 0,
+            "format_guard_repairs": 0,
+            "python_tir_verifications": 0,
+            "python_tir_corrections": 0,
         }
         self._decision_slow_until: float = 0.0
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
@@ -4417,6 +4420,13 @@ class FusenRouterEngine:
             if adaptive_cap is not None:
                 plan["adaptive_max_tokens"] = adaptive_cap
             plan["token_budget"] = token_budget_plan
+            try:
+                from adaptive_compute_policy import build_7axis_compute_plan as _b7
+                _p7 = _b7(prompt, phase=phase, domain=cascade["domain"], has_tools=has_tools, prompt_chars=len(prompt))
+                if isinstance(_p7, dict):
+                    plan["adaptive_7axis"] = _p7
+            except Exception:
+                pass
             # Fast-skip unhealthy/stopped GPU-0 Tier-1 target with zero wasted retries
             if plan.get("upstream") == "gpu0_inkling" and (
                 not self.load_balancer.is_healthy("gpu0_inkling")
@@ -5518,6 +5528,247 @@ class FusenRouterEngine:
             self.stats["graceful_finalizations"] = int(self.stats.get("graceful_finalizations", 0)) + 1
         return True, json.dumps(obj).encode("utf-8")
 
+    def _maybe_format_guard_gpu0(
+        self,
+        api_shape: str,
+        endpoint_suffix: str,
+        prompt: str,
+        clean_body: dict[str, Any],
+        incoming_headers: dict[str, str],
+        trace_hdrs: dict[str, str],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[str, bytes]:
+        """Deterministic format-constraint guard for a non-streaming OpenAI JSON response.
+        If the assistant draft violates a machine-checkable constraint, attempt lossless
+        deterministic repair; if violations remain, fire ONE bounded LLM repair call.
+        Returns (status, raw_bytes) where status is 'none'|'deterministic'|'repaired'."""
+        if (
+            os.environ.get("FUSEN_FORMAT_GUARD", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-format-guard") == "0"
+            or api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+            or bool(clean_body.get("tools"))
+        ):
+            return "none", raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "none", raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return "none", raw
+        msg = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        content = str(msg.get("content") or "")
+        if not content:
+            return "none", raw
+        try:
+            from format_constraint_guard import guard_response as _guard
+        except Exception:
+            return "none", raw
+        try:
+            res = _guard(prompt, content)
+        except Exception:
+            return "none", raw
+        if not isinstance(res, dict) or int(res.get("constraints_found") or 0) == 0:
+            return "none", raw
+        # Deterministic lossless repair first
+        if res.get("deterministic_repaired") and not res.get("remaining_violations"):
+            fixed = str(res.get("repaired_text") or content)
+            choices[0]["message"]["content"] = fixed
+            with self._lock:
+                self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
+            return "deterministic", json.dumps(obj).encode("utf-8")
+        # Bounded LLM repair call if violations remain and a repair prompt is provided
+        repair_prompt = str(res.get("repair_prompt") or "")
+        if not repair_prompt or int(res.get("remaining_violations_count") or 0) == 0:
+            return "none", raw
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        repair_body = sanitize_qwen4_payload(
+            {
+                "model": target_model,
+                "messages": [
+                    {"role": "system", "content": "You are a precise formatter. Repair the response to satisfy all format constraints. Output ONLY the corrected answer with no preamble."},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                "max_tokens": min(4096, max(1024, len(content) // 2 + 512)),
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            target_model=target_model,
+            api_shape="openai",
+        )
+        up_hdrs = dict(trace_hdrs)
+        if self.gpu0_token:
+            up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        try:
+            r_code, _r_ct, r_raw = self._forward_http(
+                f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=60.0
+            )
+        except Exception:
+            return "none", raw
+        if r_code != 200 or not r_raw:
+            return "none", raw
+        try:
+            r_obj = json.loads(r_raw.decode("utf-8"))
+            r_choices = r_obj.get("choices") or []
+            r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
+            repaired_text = str(r_msg.get("content") or "").strip()
+        except Exception:
+            return "none", raw
+        if not repaired_text:
+            return "none", raw
+        # Apply final deterministic polish on the repaired text
+        try:
+            final_guard = _guard(prompt, repaired_text)
+            if final_guard.get("deterministic_repaired"):
+                repaired_text = str(final_guard.get("repaired_text") or repaired_text)
+        except Exception:
+            pass
+        choices[0]["message"]["content"] = repaired_text
+        with self._lock:
+            self.stats["format_guard_repairs"] = int(self.stats.get("format_guard_repairs", 0)) + 1
+        return "repaired", json.dumps(obj).encode("utf-8")
+
+    def _maybe_python_tir_gpu0(
+        self,
+        api_shape: str,
+        endpoint_suffix: str,
+        prompt: str,
+        plan: dict[str, Any],
+        clean_body: dict[str, Any],
+        incoming_headers: dict[str, str],
+        trace_hdrs: dict[str, str],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[str, bytes]:
+        """Python/SymPy TIR verifier for hard math/competition answers on non-streaming OpenAI responses.
+        Generates a verification script, runs it in a sandbox, and reconciles the answer via one bounded
+        LLM call if the sandboxed output disagrees. Returns (status, raw_bytes)."""
+        if (
+            os.environ.get("FUSEN_PYTHON_TIR", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") == "0"
+            or api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+            or bool(clean_body.get("tools"))
+        ):
+            return "skipped", raw
+        # Only trigger on hard math / competition_math tier, or explicit header
+        tier = str(plan.get("tier") or "")
+        if "competition_math" not in tier and "hard_math" not in tier:
+            if _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") != "1":
+                return "skipped", raw
+        try:
+            from python_sympy_tir import (
+                build_tir_codegen_prompt,
+                build_tir_reconcile_prompt,
+                extract_python_block,
+                run_sandboxed_python,
+                should_trigger_python_tir,
+            )
+        except Exception:
+            return "skipped", raw
+        if not should_trigger_python_tir(prompt):
+            return "skipped", raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "skipped", raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return "skipped", raw
+        msg = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        initial_content = str(msg.get("content") or msg.get("reasoning_content") or "")
+        if not initial_content:
+            return "skipped", raw
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        up_hdrs = dict(trace_hdrs)
+        if self.gpu0_token:
+            up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        # Step A: generate verification script
+        codegen_prompt = build_tir_codegen_prompt(prompt, initial_content[-1500:])
+        gen_body = sanitize_qwen4_payload(
+            {
+                "model": target_model,
+                "messages": [{"role": "user", "content": codegen_prompt}],
+                "max_tokens": 1536,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            target_model=target_model,
+            api_shape="openai",
+        )
+        try:
+            g_code, _g_ct, g_raw = self._forward_http(
+                f"{self.gpu0_url}{endpoint_suffix}", gen_body, {}, up_hdrs, timeout_s=45.0
+            )
+        except Exception:
+            return "skipped", raw
+        if g_code != 200 or not g_raw:
+            return "skipped", raw
+        try:
+            g_obj = json.loads(g_raw.decode("utf-8"))
+            g_choices = g_obj.get("choices") or []
+            g_text = str((g_choices[0].get("message") or {}).get("content") or "") if g_choices else ""
+        except Exception:
+            return "skipped", raw
+        if not g_text:
+            return "skipped", raw
+        # Step B: extract and run sandboxed Python
+        py_code = extract_python_block(g_text)
+        if not py_code:
+            return "skipped", raw
+        sandbox = run_sandboxed_python(py_code, timeout_s=4.0)
+        if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
+            return "skipped", raw
+        stdout = str(sandbox.get("stdout") or "").strip()
+        with self._lock:
+            self.stats["python_tir_verifications"] = int(self.stats.get("python_tir_verifications", 0)) + 1
+        # Step C: reconcile via bounded LLM call
+        rec_prompt = build_tir_reconcile_prompt(prompt, initial_content[-2000:], py_code, stdout)
+        rec_body = sanitize_qwen4_payload(
+            {
+                "model": target_model,
+                "messages": [{"role": "user", "content": rec_prompt}],
+                "max_tokens": 512,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            target_model=target_model,
+            api_shape="openai",
+        )
+        try:
+            r_code, _r_ct, r_raw = self._forward_http(
+                f"{self.gpu0_url}{endpoint_suffix}", rec_body, {}, up_hdrs, timeout_s=45.0
+            )
+        except Exception:
+            return "skipped", raw
+        if r_code != 200 or not r_raw:
+            return "skipped", raw
+        try:
+            r_obj = json.loads(r_raw.decode("utf-8"))
+            r_choices = r_obj.get("choices") or []
+            reconciled = str((r_choices[0].get("message") or {}).get("content") or "").strip() if r_choices else ""
+        except Exception:
+            return "skipped", raw
+        if not reconciled:
+            return "skipped", raw
+        # Canonical answer changed?
+        old_canon = str(initial_content).strip().lower()
+        new_canon = reconciled.strip().lower()
+        if old_canon != new_canon:
+            with self._lock:
+                self.stats["python_tir_corrections"] = int(self.stats.get("python_tir_corrections", 0)) + 1
+        choices[0]["message"]["content"] = reconciled
+        obj["python_tir"] = {"verified": True, "stdout": stdout[:512]}
+        return "verified", json.dumps(obj).encode("utf-8")
+
     def _dispatch_gpu0_inkling(
         self,
         api_shape: str,
@@ -6491,6 +6742,23 @@ class FusenRouterEngine:
                     )
                     if g_fin:
                         extra_out["X-Fusen-Graceful-Finalized"] = "1"
+                    fg_status, raw = self._maybe_format_guard_gpu0(
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                    )
+                    if fg_status in ("deterministic", "repaired"):
+                        extra_out["X-Fusen-Format-Guard"] = fg_status
+                    tir_status, raw = self._maybe_python_tir_gpu0(
+                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                    )
+                    if tir_status == "verified":
+                        extra_out["X-Fusen-Python-TIR"] = "verified"
+                    _a7 = plan.get("adaptive_7axis")
+                    if isinstance(_a7, dict):
+                        try:
+                            from adaptive_compute_policy import policy_to_headers as _p7h
+                            extra_out.update(_p7h(_a7))
+                        except Exception:
+                            pass
                 if budget_hdrs:
                     extra_out.update(budget_hdrs)
 
@@ -9035,6 +9303,26 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "result": res}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"friends-lounge/state: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/worlds/feature-placements" or urllib.parse.urlsplit(self.path).path.startswith("/v1/worlds/feature-placements?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_feature_placements import list_all_world_placements  # type: ignore[import-not-found]
+                    result = list_all_world_placements()
+                    self._send(200, "application/json", json.dumps(result).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"feature-placements/all: {exc}"}).encode("utf-8"))
+            elif re.match(r"^/v1/worlds/([^/]+)/feature-placements$", urllib.parse.urlsplit(self.path).path):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_feature_placements import get_world_feature_placement  # type: ignore[import-not-found]
+                    _wid = urllib.parse.urlsplit(self.path).path.split("/")[3]
+                    try:
+                        result = get_world_feature_placement(_wid)
+                        self._send(200, "application/json", json.dumps(result).encode("utf-8"))
+                    except KeyError:
+                        self._send(404, "application/json", json.dumps({"ok": False, "error": f"unknown_world_id:{_wid}"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"feature-placements: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds/lobby" or self.path.startswith("/v1/worlds/lobby?"):
                 try:
                     _ensure_omniworld_path()
@@ -11109,6 +11397,30 @@ def make_handler(engine: FusenRouterEngine):
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
+            if _post_path in ("/v1/tools/format_guard", "/v1/tools/python_verify", "/v1/tools/adaptive_plan"):
+                body, err_code = self._read_json_body()
+                if err_code != 200:
+                    self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                    return
+                try:
+                    if _post_path == "/v1/tools/format_guard":
+                        from format_constraint_guard import guard_response as _fgr
+                        res = _fgr(str(body.get("prompt") or ""), str(body.get("draft") or ""))
+                        self._send_json(200, {"ok": True, **res})
+                    elif _post_path == "/v1/tools/python_verify":
+                        from python_sympy_tir import run_sandboxed_python as _rsp
+                        code = str(body.get("code") or "")
+                        timeout_s = min(8.0, float(body.get("timeout_s", 4.0)))
+                        res = _rsp(code, timeout_s=timeout_s)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    else:
+                        from adaptive_compute_policy import build_7axis_compute_plan as _b7, policy_to_headers as _p7h
+                        plan = _b7(str(body.get("prompt") or ""), phase=str(body.get("phase") or "general"), domain=str(body.get("domain") or "general"), has_tools=bool(body.get("has_tools")), prompt_chars=len(str(body.get("prompt") or "")))
+                        self._send_json(200, {"ok": True, "plan": plan, "headers": _p7h(plan)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
             if self.path.startswith("/v1/audio/transcriptions"):
