@@ -118,7 +118,7 @@ SETTING_PACKS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "id": "cozy_archipelago", "label": "Cozy Archipelago", "icon": "🏝️",
-        "template_world_id": "chat_sandbox",
+        "template_world_id": "zen_sanctuary",
         "sky_hex": "#a8e6cf", "grid_hex": "#56c2a1", "fog_hex": "#d3f5e8",
         "accent_hex": "#ff9aa2", "ambient_mood": "gentle_island_breeze",
         "keywords": ("cozy", "island", "archipelago", "beach", "relaxing", "slice of life", "village", "harbor"),
@@ -134,7 +134,7 @@ SETTING_PACKS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "id": "noir_mystery", "label": "Noir Mystery", "icon": "🕵️",
-        "template_world_id": "chat_sandbox",
+        "template_world_id": "neon_harbor",
         "sky_hex": "#1b1f2a", "grid_hex": "#8899bb", "fog_hex": "#2c3345",
         "accent_hex": "#e8d48b", "ambient_mood": "rain_slick_investigation",
         "keywords": ("noir", "mystery", "detective", "investigation", "crime", "1940s", "film noir", "clue"),
@@ -691,12 +691,19 @@ class MatrixCreatorStudioStore:
             # Provision real tenant world
             wid_final = wid
             if self.tenant_store:
+                # Guard template_world_id against unknown world_id
+                tpl = blueprint.get("template_world_id", "aethergate_frontier")
+                try:
+                    self.tenant_store.worldpack_store.get_worldpack(tpl)
+                except (KeyError, ValueError):
+                    tpl = "aethergate_frontier"
+
                 try:
                     self.tenant_store.create_tenant_world(
                         wid_final, world_name, owner_id,
                         gameplay_type=blueprint.get("setting_label", "3D World"),
                         description=blueprint.get("story_hook", ""),
-                        template_world_id=blueprint.get("template_world_id", "aethergate_frontier"),
+                        template_world_id=tpl,
                         visibility="invite_only",
                     )
                 except ValueError:
@@ -706,7 +713,7 @@ class MatrixCreatorStudioStore:
                         wid_final, world_name, owner_id,
                         gameplay_type=blueprint.get("setting_label", "3D World"),
                         description=blueprint.get("story_hook", ""),
-                        template_world_id=blueprint.get("template_world_id", "aethergate_frontier"),
+                        template_world_id=tpl,
                         visibility="invite_only",
                     )
                 if self.godmode_store:
