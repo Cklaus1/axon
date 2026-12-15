@@ -11883,7 +11883,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     
     # --- AAA Blockbuster Runtime Controller (9 Systems, 0% screenshot block) ---
     _aaa_blockbuster_hook = r"""
-// ─── AAA Blockbuster Runtime Controller (All 9 Systems, Non-Blocking) ─────────────
+// ─── AAA Blockbuster Runtime Controller (All 9 Systems + Layer-2 Feel/Acoustics/Haptics, Non-Blocking) ────
 (function(){
   const _CERE_WID = (typeof _initWorldId === 'string' && _initWorldId) || new URLSearchParams(location.search).get('world') || window.__CERE_WORLD_ID || 'aethergate_frontier';
   const _isTyping = (e) => !e || Boolean(e.ctrlKey || e.metaKey || e.altKey) || Boolean(e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable));
@@ -11893,8 +11893,12 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     { id: 'wardrobe', label: 'Wardrobe & Season' },
     { id: 'companion', label: '2-NPC Squad' },
     { id: 'boss', label: '3-Phase Boss' },
-    { id: 'coldopen', label: '60s Cold Open' }
+    { id: 'coldopen', label: '60s Cold Open' },
+    { id: 'events', label: 'Guilds & Events' },
+    { id: 'codex', label: 'Bestiary & Codex' },
+    { id: 'difficulty', label: 'Difficulty & NG+' }
   ];
+  const _TXT = (el, s) => { el.textContent = String(s); return el; };
 
   // [1] Playable 60s Peak Fantasy Cold Open (opt-in overlay, never blocks arrival capture)
   window.__cereColdOpen = async function(autoOpen) {
@@ -12033,7 +12037,175 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return { toggle, capture };
   })();
 
-  // [5] Unified AAA Blockbuster Hub ([H] hotkey)
+  // [6] Layer-2 Combat Feel — genre-tuned input buffer queue (120-180ms)
+  window.__cereInputBuffer = (() => {
+    let cfg = { input_buffer_ms: 150, dash_cancel_frame: 6, parry_cancel_allowed: true, genre: 'unknown' };
+    let frameCounter = 0, lastT = 0;
+    const queue = []; // {action, t, canCancel, isHeavy}
+    const tick = () => { frameCounter += 1; };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(function loop(){ tick(); requestAnimationFrame(loop); });
+    const load = async () => {
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/feel-acoustics`);
+        const d = await r.json();
+        const cf = (d && d.combat_feel) || {};
+        const ms = Number(cf.input_buffer_ms);
+        if (Number.isFinite(ms) && ms >= 120 && ms <= 180) cfg.input_buffer_ms = ms;
+        if (Number.isFinite(Number(cf.dash_cancel_frame))) cfg.dash_cancel_frame = Number(cf.dash_cancel_frame);
+        if (typeof cf.parry_cancel_allowed === 'boolean') cfg.parry_cancel_allowed = cf.parry_cancel_allowed;
+        if (cf.genre) cfg.genre = String(cf.genre);
+      } catch (e) { /* keep genre defaults */ }
+      return cfg;
+    };
+    load();
+    return {
+      push(action, opts) {
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const o = opts || {};
+        queue.push({ action: String(action || ''), t: now, canCancel: Boolean(o.canCancel), isHeavy: Boolean(o.isHeavy) });
+        while (queue.length > 32) queue.shift();
+        return queue.length;
+      },
+      consumeIfReady(canCancel, isHeavy) {
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        for (let i = 0; i < queue.length; i++) {
+          const it = queue[i];
+          if (it.isHeavy && !isHeavy) continue;
+          if (it.canCancel && !canCancel) continue;
+          if (!it.canCancel && canCancel && !cfg.parry_cancel_allowed) continue;
+          if (now - it.t > cfg.input_buffer_ms) { queue.splice(i, 1); i -= 1; continue; } // expired
+          const action = it.action;
+          queue.splice(i, 1);
+          return { action, cancelled: it.canCancel || (isHeavy && frameCounter <= cfg.dash_cancel_frame), frame: frameCounter };
+        }
+        return null;
+      },
+      peek: () => queue.slice(),
+      config: () => Object.assign({}, cfg),
+      reload: load
+    };
+  })();
+
+  // [7] Layer-2 Audio Occlusion — WebAudio low-pass + procedural Convolver reverb
+  window.__cereAudioOcclusion = (() => {
+    let ctx = null, input = null, lpf = null, wet = null, dry = null, convolver = null;
+    let openHz = 18000, occludedHz = 820, occluded = false, ready = false;
+    const ensure = () => {
+      if (ctx || typeof AudioContext === 'undefined') { if (ctx) ready = true; return ctx; }
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        input = ctx.createGain();
+        lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        wet = ctx.createGain(); wet.gain.value = 0.28;
+        dry = ctx.createGain(); dry.gain.value = 0.9;
+        convolver = ctx.createConvolver();
+        input.connect(lpf); lpf.connect(dry); dry.connect(ctx.destination);
+        lpf.connect(convolver); convolver.connect(wet); wet.connect(ctx.destination);
+        ready = true;
+      } catch (e) { ctx = null; }
+      return ctx;
+    };
+    const buildImpulse = (decayS) => {
+      const sr = ctx.sampleRate || 44100;
+      const len = Math.max(1, Math.floor(sr * Math.min(4, Math.max(0.15, decayS))));
+      const buf = ctx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buf.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          const t = i / len;
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, Math.max(1.2, decayS));
+        }
+      }
+      return buf;
+    };
+    const rampHz = (targetHz) => {
+      if (!ctx || !lpf) return;
+      const t = ctx.currentTime;
+      try {
+        lpf.frequency.cancelScheduledValues(t);
+        lpf.frequency.setValueAtTime(Math.max(40, lpf.frequency.value), t);
+        lpf.frequency.exponentialRampToValueAtTime(Math.max(40, targetHz), t + 0.25);
+      } catch (e) { lpf.frequency.value = Math.max(40, targetHz); }
+    };
+    const load = async () => {
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/feel-acoustics`);
+        const d = await r.json();
+        const ac = (d && d.audio_acoustics) || {};
+        const oHz = Number(ac.open_lpf_hz), cHz = Number(ac.occluded_lpf_hz), dec = Number(ac.reverb_decay_s);
+        if (Number.isFinite(oHz) && oHz > 0) openHz = oHz;
+        if (Number.isFinite(cHz) && cHz > 40) occludedHz = cHz;
+        if (!ctx) ensure();
+        if (ctx && convolver) convolver.buffer = buildImpulse(Number.isFinite(dec) ? dec : 1.5);
+        if (wet && ctx) wet.gain.value = Number.isFinite(Number(ac.wet_mix)) ? Number(ac.wet_mix) : 0.28;
+        if (ctx && lpf) lpf.frequency.value = Math.max(40, occludedHz);
+      } catch (e) { /* keep defaults */ }
+      return ready;
+    };
+    load();
+    return {
+      setOccluded(flag) {
+        occluded = Boolean(flag);
+        if (!ctx) ensure();
+        if (ctx && lpf) rampHz(occluded ? occludedHz : openHz);
+        return { occluded, hz: occluded ? occludedHz : openHz };
+      },
+      isOccluded: () => occluded,
+      reconnect: load
+    };
+  })();
+
+  // [8] Layer-2 Gamepad Dual-Rumble Haptics
+  window.__cereHaptics = (() => {
+    let presets = {
+      parry_hitstop: { strongMagnitude: 0.85, weakMagnitude: 0.45, duration_ms: 95 },
+      boss_slam: { strongMagnitude: 1.0, weakMagnitude: 0.70, duration_ms: 280 },
+      apex_curb_slip: { strongMagnitude: 0.35, weakMagnitude: 0.65, duration_ms: 110 },
+      drift_engage: { strongMagnitude: 0.42, weakMagnitude: 0.55, duration_ms: 160 },
+      crate_shatter: { strongMagnitude: 0.50, weakMagnitude: 0.30, duration_ms: 85 },
+      low_hp_pulse: { strongMagnitude: 0.25, weakMagnitude: 0.18, duration_ms: 140 }
+    };
+    const load = async () => {
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/feel-acoustics`);
+        const d = await r.json();
+        const hp = (d && d.gamepad_haptics) || {};
+        Object.keys(presets).forEach((k) => {
+          const p = hp[k];
+          if (p && Number.isFinite(Number(p.duration_ms))) {
+            presets[k] = { strongMagnitude: Number(p.strongMagnitude ?? presets[k].strongMagnitude), weakMagnitude: Number(p.weakMagnitude ?? presets[k].weakMagnitude), duration_ms: Number(p.duration_ms) };
+          }
+        });
+      } catch (e) { /* keep builtin presets */ }
+      return presets;
+    };
+    load();
+    return {
+      pulse(presetName) {
+        try {
+          if (typeof navigator === 'undefined' || !navigator.getGamepads) return false;
+          const pads = navigator.getGamepads();
+          for (let i = 0; i < (pads || []).length; i++) {
+            const gp = pads[i];
+            const act = gp && gp.vibrationActuator;
+            if (act && typeof act.playEffect === 'function') {
+              const p = presets[presetName] || presets.parry_hitstop;
+              const sm = Math.min(1, Math.max(0, Number(p.strongMagnitude))), wm = Math.min(1, Math.max(0, Number(p.weakMagnitude)));
+              act.playEffect('dual-rumble', { duration: Math.max(20, Number(p.duration_ms) || 100), strongMagnitude: sm, weakMagnitude: wm }).catch(() => {});
+              return true;
+            }
+          }
+        } catch (e) { /* no gamepad support */ }
+        return false;
+      },
+      presets: () => presets,
+      reload: load
+    };
+  })();
+
+  // [5] Unified AAA Blockbuster Hub ([H] hotkey) — all dynamic text via textContent (zero innerHTML XSS)
   window.__cereOpenBlockbusterHub = (tab) => {
     const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
     const m = document.createElement('div');
@@ -12041,24 +12213,48 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     m.style.cssText = 'position:fixed;inset:0;background:rgba(4,8,18,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)';
     let activeTab = tab || 'builds';
     const render = () => {
-      const tabs = _AAA_HUB.map(t => `<button data-tab="${t.id}" style="background:${t.id===activeTab?'#fbbf24':'#1e293b'};border:none;border-radius:8px 8px 0 0;padding:8px 12px;color:${t.id===activeTab?'#08101e':'#cbd5e1'};font-weight:700;cursor:pointer;font-size:12px">${t.label}</button>`).join('');
-      m.innerHTML = `<div style="background:#0b1220;border:1.5px solid rgba(251,191,36,0.55);border-radius:14px;width:min(740px,92vw);max-height:82vh;overflow:auto"><div style="display:flex;gap:4px;padding:12px 12px 0;border-bottom:1px solid #1e293b;flex-wrap:wrap">${tabs}<button id="hub-close" style="margin-left:auto;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:18px;padding:0 8px">✕</button></div><div id="hub-content" style="padding:16px;color:#e2e8f0;font:13px system-ui;min-height:260px">Loading…</div></div>`;
-      m.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => { activeTab = b.dataset.tab; render(); }));
-      m.querySelector('#hub-close')?.addEventListener('click', () => m.remove());
+      const panel = document.createElement('div');
+      panel.style.cssText = 'background:#0b1220;border:1.5px solid rgba(251,191,36,0.55);border-radius:14px;width:min(740px,92vw);max-height:82vh;overflow:auto';
+      const tabRow = document.createElement('div');
+      tabRow.style.cssText = 'display:flex;gap:4px;padding:12px 12px 0;border-bottom:1px solid #1e293b;flex-wrap:wrap';
+      _AAA_HUB.forEach(t => {
+        const b = document.createElement('button');
+        b.dataset.tab = t.id;
+        b.style.cssText = `background:${t.id === activeTab ? '#fbbf24' : '#1e293b'};border:none;border-radius:8px 8px 0 0;padding:8px 12px;color:${t.id === activeTab ? '#08101e' : '#cbd5e1'};font-weight:700;cursor:pointer;font-size:12px`;
+        b.textContent = t.label;
+        b.addEventListener('click', () => { activeTab = t.id; render(); });
+        tabRow.appendChild(b);
+      });
+      const closeBtn = document.createElement('button');
+      closeBtn.id = 'hub-close';
+      closeBtn.style.cssText = 'margin-left:auto;background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:18px;padding:0 8px';
+      closeBtn.textContent = '✕';
+      closeBtn.addEventListener('click', () => m.remove());
+      tabRow.appendChild(closeBtn);
+      const content = document.createElement('div');
+      content.id = 'hub-content';
+      content.style.cssText = 'padding:16px;color:#e2e8f0;font:13px system-ui;min-height:260px';
+      content.textContent = 'Loading…';
+      panel.append(tabRow, content);
+      m.textContent = '';
+      m.appendChild(panel);
       const apiMap = {
         builds: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/builds?player=guest`,
         housing: `/v1/housing/guest`,
         wardrobe: `/v1/profile/guest/wardrobe`,
         companion: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/companions?player=guest`,
         boss: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/boss-choreography?hp_pct=50`,
-        coldopen: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open?player=guest`
+        coldopen: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open?player=guest`,
+        events: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/party-events`,
+        codex: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/codex?player=guest`,
+        difficulty: `/v1/profile/guest/difficulty`
       };
       fetch(apiMap[activeTab]).then(r=>r.json()).then(d => {
         const el = m.querySelector('#hub-content'); if (!el) return;
         const pre = document.createElement('pre');
         pre.style.cssText = 'white-space:pre-wrap;background:#060a14;border:1px solid #1e293b;padding:12px;border-radius:8px;font-size:11.5px;max-height:54vh;overflow:auto';
         pre.textContent = JSON.stringify(d, null, 2);
-        el.innerHTML = '';
+        el.textContent = '';
         if (activeTab === 'coldopen') {
           const btn = document.createElement('button');
           btn.textContent = 'Launch 60s Peak Fantasy Cold Open';
@@ -12167,6 +12363,11 @@ def run_self_test() -> dict[str, Any]:
         "__cereOnboardingFunnel",
         "__cereWorldLab",
         "__omniReady",
+        "__cereInputBuffer",
+        "__cereAudioOcclusion",
+        "__cereHaptics",
+        "/v1/worlds/",
+        "feel-acoustics",
         "/v1/rpg/world/objects",
         "isBossProxy",
     )

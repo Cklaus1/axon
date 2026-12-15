@@ -232,6 +232,12 @@ def _get_aaa_blockbuster_store():
     return get_blockbuster_store()
 
 
+def _get_layer2_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer2_polish_endgame import get_layer2_store
+    return get_layer2_store()
+
+
 def _get_art_compression_module():
     _ensure_omniworld_path()
     import cereworld_art_compression_archevolve as caca
@@ -7911,6 +7917,8 @@ def make_handler(engine: FusenRouterEngine):
                 return None, 400
             if length > max_bytes:
                 return None, 413
+            if length < 0:
+                return None, 400
             raw_in = self.rfile.read(length)
             try:
                 data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
@@ -8253,12 +8261,13 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
             elif (
-                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status")
+                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status", "/v1/guilds")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/housing/")
                 or (urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/") and urllib.parse.urlsplit(self.path).path.endswith("/wardrobe"))
+                or (urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/") and urllib.parse.urlsplit(self.path).path.endswith("/difficulty"))
                 or (
                     urllib.parse.urlsplit(self.path).path.startswith("/v1/worlds/")
-                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture")
+                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture", "feel-acoustics", "tactility", "codex", "party-events")
                 )
             ):
                 # AAA Blockbuster World, Social, Housing, Wardrobe, Season & Art Compression GET endpoints
@@ -8349,6 +8358,52 @@ def make_handler(engine: FusenRouterEngine):
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Art compression status: {exc}"})
                     return
+
+                # --- Layer-2 AAA Feel, Acoustics & Endgame GET endpoints ---
+                ml2 = re.match(r"^/v1/worlds/([^/]+)/(feel-acoustics|tactility|codex|party-events)$", _path)
+                if ml2:
+                    try:
+                        wid = ml2.group(1)
+                        route = ml2.group(2)
+                        store = _get_layer2_store()
+                        if route == "feel-acoustics":
+                            out = store.get_feel_acoustics_haptics(wid)
+                        elif route == "tactility":
+                            out = store.get_world_tactility(wid)
+                        elif route == "codex":
+                            pid = _qs.get("player", ["guest"])[0]
+                            out = store.get_codex(wid, pid)
+                        elif route == "party-events":
+                            out = store.list_party_and_events(wid)
+                        else:
+                            self._send_json(404, {"error": "not found"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer2 GET {route}: {exc}"})
+                    return
+
+                m_guilds = (_path == "/v1/guilds")
+                if m_guilds:
+                    try:
+                        store = _get_layer2_store()
+                        out = store.list_guilds()
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Guilds GET: {exc}"})
+                    return
+
+                m_diff = re.match(r"^/v1/profile/([^/]+)/difficulty$", _path)
+                if m_diff:
+                    try:
+                        player_id = m_diff.group(1)
+                        store = _get_layer2_store()
+                        out = store.get_difficulty_and_prestige(player_id)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Difficulty GET: {exc}"})
+                    return
+
                 self._send_json(404, {"error": "not found"})
             elif self.path.split("?", 1)[0] == "/v1/rpg/campaign":
                 try:
@@ -9865,11 +9920,13 @@ def make_handler(engine: FusenRouterEngine):
             _post_path = urllib.parse.urlsplit(self.path).path
             if (
                 _post_path == "/v1/season/track"
+                or _post_path == "/v1/guilds"
                 or _post_path.startswith("/v1/housing/")
                 or (_post_path.startswith("/v1/profile/") and _post_path.endswith("/wardrobe"))
+                or (_post_path.startswith("/v1/profile/") and _post_path.endswith("/difficulty"))
                 or (
                     _post_path.startswith("/v1/worlds/")
-                    and _post_path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "companions", "media-capture")
+                    and _post_path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "companions", "media-capture", "tactility", "codex", "party-events")
                 )
             ):
                 _path = _post_path
@@ -9999,6 +10056,94 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(200 if out.get("ok", True) else 400, out)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Season track POST: {exc}"})
+                    return
+
+                # --- Layer-2 AAA Feel, Acoustics & Endgame POST endpoints ---
+                ml2p = re.match(r"^/v1/worlds/([^/]+)/(tactility|codex|party-events)$", _path)
+                if ml2p:
+                    wid = ml2p.group(1)
+                    route = ml2p.group(2)
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        store = _get_layer2_store()
+                        pid = str(body.get("player_id") or body.get("player") or "guest")
+                        if route == "tactility":
+                            prop_id = str(body.get("prop_id", ""))
+                            reaction_id = str(body.get("reaction_id", ""))
+                            out = store.trigger_destructible(wid, prop_id, pid, reaction_id)
+                        elif route == "codex":
+                            entry_id = str(body.get("entry_id", ""))
+                            out = store.unlock_codex_entry(wid, pid, entry_id)
+                        elif route == "party-events":
+                            action = str(body.get("action", "")).strip().lower()
+                            if action == "create_party":
+                                out = store.create_party_listing(
+                                    wid, pid,
+                                    str(body.get("activity", "Co-Op Boss Raid")),
+                                    int(body.get("max_players", 4))
+                                )
+                            elif action == "join_party":
+                                out = store.join_party_listing(str(body.get("listing_id", "")), pid)
+                            elif action == "join_event":
+                                out = store.join_public_event(str(body.get("event_id", "")), pid)
+                            else:
+                                self._send_json(400, {"ok": False, "error": f"Unknown party-events action: {action}"})
+                                return
+                        else:
+                            self._send_json(404, {"ok": False, "error": "Not found"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer2 POST {route}: {exc}"})
+                    return
+
+                m_guilds_p = (_path == "/v1/guilds")
+                if m_guilds_p:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        store = _get_layer2_store()
+                        action = str(body.get("action", "")).strip().lower()
+                        pid = str(body.get("player_id") or body.get("player") or "guest")
+                        if action == "create":
+                            out = store.create_guild(
+                                str(body.get("name", "")),
+                                str(body.get("tag", "")),
+                                pid,
+                                str(body.get("hall_world", "aethergate_frontier")),
+                                str(body.get("banner_hex", "#fbbf24"))
+                            )
+                        elif action == "join":
+                            out = store.join_guild(str(body.get("guild_id", "")), pid)
+                        else:
+                            self._send_json(400, {"ok": False, "error": f"Unknown guilds action: {action}"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Guilds POST: {exc}"})
+                    return
+
+                m_diff_p = re.match(r"^/v1/profile/([^/]+)/difficulty$", _path)
+                if m_diff_p:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        player_id = m_diff_p.group(1)
+                        store = _get_layer2_store()
+                        tier = str(body.get("tier", "standard"))
+                        vows = body.get("vows") if isinstance(body.get("vows"), list) else []
+                        inc = bool(body.get("increment_prestige", False))
+                        out = store.set_difficulty_and_vows(player_id, tier, vows, inc)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Difficulty POST: {exc}"})
                     return
 
             if self.path.startswith("/v1/audio/transcriptions"):
