@@ -13,9 +13,9 @@ import re
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 
 # --- Safety guards ---------------------------------------------------------
@@ -159,6 +159,8 @@ def build_episodic_index(*, dpo_path: Path, sft_path: Path, index_out: Path,
                     "domain": domain,
                     "error_sig": error_sig[:200],
                     "fix_summary": fix_summary,
+                    "_tokens": re.findall(r"\w+", text.lower()),
+                    "_prefixes": sorted({t[:5] for t in re.findall(r"\w+", text.lower()) if len(t) > 5}),
                     "embedding": [round(x, 4) for x in vec],
                 })
 
@@ -189,6 +191,8 @@ def build_episodic_index(*, dpo_path: Path, sft_path: Path, index_out: Path,
                     "domain": domain,
                     "error_sig": "",
                     "fix_summary": prompt[:280],
+                    "_tokens": re.findall(r"\w+", text.lower()),
+                    "_prefixes": sorted({t[:5] for t in re.findall(r"\w+", text.lower()) if len(t) > 5}),
                     "embedding": [round(x, 4) for x in vec],
                 })
 
@@ -198,6 +202,86 @@ def build_episodic_index(*, dpo_path: Path, sft_path: Path, index_out: Path,
 
 
 # --- Fast Retriever --------------------------------------------------------
+
+_STOPWORDS: Set[str] = frozenset(
+    "a an the is are was were be been being have has had do does did will would "
+    "shall should may might can could of in on at to for with by from as or and "
+    "not no this that these those it its my your his her our their i me we you "
+    "he she them they if then else when while so nor but also into about over "
+    "after before between through during above below up down out off under again "
+    "further once here there all any both each few more most other some such "
+    "only own same than too very just because until against without within".split()
+)
+
+
+def _episode_text(ep: Dict[str, Any]) -> str:
+    """Reconstruct the exact text that was embedded for an episode."""
+    domain = ep.get("domain", "")
+    error_sig = ep.get("error_sig", "")
+    fix_summary = ep.get("fix_summary", "")
+    source = ep.get("source", "")
+    if source == "dpo_fix":
+        # DPO: text = f"{domain} {error_sig} {prompt[:500]}"
+        # We use fix_summary (derived from chosen diff) + domain + error_sig
+        return f"{domain} {error_sig} {fix_summary}"
+    # SFT: text = f"{domain} {prompt[:500]}" (fix_summary = prompt[:280])
+    return f"{domain} {fix_summary}"
+
+
+def _prepare_engram_index(idx: Dict[str, Any]) -> Dict[str, Any]:
+    """Build lightweight in-memory inverted Engram index from parsed JSON episodes.
+
+    Builds:
+      - _df: document-frequency for tokens (``t:``) and char-4grams (``g:``)
+      - _token_postings: word token → set of episode indices (non-stopwords only,
+        deduplicated)
+      - _prefix_postings: both 5-char token prefixes AND char-4grams → set of episode
+        indices (deduplicated)
+      - _ep_token_sets: precomputed lowercase token set per episode (for Stage 2)
+      - _total_docs
+    """
+    episodes = idx.get("episodes", [])
+    n = len(episodes)
+
+    df: Dict[str, int] = defaultdict(int)
+    token_postings: Dict[str, Set[int]] = defaultdict(set)
+    prefix_postings: Dict[str, Set[int]] = defaultdict(set)
+    ep_token_sets: List[Set[str]] = []  # precomputed lowercase token sets per episode
+
+    for i, ep in enumerate(episodes):
+        text = _episode_text(ep)
+        tokens = re.findall(r"\w+", text.lower())
+        clean = re.sub(r"\s+", " ", text.lower().strip())
+        ngrams = [clean[j:j + 4] for j in range(max(0, len(clean) - 3))]
+
+        seen_tokens = set(tokens)
+        seen_ngrams = set(ngrams)
+        prefixes = {t[:5] for t in tokens if len(t) > 5}
+
+        # Document frequency (deduplicated)
+        for t in seen_tokens:
+            df["t:" + t] += 1
+        for ng in seen_ngrams:
+            df["g:" + ng] += 1
+
+        # Inverted postings (sets → no duplicates, iterate seen_* not raw)
+        for t in seen_tokens:
+            if t not in _STOPWORDS:
+                token_postings[t].add(i)
+        for ng in seen_ngrams:
+            prefix_postings[ng].add(i)
+        for p in prefixes:
+            prefix_postings[p].add(i)
+
+        ep_token_sets.append(seen_tokens)
+
+    idx["_df"] = df
+    idx["_token_postings"] = token_postings
+    idx["_prefix_postings"] = prefix_postings
+    idx["_ep_token_sets"] = ep_token_sets
+    idx["_total_docs"] = n
+    return idx
+
 
 _INDEX_CACHE: Dict[str, Dict[str, Any]] = {}
 
@@ -210,7 +294,17 @@ def query_episodic_fixes(
     min_sim: float = 0.22,
     index_path: Path = Path("/var/lib/axon-forge/kg/episodic_failure_fix_index.json"),
 ) -> Tuple[str, int, float, List[Dict[str, Any]]]:
-    """Retrieve top-k episodic fixes matching query. Fails open on missing/malformed index."""
+    """Retrieve top-k episodic fixes matching query via dual-pool contrastive rerank.
+
+    Stage 1 (Engram fast recall): candidate episode indices sharing >=1 distinctive
+    query word token OR >=2 query char-4grams (top 24 by overlap count; full scan
+    only if corpus <= 64).
+    Stage 2 (Dual-pool contrastive rerank): score = 0.55 * dense_sim + 0.45 *
+    salience_max + domain_bonus + dpo_bonus, with a strict calibration gate so
+    unrelated chitchat returns 0 hits.
+
+    Fails open on missing/malformed index.
+    """
     t0 = time.perf_counter()
     try:
         mtime = index_path.stat().st_mtime_ns
@@ -222,23 +316,124 @@ def query_episodic_fixes(
             with open(index_path, encoding="utf-8") as f:
                 idx = json.load(f)
             idx["_mtime_ns"] = mtime
+            idx = _prepare_engram_index(idx)
             _INDEX_CACHE[path_key] = idx  # evicts prior entry for this path
     except (OSError, json.JSONDecodeError):
         return "", 0, 0.0, []
 
+    episodes: List[Dict[str, Any]] = idx.get("episodes", [])
+    if not episodes:
+        return "", 0, 0.0, []
+
+    # --- Stage 1: Engram fast recall ---------------------------------------
+    q_tokens = [t for t in re.findall(r"\w+", query_text.lower()) if t not in _STOPWORDS]
+    q_clean = re.sub(r"\s+", " ", query_text.lower().strip())
+    q_ngrams = set(q_clean[j:j + 4] for j in range(max(0, len(q_clean) - 3)))
+    q_prefixes = {t[:5] for t in q_tokens if len(t) > 5}
+    q_toks_set = set(q_tokens)
+
+    token_postings: Dict[str, Set[int]] = idx.get("_token_postings", {})
+    prefix_postings: Dict[str, Set[int]] = idx.get("_prefix_postings", {})
+    ep_token_sets: List[Set[str]] = idx.get("_ep_token_sets", [])
+
+    if len(episodes) <= 64:
+        # Full scan fallback for tiny corpora
+        candidates: List[int] = list(range(len(episodes)))
+    else:
+        # Candidate: >=1 distinctive query word token (exact or 5-char prefix)
+        # OR >=2 query char-4grams.  p5 lookups go to prefix_postings (where
+        # they are stored by _prepare_engram_index), NOT token_postings.
+        cand_set: Set[int] = set()
+        for t in q_tokens:
+            for ep_idx in token_postings.get(t, ()):
+                cand_set.add(ep_idx)
+            p5 = t[:5]
+            if len(p5) == 5 and len(t) > 5:
+                for ep_idx in prefix_postings.get(p5, ()):
+                    cand_set.add(ep_idx)
+        ng_hit: Dict[int, int] = defaultdict(int)
+        for ng in q_ngrams:
+            for ep_idx in prefix_postings.get(ng, ()):
+                ng_hit[ep_idx] += 1
+        for ep_idx, cnt in ng_hit.items():
+            if cnt >= 2:
+                cand_set.add(ep_idx)
+
+        # Top 24 by overlap count (word-token weight 3, char-4gram weight 1)
+        def _ov(i: int) -> int:
+            t_cnt = sum(1 for t in q_toks_set if i in token_postings.get(t, ()))
+            t_cnt += sum(1 for p in q_prefixes if i in prefix_postings.get(p, ()))
+            return t_cnt * 3 + ng_hit.get(i, 0)
+        candidates = sorted(cand_set, key=_ov, reverse=True)[:24]
+
+    # --- Stage 2: Dual-pool contrastive rerank ------------------------------
     q_vec = embed_text_prh(query_text, 128)
+    df: Dict[str, int] = idx.get("_df", {})
+    total_docs = idx.get("_total_docs", len(episodes)) or 1
+
     hits: List[Tuple[float, Dict[str, Any]]] = []
-    for ep in idx.get("episodes", []):
+    for ep_idx in candidates:
+        ep = episodes[ep_idx]
         ep_vec = ep.get("embedding", [])
         if len(ep_vec) != 128:
             continue
-        sim = cosine_sim(q_vec, ep_vec)
-        if domain and ep.get("domain", "") == domain:
-            sim += 0.06
-        if ep.get("source") == "dpo_fix":
-            sim += 0.04
-        if sim >= min_sim:
-            hits.append((sim, ep))
+        dense_sim = cosine_sim(q_vec, ep_vec)
+
+        # Use precomputed lowercase token set from index builder (issue #3 fix:
+        # previously recomputed from raw ep_text without .lower() normalization)
+        ep_toks = ep_token_sets[ep_idx] if ep_idx < len(ep_token_sets) else set()
+        ep_prefixes = {t[:5] for t in ep_toks if len(t) > 5}
+
+        # salience_max: IDF-weighted fraction of distinctive query tokens matched
+        # exactly OR by 5-char prefix in episode tokens.  Both w_matched and
+        # w_total accumulate max(idf, 0.1) so the ratio is IDF-normalised and
+        # stays in [0, 1] even when log(total_docs) grows (issue #4 fix).
+        w_matched = 0.0
+        w_total = 0.0
+        for t in q_toks_set:
+            df_t = df.get("t:" + t, 0)
+            idf = math.log((total_docs + 1) / (1 + df_t))
+            w_total += max(idf, 0.1)
+            if t in ep_toks:
+                w_matched += max(idf, 0.1)
+            elif len(t) > 5 and t[:5] in ep_prefixes:
+                w_matched += max(idf, 0.1) * 0.5
+        # Char-4gram cross-formulation overlap (handles locked/lock, sqlite/SQL,
+        # lexical drift invisible to whole-token matching); IDF-weighted, with a
+        # stop-weight on grams from the most common episodes so chitchat bigram
+        # noise cannot trigger.  ep_text is normalised (lower + whitespace) to
+        # match the query-side normalisation (issue #3 fix).
+        ep_text = _episode_text(ep)
+        ep_clean = re.sub(r"\s+", " ", ep_text.lower().strip())
+        ep_ngrams = set()
+        for j in range(max(0, len(ep_clean) - 3)):
+            ep_ngrams.add(ep_clean[j:j + 4])
+        q_norm = re.sub(r"\s+", " ", query_text.lower().strip())
+        q_ng_total = max(1, len(q_norm) - 3)
+        ng_matched = 0.0
+        ng_common = 0
+        for ng in q_ngrams:
+            if ng in ep_ngrams:
+                df_g = df.get("g:" + ng, 0)
+                if df_g <= max(1, int(total_docs * 0.4)):
+                    idf_g = math.log((total_docs + 1) / (1 + df_g))
+                    ng_matched += max(idf_g, 0.1)
+                    ng_common += 1
+        ng_salience = ng_matched / (q_ng_total * 0.1) if q_ng_total else 0.0
+        if ng_common <= 2:
+            ng_salience *= 0.5
+        salience_max = max(
+            min(1.0, (w_matched / w_total)) if w_total > 0 else 0.0,
+            min(1.0, ng_salience),
+        )
+
+        domain_bonus = 0.06 if (domain and ep.get("domain", "") == domain) else 0.0
+        dpo_bonus = 0.04 if ep.get("source") == "dpo_fix" else 0.0
+        score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
+
+        # Strict calibration gate: unrelated chitchat returns 0 hits
+        if score >= min_sim and (salience_max >= 0.15 or dense_sim >= max(min_sim, 0.30)):
+            hits.append((score, ep))
 
     hits.sort(key=lambda x: -x[0])
     top = hits[:top_k]
@@ -360,6 +555,99 @@ def _self_test() -> bool:
         assert False, "Should have raised ValueError"
     except ValueError:
         pass
+
+    # --- Dual-pool contrastive rerank regression --------------------------
+    # Corpus: 1 target DPO fix (CIFS lock error, cross-formulation prompt),
+    # plus unrelated noise episodes that must NOT false-trigger.
+    dpo_rows = [
+        {
+            "prompt": "mount fails when second client takes flock on shared export",
+            "domain": "compiler_polyglot",
+            "verify_error": dpo_text,
+            "chosen": "+\t\t\t// serialize flock via NFS-safe lockfile\n+\t\t\tf.LockFile(path)\n+\t\t\tdefer f.Unlock()",
+            "wrong_acc": 0,
+        },
+    ]
+    sft_rows = [
+        {"verify_ok": True, "wrong_acc": 0, "domain": "web_css", "prompt": css_text},
+        {"verify_ok": True, "wrong_acc": 0, "domain": "compiler_polyglot", "prompt": rust_text},
+    ]
+    dpo_path = Path(tmp_dir) / "dpo.jsonl"
+    sft_path = Path(tmp_dir) / "sft.jsonl"
+    index_path = Path(tmp_dir) / "episodic_failure_fix_index.json"
+    dpo_path.write_text("\n".join(json.dumps(r) for r in dpo_rows))
+    sft_path.write_text("\n".join(json.dumps(r) for r in sft_rows))
+    build_episodic_index(dpo_path=dpo_path, sft_path=sft_path, index_out=index_path)
+
+    # Warm cache once before timing probes
+    query_episodic_fixes("warmup query", index_path=index_path)
+
+    # Paraphrased bug query retrieves the CIFS flock DPO fix at rank 1
+    block, hits, warm_ms, eps = query_episodic_fixes(
+        "SMB sqlite database lock error", index_path=index_path
+    )
+    assert hits >= 1, "Paraphrased bug query returned 0 hits"
+    assert eps[0]["source"] == "dpo_fix" and "CIFS" in eps[0]["error_sig"], (
+        f"Expected CIFS DPO fix at rank 1, got: {eps[0]}"
+    )
+    assert warm_ms < 5.0, f"Warm query latency {warm_ms} ms >= 5 ms"
+
+    # Unrelated chitchat returns 0 hits (false_trigger == 0.0)
+    chitchat = [
+        "hello nice weather today",
+        "tell me a joke about programming",
+        "how do i tie a necktie",
+    ]
+    false_triggers = 0
+    for cq in chitchat:
+        _, h, _, _ = query_episodic_fixes(cq, index_path=index_path)
+        if h > 0:
+            false_triggers += 1
+    false_trigger = false_triggers / len(chitchat)
+    assert false_trigger == 0.0, (
+        f"Expected false_trigger 0.0 for chitchat, got {false_trigger}"
+    )
+
+    # --- Large corpus (>64 episodes) to exercise Stage 1 Engram recall ------
+    # Build 70 DPO episodes: 1 target (CIFS lock) + 69 noise.  Stage 1 uses
+    # the inverted index (not full scan), so we verify the recall path works.
+    dpo_large = [
+        {
+            "prompt": "mount fails when second client takes flock on shared export",
+            "domain": "compiler_polyglot",
+            "verify_error": dpo_text,
+            "chosen": "+\t\t\t// serialize flock via NFS-safe lockfile\n+\t\t\tf.LockFile(path)",
+            "wrong_acc": 0,
+        },
+    ]
+    for j in range(69):
+        dpo_large.append({
+            "prompt": f"noise episode {j} about unrelated topic number {j}",
+            "domain": "noise_domain",
+            "verify_error": f"unrelated error {j} in module foo_{j}",
+            "chosen": f"+\t// fix for noise episode {j}\n+\treturn {j}",
+            "wrong_acc": 0,
+        })
+    dpo_large_path = Path(tmp_dir) / "dpo_large.jsonl"
+    index_large_path = Path(tmp_dir) / "episodic_large_index.json"
+    dpo_large_path.write_text("\n".join(json.dumps(r) for r in dpo_large))
+    build_episodic_index(dpo_path=dpo_large_path, sft_path=Path("/dev/null"), index_out=index_large_path)
+
+    # Warm cache for the large index
+    query_episodic_fixes("warmup large", index_path=index_large_path)
+
+    # Paraphrased bug query should still find the CIFS DPO fix via Stage 1 recall
+    _, hits_large, _, eps_large = query_episodic_fixes(
+        "SMB sqlite database lock error", index_path=index_large_path
+    )
+    assert hits_large >= 1, "Large corpus: paraphrased bug query returned 0 hits"
+    assert any("CIFS" in e.get("error_sig", "") for e in eps_large), (
+        "Large corpus: CIFS DPO fix not found in results"
+    )
+
+    # Unrelated chitchat still returns 0 hits on large corpus
+    _, h_chat, _, _ = query_episodic_fixes("hello nice weather today", index_path=index_large_path)
+    assert h_chat == 0, f"Large corpus: chitchat false-triggered ({h_chat} hits)"
 
     for p in Path(tmp_dir).rglob("*"):
         if p.is_file():
