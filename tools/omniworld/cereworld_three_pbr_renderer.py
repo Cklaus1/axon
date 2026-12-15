@@ -10808,6 +10808,193 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       }
     };
   }
+
+  // ==================== Gate 30 — Production Client Error Observability ====================
+  try {
+    if (!window.__cereConsoleErrors) {
+      window.__cereConsoleErrors = [];
+      var _MAX_ERR = 50;
+      function _pushErr(entry){
+        try {
+          var arr = window.__cereConsoleErrors;
+          arr.push({ msg: String(entry.msg || '').slice(0, 400), src: String(entry.src || ''), ts: Date.now() });
+          while (arr.length > _MAX_ERR) arr.shift();
+        } catch(e){}
+      }
+      window.addEventListener('error', function(ev){
+        _pushErr({ msg: (ev && (ev.message || (ev.error && ev.error.message))) || 'error', src: (ev && (ev.filename || '')) + ':' + ((ev && ev.lineno) || 0) });
+      });
+      window.addEventListener('unhandledrejection', function(ev){
+        var r = ev && ev.reason;
+        _pushErr({ msg: (r && r.message) || String(r || 'unhandledrejection'), src: 'promise' });
+      });
+    }
+  } catch(e){}
+
+  // ==================== Gate 24 — SFX Closed-Caption Ticker ====================
+  try {
+    if (!window.__cereSfxCaption) {
+      window.__cereSfxCaption = {
+        closedCaption: function(cue, biome){
+          try {
+            var pill = document.getElementById('cereSfxCaptionPill');
+            if (!pill) {
+              pill = document.createElement('div');
+              pill.id = 'cereSfxCaptionPill';
+              pill.setAttribute('aria-live', 'polite');
+              pill.setAttribute('role', 'status');
+              pill.style.cssText = 'position:fixed;left:50%;bottom:64px;transform:translateX(-50%);' +
+                'background:rgba(15,23,42,0.88);color:#e2e8f0;font:500 14px/1.3 system-ui,sans-serif;' +
+                'padding:6px 14px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);' +
+                'box-shadow:0 4px 16px rgba(0,0,0,0.4);opacity:0;transition:opacity 0.35s ease;z-index:9999;pointer-events:none;';
+              document.body.appendChild(pill);
+            }
+            var tag = String(cue || 'cue').replace(/^\[|\]$/g, '');
+            pill.textContent = '[' + tag + (biome ? ' · ' + String(biome) : '') + ']';
+            pill.style.opacity = '1';
+            clearTimeout(pill._cereHideTimer);
+            pill._cereHideTimer = setTimeout(function(){
+              try { pill.style.opacity = '0'; } catch(e){}
+            }, 2200);
+            return { ok: true, text: pill.textContent };
+          } catch(e){ return { ok: false }; }
+        }
+      };
+    }
+  } catch(e){}
+
+  // ==================== Gate 25 — Tactile Physics World Toybox ====================
+  try {
+    if (!window.__cerePhysicsToybox) {
+      window.__cerePhysicsToybox = {
+        shatterCrate: function(pos){
+          try {
+            if (typeof THREE === 'undefined' || typeof scene === 'undefined' || !scene) return { ok: false };
+            var frag = new THREE.Mesh(
+              new THREE.BoxGeometry(0.22, 0.22, 0.22),
+              new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.9 })
+            );
+            frag.position.set(pos && pos.x || 0, pos && pos.y || 0.3, pos && pos.z || 0);
+            scene.add(frag);
+            var vel = new THREE.Vector3((Math.random()-0.5)*4, 2.5+Math.random()*2, (Math.random()-0.5)*4);
+            var t0 = performance.now();
+            (function tickFrag(){
+              try {
+                var dt = (performance.now() - t0) / 1000;
+                frag.position.x += vel.x * 0.016; frag.position.y += vel.y * 0.016; frag.position.z += vel.z * 0.016;
+                vel.y -= 9.8 * 0.016;
+                frag.rotation.x += 6 * 0.016; frag.rotation.z += 4 * 0.016;
+                if (dt < 1.2) requestAnimationFrame(tickFrag);
+                else { scene.remove(frag); frag.geometry.dispose(); frag.material.dispose(); }
+              } catch(e){}
+            })();
+            if (window.__cereSfxCaption) window.__cereSfxCaption.closedCaption('Crate shattering', 'world');
+            return { ok: true };
+          } catch(e){ return { ok: false }; }
+        },
+        rigidBodyImpulse: function(body, vec){
+          try {
+            if (!body || !body.position) return { ok: false };
+            var ix = (vec && vec.x) || 0, iy = (vec && vec.y) || 0, iz = (vec && vec.z) || 0;
+            body.position.x += ix * 0.1; body.position.y += iy * 0.1; body.position.z += iz * 0.1;
+            if (body.userData) body.userData.vel = { x: ix, y: iy, z: iz };
+            return { ok: true };
+          } catch(e){ return { ok: false }; }
+        },
+        climbLedge: function(heightM){
+          try {
+            var h = Math.max(0.2, Math.min(3.0, Number(heightM) || 0.6));
+            if (typeof applyVerticalImpulse === 'function') {
+              applyVerticalImpulse(Math.sqrt(2 * 9.8 * h));
+            } else if (typeof playerVy !== 'undefined') {
+              playerVy = Math.sqrt(2 * 9.8 * h);
+            }
+            if (window.__cereSfxCaption) window.__cereSfxCaption.closedCaption('Ledge climb', 'world');
+            return { ok: true, heightM: h };
+          } catch(e){ return { ok: false }; }
+        },
+        vaultObstacle: function(obs){
+          try {
+            var h = Math.max(0.3, Math.min(2.0, Number(obs && obs.height) || 0.8));
+            if (typeof applyVerticalImpulse === 'function') {
+              applyVerticalImpulse(Math.sqrt(2 * 9.8 * h) * 0.85);
+            } else if (typeof playerVy !== 'undefined') {
+              playerVy = Math.sqrt(2 * 9.8 * h) * 0.85;
+            }
+            if (window.__cereSfxCaption) window.__cereSfxCaption.closedCaption('Vault', 'world');
+            return { ok: true };
+          } catch(e){ return { ok: false }; }
+        }
+      };
+      window.addEventListener('keydown', function(ev){
+        try {
+          if (ev.code === 'Space' || ev.code === 'KeyV') {
+            if (typeof staticColliders !== 'undefined' && staticColliders && staticColliders.length) {
+              var near = staticColliders[staticColliders.length - 1];
+              if (near) window.__cerePhysicsToybox.vaultObstacle({ height: 0.7 });
+            }
+          }
+        } catch(e){}
+      });
+    }
+  } catch(e){}
+
+  // ==================== Gate 27 — Arabic/Hebrew RTL Locale Direction Switch ====================
+  try {
+    if (!window.__cereSetLocaleDir) {
+      window.__cereSetLocaleDir = function(lang){
+        try {
+          var isRtl = (lang === 'ar' || lang === 'he');
+          document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
+          document.documentElement.lang = String(lang || 'en');
+          return document.documentElement.dir;
+        } catch(e){ return 'ltr'; }
+      };
+      window.__cereLocales = window.__cereLocales || {};
+      window.__cereLocales['ar'] = { dir: 'rtl', label: 'العربية' };
+      window.__cereLocales['he'] = { dir: 'rtl', label: 'עברית' };
+    }
+  } catch(e){}
+
+  // ==================== Gate 29 — Gamepad Haptic Rumble & WebXR Session Hook ====================
+  try {
+    if (!window.__cereHardwareMatrix) {
+      window.__cereHardwareMatrix = {
+        rumble: function(intensity, ms){
+          try {
+            var i = Math.max(0, Math.min(1, Number(intensity) || 0.5));
+            var dur = Math.max(50, Math.min(2000, Number(ms) || 250));
+            var pads = (navigator.getGamepads && navigator.getGamepads()) || [];
+            for (var p = 0; p < pads.length; p++) {
+              var pad = pads[p];
+              if (pad && pad.vibrationActuator && pad.vibrationActuator.playEffect) {
+                pad.vibrationActuator.playEffect('dual-rumble', {
+                  startDelay: 0, duration: dur,
+                  weakMagnitude: i, strongMagnitude: i
+                });
+                return { ok: true, via: 'gamepad', pad: p };
+              }
+            }
+            if (navigator.vibrate) { navigator.vibrate(dur); return { ok: true, via: 'vibrate' }; }
+            return { ok: false };
+          } catch(e){ return { ok: false }; }
+        },
+        enterWebXR: function(){
+          try {
+            if (!navigator.xr) return Promise.resolve({ ok: false, reason: 'no-navigator.xr' });
+            var p = navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+            if (p && typeof p.then === 'function') {
+              return p.then(function(session){
+                try { if (window.renderer && window.renderer.xr && window.renderer.xr.setSession) window.renderer.xr.setSession(session); } catch(e){}
+                return { ok: true };
+              }).catch(function(err){ return { ok: false, reason: String((err && err.message) || err) }; });
+            }
+            return { ok: false, reason: 'xr-request-sync' };
+          } catch(e){ return Promise.resolve({ ok: false, reason: String((e && e.message) || e) }); }
+        }
+      };
+    }
+  } catch(e){}
 })();
 """
     _idx_wl = _base_js.rfind(_marker_gm)
