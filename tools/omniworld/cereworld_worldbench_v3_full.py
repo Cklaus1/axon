@@ -548,7 +548,6 @@ def _compute_remediation_targets(
 ) -> dict[str, Any]:
     """Compute explicit Wave Remediation Targets tracking across all 6 worlds."""
     v3_gates = v3_results.get("gates") or {}
-    per_world = scorecard.get("per_world") or {}
 
     targets: dict[str, Any] = {}
 
@@ -561,8 +560,6 @@ def _compute_remediation_targets(
     g18 = v3_gates.get("gate_18") or {}
 
     for wid in ALL_WORLDS:
-        passed = True
-
         # Gate 9 checks
         g9_pw = (g9.get("per_world") or {}).get(wid) or {}
         d17 = float(g9_pw.get("dim17_waveform_audio_music_craft") or g9.get("mean_dim17") or 0.0)
@@ -643,8 +640,6 @@ def _compute_remediation_targets(
 
     g15 = v3_gates.get("gate_15") or {}
     for wid in ALL_WORLDS:
-        passed = True
-
         # Dim 29 and Dim 34 from Gate 18
         g18_pw = (g18.get("per_world") or {}).get(wid) or {}
         d29 = float(g18_pw.get("dim29_neural_motion_game_feel") or g18.get("mean_dim29") or 0.0)
@@ -659,7 +654,6 @@ def _compute_remediation_targets(
             reload_mismatches += 1
 
         if d29 < 75.0 or d34 < 80.0 or not roundtrip_ok:
-            passed = False
             target_3_failed_worlds.append(wid)
 
     worlds_passed_3 = 6 - len(target_3_failed_worlds)
@@ -674,6 +668,27 @@ def _compute_remediation_targets(
         "status": "PASS" if worlds_passed_3 == 6 else "FAIL",
         "failed_worlds": target_3_failed_worlds,
     }
+
+    # 4. npc_wall_occlusion_anti_xray (hard 3D wall-raycast + vision-cone + zero-telepathy check)
+    try:
+        import cereworld_npc_perception_los as npc_los
+        los_res = npc_los.bench_npc_wall_occlusion_anti_xray()
+        los_pass = bool(los_res.get("passed"))
+        targets["npc_wall_occlusion_anti_xray"] = {
+            "worlds_passed": len(ALL_WORLDS) if los_pass else 0,
+            "score_100": float(los_res.get("score_100", 0.0)),
+            "renderer_live_los_wired": bool(los_res.get("renderer_live_los_wired", False)),
+            "checks": los_res.get("checks") or {},
+            "status": "PASS" if los_pass else "FAIL",
+        }
+    except Exception as exc:
+        targets["npc_wall_occlusion_anti_xray"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "renderer_live_los_wired": False,
+            "error": str(exc),
+            "status": "FAIL",
+        }
 
     return targets
 
@@ -833,6 +848,8 @@ def _render_markdown_report(
                 detail = f"min blind critic: {t_data.get('min_blind_critic')}, total contradictions: {t_data.get('total_lore_contradictions')}"
             elif t_name == "motion_feel_hud_contrast_and_reload_persistence":
                 detail = f"min D29: {t_data.get('min_dim29')}, min D34: {t_data.get('min_dim34')}, reload mismatches: {t_data.get('reload_mismatches')}"
+            elif t_name == "npc_wall_occlusion_anti_xray":
+                detail = f"score: {t_data.get('score_100')}, live_renderer_los: {t_data.get('renderer_live_los_wired')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -971,6 +988,7 @@ def _run_self_test(out_dir: Path) -> int:
         "audio_bgm_30s_and_foley_cohesion",
         "narrative_subtext_and_zero_lore_contradictions",
         "motion_feel_hud_contrast_and_reload_persistence",
+        "npc_wall_occlusion_anti_xray",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
 
@@ -1000,9 +1018,13 @@ def _run_self_test(out_dir: Path) -> int:
         _atomic_write_json(p2, scorecard)
         _atomic_write_text(p3, md)
         assert p1.is_file() and p2.is_file() and p3.is_file()
-        assert json.loads(p1.read_text(encoding="utf-8"))["schema"] == SCHEMA
+        rep_loaded = json.loads(p1.read_text(encoding="utf-8"))
+        assert rep_loaded["schema"] == SCHEMA
+        assert "npc_wall_occlusion_anti_xray" in (rep_loaded.get("remediation_targets") or {})
         assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == 50
-        assert p3.read_text(encoding="utf-8").startswith("# CereWorld WorldBench v3.5")
+        md_txt = p3.read_text(encoding="utf-8")
+        assert md_txt.startswith("# CereWorld WorldBench v3.5")
+        assert "npc_wall_occlusion_anti_xray" in md_txt
         # No leftover .tmp files
         assert not list(tmp_out.glob("*.tmp")), "atomic writes left temp files behind"
 
