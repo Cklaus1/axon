@@ -60,6 +60,7 @@ FASTPATH_MIN_ACTIVE_AUC = 0.72
 FASTPATH_MAX_ACTIVE_ECE = 0.12
 FASTPATH_MAX_DIFF_BYTES = 16384
 FASTPATH_MIN_PROB_FLOOR = 0.75
+LOCAL_REVIEWER_MAX_APPROVE_BYTES = int(os.environ.get("AXON_LOCAL_REVIEWER_MAX_APPROVE_BYTES", "8192"))
 FASTPATH_FORBIDDEN_PATH_TOKENS = (
     "cere-t4",
     "cuda:1",
@@ -993,6 +994,23 @@ def compute_dual_review_stats(
     }
 
 
+def apply_large_diff_abstention(
+    verdict: str,
+    diff_bytes: int,
+    max_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
+) -> tuple[str, bool]:
+    """Fail-closed abstention guard for local reviewer on large diffs.
+
+    If the diff exceeds the local reviewer's reliable window (> max_bytes)
+    and the verdict is APPROVE, demote to WARN.  raw_lv is never touched,
+    so disagreement distillation still harvests local LoRA errors.
+    Returns (new_verdict, abstained).
+    """
+    if diff_bytes > max_bytes and verdict == ndv.VERDICT_APPROVE:
+        return ndv.VERDICT_WARN, True
+    return verdict, False
+
+
 def run_dual_review(
     diff_text: str,
     summary: str,
@@ -1138,12 +1156,19 @@ def run_dual_review(
     if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')):
         lv = ndv.VERDICT_CHANGES_REQUESTED
 
+    # Large-diff abstention guard: if the diff exceeds the local reviewer's
+    # reliable window, demote APPROVE -> WARN.  raw_lv untouched for distillation.
+    diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
+    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes)
+
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
     raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_reject = bool(lv == ndv.VERDICT_CHANGES_REQUESTED and nv == ndv.VERDICT_APPROVE)
 
-    # Fail-closed final verdict: static blockers override, verify failures override, otherwise Neon is authoritative until graduation
+    # Fail-closed final verdict: static blockers override, verify failures override,
+    # otherwise Neon is authoritative until graduation (local large-diff abstention
+    # demotes lv -> WARN without overriding Neon's authoritative approval).
     if not static_report["ok"]:
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     elif verify_report is not None and not verify_report.get("ok"):
@@ -1180,6 +1205,7 @@ def run_dual_review(
         "local_adapter_sha256": str(local_res.get("local_adapter_sha256") or ""),
         "local_raw_verdict": raw_lv,
         "local_verdict": lv,
+        "large_diff_abstained": large_diff_abstained,
         "local_latency_ms": local_res.get("latency_ms"),
         "verify_ok": verify_report["ok"] if verify_report else None,
         "verify_results": verify_report.get("results", []) if verify_report else None,
@@ -1994,6 +2020,74 @@ class _SelfTest(unittest.TestCase):
             self.assertFalse(r["false_approve"])
             # distillation must still fire (raw_lv != nv, and both ok)
             self.assertTrue(r["distill_harvested"])
+
+    def test_large_diff_abstention_guard(self) -> None:
+        """Hermetic: diff > 8192 bytes with local APPROVE is demoted to WARN;
+        small diffs keep APPROVE; CHANGES_REQUESTED is never promoted."""
+        # Helper function direct tests
+        self.assertEqual(apply_large_diff_abstention("APPROVE", 10000), ("WARN", True))
+        self.assertEqual(apply_large_diff_abstention("APPROVE", 100), ("APPROVE", False))
+        self.assertEqual(apply_large_diff_abstention("CHANGES_REQUESTED", 10000), ("CHANGES_REQUESTED", False))
+        self.assertEqual(apply_large_diff_abstention("WARN", 10000), ("WARN", False))
+
+        # End-to-end: large diff with local APPROVE + Neon APPROVE -> local abstains (WARN), Neon authoritative (APPROVE)
+        big_diff = "+x = 1\n" * 5000  # ~35KB, well over 8192
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = run_dual_review(
+                big_diff,
+                "large diff test",
+                history_path=root / "h.jsonl",
+                distill_path=root / "d.jsonl",
+                summary_json_path=root / "s.json",
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 100.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "APPROVE", "response_text": "LGTM.\nVERDICT: APPROVE", "latency_ms": 200.0},
+            )
+            r = out["receipt"]
+            self.assertTrue(r["large_diff_abstained"])
+            self.assertEqual(r["local_verdict"], "WARN")
+            self.assertEqual(r["local_raw_verdict"], "APPROVE")  # raw untouched for distillation
+            self.assertEqual(r["final_verdict"], "APPROVE")
+            self.assertFalse(r["false_approve"])
+
+        # End-to-end: small diff with local APPROVE -> no abstention
+        small_diff = "+++ b/a.py\n@@ -1 +1 @@\n+x = 1\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = run_dual_review(
+                small_diff,
+                "small diff test",
+                history_path=root / "h.jsonl",
+                distill_path=root / "d.jsonl",
+                summary_json_path=root / "s.json",
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 100.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "APPROVE", "response_text": "LGTM.\nVERDICT: APPROVE", "latency_ms": 200.0},
+            )
+            r = out["receipt"]
+            self.assertFalse(r["large_diff_abstained"])
+            self.assertEqual(r["local_verdict"], "APPROVE")
+            self.assertEqual(r["final_verdict"], "APPROVE")
+
+        # Large diff with local APPROVE + neon CHANGES_REQUESTED: abstention must NOT
+        # downgrade Neon's CHANGES_REQUESTED to WARN (fail-open regression guard).
+        big_diff = "+y = 2\n" * 5000  # ~50KB, well over 8192
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = run_dual_review(
+                big_diff,
+                "large diff fail-open test",
+                history_path=root / "h.jsonl",
+                distill_path=root / "d.jsonl",
+                summary_json_path=root / "s.json",
+                local_fn=lambda d, s, st: {"ok": True, "verdict": "APPROVE", "response_text": "Clean.\nVERDICT: APPROVE", "latency_ms": 100.0},
+                neon_fn=lambda d, s: {"ok": True, "verdict": "CHANGES_REQUESTED", "response_text": "Issue found.\nVERDICT: CHANGES_REQUESTED", "latency_ms": 200.0},
+            )
+            r = out["receipt"]
+            self.assertTrue(r["large_diff_abstained"])  # local was demoted
+            self.assertEqual(r["local_verdict"], "WARN")
+            self.assertEqual(r["local_raw_verdict"], "APPROVE")  # raw untouched
+            self.assertEqual(r["final_verdict"], "CHANGES_REQUESTED")  # Neon is NOT downgraded
+            self.assertFalse(r["false_approve"])  # abstention prevented false approval
 
 
 def main(argv: list[str] | None = None) -> int:
