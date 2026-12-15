@@ -981,9 +981,9 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "voice_emotion": "warm_mystical",
                     "greeting": "Fresh ink still dries across the Act One sluice rationing order, and valley rainfall has already fallen forty percent below the citadel benchmark. Walk east toward the aqueduct viaduct and observe whether the brass pressure pin holds steady inside its bronze collar.",
                     "branches": [
-                        {"choice": "Audit the Spire valves before judging.", "reply": "This Sanctum caliper follows the eastern aqueduct to valve two. Shard 01 fixes the rationing order, and Shard 04 places the abandoned seal beside the disputed quarry ledger. Walk the marked route and record each bearing before reaching the Aether Spire core crystal.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
+                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this calibrated Sanctum caliper along the eastern aqueduct toward valve two. The sluice rationing order followed a forty percent valley rainfall drop, and Korrath threw down his Warden seal after examining the quarry pressure ledger.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
                         {"choice": "Divert aether back to the dry farms.", "reply": "The mountain citadel issued the rationing order, so the valve adjustment requires measured authority. Release the flow slowly into the dry valley canals, then inspect the caravan route below before the eastern aqueduct valves lose pressure.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
-                        {"choice": "Why did Korrath abandon his post?", "reply": "The council records show Korrath requested an independent quarry pressure ledger before the transfer decree took effect. Shard 04 preserves his seal beside the bastion floor; Shard 05 maintains the same frequency as the Aether Spire core crystal.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
+                        {"choice": "Why did Korrath abandon his post?", "reply": "Council records confirm that Korrath threw down his Sanctum Warden seal beside the stone bastion upon uncovering the quarry pressure ledger. Meanwhile the Aether Spire Blade still resonates at the frequency of the central Sanctum core crystal.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
                     ],
                 },
                 {
@@ -994,7 +994,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "voice_emotion": "friendly_confident",
                     "greeting": "Freeholders paid double tribute—why are the canals still dry? Boots or gossip first?",
                     "branches": [
-                        {"choice": "Trade quarry invoices for steel.", "reply": "Clean Freeholder grain tallies—worth highland steel! Take the ridge blade now!", "quest_hook": "m_af_act2_treaty", "state_effect": "sable_allied=true", "faction_delta": {"Bazaar Freeholders": 12}},
+                        {"choice": "Trade quarry invoices for steel.", "reply": "Aha! Those hidden Freeholder grain tallies prove we paid double tribute for dry canals! Grab that ridge blade, quick!", "quest_hook": "m_af_act2_treaty", "state_effect": "sable_allied=true", "faction_delta": {"Bazaar Freeholders": 12}},
                         {"choice": "Expose smuggling under your tent.", "reply": "Hidden ledgers under canvas? Double tribute for dry canals! Tell the Wardens!", "quest_hook": "m_af_act1_sluice", "state_effect": "smuggle_route_exposed=true", "faction_delta": {"Bazaar Freeholders": -6, "Sanctum Wardens": 8}},
                         {"choice": "Forge an upgraded hilt.", "reply": "Caravan rawhide or pine-pitch grip? Choose fast—customers are waiting!", "quest_hook": "", "state_effect": "forge_unlocked=true", "faction_delta": {"Bazaar Freeholders": 4}},
                     ],
@@ -1060,10 +1060,10 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Ripperdoc",
                     "faction": "Free Medics",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Sit. Hold gaze steady. Six unregistered synths arrived at Chrome Clinic for optic repairs this week. Your neural regulator shows corporate drone scan signature.",
+                    "greeting": "Clinic ledger updated. Six unregistered synths received emergency optic repairs here this week. Your neural port carries a Sector Four corporate drone scan.",
                     "branches": [
                         {"choice": "Trace the rogue ping signature.", "reply": "Corporate relay bounce originated at Netlink box four. Glass skybridge platform. Clean signal loop masks memory shard traffic within ninety seconds.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
-                        {"choice": "Install synthetic memory shield.", "reply": "Encrypted memory shield seats along optic bus. Corporate scanners read routine diagnostic noise until midday. Skybridge docks safe for transit.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
+                        {"choice": "Install synthetic memory shield.", "reply": "Encrypted memory shield installed along the optic bus. Street scanners beneath the glowing skybridge docks now read standard diagnostic noise.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
                         {"choice": "Hand over Echo's cracked optic.", "reply": "Examine the hand-filed brass bevel screw inside Echo's optic housing. That exact batch matches the corporate Megapyramid workshop supplying Precinct Nine.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
                     ],
                 },
