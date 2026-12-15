@@ -675,6 +675,10 @@ class Gpu0LoraEngine:
                     # Subsequent adapters: use load_adapter
                     self.model.load_adapter(str(adapter_path), adapter_name=name)
 
+        # Ensure eval mode and clean cache after startup
+        self.model.eval()
+        torch.cuda.empty_cache()
+
         # Upgrade CereWorld graft scorer from stub to real checkpoint (fail-open)
         self.cereworld_graft = CereWorldGraftScorer(
             ckpt_path=DEFAULT_CEREWORLD_GRAFT_CKPT, device=device, stub=False
@@ -744,90 +748,120 @@ class Gpu0LoraEngine:
                 input_ids = torch.cat([input_ids[:, :head], input_ids[:, -tail:]], dim=1)
                 input_len = input_ids.shape[1]
 
-            # Calibrated verdict gate for axon-reviewer-lora
-            if model_name == "axon-reviewer-lora":
-                import torch.nn.functional as F  # noqa: F401 — lazy, only in live mode
+            x = x2 = logits = logits2 = current_logits = current_logits2 = lp = lp2 = outputs = generated_ids = None
 
-                tau = float(self.registry.get(model_name, {}).get("verdict_threshold_tau") or 0.0)
-                cand_app = self.tokenizer.encode(" APPROVE", add_special_tokens=False)
-                cand_chg = self.tokenizer.encode(" CHANGES_REQUESTED", add_special_tokens=False)
-                verdict_hdr = self.tokenizer.encode("VERDICT:", add_special_tokens=False)
-                prompt_len = input_ids.shape[1]
+            try:
+                # Calibrated verdict gate for axon-reviewer-lora
+                if model_name == "axon-reviewer-lora":
+                    import torch.nn.functional as F  # noqa: F401 — lazy, only in live mode
 
-                with adapter_ctx, torch.no_grad():
-                    # Single forward pass: teacher-force VERDICT: + APPROVE together
-                    # so the logits at position (prompt_len + len(hdr) - 1) predict
-                    # the first candidate token — matching axon_train_reviewer_lora.py
-                    score_ids = input_ids[0].tolist() + verdict_hdr + cand_app
-                    x = torch.tensor([score_ids], dtype=torch.long, device=self.model.device)
-                    logits = self.model(input_ids=x).logits[0]
-                    start = prompt_len + len(verdict_hdr) - 1
-                    lp = F.log_softmax(logits[start : start + len(cand_app)].float(), dim=-1)
-                    total = torch.zeros((), device=self.model.device, dtype=lp.dtype)
-                    for i, tid in enumerate(cand_app):
-                        total = total + lp[i, tid]
-                    lp_app = float(total / max(len(cand_app), 1))
+                    tau = float(self.registry.get(model_name, {}).get("verdict_threshold_tau") or 0.0)
+                    cand_app = self.tokenizer.encode(" APPROVE", add_special_tokens=False)
+                    cand_chg = self.tokenizer.encode(" CHANGES_REQUESTED", add_special_tokens=False)
+                    verdict_hdr = self.tokenizer.encode("VERDICT:", add_special_tokens=False)
+                    prompt_len = input_ids.shape[1]
 
-                    # Second forward for CHANGES_REQUESTED (shorter candidate)
-                    score_ids2 = input_ids[0].tolist() + verdict_hdr + cand_chg
-                    x2 = torch.tensor([score_ids2], dtype=torch.long, device=self.model.device)
-                    logits2 = self.model(input_ids=x2).logits[0]
-                    start2 = prompt_len + len(verdict_hdr) - 1
-                    lp2 = F.log_softmax(logits2[start2 : start2 + len(cand_chg)].float(), dim=-1)
-                    total2 = torch.zeros((), device=self.model.device, dtype=lp2.dtype)
-                    for i, tid in enumerate(cand_chg):
-                        total2 = total2 + lp2[i, tid]
-                    lp_chg = float(total2 / max(len(cand_chg), 1))
+                    with adapter_ctx, torch.inference_mode():
+                        # Single forward pass: teacher-force VERDICT: + APPROVE together
+                        # so the logits at position (prompt_len + len(hdr) - 1) predict
+                        # the first candidate token — matching axon_train_reviewer_lora.py
+                        score_ids = input_ids[0].tolist() + verdict_hdr + cand_app
+                        x = torch.tensor([score_ids], dtype=torch.long, device=self.model.device)
 
-                verdict = decide_calibrated_verdict(lp_app, lp_chg, tau)
-                prefix_text = f"VERDICT: {verdict}\n"
-                prefix_ids = self.tokenizer.encode(prefix_text, add_special_tokens=False)
-                input_ids = torch.cat(
-                    [input_ids, torch.tensor([prefix_ids], dtype=torch.long, device=self.model.device)],
-                    dim=1,
-                )
-                input_len = input_ids.shape[1]
-                cont_max_tokens = max(16, max_tokens - len(prefix_ids))
-            else:
-                cont_max_tokens = max_tokens
+                        keep_n = len(cand_app) + 1
+                        try:
+                            logits = self.model(input_ids=x, use_cache=False, logits_to_keep=keep_n).logits
+                            current_logits = logits[0] if logits.dim() == 3 else logits
+                            start = current_logits.shape[0] - len(cand_app) - 1
+                        except TypeError:
+                            logits = self.model(input_ids=x, use_cache=False).logits
+                            current_logits = logits[0] if logits.dim() == 3 else logits
+                            start = prompt_len + len(verdict_hdr) - 1
 
-            # Generate
-            do_sample = temperature > 0.0
-            with adapter_ctx, torch.no_grad():
-                if do_sample:
-                    outputs = self.model.generate(
-                        input_ids,
-                        max_new_tokens=cont_max_tokens,
-                        temperature=temperature,
-                        do_sample=True,
-                        pad_token_id=self.tokenizer.pad_token_id,
-                        eos_token_id=self.tokenizer.eos_token_id,
+                        lp = F.log_softmax(current_logits[start : start + len(cand_app)].float(), dim=-1)
+                        total = torch.zeros((), device=self.model.device, dtype=lp.dtype)
+                        for i, tid in enumerate(cand_app):
+                            total = total + lp[i, tid]
+                        lp_app = float(total / max(len(cand_app), 1))
+                        # Release pass-1 tensors before pass-2 so peak VRAM never doubles
+                        x = logits = current_logits = lp = None
+
+                        # Second forward for CHANGES_REQUESTED (shorter candidate)
+                        score_ids2 = input_ids[0].tolist() + verdict_hdr + cand_chg
+                        x2 = torch.tensor([score_ids2], dtype=torch.long, device=self.model.device)
+
+                        keep_n2 = len(cand_chg) + 1
+                        try:
+                            logits2 = self.model(input_ids=x2, use_cache=False, logits_to_keep=keep_n2).logits
+                            current_logits2 = logits2[0] if logits2.dim() == 3 else logits2
+                            start2 = current_logits2.shape[0] - len(cand_chg) - 1
+                        except TypeError:
+                            logits2 = self.model(input_ids=x2, use_cache=False).logits
+                            current_logits2 = logits2[0] if logits2.dim() == 3 else logits2
+                            start2 = prompt_len + len(verdict_hdr) - 1
+
+                        lp2 = F.log_softmax(current_logits2[start2 : start2 + len(cand_chg)].float(), dim=-1)
+                        total2 = torch.zeros((), device=self.model.device, dtype=lp2.dtype)
+                        for i, tid in enumerate(cand_chg):
+                            total2 = total2 + lp2[i, tid]
+                        lp_chg = float(total2 / max(len(cand_chg), 1))
+                        x2 = logits2 = current_logits2 = lp2 = None
+
+                    verdict = decide_calibrated_verdict(lp_app, lp_chg, tau)
+                    prefix_text = f"VERDICT: {verdict}\n"
+                    prefix_ids = self.tokenizer.encode(prefix_text, add_special_tokens=False)
+                    input_ids = torch.cat(
+                        [input_ids, torch.tensor([prefix_ids], dtype=torch.long, device=self.model.device)],
+                        dim=1,
                     )
+                    input_len = input_ids.shape[1]
+                    cont_max_tokens = max(16, max_tokens - len(prefix_ids))
                 else:
-                    outputs = self.model.generate(
-                        input_ids,
-                        max_new_tokens=cont_max_tokens,
-                        do_sample=False,
-                        pad_token_id=self.tokenizer.pad_token_id,
-                        eos_token_id=self.tokenizer.eos_token_id,
-                    )
+                    prefix_text = ""
+                    cont_max_tokens = max_tokens
 
-            # Decode only newly generated tokens
-            generated_ids = outputs[0, input_len:]
-            decoded_cont = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                # Generate
+                do_sample = temperature > 0.0
+                with adapter_ctx, torch.inference_mode():
+                    if do_sample:
+                        outputs = self.model.generate(
+                            input_ids,
+                            max_new_tokens=cont_max_tokens,
+                            temperature=temperature,
+                            do_sample=True,
+                            pad_token_id=self.tokenizer.pad_token_id,
+                            eos_token_id=self.tokenizer.eos_token_id,
+                        )
+                    else:
+                        outputs = self.model.generate(
+                            input_ids,
+                            max_new_tokens=cont_max_tokens,
+                            do_sample=False,
+                            pad_token_id=self.tokenizer.pad_token_id,
+                            eos_token_id=self.tokenizer.eos_token_id,
+                        )
 
-            if model_name == "axon-reviewer-lora":
-                generated_text = prefix_text + decoded_cont
-            else:
-                generated_text = decoded_cont
+                # Decode only newly generated tokens
+                generated_ids = outputs[0, input_len:]
+                decoded_cont = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
 
-            completion_tokens = generated_ids.shape[0]
-            prompt_tokens = input_len
+                if model_name == "axon-reviewer-lora":
+                    generated_text = prefix_text + decoded_cont
+                else:
+                    generated_text = decoded_cont
 
-            # Get adapter SHA
-            adapter_sha = ""
-            if model_name != "base" and model_name in self.registry:
-                adapter_sha = self.registry[model_name]["adapter_sha256"]
+                completion_tokens = generated_ids.shape[0]
+                prompt_tokens = input_len
+
+                # Get adapter SHA
+                adapter_sha = ""
+                if model_name != "base" and model_name in self.registry:
+                    adapter_sha = self.registry[model_name]["adapter_sha256"]
+
+            finally:
+                x = x2 = logits = logits2 = current_logits = current_logits2 = lp = lp2 = outputs = input_ids = generated_ids = None
+                if torch.cuda.is_available() and (torch.cuda.memory_reserved() > 14 * 1024**3 or input_len > 2048):
+                    torch.cuda.empty_cache()
 
             return (generated_text, prompt_tokens, completion_tokens, adapter_sha)
 
