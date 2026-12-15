@@ -1381,12 +1381,31 @@ class FlywheelEngine:
     def _find_spotlight_fullres_frame(spotlight_wid: str, cycle_num: int) -> Tuple[Optional[Path], str]:
         """Locate the rotating spotlight world's full-resolution rendered frame.
 
-        Prefers ``WAVE3_AUDIT_DIR/{wid}/{wid}_frame0.jpg`` (or a
-        ``{wid}_frame{N}.jpg`` variant) and falls back to the newest
-        ``spotlight_cycle_{cycle}`` beat JPG from the rendered cycle downward.
-        Returns ``(path_or_None, detail)``.
+        Checks in-engine rendered frames in ``WAVE3_AUDIT_DIR/{wid}``, rotating
+        by ``cycle_num`` across the four canonical arrival/play/orbit shots
+        (picking the rotated slot if present, else the first existing one).
+        Then prefers ``{wid}_frame0.jpg`` (or a ``{wid}_frame{N}.jpg`` variant)
+        and falls back to the newest ``spotlight_cycle_{cycle}`` beat JPG from
+        the rendered cycle downward.  Returns ``(path_or_None, detail)``.
         """
         world_dir = WAVE3_AUDIT_DIR / spotlight_wid
+
+        # ── 1. Rotating in-engine rendered frames ──
+        rotating_slots = [
+            f"{spotlight_wid}_01_arrival.jpg",
+            f"{spotlight_wid}_02_play_move.jpg",
+            f"{spotlight_wid}_03_play_action.jpg",
+            f"{spotlight_wid}_04_orbit_wide.jpg",
+        ]
+        rotated_idx = (int(cycle_num) - 1) % len(rotating_slots)
+        # Try the rotated slot first, then fall through the remaining slots
+        for offset in range(len(rotating_slots)):
+            idx = (rotated_idx + offset) % len(rotating_slots)
+            candidate = world_dir / rotating_slots[idx]
+            if candidate.is_file():
+                return candidate, f"rotating_inengine:{candidate}"
+
+        # ── 2. Legacy frame0 / frame*.jpg ──
         direct = world_dir / f"{spotlight_wid}_frame0.jpg"
         if direct.is_file():
             return direct, f"direct:{direct}"
@@ -1397,7 +1416,8 @@ class FlywheelEngine:
                     return cand, f"frame_variant:{cand}"
         except OSError:
             pass
-        beat_dir = WAVE3_AUDIT_DIR / "spotlight_beats"
+
+        # ── 3. spotlight_beats fallback ──
         for cyc in range(int(cycle_num), 0, -1):
             for parent, pattern in (
                 (beat_dir / f"spotlight_cycle_{cyc}", "*.jpg"),
@@ -1651,10 +1671,11 @@ class FlywheelEngine:
                 f"avg_drop_{avg_local_score}_<{round(prev_avg_score - FRONTIER_AVG_DROP_THRESHOLD, 3)}"
             )
 
-        if escalation_reason and spotlight_path is not None:
+        esc_img = spotlight_path if spotlight_path is not None else sheet_path
+        if escalation_reason and esc_img is not None:
             try:
                 import base64 as _b64mod
-                esc_b64 = _b64mod.b64encode(spotlight_path.read_bytes()).decode("ascii")
+                esc_b64 = _b64mod.b64encode(esc_img.read_bytes()).decode("ascii")
                 escalation_prompt = (
                     "Frontier escalation: local CereWorld judges disagreed or quality regressed. "
                     f"Escalation reason: {escalation_reason}. "
@@ -1698,7 +1719,7 @@ class FlywheelEngine:
                     "avg_local_score": avg_local_score,
                     "prev_avg_score": prev_avg_score,
                     "spotlight_world_id": spotlight_wid,
-                    "spotlight_frame": str(spotlight_path),
+                    "spotlight_frame": str(esc_img),
                     "status": "ok" if ok else (f"http_{status}" if status else "unavailable"),
                     "verdict": verdict,
                     "error": None if ok else str(response.get("error") or f"router_status_{status}")[:200],
@@ -2307,6 +2328,36 @@ class FlywheelEngine:
             assert required[0].read_bytes()[:2] == b"\xff\xd8"
             assert json.loads((out_dir / "latest_digest.json").read_text())["active_mel_count"] == 20
             assert json.loads((out_dir / "worldbench_mel_input.json").read_text())["cycle_num"] == 1
+
+            # ── Spotlight fullres frame resolution ──
+            # When WAVE3_AUDIT_DIR exists, verify that _find_spotlight_fullres_frame
+            # can locate the 'aethergate_frontier' frame (real or gracefully None).
+            # When it doesn't exist, patch to a temp dir with a synthetic frame.
+            import unittest.mock as _mock
+            _spotlight_wid = "aethergate_frontier"
+            if WAVE3_AUDIT_DIR.is_dir():
+                _sframe, _sdetail = FlywheelEngine._find_spotlight_fullres_frame(_spotlight_wid, 1)
+                # Either a real file was found, or None with a 'missing' detail
+                if _sframe is not None:
+                    assert _sframe.is_file(), (
+                        f"_find_spotlight_fullres_frame returned non-file path: {_sframe}"
+                    )
+                    assert _sdetail, "detail string must not be empty"
+            else:
+                # No live audit dir — exercise with a temp directory
+                with tempfile.TemporaryDirectory(prefix="cereworld_spotlight_st_") as _std:
+                    _std_path = Path(_std)
+                    _fake_frame = _std_path / f"{_spotlight_wid}_01_arrival.jpg"
+                    _fake_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)  # minimal JPEG magic
+                    with _mock.patch.dict(globals(), {"WAVE3_AUDIT_DIR": _std_path}):
+                        _sframe2, _sdetail2 = FlywheelEngine._find_spotlight_fullres_frame(_spotlight_wid, 1)
+                        assert _sframe2 is not None, (
+                            "_find_spotlight_fullres_frame should find the rotated slot in a temp dir"
+                        )
+                        assert _sframe2.is_file()
+                        assert "rotating_inengine" in _sdetail2, (
+                            f"Expected rotating_inengine detail, got: {_sdetail2}"
+                        )
 
             return {
                 "schema": SCHEMA,
