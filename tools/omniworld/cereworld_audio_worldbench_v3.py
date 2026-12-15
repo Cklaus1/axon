@@ -91,7 +91,7 @@ WORLD_AUDIO_SPECS: dict[str, dict[str, Any]] = {
         "aaa_game": "Ghost of Tsushima",
         "nas_video": "aazhh4KT6Eg.mp4",
         "ref_offsets_s": (60, 180),
-        "bgm_files": ("bgm_zen.ogg",),
+        "bgm_files": ("bgm_zen.ogg", "bgm_zen_waterfall.ogg", "bgm_zen_dusk.ogg"),
         "genre_prompt": "tranquil Japanese shrine koto shakuhachi flute wind ambient soundtrack",
         "target_bgm_tracks": 3,
         "target_loop_s": 30.0,
@@ -100,7 +100,7 @@ WORLD_AUDIO_SPECS: dict[str, dict[str, Any]] = {
         "aaa_game": "Gran Turismo 7 / Forza Horizon 5",
         "nas_video": "KwpdmSKgMkY.mp4",
         "ref_offsets_s": (60, 180),
-        "bgm_files": ("bgm_speedway.ogg",),
+        "bgm_files": ("bgm_speedway.ogg", "bgm_speedway_qualify.ogg", "bgm_speedway_final_lap.ogg"),
         "genre_prompt": "energetic motorsport racing electronic rock driving synth soundtrack",
         "target_bgm_tracks": 3,
         "target_loop_s": 30.0,
@@ -109,7 +109,7 @@ WORLD_AUDIO_SPECS: dict[str, dict[str, Any]] = {
         "aaa_game": "Elden Ring / Dark Souls",
         "nas_video": "7ITtPPE-pXE.mp4",
         "ref_offsets_s": (90, 240),
-        "bgm_files": ("bgm_catacombs.ogg",),
+        "bgm_files": ("bgm_catacombs.ogg", "bgm_catacombs_depths.ogg", "bgm_catacombs_boss.ogg"),
         "genre_prompt": "solemn dark gothic cathedral pipe organ bells low cello dungeon soundtrack",
         "target_bgm_tracks": 3,
         "target_loop_s": 30.0,
@@ -145,6 +145,50 @@ SFX_SPECS: dict[str, dict[str, Any]] = {
     "sfx_car_rev.ogg": {
         "prompt": "sports car V8 engine acceleration revving exhaust roar",
         "audioset_keywords": ("engine", "car", "vehicle", "motor", "revving", "accelerating", "race", "truck", "vroom", "motorcycle", "idling"),
+    },
+    "sfx_footstep_stone.ogg": {
+        "prompt": "stone footsteps tapping on pavement sound effect",
+        "audioset_keywords": ("footstep", "tap", "step", "walk", "pavement", "stone", "click", "hard surface"),
+    },
+    "sfx_footstep_grass.ogg": {
+        "prompt": "footsteps walking through grass foliage rustle sound effect",
+        "audioset_keywords": ("footstep", "rustle", "grass", "walk", "foliage", "crunch", "outdoor", "step"),
+    },
+    "sfx_footstep_water.ogg": {
+        "prompt": "footsteps splashing through shallow water puddle sound effect",
+        "audioset_keywords": ("footstep", "splash", "water", "puddle", "liquid", "walk", "drip", "wet surface"),
+    },
+    "sfx_parry_clang.ogg": {
+        "prompt": "sharp metallic sword parry clang ring impact sound effect",
+        "audioset_keywords": ("clang", "clank", "metal", "impact", "sword", "ring", "parry", "hit", "whoosh"),
+    },
+    "sfx_bow_release.ogg": {
+        "prompt": "bowstring twang release and arrow whoosh sound effect",
+        "audioset_keywords": ("twang", "whoosh", "bow", "string", "release", "arrow", "snap", "air"),
+    },
+    "sfx_dodge_roll.ogg": {
+        "prompt": "cloth whoosh tumble roll impact foley sound effect",
+        "audioset_keywords": ("whoosh", "tumble", "roll", "cloth", "impact", "foley", "swish", "ground"),
+    },
+    "sfx_tire_screech.ogg": {
+        "prompt": "car tire skid screech rubber on asphalt sound effect",
+        "audioset_keywords": ("screech", "skid", "tire", "rubber", "car", "asphalt", "squeal", "brake"),
+    },
+    "sfx_rain_ambience.ogg": {
+        "prompt": "steady rain falling ambience outdoors sound",
+        "audioset_keywords": ("rain", "ambience", "water", "storm", "downpour", "drizzle", "weather", "outdoor"),
+    },
+    "sfx_wind_chime.ogg": {
+        "prompt": "metallic temple wind chime ringing softly sound effect",
+        "audioset_keywords": ("wind chime", "chime", "metal", "bell", "ring", "tingle", "temple", "ambient"),
+    },
+    "sfx_coin_collect.ogg": {
+        "prompt": "metallic coin clink chime collect sound effect",
+        "audioset_keywords": ("coin", "clink", "chime", "metal", "ding", "collect", "pickup", "money"),
+    },
+    "sfx_door_creak.ogg": {
+        "prompt": "wooden door creaking open hinge groan sound effect",
+        "audioset_keywords": ("creak", "door", "wood", "groan", "hinge", "open", "squeak", "swing"),
     },
 }
 
