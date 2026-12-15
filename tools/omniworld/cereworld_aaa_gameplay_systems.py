@@ -608,6 +608,7 @@ export function initAaaGameplaySystems(ctx){
     xp: 0,
     gold: 250,
     skillPoints: 2,
+    climaxComplete: false,
     unlockedSkills: [],
     reputation: { syndicate: 0, wardens: 10, artisans: 5 },
     questFlags: {},
@@ -1062,6 +1063,64 @@ export function initAaaGameplaySystems(ctx){
     subEl.innerHTML = (s.speaker ? '<span style="color:' + theme.accent + ';font-weight:700;margin-right:6px;">[' + _esc(s.speaker) + ']</span>' : '') + _esc(s.text);
   }
 
+  function syncProgression(patch){
+    patch = patch || {};
+    const prevLevel = state.level;
+    const _num = (v, cur) => { const n = Number(v); return Number.isFinite(n) ? n : cur; };
+    if (patch.level !== undefined) state.level = _num(patch.level, state.level);
+    if (patch.xp !== undefined) state.xp = _num(patch.xp, state.xp);
+    if (patch.gold !== undefined) state.gold = _num(patch.gold, state.gold);
+    if (patch.skillPoints !== undefined) state.skillPoints = _num(patch.skillPoints, state.skillPoints);
+    const q = _getActiveQuest();
+    if (q) {
+      if (patch.questTitle !== undefined) q.title = String(patch.questTitle);
+      if (patch.questStep !== undefined) q.stage = _num(patch.questStep, 0);
+      if (patch.completed !== undefined) q.completed = !!patch.completed;
+      if (patch.climaxComplete !== undefined) q.completed = !!patch.climaxComplete;
+    }
+    if (patch.climaxComplete !== undefined) state.climaxComplete = !!patch.climaxComplete;
+    if (state.level > prevLevel) {
+      showSubtitle('LEVEL UP', 'Reached Level ' + state.level + '!', 3.2);
+    }
+    if (patch.climaxComplete === true) {
+      if (q) q.completed = true;
+      showSubtitle('WORLD CLIMAX', 'Level ' + state.level + ' Climax Completed!', 4.2);
+    }
+    _renderQuestTracker();
+    return { level: state.level, xp: state.xp, gold: state.gold, skillPoints: state.skillPoints, climaxComplete: !!state.climaxComplete };
+  }
+
+  function updateCompass(yawRad, zoneName, hintText){
+    if (state.photoMode.active && state.photoMode.hideHud) {
+      if (compassEl) compassEl.style.display = 'none';
+      if (zoneBannerEl) zoneBannerEl.style.display = 'none';
+      return;
+    }
+    if (compassEl) compassEl.style.display = 'block';
+    if (zoneBannerEl) zoneBannerEl.style.display = 'block';
+    const dirs = ['N','NE','E','SE','S','SW','W','NW'];
+    const idx = Math.round(((yawRad % (Math.PI*2)) + Math.PI*2) % (Math.PI*2) / (Math.PI/4)) % 8;
+    const dir = dirs[idx];
+    const districtLabel = zoneName ? String(zoneName).replace(/_/g, ' ').toUpperCase() : 'UNKNOWN';
+    if (compassEl) compassEl.innerHTML = '<span style="font-weight:700;letter-spacing:1px;">' + _esc(dir) + '</span> · <span style="color:' + theme.accent + ';font-weight:600;">' + _esc(districtLabel) + '</span>';
+    if (zoneName && zoneName !== updateCompass._lastZone) {
+      updateCompass._lastZone = zoneName;
+      if (zoneBannerEl) {
+        zoneBannerEl.style.opacity = '1';
+        zoneBannerEl.innerHTML = '<div style="font-weight:700;color:' + theme.accent + ';">' + _esc(districtLabel) + '</div>' + (hintText ? '<div style="color:#e2e8f0;font-size:12px;margin-top:2px;">' + _esc(hintText) + '</div>' : '');
+        const fadeSec = state.accessibility.reducedMotion ? 0 : 2.6;
+        if (fadeSec > 0) {
+          clearTimeout(updateCompass._bannerTimer);
+          updateCompass._bannerTimer = setTimeout(() => {
+            if (zoneBannerEl) zoneBannerEl.style.opacity = '0';
+          }, fadeSec * 1000);
+        }
+      }
+    }
+  }
+  updateCompass._lastZone = null;
+  updateCompass._bannerTimer = null;
+
   function _getActiveQuest(){
     return state.quests.list.find(q => q.id === state.quests.activeId) || state.quests.list[0] || null;
   }
@@ -1094,6 +1153,16 @@ export function initAaaGameplaySystems(ctx){
     html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · ' + state.gold + 'g · SP:' + state.skillPoints + '</div>';
     trackerEl.innerHTML = html;
   }
+
+  // Diegetic Biome Compass Strip + Contextual Zone-Entry Banner
+  const compassEl = document.createElement('div');
+  compassEl.id = 'cere-aaa-compass';
+  compassEl.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:5px 14px;border-radius:20px;background:rgba(15,23,42,0.82);border:1px solid ' + theme.accent + ';color:#f1f5f9;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(6px);display:none;';
+  const zoneBannerEl = document.createElement('div');
+  zoneBannerEl.id = 'cere-aaa-zone-banner';
+  zoneBannerEl.style.cssText = 'position:fixed;top:44px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:6px 16px;border-radius:8px;background:rgba(15,23,42,0.78);border:1px solid rgba(148,163,184,0.3);color:#e2e8f0;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(4px);opacity:0;transition:opacity 0.3s ease;display:none;text-align:center;';
+  rootEl.appendChild(compassEl);
+  rootEl.appendChild(zoneBannerEl);
 
   function _renderCombatHud(){
     const c = state.combat;
@@ -1837,6 +1906,8 @@ export function initAaaGameplaySystems(ctx){
     capturePhotoSnapshot,
     toggleModal,
     closeModal,
+    syncProgression,
+    updateCompass,
     setAccessibility: (patch) => { Object.assign(state.accessibility, patch || {}); _applyAccessibilityCss(); _renderQuestTracker(); return { ...state.accessibility }; },
     rebindKey: (action, code) => { state.accessibility.keybinds[action] = String(code); _applyAccessibilityCss(); return { ...state.accessibility.keybinds }; },
     getAuditSnapshot: () => ({
@@ -1857,9 +1928,10 @@ export function initAaaGameplaySystems(ctx){
       saves: { lastSavedSlot: state.saves.lastSavedSlot, lastLoadedSlot: state.saves.lastLoadedSlot },
       multiplayer: { partyId: state.multiplayer.partyId, sharedBossHp: state.multiplayer.sharedBossHp, ghostActive: !!state.multiplayer.ghostPlayback },
       photoMode: { ...state.photoMode },
+      climaxComplete: !!state.climaxComplete,
       accessibility: { ...state.accessibility },
     }),
-    _internals: { ctx, lockReticle, parryFlash, wayMotes, bossTelegraphRing, gliderWings, jumpRing, eventBeacon, ghostCar, _renderQuestTracker, _renderCombatHud, _renderSubtitle, _applyEnvironmentLighting, onKeyDown, onKeyUp },
+    _internals: { ctx, lockReticle, parryFlash, wayMotes, bossTelegraphRing, gliderWings, jumpRing, eventBeacon, ghostCar, _renderQuestTracker, _renderCombatHud, _renderSubtitle, _applyEnvironmentLighting, syncProgression, updateCompass, onKeyDown, onKeyUp },
   };
   _aaa = api;
   window.__cereAaaSystems = api;

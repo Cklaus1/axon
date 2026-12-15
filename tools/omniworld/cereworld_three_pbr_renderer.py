@@ -24,6 +24,7 @@ Strictly CPU/GPU-0 browser rendering. Refuses GPU-1 tokens.
 from __future__ import annotations
 
 import argparse
+import html as _html
 import json
 import subprocess
 from pathlib import Path
@@ -101,8 +102,69 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   if (gm) gm.textContent = renderer.capabilities.isWebGL2 ? 'WebGL2 PBR+IBL (Three.js)' : 'WebGL1 PBR';
 }
 
-const _initWorldId = new URLSearchParams(window.location.search).get("world") || "aethergate_frontier";
+const _urlWorldId = (new URLSearchParams(window.location.search).get("world") || "").trim();
+const _initWorldId = _urlWorldId || (typeof window.__CERE_WORLD_ID === "string" && window.__CERE_WORLD_ID.trim()) || "aethergate_frontier";
 const _worldSpec = (typeof WORLD_SCALE_SPECS !== 'undefined' && WORLD_SCALE_SPECS && WORLD_SCALE_SPECS[_initWorldId]) || { size_m: 640, play_radius_m: 290, districts: 4, hide_fantasy_foliage: false };
+
+// Biome-Specific Combat Encounters & Loot Localization
+const BIOME_COMBAT_LOCALIZATION = {
+  aethergate_frontier: { enemy: 'Aqueduct Rift Wraith', boss: 'Archon of the Dry Aqueduct', loot: 'aether_shard' },
+  neon_harbor: { enemy: 'Syndicate Cyber-Drone', boss: 'Kuro-Net Overlord', loot: 'neon_cipher_core' },
+  zen_sanctuary: { enemy: 'Corrupted Stone Tengu', boss: 'Eclipse Shrine Guardian', loot: 'jade_lotus_seal' },
+  sunset_speedway: { enemy: 'Apex Phantom Racer', boss: 'Solaris Grand Champion', loot: 'nitro_turbine_chip' },
+  sunken_catacombs: { enemy: 'Abyssal Crypt Warden', boss: 'Drowned Leviathan Lich', loot: 'sunken_relic_sigil' },
+  taste_arena: { enemy: 'Gilded Arena Sentinel', boss: 'Grand Arbiter Prime', loot: 'champion_laurel_crest' }
+};
+
+// Dynamic Camera Feel, Combat Juice & Live Compass Feed
+const _cameraJuice = { fovBoost: 0, shakeT: 0, shakeAmp: 0, shakeT0: 0.28, zoneEaseT: 0, lastZone: '', compassT: 0, lastCompassZone: '', camInit: false };
+const baseFov = 48;
+const _prefersReducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+let _cereCompassThrottle = 0;
+
+// Live HUD Progression Sync
+window.__cereSyncProgression = function(patch) {
+  if (window.__cereAaaSystems && window.__cereAaaSystems.syncProgression) {
+    return window.__cereAaaSystems.syncProgression(patch);
+  }
+  return patch;
+};
+
+// Camera juice trigger
+window.__cereTriggerCameraJuice = function(kind) {
+  if (kind === 'combat') {
+    _cameraJuice.fovBoost = 6.0;
+    _cameraJuice.shakeT = 0.28;
+    _cameraJuice.shakeT0 = 0.28;
+    _cameraJuice.shakeAmp = 0.16;
+    _hitstopTimer = Math.max(_hitstopTimer, 0.055);
+  } else if (kind === 'climax') {
+    _cameraJuice.fovBoost = 9.0;
+    _cameraJuice.shakeT = 0.42;
+    _cameraJuice.shakeT0 = 0.42;
+    _cameraJuice.shakeAmp = 0.22;
+    _hitstopTimer = Math.max(_hitstopTimer, 0.075);
+  } else if (kind === 'zone_enter') {
+    _cameraJuice.fovBoost = 3.0;
+    _cameraJuice.zoneEaseT = 0.45;
+  }
+};
+
+// Nearest zone/district name for the live compass feed. Derives a district
+// label from the player's radial position within the current world spec so the
+// diegetic compass and zone-entry banner update as the player explores.
+function _cereNearestZoneName() {
+  const px = (typeof drivingEnt !== 'undefined' && drivingEnt) ? drivingEnt.x : playerX;
+  const pz = (typeof drivingEnt !== 'undefined' && drivingEnt) ? drivingEnt.z : playerZ;
+  const nDist = Math.max(1, (_worldSpec && _worldSpec.districts) || 4);
+  const ang = Math.atan2(px, pz);
+  const sector = ((Math.round((ang / (Math.PI * 2)) * nDist) % nDist) + nDist) % nDist;
+  const base = String(_initWorldId || 'aethergate_frontier');
+  const suffixes = ['sanctum', 'observatory', 'bazaar', 'arena', 'harbor', 'crag', 'grove'];
+  const suffix = suffixes[sector % suffixes.length];
+  return base + '_' + suffix;
+}
+
 const WORLD_HERO_ROSTER = {
   aethergate_frontier: { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: true,  showFantasyNpcs: true,  showSword: true  },
   neon_harbor:         { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
@@ -4341,6 +4403,7 @@ window.rpgFight = async function(enemyId, skillId){
     spawnHitSparksVfx(toV, isCrit ? 0xfde047 : 0x4fffe0);
     spawnFloatingDamage(toV, '-' + d.damage_dealt + (isCrit ? ' CRIT!' : ''), isCrit ? 'crit' : '');
     camShake = isCrit ? 0.30 : 0.16;
+    if (window.__cereTriggerCameraJuice) window.__cereTriggerCameraJuice('combat');
     if (em) {
       em.userData.curHp = d.victory ? d.enemy_max_hp : d.enemy_hp;
       em.userData.maxHp = d.enemy_max_hp;
@@ -4368,16 +4431,32 @@ window.rpgFight = async function(enemyId, skillId){
       window.__cereCombatStats.staggers++;
     }
     if (d.leveled_up) { playLevelUpFanfare(); spawnFloatingDamage(new THREE.Vector3(playerX, playerY + 0.6, playerZ), '★ LEVEL UP!', 'crit'); }
+    const biomeLoc = BIOME_COMBAT_LOCALIZATION[_initWorldId] || BIOME_COMBAT_LOCALIZATION.aethergate_frontier;
+    const _isBossEnemy = String(enemyId || '').includes('boss');
+    const localizedEnemyName = (_initWorldId !== 'aethergate_frontier' || d.enemy_name === 'Sanctum Rift Wraith')
+      ? (_isBossEnemy ? biomeLoc.boss : biomeLoc.enemy)
+      : d.enemy_name;
+    const localizedLoot = (d.loot && d.loot[0] === 'aether_shard') ? biomeLoc.loot : (d.loot && d.loot[0]);
     if (d.victory) {
-      showToast('⚔ Victory vs ' + d.enemy_name + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (d.loot?.length ? (' · Loot: ' + d.loot.join(', ')) : ''), {});
+      showToast('⚔ Victory vs ' + localizedEnemyName + '! +' + d.xp_gained + ' XP' + (d.leveled_up ? ' · LEVEL UP!' : '') + (localizedLoot ? (' · Loot: ' + localizedLoot) : ''), {});
       const lx = em ? em.position.x : (playerX + Math.sin(playerRotY) * 2.8);
       const lz = em ? em.position.z : (playerZ + Math.cos(playerRotY) * 2.8);
-      const lName = (d.loot && d.loot[0]) ? String(d.loot[0]) : (d.enemy_name + ' Relic');
-      const lRar = String(enemyId || '').includes('boss') ? 'legendary' : (isCrit ? 'epic' : 'rare');
+      const lName = localizedLoot ? String(localizedLoot) : (localizedEnemyName + ' Relic');
+      const lRar = _isBossEnemy ? 'legendary' : (isCrit ? 'epic' : 'rare');
       window.spawnLootBeam3D(lx, lz, lName, lRar, { name: lName, category: 'weapon', archetype_mesh: 'greatsword', rarity: lRar, primary_hex: lRar === 'legendary' ? '#fbbf24' : '#38bdf8', accent_hex: '#fde047', stats: { atk: lRar === 'legendary' ? 88 : 54, defense: 18, speed: 24 } });
-      if (String(enemyId || '').includes('boss')) window.fireCreatorRuleEvent('on_defeat_boss', { boss: d.enemy_name || enemyId });
+      if (_isBossEnemy) window.fireCreatorRuleEvent('on_defeat_boss', { boss: localizedEnemyName || enemyId });
+      if (window.__cereTriggerCameraJuice) window.__cereTriggerCameraJuice(_isBossEnemy ? 'climax' : 'combat');
+      if (window.__cereSyncProgression && (d.xp_gained || d.leveled_up || d.character)) {
+        window.__cereSyncProgression({
+          xp_gained: d.xp_gained || 0,
+          level_up: d.leveled_up || false,
+          level: d.character?.level || d.level,
+          xp: d.character?.xp,
+          gold: d.character?.gold
+        });
+      }
     }
-    else showToast('⚔ ' + d.skill_used + ' hit ' + d.enemy_name + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
+    else showToast('⚔ ' + d.skill_used + ' hit ' + localizedEnemyName + ' for ' + d.damage_dealt + ' (HP ' + d.enemy_hp + '/' + d.enemy_max_hp + ')', {});
     // Boss HUD bar update
     const bBar = document.getElementById('bossHudBar');
     if (bBar && bBar.classList.contains('open')) {
@@ -7530,7 +7609,71 @@ function animate(now){
   const cz = target[2] + Math.cos(yaw) * Math.cos(pitch) * dist;
   tmpLook.set(target[0], target[1], target[2]);
   tmpCam.copy(avoidCameraOcclusion(new THREE.Vector3(cx, cy, cz), tmpLook));
-  camera.position.copy(tmpCam);
+
+  // Smooth camera damping: snap cleanly on first frame, then frame-rate independent exponential decay.
+  // Tighter follow while zone easing is active, looser otherwise.
+  if (!_cameraJuice.camInit) {
+    camera.position.copy(tmpCam);
+    _cameraJuice.camInit = true;
+  } else {
+    const dampK = _cameraJuice.zoneEaseT > 0 ? 14.0 : 8.0;
+    const dampFactor = 1 - Math.exp(-dampK * dt);
+    camera.position.lerp(tmpCam, dampFactor);
+  }
+
+  // Decay camera juice effects (frame-rate independent)
+  if (_cameraJuice.fovBoost > 0.01) {
+    _cameraJuice.fovBoost *= Math.exp(-3.2 * dt);
+  } else {
+    _cameraJuice.fovBoost = 0;
+  }
+
+  if (_cameraJuice.shakeT > 0) {
+    _cameraJuice.shakeT = Math.max(0, _cameraJuice.shakeT - dt);
+  }
+
+  if (_cameraJuice.zoneEaseT > 0) {
+    _cameraJuice.zoneEaseT = Math.max(0, _cameraJuice.zoneEaseT - dt * 2.2);
+  }
+
+  // Apply decaying micro-shake as a post-lerp offset so it never bleeds
+  // into the next frame's lerp. Skipped entirely under prefers-reduced-motion.
+  if (!_prefersReducedMotion && _cameraJuice.shakeT > 0 && _cameraJuice.shakeAmp > 0) {
+    const shakeDecay = _cameraJuice.shakeT0 > 0 ? (_cameraJuice.shakeT / _cameraJuice.shakeT0) : 0;
+    const shakeX = (Math.random() - 0.5) * _cameraJuice.shakeAmp * shakeDecay;
+    const shakeY = (Math.random() - 0.5) * _cameraJuice.shakeAmp * shakeDecay;
+    camera.position.x += shakeX;
+    camera.position.y += shakeY;
+  }
+
+  // Update FOV dynamically (only when not driving and significant change)
+  if (!drivingEnt) {
+    const desiredFov = baseFov + _cameraJuice.fovBoost;
+    if (Math.abs(camera.fov - desiredFov) > 0.05) {
+      camera.fov = desiredFov;
+      camera.updateProjectionMatrix();
+    }
+  }
+
+  // Live compass feed: throttle to ~5 Hz and push current yaw + nearest zone
+  // into the AAA diegetic compass / zone-entry banner.
+  _cereCompassThrottle += dt;
+  const playerYawForCompass = (drivingEnt ? drivingEnt.rotY : playerRotY) + Math.PI;
+  const nearestZone = _cereNearestZoneName();
+  if (_cereCompassThrottle >= 0.2 || nearestZone !== _cameraJuice.lastCompassZone) {
+    _cereCompassThrottle = 0;
+    if (nearestZone !== _cameraJuice.lastCompassZone) {
+      _cameraJuice.lastCompassZone = nearestZone;
+      if (_cameraJuice.lastZone && window.__cereTriggerCameraJuice && _cameraJuice.lastZone !== nearestZone) {
+        window.__cereTriggerCameraJuice('zone_enter');
+      }
+      _cameraJuice.lastZone = nearestZone;
+    }
+    if (window.__cereAaaSystems && window.__cereAaaSystems.updateCompass) {
+      window.__cereAaaSystems.updateCompass(playerYawForCompass, nearestZone);
+    }
+  }
+
   camera.lookAt(tmpLook);
 
   // Animate active 3D Combat VFX (Slash Arcs, Spell Projectiles, Shockwaves, Pillars, Sparks) & Boss Telegraph Rings
@@ -8616,6 +8759,42 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     if _injection:
         _base_js = _base_js[:_idx] + _injection + _base_js[_idx:] if (_idx := _base_js.rfind('\n})();\n')) != -1 else _base_js
     return _base_js
+
+
+def build_three_pbr_html(world_id='aethergate_frontier') -> str:
+    """Build complete HTML page with PBR renderer for a specific world."""
+    importmap_html = render_three_pbr_importmap_html()
+    engine_js = render_three_pbr_engine_js()
+    safe_world_id = _html.escape(str(world_id), quote=True)
+    # json.dumps for JS safety, then escape any embedded </script or <!-- sequences
+    # so the value can never terminate the surrounding <script> element.
+    world_id_json = json.dumps(str(world_id)).replace('</', '<\\/').replace('<!--', '<\\!--')
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CereWorld PBR Renderer - {safe_world_id}</title>
+  {importmap_html}
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="gpuMode">Loading...</div>
+  <script>
+    // Inject world id globally; the engine reads window.__CERE_WORLD_ID as a fallback
+    // when no ?world= URL parameter is present. Avoids an infinite reload loop.
+    window.__CERE_WORLD_ID = {world_id_json};
+    if (!new URLSearchParams(window.location.search).get('world') && typeof history !== 'undefined' && history.replaceState) {{
+      try {{ history.replaceState(null, '', '?world=' + encodeURIComponent(window.__CERE_WORLD_ID)); }} catch (e) {{ /* no-op */ }}
+    }}
+  </script>
+  <script type="module">
+{engine_js}
+  </script>
+</body>
+</html>"""
+    return html
 
 
 def build_three_pbr_js() -> str:
