@@ -364,7 +364,7 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         archevolve_domains.add('verifier')
     if any(_word_in_text(word, combined) for word in ['surrogate', 'cost model', 'proxy', 'approximation']):
         archevolve_domains.add('surrogate')
-    if any(_word_in_text(word, combined) for word in ['routing', 'contextual bandit', 'policy', 'selection']):
+    if any(_word_in_text(word, combined) for word in ['routing', 'contextual bandit', 'routing policy', 'model selection', 'mixture of experts']):
         archevolve_domains.add('router')
     if any(_word_in_text(word, combined) for word in ['encoder', 'representation', 'embedding', 'contrastive']):
         archevolve_domains.add('encoder')
@@ -428,19 +428,19 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         industries.add('manufacturing_robotics')
     if any(_word_in_text(word, combined) for word in ['logistics', 'supply chain', 'transportation', 'delivery']):
         industries.add('logistics_supply_chain')
-    if any(_word_in_text(word, combined) for word in ['government', 'defense', 'policy', 'public']):
+    if any(_word_in_text(word, combined) for word in ['government', 'defense', 'public policy', 'geopolitical', 'national security', 'military', 'civic']):
         industries.add('government_defense_policy')
-    if any(_word_in_text(word, combined) for word in ['energy', 'grid', 'utility', 'power', 'electric']):
+    if any(_word_in_text(word, combined) for word in ['energy', 'power grid', 'smart grid', 'utility', 'electricity', 'renewable energy', 'battery']):
         industries.add('energy_utilities_grid')
-    if any(_word_in_text(word, combined) for word in ['telecom', 'network', 'communication', '5g', '6g']):
+    if any(_word_in_text(word, combined) for word in ['telecom', 'telecommunication', '5g', '6g', 'wireless network', 'cellular network', 'packet routing']):
         industries.add('telecom_networking')
     if any(_word_in_text(word, combined) for word in ['automotive', 'autonomous', 'vehicle', 'driving']):
         industries.add('automotive_autonomous')
-    if any(_word_in_text(word, combined) for word in ['aerospace', 'satellite', 'space', 'orbital']):
+    if any(_word_in_text(word, combined) for word in ['aerospace', 'satellite', 'spacecraft', 'orbital', 'avionics', 'remote sensing']):
         industries.add('aerospace_satellites')
     if any(_word_in_text(word, combined) for word in ['semiconductor', 'hardware', 'chip', 'vlsi', 'processor']):
         industries.add('semiconductors_hardware')
-    if any(_word_in_text(word, combined) for word in ['retail', 'ecommerce', 'e-commerce', 'ad', 'recommendation']):
+    if any(_word_in_text(word, combined) for word in ['retail', 'ecommerce', 'e-commerce', 'advertising', 'ad-tech', 'click-through', 'product recommendation']):
         industries.add('retail_ecommerce_ads')
     if any(_word_in_text(word, combined) for word in ['insurance', 'actuarial', 'risk assessment']):
         industries.add('insurance_actuarial')
@@ -450,13 +450,13 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         industries.add('media_gaming_3d')
     if any(_word_in_text(word, combined) for word in ['agriculture', 'food', 'farming', 'crop']):
         industries.add('agritech_food')
-    if any(_word_in_text(word, combined) for word in ['real estate', 'construction', 'building', 'property']):
+    if any(_word_in_text(word, combined) for word in ['real estate', 'construction', 'urban planning', 'housing market', 'civil engineering', 'building design']):
         industries.add('real_estate_construction')
-    if any(_word_in_text(word, combined) for word in ['education', 'edtech', 'learning', 'teaching', 'student']):
+    if any(_word_in_text(word, combined) for word in ['education', 'edtech', 'classroom', 'tutoring', 'teaching', 'student', 'pedagogy']):
         industries.add('education_edtech')
     if any(_word_in_text(word, combined) for word in ['pharma', 'biotech', 'drug', 'biology', 'protein']):
         industries.add('pharma_biotech')
-    if any(_word_in_text(word, combined) for word in ['climate', 'material', 'mining', 'sustainability', 'environment']):
+    if any(_word_in_text(word, combined) for word in ['climate', 'materials science', 'mining', 'sustainability', 'carbon', 'weather forecasting', 'geology']):
         industries.add('climate_materials_mining')
     
     # Training recipe tags
@@ -1175,6 +1175,7 @@ def run_self_test() -> Dict[str, Any]:
         {"paper": {"id": "2301.00028", "title": "Spiking Neural Network for EEG Brain-Computer Interface", "summary": "SNN with leaky integrate-and-fire neurons for EEG BCI brain-computer cortex connectome neuroscience applications.", "upvotes": 10, "categories": ["cs.NE"], "authors": ["T28"], "publishedAt": "2023-01-28T00:00:00Z", "updatedAt": "2023-01-28T00:00:00Z"}},
         {"paper": {"id": "2301.00029", "title": "Single-Cell Virtual Cell Perturbation Analysis", "summary": "scRNA virtual cell model for tissue perturbation with microbiome bacteria gut cellular omics profiling.", "upvotes": 10, "categories": ["q-bio.CB"], "authors": ["T29"], "publishedAt": "2023-01-29T00:00:00Z", "updatedAt": "2023-01-29T00:00:00Z"}},
         {"paper": {"id": "2301.00030", "title": "Contrastive Representation Learning with Embedding Encoder", "summary": "Contrastive learning for representation embedding with a learned encoder for downstream tasks.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T30"], "publishedAt": "2023-01-30T00:00:00Z", "updatedAt": "2023-01-30T00:00:00Z"}},
+        {"paper": {"id": "2301.00031", "title": "Routing Policy Selection with Contextual Bandits", "summary": "We study routing policies for model selection using contextual bandits and mixture of experts.", "upvotes": 10, "categories": ["cs.LG"], "authors": ["T31"], "publishedAt": "2023-01-31T00:00:00Z", "updatedAt": "2023-01-31T00:00:00Z"}},
     ])
     
     # Parse synthetic data
@@ -1279,6 +1280,33 @@ def run_self_test() -> Dict[str, Any]:
             assert len(sq_data['lowering_tickets']) >= 1, "lowering ticket not included"
             assert sq_data['lowering_tickets'][0]['ticket_id'] == 'TKT-001'
     
+    # Test 4: Industry classification doesn't falsely match on generic ML words
+    # and archevolve domain 'router' correctly maps to routing policy instead of RL policy
+    ml_heavyword_paper = {
+        'paper_id': 'arxiv:test_router_and_heavywords',
+        'title': 'Routing Policy Selection with Contextual Bandits and Mixture of Experts',
+        'summary': 'We study router systems for model selection via routing policy, contextual bandits, and mixture of experts for complex pipelines.',
+        'categories': ['cs.LG'],
+        'code_urls': [],
+        'hf_upvotes': 0,
+    }
+    classified_router = classify_paper(dict(ml_heavyword_paper))
+    assert 'router' in classified_router.get('archevolve_domains', []), "Missing expected router domain"
+
+    # Test 5: Industry classification doesn't falsely match on generic ML words
+    ml_heavyword_paper = {
+        'paper_id': 'arxiv:test_ml_heavywords',
+        'title': 'Reinforcement Learning Policy in Latent Space with Neural Networks for Building Properties',
+        'summary': 'We study reinforcement learning policy optimization in latent space using neural networks to predict mathematical properties of building models in simulated environments with expressive power evaluation.',
+        'categories': ['cs.LG'],
+        'code_urls': [],
+        'hf_upvotes': 0,
+    }
+    classified_ml = classify_paper(dict(ml_heavyword_paper))
+    for industry in ['education_edtech', 'government_defense_policy', 'aerospace_satellites', 'telecom_networking', 'real_estate_construction']:
+        assert industry not in classified_ml.get('industries', []), f"Falsely tagged with {industry}"
+    assert 'router' not in classified_ml.get('archevolve_domains', []), "Falsely tagged as router due to RL policy"
+
     # ---- End new hermetic tests ----
     
     # Run intake twice to test deduplication
@@ -1376,8 +1404,8 @@ def main():
                         help="Number of days to backfill HF Daily Papers (0 = no backfill)")
     parser.add_argument('--hf-step-days', type=int, default=None,
                         help="Step days between backfill dates (default: 2 if backfill_days>90, else 1)")
-    parser.add_argument('--tkg-db', type=Path, default=None,
-                        help="Path to custom research_tkg.sqlite (default: nas_dir/research_tkg.sqlite)")
+    parser.add_argument('--tkg-db', type=Path, default=Path('/var/lib/axon-forge/kg/research_tkg.sqlite'),
+                        help="Path to custom research_tkg.sqlite (default: /var/lib/axon-forge/kg/research_tkg.sqlite)")
     parser.add_argument('--rebuild-from-catalog', action='store_true',
                         help="Rebuild queues and TKG from existing catalog.jsonl (no network fetching)")
     parser.add_argument('--json', action='store_true', help="Output results as JSON")
