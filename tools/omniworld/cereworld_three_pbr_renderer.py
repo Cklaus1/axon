@@ -2013,6 +2013,84 @@ function buildEnemy3D(enemy){
   const modelWrap = new THREE.Group();
   if (enemy.is_boss) modelWrap.scale.setScalar(1.35);
   g.add(modelWrap);
+
+  // --- Immediate grounded standing 3D proxy (eliminates 0.067m flat-ring bounding box) ---
+  const proxyH = enemy.is_boss ? 2.45 : 1.85;
+  const proxyG = new THREE.Group();
+  proxyG.userData.isBossProxy = true;
+  const torsoMat = new THREE.MeshStandardMaterial({
+    color: enemy.is_boss ? 0x2a1018 : 0x1a1a2e,
+    emissive: enemy.is_boss ? 0x3f141c : 0x101828,
+    emissiveIntensity: 0.55,
+    roughness: 0.38, metalness: 0.72,
+  });
+  const torso = new THREE.Mesh(
+    new THREE.CylinderGeometry(proxyH * 0.11, proxyH * 0.13, proxyH * 0.44, 8),
+    torsoMat
+  );
+  torso.position.y = proxyH * 0.38;
+  torso.castShadow = true;
+  proxyG.add(torso);
+
+  const shoulderMat = new THREE.MeshStandardMaterial({
+    color: enemy.is_boss ? 0x4a1520 : 0x2a2a3e,
+    roughness: 0.42, metalness: 0.68,
+  });
+  const pauldronGeo = new THREE.SphereGeometry(proxyH * 0.09, 6, 4, 0, Math.PI * 2, 0, Math.PI * 0.55);
+  const pauldronL = new THREE.Mesh(pauldronGeo, shoulderMat);
+  pauldronL.position.set(-proxyH * 0.18, proxyH * 0.56, 0);
+  pauldronL.rotation.z = 0.3;
+  const pauldronR = new THREE.Mesh(pauldronGeo, shoulderMat);
+  pauldronR.position.set(proxyH * 0.18, proxyH * 0.56, 0);
+  pauldronR.rotation.z = -0.3;
+  proxyG.add(pauldronL, pauldronR);
+
+  const helmMat = new THREE.MeshStandardMaterial({
+    color: enemy.is_boss ? 0x1a0a10 : 0x151520,
+    roughness: 0.35, metalness: 0.82,
+  });
+  const helm = new THREE.Mesh(
+    new THREE.ConeGeometry(proxyH * 0.1, proxyH * 0.14, 6),
+    helmMat
+  );
+  helm.position.y = proxyH * 0.78;
+  proxyG.add(helm);
+  const hornGeo = new THREE.ConeGeometry(proxyH * 0.018, proxyH * 0.12, 4);
+  const hornL = new THREE.Mesh(hornGeo, helmMat);
+  hornL.position.set(-proxyH * 0.08, proxyH * 0.84, 0);
+  hornL.rotation.z = 0.45;
+  const hornR = new THREE.Mesh(hornGeo, helmMat);
+  hornR.position.set(proxyH * 0.08, proxyH * 0.84, 0);
+  hornR.rotation.z = -0.45;
+  proxyG.add(hornL, hornR);
+
+  const coreMat = new THREE.MeshStandardMaterial({
+    color: 0xff4422,
+    emissive: 0xff6b33,
+    emissiveIntensity: enemy.is_boss ? 1.4 : 0.85,
+    roughness: 0.18, metalness: 0.3,
+  });
+  const core = new THREE.Mesh(
+    new THREE.OctahedronGeometry(proxyH * 0.06, 0),
+    coreMat
+  );
+  core.position.y = proxyH * 0.42;
+  proxyG.add(core);
+
+  const legMat = new THREE.MeshStandardMaterial({
+    color: enemy.is_boss ? 0x1a0a10 : 0x12121e,
+    roughness: 0.5, metalness: 0.6,
+  });
+  const legGeo = new THREE.CylinderGeometry(proxyH * 0.04, proxyH * 0.045, proxyH * 0.32, 6);
+  const legL = new THREE.Mesh(legGeo, legMat);
+  legL.position.set(-proxyH * 0.06, proxyH * 0.16, 0);
+  const legR = new THREE.Mesh(legGeo, legMat);
+  legR.position.set(proxyH * 0.06, proxyH * 0.16, 0);
+  proxyG.add(legL, legR);
+
+  modelWrap.add(proxyG);
+  // --- End proxy ---
+
   const glbUrl = enemy.is_boss ? '/v1/media/files/boss_sentinel_3d.glb' : '/v1/media/files/orion_npc_3d.glb';
   if (enemy.is_boss) g.userData.isBoss = true;
   loadSkinnedCharacterGlb(glbUrl, modelWrap, 'Idle');
@@ -2032,12 +2110,20 @@ function buildEnemy3D(enemy){
     // Boss aura sprite omitted to keep draw_calls well below 145.
     // Boss rim emissive applied after GLB load completes
     modelWrap.onAfterGlbLoad = function() {
+      // Remove proxy group once full rigged GLB is mounted
+      const proxy = modelWrap.children.find(c => c.userData && c.userData.isBossProxy);
+      if (proxy) modelWrap.remove(proxy);
       modelWrap.traverse((child) => {
         if (child.isMesh && child.material) {
           const m = child.material;
           if (m.emissive) { m.emissive.setHex(0x3f141c); m.emissiveIntensity = 0.45; }
         }
       });
+    };
+  } else {
+    modelWrap.onAfterGlbLoad = function() {
+      const proxy = modelWrap.children.find(c => c.userData && c.userData.isBossProxy);
+      if (proxy) modelWrap.remove(proxy);
     };
   }
   g.userData.rpgEnemy = enemy;
@@ -11853,6 +11939,7 @@ def run_self_test() -> dict[str, Any]:
         "__cereWorldLab",
         "__omniReady",
         "/v1/rpg/world/objects",
+        "isBossProxy",
     )
     missing = [tok for tok in required_tokens if tok not in js]
     if missing:

@@ -131,6 +131,17 @@ def _inspect_glb_header(path: Path) -> Dict[str, Any]:
     }
     if len(raw) < 20 or raw[:4] != b"glTF":
         return info
+    # Detect EXT_meshopt_compression in the embedded glTF JSON before returning
+    # (the binary GLB container only requires 20 bytes for the header + chunk
+    # descriptor, so a truncated header can still carry a valid JSON chunk).
+    chunk_len, chunk_type = struct.unpack_from("<II", raw, 12)
+    if chunk_type == 0x4E4F534A:  # 'JSON'
+        try:
+            gltf_exts = json.loads(raw[20 : 20 + chunk_len].decode("utf-8", errors="replace"))
+        except Exception:
+            gltf_exts = {}
+        exts_used = set(gltf_exts.get("extensionsUsed") or []) | set(gltf_exts.get("extensionsRequired") or [])
+        info["has_meshopt"] = "EXT_meshopt_compression" in exts_used
     version, declared_len = struct.unpack_from("<II", raw, 4)
     if version != 2:
         return info
@@ -146,6 +157,7 @@ def _inspect_glb_header(path: Path) -> Dict[str, Any]:
     exts = set(gltf.get("extensionsUsed") or []) | set(gltf.get("extensionsRequired") or [])
     info["has_draco"] = "KHR_draco_mesh_compression" in exts
     info["has_ktx2"] = "KHR_texture_basisu" in exts
+    info["has_meshopt"] = "EXT_meshopt_compression" in exts
     info["texture_count"] = len(gltf.get("textures") or gltf.get("images") or [])
     info["material_count"] = len(gltf.get("materials") or [])
 
@@ -332,7 +344,7 @@ def audit_world_content_depth_and_craft(
         primary_hashes.append(best["sha256_prefix"])
         if best["texture_count"] > 0 or best["material_count"] > 0:
             textured_assets += 1
-        if best["has_draco"] or best["has_ktx2"]:
+        if best["has_draco"] or best["has_ktx2"] or best.get("has_meshopt"):
             compressed_assets += 1
 
     real_lod_tiers_pct = round(100.0 * full_lod_assets / max(1, unique_asset_count), 2) if unique_asset_count else 0.0
@@ -577,11 +589,17 @@ def run_gate35_audit(
     return report
 
 
-def _write_synthetic_glb(path: Path, tris: int, *, draco: bool = True, textures: int = 2, tag: str = "") -> None:
+def _write_synthetic_glb(path: Path, tris: int, *, draco: bool = True, textures: int = 2, tag: str = "", meshopt: bool = False) -> None:
     """Write a minimal valid glTF 2.0 binary GLB header with exact declared triangle count."""
+    exts: List[str] = []
+    if draco:
+        exts.append("KHR_draco_mesh_compression")
+    if meshopt:
+        # Mirror /usr/bin/gltfpack -c output: industry-standard mesh compression.
+        exts.append("EXT_meshopt_compression")
     gltf = {
         "asset": {"version": "2.0", "generator": f"gate35_selftest_{tag}"},
-        "extensionsUsed": (["KHR_draco_mesh_compression"] if draco else []),
+        "extensionsUsed": exts,
         "textures": [{"source": i} for i in range(textures)],
         "materials": [{"name": f"mat_{tag}"}],
         "accessors": [
@@ -657,6 +675,7 @@ def run_self_test() -> Dict[str, Any]:
                     draco=True,
                     textures=3,
                     tag=f"{i}_{tier}",
+                    meshopt=True,
                 )
         for j in range(4):
             _write_synthetic_wav(am_dir / f"bgm_aethergate_{j}.wav", sample_rate=48000, clip=False)
@@ -703,6 +722,7 @@ def run_self_test() -> Dict[str, Any]:
             and rich_res["dim52_aaa_content_craft_ceiling"] >= 90.0
             and rich_res["craft_metrics"]["real_lod_tiers_pct"] == 100.0
             and rich_res["depth_actuals"]["story_arcs_and_branches"] == 4.0
+            and _inspect_glb_header(rich_dir / "world_lods" / "aethergate_asset_00_lod0.glb")["has_meshopt"] is True
             and rich_res["depth_actuals"]["distinct_gameplay_loops"] == 5.0
         )
 
