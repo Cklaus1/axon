@@ -8972,12 +8972,15 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     owner: '\u26a1 God Mode',
     admin: '\u26a1 God Mode',
     contributor: '\u26a1 God Mode',
+    art_builder: '\ud83c\udfa8 Art Builder',
+    liveops_manager: '\ud83d\udcc5 LiveOps Manager',
     guardian: '\u{1f6e1}\ufe0f Guardian Mode',
     guide: '\u{1f9ed} Guide Mode',
     member: '\u{1f9ed} Guide Mode'
   };
   var GM_ROLE_ICONS = {
     owner: 'owner', admin: 'admin', contributor: 'contributor',
+    art_builder: 'art_builder', liveops_manager: 'liveops_manager',
     guardian: 'guardian', guide: 'guide', member: 'guide'
   };
 
@@ -9004,12 +9007,13 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
   }
 
   function _gmRenderTabs(permittedTabs){
-    var tabs = ['build','live_ops','players_replays','economy_events','moderators','confused_player_radar','wayfinding_beacons','incident_queue','growth_lab'];
+    var tabs = ['build','live_ops','players_replays','economy_events','moderators','confused_player_radar','wayfinding_beacons','incident_queue','growth_lab','revenue_cohorts','trust_safety'];
     var labels = {
       build:'Build', live_ops:'Live Ops', players_replays:'Players & Replays',
       economy_events:'Economy & Events', moderators:'Moderators',
       confused_player_radar:'Confused-Player Radar', wayfinding_beacons:'Wayfinding Beacons',
-      incident_queue:'Incident Queue', growth_lab:'Growth & Lab'
+      incident_queue:'Incident Queue', growth_lab:'Growth & Lab',
+      revenue_cohorts:'Revenue & Cohorts', trust_safety:'Trust & Safety'
     };
     var html = '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px;">';
     for (var i = 0; i < tabs.length; i++){
@@ -9045,6 +9049,25 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       var snaps = snap.world_snapshots || [];
       for (var si = 0; si < Math.min(4, snaps.length); si++){
         html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#94a3b8;">' + _gmEsc(snaps[si].label || snaps[si].snapshot_id) + ' · <span style="color:#6ee7b7;">' + _gmEsc(snaps[si].status || 'saved') + '</span></div>';
+      }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin:10px 0 4px;">Staging / Canary Branching</div>';
+      html += '<form onsubmit="window.__cereGodMode._createDraftEdit(event)" style="display:flex;gap:4px;margin-bottom:6px;">';
+      html += '<input name="draft_summary" placeholder="Draft change summary..." required style="flex:1;padding:4px 7px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;">';
+      html += '<button type="submit" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(167,139,250,0.4);background:rgba(167,139,250,0.12);color:#c4b5fd;font-size:10px;cursor:pointer;">\ud83d\udcdd Draft</button></form>';
+      html += '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">';
+      html += '<button onclick="window.__cereGodMode._promoteCanary(10)" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.45);background:rgba(251,191,36,0.12);color:#fcd34d;font-size:10px;cursor:pointer;">\ud83e\uddea Push 10% Canary</button>';
+      html += '<button onclick="window.__cereGodMode._promoteCanary(100)" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(52,211,153,0.45);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\ud83c\udf0d Promote 100% Live</button>';
+      html += '<button onclick="window.__cereGodMode._execAction(\'auto_rollback_canary\')" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;font-size:10px;cursor:pointer;">\u23ea Auto-Rollback</button></div>';
+      var rels = snap.staging_releases || [];
+      for (var rli = 0; rli < Math.min(4, rels.length); rli++){
+        var rl = rels[rli];
+        var rlId = String(rl.release_id || ('rel_' + rli));
+        html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#cbd5e1;">';
+        html += '<span>' + _gmEsc(rl.summary || rlId) + ' · <span style="color:#fcd34d;">' + _gmEsc(rl.branch || 'draft') + ' ' + Number(rl.rollout_pct || 0) + '%</span></span>';
+        if (rl.status === 'pending_approval') {
+          html += '<button data-release-id="' + _gmEsc(rlId) + '" onclick="window.__cereGodMode._approveDraft(this.dataset.releaseId)" style="padding:2px 6px;border-radius:4px;border:1px solid rgba(52,211,153,0.45);background:rgba(52,211,153,0.14);color:#6ee7b7;font-size:10px;cursor:pointer;">\u2705 Approve PR</button>';
+        }
+        html += '</div>';
       }
     } else if (_gmActiveTab === 'live_ops'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Live Operations</div>';
@@ -9102,6 +9125,25 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       for (var ei = 0; ei < Math.min(6, evs.length); ei++){
         html += '<div style="padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#cbd5e1;">' + _gmEsc(evs[ei].title || evs[ei].event_type) + ' · <span style="color:#fcd34d;">' + _gmEsc(evs[ei].status || 'active') + '</span></div>';
       }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin:10px 0 4px;">Scheduled Drops Calendar</div>';
+      html += '<form onsubmit="window.__cereGodMode._scheduleDrop(event)" style="margin-bottom:8px;">';
+      html += '<input name="drop_title" placeholder="Event title (e.g. Diwali Lantern Fest)" required style="width:100%;padding:4px 7px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;box-sizing:border-box;">';
+      html += '<div style="display:flex;gap:4px;margin-bottom:4px;"><input name="start_utc" placeholder="Start UTC (2026-12-20T18:00Z)" required style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;">';
+      html += '<input name="end_utc" placeholder="End UTC" required style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;"></div>';
+      html += '<button type="submit" style="padding:4px 10px;border-radius:6px;border:1px solid rgba(99,179,237,0.45);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:10px;cursor:pointer;">\ud83d\udcc5 Schedule Drop (24h Pre-Announce)</button></form>';
+      var drops = snap.scheduled_drops || [];
+      for (var di = 0; di < Math.min(4, drops.length); di++){
+        html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#bfdbfe;">' + _gmEsc(drops[di].title) + ' · <span style="color:#94a3b8;">' + _gmEsc(drops[di].start_utc || '') + '</span></div>';
+      }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin:10px 0 4px;">Global Megaphone & Polyglot Herald</div>';
+      html += '<form onsubmit="window.__cereGodMode._sendBroadcast(event)" style="margin-bottom:6px;">';
+      html += '<input name="broadcast_msg" placeholder="Broadcast banner to all players..." required style="width:100%;padding:4px 7px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;box-sizing:border-box;">';
+      html += '<label style="display:flex;align-items:center;gap:6px;font-size:10px;color:#94a3b8;margin-bottom:4px;"><input type="checkbox" name="speak_herald" checked> \ud83d\udde3\ufe0f Speak via Polyglot NPC Herald</label>';
+      html += '<button type="submit" style="padding:4px 10px;border-radius:6px;border:1px solid rgba(251,146,60,0.45);background:rgba(251,146,60,0.12);color:#fdba74;font-size:10px;cursor:pointer;">\ud83d\udce2 Broadcast</button></form>';
+      var bcs = snap.recent_broadcasts || [];
+      for (var bi = 0; bi < Math.min(3, bcs.length); bi++){
+        html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(251,146,60,0.08);font-size:10px;color:#fed7aa;">\ud83d\udce2 ' + _gmEsc(bcs[bi].message) + '</div>';
+      }
     } else if (_gmActiveTab === 'moderators'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Moderators & Audit Log</div>';
       html += '<form onsubmit="window.__cereGodMode._recruitMod(event)" style="margin-bottom:10px;">';
@@ -9118,9 +9160,18 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px;margin-bottom:3px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;">';
         html += '<span><span style="color:#a78bfa;">' + _gmEsc(m.display_name || mid) + '</span> <span style="color:#64748b;">(' + _gmEsc(m.role || 'guardian') + ' · ' + _gmEsc(m.actor_kind || m.type || 'human') + (isActiveMod ? '' : ' · revoked') + ')</span></span>';
         if (m.role !== 'owner' && isActiveMod) {
-          html += '<button onclick="window.__cereGodMode._revokeMod(\'' + _gmEsc(mid) + '\')" style="padding:2px 7px;border-radius:5px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;font-size:10px;cursor:pointer;">Revoke</button>';
+          html += '<button data-mod-id="' + _gmEsc(mid) + '" onclick="window.__cereGodMode._revokeMod(this.dataset.modId)" style="padding:2px 7px;border-radius:5px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;font-size:10px;cursor:pointer;">Revoke</button>';
         }
         html += '</div>';
+      }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin:10px 0 4px;">Shareable Team Invite Links</div>';
+      html += '<form onsubmit="window.__cereGodMode._createInvite(event)" style="display:flex;gap:4px;margin-bottom:6px;flex-wrap:wrap;">';
+      html += '<input name="target_handle" placeholder="@handle or email" required style="flex:1;min-width:110px;padding:4px 7px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:10px;">';
+      html += '<select name="invite_role" style="padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.35);color:#e2e8f0;font-size:10px;"><option value="art_builder">Art Builder</option><option value="liveops_manager">LiveOps Mgr</option><option value="guardian">Guardian</option><option value="guide">Guide</option></select>';
+      html += '<button type="submit" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.12);color:#7dd3fc;font-size:10px;cursor:pointer;">\ud83d\udd17 Invite</button></form>';
+      var invs = snap.team_invites || [];
+      for (var ivi = 0; ivi < Math.min(4, invs.length); ivi++){
+        html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:4px;background:rgba(56,189,248,0.08);font-size:10px;color:#bae6fd;">' + _gmEsc(invs[ivi].target_handle) + ' (' + _gmEsc(invs[ivi].role) + ') · <code>' + _gmEsc(invs[ivi].invite_code) + '</code></div>';
       }
       html += '<div style="font-size:11px;color:#94a3b8;margin:10px 0 4px;">Merkle-Chained Audit Log</div>';
       var auds = (snap.audit_tail || []).slice(0, 8);
@@ -9147,7 +9198,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         var prId = String(pr.proposal_id || pr.id || ('prop_' + pri));
         html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;">';
         html += '<span style="color:#e2e8f0;">' + _gmEsc(pr.title || prId) + ' <span style="color:#64748b;">(' + (pr.votes || 0) + ' votes)</span></span>';
-        html += '<button onclick="window.__cereGodMode._approveProposal(\'' + _gmEsc(prId) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\u2705 Approve</button></div>';
+        html += '<button data-prop-id="' + _gmEsc(prId) + '" onclick="window.__cereGodMode._approveProposal(this.dataset.propId)" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\u2705 Approve</button></div>';
       }
       html += '<div style="font-size:11px;color:#cbd5e1;margin:8px 0 4px;">Mel Latest VLM Reflections</div>';
       var crits = (gl.mel_vlm_critiques || gl.vlm_inner_voice_reflections || []).slice(0, 3);
@@ -9155,6 +9206,47 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       for (var vci = 0; vci < crits.length; vci++){
         html += '<div style="padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(167,139,250,0.08);font-size:10px;color:#ddd6fe;">' + _gmEsc(crits[vci].text || crits[vci]) + '</div>';
       }
+    } else if (_gmActiveTab === 'revenue_cohorts'){
+      var rc = snap.revenue_cohorts || {};
+      var coh = rc.cohorts || {};
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Revenue, 70% Payouts & Retention Cohorts</div>';
+      html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">';
+      html += '<div style="padding:6px 8px;border-radius:6px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);font-size:10px;color:#a7f3d0;">Daily Gross<div style="font-size:14px;font-weight:700;">$' + Number(rc.daily_gross_usd || 0).toFixed(2) + '</div></div>';
+      html += '<div style="padding:6px 8px;border-radius:6px;background:rgba(99,179,237,0.08);border:1px solid rgba(99,179,237,0.25);font-size:10px;color:#bfdbfe;">Creator 70% Payout<div style="font-size:14px;font-weight:700;">$' + Number(rc.creator_70pct_payout_usd || 0).toFixed(2) + '</div></div>';
+      html += '<div style="padding:5px 8px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:10px;color:#cbd5e1;">ARPDAU: $' + Number(rc.arpdau_usd || 0).toFixed(2) + '</div>';
+      html += '<div style="padding:5px 8px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:10px;color:#cbd5e1;">Conversion: ' + Number(rc.conversion_pct || 0).toFixed(1) + '%</div></div>';
+      html += '<div style="padding:5px 8px;margin-bottom:8px;border-radius:6px;background:rgba(251,191,36,0.08);font-size:10px;color:#fde68a;">Gold Sink Balance · Earned: ' + (rc.gold_earned_total || 0) + ' | Burned: ' + (rc.gold_burned_total || 0) + ' | Ratio: ' + Number(rc.sink_balance_ratio || 0).toFixed(2) + '</div>';
+      html += '<div style="display:flex;gap:6px;margin-bottom:8px;font-size:10px;">';
+      html += '<span style="padding:3px 8px;border-radius:999px;background:rgba(52,211,153,0.14);color:#6ee7b7;">D1: ' + Number(coh.d1_pct || 0).toFixed(0) + '%</span>';
+      html += '<span style="padding:3px 8px;border-radius:999px;background:rgba(99,179,237,0.14);color:#93c5fd;">D7: ' + Number(coh.d7_pct || 0).toFixed(0) + '%</span>';
+      html += '<span style="padding:3px 8px;border-radius:999px;background:rgba(167,139,250,0.14);color:#c4b5fd;">D30: ' + Number(coh.d30_pct || 0).toFixed(0) + '%</span></div>';
+      html += '<div style="font-size:11px;color:#cbd5e1;margin-bottom:4px;">Step-by-Step Drop-Off Funnel</div>';
+      var steps = rc.dropoff_funnel || [];
+      for (var fi = 0; fi < steps.length; fi++){
+        var st = steps[fi];
+        html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;">';
+        html += '<span style="color:#e2e8f0;">' + _gmEsc(st.step || ('Step ' + fi)) + ' · <span style="color:#6ee7b7;">' + Number(st.pct_remaining || 0).toFixed(0) + '%</span></span>';
+        html += '<button data-replay-idx="' + fi + '" onclick="window.__cereGodMode._playReplay(Number(this.dataset.replayIdx))" style="padding:2px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.35);background:transparent;color:#7dd3fc;font-size:10px;cursor:pointer;">\u2708\ufe0f Replay</button></div>';
+      }
+    } else if (_gmActiveTab === 'trust_safety'){
+      var ts = snap.trust_safety || {};
+      var curAge = String(ts.age_tier || 'Everyone');
+      var curVoice = String(ts.voice_policy || 'Verified');
+      var curStrict = Number(ts.prompt_guard_strictness != null ? ts.prompt_guard_strictness : 0.85);
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Trust, Safety & COPPA Content Shield</div>';
+      html += '<form onsubmit="window.__cereGodMode._saveTrustSafety(event)" style="margin-bottom:10px;">';
+      html += '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">World Age Tier</div>';
+      html += '<select name="age_tier" style="width:100%;padding:5px 8px;margin-bottom:6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.35);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
+      html += '<option value="Everyone"' + (curAge==='Everyone'?' selected':'') + '>Everyone (COPPA Safe)</option><option value="Teen"' + (curAge==='Teen'?' selected':'') + '>Teen (13+)</option><option value="18+"' + (curAge==='18+'?' selected':'') + '>18+ Mature</option></select>';
+      html += '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">Voice Chat Policy</div>';
+      html += '<select name="voice_policy" style="width:100%;padding:5px 8px;margin-bottom:6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.35);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
+      html += '<option value="Friends-Only"' + (curVoice==='Friends-Only'?' selected':'') + '>Friends-Only</option><option value="Verified"' + (curVoice==='Verified'?' selected':'') + '>Verified Accounts</option><option value="Open"' + (curVoice==='Open'?' selected':'') + '>Open Proximity Voice</option></select>';
+      html += '<div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">Model #7 Prompt-Injection Strictness: <span id="gmStrictVal">' + curStrict.toFixed(2) + '</span></div>';
+      html += '<input name="prompt_guard_strictness" type="range" min="0.50" max="0.99" step="0.01" value="' + curStrict.toFixed(2) + '" oninput="var el=document.getElementById(\'gmStrictVal\');if(el)el.textContent=Number(this.value).toFixed(2);" style="width:100%;margin-bottom:8px;">';
+      html += '<button type="submit" style="padding:5px 12px;border-radius:8px;border:1px solid rgba(52,211,153,0.45);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:11px;cursor:pointer;">\ud83d\udee1\ufe0f Save Safety Policy</button></form>';
+      html += '<div style="display:flex;gap:6px;flex-wrap:wrap;">';
+      html += '<button onclick="window.__cereGodMode._execAction(\'toggle_freeze_chat\')" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid rgba(251,191,36,0.5);background:rgba(251,191,36,0.14);color:#fcd34d;font-size:11px;cursor:pointer;">\ud83e\uddca ' + (ts.chat_frozen ? 'Unfreeze Chat (FROZEN)' : 'Freeze Chat') + '</button>';
+      html += '<button onclick="window.__cereGodMode._execAction(\'toggle_world_lockdown\')" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid rgba(239,68,68,0.6);background:rgba(239,68,68,0.18);color:#fca5a5;font-size:11px;cursor:pointer;">\ud83d\udd12 ' + (ts.world_locked ? 'Unlock World (LOCKED)' : 'Lockdown World') + '</button></div>';
     } else if (_gmActiveTab === 'confused_player_radar' || _gmActiveTab === 'wayfinding_beacons'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Confused-Player Radar (Human-ToM) & Beacons</div>';
       var radar = snap.confused_player_radar || {};
@@ -9215,7 +9307,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       var snap = await r.json();
       var role = (snap && snap.actor && snap.actor.role) || (snap && snap.role) || 'denied';
-      var allowedRoles = ['owner','admin','contributor','guardian','guide','member'];
+      var allowedRoles = ['owner','admin','contributor','art_builder','liveops_manager','guardian','guide','member'];
       if (!snap || typeof snap !== 'object' || allowedRoles.indexOf(String(role)) === -1) {
         throw new Error('unauthorized or malformed snapshot');
       }
@@ -9378,6 +9470,55 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       } else if (cmd === '1x' && typeof pb.play === 'function') { pb.play(1); }
       else if (cmd === '2x' && typeof pb.play === 'function') { pb.play(2); }
       else if (cmd === 'spike' && typeof pb.seek === 'function') { pb.seek(0.65); }
+    },
+    _createDraftEdit: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('create_draft_edit', '', { summary: String(fd.get('draft_summary') || '').trim() });
+    },
+    _approveDraft: async function(releaseId){
+      await window.__cereGodMode._execAction('approve_cobuilder_edit', '', { release_id: String(releaseId || '') });
+    },
+    _promoteCanary: async function(pct){
+      await window.__cereGodMode._execAction('promote_canary', '', { rollout_pct: Number(pct || 10) });
+    },
+    _scheduleDrop: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('schedule_drop', '', {
+        title: String(fd.get('drop_title') || '').trim(),
+        event_type: 'holiday_drop',
+        start_utc: String(fd.get('start_utc') || '').trim(),
+        end_utc: String(fd.get('end_utc') || '').trim(),
+        pre_announce_hours: 24,
+      });
+    },
+    _sendBroadcast: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      var speak = !!fd.get('speak_herald');
+      await window.__cereGodMode._execAction('broadcast_megaphone', '', {
+        message: String(fd.get('broadcast_msg') || '').trim(),
+        speak_herald: speak,
+        polyglot: speak,
+      });
+    },
+    _createInvite: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('create_team_invite', '', {
+        target_handle: String(fd.get('target_handle') || '').trim(),
+        role: String(fd.get('invite_role') || 'art_builder'),
+      });
+    },
+    _saveTrustSafety: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('update_trust_safety', '', {
+        age_tier: String(fd.get('age_tier') || 'Everyone'),
+        voice_policy: String(fd.get('voice_policy') || 'Verified'),
+        prompt_guard_strictness: Number(fd.get('prompt_guard_strictness') || 0.85),
+      });
     },
   };
 })();

@@ -1843,6 +1843,61 @@ class FlywheelEngine:
                     "audit_hash": str(res.get("audit_hash", ""))[:16],
                 })
 
+            # (e) SaaS PM God Mode platform checks: Revenue/Cohorts, Trust/Safety,
+            #     Staging/Canary PR flow, Scheduled Drops, Polyglot Megaphone & Art Builder RBAC
+            has_rev = "revenue_cohorts" in tabs and isinstance(snap.get("revenue_cohorts"), dict)
+            has_ts = "trust_safety" in tabs and isinstance(snap.get("trust_safety"), dict)
+            result["checks"]["owner_pm_tabs"] = bool(has_rev and has_ts)
+
+            inv = store.execute_action(
+                str(world_id), "creator_owner", "create_team_invite",
+                params={"target_handle": "mel_builder_probe", "role": "art_builder"},
+            )
+            result["checks"]["owner_create_team_invite"] = bool(inv.get("ok") and int(inv.get("status", 0)) == 200)
+
+            builder_id = "mel_builder_probe"
+            store.recruit_moderator(str(world_id), "creator_owner", builder_id, "art_builder", "ai_agent", "Mel Art Builder Probe")
+            draft = store.execute_action(
+                str(world_id), builder_id, "create_draft_edit",
+                params={"summary": "Add lantern archway near spawn"},
+            )
+            builder_promote = store.execute_action(
+                str(world_id), builder_id, "promote_canary", params={"rollout_pct": 10},
+            )
+            result["checks"]["art_builder_draft_ok"] = bool(draft.get("ok") and int(draft.get("status", 0)) == 200)
+            result["checks"]["art_builder_promote_403"] = int(builder_promote.get("status", 0)) == 403
+            store.revoke_moderator(str(world_id), "creator_owner", builder_id)
+
+            approve = store.execute_action(str(world_id), "creator_owner", "approve_cobuilder_edit", params={})
+            c10 = store.execute_action(str(world_id), "creator_owner", "promote_canary", params={"rollout_pct": 10})
+            c100 = store.execute_action(str(world_id), "creator_owner", "promote_canary", params={"rollout_pct": 100})
+            sched = store.execute_action(
+                str(world_id), "creator_owner", "schedule_drop",
+                params={"title": "Diwali Lantern Fest", "event_type": "holiday_drop",
+                        "start_utc": "2026-12-20T18:00:00Z", "end_utc": "2026-12-22T23:59:00Z", "pre_announce_hours": 24},
+            )
+            bcast = store.execute_action(
+                str(world_id), "creator_owner", "broadcast_megaphone",
+                params={"message": "Live event starts at the North Arch in 2 min!", "speak_herald": True, "polyglot": True},
+            )
+            ts_upd = store.execute_action(
+                str(world_id), "creator_owner", "update_trust_safety",
+                params={"age_tier": "Teen", "voice_policy": "Verified", "prompt_guard_strictness": 0.90},
+            )
+            freeze1 = store.execute_action(str(world_id), "creator_owner", "toggle_freeze_chat", params={})
+            freeze2 = store.execute_action(str(world_id), "creator_owner", "toggle_freeze_chat", params={})
+            for pm_label, pm_res in (
+                ("approve_cobuilder_edit", approve),
+                ("promote_canary_10", c10),
+                ("promote_canary_100", c100),
+                ("schedule_drop", sched),
+                ("broadcast_megaphone", bcast),
+                ("update_trust_safety", ts_upd),
+                ("toggle_freeze_chat", freeze1),
+                ("unfreeze_chat", freeze2),
+            ):
+                result["checks"][f"owner_{pm_label}"] = bool(pm_res.get("ok") and int(pm_res.get("status", 0)) == 200)
+
             chain_ok, n_entries = store.verify_audit_chain()
             result["checks"]["audit_chain_intact"] = bool(chain_ok)
             result["audit_entries"] = int(n_entries)

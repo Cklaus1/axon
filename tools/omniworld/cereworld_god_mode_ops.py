@@ -40,12 +40,22 @@ SCHEMA = "cereworld.god_mode_ops.v1"
 DEFAULT_DB_PATH = Path("/var/lib/axon-forge/liveops/god_mode_rbac.sqlite3")
 OBJECTIVE_AUTO_VIOLATIONS: Set[str] = {"forged_packet", "graph_collusion_ring"}
 
+# ── Granular permission sets for new roles ──
+_ART_BUILDER_PERMS: Set[str] = {
+    "build_edit", "create_draft_edit", "prompt_spawn_3d",
+    "set_weather_lighting", "save_world_snapshot",
+}
+_LIVEOPS_MANAGER_PERMS: Set[str] = {
+    "live_ops_view", "holiday_liveops", "schedule_drop", "cancel_scheduled_drop",
+    "broadcast_megaphone", "ab_experiments", "growth_lab_view",
+}
+
 ROLES: Dict[str, Dict[str, Any]] = {
     "owner": {
         "role": "owner",
         "display_name": "God Mode",
         "icon": "⚡",
-        "tabs": ["build", "live_ops", "players_replays", "economy_events", "moderators", "confused_player_radar", "incident_queue", "growth_lab"],
+        "tabs": ["build", "live_ops", "players_replays", "economy_events", "moderators", "confused_player_radar", "incident_queue", "growth_lab", "revenue_cohorts", "trust_safety"],
         "permissions": {
             "build_edit", "live_ops_view", "confused_radar_view", "inspect_pov_replay",
             "unstuck_teleport", "mute", "temp_quarantine", "permanent_ban", "flag_hotspot",
@@ -56,6 +66,11 @@ ROLES: Dict[str, Dict[str, Any]] = {
             "quick_edit_npc_dialogue", "spectate_player", "broadcast_message",
             "growth_lab_view",
             "recruit_moderator", "revoke_moderator", "resolve_incident",
+            "create_draft_edit", "approve_cobuilder_edit", "promote_canary",
+            "auto_rollback_canary", "schedule_drop", "cancel_scheduled_drop",
+            "broadcast_megaphone", "create_team_invite", "update_trust_safety",
+            "toggle_freeze_chat", "toggle_world_lockdown",
+            "revenue_cohorts_view", "trust_safety_view",
         },
     },
     "guardian": {
@@ -67,6 +82,7 @@ ROLES: Dict[str, Dict[str, Any]] = {
             "live_ops_view", "confused_radar_view", "inspect_pov_replay", "unstuck_teleport",
             "mute", "temp_quarantine", "flag_hotspot", "spawn_waypoint_beacon",
             "escalate_to_guardian", "resolve_incident", "spectate_player", "broadcast_message",
+            "broadcast_megaphone", "toggle_freeze_chat",
         },
     },
     "guide": {
@@ -77,6 +93,20 @@ ROLES: Dict[str, Dict[str, Any]] = {
         "permissions": {
             "confused_radar_view", "spawn_waypoint_beacon", "greet_player", "escalate_to_guardian",
         },
+    },
+    "art_builder": {
+        "role": "art_builder",
+        "display_name": "Art Builder",
+        "icon": "🎨",
+        "tabs": ["build"],
+        "permissions": _ART_BUILDER_PERMS,
+    },
+    "liveops_manager": {
+        "role": "liveops_manager",
+        "display_name": "LiveOps Manager",
+        "icon": "📡",
+        "tabs": ["live_ops", "economy_events", "growth_lab"],
+        "permissions": _LIVEOPS_MANAGER_PERMS,
     },
 }
 
@@ -174,6 +204,58 @@ class GodModeOpsStore:
                     params_json TEXT NOT NULL,
                     created_by TEXT NOT NULL,
                     created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS staging_releases (
+                    release_id TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT 'draft',
+                    rollout_pct INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending_approval',
+                    summary TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    approved_by TEXT,
+                    auto_rollback_enabled INTEGER NOT NULL DEFAULT 1,
+                    created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scheduled_drops (
+                    drop_id TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    start_utc TEXT NOT NULL,
+                    end_utc TEXT NOT NULL,
+                    pre_announce_hours INTEGER NOT NULL DEFAULT 24,
+                    status TEXT NOT NULL DEFAULT 'scheduled',
+                    created_by TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS world_broadcasts (
+                    broadcast_id TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    speak_herald INTEGER NOT NULL DEFAULT 1,
+                    polyglot INTEGER NOT NULL DEFAULT 1,
+                    created_by TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS team_invites (
+                    invite_code TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    target_handle TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_by TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS trust_safety_settings (
+                    world_id TEXT PRIMARY KEY,
+                    age_tier TEXT NOT NULL DEFAULT 'Everyone',
+                    voice_policy TEXT NOT NULL DEFAULT 'Verified',
+                    prompt_guard_strictness REAL NOT NULL DEFAULT 0.85,
+                    chat_frozen INTEGER NOT NULL DEFAULT 0,
+                    world_locked INTEGER NOT NULL DEFAULT 0,
+                    updated_by TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
                 );
                 """
             )
