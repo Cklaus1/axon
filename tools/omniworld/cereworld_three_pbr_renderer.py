@@ -179,7 +179,7 @@ const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergat
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : (_initWorldId === 'neon_harbor' ? 0x081024 : (_initWorldId === 'sunken_catacombs' ? 0x0c0814 : (_initWorldId === 'founders_campus' ? 0xbfdbfe : 0x1e2b3c)))), 0.0068);
-if (_initWorldId === 'neon_harbor')  { scene.background = new THREE.Color(0x060a18); scene.fog = new THREE.FogExp2(0x081024, 0.0045); }
+if (_initWorldId === 'neon_harbor')  { scene.background = new THREE.Color(0x162448); scene.fog = new THREE.FogExp2(0x1a2c56, 0.0032); }
 if (_initWorldId === 'sunken_catacombs') { scene.background = new THREE.Color(0x07050a); scene.fog = new THREE.FogExp2(0x0c0814, 0.0062); }
 if (_initWorldId === 'founders_campus') { scene.background = new THREE.Color(0x93c5fd); scene.fog = new THREE.FogExp2(0xbfdbfe, 0.0028); }
 
@@ -297,10 +297,10 @@ const ATMOS_PRESETS = [
     sunCol: 0xff5a1f,
     sunInt: 2.25,
     sunPos: [-32, 24, -36],
-    hemiSky: 0x4c1d95,
-    hemiGround: 0x180710,
-    hemiInt: 0.55,
-    exposure: 1.04,
+    hemiSky: 0x5b6ef5,
+    hemiGround: 0x222c4a,
+    hemiInt: 0.92,
+    exposure: 1.22,
   },
   {
     name: 'Midnight Neon Speedway',
@@ -372,8 +372,8 @@ function applyAtmosphere(idx){
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     if (_initWorldId === 'neon_harbor') {
-      scene.background = new THREE.Color(0x050918);
-      scene.fog = new THREE.FogExp2(0x070d22, 0.0038);
+      scene.background = new THREE.Color(0x162448);
+      scene.fog = new THREE.FogExp2(0x1a2c56, 0.0032);
     } else if (_initWorldId === 'sunken_catacombs') {
       scene.background = new THREE.Color(0x060409);
       scene.fog = new THREE.FogExp2(0x0b0712, 0.0052);
@@ -2663,6 +2663,29 @@ if (_initWorldId === 'taste_arena') {
   );
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.set(0, baseY + 0.40, -1.6);
+  // North Gallery Backdrop Screen: dark obsidian-slate center panel + flanking pillars + brushed-gold lintel.
+  // Strictly on the -Z far side behind the stage (outside the 8.8m dais), never at +Z where the camera walks.
+  const galleryPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(11.5, 5.4, 0.35),
+    new THREE.MeshStandardMaterial({ color: 0x1a2234, roughness: 0.45, metalness: 0.4 })
+  );
+  galleryPanel.position.set(0, baseY + 3.1, -15.5);
+  galleryPanel.castShadow = true;
+  galleryPanel.receiveShadow = true;
+  const galleryPillarL = new THREE.Mesh(
+    new THREE.BoxGeometry(0.8, 5.8, 0.8),
+    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.5, metalness: 0.45 })
+  );
+  galleryPillarL.position.set(-6.1, baseY + 3.2, -15.5);
+  galleryPillarL.castShadow = true;
+  const galleryPillarR = galleryPillarL.clone();
+  galleryPillarR.position.set(6.1, baseY + 3.2, -15.5);
+  const galleryLintel = new THREE.Mesh(
+    new THREE.BoxGeometry(12.6, 0.35, 0.5),
+    new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.3, metalness: 0.85 })
+  );
+  galleryLintel.position.set(0, baseY + 6.0, -15.5);
+  stageGroup.add(galleryPanel, galleryPillarL, galleryPillarR, galleryLintel);
   // Fix: backdropWall removed — its cylinder arc wrapped BEHIND the camera (+Z) and
   // blocked the viewport when walking W/D. The dais + gold trim read as the stage alone.
   const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);

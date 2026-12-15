@@ -39,6 +39,7 @@ import http.client
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -11454,11 +11455,28 @@ def make_handler(engine: FusenRouterEngine):
                     sub = "/".join(parts[3:])
                     if sub == "sync/state":
                         from cereworld_realtime_sync import get_realtime_sync_hub  # type: ignore[import-not-found]
+
+                        def _sync_float(value: Any) -> float:
+                            try:
+                                parsed = float(value)
+                            except (TypeError, ValueError):
+                                return 0.0
+                            return parsed if math.isfinite(parsed) else 0.0
+
+                        pose = dict(body)
+                        pose.pop("teleport_token", None)
+                        raw_speed = max(0.0, _sync_float(pose.get("speed")))
+                        pose["speed"] = raw_speed
+                        pose["x"] = max(-300.0, min(300.0, _sync_float(pose.get("x"))))
+                        pose["y"] = max(-50.0, min(200.0, _sync_float(pose.get("y"))))
+                        pose["z"] = max(-300.0, min(300.0, _sync_float(pose.get("z"))))
                         out = get_realtime_sync_hub().upsert_state(
                             wid,
                             str(body.get("shard") or "shard_1"),
                             str(body.get("player_id") or body.get("user") or "guest"),
-                            body,
+                            pose,
+                            max_speed=45.0,
+                            allow_teleport=False,
                         )
                     else:
                         from cereworld_creator_rules_engine import get_creator_rules_store  # type: ignore[import-not-found]

@@ -62,6 +62,32 @@ DEFAULT_PREFS: dict[str, Any] = {
     "gamepad_enabled": True,
     "preferred_theme": "high_fantasy",
 }
+DEFAULT_MAX_SPEED_MPS = 45.0
+MIN_PHYSICS_DT_S = 0.05
+MIN_MAX_STEP_M = 12.0
+
+
+def _finite_number(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _clamp_position_vector(
+    new_xyz: tuple[float, float, float],
+    previous_xyz: tuple[float, float, float],
+    max_step: float,
+) -> tuple[tuple[float, float, float], bool]:
+    """Clamp displacement from the last trusted pose along the incoming direction."""
+    delta = tuple(new_xyz[i] - previous_xyz[i] for i in range(3))
+    distance = math.sqrt(sum(component * component for component in delta))
+    if not math.isfinite(distance) or distance <= max_step:
+        return new_xyz, False
+    scale = max_step / distance
+    clamped = tuple(previous_xyz[i] + delta[i] * scale for i in range(3))
+    return clamped, True
 
 
 class RealtimeSyncSafetyError(ValueError):
@@ -119,11 +145,14 @@ class RealtimeSyncHub:
         pose: dict[str, Any],
         *,
         now_ts: float | None = None,
+        max_speed: float = DEFAULT_MAX_SPEED_MPS,
+        allow_teleport: bool = False,
     ) -> dict[str, Any]:
         wid = assert_safe_text(str(world_id or "aethergate_frontier").strip() or "aethergate_frontier")
         sh = assert_safe_text(str(shard or "shard_1").strip() or "shard_1")
         pid = assert_safe_text(str(player_id or "guest").strip().lstrip("@")[:40] or "guest")
         now = float(now_ts) if now_ts is not None else time.time()
+        speed_limit = max(0.0, _finite_number(max_speed, DEFAULT_MAX_SPEED_MPS))
 
         clean_name = html.escape(str(pose.get("display_name") or pid).strip()[:40], quote=True)
         anim = str(pose.get("anim") or "idle").strip().lower()[:24]
@@ -133,38 +162,72 @@ class RealtimeSyncHub:
         if not (len(primary_hex) == 7 and primary_hex.startswith("#")):
             primary_hex = "#2dd4bf"
 
-        rec = {
-            "player_id": pid,
-            "display_name": clean_name,
-            "x": round(_clamp_f(pose.get("x"), -300.0, 300.0, 0.0), 3),
-            "y": round(_clamp_f(pose.get("y"), -50.0, 200.0, 0.0), 3),
-            "z": round(_clamp_f(pose.get("z"), -300.0, 300.0, 0.0), 3),
-            "yaw": round(_clamp_f(pose.get("yaw"), -100.0, 100.0, 0.0), 4),
-            "anim": anim,
-            "speed": round(_clamp_f(pose.get("speed"), -100.0, 150.0, 0.0), 2),
-            "in_vehicle": bool(pose.get("in_vehicle", False)),
-            "vehicle_id": html.escape(str(pose.get("vehicle_id") or "")[:48], quote=True),
-            "weapon_id": html.escape(str(pose.get("weapon_id") or "")[:48], quote=True),
-            "primary_hex": primary_hex,
-            "updated_at": round(now, 3),
-        }
-
+        key = (wid, sh)
+        requested_xyz = (
+            _clamp_f(pose.get("x"), -300.0, 300.0, 0.0),
+            _clamp_f(pose.get("y"), -50.0, 200.0, 0.0),
+            _clamp_f(pose.get("z"), -300.0, 300.0, 0.0),
+        )
         with self._lock:
-            bucket = self._prune_locked((wid, sh), now)
+            bucket = self._prune_locked(key, now)
+            previous = bucket.get(pid)
+            teleport_authorized = bool(allow_teleport)
+            reported_speed = max(0.0, _finite_number(pose.get("speed"), 0.0))
+            clamped_speed = min(reported_speed, speed_limit)
+            anticheat_clamped = False
+            position = requested_xyz
+
+            if previous is not None:
+                prev_ts = _finite_number(previous.get("updated_at"), now)
+                previous_xyz = (
+                    _finite_number(previous.get("x"), 0.0),
+                    _finite_number(previous.get("y"), 0.0),
+                    _finite_number(previous.get("z"), 0.0),
+                )
+                if not teleport_authorized:
+                    dt = max(MIN_PHYSICS_DT_S, now - prev_ts)
+                    max_step = max(MIN_MAX_STEP_M, speed_limit * dt)
+                    position, anticheat_clamped = _clamp_position_vector(
+                        requested_xyz,
+                        previous_xyz,
+                        max_step,
+                    )
+
+            rec = {
+                "player_id": pid,
+                "display_name": clean_name,
+                "x": round(position[0], 3),
+                "y": round(position[1], 3),
+                "z": round(position[2], 3),
+                "yaw": round(_clamp_f(pose.get("yaw"), -100.0, 100.0, 0.0), 4),
+                "anim": anim,
+                "speed": round(clamped_speed, 2),
+                "reported_speed": round(reported_speed, 2),
+                "clamped_speed": round(clamped_speed, 2),
+                "max_speed": round(speed_limit, 2),
+                "anticheat_clamped": anticheat_clamped,
+                "teleport_authorized": teleport_authorized,
+                "in_vehicle": bool(pose.get("in_vehicle", False)),
+                "vehicle_id": html.escape(str(pose.get("vehicle_id") or "")[:48], quote=True),
+                "weapon_id": html.escape(str(pose.get("weapon_id") or "")[:48], quote=True),
+                "primary_hex": primary_hex,
+                "updated_at": round(now, 3),
+            }
             bucket[pid] = rec
             peers = [copy.deepcopy(v) for k, v in bucket.items() if k != pid]
             total = len(bucket)
-
-        return {
-            "ok": True,
-            "schema": SCHEMA,
-            "world_id": wid,
-            "shard": sh,
-            "self_player_id": pid,
-            "active_humans": total,
-            "peers": peers,
-            "server_ts": round(now, 3),
-        }
+            response = {
+                "ok": True,
+                "schema": SCHEMA,
+                "world_id": wid,
+                "shard": sh,
+                "self_player_id": pid,
+                "state": copy.deepcopy(rec),
+                "active_humans": total,
+                "peers": peers,
+                "server_ts": round(now, 3),
+            }
+        return response
 
     def get_snapshot(
         self,
@@ -384,7 +447,49 @@ def run_self_test() -> dict[str, Any]:
     if not checks["realtime_2player_sync_and_ttl_prune"]:
         wrong_acc += 1
 
-    # 3. Persistent HMAC session creation, preference persistence across reload, tamper refusal & logout
+    # 3. Server-authoritative speed and teleport clamping
+    velocity_hub = RealtimeSyncHub(ttl_s=10.0)
+    first = velocity_hub.upsert_state(
+        "aethergate_frontier", "velocity", "alice",
+        {"x": 0.0, "y": 0.0, "z": 0.0, "speed": 12.0}, now_ts=100.0,
+    )
+    # Speed exceeds the server limit while displacement remains within one second,
+    # so only the reported speed is bounded and the position is not anticheat-clamped.
+    forged = velocity_hub.upsert_state(
+        "aethergate_frontier", "velocity", "alice",
+        {"x": 20.0, "y": 0.0, "z": 0.0, "speed": 60.0}, now_ts=101.0,
+    )
+    authorized = velocity_hub.upsert_state(
+        "aethergate_frontier", "velocity", "bob",
+        {"x": 1000.0, "y": 0.0, "z": 0.0, "speed": 20.0}, now_ts=102.0, allow_teleport=True,
+    )
+    teleport_spike = velocity_hub.upsert_state(
+        "aethergate_frontier", "velocity", "alice",
+        {"x": 1000.0, "y": 0.0, "z": 0.0, "speed": 20.0}, now_ts=102.0,
+    )
+    first_state = first["state"]
+    forged_state = forged["state"]
+    authorized_state = authorized["state"]
+    spike_state = teleport_spike["state"]
+    checks["velocity_and_teleport_clamped"] = (
+        first_state["anticheat_clamped"] is False
+        and forged_state["anticheat_clamped"] is False
+        and forged_state["reported_speed"] == 60.0
+        and forged_state["clamped_speed"] == 45.0
+        and forged_state["max_speed"] == 45.0
+        and forged_state["x"] == 20.0
+        and forged_state["updated_at"] == 101.0
+        and authorized_state["x"] == 300.0
+        and authorized_state["anticheat_clamped"] is False
+        and authorized_state["teleport_authorized"] is True
+        and spike_state["anticheat_clamped"] is True
+        and spike_state["updated_at"] == 102.0
+        and 44.999 <= math.sqrt((spike_state["x"] - 20.0) ** 2) <= 45.001
+    )
+    if not checks["velocity_and_teleport_clamped"]:
+        wrong_acc += 1
+
+    # 4. Persistent HMAC session creation, preference persistence across reload, tamper refusal & logout
     with tempfile.TemporaryDirectory(prefix="cere_sess_") as td:
         ss = AccountSessionStore(Path(td))
         cr = ss.create_session("cklaus", "<script>Chris</script>", {"audio_mix": {"music": 0.4, "voice": 0.9}})
