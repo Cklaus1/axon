@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+import re
 import sqlite3
 import sys
 import tempfile
@@ -133,6 +134,50 @@ LV_XP_THRESHOLDS: Tuple[int, ...] = (
     1120,  # Lv.10 ~45-60 min
 )
 MAX_LEVEL = len(LV_XP_THRESHOLDS) - 1
+
+WORLD_PROBE_CACHE_S = 300.0
+ARRIVAL_JPEG_MIN_BYTES = 20 * 1024
+COUNCIL_JUDGE_TIMEOUT_S = 60.0
+WAVE3_AUDIT_DIR = Path("/var/lib/axon-forge/gauntlet/wave3_final_visual_audit")
+DIGEST_TILE_SIZE = 320
+
+
+def _clamp_score_0_10(value: Any) -> Optional[float]:
+    try:
+        return round(max(0.0, min(10.0, float(value))), 3)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_council_score_0_10(text: str) -> Optional[float]:
+    """Extract score_0_10 from JSON or markdown-wrapped JSON judge text."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+
+    candidates = [raw]
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        candidates.append(fence.group(1))
+    obj_match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if obj_match:
+        candidates.append(obj_match.group(0))
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            score = _clamp_score_0_10((parsed or {}).get("score_0_10"))
+            if score is not None:
+                return score
+        except Exception:
+            pass
+
+    match = re.search(r"(?<![\w.])score_0_10(?:\"\s*:\s*|\s*:\s*)(-?[0-9]+(?:\.[0-9]+)?)", raw, flags=re.IGNORECASE)
+    if match:
+        score = _clamp_score_0_10(match.group(1))
+        if score is not None:
+            return score
+    return None
 
 
 def level_for_xp(xp: int) -> int:
@@ -336,6 +381,39 @@ class FlywheelStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def received_feedback_for_missing(
+        self,
+        mel_id: str,
+        since_ts: Optional[float] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return only rows explicitly marked as missing_content defects."""
+        query = (
+            "SELECT * FROM mel_thoughts_feedback "
+            "WHERE mel_id = ? AND missing_content_flag = 1"
+        )
+        params: List[Any] = [str(mel_id)]
+        if since_ts is not None:
+            query += " AND created_at >= ?"
+            params.append(now_iso_for_ts(float(since_ts)))
+        query += " ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(query, tuple(params)).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_missing_feedback(self, since_ts: float) -> List[Dict[str, Any]]:
+        """Return missing_content rows inside the digest window."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM mel_thoughts_feedback "
+                "WHERE missing_content_flag = 1 AND created_at >= ? ORDER BY id",
+                (now_iso_for_ts(since_ts),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     # -- trades --
     def add_trade(self, row: Dict[str, Any]) -> None:
         with self._lock, self._conn:
@@ -390,6 +468,21 @@ def now_iso_for_ts(ts: float) -> str:
 
 
 # ── Live router helpers (best-effort; never crash a tick) ────────────────────
+
+def _http_get(url: str, timeout_s: float = 6.0) -> Tuple[int, bytes]:
+    """GET a URL and return its status and raw bytes, without throwing on network failure."""
+    try:
+        assert_safe_target(url, "router_url")
+    except Exception:
+        return 0, b""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except Exception:
+        return 0, b""
+
 
 def _http_json(url: str, payload: Dict[str, Any], timeout_s: float = 6.0) -> Tuple[int, Dict[str, Any]]:
     try:
@@ -486,6 +579,7 @@ class FlywheelEngine:
         self.minds: Dict[str, HumanMindState] = {}
         self.world_idx: Dict[str, int] = {}
         self.run_started_at: Dict[str, float] = {}
+        self._world_probe_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         if SpatialAnalyticsStore is not None:
             try:
                 self.spatial = SpatialAnalyticsStore(state_dir=self.out_dir / "spatial")
@@ -602,30 +696,120 @@ class FlywheelEngine:
         # dt_s is real seconds: 22 XP/min ~= 0.37 XP/s
         return int(round(per_min * (dt_s / 60.0)))
 
+    def _probe_world_health(self, world_id: str) -> Dict[str, Any]:
+        wid = str(world_id)
+        with self.lock:
+            cached = self._world_probe_cache.get(wid)
+            if cached and (time.monotonic() - cached[0]) < WORLD_PROBE_CACHE_S:
+                return dict(cached[1])
+
+        base = self.router_url.rstrip("/")
+        endpoint_results: List[Dict[str, Any]] = []
+        for path in (
+            "/v1/worlds/lobby",
+            "/v1/cereworld/world-lab/state",
+            "/v1/cereworld/crafting/state",
+        ):
+            status, _ = _http_get(f"{base}{path}", timeout_s=4.0)
+            endpoint_results.append({"path": path, "status": status, "ok": status == 200})
+
+        frame_path = WAVE3_AUDIT_DIR / wid / f"{wid}_01_arrival.jpg"
+        frame_ok = False
+        frame_detail = "arrival_frame_missing"
+        if frame_path.is_file():
+            try:
+                frame_size = frame_path.stat().st_size
+                if frame_size >= ARRIVAL_JPEG_MIN_BYTES:
+                    frame_ok = True
+                    frame_detail = f"arrival_frame_ok:{frame_size}"
+                else:
+                    frame_detail = f"arrival_frame_too_small:{frame_size}"
+            except OSError as exc:
+                frame_detail = f"arrival_frame_stat_error:{str(exc)[:80]}"
+        else:
+            frame_detail = "arrival_frame_missing"
+
+        failures = [item for item in endpoint_results if not item["ok"]]
+        if failures or not frame_ok:
+            if failures:
+                failed_names = ",".join(str(item["path"]) for item in failures)
+                text = f"live_world_probe_defect world={wid} failed_endpoints={failed_names}"
+            else:
+                text = f"live_world_probe_defect world={wid} {frame_detail}"
+            health = {
+                "healthy": False,
+                "missing_content_flag": 1,
+                "category": "missing_content",
+                "text": text,
+                "endpoints": endpoint_results,
+                "arrival_frame": {"path": str(frame_path), "ok": frame_ok, "detail": frame_detail},
+            }
+        else:
+            health = {
+                "healthy": True,
+                "missing_content_flag": 0,
+                "category": "live_health",
+                "text": "",
+                "endpoints": endpoint_results,
+                "arrival_frame": {"path": str(frame_path), "ok": True, "detail": frame_detail},
+            }
+
+        with self.lock:
+            self._world_probe_cache[wid] = (time.monotonic(), health)
+        return dict(health)
+
+    @staticmethod
+    def _healthy_world_thought(spec: Mel20Spec, world_id: str) -> str:
+        phase = {
+            0: "I am tracing the arrival landmarks and testing whether the first interaction is obvious without a tutorial nag.",
+            1: "I am checking whether the harbor silhouette, lighting, and combat spacing read cleanly from the player camera.",
+            2: "I am testing the fastest route through the speedway while watching for confusing gates or false stalls.",
+            3: "I am lingering in the sanctuary to see whether the calm ambience actually supports recovery and exploration.",
+            4: "I am following the catacomb visual cues and asking whether loot, exits, and lore markers agree with one another.",
+            5: "I am probing crafting affordances and whether the first material-to-item loop is discoverable in one minute.",
+            6: "I am watching the campus social flow to see whether collaboration prompts feel inviting rather than scripted.",
+            7: "I am testing whether the sandbox gives a clear next action in the first few seconds and keeps dialogue responsive.",
+        }.get(spec.home_world_idx, "I am exploring the live world and checking whether the next useful action is clear.")
+        return f"{phase} [world={world_id}, live_health=ok, 1x_real_time]"
+
     def _record_thought_and_feedback(self, session: Dict[str, Any], mind: HumanMindState, upd: Dict[str, Any], delta: Dict[str, Any]) -> None:
         emotion = str(upd.get("dominant_emotion", "neutral"))
         thought = str(upd.get("thought") or "")
+        world_id = str(session["world_id"])
+        probe = self._probe_world_health(world_id)
+        probe_healthy = bool(probe.get("healthy"))
+        missing_flag = int(probe.get("missing_content_flag") or 0)
+
         if thought:
             self.store.add_feedback({
                 "mel_id": session["mel_id"], "persona_id": session["persona_id"],
-                "world_id": session["world_id"], "level": int(session["level"]),
+                "world_id": world_id, "level": int(session["level"]),
                 "emotion": emotion, "channel": "inner_voice", "category": "impression",
                 "text": thought, "missing_content_flag": 0, "created_at": now_iso(),
             })
-        trigger = bool(upd.get("trigger_feedback"))
-        missing = self.rng.random() < 0.10
-        if trigger or missing:
-            category = str(upd.get("reason") or "missing_content")
-            if missing:
-                category = "missing_content"
-                text = self.rng.choice(MISSING_CONTENT_HINTS)
-            else:
-                text = thought or f"{emotion} feedback on {category}"
+        if probe_healthy:
+            spec = next((item for item in MEL_20_PERSONAS if item.persona_id == str(session["persona_id"])), None)
+            healthy_text = str(upd.get("thought") or (
+                self._healthy_world_thought(spec or MEL_20_PERSONAS[0], world_id)
+                if spec is not None else f"Live world probe is healthy while I continue {world_id} exploration at 1x real time."
+            ))
             self.store.add_feedback({
                 "mel_id": session["mel_id"], "persona_id": session["persona_id"],
-                "world_id": session["world_id"], "level": int(session["level"]),
+                "world_id": world_id, "level": int(session["level"]),
+                "emotion": emotion, "channel": "inner_voice", "category": "positive_exploration",
+                "text": healthy_text, "missing_content_flag": 0, "created_at": now_iso(),
+            })
+            return
+
+        trigger = bool(upd.get("trigger_feedback"))
+        if trigger or missing_flag:
+            category = str(probe.get("category") or upd.get("reason") or "missing_content")
+            text = str(probe.get("text") or thought or f"{emotion} feedback on {category}")
+            self.store.add_feedback({
+                "mel_id": session["mel_id"], "persona_id": session["persona_id"],
+                "world_id": world_id, "level": int(session["level"]),
                 "emotion": emotion, "channel": "feedback_ticket", "category": category,
-                "text": text, "missing_content_flag": 1 if missing else 0, "created_at": now_iso(),
+                "text": text, "missing_content_flag": missing_flag, "created_at": now_iso(),
             })
 
     def _live_ping(self, session: Dict[str, Any]) -> None:
@@ -681,20 +865,62 @@ class FlywheelEngine:
             count += 1
         return count
 
+    @staticmethod
+    def _honest_rebirth_scores(session: Dict[str, Any], missing_items: Sequence[str]) -> Dict[str, int]:
+        flow = max(0.0, min(1.0, float(session.get("flow_score", 0.5))))
+        frustration = max(0.0, min(1.0, float(session.get("frustration_score", 0.2))))
+        boredom = max(0.0, min(1.0, float(session.get("boredom_score", 0.2))))
+        missing_count = max(0, len(missing_items))
+        missing_penalty = min(3.0, float(missing_count))
+        friction_penalty = min(4.0, max(0.0, (frustration - 0.15) * 5.0))
+        boredom_penalty = min(2.5, max(0.0, (boredom - 0.35) * 4.0))
+        missing_narrative = any("dialog" in str(item).lower() or "quest giver" in str(item).lower() for item in missing_items)
+        missing_assets = any(token in str(item).lower() for item in missing_items for token in ("placeholder", "asset", "map marker", "animation", "arrival_frame"))
+
+        def scored(base: float, penalty: float) -> int:
+            return int(max(1, min(10, int(round(base - penalty)))))
+
+        base_quality = 4.0 + 6.0 * flow
+        nps = scored(base_quality, friction_penalty * 0.8 + boredom_penalty * 0.5 + missing_penalty * 0.45)
+        onboarding = scored(
+            base_quality,
+            friction_penalty * 0.9 + boredom_penalty * 0.25 + missing_penalty * 0.35,
+        )
+        fun = scored(base_quality, friction_penalty * 0.75 + boredom_penalty * 1.0 + missing_penalty * 0.30)
+        dialogue = scored(
+            base_quality,
+            friction_penalty * 0.35 + boredom_penalty * 0.45 + missing_penalty * 0.30
+            + (1.25 if missing_narrative else 0.0),
+        )
+        assets = scored(
+            base_quality,
+            friction_penalty * 0.25 + boredom_penalty * 0.35 + missing_penalty * 0.45
+            + (1.5 if missing_assets else 0.0),
+        )
+        return {
+            "nps_score": nps,
+            "onboarding_score": onboarding,
+            "fun_score": fun,
+            "dialogue_score": dialogue,
+            "assets_score": assets,
+        }
+
     # -- rebirth --
     def _rebirth(self, session: Dict[str, Any], persona_id: str) -> Dict[str, Any]:
         world_id = str(session["world_id"])
         duration_min = (time.time() - self.run_started_at.get(session["mel_id"], time.time())) / 60.0
-        missing = [
-            f["text"] for f in self.store.received_feedback_for_missing(str(session["mel_id"]))
-        ] if hasattr(self.store, "received_feedback_for_missing") else []
+        missing_rows = self.store.received_feedback_for_missing(
+            str(session["mel_id"]),
+            since_ts=time.time() - max(3600.0, duration_min * 60.0),
+            limit=8,
+        )
+        missing = [str(row.get("text", "")) for row in missing_rows]
+        scores = self._honest_rebirth_scores(session, missing)
         survey = {
             "mel_id": session["mel_id"], "persona_id": persona_id, "world_id": world_id,
             "run_number": int(session["run_number"]), "duration_min": round(duration_min, 2),
             "final_level": int(session["level"]),
-            "nps_score": self.rng.randint(6, 10), "onboarding_score": self.rng.randint(5, 9),
-            "fun_score": self.rng.randint(6, 10), "dialogue_score": self.rng.randint(4, 9),
-            "assets_score": self.rng.randint(5, 9),
+            **scores,
             "missing_items_json": json.dumps(missing[:8]), "created_at": now_iso(),
         }
         self.store.add_rebirth_survey(survey)
@@ -734,30 +960,33 @@ class FlywheelEngine:
         sheet_path = target_dir / f"digest_cycle_{cycle_num}_sheet.jpg"
         try:
             from PIL import Image, ImageDraw
-            tile_w, tile_h = 512, 512
+            tile_w = tile_h = DIGEST_TILE_SIZE
             img = Image.new("RGB", (tile_w * 4, tile_h * 2), "#111820")
             draw = ImageDraw.Draw(img)
             thumb_dir = Path("/var/lib/axon-forge/media")
             for idx, world_id in enumerate(ALL_8_WORLDS):
                 x = (idx % 4) * tile_w
                 y = (idx // 4) * tile_h
-                thumb_path = thumb_dir / f"thumb_{world_id}.jpg"
-                if thumb_path.is_file():
+                live_frame = WAVE3_AUDIT_DIR / world_id / f"{world_id}_01_arrival.jpg"
+                legacy_thumb = thumb_dir / f"thumb_{world_id}.jpg"
+                source_path = live_frame if live_frame.is_file() else legacy_thumb
+                source_kind = "in_engine" if source_path == live_frame else "legacy_thumb"
+                if source_path.is_file():
                     try:
-                        with Image.open(thumb_path) as tile_img:
-                            tile = tile_img.convert("RGB").resize((tile_w, tile_h))
+                        with Image.open(source_path) as tile_img:
+                            tile = tile_img.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
                         img.paste(tile, (x, y))
-                        source = str(thumb_path)
+                        source = f"{source_kind}:{source_path}"
                     except Exception:
                         draw.rectangle((x, y, x + tile_w - 1, y + tile_h - 1), fill="#24313d")
-                        source = "placeholder_unreadable"
+                        source = f"{source_kind}_unreadable"
                 else:
                     draw.rectangle((x, y, x + tile_w - 1, y + tile_h - 1), fill="#202a34")
                     source = "placeholder_missing"
                 draw.rectangle((x, y + tile_h - 42, x + tile_w - 1, y + tile_h - 1), fill="#05080c")
                 draw.text((x + 12, y + tile_h - 30), world_id, fill="white")
                 draw.text((x + 12, y + tile_h - 15), source[:58], fill="#b8c3cf")
-            img.save(sheet_path, format="JPEG", quality=90)
+            img.save(sheet_path, format="JPEG", quality=85, optimize=True)
         except Exception:
             # JPEG magic header plus deterministic payload keeps the digest contract
             # intact even on machines where Pillow is unavailable.
@@ -781,6 +1010,7 @@ class FlywheelEngine:
 
         targets: List[Tuple[str, str, str]] = [
             ("cereworld-max", "cereworld-max", ""),
+            ("fusen-max", "fusen-max", ""),
             ("fusen-local", "fusen-local", ""),
         ]
         fable_model = os.environ.get("CEREWORLD_FABLE52_MODEL", "").strip()
@@ -807,12 +1037,14 @@ class FlywheelEngine:
                     ]},
                 ],
             }
-            status, response = _http_json(url, payload, timeout_s=30.0)
+            status, response = _http_json(url, payload, timeout_s=COUNCIL_JUDGE_TIMEOUT_S)
             ok = status == 200 and isinstance(response, dict) and bool(response.get("choices"))
             verdict = ""
+            score: Optional[float] = None
             if ok:
                 try:
-                    verdict = str((response.get("choices") or [{}])[0].get("message", {}).get("content", ""))[:500]
+                    verdict = str((response.get("choices") or [{}])[0].get("message", {}).get("content", ""))[:1000]
+                    score = parse_council_score_0_10(verdict)
                 except Exception:
                     verdict = ""
             judges.append({
@@ -820,6 +1052,7 @@ class FlywheelEngine:
                 "model": model,
                 "url": url,
                 "ok": ok,
+                "score_0_10": score,
                 "status": "ok" if ok else (f"http_{status}" if status else "unavailable"),
                 "router_model_available": model.lower() in available if not env_prefix else None,
                 "verdict": verdict,
@@ -854,6 +1087,7 @@ class FlywheelEngine:
 
         sessions = self.store.get_sessions()
         feedback = self.store.recent_feedback(time.time() - 600.0)
+        missing_feedback = self.store.recent_missing_feedback(time.time() - 600.0)
         trades = self.store.recent_trades(time.time() - 600.0)
         surveys = self.store.all_rebirth_surveys()
 
@@ -911,7 +1145,12 @@ class FlywheelEngine:
             scores: List[float] = []
             for judge in judges:
                 if judge.get("ok"):
-                    scores.append(8.0)
+                    parsed_score = _clamp_score_0_10(judge.get("score_0_10"))
+                    if parsed_score is None:
+                        parsed_score = parse_council_score_0_10(str(judge.get("verdict", "")))
+                    if parsed_score is not None:
+                        judge["score_0_10"] = parsed_score
+                        scores.append(parsed_score)
             council.update({
                 "status": "ok" if any(j.get("ok") for j in judges) else "unavailable",
                 "judges": judges,
@@ -927,7 +1166,7 @@ class FlywheelEngine:
             "worlds_covered": list(ALL_8_WORLDS),
             "active_mel_count": len(sessions),
             "feedback_window_s": 600,
-            "p0_count": sum(1 for row in feedback if int(row.get("missing_content_flag") or 0) == 1),
+            "p0_count": len(missing_feedback),
             "p1_count": len(feedback),
             "trade_count": len(trades),
             "rebirth_survey_count": len(surveys),
