@@ -31,6 +31,7 @@ SCHEMA = "cereworld.world_lab.v1"
 # Scoring Constants (Gamified Co-Creator Loop)
 # ---------------------------------------------------------------------------
 PTS_PROTOTYPE_VOTE = 25
+PTS_AD_FEEDBACK_BONUS = 15
 PTS_TRENDING_PROPOSAL = 50
 PTS_SHIPPED_PROPOSAL = 500
 
@@ -248,25 +249,107 @@ class WorldLabStore:
                 ship_notes TEXT DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ad_creatives (
+                creative_id TEXT PRIMARY KEY,
+                world_id TEXT NOT NULL,
+                format TEXT NOT NULL,
+                title TEXT NOT NULL,
+                hook TEXT NOT NULL,
+                media_url TEXT NOT NULL,
+                thumbs_up INTEGER DEFAULT 0,
+                thumbs_down INTEGER DEFAULT 0,
+                elo_rating REAL DEFAULT 1200.0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ad_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                creative_id TEXT NOT NULL,
+                paired_creative_id TEXT,
+                world_id TEXT NOT NULL,
+                reviewer_id TEXT NOT NULL,
+                is_synthetic_mel INTEGER NOT NULL DEFAULT 0,
+                thumb TEXT NOT NULL CHECK(thumb IN ('up','down')),
+                feedback_text TEXT NOT NULL DEFAULT '',
+                input_mode TEXT NOT NULL DEFAULT 'text',
+                created_at TEXT NOT NULL
+            );
         """)
         c.commit()
 
     def _auto_seed(self) -> None:
-        """Seed upcoming prototype duels if empty."""
+        """Seed upcoming prototype duels and Ad Cinema creatives if empty."""
         cur = self.conn.execute("SELECT COUNT(*) as cnt FROM prototype_duels")
+        row = cur.fetchone()
+        if not (row and row["cnt"] > 0):
+            now = _now_iso()
+            for world_id, duels in SEED_PROTOTYPE_DUELS.items():
+                for duel in duels:
+                    duel_id = f"duel_{world_id}_{uuid.uuid4().hex[:8]}"
+                    self.conn.execute(
+                        """INSERT INTO prototype_duels
+                           (duel_id, world_id, title, option_a, option_b, category, creator_note, votes_a, votes_b, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)""",
+                        (duel_id, world_id, duel["title"], duel["option_a"], duel["option_b"],
+                         duel["category"], duel["creator_note"], now),
+                    )
+            self.conn.commit()
+        self._seed_ad_creatives()
+
+    def _seed_ad_creatives(self) -> None:
+        """Seed real Growth Kit ad creatives (TikTok 9:16 UGC, 10s World Ad, 60s Trailer, Image Ad) for all 7 worlds."""
+        cur = self.conn.execute("SELECT COUNT(*) as cnt FROM ad_creatives")
         row = cur.fetchone()
         if row and row["cnt"] > 0:
             return
         now = _now_iso()
-        for world_id, duels in SEED_PROTOTYPE_DUELS.items():
-            for duel in duels:
-                duel_id = f"duel_{world_id}_{uuid.uuid4().hex[:8]}"
+        world_ad_map = {
+            "founders_campus": [
+                ("tiktok_ugc_01", "tiktok_9x16_ugc", "TikTok UGC: Ditch Flat Zoom For Venture City 3D", "Wait—we just replaced Zoom with a 3D waterfront city?!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_01.mp4"),
+                ("world_ad_01", "world_ad_10s", "10s Gameplay Ad: Venture City Demo Day", "Replace Zoom With Venture City 3D", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_01.mp4"),
+                ("trailer_02", "trailer_60s", "60s Cinematic Trailer: The Future Of Founder Meetups", "Demo Days, Soundproof Mentor Pods & Spatial Audio", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_02.mp4"),
+                ("ad_img_01", "image_ad", "Image Ad: Pitch Live On A 12m 3D Stage", "Ditch Flat Zoom Grids", "/v1/media/files/growth_marketing_kit/ad_images/ad_img_01.jpg"),
+            ],
+            "neon_harbor": [
+                ("tiktok_ugc_03", "tiktok_9x16_ugc", "TikTok UGC: AI Barista Bot Stepped Aside For Me!", "This AI barista robot actually stepped aside & tuned the radio!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_03.mp4"),
+                ("world_ad_02", "world_ad_10s", "10s Gameplay Ad: Neon Harbor Living Cyber", "Barista Bots, Live TVs & Synthwave FM", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_02.mp4"),
+                ("trailer_03", "trailer_60s", "60s Cinematic Trailer: Cyber Living City Showcase", "Autonomous Robots, Working TVs & Live AI Radio", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_03.mp4"),
+                ("ad_img_02", "image_ad", "Image Ad: Robots, TVs & Synthwave FM", "Walk wet neon piers where barista bots yield", "/v1/media/files/growth_marketing_kit/ad_images/ad_img_02.jpg"),
+            ],
+            "aethergate_frontier": [
+                ("tiktok_ugc_06", "tiktok_9x16_ugc", "TikTok UGC: NPCs Actually Remember Yesterday!", "Wait—this NPC remembered I almost fell off the bridge yesterday?!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_06.mp4"),
+                ("world_ad_03", "world_ad_10s", "10s Gameplay Ad: Aethergate Living Frontier", "Every NPC Remembers Your Story", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_03.mp4"),
+                ("trailer_04", "trailer_60s", "60s Cinematic Trailer: Deep RPG Frontier", "Living NPC Memories, Rumor Webs & Boss Battles", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_04.mp4"),
+            ],
+            "sunset_speedway": [
+                ("tiktok_ugc_05", "tiktok_9x16_ugc", "TikTok UGC: 60Hz Golden-Hour Apex Drift", "Physics-tuned golden-hour coastal drift right in Chrome!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_05.mp4"),
+                ("world_ad_04", "world_ad_10s", "10s Gameplay Ad: Sunset Speedway Apex Drift", "Master Golden-Hour Coastal Racing", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_04.mp4"),
+                ("trailer_05", "trailer_60s", "60s Cinematic Trailer: Racing Craft Showcase", "Lyapunov Drift Physics & Golden-Hour Coastal Laps", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_05.mp4"),
+            ],
+            "zen_sanctuary": [
+                ("tiktok_ugc_07", "tiktok_9x16_ugc", "TikTok UGC: Restorative Mist & Lanterns", "Need 5 minutes to breathe? Light a lantern on this mist bridge.", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_07.mp4"),
+                ("world_ad_05", "world_ad_10s", "10s Gameplay Ad: Zen Sanctuary Mist & Lanterns", "Step Into A Restorative 3D World", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_05.mp4"),
+                ("trailer_06", "trailer_60s", "60s Cinematic Trailer: Serene Sanctuary", "Koi Caustics, Floating Lanterns & Calm Co-Op", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_06.mp4"),
+            ],
+            "sunken_catacombs": [
+                ("tiktok_ugc_08", "tiktok_9x16_ugc", "TikTok UGC: Torchlit Abyssal Vault Raid", "Echoing cavern audio + real boss telegraphs in browser!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_08.mp4"),
+                ("world_ad_06", "world_ad_10s", "10s Gameplay Ad: Sunken Rift Catacombs", "Brave The Torchlit Abyssal Vaults", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_06.mp4"),
+                ("trailer_07", "trailer_60s", "60s Cinematic Trailer: Dungeon Delve", "Torchlit Vaults, Acoustic Echoes & Tactical Bosses", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_07.mp4"),
+            ],
+            "taste_arena": [
+                ("tiktok_ugc_04", "tiktok_9x16_ugc", "TikTok UGC: Vote Ideas & Get Your Name On A Plaque!", "My feature idea shipped into the world & put my name on a plaque!", "/v1/media/files/growth_marketing_kit/tiktok_ugc_9x16/tiktok_ugc_04.mp4"),
+                ("world_ad_08", "world_ad_10s", "10s Gameplay Ad: Per-World Lab Co-Creation", "Vote Ideas. Earn +500 Co-Creator Points.", "/v1/media/files/growth_marketing_kit/world_ads_10s/world_ad_08.mp4"),
+                ("trailer_09", "trailer_60s", "60s Cinematic Trailer: Co-Creator Economy", "Vote Prototypes, Ship Ideas & Earn Co-Creator Plaques", "/v1/media/files/growth_marketing_kit/trailers_60s/trailer_09.mp4"),
+            ],
+        }
+        for wid, items in world_ad_map.items():
+            for cid, fmt, title, hook, url in items:
                 self.conn.execute(
-                    """INSERT INTO prototype_duels
-                       (duel_id, world_id, title, option_a, option_b, category, creator_note, votes_a, votes_b, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)""",
-                    (duel_id, world_id, duel["title"], duel["option_a"], duel["option_b"],
-                     duel["category"], duel["creator_note"], now),
+                    """INSERT OR IGNORE INTO ad_creatives
+                       (creative_id, world_id, format, title, hook, media_url, thumbs_up, thumbs_down, elo_rating, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1200.0, ?)""",
+                    (cid, wid, fmt, title, hook, url, now),
                 )
         self.conn.commit()
 
@@ -571,6 +654,22 @@ class WorldLabStore:
         )
         plaques = [dict(r) for r in plaques_cur.fetchall()]
 
+        ads_cur = self.conn.execute(
+            """SELECT creative_id, world_id, format, title, hook, media_url, thumbs_up, thumbs_down, elo_rating
+               FROM ad_creatives WHERE world_id = ?
+               ORDER BY elo_rating DESC""",
+            (world_id,),
+        )
+        ad_creatives = [dict(r) for r in ads_cur.fetchall()]
+
+        fb_cur = self.conn.execute(
+            """SELECT id, creative_id, paired_creative_id, world_id, reviewer_id, is_synthetic_mel, thumb, feedback_text, input_mode, created_at
+               FROM ad_feedback WHERE world_id = ?
+               ORDER BY id DESC LIMIT 16""",
+            (world_id,),
+        )
+        recent_ad_feedback = [dict(r) for r in fb_cur.fetchall()]
+
         return {
             "world_id": world_id,
             "prototype_duels": duels,
@@ -578,6 +677,165 @@ class WorldLabStore:
             "god_mode_backlog": backlog,
             "leaderboard": leaderboard,
             "credit_plaques": plaques,
+            "ad_creatives": ad_creatives,
+            "recent_ad_feedback": recent_ad_feedback,
+        }
+
+    # ------------------------------------------------------------------
+    # In-Lab Ad & Trailer Cinema Screening Room (Thumbs + Spoken/Typed Feedback)
+    # ------------------------------------------------------------------
+    def submit_ad_feedback(
+        self,
+        world_id: str,
+        creative_id: str,
+        reviewer_id: str,
+        thumb: str,
+        feedback_text: str = "",
+        input_mode: str = "text",
+        paired_creative_id: str | None = None,
+        is_synthetic_mel: bool = False,
+    ) -> dict[str, Any]:
+        """Submit thumbs up/down + spoken/typed feedback on a single ad creative."""
+        t = str(thumb or "").strip().lower()
+        mode = str(input_mode or "text").strip().lower()
+        if t not in ("up", "down"):
+            raise ValueError(f"thumb must be 'up' or 'down', got {thumb!r}")
+        if mode not in ("text", "voice"):
+            raise ValueError(f"input_mode must be 'text' or 'voice', got {input_mode!r}")
+
+        cur = self.conn.execute("SELECT * FROM ad_creatives WHERE creative_id = ?", (creative_id,))
+        row = cur.fetchone()
+        if not row:
+            raise KeyError(f"Unknown creative_id {creative_id!r}")
+
+        now = _now_iso()
+        clean_fb = str(feedback_text or "").strip()
+        prior_cur = self.conn.execute(
+            "SELECT COUNT(*) as cnt FROM ad_feedback WHERE creative_id = ? AND reviewer_id = ?",
+            (creative_id, reviewer_id),
+        )
+        first_time = int(prior_cur.fetchone()["cnt"]) == 0
+
+        self.conn.execute(
+            """INSERT INTO ad_feedback
+               (creative_id, paired_creative_id, world_id, reviewer_id, is_synthetic_mel, thumb, feedback_text, input_mode, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (creative_id, paired_creative_id, world_id, reviewer_id, int(bool(is_synthetic_mel)), t, clean_fb, mode, now),
+        )
+        elo_delta = 18.0 if t == "up" else -14.0
+        if t == "up":
+            self.conn.execute(
+                "UPDATE ad_creatives SET thumbs_up = thumbs_up + 1, elo_rating = elo_rating + ? WHERE creative_id = ?",
+                (elo_delta, creative_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE ad_creatives SET thumbs_down = thumbs_down + 1, elo_rating = elo_rating + ? WHERE creative_id = ?",
+                (elo_delta, creative_id),
+            )
+
+        points_awarded = 0
+        if not is_synthetic_mel and first_time:
+            points_awarded = PTS_PROTOTYPE_VOTE + (PTS_AD_FEEDBACK_BONUS if len(clean_fb) >= 8 else 0)
+            self._award_points(reviewer_id, points_awarded, now, vote=True)
+        self.conn.commit()
+
+        updated = dict(self.conn.execute("SELECT * FROM ad_creatives WHERE creative_id = ?", (creative_id,)).fetchone())
+        return {
+            "ok": True,
+            "creative": updated,
+            "thumb": t,
+            "input_mode": mode,
+            "feedback_text": clean_fb,
+            "points_awarded": points_awarded,
+        }
+
+    def submit_dual_ad_feedback(
+        self,
+        world_id: str,
+        reviewer_id: str,
+        ad_a_id: str,
+        ad_b_id: str,
+        *,
+        thumb_a: str | None = None,
+        feedback_a: str = "",
+        thumb_b: str | None = None,
+        feedback_b: str = "",
+        preferred_winner: str | None = None,
+        input_mode: str = "text",
+        is_synthetic_mel: bool = False,
+    ) -> dict[str, Any]:
+        """Rate and comment (spoken or typed) on Ad A, Ad B, OR BOTH in one screening turn."""
+        if not thumb_a and not thumb_b:
+            raise ValueError("Provide thumb_a, thumb_b, or both")
+        res_a = None
+        res_b = None
+        if thumb_a:
+            res_a = self.submit_ad_feedback(
+                world_id, ad_a_id, reviewer_id, thumb_a,
+                feedback_text=feedback_a, input_mode=input_mode,
+                paired_creative_id=ad_b_id, is_synthetic_mel=is_synthetic_mel,
+            )
+        if thumb_b:
+            res_b = self.submit_ad_feedback(
+                world_id, ad_b_id, reviewer_id, thumb_b,
+                feedback_text=feedback_b, input_mode=input_mode,
+                paired_creative_id=ad_a_id, is_synthetic_mel=is_synthetic_mel,
+            )
+        pref = str(preferred_winner or "").strip().lower()
+        if pref in ("a", "b"):
+            win_id, lose_id = (ad_a_id, ad_b_id) if pref == "a" else (ad_b_id, ad_a_id)
+            self.conn.execute("UPDATE ad_creatives SET elo_rating = elo_rating + 24.0 WHERE creative_id = ?", (win_id,))
+            self.conn.execute("UPDATE ad_creatives SET elo_rating = elo_rating - 16.0 WHERE creative_id = ?", (lose_id,))
+            self.conn.commit()
+        return {
+            "ok": True,
+            "ad_a": res_a,
+            "ad_b": res_b,
+            "preferred_winner": pref or None,
+        }
+
+    def run_mel_ad_focus_group(self, world_id: str) -> dict[str, Any]:
+        """Run all 4 Mel personas giving spoken thumbs up/down + candid critiques on competing ads."""
+        ads = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM ad_creatives WHERE world_id = ? ORDER BY created_at", (world_id,)
+            ).fetchall()
+        ]
+        if len(ads) < 2:
+            raise ValueError(f"World {world_id!r} needs at least 2 seeded ad creatives for focus group")
+
+        ad_a, ad_b = ads[0], ads[1]
+        personas = [
+            ("mel_total_first_timer", "up", f"Spoken take on {ad_a['title']}: The talking-head reaction immediately showed me how approachable this world feels!", "up", f"Spoken take on {ad_b['title']}: Clean gameplay visuals, though adding a 2-second WASD/click-to-walk hint would help brand-new players.", "a"),
+            ("mel_why_this_world_skeptic", "up", f"Spoken take on {ad_a['title']}: Strong hook right in the first 2 seconds — made me curious why this beats flat apps.", "up", f"Spoken take on {ad_b['title']}: Great real footage (zero fake-ad vibes!), makes the world value crystal clear.", "a"),
+            ("mel_social_polyglot_visitor", "up", f"Spoken take on {ad_a['title']}: Love hearing live human emotion and seeing the avatar react in real time!", "down", f"Spoken take on {ad_b['title']}: Looks slick, but I want to hear more voices and social interaction in the 10-second cut.", "a"),
+            ("mel_lv1_to_lv3_achiever", "up", f"Spoken take on {ad_a['title']}: Punchy TikTok pacing — zero fluff.", "up", f"Spoken take on {ad_b['title']}: Pure gameplay loop is super crisp for Instagram/Meta feeds; I'd click Play right away!", "b"),
+        ]
+        critiques: list[dict[str, Any]] = []
+        for pid, ta, fba, tb, fbb, winner in personas:
+            r = self.submit_dual_ad_feedback(
+                world_id, pid, ad_a["creative_id"], ad_b["creative_id"],
+                thumb_a=ta, feedback_a=fba, thumb_b=tb, feedback_b=fbb,
+                preferred_winner=winner, input_mode="voice", is_synthetic_mel=True,
+            )
+            critiques.append({"persona": pid, "preferred": winner, "feedback_a": fba, "feedback_b": fbb, "result": r})
+
+        ranked = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT creative_id, format, title, hook, thumbs_up, thumbs_down, elo_rating FROM ad_creatives WHERE world_id = ? ORDER BY elo_rating DESC",
+                (world_id,),
+            ).fetchall()
+        ]
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "focus_group_size": len(critiques),
+            "top_winning_ads": ranked[:2],
+            "all_ranked_ads": ranked,
+            "mel_critiques": critiques,
         }
 
     # ------------------------------------------------------------------
@@ -833,7 +1091,37 @@ def run_self_test() -> int:
         )
         wrong_acc += 1
 
-    # 7. Safety guard refuses frozen baselines
+    # 7. Ad & Trailer Cinema Screening Room + 4-Mel Focus Group verification
+    fc_snap = store.get_lab_snapshot("founders_campus")
+    if len(fc_snap.get("ad_creatives", [])) < 3:
+        errors.append("Expected >= 3 seeded ad creatives for founders_campus")
+        wrong_acc += 1
+    else:
+        ad_a = fc_snap["ad_creatives"][0]["creative_id"]
+        ad_b = fc_snap["ad_creatives"][1]["creative_id"]
+        dual_res = store.submit_dual_ad_feedback(
+            "founders_campus",
+            "human_reviewer_1",
+            ad_a,
+            ad_b,
+            thumb_a="up",
+            feedback_a="Love the TikTok talking-head hook — immediately clear!",
+            thumb_b="up",
+            feedback_b="Gameplay cut looks super crisp for Instagram!",
+            preferred_winner="a",
+            input_mode="voice",
+            is_synthetic_mel=False,
+        )
+        hr_pts = store._get_player_points("human_reviewer_1")["total_points"]
+        if hr_pts != 2 * (PTS_PROTOTYPE_VOTE + PTS_AD_FEEDBACK_BONUS):
+            errors.append(f"Expected 80 pts for rating+commenting on both ads, got {hr_pts}")
+            wrong_acc += 1
+        fg = store.run_mel_ad_focus_group("founders_campus")
+        if fg["focus_group_size"] != 4 or len(fg["top_winning_ads"]) != 2:
+            errors.append("Expected 4 Mel critiques and top 2 winning ads from focus group")
+            wrong_acc += 1
+
+    # 8. Safety guard refuses frozen baselines
     from cereworld_aaa_youtube_study_library import StudyLibraryPolicyError
     try:
         assert_safe_target("/opt/axon/trainbench_baseline.json", ctx="safety_test")
