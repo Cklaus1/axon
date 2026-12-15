@@ -1101,19 +1101,39 @@ export function initAaaGameplaySystems(ctx){
     const dirs = ['N','NE','E','SE','S','SW','W','NW'];
     const idx = Math.round(((yawRad % (Math.PI*2)) + Math.PI*2) % (Math.PI*2) / (Math.PI/4)) % 8;
     const dir = dirs[idx];
-    const districtLabel = zoneName ? String(zoneName).replace(/_/g, ' ').toUpperCase() : 'UNKNOWN';
+    // Fix: biome-authentic district labels — no SANCTUM bleed-through in the compass pill.
+    const DISTRICT_LABELS = {
+      'sunset_speedway_sanctum': 'SUNSET SPEEDWAY · PIT LANE',
+      'sunset_speedway_bazaar': 'SUNSET SPEEDWAY · PIT GARAGE',
+      'zen_sanctuary_sanctum': 'ZEN SANCTUARY · PAGODA GARDEN',
+      'taste_arena_sanctum': 'TASTE ARENA · MAIN STAGE',
+      'founders_campus_sanctum': 'VENTURE CITY · WATERFRONT PLAZA',
+      'chat_sandbox_sanctum': 'FRIENDS LOUNGE · FIRESIDE PLAZA',
+      'neon_harbor_sanctum': 'NEON HARBOR · RAINY PIER',
+      'sunken_catacombs_sanctum': 'SUNKEN CATACOMBS · RIFT ARCH'
+    };
+    const rawZone = zoneName ? String(zoneName) : '';
+    const districtLabel = DISTRICT_LABELS[rawZone] || (rawZone ? rawZone.replace(/_/g, ' ').toUpperCase() : 'UNKNOWN');
     if (compassEl) compassEl.innerHTML = '<span style="font-weight:700;letter-spacing:1px;">' + _esc(dir) + '</span> · <span style="color:' + theme.accent + ';font-weight:600;">' + _esc(districtLabel) + '</span>';
+    // Fix: suppress the redundant zoneBanner pill when no hintText — the compass above
+    // already shows the district label, so an extra banner would just stack/overlap pills.
     if (zoneName && zoneName !== updateCompass._lastZone) {
       updateCompass._lastZone = zoneName;
       if (zoneBannerEl) {
-        zoneBannerEl.style.opacity = '1';
-        zoneBannerEl.innerHTML = '<div style="font-weight:700;color:' + theme.accent + ';">' + _esc(districtLabel) + '</div>' + (hintText ? '<div style="color:#e2e8f0;font-size:12px;margin-top:2px;">' + _esc(hintText) + '</div>' : '');
-        const fadeSec = state.accessibility.reducedMotion ? 0 : 2.6;
-        if (fadeSec > 0) {
-          clearTimeout(updateCompass._bannerTimer);
-          updateCompass._bannerTimer = setTimeout(() => {
-            if (zoneBannerEl) zoneBannerEl.style.opacity = '0';
-          }, fadeSec * 1000);
+        if (!hintText) {
+          zoneBannerEl.style.opacity = '0';
+          zoneBannerEl.style.display = 'none';
+        } else {
+          zoneBannerEl.style.display = 'block';
+          zoneBannerEl.style.opacity = '1';
+          zoneBannerEl.innerHTML = '<div style="color:#e2e8f0;font-size:12px;margin-top:2px;">' + _esc(hintText) + '</div>';
+          const fadeSec = state.accessibility.reducedMotion ? 0 : 2.6;
+          if (fadeSec > 0) {
+            clearTimeout(updateCompass._bannerTimer);
+            updateCompass._bannerTimer = setTimeout(() => {
+              if (zoneBannerEl) zoneBannerEl.style.opacity = '0';
+            }, fadeSec * 1000);
+          }
         }
       }
     }
@@ -1138,9 +1158,13 @@ export function initAaaGameplaySystems(ctx){
     const hr = Math.floor(state.environment.timeOfDay) % 24;
     const mn = Math.floor((state.environment.timeOfDay % 1) * 60);
     const clk = String(hr).padStart(2, '0') + ':' + String(mn).padStart(2, '0');
+    // Fix: pretty-format weather so raw snake_case never leaks into the HUD card.
+    const WEATHER_PRETTIFY = { petals_ash: 'Petals & Ash', neon_rain: 'Neon Rain', ember_mist: 'Ember Mist', light_rain: 'Light Rain' };
+    const wxRaw = String(state.environment.weather || 'clear');
+    const wxPretty = WEATHER_PRETTIFY[wxRaw] || wxRaw.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' & ');
     let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">' +
       '<span style="color:' + theme.accent + ';font-weight:700;letter-spacing:0.4px;">ACTIVE QUEST</span>' +
-      '<span style="color:' + theme.muted + ';font-size:11px;">' + clk + ' · ' + _esc(state.environment.weather) + '</span></div>';
+      '<span style="color:' + theme.muted + ';font-size:11px;">' + clk + ' · ' + _esc(wxPretty) + '</span></div>';
     if (q) {
       const st = q.stages[Math.min(q.stage, q.stages.length - 1)];
       html += '<div style="font-weight:700;color:#ffffff;">' + _esc(q.title) + '</div>' +

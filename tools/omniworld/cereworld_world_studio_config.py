@@ -979,11 +979,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Quest Guide",
                     "faction": "Sanctum Wardens",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "Don't mind the ink on my cuffs—we re-stamped three harvest permits before sunrise. If you're walking east toward the viaduct, check whether the brass pressure pin is still sitting in its slot. Folks keep swearing the water just wandered off on its own.",
+                    "greeting": "Fresh ink still dries across the Act One sluice rationing order, and valley rainfall has already fallen forty percent below the citadel benchmark. Walk east toward the aqueduct viaduct and observe whether the brass pressure pin holds steady inside its bronze collar.",
                     "branches": [
-                        {"choice": "Audit the Spire valves before judging.", "reply": "Take my spare caliper, then. You'll find Korrath's boot-scuffs beside valve two; he always stood left-footed when he was counting something he wished didn't add up.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
-                        {"choice": "Divert aether back to the dry farms.", "reply": "Go ahead and turn the wheel if your wrists can take the rust. Just leave a bucket for my orchard—my cousin planted pears down by the lower terrace and she hasn't spoken to me since February.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
-                        {"choice": "Why did Korrath abandon his post?", "reply": "Because he asked for a second set of scales at the council table and I handed him a transfer order instead. Funny how quiet a room gets when everybody already knows the answer.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
+                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this calibrated Sanctum caliper along the eastern aqueduct. Korrath left deep boot-scuffs beside valve two while verifying the falsified quarry pressure ledger before casting down his Warden seal.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
+                        {"choice": "Divert aether back to the dry farms.", "reply": "Turn the heavy sluice wheel with deliberate patience and release fresh flow toward the dry valley canals. Every caravan route below the mountain citadel depends on balanced water distribution.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
+                        {"choice": "Why did Korrath abandon his post?", "reply": "Korrath demanded an independent quarry pressure ledger at the Sanctum council table, and the stewards answered him with a transfer decree. Silence settled across the stone bastion the moment he surrendered his seal.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
                     ],
                 },
                 {
@@ -992,11 +992,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Merchant",
                     "faction": "Bazaar Freeholders",
                     "voice_emotion": "friendly_confident",
-                    "greeting": "Whoa, watch the awning pole—that knot's held together with prayers and mutton twine! You buying salt pork, mountain boots, or gossip? Boots are twelve silver; gossip's free if you tell me why the tax clerk bought three padlocks yesterday.",
+                    "greeting": "Whoa! Duck that swaying awning pole—bazaar wind's wild today! Need caravan boots, salt pork, or hidden grain tallies? Twelve silver for boots, or swap me gossip on why Freeholders paid double tribute for dry canals!",
                     "branches": [
-                        {"choice": "Trade quarry invoices for steel.", "reply": "Ha! Now that's handwriting I'd frame over my fireplace. Take the folding knife from the back crate—and hey, don't tell my brother I gave you the good sheath.", "quest_hook": "m_af_act2_treaty", "state_effect": "sable_allied=true", "faction_delta": {"Bazaar Freeholders": 12}},
-                        {"choice": "Expose smuggling under your tent.", "reply": "Shh—will you drop your voice? That's willow-bark syrup for old Marta's lungs, not stolen crown gold. Wait till the cart inspector wanders past the bakery, then yell at me all you want.", "quest_hook": "m_af_act1_sluice", "state_effect": "smuggle_route_exposed=true", "faction_delta": {"Bazaar Freeholders": -6, "Sanctum Wardens": 8}},
-                        {"choice": "Forge an upgraded hilt.", "reply": "Set your coin on the biscuit tin. Pine-pitch grip or braided rawhide—your call, just don't blame me when you chip it opening walnut shells.", "quest_hook": "", "state_effect": "forge_unlocked=true", "faction_delta": {"Bazaar Freeholders": 4}},
+                        {"choice": "Trade quarry invoices for steel.", "reply": "Ha! Real Freeholder grain tallies—worth their weight in highland steel! Grab that folded ridge blade from my back crate, quick!", "quest_hook": "m_af_act2_treaty", "state_effect": "sable_allied=true", "faction_delta": {"Bazaar Freeholders": 12}},
+                        {"choice": "Expose smuggling under your tent.", "reply": "Whoa, hold up! Those hidden ledgers under my canvas prove Bazaar Freeholders paid double tribute for dry canals! Show 'em to the Wardens if you dare!", "quest_hook": "m_af_act1_sluice", "state_effect": "smuggle_route_exposed=true", "faction_delta": {"Bazaar Freeholders": -6, "Sanctum Wardens": 8}},
+                        {"choice": "Forge an upgraded hilt.", "reply": "Toss your silver on the biscuit tin! Pine-pitch grip or braided caravan rawhide? Pick fast—customers are lining up!", "quest_hook": "", "state_effect": "forge_unlocked=true", "faction_delta": {"Bazaar Freeholders": 4}},
                     ],
                 },
                 {
@@ -1047,11 +1047,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Informant",
                     "faction": "Harbor Locals",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "Ah, don't drip on the menu board—wipe your sleeves first! Scallion broth's almost too salty tonight because my grandson forgot the timer again. Oh, and if stool three wobbles, there's a folded receipt wedged under the leg that isn't mine.",
+                    "greeting": "Wipe the harbor rain off your sleeves before leaning over Midnight Ramen! Scallion broth's steaming hot, and my kitchen clock still marks the exact minute the Sector Four outage killed every streetlamp outside!",
                     "branches": [
-                        {"choice": "Pay extra for the wrapper cipher.", "reply": "Keep your extra tip, kid; I don't charge for paper trash. Just leave a decent review if you survive till breakfast.", "quest_hook": "m_neon_act1_noodle_clue", "state_effect": "kuro_wrapper_obtained=true", "faction_delta": {"Harbor Locals": 8}},
-                        {"choice": "Ask who burned the pier relay.", "reply": "Tall fellow, limped on his left shoe, ordered plain rice and didn't touch the chopsticks. Paid with a bent bus token and took the freight elevator.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "relay_suspect_named=true", "faction_delta": {"Harbor Locals": 4}},
-                        {"choice": "Order spicy tonkotsu before moving.", "reply": "Good choice. Extra ginger—my wife swore it cures bad decisions and head colds both.", "quest_hook": "", "state_effect": "ramen_buff_active=true", "faction_delta": {"Harbor Locals": 5}},
+                        {"choice": "Pay extra for the wrapper cipher.", "reply": "Save your extra tip, kid! Take that folded wrapper cipher from stool three—it logs the Sector Four blackout timestamp for whoever runs the skybridge docks!", "quest_hook": "m_neon_act1_noodle_clue", "state_effect": "kuro_wrapper_obtained=true", "faction_delta": {"Harbor Locals": 8}},
+                        {"choice": "Ask who burned the pier relay.", "reply": "Tall runner in a glowing syndicate coat, limping left, paid with a bent monorail token and took the skybridge freight lift! Saw corporate drones sweep the pier two minutes later!", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "relay_suspect_named=true", "faction_delta": {"Harbor Locals": 4}},
+                        {"choice": "Order spicy tonkotsu before moving.", "reply": "Smart order! Extra ginger and warm tonkotsu—keeps street runners sharp under Neon Harbor rain!", "quest_hook": "", "state_effect": "ramen_buff_active=true", "faction_delta": {"Harbor Locals": 5}},
                     ],
                 },
                 {
@@ -1060,11 +1060,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Ripperdoc",
                     "faction": "Free Medics",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Sit. Chin up. Look left. Your voltage regulator's throwing a 0.4-millivolt stutter—somebody tried reading your badge number across the counter twenty minutes ago. Don't blink while I rinse the socket.",
+                    "greeting": "Take the examination chair and hold your gaze steady. Six unregistered synths arrived at Chrome Clinic for emergency optic repairs this week, and your neural regulator shows the same corporate drone scan signature.",
                     "branches": [
-                        {"choice": "Trace the rogue ping signature.", "reply": "Bounce came off box four beside the tram platform. I can wire a dummy loop in ninety seconds if you stop tapping your foot.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
-                        {"choice": "Install synthetic memory shield.", "reply": "Cold saline, three seconds, done. Expect a metallic taste till noon; that's normal.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
-                        {"choice": "Hand over Echo's cracked optic.", "reply": "Look at the bevel screw—hand-filed, batch fourteen. Only one workshop up north still cuts brass threads like that.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
+                        {"choice": "Trace the rogue ping signature.", "reply": "The corporate relay bounce originated at Netlink box four beside the glass skybridge platform. A clean signal loop will mask your memory shard traffic within ninety seconds.", "quest_hook": "m_neon_act2_skybridge_relay", "state_effect": "ping_traced=true", "faction_delta": {"Free Medics": 9}},
+                        {"choice": "Install synthetic memory shield.", "reply": "The encrypted memory shield seats smoothly along your optic bus. Corporate street scanners along the skybridge docks will read routine diagnostic noise until midday.", "quest_hook": "m_neon_act3_alley_pursuit", "state_effect": "scrambler_installed=true", "faction_delta": {"Free Medics": 6, "Precinct Nine": -5}},
+                        {"choice": "Hand over Echo's cracked optic.", "reply": "Examine the hand-filed brass bevel screw inside Echo's optic housing. That exact batch matches the corporate Megapyramid workshop supplying Precinct Nine.", "quest_hook": "m_neon_act4_rooftop_confrontation", "state_effect": "megapyramid_origin_proven=true", "faction_delta": {"Free Medics": 10}},
                     ],
                 },
                 {
@@ -1210,11 +1210,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Tuner",
                     "faction": "Canyon Drift Syndicate",
                     "voice_emotion": "friendly_confident",
-                    "greeting": "Hey—pass me the 10-millimeter socket before it rolls under the lift! Still got Rina's old kart seat bolted to the rafters up there; she left her coffee thermos on my bench last spring and hasn't come back to claim it.",
+                    "greeting": "Hey! Toss me that 10-millimeter socket before it rolls under the hydraulic lift! Factory ECU locks cut boost twelve percent whenever rivals pull ahead—ready to tune a real Canyon Drift car?",
                     "branches": [
-                        {"choice": "Build a safe open-source ECU map.", "reply": "Conservative ignition curve, clean air-fuel log, zero knock across every qualifying lap—the pit marshals can verify every telemetry line themselves. Let's bolt the diagnostic rig to the seat.", "quest_hook": "m_ss_act2_ecu", "state_effect": "open_ecu_built=true", "faction_delta": {"Canyon Drift Syndicate": 12, "Apex Motorsport Board": 6}},
-                        {"choice": "Bolt on lightweight carbon aero.", "reply": "Two degrees steeper on the rear lip. You'll lose four miles an hour on the straight and gain half a second where it actually scares people.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "aero_fitted=true", "faction_delta": {"Canyon Drift Syndicate": 6}},
-                        {"choice": "Study Rina's racing lines.", "reply": "See that tiny brake tap before the second billboard? Ten years old, wet asphalt, she figured that out before I finished yelling from the pit wall. Don't tell her I kept the printout.", "quest_hook": "m_ss_act3_grandprix", "state_effect": "rival_telemetry_read=true", "faction_delta": {"Canyon Drift Syndicate": 5}},
+                        {"choice": "Build a safe open-source ECU map.", "reply": "Check out this clean ignition curve and open air-fuel telemetry! Let's bolt the Canyon Drift diagnostic rig onto your Crimson GT and show Marshal Vega how clean qualifying boost runs!", "quest_hook": "m_ss_act2_ecu", "state_effect": "open_ecu_built=true", "faction_delta": {"Canyon Drift Syndicate": 12, "Apex Motorsport Board": 6}},
+                        {"choice": "Bolt on lightweight carbon aero.", "reply": "Two degrees steeper on the rear wing lip! You'll carve that golden-hour hairpin half a second faster where tire grip really counts!", "quest_hook": "m_ss_act3_grandprix", "state_effect": "aero_fitted=true", "faction_delta": {"Canyon Drift Syndicate": 6}},
+                        {"choice": "Study Rina's racing lines.", "reply": "Whoa, look at Rina's scrubbed canyon qualifier telemetry! That tiny brake tap before Boost Pad Four? Pure touring championship instinct!", "quest_hook": "m_ss_act3_grandprix", "state_effect": "rival_telemetry_read=true", "faction_delta": {"Canyon Drift Syndicate": 5}},
                     ],
                 },
                 {
@@ -1267,7 +1267,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "voice_emotion": "somber_intense",
                     "greeting": "Cup your hand around that wick—east draft's stronger than Tuesday. Two oil pans went cold behind the iron screen, and my matchbox only has four dry sticks left. Walk heel-first so the puddles don't slap.",
                     "branches": [
-                        {"choice": "Relight the braziers without ringing the bell.", "reply": "Take the copper flask. Three drops on the wick, wait two seconds for the damp to hiss off, then strike.", "quest_hook": "m_sc_act1_braziers", "state_effect": "silent_relight=true", "faction_delta": {"Bell Wardens": 10}},
+                        {"choice": "Relight the braziers without ringing the bell.", "reply": "Carry this consecrated oil flask along the sealed east causeway where floodwater cracked the brass pipes. Touch three warm drops to the ancient brazier wick so the flame catches cleanly through the crypt damp.", "quest_hook": "m_sc_act1_braziers", "state_effect": "silent_relight=true", "faction_delta": {"Bell Wardens": 10}},
                         {"choice": "Ask what lies behind the sealed nave.", "reply": "My predecessor's boots, still pointing inward. That's all I needed to know before I poured the wax.", "quest_hook": "m_sc_act2_epitaphs", "state_effect": "nave_secret_heard=true", "faction_delta": {"Bell Wardens": 5}},
                         {"choice": "Ring the bell to end the curse forever.", "reply": "If you're set on waking the basement, at least tie your straps tight first. I'm not dragging another hero up forty wet stairs.", "quest_hook": "m_sc_act3_bell", "state_effect": "bell_challenge_sworn=true", "faction_delta": {"Bell Wardens": -4, "Ashen Reliquary": 8}},
                     ],
@@ -1333,7 +1333,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Showcase Host",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "I taped plain linen over every sculptor's signature before the stewards unlocked the gates. Last season the judges praised a bronze bust for ten minutes before realizing the patron's cousin had cast it hollow. Walk the floor and vote blind.",
+                    "greeting": "Every pedestal in this sunlit marble amphitheater carries veiled linen over its sculptor seal so blind ballots judge craft alone. Last season patrons crowned a hollow gilded statue without walking behind its plinth; step onto the colosseum floor and judge honestly.",
                     "branches": [
                         {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen from the third marble tier, never the front row. The second melody made three guards stop leaning on their spears.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
                         {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Check the cape folds behind the shoulders—half these guild masters polish the breastplate and leave the back boots unfinished.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},

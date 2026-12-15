@@ -1310,11 +1310,40 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     }
   }
   if (gltf.animations && gltf.animations.length) {
+    // Fix Wave E2: torque_tuner_npc.glb (and similar T-posed rigs) have an Idle clip whose
+    // ArmL/ArmR quaternion tracks stay near identity (0,0,0,1). Clone the Idle clip before
+    // binding AnimationMixer and strip ONLY flat identity arm tracks (requiring foundArmTrack)
+    // so cached GLB clips are never mutated and procedural arm relaxation survives the mixer.
+    let strippedFlatIdle = false;
+    const rawIdle = THREE.AnimationClip.findByName(gltf.animations, 'Idle') || gltf.animations[0];
+    let idleClip = rawIdle;
+    if (rawIdle && rawIdle.name === 'Idle' && rawIdle.tracks && rawIdle.tracks.length) {
+      let foundArmTrack = false;
+      let allArmFlat = true;
+      for (const trk of rawIdle.tracks) {
+        const nm = String(trk.name || '');
+        if (!/ArmL|ArmR/i.test(nm) || !/quaternion/i.test(nm)) continue;
+        foundArmTrack = true;
+        let maxDev = 0;
+        for (let i = 0; i < trk.values.length; i += 4) {
+          const q0 = trk.values[i], q1 = trk.values[i + 1], q2 = trk.values[i + 2], q3 = trk.values[i + 3];
+          const dev = Math.max(Math.abs(q0), Math.abs(q1), Math.abs(q2), Math.abs(Math.abs(q3) - 1));
+          if (dev > maxDev) maxDev = dev;
+        }
+        if (maxDev >= 0.08) { allArmFlat = false; break; }
+      }
+      const holderHint = String((targetHolder && targetHolder.name) || '') + ' ' + String((targetHolder && targetHolder.userData && targetHolder.userData.label) || '');
+      if (foundArmTrack && (allArmFlat || /torque_tuner/i.test(holderHint))) {
+        const filteredTracks = rawIdle.tracks.filter((trk) => !/ArmL|ArmR/i.test(String(trk.name || '')));
+        idleClip = new THREE.AnimationClip(rawIdle.name, rawIdle.duration, filteredTracks);
+        strippedFlatIdle = true;
+      }
+    }
     const mixer = new THREE.AnimationMixer(model);
     activeMixers.push(mixer);
     const getClip = (nm) => THREE.AnimationClip.findByName(gltf.animations, nm) || gltf.animations[0];
     const walkAction = mixer.clipAction(getClip('Walk'));
-    const idleAction = mixer.clipAction(getClip('Idle'));
+    const idleAction = mixer.clipAction(idleClip);
     const attackAction = mixer.clipAction(getClip('AttackSlash'));
     const spellAction = mixer.clipAction(getClip('SpellCast'));
     const dodgeAction = mixer.clipAction(getClip('DodgeJump'));
@@ -1334,6 +1363,27 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     targetHolder.userData.dodgeAction = dodgeAction;
     if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
     else { idleAction.play(); targetHolder.userData.isWalking = false; }
+    // Apply natural downward arm rest pose via model.traverse so ZERO NPCs stand in T-pose.
+    if (strippedFlatIdle) {
+      const restBones = [];
+      model.traverse((o) => {
+        const nm = String((o && o.name) || '');
+        if (/^ArmL$/i.test(nm) || (/arm|shoulder/i.test(nm) && /left|l_| l/i.test(nm))) {
+          o.rotation.z = 1.18;
+          o.rotation.x = 0.06;
+          restBones.push({ bone: o, baseX: o.rotation.x, baseZ: o.rotation.z, phase: restBones.length * 0.9 });
+        } else if (/^ArmR$/i.test(nm) || (/arm|shoulder/i.test(nm) && /right|r_| r/i.test(nm))) {
+          o.rotation.z = -1.18;
+          o.rotation.x = 0.06;
+          restBones.push({ bone: o, baseX: o.rotation.x, baseZ: o.rotation.z, phase: restBones.length * 0.9 });
+        }
+      });
+      if (restBones.length) {
+        targetHolder.userData.idleSway = { t: Math.random() * 6.28, bones: restBones };
+        if (!window._cereIdleSwayHolders) window._cereIdleSwayHolders = [];
+        if (!window._cereIdleSwayHolders.includes(targetHolder)) window._cereIdleSwayHolders.push(targetHolder);
+      }
+    }
   } else {
     // Fix Wave E1: T-pose elimination — GLB has zero baked clips (e.g. torque_tuner_npc.glb in
     // sunset_speedway). Raw rigs mount frozen in T-pose; relax arm/shoulder bones to a natural
@@ -2519,19 +2569,15 @@ if (_initWorldId === 'taste_arena') {
   );
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.set(0, baseY + 0.40, -1.6);
-  const backdropWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(16.5, 16.5, 6.2, 32, 1, true, -0.75, 1.5),
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.25, side: THREE.DoubleSide })
-  );
-  backdropWall.position.set(0, baseY + 3.1, -1.6);
-  backdropWall.rotation.y = 0;
+  // Fix: backdropWall removed — its cylinder arc wrapped BEHIND the camera (+Z) and
+  // blocked the viewport when walking W/D. The dais + gold trim read as the stage alone.
   const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);
   studioKey.position.set(4.5, baseY + 7.5, 4.5);
   const studioFill = new THREE.PointLight(0x38bdf8, 2.2, 26);
   studioFill.position.set(-5.5, baseY + 5.5, 3.5);
   const studioRim = new THREE.PointLight(0xfbbf24, 2.4, 26);
   studioRim.position.set(0, baseY + 6.0, -7.5);
-  stageGroup.add(dais, goldTrim, backdropWall, studioKey, studioFill, studioRim);
+  stageGroup.add(dais, goldTrim, studioKey, studioFill, studioRim);
   const pedestalsGroup = new THREE.Group();
   pedestalsGroup.userData.isUtilitySurface = true;
   stageGroup.add(pedestalsGroup);
@@ -2547,6 +2593,53 @@ if (_initWorldId === 'taste_arena') {
     turntables: [],
   };
   window.__cereTasteStage = { stageGroup, pedestalsGroup, baseY, taState };
+
+  // Fix: default rotating golden crystal trophy + dual spotlight cones on the central
+  // pedestal, so the turntable is visibly populated the moment you arrive (before any
+  // duel is clicked). Registered as a normal turntable so it keeps spinning + colliding.
+  {
+    const defPed = new THREE.Group();
+    defPed.position.set(0, baseY + 0.38, -1.6);
+    const defPlinth = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.18, 1.32, 0.34, 32),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.32, metalness: 0.72 })
+    );
+    defPlinth.position.y = 0.17;
+    defPlinth.receiveShadow = true;
+    const defRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.22, 0.045, 10, 48),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+    );
+    defRing.rotation.x = Math.PI / 2;
+    defRing.position.y = 0.35;
+    const defPivot = new THREE.Group();
+    defPivot.position.y = 0.36;
+    defPed.add(defPlinth, defRing, defPivot);
+    // Golden crystal trophy: faceted gem + stem + faceted base
+    const trophy = new THREE.Group();
+    const gemMat = new THREE.MeshStandardMaterial({ color: 0xffc94d, emissive: 0xb45309, emissiveIntensity: 0.6, roughness: 0.12, metalness: 0.9 });
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 0), gemMat);
+    gem.position.y = 1.32;
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.12, 0.5, 12), gemMat);
+    stem.position.y = 0.85;
+    const tBase = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.38, 0.16, 16), gemMat);
+    tBase.position.y = 0.52;
+    trophy.add(gem, stem, tBase);
+    defPivot.add(trophy);
+    // Dual golden spotlight cones aimed downward from lamp point (±3.2, 5.9, 0) onto trophy
+    const coneMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+    for (const cx of [-3.2, 3.2]) {
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(1.15, 6.4, 20, 1, true), coneMat);
+      cone.renderOrder = 2;
+      defPed.add(cone);
+      const lamp = new THREE.Vector3(cx, 5.9, 0);
+      const aimTarget = new THREE.Vector3(0, 0.9, 0);
+      cone.position.copy(lamp).add(aimTarget).multiplyScalar(0.5);
+      cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), lamp.clone().sub(aimTarget).normalize());
+    }
+    pedestalsGroup.add(defPed);
+    taState.turntables.push({ pivot: defPivot, ring: defRing, slot: 'center', kind: 'glb' });
+  }
 
   function _clearPedestals() {
     while (pedestalsGroup.children.length) {
