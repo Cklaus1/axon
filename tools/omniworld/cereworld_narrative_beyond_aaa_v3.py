@@ -121,7 +121,7 @@ def _call_blind_narrative_critic(wid: str, excerpt: str, router_base: str = "htt
         "model": "cereworld",
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
-        "max_tokens": 220,
+        "max_tokens": 380,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{router_base.rstrip('/')}/v1/chat/completions",
@@ -133,10 +133,13 @@ def _call_blind_narrative_critic(wid: str, excerpt: str, router_base: str = "htt
         with urllib.request.urlopen(req, timeout=25) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-        m = re.search(r"\{[\s\S]*\}", content)
-        if not m:
+        # Strip markdown fences and parse the first complete JSON object cleanly.
+        content = re.sub(r"```(?:json)?\s*", "", content).replace("```", "").strip()
+        start_i = content.find("{")
+        end_i = content.rfind("}")
+        if start_i == -1 or end_i <= start_i:
             return {"ok": False, "error": "non_json_critic_output"}
-        parsed = json.loads(m.group(0))
+        parsed = json.loads(content[start_i:end_i + 1])
         scores = [
             float(parsed.get("subtext_100", 0)),
             float(parsed.get("voice_distinctness_100", 0)),
@@ -175,7 +178,7 @@ def bench_blind_narrative_consequence(
             cfg = store.get_config(wid)
             dialogue = [d for d in (cfg.get("dialogue") or []) if isinstance(d, dict)]
             missions = [m for m in (cfg.get("missions") or []) if isinstance(m, dict)]
-            shards = [s for s in (cfg.get("lore_shards") or []) if isinstance(s, dict)]
+            shards = [s for s in (cfg.get("lore_shards") or []) if isinstance(s, (dict, str)) and str(s).strip()]
 
             # 1. Voice lexical distinctness + cliché audit
             voice_dist = _speaker_voice_distinctness(dialogue)
@@ -221,7 +224,10 @@ def bench_blind_narrative_consequence(
             for m in missions[:3]:
                 excerpt_parts.append(f"QUEST: {m.get('title')} — {m.get('description') or m.get('objective') or ''}")
             for s in shards[:3]:
-                excerpt_parts.append(f"LORE: {s.get('title')} — {s.get('text') or s.get('body') or ''}")
+                if isinstance(s, dict):
+                    excerpt_parts.append(f"LORE: {s.get('title')} — {s.get('text') or s.get('body') or ''}")
+                else:
+                    excerpt_parts.append(f"LORE: {s}")
             excerpt = "\n".join(excerpt_parts)
 
             critic = _call_blind_narrative_critic(wid, excerpt, router_base=router_base) if run_llm else {"ok": False, "skipped": True}

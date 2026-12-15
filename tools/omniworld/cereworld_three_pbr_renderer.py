@@ -8468,6 +8468,8 @@ window.__cereGauntlet = {
   registerTick: (fn) => { if (typeof fn === 'function') _gauntletTicks.push(fn); },
   runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
 };
+// Gate 10 readiness probe: scene/camera/hero are live; first rAF rendered.
+requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady = true; }); });
 
 // === Seasonal Holiday Prop & Weather Hook ===
 const _SEASONAL_PROPS = {
