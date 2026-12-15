@@ -11391,6 +11391,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       chatHistory: []
     };
     try { if (typeof activePlayerId !== 'undefined' && activePlayerId) _lounge.playerId = String(activePlayerId); } catch(e){}
+    function _esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
 
     function _ensureLoungeCard(){
       if (_lounge.card) return _lounge.card;
@@ -12607,26 +12608,30 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     let waterPlane = null, boostLight = null, currentProgress = 0;
     const applyProgress = (pct) => {
       currentProgress = Math.max(0, Math.min(1, Number(pct || 0)));
+      const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(0, -22) : 0;
+      const waterY = gy + 0.04 + currentProgress * 0.14;
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
-        if (!waterPlane) {
-          waterPlane = new THREE.Mesh(
-            new THREE.PlaneGeometry(24, 5, 16, 4),
-            new THREE.MeshStandardMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.62, roughness: 0.15, metalness: 0.25, side: THREE.DoubleSide })
-          );
-          waterPlane.rotation.x = -Math.PI / 2;
-          waterPlane.position.set(0, 0.15, -18);
-          scene.add(waterPlane);
+        if (_CERE_WID === 'aethergate_frontier') {
+          if (!waterPlane) {
+            waterPlane = new THREE.Mesh(
+              new THREE.PlaneGeometry(14, 3.6, 12, 4),
+              new THREE.MeshStandardMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.52, roughness: 0.15, metalness: 0.25, side: THREE.DoubleSide })
+            );
+            waterPlane.rotation.x = -Math.PI / 2;
+            waterPlane.position.set(0, waterY, -22);
+            scene.add(waterPlane);
+          }
+          waterPlane.position.y = waterY;
+          waterPlane.material.opacity = 0.25 + currentProgress * 0.45;
         }
-        waterPlane.position.y = 0.15 + currentProgress * 1.85;
-        waterPlane.material.opacity = 0.25 + currentProgress * 0.55;
         if (!boostLight) {
           boostLight = new THREE.PointLight(0x38bdf8, 0.0, 36);
-          boostLight.position.set(0, 8, -14);
+          boostLight.position.set(0, gy + 7, -20);
           scene.add(boostLight);
         }
         boostLight.intensity = currentProgress * 2.2;
       }
-      return { ok: true, progress: currentProgress, aqueduct_water_y: Number((0.15 + currentProgress * 1.85).toFixed(2)) };
+      return { ok: true, progress: currentProgress, aqueduct_water_y: Number(waterY.toFixed(2)) };
     };
     return { applyProgress, getProgress: () => currentProgress };
   })();
@@ -13221,6 +13226,13 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         if (r.ok) {
           manifest = await r.json();
           lastMeshCount = _buildLandmarks3D(manifest);
+          if ((_CERE_WID === 'founders_campus' || _CERE_WID === 'chat_sandbox') && manifest && manifest.bespoke_quests && manifest.bespoke_quests[0] && typeof document !== 'undefined') {
+            const q0 = manifest.bespoke_quests[0];
+            const qt = document.getElementById('hudQuestTitle') || document.querySelector('.quest-title');
+            const qo = document.getElementById('hudQuestObj') || document.querySelector('.quest-obj');
+            if (qt) qt.textContent = 'Act I: ' + String(q0.title || manifest.title);
+            if (qo) qo.textContent = '• Visit ' + String(q0.target_landmark || 'plaza').replace(/_/g, ' ');
+          }
           ready = true;
         }
       } catch (e) {}
