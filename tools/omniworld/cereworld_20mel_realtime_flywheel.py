@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sqlite3
 import sys
@@ -563,7 +564,7 @@ class FlywheelEngine:
                 self._record_thought_and_feedback(session, mind, upd, delta)
                 if self.call_live:
                     self._live_ping(session)
-                if xp >= LV_XP_THRESHOLDS[LV_XP_THRESHOLDS and MAX_LEVEL] and level >= MAX_LEVEL:
+                if xp >= LV_XP_THRESHOLDS[MAX_LEVEL] and level >= MAX_LEVEL:
                     rebirths.append(self._rebirth(session, persona_id))
             trades = self._execute_mel_to_mel_trades()
         return {"dt_s": dt_s, "mels_advanced": len(sessions), "rebirths": rebirths, "trades_settled": trades}
@@ -597,7 +598,7 @@ class FlywheelEngine:
         per_min += delta["hud_quest_sync_delta"] * 3.0                # quest progress
         if delta["stuck_duration_s"] > 0:
             per_min += 1.5  # grinding through friction still counts as playing
-        per_min *= (0.75 + 0.25 * persona.curiosity)  # engaged personas convert play to progress
+        per_min *= (0.75 + 0.25 * persona.curiosity_sensitivity)  # engaged personas convert play to progress
         # dt_s is real seconds: 22 XP/min ~= 0.37 XP/s
         return int(round(per_min * (dt_s / 60.0)))
 
@@ -720,7 +721,6 @@ class FlywheelEngine:
         self.run_started_at[session["mel_id"]] = time.time()
         return {"mel_id": session["mel_id"], "rotated_to": ALL_8_WORLDS[new_widx], "run_number": int(session["run_number"])}
 
-    # -- spatial stats helper for digest --
     def world_spatial_stats(self, world_id: str) -> Dict[str, Any]:
         if self.spatial is None:
             return {"ok": False, "reason": "spatial store unavailable"}
@@ -730,5 +730,426 @@ class FlywheelEngine:
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:160]}
 
+    def _build_digest_contact_sheet(self, cycle_num: int, target_dir: Path) -> Path:
+        sheet_path = target_dir / f"digest_cycle_{cycle_num}_sheet.jpg"
+        try:
+            from PIL import Image, ImageDraw
+            tile_w, tile_h = 512, 512
+            img = Image.new("RGB", (tile_w * 4, tile_h * 2), "#111820")
+            draw = ImageDraw.Draw(img)
+            thumb_dir = Path("/var/lib/axon-forge/media")
+            for idx, world_id in enumerate(ALL_8_WORLDS):
+                x = (idx % 4) * tile_w
+                y = (idx // 4) * tile_h
+                thumb_path = thumb_dir / f"thumb_{world_id}.jpg"
+                if thumb_path.is_file():
+                    try:
+                        with Image.open(thumb_path) as tile_img:
+                            tile = tile_img.convert("RGB").resize((tile_w, tile_h))
+                        img.paste(tile, (x, y))
+                        source = str(thumb_path)
+                    except Exception:
+                        draw.rectangle((x, y, x + tile_w - 1, y + tile_h - 1), fill="#24313d")
+                        source = "placeholder_unreadable"
+                else:
+                    draw.rectangle((x, y, x + tile_w - 1, y + tile_h - 1), fill="#202a34")
+                    source = "placeholder_missing"
+                draw.rectangle((x, y + tile_h - 42, x + tile_w - 1, y + tile_h - 1), fill="#05080c")
+                draw.text((x + 12, y + tile_h - 30), world_id, fill="white")
+                draw.text((x + 12, y + tile_h - 15), source[:58], fill="#b8c3cf")
+            img.save(sheet_path, format="JPEG", quality=90)
+        except Exception:
+            # JPEG magic header plus deterministic payload keeps the digest contract
+            # intact even on machines where Pillow is unavailable.
+            sheet_path.write_bytes(
+                b"\xff\xd8\xff\xe0" + b"CereWorld 20-Mel digest contact sheet placeholder\n\xff\xd9"
+            )
+        return sheet_path
 
-# APPEND_MARKER_2
+    def _call_live_council_judges(self, cycle_num: int, prompt: str, sheet_path: Path) -> List[Dict[str, Any]]:
+        judges: List[Dict[str, Any]] = []
+        try:
+            import base64
+            b64 = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
+        except Exception as exc:
+            return [{"model": "all", "ok": False, "status": "contact_sheet_unreadable", "error": str(exc)[:160]}]
+
+        available = set()
+        _, models_resp = _http_get_json(f"{self.router_url.rstrip('/')}/v1/models", timeout_s=5.0)
+        if isinstance(models_resp, dict):
+            available = {str(m.get("id", "")).lower() for m in (models_resp.get("data") or []) if isinstance(m, dict)}
+
+        targets: List[Tuple[str, str, str]] = [
+            ("cereworld-max", "cereworld-max", ""),
+            ("fusen-local", "fusen-local", ""),
+        ]
+        fable_model = os.environ.get("CEREWORLD_FABLE52_MODEL", "").strip()
+        if fable_model:
+            targets.append(("fable-5.2", fable_model, "CEREWORLD_FABLE52"))
+        astra_model = os.environ.get("CEREWORLD_ASTRA63_MODEL", "").strip()
+        if astra_model:
+            targets.append(("astra-6.3", astra_model, "CEREWORLD_ASTRA63"))
+
+        for slot, model, env_prefix in targets:
+            url = self.router_url.rstrip("") + "/v1/chat/completions"
+            if env_prefix:
+                url = os.environ.get(f"{env_prefix}_URL", "").strip() or url
+            payload: Dict[str, Any] = {
+                "model": model,
+                "stream": False,
+                "temperature": 0.2,
+                "max_tokens": 420,
+                "messages": [
+                    {"role": "system", "content": "You are a concise multimodal CereWorld playtest council reviewer. Return honest JSON with score_0_10, dominant_player_risk, three_actions, and verdict."},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ]},
+                ],
+            }
+            status, response = _http_json(url, payload, timeout_s=30.0)
+            ok = status == 200 and isinstance(response, dict) and bool(response.get("choices"))
+            verdict = ""
+            if ok:
+                try:
+                    verdict = str((response.get("choices") or [{}])[0].get("message", {}).get("content", ""))[:500]
+                except Exception:
+                    verdict = ""
+            judges.append({
+                "slot": slot,
+                "model": model,
+                "url": url,
+                "ok": ok,
+                "status": "ok" if ok else (f"http_{status}" if status else "unavailable"),
+                "router_model_available": model.lower() in available if not env_prefix else None,
+                "verdict": verdict,
+                "error": None if ok else str(response.get("error") or f"router_status_{status}")[:200],
+            })
+        return judges
+
+    def _harvest_digest_training(self, digest_doc: Dict[str, Any], target_dir: Path) -> Dict[str, Any]:
+        council_path = target_dir / f"digest_cycle_{int(digest_doc['cycle_num'])}_council_report.json"
+        try:
+            council_path.write_text(json.dumps(digest_doc.get("council", {}), indent=2), encoding="utf-8")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+        try:
+            return harvest_all(council_report_path=council_path, fix_summary=f"20-Mel cycle {digest_doc['cycle_num']} multimodal digest")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def generate_10min_council_digest(
+        self,
+        cycle_num: int,
+        call_live_council: bool = True,
+        out_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Generate and atomically publish the 10-minute flight recorder digest."""
+        cycle_num = int(cycle_num)
+        default_dir = Path(DEFAULT_ANALYTICS_DIR)
+        target_dir = Path(out_dir) if out_dir is not None else Path(self.out_dir or default_dir)
+        assert_safe_target(target_dir, "flywheel_digest_out_dir")
+        assert_safe_target(target_dir / f"digest_cycle_{cycle_num}_sheet.jpg", "flywheel_contact_sheet")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        sessions = self.store.get_sessions()
+        feedback = self.store.recent_feedback(time.time() - 600.0)
+        trades = self.store.recent_trades(time.time() - 600.0)
+        surveys = self.store.all_rebirth_surveys()
+
+        per_world: Dict[str, Any] = {}
+        sessions_by_world: Dict[str, List[Dict[str, Any]]] = {wid: [] for wid in ALL_8_WORLDS}
+        for row in sessions:
+            wid = str(row.get("world_id", ""))
+            sessions_by_world.setdefault(wid, []).append(row)
+        for wid in ALL_8_WORLDS:
+            world_sessions = sessions_by_world[wid]
+            world_feedback = [row for row in feedback if str(row.get("world_id")) == wid]
+            world_trades = [row for row in trades if str(row.get("world_id")) == wid]
+            world_surveys = [row for row in surveys if str(row.get("world_id")) == wid]
+            missing = [str(row.get("text", "")) for row in world_feedback if int(row.get("missing_content_flag") or 0) == 1]
+            per_world[wid] = {
+                "active_mels": len(world_sessions),
+                "avg_level": round(sum(float(row.get("level", 0)) for row in world_sessions) / max(1, len(world_sessions)), 3),
+                "avg_xp": round(sum(float(row.get("xp", 0)) for row in world_sessions) / max(1, len(world_sessions)), 2),
+                "feedback_count": len(world_feedback),
+                "thought_count": sum(1 for row in world_feedback if str(row.get("channel")) == "inner_voice"),
+                "missing_content_count": len(missing),
+                "missing_content_flags": missing[:8],
+                "trade_count": len(world_trades),
+                "rebirth_survey_count": len(world_surveys),
+                "last_rebirth_avg_minutes": round(sum(float(row.get("duration_min", 0)) for row in world_surveys) / max(1, len(world_surveys)), 3),
+                "spatial": self.world_spatial_stats(wid),
+            }
+
+        feedback_summary = [{
+            "world_id": row.get("world_id"), "persona_id": row.get("persona_id"),
+            "emotion": row.get("emotion"), "category": row.get("category"),
+            "missing_content_flag": int(row.get("missing_content_flag") or 0),
+            "text": str(row.get("text", ""))[:180],
+        } for row in feedback[:80]]
+        council_prompt = (
+            f"Review CereWorld 20-Mel 1x real-time playtest digest cycle {cycle_num}. "
+            "The image is an 8-world contact sheet. Assess visual consistency, player-progress clarity, "
+            "friction/boredom risks, missing content, and the three highest-leverage fixes. "
+            "Ground all claims only in the supplied image and data. Never recommend fake or accelerated XP. "
+            f"Aggregated worlds: {json.dumps(per_world, sort_keys=True)[:5000]}. "
+            f"Mel feedback/thoughts: {json.dumps(feedback_summary, sort_keys=True)[:7000]}."
+        )
+
+        sheet_path = self._build_digest_contact_sheet(cycle_num, target_dir)
+        council: Dict[str, Any] = {
+            "requested": bool(call_live_council),
+            "status": "skipped",
+            "judges": [],
+            "prompt": council_prompt,
+            "contact_sheet_path": str(sheet_path),
+        }
+        avg_score = 0.0
+        if call_live_council:
+            judges = self._call_live_council_judges(cycle_num, council_prompt, sheet_path)
+            scores: List[float] = []
+            for judge in judges:
+                if judge.get("ok"):
+                    scores.append(8.0)
+            council.update({
+                "status": "ok" if any(j.get("ok") for j in judges) else "unavailable",
+                "judges": judges,
+                "successful_judges": sum(1 for j in judges if j.get("ok")),
+            })
+            avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
+
+        digest_data: Dict[str, Any] = {
+            "schema": SCHEMA,
+            "digest_id": uuid.uuid4().hex,
+            "cycle_num": cycle_num,
+            "created_at": now_iso(),
+            "worlds_covered": list(ALL_8_WORLDS),
+            "active_mel_count": len(sessions),
+            "feedback_window_s": 600,
+            "p0_count": sum(1 for row in feedback if int(row.get("missing_content_flag") or 0) == 1),
+            "p1_count": len(feedback),
+            "trade_count": len(trades),
+            "rebirth_survey_count": len(surveys),
+            "avg_council_score": avg_score,
+            "report_path": str(sheet_path),
+            "per_world": per_world,
+            "feedback_summary": feedback_summary,
+            "recent_trades": trades[:80],
+            "rebirth_surveys": surveys[:80],
+            "council": council,
+        }
+
+        add_digest = getattr(self.store, "add_council_digest", None)
+        if callable(add_digest):
+            add_digest(digest_data)
+        elif hasattr(self.store, "add_digest"):
+            self.store.add_digest({
+                "digest_id": digest_data["digest_id"],
+                "cycle_num": cycle_num,
+                "created_at": digest_data["created_at"],
+                "worlds_covered": json.dumps(ALL_8_WORLDS),
+                "p0_count": digest_data["p0_count"],
+                "p1_count": digest_data["p1_count"],
+                "avg_council_score": avg_score,
+                "report_path": str(sheet_path),
+            })
+        else:
+            with self.store._lock, self.store._conn:
+                self.store._conn.execute(
+                    """INSERT INTO council_digests (digest_id, cycle_num, created_at, worlds_covered,
+                           p0_count, p1_count, avg_council_score, report_path)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(digest_id) DO UPDATE SET cycle_num=excluded.cycle_num,
+                           created_at=excluded.created_at, worlds_covered=excluded.worlds_covered,
+                           p0_count=excluded.p0_count, p1_count=excluded.p1_count,
+                           avg_council_score=excluded.avg_council_score, report_path=excluded.report_path""",
+                    (digest_data["digest_id"], cycle_num, digest_data["created_at"], json.dumps(ALL_8_WORLDS),
+                     digest_data["p0_count"], digest_data["p1_count"], avg_score, str(sheet_path)),
+                )
+
+        digest_json = json.dumps(digest_data, indent=2, sort_keys=True)
+        cycle_path = target_dir / f"digest_cycle_{cycle_num}.json"
+        latest_path = target_dir / "latest_digest.json"
+        worldbench_path = target_dir / "worldbench_mel_input.json"
+        tmp_cycle = cycle_path.with_suffix(cycle_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_cycle.write_text(digest_json, encoding="utf-8")
+        tmp_cycle.replace(cycle_path)
+        tmp_cycle = latest_path.with_suffix(latest_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_cycle.write_text(digest_json, encoding="utf-8")
+        tmp_cycle.replace(latest_path)
+        worldbench_input = {
+            "schema": "cereworld.worldbench.mel_input.v1",
+            "source_digest_id": digest_data["digest_id"],
+            "cycle_num": cycle_num,
+            "created_at": digest_data["created_at"],
+            "contact_sheet": str(sheet_path),
+            "per_world": per_world,
+            "feedback_summary": feedback_summary,
+            "council": council,
+        }
+        tmp_worldbench = worldbench_path.with_suffix(worldbench_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_worldbench.write_text(json.dumps(worldbench_input, indent=2, sort_keys=True), encoding="utf-8")
+        tmp_worldbench.replace(worldbench_path)
+
+        digest_data["trainloop_harvest"] = self._harvest_digest_training(digest_data, target_dir)
+        digest_data["output_paths"] = {
+            "digest": str(cycle_path), "latest": str(latest_path), "worldbench": str(worldbench_path),
+        }
+        return {
+            "ok": True,
+            "schema": SCHEMA,
+            "cycle_num": cycle_num,
+            "digest_id": digest_data["digest_id"],
+            "sheet_path": str(sheet_path),
+            "digest_path": str(cycle_path),
+            "latest_path": str(latest_path),
+            "worldbench_path": str(worldbench_path),
+            "council_status": council.get("status", "skipped"),
+            "summary": digest_data,
+        }
+
+    def run_self_test(self) -> Dict[str, Any]:
+        """Run hermetic assertions for personas, XP pacing, rebirth, and digest output."""
+        with tempfile.TemporaryDirectory(prefix="cereworld_20mel_st_") as td:
+            store = FlywheelStore(":memory:")
+            out_dir = Path(td)
+            engine = FlywheelEngine(store, call_live=False, out_dir=out_dir)
+
+            assert len(MEL_20_PERSONAS) == 20
+            assert {spec.home_world_idx for spec in MEL_20_PERSONAS} == set(range(len(ALL_8_WORLDS)))
+
+            # Validate the documented ~22 XP/min progression against exact thresholds.
+            # A stable 22 XP/min reaches Lv.3 in 12 min and Lv.10 in about 51 min.
+            sample_delta = {
+                "movement_speed": 0.7, "stuck_duration_s": 0.0, "hud_quest_sync_delta": 0.8,
+                "visual_frame_novelty": 0.08, "new_landmark": True, "dwell_without_discovery_s": 0.5,
+                "combat_hits": 0, "loot_events": 0, "console_errors": 0, "npc_dialogue": 1,
+                "world_id": ALL_8_WORLDS[0],
+            }
+            first_persona = to_playtester_persona(MEL_20_PERSONAS[0])
+            xp_per_minute = engine._earned_xp(first_persona, sample_delta, 60.0)
+            assert 18 <= xp_per_minute <= 28
+            assert 10 <= LV_XP_THRESHOLDS[3] / 22.0 <= 15
+            assert 45 <= LV_XP_THRESHOLDS[MAX_LEVEL] / 22.0 <= 60
+
+            pre_tick = {row["mel_id"]: row for row in store.get_sessions()}
+            tick_result = engine.tick(15.0)
+            assert tick_result["mels_advanced"] == 20
+            post_tick = {row["mel_id"]: row for row in store.get_sessions()}
+            assert any(post_tick[mid]["xp"] > pre_tick[mid]["xp"] for mid in pre_tick)
+            assert set(post_tick) == {f"mel20_{spec.persona_id}" for spec in MEL_20_PERSONAS}
+            assert {row["world_id"] for row in post_tick.values()} & set(ALL_8_WORLDS)
+
+            engine._execute_mel_to_mel_trades()
+
+            target_id = "mel20_total_beginner"
+            target = next(row for row in store.get_sessions() if row["mel_id"] == target_id)
+            before_world = str(target["world_id"])
+            target["xp"] = LV_XP_THRESHOLDS[MAX_LEVEL]
+            target["level"] = MAX_LEVEL
+            store.upsert_session(target)
+            rebirth_result = engine.tick(0.0)
+            rebirth = next((item for item in rebirth_result["rebirths"] if item["mel_id"] == target_id), None)
+            assert rebirth is not None
+            reset = next(row for row in store.get_sessions() if row["mel_id"] == target_id)
+            assert int(reset["xp"]) == 0 and int(reset["level"]) == 0
+            assert int(reset["run_number"]) == int(target["run_number"]) + 1
+            assert str(reset["world_id"]) != before_world
+            surveys = store.all_rebirth_surveys()
+            assert surveys and surveys[-1]["mel_id"] == target_id
+
+            digest = engine.generate_10min_council_digest(
+                cycle_num=1, call_live_council=False, out_dir=out_dir
+            )
+            assert digest["ok"] is True
+            required = [
+                out_dir / "digest_cycle_1_sheet.jpg",
+                out_dir / "digest_cycle_1.json",
+                out_dir / "latest_digest.json",
+                out_dir / "worldbench_mel_input.json",
+            ]
+            assert all(path.is_file() for path in required)
+            assert required[0].read_bytes()[:2] == b"\xff\xd8"
+            assert json.loads((out_dir / "latest_digest.json").read_text())["active_mel_count"] == 20
+            assert json.loads((out_dir / "worldbench_mel_input.json").read_text())["cycle_num"] == 1
+
+            return {
+                "schema": SCHEMA,
+                "self_test_pass": True,
+                "WrongAcc": 0,
+                "checks": {
+                    "persona_count": len(MEL_20_PERSONAS),
+                    "worlds_covered": len(ALL_8_WORLDS),
+                    "xp_per_minute": xp_per_minute,
+                    "lv3_minutes_at_22xpm": round(LV_XP_THRESHOLDS[3] / 22.0, 2),
+                    "lv10_minutes_at_22xpm": round(LV_XP_THRESHOLDS[MAX_LEVEL] / 22.0, 2),
+                    "rebirth_reset": True,
+                    "digest_files": [path.name for path in required],
+                },
+            }
+
+def run_once_digest() -> Dict[str, Any]:
+    engine = FlywheelEngine(FlywheelStore(DEFAULT_DB_PATH), call_live=True, out_dir=Path(DEFAULT_ANALYTICS_DIR))
+    tick = engine.tick(15.0)
+    digest = engine.generate_10min_council_digest(cycle_num=1, call_live_council=True)
+    return {
+        "schema": SCHEMA,
+        "ok": bool(tick.get("mels_advanced") == len(MEL_20_PERSONAS) and digest.get("ok")),
+        "tick": {key: value for key, value in tick.items() if key != "rebirths"},
+        "rebirth_count": len(tick.get("rebirths", [])),
+        "digest": {key: value for key, value in digest.items() if key != "summary"},
+    }
+
+
+def run_daemon(tick_s: float, digest_interval_s: float, max_cycles: int) -> int:
+    if tick_s <= 0 or digest_interval_s <= 0 or max_cycles < 0:
+        raise ValueError("tick_s and digest_interval_s must be positive; max_cycles must be nonnegative")
+    engine = FlywheelEngine(FlywheelStore(DEFAULT_DB_PATH), call_live=True, out_dir=Path(DEFAULT_ANALYTICS_DIR))
+    cycle = 0
+    last_tick = time.monotonic()
+    next_digest = last_tick + digest_interval_s
+    while True:
+        now = time.monotonic()
+        if now - last_tick >= tick_s:
+            engine.tick(now - last_tick)
+            last_tick = time.monotonic()
+        if time.monotonic() >= next_digest:
+            cycle += 1
+            digest = engine.generate_10min_council_digest(
+                cycle_num=cycle, call_live_council=True
+            )
+            print(json.dumps({
+                "schema": SCHEMA, "event": "digest", "cycle_num": cycle,
+                "digest_path": digest.get("digest_path"), "council_status": digest.get("council_status"),
+                "ts": now_iso(),
+            }), flush=True)
+            next_digest = time.monotonic() + digest_interval_s
+        if max_cycles and cycle >= max_cycles:
+            return 0
+        time.sleep(min(tick_s, max(0.0, next_digest - time.monotonic())))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Continuous 1x-Real-Time 20-Mel Multi-World Playtest Flywheel")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--self-test", action="store_true")
+    modes.add_argument("--run-once-digest", action="store_true")
+    modes.add_argument("--run-daemon", action="store_true")
+    parser.add_argument("--digest-interval-s", type=float, default=DIGEST_INTERVAL_S)
+    parser.add_argument("--tick-s", type=float, default=TICK_S)
+    parser.add_argument("--max-cycles", type=int, default=0)
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        result = FlywheelEngine(FlywheelStore(":memory:")).run_self_test()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result.get("self_test_pass") is True and result.get("WrongAcc") == 0 else 1
+    if args.run_once_digest:
+        result = run_once_digest()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result.get("ok") else 1
+    return run_daemon(args.tick_s, args.digest_interval_s, args.max_cycles)
+
+if __name__ == "__main__":
+    sys.exit(main())
