@@ -8853,6 +8853,29 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"presence/status: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/cyber/media":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_cyber_living_media import get_cyber_media_snapshot  # type: ignore[import-not-found]
+                    _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _weather = _q.get("weather", ["clear"])[0]
+                    _headline = _q.get("headline", [None])[0]
+                    _out = {"ok": True, "cyber_media": get_cyber_media_snapshot(weather=_weather, headline=_headline)}
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cyber/media: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/founders/campus":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_founders_campus import FoundersCampusStore  # type: ignore[import-not-found]
+                    store = FoundersCampusStore()
+                    try:
+                        snap = store.get_campus_snapshot()
+                    finally:
+                        store.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "campus": snap}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"founders/campus: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -9734,6 +9757,120 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "routed": _result}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"polyglot/route: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/cyber/radio/tune":
+                if length > 1_048_576:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_cyber_living_media import SpatialRadioNetwork  # type: ignore[import-not-found]
+                    radios = SpatialRadioNetwork()
+                    tuned = radios.tune_station(
+                        radio_id=str(data.get("radio_id", "ramen_boombox")),
+                        station_id=str(data.get("station_id", "synthwave_fm_104")),
+                    )
+                    dj = radios.generate_ai_dj_line(
+                        weather=str(data.get("weather", "clear")),
+                        recent_event=str(data.get("recent_event", "")),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "tuned": tuned, "ai_dj_line": dj}).encode("utf-8"))
+                except (KeyError, ValueError) as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"radio/tune: {exc}"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"radio/tune: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/founders/conference":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_founders_campus import FoundersCampusStore  # type: ignore[import-not-found]
+                    store = FoundersCampusStore()
+                    try:
+                        action = str(data.get("action", "snapshot")).strip().lower()
+                        if action == "join":
+                            res = store.join_participant(
+                                str(data.get("participant_id", "")),
+                                str(data.get("display_name", "")),
+                                role=str(data.get("role", "founder")),
+                                preferred_lang=str(data.get("preferred_lang", "en")),
+                                pos=data.get("pos", [0.0, 0.0, 0.0]),
+                                zone_id=str(data.get("zone_id", "matrix_construct_lobby")),
+                                is_on_stage=bool(data.get("is_on_stage", False)),
+                                has_video=bool(data.get("has_video", True)),
+                                has_screen_share=bool(data.get("has_screen_share", False)),
+                            )
+                        elif action == "start_pitch":
+                            res = store.start_demo_day_pitch(
+                                str(data.get("founder_id", "")),
+                                str(data.get("startup_name", "")),
+                                pitch_duration_s=int(data.get("pitch_duration_s", 180)),
+                                screen_share_active=bool(data.get("screen_share_active", True)),
+                            )
+                        elif action == "reaction":
+                            try:
+                                res = store.post_reaction(
+                                    str(data.get("participant_id", "")),
+                                    str(data.get("kind", "clap")),
+                                )
+                            except ValueError as exc:
+                                self._send(400, "application/json", json.dumps({"error": f"reaction: {exc}"}).encode("utf-8"))
+                                return
+                        elif action == "chat":
+                            res = store.send_room_chat(
+                                str(data.get("participant_id", "")),
+                                str(data.get("zone_id", "matrix_construct_lobby")),
+                                str(data.get("message", "")),
+                                source_lang=str(data.get("source_lang", "en")),
+                            )
+                        elif action == "investor_card":
+                            res = store.drop_investor_card(
+                                str(data.get("investor_id", "")),
+                                str(data.get("founder_id", "")),
+                                str(data.get("note", "")),
+                                check_size_tier=str(data.get("check_size_tier", "seed_500k_2m")),
+                            )
+                        elif action == "mentor_notes":
+                            res = store.save_mentor_notes(
+                                str(data.get("pod_id", "")),
+                                str(data.get("mentor_id", "")),
+                                str(data.get("founder_id", "")),
+                                str(data.get("summary", "")),
+                                data.get("action_items", []),
+                            )
+                        elif action == "snapshot":
+                            res = store.get_campus_snapshot()
+                        else:
+                            self._send(400, "application/json", json.dumps({"ok": False, "error": f"unknown action: {action}"}).encode("utf-8"))
+                            return
+                        snap = store.get_campus_snapshot()
+                    finally:
+                        store.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "result": res, "snapshot": snap}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"founders/conference: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):

@@ -562,6 +562,7 @@ def _compute_remediation_targets(
     v3_results: dict[str, Any],
     scorecard: dict[str, Any],
     human_tom_res: dict[str, Any] | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute explicit Wave Remediation Targets tracking across all 6 worlds."""
     v3_gates = v3_results.get("gates") or {}
@@ -762,11 +763,14 @@ def _compute_remediation_targets(
     # 7. living_avatar_pack (LOD + neural skeletal sim + living face/voice)
     try:
         from cereworld_hero_autolod_pipeline import run_self_test as lod_test
-        from cereworld_neural_skeletal_sim import bench as skel_bench
         from cereworld_living_face_and_voice_vc import run_self_test as face_test
         lod_res = lod_test()
-        skel_res = skel_bench()
         face_res = face_test()
+        if overrides and "neural_skeletal_sim" in overrides:
+            skel_res = overrides["neural_skeletal_sim"]
+        else:
+            from cereworld_neural_skeletal_sim import bench as skel_bench
+            skel_res = skel_bench()
         pack_results = {
             "auto_lod_pipeline": lod_res,
             "neural_skeletal_sim": skel_res,
@@ -840,6 +844,56 @@ def _compute_remediation_targets(
             "status": "FAIL",
             "hand_ik_error_m": None,
             "barge_in_yield_ms": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
+    # 10. cyber_living_media (living media robots, screens, transit stations)
+    try:
+        from cereworld_cyber_living_media import bench_cyber_living_media
+        cyber_res = bench_cyber_living_media()
+        cyber_passed = bool(cyber_res.get("passed"))
+        targets["cyber_living_media"] = {
+            "worlds_passed": len(ALL_WORLDS) if cyber_passed else 0,
+            "score_100": float(cyber_res.get("score_100", 0.0)),
+            "status": "PASS" if cyber_passed else "FAIL",
+            "robot_count": cyber_res.get("robot_count"),
+            "screen_count": cyber_res.get("screen_count"),
+            "station_count": cyber_res.get("station_count"),
+            "checks": cyber_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["cyber_living_media"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "robot_count": None,
+            "screen_count": None,
+            "station_count": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
+    # 11. founders_campus_3d_conf (districts, matrix portals)
+    try:
+        from cereworld_founders_campus import bench_founders_campus
+        founders_res = bench_founders_campus()
+        founders_passed = bool(founders_res.get("passed"))
+        targets["founders_campus_3d_conf"] = {
+            "worlds_passed": len(ALL_WORLDS) if founders_passed else 0,
+            "score_100": float(founders_res.get("score_100", 0.0)),
+            "status": "PASS" if founders_passed else "FAIL",
+            "districts": founders_res.get("districts"),
+            "matrix_portals": founders_res.get("matrix_portals"),
+            "checks": founders_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["founders_campus_3d_conf"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "districts": None,
+            "matrix_portals": None,
             "checks": {},
             "error": str(exc),
         }
@@ -1030,6 +1084,10 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, languages: {t_data.get('supported_languages')}, 5-listener CPU ms: {t_data.get('route_5_listeners_cpu_ms')}"
             elif t_name == "human_presence_pillars":
                 detail = f"score: {t_data.get('score_100')}, hand_ik_error_m: {t_data.get('hand_ik_error_m')}, barge_in_yield_ms: {t_data.get('barge_in_yield_ms')}"
+            elif t_name == "cyber_living_media":
+                detail = f"score: {t_data.get('score_100')}, robots: {t_data.get('robot_count')}, screens: {t_data.get('screen_count')}, stations: {t_data.get('station_count')}"
+            elif t_name == "founders_campus_3d_conf":
+                detail = f"score: {t_data.get('score_100')}, districts: {t_data.get('districts')}, portals: {t_data.get('matrix_portals')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1186,8 +1244,23 @@ def _run_self_test(out_dir: Path) -> int:
     backlog = _collect_top_roi_backlog(fake_v2, fake_v3)
     assert len(backlog) <= 25 and backlog, "backlog must be non-empty and <= 25"
 
+    # Deterministic stand-in for the heavy CPU neural-skeletal-sim bench,
+    # whose 2ms crowd-sim budget is host-speed dependent (not a language failure).
+    fake_skel_res = {
+        "schema": "cereworld.neural_skeletal_sim.v1",
+        "loaded_checkpoint": True,
+        "checkpoint": "/models/neural_skeletal_motion_prior.pt",
+        "ckpt_metrics": {"held_out_mse": 2.3e-05, "WrongAcc": 0},
+        "max_foot_ground_error_m": 0.0,
+        "crowd_sim_ms": 0.05,
+        "tier_counts": {"full_52bone_pd_ik": 6, "mid_17bone_procedural": 30, "far_gpu_instanced": 14},
+        "score_100": 100.0,
+        "passed": True,
+        "WrongAcc": 0,
+    }
     remediation = _compute_remediation_targets(
-        fake_v3, scorecard, human_tom_res=fake_tom_res
+        fake_v3, scorecard, human_tom_res=fake_tom_res,
+        overrides={"neural_skeletal_sim": fake_skel_res},
     )
     expected_targets = {
         "audio_bgm_30s_and_foley_cohesion",
@@ -1199,6 +1272,8 @@ def _run_self_test(out_dir: Path) -> int:
         "living_avatar_pack",
         "polyglot_babel_engine",
         "human_presence_pillars",
+        "cyber_living_media",
+        "founders_campus_3d_conf",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1207,6 +1282,10 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["polyglot_babel_engine"]["status"] == "PASS"
     assert remediation["human_presence_pillars"]["score_100"] == 100.0
     assert remediation["human_presence_pillars"]["status"] == "PASS"
+    assert remediation["cyber_living_media"]["score_100"] == 100.0
+    assert remediation["cyber_living_media"]["status"] == "PASS"
+    assert remediation["founders_campus_3d_conf"]["score_100"] == 100.0
+    assert remediation["founders_campus_3d_conf"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,

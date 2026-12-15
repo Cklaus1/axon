@@ -113,7 +113,8 @@ const BIOME_COMBAT_LOCALIZATION = {
   zen_sanctuary: { enemy: 'Corrupted Stone Tengu', boss: 'Eclipse Shrine Guardian', loot: 'jade_lotus_seal' },
   sunset_speedway: { enemy: 'Apex Phantom Racer', boss: 'Solaris Grand Champion', loot: 'nitro_turbine_chip' },
   sunken_catacombs: { enemy: 'Abyssal Crypt Warden', boss: 'Drowned Leviathan Lich', loot: 'sunken_relic_sigil' },
-  taste_arena: { enemy: 'Gilded Arena Sentinel', boss: 'Grand Arbiter Prime', loot: 'champion_laurel_crest' }
+  taste_arena: { enemy: 'Gilded Arena Sentinel', boss: 'Grand Arbiter Prime', loot: 'champion_laurel_crest' },
+  founders_campus: { enemy: 'Pitch Skeptic Bot', boss: 'Series-A Term-Sheet Titan', loot: 'venture_term_sheet' }
 };
 
 // Dynamic Camera Feel, Combat Juice & Live Compass Feed
@@ -172,13 +173,15 @@ const WORLD_HERO_ROSTER = {
   sunset_speedway:     { hero: "/v1/media/files/apex_racer_hero.glb",  showGuide: false, showFantasyNpcs: false, showSword: false },
   sunken_catacombs:    { hero: "/v1/media/files/vesper_warden_hero.glb", showGuide: false, showFantasyNpcs: false, showSword: false },
   taste_arena:         { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
+  founders_campus:     { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
 };
 const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergate_frontier;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : (_initWorldId === 'neon_harbor' ? 0x081024 : (_initWorldId === 'sunken_catacombs' ? 0x0c0814 : 0x1e2b3c))), 0.0068);
+scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : (_initWorldId === 'neon_harbor' ? 0x081024 : (_initWorldId === 'sunken_catacombs' ? 0x0c0814 : (_initWorldId === 'founders_campus' ? 0xbfdbfe : 0x1e2b3c)))), 0.0068);
 if (_initWorldId === 'neon_harbor')  { scene.background = new THREE.Color(0x060a18); scene.fog = new THREE.FogExp2(0x081024, 0.0045); }
 if (_initWorldId === 'sunken_catacombs') { scene.background = new THREE.Color(0x07050a); scene.fog = new THREE.FogExp2(0x0c0814, 0.0062); }
+if (_initWorldId === 'founders_campus') { scene.background = new THREE.Color(0x93c5fd); scene.fog = new THREE.FogExp2(0xbfdbfe, 0.0028); }
 
 const camera = new THREE.PerspectiveCamera(48, window.innerWidth / Math.max(1, window.innerHeight), 0.15, 1600);
 camera.position.set(0, 5.2, 13.5);
@@ -9430,6 +9433,426 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx_la = _base_js.rfind(_marker_gm)
     if _idx_la != -1:
         _base_js = _base_js[:_idx_la] + _living_avatar_hook + _base_js[_idx_la:]
+    _cyber_and_founders_hook = r"""
+// ─── Living Cyber Pack (window.__cereCyberMedia) & World #7 Founders Campus 3D Conference (window.__cereFoundersConf) ───
+(function(){
+  var wid = (typeof _initWorldId === 'string' && _initWorldId) ? _initWorldId : 'aethergate_frontier';
+
+  // ==================== 1. Living Cyber Pack (Robots, Working TVs, Spatial Radios) ====================
+  if (!window.__cereCyberMedia) {
+    var _cm = {
+      loaded: false,
+      headline: 'NEON HARBOR LIVE: Demo Day streaming at Venture City — Synthwave FM 104 on air.',
+      activeStation: 'synthwave_fm_104',
+      robotCount: 0,
+      screenCount: 0,
+      tvCanvas: null,
+      tvCtx: null,
+      tvTex: null,
+      group: null,
+      lastSnapshot: null
+    };
+
+    function _drawTvCanvas(text, station){
+      if (!_cm.tvCtx || !_cm.tvCanvas) return;
+      var ctx = _cm.tvCtx;
+      ctx.fillStyle = '#071124';
+      ctx.fillRect(0, 0, 512, 256);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(6, 6, 500, 244);
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = 'bold 20px monospace';
+      ctx.fillText('CEREWORLD LIVE TV  //  ' + String(station || _cm.activeStation).toUpperCase(), 20, 42);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 24px sans-serif';
+      var msg = String(text || _cm.headline).slice(0, 64);
+      ctx.fillText(msg.slice(0, 32), 20, 120);
+      if (msg.length > 32) { ctx.fillText(msg.slice(32), 20, 156); }
+      ctx.fillStyle = '#34d399';
+      ctx.font = '16px monospace';
+      ctx.fillText('SPATIAL RADIO ONLINE  |  ROBOT FLEET ACTIVE', 20, 224);
+      if (_cm.tvTex) { _cm.tvTex.needsUpdate = true; }
+    }
+
+    function _spawnCyberProps(){
+      if (wid !== 'neon_harbor' && wid !== 'founders_campus') return;
+      try {
+        if (typeof THREE === 'undefined' || typeof scene === 'undefined' || !scene) return;
+        var grp = new THREE.Group();
+        grp.name = 'CereCyberMediaGroup';
+        // Working Diegetic TV Jumbotron (CanvasTexture)
+        var cvs = document.createElement('canvas');
+        cvs.width = 512; cvs.height = 256;
+        _cm.tvCanvas = cvs;
+        _cm.tvCtx = cvs.getContext('2d');
+        _cm.tvTex = new THREE.CanvasTexture(cvs);
+        _drawTvCanvas(_cm.headline, _cm.activeStation);
+        var tvMat = new THREE.MeshBasicMaterial({ map: _cm.tvTex });
+        var tvMesh = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 3.6), tvMat);
+        tvMesh.name = 'CyberDiegeticTV_Main';
+        tvMesh.position.set(wid === 'founders_campus' ? 14.0 : 0.0, 6.2, wid === 'founders_campus' ? -14.0 : -14.0);
+        grp.add(tvMesh);
+        _cm.screenCount = 1;
+
+        // Lightweight Cyber Service Robots (barista, sweeper, hover-drone)
+        var botCoords = [[-5.0, 0.9, -3.5], [6.5, 0.9, -5.0], [-9.0, 2.6, 2.0]];
+        var bodyMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.25 });
+        var visorMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+        for (var i = 0; i < botCoords.length; i++) {
+          var bg = new THREE.Group();
+          bg.name = 'CyberRobot_' + i;
+          var body = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 1.1, 14), bodyMat);
+          var visor = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.14, 0.22), visorMat);
+          visor.position.set(0, 0.28, 0.26);
+          bg.add(body); bg.add(visor);
+          bg.position.set(botCoords[i][0], botCoords[i][1], botCoords[i][2]);
+          grp.add(bg);
+        }
+        _cm.robotCount = botCoords.length;
+        scene.add(grp);
+        _cm.group = grp;
+      } catch(e){}
+    }
+
+    async function loadMedia(weather){
+      try {
+        var r = await fetch('/v1/cereworld/cyber/media?weather=' + encodeURIComponent(String(weather || 'clear')));
+        if (r.ok) {
+          var d = await r.json();
+          _cm.lastSnapshot = d.cyber_media || null;
+          _cm.loaded = true;
+          if (_cm.lastSnapshot && _cm.lastSnapshot.tv_network && _cm.lastSnapshot.tv_network.live_headline) {
+            _cm.headline = _cm.lastSnapshot.tv_network.live_headline;
+            _drawTvCanvas(_cm.headline, _cm.activeStation);
+          }
+          return _cm.lastSnapshot;
+        }
+      } catch(e){}
+      return null;
+    }
+
+    async function tuneRadio(radioId, stationId, weather){
+      _cm.activeStation = String(stationId || 'synthwave_fm_104');
+      _drawTvCanvas(_cm.headline, _cm.activeStation);
+      try {
+        var r = await fetch('/v1/cereworld/cyber/radio/tune', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            radio_id: String(radioId || 'ramen_boombox'),
+            station_id: _cm.activeStation,
+            weather: String(weather || 'clear'),
+            recent_event: _cm.headline
+          })
+        });
+        if (r.ok) { return await r.json(); }
+      } catch(e){}
+      return { ok: false, station_id: _cm.activeStation };
+    }
+
+    function pushHeadline(text){
+      _cm.headline = String(text || _cm.headline);
+      _drawTvCanvas(_cm.headline, _cm.activeStation);
+      return { ok: true, headline: _cm.headline };
+    }
+
+    _spawnCyberProps();
+    window.__cereCyberMedia = {
+      loadMedia: loadMedia,
+      tuneRadio: tuneRadio,
+      pushHeadline: pushHeadline,
+      getStatus: function(){
+        return {
+          worldId: wid,
+          loaded: _cm.loaded,
+          headline: _cm.headline,
+          activeStation: _cm.activeStation,
+          robotCount: _cm.robotCount,
+          screenCount: _cm.screenCount
+        };
+      }
+    };
+  }
+
+  // ==================== 2. World #7 Founders Campus (Venture City) + Inverted Zoom/Teams 3D Conference ====================
+  if (!window.__cereFoundersConf) {
+    var _fc = {
+      open: false,
+      drawer: null,
+      participantId: 'founder_local',
+      displayName: 'Founder',
+      role: 'founder',
+      zoneId: 'demo_day_auditorium',
+      preferredLang: 'en',
+      screenShareActive: false,
+      screenStream: null,
+      cameraActive: false,
+      cameraStream: null,
+      pitchScreenMesh: null,
+      pitchCanvas: null,
+      pitchCtx: null,
+      pitchTex: null,
+      districtsBuilt: 0,
+      portalCount: 6,
+      lastSnapshot: null
+    };
+
+    function _drawPitchFallback(title){
+      if (!_fc.pitchCtx || !_fc.pitchCanvas) return;
+      var ctx = _fc.pitchCtx;
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, 1024, 512);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(10, 10, 1004, 492);
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = 'bold 34px sans-serif';
+      ctx.fillText('VENTURE CITY  //  DEMO DAY AUDITORIUM', 48, 92);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 52px sans-serif';
+      ctx.fillText(String(title || 'Live 3D Pitch Stage — Ready for Screen Share').slice(0, 42), 48, 250);
+      ctx.fillStyle = '#34d399';
+      ctx.font = '26px monospace';
+      ctx.fillText('Polyglot Babel-Fish: 30 Languages  |  Spatial Proximity Audio Active', 48, 420);
+      if (_fc.pitchTex) { _fc.pitchTex.needsUpdate = true; }
+    }
+
+    function _buildFoundersCampusScene(){
+      if (wid !== 'founders_campus') return;
+      try {
+        if (typeof THREE === 'undefined' || typeof scene === 'undefined' || !scene) return;
+        var grp = new THREE.Group();
+        grp.name = 'FoundersCampusArchitecture';
+
+        // 1. Giant 12m x 6.5m Demo Day Auditorium Pitch Screen
+        var pCvs = document.createElement('canvas');
+        pCvs.width = 1024; pCvs.height = 512;
+        _fc.pitchCanvas = pCvs;
+        _fc.pitchCtx = pCvs.getContext('2d');
+        _fc.pitchTex = new THREE.CanvasTexture(pCvs);
+        _drawPitchFallback('CereWorld Venture City Demo Day');
+        var screenMesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(12.0, 6.5),
+          new THREE.MeshBasicMaterial({ map: _fc.pitchTex, side: THREE.DoubleSide })
+        );
+        screenMesh.name = 'DemoDayPitchScreen';
+        screenMesh.position.set(0.0, 4.2, -32.0);
+        grp.add(screenMesh);
+        _fc.pitchScreenMesh = screenMesh;
+
+        // 2. 4 Glass Founder Studio Pavilions
+        var glassMat = new THREE.MeshStandardMaterial({ color: 0xbae6fd, transparent: true, opacity: 0.32, metalness: 0.2, roughness: 0.12 });
+        var studioCoords = [[-18, 2.2, -6], [-18, 2.2, 8], [18, 2.2, -6], [18, 2.2, 8]];
+        for (var si = 0; si < studioCoords.length; si++) {
+          var box = new THREE.Mesh(new THREE.BoxGeometry(7.0, 4.4, 7.0), glassMat);
+          box.name = 'FounderStudio_' + si;
+          box.position.set(studioCoords[si][0], studioCoords[si][1], studioCoords[si][2]);
+          grp.add(box);
+        }
+
+        // 3. 3 Soundproof Glass Mentor Pods
+        var podMat = new THREE.MeshStandardMaterial({ color: 0x6ee7b7, transparent: true, opacity: 0.28, metalness: 0.15, roughness: 0.1 });
+        var podCoords = [[-8, 1.7, 14], [0, 1.7, 14], [8, 1.7, 14]];
+        for (var pi = 0; pi < podCoords.length; pi++) {
+          var pod = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 3.4, 20), podMat);
+          pod.name = 'SoundproofMentorPod_' + pi;
+          pod.position.set(podCoords[pi][0], podCoords[pi][1], podCoords[pi][2]);
+          grp.add(pod);
+        }
+
+        // 4. 6 Emerald Matrix Construct Return Portals
+        var portalMat = new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.45, side: THREE.DoubleSide });
+        var portalX = [-6.0, -3.6, -1.2, 1.2, 3.6, 6.0];
+        for (var mi = 0; mi < portalX.length; mi++) {
+          var arch = new THREE.Mesh(new THREE.RingGeometry(0.9, 1.25, 24), portalMat);
+          arch.name = 'MatrixConstructPortal_' + mi;
+          arch.position.set(portalX[mi], 1.6, -3.5);
+          grp.add(arch);
+        }
+
+        scene.add(grp);
+        _fc.districtsBuilt = 5;
+      } catch(e){}
+    }
+
+    function _ensureDrawer(){
+      if (_fc.drawer) return _fc.drawer;
+      var el = document.createElement('div');
+      el.id = 'cereFoundersConfOverlay';
+      el.style.cssText = 'display:none;position:fixed;right:16px;bottom:16px;width:360px;max-height:70vh;overflow:auto;z-index:9500;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.45);border-radius:14px;padding:12px;color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,0.45);';
+      el.innerHTML = ''
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+        + '  <strong style="color:#38bdf8;font-size:13px;">Venture City 3D Conference</strong>'
+        + '  <button onclick="window.__cereFoundersConf.closeConference()" style="background:none;border:none;color:#94a3b8;font-size:16px;cursor:pointer;">&times;</button>'
+        + '</div>'
+        + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">'
+        + '  <button onclick="window.__cereFoundersConf.startScreenShare()" style="padding:4px 8px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.15);color:#e0f2fe;font-size:11px;cursor:pointer;">Share Screen to 3D Stage</button>'
+        + '  <button onclick="window.__cereFoundersConf.startCameraTile()" style="padding:4px 8px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.15);color:#d1fae5;font-size:11px;cursor:pointer;">Camera PiP</button>'
+        + '  <button onclick="window.__cereFoundersConf.sendReaction(\'clap\')" style="padding:4px 8px;border-radius:6px;border:1px solid #fbbf24;background:rgba(251,191,36,0.12);color:#fef3c7;font-size:11px;cursor:pointer;">Clap</button>'
+        + '  <button onclick="window.__cereFoundersConf.sendReaction(\'raise_hand\')" style="padding:4px 8px;border-radius:6px;border:1px solid #a78bfa;background:rgba(167,139,250,0.12);color:#ede9fe;font-size:11px;cursor:pointer;">Raise Hand</button>'
+        + '</div>'
+        + '<div id="cereFoundersPipBox" style="margin-bottom:8px;"></div>'
+        + '<div id="cereFoundersChatFeed" style="font-size:11px;color:#cbd5e1;max-height:140px;overflow:auto;padding:6px;background:rgba(2,6,23,0.6);border-radius:8px;">Ready for Demo Day & spatial room chat.</div>';
+      document.body.appendChild(el);
+      _fc.drawer = el;
+      return el;
+    }
+
+    async function _postConf(payload){
+      try {
+        var r = await fetch('/v1/cereworld/founders/conference', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (r.ok) {
+          var d = await r.json();
+          if (d && d.snapshot) { _fc.lastSnapshot = d.snapshot; }
+          return d;
+        }
+      } catch(e){}
+      return { ok: false };
+    }
+
+    async function startScreenShare(){
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        return { ok: false, error: 'display_media_unavailable' };
+      }
+      try {
+        var stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        var video = document.createElement('video');
+        video.srcObject = stream; video.muted = true; video.playsInline = true;
+        await video.play();
+        if (_fc.pitchScreenMesh && typeof THREE !== 'undefined') {
+          var vTex = new THREE.VideoTexture(video);
+          _fc.pitchScreenMesh.material.map = vTex;
+          _fc.pitchScreenMesh.material.needsUpdate = true;
+        }
+        _fc.screenStream = stream;
+        _fc.screenShareActive = true;
+        return { ok: true, screenShareActive: true };
+      } catch(e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+
+    async function startCameraTile(){
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        return { ok: false, error: 'camera_unavailable' };
+      }
+      try {
+        var stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 180 }, audio: false });
+        var video = document.createElement('video');
+        video.srcObject = stream; video.muted = true; video.playsInline = true;
+        video.style.cssText = 'width:100%;border-radius:8px;border:1px solid rgba(52,211,153,0.4);';
+        await video.play();
+        var box = document.getElementById('cereFoundersPipBox');
+        if (box) { box.innerHTML = ''; box.appendChild(video); }
+        _fc.cameraStream = stream;
+        _fc.cameraActive = true;
+        return { ok: true, cameraActive: true };
+      } catch(e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      }
+    }
+
+    function openConference(){
+      var d = _ensureDrawer();
+      d.style.display = 'block';
+      _fc.open = true;
+      return { ok: true, open: true };
+    }
+
+    function closeConference(){
+      if (_fc.drawer) { _fc.drawer.style.display = 'none'; }
+      _fc.open = false;
+      return { ok: true, open: false };
+    }
+
+    _buildFoundersCampusScene();
+    window.__cereFoundersConf = {
+      openConference: openConference,
+      closeConference: closeConference,
+      startScreenShare: startScreenShare,
+      startCameraTile: startCameraTile,
+      joinSession: function(participantId, displayName, role, preferredLang, zoneId){
+        _fc.participantId = String(participantId || _fc.participantId);
+        _fc.displayName = String(displayName || _fc.displayName);
+        _fc.role = String(role || 'founder');
+        _fc.preferredLang = String(preferredLang || 'en');
+        _fc.zoneId = String(zoneId || 'demo_day_auditorium');
+        return _postConf({
+          action: 'join',
+          participant_id: _fc.participantId,
+          display_name: _fc.displayName,
+          role: _fc.role,
+          preferred_lang: _fc.preferredLang,
+          zone_id: _fc.zoneId,
+          has_video: _fc.cameraActive,
+          has_screen_share: _fc.screenShareActive
+        });
+      },
+      startPitch: function(startupName, pitchDurationS){
+        _drawPitchFallback(String(startupName || 'Live Startup Pitch'));
+        return _postConf({
+          action: 'start_pitch',
+          founder_id: _fc.participantId,
+          startup_name: String(startupName || 'CereWorld Startup'),
+          pitch_duration_s: Number(pitchDurationS) || 180,
+          screen_share_active: _fc.screenShareActive
+        });
+      },
+      sendReaction: function(kind){
+        return _postConf({ action: 'reaction', participant_id: _fc.participantId, kind: String(kind || 'clap') });
+      },
+      sendChat: function(message){
+        return _postConf({
+          action: 'chat',
+          participant_id: _fc.participantId,
+          zone_id: _fc.zoneId,
+          message: String(message || ''),
+          source_lang: _fc.preferredLang
+        });
+      },
+      dropInvestorCard: function(founderId, note, checkSizeTier){
+        return _postConf({
+          action: 'investor_card',
+          investor_id: _fc.participantId,
+          founder_id: String(founderId || 'founder_a'),
+          note: String(note || 'Great pitch!'),
+          check_size_tier: String(checkSizeTier || 'seed_500k_2m')
+        });
+      },
+      saveMentorNotes: function(podId, founderId, summary, actionItems){
+        return _postConf({
+          action: 'mentor_notes',
+          pod_id: String(podId || 'pod_north'),
+          mentor_id: _fc.participantId,
+          founder_id: String(founderId || 'founder_a'),
+          summary: String(summary || ''),
+          action_items: Array.isArray(actionItems) ? actionItems : []
+        });
+      },
+      getStatus: function(){
+        return {
+          worldId: wid,
+          conferenceOpen: _fc.open,
+          screenShareActive: _fc.screenShareActive,
+          cameraActive: _fc.cameraActive,
+          districtsBuilt: _fc.districtsBuilt,
+          portalCount: _fc.portalCount,
+          zoneId: _fc.zoneId,
+          preferredLang: _fc.preferredLang
+        };
+      }
+    };
+  }
+})();
+"""
+    _idx_cf = _base_js.rfind(_marker_gm)
+    if _idx_cf != -1:
+        _base_js = _base_js[:_idx_cf] + _cyber_and_founders_hook + _base_js[_idx_cf:]
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
@@ -9531,6 +9954,8 @@ def run_self_test() -> dict[str, Any]:
         "fireflies",
         "__cereWasmBridge",
         "__cereLivingAvatar",
+        "__cereCyberMedia",
+        "__cereFoundersConf",
         "__omniReady",
         "/v1/rpg/world/objects",
     )
