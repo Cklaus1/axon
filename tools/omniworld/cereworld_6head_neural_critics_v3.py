@@ -697,28 +697,79 @@ def extract_world_flow_windows(worlds: Sequence[str]) -> Dict[str, np.ndarray]:
     return out
 
 
+def _npc_entry_from_config(cfg: dict) -> List[Tuple[str, str]]:
+    """Extract (npc_name, utterance) pairs from a WorldStudioConfig entry.
+
+    Reads cfg['narrative']['dialogue'] (falling back to cfg['dialogue']), accepting
+    either a list of NPC dicts or a dict mapping ids -> NPC dicts. Each NPC's
+    'name' (or 'npc_id') plus 'greeting' and each branches[i]['reply'] become a pair.
+    """
+    narr = cfg.get("narrative") if isinstance(cfg.get("narrative"), dict) else {}
+    dlg = (narr.get("dialogue") if isinstance(narr, dict) else None)
+    if not isinstance(dlg, list):
+        dlg = cfg.get("dialogue")
+    pairs: List[Tuple[str, str]] = []
+    if isinstance(dlg, dict):
+        dlg = list(dlg.values())
+    if not isinstance(dlg, list):
+        return pairs
+    for npc in dlg:
+        if not isinstance(npc, dict):
+            continue
+        name = str(npc.get("name") or npc.get("npc_id") or "NPC").strip() or "NPC"
+        greeting = str(npc.get("greeting") or "").strip()
+        if greeting:
+            pairs.append((name, greeting))
+        branches = npc.get("branches")
+        if isinstance(branches, list):
+            for br in branches:
+                if isinstance(br, dict):
+                    reply = str(br.get("reply") or br.get("response") or "").strip()
+                    if reply:
+                        pairs.append((name, reply))
+    return pairs
+
+
+def _lore_shards_from_config(cfg: dict) -> List[str]:
+    """Extract a world's lore shards from cfg['lore_shards'] or cfg['narrative']['lore_shards']."""
+    narr = cfg.get("narrative") if isinstance(cfg.get("narrative"), dict) else {}
+    shards = cfg.get("lore_shards")
+    if not isinstance(shards, list) and isinstance(narr, dict):
+        shards = narr.get("lore_shards")
+    if not isinstance(shards, list):
+        return []
+    return [str(s).strip() for s in shards if isinstance(s, (str, int, float)) and str(s).strip()]
+
+
 # ── Real CereWorld NPC Dialogue Loader (for Head 5 DeBERTa + Speaker-ID) ─
+def load_world_lore_canon(wid: str) -> List[str]:
+    """Combine the static WORLD_LORE_CANON[wid] with any real lore_shards in the world config."""
+    canon = list(WORLD_LORE_CANON.get(wid, []))
+    try:
+        from cereworld_world_studio_config import get_world_studio_config_store
+        cfg = get_world_studio_config_store().get_config(wid) or {}
+        canon.extend(_lore_shards_from_config(cfg))
+    except Exception:
+        pass
+    # De-dupe while preserving order
+    seen: set = set()
+    out: List[str] = []
+    for s in canon:
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 def load_world_npc_dialogues(worlds: Sequence[str]) -> Dict[str, List[Tuple[str, str]]]:
-    """Load real per-world (npc_name, utterance) pairs from WorldStudioConfigStore."""
+    """Load real per-world (npc_name, utterance) pairs from the WorldStudioConfig store."""
     out: Dict[str, List[Tuple[str, str]]] = {w: [] for w in worlds}
     try:
-        from cereworld_unified_engine import WorldStudioConfigStore
-        store = WorldStudioConfigStore()
+        from cereworld_world_studio_config import get_world_studio_config_store
+        store = get_world_studio_config_store()
         for wid in worlds:
-            cfg = store.get_world_config(wid) or {}
-            nodes = cfg.get("dialogue_nodes") or cfg.get("npcs") or []
-            for n in nodes:
-                if not isinstance(n, dict):
-                    continue
-                name = str(n.get("name") or n.get("npc_id") or "NPC")
-                greeting = str(n.get("greeting") or "").strip()
-                if greeting:
-                    out[wid].append((name, greeting))
-                for br in (n.get("branches") or []):
-                    if isinstance(br, dict):
-                        rep = str(br.get("response") or br.get("reply") or "").strip()
-                        if rep:
-                            out[wid].append((name, rep))
+            cfg = store.get_config(wid) or {}
+            out[wid] = _npc_entry_from_config(cfg)
     except Exception:
         pass
 
@@ -1360,7 +1411,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     nli_pairs: List[Tuple[str, str]] = []
     nli_wids: List[str] = []
     for wid in worlds:
-        canon = " ".join(WORLD_LORE_CANON.get(wid, [wid]))
+        canon = " ".join(load_world_lore_canon(wid) or [wid])
         for _, utt in world_lines.get(wid, [])[:8]:
             nli_pairs.append((canon, utt))
             nli_wids.append(wid)
@@ -1553,6 +1604,18 @@ def _self_test() -> bool:
     flow_res = extract_world_flow_windows(("aethergate_frontier",))
     assert "aethergate_frontier" in flow_res, "Missing aethergate_frontier in extract_world_flow_windows output"
     assert flow_res["aethergate_frontier"].shape == (4, 10, 6), f"Expected shape (4, 10, 6), got {flow_res['aethergate_frontier'].shape}"
+
+    # 7. Real config-backed dialogue + lore loaders
+    dlines = load_world_npc_dialogues(ALL_WORLDS)
+    assert len(dlines) == 6 and all(isinstance(v, list) for v in dlines.values())
+    for wid, lines in dlines.items():
+        assert len(lines) >= 1, f"No dialogue lines loaded for {wid}"
+        for name, utt in lines:
+            assert isinstance(name, str) and name and isinstance(utt, str) and utt
+    lcanon = load_world_lore_canon("aethergate_frontier")
+    assert len(lcanon) >= len(WORLD_LORE_CANON["aethergate_frontier"]), \
+        f"load_world_lore_canon should include canon shards, got {len(lcanon)}"
+    assert all(isinstance(s, str) and s for s in lcanon)
 
     print(f"[self-test] PASS (6 heads verified, Conv1D flow AUC={auc4:.3f}, safety guard & flow windows OK).")
     return True
