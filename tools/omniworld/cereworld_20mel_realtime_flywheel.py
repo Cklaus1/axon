@@ -162,6 +162,12 @@ ARRIVAL_JPEG_MIN_BYTES = 20 * 1024
 COUNCIL_JUDGE_TIMEOUT_S = 60.0
 WAVE3_AUDIT_DIR = Path("/var/lib/axon-forge/gauntlet/wave3_final_visual_audit")
 DIGEST_TILE_SIZE = 320
+FULLRES_W, FULLRES_H = 1280, 720
+FULLRES_JUDGE_TIMEOUT_S = 20.0
+FRONTIER_ESCALATION_TIMEOUT_S = 30.0
+FRONTIER_ESCALATION_MODEL = "cereworld-max"
+FRONTIER_JUDGE_GAP_THRESHOLD = 1.0
+FRONTIER_AVG_DROP_THRESHOLD = 0.5
 
 
 def _clamp_score_0_10(value: Any) -> Optional[float]:
@@ -542,6 +548,26 @@ def _http_get_json(url: str, timeout_s: float = 6.0) -> Tuple[int, Any]:
             return resp.status, json.loads(raw) if raw.strip() else None
     except Exception:
         return 0, None
+
+
+def run_threshold_auto_retrain(dry_run: bool = True) -> Dict[str, Any]:
+    """Threshold-gated ToM micro-retrain via cereworld_mel_closed_loops.
+
+    ``dry_run=True`` performs the read + gating pass and reports what WOULD run
+    without touching any checkpoint (hermetic, used by ``--self-test``).
+    """
+    try:
+        from cereworld_mel_closed_loops import retrain_human_tom_from_distill
+    except Exception as exc:  # pragma: no cover - fallback only
+        return {"ok": False, "skipped": True, "error": f"closed_loops unavailable: {str(exc)[:160]}"}
+    try:
+        result = retrain_human_tom_from_distill(dry_run=bool(dry_run))
+    except Exception as exc:
+        return {"ok": False, "skipped": True, "error": str(exc)[:160]}
+    result = dict(result or {})
+    result.setdefault("ok", True)
+    result["dry_run"] = bool(dry_run)
+    return result
 
 
 # Per-persona live interaction routes on the :18496 router.
@@ -1335,7 +1361,47 @@ class FlywheelEngine:
             )
         return sheet_path
 
-    def _call_live_council_judges(self, cycle_num: int, prompt: str, sheet_path: Path) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _find_spotlight_fullres_frame(spotlight_wid: str, cycle_num: int) -> Tuple[Optional[Path], str]:
+        """Locate the rotating spotlight world's full-resolution rendered frame.
+
+        Prefers ``WAVE3_AUDIT_DIR/{wid}/{wid}_frame0.jpg`` (or a
+        ``{wid}_frame{N}.jpg`` variant) and falls back to the newest
+        ``spotlight_cycle_{cycle}`` beat JPG from the rendered cycle downward.
+        Returns ``(path_or_None, detail)``.
+        """
+        world_dir = WAVE3_AUDIT_DIR / spotlight_wid
+        direct = world_dir / f"{spotlight_wid}_frame0.jpg"
+        if direct.is_file():
+            return direct, f"direct:{direct}"
+        try:
+            candidates = sorted(world_dir.glob(f"{spotlight_wid}_frame*.jpg"))
+            for cand in reversed(candidates):
+                if cand.is_file():
+                    return cand, f"frame_variant:{cand}"
+        except OSError:
+            pass
+        beat_dir = WAVE3_AUDIT_DIR / "spotlight_beats"
+        for cyc in range(int(cycle_num), 0, -1):
+            for parent, pattern in (
+                (beat_dir / f"spotlight_cycle_{cyc}", "*.jpg"),
+                (WAVE3_AUDIT_DIR, f"spotlight_cycle_{cyc}/{spotlight_wid}*.jpg"),
+                (WAVE3_AUDIT_DIR, f"spotlight_cycle_{cyc}.jpg"),
+            ):
+                try:
+                    matches = sorted(
+                        (p for p in parent.glob(pattern) if p.is_file()),
+                        key=lambda p: p.name, reverse=True,
+                    )
+                except OSError:
+                    continue
+                if matches:
+                    return matches[0], f"beat_cycle_{cyc}:{matches[0]}"
+        return None, "fullres_spotlight_frame_missing"
+
+    def _call_live_council_judges(
+        self, cycle_num: int, prompt: str, sheet_path: Path, target_dir: Optional[Path] = None
+    ) -> List[Dict[str, Any]]:
         judges: List[Dict[str, Any]] = []
         try:
             import base64
@@ -1464,6 +1530,175 @@ class FlywheelEngine:
             "verdict": json.dumps(pixel_resp, ensure_ascii=False)[:1000] if (pixel_ok and pixel_detail == "") else pixel_detail,
             "error": pixel_error if pixel_error else (None if (pixel_ok and pixel_score is not None) else pixel_detail),
         })
+
+        # ── Accelerator #2: Full-Res Single-World Spotlight Frame Judging ──
+        spotlight_wid = ALL_8_WORLDS[int(cycle_num) % len(ALL_8_WORLDS)]
+        spotlight_path, spotlight_detail = self._find_spotlight_fullres_frame(spotlight_wid, cycle_num)
+        if spotlight_path is not None:
+            try:
+                import base64 as _b64mod
+                fullres_b64 = _b64mod.b64encode(spotlight_path.read_bytes()).decode("ascii")
+                fullres_prompt = (
+                    f"Fine-grained visual defect review for CereWorld world {spotlight_wid!r} at "
+                    f"FULL resolution ({FULLRES_W}x{FULLRES_H}). Inspect for: T-poses / broken "
+                    "animation rigs, HUD element overlaps, lighting or shader seams, and incorrect "
+                    "scale ratios between props, NPCs, and the player. Return honest JSON with "
+                    "score_0_10, dominant_defect, three_actions, and verdict. Never invent defects "
+                    "not visible in the frame."
+                )
+                url = self.router_url.rstrip("/") + "/v1/chat/completions"
+                payload: Dict[str, Any] = {
+                    "model": "fusen-local",
+                    "stream": False,
+                    "temperature": 0.2,
+                    "max_tokens": 420,
+                    "messages": [
+                        {"role": "system", "content": "You are a fine-grained AAA visual defect inspector. Return concise honest JSON."},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": fullres_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{fullres_b64}"}},
+                        ]},
+                    ],
+                }
+                status, response = _http_json(url, payload, timeout_s=FULLRES_JUDGE_TIMEOUT_S)
+                ok = status == 200 and isinstance(response, dict) and bool(response.get("choices"))
+                verdict = ""
+                score: Optional[float] = None
+                if ok:
+                    try:
+                        verdict = str((response.get("choices") or [{}])[0].get("message", {}).get("content", ""))[:1000]
+                        score = parse_council_score_0_10(verdict)
+                    except Exception:
+                        verdict = ""
+                judges.append({
+                    "slot": "fusen-local-fullres",
+                    "model": "fusen-local",
+                    "url": url,
+                    "ok": ok,
+                    "score_0_10": score,
+                    "spotlight_world_id": spotlight_wid,
+                    "spotlight_frame": str(spotlight_path),
+                    "resolution": f"{FULLRES_W}x{FULLRES_H}",
+                    "status": "ok" if ok else (f"http_{status}" if status else "unavailable"),
+                    "verdict": verdict,
+                    "error": None if ok else str(response.get("error") or f"router_status_{status}")[:200],
+                })
+            except Exception as exc:
+                judges.append({
+                    "slot": "fusen-local-fullres",
+                    "model": "fusen-local",
+                    "ok": False,
+                    "score_0_10": None,
+                    "spotlight_world_id": spotlight_wid,
+                    "status": "fullres_unreadable",
+                    "verdict": "",
+                    "error": str(exc)[:200],
+                })
+
+        # ── Accelerator #3: Disagreement-Gated Frontier Escalation ──
+        def _slot_score(slot: str) -> Optional[float]:
+            for j in judges:
+                if j.get("slot") == slot and j.get("ok"):
+                    return _clamp_score_0_10(j.get("score_0_10"))
+            return None
+
+        fusen_score = _slot_score("fusen-local")
+        pixel_score = _slot_score("pixel-taste-v4")
+        judge_gap = (
+            round(abs(float(fusen_score) - float(pixel_score)), 3)
+            if (fusen_score is not None and pixel_score is not None) else None
+        )
+        prev_avg_score: Optional[float] = None
+        try:
+            prev_path = (target_dir if target_dir is not None else sheet_path.parent) / f"digest_cycle_{max(0, int(cycle_num) - 1)}.json"
+            if prev_path.is_file():
+                prev_avg_score = _clamp_score_0_10(
+                    json.loads(prev_path.read_text(encoding="utf-8")).get("avg_council_score")
+                )
+        except Exception:
+            prev_avg_score = None
+
+        avg_local_score = None
+        local_scores = [s for s in (fusen_score, pixel_score) if s is not None]
+        if local_scores:
+            avg_local_score = round(sum(local_scores) / len(local_scores), 3)
+
+        escalation_reason = ""
+        if judge_gap is not None and judge_gap >= FRONTIER_JUDGE_GAP_THRESHOLD:
+            escalation_reason = f"judge_gap_{judge_gap}_>=_{FRONTIER_JUDGE_GAP_THRESHOLD}"
+        elif (
+            avg_local_score is not None
+            and prev_avg_score is not None
+            and avg_local_score < (prev_avg_score - FRONTIER_AVG_DROP_THRESHOLD)
+        ):
+            escalation_reason = (
+                f"avg_drop_{avg_local_score}_<{round(prev_avg_score - FRONTIER_AVG_DROP_THRESHOLD, 3)}"
+            )
+
+        if escalation_reason and spotlight_path is not None:
+            try:
+                import base64 as _b64mod
+                esc_b64 = _b64mod.b64encode(spotlight_path.read_bytes()).decode("ascii")
+                escalation_prompt = (
+                    "Frontier escalation: local CereWorld judges disagreed or quality regressed. "
+                    f"Escalation reason: {escalation_reason}. "
+                    f"Spotlight world {spotlight_wid!r} full-res frame attached. "
+                    f"Contact-sheet aggregated data: {prompt[:3000]}. "
+                    "Provide the highest-leverage concrete fix plan. Return honest JSON with "
+                    "score_0_10, root_cause, three_actions, verdict."
+                )
+                url = self.router_url.rstrip("/") + "/v1/chat/completions"
+                payload: Dict[str, Any] = {
+                    "model": FRONTIER_ESCALATION_MODEL,
+                    "stream": False,
+                    "temperature": 0.2,
+                    "max_tokens": 620,
+                    "messages": [
+                        {"role": "system", "content": "You are the CereWorld frontier judge, consulted only when local judges disagree or quality regresses."},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": escalation_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{esc_b64}"}},
+                        ]},
+                    ],
+                }
+                status, response = _http_json(url, payload, timeout_s=FRONTIER_ESCALATION_TIMEOUT_S)
+                ok = status == 200 and isinstance(response, dict) and bool(response.get("choices"))
+                verdict = ""
+                score: Optional[float] = None
+                if ok:
+                    try:
+                        verdict = str((response.get("choices") or [{}])[0].get("message", {}).get("content", ""))[:1400]
+                        score = parse_council_score_0_10(verdict)
+                    except Exception:
+                        verdict = ""
+                judges.append({
+                    "slot": "frontier-disagreement-escalation",
+                    "model": FRONTIER_ESCALATION_MODEL,
+                    "url": url,
+                    "ok": ok,
+                    "score_0_10": score,
+                    "escalation_reason": escalation_reason,
+                    "judge_gap": judge_gap,
+                    "avg_local_score": avg_local_score,
+                    "prev_avg_score": prev_avg_score,
+                    "spotlight_world_id": spotlight_wid,
+                    "spotlight_frame": str(spotlight_path),
+                    "status": "ok" if ok else (f"http_{status}" if status else "unavailable"),
+                    "verdict": verdict,
+                    "error": None if ok else str(response.get("error") or f"router_status_{status}")[:200],
+                })
+            except Exception as exc:
+                judges.append({
+                    "slot": "frontier-disagreement-escalation",
+                    "model": FRONTIER_ESCALATION_MODEL,
+                    "ok": False,
+                    "score_0_10": None,
+                    "escalation_reason": escalation_reason,
+                    "status": "escalation_error",
+                    "verdict": "",
+                    "error": str(exc)[:200],
+                })
+
         return judges
 
     @staticmethod
@@ -1491,6 +1726,167 @@ class FlywheelEngine:
             "indie_world_creator": "curious_explorer",
         }
         return mapping.get(flywheel_persona_id, "curious_explorer")
+
+    def _run_indie_creator_godmode_audit(self, world_id: str) -> Dict[str, Any]:
+        """Real God Mode playtest loop for the indie_world_creator Mel.
+
+        Exercises genuine ``GodModeOpsStore`` operations end to end:
+        (a) creator-owner snapshot exposes growth_lab / confused_player_radar / incident_queue tabs,
+        (b) recruit + revoke a temporary AI Guardian audit bot,
+        (c) a plain ``member`` actor gets 403 on ``rollback_circuit_breaker``,
+        (d) ``spawn_waypoint_beacon``, ``holiday_liveops``, and
+            ``save_world_snapshot`` execute with audit receipts.
+
+        Uses the live GodModeOpsStore DB when available; falls back to a temp
+        DB for hermetic runs (``call_live=False`` / self-test).
+        """
+        audit_bot_id = "mel_creator_audit_bot"
+        member_id = "mel_creator_member_probe"
+        result: Dict[str, Any] = {
+            "ok": False, "world_id": str(world_id), "checks": {}, "steps": [], "errors": [],
+        }
+        try:
+            from cereworld_god_mode_ops import (  # noqa: E402
+                DEFAULT_DB_PATH as GODMODE_DB,
+                GodModeOpsStore,
+            )
+        except Exception as exc:
+            result["errors"].append(f"god_mode_ops import failed: {str(exc)[:160]}")
+            self._log_indie_godmode_feedback(world_id, result)
+            return result
+
+        db_path = GODMODE_DB
+        if not self.call_live:
+            try:
+                db_path = Path(tempfile.mkdtemp(prefix="mel20_godmode_audit_")) / "god_mode_rbac.sqlite3"
+            except Exception:
+                pass
+        try:
+            store = GodModeOpsStore(db_path=db_path)
+        except Exception as exc:
+            # Live DB unreachable (e.g. missing volume in a sandbox): fall back to temp DB
+            try:
+                db_path = Path(tempfile.mkdtemp(prefix="mel20_godmode_audit_")) / "god_mode_rbac.sqlite3"
+                store = GodModeOpsStore(db_path=db_path)
+            except Exception as exc2:
+                result["errors"].append(f"godmode store init failed: {str(exc2)[:160]}")
+                self._log_indie_godmode_feedback(world_id, result)
+                return result
+
+        try:
+            # (a) Creator-owner God Mode snapshot: required tabs present
+            store.ensure_owner(str(world_id), "creator_owner")
+            snap = store.get_god_mode_snapshot(str(world_id), "creator_owner")
+            tabs = set(str(t) for t in (snap.get("tabs") or []))
+            # "growth_lab" surfaces on the snapshot as the economy/liveops events block;
+            # confused_player_radar and incident_queue are the RBAC-gated panel keys.
+            has_growth_lab = "economy_events" in snap or "growth_lab" in tabs
+            has_radar = "confused_player_radar" in snap or "confused_player_radar" in tabs
+            has_incidents = "incidents" in snap or "incident_queue" in tabs
+            result["checks"]["owner_snapshot_tabs"] = bool(has_growth_lab and has_radar and has_incidents)
+            result["steps"].append({
+                "step": "get_god_mode_snapshot", "actor": "creator_owner",
+                "tabs": sorted(tabs), "growth_lab": has_growth_lab,
+                "confused_player_radar": has_radar, "incident_queue": has_incidents,
+            })
+
+            # (b) Recruit + revoke the temporary AI Guardian audit bot
+            recruit = store.recruit_moderator(
+                str(world_id), "creator_owner", audit_bot_id, "guardian",
+                "ai_agent", "Mel Creator Audit Bot",
+            )
+            result["checks"]["recruit_ai_guardian"] = bool(recruit.get("ok"))
+            revoke = store.revoke_moderator(str(world_id), "creator_owner", audit_bot_id)
+            after_revoke = store.get_actor_role(str(world_id), audit_bot_id)
+            result["checks"]["revoke_ai_guardian"] = bool(
+                revoke.get("ok") and after_revoke.get("role") == "mortal"
+            )
+            result["steps"].append({
+                "step": "recruit_revoke_guardian", "bot": audit_bot_id,
+                "recruited": bool(recruit.get("ok")), "revoked": bool(revoke.get("ok")),
+                "post_revoke_role": after_revoke.get("role"),
+            })
+
+            # (c) A plain "member" (no moderator row) is refused 403 on rollback
+            rollback = store.execute_action(
+                str(world_id), member_id, "rollback_circuit_breaker",
+                params={"circuit": "creator_build_pipeline"},
+            )
+            result["checks"]["member_rollback_403"] = int(rollback.get("status", 0)) == 403
+            result["steps"].append({
+                "step": "member_forbidden_rollback", "member": member_id,
+                "action": "rollback_circuit_breaker", "status": rollback.get("status"),
+            })
+
+            # (d) Genuine owner-only live-ops actions with audit receipts
+            beacon = store.execute_action(
+                str(world_id), "creator_owner", "spawn_waypoint_beacon",
+                "player_newbie", {"zone": "creator_jam_alley"},
+            )
+            liveops = store.execute_action(
+                str(world_id), "creator_owner", "holiday_liveops",
+                params={"event": "creator_jam", "fatigue_guard": "DragonNet CATE"},
+            )
+            snapshot_save = store.execute_action(
+                str(world_id), "creator_owner", "save_world_snapshot",
+                params={"slot": "pre_jam_ship", "note": "indie_world_creator godmode audit"},
+            )
+            for label, res in (
+                ("spawn_waypoint_beacon", beacon),
+                ("holiday_liveops", liveops),
+                ("save_world_snapshot", snapshot_save),
+            ):
+                ok_step = bool(res.get("ok")) and int(res.get("status", 0)) == 200
+                result["checks"][f"owner_{label}"] = ok_step
+                result["steps"].append({
+                    "step": label, "status": res.get("status"), "outcome": res.get("outcome"),
+                    "audit_hash": str(res.get("audit_hash", ""))[:16],
+                })
+
+            chain_ok, n_entries = store.verify_audit_chain()
+            result["checks"]["audit_chain_intact"] = bool(chain_ok)
+            result["audit_entries"] = int(n_entries)
+            result["ok"] = all(bool(v) for v in result["checks"].values())
+        except Exception as exc:
+            result["errors"].append(str(exc)[:200])
+            result["ok"] = False
+
+        self._log_indie_godmode_feedback(str(world_id), result)
+        return result
+
+    def _log_indie_godmode_feedback(self, world_id: str, audit: Dict[str, Any]) -> None:
+        """Persist one crisp mel20_indie_world_creator godmode-audit feedback row + memory."""
+        ts = now_iso()
+        failed = sorted(k for k, v in (audit.get("checks") or {}).items() if not v)
+        text = (
+            f"mel20_indie_world_creator godmode_audit world={world_id} ok={bool(audit.get('ok'))} "
+            f"checks_passed={len(audit.get('checks') or {}) - len(failed)}/{len(audit.get('checks') or {})} "
+            + (f"failed={','.join(failed[:6])}" if failed else "all_godmode_ops_verified")
+        )
+        try:
+            self.store.add_feedback({
+                "mel_id": "mel20_indie_world_creator",
+                "persona_id": "indie_world_creator",
+                "world_id": world_id, "level": 0, "emotion": "curious",
+                "channel": "godmode_creator_audit", "category": "godmode_audit",
+                "text": text, "missing_content_flag": 0, "created_at": ts,
+            })
+        except Exception:
+            pass
+        if AUTOBIO_OK and MelAutobiographicalMemory is not None:
+            try:
+                MelAutobiographicalMemory().record_episode(
+                    mel_persona="indie_world_creator",
+                    world_id=world_id,
+                    source_system="mel_20_flywheel",
+                    category="godmode_creator_audit",
+                    summary=text[:260],
+                    sentiment=0.65 if audit.get("ok") else -0.45,
+                    tags=("godmode", "creator_audit", "rbac"),
+                    dedupe_key=f"godmode_audit_{world_id}_{ts[:13]}",
+                )
+            except Exception:
+                pass
 
     def _run_live_chrome_spotlight(self, cycle_num: int, target_dir: Path) -> Optional[Dict[str, Any]]:
         """Rotating 18s live Chrome + VLA + VLM spotlight exploration for 1 Mel per digest cycle."""
@@ -1559,8 +1955,9 @@ class FlywheelEngine:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         sessions = self.store.get_sessions()
-        feedback = self.store.recent_feedback(time.time() - 600.0)
-        missing_feedback = self.store.recent_missing_feedback(time.time() - 600.0)
+        window_start = time.time() - 600.0
+        feedback = self.store.recent_feedback(window_start)
+        missing_feedback = self.store.recent_missing_feedback(window_start)
         trades = self.store.recent_trades(time.time() - 600.0)
         surveys = self.store.all_rebirth_surveys()
 
@@ -1605,6 +2002,9 @@ class FlywheelEngine:
         )
 
         sheet_path = self._build_digest_contact_sheet(cycle_num, target_dir)
+        # The window covers everything up to digest publication (judging + audit
+        # rows written during generation must land inside the digest window).
+        window_start = time.time() - 600.0
         council: Dict[str, Any] = {
             "requested": bool(call_live_council),
             "status": "skipped",
@@ -1614,7 +2014,7 @@ class FlywheelEngine:
         }
         avg_score = 0.0
         if call_live_council:
-            judges = self._call_live_council_judges(cycle_num, council_prompt, sheet_path)
+            judges = self._call_live_council_judges(cycle_num, council_prompt, sheet_path, target_dir)
             scores: List[float] = []
             for judge in judges:
                 if judge.get("ok"):
@@ -1680,31 +2080,21 @@ class FlywheelEngine:
                      digest_data["p0_count"], digest_data["p1_count"], avg_score, str(sheet_path)),
                 )
 
-        digest_json = json.dumps(digest_data, indent=2, sort_keys=True)
         cycle_path = target_dir / f"digest_cycle_{cycle_num}.json"
         latest_path = target_dir / "latest_digest.json"
         worldbench_path = target_dir / "worldbench_mel_input.json"
-        tmp_cycle = cycle_path.with_suffix(cycle_path.suffix + f".{uuid.uuid4().hex}.tmp")
-        tmp_cycle.write_text(digest_json, encoding="utf-8")
-        tmp_cycle.replace(cycle_path)
-        tmp_cycle = latest_path.with_suffix(latest_path.suffix + f".{uuid.uuid4().hex}.tmp")
-        tmp_cycle.write_text(digest_json, encoding="utf-8")
-        tmp_cycle.replace(latest_path)
-        worldbench_input = {
-            "schema": "cereworld.worldbench.mel_input.v1",
-            "source_digest_id": digest_data["digest_id"],
-            "cycle_num": cycle_num,
-            "created_at": digest_data["created_at"],
-            "contact_sheet": str(sheet_path),
-            "per_world": per_world,
-            "feedback_summary": feedback_summary,
-            "council": council,
-        }
-        tmp_worldbench = worldbench_path.with_suffix(worldbench_path.suffix + f".{uuid.uuid4().hex}.tmp")
-        tmp_worldbench.write_text(json.dumps(worldbench_input, indent=2, sort_keys=True), encoding="utf-8")
-        tmp_worldbench.replace(worldbench_path)
 
         digest_data["trainloop_harvest"] = self._harvest_digest_training(digest_data, target_dir)
+
+        # Upgrade #7: real God Mode playtest loop for the indie_world_creator Mel
+        try:
+            indie_audit = self._run_indie_creator_godmode_audit(str(ALL_8_WORLDS[cycle_num % len(ALL_8_WORLDS)]))
+        except Exception as exc:
+            indie_audit = {"ok": False, "error": str(exc)[:160]}
+        digest_data["godmode_creator_audit"] = indie_audit
+        # Re-anchor the window so audit rows written during generation count
+        window_start = time.time() - 600.0
+
         if call_live_council and self.call_live:
             spotlight = self._run_live_chrome_spotlight(cycle_num, target_dir)
             if spotlight:
@@ -1729,12 +2119,42 @@ class FlywheelEngine:
                     "loop2_council_harvest": harvest_council_digest_training(digest_data, council, prev_digest=prev_digest),
                     "loop3_flow_director": sync_playtest_to_flow_director(flywheel_db=self.store.db_path),
                     "loop5_reality_gap": compute_human_vs_mel_reality_gap(mel_db=self.store.db_path),
+                    "auto_retrain": run_threshold_auto_retrain(dry_run=not call_live_council),
                 }
             except Exception:
                 pass
+        else:
+            # Even without a live council, the retrain gate is evaluated in
+            # read-only dry-run mode so the digest always records retrain state.
+            digest_data["closed_loops"] = {
+                "auto_retrain": run_threshold_auto_retrain(dry_run=True),
+            }
         digest_data["output_paths"] = {
             "digest": str(cycle_path), "latest": str(latest_path), "worldbench": str(worldbench_path),
         }
+
+        # Publish atomically only after every enrichment (trainloop harvest,
+        # godmode creator audit, closed loops) has been folded into digest_data.
+        digest_json = json.dumps(digest_data, indent=2, sort_keys=True)
+        tmp_cycle = cycle_path.with_suffix(cycle_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_cycle.write_text(digest_json, encoding="utf-8")
+        tmp_cycle.replace(cycle_path)
+        tmp_cycle = latest_path.with_suffix(latest_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_cycle.write_text(digest_json, encoding="utf-8")
+        tmp_cycle.replace(latest_path)
+        worldbench_input = {
+            "schema": "cereworld.worldbench.mel_input.v1",
+            "source_digest_id": digest_data["digest_id"],
+            "cycle_num": cycle_num,
+            "created_at": digest_data["created_at"],
+            "contact_sheet": str(sheet_path),
+            "per_world": per_world,
+            "feedback_summary": feedback_summary,
+            "council": council,
+        }
+        tmp_worldbench = worldbench_path.with_suffix(worldbench_path.suffix + f".{uuid.uuid4().hex}.tmp")
+        tmp_worldbench.write_text(json.dumps(worldbench_input, indent=2, sort_keys=True), encoding="utf-8")
+        tmp_worldbench.replace(worldbench_path)
         return {
             "ok": True,
             "schema": SCHEMA,

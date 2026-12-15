@@ -9004,12 +9004,12 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
   }
 
   function _gmRenderTabs(permittedTabs){
-    var tabs = ['build','live_ops','players_replays','economy_events','moderators','confused_player_radar','wayfinding_beacons','incident_queue'];
+    var tabs = ['build','live_ops','players_replays','economy_events','moderators','confused_player_radar','wayfinding_beacons','incident_queue','growth_lab'];
     var labels = {
       build:'Build', live_ops:'Live Ops', players_replays:'Players & Replays',
       economy_events:'Economy & Events', moderators:'Moderators',
       confused_player_radar:'Confused-Player Radar', wayfinding_beacons:'Wayfinding Beacons',
-      incident_queue:'Incident Queue'
+      incident_queue:'Incident Queue', growth_lab:'Growth & Lab'
     };
     var html = '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px;">';
     for (var i = 0; i < tabs.length; i++){
@@ -9025,32 +9025,85 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
   function _gmRenderTabContent(snap){
     var html = '';
     if (_gmActiveTab === 'build'){
-      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">World Build Tools</div>';
-      html += '<div style="font-size:11px;color:#64748b;">Objects: ' + (snap.object_count || 0) + ' | Regions: ' + (snap.region_count || 0) + '</div>';
-      html += '<button onclick="window.toggleEditMode()" style="margin-top:8px;padding:6px 14px;border-radius:8px;border:1px solid rgba(99,179,237,0.4);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:12px;cursor:pointer;">Toggle 3D Editor</button>';
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">World Build & Live Authoring</div>';
+      html += '<div style="font-size:11px;color:#64748b;margin-bottom:6px;">Objects: ' + (snap.object_count || 0) + ' | Regions: ' + (snap.region_count || 0) + '</div>';
+      html += '<button onclick="window.toggleEditMode()" style="margin-bottom:8px;padding:6px 14px;border-radius:8px;border:1px solid rgba(99,179,237,0.4);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:12px;cursor:pointer;">Toggle 3D Editor</button>';
+      html += '<form onsubmit="window.__cereGodMode._promptSpawn3D(event)" style="margin:6px 0 8px;display:flex;gap:4px;">';
+      html += '<input name="spawn_prompt" placeholder="Prompt-to-3D (e.g. glowing lantern arch)" required style="flex:1;padding:5px 8px;border-radius:6px;border:1px solid rgba(120,140,200,0.25);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;">';
+      html += '<button type="submit" style="padding:5px 10px;border-radius:6px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.14);color:#7dd3fc;font-size:11px;cursor:pointer;">\u2728 Spawn 3D</button></form>';
+      html += '<div style="display:flex;gap:4px;align-items:center;margin-bottom:8px;">';
+      html += '<select id="gmAtmosSel" style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.25);background:rgba(0,0,0,0.35);color:#e2e8f0;font-size:11px;"><option value="0">Dawn</option><option value="1">Daylight</option><option value="2">Golden Sunset</option><option value="3">Nocturnal</option></select>';
+      html += '<button onclick="window.__cereGodMode._applyWeatherLighting()" style="padding:4px 10px;border-radius:6px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.12);color:#fcd34d;font-size:11px;cursor:pointer;">\u2600\ufe0f Apply Lighting</button></div>';
+      html += '<form onsubmit="window.__cereGodMode._quickEditNpc(event)" style="margin-bottom:8px;">';
+      html += '<input name="npc_id" placeholder="NPC ID (e.g. aurelia)" required style="width:100%;padding:4px 7px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
+      html += '<input name="npc_line" placeholder="New live dialogue line..." required style="width:100%;padding:4px 7px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
+      html += '<button type="submit" style="padding:4px 10px;border-radius:6px;border:1px solid rgba(167,139,250,0.4);background:rgba(167,139,250,0.12);color:#c4b5fd;font-size:11px;cursor:pointer;">Save NPC Line</button></form>';
+      html += '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">';
+      html += '<button onclick="window.__cereGodMode._snapshotOp(\'save_world_snapshot\')" style="padding:4px 9px;border-radius:6px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:11px;cursor:pointer;">\ud83d\udcbe Save</button>';
+      html += '<button onclick="window.__cereGodMode._snapshotOp(\'publish_world_snapshot\')" style="padding:4px 9px;border-radius:6px;border:1px solid rgba(99,179,237,0.45);background:rgba(99,179,237,0.14);color:#93c5fd;font-size:11px;cursor:pointer;">\ud83d\ude80 Publish</button>';
+      html += '<button onclick="window.__cereGodMode._snapshotOp(\'rollback_world_snapshot\')" style="padding:4px 9px;border-radius:6px;border:1px solid rgba(251,146,60,0.45);background:rgba(251,146,60,0.12);color:#fdba74;font-size:11px;cursor:pointer;">\u23ea Rollback</button></div>';
+      var snaps = snap.world_snapshots || [];
+      for (var si = 0; si < Math.min(4, snaps.length); si++){
+        html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#94a3b8;">' + _gmEsc(snaps[si].label || snaps[si].snapshot_id) + ' · <span style="color:#6ee7b7;">' + _gmEsc(snaps[si].status || 'saved') + '</span></div>';
+      }
     } else if (_gmActiveTab === 'live_ops'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Live Operations</div>';
       html += '<div style="display:flex;gap:6px;flex-wrap:wrap;">';
       html += '<button onclick="window.__cereGodMode._toggleHeatmap()" style="padding:5px 12px;border-radius:8px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.1);color:#fbbf24;font-size:11px;cursor:pointer;">\u{1f525} Toggle Heatmap</button>';
       html += '<button onclick="window.__cereGodMode._startReplayPlayback()" style="padding:5px 12px;border-radius:8px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.1);color:#34d399;font-size:11px;cursor:pointer;">\u2708\ufe0f Replay Last 10Hz</button>';
       html += '</div>';
-      if (snap.active_players != null) html += '<div style="margin-top:8px;font-size:11px;color:#64748b;">Active Players: ' + snap.active_players + '</div>';
+      var apCount = Array.isArray(snap.active_players) ? snap.active_players.length : (snap.active_players || 0);
+      html += '<div style="margin-top:8px;font-size:11px;color:#64748b;">Active Players: ' + apCount + ' | Heatmap Cells: ' + ((snap.live_ops && snap.live_ops.heatmap_cells) || 0) + '</div>';
     } else if (_gmActiveTab === 'players_replays'){
-      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Players & Replays</div>';
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:6px;">Live Active Players</div>';
+      var players = Array.isArray(snap.active_players) ? snap.active_players.slice(0, 8) : [];
+      if (players.length === 0) html += '<div style="font-size:11px;color:#64748b;margin-bottom:8px;">No live players detected</div>';
+      for (var pi = 0; pi < players.length; pi++){
+        var pl = players[pi];
+        var pid = String(pl.mel_id || pl.player_id || ('player_' + pi));
+        html += '<div style="padding:5px 7px;margin-bottom:4px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:10px;">';
+        html += '<div style="color:#e2e8f0;font-weight:600;">' + _gmEsc(pl.persona_id || pid) + ' <span style="color:#64748b;">Lv.' + (pl.level || 0) + ' · ' + _gmEsc(pl.emotion || 'neutral') + '</span></div>';
+        html += '<div style="display:flex;gap:3px;flex-wrap:wrap;margin-top:4px;">';
+        html += '<button onclick="window.__cereGodMode._playerAction(\'spectate_player\',\'' + _gmEsc(pid) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(56,189,248,0.35);background:transparent;color:#7dd3fc;font-size:10px;cursor:pointer;">\ud83d\udc41\ufe0f Spectate</button>';
+        html += '<button onclick="window.__cereGodMode._playerAction(\'unstuck_teleport\',\'' + _gmEsc(pid) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(52,211,153,0.35);background:transparent;color:#6ee7b7;font-size:10px;cursor:pointer;">\ud83e\udded Unstuck</button>';
+        html += '<button onclick="window.__cereGodMode._playerAction(\'greet_player\',\'' + _gmEsc(pid) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(167,139,250,0.35);background:transparent;color:#c4b5fd;font-size:10px;cursor:pointer;">\ud83d\udc4b Greet</button>';
+        html += '<button onclick="window.__cereGodMode._playerAction(\'mute\',\'' + _gmEsc(pid) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(251,191,36,0.35);background:transparent;color:#fcd34d;font-size:10px;cursor:pointer;">\ud83d\udd07 Mute</button>';
+        html += '<button onclick="window.__cereGodMode._playerAction(\'temp_quarantine\',\'' + _gmEsc(pid) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(239,68,68,0.4);background:transparent;color:#fca5a5;font-size:10px;cursor:pointer;">\ud83d\udea7 Quarantine</button>';
+        html += '</div></div>';
+      }
+      html += '<div style="font-size:12px;color:#94a3b8;margin:8px 0 4px;">Flight Recorder Replays</div>';
+      html += '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">';
+      html += '<button onclick="window.__cereGodMode._replayScrub(\'toggle\')" style="padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.35);background:rgba(255,255,255,0.05);color:#e2e8f0;font-size:10px;cursor:pointer;">\u23ef\ufe0f Play/Pause</button>';
+      html += '<button onclick="window.__cereGodMode._replayScrub(\'1x\')" style="padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.35);background:rgba(255,255,255,0.05);color:#e2e8f0;font-size:10px;cursor:pointer;">1x</button>';
+      html += '<button onclick="window.__cereGodMode._replayScrub(\'2x\')" style="padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.35);background:rgba(255,255,255,0.05);color:#e2e8f0;font-size:10px;cursor:pointer;">2x</button>';
+      html += '<button onclick="window.__cereGodMode._replayScrub(\'spike\')" style="padding:3px 7px;border-radius:5px;border:1px solid rgba(251,146,60,0.45);background:rgba(251,146,60,0.1);color:#fdba74;font-size:10px;cursor:pointer;">\u26a1 Frustration Spike</button></div>';
       var replays = (snap.replays || []).slice(0, 5);
       if (replays.length === 0) html += '<div style="font-size:11px;color:#64748b;">No replays available</div>';
       for (var ri = 0; ri < replays.length; ri++){
         var rp = replays[ri];
         html += '<div style="padding:6px 8px;margin-bottom:4px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;cursor:pointer;" onclick="window.__cereGodMode._playReplay(' + ri + ')">';
         html += '<span style="color:#93c5fd;">' + _gmEsc(rp.label || rp.id || ('Replay #' + ri)) + '</span>';
-        html += ' <span style="color:#64748b;">(' + (rp.duration_s || '?') + 's)</span>';
-        html += '</div>';
+        html += ' <span style="color:#64748b;">(' + (rp.duration_s || '?') + 's)</span></div>';
       }
     } else if (_gmActiveTab === 'economy_events'){
-      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Economy & Events</div>';
-      html += '<div style="font-size:11px;color:#64748b;">Treasury: ' + (snap.treasury || 0) + ' | Active Events: ' + (snap.active_events || 0) + '</div>';
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Economy, LiveOps & Circuit Breaker</div>';
+      html += '<div style="display:flex;gap:4px;margin-bottom:8px;">';
+      html += '<select id="gmHolidaySel" style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.25);background:rgba(0,0,0,0.35);color:#e2e8f0;font-size:11px;"><option value="Lunar New Year">Lunar New Year</option><option value="Diwali">Diwali</option><option value="Valentine Festival">Valentine Festival</option><option value="St. Patrick Eve">St. Patrick Eve</option><option value="Summer Solstice">Summer Solstice</option><option value="Harvest Moon">Harvest Moon</option></select>';
+      html += '<button onclick="window.__cereGodMode._triggerHoliday()" style="padding:4px 10px;border-radius:6px;border:1px solid rgba(251,191,36,0.45);background:rgba(251,191,36,0.12);color:#fcd34d;font-size:11px;cursor:pointer;">\ud83c\udf89 Trigger</button></div>';
+      html += '<form onsubmit="window.__cereGodMode._tuneEconomy(event)" style="display:flex;gap:4px;margin-bottom:8px;">';
+      html += '<input name="item_name" placeholder="Item / Sink" required style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;">';
+      html += '<input name="price_mult" type="number" step="0.05" value="1.0" style="width:54px;padding:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;">';
+      html += '<button type="submit" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:11px;cursor:pointer;">Tune</button></form>';
+      html += '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">';
+      html += '<button onclick="window.__cereGodMode._launchAbExp()" style="padding:5px 10px;border-radius:6px;border:1px solid rgba(99,179,237,0.45);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:11px;cursor:pointer;">\ud83e\uddea Launch A/B Test</button>';
+      html += '<button onclick="window.__cereGodMode._rollbackCircuitBreaker()" style="padding:5px 10px;border-radius:6px;border:1px solid rgba(239,68,68,0.6);background:rgba(239,68,68,0.18);color:#fca5a5;font-size:11px;cursor:pointer;">\ud83d\udea8 Emergency Rollback</button></div>';
+      var evs = snap.active_live_events || [];
+      if (evs.length === 0) html += '<div style="font-size:11px;color:#64748b;">No active live events</div>';
+      for (var ei = 0; ei < Math.min(6, evs.length); ei++){
+        html += '<div style="padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;color:#cbd5e1;">' + _gmEsc(evs[ei].title || evs[ei].event_type) + ' · <span style="color:#fcd34d;">' + _gmEsc(evs[ei].status || 'active') + '</span></div>';
+      }
     } else if (_gmActiveTab === 'moderators'){
-      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Moderators</div>';
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Moderators & Audit Log</div>';
       html += '<form onsubmit="window.__cereGodMode._recruitMod(event)" style="margin-bottom:10px;">';
       html += '<input name="mod_name" placeholder="Name" required style="width:100%;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
       html += '<select name="mod_role" style="width:100%;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;"><option value="guardian">Guardian (Mod)</option><option value="guide">Guide (Helper)</option></select>';
@@ -9059,9 +9112,47 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       html += '</form>';
       var mods = snap.moderators || [];
       for (var mi = 0; mi < mods.length; mi++){
-        html += '<div style="padding:4px 8px;margin-bottom:3px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;">';
-        html += '<span style="color:#a78bfa;">' + _gmEsc(mods[mi].display_name || mods[mi].actor_id || mods[mi].name || ('Mod #' + mi)) + '</span> ';
-        html += '<span style="color:#64748b;">(' + _gmEsc(mods[mi].role || 'guardian') + ' · ' + _gmEsc(mods[mi].actor_kind || mods[mi].type || 'human') + ')</span></div>';
+        var m = mods[mi];
+        var mid = String(m.actor_id || m.name || ('mod_' + mi));
+        var isActiveMod = (m.active === undefined || Number(m.active) === 1);
+        html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px;margin-bottom:3px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;">';
+        html += '<span><span style="color:#a78bfa;">' + _gmEsc(m.display_name || mid) + '</span> <span style="color:#64748b;">(' + _gmEsc(m.role || 'guardian') + ' · ' + _gmEsc(m.actor_kind || m.type || 'human') + (isActiveMod ? '' : ' · revoked') + ')</span></span>';
+        if (m.role !== 'owner' && isActiveMod) {
+          html += '<button onclick="window.__cereGodMode._revokeMod(\'' + _gmEsc(mid) + '\')" style="padding:2px 7px;border-radius:5px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;font-size:10px;cursor:pointer;">Revoke</button>';
+        }
+        html += '</div>';
+      }
+      html += '<div style="font-size:11px;color:#94a3b8;margin:10px 0 4px;">Merkle-Chained Audit Log</div>';
+      var auds = (snap.audit_tail || []).slice(0, 8);
+      if (auds.length === 0) html += '<div style="font-size:10px;color:#64748b;">No audit entries yet</div>';
+      for (var ai = 0; ai < auds.length; ai++){
+        var a = auds[ai];
+        html += '<div style="padding:3px 6px;margin-bottom:2px;border-radius:4px;background:rgba(0,0,0,0.28);font-size:10px;color:#94a3b8;">' + _gmEsc(a.actor_id) + ' (' + _gmEsc(a.actor_role) + ') \u2192 <span style="color:#e2e8f0;">' + _gmEsc(a.action) + '</span> · <span style="color:' + (a.allowed ? '#6ee7b7' : '#fca5a5') + ';">' + _gmEsc(a.outcome) + '</span></div>';
+      }
+    } else if (_gmActiveTab === 'growth_lab'){
+      var gl = snap.growth_lab || {};
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Creator Growth & World Lab</div>';
+      var fn = gl.onboarding_funnel || {};
+      html += '<div style="padding:6px 8px;margin-bottom:8px;border-radius:6px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);font-size:11px;color:#a7f3d0;">Onboarding & Surveys · Runs: ' + (fn.runs || 0) + ' · NPS: ' + (fn.avg_nps != null ? fn.avg_nps : '-') + '/10 · Fun: ' + (fn.avg_fun != null ? fn.avg_fun : '-') + '/10</div>';
+      var bWin = gl.bandit_winner || {};
+      if (bWin.creative_id) {
+        html += '<div style="padding:5px 8px;margin-bottom:8px;border-radius:6px;background:rgba(99,179,237,0.08);font-size:10px;color:#bfdbfe;">\ud83c\udfc6 Bandit Leader: ' + _gmEsc(bWin.creative_id) + ' (' + (bWin.composite_10 || '-') + '/10)</div>';
+      }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin-bottom:4px;">Top World Lab Requests</div>';
+      var props = (gl.top_proposals || []).slice(0, 5);
+      if (props.length === 0) html += '<div style="font-size:10px;color:#64748b;margin-bottom:8px;">No community proposals yet</div>';
+      for (var pri = 0; pri < props.length; pri++){
+        var pr = props[pri];
+        var prId = String(pr.proposal_id || pr.id || ('prop_' + pri));
+        html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(255,255,255,0.04);font-size:10px;">';
+        html += '<span style="color:#e2e8f0;">' + _gmEsc(pr.title || prId) + ' <span style="color:#64748b;">(' + (pr.votes || 0) + ' votes)</span></span>';
+        html += '<button onclick="window.__cereGodMode._approveProposal(\'' + _gmEsc(prId) + '\')" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.12);color:#6ee7b7;font-size:10px;cursor:pointer;">\u2705 Approve</button></div>';
+      }
+      html += '<div style="font-size:11px;color:#cbd5e1;margin:8px 0 4px;">Mel Latest VLM Reflections</div>';
+      var crits = (gl.mel_vlm_critiques || []).slice(0, 3);
+      if (crits.length === 0) html += '<div style="font-size:10px;color:#64748b;">Awaiting next VLM reflection</div>';
+      for (var vci = 0; vci < crits.length; vci++){
+        html += '<div style="padding:4px 7px;margin-bottom:3px;border-radius:5px;background:rgba(167,139,250,0.08);font-size:10px;color:#ddd6fe;">' + _gmEsc(crits[vci].text || crits[vci]) + '</div>';
       }
     } else if (_gmActiveTab === 'confused_player_radar' || _gmActiveTab === 'wayfinding_beacons'){
       html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Confused-Player Radar (Human-ToM) & Beacons</div>';
@@ -9220,6 +9311,72 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         await fetch('/v1/cereworld/godmode/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, action: 'resolve_incident', params: { incident_id: incidents[idx].incident_id || incidents[idx].id || String(idx) } }) });
         await _gmFetchSnapshot(); _gmRender();
       } catch(e){}
+    },
+    _execAction: async function(action, targetPlayer, params){
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      try {
+        await fetch('/v1/cereworld/godmode/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, action: action, target_player: targetPlayer || '', params: params || {} }) });
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){}
+    },
+    _revokeMod: async function(targetId){
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      try {
+        await fetch('/v1/cereworld/godmode/moderators', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, op: 'revoke', target_id: String(targetId || '') }) });
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){}
+    },
+    _promptSpawn3D: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      var prompt = String(fd.get('spawn_prompt') || '').trim();
+      if (!prompt) return;
+      await window.__cereGodMode._execAction('prompt_spawn_3d', '', { prompt: prompt });
+    },
+    _applyWeatherLighting: async function(){
+      var sel = document.getElementById('gmAtmosSel');
+      var idx = sel ? Number(sel.value || 0) : 0;
+      if (typeof applyAtmosphere === 'function') { try { applyAtmosphere(idx); } catch(_){} }
+      await window.__cereGodMode._execAction('set_weather_lighting', '', { atmosphere_idx: idx });
+    },
+    _quickEditNpc: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('quick_edit_npc_dialogue', String(fd.get('npc_id') || ''), { line: String(fd.get('npc_line') || '') });
+    },
+    _snapshotOp: async function(op){
+      await window.__cereGodMode._execAction(String(op || 'save_world_snapshot'), '', { label: 'Creator Snapshot ' + new Date().toISOString().slice(11, 19) });
+    },
+    _triggerHoliday: async function(){
+      var sel = document.getElementById('gmHolidaySel');
+      var title = sel ? String(sel.value || 'Seasonal Event') : 'Seasonal Event';
+      await window.__cereGodMode._execAction('holiday_liveops', '', { title: title });
+    },
+    _tuneEconomy: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      await window.__cereGodMode._execAction('economy_pricing', '', { title: 'Price Tune: ' + String(fd.get('item_name') || ''), item_name: String(fd.get('item_name') || ''), price_mult: Number(fd.get('price_mult') || 1.0) });
+    },
+    _launchAbExp: async function(){
+      await window.__cereGodMode._execAction('ab_experiments', '', { title: 'Thumbnail/Title Bandit Experiment' });
+    },
+    _rollbackCircuitBreaker: async function(){
+      await window.__cereGodMode._execAction('rollback_circuit_breaker', '', { reason: 'owner_emergency_rollback' });
+    },
+    _playerAction: async function(action, playerId){
+      await window.__cereGodMode._execAction(String(action), String(playerId || ''), {});
+    },
+    _approveProposal: async function(proposalId){
+      await window.__cereGodMode._execAction('approve_lab_proposal', '', { proposal_id: String(proposalId || ''), title: 'Ship Lab Proposal ' + String(proposalId || '') });
+    },
+    _replayScrub: function(cmd){
+      var pb = window.__cereFlightPlayback;
+      if (!pb) return;
+      if (cmd === 'toggle' && typeof pb.pause === 'function' && typeof pb.play === 'function') {
+        if (pb.isPlaying) pb.pause(); else pb.play(1);
+      } else if (cmd === '1x' && typeof pb.play === 'function') { pb.play(1); }
+      else if (cmd === '2x' && typeof pb.play === 'function') { pb.play(2); }
+      else if (cmd === 'spike' && typeof pb.seek === 'function') { pb.seek(0.65); }
     },
   };
 })();

@@ -45,12 +45,16 @@ ROLES: Dict[str, Dict[str, Any]] = {
         "role": "owner",
         "display_name": "God Mode",
         "icon": "⚡",
-        "tabs": ["build", "live_ops", "players_replays", "economy_events", "moderators"],
+        "tabs": ["build", "live_ops", "players_replays", "economy_events", "moderators", "confused_player_radar", "incident_queue", "growth_lab"],
         "permissions": {
             "build_edit", "live_ops_view", "confused_radar_view", "inspect_pov_replay",
             "unstuck_teleport", "mute", "temp_quarantine", "permanent_ban", "flag_hotspot",
             "spawn_waypoint_beacon", "greet_player", "escalate_to_guardian", "economy_pricing",
             "holiday_liveops", "ab_experiments", "rollback_circuit_breaker",
+            "prompt_spawn_3d", "set_weather_lighting", "save_world_snapshot",
+            "publish_world_snapshot", "rollback_world_snapshot", "approve_lab_proposal",
+            "quick_edit_npc_dialogue", "spectate_player", "broadcast_message",
+            "growth_lab_view",
             "recruit_moderator", "revoke_moderator", "resolve_incident",
         },
     },
@@ -62,7 +66,7 @@ ROLES: Dict[str, Dict[str, Any]] = {
         "permissions": {
             "live_ops_view", "confused_radar_view", "inspect_pov_replay", "unstuck_teleport",
             "mute", "temp_quarantine", "flag_hotspot", "spawn_waypoint_beacon",
-            "escalate_to_guardian", "resolve_incident",
+            "escalate_to_guardian", "resolve_incident", "spectate_player", "broadcast_message",
         },
     },
     "guide": {
@@ -151,6 +155,25 @@ class GodModeOpsStore:
                     created_utc TEXT NOT NULL,
                     prev_hash TEXT NOT NULL,
                     entry_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS world_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'saved',
+                    payload_json TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS live_events (
+                    event_id TEXT PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    params_json TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
                 );
                 """
             )
@@ -403,6 +426,7 @@ class GodModeOpsStore:
         # Execute permitted action (or resolve incident / escalate)
         outcome = f"executed:{action}"
         incident_id = None
+        snap_result: Dict[str, Any] = {}
         with self._connect() as conn:
             if action == "escalate_to_guardian":
                 incident_id = f"inc_{uuid.uuid4().hex[:10]}"
@@ -427,6 +451,72 @@ class GodModeOpsStore:
                     (str(p.get("resolution") or "resolved"), actor_id, str(p.get("note") or ""), _utc_now(), incident_id, world_id),
                 )
                 outcome = f"resolved:{incident_id}"
+            elif action == "save_world_snapshot":
+                snap_id = f"snap_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO world_snapshots (snapshot_id, world_id, label, created_by, status, payload_json, created_utc) VALUES (?, ?, ?, ?, 'saved', ?, ?)",
+                    (snap_id, world_id, str(p.get("label") or f"snapshot_{world_id}"), actor_id, json.dumps(p, sort_keys=True), _utc_now()),
+                )
+                outcome = f"snapshot_saved:{snap_id}"
+                snap_result["snapshot_id"] = snap_id
+            elif action == "publish_world_snapshot":
+                target_snap = str(p.get("snapshot_id") or "")
+                if target_snap:
+                    conn.execute(
+                        "UPDATE world_snapshots SET status='published' WHERE snapshot_id=? AND world_id=?",
+                        (target_snap, world_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE world_snapshots SET status='published' WHERE snapshot_id=(SELECT snapshot_id FROM world_snapshots WHERE world_id=? AND status='saved' ORDER BY created_utc DESC LIMIT 1) AND world_id=?",
+                        (world_id, world_id),
+                    )
+                outcome = f"snapshot_published:{target_snap or 'latest'}"
+                snap_result["target_snapshot_id"] = target_snap
+            elif action == "rollback_world_snapshot":
+                conn.execute(
+                    "UPDATE live_events SET status='rolled_back' WHERE world_id=? AND status='active'",
+                    (world_id,),
+                )
+                rb_snap_id = f"snap_rb_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO world_snapshots (snapshot_id, world_id, label, created_by, status, payload_json, created_utc) VALUES (?, ?, ?, ?, 'rollback', ?, ?)",
+                    (rb_snap_id, world_id, f"rollback_{world_id}", actor_id, json.dumps(p, sort_keys=True), _utc_now()),
+                )
+                outcome = f"rolled_back:{rb_snap_id}"
+                snap_result["rollback_snapshot_id"] = rb_snap_id
+            elif action == "rollback_circuit_breaker":
+                conn.execute(
+                    "UPDATE live_events SET status='rolled_back' WHERE world_id=? AND status='active'",
+                    (world_id,),
+                )
+                rb_snap_id = f"snap_cb_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO world_snapshots (snapshot_id, world_id, label, created_by, status, payload_json, created_utc) VALUES (?, ?, ?, ?, 'circuit_breaker_rollback', ?, ?)",
+                    (rb_snap_id, world_id, f"circuit_breaker_{world_id}", actor_id, json.dumps(p, sort_keys=True), _utc_now()),
+                )
+                outcome = f"circuit_breaker_rollback:{rb_snap_id}"
+                snap_result["circuit_breaker_snapshot_id"] = rb_snap_id
+            elif action in ("holiday_liveops", "economy_pricing", "ab_experiments"):
+                ev_id = f"ev_{uuid.uuid4().hex[:12]}"
+                ev_type = {"holiday_liveops": "holiday_event", "economy_pricing": "economy_pricing", "ab_experiments": "ab_experiment"}[action]
+                conn.execute(
+                    "INSERT INTO live_events (event_id, world_id, event_type, title, status, params_json, created_by, created_utc) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
+                    (ev_id, world_id, ev_type, str(p.get("title") or f"{ev_type}_{world_id}"), json.dumps(p, sort_keys=True), actor_id, _utc_now()),
+                )
+                outcome = f"live_event_created:{ev_id}"
+                snap_result["event_id"] = ev_id
+            elif action == "approve_lab_proposal":
+                ev_id = f"ev_lab_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO live_events (event_id, world_id, event_type, title, status, params_json, created_by, created_utc) VALUES (?, ?, 'world_lab_approved', ?, 'active', ?, ?, ?)",
+                    (ev_id, world_id, str(p.get("title") or f"lab_approval_{world_id}"), json.dumps(p, sort_keys=True), actor_id, _utc_now()),
+                )
+                outcome = f"lab_proposal_approved:{ev_id}"
+                snap_result["lab_event_id"] = ev_id
+            elif action in ("prompt_spawn_3d", "set_weather_lighting", "quick_edit_npc_dialogue", "spectate_player", "broadcast_message"):
+                outcome = f"executed:{action}"
+                snap_result["action_result"] = {"executed": True, "world_id": world_id, "params": p}
             eh = self._append_audit(
                 conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
                 actor_kind=caller["actor_kind"], action=action, target_player=target_player,
@@ -444,6 +534,7 @@ class GodModeOpsStore:
             "incident_id": incident_id,
             "outcome": outcome,
             "audit_hash": eh,
+            **snap_result,
         }
 
     def get_god_mode_snapshot(self, world_id: str, actor_id: str) -> Dict[str, Any]:
@@ -529,6 +620,125 @@ class GodModeOpsStore:
                 ).fetchall()
                 snap["audit_tail"] = [dict(r) for r in aud_rows]
 
+            # --- New enriched snapshot sections ---
+
+            # active_players: live Mel/player rows from flywheel DB (graceful [] fallback)
+            active_players: List[Dict[str, Any]] = []
+            try:
+                _fw_db = Path("/var/lib/axon-forge/telemetry/cereworld_20mel_flywheel.sqlite3")
+                if _fw_db.is_file():
+                    _fw_conn = sqlite3.connect(f"file:{_fw_db}?mode=ro", uri=True)
+                    _fw_conn.row_factory = sqlite3.Row
+                    _fw_rows = _fw_conn.execute(
+                        "SELECT mel_id, world_id, level, xp, flow_score, emotion, last_tick_at FROM mel_sessions WHERE world_id=? ORDER BY last_tick_at DESC LIMIT 20",
+                        (world_id,),
+                    ).fetchall()
+                    active_players = [dict(r) for r in _fw_rows]
+                    _fw_conn.close()
+            except Exception:
+                pass
+            snap["active_players"] = active_players
+
+            # world_snapshots: latest 8 rows (when build_edit in perms)
+            if "build_edit" in perms:
+                ws_rows = conn.execute(
+                    "SELECT snapshot_id, world_id, label, created_by, status, created_utc FROM world_snapshots WHERE world_id=? ORDER BY created_utc DESC LIMIT 8",
+                    (world_id,),
+                ).fetchall()
+                snap["world_snapshots"] = [dict(r) for r in ws_rows]
+
+            # active_live_events: latest 10 active rows (when economy_pricing or live_ops_view)
+            if "economy_pricing" in perms or "live_ops_view" in perms:
+                le_rows = conn.execute(
+                    "SELECT event_id, world_id, event_type, title, status, created_by, created_utc FROM live_events WHERE world_id=? AND status='active' ORDER BY created_utc DESC LIMIT 10",
+                    (world_id,),
+                ).fetchall()
+                snap["active_live_events"] = [dict(r) for r in le_rows]
+
+            # growth_lab (when growth_lab_view in perms)
+            if "growth_lab_view" in perms:
+                growth_lab: Dict[str, Any] = {}
+                # (a) onboarding funnel & NPS from mel_rebirth_surveys
+                try:
+                    _fw_db2 = Path("/var/lib/axon-forge/telemetry/cereworld_20mel_flywheel.sqlite3")
+                    if _fw_db2.is_file():
+                        _fw_conn2 = sqlite3.connect(f"file:{_fw_db2}?mode=ro", uri=True)
+                        _fw_conn2.row_factory = sqlite3.Row
+                        funnel_rows = _fw_conn2.execute(
+                            "SELECT world_id, nps_score, fun_score, onboarding_score FROM mel_rebirth_surveys WHERE world_id=?",
+                            (world_id,),
+                        ).fetchall()
+                        _fw_conn2.close()
+                        if funnel_rows:
+                            growth_lab["onboarding_funnel"] = {
+                                "surveys_count": len(funnel_rows),
+                                "avg_nps": sum(float(r["nps_score"]) for r in funnel_rows) / len(funnel_rows),
+                                "avg_fun": sum(float(r["fun_score"]) for r in funnel_rows) / len(funnel_rows),
+                            }
+                        else:
+                            growth_lab["onboarding_funnel"] = {"surveys_count": 0}
+                    else:
+                        growth_lab["onboarding_funnel"] = {"surveys_count": 0}
+                except Exception:
+                    growth_lab["onboarding_funnel"] = {"surveys_count": 0}
+
+                # (b) top Bandit warm-start arm from priors JSON
+                try:
+                    _bp_path = Path("/var/lib/axon-forge/media/thumb_experiments/mel_bandit_warmstart_priors.json")
+                    if _bp_path.is_file():
+                        _bp_data = json.loads(_bp_path.read_text(encoding="utf-8"))
+                        _bp_arms = _bp_data.get("bandit_priors") or {}
+                        world_arms = {k: v for k, v in _bp_arms.items() if v.get("world_id") == world_id}
+                        if world_arms:
+                            _top_arm = max(world_arms.items(), key=lambda x: float(x[1].get("composite_10", 0)))
+                            growth_lab["top_bandit_arm"] = {"arm_key": _top_arm[0], **_top_arm[1]}
+                        else:
+                            growth_lab["top_bandit_arm"] = None
+                    else:
+                        growth_lab["top_bandit_arm"] = None
+                except Exception:
+                    growth_lab["top_bandit_arm"] = None
+
+                # (c) top World Lab proposals from world_lab.sqlite3
+                try:
+                    _wl_db = Path("/var/lib/axon-forge/telemetry/cereworld_world_lab.sqlite3")
+                    if _wl_db.is_file():
+                        _wl_conn = sqlite3.connect(f"file:{_wl_db}?mode=ro", uri=True)
+                        _wl_conn.row_factory = sqlite3.Row
+                        _wl_tables = [r[0] for r in _wl_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                        if "proposals" in _wl_tables:
+                            _wl_rows = _wl_conn.execute(
+                                "SELECT * FROM proposals WHERE world_id=? ORDER BY id DESC LIMIT 5",
+                                (world_id,),
+                            ).fetchall()
+                            growth_lab["world_lab_proposals"] = [dict(r) for r in _wl_rows]
+                        else:
+                            growth_lab["world_lab_proposals"] = []
+                        _wl_conn.close()
+                    else:
+                        growth_lab["world_lab_proposals"] = []
+                except Exception:
+                    growth_lab["world_lab_proposals"] = []
+
+                # (d) latest 3 vlm_inner_voice reflections from mel_thoughts_feedback
+                try:
+                    _fw_db3 = Path("/var/lib/axon-forge/telemetry/cereworld_20mel_flywheel.sqlite3")
+                    if _fw_db3.is_file():
+                        _fw_conn3 = sqlite3.connect(f"file:{_fw_db3}?mode=ro", uri=True)
+                        _fw_conn3.row_factory = sqlite3.Row
+                        _tf_rows = _fw_conn3.execute(
+                            "SELECT id, mel_id, world_id, emotion, channel, text, created_at FROM mel_thoughts_feedback WHERE world_id=? AND channel='vlm_inner_voice' ORDER BY id DESC LIMIT 3",
+                            (world_id,),
+                        ).fetchall()
+                        growth_lab["vlm_inner_voice_reflections"] = [dict(r) for r in _tf_rows]
+                        _fw_conn3.close()
+                    else:
+                        growth_lab["vlm_inner_voice_reflections"] = []
+                except Exception:
+                    growth_lab["vlm_inner_voice_reflections"] = []
+
+                snap["growth_lab"] = growth_lab
+
         return snap
 
 
@@ -579,6 +789,33 @@ def run_self_test() -> Dict[str, Any]:
         checks["owner_sees_all_tabs"] = "economy_events" in sn_own and "moderators" in sn_own
         checks["guardian_hides_economy_and_moderators"] = "economy_events" not in sn_mod and "moderators" not in sn_mod and "incidents" in sn_mod
         checks["guide_sees_only_radar"] = "confused_player_radar" in sn_gui and "economy_events" not in sn_gui and "incidents" not in sn_gui
+
+        # --- New capability assertions ---
+
+        # Owner tabs include confused_player_radar, incident_queue, growth_lab
+        checks["owner_tabs_include_new_tabs"] = (
+            "confused_player_radar" in owner["tabs"]
+            and "incident_queue" in owner["tabs"]
+            and "growth_lab" in owner["tabs"]
+        )
+
+        # Owner can save, publish, and rollback a snapshot
+        save_res = store.execute_action(wid, "creator_owner", "save_world_snapshot", "", {"label": "test_snapshot"})
+        checks["owner_save_snapshot"] = bool(save_res["ok"] and save_res["status"] == 200 and save_res.get("snapshot_id"))
+
+        pub_res = store.execute_action(wid, "creator_owner", "publish_world_snapshot", "", {"snapshot_id": save_res.get("snapshot_id", "")})
+        checks["owner_publish_snapshot"] = bool(pub_res["ok"] and pub_res["status"] == 200)
+
+        rb_res = store.execute_action(wid, "creator_owner", "rollback_world_snapshot", "", {})
+        checks["owner_rollback_snapshot"] = bool(rb_res["ok"] and rb_res["status"] == 200 and rb_res.get("rollback_snapshot_id"))
+
+        # Owner can trigger a holiday event
+        hol_res = store.execute_action(wid, "creator_owner", "holiday_liveops", "", {"title": "New Year Festival"})
+        checks["owner_holiday_liveops"] = bool(hol_res["ok"] and hol_res["status"] == 200 and hol_res.get("event_id"))
+
+        # Member (guide role) still gets HTTP 403 on rollback_circuit_breaker
+        guide_rb = store.execute_action(wid, "mel_guide_ai", "rollback_circuit_breaker", "", {})
+        checks["guide_forbidden_circuit_breaker"] = bool(guide_rb["status"] == 403)
 
         # Hash-chained audit integrity
         chain_ok, n_entries = store.verify_audit_chain()

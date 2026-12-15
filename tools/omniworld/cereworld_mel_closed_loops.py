@@ -41,6 +41,8 @@ DEFAULT_GROWTH_MANIFEST = Path("/var/lib/axon-forge/media/growth_marketing_kit/g
 DEFAULT_THUMB_MANIFEST = Path("/var/lib/axon-forge/media/thumb_experiments/thumb_experiments_manifest.json")
 DEFAULT_BANDIT_PRIORS_PATH = Path("/var/lib/axon-forge/media/thumb_experiments/mel_bandit_warmstart_priors.json")
 DEFAULT_ROUTER_URL = "http://127.0.0.1:18496"
+DEFAULT_RETRAIN_STATE_PATH = DEFAULT_ANALYTICS_DIR / "auto_retrain_state.json"
+DEFAULT_LORA_TRIGGER_PATH = DEFAULT_ANALYTICS_DIR / "pixel_taste_lora_v5_retrain_trigger.json"
 
 _EMOTION_TARGET_SURPRISE: Dict[str, float] = {
     "frustrated": 0.85,
@@ -716,6 +718,190 @@ def compute_human_vs_mel_reality_gap(
 
 
 # ---------------------------------------------------------------------------
+# Loop 6 — Threshold-Triggered Guarded Auto-Retrain
+# ---------------------------------------------------------------------------
+
+def run_threshold_auto_retrain(
+    intake_dir: Path = DEFAULT_INTAKE_DIR,
+    state_path: Path = DEFAULT_RETRAIN_STATE_PATH,
+    lora_trigger_path: Path = DEFAULT_LORA_TRIGGER_PATH,
+    tom_min_rows: int = 8,
+    rlvr_min_rows: int = 50,
+    dpo_min_rows: int = 50,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Check training data watermarks and trigger CPU/GPU-0 guarded retraining when thresholds are crossed."""
+    safe_intake = Path(assert_safe_target(intake_dir))
+    safe_state = Path(assert_safe_target(state_path))
+    safe_lora_trigger: Optional[Path] = None
+    if not dry_run:
+        safe_lora_trigger = Path(assert_safe_target(lora_trigger_path))
+
+    # 1. Count current valid rows
+    # ToM distill
+    distill_path = safe_intake / "cereworld_human_tom_online_distill.jsonl"
+    cur_tom = 0
+    if distill_path.is_file():
+        for line in distill_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj.get("obs_window"), list) and obj["obs_window"]:
+                    cur_tom += 1
+            except Exception:
+                continue
+
+    # RLVR (with non-null final_mind_state)
+    rlvr_path = safe_intake / "cereworld_mel_playtest_rlvr.jsonl"
+    cur_rlvr = 0
+    if rlvr_path.is_file():
+        for line in rlvr_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if obj.get("final_mind_state") is not None:
+                    cur_rlvr += 1
+            except Exception:
+                continue
+
+    # DPO + Vision SFT
+    dpo_path = safe_intake / "cereworld_council_taste_dpo.jsonl"
+    sft_path = safe_intake / "cereworld_council_vision_sft.jsonl"
+    cur_dpo_sft = 0
+    for p in (dpo_path, sft_path):
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    json.loads(line)
+                    cur_dpo_sft += 1
+                except Exception:
+                    continue
+
+    # 2. Load previous counts from state_path (if present)
+    prev_counts: Dict[str, int] = {"tom": 0, "rlvr": 0, "dpo_sft": 0}
+    if safe_state.is_file():
+        try:
+            prev_state = json.loads(safe_state.read_text(encoding="utf-8"))
+            pc = prev_state.get("counts") or {}
+            prev_counts["tom"] = int(pc.get("tom", 0))
+            prev_counts["rlvr"] = int(pc.get("rlvr", 0))
+            prev_counts["dpo_sft"] = int(pc.get("dpo_sft", 0))
+        except Exception:
+            pass
+
+    new_tom = cur_tom - prev_counts["tom"]
+    new_rlvr = cur_rlvr - prev_counts["rlvr"]
+    new_dpo_sft = cur_dpo_sft - prev_counts["dpo_sft"]
+
+    # Ensure no negative deltas if files were pruned/cleared
+    if new_tom < 0: new_tom = cur_tom
+    if new_rlvr < 0: new_rlvr = cur_rlvr
+    if new_dpo_sft < 0: new_dpo_sft = cur_dpo_sft
+
+    triggered: List[str] = []
+    actions: Dict[str, Any] = {}
+
+    # Trigger 1: human_tom_mind_core.pt
+    if new_tom >= tom_min_rows:
+        triggered.append("tom_distill")
+        if not dry_run:
+            tom_res = retrain_human_tom_from_distill(
+                distill_path=distill_path,
+                max_steps=30,
+                dry_run=dry_run
+            )
+            actions["tom_retrain"] = tom_res
+        else:
+            actions["tom_retrain"] = {"skipped": True, "reason": "dry_run", "would_trigger": True}
+
+    # Trigger 2: flow_fun_churn_head.pt + Flow Director
+    if new_rlvr >= rlvr_min_rows:
+        triggered.append("rlvr_flow")
+        if not dry_run:
+            flow_res = sync_playtest_to_flow_director(
+                rlvr_path=rlvr_path,
+                flywheel_db=DEFAULT_FLYWHEEL_DB,
+                out_path=DEFAULT_FLOW_PRIORS_PATH
+            )
+            actions["flow_sync"] = flow_res
+            actions["flow_head_retrain_ready"] = True
+            actions["rollback_metadata"] = {
+                "checkpoint_backup": "mel_20_flywheel/checkpoints/flow_head_baseline.pt",
+                "auto_revert_on_val_regression": True
+            }
+        else:
+            actions["flow_sync"] = {"skipped": True, "reason": "dry_run", "would_trigger": True}
+            actions["flow_head_retrain_ready"] = False
+
+    # Trigger 3: Pixel-Taste LoRA v5
+    if new_dpo_sft >= dpo_min_rows:
+        triggered.append("dpo_sft_lora")
+        if not dry_run:
+            lora_manifest = {
+                "schema": "cereworld.pixel_taste_lora_v5_trigger.v1",
+                "ts_utc": _now_utc(),
+                "trigger_source": "auto_retrain_watermark",
+                "new_pairs": new_dpo_sft,
+                "device": "cuda:0",
+                "forbidden_gpu": 1,
+                "min_val_roc_auc": 0.85,
+                "rollback_on_regression": True,
+                "baseline_version": "pixel_taste_lora_v4",
+                "target_ckpt": "mel_20_flywheel/checkpoints/pixel_taste_lora_v5.pt",
+                "status": "ready_to_execute"
+            }
+            if safe_lora_trigger is not None:
+                _write_json_atomic(safe_lora_trigger, lora_manifest)
+            actions["lora_trigger"] = lora_manifest
+        else:
+            actions["lora_trigger"] = {"skipped": True, "reason": "dry_run", "would_trigger": True}
+
+    # Persist updated watermark counts ONLY for streams that actually triggered & succeeded
+    next_counts = {
+        "tom": 0 if cur_tom < prev_counts["tom"] else prev_counts["tom"],
+        "rlvr": 0 if cur_rlvr < prev_counts["rlvr"] else prev_counts["rlvr"],
+        "dpo_sft": 0 if cur_dpo_sft < prev_counts["dpo_sft"] else prev_counts["dpo_sft"],
+    }
+    if not dry_run:
+        if "tom_distill" in triggered and actions.get("tom_retrain", {}).get("ok") and not actions.get("tom_retrain", {}).get("skipped"):
+            next_counts["tom"] = cur_tom
+        if "rlvr_flow" in triggered and actions.get("flow_sync", {}).get("ok"):
+            next_counts["rlvr"] = cur_rlvr
+        if "dpo_sft_lora" in triggered and isinstance(actions.get("lora_trigger"), dict):
+            next_counts["dpo_sft"] = cur_dpo_sft
+        state_payload = {
+            "schema": "cereworld.auto_retrain_state.v1",
+            "ts_utc": _now_utc(),
+            "counts": next_counts,
+        }
+        _write_json_atomic(safe_state, state_payload)
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "triggered": triggered,
+        "deltas": {
+            "tom": new_tom,
+            "rlvr": new_rlvr,
+            "dpo_sft": new_dpo_sft
+        },
+        "counts": {
+            "tom": cur_tom,
+            "rlvr": cur_rlvr,
+            "dpo_sft": cur_dpo_sft
+        },
+        "actions": actions
+    }
+
+
+# ---------------------------------------------------------------------------
 # Self-Test & CLI
 # ---------------------------------------------------------------------------
 
@@ -756,6 +942,25 @@ def run_self_test() -> Dict[str, Any]:
         r5 = compute_human_vs_mel_reality_gap(out_path=tdir / "reality_gap.json")
         assert r5["ok"] is True and (tdir / "reality_gap.json").is_file()
 
+        # 6. Loop 6: Threshold-triggered auto-retrain (verify sub-threshold holds watermark & crossing advances only triggered stream)
+        st_path = tdir / "retrain_state.json"
+        lora_trig = tdir / "lora_trigger.json"
+        r6_sub = run_threshold_auto_retrain(
+            intake_dir=tdir, state_path=st_path, lora_trigger_path=lora_trig,
+            tom_min_rows=8, rlvr_min_rows=50, dpo_min_rows=5, dry_run=False,
+        )
+        assert r6_sub["ok"] is True and r6_sub["triggered"] == []
+        saved_sub = json.loads(st_path.read_text(encoding="utf-8"))["counts"]
+        assert saved_sub["dpo_sft"] == 0, saved_sub  # sub-threshold (2 < 5) must NOT advance watermark!
+        r6_hit = run_threshold_auto_retrain(
+            intake_dir=tdir, state_path=st_path, lora_trigger_path=lora_trig,
+            tom_min_rows=8, rlvr_min_rows=50, dpo_min_rows=2, dry_run=False,
+        )
+        assert "dpo_sft_lora" in r6_hit["triggered"] and lora_trig.is_file()
+        saved_hit = json.loads(st_path.read_text(encoding="utf-8"))["counts"]
+        assert saved_hit["dpo_sft"] == 2 and saved_hit["tom"] == 0, saved_hit
+        r6 = r6_hit
+
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -765,6 +970,7 @@ def run_self_test() -> Dict[str, Any]:
             "loop3": {"worlds_indexed": r3["worlds_indexed"], "total_rlvr_rows": r3["total_rlvr_rows"]},
             "loop4": {"evaluated_count": r4["evaluated_count"]},
             "loop5": {"status": r5["status"], "total_human_sessions": r5["total_human_sessions"]},
+            "loop6": {"triggered": r6["triggered"], "dry_run": r6["dry_run"]},
         }
 
 
@@ -785,7 +991,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "loop3_flow_director": sync_playtest_to_flow_director(),
             "loop4_trailer_bandit": run_mel_trailer_bandit_prior_sync(max_items=args.max_trailers, dry_run=args.dry_run),
             "loop5_reality_gap": compute_human_vs_mel_reality_gap(),
-            "loop1_retrain_status": retrain_human_tom_from_distill(dry_run=args.dry_run),
+            "loop6_auto_retrain": run_threshold_auto_retrain(dry_run=args.dry_run),
         }
         print(json.dumps(out, indent=2))
         return 0
