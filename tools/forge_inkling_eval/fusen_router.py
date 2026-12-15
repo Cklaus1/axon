@@ -8844,6 +8844,15 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"avatar/living-status: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/presence/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_polyglot_babel_engine import bench_polyglot_babel  # type: ignore[import-not-found]
+                    from cereworld_human_presence_pillars import bench_human_presence  # type: ignore[import-not-found]
+                    _out = {"ok": True, "polyglot_babel": bench_polyglot_babel(), "human_presence": bench_human_presence()}
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"presence/status: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -9687,6 +9696,44 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "meta": _meta, "wav_b64": base64.b64encode(_out_wav).decode("ascii")}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"avatar/voice-convert: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/polyglot/route":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                _listeners = data.get("listeners", [
+                    {"listener_id": "l1", "preferred_lang": "ja", "accent_mode": "native", "bilingual_subtitles": True},
+                    {"listener_id": "l2", "preferred_lang": "es", "accent_mode": "native", "bilingual_subtitles": True},
+                ])
+                if not isinstance(_listeners, list):
+                    self._send(400, "application/json", b'{"error":"listeners must be a list"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_polyglot_babel_engine import route_polyglot_utterance  # type: ignore[import-not-found]
+                    _result = route_polyglot_utterance(
+                        speaker_id=str(data.get("speaker_id", "player_1")),
+                        speaker_lang=str(data.get("speaker_lang", "en")),
+                        voice_id=str(data.get("voice_id", "cw_voice_001")),
+                        text=str(data.get("text", "Watch out! Look at that broken bridge.")),
+                        listeners=_listeners,
+                        prosody_input=data.get("prosody_input") or None,
+                        relationship=str(data.get("relationship", "neutral")),
+                        trust=float(data.get("trust", 0.5)),
+                    )
+                    self._send(200, "application/json", json.dumps({"ok": True, "routed": _result}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"polyglot/route: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):

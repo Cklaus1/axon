@@ -759,6 +759,91 @@ def _compute_remediation_targets(
             "error": "bench_human_tom_mind_core not executed",
         }
 
+    # 7. living_avatar_pack (LOD + neural skeletal sim + living face/voice)
+    try:
+        from cereworld_hero_autolod_pipeline import run_self_test as lod_test
+        from cereworld_neural_skeletal_sim import bench as skel_bench
+        from cereworld_living_face_and_voice_vc import run_self_test as face_test
+        lod_res = lod_test()
+        skel_res = skel_bench()
+        face_res = face_test()
+        pack_results = {
+            "auto_lod_pipeline": lod_res,
+            "neural_skeletal_sim": skel_res,
+            "living_face_voice": face_res,
+        }
+        passed_count = 0
+        for _name, res in pack_results.items():
+            if int(res.get("WrongAcc", 1)) == 0:
+                passed_count += 1
+        score_100 = 100.0 if passed_count == 3 else round(100.0 * passed_count / 3.0, 1)
+        targets["living_avatar_pack"] = {
+            "worlds_passed": len(ALL_WORLDS) if passed_count == 3 else 0,
+            "score_100": score_100,
+            "passed_components": passed_count,
+            "checks": {"passed": passed_count == 3, **pack_results},
+            "status": "PASS" if score_100 == 100.0 else "FAIL",
+        }
+    except Exception as exc:
+        targets["living_avatar_pack"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "passed_components": 0,
+            "checks": {},
+            "status": "FAIL",
+            "error": str(exc),
+        }
+
+    # 8. polyglot_babel_engine (30-language real-time native dub/subtitle routing)
+    try:
+        from cereworld_polyglot_babel_engine import bench_polyglot_babel
+        babel_res = bench_polyglot_babel()
+        babel_passed = bool(babel_res.get("passed"))
+        metrics = babel_res.get("metrics") or {}
+        targets["polyglot_babel_engine"] = {
+            "worlds_passed": len(ALL_WORLDS) if babel_passed else 0,
+            "score_100": float(babel_res.get("score_100", 0.0)),
+            "status": "PASS" if babel_passed else "FAIL",
+            "supported_languages": metrics.get("supported_languages"),
+            "route_5_listeners_cpu_ms": metrics.get("route_5_listeners_cpu_ms"),
+            "checks": babel_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["polyglot_babel_engine"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "supported_languages": None,
+            "route_5_listeners_cpu_ms": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
+    # 9. human_presence_pillars (proxemics, episodic memory, hand IK, duplex barge-in)
+    try:
+        from cereworld_human_presence_pillars import bench_human_presence
+        presence_res = bench_human_presence()
+        presence_passed = bool(presence_res.get("passed"))
+        metrics = presence_res.get("metrics") or {}
+        targets["human_presence_pillars"] = {
+            "worlds_passed": len(ALL_WORLDS) if presence_passed else 0,
+            "score_100": float(presence_res.get("score_100", 0.0)),
+            "status": "PASS" if presence_passed else "FAIL",
+            "hand_ik_error_m": metrics.get("hand_ik_error_m"),
+            "barge_in_yield_ms": metrics.get("barge_in_yield_ms"),
+            "checks": presence_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["human_presence_pillars"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "hand_ik_error_m": None,
+            "barge_in_yield_ms": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -939,6 +1024,12 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, mb/hr: {t_data.get('extrapolated_mb_per_hr')}, renderer_wired: {t_data.get('renderer_wired')}, router_wired: {t_data.get('router_wired')}"
             elif t_name == "human_tom_mind_core":
                 detail = f"score: {t_data.get('score_100')}, causal_leak: {t_data.get('causal_leak_max')}, goal_acc: {t_data.get('val_goal_acc')}, surprise_auc: {t_data.get('val_surprise_auc')}, latency: {t_data.get('latency_ms')}"
+            elif t_name == "living_avatar_pack":
+                detail = f"score: {t_data.get('score_100')}, passed_components: {t_data.get('passed_components')}"
+            elif t_name == "polyglot_babel_engine":
+                detail = f"score: {t_data.get('score_100')}, languages: {t_data.get('supported_languages')}, 5-listener CPU ms: {t_data.get('route_5_listeners_cpu_ms')}"
+            elif t_name == "human_presence_pillars":
+                detail = f"score: {t_data.get('score_100')}, hand_ik_error_m: {t_data.get('hand_ik_error_m')}, barge_in_yield_ms: {t_data.get('barge_in_yield_ms')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1105,8 +1196,17 @@ def _run_self_test(out_dir: Path) -> int:
         "npc_wall_occlusion_anti_xray",
         "spatial_analytics_flight_recorder",
         "human_tom_mind_core",
+        "living_avatar_pack",
+        "polyglot_babel_engine",
+        "human_presence_pillars",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
+    assert remediation["living_avatar_pack"]["score_100"] == 100.0
+    assert remediation["living_avatar_pack"]["status"] == "PASS"
+    assert remediation["polyglot_babel_engine"]["score_100"] == 100.0
+    assert remediation["polyglot_babel_engine"]["status"] == "PASS"
+    assert remediation["human_presence_pillars"]["score_100"] == 100.0
+    assert remediation["human_presence_pillars"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,
