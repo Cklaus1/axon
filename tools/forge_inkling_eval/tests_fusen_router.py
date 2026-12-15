@@ -1150,5 +1150,73 @@ class TestOmniWorldEndpoints(unittest.TestCase):
             # We just verify it doesn't crash and doesn't falsely reject
             self.assertIsInstance(hit, bool)
 
+    def test_cereworld_mode_parsing_with_polyglot_accel(self):
+        """Ensure cereworld aliases resolve to local/fast/max even when _POLYGLOT_ACCEL is active."""
+        self.assertEqual(fr.parse_fusen_mode("cereworld"), "local")
+        self.assertEqual(fr.parse_fusen_mode("claude-cereworld"), "local")
+        self.assertEqual(fr.parse_fusen_mode("cereworld-local"), "local")
+        self.assertEqual(fr.parse_fusen_mode("claude-fusen-cereworld"), "local")
+        self.assertEqual(fr.parse_fusen_mode("cereworld-fast"), "fast")
+        self.assertEqual(fr.parse_fusen_mode("cereworld-max"), "max")
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            with unittest.mock.patch.object(engine, "_decision_gate_plan") as mock_gate:
+                plan = engine.select_target(
+                    "cereworld",
+                    {"messages": [{"role": "user", "content": "What is 7 * 8?"}]},
+                    "What is 7 * 8?",
+                )
+                self.assertEqual(plan["mode"], "local")
+                self.assertFalse(plan["allow_cloud"])
+                mock_gate.assert_not_called()
+
+    def test_decision_slow_circuit_breaker_and_local_skip(self):
+        """Verify post-critic skips local/fast modes and trips <80ms circuit breaker on slow/503 decision backend."""
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            local_raw = _json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "56"}}]}
+            ).encode("utf-8")
+            with unittest.mock.patch.dict(os.environ, {"FUSEN_POST_CRITIC": "1", "FUSEN_DECISION_GATE": "1"}):
+                # Explicit local & fast modes skip post-critic with 0 backend calls
+                for skip_plan in ({"mode": "local", "allow_cloud": False}, {"mode": "fast", "allow_cloud": True}):
+                    with unittest.mock.patch.object(engine, "call_decision_backend") as mock_dec:
+                        esc, code, _, _ = engine._maybe_post_critic_escalate(
+                            "openai", "7*8", skip_plan, {"model": "cereworld", "messages": []}, {}, {},
+                            "/v1/chat/completions", 200, "application/json", local_raw, False,
+                        )
+                        self.assertFalse(esc)
+                        self.assertEqual(code, 200)
+                        mock_dec.assert_not_called()
+
+                # Auto mode: 503 trips circuit breaker so the immediate next call makes 0 backend calls
+                auto_plan = {"mode": "auto", "allow_cloud": True}
+                with unittest.mock.patch.object(
+                    engine, "call_decision_backend", return_value=(503, {"error": "timeout"})
+                ) as mock_fail:
+                    engine._maybe_post_critic_escalate(
+                        "openai", "7*8", auto_plan, {"model": "fusen", "messages": []}, {}, {},
+                        "/v1/chat/completions", 200, "application/json", local_raw, False,
+                    )
+                    self.assertEqual(mock_fail.call_count, 1)
+                self.assertTrue(engine._is_decision_circuit_open())
+                self.assertGreaterEqual(engine.stats["decision_slow_circuit_trips"], 1)
+
+                with unittest.mock.patch.object(engine, "call_decision_backend") as mock_skipped:
+                    engine._maybe_post_critic_escalate(
+                        "openai", "7*8", auto_plan, {"model": "fusen", "messages": []}, {}, {},
+                        "/v1/chat/completions", 200, "application/json", local_raw, False,
+                    )
+                    self.assertIsNone(engine._decision_gate_plan("7*8", "edit_refactor", "general", {}))
+                    mock_skipped.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

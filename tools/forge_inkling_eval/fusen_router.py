@@ -1694,7 +1694,19 @@ try:
 
         _POLYGLOT_ACCEL = _fpa.get_default_accel()
         if _POLYGLOT_ACCEL.is_accelerated():
-            parse_fusen_mode = _POLYGLOT_ACCEL.parse_fusen_mode
+            _polyglot_parse_mode = _POLYGLOT_ACCEL.parse_fusen_mode
+
+            def _parse_fusen_mode_accel(model_id: str) -> str:
+                clean_id = (model_id or "").strip().lower()
+                if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+                    return "local"
+                if clean_id == "cereworld-fast":
+                    return "fast"
+                if clean_id == "cereworld-max":
+                    return "max"
+                return _polyglot_parse_mode(model_id)
+
+            parse_fusen_mode = _parse_fusen_mode_accel
             classify_escalation_domain = _POLYGLOT_ACCEL.classify_escalation_domain
         score_prompt_complexity = _POLYGLOT_ACCEL.score_complexity
 except Exception:  # pragma: no cover - degraded mode
@@ -3925,7 +3937,9 @@ class FusenRouterEngine:
             "fanout_runs": 0,
             "fanout_total_candidates": 0,
             "cereworld_graft_calls": 0,
+            "decision_slow_circuit_trips": 0,
         }
+        self._decision_slow_until: float = 0.0
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
         if self.thompson_enabled and DualGpuThompsonRouter is not None:
@@ -4134,6 +4148,23 @@ class FusenRouterEngine:
                             pass
         return False, "", ""
 
+    def _is_decision_circuit_open(self) -> bool:
+        return time.monotonic() < self._decision_slow_until
+
+    def _record_decision_latency(self, elapsed_ms: float, code: int) -> None:
+        try:
+            slow_ms = float(os.environ.get("FUSEN_DECISION_SLOW_MS", "80") or "80")
+        except ValueError:
+            slow_ms = 80.0
+        try:
+            cooldown_s = float(os.environ.get("FUSEN_DECISION_SLOW_COOLDOWN_S", "60") or "60")
+        except ValueError:
+            cooldown_s = 60.0
+        if code != 200 or elapsed_ms > slow_ms:
+            with self._lock:
+                self._decision_slow_until = time.monotonic() + max(1.0, cooldown_s)
+                self.stats["decision_slow_circuit_trips"] = int(self.stats.get("decision_slow_circuit_trips", 0)) + 1
+
     def _decision_gate_plan(
         self,
         prompt: str,
@@ -4147,14 +4178,15 @@ class FusenRouterEngine:
         timeout and deterministic fallback so it never blocks if `:18495` is busy.
         """
         hdrs = incoming_headers or {}
-        enabled = (
-            os.environ.get("FUSEN_DECISION_GATE") == "1"
-            or hdrs.get("x-fusen-decision-gate") == "1"
-        )
+        explicit_hdr = _hdr_ci(hdrs, "x-fusen-decision-gate") == "1"
+        enabled = os.environ.get("FUSEN_DECISION_GATE") == "1" or explicit_hdr
         if not enabled or not prompt:
+            return None
+        if not explicit_hdr and self._is_decision_circuit_open():
             return None
         timeout_ms = float(os.environ.get("FUSEN_DECISION_GATE_TIMEOUT_MS", "50"))
         timeout_s = max(0.01, min(0.05, timeout_ms / 1000.0))
+        t0 = time.perf_counter()
         code, res = self.call_decision_backend(
             "/decide",
             {
@@ -5148,16 +5180,24 @@ class FusenRouterEngine:
         Scores local non-streaming answers in ~24ms and escalates to `claude-sonnet-5-5`
         if `p_true < 0.72`. NEVER runs or escalates for `fusen-local` (`allow_cloud=False`).
         """
-        enabled = (
-            os.environ.get("FUSEN_POST_CRITIC") == "1"
-            or incoming_headers.get("x-fusen-post-critic") == "1"
-        )
+        explicit_hdr = _hdr_ci(incoming_headers or {}, "x-fusen-post-critic") == "1"
+        enabled = os.environ.get("FUSEN_POST_CRITIC") == "1" or explicit_hdr
         if not enabled or is_stream or code != 200 or not plan.get("allow_cloud"):
+            return False, code, ctype, raw
+        if not explicit_hdr and plan.get("mode") in ("local", "fast"):
+            return False, code, ctype, raw
+        if not explicit_hdr and self._is_decision_circuit_open():
             return False, code, ctype, raw
         ans_text = self._extract_response_text(api_shape, raw)
         if not ans_text:
             return False, code, ctype, raw
         threshold = float(os.environ.get("FUSEN_POST_CRITIC_THRESHOLD", str(DEFAULT_POST_CRITIC_THRESHOLD)))
+        try:
+            pc_timeout_ms = float(os.environ.get("FUSEN_POST_CRITIC_TIMEOUT_MS", "80") or "80")
+        except ValueError:
+            pc_timeout_ms = 80.0
+        pc_timeout_s = max(0.02, pc_timeout_ms / 1000.0)
+        t0 = time.perf_counter()
         d_code, d_res = self.call_decision_backend(
             "/decide",
             {
