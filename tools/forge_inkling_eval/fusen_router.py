@@ -8646,6 +8646,37 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_cerepack_omni_status()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cereworld/cerepack-omni/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/voice/atlas":
+                try:
+                    _vp = Path("/var/lib/axon-forge/voices/voice_accent_atlas_v1.json")
+                    if _vp.is_file():
+                        _data = json.loads(_vp.read_text("utf-8"))
+                    else:
+                        _ensure_omniworld_path()
+                        from cereworld_voice_mixer_atlas import build_100_unique_voices as _build
+                        _data = _build()
+                    self._send(200, "application/json", json.dumps({
+                        "ok": True,
+                        "voice_mixer_ready": True,
+                        "counts": _data.get("counts", {}),
+                        "pca_sliders": _data.get("pca_sliders", []),
+                        "native_languages": _data.get("native_languages", {}),
+                        "regional_accents": _data.get("regional_accents", {}),
+                        "voices": _data.get("voices", []),
+                    }).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cereworld/voice/atlas: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/voice/codeswitch-status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_accent_codeswitch_critic_v3 import run_accent_codeswitch_gate34 as _run  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({
+                        "ok": True,
+                        "codeswitch_ready": True,
+                        "result": _run(auto_train_if_missing=False),
+                    }).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cereworld/voice/codeswitch-status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cyber/status":
                 try:
                     _ensure_omniworld_path()
